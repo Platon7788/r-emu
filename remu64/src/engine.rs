@@ -82,6 +82,15 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         self.cpu.segments.gs.base = base;
     }
 
+    /// Width in bytes of the stack pointer / a stack push-pop slot for the current mode.
+    pub fn stack_width(&self) -> usize {
+        match self.mode {
+            EngineMode::Mode64 => 8,
+            EngineMode::Mode32 => 4,
+            EngineMode::Mode16 => 2,
+        }
+    }
+
     /// Start emulation with default no-op hooks
     pub fn emu_start(&mut self, begin: u64, until: u64, timeout: u64, count: usize) -> Result<()> {
         let mut no_hooks = NoHooks;
@@ -429,8 +438,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         match inst.mnemonic() {
             Mnemonic::Mov => self.execute_mov(inst),
             Mnemonic::Push => self.execute_push(inst),
-            Mnemonic::Pushfq => self.execute_pushfq(inst),
-            Mnemonic::Popfq => self.execute_popfq(inst),
+            // 64/32/16-bit PUSHF/POPF all funnel to the same handler,
+            // which dispatches on inst.code() for width.
+            Mnemonic::Pushfq | Mnemonic::Pushfd | Mnemonic::Pushf => self.execute_pushfq(inst),
+            Mnemonic::Popfq | Mnemonic::Popfd | Mnemonic::Popf => self.execute_popfq(inst),
             Mnemonic::Sub => self.execute_sub(inst),
             Mnemonic::Call => self.execute_call(inst),
             Mnemonic::Test => self.execute_test(inst),

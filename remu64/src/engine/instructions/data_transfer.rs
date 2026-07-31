@@ -721,52 +721,79 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_pushfq(&mut self, inst: &Instruction) -> Result<()> {
-        // PUSHFQ: Push RFLAGS register onto the stack (64-bit)
-        // Decrements RSP by 8 and stores the 64-bit RFLAGS value on the stack
+        // PUSHFQ/PUSHFD/PUSHF: push RFLAGS/EFLAGS/FLAGS on the stack.
+        // Width follows the mnemonic: PUSHFQ=8, PUSHFD=4, PUSHF=2
+        // (matches iced-x86's `Code::Pushfq` / `Pushfd` / `Pushfw`).
+        // Real hardware in 32-bit mode never issues PUSHFQ, so
+        // dispatching by `inst.code()` picks the right width regardless
+        // of `EngineMode`.
 
         if inst.op_count() != 0 {
             return Err(EmulatorError::UnsupportedInstruction(
-                "PUSHFQ takes no operands".to_string(),
+                "PUSHF* takes no operands".to_string(),
             ));
         }
 
-        // Get current RFLAGS value
-        let rflags_value = self.engine.cpu.rflags.bits();
+        use iced_x86::Code;
+        let width: usize = match inst.code() {
+            Code::Pushfq => 8,
+            Code::Pushfd => 4,
+            Code::Pushfw => 2,
+            other => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported pushf variant: {:?}",
+                    other
+                )));
+            }
+        };
 
-        // Update RSP (decrement by 8 for 64-bit push)
+        // Only the low bits that fit in the target width.
+        let rflags_value = self.engine.cpu.rflags.bits() & ((1u64 << (width as u64 * 8)) - 1);
+
         let rsp = self.engine.cpu.read_reg(Register::RSP);
-        let new_rsp = rsp.wrapping_sub(8);
+        let new_rsp = rsp.wrapping_sub(width as u64);
         self.engine.cpu.write_reg(Register::RSP, new_rsp);
 
-        // Write RFLAGS value to stack
-        self.write_memory_sized(new_rsp, rflags_value, 8)?;
+        self.write_memory_sized(new_rsp, rflags_value, width)?;
 
         Ok(())
     }
 
     pub(crate) fn execute_popfq(&mut self, inst: &Instruction) -> Result<()> {
-        // POPFQ: Pop RFLAGS register from the stack (64-bit)
-        // Loads the 64-bit value from the stack into RFLAGS and increments RSP by 8
+        // POPFQ/POPFD/POPF: pop into RFLAGS/EFLAGS/FLAGS. Width by
+        // mnemonic (matches iced-x86's Code::Popfq / Popfd / Popfw).
 
         if inst.op_count() != 0 {
             return Err(EmulatorError::UnsupportedInstruction(
-                "POPFQ takes no operands".to_string(),
+                "POPF* takes no operands".to_string(),
             ));
         }
 
-        // Get current RSP
+        use iced_x86::Code;
+        let width: usize = match inst.code() {
+            Code::Popfq => 8,
+            Code::Popfd => 4,
+            Code::Popfw => 2,
+            other => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported popf variant: {:?}",
+                    other
+                )));
+            }
+        };
+
         let rsp = self.engine.cpu.read_reg(Register::RSP);
+        let rflags_value = self.read_memory_sized(rsp, width)?;
 
-        // Read RFLAGS value from stack
-        let rflags_value = self.read_memory_sized(rsp, 8)?;
-
-        // Update RSP (increment by 8 for 64-bit pop)
-        let new_rsp = rsp.wrapping_add(8);
+        let new_rsp = rsp.wrapping_add(width as u64);
         self.engine.cpu.write_reg(Register::RSP, new_rsp);
 
-        // Restore RFLAGS register
+        // Restore into RFLAGS — narrower widths only affect the low
+        // bits; upper bits stay whatever the CPU had before (matches
+        // real x86 semantics for POPFD on x86-64).
         use crate::cpu::Flags;
-        self.engine.cpu.rflags = Flags::from_bits_truncate(rflags_value);
+        let existing_high = self.engine.cpu.rflags.bits() & !((1u64 << (width as u64 * 8)) - 1);
+        self.engine.cpu.rflags = Flags::from_bits_truncate(existing_high | rflags_value);
 
         Ok(())
     }

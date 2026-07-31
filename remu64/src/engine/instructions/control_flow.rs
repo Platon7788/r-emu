@@ -2,28 +2,30 @@ use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
 use crate::{EngineMode, Flags, HookManager, Register};
-use iced_x86::{Instruction, OpKind};
+use iced_x86::Instruction;
+
+/// Mask a value down to the low `width` bytes (width is 2, 4, or 8).
+fn mask_to_width(value: u64, width: usize) -> u64 {
+    if width >= 8 {
+        value
+    } else {
+        value & ((1u64 << (width * 8)) - 1)
+    }
+}
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
     pub(crate) fn execute_call(&mut self, inst: &Instruction) -> Result<()> {
+        let width = self.engine.stack_width();
+
         // Push return address onto stack
         let return_addr = inst.next_ip();
-        let new_rsp = self.engine.cpu.read_reg(Register::RSP).wrapping_sub(8);
-        self.engine.cpu.write_reg(Register::RSP, new_rsp);
-        self.write_memory_sized(new_rsp, return_addr, 8)?;
+        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), width);
+        let new_sp = mask_to_width(sp.wrapping_sub(width as u64), width);
+        self.engine.cpu.write_reg(Register::RSP, new_sp);
+        self.write_memory_sized(new_sp, return_addr, width)?;
 
-        // Get target address
-        let target = match inst.op_kind(0) {
-            OpKind::NearBranch64 => inst.near_branch64(),
-            OpKind::Memory => self.read_operand(inst, 0)?,
-            OpKind::Register => self.read_operand(inst, 0)?,
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(format!(
-                    "Unsupported call target: {:?}",
-                    inst.op_kind(0)
-                )));
-            }
-        };
+        // Get target address (handles NearBranch16/32/64, Memory, and Register operands)
+        let target = self.read_operand(inst, 0)?;
 
         // Update RIP to target
         self.engine.cpu.write_reg(Register::RIP, target);
@@ -45,18 +47,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_ret(&mut self, inst: &Instruction) -> Result<()> {
+        let width = self.engine.stack_width();
+
         // Pop return address from stack
-        let rsp = self.engine.cpu.read_reg(Register::RSP);
-        let return_addr = self.read_memory_sized(rsp, 8)?;
-        let new_rsp = rsp + 8;
+        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), width);
+        let return_addr = self.read_memory_sized(sp, width)?;
+        let mut new_sp = sp.wrapping_add(width as u64);
 
         // Handle ret with immediate (ret imm16) - adjust stack pointer by additional amount
         if inst.op_count() > 0 {
             let imm = self.read_operand(inst, 0)?;
-            self.engine.cpu.write_reg(Register::RSP, new_rsp + imm);
-        } else {
-            self.engine.cpu.write_reg(Register::RSP, new_rsp);
+            new_sp = new_sp.wrapping_add(imm);
         }
+        self.engine
+            .cpu
+            .write_reg(Register::RSP, mask_to_width(new_sp, width));
 
         // Jump to return address
         self.engine.cpu.write_reg(Register::RIP, return_addr);
@@ -216,23 +221,22 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             )));
         }
 
+        let width = self.engine.stack_width();
+
         // Push RBP
         let rbp_value = self.engine.cpu.read_reg(Register::RBP);
-        let rsp_value = self.engine.cpu.read_reg(Register::RSP);
+        let rsp_value = mask_to_width(self.engine.cpu.read_reg(Register::RSP), width);
 
         // Decrement RSP and store RBP
-        let new_rsp = rsp_value.wrapping_sub(8);
-        // Write 64-bit value to memory
-        let mut bytes = [0u8; 8];
-        bytes.copy_from_slice(&rbp_value.to_le_bytes());
-        self.engine.memory.write(new_rsp, &bytes)?;
+        let new_rsp = mask_to_width(rsp_value.wrapping_sub(width as u64), width);
+        self.write_memory_sized(new_rsp, rbp_value, width)?;
         self.engine.cpu.write_reg(Register::RSP, new_rsp);
 
         // Set RBP to current RSP
         self.engine.cpu.write_reg(Register::RBP, new_rsp);
 
         // Allocate space for local variables (subtract frame_size from RSP)
-        let final_rsp = new_rsp.wrapping_sub(frame_size);
+        let final_rsp = mask_to_width(new_rsp.wrapping_sub(frame_size), width);
         self.engine.cpu.write_reg(Register::RSP, final_rsp);
 
         Ok(())
@@ -241,20 +245,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_leave(&mut self, _inst: &Instruction) -> Result<()> {
         // LEAVE: Destroy stack frame before returning
         // Equivalent to: MOV RSP, RBP; POP RBP
+        let width = self.engine.stack_width();
 
         // Set RSP to RBP
-        let rbp_value = self.engine.cpu.read_reg(Register::RBP);
+        let rbp_value = mask_to_width(self.engine.cpu.read_reg(Register::RBP), width);
         self.engine.cpu.write_reg(Register::RSP, rbp_value);
 
         // Pop RBP
-        // Read 64-bit value from memory
-        let mut bytes = [0u8; 8];
-        self.engine.memory.read(rbp_value, &mut bytes)?;
-        let old_rbp = u64::from_le_bytes(bytes);
+        let old_rbp = self.read_memory_sized(rbp_value, width)?;
         self.engine.cpu.write_reg(Register::RBP, old_rbp);
 
         // Increment RSP
-        let new_rsp = rbp_value.wrapping_add(8);
+        let new_rsp = mask_to_width(rbp_value.wrapping_add(width as u64), width);
         self.engine.cpu.write_reg(Register::RSP, new_rsp);
 
         Ok(())
