@@ -82,6 +82,14 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         self.cpu.segments.gs.base = base;
     }
 
+    /// Set the linear base address of the FS segment. On x86 Windows
+    /// this is the TEB pointer (accessed via `fs:[X]` reads in
+    /// user-mode code). On x64 Windows FS is unused for that role
+    /// (GS is used instead — see `set_gs_base`).
+    pub fn set_fs_base(&mut self, base: u64) {
+        self.cpu.segments.fs.base = base;
+    }
+
     /// Width in bytes of the stack pointer / a stack push-pop slot for the current mode.
     pub fn stack_width(&self) -> usize {
         match self.mode {
@@ -492,6 +500,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Ret => self.execute_ret(inst),
             Mnemonic::Cdq => self.execute_cdq(inst),
             Mnemonic::Cdqe => self.execute_cdqe(inst),
+            Mnemonic::Cbw => self.execute_cbw(inst),
+            Mnemonic::Cwde => self.execute_cwde(inst),
+            Mnemonic::Cwd => self.execute_cwd(inst),
+            // SAL is an alias for SHL — same opcode, same semantics.
+            Mnemonic::Sal => self.execute_shl(inst),
             Mnemonic::And => self.execute_and(inst),
             Mnemonic::Or => self.execute_or(inst),
             Mnemonic::Sar => self.execute_sar(inst),
@@ -929,22 +942,33 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.mem_write_with_hooks(addr, &bytes)
     }
 
-    fn calculate_memory_address(&mut self, inst: &Instruction, operand_idx: u32) -> Result<u64> {
-        if inst.op_kind(operand_idx) != OpKind::Memory {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "Expected memory operand for LEA".to_string(),
-            ));
-        }
-
-        // For LEA, we need to use the same address calculation logic as read_operand
+    /// Compute the effective linear address for a memory operand.
+    ///
+    /// Consolidates the logic previously duplicated across LEA,
+    /// `read_operand::OpKind::Memory`, and `write_operand::OpKind::Memory`.
+    /// All three had the same shape and the same bug (no address-size
+    /// mask), so fixing it in one place is both cleaner and safer.
+    ///
+    /// The effective address `base + index*scale + disp` is masked to
+    /// the instruction's address size (32 bits in Mode32 by default,
+    /// 16 bits under a 0x67 prefix) BEFORE the segment base is added.
+    /// Real x86 CPUs wrap effective addresses at the address-size
+    /// boundary; without the mask, a 32-bit `[esp + edx*1 + disp32]`
+    /// crossing 0xFFFFFFFF gets garbage in bits 32-63 and hits
+    /// "Memory not mapped" for an address that hardware would have
+    /// wrapped.
+    ///
+    /// Segment bases are NOT truncated: Windows FS on x86 points at
+    /// TEB in the full 32-bit linear address space; GS on x64 uses
+    /// the whole 64-bit range.
+    fn effective_address(&mut self, inst: &Instruction, _operand_idx: u32) -> Result<u64> {
         let mut addr;
 
-        // Handle RIP-relative addressing differently
         if inst.memory_base() == IcedRegister::RIP {
-            // iced_x86 already calculates the effective address for RIP-relative
+            // iced-x86 already resolves RIP-relative to a full linear
+            // address, no need to add RIP separately.
             addr = inst.memory_displacement64();
         } else {
-            // Standard addressing: disp + base + index*scale
             addr = inst.memory_displacement64();
 
             if inst.memory_base() != IcedRegister::None {
@@ -955,17 +979,45 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             if inst.memory_index() != IcedRegister::None {
                 let index_reg = self.convert_register(inst.memory_index())?;
                 let scale = inst.memory_index_scale();
-                addr = addr.wrapping_add(self.engine.cpu.read_reg(index_reg) * (scale as u64));
+                addr = addr.wrapping_add(
+                    self.engine
+                        .cpu
+                        .read_reg(index_reg)
+                        .wrapping_mul(scale as u64),
+                );
             }
         }
 
-        // Apply segment base if segment prefix is present
+        use iced_x86::CodeSize;
+        let addr_bits: u32 = match inst.code_size() {
+            CodeSize::Code16 => 16,
+            CodeSize::Code32 => 32,
+            CodeSize::Code64 => 64,
+            CodeSize::Unknown => match self.engine.mode {
+                EngineMode::Mode16 => 16,
+                EngineMode::Mode32 => 32,
+                EngineMode::Mode64 => 64,
+            },
+        };
+        if addr_bits < 64 {
+            addr &= (1u64 << addr_bits) - 1;
+        }
+
         if inst.has_segment_prefix() {
             let segment = inst.segment_prefix();
             addr = addr.wrapping_add(self.get_segment_base(segment)?);
         }
 
         Ok(addr)
+    }
+
+    fn calculate_memory_address(&mut self, inst: &Instruction, operand_idx: u32) -> Result<u64> {
+        if inst.op_kind(operand_idx) != OpKind::Memory {
+            return Err(EmulatorError::UnsupportedInstruction(
+                "Expected memory operand for LEA".to_string(),
+            ));
+        }
+        self.effective_address(inst, operand_idx)
     }
 
     fn update_flags_arithmetic_iced(
@@ -1148,36 +1200,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             OpKind::NearBranch32 => Ok(inst.near_branch32() as u64),
             OpKind::NearBranch64 => Ok(inst.near_branch64()),
             OpKind::Memory => {
-                // Calculate effective address based on addressing mode
-                let mut addr;
-
-                // Handle RIP-relative addressing differently
-                if inst.memory_base() == IcedRegister::RIP {
-                    // iced_x86 already calculates the effective address for RIP-relative
-                    addr = inst.memory_displacement64();
-                } else {
-                    // Standard addressing: disp + base + index*scale
-                    addr = inst.memory_displacement64();
-
-                    if inst.memory_base() != IcedRegister::None {
-                        let base_reg = self.convert_register(inst.memory_base())?;
-                        addr = addr.wrapping_add(self.engine.cpu.read_reg(base_reg));
-                    }
-
-                    if inst.memory_index() != IcedRegister::None {
-                        let index_reg = self.convert_register(inst.memory_index())?;
-                        let scale = inst.memory_index_scale();
-                        let index_value = self.engine.cpu.read_reg(index_reg);
-                        addr = addr.wrapping_add(index_value * (scale as u64));
-                    }
-                }
-
-                // Apply segment base if segment prefix is present
-                if inst.has_segment_prefix() {
-                    let segment = inst.segment_prefix();
-                    addr = addr.wrapping_add(self.get_segment_base(segment)?);
-                }
-
+                let addr = self.effective_address(inst, operand_idx)?;
                 let size = self.get_operand_size_from_instruction(inst, operand_idx)?;
                 self.read_memory_sized(addr, size)
             }
@@ -1204,35 +1227,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 Ok(())
             }
             OpKind::Memory => {
-                let mut addr;
-
-                // Handle RIP-relative addressing differently
-                if inst.memory_base() == IcedRegister::RIP {
-                    // iced_x86 already calculates the effective address for RIP-relative
-                    addr = inst.memory_displacement64();
-                } else {
-                    // Standard addressing: disp + base + index*scale
-                    addr = inst.memory_displacement64();
-
-                    if inst.memory_base() != IcedRegister::None {
-                        let base_reg = self.convert_register(inst.memory_base())?;
-                        addr = addr.wrapping_add(self.engine.cpu.read_reg(base_reg));
-                    }
-
-                    if inst.memory_index() != IcedRegister::None {
-                        let index_reg = self.convert_register(inst.memory_index())?;
-                        let scale = inst.memory_index_scale();
-                        addr =
-                            addr.wrapping_add(self.engine.cpu.read_reg(index_reg) * (scale as u64));
-                    }
-                }
-
-                // Apply segment base if segment prefix is present
-                if inst.has_segment_prefix() {
-                    let segment = inst.segment_prefix();
-                    addr = addr.wrapping_add(self.get_segment_base(segment)?);
-                }
-
+                let addr = self.effective_address(inst, operand_idx)?;
                 let size = self.get_operand_size_from_instruction(inst, operand_idx)?;
                 self.write_memory_sized(addr, value, size)
             }

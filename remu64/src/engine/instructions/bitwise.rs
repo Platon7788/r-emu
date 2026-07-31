@@ -46,9 +46,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     pub(crate) fn execute_sar(&mut self, inst: &Instruction) -> Result<()> {
         let dst_value = self.read_operand(inst, 0)?;
-        let shift_count = self.read_operand(inst, 1)? & 0x3F; // Only use bottom 6 bits for 64-bit
-
+        // Per Intel SDM Vol.2 SAR/SHR/SHL: shift count is masked by
+        // 0x1F for byte/word/dword operands and by 0x3F for qword
+        // operands. Without the size-aware mask, `val as i16 >> 40`
+        // in debug panics with "attempt to shift right with overflow".
         let size = self.get_operand_size_from_instruction(inst, 0)?;
+        let count_mask: u64 = if size == 8 { 0x3F } else { 0x1F };
+        let shift_count = self.read_operand(inst, 1)? & count_mask;
+
         let result = match size {
             1 => {
                 let val = dst_value as i8;
@@ -94,9 +99,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     pub(crate) fn execute_shr(&mut self, inst: &Instruction) -> Result<()> {
         let dst_value = self.read_operand(inst, 0)?;
-        let shift_count = self.read_operand(inst, 1)? & 0x3F; // Only use bottom 6 bits for 64-bit
-
+        // Intel SDM: shift count mask = 0x1F for <=32-bit, 0x3F for 64-bit.
         let size = self.get_operand_size_from_instruction(inst, 0)?;
+        let count_mask: u64 = if size == 8 { 0x3F } else { 0x1F };
+        let shift_count = self.read_operand(inst, 1)? & count_mask;
+
         let result = match size {
             1 => ((dst_value as u8) >> shift_count) as u64,
             2 => ((dst_value as u16) >> shift_count) as u64,
@@ -142,9 +149,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     pub(crate) fn execute_shl(&mut self, inst: &Instruction) -> Result<()> {
         let dst_value = self.read_operand(inst, 0)?;
-        let shift_count = self.read_operand(inst, 1)? & 0x3F; // Only use bottom 6 bits for 64-bit
-
+        // Intel SDM: shift count mask = 0x1F for <=32-bit, 0x3F for 64-bit.
         let size = self.get_operand_size_from_instruction(inst, 0)?;
+        let count_mask: u64 = if size == 8 { 0x3F } else { 0x1F };
+        let shift_count = self.read_operand(inst, 1)? & count_mask;
+
         let result = match size {
             1 => ((dst_value as u8) << shift_count) as u64,
             2 => ((dst_value as u16) << shift_count) as u64,
@@ -186,15 +195,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_rol(&mut self, inst: &Instruction) -> Result<()> {
-        // ROL: Rotate left
+        // ROL: Rotate left. Intel SDM: rotate count masked to 5 bits
+        // for byte/word/dword operands, 6 bits for qword. Then
+        // reduced modulo the bit-width — see effective_count below.
         let dst_value = self.read_operand(inst, 0)?;
-        let count = (self.read_operand(inst, 1)? & 0x3F) as u32; // Only use bottom 6 bits for 64-bit
+        let size = self.get_operand_size_from_instruction(inst, 0)?;
+        let count_mask: u64 = if size == 8 { 0x3F } else { 0x1F };
+        let count = (self.read_operand(inst, 1)? & count_mask) as u32;
 
         if count == 0 {
             return Ok(()); // No rotation, no flag changes
         }
 
-        let size = self.get_operand_size_from_instruction(inst, 0)?;
         let bit_count = size * 8;
         let effective_count = count % bit_count as u32;
 

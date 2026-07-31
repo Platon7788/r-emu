@@ -26,6 +26,39 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
+    pub(crate) fn execute_cbw(&mut self, _inst: &Instruction) -> Result<()> {
+        // CBW: Sign-extend AL to AX (byte -> word). AL is the low byte
+        // of RAX; result replaces the low word, upper bits of RAX are
+        // preserved (this is the historical 16-bit-mode behaviour; on
+        // real x86-64 CBW never affects bits 16-63).
+        let rax = self.engine.cpu.read_reg(Register::RAX);
+        let al = rax as u8;
+        let ax = (al as i8 as i16 as u16) as u64;
+        self.engine.cpu.write_reg(Register::RAX, (rax & !0xFFFF) | ax);
+        Ok(())
+    }
+
+    pub(crate) fn execute_cwde(&mut self, _inst: &Instruction) -> Result<()> {
+        // CWDE: Sign-extend AX to EAX (word -> dword). Writes to EAX,
+        // which on x86-64 zero-extends into the upper 32 bits of RAX
+        // per the standard x86-64 rule.
+        let ax = self.engine.cpu.read_reg(Register::RAX) as u16;
+        let eax = ax as i16 as i32 as u32 as u64;
+        self.engine.cpu.write_reg(Register::RAX, eax);
+        Ok(())
+    }
+
+    pub(crate) fn execute_cwd(&mut self, _inst: &Instruction) -> Result<()> {
+        // CWD: Sign-extend AX into DX:AX (word -> DX:AX). Sets DX to
+        // 0xFFFF if AX's sign bit is 1, else DX = 0. Upper bits of
+        // RDX are preserved (real 16-bit-mode behaviour).
+        let ax = self.engine.cpu.read_reg(Register::RAX) as u16;
+        let dx: u16 = if (ax & 0x8000) != 0 { 0xFFFF } else { 0 };
+        let rdx = self.engine.cpu.read_reg(Register::RDX);
+        self.engine.cpu.write_reg(Register::RDX, (rdx & !0xFFFF) | dx as u64);
+        Ok(())
+    }
+
     pub(crate) fn execute_shld(&mut self, inst: &Instruction) -> Result<()> {
         // SHLD shifts dst left by count, filling from src
         let dst_value = self.read_operand(inst, 0)?;
