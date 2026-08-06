@@ -43,6 +43,11 @@
 //! SHLD/SHRD, bit tests and scans, MUL/IMUL, and the flag-preserving moves —
 //! at 8/16/32/64-bit operand sizes. See `cases.rs`.
 //!
+//! Also covered: which way a conditional jump actually goes, for every one of
+//! the 16 condition codes against each of those flag writers. Those cases run a
+//! short sequence rather than a single instruction; see `branches.rs` for the
+//! shape and for what it deliberately leaves out.
+//!
 //! Not covered, and why:
 //!
 //! - **32-bit and 16-bit mode.** The oracle runs in this process, which is a
@@ -67,15 +72,17 @@
 //!   testing, it needs a state-machine test (does it advance monotonically by
 //!   the documented step?), not a hardware comparison.
 //!
-//! None of the above can leak into the covered cases by accident: each
-//! comparison executes exactly one instruction, the one `cases.rs` names, so
-//! nothing nondeterministic runs "nearby" and perturbs a result.
+//! None of the above can leak into the covered cases by accident. A comparison
+//! executes only the bytes its case names — one instruction for `cases.rs`, and
+//! for `branches.rs` a fixed sequence built from that same vocabulary plus MOV
+//! and JMP — so nothing nondeterministic runs "nearby" and perturbs a result.
 
 // The oracle allocates its RWX stub page through VirtualAlloc and executes it
 // in-process, so it is x86-64 Windows only. Elsewhere this target compiles to
 // nothing rather than failing the build.
 #![cfg(all(windows, target_arch = "x86_64"))]
 
+mod branches;
 mod cases;
 mod oracle;
 mod remu;
@@ -99,9 +106,16 @@ pub const ZF: u64 = 0x040;
 pub const SF: u64 = 0x080;
 pub const OF: u64 = 0x800;
 
-/// One instruction to fuzz.
+/// Where a branch sequence records the path it took. R15 is never an operand of
+/// any generated instruction, so whatever is in it at the end names the side of
+/// the branch that ran.
+pub const WITNESS_REG: usize = 15;
+pub const BRANCH_TAKEN: u64 = 0x7A;
+pub const BRANCH_NOT_TAKEN: u64 = 0x4E;
+
+/// One instruction — or one short straight-line sequence — to fuzz.
 pub struct Case {
-    pub name: &'static str,
+    pub name: String,
     pub insn: Vec<u8>,
     /// Flags the SDM defines for this instruction. Bits left out are
     /// architecturally undefined: hardware produces *some* value for them, but
@@ -118,16 +132,25 @@ pub struct Case {
     /// SHLD/SHRD on 16-bit operands need this: their count is masked to 5 bits,
     /// which can exceed the 16-bit operand width.
     pub cl_limit: Option<u64>,
+    /// This case is a branch sequence whose witness register says which side
+    /// ran, so a mismatch there should be reported as a branch disagreement
+    /// rather than as two opaque register values.
+    pub branch: bool,
+    /// This pairing's direction is fixed by the architecture, so the harness
+    /// must *not* expect it to go both ways.
+    pub constant: bool,
 }
 
 impl Case {
-    pub fn new(name: &'static str, insn: Vec<u8>) -> Self {
+    pub fn new(name: impl Into<String>, insn: Vec<u8>) -> Self {
         Self {
-            name,
+            name: name.into(),
             insn,
             flags: ARITH_FLAGS,
             cf_width: None,
             cl_limit: None,
+            branch: false,
+            constant: false,
         }
     }
 
@@ -147,6 +170,18 @@ impl Case {
     /// Keep the generated CL at or below `max`.
     pub fn cl_max(mut self, max: u64) -> Self {
         self.cl_limit = Some(max);
+        self
+    }
+
+    /// Mark this as a branch sequence — see [`WITNESS_REG`].
+    pub fn branch(mut self) -> Self {
+        self.branch = true;
+        self
+    }
+
+    /// Declare that the architecture pins this pairing's direction.
+    pub fn constant(mut self) -> Self {
+        self.constant = true;
         self
     }
 
@@ -175,12 +210,30 @@ pub fn asm(f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<u
     a.assemble(0).expect("assemble instruction under test")
 }
 
+/// Disassemble the whole blob, not just its first instruction — a branch case is
+/// several instructions and the failing one is rarely the first. Long padding
+/// runs are elided so the report stays readable.
 fn disasm(bytes: &[u8]) -> String {
+    const SHOWN: usize = 6;
     let mut decoder = Decoder::with_ip(64, bytes, 0, DecoderOptions::NONE);
     let mut formatter = NasmFormatter::new();
-    let mut out = String::new();
-    formatter.format(&decoder.decode(), &mut out);
-    out
+    let mut parts: Vec<String> = Vec::new();
+    let mut elided = 0usize;
+
+    while decoder.can_decode() {
+        let insn = decoder.decode();
+        if parts.len() >= SHOWN {
+            elided += 1;
+            continue;
+        }
+        let mut text = String::new();
+        formatter.format(&insn, &mut text);
+        parts.push(text);
+    }
+    if elided > 0 {
+        parts.push(format!("... +{elided} more"));
+    }
+    parts.join("; ")
 }
 
 /// Mix a case name into the base seed so each instruction gets an independent
@@ -216,6 +269,17 @@ pub struct Harness {
     iters: usize,
     failures: Vec<String>,
     comparisons: usize,
+    /// Per branch case, how often the *hardware* went each way. A case that only
+    /// ever goes one way agrees with remu64 for free, so this is what stops a
+    /// branch case from passing without having tested a branch.
+    branch_sides: Vec<BranchTally>,
+}
+
+struct BranchTally {
+    name: String,
+    taken: usize,
+    not_taken: usize,
+    constant: bool,
 }
 
 impl Harness {
@@ -226,6 +290,7 @@ impl Harness {
             iters: env_num("REMU64_DIFF_ITERS", DEFAULT_ITERS as u64) as usize,
             failures: Vec::new(),
             comparisons: 0,
+            branch_sides: Vec::new(),
         }
     }
 
@@ -242,8 +307,9 @@ impl Harness {
 
         let data_base = self.oracle.data_base();
         let rsp = self.oracle.stack_pointer();
-        let mut rng = Rng::new(seed_for(self.seed, case.name));
+        let mut rng = Rng::new(seed_for(self.seed, &case.name));
         let mut reported = false;
+        let (mut went_taken, mut went_not_taken) = (0usize, 0usize);
 
         for iter in 0..self.iters {
             let mut input = gen_state(&mut rng, rsp);
@@ -261,30 +327,43 @@ impl Harness {
             }
 
             let (native, native_stack) = self.oracle.run(&input, &stack);
-            let (emulated, emulated_stack) = match remu::run(&case.insn, &input, data_base, &stack)
-            {
-                Ok(result) => result,
-                Err(e) => {
-                    if !reported {
-                        reported = true;
-                        self.failures.push(format!(
-                            "{} ({}): remu64 refused to execute at iter {iter}: {e:?}\n{}",
-                            case.name,
-                            disasm(&case.insn),
-                            describe_input(&input)
-                        ));
-                    }
-                    continue;
+            if case.branch {
+                match native.gpr[WITNESS_REG] {
+                    BRANCH_TAKEN => went_taken += 1,
+                    BRANCH_NOT_TAKEN => went_not_taken += 1,
+                    other => panic!(
+                        "{}: hardware left {other:#x} in the witness register, so the \
+                         sequence did not run to either of its two ends",
+                        case.name
+                    ),
                 }
-            };
+            }
+            let (emulated, emulated_stack, end_rip) =
+                match remu::run(&case.insn, &input, data_base, &stack) {
+                    Ok(result) => result,
+                    Err(e) => {
+                        if !reported {
+                            reported = true;
+                            self.failures.push(format!(
+                                "{} ({}): remu64 refused to execute at iter {iter}: {e:?}\n{}",
+                                case.name,
+                                disasm(&case.insn),
+                                describe_input(&input)
+                            ));
+                        }
+                        continue;
+                    }
+                };
             self.comparisons += 1;
 
             let diff = compare(
+                case,
                 case.flags_for(&input),
                 &native,
                 &emulated,
                 &native_stack,
                 &emulated_stack,
+                end_rip,
             );
             // One report per instruction: the first counterexample is the one
             // worth debugging, and the rest are almost always the same bug.
@@ -302,6 +381,15 @@ impl Harness {
                 ));
             }
         }
+
+        if case.branch {
+            self.branch_sides.push(BranchTally {
+                name: case.name.clone(),
+                taken: went_taken,
+                not_taken: went_not_taken,
+                constant: case.constant,
+            });
+        }
     }
 
     pub fn finish(self) {
@@ -314,6 +402,36 @@ impl Harness {
             );
         }
         assert!(self.comparisons > 0, "harness ran no comparisons");
+
+        // A branch case that only ever goes one way agrees with the hardware
+        // whatever remu64 does with the condition, so it proves nothing. Some
+        // pairings genuinely cannot vary — `test; jo` after TEST has cleared OF
+        // — and those are declared. Checking both directions of that claim is
+        // the point: an undeclared case that never varied is a case whose
+        // inputs are too narrow to test it, and a declared case that *did* vary
+        // means the declared reason is wrong.
+        let mut wrong = Vec::new();
+        for t in &self.branch_sides {
+            match (t.taken == 0 || t.not_taken == 0, t.constant) {
+                (true, false) => wrong.push(format!(
+                    "  {}: hardware always went the same way (taken={}, not-taken={}), \
+                     so the condition was never actually tested",
+                    t.name, t.taken, t.not_taken
+                )),
+                (false, true) => wrong.push(format!(
+                    "  {}: declared architecturally constant, but the hardware went \
+                     both ways (taken={}, not-taken={})",
+                    t.name, t.taken, t.not_taken
+                )),
+                _ => {}
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "\n{} branch case(s) did not test what they claim to:\n{}\n",
+            wrong.len(),
+            wrong.join("\n")
+        );
     }
 }
 
@@ -330,17 +448,47 @@ fn describe_input(input: &X86State) -> String {
     s
 }
 
+/// Name a witness value, so a branch disagreement reads as one.
+fn branch_side(value: u64) -> String {
+    match value {
+        BRANCH_TAKEN => "taken".to_string(),
+        BRANCH_NOT_TAKEN => "not-taken".to_string(),
+        other => format!("neither ({other:#x})"),
+    }
+}
+
 fn compare(
+    case: &Case,
     defined: u64,
     native: &X86State,
     emulated: &X86State,
     native_stack: &[u8],
     emulated_stack: &[u8],
+    end_rip: u64,
 ) -> Option<String> {
     let mut lines = Vec::new();
 
+    // The sequence's two paths converge on the byte after the blob. Stopping
+    // anywhere else means remu64 branched somewhere the sequence never can, or
+    // ran away and hit the step backstop — either way the state below was
+    // captured mid-flight and the register diff would be a red herring.
+    let expected_end = remu::CODE_BASE + case.insn.len() as u64;
+    if end_rip != expected_end {
+        lines.push(format!(
+            "  end : remu64 stopped at {end_rip:#x}, expected {expected_end:#x}"
+        ));
+    }
+
     for i in 0..16 {
         if native.gpr[i] != emulated.gpr[i] {
+            if case.branch && i == WITNESS_REG {
+                lines.push(format!(
+                    "  branch: hardware={}  remu64={}",
+                    branch_side(native.gpr[i]),
+                    branch_side(emulated.gpr[i])
+                ));
+                continue;
+            }
             lines.push(format!(
                 "  {:>3}: hardware={:#018x}  remu64={:#018x}",
                 GPR_NAMES[i], native.gpr[i], emulated.gpr[i]

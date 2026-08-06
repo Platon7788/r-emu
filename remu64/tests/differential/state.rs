@@ -40,6 +40,8 @@ pub const ARITH_FLAGS: u64 = 0x001 | 0x004 | 0x010 | 0x040 | 0x080 | 0x800;
 /// in the host process rather than produce a comparable result.
 pub const RFLAGS_BASE: u64 = 0x002 | 0x200;
 
+pub const RAX_INDEX: usize = 0;
+pub const RBX_INDEX: usize = 3;
 pub const RSP_INDEX: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,6 +154,32 @@ pub fn gen_state(rng: &mut Rng, rsp: u64) -> X86State {
     for i in 0..16 {
         state.gpr[i] = gen_value(rng);
     }
+
+    // Five draws in sixteen relate RBX to RAX, the operand pair almost every
+    // case uses. Independent draws practically never make a result come out zero —
+    // `add rax, rbx` needs RBX to be exactly the negation of RAX — so ZF, and
+    // with it every condition that folds ZF in (JE, JNE, JBE, JA, JLE, JG),
+    // would sit at one value for a whole run and any branch depending on it
+    // would agree with the hardware for free. These four relations put equality
+    // and the two off-by-one neighbours of it, which is where the signed and
+    // unsigned comparisons change direction, into the stream by construction.
+    // The relation holds in the low 8, 16 and 32 bits too, so it reaches the
+    // narrow forms unchanged.
+    match rng.below(16) {
+        0 => state.gpr[RBX_INDEX] = state.gpr[RAX_INDEX],
+        1 => state.gpr[RBX_INDEX] = state.gpr[RAX_INDEX].wrapping_neg(),
+        2 => state.gpr[RBX_INDEX] = state.gpr[RAX_INDEX].wrapping_sub(1),
+        3 => state.gpr[RBX_INDEX] = state.gpr[RAX_INDEX].wrapping_add(1),
+        // The logic family's ZF boundary is the all-zero result, and for OR that
+        // needs *both* operands zero — a coincidence the relations above never
+        // produce, which left `or; ja` running one direction for a whole draw.
+        4 => {
+            state.gpr[RAX_INDEX] = 0;
+            state.gpr[RBX_INDEX] = 0;
+        }
+        _ => {}
+    }
+
     state.gpr[RSP_INDEX] = rsp;
     state.rflags = RFLAGS_BASE | (rng.next_u64() & ARITH_FLAGS);
     state

@@ -1,5 +1,11 @@
-//! The system under test: run one instruction through remu64 from the same
+//! The system under test: run the blob under test through remu64 from the same
 //! input state the oracle is given.
+//!
+//! Execution stops at the address one past the blob rather than after a fixed
+//! instruction count, because a branch sequence executes a different number of
+//! instructions depending on which way it goes. Both paths of a generated
+//! sequence converge on that address, so it is the one stop condition that means
+//! the same thing for a single instruction and for a branch.
 
 use remu64::memory::MemoryTrait as _;
 use remu64::{Engine, EngineMode, OwnedMemory, Permission, Register};
@@ -11,12 +17,20 @@ use super::state::{GPR_REGS, X86State};
 /// the oracle's data page even though both live in the same address space.
 pub const CODE_BASE: u64 = 0x1_0000;
 
+/// Backstop so a mis-emulated branch that loops forever fails the test instead
+/// of hanging it. Far above the longest generated sequence; if it ever trips,
+/// the end-address check in the harness turns it into a reported divergence.
+const MAX_STEPS: usize = 512;
+
+/// Returns the final state, the scratch stack, and the address execution
+/// stopped at — which the caller checks, since stopping anywhere but one past
+/// the blob means remu64 branched somewhere the sequence never should.
 pub fn run(
     insn: &[u8],
     state: &X86State,
     data_base: u64,
     stack: &[u8],
-) -> remu64::Result<(X86State, Vec<u8>)> {
+) -> remu64::Result<(X86State, Vec<u8>, u64)> {
     assert!(
         !(CODE_BASE..CODE_BASE + 0x1000).contains(&data_base),
         "oracle data page collided with the emulated code page"
@@ -35,7 +49,8 @@ pub fn run(
     }
     engine.reg_write(Register::RFLAGS, state.rflags);
 
-    engine.emu_start(CODE_BASE, 0, 0, 1)?;
+    let end = CODE_BASE + insn.len() as u64;
+    engine.emu_start(CODE_BASE, end, 0, MAX_STEPS)?;
 
     let mut out = X86State::zeroed();
     for (i, reg) in GPR_REGS.iter().enumerate() {
@@ -48,5 +63,5 @@ pub fn run(
         .memory
         .read(data_base + STACK_LO as u64, &mut stack_out)?;
 
-    Ok((out, stack_out))
+    Ok((out, stack_out, engine.reg_read(Register::RIP)))
 }
