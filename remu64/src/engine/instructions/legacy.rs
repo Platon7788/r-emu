@@ -2,7 +2,7 @@ use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
 use crate::{Flags, HookManager, Register};
-use iced_x86::Instruction;
+use iced_x86::{Code, Instruction, OpKind};
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
     /// Set SF/ZF/PF from an 8-bit result.
@@ -188,5 +188,81 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.write_ax(u16::from(result));
         self.set_flags_from_al(result);
         Ok(())
+    }
+
+    /// CMPXCHG8B m64 — the 32-bit sibling of the already-supported
+    /// CMPXCHG16B.
+    ///
+    /// On a match `ECX:EBX` goes to the destination; on a mismatch the
+    /// destination is loaded into `EDX:EAX` and memory is left alone. ZF is
+    /// the only flag written.
+    pub(crate) fn execute_cmpxchg8b(&mut self, inst: &Instruction) -> Result<()> {
+        let addr = self.calculate_memory_address(inst, 0)?;
+        let dest_low = self.read_memory_sized(addr, 4)?;
+        let dest_high = self.read_memory_sized(addr + 4, 4)?;
+
+        let matches = dest_low == self.engine.cpu.read_reg(Register::EAX)
+            && dest_high == self.engine.cpu.read_reg(Register::EDX);
+
+        if matches {
+            self.engine.cpu.rflags.insert(Flags::ZF);
+            let new_low = self.engine.cpu.read_reg(Register::EBX);
+            let new_high = self.engine.cpu.read_reg(Register::ECX);
+            self.write_memory_sized(addr, new_low, 4)?;
+            self.write_memory_sized(addr + 4, new_high, 4)?;
+        } else {
+            self.engine.cpu.rflags.remove(Flags::ZF);
+            self.engine.cpu.write_reg(Register::EAX, dest_low);
+            self.engine.cpu.write_reg(Register::EDX, dest_high);
+        }
+        Ok(())
+    }
+
+    /// SGDT / SIDT — store the descriptor-table pseudo-descriptor: a 2-byte
+    /// limit followed by the base, 4 bytes wide in 32-bit mode and 8 in
+    /// 64-bit.
+    pub(crate) fn execute_store_descriptor_table(&mut self, inst: &Instruction) -> Result<()> {
+        let table = match inst.code() {
+            Code::Sgdt_m1632_16 | Code::Sgdt_m1632 | Code::Sgdt_m1664 => self.engine.cpu.gdtr,
+            Code::Sidt_m1632_16 | Code::Sidt_m1632 | Code::Sidt_m1664 => self.engine.cpu.idtr,
+            code => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported descriptor-table store: {:?}",
+                    code
+                )));
+            }
+        };
+
+        // A 16-bit operand size stores only 24 bits of base and zeroes the
+        // fourth byte, per the SDM's SGDT/SIDT pseudocode.
+        let (base_width, base) = match inst.code() {
+            Code::Sgdt_m1632_16 | Code::Sidt_m1632_16 => (4, table.base & 0x00FF_FFFF),
+            Code::Sgdt_m1664 | Code::Sidt_m1664 => (8, table.base),
+            _ => (4, table.base & 0xFFFF_FFFF),
+        };
+
+        let addr = self.calculate_memory_address(inst, 0)?;
+        self.write_memory_sized(addr, u64::from(table.limit), 2)?;
+        self.write_memory_sized(addr + 2, base, base_width)
+    }
+
+    /// SLDT r/m16 — store the local descriptor table selector.
+    pub(crate) fn execute_sldt(&mut self, inst: &Instruction) -> Result<()> {
+        let selector = u64::from(self.engine.cpu.ldtr);
+        self.write_operand(inst, 0, selector)
+    }
+
+    /// SMSW r/m — store the machine status word.
+    ///
+    /// A register destination takes CR0 across the whole operand size; a
+    /// memory destination takes exactly the low 16 bits.
+    pub(crate) fn execute_smsw(&mut self, inst: &Instruction) -> Result<()> {
+        let cr0 = self.engine.cpu.cr0;
+        let value = if inst.op_kind(0) == OpKind::Memory {
+            cr0 & 0xFFFF
+        } else {
+            cr0
+        };
+        self.write_operand(inst, 0, value)
     }
 }

@@ -312,6 +312,27 @@ pub struct CpuState {
     pub rflags: Flags,
     pub segments: SegmentRegisters,
     pub fpu: FpuState, // x87 FPU state
+    /// Global descriptor table register, as reported by `SGDT`.
+    pub gdtr: DescriptorTableRegister,
+    /// Interrupt descriptor table register, as reported by `SIDT`.
+    pub idtr: DescriptorTableRegister,
+    /// Local descriptor table selector, as reported by `SLDT`.
+    pub ldtr: u16,
+    /// Control register 0, as reported by `SMSW`.
+    pub cr0: u64,
+}
+
+/// The base/limit pair a `SGDT`/`SIDT` pseudo-descriptor exposes.
+///
+/// Nothing in the engine consults these — there is no descriptor table walk —
+/// but protected binaries read them as an environment fingerprint, so a
+/// consumer that wants a specific answer sets them on [`CpuState`] directly.
+/// They default to zero, which is honest about the emulator not having a real
+/// table rather than impersonating some particular host.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DescriptorTableRegister {
+    pub base: u64,
+    pub limit: u16,
 }
 
 /// x87 FPU state
@@ -476,6 +497,12 @@ impl CpuState {
             rflags: Flags::RESERVED1 | Flags::IF,
             segments: SegmentRegisters::default(),
             fpu: FpuState::default(),
+            gdtr: DescriptorTableRegister::default(),
+            idtr: DescriptorTableRegister::default(),
+            ldtr: 0,
+            // PE|MP|ET|NE|WP|PG — what a user-mode thread on a paged
+            // protected-mode OS actually observes through SMSW.
+            cr0: 0x8005_0033,
         }
     }
 
