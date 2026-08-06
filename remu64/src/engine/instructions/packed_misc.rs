@@ -599,27 +599,35 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
-    pub(crate) fn execute_psllw(&mut self, inst: &Instruction) -> Result<()> {
-        // PSLLW: Packed shift left logical words
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let shift_amount = match inst.op_kind(1) {
+    /// The shift count for a packed shift: the *whole* low quadword of the
+    /// source operand, per the SDM's `COUNT ← COUNT_SOURCE[63:0]`.
+    ///
+    /// Keeping the count at full width is what makes an out-of-range count
+    /// behave. The architecture zeroes the destination — or, for the arithmetic
+    /// forms, fills each lane with its sign — as soon as the count exceeds the
+    /// lane width, and a count is only recognisable as out of range if none of
+    /// it has been masked away first.
+    fn packed_shift_count(&mut self, inst: &Instruction, name: &str) -> Result<u64> {
+        match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                let xmm_value = self.engine.cpu.try_read_xmm(src_reg)?;
-                (xmm_value & 0xFFFF) as u8
+                Ok(self.engine.cpu.try_read_xmm(src_reg)? as u64)
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
-                let value = self.read_memory_128(addr)?;
-                (value & 0xFFFF) as u8
+                Ok(self.read_memory_128(addr)? as u64)
             }
-            OpKind::Immediate8 => inst.immediate8(),
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(
-                    "Invalid PSLLW source".to_string(),
-                ));
-            }
-        };
+            OpKind::Immediate8 => Ok(inst.immediate8() as u64),
+            _ => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Invalid {name} source"
+            ))),
+        }
+    }
+
+    pub(crate) fn execute_psllw(&mut self, inst: &Instruction) -> Result<()> {
+        // PSLLW: Packed shift left logical words
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let shift_amount = self.packed_shift_count(inst, "PSLLW")?;
 
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let mut result = 0u128;
@@ -641,24 +649,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_pslld(&mut self, inst: &Instruction) -> Result<()> {
         // PSLLD: Packed shift left logical doublewords
         let dst_reg = self.convert_register(inst.op_register(0))?;
-        let shift_amount = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                let xmm_value = self.engine.cpu.try_read_xmm(src_reg)?;
-                (xmm_value & 0xFFFF) as u8
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                let value = self.read_memory_128(addr)?;
-                (value & 0xFFFF) as u8
-            }
-            OpKind::Immediate8 => inst.immediate8(),
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(
-                    "Invalid PSLLD source".to_string(),
-                ));
-            }
-        };
+        let shift_amount = self.packed_shift_count(inst, "PSLLD")?;
 
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let mut result = 0u128;
@@ -680,24 +671,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_psllq(&mut self, inst: &Instruction) -> Result<()> {
         // PSLLQ: Packed shift left logical quadwords
         let dst_reg = self.convert_register(inst.op_register(0))?;
-        let shift_amount = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                let xmm_value = self.engine.cpu.try_read_xmm(src_reg)?;
-                (xmm_value & 0xFFFF) as u8
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                let value = self.read_memory_128(addr)?;
-                (value & 0xFFFF) as u8
-            }
-            OpKind::Immediate8 => inst.immediate8(),
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(
-                    "Invalid PSLLQ source".to_string(),
-                ));
-            }
-        };
+        let shift_amount = self.packed_shift_count(inst, "PSLLQ")?;
 
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let mut result = 0u128;
@@ -719,24 +693,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_psrlw(&mut self, inst: &Instruction) -> Result<()> {
         // PSRLW: Packed shift right logical words
         let dst_reg = self.convert_register(inst.op_register(0))?;
-        let shift_amount = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                let xmm_value = self.engine.cpu.try_read_xmm(src_reg)?;
-                (xmm_value & 0xFFFF) as u8
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                let value = self.read_memory_128(addr)?;
-                (value & 0xFFFF) as u8
-            }
-            OpKind::Immediate8 => inst.immediate8(),
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(
-                    "Invalid PSRLW source".to_string(),
-                ));
-            }
-        };
+        let shift_amount = self.packed_shift_count(inst, "PSRLW")?;
 
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let mut result = 0u128;
@@ -758,24 +715,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_psrld(&mut self, inst: &Instruction) -> Result<()> {
         // PSRLD: Packed shift right logical doublewords
         let dst_reg = self.convert_register(inst.op_register(0))?;
-        let shift_amount = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                let xmm_value = self.engine.cpu.try_read_xmm(src_reg)?;
-                (xmm_value & 0xFFFF) as u8
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                let value = self.read_memory_128(addr)?;
-                (value & 0xFFFF) as u8
-            }
-            OpKind::Immediate8 => inst.immediate8(),
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(
-                    "Invalid PSRLD source".to_string(),
-                ));
-            }
-        };
+        let shift_amount = self.packed_shift_count(inst, "PSRLD")?;
 
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let mut result = 0u128;
@@ -797,24 +737,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_psrlq(&mut self, inst: &Instruction) -> Result<()> {
         // PSRLQ: Packed shift right logical quadwords
         let dst_reg = self.convert_register(inst.op_register(0))?;
-        let shift_amount = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                let xmm_value = self.engine.cpu.try_read_xmm(src_reg)?;
-                (xmm_value & 0xFFFF) as u8
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                let value = self.read_memory_128(addr)?;
-                (value & 0xFFFF) as u8
-            }
-            OpKind::Immediate8 => inst.immediate8(),
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(
-                    "Invalid PSRLQ source".to_string(),
-                ));
-            }
-        };
+        let shift_amount = self.packed_shift_count(inst, "PSRLQ")?;
 
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let mut result = 0u128;
@@ -836,24 +759,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_psraw(&mut self, inst: &Instruction) -> Result<()> {
         // PSRAW: Packed shift right arithmetic words
         let dst_reg = self.convert_register(inst.op_register(0))?;
-        let shift_amount = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                let xmm_value = self.engine.cpu.try_read_xmm(src_reg)?;
-                (xmm_value & 0xFFFF) as u8
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                let value = self.read_memory_128(addr)?;
-                (value & 0xFFFF) as u8
-            }
-            OpKind::Immediate8 => inst.immediate8(),
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(
-                    "Invalid PSRAW source".to_string(),
-                ));
-            }
-        };
+        let shift_amount = self.packed_shift_count(inst, "PSRAW")?;
 
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let mut result = 0u128;
@@ -874,24 +780,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_psrad(&mut self, inst: &Instruction) -> Result<()> {
         // PSRAD: Packed shift right arithmetic doublewords
         let dst_reg = self.convert_register(inst.op_register(0))?;
-        let shift_amount = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                let xmm_value = self.engine.cpu.try_read_xmm(src_reg)?;
-                (xmm_value & 0xFFFF) as u8
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                let value = self.read_memory_128(addr)?;
-                (value & 0xFFFF) as u8
-            }
-            OpKind::Immediate8 => inst.immediate8(),
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(
-                    "Invalid PSRAD source".to_string(),
-                ));
-            }
-        };
+        let shift_amount = self.packed_shift_count(inst, "PSRAD")?;
 
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let mut result = 0u128;

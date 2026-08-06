@@ -428,3 +428,132 @@ fn test_shift_overflow() {
         assert_eq!(*item, 0);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Out-of-range counts, taken from a register or from memory rather than from an
+// immediate.
+//
+// The tests above all use the imm8 forms, and the imm8 forms were right. The
+// register and memory forms truncated the count to its low byte before deciding
+// whether it was in range, so a count of 261 shifted by 5 and a count of 2^32
+// shifted by 0 — leaving the destination untouched — where the architecture
+// clears it. Both are silent: they produce a plausible vector and carry on.
+//
+// Intel SDM Vol. 2B, PSLLW/PSLLD/PSLLQ and PSRLW/PSRLD/PSRLQ:
+//
+//     COUNT <- COUNT_SOURCE[63:0];
+//     IF (COUNT > 15) THEN DEST[127:0] <- 0 ...
+//
+// and PSRAW/PSRAD, which saturate the count instead of the result:
+//
+//     COUNT <- COUNT_SOURCE[63:0];
+//     IF (COUNT > 15) THEN COUNT <- 16; FI;
+//     DEST[15:0] <- SignExtend(DEST[15:0] >> COUNT);
+//
+// so an out-of-range arithmetic shift fills each lane with that lane's sign
+// rather than with zero. The two rules differing is what makes PSRA* worth
+// asserting separately rather than lumping it in with "the result is zero".
+// ---------------------------------------------------------------------------
+
+/// Words 0x8001 (negative) and 0x7FFE (positive) alternating, so that a
+/// sign-filled result is distinguishable both from zero and from the input.
+const SHIFT_PATTERN: u128 = 0x80017FFE_80017FFE_80017FFE_80017FFE;
+
+fn run_shift(code: &[u8], dst: u128, count: u128) -> u128 {
+    let mut engine = Engine::new(EngineMode::Mode64);
+    engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+    engine.memory.write(0x1000, code).unwrap();
+    engine.xmm_write(Register::XMM0, dst);
+    engine.xmm_write(Register::XMM1, count);
+    engine.reg_write(Register::RIP, 0x1000);
+    engine
+        .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
+        .unwrap();
+    engine.xmm_read(Register::XMM0)
+}
+
+#[test]
+fn test_packed_shift_register_count_out_of_range() {
+    // 261 = 0x105. Out of range for every lane width here, and its low byte is
+    // 5, so an implementation that truncates the count shifts by 5 rather than
+    // doing nothing — a wrong answer that is not obviously wrong.
+    let count = 261u128;
+
+    // 66 0F F1 /r PSLLW, F2 PSLLD, F3 PSLLQ, D1 PSRLW, D2 PSRLD, D3 PSRLQ,
+    // E1 PSRAW, E2 PSRAD; ModRM C1 = xmm0, xmm1.
+    let zeroing: [(&str, [u8; 4]); 6] = [
+        ("psllw", [0x66, 0x0F, 0xF1, 0xC1]),
+        ("pslld", [0x66, 0x0F, 0xF2, 0xC1]),
+        ("psllq", [0x66, 0x0F, 0xF3, 0xC1]),
+        ("psrlw", [0x66, 0x0F, 0xD1, 0xC1]),
+        ("psrld", [0x66, 0x0F, 0xD2, 0xC1]),
+        ("psrlq", [0x66, 0x0F, 0xD3, 0xC1]),
+    ];
+    for (name, code) in zeroing {
+        assert_eq!(
+            run_shift(&code, SHIFT_PATTERN, count),
+            0,
+            "{name} by {count} must clear the destination, not shift by {}",
+            count & 0xFF
+        );
+    }
+
+    // PSRAW: each word becomes its own sign. Words alternate 0x7FFE (positive,
+    // so 0x0000) and 0x8001 (negative, so 0xFFFF), low word first.
+    assert_eq!(
+        run_shift(&[0x66, 0x0F, 0xE1, 0xC1], SHIFT_PATTERN, count),
+        0xFFFF0000_FFFF0000_FFFF0000_FFFF0000,
+        "psraw by {count} must fill each word with that word's sign"
+    );
+
+    // PSRAD: every doubleword is 0x80017FFE, which is negative, so all ones.
+    assert_eq!(
+        run_shift(&[0x66, 0x0F, 0xE2, 0xC1], SHIFT_PATTERN, count),
+        u128::MAX,
+        "psrad by {count} must fill each doubleword with that doubleword's sign"
+    );
+}
+
+#[test]
+fn test_packed_shift_count_is_the_whole_low_quadword() {
+    // A count whose low 16 bits are zero but which is enormous. Truncating to
+    // 16 bits — or to 8 — turns this into a shift by zero, which returns the
+    // destination unchanged; the architecture clears it.
+    assert_eq!(
+        run_shift(&[0x66, 0x0F, 0xF1, 0xC1], SHIFT_PATTERN, 1u128 << 32),
+        0,
+        "a count of 2^32 is out of range, not a shift by zero"
+    );
+
+    // The count is COUNT_SOURCE[63:0]: the upper quadword takes no part, so
+    // this is a shift by 4 however large the rest of the register is.
+    let count = ((u64::MAX as u128) << 64) | 4;
+    assert_eq!(
+        run_shift(&[0x66, 0x0F, 0xF1, 0xC1], SHIFT_PATTERN, count),
+        0x0010FFE0_0010FFE0_0010FFE0_0010FFE0,
+        "only the low quadword of the count operand is the count"
+    );
+}
+
+#[test]
+fn test_packed_shift_memory_count_out_of_range() {
+    // The memory form reads the count the same way and got it wrong the same
+    // way. PSLLW xmm0, [rax], with the count sitting at 0x2000.
+    let mut engine = Engine::new(EngineMode::Mode64);
+    engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+    engine.memory.map(0x2000, 0x1000, Permission::ALL).unwrap();
+
+    let code = [0x66, 0x0F, 0xF1, 0x00]; // psllw xmm0, xmmword ptr [rax]
+    engine.memory.write(0x1000, &code).unwrap();
+    engine.memory.write(0x2000, &261u128.to_le_bytes()).unwrap();
+    engine.xmm_write(Register::XMM0, SHIFT_PATTERN);
+    engine.reg_write(Register::RAX, 0x2000);
+    engine.reg_write(Register::RIP, 0x1000);
+    engine.emu_start(0x1000, 0x1000 + 4, 0, 0).unwrap();
+
+    assert_eq!(
+        engine.xmm_read(Register::XMM0),
+        0,
+        "psllw by a memory count of 261 must clear the destination"
+    );
+}
