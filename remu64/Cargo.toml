@@ -9,3 +9,9 @@ license.workspace = true
 bitflags = "2.4"
 bit-vec = "0.6"
 iced-x86 = "1.21.0"
+
+[dev-dependencies]
+# The differential oracle assembles the instruction under test and JITs the
+# stub that runs it on the host CPU. Same crate the emulator already decodes
+# with, so this adds a feature rather than a dependency.
+iced-x86 = { version = "1.21.0", features = ["code_asm"] }

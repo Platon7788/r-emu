@@ -57,26 +57,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Intel SDM: "If the count is 0, the flags are not affected." VMP
         // emits zero-count shifts as junk between real operations.
         if shift_count == 0 {
-            return Ok(());
+            // Flags are untouched at a zero count, but the destination is still
+            // written, and in 64-bit mode a 32-bit register write zeroes bits
+            // 63:32. Returning without writing leaves the old upper half behind.
+            return self.write_operand(inst, 0, dst_value);
         }
 
+        // The 0x1F mask still admits counts up to 31, which overflows an i8 or
+        // i16 shift. Saturating at width-1 is not a clamp for its own sake: an
+        // arithmetic shift by the operand width or more yields the sign
+        // extension, which is exactly what a shift by width-1 already gives.
         let result = match size {
-            1 => {
-                let val = dst_value as i8;
-                (val >> shift_count) as u64
-            }
-            2 => {
-                let val = dst_value as i16;
-                (val >> shift_count) as u64
-            }
-            4 => {
-                let val = dst_value as i32;
-                (val >> shift_count) as u64
-            }
-            8 => {
-                let val = dst_value as i64;
-                (val >> shift_count) as u64
-            }
+            1 => ((dst_value as i8) >> shift_count.min(7)) as u64,
+            2 => ((dst_value as i16) >> shift_count.min(15)) as u64,
+            4 => ((dst_value as i32) >> shift_count.min(31)) as u64,
+            8 => ((dst_value as i64) >> shift_count.min(63)) as u64,
             _ => {
                 return Err(EmulatorError::UnsupportedInstruction(format!(
                     "Unsupported size: {}",
@@ -113,19 +108,30 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Intel SDM: "If the count is 0, the flags are not affected." VMP
         // emits zero-count shifts as junk between real operations.
         if shift_count == 0 {
-            return Ok(());
+            // Flags are untouched at a zero count, but the destination is still
+            // written, and in 64-bit mode a 32-bit register write zeroes bits
+            // 63:32. Returning without writing leaves the old upper half behind.
+            return self.write_operand(inst, 0, dst_value);
         }
 
-        let result = match size {
-            1 => ((dst_value as u8) >> shift_count) as u64,
-            2 => ((dst_value as u16) >> shift_count) as u64,
-            4 => ((dst_value as u32) >> shift_count) as u64,
-            8 => dst_value >> shift_count,
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(format!(
-                    "Unsupported size: {}",
-                    size
-                )));
+        // The 0x1F mask still admits counts up to 31, which overflows a u8 or
+        // u16 shift. Once the count reaches the operand width every bit has
+        // been shifted out, so the result is zero.
+        let bit_size = size as u64 * 8;
+        let result = if shift_count >= bit_size {
+            0
+        } else {
+            match size {
+                1 => ((dst_value as u8) >> shift_count) as u64,
+                2 => ((dst_value as u16) >> shift_count) as u64,
+                4 => ((dst_value as u32) >> shift_count) as u64,
+                8 => dst_value >> shift_count,
+                _ => {
+                    return Err(EmulatorError::UnsupportedInstruction(format!(
+                        "Unsupported size: {}",
+                        size
+                    )));
+                }
             }
         };
 
@@ -169,29 +175,41 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Intel SDM: "If the count is 0, the flags are not affected." VMP
         // emits zero-count shifts as junk between real operations.
         if shift_count == 0 {
-            return Ok(());
+            // Flags are untouched at a zero count, but the destination is still
+            // written, and in 64-bit mode a 32-bit register write zeroes bits
+            // 63:32. Returning without writing leaves the old upper half behind.
+            return self.write_operand(inst, 0, dst_value);
         }
 
-        let result = match size {
-            1 => ((dst_value as u8) << shift_count) as u64,
-            2 => ((dst_value as u16) << shift_count) as u64,
-            4 => ((dst_value as u32) << shift_count) as u64,
-            8 => dst_value << shift_count,
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(format!(
-                    "Unsupported size: {}",
-                    size
-                )));
+        // The 0x1F mask still admits counts up to 31, which overflows a u8 or
+        // u16 shift. Once the count reaches the operand width every bit has
+        // been shifted out, so the result is zero.
+        let bit_size = size as u64 * 8;
+        let result = if shift_count >= bit_size {
+            0
+        } else {
+            match size {
+                1 => ((dst_value as u8) << shift_count) as u64,
+                2 => ((dst_value as u16) << shift_count) as u64,
+                4 => ((dst_value as u32) << shift_count) as u64,
+                8 => dst_value << shift_count,
+                _ => {
+                    return Err(EmulatorError::UnsupportedInstruction(format!(
+                        "Unsupported size: {}",
+                        size
+                    )));
+                }
             }
         };
 
         // Update flags (this clears CF, we'll set it properly below)
         self.update_flags_logical_iced(result, inst)?;
 
-        // CF = last bit shifted out (MSB that got shifted out)
-        if shift_count > 0 {
-            let bit_size = size * 8;
-            let cf_bit = bit_size as u64 - shift_count;
+        // CF = last bit shifted out. Once the count reaches the operand width
+        // there is no such bit to name, and the SDM leaves CF undefined there,
+        // so the subtraction below must not be allowed to wrap.
+        if shift_count < bit_size {
+            let cf_bit = bit_size - shift_count;
             let cf = ((dst_value >> cf_bit) & 1) != 0;
             if cf {
                 self.engine.cpu.rflags.insert(Flags::CF);
@@ -222,26 +240,24 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let count = (self.read_operand(inst, 1)? & count_mask) as u32;
 
         if count == 0 {
-            return Ok(()); // No rotation, no flag changes
+            // Flags are untouched at a zero count, but the destination is still
+            // written, and in 64-bit mode a 32-bit register write zeroes bits
+            // 63:32. Returning without writing leaves the old upper half behind.
+            return self.write_operand(inst, 0, dst_value);
         }
 
         let bit_count = size * 8;
         let effective_count = count % bit_count as u32;
 
+        // A masked count that is a nonzero multiple of the operand width — CL=16
+        // on a word, CL=8 on a byte — leaves the value unrotated. Spelling the
+        // rotate as a shift pair makes that case shift by the full width, which
+        // is an overflow rather than the identity.
         let result = match size {
-            1 => {
-                let val = dst_value as u8;
-                ((val << effective_count) | (val >> (8 - effective_count))) as u64
-            }
-            2 => {
-                let val = dst_value as u16;
-                ((val << effective_count) | (val >> (16 - effective_count))) as u64
-            }
-            4 => {
-                let val = dst_value as u32;
-                ((val << effective_count) | (val >> (32 - effective_count))) as u64
-            }
-            8 => (dst_value << effective_count) | (dst_value >> (64 - effective_count)),
+            1 => (dst_value as u8).rotate_left(effective_count) as u64,
+            2 => (dst_value as u16).rotate_left(effective_count) as u64,
+            4 => (dst_value as u32).rotate_left(effective_count) as u64,
+            8 => dst_value.rotate_left(effective_count),
             _ => {
                 return Err(EmulatorError::UnsupportedInstruction(format!(
                     "Unsupported size for ROL: {}",
@@ -279,36 +295,36 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_ror(&mut self, inst: &Instruction) -> Result<()> {
         // ROR: Rotate Right
         let dst_value = self.read_operand(inst, 0)?;
-        let shift_count = self.read_operand(inst, 1)? & 0xFF; // Only use low 8 bits
+        let size = self.get_operand_size_from_instruction(inst, 0)?;
+        let count_mask: u64 = if size == 8 { 0x3F } else { 0x1F };
+        let count = (self.read_operand(inst, 1)? & count_mask) as u32;
 
-        if shift_count == 0 {
-            return Ok(()); // No operation if shift count is 0
+        // Only a *masked* count of zero leaves the flags alone. A count that is
+        // a nonzero multiple of the operand width — CL=16 on a word — rotates
+        // the value back onto itself but still writes CF, so it must not take
+        // the same early exit.
+        if count == 0 {
+            // Flags are untouched at a zero count, but the destination is still
+            // written, and in 64-bit mode a 32-bit register write zeroes bits
+            // 63:32. Returning without writing leaves the old upper half behind.
+            return self.write_operand(inst, 0, dst_value);
         }
 
-        let size = self.get_operand_size_from_instruction(inst, 0)?;
-        let mask = match size {
-            1 => 0xFF,
-            2 => 0xFFFF,
-            4 => 0xFFFFFFFF,
-            8 => 0xFFFFFFFFFFFFFFFF,
+        let bit_count = size * 8;
+        let effective_count = count % bit_count as u32;
+
+        let result = match size {
+            1 => (dst_value as u8).rotate_right(effective_count) as u64,
+            2 => (dst_value as u16).rotate_right(effective_count) as u64,
+            4 => (dst_value as u32).rotate_right(effective_count) as u64,
+            8 => dst_value.rotate_right(effective_count),
             _ => {
-                return Err(EmulatorError::UnsupportedInstruction(
-                    "Invalid operand size".to_string(),
-                ));
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported size for ROR: {}",
+                    size
+                )));
             }
         };
-
-        let masked_value = dst_value & mask;
-        let effective_count = shift_count % (size * 8) as u64;
-
-        if effective_count == 0 {
-            return Ok(()); // No actual rotation needed
-        }
-
-        let bit_count = (size * 8) as u64;
-        let result = ((masked_value >> effective_count)
-            | (masked_value << (bit_count - effective_count)))
-            & mask;
 
         // Update flags: CF = MSB of result (the bit that rotated from LSB to MSB)
         // OF = MSB XOR (MSB-1) of result (only defined for count=1)
@@ -316,7 +332,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let cf = msb != 0;
         self.engine.cpu.rflags.set(Flags::CF, cf);
 
-        if effective_count == 1 {
+        if count == 1 {
             let msb_minus_1 = (result >> (bit_count - 2)) & 1;
             let of = (msb ^ msb_minus_1) != 0;
             self.engine.cpu.rflags.set(Flags::OF, of);
@@ -329,13 +345,20 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_rcl(&mut self, inst: &Instruction) -> Result<()> {
         // RCL: Rotate through carry left
         let dst_value = self.read_operand(inst, 0)?;
-        let count = (self.read_operand(inst, 1)? & 0x3F) as u32; // Modulo 64
+        let size = self.get_operand_size_from_instruction(inst, 0)?;
+        // The count mask is 0x1F for byte/word/dword operands and 0x3F only for
+        // qword. Masking everything with 0x3F lets a count the architecture
+        // discards drive a real rotation.
+        let count_mask: u64 = if size == 8 { 0x3F } else { 0x1F };
+        let count = (self.read_operand(inst, 1)? & count_mask) as u32;
 
         if count == 0 {
-            return Ok(());
+            // Flags are untouched at a zero count, but the destination is still
+            // written, and in 64-bit mode a 32-bit register write zeroes bits
+            // 63:32. Returning without writing leaves the old upper half behind.
+            return self.write_operand(inst, 0, dst_value);
         }
 
-        let size = self.get_operand_size_from_instruction(inst, 0)?;
         let bit_count = size * 8;
 
         // For RCL, we rotate through CF, making the rotation count be bit_count + 1
@@ -421,13 +444,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_rcr(&mut self, inst: &Instruction) -> Result<()> {
         // RCR: Rotate through carry right
         let dst_value = self.read_operand(inst, 0)?;
-        let count = (self.read_operand(inst, 1)? & 0x3F) as u32; // Modulo 64
+        let size = self.get_operand_size_from_instruction(inst, 0)?;
+        // See the note in `execute_rcl`: the mask is size-dependent.
+        let count_mask: u64 = if size == 8 { 0x3F } else { 0x1F };
+        let count = (self.read_operand(inst, 1)? & count_mask) as u32;
 
         if count == 0 {
-            return Ok(());
+            // Flags are untouched at a zero count, but the destination is still
+            // written, and in 64-bit mode a 32-bit register write zeroes bits
+            // 63:32. Returning without writing leaves the old upper half behind.
+            return self.write_operand(inst, 0, dst_value);
         }
 
-        let size = self.get_operand_size_from_instruction(inst, 0)?;
         let bit_count = size * 8;
 
         // For RCR, we rotate through CF, making the rotation count be bit_count + 1

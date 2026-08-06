@@ -69,13 +69,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // SHLD shifts dst left by count, filling from src
         let dst_value = self.read_operand(inst, 0)?;
         let src_value = self.read_operand(inst, 1)?;
-        let shift_count = (self.read_operand(inst, 2)? & 0x3F) as u32; // Count is modulo 64
+        let size = self.get_operand_size_from_instruction(inst, 0)?;
+        // SDM: the count is masked to 5 bits for word and dword operands and to
+        // 6 bits only for qword. Masking everything with 0x3F lets a count the
+        // architecture discards survive as far as the per-size re-mask below,
+        // which then bails out without writing the destination at all.
+        let count_mask: u64 = if size == 8 { 0x3F } else { 0x1F };
+        let shift_count = (self.read_operand(inst, 2)? & count_mask) as u32;
 
         if shift_count == 0 {
-            return Ok(());
+            // Flags are untouched at a zero count, but the destination is still
+            // written, and in 64-bit mode a 32-bit register write zeroes bits
+            // 63:32. Returning without writing leaves the old upper half behind.
+            return self.write_operand(inst, 0, dst_value);
         }
 
-        let size = self.get_operand_size_from_instruction(inst, 0)?;
         let (result, cf, of) = match size {
             2 => {
                 let count = shift_count & 0x1F; // For 16-bit, modulo 32
@@ -92,10 +100,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 }
             }
             4 => {
-                let count = shift_count & 0x1F; // For 32-bit, modulo 32
-                if count == 0 {
-                    return Ok(());
-                }
+                let count = shift_count;
                 let dst32 = dst_value as u32;
                 let src32 = src_value as u32;
                 let result = (dst32 << count) | (src32 >> (32 - count));
@@ -172,13 +177,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // SHRD shifts dst right by count, filling from src
         let dst_value = self.read_operand(inst, 0)?;
         let src_value = self.read_operand(inst, 1)?;
-        let shift_count = (self.read_operand(inst, 2)? & 0x3F) as u32; // Count is modulo 64
+        let size = self.get_operand_size_from_instruction(inst, 0)?;
+        // SDM: the count is masked to 5 bits for word and dword operands and to
+        // 6 bits only for qword. Masking everything with 0x3F lets a count the
+        // architecture discards survive as far as the per-size re-mask below,
+        // which then bails out without writing the destination at all.
+        let count_mask: u64 = if size == 8 { 0x3F } else { 0x1F };
+        let shift_count = (self.read_operand(inst, 2)? & count_mask) as u32;
 
         if shift_count == 0 {
-            return Ok(());
+            // Flags are untouched at a zero count, but the destination is still
+            // written, and in 64-bit mode a 32-bit register write zeroes bits
+            // 63:32. Returning without writing leaves the old upper half behind.
+            return self.write_operand(inst, 0, dst_value);
         }
 
-        let size = self.get_operand_size_from_instruction(inst, 0)?;
         let (result, cf, of) = match size {
             2 => {
                 let count = shift_count & 0x1F; // For 16-bit, modulo 32
@@ -196,10 +209,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 }
             }
             4 => {
-                let count = shift_count & 0x1F; // For 32-bit, modulo 32
-                if count == 0 {
-                    return Ok(());
-                }
+                let count = shift_count;
                 let dst32 = dst_value as u32;
                 let src32 = src_value as u32;
                 let result = (dst32 >> count) | (src32 << (32 - count));

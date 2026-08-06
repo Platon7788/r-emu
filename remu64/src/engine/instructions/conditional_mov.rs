@@ -5,212 +5,110 @@ use crate::{Flags, HookManager};
 use iced_x86::Instruction;
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
+    /// Shared body for every CMOVcc.
+    ///
+    /// Intel SDM Vol. 2 "CMOVcc": in 64-bit mode a 32-bit operand size always
+    /// writes the destination register and therefore always zeroes bits 63:32
+    /// — *including* when the condition is false and no move takes place.
+    /// Skipping the write on a false condition leaves the old upper half in
+    /// place, which is the wrong answer for the 32-bit form and easy to miss,
+    /// because it only shows up when the register held something above 2^32
+    /// beforehand.
+    ///
+    /// Writing the destination back to itself reproduces the architectural
+    /// behaviour exactly, and is a no-op for the 16- and 64-bit forms.
+    fn cmov(&mut self, inst: &Instruction, condition: bool) -> Result<()> {
+        let value = if condition {
+            self.read_operand(inst, 1)?
+        } else {
+            self.read_operand(inst, 0)?
+        };
+        self.write_operand(inst, 0, value)
+    }
+
+    fn flag(&self, flag: Flags) -> bool {
+        self.engine.cpu.rflags.contains(flag)
+    }
+
+    /// CMOVB / CMOVC / CMOVNAE: below (CF=1)
     pub(crate) fn execute_cmovb(&mut self, inst: &Instruction) -> Result<()> {
-        // CMOVB: Conditional move if below (CF=1)
-        let cf = self.engine.cpu.rflags.contains(Flags::CF);
-
-        if cf {
-            let src_value = self.read_operand(inst, 1)?;
-            self.write_operand(inst, 0, src_value)?;
-        }
-        // If condition is false, no move occurs
-
-        Ok(())
+        self.cmov(inst, self.flag(Flags::CF))
     }
 
-    pub(crate) fn execute_cmovg(&mut self, inst: &Instruction) -> Result<()> {
-        // CMOVG: Conditional move if greater (ZF=0 and SF=OF)
-        let zf = self.engine.cpu.rflags.contains(Flags::ZF);
-        let sf = self.engine.cpu.rflags.contains(Flags::SF);
-        let of = self.engine.cpu.rflags.contains(Flags::OF);
-
-        if !zf && (sf == of) {
-            let src_value = self.read_operand(inst, 1)?;
-            self.write_operand(inst, 0, src_value)?;
-        }
-        // If condition is false, no move occurs
-
-        Ok(())
-    }
-
-    pub(crate) fn execute_cmovbe(&mut self, inst: &Instruction) -> Result<()> {
-        // CMOVBE: Conditional move if below or equal (CF=1 or ZF=1)
-        let cf = self.engine.cpu.rflags.contains(Flags::CF);
-        let zf = self.engine.cpu.rflags.contains(Flags::ZF);
-
-        if cf || zf {
-            let src_value = self.read_operand(inst, 1)?;
-            self.write_operand(inst, 0, src_value)?;
-        }
-        // If condition is false, no move occurs
-
-        Ok(())
-    }
-
-    pub(crate) fn execute_cmovns(&mut self, inst: &Instruction) -> Result<()> {
-        // CMOVNS: Conditional move if not sign (SF=0)
-        let sf = self.engine.cpu.rflags.contains(Flags::SF);
-
-        if !sf {
-            let src_value = self.read_operand(inst, 1)?;
-            self.write_operand(inst, 0, src_value)?;
-        }
-        // If condition is false, no move occurs
-
-        Ok(())
-    }
-
-    pub(crate) fn execute_cmova(&mut self, inst: &Instruction) -> Result<()> {
-        // CMOVA: Conditional move if above (CF=0 and ZF=0)
-        let cf = self.engine.cpu.rflags.contains(Flags::CF);
-        let zf = self.engine.cpu.rflags.contains(Flags::ZF);
-
-        if !cf && !zf {
-            let src_value = self.read_operand(inst, 1)?;
-            self.write_operand(inst, 0, src_value)?;
-        }
-        // If condition is false, no move occurs
-
-        Ok(())
-    }
-
-    pub(crate) fn execute_cmovl(&mut self, inst: &Instruction) -> Result<()> {
-        // CMOVL: Conditional move if less than (SF!=OF)
-        let sf = self.engine.cpu.rflags.contains(Flags::SF);
-        let of = self.engine.cpu.rflags.contains(Flags::OF);
-
-        if sf != of {
-            let src_value = self.read_operand(inst, 1)?;
-            self.write_operand(inst, 0, src_value)?;
-        }
-        // If condition is false, no move occurs
-
-        Ok(())
-    }
-
-    pub(crate) fn execute_cmovle(&mut self, inst: &Instruction) -> Result<()> {
-        // CMOVLE: Conditional move if less than or equal (ZF=1 or SF!=OF)
-        let zf = self.engine.cpu.rflags.contains(Flags::ZF);
-        let sf = self.engine.cpu.rflags.contains(Flags::SF);
-        let of = self.engine.cpu.rflags.contains(Flags::OF);
-
-        if zf || (sf != of) {
-            let src_value = self.read_operand(inst, 1)?;
-            self.write_operand(inst, 0, src_value)?;
-        }
-        // If condition is false, no move occurs
-
-        Ok(())
-    }
-
-    pub(crate) fn execute_cmove(&mut self, inst: &Instruction) -> Result<()> {
-        // CMOVE: Conditional move if equal (ZF=1), same as CMOVZ
-        let zf = self.engine.cpu.rflags.contains(Flags::ZF);
-
-        if zf {
-            let src_value = self.read_operand(inst, 1)?;
-            self.write_operand(inst, 0, src_value)?;
-        }
-        // If condition is false, no move occurs
-
-        Ok(())
-    }
-
-    pub(crate) fn execute_cmovne(&mut self, inst: &Instruction) -> Result<()> {
-        // CMOVNE: Conditional move if not equal (ZF=0)
-        let zf = self.engine.cpu.rflags.contains(Flags::ZF);
-
-        if !zf {
-            let src_value = self.read_operand(inst, 1)?;
-            self.write_operand(inst, 0, src_value)?;
-        }
-        // If condition is false, no move occurs
-
-        Ok(())
-    }
-
+    /// CMOVAE / CMOVNB / CMOVNC: above or equal (CF=0)
     pub(crate) fn execute_cmovae(&mut self, inst: &Instruction) -> Result<()> {
-        // CMOVAE: Conditional move if above or equal (CF=0)
-        let cf = self.engine.cpu.rflags.contains(Flags::CF);
-
-        if !cf {
-            let src_value = self.read_operand(inst, 1)?;
-            self.write_operand(inst, 0, src_value)?;
-        }
-
-        Ok(())
+        self.cmov(inst, !self.flag(Flags::CF))
     }
 
-    pub(crate) fn execute_cmovge(&mut self, inst: &Instruction) -> Result<()> {
-        // CMOVGE: Conditional move if greater or equal (SF=OF)
-        let sf = self.engine.cpu.rflags.contains(Flags::SF);
-        let of = self.engine.cpu.rflags.contains(Flags::OF);
-
-        if sf == of {
-            let src_value = self.read_operand(inst, 1)?;
-            self.write_operand(inst, 0, src_value)?;
-        }
-
-        Ok(())
+    /// CMOVE / CMOVZ: equal (ZF=1)
+    pub(crate) fn execute_cmove(&mut self, inst: &Instruction) -> Result<()> {
+        self.cmov(inst, self.flag(Flags::ZF))
     }
 
+    /// CMOVNE / CMOVNZ: not equal (ZF=0)
+    pub(crate) fn execute_cmovne(&mut self, inst: &Instruction) -> Result<()> {
+        self.cmov(inst, !self.flag(Flags::ZF))
+    }
+
+    /// CMOVBE / CMOVNA: below or equal (CF=1 or ZF=1)
+    pub(crate) fn execute_cmovbe(&mut self, inst: &Instruction) -> Result<()> {
+        self.cmov(inst, self.flag(Flags::CF) || self.flag(Flags::ZF))
+    }
+
+    /// CMOVA / CMOVNBE: above (CF=0 and ZF=0)
+    pub(crate) fn execute_cmova(&mut self, inst: &Instruction) -> Result<()> {
+        self.cmov(inst, !self.flag(Flags::CF) && !self.flag(Flags::ZF))
+    }
+
+    /// CMOVS: sign (SF=1)
     pub(crate) fn execute_cmovs(&mut self, inst: &Instruction) -> Result<()> {
-        // CMOVS: Conditional move if sign (SF=1)
-        let sf = self.engine.cpu.rflags.contains(Flags::SF);
-
-        if sf {
-            let src_value = self.read_operand(inst, 1)?;
-            self.write_operand(inst, 0, src_value)?;
-        }
-
-        Ok(())
+        self.cmov(inst, self.flag(Flags::SF))
     }
 
-    pub(crate) fn execute_cmovo(&mut self, inst: &Instruction) -> Result<()> {
-        // CMOVO: Conditional move if overflow (OF=1)
-        let of = self.engine.cpu.rflags.contains(Flags::OF);
-
-        if of {
-            let src_value = self.read_operand(inst, 1)?;
-            self.write_operand(inst, 0, src_value)?;
-        }
-
-        Ok(())
+    /// CMOVNS: not sign (SF=0)
+    pub(crate) fn execute_cmovns(&mut self, inst: &Instruction) -> Result<()> {
+        self.cmov(inst, !self.flag(Flags::SF))
     }
 
-    pub(crate) fn execute_cmovno(&mut self, inst: &Instruction) -> Result<()> {
-        // CMOVNO: Conditional move if not overflow (OF=0)
-        let of = self.engine.cpu.rflags.contains(Flags::OF);
-
-        if !of {
-            let src_value = self.read_operand(inst, 1)?;
-            self.write_operand(inst, 0, src_value)?;
-        }
-
-        Ok(())
-    }
-
+    /// CMOVP / CMOVPE: parity even (PF=1)
     pub(crate) fn execute_cmovp(&mut self, inst: &Instruction) -> Result<()> {
-        // CMOVP: Conditional move if parity (PF=1)
-        let pf = self.engine.cpu.rflags.contains(Flags::PF);
-
-        if pf {
-            let src_value = self.read_operand(inst, 1)?;
-            self.write_operand(inst, 0, src_value)?;
-        }
-
-        Ok(())
+        self.cmov(inst, self.flag(Flags::PF))
     }
 
+    /// CMOVNP / CMOVPO: parity odd (PF=0)
     pub(crate) fn execute_cmovnp(&mut self, inst: &Instruction) -> Result<()> {
-        // CMOVNP: Conditional move if not parity (PF=0)
-        let pf = self.engine.cpu.rflags.contains(Flags::PF);
+        self.cmov(inst, !self.flag(Flags::PF))
+    }
 
-        if !pf {
-            let src_value = self.read_operand(inst, 1)?;
-            self.write_operand(inst, 0, src_value)?;
-        }
+    /// CMOVO: overflow (OF=1)
+    pub(crate) fn execute_cmovo(&mut self, inst: &Instruction) -> Result<()> {
+        self.cmov(inst, self.flag(Flags::OF))
+    }
 
-        Ok(())
+    /// CMOVNO: not overflow (OF=0)
+    pub(crate) fn execute_cmovno(&mut self, inst: &Instruction) -> Result<()> {
+        self.cmov(inst, !self.flag(Flags::OF))
+    }
+
+    /// CMOVL / CMOVNGE: less (SF != OF)
+    pub(crate) fn execute_cmovl(&mut self, inst: &Instruction) -> Result<()> {
+        self.cmov(inst, self.flag(Flags::SF) != self.flag(Flags::OF))
+    }
+
+    /// CMOVGE / CMOVNL: greater or equal (SF == OF)
+    pub(crate) fn execute_cmovge(&mut self, inst: &Instruction) -> Result<()> {
+        self.cmov(inst, self.flag(Flags::SF) == self.flag(Flags::OF))
+    }
+
+    /// CMOVLE / CMOVNG: less or equal (ZF=1 or SF != OF)
+    pub(crate) fn execute_cmovle(&mut self, inst: &Instruction) -> Result<()> {
+        let cond = self.flag(Flags::ZF) || self.flag(Flags::SF) != self.flag(Flags::OF);
+        self.cmov(inst, cond)
+    }
+
+    /// CMOVG / CMOVNLE: greater (ZF=0 and SF == OF)
+    pub(crate) fn execute_cmovg(&mut self, inst: &Instruction) -> Result<()> {
+        let cond = !self.flag(Flags::ZF) && self.flag(Flags::SF) == self.flag(Flags::OF);
+        self.cmov(inst, cond)
     }
 }

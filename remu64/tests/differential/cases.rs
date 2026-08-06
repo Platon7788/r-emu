@@ -1,0 +1,395 @@
+//! The instruction batch. Grouped so a divergence names a category rather than
+//! a single opaque test.
+//!
+//! Each case declares which flags the SDM actually *defines* for it. Flags left
+//! undefined by the architecture are excluded from the comparison: hardware
+//! produces some value, but remu64 producing a different one is not a bug, and
+//! comparing them would bury real findings in noise.
+
+#![cfg(test)]
+
+use iced_x86::code_asm::*;
+
+use crate::{AF, CF, Case, Harness, OF, PF, SF, ZF, asm};
+
+// ---------------------------------------------------------------------------
+// ADC / SBB — carry *propagation*, the category with the worst track record in
+// this emulator. The known-bad implementation folded the incoming carry into
+// the source operand, which silently loses the carry when the source is all
+// ones for the operand width; that is one draw away for the generator.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn adc_sbb_carry_propagation() {
+    let cases = vec![
+        Case::new("adc r64,r64", asm(|a| a.adc(rax, rbx))),
+        Case::new("adc r32,r32", asm(|a| a.adc(eax, ebx))),
+        Case::new("adc r16,r16", asm(|a| a.adc(ax, bx))),
+        Case::new("adc r8,r8", asm(|a| a.adc(al, bl))),
+        Case::new("adc r64,imm32", asm(|a| a.adc(rax, -1i32))),
+        Case::new("adc r32,imm32", asm(|a| a.adc(eax, -1i32))),
+        Case::new("adc r16,imm16", asm(|a| a.adc(ax, 0xFFFFu32 as i32))),
+        Case::new("adc r8,imm8", asm(|a| a.adc(al, 0xFFu32 as i32))),
+        Case::new("adc r64,imm8sx", asm(|a| a.adc(rax, 1i32))),
+        Case::new("adc r8h,r8", asm(|a| a.adc(ah, bl))),
+        Case::new("adc rex.r64,r64", asm(|a| a.adc(r8, r9))),
+        Case::new("sbb r64,r64", asm(|a| a.sbb(rax, rbx))),
+        Case::new("sbb r32,r32", asm(|a| a.sbb(eax, ebx))),
+        Case::new("sbb r16,r16", asm(|a| a.sbb(ax, bx))),
+        Case::new("sbb r8,r8", asm(|a| a.sbb(al, bl))),
+        Case::new("sbb r64,imm32", asm(|a| a.sbb(rax, -1i32))),
+        Case::new("sbb r32,imm32", asm(|a| a.sbb(eax, -1i32))),
+        Case::new("sbb r8,imm8", asm(|a| a.sbb(al, 0xFFu32 as i32))),
+        Case::new("sbb r64,rsame", asm(|a| a.sbb(rax, rax))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// The rest of the additive family, including the two that deliberately leave
+// CF alone (INC/DEC) — comparing CF there checks preservation.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn add_sub_cmp_neg_inc_dec() {
+    let cases = vec![
+        Case::new("add r64,r64", asm(|a| a.add(rax, rbx))),
+        Case::new("add r32,r32", asm(|a| a.add(eax, ebx))),
+        Case::new("add r16,r16", asm(|a| a.add(ax, bx))),
+        Case::new("add r8,r8", asm(|a| a.add(al, bl))),
+        Case::new("add r64,imm32", asm(|a| a.add(rax, i32::MIN))),
+        Case::new("sub r64,r64", asm(|a| a.sub(rax, rbx))),
+        Case::new("sub r32,r32", asm(|a| a.sub(eax, ebx))),
+        Case::new("sub r16,r16", asm(|a| a.sub(ax, bx))),
+        Case::new("sub r8,r8", asm(|a| a.sub(al, bl))),
+        Case::new("sub r64,imm32", asm(|a| a.sub(rax, i32::MIN))),
+        Case::new("cmp r64,r64", asm(|a| a.cmp(rax, rbx))),
+        Case::new("cmp r32,r32", asm(|a| a.cmp(eax, ebx))),
+        Case::new("cmp r8,r8", asm(|a| a.cmp(al, bl))),
+        Case::new("neg r64", asm(|a| a.neg(rax))),
+        Case::new("neg r32", asm(|a| a.neg(eax))),
+        Case::new("neg r16", asm(|a| a.neg(ax))),
+        Case::new("neg r8", asm(|a| a.neg(al))),
+        Case::new("inc r64", asm(|a| a.inc(rax))),
+        Case::new("inc r32", asm(|a| a.inc(eax))),
+        Case::new("inc r16", asm(|a| a.inc(ax))),
+        Case::new("inc r8", asm(|a| a.inc(al))),
+        Case::new("dec r64", asm(|a| a.dec(rax))),
+        Case::new("dec r32", asm(|a| a.dec(eax))),
+        Case::new("dec r16", asm(|a| a.dec(ax))),
+        Case::new("dec r8", asm(|a| a.dec(al))),
+        Case::new("xadd r64,r64", asm(|a| a.xadd(rax, rbx))),
+        Case::new("xadd r32,r32", asm(|a| a.xadd(eax, ebx))),
+        Case::new("xadd r8,r8", asm(|a| a.xadd(al, bl))),
+        Case::new("cmpxchg r64,r64", asm(|a| a.cmpxchg(rbx, rcx))),
+        Case::new("cmpxchg r32,r32", asm(|a| a.cmpxchg(ebx, ecx))),
+        Case::new("cmpxchg r8,r8", asm(|a| a.cmpxchg(bl, cl))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Shifts and rotates. The count comes from CL, whose low bits the generator
+// biases toward 0, 1, 31, 32, 63 and 64 — so the shift-by-zero case (which
+// must leave *every* flag alone, and got that wrong before `f421740`) and the
+// count-masking boundaries are all hit routinely.
+//
+// OF is only architecturally defined for a count of 1, so the CL forms compare
+// it only where the shift leaves it alone by definition (the rotates).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn shifts_and_rotates() {
+    let cases = vec![
+        // Logical/arithmetic shifts: AF undefined always, OF undefined unless
+        // the count is 1.
+        Case::new("shl r64,cl", asm(|a| a.shl(rax, cl)))
+            .defined(CF | PF | ZF | SF)
+            .cl_shift(64),
+        Case::new("shl r32,cl", asm(|a| a.shl(eax, cl)))
+            .defined(CF | PF | ZF | SF)
+            .cl_shift(32),
+        Case::new("shl r16,cl", asm(|a| a.shl(ax, cl)))
+            .defined(CF | PF | ZF | SF)
+            .cl_shift(16),
+        Case::new("shl r8,cl", asm(|a| a.shl(al, cl)))
+            .defined(CF | PF | ZF | SF)
+            .cl_shift(8),
+        Case::new("shr r64,cl", asm(|a| a.shr(rax, cl)))
+            .defined(CF | PF | ZF | SF)
+            .cl_shift(64),
+        Case::new("shr r32,cl", asm(|a| a.shr(eax, cl)))
+            .defined(CF | PF | ZF | SF)
+            .cl_shift(32),
+        Case::new("shr r16,cl", asm(|a| a.shr(ax, cl)))
+            .defined(CF | PF | ZF | SF)
+            .cl_shift(16),
+        Case::new("shr r8,cl", asm(|a| a.shr(al, cl)))
+            .defined(CF | PF | ZF | SF)
+            .cl_shift(8),
+        Case::new("sar r64,cl", asm(|a| a.sar(rax, cl)))
+            .defined(CF | PF | ZF | SF)
+            .cl_shift(64),
+        Case::new("sar r32,cl", asm(|a| a.sar(eax, cl)))
+            .defined(CF | PF | ZF | SF)
+            .cl_shift(32),
+        Case::new("sar r16,cl", asm(|a| a.sar(ax, cl)))
+            .defined(CF | PF | ZF | SF)
+            .cl_shift(16),
+        Case::new("sar r8,cl", asm(|a| a.sar(al, cl)))
+            .defined(CF | PF | ZF | SF)
+            .cl_shift(8),
+        // Count of exactly 1: OF becomes defined.
+        Case::new("shl r64,1", asm(|a| a.shl(rax, 1i32))).defined(CF | PF | ZF | SF | OF),
+        Case::new("shl r32,1", asm(|a| a.shl(eax, 1i32))).defined(CF | PF | ZF | SF | OF),
+        Case::new("shl r8,1", asm(|a| a.shl(al, 1i32))).defined(CF | PF | ZF | SF | OF),
+        Case::new("shr r64,1", asm(|a| a.shr(rax, 1i32))).defined(CF | PF | ZF | SF | OF),
+        Case::new("shr r32,1", asm(|a| a.shr(eax, 1i32))).defined(CF | PF | ZF | SF | OF),
+        Case::new("shr r8,1", asm(|a| a.shr(al, 1i32))).defined(CF | PF | ZF | SF | OF),
+        Case::new("sar r64,1", asm(|a| a.sar(rax, 1i32))).defined(CF | PF | ZF | SF | OF),
+        Case::new("sar r32,1", asm(|a| a.sar(eax, 1i32))).defined(CF | PF | ZF | SF | OF),
+        Case::new("sar r8,1", asm(|a| a.sar(al, 1i32))).defined(CF | PF | ZF | SF | OF),
+        // Fixed counts straddling the mask boundary.
+        Case::new("shl r32,31", asm(|a| a.shl(eax, 31i32))).defined(CF | PF | ZF | SF),
+        Case::new("shl r64,63", asm(|a| a.shl(rax, 63i32))).defined(CF | PF | ZF | SF),
+        Case::new("shr r16,15", asm(|a| a.shr(ax, 15i32))).defined(CF | PF | ZF | SF),
+        Case::new("sar r8,7", asm(|a| a.sar(al, 7i32))).defined(CF | PF | ZF | SF),
+        // Rotates: SF/ZF/AF/PF are *unaffected*, so comparing them checks that
+        // remu64 leaves them alone. OF is defined only for a count of 1.
+        Case::new("rol r64,cl", asm(|a| a.rol(rax, cl))).defined(CF | PF | AF | ZF | SF),
+        Case::new("rol r32,cl", asm(|a| a.rol(eax, cl))).defined(CF | PF | AF | ZF | SF),
+        Case::new("rol r16,cl", asm(|a| a.rol(ax, cl))).defined(CF | PF | AF | ZF | SF),
+        Case::new("rol r8,cl", asm(|a| a.rol(al, cl))).defined(CF | PF | AF | ZF | SF),
+        Case::new("ror r64,cl", asm(|a| a.ror(rax, cl))).defined(CF | PF | AF | ZF | SF),
+        Case::new("ror r32,cl", asm(|a| a.ror(eax, cl))).defined(CF | PF | AF | ZF | SF),
+        Case::new("ror r16,cl", asm(|a| a.ror(ax, cl))).defined(CF | PF | AF | ZF | SF),
+        Case::new("ror r8,cl", asm(|a| a.ror(al, cl))).defined(CF | PF | AF | ZF | SF),
+        Case::new("rol r64,1", asm(|a| a.rol(rax, 1i32))),
+        Case::new("rol r8,1", asm(|a| a.rol(al, 1i32))),
+        Case::new("ror r64,1", asm(|a| a.ror(rax, 1i32))),
+        Case::new("ror r8,1", asm(|a| a.ror(al, 1i32))),
+        // Rotate-through-carry: the incoming CF is part of the datapath, so
+        // these exercise carry plumbing the plain rotates do not.
+        Case::new("rcl r64,cl", asm(|a| a.rcl(rax, cl))).defined(CF | PF | AF | ZF | SF),
+        Case::new("rcl r32,cl", asm(|a| a.rcl(eax, cl))).defined(CF | PF | AF | ZF | SF),
+        Case::new("rcl r16,cl", asm(|a| a.rcl(ax, cl))).defined(CF | PF | AF | ZF | SF),
+        Case::new("rcl r8,cl", asm(|a| a.rcl(al, cl))).defined(CF | PF | AF | ZF | SF),
+        Case::new("rcr r64,cl", asm(|a| a.rcr(rax, cl))).defined(CF | PF | AF | ZF | SF),
+        Case::new("rcr r32,cl", asm(|a| a.rcr(eax, cl))).defined(CF | PF | AF | ZF | SF),
+        Case::new("rcr r16,cl", asm(|a| a.rcr(ax, cl))).defined(CF | PF | AF | ZF | SF),
+        Case::new("rcr r8,cl", asm(|a| a.rcr(al, cl))).defined(CF | PF | AF | ZF | SF),
+        Case::new("rcl r64,1", asm(|a| a.rcl(rax, 1i32))),
+        Case::new("rcl r8,1", asm(|a| a.rcl(al, 1i32))),
+        Case::new("rcr r64,1", asm(|a| a.rcr(rax, 1i32))),
+        Case::new("rcr r8,1", asm(|a| a.rcr(al, 1i32))),
+        // Double-precision shifts: AF undefined, OF undefined unless count 1.
+        Case::new("shld r64,r64,cl", asm(|a| a.shld(rax, rbx, cl))).defined(CF | PF | ZF | SF),
+        Case::new("shld r32,r32,cl", asm(|a| a.shld(eax, ebx, cl))).defined(CF | PF | ZF | SF),
+        Case::new("shld r16,r16,cl", asm(|a| a.shld(ax, bx, cl)))
+            .defined(CF | PF | ZF | SF)
+            .cl_max(16),
+        Case::new("shrd r64,r64,cl", asm(|a| a.shrd(rax, rbx, cl))).defined(CF | PF | ZF | SF),
+        Case::new("shrd r32,r32,cl", asm(|a| a.shrd(eax, ebx, cl))).defined(CF | PF | ZF | SF),
+        Case::new("shrd r16,r16,cl", asm(|a| a.shrd(ax, bx, cl)))
+            .defined(CF | PF | ZF | SF)
+            .cl_max(16),
+        Case::new("shld r64,r64,7", asm(|a| a.shld(rax, rbx, 7i32))).defined(CF | PF | ZF | SF),
+        Case::new("shrd r32,r32,17", asm(|a| a.shrd(eax, ebx, 17i32))).defined(CF | PF | ZF | SF),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Logic. AF is undefined for the whole family; CF and OF are architecturally
+// cleared, so they stay in the comparison.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn logical_ops() {
+    let defined = CF | PF | ZF | SF | OF;
+    let cases = vec![
+        Case::new("and r64,r64", asm(|a| a.and(rax, rbx))).defined(defined),
+        Case::new("and r32,r32", asm(|a| a.and(eax, ebx))).defined(defined),
+        Case::new("and r16,r16", asm(|a| a.and(ax, bx))).defined(defined),
+        Case::new("and r8,r8", asm(|a| a.and(al, bl))).defined(defined),
+        Case::new("or r64,r64", asm(|a| a.or(rax, rbx))).defined(defined),
+        Case::new("or r32,r32", asm(|a| a.or(eax, ebx))).defined(defined),
+        Case::new("or r8,r8", asm(|a| a.or(al, bl))).defined(defined),
+        Case::new("xor r64,r64", asm(|a| a.xor(rax, rbx))).defined(defined),
+        Case::new("xor r32,r32", asm(|a| a.xor(eax, ebx))).defined(defined),
+        Case::new("xor r8,r8", asm(|a| a.xor(al, bl))).defined(defined),
+        Case::new("test r64,r64", asm(|a| a.test(rax, rbx))).defined(defined),
+        Case::new("test r32,r32", asm(|a| a.test(eax, ebx))).defined(defined),
+        Case::new("test r8,r8", asm(|a| a.test(al, bl))).defined(defined),
+        Case::new("and r64,imm32", asm(|a| a.and(rax, -256i32))).defined(defined),
+        Case::new("or r32,imm32", asm(|a| a.or(eax, 0x0F0Fi32))).defined(defined),
+        // NOT writes no flags at all: this is purely a preservation check.
+        Case::new("not r64", asm(|a| a.not(rax))),
+        Case::new("not r32", asm(|a| a.not(eax))),
+        Case::new("not r8", asm(|a| a.not(al))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Bit test / scan / count. These define very little: BT* only CF, BSF/BSR only
+// ZF (and leave the destination *unmodified* on a zero source, which is the
+// part emulators usually get wrong).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bit_ops() {
+    let cases = vec![
+        Case::new("bt r64,r64", asm(|a| a.bt(rax, rbx))).defined(CF),
+        Case::new("bt r32,r32", asm(|a| a.bt(eax, ebx))).defined(CF),
+        Case::new("bt r16,r16", asm(|a| a.bt(ax, bx))).defined(CF),
+        Case::new("bts r64,r64", asm(|a| a.bts(rax, rbx))).defined(CF),
+        Case::new("btr r64,r64", asm(|a| a.btr(rax, rbx))).defined(CF),
+        Case::new("btc r64,r64", asm(|a| a.btc(rax, rbx))).defined(CF),
+        Case::new("bts r32,r32", asm(|a| a.bts(eax, ebx))).defined(CF),
+        Case::new("btr r32,r32", asm(|a| a.btr(eax, ebx))).defined(CF),
+        Case::new("btc r32,r32", asm(|a| a.btc(eax, ebx))).defined(CF),
+        Case::new("bt r64,imm8", asm(|a| a.bt(rax, 63i32))).defined(CF),
+        Case::new("bts r32,imm8", asm(|a| a.bts(eax, 31i32))).defined(CF),
+        Case::new("bsf r64,r64", asm(|a| a.bsf(rax, rbx))).defined(ZF),
+        Case::new("bsf r32,r32", asm(|a| a.bsf(eax, ebx))).defined(ZF),
+        Case::new("bsf r16,r16", asm(|a| a.bsf(ax, bx))).defined(ZF),
+        Case::new("bsr r64,r64", asm(|a| a.bsr(rax, rbx))).defined(ZF),
+        Case::new("bsr r32,r32", asm(|a| a.bsr(eax, ebx))).defined(ZF),
+        Case::new("bsr r16,r16", asm(|a| a.bsr(ax, bx))).defined(ZF),
+        Case::new("tzcnt r64,r64", asm(|a| a.tzcnt(rax, rbx))).defined(CF | ZF),
+        Case::new("tzcnt r32,r32", asm(|a| a.tzcnt(eax, ebx))).defined(CF | ZF),
+        Case::new("lzcnt r64,r64", asm(|a| a.lzcnt(rax, rbx))).defined(CF | ZF),
+        Case::new("lzcnt r32,r32", asm(|a| a.lzcnt(eax, ebx))).defined(CF | ZF),
+        // POPCNT is the exception: it defines all six (ZF from the result, the
+        // rest cleared).
+        Case::new("popcnt r64,r64", asm(|a| a.popcnt(rax, rbx))),
+        Case::new("popcnt r32,r32", asm(|a| a.popcnt(eax, ebx))),
+        Case::new("popcnt r16,r16", asm(|a| a.popcnt(ax, bx))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Multiplication. Only CF and OF are defined; the interesting part is the
+// full-width result landing correctly in RDX:RAX, which the register
+// comparison covers regardless of flags. DIV/IDIV are absent on purpose — a
+// #DE inside the JIT stub would take the test process down.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn multiply() {
+    let cases = vec![
+        Case::new("mul r64", asm(|a| a.mul(rbx))).defined(CF | OF),
+        Case::new("mul r32", asm(|a| a.mul(ebx))).defined(CF | OF),
+        Case::new("mul r16", asm(|a| a.mul(bx))).defined(CF | OF),
+        Case::new("mul r8", asm(|a| a.mul(bl))).defined(CF | OF),
+        Case::new("imul r64", asm(|a| a.imul(rbx))).defined(CF | OF),
+        Case::new("imul r32", asm(|a| a.imul(ebx))).defined(CF | OF),
+        Case::new("imul r16", asm(|a| a.imul(bx))).defined(CF | OF),
+        Case::new("imul r8", asm(|a| a.imul(bl))).defined(CF | OF),
+        Case::new("imul r64,r64", asm(|a| a.imul_2(rax, rbx))).defined(CF | OF),
+        Case::new("imul r32,r32", asm(|a| a.imul_2(eax, ebx))).defined(CF | OF),
+        Case::new("imul r16,r16", asm(|a| a.imul_2(ax, bx))).defined(CF | OF),
+        Case::new("imul r64,r64,imm", asm(|a| a.imul_3(rax, rbx, -3i32))).defined(CF | OF),
+        Case::new("imul r32,r32,imm", asm(|a| a.imul_3(eax, ebx, 0x1234i32))).defined(CF | OF),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Data movement. None of these write flags, so every comparison is a
+// preservation check — and they pin down the 64-bit-mode operand-size rules
+// (a 32-bit destination zero-extends, an 8/16-bit one does not).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn flag_preserving_moves() {
+    let cases = vec![
+        Case::new("mov r64,r64", asm(|a| a.mov(rax, rbx))),
+        Case::new("mov r32,r32", asm(|a| a.mov(eax, ebx))),
+        Case::new("mov r16,r16", asm(|a| a.mov(ax, bx))),
+        Case::new("mov r8,r8", asm(|a| a.mov(al, bl))),
+        Case::new("mov r8h,r8h", asm(|a| a.mov(ah, bh))),
+        Case::new("movzx r64,r8", asm(|a| a.movzx(rax, bl))),
+        Case::new("movzx r64,r16", asm(|a| a.movzx(rax, bx))),
+        Case::new("movzx r32,r8", asm(|a| a.movzx(eax, bl))),
+        Case::new("movsx r64,r8", asm(|a| a.movsx(rax, bl))),
+        Case::new("movsx r64,r16", asm(|a| a.movsx(rax, bx))),
+        Case::new("movsx r64,r32", asm(|a| a.movsxd(rax, ebx))),
+        Case::new("movsx r32,r8", asm(|a| a.movsx(eax, bl))),
+        Case::new("bswap r64", asm(|a| a.bswap(rax))),
+        Case::new("bswap r32", asm(|a| a.bswap(eax))),
+        Case::new("xchg r64,r64", asm(|a| a.xchg(rax, rbx))),
+        Case::new("xchg r32,r32", asm(|a| a.xchg(eax, ebx))),
+        Case::new("xchg r8,r8", asm(|a| a.xchg(al, bl))),
+        // CMOVcc and SETcc read the flags the arithmetic cases produce, so a
+        // condition-code table that disagrees with hardware shows up here.
+        Case::new("cmove r64,r64", asm(|a| a.cmove(rax, rbx))),
+        Case::new("cmovne r64,r64", asm(|a| a.cmovne(rax, rbx))),
+        Case::new("cmovb r64,r64", asm(|a| a.cmovb(rax, rbx))),
+        Case::new("cmovbe r32,r32", asm(|a| a.cmovbe(eax, ebx))),
+        Case::new("cmovl r64,r64", asm(|a| a.cmovl(rax, rbx))),
+        Case::new("cmovle r32,r32", asm(|a| a.cmovle(eax, ebx))),
+        Case::new("cmovs r64,r64", asm(|a| a.cmovs(rax, rbx))),
+        Case::new("cmovo r64,r64", asm(|a| a.cmovo(rax, rbx))),
+        Case::new("cmovp r32,r32", asm(|a| a.cmovp(eax, ebx))),
+        Case::new("seto r8", asm(|a| a.seto(al))),
+        Case::new("sets r8", asm(|a| a.sets(al))),
+        Case::new("setz r8", asm(|a| a.sete(al))),
+        Case::new("setb r8", asm(|a| a.setb(al))),
+        Case::new("setbe r8", asm(|a| a.setbe(al))),
+        Case::new("setl r8", asm(|a| a.setl(al))),
+        Case::new("setle r8", asm(|a| a.setle(al))),
+        Case::new("setp r8", asm(|a| a.setp(al))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// The generator is the part that decides whether any of this finds anything.
+/// If it stopped producing boundary values the suite would keep passing while
+/// testing nothing interesting, so assert that the interesting values show up.
+#[test]
+fn generator_reaches_the_boundaries() {
+    use crate::state::{Rng, gen_value};
+
+    let mut rng = Rng::new(1);
+    let mut seen_zero = false;
+    let mut seen_all_ones = false;
+    let mut seen_sign_bit = false;
+    let mut seen_shift_boundary = false;
+
+    for _ in 0..4096 {
+        let v = gen_value(&mut rng);
+        seen_zero |= v == 0;
+        seen_all_ones |= v == u64::MAX;
+        seen_sign_bit |= v == 0x8000_0000_0000_0000;
+        seen_shift_boundary |= matches!(v & 0xFF, 0 | 1 | 31 | 32 | 63 | 64);
+    }
+
+    assert!(seen_zero, "generator never produced zero");
+    assert!(
+        seen_all_ones,
+        "generator never produced an all-ones operand, the exact shape of the \
+         ADC carry-out bug"
+    );
+    assert!(seen_sign_bit, "generator never produced the sign boundary");
+    assert!(
+        seen_shift_boundary,
+        "generator never produced a shift-count boundary"
+    );
+}

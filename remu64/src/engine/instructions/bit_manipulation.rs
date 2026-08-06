@@ -182,12 +182,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let source = self.read_operand(inst, 1)?;
         let size = self.get_operand_size_from_instruction(inst, 1)?;
 
-        // Count leading zeros based on operand size
-        let count = match size {
-            1 => (source as u8).leading_zeros() as u64,
-            2 => (source as u16).leading_zeros() as u64,
-            4 => (source as u32).leading_zeros() as u64,
-            8 => source.leading_zeros() as u64,
+        let masked = match size {
+            1 => source & 0xFF,
+            2 => source & 0xFFFF,
+            4 => source & 0xFFFF_FFFF,
+            8 => source,
             _ => {
                 return Err(EmulatorError::UnsupportedInstruction(format!(
                     "Unsupported LZCNT operand size: {}",
@@ -195,6 +194,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 )));
             }
         };
+        let bits = size as u64 * 8;
+        let count = masked.leading_zeros() as u64 - (64 - bits);
 
         // Write result to destination
         self.write_operand(inst, 0, count)?;
@@ -206,14 +207,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             .rflags
             .remove(Flags::SF | Flags::OF | Flags::AF | Flags::PF);
 
-        // CF is set if source is zero (indicating the destination holds operand size in bits)
-        if source == 0 {
-            self.engine.cpu.rflags.insert(Flags::CF);
-            self.engine.cpu.rflags.insert(Flags::ZF);
-        } else {
-            self.engine.cpu.rflags.remove(Flags::CF);
-            self.engine.cpu.rflags.remove(Flags::ZF);
-        }
+        // CF reports a zero source; ZF reports a zero *result*, i.e. that the
+        // top bit was already set. The two are near-opposites — a zero source
+        // gives a count equal to the operand width, so ZF is clear precisely
+        // when CF is set — which is why driving both off `source == 0` was
+        // wrong in each direction at once.
+        self.engine.cpu.rflags.set(Flags::CF, masked == 0);
+        self.engine.cpu.rflags.set(Flags::ZF, count == 0);
 
         Ok(())
     }
@@ -223,23 +223,26 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let source = self.read_operand(inst, 1)?;
         let size = self.get_operand_size_from_instruction(inst, 1)?;
 
-        // Count trailing zeros based on operand size
-        let count = if source == 0 {
-            // If source is 0, return the operand size in bits
-            match size {
-                1 => 8u64,
-                2 => 16u64,
-                4 => 32u64,
-                8 => 64u64,
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported TZCNT operand size: {}",
-                        size
-                    )));
-                }
+        // Count trailing zeros within the operand width. Counting over the
+        // whole 64-bit register instead would overshoot whenever the operand
+        // is all zeros but the bits above it are not.
+        let masked = match size {
+            1 => source & 0xFF,
+            2 => source & 0xFFFF,
+            4 => source & 0xFFFF_FFFF,
+            8 => source,
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported TZCNT operand size: {}",
+                    size
+                )));
             }
+        };
+        let bits = size as u64 * 8;
+        let count = if masked == 0 {
+            bits
         } else {
-            source.trailing_zeros() as u64
+            masked.trailing_zeros() as u64
         };
 
         // Write result to destination
@@ -252,14 +255,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             .rflags
             .remove(Flags::SF | Flags::OF | Flags::AF | Flags::PF);
 
-        // CF is set if source is zero
-        if source == 0 {
-            self.engine.cpu.rflags.insert(Flags::CF);
-            self.engine.cpu.rflags.insert(Flags::ZF);
-        } else {
-            self.engine.cpu.rflags.remove(Flags::CF);
-            self.engine.cpu.rflags.remove(Flags::ZF);
-        }
+        // CF reports a zero source; ZF reports a zero *result*, i.e. that bit 0
+        // was already set. See the matching note in `execute_lzcnt`.
+        self.engine.cpu.rflags.set(Flags::CF, masked == 0);
+        self.engine.cpu.rflags.set(Flags::ZF, count == 0);
 
         Ok(())
     }

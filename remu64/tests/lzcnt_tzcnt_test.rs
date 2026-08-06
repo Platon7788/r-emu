@@ -53,7 +53,10 @@ fn test_lzcnt_zero() {
 
     assert_eq!(engine.reg_read(Register::RCX) & 0xFFFFFFFF, 32);
     assert!(engine.cpu.rflags.contains(remu64::Flags::CF));
-    assert!(engine.cpu.rflags.contains(remu64::Flags::ZF));
+    // ZF reflects the *result*, not the source (Intel SDM: ZF <- (DEST = 0)).
+    // A zero source produces a count equal to the operand width, so ZF is
+    // clear here even though CF is set.
+    assert!(!engine.cpu.rflags.contains(remu64::Flags::ZF));
 }
 
 #[test]
@@ -161,7 +164,10 @@ fn test_tzcnt_zero() {
 
     assert_eq!(engine.reg_read(Register::RCX) & 0xFFFFFFFF, 32);
     assert!(engine.cpu.rflags.contains(remu64::Flags::CF));
-    assert!(engine.cpu.rflags.contains(remu64::Flags::ZF));
+    // ZF reflects the *result*, not the source (Intel SDM: ZF <- (DEST = 0)).
+    // A zero source produces a count equal to the operand width, so ZF is
+    // clear here even though CF is set.
+    assert!(!engine.cpu.rflags.contains(remu64::Flags::ZF));
 }
 
 #[test]
@@ -212,7 +218,9 @@ fn test_tzcnt_no_trailing_zeros() {
 
     assert_eq!(engine.reg_read(Register::RCX) & 0xFFFFFFFF, 0);
     assert!(!engine.cpu.rflags.contains(remu64::Flags::CF));
-    assert!(!engine.cpu.rflags.contains(remu64::Flags::ZF));
+    // Count is 0, so ZF is set: ZF reflects the result, not the source
+    // (Intel SDM: ZF <- (DEST = 0)).
+    assert!(engine.cpu.rflags.contains(remu64::Flags::ZF));
 }
 
 #[test]
@@ -237,7 +245,9 @@ fn test_lzcnt_all_ones() {
 
     assert_eq!(engine.reg_read(Register::RCX) & 0xFFFFFFFF, 0);
     assert!(!engine.cpu.rflags.contains(remu64::Flags::CF));
-    assert!(!engine.cpu.rflags.contains(remu64::Flags::ZF));
+    // Count is 0, so ZF is set: ZF reflects the result, not the source
+    // (Intel SDM: ZF <- (DEST = 0)).
+    assert!(engine.cpu.rflags.contains(remu64::Flags::ZF));
 }
 
 #[test]
