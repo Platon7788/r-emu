@@ -517,8 +517,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.write_operand(inst, 1, dest_value)?;
 
         // Update flags based on the addition
-        // Update flags for addition
-        self.update_flags_arithmetic_iced(dest_value, src_value, sum, true, inst)?;
+        self.update_flags_arithmetic_iced(dest_value, src_value, sum, false, inst)?;
 
         Ok(())
     }
