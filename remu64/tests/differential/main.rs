@@ -57,6 +57,19 @@
 //! - **SSE/AVX/x87.** The stub saves no vector or FPU state.
 //! - **Memory operands beyond the scratch stack**, and RIP-relative
 //!   addressing, which cannot name the same byte in both engines.
+//! - **Instructions that read host state the emulator deliberately does not
+//!   model** — RDTSC/RDTSCP, CPUID, RDRAND. These are not merely hard to
+//!   compare, they are *wrong* to compare: since `cb5bfdd` remu64's TSC is a
+//!   deterministic emulated counter precisely so that traces reproduce, while
+//!   the host's is a free-running clock. The two are supposed to disagree, so
+//!   an oracle case for them would report a divergence on every iteration and
+//!   be silenced by whoever hit it next. Do not add one. If the TSC ever needs
+//!   testing, it needs a state-machine test (does it advance monotonically by
+//!   the documented step?), not a hardware comparison.
+//!
+//! None of the above can leak into the covered cases by accident: each
+//! comparison executes exactly one instruction, the one `cases.rs` names, so
+//! nothing nondeterministic runs "nearby" and perturbs a result.
 
 // The oracle allocates its RWX stub page through VirtualAlloc and executes it
 // in-process, so it is x86-64 Windows only. Elsewhere this target compiles to
