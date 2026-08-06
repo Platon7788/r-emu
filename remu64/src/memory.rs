@@ -111,6 +111,114 @@ impl MemoryRegion {
             permissions: self.permissions,
         }
     }
+
+    /// Cut `[start, end)` out of a region that overlaps it, yielding the
+    /// untouched part below the range, the part inside it, and the untouched
+    /// part above. The outer parts are `None` when the range reaches that
+    /// edge of the region; the inside part always exists because the caller
+    /// only carves regions it has already established overlap the range.
+    fn carve(
+        self,
+        start: u64,
+        end: u64,
+    ) -> (Option<MemoryRegion>, MemoryRegion, Option<MemoryRegion>) {
+        let MemoryRegion {
+            address,
+            mut data,
+            permissions,
+        } = self;
+        let region_end = address + data.len() as u64;
+
+        let above = if end < region_end {
+            Some(MemoryRegion {
+                address: end,
+                data: data.split_off((end - address) as usize),
+                permissions,
+            })
+        } else {
+            None
+        };
+
+        let (below, inside_address, inside_data) = if start > address {
+            let inside = data.split_off((start - address) as usize);
+            (
+                Some(MemoryRegion {
+                    address,
+                    data,
+                    permissions,
+                }),
+                start,
+                inside,
+            )
+        } else {
+            (None, address, data)
+        };
+
+        (
+            below,
+            MemoryRegion {
+                address: inside_address,
+                data: inside_data,
+                permissions,
+            },
+            above,
+        )
+    }
+}
+
+/// Keys of every region that overlaps `[addr, end)`, in address order.
+fn overlapping_starts(regions: &BTreeMap<u64, MemoryRegion>, addr: u64, end: u64) -> Vec<u64> {
+    regions
+        .iter()
+        .filter(|(_, region)| addr < region.end() && region.start() < end)
+        .map(|(&start, _)| start)
+        .collect()
+}
+
+/// Remove `[addr, end)` from `regions`, splitting any region it only
+/// partially covers so the rest of that region stays mapped as it was.
+fn unmap_range(regions: &mut BTreeMap<u64, MemoryRegion>, addr: u64, end: u64) -> Result<()> {
+    let overlapping = overlapping_starts(regions, addr, end);
+    if overlapping.is_empty() {
+        return Err(EmulatorError::UnmappedMemory(addr));
+    }
+
+    for start in overlapping {
+        if let Some(region) = regions.remove(&start) {
+            let (below, _inside, above) = region.carve(addr, end);
+            for part in [below, above].into_iter().flatten() {
+                regions.insert(part.address, part);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Apply `perms` to `[addr, end)`, splitting any region it only partially
+/// covers so the rest of that region keeps its own permissions.
+fn protect_range(
+    regions: &mut BTreeMap<u64, MemoryRegion>,
+    addr: u64,
+    end: u64,
+    perms: Permission,
+) -> Result<()> {
+    let overlapping = overlapping_starts(regions, addr, end);
+    if overlapping.is_empty() {
+        return Err(EmulatorError::UnmappedMemory(addr));
+    }
+
+    for start in overlapping {
+        if let Some(region) = regions.remove(&start) {
+            let (below, mut inside, above) = region.carve(addr, end);
+            inside.permissions = perms;
+            for part in [below, Some(inside), above].into_iter().flatten() {
+                regions.insert(part.address, part);
+            }
+        }
+    }
+
+    Ok(())
 }
 
 pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
@@ -350,50 +458,12 @@ impl<const PS: u64> MemoryTrait<PS> for OwnedMemory<PS> {
 
     fn unmap(&mut self, addr: u64, size: usize) -> Result<()> {
         assert_valid_region(addr, size, PS, "unmap");
-
-        let end = addr + size as u64;
-
-        let mut to_remove = Vec::new();
-        for (&start, region) in &self.regions {
-            if start >= addr && region.end() <= end {
-                to_remove.push(start);
-            }
-        }
-
-        if to_remove.is_empty() {
-            return Err(EmulatorError::UnmappedMemory(addr));
-        }
-
-        for start in to_remove {
-            self.regions.remove(&start);
-        }
-
-        Ok(())
+        unmap_range(&mut self.regions, addr, addr + size as u64)
     }
 
     fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
         assert_valid_region(addr, size, PS, "protect");
-
-        let end = addr + size as u64;
-
-        let mut regions_to_update = Vec::new();
-        for (&start, region) in &self.regions {
-            if addr < region.end() && region.start() < end {
-                regions_to_update.push(start);
-            }
-        }
-
-        if regions_to_update.is_empty() {
-            return Err(EmulatorError::UnmappedMemory(addr));
-        }
-
-        for start in regions_to_update {
-            if let Some(region) = self.regions.get_mut(&start) {
-                region.permissions = perms;
-            }
-        }
-
-        Ok(())
+        protect_range(&mut self.regions, addr, addr + size as u64, perms)
     }
 }
 
@@ -698,50 +768,12 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
 
     fn unmap(&mut self, addr: u64, size: usize) -> Result<()> {
         assert_valid_region(addr, size, PS, "unmap");
-
-        let end = addr + size as u64;
-
-        let mut to_remove = Vec::new();
-        for (&start, region) in &self.overlay {
-            if start >= addr && region.end() <= end {
-                to_remove.push(start);
-            }
-        }
-
-        if to_remove.is_empty() {
-            return Err(EmulatorError::UnmappedMemory(addr));
-        }
-
-        for start in to_remove {
-            self.overlay.remove(&start);
-        }
-
-        Ok(())
+        unmap_range(&mut self.overlay, addr, addr + size as u64)
     }
 
     fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
         assert_valid_region(addr, size, PS, "protect");
-
-        let end = addr + size as u64;
-
-        let mut regions_to_update = Vec::new();
-        for (&start, region) in &self.overlay {
-            if addr < region.end() && region.start() < end {
-                regions_to_update.push(start);
-            }
-        }
-
-        if regions_to_update.is_empty() {
-            return Err(EmulatorError::UnmappedMemory(addr));
-        }
-
-        for start in regions_to_update {
-            if let Some(region) = self.overlay.get_mut(&start) {
-                region.permissions = perms;
-            }
-        }
-
-        Ok(())
+        protect_range(&mut self.overlay, addr, addr + size as u64, perms)
     }
 }
 
