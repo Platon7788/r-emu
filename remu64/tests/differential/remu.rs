@@ -11,7 +11,7 @@ use remu64::memory::MemoryTrait as _;
 use remu64::{Engine, EngineMode, OwnedMemory, Permission, Register};
 
 use super::oracle::{STACK_HI, STACK_LO};
-use super::state::{GPR_REGS, X86State};
+use super::state::{GPR_REGS, X86State, XMM_REGS};
 
 /// Low memory, which VirtualAlloc never hands out, so it cannot collide with
 /// the oracle's data page even though both live in the same address space.
@@ -47,6 +47,9 @@ pub fn run(
     for (i, reg) in GPR_REGS.iter().enumerate() {
         engine.reg_write(*reg, state.gpr[i]);
     }
+    for (i, reg) in XMM_REGS.iter().enumerate() {
+        engine.xmm_write(*reg, state.xmm[i]);
+    }
     engine.reg_write(Register::RFLAGS, state.rflags);
 
     let end = CODE_BASE + insn.len() as u64;
@@ -55,6 +58,9 @@ pub fn run(
     let mut out = X86State::zeroed();
     for (i, reg) in GPR_REGS.iter().enumerate() {
         out.gpr[i] = engine.reg_read(*reg);
+    }
+    for (i, reg) in XMM_REGS.iter().enumerate() {
+        out.xmm[i] = engine.xmm_read(*reg);
     }
     out.rflags = engine.flags_read().bits();
 

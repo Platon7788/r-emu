@@ -1,0 +1,312 @@
+//! Packed-integer SSE2 cases: the same instruction, on the same 128-bit
+//! operands, on remu64 and on the silicon.
+//!
+//! # Why these instructions
+//!
+//! Packed integer arithmetic is where an emulator's mistakes are least likely
+//! to be caught by the code it runs. A wrong flag stops a program almost
+//! immediately; a byte-lane add whose carry leaks into the next lane produces a
+//! plausible number that flows onward and shows up, if at all, as a wrong
+//! result somewhere far away. And it is not exotic code: compilers emit this
+//! family for bulk copies, comparisons and string work, so it sits directly
+//! under the kind of binary this emulator exists to run.
+//!
+//! # The shape of every case
+//!
+//! XMM0 is the destination and XMM1 the source, mirroring the RAX/RBX
+//! convention of the integer cases, so `gen_state`'s relations — equality,
+//! lane-wise negation, a one-lane difference — land on the operand pair. Each
+//! case declares the lane width it works at, which does three things: it
+//! structures the generated operands into lanes of that width, it makes a
+//! divergence report name the lane that moved, and it is the width the
+//! coverage checks in `main.rs` hold the case to.
+//!
+//! # What is deliberately not here
+//!
+//! - **GPR-destination packed instructions** — PMOVMSKB, PEXTRW. They are
+//!   comparable in principle, but the coverage checks read the packed result
+//!   out of XMM0, so admitting them means a second notion of "the result" for
+//!   two instructions. They are covered only by the hand-written tests.
+//! - **Saturating add and subtract** — PADDSB/PADDUSB/PSUBSB/PSUBUSB and their
+//!   word forms. Not a scoping decision: remu64 does not implement them, so
+//!   there is nothing to compare against. They are the natural next case to add
+//!   the day they land, and the generator is already biased to the values that
+//!   would test them, since the saturation boundary is the signed lane boundary
+//!   `lane_edge` draws from.
+//! - **VEX/AVX encodings and YMM widths.** The oracle transfers only the low
+//!   128 bits of each vector register; see `oracle.rs`.
+//! - **Packed floating point** — ADDPS/CMPPS and friends. The comparison would
+//!   have to reckon with MXCSR rounding and denormal handling, neither of which
+//!   this harness transfers, and NaN payloads that are not architecturally
+//!   pinned. That is its own piece of work, not an extra line in this list.
+
+#![cfg(test)]
+
+use iced_x86::code_asm::*;
+
+use crate::{Case, Harness, LaneCross, LaneShape, asm};
+
+// ---------------------------------------------------------------------------
+// Add and subtract, at all four lane widths. The lane-crossing declarations are
+// the point: each of these must be shown to have carried or borrowed out of a
+// lane, because that is the only input on which a per-lane implementation and a
+// whole-register one disagree.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_add_sub() {
+    let cases = vec![
+        Case::packed("paddb", 8, asm(|a| a.paddb(xmm0, xmm1))).crossing(LaneCross::Add),
+        Case::packed("paddw", 16, asm(|a| a.paddw(xmm0, xmm1))).crossing(LaneCross::Add),
+        Case::packed("paddd", 32, asm(|a| a.paddd(xmm0, xmm1))).crossing(LaneCross::Add),
+        Case::packed("paddq", 64, asm(|a| a.paddq(xmm0, xmm1))).crossing(LaneCross::Add),
+        Case::packed("psubb", 8, asm(|a| a.psubb(xmm0, xmm1))).crossing(LaneCross::Sub),
+        Case::packed("psubw", 16, asm(|a| a.psubw(xmm0, xmm1))).crossing(LaneCross::Sub),
+        Case::packed("psubd", 32, asm(|a| a.psubd(xmm0, xmm1))).crossing(LaneCross::Sub),
+        Case::packed("psubq", 64, asm(|a| a.psubq(xmm0, xmm1))).crossing(LaneCross::Sub),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// The logic family. No lanes to get wrong — these are 128-bit bitwise
+// operations whatever the notional element size — so the interesting one is
+// PANDN, whose operand it complements is the one people get backwards.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_logic() {
+    let cases = vec![
+        Case::packed("pand", 32, asm(|a| a.pand(xmm0, xmm1))),
+        Case::packed("pandn", 32, asm(|a| a.pandn(xmm0, xmm1))),
+        Case::packed("por", 32, asm(|a| a.por(xmm0, xmm1))),
+        Case::packed("pxor", 32, asm(|a| a.pxor(xmm0, xmm1))),
+        // Self-XOR is the idiom every compiler emits to zero a register, and it
+        // has to survive whatever the generator put in XMM0. Zero on every
+        // input is the whole point, so the variety requirement is waived —
+        // and inverted, so that a draw producing anything else fails the case.
+        Case::packed("pxor self", 32, asm(|a| a.pxor(xmm0, xmm0))).shaped(LaneShape::Pinned),
+        Case::packed("pand self", 32, asm(|a| a.pand(xmm0, xmm0))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Packed compares. Both write an all-ones or all-zero mask per lane, so the
+// mixed-lane coverage check has real teeth here: it fails unless some draw
+// produced a mask with both kinds of lane in it, which is exactly the input
+// that separates a per-lane compare from a whole-register one.
+//
+// PCMPGT* is signed, which the generator's signed lane boundaries reach and
+// uniform operands essentially never would.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_compare() {
+    let cases = vec![
+        Case::packed("pcmpeqb", 8, asm(|a| a.pcmpeqb(xmm0, xmm1))),
+        Case::packed("pcmpeqw", 16, asm(|a| a.pcmpeqw(xmm0, xmm1))),
+        Case::packed("pcmpeqd", 32, asm(|a| a.pcmpeqd(xmm0, xmm1))),
+        Case::packed("pcmpgtb", 8, asm(|a| a.pcmpgtb(xmm0, xmm1))),
+        Case::packed("pcmpgtw", 16, asm(|a| a.pcmpgtw(xmm0, xmm1))),
+        Case::packed("pcmpgtd", 32, asm(|a| a.pcmpgtd(xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Multiplies. Every one of these is a place where the result is wider than the
+// lane and the instruction has to say which half it keeps, or which lanes it
+// even reads — PMULUDQ takes the even doublewords only, PMADDWD adds pairs into
+// a wider lane. The lane width declared below is the *destination* lane, which
+// is what a divergence report should be read at.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_multiply() {
+    let cases = vec![
+        Case::packed("pmullw", 16, asm(|a| a.pmullw(xmm0, xmm1))),
+        Case::packed("pmulhw", 16, asm(|a| a.pmulhw(xmm0, xmm1))),
+        Case::packed("pmulhuw", 16, asm(|a| a.pmulhuw(xmm0, xmm1))),
+        Case::packed("pmuludq", 64, asm(|a| a.pmuludq(xmm0, xmm1))),
+        Case::packed("pmaddwd", 32, asm(|a| a.pmaddwd(xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Min, max and average. PAVG*'s rounding — it adds one before halving, so the
+// sum is computed at one bit wider than the lane — is precisely the sort of
+// detail a reimplementation drops, and it only shows on operands whose sum is
+// odd, which the edge-value generator produces constantly.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_min_max_avg() {
+    let cases = vec![
+        Case::packed("pavgb", 8, asm(|a| a.pavgb(xmm0, xmm1))),
+        Case::packed("pavgw", 16, asm(|a| a.pavgw(xmm0, xmm1))),
+        Case::packed("pmaxub", 8, asm(|a| a.pmaxub(xmm0, xmm1))),
+        Case::packed("pminub", 8, asm(|a| a.pminub(xmm0, xmm1))),
+        Case::packed("pmaxsw", 16, asm(|a| a.pmaxsw(xmm0, xmm1))),
+        Case::packed("pminsw", 16, asm(|a| a.pminsw(xmm0, xmm1))),
+        Case::packed("pminud", 32, asm(|a| a.pminud(xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Saturating packs. These are the only instructions in this batch that
+// saturate, and they saturate differently — PACKUSWB clamps a signed word into
+// an *unsigned* byte, so a negative input becomes zero rather than 0xFF. The
+// generator's signed lane boundaries are the values that tell those apart.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_pack_saturating() {
+    let cases = vec![
+        Case::packed("packsswb", 8, asm(|a| a.packsswb(xmm0, xmm1))),
+        Case::packed("packuswb", 8, asm(|a| a.packuswb(xmm0, xmm1))),
+        Case::packed("packssdw", 16, asm(|a| a.packssdw(xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Lane movement: unpack, shuffle, and the byte shift. Nothing here computes
+// anything — every one is a permutation — so the only thing to get wrong is
+// which lane went where, and the generator's one-lane-difference and
+// rotate-by-a-lane relations are what make a swapped index visible instead of
+// hidden behind two identical lanes.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_lane_movement() {
+    let cases = vec![
+        Case::packed("punpcklbw", 8, asm(|a| a.punpcklbw(xmm0, xmm1))),
+        Case::packed("punpckhbw", 8, asm(|a| a.punpckhbw(xmm0, xmm1))),
+        Case::packed("punpcklwd", 16, asm(|a| a.punpcklwd(xmm0, xmm1))),
+        Case::packed("punpckhwd", 16, asm(|a| a.punpckhwd(xmm0, xmm1))),
+        Case::packed("punpckldq", 32, asm(|a| a.punpckldq(xmm0, xmm1))),
+        Case::packed("punpckhdq", 32, asm(|a| a.punpckhdq(xmm0, xmm1))),
+        Case::packed("punpcklqdq", 64, asm(|a| a.punpcklqdq(xmm0, xmm1))),
+        Case::packed("punpckhqdq", 64, asm(|a| a.punpckhqdq(xmm0, xmm1))),
+        // Shuffle selectors chosen to move every lane somewhere else: an
+        // identity selector would pass against a completely broken shuffle.
+        Case::packed("pshufd 0x1b", 32, asm(|a| a.pshufd(xmm0, xmm1, 0x1B))),
+        // A broadcast selector: every lane takes source lane 0, so identical
+        // lanes are the correct answer rather than a weak input.
+        Case::packed("pshufd 0x00", 32, asm(|a| a.pshufd(xmm0, xmm1, 0x00)))
+            .shaped(LaneShape::Uniform),
+        Case::packed("pshufd 0xc9", 32, asm(|a| a.pshufd(xmm0, xmm1, 0xC9))),
+        Case::packed("pshuflw 0x1b", 16, asm(|a| a.pshuflw(xmm0, xmm1, 0x1B))),
+        Case::packed("pshufhw 0x1b", 16, asm(|a| a.pshufhw(xmm0, xmm1, 0x1B))),
+        Case::packed("psrldq 3", 8, asm(|a| a.psrldq(xmm0, 3))),
+        // Shifting the register out entirely: zero is the architectural answer,
+        // and the off-by-one neighbour of the `>= 16` boundary.
+        Case::packed("psrldq 16", 8, asm(|a| a.psrldq(xmm0, 16))).shaped(LaneShape::Pinned),
+        Case::packed("psrldq 15", 8, asm(|a| a.psrldq(xmm0, 15))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Packed shifts. Two things to get wrong: the arithmetic ones replicate the
+// sign bit while the logical ones bring in zeros, and an out-of-range count
+// zeroes the lane (or, for PSRA*, fills it with the sign) rather than wrapping
+// the way a scalar shift's masked count does. The register-count forms take the
+// whole 64-bit count from XMM1's low quadword, which the generator regularly
+// makes enormous — that is the out-of-range path, not an accident.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_shift() {
+    let cases = vec![
+        Case::packed("psllw imm 3", 16, asm(|a| a.psllw(xmm0, 3))),
+        Case::packed("pslld imm 3", 32, asm(|a| a.pslld(xmm0, 3))),
+        Case::packed("psllq imm 3", 64, asm(|a| a.psllq(xmm0, 3))),
+        Case::packed("psrlw imm 3", 16, asm(|a| a.psrlw(xmm0, 3))),
+        Case::packed("psrld imm 3", 32, asm(|a| a.psrld(xmm0, 3))),
+        Case::packed("psrlq imm 3", 64, asm(|a| a.psrlq(xmm0, 3))),
+        Case::packed("psraw imm 3", 16, asm(|a| a.psraw(xmm0, 3))),
+        Case::packed("psrad imm 3", 32, asm(|a| a.psrad(xmm0, 3))),
+        // At and past the lane width, where the packed rule (result is zero, or
+        // all sign for PSRA*) parts company with the scalar masked-count rule.
+        // The logical forms zero the destination outright, whatever was in it,
+        // which is the answer being checked rather than a weak input. The
+        // arithmetic form does not: it fills each lane with that lane's sign,
+        // so its result still varies and still has unequal lanes.
+        Case::packed("psllw imm 16", 16, asm(|a| a.psllw(xmm0, 16))).shaped(LaneShape::Pinned),
+        Case::packed("psrlw imm 16", 16, asm(|a| a.psrlw(xmm0, 16))).shaped(LaneShape::Pinned),
+        Case::packed("psraw imm 16", 16, asm(|a| a.psraw(xmm0, 16))),
+        Case::packed("psrad imm 32", 32, asm(|a| a.psrad(xmm0, 32))),
+        Case::packed("psllw imm 0", 16, asm(|a| a.psllw(xmm0, 0))),
+        Case::packed("psllw xmm", 16, asm(|a| a.psllw(xmm0, xmm1))),
+        Case::packed("psrlw xmm", 16, asm(|a| a.psrlw(xmm0, xmm1))),
+        Case::packed("psraw xmm", 16, asm(|a| a.psraw(xmm0, xmm1))),
+        Case::packed("pslld xmm", 32, asm(|a| a.pslld(xmm0, xmm1))),
+        Case::packed("psrld xmm", 32, asm(|a| a.psrld(xmm0, xmm1))),
+        Case::packed("psrad xmm", 32, asm(|a| a.psrad(xmm0, xmm1))),
+        Case::packed("psllq xmm", 64, asm(|a| a.psllq(xmm0, xmm1))),
+        Case::packed("psrlq xmm", 64, asm(|a| a.psrlq(xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Widening moves. The destination lane is twice the source lane, and the
+// question is whether the top bit of the source came along — which only
+// separates PMOVSX from PMOVZX on a source lane whose high bit is set, a value
+// the generator's signed boundaries produce on demand.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_widen() {
+    let cases = vec![
+        Case::packed("pmovsxbw", 16, asm(|a| a.pmovsxbw(xmm0, xmm1))),
+        Case::packed("pmovsxbd", 32, asm(|a| a.pmovsxbd(xmm0, xmm1))),
+        Case::packed("pmovsxbq", 64, asm(|a| a.pmovsxbq(xmm0, xmm1))),
+        Case::packed("pmovsxwd", 32, asm(|a| a.pmovsxwd(xmm0, xmm1))),
+        Case::packed("pmovsxwq", 64, asm(|a| a.pmovsxwq(xmm0, xmm1))),
+        Case::packed("pmovsxdq", 64, asm(|a| a.pmovsxdq(xmm0, xmm1))),
+        Case::packed("pmovzxbw", 16, asm(|a| a.pmovzxbw(xmm0, xmm1))),
+        Case::packed("pmovzxbd", 32, asm(|a| a.pmovzxbd(xmm0, xmm1))),
+        Case::packed("pmovzxbq", 64, asm(|a| a.pmovzxbq(xmm0, xmm1))),
+        Case::packed("pmovzxwd", 32, asm(|a| a.pmovzxwd(xmm0, xmm1))),
+        Case::packed("pmovzxwq", 64, asm(|a| a.pmovzxwq(xmm0, xmm1))),
+        Case::packed("pmovzxdq", 64, asm(|a| a.pmovzxdq(xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// PSADBW stands alone: sixteen byte differences summed into two quadwords, so
+// it crosses lanes by design and is the one case here where a result lane
+// legitimately depends on eight input lanes at once.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_sad() {
+    let cases = vec![Case::packed("psadbw", 64, asm(|a| a.psadbw(xmm0, xmm1)))];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}

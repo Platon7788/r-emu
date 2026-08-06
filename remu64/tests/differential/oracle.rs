@@ -15,15 +15,17 @@
 //!
 //! 1. save the host's callee-saved registers and stack pointer to a fixed
 //!    address (not a register — every register is about to be overwritten),
-//! 2. load RFLAGS, then all 16 GPRs, from the input block,
+//!    and its non-volatile XMM6-XMM15 alongside them,
+//! 2. load all 16 XMM registers, then RFLAGS, then all 16 GPRs, from the input
+//!    block,
 //! 3. execute the instruction under test, byte-for-byte the same encoding
 //!    remu64 is handed,
 //! 4. capture RAX via the `mov moffs64, rax` form, which needs no scratch
-//!    register, then the other 15 GPRs, then RFLAGS,
+//!    register, then the other 15 GPRs, then all 16 XMM registers, then RFLAGS,
 //! 5. restore the host context and return.
 //!
-//! Steps 2-4 use only MOV, PUSH/POP and the instruction under test, none of
-//! which perturb the flags we are trying to observe.
+//! Steps 2-4 use only MOV, MOVAPS, PUSH/POP and the instruction under test,
+//! none of which perturb the flags we are trying to observe.
 //!
 //! ## Out of scope for this oracle
 //!
@@ -35,8 +37,14 @@
 //!   uncovered.
 //! - RIP-relative operands: the instruction executes at a different address in
 //!   each engine, so a RIP-relative displacement would not name the same byte.
-//! - XMM/YMM state: the stub saves no vector registers, so SSE/AVX specs would
-//!   need the prologue and epilogue extended first.
+//! - YMM/ZMM state: the stub transfers the low 128 bits of each vector register
+//!   and nothing above it. A VEX.256 instruction would run correctly on the
+//!   host but its upper half would be neither seeded nor compared, so the
+//!   comparison would silently cover only half the result. Reaching AVX means
+//!   switching the transfer to VMOVUPS on YMM (and saving the host's YMM upper
+//!   halves, which the ABI does *not* preserve across a call the way it does
+//!   XMM6-15) first.
+//! - x87/MMX state: not transferred at all.
 
 use iced_x86::code_asm::*;
 use std::ffi::c_void;
@@ -61,12 +69,28 @@ const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 
 const PAGE_SIZE: usize = 0x1000;
 
+/// Two pages. The first is the one both engines share — inputs, outputs and the
+/// scratch stack, and the only one remu64 maps. The second holds the XMM
+/// transfer and host-save areas, which exist purely for the host stub: remu64
+/// receives those values through its register API and never addresses them, so
+/// putting them out of the mapped window keeps the shared page's layout, and the
+/// stack window inside it, exactly as it was.
+const DATA_SIZE: usize = 2 * PAGE_SIZE;
+
 // Offsets within the data page.
 const OFF_IN: i32 = 0x000;
 const OFF_OUT: i32 = 0x100;
 const OFF_HOST: i32 = 0x200;
 const OFF_SCRATCH: i32 = 0x280;
 const OFF_RFLAGS: i32 = 0x80;
+
+// Second page: 16-byte aligned, as MOVAPS requires.
+const OFF_XMM_IN: i32 = 0x1000;
+const OFF_XMM_OUT: i32 = 0x1100;
+/// XMM6-XMM15 are non-volatile under the Windows x64 ABI, so the stub must give
+/// them back exactly as it found them or it corrupts its own caller.
+const OFF_HOST_XMM: i32 = 0x1200;
+const HOST_XMM_FIRST: usize = 6;
 
 /// Window of the data page that both engines treat as the scratch stack and
 /// that gets compared after every run.
@@ -98,7 +122,7 @@ impl NativeOracle {
         let data = unsafe {
             VirtualAlloc(
                 std::ptr::null_mut(),
-                PAGE_SIZE,
+                DATA_SIZE,
                 MEM_COMMIT_RESERVE,
                 PAGE_READWRITE,
             )
@@ -140,6 +164,10 @@ impl NativeOracle {
         let regs: [AsmRegister64; 16] = [
             rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15,
         ];
+        let xmms: [AsmRegisterXmm; 16] = [
+            xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13,
+            xmm14, xmm15,
+        ];
 
         // --- prologue: stash the host context somewhere register-independent
         a.mov(rax, base + OFF_HOST as u64)?;
@@ -152,6 +180,18 @@ impl NativeOracle {
         a.mov(qword_ptr(rax + HOST_R13), r13)?;
         a.mov(qword_ptr(rax + HOST_R14), r14)?;
         a.mov(qword_ptr(rax + HOST_R15), r15)?;
+
+        a.mov(rax, base + OFF_HOST_XMM as u64)?;
+        for (slot, x) in xmms[HOST_XMM_FIRST..].iter().enumerate() {
+            a.movaps(xmmword_ptr(rax + (slot as i32) * 16), *x)?;
+        }
+
+        // --- load the vector state before the flags: MOVAPS writes no flag and
+        // no GPR but RAX, which the flag load overwrites anyway.
+        a.mov(rax, base + OFF_XMM_IN as u64)?;
+        for (i, x) in xmms.iter().enumerate() {
+            a.movaps(*x, xmmword_ptr(rax + (i as i32) * 16))?;
+        }
 
         // --- load the test state. Flags first, while the host stack is still
         // live; then the GPRs, none of which disturb flags.
@@ -178,6 +218,13 @@ impl NativeOracle {
             a.mov(qword_ptr(rax + (i as i32) * 8), regs[i])?;
         }
 
+        // RBX is recorded now, so it can carry the vector-capture pointer.
+        // MOVAPS leaves the flags alone, so this stays ahead of PUSHFQ safely.
+        a.mov(rbx, base + OFF_XMM_OUT as u64)?;
+        for (i, x) in xmms.iter().enumerate() {
+            a.movaps(xmmword_ptr(rbx + (i as i32) * 16), *x)?;
+        }
+
         // RSP is now recorded, so the host stack can come back and PUSHFQ has
         // somewhere safe to land.
         a.mov(rbx, base + OFF_HOST as u64)?;
@@ -201,6 +248,11 @@ impl NativeOracle {
         a.mov(r14, qword_ptr(rbx + HOST_R14))?;
         a.mov(r15, qword_ptr(rbx + HOST_R15))?;
         a.mov(rbx, qword_ptr(rbx + HOST_RBX))?;
+
+        a.mov(rcx, base + OFF_HOST_XMM as u64)?;
+        for (slot, x) in xmms[HOST_XMM_FIRST..].iter().enumerate() {
+            a.movaps(*x, xmmword_ptr(rcx + (slot as i32) * 16))?;
+        }
         a.ret()?;
 
         let bytes = a.assemble(self.code as u64)?;
@@ -229,6 +281,11 @@ impl NativeOracle {
                 .add(OFF_RFLAGS as usize / 8)
                 .write(RFLAGS_BASE | (state.rflags & ARITH_FLAGS));
 
+            let xmm_in = self.data.offset(OFF_XMM_IN as isize) as *mut u128;
+            for i in 0..16 {
+                xmm_in.add(i).write(state.xmm[i]);
+            }
+
             std::ptr::copy_nonoverlapping(
                 stack.as_ptr(),
                 self.data.add(STACK_LO),
@@ -244,6 +301,11 @@ impl NativeOracle {
                 out.gpr[i] = out_ptr.add(i).read();
             }
             out.rflags = out_ptr.add(OFF_RFLAGS as usize / 8).read();
+
+            let xmm_out = self.data.offset(OFF_XMM_OUT as isize) as *const u128;
+            for i in 0..16 {
+                out.xmm[i] = xmm_out.add(i).read();
+            }
 
             let mut stack_out = vec![0u8; STACK_HI - STACK_LO];
             std::ptr::copy_nonoverlapping(

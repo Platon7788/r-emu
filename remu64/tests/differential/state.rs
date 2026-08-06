@@ -28,6 +28,25 @@ pub const GPR_REGS: [Register; 16] = [
     Register::R15,
 ];
 
+pub const XMM_REGS: [Register; 16] = [
+    Register::XMM0,
+    Register::XMM1,
+    Register::XMM2,
+    Register::XMM3,
+    Register::XMM4,
+    Register::XMM5,
+    Register::XMM6,
+    Register::XMM7,
+    Register::XMM8,
+    Register::XMM9,
+    Register::XMM10,
+    Register::XMM11,
+    Register::XMM12,
+    Register::XMM13,
+    Register::XMM14,
+    Register::XMM15,
+];
+
 /// The flags a data-processing instruction is defined to write: CF, PF, AF,
 /// ZF, SF, OF. Everything else in RFLAGS is either system state we deliberately
 /// hold fixed or a reserved bit whose value is not architecturally meaningful,
@@ -44,9 +63,14 @@ pub const RAX_INDEX: usize = 0;
 pub const RBX_INDEX: usize = 3;
 pub const RSP_INDEX: usize = 4;
 
+/// The lane width, in bits, that a case's operands are structured around. Also
+/// the width the packed coverage checks in `main.rs` interpret a result at.
+pub const DEFAULT_LANES: u32 = 8;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct X86State {
     pub gpr: [u64; 16],
+    pub xmm: [u128; 16],
     pub rflags: u64,
 }
 
@@ -54,6 +78,7 @@ impl X86State {
     pub fn zeroed() -> Self {
         Self {
             gpr: [0; 16],
+            xmm: [0; 16],
             rflags: RFLAGS_BASE,
         }
     }
@@ -146,10 +171,107 @@ pub fn gen_value(rng: &mut Rng) -> u64 {
     }
 }
 
+/// Mask of one lane of `bits` bits.
+pub fn lane_mask(bits: u32) -> u64 {
+    if bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    }
+}
+
+/// One lane's worth of value, drawn from the boundaries a lane-wise operation
+/// actually turns on: the unsigned carry-out edge, the signed sign-change edge,
+/// and the alternating patterns that make a lane-index mistake visible.
+///
+/// These are the *per-lane* analogue of `EDGE_VALUES`. Drawing a full 128-bit
+/// operand uniformly and hoping a lane lands on `0x7F` is hopeless at byte
+/// width and worse at word width; building the operand lane by lane puts the
+/// boundary in every lane of every draw that asks for one.
+fn lane_edge(rng: &mut Rng, bits: u32) -> u64 {
+    let max = lane_mask(bits);
+    let sign = 1u64 << (bits - 1);
+    match rng.below(12) {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => max,
+        4 => max - 1,
+        // The signed boundary: most negative, most positive, and the two values
+        // that straddle it. PCMPGT* and the saturating packs turn here.
+        5 => sign,
+        6 => sign - 1,
+        7 => sign + 1,
+        8 => 0x5555_5555_5555_5555 & max,
+        9 => 0xAAAA_AAAA_AAAA_AAAA & max,
+        10 => rng.next_u64() & max,
+        _ => rng.next_u64() & rng.next_u64() & max,
+    }
+}
+
+/// A 128-bit operand structured for lanes of `bits` bits.
+pub fn gen_xmm(rng: &mut Rng, bits: u32) -> u128 {
+    match rng.below(8) {
+        0 => 0,
+        1 => u128::MAX,
+        2..=5 => {
+            let mut v = 0u128;
+            for lane in 0..(128 / bits) {
+                v |= (lane_edge(rng, bits) as u128) << (lane * bits);
+            }
+            v
+        }
+        6 => ((rng.next_u64() as u128) << 64) | rng.next_u64() as u128,
+        _ => {
+            let hi = (rng.next_u64() & rng.next_u64()) as u128;
+            let lo = (rng.next_u64() & rng.next_u64()) as u128;
+            (hi << 64) | lo
+        }
+    }
+}
+
+/// Apply `f` to every lane of `v`.
+pub fn map_lanes(v: u128, bits: u32, f: impl Fn(u64) -> u64) -> u128 {
+    let mask = lane_mask(bits) as u128;
+    let mut out = 0u128;
+    for lane in 0..(128 / bits) {
+        let x = ((v >> (lane * bits)) & mask) as u64;
+        out |= ((f(x) & lane_mask(bits)) as u128) << (lane * bits);
+    }
+    out
+}
+
+/// Read lane `lane` of `v`, zero-extended.
+pub fn lane_of(v: u128, bits: u32, lane: u32) -> u64 {
+    ((v >> (lane * bits)) & lane_mask(bits) as u128) as u64
+}
+
+/// Nudge exactly one lane of `v` by one, up or down.
+///
+/// This is the relation that makes packed comparisons say something. XMM1 equal
+/// to XMM0 gives PCMPEQ an all-ones result and PCMPGT an all-zero one; two
+/// independent draws give the opposite, and neither ever produces a result with
+/// *some* lanes set and some clear. Only a one-lane difference does, and that
+/// mixed result is the only one that can tell a correct per-lane comparison
+/// apart from one that compares the whole register.
+fn perturb_one_lane(rng: &mut Rng, v: u128, bits: u32) -> u128 {
+    let lanes = 128 / bits;
+    let lane = rng.below(lanes as u64) as u32;
+    let mask = lane_mask(bits);
+    let old = lane_of(v, bits, lane);
+    let new = if rng.below(2) == 0 {
+        old.wrapping_add(1) & mask
+    } else {
+        old.wrapping_sub(1) & mask
+    };
+    (v & !((mask as u128) << (lane * bits))) | ((new as u128) << (lane * bits))
+}
+
 /// Build one input state. `rsp` is pinned to the oracle's scratch stack rather
 /// than randomized: both engines must agree on where the stack lives for a
-/// memory comparison to mean anything.
-pub fn gen_state(rng: &mut Rng, rsp: u64) -> X86State {
+/// memory comparison to mean anything. `lanes` is the lane width the XMM
+/// operands are structured around.
+pub fn gen_state(rng: &mut Rng, rsp: u64, lanes: u32) -> X86State {
     let mut state = X86State::zeroed();
     for i in 0..16 {
         state.gpr[i] = gen_value(rng);
@@ -177,6 +299,27 @@ pub fn gen_state(rng: &mut Rng, rsp: u64) -> X86State {
             state.gpr[RAX_INDEX] = 0;
             state.gpr[RBX_INDEX] = 0;
         }
+        _ => {}
+    }
+
+    for i in 0..16 {
+        state.xmm[i] = gen_xmm(rng, lanes);
+    }
+
+    // The same argument as the RBX/RAX relations above, one level up: XMM0 and
+    // XMM1 are the operand pair every packed case uses, and independent draws
+    // put them in general position, where a packed compare answers "no lane is
+    // equal" every single time and a packed add never lands a lane on zero.
+    // These relations put equality, lane-wise negation, and a one-lane
+    // difference into the stream by construction.
+    match rng.below(8) {
+        0 => state.xmm[1] = state.xmm[0],
+        1 => state.xmm[1] = !state.xmm[0],
+        2 => state.xmm[1] = map_lanes(state.xmm[0], lanes, |x| x.wrapping_neg()),
+        3 | 4 => state.xmm[1] = perturb_one_lane(rng, state.xmm[0], lanes),
+        // Rotate by one lane: a result that depends on which lane a value
+        // landed in changes, so a lane-index mistake has somewhere to show.
+        5 => state.xmm[1] = state.xmm[0].rotate_left(lanes),
         _ => {}
     }
 

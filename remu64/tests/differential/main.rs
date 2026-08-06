@@ -48,6 +48,16 @@
 //! short sequence rather than a single instruction; see `branches.rs` for the
 //! shape and for what it deliberately leaves out.
 //!
+//! And: the SSE2 packed *integer* instructions with an XMM destination —
+//! add/subtract, the bitwise family, the equality and signed-greater-than
+//! compares, the multiplies, min/max/average, the saturating packs, the
+//! unpack/shuffle permutations, the shifts by immediate and by register, the
+//! widening moves, and PSADBW. See `packed.rs` for the roster and for the four
+//! categories deliberately left out of it. Every generated state now carries
+//! all 16 XMM registers, so the integer and branch cases above compare them
+//! too: an instruction that has no business touching vector state and does is a
+//! divergence there as much as here.
+//!
 //! Not covered, and why:
 //!
 //! - **32-bit and 16-bit mode.** The oracle runs in this process, which is a
@@ -59,7 +69,13 @@
 //!   backend for the 32-bit cases only.
 //! - **Faulting instructions.** DIV/IDIV can raise #DE, which inside the JIT
 //!   stub would kill the test process rather than produce a comparison.
-//! - **SSE/AVX/x87.** The stub saves no vector or FPU state.
+//! - **AVX, and anything wider than 128 bits.** The stub transfers the low 128
+//!   bits of each vector register and nothing above it, so a VEX.256 case would
+//!   run on the host with its upper half neither seeded nor compared and the
+//!   comparison would silently cover half the result. See `oracle.rs`.
+//! - **Packed floating point**, whose comparison has to reckon with MXCSR
+//!   rounding modes and NaN payloads that this harness does not transfer.
+//! - **x87 and MMX.** No FPU state is transferred.
 //! - **Memory operands beyond the scratch stack**, and RIP-relative
 //!   addressing, which cannot name the same byte in both engines.
 //! - **Instructions that read host state the emulator deliberately does not
@@ -73,9 +89,24 @@
 //!   the documented step?), not a hardware comparison.
 //!
 //! None of the above can leak into the covered cases by accident. A comparison
-//! executes only the bytes its case names — one instruction for `cases.rs`, and
-//! for `branches.rs` a fixed sequence built from that same vocabulary plus MOV
-//! and JMP — so nothing nondeterministic runs "nearby" and perturbs a result.
+//! executes only the bytes its case names — one instruction for `cases.rs` and
+//! `packed.rs`, and for `branches.rs` a fixed sequence built from that same
+//! vocabulary plus MOV and JMP — so nothing nondeterministic runs "nearby" and
+//! perturbs a result.
+//!
+//! # Cases that pass without testing anything
+//!
+//! Running the same bytes on both engines and finding they agree is only
+//! evidence if the inputs could have separated a right implementation from a
+//! wrong one. They often cannot: `or; ja` on independent operands never sets
+//! ZF, and `pcmpeqw` on independent operands never finds an equal lane, so
+//! either would agree with the hardware no matter what the emulator did with
+//! the condition. `gen_state` builds relations between the operand pair to
+//! reach those inputs, and `finish` then *checks* that they were reached —
+//! branch cases must have gone both ways, packed cases must have varied their
+//! result and produced unequal lanes, and an add or subtract must have carried
+//! out of a lane. A case that cannot meet those by construction declares why,
+//! and the declaration is verified in the opposite direction too.
 
 // The oracle allocates its RWX stub page through VirtualAlloc and executes it
 // in-process, so it is x86-64 Windows only. Elsewhere this target compiles to
@@ -85,14 +116,17 @@
 mod branches;
 mod cases;
 mod oracle;
+mod packed;
 mod remu;
 mod state;
+
+use std::collections::HashSet;
 
 use iced_x86::code_asm::{CodeAssembler, IcedError};
 use iced_x86::{Decoder, DecoderOptions, Formatter, NasmFormatter};
 
 use oracle::{NativeOracle, STACK_HI, STACK_LO};
-use state::{ARITH_FLAGS, GPR_NAMES, Rng, X86State, gen_state};
+use state::{ARITH_FLAGS, DEFAULT_LANES, GPR_NAMES, Rng, X86State, gen_state, lane_of};
 
 const DEFAULT_ITERS: usize = 256;
 const DEFAULT_SEED: u64 = 0x5EED_0000_C0FF_EE01;
@@ -112,6 +146,49 @@ pub const OF: u64 = 0x800;
 pub const WITNESS_REG: usize = 15;
 pub const BRANCH_TAKEN: u64 = 0x7A;
 pub const BRANCH_NOT_TAKEN: u64 = 0x4E;
+
+/// Every packed case writes XMM0, so that is the register its coverage checks
+/// read. Packed instructions with a GPR destination — PMOVMSKB, PEXTRW — are
+/// outside this batch; see `packed.rs`.
+pub const DEST_XMM: usize = 0;
+
+/// What the architecture allows a packed case's result to look like.
+///
+/// The default demands that a case's result both varied across draws and, on
+/// some draw, had lanes that differed from each other — otherwise the case
+/// would pass against an implementation that computed one lane and broadcast
+/// it. A few instructions cannot meet that by construction: `pxor xmm0, xmm0`
+/// is always zero, `pshufd 0x00` always broadcasts. Those are worth testing
+/// anyway, so they declare their shape — and the declaration is checked in both
+/// directions, because a case that declared itself pinned and then varied means
+/// the declared reason is wrong.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LaneShape {
+    /// Nothing pins the result: it must be shown to vary, and to have unequal
+    /// lanes.
+    Free,
+    /// Every lane of the result is architecturally identical to every other.
+    Uniform,
+    /// The result is architecturally the same value on every input.
+    Pinned,
+}
+
+/// What a packed case has to be shown to have *reached*, over and above
+/// producing a result.
+///
+/// The lane-bleed bug — a carry escaping into the neighbouring lane — is the
+/// characteristic packed-arithmetic mistake, and it is invisible unless some
+/// draw actually carries out of a lane. Declaring the direction lets the
+/// harness check that such a draw happened instead of assuming it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LaneCross {
+    /// Only the universal checks apply.
+    None,
+    /// Some draw must make a lane's unsigned sum overflow its lane.
+    Add,
+    /// Some draw must make a lane's unsigned difference borrow out of its lane.
+    Sub,
+}
 
 /// One instruction — or one short straight-line sequence — to fuzz.
 pub struct Case {
@@ -139,6 +216,15 @@ pub struct Case {
     /// This pairing's direction is fixed by the architecture, so the harness
     /// must *not* expect it to go both ways.
     pub constant: bool,
+    /// Lane width, in bits, that this case's vector operands are built around.
+    pub lanes: u32,
+    /// This case operates on packed lanes of [`Case::lanes`] bits in XMM0, and
+    /// is subject to the packed coverage checks.
+    pub packed: bool,
+    /// The lane-boundary event this case must be shown to have reached.
+    pub cross: LaneCross,
+    /// What the architecture pins about this case's result.
+    pub shape: LaneShape,
 }
 
 impl Case {
@@ -151,7 +237,38 @@ impl Case {
             cl_limit: None,
             branch: false,
             constant: false,
+            lanes: DEFAULT_LANES,
+            packed: false,
+            cross: LaneCross::None,
+            shape: LaneShape::Free,
         }
+    }
+
+    /// A packed case over lanes of `lanes` bits, writing XMM0.
+    ///
+    /// The flag mask stays at the full arithmetic set even though no packed
+    /// integer instruction writes a flag. Both engines are handed the same
+    /// incoming flags, so comparing all six turns the default into a check that
+    /// the instruction *preserved* them — the failure mode where an emulator
+    /// routes a packed op through its integer ALU helper and quietly updates ZF.
+    pub fn packed(name: impl Into<String>, lanes: u32, insn: Vec<u8>) -> Self {
+        Self {
+            packed: true,
+            lanes,
+            ..Self::new(name, insn)
+        }
+    }
+
+    /// Declare the lane-boundary event this case exists to probe.
+    pub fn crossing(mut self, cross: LaneCross) -> Self {
+        self.cross = cross;
+        self
+    }
+
+    /// Declare what the architecture pins about this case's result.
+    pub fn shaped(mut self, shape: LaneShape) -> Self {
+        self.shape = shape;
+        self
     }
 
     /// Restrict the comparison to the flags this instruction actually defines.
@@ -273,6 +390,10 @@ pub struct Harness {
     /// ever goes one way agrees with remu64 for free, so this is what stops a
     /// branch case from passing without having tested a branch.
     branch_sides: Vec<BranchTally>,
+    /// The same idea for packed cases: what the hardware was actually made to
+    /// do, so a case cannot pass by never having been given an input that could
+    /// separate a right implementation from a wrong one.
+    packed_reach: Vec<PackedTally>,
 }
 
 struct BranchTally {
@@ -280,6 +401,32 @@ struct BranchTally {
     taken: usize,
     not_taken: usize,
     constant: bool,
+}
+
+struct PackedTally {
+    name: String,
+    lanes: u32,
+    cross: LaneCross,
+    shape: LaneShape,
+    /// Distinct hardware results, capped — two is all the check needs and
+    /// keeping every result of a 200k-iteration run would be pointless.
+    results: HashSet<u128>,
+    /// Some draw produced a result whose lanes were not all equal to each other.
+    mixed_lanes: bool,
+    /// Some draw reached the lane-boundary event the case declared.
+    crossed: bool,
+}
+
+/// Did any lane of `a` op `b` carry or borrow out of its lane?
+fn crosses_lane(cross: LaneCross, lanes: u32, a: u128, b: u128) -> bool {
+    (0..128 / lanes).any(|lane| {
+        let (x, y) = (lane_of(a, lanes, lane), lane_of(b, lanes, lane));
+        match cross {
+            LaneCross::None => false,
+            LaneCross::Add => x.checked_add(y).is_none_or(|s| s >> (lanes - 1) >> 1 != 0),
+            LaneCross::Sub => x < y,
+        }
+    })
 }
 
 impl Harness {
@@ -291,6 +438,7 @@ impl Harness {
             failures: Vec::new(),
             comparisons: 0,
             branch_sides: Vec::new(),
+            packed_reach: Vec::new(),
         }
     }
 
@@ -310,9 +458,18 @@ impl Harness {
         let mut rng = Rng::new(seed_for(self.seed, &case.name));
         let mut reported = false;
         let (mut went_taken, mut went_not_taken) = (0usize, 0usize);
+        let mut packed = PackedTally {
+            name: case.name.clone(),
+            lanes: case.lanes,
+            cross: case.cross,
+            shape: case.shape,
+            results: HashSet::new(),
+            mixed_lanes: false,
+            crossed: false,
+        };
 
         for iter in 0..self.iters {
-            let mut input = gen_state(&mut rng, rsp);
+            let mut input = gen_state(&mut rng, rsp, case.lanes);
             if let Some(max) = case.cl_limit {
                 let cl = (input.gpr[1] & 0xFF) % (max + 1);
                 input.gpr[1] = (input.gpr[1] & !0xFF) | cl;
@@ -337,6 +494,17 @@ impl Harness {
                         case.name
                     ),
                 }
+            }
+            if case.packed {
+                let result = native.xmm[DEST_XMM];
+                if packed.results.len() < 2 {
+                    packed.results.insert(result);
+                }
+                let lanes = case.lanes;
+                let first = lane_of(result, lanes, 0);
+                packed.mixed_lanes |=
+                    (1..128 / lanes).any(|lane| lane_of(result, lanes, lane) != first);
+                packed.crossed |= crosses_lane(case.cross, lanes, input.xmm[0], input.xmm[1]);
             }
             let (emulated, emulated_stack, end_rip) =
                 match remu::run(&case.insn, &input, data_base, &stack) {
@@ -390,6 +558,9 @@ impl Harness {
                 constant: case.constant,
             });
         }
+        if case.packed {
+            self.packed_reach.push(packed);
+        }
     }
 
     pub fn finish(self) {
@@ -432,6 +603,61 @@ impl Harness {
             wrong.len(),
             wrong.join("\n")
         );
+
+        // The packed equivalent. A packed case runs the same instruction on both
+        // engines whatever the operands are, so it passes trivially on inputs
+        // that no wrong implementation would get wrong either. These three
+        // checks are what make the operands' structure a claim the harness has
+        // to keep rather than a comment.
+        let mut thin = Vec::new();
+        for t in &self.packed_reach {
+            let varied = t.results.len() >= 2;
+            match (t.shape, varied) {
+                (LaneShape::Free | LaneShape::Uniform, false) => thin.push(format!(
+                    "  {}: the hardware produced one single result for every draw, \
+                     so the operands never varied the answer",
+                    t.name
+                )),
+                (LaneShape::Pinned, true) => thin.push(format!(
+                    "  {}: declared architecturally pinned, but the hardware produced \
+                     more than one result",
+                    t.name
+                )),
+                _ => {}
+            }
+            match (t.shape, t.mixed_lanes) {
+                (LaneShape::Free, false) => thin.push(format!(
+                    "  {}: no draw produced a result whose {}-bit lanes differed from \
+                     each other, so an implementation that computed one lane and \
+                     broadcast it would have passed",
+                    t.name, t.lanes
+                )),
+                (LaneShape::Uniform | LaneShape::Pinned, true) => thin.push(format!(
+                    "  {}: declared to have architecturally identical lanes, but the \
+                     hardware produced a result whose {}-bit lanes differed",
+                    t.name, t.lanes
+                )),
+                _ => {}
+            }
+            if t.cross != LaneCross::None && !t.crossed {
+                let event = match t.cross {
+                    LaneCross::Add => "carry out of",
+                    LaneCross::Sub => "borrow out of",
+                    LaneCross::None => unreachable!(),
+                };
+                thin.push(format!(
+                    "  {}: no draw made any lane {} its {}-bit width, so a carry \
+                     bleeding into the neighbouring lane would not have shown up",
+                    t.name, event, t.lanes
+                ));
+            }
+        }
+        assert!(
+            thin.is_empty(),
+            "\n{} packed case(s) ran on inputs too weak to test them:\n{}\n",
+            thin.len(),
+            thin.join("\n")
+        );
     }
 }
 
@@ -446,6 +672,28 @@ fn describe_input(input: &X86State) -> String {
     }
     s.push('\n');
     s
+}
+
+/// Which lanes of a 128-bit result disagree, and by what. Two hex blobs on
+/// their own leave the reader counting nibbles to find the lane that moved,
+/// which is the whole question for a packed divergence.
+fn lane_diff(lanes: u32, native: u128, emulated: u128) -> String {
+    let width = (lanes / 4) as usize;
+    let bad: Vec<String> = (0..128 / lanes)
+        .filter(|&l| lane_of(native, lanes, l) != lane_of(emulated, lanes, l))
+        .map(|l| {
+            format!(
+                "[{l}] hw={:0width$x} remu={:0width$x}",
+                lane_of(native, lanes, l),
+                lane_of(emulated, lanes, l),
+            )
+        })
+        .collect();
+    if bad.len() as u32 == 128 / lanes {
+        format!("all {} disagree; {}", bad.len(), bad.join(" "))
+    } else {
+        bad.join(" ")
+    }
 }
 
 /// Name a witness value, so a branch disagreement reads as one.
@@ -492,6 +740,17 @@ fn compare(
             lines.push(format!(
                 "  {:>3}: hardware={:#018x}  remu64={:#018x}",
                 GPR_NAMES[i], native.gpr[i], emulated.gpr[i]
+            ));
+        }
+    }
+
+    for i in 0..16 {
+        if native.xmm[i] != emulated.xmm[i] {
+            lines.push(format!(
+                "  xmm{i}: hardware={:#034x}  remu64={:#034x}\n        lanes: {}",
+                native.xmm[i],
+                emulated.xmm[i],
+                lane_diff(case.lanes, native.xmm[i], emulated.xmm[i])
             ));
         }
     }
@@ -551,7 +810,7 @@ fn oracle_stub_round_trips_state_through_a_nop() {
     let stack = vec![0u8; STACK_HI - STACK_LO];
 
     for _ in 0..64 {
-        let input = gen_state(&mut rng, rsp);
+        let input = gen_state(&mut rng, rsp, DEFAULT_LANES);
         let (out, _) = oracle.run(&input, &stack);
         for i in 0..16 {
             assert_eq!(
@@ -559,11 +818,38 @@ fn oracle_stub_round_trips_state_through_a_nop() {
                 "nop must not change {}",
                 GPR_NAMES[i]
             );
+            assert_eq!(out.xmm[i], input.xmm[i], "nop must not change xmm{i}");
         }
         assert_eq!(
             out.rflags & ARITH_FLAGS,
             input.rflags & ARITH_FLAGS,
             "nop must not change flags"
+        );
+    }
+}
+
+/// The vector half of the same argument. A stub that loaded XMM but captured
+/// the *host's* registers, or captured before the instruction ran, would still
+/// round-trip a NOP — every value would simply be whatever the load left there.
+/// PXOR XMM0, XMM0 has a known answer that is not its input, so it separates
+/// "the stub moved my value through" from "the stub observed a vector result".
+#[test]
+fn oracle_stub_observes_a_vector_effect() {
+    let mut oracle = NativeOracle::new();
+    oracle.compile(&[0x66, 0x0F, 0xEF, 0xC0]).unwrap(); // pxor xmm0, xmm0
+
+    let mut input = X86State::zeroed();
+    input.gpr[state::RSP_INDEX] = oracle.stack_pointer();
+    for i in 0..16 {
+        input.xmm[i] = 0x1111_2222_3333_4444_5555_6666_7777_8888u128 + i as u128;
+    }
+    let (out, _) = oracle.run(&input, &vec![0u8; STACK_HI - STACK_LO]);
+
+    assert_eq!(out.xmm[0], 0, "pxor xmm0,xmm0 must zero xmm0");
+    for i in 1..16 {
+        assert_eq!(
+            out.xmm[i], input.xmm[i],
+            "pxor xmm0,xmm0 must not disturb xmm{i}"
         );
     }
 }
