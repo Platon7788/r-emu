@@ -92,8 +92,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             2 => {
                 let count = shift_count & 0x1F; // For 16-bit, modulo 32
                 if count >= 16 {
+                    // SDM: for a 16-bit operand a count above 15 leaves the
+                    // result — and CF with it — UNDEFINED, which is why the
+                    // differential oracle's `shld r16,r16,cl` case is capped
+                    // at `cl_max(16)`. `16 - count` underflows for counts 17
+                    // to 31, so a 16-bit SHLD anywhere in a trace panics the
+                    // whole emulator in a debug build. Saturating keeps the
+                    // count-16 answer (bit 0) for the rest of the undefined
+                    // range instead: still arbitrary, but arbitrary is what
+                    // the architecture specifies here, and not aborting is
+                    // the part that matters.
                     let result = (src_value as u16).wrapping_shl(count - 16) as u64;
-                    let cf = ((dst_value >> (16 - count)) & 1) != 0;
+                    let cf = ((dst_value >> 16u32.saturating_sub(count)) & 1) != 0;
                     (result, cf, false)
                 } else {
                     let result =
