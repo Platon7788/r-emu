@@ -17,8 +17,8 @@ fn test_vshufps_xmm() {
         | ((7.0_f32.to_bits() as u128) << 64)
         | ((8.0_f32.to_bits() as u128) << 96);
 
-    engine.xmm_write(Register::XMM1, xmm1_data).unwrap();
-    engine.xmm_write(Register::XMM2, xmm2_data).unwrap();
+    engine.xmm_write(Register::XMM1, xmm1_data);
+    engine.xmm_write(Register::XMM2, xmm2_data);
 
     // vshufps xmm3, xmm1, xmm2, 0xE4
     // imm8 = 0xE4 (11100100b)
@@ -35,7 +35,7 @@ fn test_vshufps_xmm() {
         .unwrap();
 
     // Check XMM3 result
-    let result = engine.xmm_read(Register::XMM3).unwrap();
+    let result = engine.xmm_read(Register::XMM3);
     assert_eq!(result & 0xFFFFFFFF, 1.0_f32.to_bits() as u128);
     assert_eq!((result >> 32) & 0xFFFFFFFF, 2.0_f32.to_bits() as u128);
     assert_eq!((result >> 64) & 0xFFFFFFFF, 7.0_f32.to_bits() as u128);
@@ -67,12 +67,8 @@ fn test_vshufps_ymm() {
         | ((15.0_f32.to_bits() as u128) << 64)
         | ((16.0_f32.to_bits() as u128) << 96);
 
-    engine
-        .ymm_write(Register::YMM1, [ymm1_low, ymm1_high])
-        .unwrap();
-    engine
-        .ymm_write(Register::YMM2, [ymm2_low, ymm2_high])
-        .unwrap();
+    engine.ymm_write(Register::YMM1, [ymm1_low, ymm1_high]);
+    engine.ymm_write(Register::YMM2, [ymm2_low, ymm2_high]);
 
     // vshufps ymm3, ymm1, ymm2, 0x1B
     // imm8 = 0x1B (00011011b)
@@ -90,7 +86,7 @@ fn test_vshufps_ymm() {
         .unwrap();
 
     // Check YMM3 result
-    let [result_low, result_high] = engine.ymm_read(Register::YMM3).unwrap();
+    let [result_low, result_high] = engine.ymm_read(Register::YMM3);
 
     // Check lower 128 bits
     assert_eq!(result_low & 0xFFFFFFFF, 4.0_f32.to_bits() as u128);
@@ -116,8 +112,8 @@ fn test_vshufpd_xmm() {
     // Initialize XMM2 = [3.0, 4.0] (doubles)
     let xmm2_data: u128 = (3.0_f64.to_bits() as u128) | ((4.0_f64.to_bits() as u128) << 64);
 
-    engine.xmm_write(Register::XMM1, xmm1_data).unwrap();
-    engine.xmm_write(Register::XMM2, xmm2_data).unwrap();
+    engine.xmm_write(Register::XMM1, xmm1_data);
+    engine.xmm_write(Register::XMM2, xmm2_data);
 
     // vshufpd xmm3, xmm1, xmm2, 0x01
     // imm8 = 0x01 (01b)
@@ -132,7 +128,7 @@ fn test_vshufpd_xmm() {
         .unwrap();
 
     // Check XMM3 result
-    let result = engine.xmm_read(Register::XMM3).unwrap();
+    let result = engine.xmm_read(Register::XMM3);
     assert_eq!(result & 0xFFFFFFFFFFFFFFFF, 2.0_f64.to_bits() as u128);
     assert_eq!(result >> 64, 3.0_f64.to_bits() as u128);
 }
@@ -150,12 +146,8 @@ fn test_vshufpd_ymm() {
     let ymm2_low: u128 = (5.0_f64.to_bits() as u128) | ((6.0_f64.to_bits() as u128) << 64);
     let ymm2_high: u128 = (7.0_f64.to_bits() as u128) | ((8.0_f64.to_bits() as u128) << 64);
 
-    engine
-        .ymm_write(Register::YMM1, [ymm1_low, ymm1_high])
-        .unwrap();
-    engine
-        .ymm_write(Register::YMM2, [ymm2_low, ymm2_high])
-        .unwrap();
+    engine.ymm_write(Register::YMM1, [ymm1_low, ymm1_high]);
+    engine.ymm_write(Register::YMM2, [ymm2_low, ymm2_high]);
 
     // vshufpd ymm3, ymm1, ymm2, 0x0A
     // imm8 = 0x0A (1010b)
@@ -172,7 +164,7 @@ fn test_vshufpd_ymm() {
         .unwrap();
 
     // Check YMM3 result
-    let [result_low, result_high] = engine.ymm_read(Register::YMM3).unwrap();
+    let [result_low, result_high] = engine.ymm_read(Register::YMM3);
 
     // Check lower 128 bits
     assert_eq!(result_low & 0xFFFFFFFFFFFFFFFF, 1.0_f64.to_bits() as u128);
@@ -207,8 +199,8 @@ fn test_vshufps_memory() {
         | ((3.0_f32.to_bits() as u128) << 64)
         | ((4.0_f32.to_bits() as u128) << 96);
 
-    engine.xmm_write(Register::XMM1, xmm1_data).unwrap();
-    engine.reg_write(Register::RAX, 0x1100).unwrap();
+    engine.xmm_write(Register::XMM1, xmm1_data);
+    engine.reg_write(Register::RAX, 0x1100);
 
     // vshufps xmm2, xmm1, [rax], 0x44
     // imm8 = 0x44 (01000100b)
@@ -225,7 +217,7 @@ fn test_vshufps_memory() {
         .unwrap();
 
     // Check XMM2 result
-    let result = engine.xmm_read(Register::XMM2).unwrap();
+    let result = engine.xmm_read(Register::XMM2);
     assert_eq!(result & 0xFFFFFFFF, 1.0_f32.to_bits() as u128);
     assert_eq!((result >> 32) & 0xFFFFFFFF, 2.0_f32.to_bits() as u128);
     assert_eq!((result >> 64) & 0xFFFFFFFF, 5.0_f32.to_bits() as u128);

@@ -30,7 +30,7 @@ fn test_xlat_basic() {
         .unwrap();
 
     // AL should now contain the value at table[3] which is 0x40
-    assert_eq!(engine.reg_read(Register::AL).unwrap(), 0x40);
+    assert_eq!(engine.reg_read(Register::AL), 0x40);
 }
 
 #[test]
@@ -62,7 +62,7 @@ fn test_xlat_zero_index() {
         .unwrap();
 
     // AL should contain the value at table[0] which is 0xAA
-    assert_eq!(engine.reg_read(Register::AL).unwrap(), 0xAA);
+    assert_eq!(engine.reg_read(Register::AL), 0xAA);
 }
 
 #[test]
@@ -98,7 +98,7 @@ fn test_xlat_max_index() {
         .unwrap();
 
     // AL should contain the value at table[255] which is 255 * 2 = 254 (with wrapping)
-    assert_eq!(engine.reg_read(Register::AL).unwrap(), 254);
+    assert_eq!(engine.reg_read(Register::AL), 254);
 }
 
 #[test]
@@ -134,10 +134,10 @@ fn test_xlat_preserves_other_registers() {
         .unwrap();
 
     // Check that AL was updated but other parts of RAX preserved
-    assert_eq!(engine.reg_read(Register::AL).unwrap(), 0x99); // table[5]
-    assert_eq!(engine.reg_read(Register::AH).unwrap(), 0x22); // Should be preserved from original RAX (0x22 is at AH position)
+    assert_eq!(engine.reg_read(Register::AL), 0x99); // table[5]
+    assert_eq!(engine.reg_read(Register::AH), 0x22); // Should be preserved from original RAX (0x22 is at AH position)
 
     // Check that other registers are unchanged
-    assert_eq!(engine.reg_read(Register::RBX).unwrap(), 0x2000);
-    assert_eq!(engine.reg_read(Register::RCX).unwrap(), 0x1100FFEEDDCCBBAA);
+    assert_eq!(engine.reg_read(Register::RBX), 0x2000);
+    assert_eq!(engine.reg_read(Register::RCX), 0x1100FFEEDDCCBBAA);
 }

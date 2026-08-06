@@ -544,10 +544,19 @@ impl CpuState {
 
     /// Read a register whose value is a 64-bit scalar.
     ///
-    /// Vector registers are not: they are wider than the return type, so
-    /// asking for one here is reported rather than silently truncated.
-    /// Use [`read_xmm`](Self::read_xmm) or [`read_ymm`](Self::read_ymm).
-    pub fn read_reg(&self, reg: Register) -> Result<u64> {
+    /// # Panics
+    ///
+    /// If `reg` is a vector register, which is wider than the return type.
+    /// Call this only with a register named in source; when the register
+    /// comes from a decoded operand, use [`try_read_reg`](Self::try_read_reg).
+    pub fn read_reg(&self, reg: Register) -> u64 {
+        self.try_read_reg(reg)
+            .unwrap_or_else(|err| panic!("{}", err))
+    }
+
+    /// [`read_reg`](Self::read_reg) for a register that is not known to be a
+    /// 64-bit scalar one — a decoded operand, say.
+    pub fn try_read_reg(&self, reg: Register) -> Result<u64> {
         use Register::*;
         Ok(match reg {
             RAX => self.regs[0],
@@ -647,7 +656,16 @@ impl CpuState {
         })
     }
 
-    pub fn read_xmm(&self, reg: Register) -> Result<u128> {
+    /// # Panics
+    ///
+    /// If `reg` is not an XMM register. Use
+    /// [`try_read_xmm`](Self::try_read_xmm) for a decoded operand.
+    pub fn read_xmm(&self, reg: Register) -> u128 {
+        self.try_read_xmm(reg)
+            .unwrap_or_else(|err| panic!("{}", err))
+    }
+
+    pub fn try_read_xmm(&self, reg: Register) -> Result<u128> {
         use Register::*;
         Ok(match reg {
             XMM0 => self.ymm_regs[0][0],
@@ -686,7 +704,16 @@ impl CpuState {
         })
     }
 
-    pub fn read_ymm(&self, reg: Register) -> Result<[u128; 2]> {
+    /// # Panics
+    ///
+    /// If `reg` is not a YMM register. Use
+    /// [`try_read_ymm`](Self::try_read_ymm) for a decoded operand.
+    pub fn read_ymm(&self, reg: Register) -> [u128; 2] {
+        self.try_read_ymm(reg)
+            .unwrap_or_else(|err| panic!("{}", err))
+    }
+
+    pub fn try_read_ymm(&self, reg: Register) -> Result<[u128; 2]> {
         use Register::*;
         Ok(match reg {
             YMM0 => self.ymm_regs[0],
@@ -725,9 +752,16 @@ impl CpuState {
         })
     }
 
-    /// Write a register whose value is a 64-bit scalar. See
-    /// [`read_reg`](Self::read_reg) for why vector registers are rejected.
-    pub fn write_reg(&mut self, reg: Register, value: u64) -> Result<()> {
+    /// # Panics
+    ///
+    /// If `reg` is a vector register. See [`read_reg`](Self::read_reg); use
+    /// [`try_write_reg`](Self::try_write_reg) for a decoded operand.
+    pub fn write_reg(&mut self, reg: Register, value: u64) {
+        self.try_write_reg(reg, value)
+            .unwrap_or_else(|err| panic!("{}", err))
+    }
+
+    pub fn try_write_reg(&mut self, reg: Register, value: u64) -> Result<()> {
         use Register::*;
         match reg {
             RAX => self.regs[0] = value,
@@ -828,7 +862,16 @@ impl CpuState {
         Ok(())
     }
 
-    pub fn write_xmm(&mut self, reg: Register, value: u128) -> Result<()> {
+    /// # Panics
+    ///
+    /// If `reg` is not an XMM register. Use
+    /// [`try_write_xmm`](Self::try_write_xmm) for a decoded operand.
+    pub fn write_xmm(&mut self, reg: Register, value: u128) {
+        self.try_write_xmm(reg, value)
+            .unwrap_or_else(|err| panic!("{}", err))
+    }
+
+    pub fn try_write_xmm(&mut self, reg: Register, value: u128) -> Result<()> {
         use Register::*;
         match reg {
             XMM0 => {
@@ -964,7 +1007,16 @@ impl CpuState {
         Ok(())
     }
 
-    pub fn write_ymm(&mut self, reg: Register, value: [u128; 2]) -> Result<()> {
+    /// # Panics
+    ///
+    /// If `reg` is not a YMM register. Use
+    /// [`try_write_ymm`](Self::try_write_ymm) for a decoded operand.
+    pub fn write_ymm(&mut self, reg: Register, value: [u128; 2]) {
+        self.try_write_ymm(reg, value)
+            .unwrap_or_else(|err| panic!("{}", err))
+    }
+
+    pub fn try_write_ymm(&mut self, reg: Register, value: [u128; 2]) -> Result<()> {
         use Register::*;
         match reg {
             YMM0 => self.ymm_regs[0] = value,

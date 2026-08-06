@@ -58,25 +58,25 @@ impl VmSetupProvider for MinidumpSetupProvider {
 
         // Set initial stack pointer
         let initial_rsp = stack_base - config.stack.initial_offset;
-        engine.reg_write(Register::RSP, initial_rsp)?;
+        engine.reg_write(Register::RSP, initial_rsp);
 
         // Set initial register values from config
         for (&reg, &value) in &config.registers {
-            engine.reg_write(reg, value)?;
+            engine.reg_write(reg, value);
         }
 
         // Set GS base to TEB (Thread Environment Block) from minidump
         engine.set_gs_base(self.minidump_loader.get_teb_address()?);
 
         // Set initial RIP to function address
-        engine.reg_write(Register::RIP, config.function_address)?;
+        engine.reg_write(Register::RIP, config.function_address);
 
         // Set up return address on stack
         let return_address = 0xFFFF800000000000u64;
         engine
             .memory
             .write(initial_rsp - 8, &return_address.to_le_bytes())?;
-        engine.reg_write(Register::RSP, initial_rsp - 8)?;
+        engine.reg_write(Register::RSP, initial_rsp - 8);
 
         Ok(VmConfig {
             until_address: return_address,

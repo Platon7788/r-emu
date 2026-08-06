@@ -11,7 +11,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)?
+                self.engine.cpu.try_read_xmm(src_reg)?
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -24,9 +24,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let result = self.packed_float_operation(dst_value, src_value, |a, b| a + b);
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -36,7 +36,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)?
+                self.engine.cpu.try_read_xmm(src_reg)?
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -49,9 +49,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let result = self.packed_float_operation(dst_value, src_value, |a, b| a - b);
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -61,7 +61,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)?
+                self.engine.cpu.try_read_xmm(src_reg)?
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -74,9 +74,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let result = self.packed_float_operation(dst_value, src_value, |a, b| a * b);
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -86,7 +86,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)?
+                self.engine.cpu.try_read_xmm(src_reg)?
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -99,9 +99,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let result = self.packed_float_operation(dst_value, src_value, |a, b| a / b);
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -112,7 +112,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)? as u64
+                self.engine.cpu.try_read_xmm(src_reg)? as u64
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -125,7 +125,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_double = f64::from_bits(dst_value as u64);
         let src_double = f64::from_bits(src_value);
         let result_double = dst_double + src_double;
@@ -133,7 +133,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Replace lower 64 bits with result, preserve upper 64 bits
         let result =
             (result_double.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFF0000000000000000);
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -143,7 +143,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)? as u64
+                self.engine.cpu.try_read_xmm(src_reg)? as u64
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -156,14 +156,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_double = f64::from_bits(dst_value as u64);
         let src_double = f64::from_bits(src_value);
         let result_double = dst_double - src_double;
 
         let result =
             (result_double.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFF0000000000000000);
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -173,7 +173,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)? as u64
+                self.engine.cpu.try_read_xmm(src_reg)? as u64
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -186,14 +186,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_double = f64::from_bits(dst_value as u64);
         let src_double = f64::from_bits(src_value);
         let result_double = dst_double * src_double;
 
         let result =
             (result_double.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFF0000000000000000);
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -203,7 +203,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)? as u64
+                self.engine.cpu.try_read_xmm(src_reg)? as u64
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -216,14 +216,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_double = f64::from_bits(dst_value as u64);
         let src_double = f64::from_bits(src_value);
         let result_double = dst_double / src_double;
 
         let result =
             (result_double.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFF0000000000000000);
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -234,7 +234,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)? as u32
+                self.engine.cpu.try_read_xmm(src_reg)? as u32
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -247,7 +247,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_float = f32::from_bits(dst_value as u32);
         let src_float = f32::from_bits(src_value);
         let result_float = dst_float + src_float;
@@ -255,7 +255,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Replace lower 32 bits with result, preserve upper 96 bits
         let result =
             (result_float.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFFFFFFFFFF00000000);
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -265,7 +265,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)? as u32
+                self.engine.cpu.try_read_xmm(src_reg)? as u32
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -278,14 +278,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_float = f32::from_bits(dst_value as u32);
         let src_float = f32::from_bits(src_value);
         let result_float = dst_float - src_float;
 
         let result =
             (result_float.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFFFFFFFFFF00000000);
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -295,7 +295,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)? as u32
+                self.engine.cpu.try_read_xmm(src_reg)? as u32
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -308,14 +308,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_float = f32::from_bits(dst_value as u32);
         let src_float = f32::from_bits(src_value);
         let result_float = dst_float * src_float;
 
         let result =
             (result_float.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFFFFFFFFFF00000000);
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -325,7 +325,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)? as u32
+                self.engine.cpu.try_read_xmm(src_reg)? as u32
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -338,14 +338,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_float = f32::from_bits(dst_value as u32);
         let src_float = f32::from_bits(src_value);
         let result_float = dst_float / src_float;
 
         let result =
             (result_float.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFFFFFFFFFF00000000);
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 }

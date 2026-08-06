@@ -47,22 +47,22 @@ impl VmSetupProvider for FsdSetupProvider {
 
         // Set initial stack pointer with offset from config
         let initial_rsp = stack_base - 0x1000;
-        engine.reg_write(Register::RSP, initial_rsp).unwrap();
+        engine.reg_write(Register::RSP, initial_rsp);
 
         engine.set_gs_base(self.minidump.get_teb_address()?);
 
         // Set function address from fsd.toml
-        engine.reg_write(Register::RIP, 0x7ff728460d50).unwrap();
+        engine.reg_write(Register::RIP, 0x7ff728460d50);
 
         // Set RCX register from config
-        engine.reg_write(Register::RCX, 0x289836c6200).unwrap();
+        engine.reg_write(Register::RCX, 0x289836c6200);
 
         // Set up return address
         let return_address = 0xFFFF800000000000u64;
         engine
             .memory
             .write(initial_rsp - 8, &return_address.to_le_bytes())?;
-        engine.reg_write(Register::RSP, initial_rsp - 8).unwrap();
+        engine.reg_write(Register::RSP, initial_rsp - 8);
 
         // Configure instruction actions from fsd.toml
         let mut instruction_actions = HashMap::new();
@@ -111,13 +111,13 @@ impl<M: MemoryTrait> TracerHook<M> for FsdHooks {
             ctx.log(format!(
                 "Hit Python hook address: 0x{:x} (RIP: 0x{:x})",
                 self.hook_address,
-                engine.reg_read(Register::RIP).unwrap()
+                engine.reg_read(Register::RIP)
             ));
 
             // Log some register state like the Python hook might do
-            let rcx = engine.reg_read(Register::RCX).unwrap();
-            let rdx = engine.reg_read(Register::RDX).unwrap();
-            let r8 = engine.reg_read(Register::R8).unwrap();
+            let rcx = engine.reg_read(Register::RCX);
+            let rdx = engine.reg_read(Register::RDX);
+            let r8 = engine.reg_read(Register::R8);
 
             ctx.log(format!(
                 "Registers: RCX=0x{:x}, RDX=0x{:x}, R8=0x{:x}",

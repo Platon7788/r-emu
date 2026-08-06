@@ -6,12 +6,8 @@ fn test_vcmpps_xmm_equal() {
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
 
     // Set up test values
-    engine
-        .xmm_write(Register::XMM1, 0x3F800000_3F800000_3F800000_3F800000)
-        .unwrap(); // 1.0, 1.0, 1.0, 1.0
-    engine
-        .xmm_write(Register::XMM2, 0x3F800000_3F800000_3F800000_3F800000)
-        .unwrap(); // 1.0, 1.0, 1.0, 1.0
+    engine.xmm_write(Register::XMM1, 0x3F800000_3F800000_3F800000_3F800000); // 1.0, 1.0, 1.0, 1.0
+    engine.xmm_write(Register::XMM2, 0x3F800000_3F800000_3F800000_3F800000); // 1.0, 1.0, 1.0, 1.0
 
     // VCMPPS XMM0, XMM1, XMM2, 0 (Equal)
     let code = vec![0xC5, 0xF0, 0xC2, 0xC2, 0x00];
@@ -23,7 +19,7 @@ fn test_vcmpps_xmm_equal() {
 
     // All comparisons should be true (all bits set)
     assert_eq!(
-        engine.xmm_read(Register::XMM0).unwrap(),
+        engine.xmm_read(Register::XMM0),
         0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFF
     );
 }
@@ -34,12 +30,8 @@ fn test_vcmpps_xmm_less_than() {
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
 
     // Set up test values
-    engine
-        .xmm_write(Register::XMM1, 0x40800000_40400000_40000000_3F800000)
-        .unwrap(); // 4.0, 3.0, 2.0, 1.0
-    engine
-        .xmm_write(Register::XMM2, 0x40A00000_40800000_40400000_40000000)
-        .unwrap(); // 5.0, 4.0, 3.0, 2.0
+    engine.xmm_write(Register::XMM1, 0x40800000_40400000_40000000_3F800000); // 4.0, 3.0, 2.0, 1.0
+    engine.xmm_write(Register::XMM2, 0x40A00000_40800000_40400000_40000000); // 5.0, 4.0, 3.0, 2.0
 
     // VCMPPS XMM0, XMM1, XMM2, 1 (Less than)
     let code = vec![0xC5, 0xF0, 0xC2, 0xC2, 0x01];
@@ -51,7 +43,7 @@ fn test_vcmpps_xmm_less_than() {
 
     // All comparisons should be true (all bits set)
     assert_eq!(
-        engine.xmm_read(Register::XMM0).unwrap(),
+        engine.xmm_read(Register::XMM0),
         0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFF
     );
 }
@@ -62,24 +54,20 @@ fn test_vcmpps_ymm_mixed_comparison() {
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
 
     // Set up test values - 8 floats
-    engine
-        .ymm_write(
-            Register::YMM1,
-            [
-                0x40800000_40400000_40000000_3F800000, // 4.0, 3.0, 2.0, 1.0
-                0x41000000_40E00000_40C00000_40A00000, // 8.0, 7.0, 6.0, 5.0
-            ],
-        )
-        .unwrap();
-    engine
-        .ymm_write(
-            Register::YMM2,
-            [
-                0x40A00000_40400000_40000000_40000000, // 5.0, 3.0, 2.0, 2.0
-                0x41000000_40E00000_40E00000_40A00000, // 8.0, 7.0, 7.0, 5.0
-            ],
-        )
-        .unwrap();
+    engine.ymm_write(
+        Register::YMM1,
+        [
+            0x40800000_40400000_40000000_3F800000, // 4.0, 3.0, 2.0, 1.0
+            0x41000000_40E00000_40C00000_40A00000, // 8.0, 7.0, 6.0, 5.0
+        ],
+    );
+    engine.ymm_write(
+        Register::YMM2,
+        [
+            0x40A00000_40400000_40000000_40000000, // 5.0, 3.0, 2.0, 2.0
+            0x41000000_40E00000_40E00000_40A00000, // 8.0, 7.0, 7.0, 5.0
+        ],
+    );
 
     // VCMPPS YMM0, YMM1, YMM2, 1 (Less than)
     let code = vec![0xC5, 0xF4, 0xC2, 0xC2, 0x01];
@@ -89,7 +77,7 @@ fn test_vcmpps_ymm_mixed_comparison() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    let result = engine.ymm_read(Register::YMM0).unwrap();
+    let result = engine.ymm_read(Register::YMM0);
     // Check each comparison:
     // 1.0 < 2.0: true
     assert_eq!((result[0] & 0xFFFFFFFF) as u32, 0xFFFFFFFF);
@@ -116,15 +104,13 @@ fn test_vcmpps_memory_operand() {
     engine.memory.map(0x2000, 0x1000, Permission::ALL).unwrap();
 
     // Set up test values
-    engine
-        .xmm_write(Register::XMM1, 0x40800000_40400000_40000000_3F800000)
-        .unwrap(); // 4.0, 3.0, 2.0, 1.0
+    engine.xmm_write(Register::XMM1, 0x40800000_40400000_40000000_3F800000); // 4.0, 3.0, 2.0, 1.0
 
     // Write comparison values to memory
     let mem_addr = 0x2000;
     let data = 0x40A00000_40800000_40400000_40000000u128; // 5.0, 4.0, 3.0, 2.0
     engine.memory.write(mem_addr, &data.to_le_bytes()).unwrap();
-    engine.cpu.write_reg(Register::RDI, mem_addr).unwrap();
+    engine.cpu.write_reg(Register::RDI, mem_addr);
 
     // VCMPPS XMM0, XMM1, [RDI], 2 (Less than or equal)
     let code = vec![0xC5, 0xF0, 0xC2, 0x07, 0x02];
@@ -136,7 +122,7 @@ fn test_vcmpps_memory_operand() {
 
     // All comparisons should be true (1.0 <= 2.0, 2.0 <= 3.0, 3.0 <= 4.0, 4.0 <= 5.0)
     assert_eq!(
-        engine.xmm_read(Register::XMM0).unwrap(),
+        engine.xmm_read(Register::XMM0),
         0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFF
     );
 }
@@ -147,12 +133,8 @@ fn test_vcmppd_xmm_equal() {
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
 
     // Set up test values - 2 doubles
-    engine
-        .xmm_write(Register::XMM1, 0x3FF0000000000000_3FF0000000000000)
-        .unwrap(); // 1.0, 1.0
-    engine
-        .xmm_write(Register::XMM2, 0x3FF0000000000000_3FF0000000000000)
-        .unwrap(); // 1.0, 1.0
+    engine.xmm_write(Register::XMM1, 0x3FF0000000000000_3FF0000000000000); // 1.0, 1.0
+    engine.xmm_write(Register::XMM2, 0x3FF0000000000000_3FF0000000000000); // 1.0, 1.0
 
     // VCMPPD XMM0, XMM1, XMM2, 0 (Equal)
     let code = vec![0xC5, 0xF1, 0xC2, 0xC2, 0x00];
@@ -164,7 +146,7 @@ fn test_vcmppd_xmm_equal() {
 
     // Both comparisons should be true (all bits set)
     assert_eq!(
-        engine.xmm_read(Register::XMM0).unwrap(),
+        engine.xmm_read(Register::XMM0),
         0xFFFFFFFFFFFFFFFF_FFFFFFFFFFFFFFFF
     );
 }
@@ -175,12 +157,8 @@ fn test_vcmppd_xmm_greater_than() {
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
 
     // Set up test values - 2 doubles
-    engine
-        .xmm_write(Register::XMM1, 0x4008000000000000_4000000000000000)
-        .unwrap(); // 3.0, 2.0
-    engine
-        .xmm_write(Register::XMM2, 0x4000000000000000_3FF0000000000000)
-        .unwrap(); // 2.0, 1.0
+    engine.xmm_write(Register::XMM1, 0x4008000000000000_4000000000000000); // 3.0, 2.0
+    engine.xmm_write(Register::XMM2, 0x4000000000000000_3FF0000000000000); // 2.0, 1.0
 
     // VCMPPD XMM0, XMM1, XMM2, 14 (Greater than)
     let code = vec![0xC5, 0xF1, 0xC2, 0xC2, 0x0E];
@@ -192,7 +170,7 @@ fn test_vcmppd_xmm_greater_than() {
 
     // Both comparisons should be true (2.0 > 1.0, 3.0 > 2.0)
     assert_eq!(
-        engine.xmm_read(Register::XMM0).unwrap(),
+        engine.xmm_read(Register::XMM0),
         0xFFFFFFFFFFFFFFFF_FFFFFFFFFFFFFFFF
     );
 }
@@ -203,24 +181,20 @@ fn test_vcmppd_ymm_mixed() {
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
 
     // Set up test values - 4 doubles
-    engine
-        .ymm_write(
-            Register::YMM1,
-            [
-                0x4000000000000000_3FF0000000000000, // 2.0, 1.0
-                0x4010000000000000_4008000000000000, // 4.0, 3.0
-            ],
-        )
-        .unwrap();
-    engine
-        .ymm_write(
-            Register::YMM2,
-            [
-                0x4000000000000000_4000000000000000, // 2.0, 2.0
-                0x4014000000000000_4008000000000000, // 5.0, 3.0
-            ],
-        )
-        .unwrap();
+    engine.ymm_write(
+        Register::YMM1,
+        [
+            0x4000000000000000_3FF0000000000000, // 2.0, 1.0
+            0x4010000000000000_4008000000000000, // 4.0, 3.0
+        ],
+    );
+    engine.ymm_write(
+        Register::YMM2,
+        [
+            0x4000000000000000_4000000000000000, // 2.0, 2.0
+            0x4014000000000000_4008000000000000, // 5.0, 3.0
+        ],
+    );
 
     // VCMPPD YMM0, YMM1, YMM2, 1 (Less than)
     let code = vec![0xC5, 0xF5, 0xC2, 0xC2, 0x01];
@@ -230,7 +204,7 @@ fn test_vcmppd_ymm_mixed() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    let result = engine.ymm_read(Register::YMM0).unwrap();
+    let result = engine.ymm_read(Register::YMM0);
     // Check each comparison:
     // 1.0 < 2.0: true
     assert_eq!((result[0] & 0xFFFFFFFFFFFFFFFF), 0xFFFFFFFFFFFFFFFF);
@@ -249,18 +223,14 @@ fn test_vcmpps_nan_handling() {
 
     // Set up test values with NaN
     let nan_bits = 0x7FC00000u32; // NaN
-    engine
-        .xmm_write(
-            Register::XMM1,
-            ((nan_bits as u128) << 96) |
+    engine.xmm_write(
+        Register::XMM1,
+        ((nan_bits as u128) << 96) |
         (0x3F800000u128 << 64) | // 1.0
         (0x40000000u128 << 32) | // 2.0
         0x3F800000u128,
-        )
-        .unwrap(); // 1.0
-    engine
-        .xmm_write(Register::XMM2, 0x3F800000_3F800000_3F800000_3F800000)
-        .unwrap(); // 1.0, 1.0, 1.0, 1.0
+    ); // 1.0
+    engine.xmm_write(Register::XMM2, 0x3F800000_3F800000_3F800000_3F800000); // 1.0, 1.0, 1.0, 1.0
 
     // VCMPPS XMM0, XMM1, XMM2, 3 (Unordered - true if either operand is NaN)
     let code = vec![0xC5, 0xF0, 0xC2, 0xC2, 0x03];
@@ -270,7 +240,7 @@ fn test_vcmpps_nan_handling() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    let result = engine.xmm_read(Register::XMM0).unwrap();
+    let result = engine.xmm_read(Register::XMM0);
     // First comparison (1.0 vs 1.0): false (not NaN)
     assert_eq!((result & 0xFFFFFFFF) as u32, 0x00000000);
     // Second comparison (2.0 vs 1.0): false (not NaN)
@@ -288,18 +258,14 @@ fn test_vcmpps_ordered_check() {
 
     // Set up test values with NaN
     let nan_bits = 0x7FC00000u32; // NaN
-    engine
-        .xmm_write(
-            Register::XMM1,
-            ((nan_bits as u128) << 96) |
+    engine.xmm_write(
+        Register::XMM1,
+        ((nan_bits as u128) << 96) |
         (0x3F800000u128 << 64) | // 1.0
         (0x40000000u128 << 32) | // 2.0
         0x3F800000u128,
-        )
-        .unwrap(); // 1.0
-    engine
-        .xmm_write(Register::XMM2, 0x3F800000_3F800000_3F800000_3F800000)
-        .unwrap(); // 1.0, 1.0, 1.0, 1.0
+    ); // 1.0
+    engine.xmm_write(Register::XMM2, 0x3F800000_3F800000_3F800000_3F800000); // 1.0, 1.0, 1.0, 1.0
 
     // VCMPPS XMM0, XMM1, XMM2, 7 (Ordered - true if neither operand is NaN)
     let code = vec![0xC5, 0xF0, 0xC2, 0xC2, 0x07];
@@ -309,7 +275,7 @@ fn test_vcmpps_ordered_check() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    let result = engine.xmm_read(Register::XMM0).unwrap();
+    let result = engine.xmm_read(Register::XMM0);
     // First three comparisons: true (neither operand is NaN)
     assert_eq!((result & 0xFFFFFFFF) as u32, 0xFFFFFFFF);
     assert_eq!(((result >> 32) & 0xFFFFFFFF) as u32, 0xFFFFFFFF);
@@ -324,12 +290,8 @@ fn test_vcmppd_false_true_predicates() {
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
 
     // Set up any test values
-    engine
-        .xmm_write(Register::XMM1, 0x4000000000000000_3FF0000000000000)
-        .unwrap(); // 2.0, 1.0
-    engine
-        .xmm_write(Register::XMM2, 0x3FF0000000000000_4008000000000000)
-        .unwrap(); // 1.0, 3.0
+    engine.xmm_write(Register::XMM1, 0x4000000000000000_3FF0000000000000); // 2.0, 1.0
+    engine.xmm_write(Register::XMM2, 0x3FF0000000000000_4008000000000000); // 1.0, 3.0
 
     // Test FALSE predicate (11)
     let code = vec![0xC5, 0xF1, 0xC2, 0xC2, 0x0B];
@@ -341,7 +303,7 @@ fn test_vcmppd_false_true_predicates() {
 
     // Both comparisons should be false (all bits clear)
     assert_eq!(
-        engine.xmm_read(Register::XMM0).unwrap(),
+        engine.xmm_read(Register::XMM0),
         0x0000000000000000_0000000000000000
     );
 
@@ -355,7 +317,7 @@ fn test_vcmppd_false_true_predicates() {
 
     // Both comparisons should be true (all bits set)
     assert_eq!(
-        engine.xmm_read(Register::XMM0).unwrap(),
+        engine.xmm_read(Register::XMM0),
         0xFFFFFFFFFFFFFFFF_FFFFFFFFFFFFFFFF
     );
 }
@@ -366,12 +328,8 @@ fn test_vcmpps_not_equal() {
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
 
     // Set up test values
-    engine
-        .xmm_write(Register::XMM1, 0x40800000_40400000_40000000_3F800000)
-        .unwrap(); // 4.0, 3.0, 2.0, 1.0
-    engine
-        .xmm_write(Register::XMM2, 0x40A00000_40400000_40000000_40000000)
-        .unwrap(); // 5.0, 3.0, 2.0, 2.0
+    engine.xmm_write(Register::XMM1, 0x40800000_40400000_40000000_3F800000); // 4.0, 3.0, 2.0, 1.0
+    engine.xmm_write(Register::XMM2, 0x40A00000_40400000_40000000_40000000); // 5.0, 3.0, 2.0, 2.0
 
     // VCMPPS XMM0, XMM1, XMM2, 4 (Not equal)
     let code = vec![0xC5, 0xF0, 0xC2, 0xC2, 0x04];
@@ -381,7 +339,7 @@ fn test_vcmpps_not_equal() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    let result = engine.xmm_read(Register::XMM0).unwrap();
+    let result = engine.xmm_read(Register::XMM0);
     // 1.0 != 2.0: true
     assert_eq!((result & 0xFFFFFFFF) as u32, 0xFFFFFFFF);
     // 2.0 != 2.0: false
@@ -399,15 +357,13 @@ fn test_vcmppd_memory_256bit() {
     engine.memory.map(0x2000, 0x1000, Permission::ALL).unwrap();
 
     // Set up test values
-    engine
-        .ymm_write(
-            Register::YMM1,
-            [
-                0x4000000000000000_3FF0000000000000, // 2.0, 1.0
-                0x4010000000000000_4008000000000000, // 4.0, 3.0
-            ],
-        )
-        .unwrap();
+    engine.ymm_write(
+        Register::YMM1,
+        [
+            0x4000000000000000_3FF0000000000000, // 2.0, 1.0
+            0x4010000000000000_4008000000000000, // 4.0, 3.0
+        ],
+    );
 
     // Write comparison values to memory
     let mem_addr = 0x2000;
@@ -418,7 +374,7 @@ fn test_vcmppd_memory_256bit() {
         .memory
         .write(mem_addr + 16, &data2.to_le_bytes())
         .unwrap();
-    engine.cpu.write_reg(Register::RDI, mem_addr).unwrap();
+    engine.cpu.write_reg(Register::RDI, mem_addr);
 
     // VCMPPD YMM0, YMM1, [RDI], 13 (Greater than or equal)
     let code = vec![0xC5, 0xF5, 0xC2, 0x07, 0x0D];
@@ -428,7 +384,7 @@ fn test_vcmppd_memory_256bit() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    let result = engine.ymm_read(Register::YMM0).unwrap();
+    let result = engine.ymm_read(Register::YMM0);
     // 1.0 >= 1.0: true
     assert_eq!((result[0] & 0xFFFFFFFFFFFFFFFF), 0xFFFFFFFFFFFFFFFF);
     // 2.0 >= 3.0: false

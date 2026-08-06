@@ -31,7 +31,7 @@ impl<M: MemoryTrait> HookManager<M> for CustomHooks {
             "[CODE] Executing instruction at {:#x} (size: {} bytes)",
             address, size
         );
-        println!("  RAX = {:#x}", engine.reg_read(Register::RAX).unwrap());
+        println!("  RAX = {:#x}", engine.reg_read(Register::RAX));
         Ok(HookAction::Continue)
     }
 
@@ -89,7 +89,7 @@ fn main() {
         .emu_start_with_hooks(0x1000, 0x1000 + code.len() as u64, 0, 0, &mut hooks)
         .unwrap();
 
-    let rax = engine.reg_read(Register::RAX).unwrap();
+    let rax = engine.reg_read(Register::RAX);
     println!("\n=== Emulation Results ===");
     println!("Final RAX value: {:#x}", rax);
     println!("Code hook executed {} times", hooks.code_hook_count);

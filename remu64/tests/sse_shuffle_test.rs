@@ -25,16 +25,16 @@ fn test_shufps() {
     xmm0_val |= (2.0f32.to_bits() as u128) << 32;
     xmm0_val |= (3.0f32.to_bits() as u128) << 64;
     xmm0_val |= (4.0f32.to_bits() as u128) << 96;
-    engine.xmm_write(Register::XMM0, xmm0_val).unwrap();
+    engine.xmm_write(Register::XMM0, xmm0_val);
 
     let mut xmm1_val = 0u128;
     xmm1_val |= 5.0f32.to_bits() as u128;
     xmm1_val |= (6.0f32.to_bits() as u128) << 32;
     xmm1_val |= (7.0f32.to_bits() as u128) << 64;
     xmm1_val |= (8.0f32.to_bits() as u128) << 96;
-    engine.xmm_write(Register::XMM1, xmm1_val).unwrap();
+    engine.xmm_write(Register::XMM1, xmm1_val);
 
-    engine.reg_write(Register::RIP, base).unwrap();
+    engine.reg_write(Register::RIP, base);
     engine
         .emu_start(base, base + code.len() as u64, 0, 0)
         .unwrap();
@@ -45,7 +45,7 @@ fn test_shufps() {
     // Bits 4-5 (10) = xmm1[2] = 7.0
     // Bits 6-7 (11) = xmm1[3] = 8.0
     // Result should be [1.0, 2.0, 7.0, 8.0]
-    let result = engine.xmm_read(Register::XMM0).unwrap();
+    let result = engine.xmm_read(Register::XMM0);
     assert_eq!(f32::from_bits((result & 0xFFFFFFFF) as u32), 1.0);
     assert_eq!(f32::from_bits(((result >> 32) & 0xFFFFFFFF) as u32), 2.0);
     assert_eq!(f32::from_bits(((result >> 64) & 0xFFFFFFFF) as u32), 7.0);
@@ -75,23 +75,23 @@ fn test_unpcklps() {
     xmm0_val |= (2.0f32.to_bits() as u128) << 32;
     xmm0_val |= (3.0f32.to_bits() as u128) << 64;
     xmm0_val |= (4.0f32.to_bits() as u128) << 96;
-    engine.xmm_write(Register::XMM0, xmm0_val).unwrap();
+    engine.xmm_write(Register::XMM0, xmm0_val);
 
     let mut xmm1_val = 0u128;
     xmm1_val |= 5.0f32.to_bits() as u128;
     xmm1_val |= (6.0f32.to_bits() as u128) << 32;
     xmm1_val |= (7.0f32.to_bits() as u128) << 64;
     xmm1_val |= (8.0f32.to_bits() as u128) << 96;
-    engine.xmm_write(Register::XMM1, xmm1_val).unwrap();
+    engine.xmm_write(Register::XMM1, xmm1_val);
 
-    engine.reg_write(Register::RIP, base).unwrap();
+    engine.reg_write(Register::RIP, base);
     engine
         .emu_start(base, base + code.len() as u64, 0, 0)
         .unwrap();
 
     // Check results: UNPCKLPS interleaves low 2 floats
     // Result should be [1.0, 5.0, 2.0, 6.0]
-    let result = engine.xmm_read(Register::XMM0).unwrap();
+    let result = engine.xmm_read(Register::XMM0);
     assert_eq!(f32::from_bits((result & 0xFFFFFFFF) as u32), 1.0);
     assert_eq!(f32::from_bits(((result >> 32) & 0xFFFFFFFF) as u32), 5.0);
     assert_eq!(f32::from_bits(((result >> 64) & 0xFFFFFFFF) as u32), 2.0);
@@ -121,23 +121,23 @@ fn test_unpckhps() {
     xmm0_val |= (2.0f32.to_bits() as u128) << 32;
     xmm0_val |= (3.0f32.to_bits() as u128) << 64;
     xmm0_val |= (4.0f32.to_bits() as u128) << 96;
-    engine.xmm_write(Register::XMM0, xmm0_val).unwrap();
+    engine.xmm_write(Register::XMM0, xmm0_val);
 
     let mut xmm1_val = 0u128;
     xmm1_val |= 5.0f32.to_bits() as u128;
     xmm1_val |= (6.0f32.to_bits() as u128) << 32;
     xmm1_val |= (7.0f32.to_bits() as u128) << 64;
     xmm1_val |= (8.0f32.to_bits() as u128) << 96;
-    engine.xmm_write(Register::XMM1, xmm1_val).unwrap();
+    engine.xmm_write(Register::XMM1, xmm1_val);
 
-    engine.reg_write(Register::RIP, base).unwrap();
+    engine.reg_write(Register::RIP, base);
     engine
         .emu_start(base, base + code.len() as u64, 0, 0)
         .unwrap();
 
     // Check results: UNPCKHPS interleaves high 2 floats
     // Result should be [3.0, 7.0, 4.0, 8.0]
-    let result = engine.xmm_read(Register::XMM0).unwrap();
+    let result = engine.xmm_read(Register::XMM0);
     assert_eq!(f32::from_bits((result & 0xFFFFFFFF) as u32), 3.0);
     assert_eq!(f32::from_bits(((result >> 32) & 0xFFFFFFFF) as u32), 7.0);
     assert_eq!(f32::from_bits(((result >> 64) & 0xFFFFFFFF) as u32), 4.0);
@@ -168,14 +168,14 @@ fn test_shufpd() {
     let mut xmm0_val = 0u128;
     xmm0_val |= 1.0f64.to_bits() as u128;
     xmm0_val |= (2.0f64.to_bits() as u128) << 64;
-    engine.xmm_write(Register::XMM0, xmm0_val).unwrap();
+    engine.xmm_write(Register::XMM0, xmm0_val);
 
     let mut xmm1_val = 0u128;
     xmm1_val |= 3.0f64.to_bits() as u128;
     xmm1_val |= (4.0f64.to_bits() as u128) << 64;
-    engine.xmm_write(Register::XMM1, xmm1_val).unwrap();
+    engine.xmm_write(Register::XMM1, xmm1_val);
 
-    engine.reg_write(Register::RIP, base).unwrap();
+    engine.reg_write(Register::RIP, base);
     engine
         .emu_start(base, base + code.len() as u64, 0, 0)
         .unwrap();
@@ -184,7 +184,7 @@ fn test_shufpd() {
     // Bit 0 (1) = xmm0[1] = 2.0
     // Bit 1 (0) = xmm1[0] = 3.0
     // Result should be [2.0, 3.0]
-    let result = engine.xmm_read(Register::XMM0).unwrap();
+    let result = engine.xmm_read(Register::XMM0);
     assert_eq!(f64::from_bits((result & 0xFFFFFFFFFFFFFFFF) as u64), 2.0);
     assert_eq!(f64::from_bits((result >> 64) as u64), 3.0);
 }
@@ -210,21 +210,21 @@ fn test_unpcklpd() {
     let mut xmm0_val = 0u128;
     xmm0_val |= 1.0f64.to_bits() as u128;
     xmm0_val |= (2.0f64.to_bits() as u128) << 64;
-    engine.xmm_write(Register::XMM0, xmm0_val).unwrap();
+    engine.xmm_write(Register::XMM0, xmm0_val);
 
     let mut xmm1_val = 0u128;
     xmm1_val |= 3.0f64.to_bits() as u128;
     xmm1_val |= (4.0f64.to_bits() as u128) << 64;
-    engine.xmm_write(Register::XMM1, xmm1_val).unwrap();
+    engine.xmm_write(Register::XMM1, xmm1_val);
 
-    engine.reg_write(Register::RIP, base).unwrap();
+    engine.reg_write(Register::RIP, base);
     engine
         .emu_start(base, base + code.len() as u64, 0, 0)
         .unwrap();
 
     // Check results: UNPCKLPD takes low doubles
     // Result should be [1.0, 3.0]
-    let result = engine.xmm_read(Register::XMM0).unwrap();
+    let result = engine.xmm_read(Register::XMM0);
     assert_eq!(f64::from_bits((result & 0xFFFFFFFFFFFFFFFF) as u64), 1.0);
     assert_eq!(f64::from_bits((result >> 64) as u64), 3.0);
 }
@@ -250,21 +250,21 @@ fn test_unpckhpd() {
     let mut xmm0_val = 0u128;
     xmm0_val |= 1.0f64.to_bits() as u128;
     xmm0_val |= (2.0f64.to_bits() as u128) << 64;
-    engine.xmm_write(Register::XMM0, xmm0_val).unwrap();
+    engine.xmm_write(Register::XMM0, xmm0_val);
 
     let mut xmm1_val = 0u128;
     xmm1_val |= 3.0f64.to_bits() as u128;
     xmm1_val |= (4.0f64.to_bits() as u128) << 64;
-    engine.xmm_write(Register::XMM1, xmm1_val).unwrap();
+    engine.xmm_write(Register::XMM1, xmm1_val);
 
-    engine.reg_write(Register::RIP, base).unwrap();
+    engine.reg_write(Register::RIP, base);
     engine
         .emu_start(base, base + code.len() as u64, 0, 0)
         .unwrap();
 
     // Check results: UNPCKHPD takes high doubles
     // Result should be [2.0, 4.0]
-    let result = engine.xmm_read(Register::XMM0).unwrap();
+    let result = engine.xmm_read(Register::XMM0);
     assert_eq!(f64::from_bits((result & 0xFFFFFFFFFFFFFFFF) as u64), 2.0);
     assert_eq!(f64::from_bits((result >> 64) as u64), 4.0);
 }

@@ -51,7 +51,7 @@ impl<'a> FunctionExecutor<'a> {
         // Set initial stack pointer
         self.vm_context
             .engine
-            .reg_write(Register::RSP, self.stack_base - 8)?;
+            .reg_write(Register::RSP, self.stack_base - 8);
         Ok(())
     }
 
@@ -68,7 +68,7 @@ impl<'a> FunctionExecutor<'a> {
         self.fstring_addresses = fstring_addresses;
         self.vm_context
             .engine
-            .reg_write(Register::RIP, function_address)?;
+            .reg_write(Register::RIP, function_address);
 
         let mut hooks = ExecutionHooks {
             process: self.process,
@@ -97,8 +97,8 @@ impl<'a> FunctionExecutor<'a> {
         Ok(())
     }
 
-    pub fn get_return_value(&self) -> Result<u64> {
-        Ok(self.vm_context.engine.reg_read(Register::RAX)?)
+    pub fn get_return_value(&self) -> u64 {
+        self.vm_context.engine.reg_read(Register::RAX)
     }
 
     pub fn enable_tracing(&mut self, enabled: bool) {

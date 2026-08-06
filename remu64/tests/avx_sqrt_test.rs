@@ -12,7 +12,7 @@ fn test_vsqrtps_xmm_register() {
         | ((16.0f32.to_bits() as u128) << 64)
         | ((25.0f32.to_bits() as u128) << 96);
 
-    engine.xmm_write(Register::XMM1, test_data).unwrap();
+    engine.xmm_write(Register::XMM1, test_data);
 
     // VSQRTPS XMM0, XMM1
     let code = vec![
@@ -25,7 +25,7 @@ fn test_vsqrtps_xmm_register() {
         .unwrap();
 
     // Check the result in XMM0
-    let result = engine.xmm_read(Register::XMM0).unwrap();
+    let result = engine.xmm_read(Register::XMM0);
 
     // Extract and verify the results - should be 2.0, 3.0, 4.0, 5.0
     let result0 = f32::from_bits((result & 0xFFFFFFFF) as u32);
@@ -57,9 +57,7 @@ fn test_vsqrtps_ymm_register() {
         | ((64.0f32.to_bits() as u128) << 64)
         | ((81.0f32.to_bits() as u128) << 96);
 
-    engine
-        .ymm_write(Register::YMM1, [lower_data, upper_data])
-        .unwrap();
+    engine.ymm_write(Register::YMM1, [lower_data, upper_data]);
 
     // VSQRTPS YMM0, YMM1
     let code = vec![
@@ -72,7 +70,7 @@ fn test_vsqrtps_ymm_register() {
         .unwrap();
 
     // Check the result in YMM0
-    let result = engine.ymm_read(Register::YMM0).unwrap();
+    let result = engine.ymm_read(Register::YMM0);
 
     // Lower 128 bits should be 2.0, 3.0, 4.0, 5.0
     let lower_result0 = f32::from_bits((result[0] & 0xFFFFFFFF) as u32);
@@ -106,7 +104,7 @@ fn test_vsqrtpd_xmm_register() {
     // 4.0, 9.0
     let test_data: u128 = (4.0f64.to_bits() as u128) | ((9.0f64.to_bits() as u128) << 64);
 
-    engine.xmm_write(Register::XMM1, test_data).unwrap();
+    engine.xmm_write(Register::XMM1, test_data);
 
     // VSQRTPD XMM0, XMM1
     let code = vec![
@@ -119,7 +117,7 @@ fn test_vsqrtpd_xmm_register() {
         .unwrap();
 
     // Check the result in XMM0
-    let result = engine.xmm_read(Register::XMM0).unwrap();
+    let result = engine.xmm_read(Register::XMM0);
 
     // Extract and verify the results - should be 2.0, 3.0
     let result0 = f64::from_bits((result & 0xFFFFFFFFFFFFFFFF) as u64);
@@ -141,9 +139,7 @@ fn test_vsqrtpd_ymm_register() {
 
     let upper_data: u128 = (16.0f64.to_bits() as u128) | ((25.0f64.to_bits() as u128) << 64);
 
-    engine
-        .ymm_write(Register::YMM1, [lower_data, upper_data])
-        .unwrap();
+    engine.ymm_write(Register::YMM1, [lower_data, upper_data]);
 
     // VSQRTPD YMM0, YMM1
     let code = vec![
@@ -156,7 +152,7 @@ fn test_vsqrtpd_ymm_register() {
         .unwrap();
 
     // Check the result in YMM0
-    let result = engine.ymm_read(Register::YMM0).unwrap();
+    let result = engine.ymm_read(Register::YMM0);
 
     // Lower 128 bits should be 2.0, 3.0
     let lower_result0 = f64::from_bits((result[0] & 0xFFFFFFFFFFFFFFFF) as u64);
@@ -205,7 +201,7 @@ fn test_vsqrtps_memory() {
         .unwrap();
 
     // Check the result in XMM0
-    let result = engine.xmm_read(Register::XMM0).unwrap();
+    let result = engine.xmm_read(Register::XMM0);
 
     let result0 = f32::from_bits((result & 0xFFFFFFFF) as u32);
     let result1 = f32::from_bits(((result >> 32) & 0xFFFFFFFF) as u32);
@@ -250,7 +246,7 @@ fn test_vsqrtpd_memory() {
         .unwrap();
 
     // Check the result in XMM0
-    let result = engine.xmm_read(Register::XMM0).unwrap();
+    let result = engine.xmm_read(Register::XMM0);
 
     let result0 = f64::from_bits((result & 0xFFFFFFFFFFFFFFFF) as u64);
     let result1 = f64::from_bits((result >> 64) as u64);
@@ -270,7 +266,7 @@ fn test_vsqrtps_negative() {
         | (((-9.0f32).to_bits() as u128) << 64)
         | (((-16.0f32).to_bits() as u128) << 96);
 
-    engine.xmm_write(Register::XMM1, test_data).unwrap();
+    engine.xmm_write(Register::XMM1, test_data);
 
     // VSQRTPS XMM0, XMM1
     let code = vec![
@@ -283,7 +279,7 @@ fn test_vsqrtps_negative() {
         .unwrap();
 
     // Check the result in XMM0 - all should be NaN
-    let result = engine.xmm_read(Register::XMM0).unwrap();
+    let result = engine.xmm_read(Register::XMM0);
 
     let result0 = f32::from_bits((result & 0xFFFFFFFF) as u32);
     let result1 = f32::from_bits(((result >> 32) & 0xFFFFFFFF) as u32);
@@ -304,7 +300,7 @@ fn test_vsqrtpd_special_values() {
     // Initialize XMM1 with special values: 0.0 and infinity
     let test_data: u128 = (0.0f64.to_bits() as u128) | ((f64::INFINITY.to_bits() as u128) << 64);
 
-    engine.xmm_write(Register::XMM1, test_data).unwrap();
+    engine.xmm_write(Register::XMM1, test_data);
 
     // VSQRTPD XMM0, XMM1
     let code = vec![
@@ -317,7 +313,7 @@ fn test_vsqrtpd_special_values() {
         .unwrap();
 
     // Check the result in XMM0
-    let result = engine.xmm_read(Register::XMM0).unwrap();
+    let result = engine.xmm_read(Register::XMM0);
 
     let result0 = f64::from_bits((result & 0xFFFFFFFFFFFFFFFF) as u64);
     let result1 = f64::from_bits((result >> 64) as u64);

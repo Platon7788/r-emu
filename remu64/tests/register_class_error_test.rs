@@ -1,10 +1,11 @@
-//! Asking a register accessor for the wrong register class is an error, not
-//! a panic.
+//! The `try_` register accessors report a wrong-class access instead of
+//! panicking.
 //!
-//! The register a caller (or a decoded instruction) names is data, so a
-//! mismatch has to be reportable. An unwinding panic here would tear down
-//! whatever is driving the emulator, which is why consumers previously had
-//! to wrap every run in `catch_unwind`.
+//! The plain accessors stay infallible: nearly every caller names the
+//! register in source and cannot get the class wrong. Where the register
+//! comes from a decoded operand it is data, so a mismatch has to be
+//! reportable — an unwinding panic there tears down whatever is driving the
+//! emulator, which is why consumers wrap runs in `catch_unwind`.
 
 use remu64::{EmulatorError, Engine, EngineMode, OwnedMemory, Register};
 
@@ -13,72 +14,56 @@ fn engine() -> Engine<OwnedMemory> {
 }
 
 #[test]
-fn reg_read_rejects_an_xmm_register() {
+fn try_reg_read_rejects_a_vector_register() {
     assert!(matches!(
-        engine().reg_read(Register::XMM0),
+        engine().try_reg_read(Register::XMM0),
+        Err(EmulatorError::InvalidRegister(_))
+    ));
+    assert!(matches!(
+        engine().try_reg_read(Register::YMM3),
         Err(EmulatorError::InvalidRegister(_))
     ));
 }
 
 #[test]
-fn reg_read_rejects_a_ymm_register() {
+fn try_reg_write_rejects_a_vector_register() {
     assert!(matches!(
-        engine().reg_read(Register::YMM3),
+        engine().try_reg_write(Register::XMM0, 1),
         Err(EmulatorError::InvalidRegister(_))
     ));
 }
 
 #[test]
-fn reg_write_rejects_an_xmm_register() {
+fn try_xmm_accessors_reject_another_register_file() {
     assert!(matches!(
-        engine().reg_write(Register::XMM0, 1),
+        engine().try_xmm_read(Register::RAX),
+        Err(EmulatorError::InvalidRegister(_))
+    ));
+    assert!(matches!(
+        engine().try_xmm_read(Register::YMM0),
+        Err(EmulatorError::InvalidRegister(_))
+    ));
+    assert!(matches!(
+        engine().try_xmm_write(Register::RAX, 1),
         Err(EmulatorError::InvalidRegister(_))
     ));
 }
 
 #[test]
-fn xmm_read_rejects_a_general_purpose_register() {
+fn try_ymm_accessors_reject_another_register_file() {
     assert!(matches!(
-        engine().xmm_read(Register::RAX),
+        engine().try_ymm_read(Register::XMM0),
         Err(EmulatorError::InvalidRegister(_))
     ));
-}
-
-#[test]
-fn xmm_read_rejects_a_ymm_register() {
     assert!(matches!(
-        engine().xmm_read(Register::YMM0),
-        Err(EmulatorError::InvalidRegister(_))
-    ));
-}
-
-#[test]
-fn xmm_write_rejects_a_general_purpose_register() {
-    assert!(matches!(
-        engine().xmm_write(Register::RAX, 1),
-        Err(EmulatorError::InvalidRegister(_))
-    ));
-}
-
-#[test]
-fn ymm_read_rejects_an_xmm_register() {
-    assert!(matches!(
-        engine().ymm_read(Register::XMM0),
-        Err(EmulatorError::InvalidRegister(_))
-    ));
-}
-
-#[test]
-fn ymm_write_rejects_an_xmm_register() {
-    assert!(matches!(
-        engine().ymm_write(Register::XMM0, [1, 2]),
+        engine().try_ymm_write(Register::XMM0, [1, 2]),
         Err(EmulatorError::InvalidRegister(_))
     ));
 }
 
 #[test]
 fn the_error_names_the_register_that_was_asked_for() {
-    let Err(err) = engine().reg_read(Register::XMM7) else {
+    let Err(err) = engine().try_reg_read(Register::XMM7) else {
         panic!("expected an error");
     };
     assert!(
@@ -88,17 +73,31 @@ fn the_error_names_the_register_that_was_asked_for() {
     );
 }
 
-/// The accessors still work for the class they are meant for — the error
-/// path must not have cost us the happy path.
 #[test]
-fn the_matching_register_class_still_reads_back() {
+fn the_try_accessors_agree_with_the_infallible_ones() {
     let mut engine = engine();
-    engine.reg_write(Register::RAX, 0x1234).unwrap();
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0x1234);
 
-    engine.xmm_write(Register::XMM1, 0xdead_beef).unwrap();
-    assert_eq!(engine.xmm_read(Register::XMM1).unwrap(), 0xdead_beef);
+    engine.try_reg_write(Register::RAX, 0x1234).unwrap();
+    assert_eq!(engine.reg_read(Register::RAX), 0x1234);
+    assert_eq!(engine.try_reg_read(Register::RAX).unwrap(), 0x1234);
 
-    engine.ymm_write(Register::YMM2, [1, 2]).unwrap();
-    assert_eq!(engine.ymm_read(Register::YMM2).unwrap(), [1, 2]);
+    engine.try_xmm_write(Register::XMM1, 0xdead_beef).unwrap();
+    assert_eq!(engine.xmm_read(Register::XMM1), 0xdead_beef);
+
+    engine.try_ymm_write(Register::YMM2, [1, 2]).unwrap();
+    assert_eq!(engine.ymm_read(Register::YMM2), [1, 2]);
+}
+
+/// The infallible accessors keep their documented panic — that contract is
+/// what lets the ~438 statically-named call sites stay free of `?`.
+#[test]
+#[should_panic(expected = "XMM0")]
+fn reg_read_still_panics_on_a_vector_register() {
+    engine().reg_read(Register::XMM0);
+}
+
+#[test]
+#[should_panic(expected = "RAX")]
+fn xmm_read_still_panics_on_a_general_purpose_register() {
+    engine().xmm_read(Register::RAX);
 }

@@ -12,13 +12,13 @@ use remu64::{Engine, EngineMode, Flags, Permission, Register, memory::MemoryTrai
 fn flags_after(code: &[u8], ecx: u64, edx: u64) -> (u64, u64, Flags) {
     let mut engine = Engine::new(EngineMode::Mode32);
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
-    engine.reg_write(Register::RCX, ecx).unwrap();
-    engine.reg_write(Register::RDX, edx).unwrap();
+    engine.reg_write(Register::RCX, ecx);
+    engine.reg_write(Register::RDX, edx);
     engine.memory.write(0x1000, code).unwrap();
     engine.emu_start(0x1000, 0, 0, 1).unwrap();
     (
-        engine.reg_read(Register::ECX).unwrap(),
-        engine.reg_read(Register::EDX).unwrap(),
+        engine.reg_read(Register::ECX),
+        engine.reg_read(Register::EDX),
         engine.flags_read(),
     )
 }
@@ -36,14 +36,7 @@ fn xadd_sets_addition_flags_not_subtraction_flags() {
     assert_eq!(xadd_edx, ECX, "original destination written to source");
 
     assert_eq!(xadd_ecx, add_ecx, "xadd and add must agree on the sum");
-    for flag in [
-        Flags::CF,
-        Flags::ZF,
-        Flags::SF,
-        Flags::OF,
-        Flags::AF,
-        Flags::PF,
-    ] {
+    for flag in [Flags::CF, Flags::ZF, Flags::SF, Flags::OF, Flags::AF, Flags::PF] {
         assert_eq!(
             xadd_flags.contains(flag),
             add_flags.contains(flag),
@@ -60,8 +53,8 @@ fn xadd_sets_addition_flags_not_subtraction_flags() {
 fn xadd_overflow_flag_drives_jge() {
     let mut engine = Engine::new(EngineMode::Mode32);
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
-    engine.reg_write(Register::RCX, 0x89ab_2714).unwrap();
-    engine.reg_write(Register::RDX, 0x91ab_1fb0).unwrap();
+    engine.reg_write(Register::RCX, 0x89ab_2714);
+    engine.reg_write(Register::RDX, 0x91ab_1fb0);
     // xadd ecx, edx ; jge +2 ; nop ; nop
     engine
         .memory
@@ -70,9 +63,5 @@ fn xadd_overflow_flag_drives_jge() {
     engine.emu_start(0x1000, 0, 0, 2).unwrap();
 
     // SF=0, OF=1 => SF != OF => jge not taken.
-    assert_eq!(
-        engine.reg_read(Register::RIP).unwrap(),
-        0x1005,
-        "jge must fall through"
-    );
+    assert_eq!(engine.reg_read(Register::RIP), 0x1005, "jge must fall through");
 }

@@ -10,8 +10,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Input: EAX = function number, ECX = sub-function (for some functions)
         // Output: EAX, EBX, ECX, EDX with CPU information
 
-        let function = self.engine.cpu.read_reg(Register::RAX)? as u32;
-        let sub_function = self.engine.cpu.read_reg(Register::RCX)? as u32;
+        let function = self.engine.cpu.read_reg(Register::RAX) as u32;
+        let sub_function = self.engine.cpu.read_reg(Register::RCX) as u32;
 
         let (eax, ebx, ecx, edx) = match function {
             // Basic CPUID Information
@@ -92,15 +92,15 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         // Write results to registers (preserving upper 32 bits)
-        let rax = (self.engine.cpu.read_reg(Register::RAX)? & 0xFFFFFFFF00000000) | eax as u64;
-        let rbx = (self.engine.cpu.read_reg(Register::RBX)? & 0xFFFFFFFF00000000) | ebx as u64;
-        let rcx = (self.engine.cpu.read_reg(Register::RCX)? & 0xFFFFFFFF00000000) | ecx as u64;
-        let rdx = (self.engine.cpu.read_reg(Register::RDX)? & 0xFFFFFFFF00000000) | edx as u64;
+        let rax = (self.engine.cpu.read_reg(Register::RAX) & 0xFFFFFFFF00000000) | eax as u64;
+        let rbx = (self.engine.cpu.read_reg(Register::RBX) & 0xFFFFFFFF00000000) | ebx as u64;
+        let rcx = (self.engine.cpu.read_reg(Register::RCX) & 0xFFFFFFFF00000000) | ecx as u64;
+        let rdx = (self.engine.cpu.read_reg(Register::RDX) & 0xFFFFFFFF00000000) | edx as u64;
 
-        self.engine.cpu.write_reg(Register::RAX, rax)?;
-        self.engine.cpu.write_reg(Register::RBX, rbx)?;
-        self.engine.cpu.write_reg(Register::RCX, rcx)?;
-        self.engine.cpu.write_reg(Register::RDX, rdx)?;
+        self.engine.cpu.write_reg(Register::RAX, rax);
+        self.engine.cpu.write_reg(Register::RBX, rbx);
+        self.engine.cpu.write_reg(Register::RCX, rcx);
+        self.engine.cpu.write_reg(Register::RDX, rdx);
 
         Ok(())
     }
@@ -124,11 +124,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let edx = (tsc >> 32) as u32 as u64;
 
         // Write to registers (preserving upper 32 bits)
-        let rax = (self.engine.cpu.read_reg(Register::RAX)? & 0xFFFFFFFF00000000) | eax;
-        let rdx = (self.engine.cpu.read_reg(Register::RDX)? & 0xFFFFFFFF00000000) | edx;
+        let rax = (self.engine.cpu.read_reg(Register::RAX) & 0xFFFFFFFF00000000) | eax;
+        let rdx = (self.engine.cpu.read_reg(Register::RDX) & 0xFFFFFFFF00000000) | edx;
 
-        self.engine.cpu.write_reg(Register::RAX, rax)?;
-        self.engine.cpu.write_reg(Register::RDX, rdx)?;
+        self.engine.cpu.write_reg(Register::RAX, rax);
+        self.engine.cpu.write_reg(Register::RDX, rdx);
 
         Ok(())
     }
@@ -141,8 +141,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.execute_rdtsc(_inst)?;
 
         // Additionally, set ECX to processor ID (we'll use 0 for simplicity)
-        let rcx = self.engine.cpu.read_reg(Register::RCX)? & 0xFFFFFFFF00000000;
-        self.engine.cpu.write_reg(Register::RCX, rcx)?;
+        let rcx = self.engine.cpu.read_reg(Register::RCX) & 0xFFFFFFFF00000000;
+        self.engine.cpu.write_reg(Register::RCX, rcx);
 
         Ok(())
     }
@@ -178,11 +178,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         // Save return address (next instruction) in RCX
         let return_addr = inst.next_ip();
-        self.engine.cpu.write_reg(Register::RCX, return_addr)?;
+        self.engine.cpu.write_reg(Register::RCX, return_addr);
 
         // Save RFLAGS in R11 (masked according to IA32_FMASK MSR, but we'll save all for simplicity)
         let rflags = self.engine.cpu.rflags.bits();
-        self.engine.cpu.write_reg(Register::R11, rflags)?;
+        self.engine.cpu.write_reg(Register::R11, rflags);
 
         // The syscall number is typically in RAX, parameters in RDI, RSI, RDX, R10, R8, R9
         // Call the interrupt hook with a special interrupt number for SYSCALL (e.g., 0x80 for Linux compatibility)
@@ -261,11 +261,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     addr = inst.memory_displacement64();
                     if inst.memory_base() != IcedRegister::None {
                         let base_reg = self.convert_register(inst.memory_base())?;
-                        addr = addr.wrapping_add(self.engine.cpu.read_reg(base_reg)?);
+                        addr = addr.wrapping_add(self.engine.cpu.try_read_reg(base_reg)?);
                     }
                     if inst.memory_index() != IcedRegister::None {
                         let index_reg = self.convert_register(inst.memory_index())?;
-                        let index_value = self.engine.cpu.read_reg(index_reg)?;
+                        let index_value = self.engine.cpu.try_read_reg(index_reg)?;
                         let scale = inst.memory_index_scale() as u64;
                         addr = addr.wrapping_add(index_value.wrapping_mul(scale));
                     }
@@ -419,10 +419,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // In emulation, we don't have a real shadow stack
                 // For compatibility, we'll return a reasonable dummy value
                 // Typically this would be close to but separate from the main stack
-                let rsp = self.engine.cpu.read_reg(Register::RSP)?;
+                let rsp = self.engine.cpu.read_reg(Register::RSP);
                 let shadow_stack_ptr = rsp.wrapping_add(0x10000); // Offset from main stack
 
-                self.engine.cpu.write_reg(dst_reg, shadow_stack_ptr)?;
+                self.engine.cpu.try_write_reg(dst_reg, shadow_stack_ptr)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(
@@ -496,7 +496,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                         7 => Register::XMM7,
                         _ => unreachable!(),
                     };
-                    self.engine.cpu.write_xmm(xmm_reg, xmm_value)?;
+                    self.engine.cpu.try_write_xmm(xmm_reg, xmm_value)?;
                 }
 
                 // Restore XMM8-XMM15 (288 bytes offset, 16 bytes each) - x86-64 only
@@ -514,7 +514,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                         7 => Register::XMM15,
                         _ => unreachable!(),
                     };
-                    self.engine.cpu.write_xmm(xmm_reg, xmm_value)?;
+                    self.engine.cpu.try_write_xmm(xmm_reg, xmm_value)?;
                 }
 
                 // Note: We skip restoring x87 FPU state (ST0-ST7) and MMX registers
@@ -555,23 +555,23 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     let dst_reg = self.convert_register(dst_iced_reg)?;
 
                     // Read from mask register (K0-K7)
-                    let mask_value = self.engine.cpu.read_reg(src_reg)?;
+                    let mask_value = self.engine.cpu.try_read_reg(src_reg)?;
 
                     // Write to general register (only lower 32 bits for KMOVD)
                     // Zero-extend to 64 bits for 64-bit registers
                     let value_32 = (mask_value & 0xFFFFFFFF) as u32;
-                    self.engine.cpu.write_reg(dst_reg, value_32 as u64)?;
+                    self.engine.cpu.try_write_reg(dst_reg, value_32 as u64)?;
                 } else if dst_iced_reg.is_k() {
                     // KMOVD k, r32 - Move from general register to mask register
                     let dst_reg = self.convert_register(dst_iced_reg)?;
                     let src_reg = self.convert_register(src_iced_reg)?;
 
                     // Read from general register (only lower 32 bits)
-                    let src_value = self.engine.cpu.read_reg(src_reg)?;
+                    let src_value = self.engine.cpu.try_read_reg(src_reg)?;
                     let value_32 = (src_value & 0xFFFFFFFF) as u32;
 
                     // Write to mask register
-                    self.engine.cpu.write_reg(dst_reg, value_32 as u64)?;
+                    self.engine.cpu.try_write_reg(dst_reg, value_32 as u64)?;
                 } else {
                     return Err(EmulatorError::UnsupportedInstruction(
                         "KMOVD requires one operand to be a mask register".to_string(),
@@ -594,7 +594,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let value = self.read_memory_32(addr)? as u64;
 
                 // Write to mask register
-                self.engine.cpu.write_reg(dst_reg, value)?;
+                self.engine.cpu.try_write_reg(dst_reg, value)?;
             }
             // KMOVD m32, k - Move from mask register to memory
             (OpKind::Memory, OpKind::Register) => {
@@ -609,7 +609,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let addr = self.calculate_memory_address(inst, 0)?;
 
                 // Read from mask register (only lower 32 bits)
-                let mask_value = self.engine.cpu.read_reg(src_reg)?;
+                let mask_value = self.engine.cpu.try_read_reg(src_reg)?;
                 let value_32 = (mask_value & 0xFFFFFFFF) as u32;
 
                 // Write to memory
@@ -635,8 +635,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let addr = self.calculate_memory_address(inst, 0)?;
 
                 // Read the request mask from EDX:EAX
-                let eax = self.engine.cpu.read_reg(Register::RAX)? as u32;
-                let edx = self.engine.cpu.read_reg(Register::RDX)? as u32;
+                let eax = self.engine.cpu.read_reg(Register::RAX) as u32;
+                let edx = self.engine.cpu.read_reg(Register::RDX) as u32;
                 let requested_features = ((edx as u64) << 32) | (eax as u64);
 
                 // XSAVE area layout:
@@ -719,7 +719,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     ];
 
                     for (i, &xmm_reg) in xmm_registers.iter().enumerate() {
-                        let xmm_value = self.engine.cpu.read_xmm(xmm_reg)?;
+                        let xmm_value = self.engine.cpu.try_read_xmm(xmm_reg)?;
                         let xmm_addr = addr + 160 + (i as u64 * 16);
                         self.write_memory_128(xmm_addr, xmm_value)?;
                     }
@@ -760,8 +760,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let addr = self.calculate_memory_address(inst, 0)?;
 
                 // Read the request mask from EDX:EAX
-                let eax = self.engine.cpu.read_reg(Register::RAX)? as u32;
-                let edx = self.engine.cpu.read_reg(Register::RDX)? as u32;
+                let eax = self.engine.cpu.read_reg(Register::RAX) as u32;
+                let edx = self.engine.cpu.read_reg(Register::RDX) as u32;
                 let requested_features = ((edx as u64) << 32) | (eax as u64);
 
                 // Read XSTATE_BV from header to see which components are actually present
@@ -799,7 +799,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     for (i, &xmm_reg) in xmm_registers.iter().enumerate() {
                         let xmm_addr = addr + 160 + (i as u64 * 16);
                         let xmm_value = self.read_memory_128(xmm_addr)?;
-                        self.engine.cpu.write_xmm(xmm_reg, xmm_value)?;
+                        self.engine.cpu.try_write_xmm(xmm_reg, xmm_value)?;
                     }
                 }
 

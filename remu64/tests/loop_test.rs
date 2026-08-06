@@ -35,8 +35,8 @@ fn test_loop_basic() {
         .unwrap();
 
     // After 5 iterations, RAX should be 5 and RCX should be 0
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 5);
-    assert_eq!(engine.reg_read(Register::RCX).unwrap(), 0);
+    assert_eq!(engine.reg_read(Register::RAX), 5);
+    assert_eq!(engine.reg_read(Register::RCX), 0);
 }
 
 #[test]
@@ -78,8 +78,8 @@ fn test_loope_condition_met() {
         .unwrap();
 
     // After the loop, check the results
-    let rax = engine.reg_read(Register::RAX).unwrap();
-    let rcx = engine.reg_read(Register::RCX).unwrap();
+    let rax = engine.reg_read(Register::RAX);
+    let rcx = engine.reg_read(Register::RCX);
 
     // Loop execution:
     // 1. RAX=0, RCX=3, ZF=1 (from XOR)
@@ -128,8 +128,8 @@ fn test_loopne_condition_met() {
         .unwrap();
 
     // Should stop when RAX == 3 (ZF=1), so RAX should be 3
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 3);
-    assert_eq!(engine.reg_read(Register::RCX).unwrap(), 2); // 5 - 3 = 2 iterations left
+    assert_eq!(engine.reg_read(Register::RAX), 3);
+    assert_eq!(engine.reg_read(Register::RCX), 2); // 5 - 3 = 2 iterations left
 }
 
 #[test]
@@ -167,8 +167,8 @@ fn test_loop_zero_count() {
         .unwrap();
 
     // RAX should be 11 (incremented once) and RCX should be 0
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 11);
-    assert_eq!(engine.reg_read(Register::RCX).unwrap(), 0);
+    assert_eq!(engine.reg_read(Register::RAX), 11);
+    assert_eq!(engine.reg_read(Register::RCX), 0);
 }
 
 #[test]
@@ -208,6 +208,6 @@ fn test_loope_early_exit() {
         .unwrap();
 
     // Should have done 2 iterations
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 2);
-    assert_eq!(engine.reg_read(Register::RCX).unwrap(), 0);
+    assert_eq!(engine.reg_read(Register::RAX), 2);
+    assert_eq!(engine.reg_read(Register::RCX), 0);
 }

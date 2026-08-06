@@ -22,13 +22,13 @@ fn test_pext_simple() {
         0xC4, 0xE2, 0xFA, 0xF5, 0xCB, // pext rcx, rax, rbx
     ];
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
+    engine.cpu.write_reg(Register::RIP, 0x1000);
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RCX).unwrap(), 0xD);
+    assert_eq!(engine.cpu.read_reg(Register::RCX), 0xD);
 }
 
 #[test]
@@ -47,13 +47,13 @@ fn test_pext_scattered_bits() {
         0xC4, 0xE2, 0xFA, 0xF5, 0xCB, // pext rcx, rax, rbx
     ];
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
+    engine.cpu.write_reg(Register::RIP, 0x1000);
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RCX).unwrap(), 0x7);
+    assert_eq!(engine.cpu.read_reg(Register::RCX), 0x7);
 }
 
 #[test]
@@ -72,13 +72,13 @@ fn test_pext_partial_extract() {
         0xC4, 0xE2, 0xFA, 0xF5, 0xCB, // pext rcx, rax, rbx
     ];
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
+    engine.cpu.write_reg(Register::RIP, 0x1000);
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RCX).unwrap(), 0xA);
+    assert_eq!(engine.cpu.read_reg(Register::RCX), 0xA);
 }
 
 #[test]
@@ -92,13 +92,13 @@ fn test_pext_zero_mask() {
         0xC4, 0xE2, 0xFA, 0xF5, 0xCB, // pext rcx, rax, rbx
     ];
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
+    engine.cpu.write_reg(Register::RIP, 0x1000);
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RCX).unwrap(), 0x0);
+    assert_eq!(engine.cpu.read_reg(Register::RCX), 0x0);
 }
 
 #[test]
@@ -112,13 +112,13 @@ fn test_pext_full_mask() {
         0xC4, 0xE2, 0xFA, 0xF5, 0xCB, // pext rcx, rax, rbx
     ];
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
+    engine.cpu.write_reg(Register::RIP, 0x1000);
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RCX).unwrap(), 0x12345678);
+    assert_eq!(engine.cpu.read_reg(Register::RCX), 0x12345678);
 }
 
 #[test]
@@ -138,17 +138,14 @@ fn test_pext_32bit() {
         0xC4, 0xE2, 0x7A, 0xF5, 0xCB, // pext ecx, eax, ebx (32-bit)
     ];
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
+    engine.cpu.write_reg(Register::RIP, 0x1000);
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
     // Result should extract and pack the nibbles: 0x5678
-    assert_eq!(
-        engine.cpu.read_reg(Register::RCX).unwrap() & 0xFFFFFFFF,
-        0x5678
-    );
+    assert_eq!(engine.cpu.read_reg(Register::RCX) & 0xFFFFFFFF, 0x5678);
 }
 
 #[test]
@@ -168,13 +165,13 @@ fn test_pext_memory_source() {
         0x00, 0x20, 0x00, 0x00, // [0x2000] address
     ];
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
+    engine.cpu.write_reg(Register::RIP, 0x1000);
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RCX).unwrap(), 0xFF);
+    assert_eq!(engine.cpu.read_reg(Register::RCX), 0xFF);
 }
 
 // TODO: Fix this test - PEXT result is incorrect (0x13 instead of 0x1234)
@@ -195,12 +192,12 @@ fn test_pext_pdep_inverse() {
         0xC4, 0xE2, 0xFA, 0xF5, 0xD3, // pext rdx, rcx, rbx
     ];
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
+    engine.cpu.write_reg(Register::RIP, 0x1000);
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
     // PEXT should extract back the original value
-    assert_eq!(engine.cpu.read_reg(Register::RDX).unwrap(), 0x1234);
+    assert_eq!(engine.cpu.read_reg(Register::RDX), 0x1234);
 }

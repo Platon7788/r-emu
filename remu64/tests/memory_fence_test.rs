@@ -34,7 +34,7 @@ fn test_mfence() {
     engine.memory.write(base, &code).unwrap();
 
     // Set RAX to point to data region
-    engine.reg_write(Register::RAX, data_addr).unwrap();
+    engine.reg_write(Register::RAX, data_addr);
 
     // Execute the code
     engine
@@ -47,10 +47,7 @@ fn test_mfence() {
     assert_eq!(u64::from_le_bytes(result), 2); // Final value should be 2
 
     // RIP should be at the end
-    assert_eq!(
-        engine.reg_read(Register::RIP).unwrap(),
-        base + code.len() as u64
-    );
+    assert_eq!(engine.reg_read(Register::RIP), base + code.len() as u64);
 }
 
 #[test]
@@ -86,7 +83,7 @@ fn test_sfence() {
     engine.memory.write(base, &code).unwrap();
 
     // Set RAX to point to data region
-    engine.reg_write(Register::RAX, data_addr).unwrap();
+    engine.reg_write(Register::RAX, data_addr);
 
     // Execute the code
     engine
@@ -99,10 +96,7 @@ fn test_sfence() {
     assert_eq!(u64::from_le_bytes(result), 0xbb); // Final value should be 0xbb
 
     // RIP should be at the end
-    assert_eq!(
-        engine.reg_read(Register::RIP).unwrap(),
-        base + code.len() as u64
-    );
+    assert_eq!(engine.reg_read(Register::RIP), base + code.len() as u64);
 }
 
 #[test]
@@ -145,7 +139,7 @@ fn test_lfence() {
         .unwrap();
 
     // Set RAX to point to data region
-    engine.reg_write(Register::RAX, data_addr).unwrap();
+    engine.reg_write(Register::RAX, data_addr);
 
     // Execute the code
     engine
@@ -153,14 +147,11 @@ fn test_lfence() {
         .unwrap();
 
     // Check that loads completed correctly
-    assert_eq!(engine.reg_read(Register::RBX).unwrap(), test_value);
-    assert_eq!(engine.reg_read(Register::RCX).unwrap(), test_value);
+    assert_eq!(engine.reg_read(Register::RBX), test_value);
+    assert_eq!(engine.reg_read(Register::RCX), test_value);
 
     // RIP should be at the end
-    assert_eq!(
-        engine.reg_read(Register::RIP).unwrap(),
-        base + code.len() as u64
-    );
+    assert_eq!(engine.reg_read(Register::RIP), base + code.len() as u64);
 }
 
 #[test]
@@ -199,7 +190,7 @@ fn test_multiple_fences() {
     engine.memory.write(base, &code).unwrap();
 
     // Set RAX to point to data region
-    engine.reg_write(Register::RAX, data_addr).unwrap();
+    engine.reg_write(Register::RAX, data_addr);
 
     // Execute the code - should not crash or error
     engine
@@ -210,14 +201,11 @@ fn test_multiple_fences() {
     let mut result = [0u8; 8];
     engine.memory.read(data_addr, &mut result).unwrap();
     assert_eq!(u64::from_le_bytes(result), 2); // Final store value
-    assert_eq!(engine.reg_read(Register::RBX).unwrap(), 2); // Loaded after second store
-    assert_eq!(engine.reg_read(Register::RCX).unwrap(), 2); // Also loaded after second store
+    assert_eq!(engine.reg_read(Register::RBX), 2); // Loaded after second store
+    assert_eq!(engine.reg_read(Register::RCX), 2); // Also loaded after second store
 
     // RIP should be at the end
-    assert_eq!(
-        engine.reg_read(Register::RIP).unwrap(),
-        base + code.len() as u64
-    );
+    assert_eq!(engine.reg_read(Register::RIP), base + code.len() as u64);
 }
 
 #[test]
@@ -254,10 +242,10 @@ fn test_fence_with_sse() {
 
     // Set test value in XMM0
     let test_xmm_value = 0x123456789abcdef0fedcba9876543210u128;
-    engine.xmm_write(Register::XMM0, test_xmm_value).unwrap();
+    engine.xmm_write(Register::XMM0, test_xmm_value);
 
     // Set RAX to point to data region
-    engine.reg_write(Register::RAX, data_addr).unwrap();
+    engine.reg_write(Register::RAX, data_addr);
 
     // Execute the code
     engine
@@ -265,7 +253,7 @@ fn test_fence_with_sse() {
         .unwrap();
 
     // Check that SSE operations completed correctly
-    assert_eq!(engine.xmm_read(Register::XMM1).unwrap(), test_xmm_value);
+    assert_eq!(engine.xmm_read(Register::XMM1), test_xmm_value);
 
     // Verify memory contains the SSE data
     let mut result = [0u8; 16];
@@ -273,8 +261,5 @@ fn test_fence_with_sse() {
     assert_eq!(u128::from_le_bytes(result), test_xmm_value);
 
     // RIP should be at the end
-    assert_eq!(
-        engine.reg_read(Register::RIP).unwrap(),
-        base + code.len() as u64
-    );
+    assert_eq!(engine.reg_read(Register::RIP), base + code.len() as u64);
 }

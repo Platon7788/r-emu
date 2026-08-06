@@ -24,12 +24,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if is_256bit {
             // 256-bit YMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_ymm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_ymm(src2_reg)?
+                    self.engine.cpu.try_read_ymm(src2_reg)?
                 }
                 OpKind::Memory => self.read_ymm_memory(inst, 2)?,
                 _ => {
@@ -66,16 +66,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_ymm(dst_reg, result)?;
+            self.engine.cpu.try_write_ymm(dst_reg, result)?;
         } else {
             // 128-bit XMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_xmm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_xmm(src2_reg)?
+                    self.engine.cpu.try_read_xmm(src2_reg)?
                 }
                 OpKind::Memory => {
                     let addr = self.calculate_memory_address(inst, 2)?;
@@ -108,7 +108,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 | ((float_results[3] as u128) << 96);
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_xmm(dst_reg, result)?;
+            self.engine.cpu.try_write_xmm(dst_reg, result)?;
         }
 
         Ok(())
@@ -131,12 +131,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if is_256bit {
             // 256-bit YMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_ymm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_ymm(src2_reg)?
+                    self.engine.cpu.try_read_ymm(src2_reg)?
                 }
                 OpKind::Memory => self.read_ymm_memory(inst, 2)?,
                 _ => {
@@ -173,16 +173,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_ymm(dst_reg, result)?;
+            self.engine.cpu.try_write_ymm(dst_reg, result)?;
         } else {
             // 128-bit XMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_xmm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_xmm(src2_reg)?
+                    self.engine.cpu.try_read_xmm(src2_reg)?
                 }
                 OpKind::Memory => {
                     let addr = self.calculate_memory_address(inst, 2)?;
@@ -215,7 +215,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 | ((float_results[3] as u128) << 96);
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_xmm(dst_reg, result)?;
+            self.engine.cpu.try_write_xmm(dst_reg, result)?;
         }
 
         Ok(())
@@ -238,12 +238,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if is_256bit {
             // 256-bit YMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_ymm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_ymm(src2_reg)?
+                    self.engine.cpu.try_read_ymm(src2_reg)?
                 }
                 OpKind::Memory => self.read_ymm_memory(inst, 2)?,
                 _ => {
@@ -280,16 +280,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_ymm(dst_reg, result)?;
+            self.engine.cpu.try_write_ymm(dst_reg, result)?;
         } else {
             // 128-bit XMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_xmm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_xmm(src2_reg)?
+                    self.engine.cpu.try_read_xmm(src2_reg)?
                 }
                 OpKind::Memory => {
                     let addr = self.calculate_memory_address(inst, 2)?;
@@ -322,7 +322,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 | ((float_results[3] as u128) << 96);
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_xmm(dst_reg, result)?;
+            self.engine.cpu.try_write_xmm(dst_reg, result)?;
         }
 
         Ok(())
@@ -345,12 +345,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if is_256bit {
             // 256-bit YMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_ymm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_ymm(src2_reg)?
+                    self.engine.cpu.try_read_ymm(src2_reg)?
                 }
                 OpKind::Memory => self.read_ymm_memory(inst, 2)?,
                 _ => {
@@ -387,16 +387,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_ymm(dst_reg, result)?;
+            self.engine.cpu.try_write_ymm(dst_reg, result)?;
         } else {
             // 128-bit XMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_xmm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_xmm(src2_reg)?
+                    self.engine.cpu.try_read_xmm(src2_reg)?
                 }
                 OpKind::Memory => {
                     let addr = self.calculate_memory_address(inst, 2)?;
@@ -429,7 +429,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 | ((float_results[3] as u128) << 96);
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_xmm(dst_reg, result)?;
+            self.engine.cpu.try_write_xmm(dst_reg, result)?;
         }
 
         Ok(())
@@ -452,12 +452,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if is_256bit {
             // 256-bit YMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_ymm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_ymm(src2_reg)?
+                    self.engine.cpu.try_read_ymm(src2_reg)?
                 }
                 OpKind::Memory => self.read_ymm_memory(inst, 2)?,
                 _ => {
@@ -491,16 +491,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_ymm(dst_reg, result)?;
+            self.engine.cpu.try_write_ymm(dst_reg, result)?;
         } else {
             // 128-bit XMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_xmm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_xmm(src2_reg)?
+                    self.engine.cpu.try_read_xmm(src2_reg)?
                 }
                 OpKind::Memory => {
                     let addr = self.calculate_memory_address(inst, 2)?;
@@ -530,7 +530,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let result = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_xmm(dst_reg, result)?;
+            self.engine.cpu.try_write_xmm(dst_reg, result)?;
         }
 
         Ok(())
@@ -553,12 +553,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if is_256bit {
             // 256-bit YMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_ymm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_ymm(src2_reg)?
+                    self.engine.cpu.try_read_ymm(src2_reg)?
                 }
                 OpKind::Memory => self.read_ymm_memory(inst, 2)?,
                 _ => {
@@ -592,16 +592,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_ymm(dst_reg, result)?;
+            self.engine.cpu.try_write_ymm(dst_reg, result)?;
         } else {
             // 128-bit XMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_xmm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_xmm(src2_reg)?
+                    self.engine.cpu.try_read_xmm(src2_reg)?
                 }
                 OpKind::Memory => {
                     let addr = self.calculate_memory_address(inst, 2)?;
@@ -631,7 +631,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let result = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_xmm(dst_reg, result)?;
+            self.engine.cpu.try_write_xmm(dst_reg, result)?;
         }
 
         Ok(())
@@ -654,12 +654,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if is_256bit {
             // 256-bit YMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_ymm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_ymm(src2_reg)?
+                    self.engine.cpu.try_read_ymm(src2_reg)?
                 }
                 OpKind::Memory => self.read_ymm_memory(inst, 2)?,
                 _ => {
@@ -692,16 +692,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_ymm(dst_reg, result)?;
+            self.engine.cpu.try_write_ymm(dst_reg, result)?;
         } else {
             // 128-bit XMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_xmm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_xmm(src2_reg)?
+                    self.engine.cpu.try_read_xmm(src2_reg)?
                 }
                 OpKind::Memory => {
                     let addr = self.calculate_memory_address(inst, 2)?;
@@ -731,7 +731,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let result = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_xmm(dst_reg, result)?;
+            self.engine.cpu.try_write_xmm(dst_reg, result)?;
         }
 
         Ok(())
@@ -754,12 +754,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if is_256bit {
             // 256-bit YMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_ymm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_ymm(src2_reg)?
+                    self.engine.cpu.try_read_ymm(src2_reg)?
                 }
                 OpKind::Memory => self.read_ymm_memory(inst, 2)?,
                 _ => {
@@ -792,16 +792,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_ymm(dst_reg, result)?;
+            self.engine.cpu.try_write_ymm(dst_reg, result)?;
         } else {
             // 128-bit XMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_xmm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_xmm(src2_reg)?
+                    self.engine.cpu.try_read_xmm(src2_reg)?
                 }
                 OpKind::Memory => {
                     let addr = self.calculate_memory_address(inst, 2)?;
@@ -831,7 +831,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let result = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_xmm(dst_reg, result)?;
+            self.engine.cpu.try_write_xmm(dst_reg, result)?;
         }
 
         Ok(())
@@ -856,7 +856,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let src_data = match inst.op_kind(1) {
                 OpKind::Register => {
                     let src_reg = self.convert_register(inst.op_register(1))?;
-                    self.engine.cpu.read_ymm(src_reg)?
+                    self.engine.cpu.try_read_ymm(src_reg)?
                 }
                 OpKind::Memory => self.read_ymm_memory(inst, 1)?,
                 _ => {
@@ -890,13 +890,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_ymm(dst_reg, result)?;
+            self.engine.cpu.try_write_ymm(dst_reg, result)?;
         } else {
             // 128-bit XMM operation
             let src_data = match inst.op_kind(1) {
                 OpKind::Register => {
                     let src_reg = self.convert_register(inst.op_register(1))?;
-                    self.engine.cpu.read_xmm(src_reg)?
+                    self.engine.cpu.try_read_xmm(src_reg)?
                 }
                 OpKind::Memory => {
                     let addr = self.calculate_memory_address(inst, 1)?;
@@ -927,7 +927,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 | ((float_results[3] as u128) << 96);
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_xmm(dst_reg, result)?;
+            self.engine.cpu.try_write_xmm(dst_reg, result)?;
         }
 
         Ok(())
@@ -952,7 +952,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let src_data = match inst.op_kind(1) {
                 OpKind::Register => {
                     let src_reg = self.convert_register(inst.op_register(1))?;
-                    self.engine.cpu.read_ymm(src_reg)?
+                    self.engine.cpu.try_read_ymm(src_reg)?
                 }
                 OpKind::Memory => self.read_ymm_memory(inst, 1)?,
                 _ => {
@@ -983,13 +983,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_ymm(dst_reg, result)?;
+            self.engine.cpu.try_write_ymm(dst_reg, result)?;
         } else {
             // 128-bit XMM operation
             let src_data = match inst.op_kind(1) {
                 OpKind::Register => {
                     let src_reg = self.convert_register(inst.op_register(1))?;
-                    self.engine.cpu.read_xmm(src_reg)?
+                    self.engine.cpu.try_read_xmm(src_reg)?
                 }
                 OpKind::Memory => {
                     let addr = self.calculate_memory_address(inst, 1)?;
@@ -1017,7 +1017,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let result = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_xmm(dst_reg, result)?;
+            self.engine.cpu.try_write_xmm(dst_reg, result)?;
         }
 
         Ok(())
@@ -1039,12 +1039,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if is_256bit {
             // 256-bit YMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_ymm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_ymm(src2_reg)?
+                    self.engine.cpu.try_read_ymm(src2_reg)?
                 }
                 OpKind::Memory => self.read_ymm_memory(inst, 2)?,
                 _ => {
@@ -1083,16 +1083,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_ymm(dst_reg, result)?;
+            self.engine.cpu.try_write_ymm(dst_reg, result)?;
         } else {
             // 128-bit XMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_xmm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_xmm(src2_reg)?
+                    self.engine.cpu.try_read_xmm(src2_reg)?
                 }
                 OpKind::Memory => {
                     let addr = self.calculate_memory_address(inst, 2)?;
@@ -1128,7 +1128,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 | ((float_results[3] as u128) << 96);
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_xmm(dst_reg, result)?;
+            self.engine.cpu.try_write_xmm(dst_reg, result)?;
         }
 
         Ok(())
@@ -1150,12 +1150,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if is_256bit {
             // 256-bit YMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_ymm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_ymm(src2_reg)?
+                    self.engine.cpu.try_read_ymm(src2_reg)?
                 }
                 OpKind::Memory => self.read_ymm_memory(inst, 2)?,
                 _ => {
@@ -1189,16 +1189,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_ymm(dst_reg, result)?;
+            self.engine.cpu.try_write_ymm(dst_reg, result)?;
         } else {
             // 128-bit XMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_xmm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_xmm(src2_reg)?
+                    self.engine.cpu.try_read_xmm(src2_reg)?
                 }
                 OpKind::Memory => {
                     let addr = self.calculate_memory_address(inst, 2)?;
@@ -1231,7 +1231,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let result = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_xmm(dst_reg, result)?;
+            self.engine.cpu.try_write_xmm(dst_reg, result)?;
         }
 
         Ok(())
@@ -1253,12 +1253,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if is_256bit {
             // 256-bit YMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_ymm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_ymm(src2_reg)?
+                    self.engine.cpu.try_read_ymm(src2_reg)?
                 }
                 OpKind::Memory => self.read_ymm_memory(inst, 2)?,
                 _ => {
@@ -1297,16 +1297,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_ymm(dst_reg, result)?;
+            self.engine.cpu.try_write_ymm(dst_reg, result)?;
         } else {
             // 128-bit XMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_xmm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_xmm(src2_reg)?
+                    self.engine.cpu.try_read_xmm(src2_reg)?
                 }
                 OpKind::Memory => {
                     let addr = self.calculate_memory_address(inst, 2)?;
@@ -1342,7 +1342,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 | ((float_results[3] as u128) << 96);
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_xmm(dst_reg, result)?;
+            self.engine.cpu.try_write_xmm(dst_reg, result)?;
         }
 
         Ok(())
@@ -1364,12 +1364,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if is_256bit {
             // 256-bit YMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_ymm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_ymm(src2_reg)?
+                    self.engine.cpu.try_read_ymm(src2_reg)?
                 }
                 OpKind::Memory => self.read_ymm_memory(inst, 2)?,
                 _ => {
@@ -1403,16 +1403,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_ymm(dst_reg, result)?;
+            self.engine.cpu.try_write_ymm(dst_reg, result)?;
         } else {
             // 128-bit XMM operation
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_xmm(src1_reg)?;
+            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_xmm(src2_reg)?
+                    self.engine.cpu.try_read_xmm(src2_reg)?
                 }
                 OpKind::Memory => {
                     let addr = self.calculate_memory_address(inst, 2)?;
@@ -1445,7 +1445,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let result = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_xmm(dst_reg, result)?;
+            self.engine.cpu.try_write_xmm(dst_reg, result)?;
         }
 
         Ok(())

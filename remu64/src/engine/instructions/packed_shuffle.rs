@@ -22,8 +22,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     ));
                 }
 
-                let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
-                let src_value = self.engine.cpu.read_xmm(src_reg)?;
+                let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+                let src_value = self.engine.cpu.try_read_xmm(src_reg)?;
 
                 // Extract low 4 words (16 bits each) from destination and source
                 let dst_words = [
@@ -50,7 +50,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     | ((dst_words[3] as u128) << 96)
                     | ((src_words[3] as u128) << 112);
 
-                self.engine.cpu.write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory) => {
@@ -62,7 +62,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     ));
                 }
 
-                let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+                let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
                 let addr = self.calculate_memory_address(inst, 1)?;
                 let src_value = self.read_memory_128(addr)?;
 
@@ -91,7 +91,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     | ((dst_words[3] as u128) << 96)
                     | ((src_words[3] as u128) << 112);
 
-                self.engine.cpu.write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -127,7 +127,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     ));
                 }
 
-                let src_value = self.engine.cpu.read_xmm(src_reg)?;
+                let src_value = self.engine.cpu.try_read_xmm(src_reg)?;
 
                 // Extract 4 doublewords (32 bits each) from source
                 let src_dwords = [
@@ -149,7 +149,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     | ((src_dwords[sel2] as u128) << 64)
                     | ((src_dwords[sel3] as u128) << 96);
 
-                self.engine.cpu.write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory, OpKind::Immediate8) => {
@@ -185,7 +185,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     | ((src_dwords[sel2] as u128) << 64)
                     | ((src_dwords[sel3] as u128) << 96);
 
-                self.engine.cpu.write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -222,7 +222,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     ));
                 }
 
-                let src_value = self.engine.cpu.read_xmm(src_reg)?;
+                let src_value = self.engine.cpu.try_read_xmm(src_reg)?;
 
                 // Extract 4 words (16 bits each) from low 64 bits of source
                 let src_words = [
@@ -250,7 +250,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // Combine low and high parts
                 let result = low_result | high_64;
 
-                self.engine.cpu.write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory, OpKind::Immediate8) => {
@@ -292,7 +292,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // Combine low and high parts
                 let result = low_result | high_64;
 
-                self.engine.cpu.write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -329,7 +329,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     ));
                 }
 
-                let src_value = self.engine.cpu.read_xmm(src_reg)?;
+                let src_value = self.engine.cpu.try_read_xmm(src_reg)?;
 
                 // Extract 4 words (16 bits each) from high 64 bits of source
                 // These are words 4-7 of the 128-bit value
@@ -359,7 +359,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // Combine low and high parts
                 let result = low_64 | high_result;
 
-                self.engine.cpu.write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory, OpKind::Immediate8) => {
@@ -402,7 +402,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // Combine low and high parts
                 let result = low_64 | high_result;
 
-                self.engine.cpu.write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -438,7 +438,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     ));
                 }
 
-                let src_value = self.engine.cpu.read_xmm(src_reg)?;
+                let src_value = self.engine.cpu.try_read_xmm(src_reg)?;
 
                 // Extract word index (only low 3 bits are used for 8 words)
                 let word_index = (imm8 & 0x07) as u32;
@@ -448,7 +448,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let extracted_word = ((src_value >> shift_amount) & 0xFFFF) as u64;
 
                 // Zero-extend to destination size and write to general-purpose register
-                self.engine.cpu.write_reg(dst_reg, extracted_word)?;
+                self.engine.cpu.try_write_reg(dst_reg, extracted_word)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -485,10 +485,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 }
 
                 // Read source value from general-purpose register
-                let src_value = self.engine.cpu.read_reg(src_reg)? & 0xFFFF; // Only low 16 bits
+                let src_value = self.engine.cpu.try_read_reg(src_reg)? & 0xFFFF; // Only low 16 bits
 
                 // Read current XMM value
-                let mut xmm_value = self.engine.cpu.read_xmm(dst_reg)?;
+                let mut xmm_value = self.engine.cpu.try_read_xmm(dst_reg)?;
 
                 // Extract word index (only low 3 bits are used for 8 words)
                 let word_index = (imm8 & 0x07) as u32;
@@ -500,7 +500,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // Clear the target word and insert the new word
                 xmm_value = (xmm_value & mask) | ((src_value as u128) << shift_amount);
 
-                self.engine.cpu.write_xmm(dst_reg, xmm_value)?;
+                self.engine.cpu.try_write_xmm(dst_reg, xmm_value)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory, OpKind::Immediate8) => {
@@ -519,7 +519,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let src_value = self.engine.memory.read_u16(addr)? as u128;
 
                 // Read current XMM value
-                let mut xmm_value = self.engine.cpu.read_xmm(dst_reg)?;
+                let mut xmm_value = self.engine.cpu.try_read_xmm(dst_reg)?;
 
                 // Extract word index (only low 3 bits are used for 8 words)
                 let word_index = (imm8 & 0x07) as u32;
@@ -531,7 +531,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // Clear the target word and insert the new word
                 xmm_value = (xmm_value & mask) | (src_value << shift_amount);
 
-                self.engine.cpu.write_xmm(dst_reg, xmm_value)?;
+                self.engine.cpu.try_write_xmm(dst_reg, xmm_value)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -549,7 +549,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)?
+                self.engine.cpu.try_read_xmm(src_reg)?
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -562,7 +562,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let mut result = 0u128;
 
         // Interleave the low 8 bytes from dst and src
@@ -575,7 +575,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             result |= (src_byte as u128) << (i * 16 + 8);
         }
 
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -585,7 +585,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)?
+                self.engine.cpu.try_read_xmm(src_reg)?
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -598,7 +598,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let mut result = 0u128;
 
         // Interleave the high 8 bytes from dst and src
@@ -611,7 +611,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             result |= (src_byte as u128) << (i * 16 + 8);
         }
 
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -621,7 +621,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)?
+                self.engine.cpu.try_read_xmm(src_reg)?
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -634,7 +634,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let mut result = 0u128;
 
         // Interleave the high 4 words from dst and src
@@ -647,7 +647,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             result |= (src_word as u128) << (i * 32 + 16);
         }
 
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -657,7 +657,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)?
+                self.engine.cpu.try_read_xmm(src_reg)?
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -670,7 +670,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let mut result = 0u128;
 
         // Interleave the low 2 doublewords from dst and src
@@ -684,7 +684,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         result |= (dst_dw1 as u128) << 64;
         result |= (src_dw1 as u128) << 96;
 
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -694,7 +694,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)?
+                self.engine.cpu.try_read_xmm(src_reg)?
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -707,7 +707,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let mut result = 0u128;
 
         // Interleave the high 2 doublewords from dst and src
@@ -721,7 +721,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         result |= (dst_dw3 as u128) << 64;
         result |= (src_dw3 as u128) << 96;
 
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -731,7 +731,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)?
+                self.engine.cpu.try_read_xmm(src_reg)?
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -744,12 +744,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
 
         // Result contains low quadword from dst and low quadword from src
         let result = (dst_value & 0xFFFFFFFFFFFFFFFF) | ((src_value & 0xFFFFFFFFFFFFFFFF) << 64);
 
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -759,7 +759,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)?
+                self.engine.cpu.try_read_xmm(src_reg)?
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -772,12 +772,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
 
         // Result contains high quadword from dst and high quadword from src
         let result = (dst_value >> 64) | ((src_value >> 64) << 64);
 
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 }

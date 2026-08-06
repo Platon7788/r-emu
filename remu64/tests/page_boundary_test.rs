@@ -34,9 +34,9 @@ fn test_instruction_near_page_end() {
         .unwrap();
 
     // Verify the instruction executed correctly
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0x1234567890abcdef);
+    assert_eq!(engine.reg_read(Register::RAX), 0x1234567890abcdef);
     assert_eq!(
-        engine.reg_read(Register::RIP).unwrap(),
+        engine.reg_read(Register::RIP),
         instruction_addr + instruction.len() as u64
     );
 }
@@ -81,9 +81,9 @@ fn test_instruction_crossing_page_boundary() {
         .unwrap();
 
     // Verify the instruction executed correctly
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0x1234567890abcdef);
+    assert_eq!(engine.reg_read(Register::RAX), 0x1234567890abcdef);
     assert_eq!(
-        engine.reg_read(Register::RIP).unwrap(),
+        engine.reg_read(Register::RIP),
         instruction_addr + instruction.len() as u64
     );
 }
@@ -110,7 +110,7 @@ fn test_instruction_at_end_of_mapped_memory() {
         .unwrap();
 
     // Set initial RAX value
-    engine.reg_write(Register::RAX, 0x100).unwrap();
+    engine.reg_write(Register::RAX, 0x100);
 
     // Execute the instruction at the end of mapped memory
     engine
@@ -123,9 +123,9 @@ fn test_instruction_at_end_of_mapped_memory() {
         .unwrap();
 
     // Verify the instruction executed correctly
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0x101);
+    assert_eq!(engine.reg_read(Register::RAX), 0x101);
     assert_eq!(
-        engine.reg_read(Register::RIP).unwrap(),
+        engine.reg_read(Register::RIP),
         instruction_addr + instruction.len() as u64
     );
 }
@@ -166,8 +166,8 @@ fn test_jump_near_page_boundary() {
     engine.memory.write_code(target_addr, &target_code).unwrap();
 
     // Set initial register values
-    engine.reg_write(Register::RAX, 0).unwrap();
-    engine.reg_write(Register::RBX, 0).unwrap();
+    engine.reg_write(Register::RAX, 0);
+    engine.reg_write(Register::RBX, 0);
 
     // Execute starting from the jump instruction
     engine
@@ -175,8 +175,8 @@ fn test_jump_near_page_boundary() {
         .unwrap();
 
     // Verify both instructions executed
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 1); // inc rax executed
-    assert_eq!(engine.reg_read(Register::RBX).unwrap(), 1); // inc rbx executed after jump
+    assert_eq!(engine.reg_read(Register::RAX), 1); // inc rax executed
+    assert_eq!(engine.reg_read(Register::RBX), 1); // inc rbx executed after jump
 }
 
 #[test]
@@ -206,7 +206,7 @@ fn test_memory_access_near_page_boundary() {
 
     // Set RAX to point near end of data page (but still within bounds)
     let data_addr = data_base + DEFAULT_PAGE_SIZE - 8; // 8 bytes from end for qword access
-    engine.reg_write(Register::RAX, data_addr).unwrap();
+    engine.reg_write(Register::RAX, data_addr);
 
     // Execute the memory access instructions
     engine
@@ -214,7 +214,7 @@ fn test_memory_access_near_page_boundary() {
         .unwrap();
 
     // Verify memory was written and read correctly
-    assert_eq!(engine.reg_read(Register::RBX).unwrap(), 0x42);
+    assert_eq!(engine.reg_read(Register::RBX), 0x42);
 
     // Verify memory contains the expected value
     let mut buf = [0u8; 8];
@@ -262,10 +262,10 @@ fn test_instruction_sequence_across_pages() {
         .unwrap();
 
     // Verify all increment instructions executed
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 1);
-    assert_eq!(engine.reg_read(Register::RBX).unwrap(), 1);
-    assert_eq!(engine.reg_read(Register::RCX).unwrap(), 1);
-    assert_eq!(engine.reg_read(Register::RDX).unwrap(), 1);
-    assert_eq!(engine.reg_read(Register::RSI).unwrap(), 1);
-    assert_eq!(engine.reg_read(Register::RDI).unwrap(), 1);
+    assert_eq!(engine.reg_read(Register::RAX), 1);
+    assert_eq!(engine.reg_read(Register::RBX), 1);
+    assert_eq!(engine.reg_read(Register::RCX), 1);
+    assert_eq!(engine.reg_read(Register::RDX), 1);
+    assert_eq!(engine.reg_read(Register::RSI), 1);
+    assert_eq!(engine.reg_read(Register::RDI), 1);
 }

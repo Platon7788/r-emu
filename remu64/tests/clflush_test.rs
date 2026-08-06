@@ -55,7 +55,7 @@ fn test_clflush_register_indirect() {
     engine.memory.write(0x2800, &data.to_le_bytes()).unwrap();
 
     // Set up registers
-    engine.reg_write(Register::RAX, 0x2800).unwrap(); // Point to data
+    engine.reg_write(Register::RAX, 0x2800); // Point to data
 
     // Test CLFLUSH with register indirect: clflush [rax]
     let code = vec![
@@ -92,7 +92,7 @@ fn test_clflush_base_plus_displacement() {
     engine.memory.write(0x2010, &data.to_le_bytes()).unwrap();
 
     // Set up registers
-    engine.reg_write(Register::RBX, 0x2000).unwrap(); // Base address
+    engine.reg_write(Register::RBX, 0x2000); // Base address
 
     // Test CLFLUSH with base+displacement: clflush [rbx+0x10]
     let code = vec![
@@ -129,8 +129,8 @@ fn test_clflush_with_scale() {
     engine.memory.write(0x2020, &data.to_le_bytes()).unwrap();
 
     // Set up registers
-    engine.reg_write(Register::RBX, 0x2000).unwrap(); // Base
-    engine.reg_write(Register::RSI, 4).unwrap(); // Index (4 * 8 = 0x20)
+    engine.reg_write(Register::RBX, 0x2000); // Base
+    engine.reg_write(Register::RSI, 4); // Index (4 * 8 = 0x20)
 
     // Test CLFLUSH with SIB byte: clflush [rbx+rsi*8]
     let code = vec![
@@ -166,7 +166,7 @@ fn test_clflushopt() {
     let data: u64 = 0x1111222233334444;
     engine.memory.write(0x2500, &data.to_le_bytes()).unwrap();
 
-    engine.reg_write(Register::RAX, 0x2500).unwrap();
+    engine.reg_write(Register::RAX, 0x2500);
 
     // Test CLFLUSHOPT (prefix 66 0F AE /7)
     let code = vec![

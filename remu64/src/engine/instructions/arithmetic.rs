@@ -96,7 +96,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     }
                 };
 
-                let multiplicand = sign_extend(self.engine.cpu.read_reg(ax_reg)? & mask);
+                let multiplicand = sign_extend(self.engine.cpu.try_read_reg(ax_reg)? & mask);
                 let mult = sign_extend(multiplier & mask);
                 let result = multiplicand * mult;
 
@@ -104,12 +104,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     // 8-bit: result goes in AX
                     self.engine
                         .cpu
-                        .write_reg(Register::AX, result as u64 & 0xFFFF)?;
+                        .write_reg(Register::AX, result as u64 & 0xFFFF);
                 } else {
-                    self.engine.cpu.write_reg(ax_reg, (result as u64) & mask)?;
                     self.engine
                         .cpu
-                        .write_reg(dx_reg, ((result >> shift) as u64) & mask)?;
+                        .try_write_reg(ax_reg, (result as u64) & mask)?;
+                    self.engine
+                        .cpu
+                        .try_write_reg(dx_reg, ((result >> shift) as u64) & mask)?;
                 }
 
                 // Set CF and OF if result doesn't fit in lower half (signed)
@@ -216,18 +218,20 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let multiplicand = self.engine.cpu.read_reg(ax_reg)? & mask;
+        let multiplicand = self.engine.cpu.try_read_reg(ax_reg)? & mask;
         let mult = multiplier & mask;
         let result = (multiplicand as u128) * (mult as u128);
 
         if operand_size == 1 {
             // 8-bit: result goes in AX
-            self.engine.cpu.write_reg(Register::AX, result as u64)?;
+            self.engine.cpu.write_reg(Register::AX, result as u64);
         } else {
-            self.engine.cpu.write_reg(ax_reg, (result as u64) & mask)?;
             self.engine
                 .cpu
-                .write_reg(dx_reg, ((result >> shift) as u64) & mask)?;
+                .try_write_reg(ax_reg, (result as u64) & mask)?;
+            self.engine
+                .cpu
+                .try_write_reg(dx_reg, ((result >> shift) as u64) & mask)?;
         }
 
         let overflow = (result >> shift) != 0;
@@ -252,12 +256,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let (dividend, quotient_max, ax_reg, dx_reg, mask) = match operand_size {
             1 => {
-                let ax = self.engine.cpu.read_reg(Register::AX)?;
+                let ax = self.engine.cpu.read_reg(Register::AX);
                 (ax as u128, 0xFF_u128, Register::AL, Register::AH, 0xFF_u64)
             }
             2 => {
-                let dx = self.engine.cpu.read_reg(Register::DX)? & 0xFFFF;
-                let ax = self.engine.cpu.read_reg(Register::AX)? & 0xFFFF;
+                let dx = self.engine.cpu.read_reg(Register::DX) & 0xFFFF;
+                let ax = self.engine.cpu.read_reg(Register::AX) & 0xFFFF;
                 (
                     ((dx as u128) << 16) | (ax as u128),
                     0xFFFF_u128,
@@ -267,8 +271,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 )
             }
             4 => {
-                let edx = self.engine.cpu.read_reg(Register::EDX)? & 0xFFFFFFFF;
-                let eax = self.engine.cpu.read_reg(Register::EAX)? & 0xFFFFFFFF;
+                let edx = self.engine.cpu.read_reg(Register::EDX) & 0xFFFFFFFF;
+                let eax = self.engine.cpu.read_reg(Register::EAX) & 0xFFFFFFFF;
                 (
                     ((edx as u128) << 32) | (eax as u128),
                     0xFFFFFFFF_u128,
@@ -278,8 +282,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 )
             }
             8 => {
-                let rdx = self.engine.cpu.read_reg(Register::RDX)?;
-                let rax = self.engine.cpu.read_reg(Register::RAX)?;
+                let rdx = self.engine.cpu.read_reg(Register::RDX);
+                let rax = self.engine.cpu.read_reg(Register::RAX);
                 (
                     ((rdx as u128) << 64) | (rax as u128),
                     u64::MAX as u128,
@@ -307,10 +311,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         self.engine
             .cpu
-            .write_reg(ax_reg, (quotient as u64) & mask)?;
+            .try_write_reg(ax_reg, (quotient as u64) & mask)?;
         self.engine
             .cpu
-            .write_reg(dx_reg, (remainder as u64) & mask)?;
+            .try_write_reg(dx_reg, (remainder as u64) & mask)?;
 
         Ok(())
     }
@@ -338,7 +342,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             fn(u64) -> i128,
         ) = match operand_size {
             1 => {
-                let ax = self.engine.cpu.read_reg(Register::AX)? as i16;
+                let ax = self.engine.cpu.read_reg(Register::AX) as i16;
                 (
                     ax as i128,
                     i8::MIN as i128,
@@ -350,8 +354,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 )
             }
             2 => {
-                let dx = self.engine.cpu.read_reg(Register::DX)? as u16;
-                let ax = self.engine.cpu.read_reg(Register::AX)? as u16;
+                let dx = self.engine.cpu.read_reg(Register::DX) as u16;
+                let ax = self.engine.cpu.read_reg(Register::AX) as u16;
                 let combined = ((dx as u32) << 16) | (ax as u32);
                 (
                     combined as i32 as i128,
@@ -364,8 +368,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 )
             }
             4 => {
-                let edx = self.engine.cpu.read_reg(Register::EDX)? as u32;
-                let eax = self.engine.cpu.read_reg(Register::EAX)? as u32;
+                let edx = self.engine.cpu.read_reg(Register::EDX) as u32;
+                let eax = self.engine.cpu.read_reg(Register::EAX) as u32;
                 let combined = ((edx as u64) << 32) | (eax as u64);
                 (
                     combined as i64 as i128,
@@ -378,8 +382,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 )
             }
             8 => {
-                let rdx = self.engine.cpu.read_reg(Register::RDX)?;
-                let rax = self.engine.cpu.read_reg(Register::RAX)?;
+                let rdx = self.engine.cpu.read_reg(Register::RDX);
+                let rax = self.engine.cpu.read_reg(Register::RAX);
                 let combined = ((rdx as u128) << 64) | (rax as u128);
                 (
                     combined as i128,
@@ -410,10 +414,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         self.engine
             .cpu
-            .write_reg(ax_reg, (quotient as u64) & mask)?;
+            .try_write_reg(ax_reg, (quotient as u64) & mask)?;
         self.engine
             .cpu
-            .write_reg(dx_reg, (remainder as u64) & mask)?;
+            .try_write_reg(dx_reg, (remainder as u64) & mask)?;
 
         Ok(())
     }

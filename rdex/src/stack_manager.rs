@@ -42,8 +42,8 @@ impl StackManager {
         self.current = (self.current - alignment + 1) & !(alignment - 1);
     }
 
-    pub fn set_stack_pointer<M: MemoryTrait>(&self, engine: &mut Engine<M>) -> Result<()> {
-        Ok(engine.reg_write(Register::RSP, self.current)?)
+    pub fn set_stack_pointer<M: MemoryTrait>(&self, engine: &mut Engine<M>) {
+        engine.reg_write(Register::RSP, self.current);
     }
 
     pub fn reserve_shadow_space(&mut self) {

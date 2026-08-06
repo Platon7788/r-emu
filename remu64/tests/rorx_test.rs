@@ -23,12 +23,12 @@ fn test_rorx_basic() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX).unwrap(),
+        engine.reg_read(Register::RBX),
         0x8000000001234567,
         "RORX should rotate right by 4"
     );
     assert_eq!(
-        engine.reg_read(Register::RAX).unwrap(),
+        engine.reg_read(Register::RAX),
         0x12345678,
         "Source should remain unchanged"
     );
@@ -55,7 +55,7 @@ fn test_rorx_no_flags() {
         "ZF should remain set"
     );
     assert_eq!(
-        engine.reg_read(Register::RBX).unwrap(),
+        engine.reg_read(Register::RBX),
         0xFF00000000000000,
         "RORX result should be correct"
     );
@@ -77,7 +77,7 @@ fn test_rorx_32bit() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX).unwrap() & 0xFFFFFFFF,
+        engine.reg_read(Register::RBX) & 0xFFFFFFFF,
         0x56781234,
         "32-bit RORX should rotate by 16"
     );
@@ -100,7 +100,7 @@ fn test_rorx_wrap_around() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX).unwrap(),
+        engine.reg_read(Register::RBX),
         0x0000000000000001,
         "RORX by 63 should wrap MSB to LSB"
     );
@@ -122,7 +122,7 @@ fn test_rorx_zero_count() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX).unwrap(),
+        engine.reg_read(Register::RBX),
         0x42,
         "RORX by 0 should not change value"
     );
@@ -145,7 +145,7 @@ fn test_rorx_modulo_count() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX).unwrap(),
+        engine.reg_read(Register::RBX),
         0x01,
         "RORX by 65 should be same as by 1"
     );
@@ -173,7 +173,7 @@ fn test_rorx_memory_source() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX).unwrap(),
+        engine.reg_read(Register::RBX),
         0xF0123456789ABCDE,
         "RORX from memory should work"
     );
@@ -198,19 +198,19 @@ fn test_rorx_different_registers() {
 
     // 0xAA rotated right by 4: bottom 4 bits (0xA) go to top
     assert_eq!(
-        engine.reg_read(Register::RDX).unwrap(),
+        engine.reg_read(Register::RDX),
         0xa00000000000000a,
         "RORX to RDX"
     );
     // 0xAA rotated right by 8: all 8 bits go to top
     assert_eq!(
-        engine.reg_read(Register::RCX).unwrap(),
+        engine.reg_read(Register::RCX),
         0xaa00000000000000,
         "RORX to RCX"
     );
     // 0xAA rotated right by 12: bottom 12 bits go to top
     assert_eq!(
-        engine.reg_read(Register::RDI).unwrap(),
+        engine.reg_read(Register::RDI),
         0x0aa0000000000000,
         "RORX to RDI"
     );

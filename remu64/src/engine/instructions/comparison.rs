@@ -32,7 +32,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)?
+                self.engine.cpu.try_read_xmm(src_reg)?
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -45,7 +45,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let imm = inst.immediate(2) as u8;
 
         // Extract four 32-bit floats from each operand
@@ -70,7 +70,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         }
 
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -81,7 +81,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src_value = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.read_xmm(src_reg)? as u32
+                self.engine.cpu.try_read_xmm(src_reg)? as u32
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -94,7 +94,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let imm = inst.immediate(2) as u8;
 
         let dst_float = f32::from_bits(dst_value as u32);
@@ -106,19 +106,19 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Preserve upper 96 bits, replace lower 32 bits
         let result = (dst_value & !0xFFFFFFFF) | result_low as u128;
 
-        self.engine.cpu.write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
         Ok(())
     }
 
     pub(crate) fn execute_comiss(&mut self, inst: &Instruction) -> Result<()> {
         // COMISS: Compare Ordered Scalar Single-Precision Floating-Point Values and Set EFLAGS
         let src1_reg = self.convert_register(inst.op_register(0))?;
-        let src1_float = f32::from_bits(self.engine.cpu.read_xmm(src1_reg)? as u32);
+        let src1_float = f32::from_bits(self.engine.cpu.try_read_xmm(src1_reg)? as u32);
 
         let src2_float = match inst.op_kind(1) {
             OpKind::Register => {
                 let src2_reg = self.convert_register(inst.op_register(1))?;
-                f32::from_bits(self.engine.cpu.read_xmm(src2_reg)? as u32)
+                f32::from_bits(self.engine.cpu.try_read_xmm(src2_reg)? as u32)
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -138,12 +138,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_ucomiss(&mut self, inst: &Instruction) -> Result<()> {
         // UCOMISS: Compare Unordered Scalar Single-Precision Floating-Point Values and Set EFLAGS
         let src1_reg = self.convert_register(inst.op_register(0))?;
-        let src1_float = f32::from_bits(self.engine.cpu.read_xmm(src1_reg)? as u32);
+        let src1_float = f32::from_bits(self.engine.cpu.try_read_xmm(src1_reg)? as u32);
 
         let src2_float = match inst.op_kind(1) {
             OpKind::Register => {
                 let src2_reg = self.convert_register(inst.op_register(1))?;
-                f32::from_bits(self.engine.cpu.read_xmm(src2_reg)? as u32)
+                f32::from_bits(self.engine.cpu.try_read_xmm(src2_reg)? as u32)
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;

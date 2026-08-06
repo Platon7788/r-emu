@@ -31,7 +31,7 @@ impl VMContext {
     /// Push raw bytes to the stack and return a pointer to them
     /// This operates directly on RSP and maintains 16-byte alignment
     pub fn push_bytes_to_stack(&mut self, data: &[u8]) -> Result<u64> {
-        let current_rsp = self.engine.reg_read(Register::RSP)?;
+        let current_rsp = self.engine.reg_read(Register::RSP);
 
         // Calculate aligned size (round up to next 16-byte boundary)
         let aligned_size = (data.len() + 15) & !15;
@@ -49,14 +49,14 @@ impl VMContext {
         }
 
         // Update RSP (maintains 16-byte alignment)
-        self.engine.reg_write(Register::RSP, new_rsp)?;
+        self.engine.reg_write(Register::RSP, new_rsp);
 
         Ok(new_rsp)
     }
 
     /// Push a 64-bit value to the stack (maintains 16-byte alignment)
     pub fn push_u64(&mut self, value: u64) -> Result<()> {
-        let current_rsp = self.engine.reg_read(Register::RSP)?;
+        let current_rsp = self.engine.reg_read(Register::RSP);
         // Allocate 16 bytes to maintain alignment (even though we only need 8)
         let new_rsp = current_rsp - 16;
 
@@ -67,20 +67,18 @@ impl VMContext {
         let padding = [0u8; 8];
         self.engine.memory.write(new_rsp + 8, &padding)?;
 
-        self.engine.reg_write(Register::RSP, new_rsp)?;
+        self.engine.reg_write(Register::RSP, new_rsp);
 
         Ok(())
     }
 
     /// Reserve space on the stack (like shadow space) maintaining 16-byte alignment
-    pub fn reserve_stack_space(&mut self, size: u64) -> Result<()> {
-        let current_rsp = self.engine.reg_read(Register::RSP)?;
+    pub fn reserve_stack_space(&mut self, size: u64) {
+        let current_rsp = self.engine.reg_read(Register::RSP);
         // Round up to next 16-byte boundary
         let aligned_size = (size + 15) & !15;
         self.engine
-            .reg_write(Register::RSP, current_rsp - aligned_size)?;
-
-        Ok(())
+            .reg_write(Register::RSP, current_rsp - aligned_size);
     }
 }
 
@@ -140,7 +138,7 @@ mod tests {
 
         // Set initial RSP to be 16-byte aligned
         let initial_rsp = stack_base - 0x1000;
-        ctx.engine.reg_write(Register::RSP, initial_rsp).unwrap();
+        ctx.engine.reg_write(Register::RSP, initial_rsp);
 
         // Verify initial alignment
         assert_eq!(initial_rsp % 16, 0, "Initial RSP should be 16-byte aligned");
@@ -149,7 +147,7 @@ mod tests {
         let test_data = b"hello"; // 5 bytes
         ctx.push_bytes_to_stack(test_data).unwrap();
 
-        let rsp_after_push = ctx.engine.reg_read(Register::RSP).unwrap();
+        let rsp_after_push = ctx.engine.reg_read(Register::RSP);
 
         // This should fail - RSP is no longer 16-byte aligned
         assert_eq!(
@@ -172,12 +170,12 @@ mod tests {
 
         // Set initial RSP to be 16-byte aligned
         let initial_rsp = stack_base - 0x1000;
-        ctx.engine.reg_write(Register::RSP, initial_rsp).unwrap();
+        ctx.engine.reg_write(Register::RSP, initial_rsp);
 
         // Push one u64 (8 bytes) - this breaks 16-byte alignment
         ctx.push_u64(0x1234567890abcdef).unwrap();
 
-        let rsp_after_push = ctx.engine.reg_read(Register::RSP).unwrap();
+        let rsp_after_push = ctx.engine.reg_read(Register::RSP);
 
         // This should fail - after pushing 8 bytes, we're no longer 16-byte aligned
         assert_eq!(
@@ -200,12 +198,12 @@ mod tests {
 
         // Set initial RSP to be 16-byte aligned
         let initial_rsp = stack_base - 0x1000;
-        ctx.engine.reg_write(Register::RSP, initial_rsp).unwrap();
+        ctx.engine.reg_write(Register::RSP, initial_rsp);
 
         // Reserve odd amount of space (e.g., 12 bytes) - breaks alignment
-        ctx.reserve_stack_space(12).unwrap();
+        ctx.reserve_stack_space(12);
 
-        let rsp_after_reserve = ctx.engine.reg_read(Register::RSP).unwrap();
+        let rsp_after_reserve = ctx.engine.reg_read(Register::RSP);
 
         // This should fail - RSP is no longer 16-byte aligned
         assert_eq!(
@@ -228,13 +226,13 @@ mod tests {
 
         // Set initial RSP to be 16-byte aligned
         let initial_rsp = stack_base - 0x1000;
-        ctx.engine.reg_write(Register::RSP, initial_rsp).unwrap();
+        ctx.engine.reg_write(Register::RSP, initial_rsp);
 
         // Perform multiple operations and verify alignment is maintained throughout
 
         // Push a u64
         ctx.push_u64(0x1111111111111111).unwrap();
-        let rsp1 = ctx.engine.reg_read(Register::RSP).unwrap();
+        let rsp1 = ctx.engine.reg_read(Register::RSP);
         assert_eq!(
             rsp1 % 16,
             0,
@@ -244,7 +242,7 @@ mod tests {
 
         // Push some bytes
         ctx.push_bytes_to_stack(b"test data").unwrap();
-        let rsp2 = ctx.engine.reg_read(Register::RSP).unwrap();
+        let rsp2 = ctx.engine.reg_read(Register::RSP);
         assert_eq!(
             rsp2 % 16,
             0,
@@ -253,8 +251,8 @@ mod tests {
         );
 
         // Reserve some space
-        ctx.reserve_stack_space(40).unwrap();
-        let rsp3 = ctx.engine.reg_read(Register::RSP).unwrap();
+        ctx.reserve_stack_space(40);
+        let rsp3 = ctx.engine.reg_read(Register::RSP);
         assert_eq!(
             rsp3 % 16,
             0,
@@ -264,7 +262,7 @@ mod tests {
 
         // Push another u64
         ctx.push_u64(0x2222222222222222).unwrap();
-        let rsp4 = ctx.engine.reg_read(Register::RSP).unwrap();
+        let rsp4 = ctx.engine.reg_read(Register::RSP);
         assert_eq!(
             rsp4 % 16,
             0,
@@ -293,7 +291,7 @@ mod tests {
 
         // Set initial RSP to be 16-byte aligned
         let initial_rsp = stack_base - 0x1000;
-        ctx.engine.reg_write(Register::RSP, initial_rsp).unwrap();
+        ctx.engine.reg_write(Register::RSP, initial_rsp);
 
         // Test various data sizes
         let test_sizes = [1, 5, 8, 12, 16, 17, 24, 32, 33];
@@ -302,7 +300,7 @@ mod tests {
             let test_data = vec![0x42u8; size];
             ctx.push_bytes_to_stack(&test_data).unwrap();
 
-            let rsp = ctx.engine.reg_read(Register::RSP).unwrap();
+            let rsp = ctx.engine.reg_read(Register::RSP);
             assert_eq!(
                 rsp % 16,
                 0,

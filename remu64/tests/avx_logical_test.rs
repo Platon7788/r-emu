@@ -8,12 +8,8 @@ fn test_vandps_xmm() {
     // Test VANDPS xmm0, xmm1, xmm2
     // Set up test values in XMM registers
     // Using bit patterns that will show clear AND behavior
-    engine
-        .xmm_write(Register::XMM1, 0xFFFFFFFF_00000000_FFFFFFFF_00000000)
-        .unwrap();
-    engine
-        .xmm_write(Register::XMM2, 0xFFFFFFFF_FFFFFFFF_00000000_00000000)
-        .unwrap();
+    engine.xmm_write(Register::XMM1, 0xFFFFFFFF_00000000_FFFFFFFF_00000000);
+    engine.xmm_write(Register::XMM2, 0xFFFFFFFF_FFFFFFFF_00000000_00000000);
 
     // VANDPS xmm0, xmm1, xmm2
     let code = vec![
@@ -27,7 +23,7 @@ fn test_vandps_xmm() {
 
     // Result should be bitwise AND of xmm1 and xmm2
     assert_eq!(
-        engine.xmm_read(Register::XMM0).unwrap(),
+        engine.xmm_read(Register::XMM0),
         0xFFFFFFFF_00000000_00000000_00000000
     );
 }
@@ -39,24 +35,20 @@ fn test_vandps_ymm() {
 
     // Test VANDPS ymm0, ymm1, ymm2
     // Set up test values in YMM registers
-    engine
-        .ymm_write(
-            Register::YMM1,
-            [
-                0xFFFFFFFF_00000000_FFFFFFFF_00000000,
-                0x00000000_FFFFFFFF_00000000_FFFFFFFF,
-            ],
-        )
-        .unwrap();
-    engine
-        .ymm_write(
-            Register::YMM2,
-            [
-                0xFFFFFFFF_FFFFFFFF_00000000_00000000,
-                0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFF,
-            ],
-        )
-        .unwrap();
+    engine.ymm_write(
+        Register::YMM1,
+        [
+            0xFFFFFFFF_00000000_FFFFFFFF_00000000,
+            0x00000000_FFFFFFFF_00000000_FFFFFFFF,
+        ],
+    );
+    engine.ymm_write(
+        Register::YMM2,
+        [
+            0xFFFFFFFF_FFFFFFFF_00000000_00000000,
+            0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFF,
+        ],
+    );
 
     // VANDPS ymm0, ymm1, ymm2
     let code = vec![
@@ -69,7 +61,7 @@ fn test_vandps_ymm() {
         .unwrap();
 
     // Result should be bitwise AND of ymm1 and ymm2
-    let result = engine.ymm_read(Register::YMM0).unwrap();
+    let result = engine.ymm_read(Register::YMM0);
     assert_eq!(result[0], 0xFFFFFFFF_00000000_00000000_00000000);
     assert_eq!(result[1], 0x00000000_FFFFFFFF_00000000_FFFFFFFF);
 }
@@ -81,12 +73,8 @@ fn test_vandpd_xmm() {
 
     // Test VANDPD xmm0, xmm1, xmm2
     // Set up test values in XMM registers
-    engine
-        .xmm_write(Register::XMM1, 0xFFFFFFFFFFFFFFFF_0000000000000000)
-        .unwrap();
-    engine
-        .xmm_write(Register::XMM2, 0xFFFFFFFFFFFFFFFF_FFFFFFFFFFFFFFFF)
-        .unwrap();
+    engine.xmm_write(Register::XMM1, 0xFFFFFFFFFFFFFFFF_0000000000000000);
+    engine.xmm_write(Register::XMM2, 0xFFFFFFFFFFFFFFFF_FFFFFFFFFFFFFFFF);
 
     // VANDPD xmm0, xmm1, xmm2
     let code = vec![
@@ -100,7 +88,7 @@ fn test_vandpd_xmm() {
 
     // Result should be bitwise AND of xmm1 and xmm2
     assert_eq!(
-        engine.xmm_read(Register::XMM0).unwrap(),
+        engine.xmm_read(Register::XMM0),
         0xFFFFFFFFFFFFFFFF_0000000000000000
     );
 }
@@ -112,24 +100,20 @@ fn test_vandpd_ymm() {
 
     // Test VANDPD ymm0, ymm1, ymm2
     // Set up test values in YMM registers
-    engine
-        .ymm_write(
-            Register::YMM1,
-            [
-                0xFFFFFFFFFFFFFFFF_0000000000000000,
-                0x0000000000000000_FFFFFFFFFFFFFFFF,
-            ],
-        )
-        .unwrap();
-    engine
-        .ymm_write(
-            Register::YMM2,
-            [
-                0xFFFFFFFFFFFFFFFF_FFFFFFFFFFFFFFFF,
-                0xFFFFFFFFFFFFFFFF_FFFFFFFFFFFFFFFF,
-            ],
-        )
-        .unwrap();
+    engine.ymm_write(
+        Register::YMM1,
+        [
+            0xFFFFFFFFFFFFFFFF_0000000000000000,
+            0x0000000000000000_FFFFFFFFFFFFFFFF,
+        ],
+    );
+    engine.ymm_write(
+        Register::YMM2,
+        [
+            0xFFFFFFFFFFFFFFFF_FFFFFFFFFFFFFFFF,
+            0xFFFFFFFFFFFFFFFF_FFFFFFFFFFFFFFFF,
+        ],
+    );
 
     // VANDPD ymm0, ymm1, ymm2
     let code = vec![
@@ -142,7 +126,7 @@ fn test_vandpd_ymm() {
         .unwrap();
 
     // Result should be bitwise AND of ymm1 and ymm2
-    let result = engine.ymm_read(Register::YMM0).unwrap();
+    let result = engine.ymm_read(Register::YMM0);
     assert_eq!(result[0], 0xFFFFFFFFFFFFFFFF_0000000000000000);
     assert_eq!(result[1], 0x0000000000000000_FFFFFFFFFFFFFFFF);
 }
@@ -162,12 +146,10 @@ fn test_vandps_memory() {
         .unwrap();
 
     // Set up XMM1 with test value
-    engine
-        .xmm_write(Register::XMM1, 0xFFFFFFFF_00000000_FFFFFFFF_00000000)
-        .unwrap();
+    engine.xmm_write(Register::XMM1, 0xFFFFFFFF_00000000_FFFFFFFF_00000000);
 
     // Set RAX to point to memory
-    engine.reg_write(Register::RAX, 0x2000).unwrap();
+    engine.reg_write(Register::RAX, 0x2000);
 
     // VANDPS xmm0, xmm1, [rax]
     let code = vec![
@@ -181,7 +163,7 @@ fn test_vandps_memory() {
 
     // Result should be bitwise AND of xmm1 and memory value
     assert_eq!(
-        engine.xmm_read(Register::XMM0).unwrap(),
+        engine.xmm_read(Register::XMM0),
         0xFFFFFFFF_00000000_00000000_00000000
     );
 }
@@ -201,12 +183,10 @@ fn test_vandpd_memory() {
         .unwrap();
 
     // Set up XMM1 with test value
-    engine
-        .xmm_write(Register::XMM1, 0xFFFFFFFFFFFFFFFF_0000000000000000)
-        .unwrap();
+    engine.xmm_write(Register::XMM1, 0xFFFFFFFFFFFFFFFF_0000000000000000);
 
     // Set RAX to point to memory
-    engine.reg_write(Register::RAX, 0x2000).unwrap();
+    engine.reg_write(Register::RAX, 0x2000);
 
     // VANDPD xmm0, xmm1, [rax]
     let code = vec![
@@ -220,7 +200,7 @@ fn test_vandpd_memory() {
 
     // Result should be bitwise AND of xmm1 and memory value
     assert_eq!(
-        engine.xmm_read(Register::XMM0).unwrap(),
+        engine.xmm_read(Register::XMM0),
         0xFFFFFFFFFFFFFFFF_0000000000000000
     );
 }
@@ -231,12 +211,8 @@ fn test_vandps_all_ones() {
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
 
     // Test VANDPS with all ones - result should be all ones
-    engine
-        .xmm_write(Register::XMM1, 0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFF)
-        .unwrap();
-    engine
-        .xmm_write(Register::XMM2, 0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFF)
-        .unwrap();
+    engine.xmm_write(Register::XMM1, 0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFF);
+    engine.xmm_write(Register::XMM2, 0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFF);
 
     // VANDPS xmm0, xmm1, xmm2
     let code = vec![
@@ -249,7 +225,7 @@ fn test_vandps_all_ones() {
         .unwrap();
 
     assert_eq!(
-        engine.xmm_read(Register::XMM0).unwrap(),
+        engine.xmm_read(Register::XMM0),
         0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFF
     );
 }
@@ -260,12 +236,8 @@ fn test_vandps_all_zeros() {
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
 
     // Test VANDPS with all zeros - result should be all zeros
-    engine
-        .xmm_write(Register::XMM1, 0x00000000_00000000_00000000_00000000)
-        .unwrap();
-    engine
-        .xmm_write(Register::XMM2, 0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFF)
-        .unwrap();
+    engine.xmm_write(Register::XMM1, 0x00000000_00000000_00000000_00000000);
+    engine.xmm_write(Register::XMM2, 0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFF);
 
     // VANDPS xmm0, xmm1, xmm2
     let code = vec![
@@ -278,7 +250,7 @@ fn test_vandps_all_zeros() {
         .unwrap();
 
     assert_eq!(
-        engine.xmm_read(Register::XMM0).unwrap(),
+        engine.xmm_read(Register::XMM0),
         0x00000000_00000000_00000000_00000000
     );
 }
@@ -289,12 +261,8 @@ fn test_vandpd_pattern() {
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
 
     // Test VANDPD with alternating pattern
-    engine
-        .xmm_write(Register::XMM1, 0xAAAAAAAAAAAAAAAA_5555555555555555)
-        .unwrap();
-    engine
-        .xmm_write(Register::XMM2, 0xCCCCCCCCCCCCCCCC_3333333333333333)
-        .unwrap();
+    engine.xmm_write(Register::XMM1, 0xAAAAAAAAAAAAAAAA_5555555555555555);
+    engine.xmm_write(Register::XMM2, 0xCCCCCCCCCCCCCCCC_3333333333333333);
 
     // VANDPD xmm0, xmm1, xmm2
     let code = vec![
@@ -308,7 +276,7 @@ fn test_vandpd_pattern() {
 
     // Result: 0xAAAA... & 0xCCCC... = 0x8888..., 0x5555... & 0x3333... = 0x1111...
     assert_eq!(
-        engine.xmm_read(Register::XMM0).unwrap(),
+        engine.xmm_read(Register::XMM0),
         0x8888888888888888_1111111111111111
     );
 }
@@ -322,12 +290,8 @@ fn test_vorps_xmm() {
 
     // Test VORPS xmm0, xmm1, xmm2
     // Set up test values in XMM registers
-    engine
-        .xmm_write(Register::XMM1, 0xFF00FF00_00000000_FF00FF00_00000000)
-        .unwrap();
-    engine
-        .xmm_write(Register::XMM2, 0x00FF00FF_00000000_00FF00FF_00000000)
-        .unwrap();
+    engine.xmm_write(Register::XMM1, 0xFF00FF00_00000000_FF00FF00_00000000);
+    engine.xmm_write(Register::XMM2, 0x00FF00FF_00000000_00FF00FF_00000000);
 
     // VORPS xmm0, xmm1, xmm2
     let code = vec![
@@ -341,7 +305,7 @@ fn test_vorps_xmm() {
 
     // Result should be bitwise OR of xmm1 and xmm2
     assert_eq!(
-        engine.xmm_read(Register::XMM0).unwrap(),
+        engine.xmm_read(Register::XMM0),
         0xFFFFFFFF_00000000_FFFFFFFF_00000000
     );
 }
@@ -352,24 +316,20 @@ fn test_vorps_ymm() {
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
 
     // Test VORPS ymm0, ymm1, ymm2
-    engine
-        .ymm_write(
-            Register::YMM1,
-            [
-                0xFF00FF00_00000000_FF00FF00_00000000,
-                0x00000000_00000000_FFFFFFFF_00000000,
-            ],
-        )
-        .unwrap();
-    engine
-        .ymm_write(
-            Register::YMM2,
-            [
-                0x00FF00FF_00000000_00FF00FF_00000000,
-                0xFFFFFFFF_00000000_00000000_00000000,
-            ],
-        )
-        .unwrap();
+    engine.ymm_write(
+        Register::YMM1,
+        [
+            0xFF00FF00_00000000_FF00FF00_00000000,
+            0x00000000_00000000_FFFFFFFF_00000000,
+        ],
+    );
+    engine.ymm_write(
+        Register::YMM2,
+        [
+            0x00FF00FF_00000000_00FF00FF_00000000,
+            0xFFFFFFFF_00000000_00000000_00000000,
+        ],
+    );
 
     // VORPS ymm0, ymm1, ymm2
     let code = vec![
@@ -382,7 +342,7 @@ fn test_vorps_ymm() {
         .unwrap();
 
     // Result should be bitwise OR of ymm1 and ymm2
-    let result = engine.ymm_read(Register::YMM0).unwrap();
+    let result = engine.ymm_read(Register::YMM0);
     assert_eq!(result[0], 0xFFFFFFFF_00000000_FFFFFFFF_00000000);
     assert_eq!(result[1], 0xFFFFFFFF_00000000_FFFFFFFF_00000000);
 }
@@ -393,12 +353,8 @@ fn test_vorpd_xmm() {
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
 
     // Test VORPD xmm0, xmm1, xmm2
-    engine
-        .xmm_write(Register::XMM1, 0xFF00FF00FF00FF00_0000000000000000)
-        .unwrap();
-    engine
-        .xmm_write(Register::XMM2, 0x00FF00FF00FF00FF_FFFFFFFFFFFFFFFF)
-        .unwrap();
+    engine.xmm_write(Register::XMM1, 0xFF00FF00FF00FF00_0000000000000000);
+    engine.xmm_write(Register::XMM2, 0x00FF00FF00FF00FF_FFFFFFFFFFFFFFFF);
 
     // VORPD xmm0, xmm1, xmm2
     let code = vec![
@@ -412,7 +368,7 @@ fn test_vorpd_xmm() {
 
     // Result should be bitwise OR of xmm1 and xmm2
     assert_eq!(
-        engine.xmm_read(Register::XMM0).unwrap(),
+        engine.xmm_read(Register::XMM0),
         0xFFFFFFFFFFFFFFFF_FFFFFFFFFFFFFFFF
     );
 }
@@ -423,24 +379,20 @@ fn test_vorpd_ymm() {
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
 
     // Test VORPD ymm0, ymm1, ymm2
-    engine
-        .ymm_write(
-            Register::YMM1,
-            [
-                0xFF00FF00FF00FF00_0000000000000000,
-                0x0000000000000000_FF00FF00FF00FF00,
-            ],
-        )
-        .unwrap();
-    engine
-        .ymm_write(
-            Register::YMM2,
-            [
-                0x00FF00FF00FF00FF_0000000000000000,
-                0xFFFFFFFFFFFFFFFF_00FF00FF00FF00FF,
-            ],
-        )
-        .unwrap();
+    engine.ymm_write(
+        Register::YMM1,
+        [
+            0xFF00FF00FF00FF00_0000000000000000,
+            0x0000000000000000_FF00FF00FF00FF00,
+        ],
+    );
+    engine.ymm_write(
+        Register::YMM2,
+        [
+            0x00FF00FF00FF00FF_0000000000000000,
+            0xFFFFFFFFFFFFFFFF_00FF00FF00FF00FF,
+        ],
+    );
 
     // VORPD ymm0, ymm1, ymm2
     let code = vec![
@@ -453,7 +405,7 @@ fn test_vorpd_ymm() {
         .unwrap();
 
     // Result should be bitwise OR of ymm1 and ymm2
-    let result = engine.ymm_read(Register::YMM0).unwrap();
+    let result = engine.ymm_read(Register::YMM0);
     assert_eq!(result[0], 0xFFFFFFFFFFFFFFFF_0000000000000000);
     assert_eq!(result[1], 0xFFFFFFFFFFFFFFFF_FFFFFFFFFFFFFFFF);
 }
@@ -464,12 +416,8 @@ fn test_vorps_all_zeros() {
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
 
     // Test VORPS with all zeros - result should be all zeros
-    engine
-        .xmm_write(Register::XMM1, 0x00000000_00000000_00000000_00000000)
-        .unwrap();
-    engine
-        .xmm_write(Register::XMM2, 0x00000000_00000000_00000000_00000000)
-        .unwrap();
+    engine.xmm_write(Register::XMM1, 0x00000000_00000000_00000000_00000000);
+    engine.xmm_write(Register::XMM2, 0x00000000_00000000_00000000_00000000);
 
     // VORPS xmm0, xmm1, xmm2
     let code = vec![
@@ -482,7 +430,7 @@ fn test_vorps_all_zeros() {
         .unwrap();
 
     assert_eq!(
-        engine.xmm_read(Register::XMM0).unwrap(),
+        engine.xmm_read(Register::XMM0),
         0x00000000_00000000_00000000_00000000
     );
 }
@@ -501,12 +449,10 @@ fn test_vorps_memory() {
         .unwrap();
 
     // Set up XMM1 with test value
-    engine
-        .xmm_write(Register::XMM1, 0xFF00FF00_FF00FF00_FF00FF00_FF00FF00)
-        .unwrap();
+    engine.xmm_write(Register::XMM1, 0xFF00FF00_FF00FF00_FF00FF00_FF00FF00);
 
     // Set RAX to point to memory
-    engine.reg_write(Register::RAX, 0x2000).unwrap();
+    engine.reg_write(Register::RAX, 0x2000);
 
     // VORPS xmm0, xmm1, [rax]
     let code = vec![
@@ -520,7 +466,7 @@ fn test_vorps_memory() {
 
     // Result should be bitwise OR of xmm1 and memory value
     assert_eq!(
-        engine.xmm_read(Register::XMM0).unwrap(),
+        engine.xmm_read(Register::XMM0),
         0xFFFFFFFF_FFFFFFFF_FFFFFFFF_FFFFFFFF
     );
 }

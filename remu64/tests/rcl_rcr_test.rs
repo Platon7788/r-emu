@@ -21,7 +21,7 @@ fn test_rcl_basic() {
     // 0x80000001 with CF=1:
     // Rotate left through carry: CF becomes LSB, MSB goes to CF
     // Result: 0x00000003, CF=1
-    assert_eq!(engine.reg_read(Register::EAX).unwrap(), 0x00000003);
+    assert_eq!(engine.reg_read(Register::EAX), 0x00000003);
     assert!(engine.flags_read().contains(Flags::CF));
 }
 
@@ -46,7 +46,7 @@ fn test_rcl_no_carry() {
     // 0x80000001 with CF=0:
     // Rotate left through carry: CF (0) becomes LSB, MSB goes to CF
     // Result: 0x00000002, CF=1
-    assert_eq!(engine.reg_read(Register::EAX).unwrap(), 0x00000002);
+    assert_eq!(engine.reg_read(Register::EAX), 0x00000002);
     assert!(engine.flags_read().contains(Flags::CF));
 }
 
@@ -71,7 +71,7 @@ fn test_rcr_basic() {
     // 0x00000001 with CF=1:
     // Rotate right through carry: CF becomes MSB, LSB goes to CF
     // Result: 0x80000000, CF=1
-    assert_eq!(engine.reg_read(Register::EAX).unwrap(), 0x80000000);
+    assert_eq!(engine.reg_read(Register::EAX), 0x80000000);
     assert!(engine.flags_read().contains(Flags::CF));
 }
 
@@ -96,7 +96,7 @@ fn test_rcr_no_carry() {
     // 0x00000001 with CF=0:
     // Rotate right through carry: CF (0) becomes MSB, LSB goes to CF
     // Result: 0x00000000, CF=1
-    assert_eq!(engine.reg_read(Register::EAX).unwrap(), 0x00000000);
+    assert_eq!(engine.reg_read(Register::EAX), 0x00000000);
     assert!(engine.flags_read().contains(Flags::CF));
 }
 
@@ -121,7 +121,7 @@ fn test_rcl_multi_bit() {
     // 0x00000055 rotated left by 4 through carry (CF=0)
     // Binary: 0101 0101 -> 0101 0101 0000 (but through 33-bit rotation)
     // The rotation is modulo 33 for 32-bit operand
-    assert_eq!(engine.reg_read(Register::EAX).unwrap(), 0x00000550);
+    assert_eq!(engine.reg_read(Register::EAX), 0x00000550);
 }
 
 #[test]
@@ -143,7 +143,7 @@ fn test_rcr_multi_bit() {
         .unwrap();
 
     // 0xaa000000 rotated right by 4 through carry (CF=0)
-    assert_eq!(engine.reg_read(Register::EAX).unwrap(), 0x0aa00000);
+    assert_eq!(engine.reg_read(Register::EAX), 0x0aa00000);
 }
 
 #[test]
@@ -167,7 +167,7 @@ fn test_rcl_16bit() {
     // 0x8000 with CF=1:
     // Rotate left through carry: CF becomes LSB, MSB goes to CF
     // Result: 0x0001, CF=1
-    assert_eq!(engine.reg_read(Register::AX).unwrap(), 0x0001);
+    assert_eq!(engine.reg_read(Register::AX), 0x0001);
     assert!(engine.flags_read().contains(Flags::CF));
 }
 
@@ -192,7 +192,7 @@ fn test_rcr_8bit() {
     // 0x01 with CF=1:
     // Rotate right through carry: CF becomes MSB, LSB goes to CF
     // Result: 0x80, CF=1
-    assert_eq!(engine.reg_read(Register::AL).unwrap(), 0x80);
+    assert_eq!(engine.reg_read(Register::AL), 0x80);
     assert!(engine.flags_read().contains(Flags::CF));
 }
 
@@ -216,7 +216,7 @@ fn test_rcl_with_register_count() {
         .unwrap();
 
     // 0x00000001 rotated left by 2 through carry
-    assert_eq!(engine.reg_read(Register::EAX).unwrap(), 0x00000004);
+    assert_eq!(engine.reg_read(Register::EAX), 0x00000004);
 }
 
 #[test]
@@ -239,5 +239,5 @@ fn test_rcr_with_register_count() {
         .unwrap();
 
     // 0x80000000 rotated right by 2 through carry
-    assert_eq!(engine.reg_read(Register::EAX).unwrap(), 0x20000000);
+    assert_eq!(engine.reg_read(Register::EAX), 0x20000000);
 }

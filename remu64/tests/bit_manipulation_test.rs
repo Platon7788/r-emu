@@ -23,7 +23,7 @@ fn test_bt_instruction() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
+    engine.reg_write(Register::RIP, 0x1000);
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
@@ -40,7 +40,7 @@ fn test_bt_instruction() {
     ];
 
     engine.memory.write(0x1000, &code2).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
+    engine.reg_write(Register::RIP, 0x1000);
 
     engine
         .emu_start(0x1000, 0x1000 + code2.len() as u64, 0, 0)
@@ -71,7 +71,7 @@ fn test_bts_instruction() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
+    engine.reg_write(Register::RIP, 0x1000);
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
@@ -80,7 +80,7 @@ fn test_bts_instruction() {
     // Bit 1 of 0b1000 was 0, so CF should be clear
     assert!(!engine.cpu.rflags.contains(remu64::Flags::CF));
     // After BTS, rax should be 0b1010 = 10
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 10);
+    assert_eq!(engine.reg_read(Register::RAX), 10);
 }
 
 #[test]
@@ -104,7 +104,7 @@ fn test_btr_instruction() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
+    engine.reg_write(Register::RIP, 0x1000);
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
@@ -113,7 +113,7 @@ fn test_btr_instruction() {
     // Bit 2 of 0b1111 was 1, so CF should be set
     assert!(engine.cpu.rflags.contains(remu64::Flags::CF));
     // After BTR, rax should be 0b1011 = 11
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 11);
+    assert_eq!(engine.reg_read(Register::RAX), 11);
 }
 
 #[test]
@@ -137,7 +137,7 @@ fn test_btc_instruction() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
+    engine.reg_write(Register::RIP, 0x1000);
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
@@ -146,7 +146,7 @@ fn test_btc_instruction() {
     // Bit 1 of 0b0101 was 0, so CF should be clear
     assert!(!engine.cpu.rflags.contains(remu64::Flags::CF));
     // After BTC, bit 1 is flipped: 0b0111 = 7
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 7);
+    assert_eq!(engine.reg_read(Register::RAX), 7);
 }
 
 #[test]
@@ -169,14 +169,14 @@ fn test_bsf_instruction() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
+    engine.reg_write(Register::RIP, 0x1000);
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
     // First set bit in 0b11000 is at position 3
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 3);
+    assert_eq!(engine.reg_read(Register::RAX), 3);
     assert!(!engine.cpu.rflags.contains(remu64::Flags::ZF));
 }
 
@@ -200,8 +200,8 @@ fn test_bsf_zero() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
-    engine.reg_write(Register::RAX, 0xdeadbeef).unwrap(); // Set initial value
+    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RAX, 0xdeadbeef); // Set initial value
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
@@ -210,7 +210,7 @@ fn test_bsf_zero() {
     // With zero input, ZF should be set and destination unchanged
     assert!(engine.cpu.rflags.contains(remu64::Flags::ZF));
     // RAX should still contain the initial value (undefined behavior)
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0xdeadbeef);
+    assert_eq!(engine.reg_read(Register::RAX), 0xdeadbeef);
 }
 
 #[test]
@@ -233,14 +233,14 @@ fn test_bsr_instruction() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
+    engine.reg_write(Register::RIP, 0x1000);
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
     // Last set bit in 0b11000 is at position 4
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 4);
+    assert_eq!(engine.reg_read(Register::RAX), 4);
     assert!(!engine.cpu.rflags.contains(remu64::Flags::ZF));
 }
 
@@ -264,8 +264,8 @@ fn test_bsr_zero() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
-    engine.reg_write(Register::RAX, 0xdeadbeef).unwrap(); // Set initial value
+    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RAX, 0xdeadbeef); // Set initial value
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
@@ -274,7 +274,7 @@ fn test_bsr_zero() {
     // With zero input, ZF should be set and destination unchanged
     assert!(engine.cpu.rflags.contains(remu64::Flags::ZF));
     // RAX should still contain the initial value (undefined behavior)
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0xdeadbeef);
+    assert_eq!(engine.reg_read(Register::RAX), 0xdeadbeef);
 }
 
 #[test]
@@ -298,7 +298,7 @@ fn test_bit_ops_32bit() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
+    engine.reg_write(Register::RIP, 0x1000);
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)

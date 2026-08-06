@@ -14,8 +14,8 @@ const CODE: u64 = 0x1000;
 fn flags_after(code: &[u8], steps: usize, rax: u64, rcx: u64) -> Flags {
     let mut engine = Engine::new(EngineMode::Mode32);
     engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
-    engine.reg_write(Register::RAX, rax).unwrap();
-    engine.reg_write(Register::RCX, rcx).unwrap();
+    engine.reg_write(Register::RAX, rax);
+    engine.reg_write(Register::RCX, rcx);
     let mut bytes = vec![0xF9]; // stc
     bytes.extend_from_slice(code);
     engine.memory.write(CODE, &bytes).unwrap();
@@ -58,10 +58,10 @@ fn shift_by_a_count_that_masks_to_zero_leaves_flags_untouched() {
 fn shift_by_zero_still_leaves_the_value_alone() {
     let mut engine = Engine::new(EngineMode::Mode32);
     engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
-    engine.reg_write(Register::RAX, 0x1234_5678).unwrap();
+    engine.reg_write(Register::RAX, 0x1234_5678);
     engine.memory.write(CODE, &[0xC1, 0xE0, 0x00]).unwrap(); // shl eax, 0
     engine.emu_start(CODE, 0, 0, 1).unwrap();
-    assert_eq!(engine.reg_read(Register::EAX).unwrap(), 0x1234_5678);
+    assert_eq!(engine.reg_read(Register::EAX), 0x1234_5678);
 }
 
 #[test]

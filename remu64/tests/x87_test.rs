@@ -44,7 +44,7 @@ fn engine() -> Engine<remu64::OwnedMemory> {
         .memory
         .map(0x7000, 0x1000, Permission::READ | Permission::WRITE)
         .unwrap();
-    engine.reg_write(Register::RSP, STACK_TOP).unwrap();
+    engine.reg_write(Register::RSP, STACK_TOP);
     engine
 }
 
@@ -59,7 +59,10 @@ fn run(engine: &mut Engine<remu64::OwnedMemory>, code: &[u8], count: usize) {
 fn fld_m32fp_pushes_the_single_precision_value() {
     // D9 05 00 60 00 00 -> fld dword ptr [6000h]
     let mut engine = engine();
-    engine.memory.write(DATA, &1.5f32.to_le_bytes()).unwrap();
+    engine
+        .memory
+        .write(DATA, &1.5f32.to_le_bytes())
+        .unwrap();
     let top_before = engine.cpu.fpu.top;
 
     run(&mut engine, &[0xD9, 0x05, 0x00, 0x60, 0x00, 0x00], 1);
@@ -94,7 +97,10 @@ fn fld_m80fp_decodes_the_extended_precision_format() {
     let mut engine = engine();
     engine
         .memory
-        .write(DATA, &[0, 0, 0, 0, 0, 0, 0, 0xC0, 0xFF, 0x3F])
+        .write(
+            DATA,
+            &[0, 0, 0, 0, 0, 0, 0, 0xC0, 0xFF, 0x3F],
+        )
         .unwrap();
 
     run(&mut engine, &[0xDB, 0x2D, 0x00, 0x60, 0x00, 0x00], 1);
@@ -222,10 +228,7 @@ fn fstp_sti_copies_then_pops() {
     run(&mut engine, &code, 3);
 
     assert_eq!(engine.cpu.fpu.read_st(0), 2.0);
-    assert_eq!(
-        engine.cpu.fpu.top, 7,
-        "two pushes and one pop leave TOP at 7"
-    );
+    assert_eq!(engine.cpu.fpu.top, 7, "two pushes and one pop leave TOP at 7");
 }
 
 // ------------------------------------------------------- control / status
@@ -241,10 +244,7 @@ fn fnstcw_stores_the_live_control_word_not_a_constant() {
 
     run(&mut engine, &code, 2);
 
-    assert_eq!(
-        engine.cpu.fpu.control_word, 0x0E7F,
-        "fldcw must take effect"
-    );
+    assert_eq!(engine.cpu.fpu.control_word, 0x0E7F, "fldcw must take effect");
     assert_eq!(
         engine.memory.read_u16(DATA + 8).unwrap(),
         0x0E7F,
@@ -256,17 +256,17 @@ fn fnstcw_stores_the_live_control_word_not_a_constant() {
 fn fnstsw_ax_reports_top_in_bits_11_to_13() {
     // fldz (D9 EE) leaves TOP = 7; DF E0 -> fnstsw ax.
     let mut engine = engine();
-    engine.reg_write(Register::RAX, 0x1234_FFFF).unwrap();
+    engine.reg_write(Register::RAX, 0x1234_FFFF);
 
     run(&mut engine, &[0xD9, 0xEE, 0xDF, 0xE0], 2);
 
     assert_eq!(
-        engine.reg_read(Register::RAX).unwrap() & 0xFFFF,
+        engine.reg_read(Register::RAX) & 0xFFFF,
         7 << 11,
         "TOP=7 must appear in status-word bits 11-13"
     );
     assert_eq!(
-        engine.reg_read(Register::RAX).unwrap() >> 16,
+        engine.reg_read(Register::RAX) >> 16,
         0x1234,
         "fnstsw ax writes only AX, leaving the high half of EAX alone"
     );
@@ -377,11 +377,11 @@ fn fnstenv_get_eip_idiom_returns_the_address_of_the_fpu_instruction() {
     run(&mut engine, &code, 3);
 
     assert_eq!(
-        engine.reg_read(Register::EAX).unwrap(),
+        engine.reg_read(Register::EAX),
         CODE,
         "GetEIP must yield the address of the fldz"
     );
-    assert_eq!(engine.reg_read(Register::RSP).unwrap(), STACK_TOP + 4);
+    assert_eq!(engine.reg_read(Register::RSP), STACK_TOP + 4);
 }
 
 #[test]

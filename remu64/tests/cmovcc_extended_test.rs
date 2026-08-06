@@ -28,12 +28,12 @@ fn test_cmovae() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RCX).unwrap(),
+        engine.reg_read(Register::RCX),
         0xAA,
         "CMOVAE should move when CF=0"
     );
     assert_eq!(
-        engine.reg_read(Register::RSI).unwrap(),
+        engine.reg_read(Register::RSI),
         0xFF,
         "CMOVAE should not move when CF=1"
     );
@@ -67,12 +67,12 @@ fn test_cmovge() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RCX).unwrap(),
+        engine.reg_read(Register::RCX),
         0xAA,
         "CMOVGE should move for 5 >= 3"
     );
     assert_eq!(
-        engine.reg_read(Register::RSI).unwrap(),
+        engine.reg_read(Register::RSI),
         0xFF,
         "CMOVGE should not move for -5 < 3"
     );
@@ -104,12 +104,12 @@ fn test_cmovs() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RCX).unwrap(),
+        engine.reg_read(Register::RCX),
         0xAA,
         "CMOVS should move when SF=1"
     );
     assert_eq!(
-        engine.reg_read(Register::RSI).unwrap(),
+        engine.reg_read(Register::RSI),
         0xFF,
         "CMOVS should not move when SF=0"
     );
@@ -150,24 +150,24 @@ fn test_cmovo_cmovno() {
 
     // Test with overflow
     assert_eq!(
-        engine.reg_read(Register::RCX).unwrap(),
+        engine.reg_read(Register::RCX),
         0xAA,
         "CMOVO should move when OF=1"
     );
     assert_eq!(
-        engine.reg_read(Register::RSI).unwrap(),
+        engine.reg_read(Register::RSI),
         0xFF,
         "CMOVNO should not move when OF=1"
     );
 
     // Test without overflow
     assert_eq!(
-        engine.reg_read(Register::RAX).unwrap(),
+        engine.reg_read(Register::RAX),
         0xFF,
         "CMOVO should not move when OF=0"
     );
     assert_eq!(
-        engine.reg_read(Register::R8).unwrap(),
+        engine.reg_read(Register::R8),
         0xDD,
         "CMOVNO should move when OF=0"
     );
@@ -206,24 +206,24 @@ fn test_cmovp_cmovnp() {
 
     // Test with even parity
     assert_eq!(
-        engine.reg_read(Register::RCX).unwrap(),
+        engine.reg_read(Register::RCX),
         0xAA,
         "CMOVP should move when PF=1"
     );
     assert_eq!(
-        engine.reg_read(Register::RSI).unwrap(),
+        engine.reg_read(Register::RSI),
         0xFF,
         "CMOVNP should not move when PF=1"
     );
 
     // Test with odd parity
     assert_eq!(
-        engine.reg_read(Register::RAX).unwrap(),
+        engine.reg_read(Register::RAX),
         0xFF,
         "CMOVP should not move when PF=0"
     );
     assert_eq!(
-        engine.reg_read(Register::R8).unwrap(),
+        engine.reg_read(Register::R8),
         0xDD,
         "CMOVNP should move when PF=0"
     );

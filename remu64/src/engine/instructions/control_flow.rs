@@ -64,7 +64,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     fn execute_jmp_far(&mut self, inst: &Instruction, width: usize) -> Result<()> {
         let (selector, offset) = self.read_far_pointer(inst, width)?;
         self.load_cs_selector(selector);
-        self.engine.cpu.write_reg(Register::RIP, offset)?;
+        self.engine.cpu.write_reg(Register::RIP, offset);
         Ok(())
     }
 
@@ -77,7 +77,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let sp_width = self.engine.stack_width();
         let old_cs = self.engine.cpu.segments.cs.selector;
-        let mut sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP)?, sp_width);
+        let mut sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
 
         sp = mask_to_width(sp.wrapping_sub(width as u64), sp_width);
         self.write_memory_sized(sp, old_cs as u64, width)?;
@@ -85,9 +85,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         sp = mask_to_width(sp.wrapping_sub(width as u64), sp_width);
         self.write_memory_sized(sp, mask_to_width(inst.next_ip(), width), width)?;
 
-        self.engine.cpu.write_reg(Register::RSP, sp)?;
+        self.engine.cpu.write_reg(Register::RSP, sp);
         self.load_cs_selector(selector);
-        self.engine.cpu.write_reg(Register::RIP, offset)?;
+        self.engine.cpu.write_reg(Register::RIP, offset);
         Ok(())
     }
 
@@ -110,7 +110,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         let sp_width = self.engine.stack_width();
-        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP)?, sp_width);
+        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
 
         let offset = self.read_memory_sized(sp, slot)?;
         let selector = self.read_memory_sized(sp.wrapping_add(slot as u64), slot)? as u16;
@@ -121,10 +121,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         self.engine
             .cpu
-            .write_reg(Register::RSP, mask_to_width(new_sp, sp_width))?;
+            .write_reg(Register::RSP, mask_to_width(new_sp, sp_width));
 
         self.load_cs_selector(selector);
-        self.engine.cpu.write_reg(Register::RIP, offset)?;
+        self.engine.cpu.write_reg(Register::RIP, offset);
         Ok(())
     }
 
@@ -137,23 +137,23 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         // Push return address onto stack
         let return_addr = inst.next_ip();
-        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP)?, width);
+        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), width);
         let new_sp = mask_to_width(sp.wrapping_sub(width as u64), width);
-        self.engine.cpu.write_reg(Register::RSP, new_sp)?;
+        self.engine.cpu.write_reg(Register::RSP, new_sp);
         self.write_memory_sized(new_sp, return_addr, width)?;
 
         // Get target address (handles NearBranch16/32/64, Memory, and Register operands)
         let target = self.read_operand(inst, 0)?;
 
         // Update RIP to target
-        self.engine.cpu.write_reg(Register::RIP, target)?;
+        self.engine.cpu.write_reg(Register::RIP, target);
         Ok(())
     }
 
     pub(crate) fn execute_jcc(&mut self, inst: &Instruction, condition: bool) -> Result<()> {
         if condition {
             let target = self.read_operand(inst, 0)?;
-            self.engine.cpu.write_reg(Register::RIP, target)?;
+            self.engine.cpu.write_reg(Register::RIP, target);
         }
         Ok(())
     }
@@ -164,7 +164,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
 
         let target = self.read_operand(inst, 0)?;
-        self.engine.cpu.write_reg(Register::RIP, target)?;
+        self.engine.cpu.write_reg(Register::RIP, target);
         Ok(())
     }
 
@@ -172,7 +172,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let width = self.engine.stack_width();
 
         // Pop return address from stack
-        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP)?, width);
+        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), width);
         let return_addr = self.read_memory_sized(sp, width)?;
         let mut new_sp = sp.wrapping_add(width as u64);
 
@@ -183,10 +183,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         self.engine
             .cpu
-            .write_reg(Register::RSP, mask_to_width(new_sp, width))?;
+            .write_reg(Register::RSP, mask_to_width(new_sp, width));
 
         // Jump to return address
-        self.engine.cpu.write_reg(Register::RIP, return_addr)?;
+        self.engine.cpu.write_reg(Register::RIP, return_addr);
         Ok(())
     }
 
@@ -195,7 +195,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// Which slice of RCX is consulted comes from the mnemonic, since the
     /// address-size prefix — not the CPU mode — selects it.
     pub(crate) fn execute_jcxz(&mut self, inst: &Instruction, counter_width: usize) -> Result<()> {
-        let counter = self.engine.cpu.read_reg(Register::RCX)?;
+        let counter = self.engine.cpu.read_reg(Register::RCX);
         let masked = mask_to_width(counter, counter_width);
 
         if masked == 0 {
@@ -214,7 +214,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         let counter_reg = Register::RCX;
-        let counter_value = self.engine.cpu.read_reg(counter_reg)?;
+        let counter_value = self.engine.cpu.try_read_reg(counter_reg)?;
 
         // Decrement counter based on address size
         let new_counter = match address_size {
@@ -230,7 +230,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             _ => unreachable!(),
         };
 
-        self.engine.cpu.write_reg(counter_reg, new_counter)?;
+        self.engine.cpu.try_write_reg(counter_reg, new_counter)?;
 
         // Check if counter is zero (based on address size)
         let counter_zero = match address_size {
@@ -258,7 +258,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         let counter_reg = Register::RCX;
-        let counter_value = self.engine.cpu.read_reg(counter_reg)?;
+        let counter_value = self.engine.cpu.try_read_reg(counter_reg)?;
 
         // Decrement counter
         let new_counter = match address_size {
@@ -274,7 +274,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             _ => unreachable!(),
         };
 
-        self.engine.cpu.write_reg(counter_reg, new_counter)?;
+        self.engine.cpu.try_write_reg(counter_reg, new_counter)?;
 
         // Check conditions
         let counter_zero = match address_size {
@@ -304,7 +304,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         let counter_reg = Register::RCX;
-        let counter_value = self.engine.cpu.read_reg(counter_reg)?;
+        let counter_value = self.engine.cpu.try_read_reg(counter_reg)?;
 
         // Decrement counter
         let new_counter = match address_size {
@@ -320,7 +320,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             _ => unreachable!(),
         };
 
-        self.engine.cpu.write_reg(counter_reg, new_counter)?;
+        self.engine.cpu.try_write_reg(counter_reg, new_counter)?;
 
         // Check conditions
         let counter_zero = match address_size {
@@ -360,20 +360,20 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let width = self.engine.stack_width();
 
         // Push RBP
-        let rbp_value = self.engine.cpu.read_reg(Register::RBP)?;
-        let rsp_value = mask_to_width(self.engine.cpu.read_reg(Register::RSP)?, width);
+        let rbp_value = self.engine.cpu.read_reg(Register::RBP);
+        let rsp_value = mask_to_width(self.engine.cpu.read_reg(Register::RSP), width);
 
         // Decrement RSP and store RBP
         let new_rsp = mask_to_width(rsp_value.wrapping_sub(width as u64), width);
         self.write_memory_sized(new_rsp, rbp_value, width)?;
-        self.engine.cpu.write_reg(Register::RSP, new_rsp)?;
+        self.engine.cpu.write_reg(Register::RSP, new_rsp);
 
         // Set RBP to current RSP
-        self.engine.cpu.write_reg(Register::RBP, new_rsp)?;
+        self.engine.cpu.write_reg(Register::RBP, new_rsp);
 
         // Allocate space for local variables (subtract frame_size from RSP)
         let final_rsp = mask_to_width(new_rsp.wrapping_sub(frame_size), width);
-        self.engine.cpu.write_reg(Register::RSP, final_rsp)?;
+        self.engine.cpu.write_reg(Register::RSP, final_rsp);
 
         Ok(())
     }
@@ -384,16 +384,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let width = self.engine.stack_width();
 
         // Set RSP to RBP
-        let rbp_value = mask_to_width(self.engine.cpu.read_reg(Register::RBP)?, width);
-        self.engine.cpu.write_reg(Register::RSP, rbp_value)?;
+        let rbp_value = mask_to_width(self.engine.cpu.read_reg(Register::RBP), width);
+        self.engine.cpu.write_reg(Register::RSP, rbp_value);
 
         // Pop RBP
         let old_rbp = self.read_memory_sized(rbp_value, width)?;
-        self.engine.cpu.write_reg(Register::RBP, old_rbp)?;
+        self.engine.cpu.write_reg(Register::RBP, old_rbp);
 
         // Increment RSP
         let new_rsp = mask_to_width(rbp_value.wrapping_add(width as u64), width);
-        self.engine.cpu.write_reg(Register::RSP, new_rsp)?;
+        self.engine.cpu.write_reg(Register::RSP, new_rsp);
 
         Ok(())
     }

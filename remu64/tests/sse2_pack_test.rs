@@ -15,8 +15,8 @@ fn test_packsswb() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000).unwrap();
-    emu.reg_write(Register::RSP, 0x100400).unwrap();
+    emu.reg_write(Register::RIP, 0x1000);
+    emu.reg_write(Register::RSP, 0x100400);
 
     // Set up test data - words to pack
     // xmm0: 0x007F, 0x0100, 0xFF80, 0xFE00, 0x0020, 0xFFE0, 0x0040, 0x7FFF
@@ -50,7 +50,7 @@ fn test_packsswb() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 3)
         .unwrap(); // packsswb
 
-    let result = emu.xmm_read(Register::XMM0).unwrap();
+    let result = emu.xmm_read(Register::XMM0);
 
     // Expected: packed bytes from xmm0 (low) and xmm1 (high)
     // xmm0 -> 0x7F, 0x7F, 0x80, 0x80, 0x20, 0xE0, 0x40, 0x7F
@@ -93,8 +93,8 @@ fn test_packuswb() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000).unwrap();
-    emu.reg_write(Register::RSP, 0x100400).unwrap();
+    emu.reg_write(Register::RIP, 0x1000);
+    emu.reg_write(Register::RSP, 0x100400);
 
     // Set up test data - signed words to pack as unsigned bytes
     // xmm0: 0x00FF, 0x0100, 0xFF80, 0x0000, 0x0080, 0xFFFE, 0x00FE, 0x7FFF
@@ -128,7 +128,7 @@ fn test_packuswb() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 3)
         .unwrap(); // packuswb
 
-    let result = emu.xmm_read(Register::XMM0).unwrap();
+    let result = emu.xmm_read(Register::XMM0);
 
     // Expected: unsigned bytes from xmm0 (low) and xmm1 (high)
     // xmm0 -> 0xFF, 0xFF, 0x00, 0x00, 0x80, 0x00, 0xFE, 0xFF
@@ -164,8 +164,8 @@ fn test_packssdw() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000).unwrap();
-    emu.reg_write(Register::RSP, 0x100400).unwrap();
+    emu.reg_write(Register::RIP, 0x1000);
+    emu.reg_write(Register::RSP, 0x100400);
 
     // Set up test data - doublewords to pack as signed words
     // xmm0: 0x00007FFF, 0x00010000, 0xFFFF8000, 0xFFFE0000
@@ -191,7 +191,7 @@ fn test_packssdw() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 3)
         .unwrap(); // packssdw
 
-    let result = emu.xmm_read(Register::XMM0).unwrap();
+    let result = emu.xmm_read(Register::XMM0);
 
     // Expected: signed words from xmm0 (low) and xmm1 (high)
     // xmm0 -> 0x7FFF, 0x7FFF, 0x8000, 0x8000
@@ -225,8 +225,8 @@ fn test_pack_memory_operand() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000).unwrap();
-    emu.reg_write(Register::RSP, 0x100400).unwrap();
+    emu.reg_write(Register::RIP, 0x1000);
+    emu.reg_write(Register::RSP, 0x100400);
 
     // Set up test data
     let xmm0_data = vec![
@@ -245,7 +245,7 @@ fn test_pack_memory_operand() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 2)
         .unwrap();
 
-    let result = emu.xmm_read(Register::XMM0).unwrap();
+    let result = emu.xmm_read(Register::XMM0);
 
     // Verify result contains packed bytes from both operands
     let expected = 0x10u128

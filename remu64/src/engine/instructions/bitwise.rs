@@ -968,7 +968,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             8 => (src1, mask),
             _ => {
                 return Err(EmulatorError::InvalidInstruction(
-                    self.engine.cpu.read_reg(Register::RIP)?,
+                    self.engine.cpu.read_reg(Register::RIP),
                 ));
             }
         };
@@ -1026,7 +1026,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             8 => (src, mask),
             _ => {
                 return Err(EmulatorError::InvalidInstruction(
-                    self.engine.cpu.read_reg(Register::RIP)?,
+                    self.engine.cpu.read_reg(Register::RIP),
                 ));
             }
         };
@@ -1088,7 +1088,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
             _ => {
                 return Err(EmulatorError::InvalidInstruction(
-                    self.engine.cpu.read_reg(Register::RIP)?,
+                    self.engine.cpu.read_reg(Register::RIP),
                 ));
             }
         };
@@ -1129,7 +1129,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
             _ => {
                 return Err(EmulatorError::InvalidInstruction(
-                    self.engine.cpu.read_reg(Register::RIP)?,
+                    self.engine.cpu.read_reg(Register::RIP),
                 ));
             }
         };
@@ -1169,7 +1169,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
             _ => {
                 return Err(EmulatorError::InvalidInstruction(
-                    self.engine.cpu.read_reg(Register::RIP)?,
+                    self.engine.cpu.read_reg(Register::RIP),
                 ));
             }
         };
@@ -1209,7 +1209,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
             _ => {
                 return Err(EmulatorError::InvalidInstruction(
-                    self.engine.cpu.read_reg(Register::RIP)?,
+                    self.engine.cpu.read_reg(Register::RIP),
                 ));
             }
         };

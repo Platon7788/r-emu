@@ -28,7 +28,7 @@ fn test_paddb() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
+    engine.reg_write(Register::RIP, 0x1000);
 
     // Execute instructions (stop after the 4 instructions)
     assert!(engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0).is_ok());
@@ -98,7 +98,7 @@ fn test_paddw() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
+    engine.reg_write(Register::RIP, 0x1000);
 
     // Execute instructions (stop after the 4 instructions)
     assert!(engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0).is_ok());
@@ -152,7 +152,7 @@ fn test_paddd() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
+    engine.reg_write(Register::RIP, 0x1000);
 
     // Execute instructions (stop after the 4 instructions)
     assert!(engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0).is_ok());
@@ -198,7 +198,7 @@ fn test_paddq() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
+    engine.reg_write(Register::RIP, 0x1000);
 
     // Execute instructions (stop after the 4 instructions)
     assert!(engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0).is_ok());
@@ -243,7 +243,7 @@ fn test_paddb_memory_operand() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
+    engine.reg_write(Register::RIP, 0x1000);
 
     // Execute instructions (stop after the 3 instructions)
     assert!(engine.emu_start(0x1000, 0x1000 + 0x18, 0, 0).is_ok());
@@ -287,7 +287,7 @@ fn test_psubb() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
+    engine.reg_write(Register::RIP, 0x1000);
 
     // Execute instructions (stop after the 4 instructions)
     assert!(engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0).is_ok());
@@ -347,7 +347,7 @@ fn test_psubw() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
+    engine.reg_write(Register::RIP, 0x1000);
 
     // Execute instructions (stop after the 4 instructions)
     assert!(engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0).is_ok());
@@ -391,7 +391,7 @@ fn test_pand() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
+    engine.reg_write(Register::RIP, 0x1000);
 
     // Execute instructions
     assert!(engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0).is_ok());
@@ -435,7 +435,7 @@ fn test_pandn() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
+    engine.reg_write(Register::RIP, 0x1000);
 
     // Execute instructions
     assert!(engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0).is_ok());
@@ -479,7 +479,7 @@ fn test_por() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
+    engine.reg_write(Register::RIP, 0x1000);
 
     // Execute instructions
     assert!(engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0).is_ok());
@@ -523,7 +523,7 @@ fn test_pxor() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
+    engine.reg_write(Register::RIP, 0x1000);
 
     // Execute instructions
     assert!(engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0).is_ok());
@@ -564,7 +564,7 @@ fn test_pxor_self() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000).unwrap();
+    engine.reg_write(Register::RIP, 0x1000);
 
     // Execute instructions (stop after the 3 instructions)
     assert!(engine.emu_start(0x1000, 0x1000 + 0x14, 0, 0).is_ok());

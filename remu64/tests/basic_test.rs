@@ -16,8 +16,8 @@ fn test_mov_instruction() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0x1337);
-    assert_eq!(engine.reg_read(Register::RBX).unwrap(), 0x1337);
+    assert_eq!(engine.reg_read(Register::RAX), 0x1337);
+    assert_eq!(engine.reg_read(Register::RBX), 0x1337);
 }
 
 #[test]
@@ -37,8 +37,8 @@ fn test_arithmetic_operations() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 10);
-    assert_eq!(engine.reg_read(Register::RBX).unwrap(), 0);
+    assert_eq!(engine.reg_read(Register::RAX), 10);
+    assert_eq!(engine.reg_read(Register::RBX), 0);
 }
 
 #[test]
@@ -65,7 +65,7 @@ fn test_memory_operations() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RBX).unwrap(), 0x42);
+    assert_eq!(engine.reg_read(Register::RBX), 0x42);
 
     let mut buf = [0u8; 8];
     engine.memory.read(0x2000, &mut buf).unwrap();
@@ -82,7 +82,7 @@ fn test_stack_operations() {
         .map(0x7000, 0x1000, Permission::READ | Permission::WRITE)
         .unwrap();
 
-    engine.reg_write(Register::RSP, 0x7800).unwrap();
+    engine.reg_write(Register::RSP, 0x7800);
 
     let code = vec![0x48, 0xC7, 0xC0, 0xEF, 0xBE, 0xAD, 0xDE, 0x50, 0x5B];
 
@@ -94,8 +94,8 @@ fn test_stack_operations() {
 
     // The correct behavior is for 0xC7 with REX.W to sign-extend imm32
     // So 0xDEADBEEF becomes 0xFFFFFFFFDEADBEEF
-    assert_eq!(engine.reg_read(Register::RBX).unwrap(), 0xFFFFFFFFDEADBEEF);
-    assert_eq!(engine.reg_read(Register::RSP).unwrap(), 0x7800);
+    assert_eq!(engine.reg_read(Register::RBX), 0xFFFFFFFFDEADBEEF);
+    assert_eq!(engine.reg_read(Register::RSP), 0x7800);
 }
 
 #[test]
@@ -115,8 +115,8 @@ fn test_conditional_jumps() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0);
-    assert_eq!(engine.reg_read(Register::RBX).unwrap(), 1);
+    assert_eq!(engine.reg_read(Register::RAX), 0);
+    assert_eq!(engine.reg_read(Register::RBX), 1);
 }
 
 #[test]
@@ -159,6 +159,6 @@ fn test_hook_code() {
         .emu_start_with_hooks(0x1000, 0x1000 + code.len() as u64, 0, 0, &mut hooks)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 3);
+    assert_eq!(engine.reg_read(Register::RAX), 3);
     assert_eq!(hooks.count, 3);
 }

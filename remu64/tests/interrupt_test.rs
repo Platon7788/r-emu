@@ -24,17 +24,17 @@ impl<M: MemoryTrait> HookManager<M> for InterruptTracker {
         intno: u64,
         _size: usize,
     ) -> remu64::error::Result<()> {
-        let address = engine.reg_read(Register::RIP).unwrap();
+        let address = engine.reg_read(Register::RIP);
 
         // Track the interrupt
         self.interrupts.push((intno, address));
 
         // For SYSCALL (interrupt 0x80), also track the syscall parameters
         if intno == 0x80 {
-            let syscall_num = engine.reg_read(Register::RAX).unwrap();
-            let arg1 = engine.reg_read(Register::RDI).unwrap();
-            let arg2 = engine.reg_read(Register::RSI).unwrap();
-            let arg3 = engine.reg_read(Register::RDX).unwrap();
+            let syscall_num = engine.reg_read(Register::RAX);
+            let arg1 = engine.reg_read(Register::RDI);
+            let arg2 = engine.reg_read(Register::RSI);
+            let arg3 = engine.reg_read(Register::RDX);
             self.syscalls.push((syscall_num, arg1, arg2, arg3));
         }
 
@@ -151,7 +151,7 @@ fn test_syscall() {
     assert_eq!(tracker.syscalls[0].3, 12); // length
 
     // Check that RCX contains the return address (next instruction after syscall)
-    let rcx = engine.reg_read(Register::RCX).unwrap();
+    let rcx = engine.reg_read(Register::RCX);
     // SYSCALL is 2 bytes (0x0f 0x05), so next instruction is at base + all setup code + 2
     let expected_return = base + code.len() as u64 - 1; // Points to the nop after syscall
     assert_eq!(rcx, expected_return);
