@@ -297,13 +297,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 0)?;
 
-                // Default x87 FPU control word value
-                // Bit 0-1: Exception masks (precision control)
-                // Bit 2-3: Rounding control (00 = round to nearest)
-                // Bit 4-5: Precision control (11 = 64-bit precision)
-                // Bit 6-11: Exception mask bits (all masked = 1)
-                // Standard default value is 0x037F
-                let fpu_control_word: u16 = 0x037F;
+                let fpu_control_word = self.engine.cpu.fpu.control_word;
 
                 // Store as 16-bit value
                 self.write_memory_sized(addr, fpu_control_word as u64, 2)?;

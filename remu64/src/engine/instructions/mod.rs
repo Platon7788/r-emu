@@ -18,6 +18,7 @@ mod sse_logical;
 mod sse_shuffle;
 mod string_ops;
 mod system;
+mod x87;
 
 use crate::error::{EmulatorError, Result};
 use iced_x86::Instruction;

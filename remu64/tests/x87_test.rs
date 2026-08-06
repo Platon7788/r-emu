@@ -1,0 +1,409 @@
+//! Regression tests for the x87 FPU subset: `fld`, `fst`/`fstp`, `fld1`,
+//! `fldz`, `fldcw`, `fnstcw`, `fnstsw` and `fnstenv`.
+//!
+//! Motivation: the engine had `FpuState` and a lone `fnstcw` but no way to get
+//! a value *into* the FPU stack, and no FPU instruction pointer at all — so
+//! the `fnstenv`-based `GetEIP` idiom every packer generation uses could not
+//! be emulated.
+//!
+//! Reference semantics:
+//!
+//! * Intel SDM Vol. 2 "FLD"/"FST/FSTP": FLD pushes (TOP decrements, wrapping
+//!   mod 8), FSTP stores then pops (TOP increments). `FLD ST(i)` reads its
+//!   source *before* the push, so `fld st(1)` copies what was ST(1) at the
+//!   time the instruction started.
+//! * Intel SDM Vol. 1 8.1.8: every x87 instruction records its own address in
+//!   FIP *except* the control subset (FNINIT, FNCLEX, FNSTSW, FNSTCW,
+//!   FNSTENV, FNSAVE, FLDCW, FLDENV, FRSTOR). This exception is what makes
+//!   `fldz; fnstenv [esp-0Ch]; pop eax` return the address of the `fldz`.
+//! * Intel SDM Vol. 2 "FSTENV": the 32-bit protected-mode image is 28 bytes
+//!   with CW/SW/TW at +0/+4/+8 and the FIP offset at +0Ch; the 16-bit image is
+//!   14 bytes with CW/SW/TW at +0/+2/+4 and the FIP offset at +6. FSTENV also
+//!   masks all floating-point exceptions once the image is written.
+//! * Intel SDM Vol. 2 "FSTSW": the stored status word carries TOP in bits
+//!   11-13.
+//!
+//! Precision note: `FpuState` holds f64, not the architectural 80-bit
+//! extended format, so the m80fp tests use values that are exactly
+//! representable in f64 and round-trip losslessly.
+
+use remu64::{Engine, EngineMode, Permission, Register, memory::MemoryTrait as _};
+
+const CODE: u64 = 0x1000;
+const DATA: u64 = 0x6000;
+const STACK_TOP: u64 = 0x7800;
+
+fn engine() -> Engine<remu64::OwnedMemory> {
+    let mut engine = Engine::new(EngineMode::Mode32);
+    engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    engine
+        .memory
+        .map(DATA, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    engine
+        .memory
+        .map(0x7000, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    engine.reg_write(Register::RSP, STACK_TOP);
+    engine
+}
+
+fn run(engine: &mut Engine<remu64::OwnedMemory>, code: &[u8], count: usize) {
+    engine.memory.write(CODE, code).unwrap();
+    engine.emu_start(CODE, 0, 0, count).unwrap();
+}
+
+// ------------------------------------------------------------------- fld
+
+#[test]
+fn fld_m32fp_pushes_the_single_precision_value() {
+    // D9 05 00 60 00 00 -> fld dword ptr [6000h]
+    let mut engine = engine();
+    engine
+        .memory
+        .write(DATA, &1.5f32.to_le_bytes())
+        .unwrap();
+    let top_before = engine.cpu.fpu.top;
+
+    run(&mut engine, &[0xD9, 0x05, 0x00, 0x60, 0x00, 0x00], 1);
+
+    assert_eq!(engine.cpu.fpu.read_st(0), 1.5);
+    assert_eq!(
+        engine.cpu.fpu.top,
+        (top_before + 7) & 7,
+        "fld must decrement TOP (wrapping mod 8)"
+    );
+}
+
+#[test]
+fn fld_m64fp_pushes_the_double_precision_value() {
+    // DD 05 00 60 00 00 -> fld qword ptr [6000h]
+    let mut engine = engine();
+    engine
+        .memory
+        .write(DATA, &(-1234.5f64).to_le_bytes())
+        .unwrap();
+
+    run(&mut engine, &[0xDD, 0x05, 0x00, 0x60, 0x00, 0x00], 1);
+
+    assert_eq!(engine.cpu.fpu.read_st(0), -1234.5);
+}
+
+#[test]
+fn fld_m80fp_decodes_the_extended_precision_format() {
+    // DB 2D 00 60 00 00 -> fld tbyte ptr [6000h]
+    // 1.5 as 80-bit extended: significand 0xC000_0000_0000_0000 (the explicit
+    // integer bit plus 0.5), biased exponent 0x3FFF.
+    let mut engine = engine();
+    engine
+        .memory
+        .write(
+            DATA,
+            &[0, 0, 0, 0, 0, 0, 0, 0xC0, 0xFF, 0x3F],
+        )
+        .unwrap();
+
+    run(&mut engine, &[0xDB, 0x2D, 0x00, 0x60, 0x00, 0x00], 1);
+
+    assert_eq!(engine.cpu.fpu.read_st(0), 1.5);
+}
+
+#[test]
+fn fld_m80fp_handles_a_large_exponent_without_overflowing() {
+    // 2^600 is far outside the range a naive `2f64.powi(exp - 16446)` scaling
+    // can express, but is perfectly representable as f64.
+    let mut engine = engine();
+    let mut bytes = [0u8; 10];
+    bytes[7] = 0x80; // significand = 1.0 * 2^63
+    let biased = (16383i32 + 600) as u16;
+    bytes[8..10].copy_from_slice(&biased.to_le_bytes());
+    engine.memory.write(DATA, &bytes).unwrap();
+
+    run(&mut engine, &[0xDB, 0x2D, 0x00, 0x60, 0x00, 0x00], 1);
+
+    assert_eq!(engine.cpu.fpu.read_st(0), 2f64.powi(600));
+}
+
+#[test]
+fn fld_sti_reads_the_source_before_pushing() {
+    // fld1 (D9 E8); fld qword [6000h] (2.0); fld st(1) (D9 C1)
+    // After the first two: ST0 = 2.0, ST1 = 1.0. `fld st(1)` must copy the
+    // *pre-push* ST(1) = 1.0, not re-read after TOP moved.
+    let mut engine = engine();
+    engine.memory.write(DATA, &2.0f64.to_le_bytes()).unwrap();
+    let mut code = vec![0xD9, 0xE8];
+    code.extend_from_slice(&[0xDD, 0x05, 0x00, 0x60, 0x00, 0x00]);
+    code.extend_from_slice(&[0xD9, 0xC1]);
+
+    run(&mut engine, &code, 3);
+
+    assert_eq!(engine.cpu.fpu.read_st(0), 1.0, "fld st(1) copies old ST(1)");
+    assert_eq!(engine.cpu.fpu.read_st(1), 2.0);
+    assert_eq!(engine.cpu.fpu.read_st(2), 1.0);
+}
+
+#[test]
+fn fldz_and_fld1_push_the_constants() {
+    // D9 EE -> fldz ; D9 E8 -> fld1
+    let mut engine = engine();
+    run(&mut engine, &[0xD9, 0xEE, 0xD9, 0xE8], 2);
+
+    assert_eq!(engine.cpu.fpu.read_st(0), 1.0);
+    assert_eq!(engine.cpu.fpu.read_st(1), 0.0);
+    assert_eq!(engine.cpu.fpu.top, 6, "two pushes from TOP=0 wrap to 6");
+}
+
+// ------------------------------------------------------------- fst / fstp
+
+#[test]
+fn fstp_m64fp_stores_and_pops() {
+    // fld1 (D9 E8); fstp qword ptr [6000h] (DD 1D ...)
+    let mut engine = engine();
+    let mut code = vec![0xD9, 0xE8];
+    code.extend_from_slice(&[0xDD, 0x1D, 0x00, 0x60, 0x00, 0x00]);
+
+    run(&mut engine, &code, 2);
+
+    assert_eq!(f64::from_bits(engine.memory.read_u64(DATA).unwrap()), 1.0);
+    assert_eq!(engine.cpu.fpu.top, 0, "fld1 then fstp returns TOP to 0");
+}
+
+#[test]
+fn fst_m64fp_stores_without_popping() {
+    // fld1 (D9 E8); fst qword ptr [6000h] (DD 15 ...)
+    let mut engine = engine();
+    let mut code = vec![0xD9, 0xE8];
+    code.extend_from_slice(&[0xDD, 0x15, 0x00, 0x60, 0x00, 0x00]);
+
+    run(&mut engine, &code, 2);
+
+    assert_eq!(f64::from_bits(engine.memory.read_u64(DATA).unwrap()), 1.0);
+    assert_eq!(engine.cpu.fpu.top, 7, "fst must not pop");
+    assert_eq!(engine.cpu.fpu.read_st(0), 1.0);
+}
+
+#[test]
+fn fstp_m32fp_rounds_to_single_precision() {
+    // fld qword [6000h] with 1.0/3.0, then fstp dword ptr [6008h].
+    let mut engine = engine();
+    let value = 1.0f64 / 3.0;
+    engine.memory.write(DATA, &value.to_le_bytes()).unwrap();
+    let mut code = vec![0xDD, 0x05, 0x00, 0x60, 0x00, 0x00];
+    // D9 1D 08 60 00 00 -> fstp dword ptr [6008h]
+    code.extend_from_slice(&[0xD9, 0x1D, 0x08, 0x60, 0x00, 0x00]);
+
+    run(&mut engine, &code, 2);
+
+    let stored = f32::from_bits(engine.memory.read_u32(DATA + 8).unwrap());
+    assert_eq!(stored, value as f32);
+}
+
+#[test]
+fn fstp_m80fp_encodes_the_extended_precision_format() {
+    // fld qword [6000h] with -2.5, then fstp tbyte ptr [6008h] (DB 3D ...).
+    // -2.5 = -1.25 * 2^1, so significand 0xA000_0000_0000_0000 and biased
+    // exponent 16384 with the sign bit set -> 0xC000.
+    let mut engine = engine();
+    engine.memory.write(DATA, &(-2.5f64).to_le_bytes()).unwrap();
+    let mut code = vec![0xDD, 0x05, 0x00, 0x60, 0x00, 0x00];
+    code.extend_from_slice(&[0xDB, 0x3D, 0x08, 0x60, 0x00, 0x00]);
+
+    run(&mut engine, &code, 2);
+
+    let mut out = [0u8; 10];
+    engine.memory.read(DATA + 8, &mut out).unwrap();
+    assert_eq!(out, [0, 0, 0, 0, 0, 0, 0, 0xA0, 0x00, 0xC0]);
+}
+
+#[test]
+fn fstp_sti_copies_then_pops() {
+    // fld1; fld qword [6000h] (2.0); fstp st(1) (DD D9)
+    // ST(1) <- ST(0) = 2.0, then pop, so the new ST(0) is that same 2.0.
+    let mut engine = engine();
+    engine.memory.write(DATA, &2.0f64.to_le_bytes()).unwrap();
+    let mut code = vec![0xD9, 0xE8];
+    code.extend_from_slice(&[0xDD, 0x05, 0x00, 0x60, 0x00, 0x00]);
+    code.extend_from_slice(&[0xDD, 0xD9]);
+
+    run(&mut engine, &code, 3);
+
+    assert_eq!(engine.cpu.fpu.read_st(0), 2.0);
+    assert_eq!(engine.cpu.fpu.top, 7, "two pushes and one pop leave TOP at 7");
+}
+
+// ------------------------------------------------------- control / status
+
+#[test]
+fn fnstcw_stores_the_live_control_word_not_a_constant() {
+    // Regression: fnstcw hardcoded 0x037F, so a control word installed by
+    // fldcw was invisible. fldcw [6000h] (D9 2D ..); fnstcw [6008h] (D9 3D ..)
+    let mut engine = engine();
+    engine.memory.write_u16(DATA, 0x0E7F).unwrap();
+    let mut code = vec![0xD9, 0x2D, 0x00, 0x60, 0x00, 0x00];
+    code.extend_from_slice(&[0xD9, 0x3D, 0x08, 0x60, 0x00, 0x00]);
+
+    run(&mut engine, &code, 2);
+
+    assert_eq!(engine.cpu.fpu.control_word, 0x0E7F, "fldcw must take effect");
+    assert_eq!(
+        engine.memory.read_u16(DATA + 8).unwrap(),
+        0x0E7F,
+        "fnstcw must report the control word fldcw installed"
+    );
+}
+
+#[test]
+fn fnstsw_ax_reports_top_in_bits_11_to_13() {
+    // fldz (D9 EE) leaves TOP = 7; DF E0 -> fnstsw ax.
+    let mut engine = engine();
+    engine.reg_write(Register::RAX, 0x1234_FFFF);
+
+    run(&mut engine, &[0xD9, 0xEE, 0xDF, 0xE0], 2);
+
+    assert_eq!(
+        engine.reg_read(Register::RAX) & 0xFFFF,
+        7 << 11,
+        "TOP=7 must appear in status-word bits 11-13"
+    );
+    assert_eq!(
+        engine.reg_read(Register::RAX) >> 16,
+        0x1234,
+        "fnstsw ax writes only AX, leaving the high half of EAX alone"
+    );
+}
+
+#[test]
+fn fnstsw_m2byte_stores_the_status_word_to_memory() {
+    // fldz; DD 3D 00 60 00 00 -> fnstsw word ptr [6000h]
+    let mut engine = engine();
+    let mut code = vec![0xD9, 0xEE];
+    code.extend_from_slice(&[0xDD, 0x3D, 0x00, 0x60, 0x00, 0x00]);
+
+    run(&mut engine, &code, 2);
+
+    assert_eq!(engine.memory.read_u16(DATA).unwrap(), 7 << 11);
+}
+
+// ---------------------------------------------------------------- fnstenv
+
+#[test]
+fn fnstenv_m28byte_lays_out_the_32bit_protected_mode_image() {
+    // fldz (D9 EE) at CODE, then D9 35 00 60 00 00 -> fnstenv [6000h]
+    let mut engine = engine();
+    let mut code = vec![0xD9, 0xEE];
+    code.extend_from_slice(&[0xD9, 0x35, 0x00, 0x60, 0x00, 0x00]);
+
+    run(&mut engine, &code, 2);
+
+    assert_eq!(
+        engine.memory.read_u16(DATA).unwrap(),
+        0x037F,
+        "control word at +0"
+    );
+    assert_eq!(
+        engine.memory.read_u16(DATA + 4).unwrap(),
+        7 << 11,
+        "status word (with TOP) at +4"
+    );
+    // Tag word at +8. fldz filled the physical register at index 7, so its
+    // tag (bits 15:14) leaves 11 (empty) and becomes 01 (zero) — FLDZ pushes
+    // a zero, which is a distinct tag from 00 (valid) per Intel SDM Vol. 1
+    // Table 8-1. Every other register stays empty.
+    assert_eq!(
+        engine.memory.read_u16(DATA + 8).unwrap(),
+        0x7FFF,
+        "tag word at +8: register 7 tagged zero, the rest empty"
+    );
+    assert_eq!(
+        engine.memory.read_u32(DATA + 0x0C).unwrap() as u64,
+        CODE,
+        "FIP offset at +0Ch is the address of the fldz, not of the fnstenv"
+    );
+}
+
+#[test]
+fn fnstenv_masks_all_floating_point_exceptions_afterwards() {
+    // Intel SDM "FSTENV": the instruction masks every FP exception once the
+    // environment image has been written.
+    let mut engine = engine();
+    engine.cpu.fpu.control_word = 0x0000;
+    run(&mut engine, &[0xD9, 0x35, 0x00, 0x60, 0x00, 0x00], 1);
+
+    assert_eq!(
+        engine.cpu.fpu.control_word & 0x3F,
+        0x3F,
+        "all six exception mask bits must be set after fnstenv"
+    );
+    assert_eq!(
+        engine.memory.read_u16(DATA).unwrap(),
+        0x0000,
+        "the image records the control word as it was *before* masking"
+    );
+}
+
+#[test]
+fn fnstenv_m14byte_lays_out_the_16bit_image() {
+    // 66 D9 35 00 60 00 00 -> fnstenv [6000h] with a 16-bit operand size:
+    // CW/SW/TW at +0/+2/+4 and the FIP offset at +6.
+    let mut engine = engine();
+    let mut code = vec![0xD9, 0xEE];
+    code.extend_from_slice(&[0x66, 0xD9, 0x35, 0x00, 0x60, 0x00, 0x00]);
+
+    run(&mut engine, &code, 2);
+
+    assert_eq!(engine.memory.read_u16(DATA).unwrap(), 0x037F);
+    assert_eq!(engine.memory.read_u16(DATA + 2).unwrap(), 7 << 11);
+    assert_eq!(
+        engine.memory.read_u16(DATA + 6).unwrap() as u64,
+        CODE,
+        "the 14-byte image keeps only the low 16 bits of FIP, at +6"
+    );
+}
+
+#[test]
+fn fnstenv_get_eip_idiom_returns_the_address_of_the_fpu_instruction() {
+    // The packer idiom, verbatim:
+    //   fldz                  ; D9 EE
+    //   fnstenv [esp-0Ch]     ; D9 74 24 F4
+    //   pop eax               ; 58
+    // fnstenv writes the FIP offset at image+0Ch = (esp-0Ch)+0Ch = esp, so the
+    // pop lands exactly on it. The answer must be the address of the fldz:
+    // fnstenv is a control instruction and does not update FIP with its own.
+    let mut engine = engine();
+    let mut code = vec![0xD9, 0xEE];
+    code.extend_from_slice(&[0xD9, 0x74, 0x24, 0xF4]);
+    code.push(0x58);
+
+    run(&mut engine, &code, 3);
+
+    assert_eq!(
+        engine.reg_read(Register::EAX),
+        CODE,
+        "GetEIP must yield the address of the fldz"
+    );
+    assert_eq!(engine.reg_read(Register::RSP), STACK_TOP + 4);
+}
+
+#[test]
+fn control_instructions_do_not_clobber_the_fpu_instruction_pointer() {
+    // fldz at CODE sets FIP. The control instructions that follow must leave
+    // it pointing at the fldz.
+    let mut engine = engine();
+    let mut code = vec![0xD9, 0xEE]; // fldz
+    code.extend_from_slice(&[0xD9, 0x3D, 0x00, 0x60, 0x00, 0x00]); // fnstcw
+    code.extend_from_slice(&[0xDF, 0xE0]); // fnstsw ax
+    code.extend_from_slice(&[0xD9, 0x2D, 0x00, 0x60, 0x00, 0x00]); // fldcw
+
+    run(&mut engine, &code, 4);
+
+    assert_eq!(engine.cpu.fpu.last_instruction_pointer, CODE);
+}
+
+#[test]
+fn arithmetic_x87_instructions_do_update_the_fpu_instruction_pointer() {
+    // fldz at CODE, then fld1 two bytes later: FIP must move to the fld1.
+    let mut engine = engine();
+    run(&mut engine, &[0xD9, 0xEE, 0xD9, 0xE8], 2);
+
+    assert_eq!(engine.cpu.fpu.last_instruction_pointer, CODE + 2);
+}

@@ -135,6 +135,29 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     }
 }
 
+/// Does this x87 instruction record its own address in the FPU instruction
+/// pointer (FIP)?
+///
+/// Per Intel SDM Vol. 1 8.1.8 every x87 instruction does, *except* the control
+/// subset — FNINIT, FNCLEX, FNSTSW, FNSTCW, FNSTENV, FNSAVE, FLDCW, FLDENV,
+/// FRSTOR. That exception is precisely what makes the packer `GetEIP` idiom
+/// `fldz; fnstenv [esp-0Ch]; pop eax` yield the address of the `fldz`.
+///
+/// Listed positively rather than derived from iced's CPUID data, which spreads
+/// x87 over FPU/FPU287/FPU387/FPU_and_CMOV; extend it alongside any new x87
+/// handler.
+fn updates_fpu_instruction_pointer(mnemonic: Mnemonic) -> bool {
+    matches!(
+        mnemonic,
+        Mnemonic::Fld
+            | Mnemonic::Fld1
+            | Mnemonic::Fldz
+            | Mnemonic::Fst
+            | Mnemonic::Fstp
+            | Mnemonic::Fidivr
+    )
+}
+
 struct ExecutionContext<'a, H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> {
     engine: &'a mut Engine<M, PS>,
     hooks: &'a mut H,
@@ -469,6 +492,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     fn execute_instruction(&mut self, inst: &Instruction) -> Result<()> {
+        if updates_fpu_instruction_pointer(inst.mnemonic()) {
+            self.engine.cpu.fpu.last_instruction_pointer = inst.ip();
+        }
+
         match inst.mnemonic() {
             Mnemonic::Mov => self.execute_mov(inst),
             Mnemonic::Push => self.execute_push(inst),
@@ -760,7 +787,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Sfence => self.execute_sfence(inst),
             Mnemonic::Lfence => self.execute_lfence(inst),
             Mnemonic::Clflush => self.execute_clflush(inst),
-            Mnemonic::Fnstcw => self.execute_fnstcw(inst),
+            Mnemonic::Fld => self.execute_fld(inst),
+            Mnemonic::Fld1 => self.execute_fld_const(1.0),
+            Mnemonic::Fldz => self.execute_fld_const(0.0),
+            Mnemonic::Fst | Mnemonic::Fstp => self.execute_fst(inst),
+            Mnemonic::Fldcw => self.execute_fldcw(inst),
+            Mnemonic::Fnstsw | Mnemonic::Fstsw => self.execute_fnstsw(inst),
+            Mnemonic::Fnstenv => self.execute_fnstenv(inst),
+            Mnemonic::Fnstcw | Mnemonic::Fstcw => self.execute_fnstcw(inst),
             Mnemonic::Fidivr => self.execute_fidivr(inst),
             Mnemonic::Stmxcsr => self.execute_stmxcsr(inst),
             Mnemonic::Fxrstor => self.execute_fxrstor(inst),

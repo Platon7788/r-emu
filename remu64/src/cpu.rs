@@ -328,6 +328,13 @@ pub struct FpuState {
     pub status_word: u16,
     /// FPU tag word (2 bits per register: 00=valid, 01=zero, 10=special, 11=empty)
     pub tag_word: u16,
+    /// Address of the last non-control x87 instruction executed (FIP).
+    ///
+    /// Maintained by the engine rather than by the individual handlers,
+    /// because `FNSTENV` and friends must *not* overwrite it with their own
+    /// address — that exception is what makes the packer `GetEIP` idiom
+    /// (`fldz; fnstenv [esp-0Ch]; pop eax`) yield the address of the `fldz`.
+    pub last_instruction_pointer: u64,
 }
 
 impl Default for FpuState {
@@ -338,6 +345,7 @@ impl Default for FpuState {
             control_word: 0x037F, // Default: all exceptions masked, round to nearest, 64-bit precision
             status_word: 0,
             tag_word: 0xFFFF, // All registers empty (11 for each)
+            last_instruction_pointer: 0,
         }
     }
 }
@@ -360,18 +368,41 @@ impl FpuState {
     pub fn write_st(&mut self, i: u8, value: f64) {
         let idx = self.st_index(i);
         self.st_regs[idx] = value;
-        // Mark register as valid (00) in tag word
-        let tag_shift = idx * 2;
-        self.tag_word &= !(0b11 << tag_shift);
+        self.set_tag(idx, Self::tag_for(value));
     }
 
     /// Push a value onto the FPU stack (decrements TOP and writes to new ST(0))
     pub fn push(&mut self, value: f64) {
         self.top = (self.top.wrapping_sub(1)) & 7;
         self.st_regs[self.top as usize] = value;
-        // Mark new ST(0) as valid
-        let tag_shift = (self.top as usize) * 2;
-        self.tag_word &= !(0b11 << tag_shift);
+        self.set_tag(self.top as usize, Self::tag_for(value));
+    }
+
+    /// Tag `FSTENV`/`FNSAVE` report for a slot holding `value`
+    /// (Intel SDM Vol. 1 Table 8-1): 00 valid, 01 zero, 10 special
+    /// (NaN, infinity or denormal), 11 empty.
+    fn tag_for(value: f64) -> u16 {
+        if value == 0.0 {
+            0b01
+        } else if !value.is_finite() || value.is_subnormal() {
+            0b10
+        } else {
+            0b00
+        }
+    }
+
+    fn set_tag(&mut self, idx: usize, tag: u16) {
+        let shift = idx * 2;
+        self.tag_word = (self.tag_word & !(0b11 << shift)) | (tag << shift);
+    }
+
+    /// The status word as `FNSTSW`/`FNSTENV` observe it.
+    ///
+    /// TOP is kept in its own field for convenience, but architecturally it
+    /// lives in status-word bits 11-13, so it has to be folded back in
+    /// whenever the word is handed to guest code.
+    pub fn status_word_with_top(&self) -> u16 {
+        (self.status_word & !0x3800) | ((self.top as u16 & 7) << 11)
     }
 
     /// Pop the FPU stack (increments TOP, marks old ST(0) as empty)
