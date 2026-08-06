@@ -3,10 +3,136 @@ use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
 use crate::{EngineMode, Flags, HookManager, Register};
 use super::mask_to_width;
-use iced_x86::Instruction;
+use iced_x86::{Code, Instruction, OpKind};
+
+/// Byte width of the offset half of a far pointer, or `None` if `inst` is not
+/// a far branch.
+///
+/// Both halves of the decision live here so `execute_jmp` and `execute_call`
+/// agree on what counts as far: the direct `ptr16:16`/`ptr16:32` immediates
+/// show up as a `FarBranch*` operand kind, while the indirect `m16:16`,
+/// `m16:32` and `m16:64` forms are ordinary memory operands distinguishable
+/// only by opcode.
+fn far_offset_width(inst: &Instruction) -> Option<usize> {
+    match inst.op_kind(0) {
+        OpKind::FarBranch16 => Some(2),
+        OpKind::FarBranch32 => Some(4),
+        _ => match inst.code() {
+            Code::Jmp_m1616 | Code::Call_m1616 => Some(2),
+            Code::Jmp_m1632 | Code::Call_m1632 => Some(4),
+            Code::Jmp_m1664 | Code::Call_m1664 => Some(8),
+            _ => None,
+        },
+    }
+}
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
+    /// Resolve a far branch's `selector:offset` pair.
+    ///
+    /// For the indirect forms the offset occupies the low `width` bytes of the
+    /// memory operand and the selector the two bytes immediately above it.
+    fn read_far_pointer(&mut self, inst: &Instruction, width: usize) -> Result<(u16, u64)> {
+        match inst.op_kind(0) {
+            OpKind::FarBranch16 => Ok((inst.far_branch_selector(), inst.far_branch16() as u64)),
+            OpKind::FarBranch32 => Ok((inst.far_branch_selector(), inst.far_branch32() as u64)),
+            OpKind::Memory => {
+                let addr = self.effective_address(inst, 0)?;
+                let offset = self.read_memory_sized(addr, width)?;
+                let selector = self.read_memory_sized(addr.wrapping_add(width as u64), 2)? as u16;
+                Ok((selector, offset))
+            }
+            kind => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Unsupported far branch operand kind: {:?}",
+                kind
+            ))),
+        }
+    }
+
+    /// Load a new CS selector for a far transfer.
+    ///
+    /// The emulator has no GDT/LDT, and `step()` fetches straight from RIP
+    /// without adding `CS.base` — RIP is the linear address everywhere else in
+    /// the engine. So the selector is recorded for consumers that care (a
+    /// tracer reading `cpu.segments.cs`), but no descriptor is loaded and
+    /// `CS.base`/limit/attributes are left alone. Under the flat model every
+    /// real target already has base 0.
+    fn load_cs_selector(&mut self, selector: u16) {
+        self.engine.cpu.segments.cs.selector = selector;
+    }
+
+    /// `JMP ptr16:x` / `JMP m16:x`: CS <- selector, (E|R)IP <- offset.
+    fn execute_jmp_far(&mut self, inst: &Instruction, width: usize) -> Result<()> {
+        let (selector, offset) = self.read_far_pointer(inst, width)?;
+        self.load_cs_selector(selector);
+        self.engine.cpu.write_reg(Register::RIP, offset);
+        Ok(())
+    }
+
+    /// `CALL ptr16:x` / `CALL m16:x`: push CS, push the return offset, then
+    /// transfer. Each push is one operand-sized slot, so a 32-bit far call
+    /// moves the stack pointer by 8 and CS lands zero-extended at the higher
+    /// address.
+    fn execute_call_far(&mut self, inst: &Instruction, width: usize) -> Result<()> {
+        let (selector, offset) = self.read_far_pointer(inst, width)?;
+
+        let sp_width = self.engine.stack_width();
+        let old_cs = self.engine.cpu.segments.cs.selector;
+        let mut sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
+
+        sp = mask_to_width(sp.wrapping_sub(width as u64), sp_width);
+        self.write_memory_sized(sp, old_cs as u64, width)?;
+
+        sp = mask_to_width(sp.wrapping_sub(width as u64), sp_width);
+        self.write_memory_sized(sp, mask_to_width(inst.next_ip(), width), width)?;
+
+        self.engine.cpu.write_reg(Register::RSP, sp);
+        self.load_cs_selector(selector);
+        self.engine.cpu.write_reg(Register::RIP, offset);
+        Ok(())
+    }
+
+    /// `RETF` / `RETF imm16`: pop the offset, then the selector from the slot
+    /// above it, then release the optional immediate on top of both.
+    pub(crate) fn execute_retf(&mut self, inst: &Instruction) -> Result<()> {
+        // The far return's operand size is carried by the opcode, not the
+        // engine mode: in 64-bit mode a bare `CB` is still `Retfd`, and only
+        // REX.W promotes it to 8-byte slots.
+        let slot = match inst.code() {
+            Code::Retfw | Code::Retfw_imm16 => 2,
+            Code::Retfd | Code::Retfd_imm16 => 4,
+            Code::Retfq | Code::Retfq_imm16 => 8,
+            code => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported far return encoding: {:?}",
+                    code
+                )));
+            }
+        };
+
+        let sp_width = self.engine.stack_width();
+        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
+
+        let offset = self.read_memory_sized(sp, slot)?;
+        let selector = self.read_memory_sized(sp.wrapping_add(slot as u64), slot)? as u16;
+
+        let mut new_sp = sp.wrapping_add(2 * slot as u64);
+        if inst.op_count() > 0 {
+            new_sp = new_sp.wrapping_add(self.read_operand(inst, 0)?);
+        }
+        self.engine
+            .cpu
+            .write_reg(Register::RSP, mask_to_width(new_sp, sp_width));
+
+        self.load_cs_selector(selector);
+        self.engine.cpu.write_reg(Register::RIP, offset);
+        Ok(())
+    }
+
     pub(crate) fn execute_call(&mut self, inst: &Instruction) -> Result<()> {
+        if let Some(width) = far_offset_width(inst) {
+            return self.execute_call_far(inst, width);
+        }
+
         let width = self.engine.stack_width();
 
         // Push return address onto stack
@@ -33,6 +159,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_jmp(&mut self, inst: &Instruction) -> Result<()> {
+        if let Some(width) = far_offset_width(inst) {
+            return self.execute_jmp_far(inst, width);
+        }
+
         let target = self.read_operand(inst, 0)?;
         self.engine.cpu.write_reg(Register::RIP, target);
         Ok(())

@@ -524,6 +524,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Add => self.execute_add(inst),
             Mnemonic::Pop => self.execute_pop(inst),
             Mnemonic::Ret => self.execute_ret(inst),
+            Mnemonic::Retf => self.execute_retf(inst),
             Mnemonic::Cdq => self.execute_cdq(inst),
             Mnemonic::Cdqe => self.execute_cdqe(inst),
             Mnemonic::Cbw => self.execute_cbw(inst),
