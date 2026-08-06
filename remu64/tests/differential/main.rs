@@ -58,6 +58,17 @@
 //! too: an instruction that has no business touching vector state and does is a
 //! divergence there as much as here.
 //!
+//! And: the string operations — MOVS, STOS, LODS, SCAS and CMPS at all four
+//! element widths, bare and under REP/REPE/REPNE, at address size 64 and (under
+//! a `0x67` prefix) 32. Those cases generate a count, a direction and the buffer
+//! the instruction walks, and compare what it wrote to that buffer as well as
+//! the registers, because a miscounted copy leaves entirely plausible registers
+//! behind. See `strings.rs`.
+//!
+//! Every generated state also carries DF now, and every case compares it,
+//! whatever else that case defines: DF goes in as an input and no instruction in
+//! the roster writes it, so one that changed it has changed it wrongly.
+//!
 //! Not covered, and why:
 //!
 //! - **32-bit and 16-bit mode.** The oracle runs in this process, which is a
@@ -78,6 +89,15 @@
 //! - **x87 and MMX.** No FPU state is transferred.
 //! - **Memory operands beyond the scratch stack**, and RIP-relative
 //!   addressing, which cannot name the same byte in both engines.
+//! - **`EngineMode::Mode32` and `Mode16` string operations.** The `0x67` cases
+//!   reach the 32-bit *address size*, which is the masking that matters, but not
+//!   the engine-mode fallback that selects it when there is no prefix to read.
+//!   Same root cause as the entry above: the stub runs in this 64-bit process,
+//!   and the same bytes do not mean the same instruction decoded as 32-bit code.
+//! - **Overlapping source and destination for MOVS.** Fast-string operation
+//!   (SDM Vol. 1, §7.3.9.3) reorders the individual accesses, so an overlapping
+//!   copy is one where the hardware is entitled to disagree with a correct
+//!   element-at-a-time emulator. See `strings.rs`.
 //! - **Instructions that read host state the emulator deliberately does not
 //!   model** — RDTSC/RDTSCP, CPUID, RDRAND. These are not merely hard to
 //!   compare, they are *wrong* to compare: since `cb5bfdd` remu64's TSC is a
@@ -107,6 +127,12 @@
 //! result and produced unequal lanes, and an add or subtract must have carried
 //! out of a lane. A case that cannot meet those by construction declares why,
 //! and the declaration is verified in the opposite direction too.
+//!
+//! String cases are held to the same standard, over termination rather than
+//! values: each must have been given an empty count and a long one, must have
+//! run in both directions, and — if it is a REPE or REPNE — must have been seen
+//! both stopping early and running its count out, since a conditional repeat
+//! whose data never matches is indistinguishable from an unconditional one.
 
 // The oracle allocates its RWX stub page through VirtualAlloc and executes it
 // in-process, so it is x86-64 Windows only. Elsewhere this target compiles to
@@ -119,6 +145,7 @@ mod oracle;
 mod packed;
 mod remu;
 mod state;
+mod strings;
 
 use std::collections::HashSet;
 
@@ -126,7 +153,8 @@ use iced_x86::code_asm::{CodeAssembler, IcedError};
 use iced_x86::{Decoder, DecoderOptions, Formatter, NasmFormatter};
 
 use oracle::{NativeOracle, STACK_HI, STACK_LO};
-use state::{ARITH_FLAGS, DEFAULT_LANES, GPR_NAMES, Rng, X86State, gen_state, lane_of};
+use state::{ARITH_FLAGS, DEFAULT_LANES, DF, GPR_NAMES, Rng, X86State, gen_state, lane_of};
+use strings::{Repeat, StringPlan};
 
 const DEFAULT_ITERS: usize = 256;
 const DEFAULT_SEED: u64 = 0x5EED_0000_C0FF_EE01;
@@ -225,6 +253,9 @@ pub struct Case {
     pub cross: LaneCross,
     /// What the architecture pins about this case's result.
     pub shape: LaneShape,
+    /// This case is a string operation: its input needs pointers, a count and a
+    /// shaped buffer, and it is subject to the string coverage checks.
+    pub string: Option<StringPlan>,
 }
 
 impl Case {
@@ -241,6 +272,16 @@ impl Case {
             packed: false,
             cross: LaneCross::None,
             shape: LaneShape::Free,
+            string: None,
+        }
+    }
+
+    /// A string case: the instruction walks memory a number of times its input
+    /// state decides. See `strings.rs`.
+    pub fn string(name: impl Into<String>, insn: Vec<u8>, plan: StringPlan) -> Self {
+        Self {
+            string: Some(plan),
+            ..Self::new(name, insn)
         }
     }
 
@@ -300,6 +341,47 @@ impl Case {
     pub fn constant(mut self) -> Self {
         self.constant = true;
         self
+    }
+
+    /// Which bits of each GPR are worth comparing for one particular input.
+    ///
+    /// Everything, with one exception: an address-size-32 string operation whose
+    /// count is zero. The SDM's REP pseudocode is `WHILE CountReg ≠ 0 DO ... OD`,
+    /// so an empty repeat writes nothing at all — but the hardware writes some
+    /// of the string registers anyway, and *which* ones depends on the
+    /// instruction in a way no architectural rule explains. Measured, with
+    /// ECX = 0 and noise in the upper halves:
+    ///
+    /// ```text
+    ///   rep movsb    ESI, EDI and ECX all zero-extended
+    ///   rep stosb    EDI and ECX; RSI untouched
+    ///   rep lodsb    ECX only; RSI untouched, though LODS is the one
+    ///                instruction there whose pointer is RSI
+    ///   repe scasb   ECX only
+    ///   repne cmpsb  ECX only, though CMPS reads through both pointers
+    /// ```
+    ///
+    /// That split is not architecture, it is fast-string operation: MOVS and
+    /// STOS are exactly the two with an ERMSB implementation, whose setup writes
+    /// the pointers back before testing the count, and the other three run the
+    /// microcoded loop that does nothing when the count is zero. Holding remu64
+    /// to it would bake this CPU's fast-string design into the emulator and make
+    /// it wrong on a part that implements REP differently — the same reason
+    /// RDTSC is kept out of this oracle entirely. So for a zero count the upper
+    /// halves of RCX, RSI and RDI drop out of the comparison, and only for it:
+    /// once the count is nonzero the registers really are written and the
+    /// zero-extension really is required, which is where the check has teeth.
+    fn gpr_mask_for(&self, input: &X86State) -> [u64; 16] {
+        let mut mask = [u64::MAX; 16];
+        if let Some(plan) = &self.string
+            && plan.addr_bits < 64
+            && plan.count_of(input) == 0
+        {
+            for i in [state::RCX_INDEX, state::RSI_INDEX, state::RDI_INDEX] {
+                mask[i] = plan.addr_mask();
+            }
+        }
+        mask
     }
 
     /// Flags worth comparing for one particular input.
@@ -394,6 +476,9 @@ pub struct Harness {
     /// do, so a case cannot pass by never having been given an input that could
     /// separate a right implementation from a wrong one.
     packed_reach: Vec<PackedTally>,
+    /// And for string cases, where the thing that has to be reached is a set of
+    /// *termination* behaviours rather than a set of values.
+    string_reach: Vec<StringTally>,
 }
 
 struct BranchTally {
@@ -415,6 +500,33 @@ struct PackedTally {
     mixed_lanes: bool,
     /// Some draw reached the lane-boundary event the case declared.
     crossed: bool,
+}
+
+/// What a string case was actually seen doing, as opposed to what its name says
+/// it does.
+///
+/// A string case run only ever with a count of one, or only ever forwards, or
+/// only ever over data that never matched, agrees with the hardware without
+/// having tested the loop, the direction flag or the early exit — the three
+/// things that make a string operation different from the single instruction it
+/// otherwise is.
+struct StringTally {
+    name: String,
+    plan: StringPlan,
+    /// A count of zero was drawn, so "if the count is zero, do nothing" was
+    /// exercised rather than assumed.
+    zero_count: bool,
+    /// A count above one was drawn, so a per-iteration mistake had somewhere to
+    /// show.
+    long_count: bool,
+    forward: bool,
+    backward: bool,
+    /// Some draw stopped with the count still above zero.
+    early_exit: bool,
+    /// Some draw started above zero and ran the count out.
+    ran_to_end: bool,
+    /// Some draw left the scratch page different from how it found it.
+    touched: bool,
 }
 
 /// Did any lane of `a` op `b` carry or borrow out of its lane?
@@ -439,6 +551,7 @@ impl Harness {
             comparisons: 0,
             branch_sides: Vec::new(),
             packed_reach: Vec::new(),
+            string_reach: Vec::new(),
         }
     }
 
@@ -467,6 +580,17 @@ impl Harness {
             mixed_lanes: false,
             crossed: false,
         };
+        let mut strings = case.string.map(|plan| StringTally {
+            name: case.name.clone(),
+            plan,
+            zero_count: false,
+            long_count: false,
+            forward: false,
+            backward: false,
+            early_exit: false,
+            ran_to_end: false,
+            touched: false,
+        });
 
         for iter in 0..self.iters {
             let mut input = gen_state(&mut rng, rsp, case.lanes);
@@ -483,7 +607,35 @@ impl Harness {
                 chunk.copy_from_slice(&rng.next_u64().to_le_bytes()[..chunk.len()]);
             }
 
+            // A string case's pointers, count and buffer contents are part of
+            // its input, so they are drawn here and then handed to both engines
+            // exactly as every other part of the state is.
+            if let Some(plan) = &case.string {
+                strings::prepare(
+                    plan,
+                    &mut rng,
+                    data_base,
+                    STACK_LO as u64,
+                    &mut input,
+                    &mut stack,
+                );
+            }
+
             let (native, native_stack) = self.oracle.run(&input, &stack);
+            if let Some(t) = &mut strings {
+                let count = t.plan.count_of(&input);
+                let walked = count > 0;
+                t.zero_count |= count == 0;
+                t.long_count |= count > 1;
+                t.forward |= walked && input.rflags & DF == 0;
+                t.backward |= walked && input.rflags & DF != 0;
+                let left = native.gpr[1] & t.plan.addr_mask();
+                if walked && t.plan.repeat != Repeat::Once {
+                    t.early_exit |= left != 0;
+                    t.ran_to_end |= left == 0;
+                }
+                t.touched |= native_stack != stack;
+            }
             if case.branch {
                 match native.gpr[WITNESS_REG] {
                     BRANCH_TAKEN => went_taken += 1,
@@ -526,7 +678,7 @@ impl Harness {
 
             let diff = compare(
                 case,
-                case.flags_for(&input),
+                &input,
                 &native,
                 &emulated,
                 &native_stack,
@@ -560,6 +712,9 @@ impl Harness {
         }
         if case.packed {
             self.packed_reach.push(packed);
+        }
+        if let Some(t) = strings {
+            self.string_reach.push(t);
         }
     }
 
@@ -658,6 +813,82 @@ impl Harness {
             thin.len(),
             thin.join("\n")
         );
+
+        // And the string equivalent. What has to be reached here is not a set of
+        // values but a set of *termination behaviours*: the empty count, a count
+        // long enough for a per-iteration mistake to show, both directions, and
+        // for the conditional forms both an early exit and a run to the end.
+        // Each of the last two is what makes the other mean something — a REPNE
+        // that always stops at the first element never tests the count, and one
+        // that never stops early is indistinguishable from an unconditional REP.
+        let mut untested = Vec::new();
+        for t in &self.string_reach {
+            let mut want = |ok: bool, what: &str| {
+                if !ok {
+                    untested.push(format!("  {}: {what}", t.name));
+                }
+            };
+            if t.plan.repeat != Repeat::Once {
+                want(
+                    t.zero_count,
+                    "no draw had a count of zero, so the rule that an empty repeat \
+                     does nothing was never exercised",
+                );
+                want(
+                    t.long_count,
+                    "no draw had a count above one, so nothing distinguished this \
+                     from a single un-repeated operation",
+                );
+                want(
+                    t.ran_to_end,
+                    "no draw ran its count out, so the count never actually \
+                     terminated the loop",
+                );
+            }
+            want(
+                t.forward,
+                "no draw ran with DF clear, so the increment direction was untested",
+            );
+            want(
+                t.backward,
+                "no draw ran with DF set, so the decrement direction was untested",
+            );
+
+            match (t.plan.repeat.conditional(), t.early_exit) {
+                (true, false) => want(
+                    false,
+                    "no draw stopped before the count ran out, so the early-exit \
+                     condition was never tested and an unconditional repeat would \
+                     have passed",
+                ),
+                (false, true) => want(
+                    false,
+                    "an unconditional repeat stopped with the count above zero, \
+                     which it cannot do — the generator or the model is wrong",
+                ),
+                _ => {}
+            }
+
+            match (t.plan.ports.writes(), t.touched) {
+                (true, false) => want(
+                    false,
+                    "no draw changed the scratch page, so an implementation that \
+                     wrote nothing at all would have passed",
+                ),
+                (false, true) => want(
+                    false,
+                    "this instruction writes no memory, but the hardware left the \
+                     scratch page changed",
+                ),
+                _ => {}
+            }
+        }
+        assert!(
+            untested.is_empty(),
+            "\n{} string case(s) did not reach what they claim to test:\n{}\n",
+            untested.len(),
+            untested.join("\n")
+        );
     }
 }
 
@@ -707,13 +938,18 @@ fn branch_side(value: u64) -> String {
 
 fn compare(
     case: &Case,
-    defined: u64,
+    input: &X86State,
     native: &X86State,
     emulated: &X86State,
     native_stack: &[u8],
     emulated_stack: &[u8],
     end_rip: u64,
 ) -> Option<String> {
+    // What is worth comparing depends on the input as well as the case: a shift
+    // count past the operand width leaves CF undefined, and an empty repeat
+    // leaves part of the string registers unpinned. Both are decided here.
+    let defined = case.flags_for(input);
+    let gpr_mask = case.gpr_mask_for(input);
     let mut lines = Vec::new();
 
     // The sequence's two paths converge on the byte after the blob. Stopping
@@ -728,7 +964,7 @@ fn compare(
     }
 
     for i in 0..16 {
-        if native.gpr[i] != emulated.gpr[i] {
+        if native.gpr[i] & gpr_mask[i] != emulated.gpr[i] & gpr_mask[i] {
             if case.branch && i == WITNESS_REG {
                 lines.push(format!(
                     "  branch: hardware={}  remu64={}",
@@ -755,6 +991,11 @@ fn compare(
         }
     }
 
+    // DF is compared for every case regardless of what the instruction defines,
+    // because no instruction in the roster writes it: it goes in as an input and
+    // has to come back out unchanged. A string operation that consumed the
+    // direction flag by clearing it would otherwise pass.
+    let defined = defined | DF;
     let native_flags = native.rflags & defined;
     let emulated_flags = emulated.rflags & defined;
     if native_flags != emulated_flags {
@@ -778,15 +1019,23 @@ fn compare(
         ));
     }
 
-    // Whatever the instruction wrote to the scratch stack must match byte for
-    // byte. For the current batch nothing writes memory, so this asserts that
-    // neither engine scribbles where it should not.
-    if let Some(offset) = (0..native_stack.len()).find(|&i| native_stack[i] != emulated_stack[i]) {
+    // Whatever the instruction wrote to the scratch page must match byte for
+    // byte. For a non-writing case this asserts that neither engine scribbles
+    // where it should not; for a string case it is the check that actually
+    // catches a miscounted copy, whose registers can look entirely plausible.
+    let bad: Vec<usize> = (0..native_stack.len())
+        .filter(|&i| native_stack[i] != emulated_stack[i])
+        .collect();
+    if let (Some(first), Some(last)) = (bad.first(), bad.last()) {
         lines.push(format!(
-            "  stack+{:#x}: hardware={:#04x}  remu64={:#04x}",
-            STACK_LO + offset,
-            native_stack[offset],
-            emulated_stack[offset]
+            "  mem : {} byte(s) differ over [{:#x}, {:#x}], first at {:#x}: \
+             hardware={:#04x} remu64={:#04x}",
+            bad.len(),
+            STACK_LO + first,
+            STACK_LO + last,
+            STACK_LO + first,
+            native_stack[*first],
+            emulated_stack[*first]
         ));
     }
 
@@ -821,8 +1070,8 @@ fn oracle_stub_round_trips_state_through_a_nop() {
             assert_eq!(out.xmm[i], input.xmm[i], "nop must not change xmm{i}");
         }
         assert_eq!(
-            out.rflags & ARITH_FLAGS,
-            input.rflags & ARITH_FLAGS,
+            out.rflags & state::STATE_FLAGS,
+            input.rflags & state::STATE_FLAGS,
             "nop must not change flags"
         );
     }

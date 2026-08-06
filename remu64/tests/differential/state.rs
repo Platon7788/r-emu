@@ -53,6 +53,16 @@ pub const XMM_REGS: [Register; 16] = [
 /// so comparing it would produce noise rather than findings.
 pub const ARITH_FLAGS: u64 = 0x001 | 0x004 | 0x010 | 0x040 | 0x080 | 0x800;
 
+/// The direction flag. Not an arithmetic result — nothing in the roster writes
+/// it — but an *input*, and the only one that decides which way a string
+/// operation walks. It has to be transferred into both engines like a register,
+/// and it is compared afterwards like one: an instruction that leaves DF changed
+/// has changed it wrongly, whatever else it got right.
+pub const DF: u64 = 0x400;
+
+/// Everything the harness puts into a generated state and reads back out of it.
+pub const STATE_FLAGS: u64 = ARITH_FLAGS | DF;
+
 /// Bits forced on in every generated input: bit 1 is reserved-and-always-1, and
 /// IF matches the state any user-mode thread actually runs with. TF is never
 /// set — a trap flag in the oracle's stub would raise a single-step exception
@@ -60,8 +70,11 @@ pub const ARITH_FLAGS: u64 = 0x001 | 0x004 | 0x010 | 0x040 | 0x080 | 0x800;
 pub const RFLAGS_BASE: u64 = 0x002 | 0x200;
 
 pub const RAX_INDEX: usize = 0;
+pub const RCX_INDEX: usize = 1;
 pub const RBX_INDEX: usize = 3;
 pub const RSP_INDEX: usize = 4;
+pub const RSI_INDEX: usize = 6;
+pub const RDI_INDEX: usize = 7;
 
 /// The lane width, in bits, that a case's operands are structured around. Also
 /// the width the packed coverage checks in `main.rs` interpret a result at.
@@ -84,12 +97,13 @@ impl X86State {
     }
 
     pub fn flag_names(&self) -> String {
-        const NAMED: [(u64, &str); 6] = [
+        const NAMED: [(u64, &str); 7] = [
             (0x001, "CF"),
             (0x004, "PF"),
             (0x010, "AF"),
             (0x040, "ZF"),
             (0x080, "SF"),
+            (0x400, "DF"),
             (0x800, "OF"),
         ];
         let set: Vec<&str> = NAMED
@@ -324,6 +338,6 @@ pub fn gen_state(rng: &mut Rng, rsp: u64, lanes: u32) -> X86State {
     }
 
     state.gpr[RSP_INDEX] = rsp;
-    state.rflags = RFLAGS_BASE | (rng.next_u64() & ARITH_FLAGS);
+    state.rflags = RFLAGS_BASE | (rng.next_u64() & STATE_FLAGS);
     state
 }

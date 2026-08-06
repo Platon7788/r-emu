@@ -221,6 +221,84 @@ fn rcl8_masks_its_count_to_five_bits_not_six() {
 }
 
 // ---------------------------------------------------------------------------
+// LODSD
+//
+// SDM Vol. 2 "LODS/LODSB/LODSW/LODSD/LODSQ": the destination of LODSD is EAX,
+// and a 32-bit destination is a 32-bit write, so the load clears bits 63:32 of
+// RAX like every other one in this file.
+//
+// The trap is that the rest of the family is *not* a 32-bit write. LODSB writes
+// AL and LODSW writes AX, both of which merge into the register they name, and
+// LODSQ writes the whole of RAX. Only the doubleword form truncates, so the
+// tests below pin the family in both directions: an implementation that merges
+// everything and one that truncates everything are equally wrong.
+// ---------------------------------------------------------------------------
+
+const DATA: u64 = 0x2000;
+
+/// One LODS form over a known source buffer, with RAX pre-loaded so that any
+/// bits the instruction is supposed to leave alone are visibly there afterwards.
+fn run_lods(code: &[u8], count: u64) -> Engine<OwnedMemory> {
+    run(code, Flags::empty(), |e| {
+        e.memory.map(DATA, 0x1000, Permission::ALL).unwrap();
+        e.memory
+            .write(DATA, &0x8877_6655_4433_2211u64.to_le_bytes())
+            .unwrap();
+        e.reg_write(Register::RSI, DATA);
+        e.reg_write(Register::RCX, count);
+        e.reg_write(Register::RAX, 0xAAAA_AAAA_AAAA_AAAA);
+    })
+}
+
+#[test]
+fn lodsd_zero_extends_eax() {
+    let engine = run_lods(&asm(|a| a.db(&[0xAD])), 0);
+    assert_eq!(
+        engine.reg_read(Register::RAX),
+        0x0000_0000_4433_2211,
+        "LODSD writes EAX, so bits 63:32 are cleared, not preserved"
+    );
+    assert_eq!(engine.reg_read(Register::RSI), DATA + 4);
+}
+
+#[test]
+fn rep_lodsd_zero_extends_eax_on_its_last_load() {
+    // Two iterations: the second load is the one whose value survives, and the
+    // truncation has to happen on it rather than only on the first.
+    let engine = run_lods(&asm(|a| a.db(&[0xF3, 0xAD])), 2);
+    assert_eq!(
+        engine.reg_read(Register::RAX),
+        0x0000_0000_8877_6655,
+        "the surviving load is the second dword, still zero-extended"
+    );
+    assert_eq!(engine.reg_read(Register::RCX), 0);
+    assert_eq!(engine.reg_read(Register::RSI), DATA + 8);
+}
+
+#[test]
+fn lodsb_and_lodsw_merge_into_rax() {
+    let engine = run_lods(&asm(|a| a.db(&[0xAC])), 0);
+    assert_eq!(
+        engine.reg_read(Register::RAX),
+        0xAAAA_AAAA_AAAA_AA11,
+        "LODSB writes AL, which merges — the rest of RAX is untouched"
+    );
+
+    let engine = run_lods(&asm(|a| a.db(&[0x66, 0xAD])), 0);
+    assert_eq!(
+        engine.reg_read(Register::RAX),
+        0xAAAA_AAAA_AAAA_2211,
+        "LODSW writes AX, which merges"
+    );
+}
+
+#[test]
+fn lodsq_replaces_the_whole_of_rax() {
+    let engine = run_lods(&asm(|a| a.db(&[0x48, 0xAD])), 0);
+    assert_eq!(engine.reg_read(Register::RAX), 0x8877_6655_4433_2211);
+}
+
+// ---------------------------------------------------------------------------
 // TZCNT operand width
 // ---------------------------------------------------------------------------
 

@@ -574,12 +574,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         while remaining > 0 {
             let rsi = self.string_ptr(inst, Register::RSI);
 
-            // Load dword from [RSI] into EAX
+            // Load dword from [RSI] into EAX. The destination is EAX, not the
+            // low half of RAX: a 32-bit write clears bits 63:32, which is what
+            // writing through Register::EAX does and what merging into RAX
+            // would not.
             let dword = self.read_memory_sized(rsi, 4)? as u32;
-            let rax = self.engine.cpu.read_reg(Register::RAX);
-            self.engine
-                .cpu
-                .write_reg(Register::RAX, (rax & !0xFFFFFFFF) | (dword as u64));
+            self.engine.cpu.write_reg(Register::EAX, dword as u64);
 
             // Update RSI
             let df = self.engine.cpu.rflags.contains(Flags::DF);

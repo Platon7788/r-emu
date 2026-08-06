@@ -16,8 +16,8 @@
 //! 1. save the host's callee-saved registers and stack pointer to a fixed
 //!    address (not a register — every register is about to be overwritten),
 //!    and its non-volatile XMM6-XMM15 alongside them,
-//! 2. load all 16 XMM registers, then RFLAGS, then all 16 GPRs, from the input
-//!    block,
+//! 2. load all 16 XMM registers, then RFLAGS — including DF, which a string
+//!    operation reads as an input — then all 16 GPRs, from the input block,
 //! 3. execute the instruction under test, byte-for-byte the same encoding
 //!    remu64 is handed,
 //! 4. capture RAX via the `mov moffs64, rax` form, which needs no scratch
@@ -25,7 +25,9 @@
 //! 5. restore the host context and return.
 //!
 //! Steps 2-4 use only MOV, MOVAPS, PUSH/POP and the instruction under test,
-//! none of which perturb the flags we are trying to observe.
+//! none of which perturb the flags we are trying to observe, and none of which
+//! read DF. The stub clears DF before returning, since Rust's ABI requires it
+//! and the input state is entitled to have set it.
 //!
 //! ## Out of scope for this oracle
 //!
@@ -49,7 +51,7 @@
 use iced_x86::code_asm::*;
 use std::ffi::c_void;
 
-use super::state::{ARITH_FLAGS, RFLAGS_BASE, X86State};
+use super::state::{RFLAGS_BASE, STATE_FLAGS, X86State};
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -76,6 +78,22 @@ const PAGE_SIZE: usize = 0x1000;
 /// putting them out of the mapped window keeps the shared page's layout, and the
 /// stack window inside it, exactly as it was.
 const DATA_SIZE: usize = 2 * PAGE_SIZE;
+
+/// Where the search for a data page below 4 GiB starts, and how far it runs.
+///
+/// Left to itself VirtualAlloc places this page above 4 GiB in a 64-bit
+/// process, and an address-size-32 string case names its buffers through
+/// ESI/EDI, which zero-extend into the full address — a buffer above 4 GiB
+/// cannot be named by one at all. Pinning the page low is what makes those cases
+/// expressible.
+///
+/// The search walks upward in allocation-granularity steps and takes the first
+/// base that is free. Every test function builds its own `Harness`, and the
+/// pages are never released, so a fixed shortlist of bases runs out; asking for
+/// the next free one instead scales with however many cases the suite grows.
+const LOW_SEARCH_START: usize = 0x2000_0000;
+const LOW_SEARCH_END: usize = 0x8000_0000;
+const ALLOC_GRANULARITY: usize = 0x1_0000;
 
 // Offsets within the data page.
 const OFF_IN: i32 = 0x000;
@@ -119,15 +137,29 @@ pub struct NativeOracle {
 
 impl NativeOracle {
     pub fn new() -> Self {
-        let data = unsafe {
-            VirtualAlloc(
-                std::ptr::null_mut(),
-                DATA_SIZE,
-                MEM_COMMIT_RESERVE,
-                PAGE_READWRITE,
-            )
-        } as *mut u8;
-        assert!(!data.is_null(), "VirtualAlloc failed for the data page");
+        let data = (LOW_SEARCH_START..LOW_SEARCH_END)
+            .step_by(ALLOC_GRANULARITY)
+            .map(|base| unsafe {
+                VirtualAlloc(
+                    base as *mut c_void,
+                    DATA_SIZE,
+                    MEM_COMMIT_RESERVE,
+                    PAGE_READWRITE,
+                ) as *mut u8
+            })
+            .find(|p| !p.is_null())
+            .unwrap_or_else(|| {
+                panic!(
+                    "no free data page below 4 GiB in [{LOW_SEARCH_START:#x}, \
+                     {LOW_SEARCH_END:#x}); the address-size-32 string cases cannot \
+                     address a buffer above it"
+                )
+            });
+        assert!(
+            (data as u64) + DATA_SIZE as u64 <= u32::MAX as u64,
+            "data page at {:#x} does not fit below 4 GiB",
+            data as u64
+        );
 
         // One page of code is far more than any single-instruction stub needs.
         let code = unsafe {
@@ -279,7 +311,7 @@ impl NativeOracle {
             // Belt and braces: never let a stray TF or IOPL bit reach POPFQ.
             in_ptr
                 .add(OFF_RFLAGS as usize / 8)
-                .write(RFLAGS_BASE | (state.rflags & ARITH_FLAGS));
+                .write(RFLAGS_BASE | (state.rflags & STATE_FLAGS));
 
             let xmm_in = self.data.offset(OFF_XMM_IN as isize) as *mut u128;
             for i in 0..16 {
