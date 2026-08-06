@@ -147,7 +147,7 @@ fn main() -> Result<()> {
 
     match executor.execute_function(function_address, function_args) {
         Ok(_) => {
-            let return_value = executor.get_return_value();
+            let return_value = executor.get_return_value()?;
             println!("Function executed successfully!");
             println!("Return value: 0x{:x} ({})", return_value, return_value);
 

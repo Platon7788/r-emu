@@ -18,8 +18,8 @@ fn main() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    let rax = engine.reg_read(Register::RAX);
-    let rbx = engine.reg_read(Register::RBX);
+    let rax = engine.reg_read(Register::RAX).unwrap();
+    let rbx = engine.reg_read(Register::RBX).unwrap();
 
     println!("Emulation complete!");
     println!("RAX = {:#x}", rax);

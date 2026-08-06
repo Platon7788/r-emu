@@ -48,7 +48,7 @@ fn engine(mode: EngineMode) -> Engine<remu64::OwnedMemory> {
         .memory
         .map(0x7000, 0x1000, Permission::READ | Permission::WRITE)
         .unwrap();
-    engine.reg_write(Register::RSP, STACK_TOP);
+    engine.reg_write(Register::RSP, STACK_TOP).unwrap();
     engine
 }
 
@@ -66,7 +66,7 @@ fn jmp_far_direct_sets_eip_and_cs_in_32bit_mode() {
     run_one(&mut engine, &[0xEA, 0x00, 0x11, 0x00, 0x00, 0x58, 0x00]);
 
     assert_eq!(
-        engine.reg_read(Register::RIP),
+        engine.reg_read(Register::RIP).unwrap(),
         TARGET,
         "jmp far must set EIP to the ptr16:32 offset"
     );
@@ -83,7 +83,7 @@ fn jmp_far_direct_does_not_touch_the_stack_or_flags() {
     run_one(&mut engine, &[0xEA, 0x00, 0x11, 0x00, 0x00, 0x58, 0x00]);
 
     assert_eq!(
-        engine.reg_read(Register::RSP),
+        engine.reg_read(Register::RSP).unwrap(),
         STACK_TOP,
         "jmp far is not a call: ESP must be unchanged"
     );
@@ -104,7 +104,7 @@ fn jmp_far_ignores_cs_base_under_the_flat_model() {
     run_one(&mut engine, &[0xEA, 0x00, 0x11, 0x00, 0x00, 0x58, 0x00]);
 
     assert_eq!(
-        engine.reg_read(Register::RIP),
+        engine.reg_read(Register::RIP).unwrap(),
         TARGET,
         "RIP is the linear address in this engine; CS.base must not be added"
     );
@@ -115,15 +115,15 @@ fn jmp_far_indirect_reads_offset_then_selector_from_memory() {
     // FF 28 -> jmp far dword ptr [eax]  (Jmp_m1632)
     // [eax] = 4-byte offset, [eax+4] = 2-byte selector.
     let mut engine = engine(EngineMode::Mode32);
-    engine.reg_write(Register::RAX, DATA);
+    engine.reg_write(Register::RAX, DATA).unwrap();
     engine.memory.write_u32(DATA, TARGET as u32).unwrap();
     engine.memory.write_u16(DATA + 4, NEW_SEL).unwrap();
 
     run_one(&mut engine, &[0xFF, 0x28]);
 
-    assert_eq!(engine.reg_read(Register::RIP), TARGET);
+    assert_eq!(engine.reg_read(Register::RIP).unwrap(), TARGET);
     assert_eq!(engine.cpu.segments.cs.selector, NEW_SEL);
-    assert_eq!(engine.reg_read(Register::RSP), STACK_TOP);
+    assert_eq!(engine.reg_read(Register::RSP).unwrap(), STACK_TOP);
 }
 
 // --------------------------------------------------------------- call far
@@ -135,7 +135,7 @@ fn call_far_direct_pushes_cs_then_return_offset_in_32bit_mode() {
     let old_cs = engine.cpu.segments.cs.selector;
     run_one(&mut engine, &[0x9A, 0x00, 0x11, 0x00, 0x00, 0x58, 0x00]);
 
-    let sp = engine.reg_read(Register::RSP);
+    let sp = engine.reg_read(Register::RSP).unwrap();
     assert_eq!(
         STACK_TOP - sp,
         8,
@@ -151,7 +151,7 @@ fn call_far_direct_pushes_cs_then_return_offset_in_32bit_mode() {
         old_cs as u32,
         "CS is pushed first, so it ends up at the higher address, zero-extended"
     );
-    assert_eq!(engine.reg_read(Register::RIP), TARGET);
+    assert_eq!(engine.reg_read(Register::RIP).unwrap(), TARGET);
     assert_eq!(engine.cpu.segments.cs.selector, NEW_SEL);
 }
 
@@ -159,18 +159,18 @@ fn call_far_direct_pushes_cs_then_return_offset_in_32bit_mode() {
 fn call_far_indirect_reads_offset_then_selector_from_memory() {
     // FF 18 -> call far dword ptr [eax]  (Call_m1632)
     let mut engine = engine(EngineMode::Mode32);
-    engine.reg_write(Register::RAX, DATA);
+    engine.reg_write(Register::RAX, DATA).unwrap();
     engine.memory.write_u32(DATA, TARGET as u32).unwrap();
     engine.memory.write_u16(DATA + 4, NEW_SEL).unwrap();
     let old_cs = engine.cpu.segments.cs.selector;
 
     run_one(&mut engine, &[0xFF, 0x18]);
 
-    let sp = engine.reg_read(Register::RSP);
+    let sp = engine.reg_read(Register::RSP).unwrap();
     assert_eq!(STACK_TOP - sp, 8);
     assert_eq!(engine.memory.read_u32(sp).unwrap() as u64, CODE + 2);
     assert_eq!(engine.memory.read_u32(sp + 4).unwrap(), old_cs as u32);
-    assert_eq!(engine.reg_read(Register::RIP), TARGET);
+    assert_eq!(engine.reg_read(Register::RIP).unwrap(), TARGET);
     assert_eq!(engine.cpu.segments.cs.selector, NEW_SEL);
 }
 
@@ -182,7 +182,7 @@ fn with_retf_frame(mode: EngineMode) -> Engine<remu64::OwnedMemory> {
     let sp = STACK_TOP - 8;
     engine.memory.write_u32(sp, TARGET as u32).unwrap();
     engine.memory.write_u32(sp + 4, NEW_SEL as u32).unwrap();
-    engine.reg_write(Register::RSP, sp);
+    engine.reg_write(Register::RSP, sp).unwrap();
     engine
 }
 
@@ -193,7 +193,7 @@ fn retf_pops_eip_then_cs_in_32bit_mode() {
     run_one(&mut engine, &[0xCB]);
 
     assert_eq!(
-        engine.reg_read(Register::RIP),
+        engine.reg_read(Register::RIP).unwrap(),
         TARGET,
         "EIP is popped from the lower slot"
     );
@@ -202,7 +202,7 @@ fn retf_pops_eip_then_cs_in_32bit_mode() {
         "CS is popped from the higher slot"
     );
     assert_eq!(
-        engine.reg_read(Register::RSP),
+        engine.reg_read(Register::RSP).unwrap(),
         STACK_TOP,
         "retf releases both 4-byte slots in 32-bit mode"
     );
@@ -214,10 +214,10 @@ fn retf_imm16_releases_the_extra_bytes_on_top_of_both_slots() {
     let mut engine = with_retf_frame(EngineMode::Mode32);
     run_one(&mut engine, &[0xCA, 0x10, 0x00]);
 
-    assert_eq!(engine.reg_read(Register::RIP), TARGET);
+    assert_eq!(engine.reg_read(Register::RIP).unwrap(), TARGET);
     assert_eq!(engine.cpu.segments.cs.selector, NEW_SEL);
     assert_eq!(
-        engine.reg_read(Register::RSP),
+        engine.reg_read(Register::RSP).unwrap(),
         STACK_TOP + 0x10,
         "retf imm16 releases 2 slots + imm16"
     );
@@ -249,7 +249,7 @@ fn call_far_then_retf_round_trips() {
     engine.emu_start(CODE, 0, 0, 2).unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RIP),
+        engine.reg_read(Register::RIP).unwrap(),
         CODE + 7,
         "retf must return to the instruction after the far call"
     );
@@ -257,7 +257,7 @@ fn call_far_then_retf_round_trips() {
         engine.cpu.segments.cs.selector, old_cs,
         "retf must restore the caller's CS"
     );
-    assert_eq!(engine.reg_read(Register::RSP), STACK_TOP);
+    assert_eq!(engine.reg_read(Register::RSP).unwrap(), STACK_TOP);
 }
 
 // ------------------------------------------------------- 16-bit operand size
@@ -270,14 +270,14 @@ fn retf_with_operand_size_prefix_uses_two_byte_slots() {
     let sp = STACK_TOP - 4;
     engine.memory.write_u16(sp, TARGET as u16).unwrap();
     engine.memory.write_u16(sp + 2, NEW_SEL).unwrap();
-    engine.reg_write(Register::RSP, sp);
+    engine.reg_write(Register::RSP, sp).unwrap();
 
     run_one(&mut engine, &[0x66, 0xCB]);
 
-    assert_eq!(engine.reg_read(Register::RIP), TARGET);
+    assert_eq!(engine.reg_read(Register::RIP).unwrap(), TARGET);
     assert_eq!(engine.cpu.segments.cs.selector, NEW_SEL);
     assert_eq!(
-        engine.reg_read(Register::RSP),
+        engine.reg_read(Register::RSP).unwrap(),
         STACK_TOP,
         "retfw releases two 2-byte slots"
     );
@@ -289,7 +289,7 @@ fn jmp_far_ptr1616_takes_a_16bit_offset() {
     let mut engine = engine(EngineMode::Mode32);
     run_one(&mut engine, &[0x66, 0xEA, 0x00, 0x11, 0x58, 0x00]);
 
-    assert_eq!(engine.reg_read(Register::RIP), TARGET);
+    assert_eq!(engine.reg_read(Register::RIP).unwrap(), TARGET);
     assert_eq!(engine.cpu.segments.cs.selector, NEW_SEL);
 }
 
@@ -303,9 +303,9 @@ fn retf_in_64bit_mode_defaults_to_32bit_slots() {
     let mut engine = with_retf_frame(EngineMode::Mode64);
     run_one(&mut engine, &[0xCB]);
 
-    assert_eq!(engine.reg_read(Register::RIP), TARGET);
+    assert_eq!(engine.reg_read(Register::RIP).unwrap(), TARGET);
     assert_eq!(engine.cpu.segments.cs.selector, NEW_SEL);
-    assert_eq!(engine.reg_read(Register::RSP), STACK_TOP);
+    assert_eq!(engine.reg_read(Register::RSP).unwrap(), STACK_TOP);
 }
 
 #[test]
@@ -315,14 +315,14 @@ fn retf_rex_w_in_64bit_mode_uses_eight_byte_slots() {
     let sp = STACK_TOP - 16;
     engine.memory.write_u64(sp, TARGET).unwrap();
     engine.memory.write_u64(sp + 8, NEW_SEL as u64).unwrap();
-    engine.reg_write(Register::RSP, sp);
+    engine.reg_write(Register::RSP, sp).unwrap();
 
     run_one(&mut engine, &[0x48, 0xCB]);
 
-    assert_eq!(engine.reg_read(Register::RIP), TARGET);
+    assert_eq!(engine.reg_read(Register::RIP).unwrap(), TARGET);
     assert_eq!(engine.cpu.segments.cs.selector, NEW_SEL);
     assert_eq!(
-        engine.reg_read(Register::RSP),
+        engine.reg_read(Register::RSP).unwrap(),
         STACK_TOP,
         "retfq releases two 8-byte slots"
     );
@@ -333,12 +333,12 @@ fn jmp_far_indirect_m1664_in_64bit_mode() {
     // 48 FF 28 -> rex.w jmp far qword ptr [rax] (Jmp_m1664):
     // 8-byte offset followed by the 2-byte selector.
     let mut engine = engine(EngineMode::Mode64);
-    engine.reg_write(Register::RAX, DATA);
+    engine.reg_write(Register::RAX, DATA).unwrap();
     engine.memory.write_u64(DATA, TARGET).unwrap();
     engine.memory.write_u16(DATA + 8, NEW_SEL).unwrap();
 
     run_one(&mut engine, &[0x48, 0xFF, 0x28]);
 
-    assert_eq!(engine.reg_read(Register::RIP), TARGET);
+    assert_eq!(engine.reg_read(Register::RIP).unwrap(), TARGET);
     assert_eq!(engine.cpu.segments.cs.selector, NEW_SEL);
 }

@@ -23,7 +23,7 @@ fn test_blsi_basic() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0x02,
         "BLSI should isolate lowest set bit"
     );
@@ -54,7 +54,7 @@ fn test_blsi_zero() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0,
         "BLSI of zero should be zero"
     );
@@ -92,17 +92,17 @@ fn test_blsi_powers_of_two() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0x01,
         "BLSI of 0x01 should be 0x01"
     );
     assert_eq!(
-        engine.reg_read(Register::RDX),
+        engine.reg_read(Register::RDX).unwrap(),
         0x08,
         "BLSI of 0x08 should be 0x08"
     );
     assert_eq!(
-        engine.reg_read(Register::RCX),
+        engine.reg_read(Register::RCX).unwrap(),
         0x80,
         "BLSI of 0x80 should be 0x80"
     );
@@ -134,17 +134,17 @@ fn test_blsi_multiple_bits() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0x01,
         "BLSI of 0xFF should be 0x01"
     );
     assert_eq!(
-        engine.reg_read(Register::RDX),
+        engine.reg_read(Register::RDX).unwrap(),
         0x04,
         "BLSI of 0x1C should be 0x04"
     );
     assert_eq!(
-        engine.reg_read(Register::RCX),
+        engine.reg_read(Register::RCX).unwrap(),
         0x10,
         "BLSI of 0xF0 should be 0x10"
     );
@@ -161,19 +161,19 @@ fn test_blsi_32bit() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RBX, 0xFFFFFFFFFFFFFFFF); // Pre-fill with all 1s
+    engine.reg_write(Register::RBX, 0xFFFFFFFFFFFFFFFF).unwrap(); // Pre-fill with all 1s
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
     // Check that only lower 32 bits are affected
     assert_eq!(
-        engine.reg_read(Register::EBX),
+        engine.reg_read(Register::EBX).unwrap(),
         0x10,
         "32-bit BLSI of 0x30 should be 0x10"
     );
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0x10,
         "Upper 32 bits should be cleared"
     );
@@ -201,12 +201,12 @@ fn test_blsi_large_values() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0x8000000000000000u64,
         "BLSI of MSB only should return MSB"
     );
     assert_eq!(
-        engine.reg_read(Register::RDX),
+        engine.reg_read(Register::RDX).unwrap(),
         0x10,
         "BLSI of 0xFFFFFFFFFFFFFFF0 should be 0x10"
     );
@@ -232,12 +232,12 @@ fn test_blsi_alternating_pattern() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0x0002,
         "BLSI of 0xAAAA should be 0x0002"
     );
     assert_eq!(
-        engine.reg_read(Register::RDX),
+        engine.reg_read(Register::RDX).unwrap(),
         0x0001,
         "BLSI of 0x5555 should be 0x0001"
     );
@@ -261,7 +261,7 @@ fn test_blsi_memory_operand() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0x08,
         "BLSI of 0x48 from memory should be 0x08"
     );
@@ -284,7 +284,7 @@ fn test_blsi_sign_flag() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::EBX),
+        engine.reg_read(Register::EBX).unwrap(),
         0x80000000,
         "BLSI of 0x80000000 should be 0x80000000"
     );

@@ -27,7 +27,12 @@ impl HookManager<OwnedMemory> for Spy {
         self.fetches.push((a, s));
         Ok(())
     }
-    fn on_mem_read(&mut self, _e: &mut Engine<OwnedMemory>, a: u64, s: usize) -> remu64::Result<()> {
+    fn on_mem_read(
+        &mut self,
+        _e: &mut Engine<OwnedMemory>,
+        a: u64,
+        s: usize,
+    ) -> remu64::Result<()> {
         self.reads.push((a, s));
         Ok(())
     }
@@ -67,7 +72,7 @@ fn engine() -> Engine<OwnedMemory> {
         .memory
         .map(DATA, 0x1000, Permission::READ | Permission::WRITE)
         .unwrap();
-    engine.reg_write(Register::RSP, DATA + 0x800);
+    engine.reg_write(Register::RSP, DATA + 0x800).unwrap();
     engine
 }
 
@@ -80,7 +85,9 @@ fn instruction_fetches_do_not_reach_the_data_read_hooks() {
         .write(CODE, &[0x48, 0x8B, 0x04, 0x25, 0x00, 0x70, 0x00, 0x00])
         .unwrap();
     let mut spy = Spy::default();
-    engine.emu_start_with_hooks(CODE, 0, 0, 1, &mut spy).unwrap();
+    engine
+        .emu_start_with_hooks(CODE, 0, 0, 1, &mut spy)
+        .unwrap();
 
     assert_eq!(
         spy.reads,
@@ -97,7 +104,9 @@ fn instruction_fetches_do_not_reach_the_data_read_hooks() {
         "the instruction fetch must still be reported, via on_fetch"
     );
     assert!(
-        spy.fetches.iter().all(|(a, _)| (CODE..CODE + 0x1000).contains(a)),
+        spy.fetches
+            .iter()
+            .all(|(a, _)| (CODE..CODE + 0x1000).contains(a)),
         "on_fetch addresses must be in the code region: {:x?}",
         spy.fetches
     );
@@ -111,7 +120,9 @@ fn a_pure_register_instruction_produces_no_data_reads() {
         .write(CODE, &[0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00])
         .unwrap(); // mov rax, 1
     let mut spy = Spy::default();
-    engine.emu_start_with_hooks(CODE, 0, 0, 1, &mut spy).unwrap();
+    engine
+        .emu_start_with_hooks(CODE, 0, 0, 1, &mut spy)
+        .unwrap();
 
     assert!(spy.reads.is_empty(), "got spurious reads: {:x?}", spy.reads);
     assert!(spy.post_reads.is_empty());
@@ -123,7 +134,9 @@ fn stack_accesses_still_reach_the_data_hooks() {
     let mut engine = engine();
     engine.memory.write(CODE, &[0x50, 0x58]).unwrap(); // push rax ; pop rax
     let mut spy = Spy::default();
-    engine.emu_start_with_hooks(CODE, 0, 0, 2, &mut spy).unwrap();
+    engine
+        .emu_start_with_hooks(CODE, 0, 0, 2, &mut spy)
+        .unwrap();
 
     assert_eq!(spy.writes, vec![(DATA + 0x800 - 8, 8)], "push must be seen");
     assert_eq!(spy.reads, vec![(DATA + 0x800 - 8, 8)], "pop must be seen");
@@ -135,10 +148,15 @@ fn on_fetch_reports_the_address_being_decoded() {
     // Two one-byte NOPs so each fetch has a distinct address.
     engine.memory.write(CODE, &[0x90, 0x90]).unwrap();
     let mut spy = Spy::default();
-    engine.emu_start_with_hooks(CODE, 0, 0, 2, &mut spy).unwrap();
+    engine
+        .emu_start_with_hooks(CODE, 0, 0, 2, &mut spy)
+        .unwrap();
 
     let addrs: Vec<u64> = spy.fetches.iter().map(|(a, _)| *a).collect();
-    assert!(addrs.contains(&CODE), "first fetch at {CODE:#x}: {addrs:x?}");
+    assert!(
+        addrs.contains(&CODE),
+        "first fetch at {CODE:#x}: {addrs:x?}"
+    );
     assert!(
         addrs.contains(&(CODE + 1)),
         "second fetch at {:#x}: {addrs:x?}",
@@ -152,7 +170,10 @@ fn a_fetch_from_unmapped_memory_still_routes_to_the_fault_hook() {
     let mut spy = Spy::default();
     let result = engine.emu_start_with_hooks(0x40_0000, 0, 0, 1, &mut spy);
 
-    assert!(result.is_err(), "unhandled fetch fault must surface as an error");
+    assert!(
+        result.is_err(),
+        "unhandled fetch fault must surface as an error"
+    );
     assert!(
         spy.faults.contains(&0x40_0000),
         "on_mem_fault must still see fetch faults: {:x?}",
@@ -197,7 +218,7 @@ fn a_handled_fetch_fault_lets_execution_continue() {
         .emu_start_with_hooks(0x40_0000, 0, 0, 1, &mut hooks)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RAX), 7);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 7);
     assert!(hooks.fetches > 0);
 }
 
@@ -231,6 +252,8 @@ fn hook_action_skip_and_stop_still_work_with_the_fetch_hook() {
         )
         .unwrap();
     let mut hooks = SkipFirst(false);
-    engine.emu_start_with_hooks(CODE, 0, 0, 2, &mut hooks).unwrap();
-    assert_eq!(engine.reg_read(Register::RAX), 1);
+    engine
+        .emu_start_with_hooks(CODE, 0, 0, 2, &mut hooks)
+        .unwrap();
+    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 1);
 }

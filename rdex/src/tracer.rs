@@ -133,22 +133,22 @@ impl InstructionTracer {
         );
 
         // Get register values
-        let rax = engine.reg_read(Register::RAX);
-        let rcx = engine.reg_read(Register::RCX);
-        let rdx = engine.reg_read(Register::RDX);
-        let rbx = engine.reg_read(Register::RBX);
-        let rsp = engine.reg_read(Register::RSP);
-        let rbp = engine.reg_read(Register::RBP);
-        let rsi = engine.reg_read(Register::RSI);
-        let rdi = engine.reg_read(Register::RDI);
-        let r8 = engine.reg_read(Register::R8);
-        let r9 = engine.reg_read(Register::R9);
-        let r10 = engine.reg_read(Register::R10);
-        let r11 = engine.reg_read(Register::R11);
-        let r12 = engine.reg_read(Register::R12);
-        let r13 = engine.reg_read(Register::R13);
-        let r14 = engine.reg_read(Register::R14);
-        let r15 = engine.reg_read(Register::R15);
+        let rax = engine.reg_read(Register::RAX)?;
+        let rcx = engine.reg_read(Register::RCX)?;
+        let rdx = engine.reg_read(Register::RDX)?;
+        let rbx = engine.reg_read(Register::RBX)?;
+        let rsp = engine.reg_read(Register::RSP)?;
+        let rbp = engine.reg_read(Register::RBP)?;
+        let rsi = engine.reg_read(Register::RSI)?;
+        let rdi = engine.reg_read(Register::RDI)?;
+        let r8 = engine.reg_read(Register::R8)?;
+        let r9 = engine.reg_read(Register::R9)?;
+        let r10 = engine.reg_read(Register::R10)?;
+        let r11 = engine.reg_read(Register::R11)?;
+        let r12 = engine.reg_read(Register::R12)?;
+        let r13 = engine.reg_read(Register::R13)?;
+        let r14 = engine.reg_read(Register::R14)?;
+        let r15 = engine.reg_read(Register::R15)?;
 
         // Try to get symbol information for the current instruction address
         let resolved_symbol = symbolizer.and_then(|s| s.resolve_address(&engine.memory, rip));

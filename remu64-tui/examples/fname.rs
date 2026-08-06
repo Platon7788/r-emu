@@ -49,12 +49,12 @@ impl VmSetupProvider for FNameSetupProvider {
 
         // Set initial stack pointer
         let initial_rsp = stack_base - 0x1000;
-        engine.reg_write(Register::RSP, initial_rsp);
+        engine.reg_write(Register::RSP, initial_rsp).unwrap();
 
         engine.set_gs_base(self.minidump.get_teb_address()?);
 
         // [141144EE0, 141151C70]
-        engine.reg_write(Register::RIP, 0x141151C70);
+        engine.reg_write(Register::RIP, 0x141151C70).unwrap();
         // engine.reg_write(Register::RIP, 0x141144EE0);
 
         // let bytes = "IntProperty"
@@ -72,15 +72,15 @@ impl VmSetupProvider for FNameSetupProvider {
         let rdx = push_bytes_to_stack(engine, bytes)?;
         let r8 = 1; // FNAME_Find
 
-        engine.reg_write(Register::RCX, rcx);
-        engine.reg_write(Register::RDX, rdx);
-        engine.reg_write(Register::R8, r8);
+        engine.reg_write(Register::RCX, rcx).unwrap();
+        engine.reg_write(Register::RDX, rdx).unwrap();
+        engine.reg_write(Register::R8, r8).unwrap();
 
         let return_address = 0xFFFF800000000000u64;
         engine
             .memory
             .write(initial_rsp - 8, &return_address.to_le_bytes())?;
-        engine.reg_write(Register::RSP, initial_rsp - 8);
+        engine.reg_write(Register::RSP, initial_rsp - 8).unwrap();
 
         Ok(VmConfig {
             until_address: return_address,
@@ -99,7 +99,7 @@ impl VmSetupProvider for FNameSetupProvider {
 }
 
 fn push_bytes_to_stack<M: MemoryTrait>(engine: &mut Engine<M>, data: &[u8]) -> Result<u64> {
-    let current_rsp = engine.reg_read(Register::RSP);
+    let current_rsp = engine.reg_read(Register::RSP).unwrap();
 
     // Calculate aligned size (round up to next 16-byte boundary)
     let aligned_size = (data.len() + 15) & !15;
@@ -117,7 +117,7 @@ fn push_bytes_to_stack<M: MemoryTrait>(engine: &mut Engine<M>, data: &[u8]) -> R
     }
 
     // Update RSP (maintains 16-byte alignment)
-    engine.reg_write(Register::RSP, new_rsp);
+    engine.reg_write(Register::RSP, new_rsp).unwrap();
 
     Ok(new_rsp)
 }

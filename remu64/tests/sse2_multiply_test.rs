@@ -29,7 +29,7 @@ fn test_pmullw() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     match engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0) {
@@ -81,7 +81,7 @@ fn test_pmulhw() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     match engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0) {
@@ -133,7 +133,7 @@ fn test_pmulhuw() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     match engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0) {
@@ -189,7 +189,7 @@ fn test_pmuludq() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     match engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0) {
@@ -244,7 +244,7 @@ fn test_pmullw_memory_operand() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions (3 instructions * 8 bytes = 0x18)
     match engine.emu_start(0x1000, 0x1000 + 0x18, 0, 0) {

@@ -31,10 +31,10 @@ fn test_ud2_raises_exception() {
     }
 
     // Verify that RAX was set before UD2
-    assert_eq!(engine.reg_read(Register::RAX), 0x8877665544332211);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0x8877665544332211);
 
     // Verify that RCX was not set (instruction after UD2 didn't execute)
-    assert_eq!(engine.reg_read(Register::RCX), 0);
+    assert_eq!(engine.reg_read(Register::RCX).unwrap(), 0);
 }
 
 #[test]
@@ -108,8 +108,8 @@ fn test_ud2_preserves_state() {
     assert!(matches!(result.unwrap_err(), EmulatorError::InvalidOpcode));
 
     // Verify all registers were set correctly before UD2
-    assert_eq!(engine.reg_read(Register::RAX), 0x1111111111111111);
-    assert_eq!(engine.reg_read(Register::RBX), 0x2222222222222222);
-    assert_eq!(engine.reg_read(Register::RCX), 0x3333333333333333);
-    assert_eq!(engine.reg_read(Register::RDX), 0x4444444444444444);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0x1111111111111111);
+    assert_eq!(engine.reg_read(Register::RBX).unwrap(), 0x2222222222222222);
+    assert_eq!(engine.reg_read(Register::RCX).unwrap(), 0x3333333333333333);
+    assert_eq!(engine.reg_read(Register::RDX).unwrap(), 0x4444444444444444);
 }

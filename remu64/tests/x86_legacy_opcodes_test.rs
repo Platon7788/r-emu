@@ -16,7 +16,7 @@ fn engine(mode: EngineMode) -> Engine<remu64::OwnedMemory> {
         .memory
         .map(0x7000, 0x1000, Permission::READ | Permission::WRITE)
         .unwrap();
-    engine.reg_write(Register::RSP, STACK_TOP);
+    engine.reg_write(Register::RSP, STACK_TOP).unwrap();
     engine
 }
 
@@ -36,12 +36,12 @@ fn pushad_pushes_all_eight_registers_in_order() {
         (Register::RSI, 0x7777_7777),
         (Register::RDI, 0x8888_8888),
     ] {
-        engine.reg_write(reg, val);
+        engine.reg_write(reg, val).unwrap();
     }
     engine.memory.write(CODE, &[0x60]).unwrap();
     engine.emu_start(CODE, 0, 0, 1).unwrap();
 
-    assert_eq!(engine.reg_read(Register::RSP), STACK_TOP - 32);
+    assert_eq!(engine.reg_read(Register::RSP).unwrap(), STACK_TOP - 32);
 
     let mut buf = [0u8; 32];
     engine.memory.read(STACK_TOP - 32, &mut buf).unwrap();
@@ -71,7 +71,7 @@ fn popad_restores_all_registers_and_discards_the_saved_esp() {
         (Register::RSI, 0x7777_7777),
         (Register::RDI, 0x8888_8888),
     ] {
-        engine.reg_write(reg, val);
+        engine.reg_write(reg, val).unwrap();
     }
     // pushad ; clobber every register ; popad
     engine
@@ -93,15 +93,15 @@ fn popad_restores_all_registers_and_discards_the_saved_esp() {
         .unwrap();
     engine.emu_start(CODE, 0, 0, 9).unwrap();
 
-    assert_eq!(engine.reg_read(Register::EAX), 0x1111_1111);
-    assert_eq!(engine.reg_read(Register::ECX), 0x2222_2222);
-    assert_eq!(engine.reg_read(Register::EDX), 0x3333_3333);
-    assert_eq!(engine.reg_read(Register::EBX), 0x4444_4444);
-    assert_eq!(engine.reg_read(Register::EBP), 0x6666_6666);
-    assert_eq!(engine.reg_read(Register::ESI), 0x7777_7777);
-    assert_eq!(engine.reg_read(Register::EDI), 0x8888_8888);
+    assert_eq!(engine.reg_read(Register::EAX).unwrap(), 0x1111_1111);
+    assert_eq!(engine.reg_read(Register::ECX).unwrap(), 0x2222_2222);
+    assert_eq!(engine.reg_read(Register::EDX).unwrap(), 0x3333_3333);
+    assert_eq!(engine.reg_read(Register::EBX).unwrap(), 0x4444_4444);
+    assert_eq!(engine.reg_read(Register::EBP).unwrap(), 0x6666_6666);
+    assert_eq!(engine.reg_read(Register::ESI).unwrap(), 0x7777_7777);
+    assert_eq!(engine.reg_read(Register::EDI).unwrap(), 0x8888_8888);
     assert_eq!(
-        engine.reg_read(Register::RSP),
+        engine.reg_read(Register::RSP).unwrap(),
         STACK_TOP,
         "POPAD must net out to the pre-PUSHAD ESP"
     );
@@ -113,7 +113,7 @@ fn pusha_with_operand_size_prefix_moves_sp_by_sixteen() {
     let mut engine = engine(EngineMode::Mode32);
     engine.memory.write(CODE, &[0x66, 0x60]).unwrap(); // pushaw
     engine.emu_start(CODE, 0, 0, 1).unwrap();
-    assert_eq!(engine.reg_read(Register::RSP), STACK_TOP - 16);
+    assert_eq!(engine.reg_read(Register::RSP).unwrap(), STACK_TOP - 16);
 }
 
 // ---------------------------------------------------------------- LAHF/SAHF
@@ -124,10 +124,10 @@ fn lahf_loads_the_low_flag_byte_into_ah() {
     let mut engine = engine(EngineMode::Mode32);
     // stc (CF=1) ; lahf
     engine.memory.write(CODE, &[0xF9, 0x9F]).unwrap();
-    engine.reg_write(Register::RAX, 0);
+    engine.reg_write(Register::RAX, 0).unwrap();
     engine.emu_start(CODE, 0, 0, 2).unwrap();
 
-    let ah = engine.reg_read(Register::AH);
+    let ah = engine.reg_read(Register::AH).unwrap();
     assert_eq!(ah & 0x01, 0x01, "CF must appear in AH bit 0");
     assert_eq!(ah & 0x02, 0x02, "AH bit 1 is reserved and always reads 1");
 }
@@ -139,7 +139,7 @@ fn lahf_reflects_zf_and_sf() {
     engine.memory.write(CODE, &[0x31, 0xC0, 0x9F]).unwrap();
     engine.emu_start(CODE, 0, 0, 2).unwrap();
 
-    let ah = engine.reg_read(Register::AH);
+    let ah = engine.reg_read(Register::AH).unwrap();
     assert_eq!(ah & 0x40, 0x40, "ZF -> AH bit 6");
     assert_eq!(ah & 0x80, 0x00, "SF -> AH bit 7");
     assert_eq!(ah & 0x04, 0x04, "PF -> AH bit 2");
@@ -165,7 +165,7 @@ fn sahf_restores_flags_from_ah() {
 #[test]
 fn sahf_clears_flags_absent_from_ah_but_preserves_of() {
     let mut engine = engine(EngineMode::Mode32);
-    engine.reg_write(Register::RAX, 0x0000_0000);
+    engine.reg_write(Register::RAX, 0x0000_0000).unwrap();
     // Set OF via an overflowing add, then SAHF with AH = 0.
     // mov al, 0x7F ; add al, 1  -> OF=1 ; mov ah, 0 ; sahf
     engine
@@ -188,7 +188,10 @@ fn sahf_clears_flags_absent_from_ah_but_preserves_of() {
 fn lahf_sahf_round_trip_preserves_the_low_flag_byte() {
     let mut engine = engine(EngineMode::Mode32);
     // stc ; lahf ; clc ; sahf  -> CF back to 1
-    engine.memory.write(CODE, &[0xF9, 0x9F, 0xF8, 0x9E]).unwrap();
+    engine
+        .memory
+        .write(CODE, &[0xF9, 0x9F, 0xF8, 0x9E])
+        .unwrap();
     engine.emu_start(CODE, 0, 0, 4).unwrap();
     assert!(engine.flags_read().contains(Flags::CF));
 }
@@ -205,12 +208,18 @@ fn jecxz_jumps_when_ecx_is_zero() {
         .memory
         .write(
             CODE,
-            &[0xE3, 0x05, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xB8, 0x02, 0x00, 0x00, 0x00],
+            &[
+                0xE3, 0x05, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xB8, 0x02, 0x00, 0x00, 0x00,
+            ],
         )
         .unwrap();
-    engine.reg_write(Register::RCX, 0);
+    engine.reg_write(Register::RCX, 0).unwrap();
     engine.emu_start(CODE, 0, 0, 2).unwrap();
-    assert_eq!(engine.reg_read(Register::EAX), 2, "jecxz should have jumped");
+    assert_eq!(
+        engine.reg_read(Register::EAX).unwrap(),
+        2,
+        "jecxz should have jumped"
+    );
 }
 
 #[test]
@@ -220,12 +229,18 @@ fn jecxz_falls_through_when_ecx_is_nonzero() {
         .memory
         .write(
             CODE,
-            &[0xE3, 0x05, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xB8, 0x02, 0x00, 0x00, 0x00],
+            &[
+                0xE3, 0x05, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xB8, 0x02, 0x00, 0x00, 0x00,
+            ],
         )
         .unwrap();
-    engine.reg_write(Register::RCX, 1);
+    engine.reg_write(Register::RCX, 1).unwrap();
     engine.emu_start(CODE, 0, 0, 2).unwrap();
-    assert_eq!(engine.reg_read(Register::EAX), 1, "jecxz should have fallen through");
+    assert_eq!(
+        engine.reg_read(Register::EAX).unwrap(),
+        1,
+        "jecxz should have fallen through"
+    );
 }
 
 /// In 32-bit mode JECXZ tests ECX, so a value that is only nonzero above bit 31
@@ -237,12 +252,20 @@ fn jecxz_ignores_bits_above_ecx() {
         .memory
         .write(
             CODE,
-            &[0xE3, 0x05, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xB8, 0x02, 0x00, 0x00, 0x00],
+            &[
+                0xE3, 0x05, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xB8, 0x02, 0x00, 0x00, 0x00,
+            ],
         )
         .unwrap();
-    engine.reg_write(Register::RCX, 0x0000_0001_0000_0000);
+    engine
+        .reg_write(Register::RCX, 0x0000_0001_0000_0000)
+        .unwrap();
     engine.emu_start(CODE, 0, 0, 2).unwrap();
-    assert_eq!(engine.reg_read(Register::EAX), 2, "only ECX is consulted");
+    assert_eq!(
+        engine.reg_read(Register::EAX).unwrap(),
+        2,
+        "only ECX is consulted"
+    );
 }
 
 #[test]
@@ -252,13 +275,17 @@ fn jrcxz_tests_the_full_rcx_in_64bit_mode() {
         .memory
         .write(
             CODE,
-            &[0xE3, 0x05, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xB8, 0x02, 0x00, 0x00, 0x00],
+            &[
+                0xE3, 0x05, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xB8, 0x02, 0x00, 0x00, 0x00,
+            ],
         )
         .unwrap();
-    engine.reg_write(Register::RCX, 0x0000_0001_0000_0000);
+    engine
+        .reg_write(Register::RCX, 0x0000_0001_0000_0000)
+        .unwrap();
     engine.emu_start(CODE, 0, 0, 2).unwrap();
     assert_eq!(
-        engine.reg_read(Register::EAX),
+        engine.reg_read(Register::EAX).unwrap(),
         1,
         "jrcxz consults all 64 bits, so this must fall through"
     );

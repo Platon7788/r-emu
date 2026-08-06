@@ -28,7 +28,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     ));
                 }
 
-                let src_value = self.engine.cpu.read_xmm(src_reg);
+                let src_value = self.engine.cpu.read_xmm(src_reg)?;
 
                 // Extract sign bit from each of 16 bytes
                 let mut mask = 0u64;
@@ -39,7 +39,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 }
 
                 // Zero-extend and write to general-purpose register
-                self.engine.cpu.write_reg(dst_reg, mask);
+                self.engine.cpu.write_reg(dst_reg, mask)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -65,8 +65,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     ));
                 }
 
-                let dst_value = self.engine.cpu.read_xmm(dst_reg);
-                let src_value = self.engine.cpu.read_xmm(src_reg);
+                let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+                let src_value = self.engine.cpu.read_xmm(src_reg)?;
                 let mut result = 0u128;
 
                 // Process 16 bytes
@@ -79,7 +79,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= avg << shift;
                 }
 
-                self.engine.cpu.write_xmm(dst_reg, result);
+                self.engine.cpu.write_xmm(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory) => {
@@ -93,7 +93,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let addr = self.calculate_memory_address(inst, 1)?;
                 let src_value = self.read_memory_128(addr)?;
-                let dst_value = self.engine.cpu.read_xmm(dst_reg);
+                let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
                 let mut result = 0u128;
 
                 // Process 16 bytes
@@ -106,7 +106,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= avg << shift;
                 }
 
-                self.engine.cpu.write_xmm(dst_reg, result);
+                self.engine.cpu.write_xmm(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -132,8 +132,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     ));
                 }
 
-                let dst_value = self.engine.cpu.read_xmm(dst_reg);
-                let src_value = self.engine.cpu.read_xmm(src_reg);
+                let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+                let src_value = self.engine.cpu.read_xmm(src_reg)?;
                 let mut result = 0u128;
 
                 // Process 8 words
@@ -146,7 +146,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= avg << shift;
                 }
 
-                self.engine.cpu.write_xmm(dst_reg, result);
+                self.engine.cpu.write_xmm(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory) => {
@@ -160,7 +160,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let addr = self.calculate_memory_address(inst, 1)?;
                 let src_value = self.read_memory_128(addr)?;
-                let dst_value = self.engine.cpu.read_xmm(dst_reg);
+                let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
                 let mut result = 0u128;
 
                 // Process 8 words
@@ -173,7 +173,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= avg << shift;
                 }
 
-                self.engine.cpu.write_xmm(dst_reg, result);
+                self.engine.cpu.write_xmm(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -199,8 +199,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     ));
                 }
 
-                let dst_value = self.engine.cpu.read_xmm(dst_reg);
-                let src_value = self.engine.cpu.read_xmm(src_reg);
+                let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+                let src_value = self.engine.cpu.read_xmm(src_reg)?;
                 let mut result = 0u128;
 
                 // Process 16 bytes
@@ -212,7 +212,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= max << shift;
                 }
 
-                self.engine.cpu.write_xmm(dst_reg, result);
+                self.engine.cpu.write_xmm(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory) => {
@@ -226,7 +226,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let addr = self.calculate_memory_address(inst, 1)?;
                 let src_value = self.read_memory_128(addr)?;
-                let dst_value = self.engine.cpu.read_xmm(dst_reg);
+                let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
                 let mut result = 0u128;
 
                 // Process 16 bytes
@@ -238,7 +238,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= max << shift;
                 }
 
-                self.engine.cpu.write_xmm(dst_reg, result);
+                self.engine.cpu.write_xmm(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -264,8 +264,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     ));
                 }
 
-                let dst_value = self.engine.cpu.read_xmm(dst_reg);
-                let src_value = self.engine.cpu.read_xmm(src_reg);
+                let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+                let src_value = self.engine.cpu.read_xmm(src_reg)?;
                 let mut result = 0u128;
 
                 // Process 8 words
@@ -277,7 +277,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= max << shift;
                 }
 
-                self.engine.cpu.write_xmm(dst_reg, result);
+                self.engine.cpu.write_xmm(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory) => {
@@ -291,7 +291,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let addr = self.calculate_memory_address(inst, 1)?;
                 let src_value = self.read_memory_128(addr)?;
-                let dst_value = self.engine.cpu.read_xmm(dst_reg);
+                let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
                 let mut result = 0u128;
 
                 // Process 8 words
@@ -303,7 +303,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= max << shift;
                 }
 
-                self.engine.cpu.write_xmm(dst_reg, result);
+                self.engine.cpu.write_xmm(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -329,8 +329,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     ));
                 }
 
-                let dst_value = self.engine.cpu.read_xmm(dst_reg);
-                let src_value = self.engine.cpu.read_xmm(src_reg);
+                let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+                let src_value = self.engine.cpu.read_xmm(src_reg)?;
                 let mut result = 0u128;
 
                 // Process 16 bytes
@@ -342,7 +342,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= min << shift;
                 }
 
-                self.engine.cpu.write_xmm(dst_reg, result);
+                self.engine.cpu.write_xmm(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory) => {
@@ -356,7 +356,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let addr = self.calculate_memory_address(inst, 1)?;
                 let src_value = self.read_memory_128(addr)?;
-                let dst_value = self.engine.cpu.read_xmm(dst_reg);
+                let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
                 let mut result = 0u128;
 
                 // Process 16 bytes
@@ -368,7 +368,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= min << shift;
                 }
 
-                self.engine.cpu.write_xmm(dst_reg, result);
+                self.engine.cpu.write_xmm(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -394,8 +394,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     ));
                 }
 
-                let dst_value = self.engine.cpu.read_xmm(dst_reg);
-                let src_value = self.engine.cpu.read_xmm(src_reg);
+                let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+                let src_value = self.engine.cpu.read_xmm(src_reg)?;
                 let mut result = 0u128;
 
                 // Process 8 words
@@ -407,7 +407,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= min << shift;
                 }
 
-                self.engine.cpu.write_xmm(dst_reg, result);
+                self.engine.cpu.write_xmm(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory) => {
@@ -421,7 +421,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let addr = self.calculate_memory_address(inst, 1)?;
                 let src_value = self.read_memory_128(addr)?;
-                let dst_value = self.engine.cpu.read_xmm(dst_reg);
+                let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
                 let mut result = 0u128;
 
                 // Process 8 words
@@ -433,7 +433,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= min << shift;
                 }
 
-                self.engine.cpu.write_xmm(dst_reg, result);
+                self.engine.cpu.write_xmm(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -459,8 +459,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     ));
                 }
 
-                let dst_value = self.engine.cpu.read_xmm(dst_reg);
-                let src_value = self.engine.cpu.read_xmm(src_reg);
+                let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+                let src_value = self.engine.cpu.read_xmm(src_reg)?;
                 let mut result = 0u128;
 
                 // Process 4 doublewords
@@ -472,7 +472,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= min << shift;
                 }
 
-                self.engine.cpu.write_xmm(dst_reg, result);
+                self.engine.cpu.write_xmm(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory) => {
@@ -486,7 +486,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let addr = self.calculate_memory_address(inst, 1)?;
                 let src_value = self.read_memory_128(addr)?;
-                let dst_value = self.engine.cpu.read_xmm(dst_reg);
+                let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
                 let mut result = 0u128;
 
                 // Process 4 doublewords
@@ -498,7 +498,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= min << shift;
                 }
 
-                self.engine.cpu.write_xmm(dst_reg, result);
+                self.engine.cpu.write_xmm(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -525,8 +525,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     ));
                 }
 
-                let dst_value = self.engine.cpu.read_xmm(dst_reg);
-                let src_value = self.engine.cpu.read_xmm(src_reg);
+                let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+                let src_value = self.engine.cpu.read_xmm(src_reg)?;
 
                 // Compute sum of absolute differences for low 8 bytes
                 let mut sum_low = 0u16;
@@ -550,7 +550,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // All other bits are zeroed
                 let result = (sum_low as u128) | ((sum_high as u128) << 64);
 
-                self.engine.cpu.write_xmm(dst_reg, result);
+                self.engine.cpu.write_xmm(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory) => {
@@ -564,7 +564,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let addr = self.calculate_memory_address(inst, 1)?;
                 let src_value = self.read_memory_128(addr)?;
-                let dst_value = self.engine.cpu.read_xmm(dst_reg);
+                let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
 
                 // Compute sum of absolute differences for low 8 bytes
                 let mut sum_low = 0u16;
@@ -588,7 +588,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // All other bits are zeroed
                 let result = (sum_low as u128) | ((sum_high as u128) << 64);
 
-                self.engine.cpu.write_xmm(dst_reg, result);
+                self.engine.cpu.write_xmm(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -605,7 +605,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let shift_amount = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                let xmm_value = self.engine.cpu.read_xmm(src_reg);
+                let xmm_value = self.engine.cpu.read_xmm(src_reg)?;
                 (xmm_value & 0xFFFF) as u8
             }
             OpKind::Memory => {
@@ -621,7 +621,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg);
+        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
         let mut result = 0u128;
 
         if shift_amount < 16 {
@@ -634,7 +634,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         // If shift_amount >= 16, all bits are shifted out, result is 0
 
-        self.engine.cpu.write_xmm(dst_reg, result);
+        self.engine.cpu.write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -644,7 +644,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let shift_amount = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                let xmm_value = self.engine.cpu.read_xmm(src_reg);
+                let xmm_value = self.engine.cpu.read_xmm(src_reg)?;
                 (xmm_value & 0xFFFF) as u8
             }
             OpKind::Memory => {
@@ -660,7 +660,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg);
+        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
         let mut result = 0u128;
 
         if shift_amount < 32 {
@@ -673,7 +673,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         // If shift_amount >= 32, all bits are shifted out, result is 0
 
-        self.engine.cpu.write_xmm(dst_reg, result);
+        self.engine.cpu.write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -683,7 +683,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let shift_amount = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                let xmm_value = self.engine.cpu.read_xmm(src_reg);
+                let xmm_value = self.engine.cpu.read_xmm(src_reg)?;
                 (xmm_value & 0xFFFF) as u8
             }
             OpKind::Memory => {
@@ -699,7 +699,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg);
+        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
         let mut result = 0u128;
 
         if shift_amount < 64 {
@@ -712,7 +712,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         // If shift_amount >= 64, all bits are shifted out, result is 0
 
-        self.engine.cpu.write_xmm(dst_reg, result);
+        self.engine.cpu.write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -722,7 +722,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let shift_amount = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                let xmm_value = self.engine.cpu.read_xmm(src_reg);
+                let xmm_value = self.engine.cpu.read_xmm(src_reg)?;
                 (xmm_value & 0xFFFF) as u8
             }
             OpKind::Memory => {
@@ -738,7 +738,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg);
+        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
         let mut result = 0u128;
 
         if shift_amount < 16 {
@@ -751,7 +751,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         // If shift_amount >= 16, all bits are shifted out, result is 0
 
-        self.engine.cpu.write_xmm(dst_reg, result);
+        self.engine.cpu.write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -761,7 +761,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let shift_amount = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                let xmm_value = self.engine.cpu.read_xmm(src_reg);
+                let xmm_value = self.engine.cpu.read_xmm(src_reg)?;
                 (xmm_value & 0xFFFF) as u8
             }
             OpKind::Memory => {
@@ -777,7 +777,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg);
+        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
         let mut result = 0u128;
 
         if shift_amount < 32 {
@@ -790,7 +790,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         // If shift_amount >= 32, all bits are shifted out, result is 0
 
-        self.engine.cpu.write_xmm(dst_reg, result);
+        self.engine.cpu.write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -800,7 +800,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let shift_amount = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                let xmm_value = self.engine.cpu.read_xmm(src_reg);
+                let xmm_value = self.engine.cpu.read_xmm(src_reg)?;
                 (xmm_value & 0xFFFF) as u8
             }
             OpKind::Memory => {
@@ -816,7 +816,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg);
+        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
         let mut result = 0u128;
 
         if shift_amount < 64 {
@@ -829,7 +829,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         // If shift_amount >= 64, all bits are shifted out, result is 0
 
-        self.engine.cpu.write_xmm(dst_reg, result);
+        self.engine.cpu.write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -839,7 +839,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let shift_amount = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                let xmm_value = self.engine.cpu.read_xmm(src_reg);
+                let xmm_value = self.engine.cpu.read_xmm(src_reg)?;
                 (xmm_value & 0xFFFF) as u8
             }
             OpKind::Memory => {
@@ -855,7 +855,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg);
+        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
         let mut result = 0u128;
 
         // Arithmetic shift preserves sign bit
@@ -867,7 +867,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             result |= (shifted as u128) << (i * 16);
         }
 
-        self.engine.cpu.write_xmm(dst_reg, result);
+        self.engine.cpu.write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -877,7 +877,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let shift_amount = match inst.op_kind(1) {
             OpKind::Register => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                let xmm_value = self.engine.cpu.read_xmm(src_reg);
+                let xmm_value = self.engine.cpu.read_xmm(src_reg)?;
                 (xmm_value & 0xFFFF) as u8
             }
             OpKind::Memory => {
@@ -893,7 +893,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg);
+        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
         let mut result = 0u128;
 
         // Arithmetic shift preserves sign bit
@@ -905,7 +905,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             result |= (shifted as u128) << (i * 32);
         }
 
-        self.engine.cpu.write_xmm(dst_reg, result);
+        self.engine.cpu.write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -937,7 +937,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let dst_value = self.engine.cpu.read_xmm(dst_reg);
+        let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
         let result = if shift_bytes >= 16 {
             // If shifting by 16 or more bytes, result is zero
             0u128
@@ -946,7 +946,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             dst_value >> (shift_bytes as u32 * 8)
         };
 
-        self.engine.cpu.write_xmm(dst_reg, result);
+        self.engine.cpu.write_xmm(dst_reg, result)?;
         Ok(())
     }
 
@@ -971,7 +971,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 if is_256bit {
                     // 256-bit YMM operation - creates 32-bit mask from 32 bytes
-                    let src_value = self.engine.cpu.read_ymm(src_reg);
+                    let src_value = self.engine.cpu.read_ymm(src_reg)?;
 
                     let mut mask = 0u64;
 
@@ -990,7 +990,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     }
 
                     // Zero-extend and write to general-purpose register
-                    self.engine.cpu.write_reg(dst_reg, mask);
+                    self.engine.cpu.write_reg(dst_reg, mask)?;
                 } else {
                     // 128-bit XMM operation - creates 16-bit mask from 16 bytes
                     if !src_reg.is_xmm() {
@@ -999,7 +999,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                         ));
                     }
 
-                    let src_value = self.engine.cpu.read_xmm(src_reg);
+                    let src_value = self.engine.cpu.read_xmm(src_reg)?;
 
                     // Extract sign bit from each of 16 bytes
                     let mut mask = 0u64;
@@ -1010,7 +1010,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     }
 
                     // Zero-extend and write to general-purpose register
-                    self.engine.cpu.write_reg(dst_reg, mask);
+                    self.engine.cpu.write_reg(dst_reg, mask)?;
                 }
 
                 Ok(())

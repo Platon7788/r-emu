@@ -31,15 +31,15 @@ pub fn run(
     engine.memory.write(data_base + STACK_LO as u64, stack)?;
 
     for (i, reg) in GPR_REGS.iter().enumerate() {
-        engine.reg_write(*reg, state.gpr[i]);
+        engine.reg_write(*reg, state.gpr[i])?;
     }
-    engine.reg_write(Register::RFLAGS, state.rflags);
+    engine.reg_write(Register::RFLAGS, state.rflags)?;
 
     engine.emu_start(CODE_BASE, 0, 0, 1)?;
 
     let mut out = X86State::zeroed();
     for (i, reg) in GPR_REGS.iter().enumerate() {
-        out.gpr[i] = engine.reg_read(*reg);
+        out.gpr[i] = engine.reg_read(*reg)?;
     }
     out.rflags = engine.flags_read().bits();
 

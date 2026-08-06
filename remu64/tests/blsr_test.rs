@@ -19,7 +19,7 @@ fn test_blsr_basic() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RAX),
+        engine.reg_read(Register::RAX).unwrap(),
         0x10,
         "BLSR should reset lowest set bit"
     );
@@ -51,7 +51,7 @@ fn test_blsr_zero() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RAX),
+        engine.reg_read(Register::RAX).unwrap(),
         0,
         "BLSR of zero should be zero"
     );
@@ -93,17 +93,17 @@ fn test_blsr_powers_of_two() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0x00,
         "BLSR of 0x01 should be 0x00"
     );
     assert_eq!(
-        engine.reg_read(Register::RDX),
+        engine.reg_read(Register::RDX).unwrap(),
         0x00,
         "BLSR of 0x08 should be 0x00"
     );
     assert_eq!(
-        engine.reg_read(Register::RCX),
+        engine.reg_read(Register::RCX).unwrap(),
         0x00,
         "BLSR of 0x80 should be 0x00"
     );
@@ -136,17 +136,17 @@ fn test_blsr_multiple_bits() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0xFE,
         "BLSR of 0xFF should be 0xFE"
     );
     assert_eq!(
-        engine.reg_read(Register::RDX),
+        engine.reg_read(Register::RDX).unwrap(),
         0x18,
         "BLSR of 0x1C should be 0x18"
     );
     assert_eq!(
-        engine.reg_read(Register::RCX),
+        engine.reg_read(Register::RCX).unwrap(),
         0xE0,
         "BLSR of 0xF0 should be 0xE0"
     );
@@ -172,7 +172,7 @@ fn test_blsr_consecutive_application() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RAX),
+        engine.reg_read(Register::RAX).unwrap(),
         0x00,
         "Three applications of BLSR on 0x07 should result in 0x00"
     );
@@ -195,18 +195,18 @@ fn test_blsr_32bit() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RAX, 0xFFFFFFFFFFFFFFFF); // Pre-fill with all 1s
+    engine.reg_write(Register::RAX, 0xFFFFFFFFFFFFFFFF).unwrap(); // Pre-fill with all 1s
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::EAX),
+        engine.reg_read(Register::EAX).unwrap(),
         0x20,
         "32-bit BLSR of 0x30 should be 0x20"
     );
     assert_eq!(
-        engine.reg_read(Register::RAX),
+        engine.reg_read(Register::RAX).unwrap(),
         0x20,
         "Upper 32 bits should be cleared"
     );
@@ -237,12 +237,12 @@ fn test_blsr_large_values() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0,
         "BLSR of MSB only should be 0"
     );
     assert_eq!(
-        engine.reg_read(Register::RDX),
+        engine.reg_read(Register::RDX).unwrap(),
         0xFFFFFFFFFFFFFFE0,
         "BLSR of 0xFFFFFFFFFFFFFFF0 should be 0xFFFFFFFFFFFFFFE0"
     );

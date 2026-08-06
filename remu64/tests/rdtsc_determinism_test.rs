@@ -13,9 +13,9 @@ fn read_tsc(code: &[u8], steps: usize) -> Vec<u64> {
     let mut ip = 0x1000u64;
     for _ in 0..steps {
         engine.emu_start(ip, 0, 0, 1).unwrap();
-        ip = engine.reg_read(Register::RIP);
-        let lo = engine.reg_read(Register::RAX) & 0xFFFF_FFFF;
-        let hi = engine.reg_read(Register::RDX) & 0xFFFF_FFFF;
+        ip = engine.reg_read(Register::RIP).unwrap();
+        let lo = engine.reg_read(Register::RAX).unwrap() & 0xFFFF_FFFF;
+        let hi = engine.reg_read(Register::RDX).unwrap() & 0xFFFF_FFFF;
         seen.push((hi << 32) | lo);
     }
     seen
@@ -27,7 +27,10 @@ fn rdtsc_is_reproducible_across_engines() {
     let code = [0x0F, 0x31, 0x0F, 0x31, 0x0F, 0x31];
     let first = read_tsc(&code, 3);
     let second = read_tsc(&code, 3);
-    assert_eq!(first, second, "two fresh engines must observe the same TSC sequence");
+    assert_eq!(
+        first, second,
+        "two fresh engines must observe the same TSC sequence"
+    );
 }
 
 #[test]
@@ -56,14 +59,28 @@ fn rdtscp_shares_the_counter_and_zeroes_ecx() {
     // rdtsc ; rdtscp
     let mut engine = Engine::new(EngineMode::Mode64);
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
-    engine.reg_write(Register::RCX, 0xDEAD_BEEF_DEAD_BEEF);
-    engine.memory.write(0x1000, &[0x0F, 0x31, 0x0F, 0x01, 0xF9]).unwrap();
+    engine
+        .reg_write(Register::RCX, 0xDEAD_BEEF_DEAD_BEEF)
+        .unwrap();
+    engine
+        .memory
+        .write(0x1000, &[0x0F, 0x31, 0x0F, 0x01, 0xF9])
+        .unwrap();
 
     engine.emu_start(0x1000, 0, 0, 1).unwrap();
-    let first = engine.reg_read(Register::RAX) & 0xFFFF_FFFF;
-    engine.emu_start(engine.reg_read(Register::RIP), 0, 0, 1).unwrap();
-    let second = engine.reg_read(Register::RAX) & 0xFFFF_FFFF;
+    let first = engine.reg_read(Register::RAX).unwrap() & 0xFFFF_FFFF;
+    engine
+        .emu_start(engine.reg_read(Register::RIP).unwrap(), 0, 0, 1)
+        .unwrap();
+    let second = engine.reg_read(Register::RAX).unwrap() & 0xFFFF_FFFF;
 
-    assert!(second > first, "RDTSCP must advance the same counter RDTSC does");
-    assert_eq!(engine.reg_read(Register::RCX) & 0xFFFF_FFFF, 0, "processor id");
+    assert!(
+        second > first,
+        "RDTSCP must advance the same counter RDTSC does"
+    );
+    assert_eq!(
+        engine.reg_read(Register::RCX).unwrap() & 0xFFFF_FFFF,
+        0,
+        "processor id"
+    );
 }

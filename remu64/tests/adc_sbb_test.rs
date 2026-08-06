@@ -20,7 +20,7 @@ fn test_adc_basic() {
         .unwrap();
 
     // Without carry: 5 + 3 = 8
-    assert_eq!(engine.reg_read(Register::RAX), 8);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 8);
 }
 
 #[test]
@@ -46,7 +46,7 @@ fn test_adc_with_carry() {
         .unwrap();
 
     // With carry: 5 + 3 + 1 = 9
-    assert_eq!(engine.reg_read(Register::RAX), 9);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 9);
 }
 
 #[test]
@@ -69,7 +69,7 @@ fn test_sbb_basic() {
         .unwrap();
 
     // Without borrow: 10 - 3 = 7
-    assert_eq!(engine.reg_read(Register::RAX), 7);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 7);
 }
 
 #[test]
@@ -95,7 +95,7 @@ fn test_sbb_with_borrow() {
         .unwrap();
 
     // With borrow: 10 - 3 - 1 = 6
-    assert_eq!(engine.reg_read(Register::RAX), 6);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 6);
 }
 
 #[test]
@@ -125,9 +125,9 @@ fn test_adc_chain() {
         .unwrap();
 
     // Low part: 0xFFFFFFFFFFFFFFFF + 1 = 0 (wraps to 0, sets carry)
-    assert_eq!(engine.reg_read(Register::RAX), 0);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0);
     // High part: 1 + 0 + carry = 2
-    assert_eq!(engine.reg_read(Register::RCX), 2);
+    assert_eq!(engine.reg_read(Register::RCX).unwrap(), 2);
 }
 
 #[test]
@@ -156,9 +156,9 @@ fn test_sbb_chain() {
         .unwrap();
 
     // Low part: 0 - 1 = -1 (wraps to 0xFFFFFFFFFFFFFFFF, sets borrow)
-    assert_eq!(engine.reg_read(Register::RAX), 0xFFFFFFFFFFFFFFFF);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0xFFFFFFFFFFFFFFFF);
     // High part: 2 - 0 - borrow = 1
-    assert_eq!(engine.reg_read(Register::RCX), 1);
+    assert_eq!(engine.reg_read(Register::RCX).unwrap(), 1);
 }
 
 #[test]
@@ -182,7 +182,7 @@ fn test_adc_immediate() {
         .unwrap();
 
     // AL = 5 + 3 + 1 (carry) = 9
-    assert_eq!(engine.reg_read(Register::RAX) & 0xFF, 9);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap() & 0xFF, 9);
 }
 
 #[test]
@@ -206,7 +206,7 @@ fn test_sbb_immediate() {
         .unwrap();
 
     // AL = 10 - 3 - 1 (borrow) = 6
-    assert_eq!(engine.reg_read(Register::RAX) & 0xFF, 6);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap() & 0xFF, 6);
 }
 
 #[test]
@@ -227,7 +227,7 @@ fn test_add_carry_flag() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    let rax = engine.reg_read(Register::RAX);
+    let rax = engine.reg_read(Register::RAX).unwrap();
     let flags = engine.flags_read();
 
     println!(

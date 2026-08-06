@@ -24,7 +24,7 @@ fn test_psllw() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     assert!(engine.emu_start(0x1000, 0x1000 + 0x15, 0, 0).is_ok());
@@ -68,7 +68,7 @@ fn test_pslld() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     assert!(engine.emu_start(0x1000, 0x1000 + 0x15, 0, 0).is_ok());
@@ -120,7 +120,7 @@ fn test_psllq() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     assert!(engine.emu_start(0x1000, 0x1000 + 0x15, 0, 0).is_ok());
@@ -169,7 +169,7 @@ fn test_psrlw() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     assert!(engine.emu_start(0x1000, 0x1000 + 0x15, 0, 0).is_ok());
@@ -213,7 +213,7 @@ fn test_psrld() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     assert!(engine.emu_start(0x1000, 0x1000 + 0x15, 0, 0).is_ok());
@@ -265,7 +265,7 @@ fn test_psrlq() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     assert!(engine.emu_start(0x1000, 0x1000 + 0x15, 0, 0).is_ok());
@@ -316,7 +316,7 @@ fn test_psraw() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     assert!(engine.emu_start(0x1000, 0x1000 + 0x15, 0, 0).is_ok());
@@ -362,7 +362,7 @@ fn test_psrad() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     assert!(engine.emu_start(0x1000, 0x1000 + 0x15, 0, 0).is_ok());
@@ -414,7 +414,7 @@ fn test_shift_overflow() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     assert!(engine.emu_start(0x1000, 0x1000 + 0x15, 0, 0).is_ok());

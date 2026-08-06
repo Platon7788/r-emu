@@ -14,7 +14,7 @@ fn test_xadd_rip_relative_addressing_bug() {
         .unwrap();
 
     // Set up initial values
-    engine.reg_write(Register::RAX, 0x11111111);
+    engine.reg_write(Register::RAX, 0x11111111).unwrap();
 
     // Write initial value to target memory location
     // RIP-relative displacement 0x04294771 + RIP (0x1008) = 0x4295779
@@ -43,7 +43,7 @@ fn test_xadd_rip_relative_addressing_bug() {
     // Verify the exchange and add happened correctly:
     // - EAX should now contain the original memory value (0x22222222)
     // - Memory should contain the sum (0x11111111 + 0x22222222 = 0x33333333)
-    assert_eq!(engine.reg_read(Register::RAX), 0x22222222);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0x22222222);
 
     let mut buf = [0u8; 4];
     engine.memory.read(target_addr, &mut buf).unwrap();

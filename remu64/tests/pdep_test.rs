@@ -22,13 +22,13 @@ fn test_pdep_simple() {
         0xC4, 0xE2, 0xFB, 0xF5, 0xCB, // pdep rcx, rax, rbx
     ];
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RCX), 0xD0);
+    assert_eq!(engine.cpu.read_reg(Register::RCX).unwrap(), 0xD0);
 }
 
 #[test]
@@ -47,13 +47,13 @@ fn test_pdep_scattered_bits() {
         0xC4, 0xE2, 0xFB, 0xF5, 0xCB, // pdep rcx, rax, rbx
     ];
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RCX), 0xA8);
+    assert_eq!(engine.cpu.read_reg(Register::RCX).unwrap(), 0xA8);
 }
 
 #[test]
@@ -72,13 +72,13 @@ fn test_pdep_partial_bits() {
         0xC4, 0xE2, 0xFB, 0xF5, 0xCB, // pdep rcx, rax, rbx
     ];
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RCX), 0xA0);
+    assert_eq!(engine.cpu.read_reg(Register::RCX).unwrap(), 0xA0);
 }
 
 #[test]
@@ -92,13 +92,13 @@ fn test_pdep_zero_mask() {
         0xC4, 0xE2, 0xFB, 0xF5, 0xCB, // pdep rcx, rax, rbx
     ];
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RCX), 0x0);
+    assert_eq!(engine.cpu.read_reg(Register::RCX).unwrap(), 0x0);
 }
 
 #[test]
@@ -112,13 +112,13 @@ fn test_pdep_full_mask() {
         0xC4, 0xE2, 0xFB, 0xF5, 0xCB, // pdep rcx, rax, rbx
     ];
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RCX), 0x12345678);
+    assert_eq!(engine.cpu.read_reg(Register::RCX).unwrap(), 0x12345678);
 }
 
 #[test]
@@ -134,14 +134,17 @@ fn test_pdep_32bit() {
         0xC4, 0xE2, 0x7B, 0xF5, 0xCB, // pdep ecx, eax, ebx (32-bit)
     ];
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
     // Result should only use lower 32 bits
-    assert_eq!(engine.cpu.read_reg(Register::RCX) & 0xFFFFFFFF, 0x50607080);
+    assert_eq!(
+        engine.cpu.read_reg(Register::RCX).unwrap() & 0xFFFFFFFF,
+        0x50607080
+    );
 }
 
 #[test]
@@ -161,11 +164,11 @@ fn test_pdep_memory_source() {
         0x00, 0x20, 0x00, 0x00, // [0x2000] address
     ];
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RCX), 0xF0F0);
+    assert_eq!(engine.cpu.read_reg(Register::RCX).unwrap(), 0xF0F0);
 }

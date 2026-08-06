@@ -18,7 +18,10 @@ fn main() {
         "Before: CF = {}",
         engine.flags_read().contains(remu64::cpu::Flags::CF)
     );
-    println!("Initial EAX = {:#x}", engine.reg_read(Register::EAX));
+    println!(
+        "Initial EAX = {:#x}",
+        engine.reg_read(Register::EAX).unwrap()
+    );
 
     // Execute just the first two MOV instructions
     engine.emu_start(0x1000, 0x100a, 0, 0).unwrap();
@@ -26,8 +29,8 @@ fn main() {
     // Check that MOV worked
     println!(
         "After MOVs (before SHLD): EAX = {:#x}, EBX = {:#x}",
-        engine.reg_read(Register::EAX),
-        engine.reg_read(Register::EBX)
+        engine.reg_read(Register::EAX).unwrap(),
+        engine.reg_read(Register::EBX).unwrap()
     );
 
     // Now execute SHLD
@@ -37,8 +40,8 @@ fn main() {
 
     println!(
         "After SHLD: EAX = {:#x}, EBX = {:#x}",
-        engine.reg_read(Register::EAX),
-        engine.reg_read(Register::EBX)
+        engine.reg_read(Register::EAX).unwrap(),
+        engine.reg_read(Register::EBX).unwrap()
     );
 
     // The MSB (bit 31) of 0x80000000 should be shifted into CF
@@ -46,10 +49,10 @@ fn main() {
         "After: CF = {}",
         engine.flags_read().contains(remu64::cpu::Flags::CF)
     );
-    println!("Final EAX = {:#x}", engine.reg_read(Register::EAX));
+    println!("Final EAX = {:#x}", engine.reg_read(Register::EAX).unwrap());
 
     // Test SHRD as well
-    engine.reg_write(Register::RIP, 0x2000);
+    engine.reg_write(Register::RIP, 0x2000).unwrap();
 
     let code2 = vec![
         0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 0x00000001
@@ -64,7 +67,10 @@ fn main() {
         "Before: CF = {}",
         engine.flags_read().contains(remu64::cpu::Flags::CF)
     );
-    println!("Initial EAX = {:#x}", engine.reg_read(Register::EAX));
+    println!(
+        "Initial EAX = {:#x}",
+        engine.reg_read(Register::EAX).unwrap()
+    );
 
     engine
         .emu_start(0x2000, 0x2000 + code2.len() as u64, 0, 0)
@@ -74,5 +80,5 @@ fn main() {
         "After: CF = {}",
         engine.flags_read().contains(remu64::cpu::Flags::CF)
     );
-    println!("Final EAX = {:#x}", engine.reg_read(Register::EAX));
+    println!("Final EAX = {:#x}", engine.reg_read(Register::EAX).unwrap());
 }

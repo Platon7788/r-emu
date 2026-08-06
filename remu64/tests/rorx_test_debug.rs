@@ -14,16 +14,16 @@ fn main() {
     engine.memory.write(0x1000, &code).unwrap();
 
     println!("Before execution:");
-    println!("RAX: 0x{:016x}", engine.reg_read(Register::RAX));
-    println!("RBX: 0x{:016x}", engine.reg_read(Register::RBX));
+    println!("RAX: 0x{:016x}", engine.reg_read(Register::RAX).unwrap());
+    println!("RBX: 0x{:016x}", engine.reg_read(Register::RBX).unwrap());
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
     println!("\nAfter execution:");
-    println!("RAX: 0x{:016x}", engine.reg_read(Register::RAX));
-    println!("RBX: 0x{:016x}", engine.reg_read(Register::RBX));
+    println!("RAX: 0x{:016x}", engine.reg_read(Register::RAX).unwrap());
+    println!("RBX: 0x{:016x}", engine.reg_read(Register::RBX).unwrap());
 
     // Manual calculation
     let src = 0x12345678u64;

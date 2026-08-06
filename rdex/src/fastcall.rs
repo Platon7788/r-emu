@@ -30,12 +30,13 @@ impl CallingConvention {
     pub const INTEGER_REGISTERS: [Register; 4] =
         [Register::RCX, Register::RDX, Register::R8, Register::R9];
 
-    pub fn set_register_args<M: MemoryTrait>(engine: &mut Engine<M>, args: &[u64]) {
+    pub fn set_register_args<M: MemoryTrait>(engine: &mut Engine<M>, args: &[u64]) -> Result<()> {
         for (i, &value) in args.iter().enumerate() {
             if i < Self::INTEGER_REGISTERS.len() {
-                engine.reg_write(Self::INTEGER_REGISTERS[i], value);
+                engine.reg_write(Self::INTEGER_REGISTERS[i], value)?;
             }
         }
+        Ok(())
     }
 
     pub fn push_fname_to_stack(vm_context: &mut VMContext, fname: &FName) -> Result<u64> {
@@ -98,9 +99,9 @@ impl CallingConvention {
             }
         }
 
-        Self::set_register_args(&mut vm_context.engine, &register_args);
+        Self::set_register_args(&mut vm_context.engine, &register_args)?;
 
-        vm_context.reserve_stack_space(32); // shadow space
+        vm_context.reserve_stack_space(32)?; // shadow space
         vm_context.push_u64(return_address)?;
 
         for &arg in stack_args.iter().rev() {

@@ -28,9 +28,9 @@ fn test_pause_basic() {
         .unwrap();
 
     // Verify that all registers have expected values and PAUSE didn't affect them
-    assert_eq!(engine.reg_read(Register::RAX), 0x8877665544332211);
-    assert_eq!(engine.reg_read(Register::RCX), 0x1100FFEEDDCCBBAA);
-    assert_eq!(engine.reg_read(Register::RDX), 0xF0DEBC9A78563412);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0x8877665544332211);
+    assert_eq!(engine.reg_read(Register::RCX).unwrap(), 0x1100FFEEDDCCBBAA);
+    assert_eq!(engine.reg_read(Register::RDX).unwrap(), 0xF0DEBC9A78563412);
 }
 
 #[test]
@@ -60,8 +60,8 @@ fn test_pause_doesnt_affect_arithmetic() {
         .unwrap();
 
     // Verify that arithmetic worked correctly with PAUSE in the middle
-    assert_eq!(engine.reg_read(Register::RAX), 11);
-    assert_eq!(engine.reg_read(Register::RBX), 3);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 11);
+    assert_eq!(engine.reg_read(Register::RBX).unwrap(), 3);
 }
 
 #[test]
@@ -99,7 +99,7 @@ fn test_pause_in_spinloop() {
         .unwrap();
 
     // Verify that we exited the loop correctly
-    assert_eq!(engine.reg_read(Register::RAX), 0xEFCDAB);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0xEFCDAB);
 
     // Verify counter reached 0
     let mut counter = vec![0u8; 1];

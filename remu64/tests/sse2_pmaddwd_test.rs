@@ -15,8 +15,8 @@ fn test_pmaddwd() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000);
-    emu.reg_write(Register::RSP, 0x100400);
+    emu.reg_write(Register::RIP, 0x1000).unwrap();
+    emu.reg_write(Register::RSP, 0x100400).unwrap();
 
     // Set up test data - words to multiply and add
     // xmm0: [2, 3], [4, 5], [-2, 3], [100, -50]
@@ -50,7 +50,7 @@ fn test_pmaddwd() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 3)
         .unwrap();
 
-    let result = emu.xmm_read(Register::XMM0);
+    let result = emu.xmm_read(Register::XMM0).unwrap();
 
     // Expected results:
     // Pair 0: 2*3 + 3*4 = 6 + 12 = 18
@@ -81,8 +81,8 @@ fn test_pmaddwd_overflow() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000);
-    emu.reg_write(Register::RSP, 0x100400);
+    emu.reg_write(Register::RIP, 0x1000).unwrap();
+    emu.reg_write(Register::RSP, 0x100400).unwrap();
 
     // Set up test data with large values
     // xmm0: [0x7FFF, 0x7FFF], [0x8000, 0x8000], [0x4000, 0x4000], [1, 1]
@@ -116,7 +116,7 @@ fn test_pmaddwd_overflow() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 3)
         .unwrap();
 
-    let result = emu.xmm_read(Register::XMM0);
+    let result = emu.xmm_read(Register::XMM0).unwrap();
 
     // Expected results (with wrapping arithmetic):
     // Pair 0: 32767*2 + 32767*2 = 65534 + 65534 = 131068 (0x1FFFC)
@@ -147,8 +147,8 @@ fn test_pmaddwd_memory() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000);
-    emu.reg_write(Register::RSP, 0x100400);
+    emu.reg_write(Register::RIP, 0x1000).unwrap();
+    emu.reg_write(Register::RSP, 0x100400).unwrap();
 
     // Set up simple test data
     // xmm0: [1, 2], [3, 4], [5, 6], [7, 8]
@@ -170,7 +170,7 @@ fn test_pmaddwd_memory() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 2)
         .unwrap();
 
-    let result = emu.xmm_read(Register::XMM0);
+    let result = emu.xmm_read(Register::XMM0).unwrap();
 
     // Expected results:
     // Pair 0: 1*1 + 2*1 = 1 + 2 = 3
@@ -201,8 +201,8 @@ fn test_pmaddwd_negative() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000);
-    emu.reg_write(Register::RSP, 0x100400);
+    emu.reg_write(Register::RIP, 0x1000).unwrap();
+    emu.reg_write(Register::RSP, 0x100400).unwrap();
 
     // Set up test data with negative values
     // xmm0: [-1, -1], [10, -10], [-5, 5], [0, 0]
@@ -236,7 +236,7 @@ fn test_pmaddwd_negative() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 3)
         .unwrap();
 
-    let result = emu.xmm_read(Register::XMM0);
+    let result = emu.xmm_read(Register::XMM0).unwrap();
 
     // Expected results:
     // Pair 0: (-1)*(-2) + (-1)*2 = 2 - 2 = 0

@@ -19,13 +19,13 @@ fn test_bzhi_32bit_basic() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RBX) as u32, 0xFF);
+    assert_eq!(engine.cpu.read_reg(Register::RBX).unwrap() as u32, 0xFF);
     assert!(
         !engine.cpu.rflags.contains(remu64::Flags::CF),
         "CF should be cleared"
@@ -56,13 +56,13 @@ fn test_bzhi_32bit_zero_index() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RBX) as u32, 0);
+    assert_eq!(engine.cpu.read_reg(Register::RBX).unwrap() as u32, 0);
     assert!(
         !engine.cpu.rflags.contains(remu64::Flags::CF),
         "CF should be cleared"
@@ -93,13 +93,16 @@ fn test_bzhi_32bit_full_width() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RBX) as u32, 0x12345678);
+    assert_eq!(
+        engine.cpu.read_reg(Register::RBX).unwrap() as u32,
+        0x12345678
+    );
     assert!(
         !engine.cpu.rflags.contains(remu64::Flags::CF),
         "CF should be cleared"
@@ -130,13 +133,13 @@ fn test_bzhi_32bit_16_bits() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RBX) as u32, 0x5678);
+    assert_eq!(engine.cpu.read_reg(Register::RBX).unwrap() as u32, 0x5678);
     assert!(
         !engine.cpu.rflags.contains(remu64::Flags::CF),
         "CF should be cleared"
@@ -167,13 +170,16 @@ fn test_bzhi_32bit_negative_result() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RBX) as u32, 0x87654321);
+    assert_eq!(
+        engine.cpu.read_reg(Register::RBX).unwrap() as u32,
+        0x87654321
+    );
     assert!(
         !engine.cpu.rflags.contains(remu64::Flags::CF),
         "CF should be cleared"
@@ -205,13 +211,13 @@ fn test_bzhi_64bit_basic() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RBX), 0xFFFFFFFF);
+    assert_eq!(engine.cpu.read_reg(Register::RBX).unwrap(), 0xFFFFFFFF);
     assert!(
         !engine.cpu.rflags.contains(remu64::Flags::CF),
         "CF should be cleared"
@@ -243,13 +249,13 @@ fn test_bzhi_64bit_48_bits() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RBX), 0x56789ABCDEF0);
+    assert_eq!(engine.cpu.read_reg(Register::RBX).unwrap(), 0x56789ABCDEF0);
     assert!(
         !engine.cpu.rflags.contains(remu64::Flags::CF),
         "CF should be cleared"
@@ -281,13 +287,16 @@ fn test_bzhi_64bit_full_width() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RBX), 0xFEDCBA9876543210);
+    assert_eq!(
+        engine.cpu.read_reg(Register::RBX).unwrap(),
+        0xFEDCBA9876543210
+    );
     assert!(
         !engine.cpu.rflags.contains(remu64::Flags::CF),
         "CF should be cleared"
@@ -319,13 +328,13 @@ fn test_bzhi_64bit_zero_result() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RBX), 0);
+    assert_eq!(engine.cpu.read_reg(Register::RBX).unwrap(), 0);
     assert!(
         !engine.cpu.rflags.contains(remu64::Flags::CF),
         "CF should be cleared"
@@ -356,13 +365,13 @@ fn test_bzhi_index_only_low_byte() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RBX) as u32, 0xFF);
+    assert_eq!(engine.cpu.read_reg(Register::RBX).unwrap() as u32, 0xFF);
     assert!(
         !engine.cpu.rflags.contains(remu64::Flags::CF),
         "CF should be cleared"

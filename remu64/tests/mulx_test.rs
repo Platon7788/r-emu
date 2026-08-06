@@ -20,7 +20,7 @@ fn test_mulx_32bit_basic() {
     // Note: Due to iced-x86's quirk with MULX, EDX acts as both source and destination for low bits
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     // Save initial flags to verify they aren't modified
     let initial_flags = engine.cpu.rflags;
@@ -30,12 +30,12 @@ fn test_mulx_32bit_basic() {
         .unwrap();
 
     assert_eq!(
-        engine.cpu.read_reg(Register::RBX) as u32,
+        engine.cpu.read_reg(Register::RBX).unwrap() as u32,
         0,
         "High bits should be 0"
     );
     assert_eq!(
-        engine.cpu.read_reg(Register::RDX) as u32,
+        engine.cpu.read_reg(Register::RDX).unwrap() as u32,
         0xF,
         "Low bits should be 0xF in EDX (iced-x86 quirk)"
     );
@@ -60,7 +60,7 @@ fn test_mulx_32bit_large() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     let initial_flags = engine.cpu.rflags;
 
@@ -69,12 +69,12 @@ fn test_mulx_32bit_large() {
         .unwrap();
 
     assert_eq!(
-        engine.cpu.read_reg(Register::RBX) as u32,
+        engine.cpu.read_reg(Register::RBX).unwrap() as u32,
         0x02000000,
         "High bits incorrect"
     );
     assert_eq!(
-        engine.cpu.read_reg(Register::RDX) as u32,
+        engine.cpu.read_reg(Register::RDX).unwrap() as u32,
         0,
         "Low bits should be 0 in EDX"
     );
@@ -99,7 +99,7 @@ fn test_mulx_32bit_max() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     let initial_flags = engine.cpu.rflags;
 
@@ -108,12 +108,12 @@ fn test_mulx_32bit_max() {
         .unwrap();
 
     assert_eq!(
-        engine.cpu.read_reg(Register::RBX) as u32,
+        engine.cpu.read_reg(Register::RBX).unwrap() as u32,
         0xFFFFFFFE,
         "High bits incorrect"
     );
     assert_eq!(
-        engine.cpu.read_reg(Register::RDX) as u32,
+        engine.cpu.read_reg(Register::RDX).unwrap() as u32,
         0x00000001,
         "Low bits incorrect in EDX"
     );
@@ -137,7 +137,7 @@ fn test_mulx_64bit_basic() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     let initial_flags = engine.cpu.rflags;
 
@@ -146,12 +146,12 @@ fn test_mulx_64bit_basic() {
         .unwrap();
 
     assert_eq!(
-        engine.cpu.read_reg(Register::RBX),
+        engine.cpu.read_reg(Register::RBX).unwrap(),
         0,
         "High bits should be 0"
     );
     assert_eq!(
-        engine.cpu.read_reg(Register::RDX),
+        engine.cpu.read_reg(Register::RDX).unwrap(),
         0xF,
         "Low bits should be 0xF in RDX"
     );
@@ -178,7 +178,7 @@ fn test_mulx_64bit_large() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     let initial_flags = engine.cpu.rflags;
 
@@ -187,12 +187,12 @@ fn test_mulx_64bit_large() {
         .unwrap();
 
     assert_eq!(
-        engine.cpu.read_reg(Register::RBX),
+        engine.cpu.read_reg(Register::RBX).unwrap(),
         0x0200000000000000,
         "High bits incorrect"
     );
     assert_eq!(
-        engine.cpu.read_reg(Register::RDX),
+        engine.cpu.read_reg(Register::RDX).unwrap(),
         0,
         "Low bits should be 0 in RDX"
     );
@@ -219,7 +219,7 @@ fn test_mulx_64bit_max() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     let initial_flags = engine.cpu.rflags;
 
@@ -228,12 +228,12 @@ fn test_mulx_64bit_max() {
         .unwrap();
 
     assert_eq!(
-        engine.cpu.read_reg(Register::RBX),
+        engine.cpu.read_reg(Register::RBX).unwrap(),
         0xFFFFFFFFFFFFFFFE,
         "High bits incorrect"
     );
     assert_eq!(
-        engine.cpu.read_reg(Register::RDX),
+        engine.cpu.read_reg(Register::RDX).unwrap(),
         0x0000000000000001,
         "Low bits incorrect in RDX"
     );
@@ -258,7 +258,7 @@ fn test_mulx_64bit_mixed() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     let initial_flags = engine.cpu.rflags;
 
@@ -268,12 +268,12 @@ fn test_mulx_64bit_mixed() {
 
     // 0x123456789ABCDEF0 * 0x10 = 0x123456789ABCDEF00
     assert_eq!(
-        engine.cpu.read_reg(Register::RBX),
+        engine.cpu.read_reg(Register::RBX).unwrap(),
         0x1,
         "High bits incorrect"
     );
     assert_eq!(
-        engine.cpu.read_reg(Register::RDX),
+        engine.cpu.read_reg(Register::RDX).unwrap(),
         0x23456789ABCDEF00,
         "Low bits incorrect in RDX"
     );
@@ -297,19 +297,19 @@ fn test_mulx_preserves_flags_cf_set() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
     assert_eq!(
-        engine.cpu.read_reg(Register::RBX) as u32,
+        engine.cpu.read_reg(Register::RBX).unwrap() as u32,
         0,
         "High bits should be 0"
     );
     assert_eq!(
-        engine.cpu.read_reg(Register::RDX) as u32,
+        engine.cpu.read_reg(Register::RDX).unwrap() as u32,
         6,
         "Low bits should be 6 in EDX"
     );
@@ -332,19 +332,19 @@ fn test_mulx_preserves_flags_zf_sf_set() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.cpu.write_reg(Register::RIP, 0x1000);
+    engine.cpu.write_reg(Register::RIP, 0x1000).unwrap();
 
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
     assert_eq!(
-        engine.cpu.read_reg(Register::RBX) as u32,
+        engine.cpu.read_reg(Register::RBX).unwrap() as u32,
         0,
         "High bits should be 0"
     );
     assert_eq!(
-        engine.cpu.read_reg(Register::RDX) as u32,
+        engine.cpu.read_reg(Register::RDX).unwrap() as u32,
         20,
         "Low bits should be 20 in EDX"
     );

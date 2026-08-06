@@ -14,21 +14,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_cdq(&mut self, _inst: &Instruction) -> Result<()> {
         // CDQ: Sign-extend EAX into EDX:EAX (32-bit version)
         // If EAX high bit is set, EDX = 0xFFFFFFFF, else EDX = 0
-        let eax = self.engine.cpu.read_reg(Register::RAX) as u32;
+        let eax = self.engine.cpu.read_reg(Register::RAX)? as u32;
         let edx = if (eax & 0x80000000) != 0 {
             0xFFFFFFFFu32
         } else {
             0
         };
-        self.engine.cpu.write_reg(Register::RDX, edx as u64);
+        self.engine.cpu.write_reg(Register::RDX, edx as u64)?;
         Ok(())
     }
 
     pub(crate) fn execute_cdqe(&mut self, _inst: &Instruction) -> Result<()> {
         // CDQE: Sign-extend EAX to RAX (convert dword to qword)
-        let eax = self.engine.cpu.read_reg(Register::RAX) as u32;
+        let eax = self.engine.cpu.read_reg(Register::RAX)? as u32;
         let rax = eax as i32 as i64 as u64; // Sign extend 32-bit to 64-bit
-        self.engine.cpu.write_reg(Register::RAX, rax);
+        self.engine.cpu.write_reg(Register::RAX, rax)?;
         Ok(())
     }
 
@@ -37,10 +37,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // of RAX; result replaces the low word, upper bits of RAX are
         // preserved (this is the historical 16-bit-mode behaviour; on
         // real x86-64 CBW never affects bits 16-63).
-        let rax = self.engine.cpu.read_reg(Register::RAX);
+        let rax = self.engine.cpu.read_reg(Register::RAX)?;
         let al = rax as u8;
         let ax = (al as i8 as i16 as u16) as u64;
-        self.engine.cpu.write_reg(Register::RAX, (rax & !0xFFFF) | ax);
+        self.engine
+            .cpu
+            .write_reg(Register::RAX, (rax & !0xFFFF) | ax)?;
         Ok(())
     }
 
@@ -48,9 +50,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // CWDE: Sign-extend AX to EAX (word -> dword). Writes to EAX,
         // which on x86-64 zero-extends into the upper 32 bits of RAX
         // per the standard x86-64 rule.
-        let ax = self.engine.cpu.read_reg(Register::RAX) as u16;
+        let ax = self.engine.cpu.read_reg(Register::RAX)? as u16;
         let eax = ax as i16 as i32 as u32 as u64;
-        self.engine.cpu.write_reg(Register::RAX, eax);
+        self.engine.cpu.write_reg(Register::RAX, eax)?;
         Ok(())
     }
 
@@ -58,10 +60,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // CWD: Sign-extend AX into DX:AX (word -> DX:AX). Sets DX to
         // 0xFFFF if AX's sign bit is 1, else DX = 0. Upper bits of
         // RDX are preserved (real 16-bit-mode behaviour).
-        let ax = self.engine.cpu.read_reg(Register::RAX) as u16;
+        let ax = self.engine.cpu.read_reg(Register::RAX)? as u16;
         let dx: u16 = if (ax & 0x8000) != 0 { 0xFFFF } else { 0 };
-        let rdx = self.engine.cpu.read_reg(Register::RDX);
-        self.engine.cpu.write_reg(Register::RDX, (rdx & !0xFFFF) | dx as u64);
+        let rdx = self.engine.cpu.read_reg(Register::RDX)?;
+        self.engine
+            .cpu
+            .write_reg(Register::RDX, (rdx & !0xFFFF) | dx as u64)?;
         Ok(())
     }
 
@@ -327,7 +331,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let acc_value = self.engine.cpu.read_reg(acc_reg);
+        let acc_value = self.engine.cpu.read_reg(acc_reg)?;
 
         // Mask values based on operand size
         let mask = match size {
@@ -348,7 +352,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else {
             // Values are not equal: set ZF=0, load destination into accumulator
             self.engine.cpu.rflags.remove(Flags::ZF);
-            self.engine.cpu.write_reg(acc_reg, dest_value & mask);
+            self.engine.cpu.write_reg(acc_reg, dest_value & mask)?;
         }
 
         // Update other flags based on comparison (like CMP instruction)
@@ -387,11 +391,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // AL = [DS:BX + AL] (16-bit mode)
 
         // Get AL value as index
-        let al = self.engine.cpu.read_reg(Register::AL) as u8;
+        let al = self.engine.cpu.read_reg(Register::AL)? as u8;
 
         // In 64-bit mode, use RBX as base
         // TODO: Handle 32-bit and 16-bit modes when needed
-        let base_addr = self.engine.cpu.read_reg(Register::RBX);
+        let base_addr = self.engine.cpu.read_reg(Register::RBX)?;
 
         // Calculate effective address: base + zero-extended AL
         let effective_addr = base_addr.wrapping_add(al as u64);
@@ -400,11 +404,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let value = self.read_memory_sized(effective_addr, 1)? as u8;
 
         // Get current RAX value and preserve upper bits
-        let rax = self.engine.cpu.read_reg(Register::RAX);
+        let rax = self.engine.cpu.read_reg(Register::RAX)?;
         let new_rax = (rax & 0xFFFFFFFFFFFFFF00) | (value as u64);
 
         // Store result, preserving upper bits of RAX
-        self.engine.cpu.write_reg(Register::RAX, new_rax);
+        self.engine.cpu.write_reg(Register::RAX, new_rax)?;
 
         // XLAT doesn't affect flags
         Ok(())
@@ -451,7 +455,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let (high, low) = match size {
             4 => {
                 // 32-bit mode: EDX * src -> 64-bit result
-                let edx_value = (self.engine.cpu.read_reg(Register::RDX) & 0xFFFFFFFF) as u32;
+                let edx_value = (self.engine.cpu.read_reg(Register::RDX)? & 0xFFFFFFFF) as u32;
                 let src32 = (src & 0xFFFFFFFF) as u32;
                 let result = edx_value as u64 * src32 as u64;
                 let high = result >> 32;
@@ -460,7 +464,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
             8 => {
                 // 64-bit mode: RDX * src -> 128-bit result
-                let rdx_value = self.engine.cpu.read_reg(Register::RDX);
+                let rdx_value = self.engine.cpu.read_reg(Register::RDX)?;
                 // Perform 128-bit multiplication
                 let result = (rdx_value as u128) * (src as u128);
                 let high = (result >> 64) as u64;
@@ -469,7 +473,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
             _ => {
                 return Err(EmulatorError::InvalidInstruction(
-                    self.engine.cpu.read_reg(Register::RIP),
+                    self.engine.cpu.read_reg(Register::RIP)?,
                 ));
             }
         };
@@ -497,7 +501,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_cqo(&mut self, _inst: &Instruction) -> Result<()> {
         // CQO: Convert Quadword to Octoword
         // Sign-extend RAX to RDX:RAX
-        let rax_value = self.engine.cpu.read_reg(Register::RAX);
+        let rax_value = self.engine.cpu.read_reg(Register::RAX)?;
 
         // Sign extend RAX to RDX
         let sign_extended = if rax_value & 0x8000000000000000 != 0 {
@@ -506,7 +510,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             0x0000000000000000 // Positive, fill RDX with 0s
         };
 
-        self.engine.cpu.write_reg(Register::RDX, sign_extended);
+        self.engine.cpu.write_reg(Register::RDX, sign_extended)?;
 
         Ok(())
     }
@@ -540,7 +544,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let reg = inst.op0_register();
         let reg_enum = self.convert_register(reg)?;
-        let value = self.engine.cpu.read_reg(reg_enum);
+        let value = self.engine.cpu.read_reg(reg_enum)?;
 
         let swapped = match reg.size() {
             4 => {
@@ -557,7 +561,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             _ => return Err(EmulatorError::InvalidOperand),
         };
 
-        self.engine.cpu.write_reg(reg_enum, swapped);
+        self.engine.cpu.write_reg(reg_enum, swapped)?;
         Ok(())
     }
 
@@ -586,21 +590,20 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Bit 1 is reserved and always reads back as 1; bits 3 and 5 read 0.
         let flags = self.engine.cpu.rflags.bits() as u8;
         let ah = (flags & LOW_FLAG_MASK) | RESERVED_FLAG_BIT;
-        let rax = self.engine.cpu.read_reg(Register::RAX);
+        let rax = self.engine.cpu.read_reg(Register::RAX)?;
         self.engine
             .cpu
-            .write_reg(Register::RAX, (rax & !0xFF00) | ((ah as u64) << 8));
+            .write_reg(Register::RAX, (rax & !0xFF00) | ((ah as u64) << 8))?;
         Ok(())
     }
 
     pub(crate) fn execute_sahf(&mut self, _inst: &Instruction) -> Result<()> {
         // SAHF: SF, ZF, AF, PF and CF <- AH. Everything above the low byte —
         // OF in particular — is left untouched.
-        let ah = ((self.engine.cpu.read_reg(Register::RAX) >> 8) & 0xFF) as u8;
+        let ah = ((self.engine.cpu.read_reg(Register::RAX)? >> 8) & 0xFF) as u8;
         let restored = (ah & LOW_FLAG_MASK) as u64;
         let preserved = self.engine.cpu.rflags.bits() & !(LOW_FLAG_MASK as u64);
-        self.engine.cpu.rflags =
-            Flags::from_bits_truncate(preserved | restored) | Flags::RESERVED1;
+        self.engine.cpu.rflags = Flags::from_bits_truncate(preserved | restored) | Flags::RESERVED1;
         Ok(())
     }
 
@@ -628,12 +631,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if is_256bit {
             // 256-bit YMM operation - compare 8 floats
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_ymm(src1_reg);
+            let src1_data = self.engine.cpu.read_ymm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_ymm(src2_reg)
+                    self.engine.cpu.read_ymm(src2_reg)?
                 }
                 OpKind::Memory => self.read_ymm_memory(inst, 2)?,
                 _ => {
@@ -669,16 +672,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_ymm(dst_reg, result);
+            self.engine.cpu.write_ymm(dst_reg, result)?;
         } else {
             // 128-bit XMM operation - compare 4 floats
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_xmm(src1_reg);
+            let src1_data = self.engine.cpu.read_xmm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_xmm(src2_reg)
+                    self.engine.cpu.read_xmm(src2_reg)?
                 }
                 OpKind::Memory => {
                     let addr = self.calculate_memory_address(inst, 2)?;
@@ -705,7 +708,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_xmm(dst_reg, result);
+            self.engine.cpu.write_xmm(dst_reg, result)?;
         }
 
         Ok(())
@@ -729,12 +732,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if is_256bit {
             // 256-bit YMM operation - compare 4 doubles
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_ymm(src1_reg);
+            let src1_data = self.engine.cpu.read_ymm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_ymm(src2_reg)
+                    self.engine.cpu.read_ymm(src2_reg)?
                 }
                 OpKind::Memory => self.read_ymm_memory(inst, 2)?,
                 _ => {
@@ -770,16 +773,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_ymm(dst_reg, result);
+            self.engine.cpu.write_ymm(dst_reg, result)?;
         } else {
             // 128-bit XMM operation - compare 2 doubles
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.read_xmm(src1_reg);
+            let src1_data = self.engine.cpu.read_xmm(src1_reg)?;
 
             let src2_data = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_xmm(src2_reg)
+                    self.engine.cpu.read_xmm(src2_reg)?
                 }
                 OpKind::Memory => {
                     let addr = self.calculate_memory_address(inst, 2)?;
@@ -806,7 +809,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_xmm(dst_reg, result);
+            self.engine.cpu.write_xmm(dst_reg, result)?;
         }
 
         Ok(())
@@ -829,12 +832,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if inst.op_register(0).is_ymm() {
             // YMM version (256-bit)
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1 = self.engine.cpu.read_ymm(src1_reg);
+            let src1 = self.engine.cpu.read_ymm(src1_reg)?;
 
             let src2 = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_ymm(src2_reg)
+                    self.engine.cpu.read_ymm(src2_reg)?
                 }
                 OpKind::Memory => self.read_ymm_memory(inst, 2)?,
                 _ => {
@@ -890,16 +893,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_ymm(dst_reg, result);
+            self.engine.cpu.write_ymm(dst_reg, result)?;
         } else {
             // XMM version (128-bit)
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1 = self.engine.cpu.read_xmm(src1_reg);
+            let src1 = self.engine.cpu.read_xmm(src1_reg)?;
 
             let src2 = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_xmm(src2_reg)
+                    self.engine.cpu.read_xmm(src2_reg)?
                 }
                 OpKind::Memory => {
                     let addr = self.calculate_memory_address(inst, 2)?;
@@ -950,7 +953,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
             let result = u128::from_le_bytes(result_bytes);
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_xmm(dst_reg, result);
+            self.engine.cpu.write_xmm(dst_reg, result)?;
         }
 
         Ok(())
@@ -973,12 +976,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if inst.op_register(0).is_ymm() {
             // YMM version (256-bit) - contains 4 doubles
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1 = self.engine.cpu.read_ymm(src1_reg);
+            let src1 = self.engine.cpu.read_ymm(src1_reg)?;
 
             let src2 = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_ymm(src2_reg)
+                    self.engine.cpu.read_ymm(src2_reg)?
                 }
                 OpKind::Memory => self.read_ymm_memory(inst, 2)?,
                 _ => {
@@ -1060,16 +1063,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_ymm(dst_reg, result);
+            self.engine.cpu.write_ymm(dst_reg, result)?;
         } else {
             // XMM version (128-bit) - contains 2 doubles
             let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1 = self.engine.cpu.read_xmm(src1_reg);
+            let src1 = self.engine.cpu.read_xmm(src1_reg)?;
 
             let src2 = match inst.op_kind(2) {
                 OpKind::Register => {
                     let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.read_xmm(src2_reg)
+                    self.engine.cpu.read_xmm(src2_reg)?
                 }
                 OpKind::Memory => {
                     let addr = self.calculate_memory_address(inst, 2)?;
@@ -1145,7 +1148,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
             let result = u128::from_le_bytes(result_bytes);
             let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.write_xmm(dst_reg, result);
+            self.engine.cpu.write_xmm(dst_reg, result)?;
         }
 
         Ok(())
@@ -1215,8 +1218,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
 
         // Read the 128-bit comparand from RDX:RAX (RDX = high, RAX = low)
-        let rax = self.engine.cpu.read_reg(Register::RAX);
-        let rdx = self.engine.cpu.read_reg(Register::RDX);
+        let rax = self.engine.cpu.read_reg(Register::RAX)?;
+        let rdx = self.engine.cpu.read_reg(Register::RDX)?;
         let comparand = ((rdx as u128) << 64) | (rax as u128);
 
         // Read the 128-bit value from memory
@@ -1226,8 +1229,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // Values are equal: set ZF=1, store RCX:RBX to memory
             self.engine.cpu.rflags.insert(Flags::ZF);
 
-            let rbx = self.engine.cpu.read_reg(Register::RBX);
-            let rcx = self.engine.cpu.read_reg(Register::RCX);
+            let rbx = self.engine.cpu.read_reg(Register::RBX)?;
+            let rcx = self.engine.cpu.read_reg(Register::RCX)?;
             let new_value = ((rcx as u128) << 64) | (rbx as u128);
 
             self.write_memory_128(addr, new_value)?;
@@ -1238,8 +1241,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let low_64 = (memory_value & 0xFFFFFFFFFFFFFFFF) as u64;
             let high_64 = (memory_value >> 64) as u64;
 
-            self.engine.cpu.write_reg(Register::RAX, low_64);
-            self.engine.cpu.write_reg(Register::RDX, high_64);
+            self.engine.cpu.write_reg(Register::RAX, low_64)?;
+            self.engine.cpu.write_reg(Register::RDX, high_64)?;
         }
 
         // CMPXCHG16B only affects the ZF flag, no other flags are modified

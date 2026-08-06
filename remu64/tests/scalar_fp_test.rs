@@ -29,7 +29,7 @@ fn test_addsd() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     match engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0) {
@@ -87,7 +87,7 @@ fn test_subsd() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     match engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0) {
@@ -135,7 +135,7 @@ fn test_mulsd() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     match engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0) {
@@ -183,7 +183,7 @@ fn test_divsd() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     match engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0) {
@@ -235,7 +235,7 @@ fn test_addss() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     match engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0) {
@@ -276,10 +276,12 @@ fn test_movss_memory_to_xmm() {
     ];
 
     // Set XMM0 with some initial value to test zeroing behavior
-    engine.xmm_write(Register::XMM0, 0xFFFFFFFFFFFFFFFF_AAAAAAAAAAAAAAAA);
+    engine
+        .xmm_write(Register::XMM0, 0xFFFFFFFFFFFFFFFF_AAAAAAAAAAAAAAAA)
+        .unwrap();
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instruction
     match engine.emu_start(0x1000, 0x1008, 0, 0) {
@@ -288,7 +290,7 @@ fn test_movss_memory_to_xmm() {
     }
 
     // Check result directly from XMM register
-    let result = engine.xmm_read(Register::XMM0);
+    let result = engine.xmm_read(Register::XMM0).unwrap();
 
     // Expected: lower 32 bits should contain 3.14159, upper 96 bits should be zero
     let result_float = f32::from_bits((result & 0xFFFFFFFF) as u32);
@@ -324,14 +326,14 @@ fn test_movss_xmm_to_xmm() {
     let float_bits = 10.0f32.to_bits() as u128;
     let xmm0_value =
         float_bits | (0x1122334455667788u64 as u128) << 32 | (0x99AABBCCDDEEFFu64 as u128) << 96;
-    engine.xmm_write(Register::XMM0, xmm0_value);
+    engine.xmm_write(Register::XMM0, xmm0_value).unwrap();
 
     // Set up XMM1 with different values to test upper bit preservation
     let xmm1_value = 0xAAAABBBBCCCCDDDD_EEEEFFFF12345678_u128;
-    engine.xmm_write(Register::XMM1, xmm1_value);
+    engine.xmm_write(Register::XMM1, xmm1_value).unwrap();
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instruction
     match engine.emu_start(0x1000, 0x1004, 0, 0) {
@@ -340,7 +342,7 @@ fn test_movss_xmm_to_xmm() {
     }
 
     // Check result
-    let result = engine.xmm_read(Register::XMM1);
+    let result = engine.xmm_read(Register::XMM1).unwrap();
 
     // Expected: lower 32 bits should be 10.0 from XMM0
     let result_float = f32::from_bits((result & 0xFFFFFFFF) as u32);
@@ -369,20 +371,24 @@ fn test_movss_simple() {
 
     // Set XMM1 with a known value (10.0f32 in lower 32 bits)
     let float_bits = 10.0f32.to_bits() as u128;
-    engine.xmm_write(
-        Register::XMM1,
-        (0xDEADBEEF_CAFEBABE_12345678u128 << 32) | float_bits,
-    );
+    engine
+        .xmm_write(
+            Register::XMM1,
+            (0xDEADBEEF_CAFEBABE_12345678u128 << 32) | float_bits,
+        )
+        .unwrap();
 
     // Set XMM0 with different value to check preservation
-    engine.xmm_write(Register::XMM0, 0xAAAAAAAA_BBBBBBBB_CCCCCCCC_DDDDDDDD);
+    engine
+        .xmm_write(Register::XMM0, 0xAAAAAAAA_BBBBBBBB_CCCCCCCC_DDDDDDDD)
+        .unwrap();
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     match engine.emu_start(0x1000, 0x1004, 0, 0) {
         Ok(_) => {
-            let result = engine.xmm_read(Register::XMM0);
+            let result = engine.xmm_read(Register::XMM0).unwrap();
             let lower_32 = (result & 0xFFFFFFFF) as u32;
             let float_result = f32::from_bits(lower_32);
 

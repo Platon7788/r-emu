@@ -28,7 +28,7 @@ fn test_pcmpeqb() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     assert!(engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0).is_ok());
@@ -98,7 +98,7 @@ fn test_pcmpeqw() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     assert!(engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0).is_ok());
@@ -152,7 +152,7 @@ fn test_pcmpeqd() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     assert!(engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0).is_ok());
@@ -203,7 +203,7 @@ fn test_pcmpgtb() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     assert!(engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0).is_ok());
@@ -274,7 +274,7 @@ fn test_pcmpgtw() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     assert!(engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0).is_ok());
@@ -329,7 +329,7 @@ fn test_pcmpgtd() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RIP, 0x1000);
+    engine.reg_write(Register::RIP, 0x1000).unwrap();
 
     // Execute instructions
     assert!(engine.emu_start(0x1000, 0x1000 + 0x1C, 0, 0).is_ok());

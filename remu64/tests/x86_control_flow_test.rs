@@ -10,7 +10,7 @@ fn test_x86_call_rel32_pushes_return_address_and_jumps() {
         .map(0x7000, 0x1000, Permission::READ | Permission::WRITE)
         .unwrap();
 
-    engine.reg_write(Register::ESP, 0x7800);
+    engine.reg_write(Register::ESP, 0x7800).unwrap();
 
     // 0x1000: call 0x100A         (E8 rel32, next_ip = 0x1005, rel32 = 5)
     // 0x1005: nop * 5             (skipped over by the call)
@@ -27,10 +27,10 @@ fn test_x86_call_rel32_pushes_return_address_and_jumps() {
         .unwrap();
 
     // call must have jumped straight to 0x100A (over the nops) and executed the mov there
-    assert_eq!(engine.reg_read(Register::EAX), 0x1234);
+    assert_eq!(engine.reg_read(Register::EAX).unwrap(), 0x1234);
 
     // ESP must be decremented by 4 (32-bit push), not 8
-    assert_eq!(engine.reg_read(Register::ESP), 0x7800 - 4);
+    assert_eq!(engine.reg_read(Register::ESP).unwrap(), 0x7800 - 4);
 
     // the pushed return address must be the 32-bit next_ip (0x1005), not a 64-bit value
     let mut buf = [0u8; 4];
@@ -48,7 +48,7 @@ fn test_x86_ret_pops_return_address_and_adjusts_esp() {
         .map(0x7000, 0x1000, Permission::READ | Permission::WRITE)
         .unwrap();
 
-    engine.reg_write(Register::ESP, 0x7800);
+    engine.reg_write(Register::ESP, 0x7800).unwrap();
 
     // Simulate a return address already pushed on the stack
     engine
@@ -63,8 +63,8 @@ fn test_x86_ret_pops_return_address_and_adjusts_esp() {
     engine.emu_start(0x1000, 0xDEAD1234, 0, 0).unwrap();
 
     // ESP must be incremented by 4 (32-bit pop), not 8
-    assert_eq!(engine.reg_read(Register::ESP), 0x7800 + 4);
+    assert_eq!(engine.reg_read(Register::ESP).unwrap(), 0x7800 + 4);
 
     // RIP (the emulator's sole IP register) must land on the popped 32-bit address
-    assert_eq!(engine.reg_read(Register::RIP), 0xDEAD1234);
+    assert_eq!(engine.reg_read(Register::RIP).unwrap(), 0xDEAD1234);
 }

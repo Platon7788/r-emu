@@ -1,8 +1,8 @@
+use super::{mask_to_width, stack_operand_size};
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
 use crate::{HookManager, Register};
-use super::{mask_to_width, stack_operand_size};
 use iced_x86::{Instruction, OpKind};
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
@@ -19,9 +19,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let stack_size = stack_operand_size(inst)?;
         let sp_width = self.engine.stack_width();
 
-        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
+        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP)?, sp_width);
         let new_sp = mask_to_width(sp.wrapping_sub(stack_size as u64), sp_width);
-        self.engine.cpu.write_reg(Register::RSP, new_sp);
+        self.engine.cpu.write_reg(Register::RSP, new_sp)?;
 
         self.write_memory_sized(new_sp, value, stack_size)?;
         Ok(())
@@ -34,7 +34,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let slot = stack_operand_size(inst)? / 8;
         let sp_width = self.engine.stack_width();
 
-        let original_sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
+        let original_sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP)?, sp_width);
         let mut sp = original_sp;
 
         for reg in [
@@ -51,13 +51,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let value = if reg == Register::RSP {
                 original_sp
             } else {
-                self.engine.cpu.read_reg(reg)
+                self.engine.cpu.read_reg(reg)?
             };
             sp = mask_to_width(sp.wrapping_sub(slot as u64), sp_width);
             self.write_memory_sized(sp, value, slot)?;
         }
 
-        self.engine.cpu.write_reg(Register::RSP, sp);
+        self.engine.cpu.write_reg(Register::RSP, sp)?;
         Ok(())
     }
 
@@ -66,7 +66,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let slot = stack_operand_size(inst)? / 8;
         let sp_width = self.engine.stack_width();
 
-        let mut sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
+        let mut sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP)?, sp_width);
 
         for reg in [
             Register::RDI,
@@ -83,30 +83,29 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // The saved SP slot is read but discarded; SP ends up past the
             // whole block regardless of what was stored there.
             if reg != Register::RSP {
-                self.write_reg_sized(reg, value, slot);
+                self.write_reg_sized(reg, value, slot)?;
             }
         }
 
-        self.engine.cpu.write_reg(Register::RSP, sp);
+        self.engine.cpu.write_reg(Register::RSP, sp)?;
         Ok(())
     }
 
     /// Write `value` into `reg`, narrowed to `slot` bytes so the 16-bit POPA
     /// form leaves the upper half of each register intact.
-    fn write_reg_sized(&mut self, reg: Register, value: u64, slot: usize) {
+    fn write_reg_sized(&mut self, reg: Register, value: u64, slot: usize) -> Result<()> {
         if slot >= 8 {
-            self.engine.cpu.write_reg(reg, value);
-            return;
+            return self.engine.cpu.write_reg(reg, value);
         }
         let mask = (1u64 << (slot * 8)) - 1;
-        let current = self.engine.cpu.read_reg(reg);
+        let current = self.engine.cpu.read_reg(reg)?;
         // A 32-bit write zero-extends, matching how the engine models EAX/RAX.
         let merged = if slot == 4 {
             value & mask
         } else {
             (current & !mask) | (value & mask)
         };
-        self.engine.cpu.write_reg(reg, merged);
+        self.engine.cpu.write_reg(reg, merged)
     }
 
     pub(crate) fn execute_lea(&mut self, inst: &Instruction) -> Result<()> {
@@ -120,14 +119,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let stack_size = stack_operand_size(inst)?;
         let sp_width = self.engine.stack_width();
 
-        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
+        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP)?, sp_width);
         let value = self.read_memory_sized(sp, stack_size)?;
 
         // SP moves before the destination is written, so `pop [esp+8]`
         // addresses off the post-increment ESP and `pop esp` keeps the popped
         // value rather than the incremented one.
         let new_sp = mask_to_width(sp.wrapping_add(stack_size as u64), sp_width);
-        self.engine.cpu.write_reg(Register::RSP, new_sp);
+        self.engine.cpu.write_reg(Register::RSP, new_sp)?;
 
         self.write_operand(inst, 0, value)?;
         Ok(())
@@ -196,13 +195,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // ymm, [mem] - load from memory to YMM register
                 let src_data = self.read_ymm_memory(inst, 1)?;
                 let dst_reg = self.convert_register(inst.op_register(0))?;
-                self.engine.cpu.write_ymm(dst_reg, src_data);
+                self.engine.cpu.write_ymm(dst_reg, src_data)?;
                 Ok(())
             }
             (OpKind::Memory, OpKind::Register) => {
                 // [mem], ymm - store from YMM register to memory
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                let src_data = self.engine.cpu.read_ymm(src_reg);
+                let src_data = self.engine.cpu.read_ymm(src_reg)?;
                 self.write_ymm_memory(inst, 0, src_data)?;
                 Ok(())
             }
@@ -210,8 +209,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // ymm, ymm - move YMM register to YMM register
                 let src_reg = self.convert_register(inst.op_register(1))?;
                 let dst_reg = self.convert_register(inst.op_register(0))?;
-                let src_data = self.engine.cpu.read_ymm(src_reg);
-                self.engine.cpu.write_ymm(dst_reg, src_data);
+                let src_data = self.engine.cpu.read_ymm(src_reg)?;
+                self.engine.cpu.write_ymm(dst_reg, src_data)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -230,13 +229,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // ymm, [mem] - load from memory to YMM register
                 let src_data = self.read_ymm_memory(inst, 1)?;
                 let dst_reg = self.convert_register(inst.op_register(0))?;
-                self.engine.cpu.write_ymm(dst_reg, src_data);
+                self.engine.cpu.write_ymm(dst_reg, src_data)?;
                 Ok(())
             }
             (OpKind::Memory, OpKind::Register) => {
                 // [mem], ymm - store from YMM register to memory
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                let src_data = self.engine.cpu.read_ymm(src_reg);
+                let src_data = self.engine.cpu.read_ymm(src_reg)?;
                 self.write_ymm_memory(inst, 0, src_data)?;
                 Ok(())
             }
@@ -244,8 +243,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // ymm, ymm - move YMM register to YMM register
                 let src_reg = self.convert_register(inst.op_register(1))?;
                 let dst_reg = self.convert_register(inst.op_register(0))?;
-                let src_data = self.engine.cpu.read_ymm(src_reg);
-                self.engine.cpu.write_ymm(dst_reg, src_data);
+                let src_data = self.engine.cpu.read_ymm(src_reg)?;
+                self.engine.cpu.write_ymm(dst_reg, src_data)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -264,14 +263,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let addr = self.calculate_memory_address(inst, 1)?;
                 let src_data = self.read_memory_128(addr)?;
                 let dst_reg = self.convert_register(inst.op_register(0))?;
-                self.engine.cpu.write_xmm(dst_reg, src_data);
+                self.engine.cpu.write_xmm(dst_reg, src_data)?;
                 Ok(())
             }
             (OpKind::Memory, OpKind::Register) => {
                 // [mem], xmm - store from XMM register to memory
                 let addr = self.calculate_memory_address(inst, 0)?;
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                let src_data = self.engine.cpu.read_xmm(src_reg);
+                let src_data = self.engine.cpu.read_xmm(src_reg)?;
                 self.write_memory_128(addr, src_data)?;
                 Ok(())
             }
@@ -279,8 +278,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // xmm, xmm - move XMM register to XMM register
                 let src_reg = self.convert_register(inst.op_register(1))?;
                 let dst_reg = self.convert_register(inst.op_register(0))?;
-                let src_data = self.engine.cpu.read_xmm(src_reg);
-                self.engine.cpu.write_xmm(dst_reg, src_data);
+                let src_data = self.engine.cpu.read_xmm(src_reg)?;
+                self.engine.cpu.write_xmm(dst_reg, src_data)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -299,14 +298,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let addr = self.calculate_memory_address(inst, 1)?;
                 let src_data = self.read_memory_128(addr)?;
                 let dst_reg = self.convert_register(inst.op_register(0))?;
-                self.engine.cpu.write_xmm(dst_reg, src_data);
+                self.engine.cpu.write_xmm(dst_reg, src_data)?;
                 Ok(())
             }
             (OpKind::Memory, OpKind::Register) => {
                 // [mem], xmm - store from XMM register to memory
                 let addr = self.calculate_memory_address(inst, 0)?;
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                let src_data = self.engine.cpu.read_xmm(src_reg);
+                let src_data = self.engine.cpu.read_xmm(src_reg)?;
                 self.write_memory_128(addr, src_data)?;
                 Ok(())
             }
@@ -314,8 +313,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // xmm, xmm - move XMM register to XMM register
                 let src_reg = self.convert_register(inst.op_register(1))?;
                 let dst_reg = self.convert_register(inst.op_register(0))?;
-                let src_data = self.engine.cpu.read_xmm(src_reg);
-                self.engine.cpu.write_xmm(dst_reg, src_data);
+                let src_data = self.engine.cpu.read_xmm(src_reg)?;
+                self.engine.cpu.write_xmm(dst_reg, src_data)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -335,14 +334,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let addr = self.calculate_memory_address(inst, 1)?;
                 let src_data = self.read_memory_128(addr)?;
                 let dst_reg = self.convert_register(inst.op_register(0))?;
-                self.engine.cpu.write_xmm(dst_reg, src_data);
+                self.engine.cpu.write_xmm(dst_reg, src_data)?;
                 Ok(())
             }
             (OpKind::Memory, OpKind::Register) => {
                 // [mem], xmm - store from XMM register to memory
                 let addr = self.calculate_memory_address(inst, 0)?;
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                let src_data = self.engine.cpu.read_xmm(src_reg);
+                let src_data = self.engine.cpu.read_xmm(src_reg)?;
                 self.write_memory_128(addr, src_data)?;
                 Ok(())
             }
@@ -350,8 +349,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // xmm, xmm - move XMM register to XMM register
                 let src_reg = self.convert_register(inst.op_register(1))?;
                 let dst_reg = self.convert_register(inst.op_register(0))?;
-                let src_data = self.engine.cpu.read_xmm(src_reg);
-                self.engine.cpu.write_xmm(dst_reg, src_data);
+                let src_data = self.engine.cpu.read_xmm(src_reg)?;
+                self.engine.cpu.write_xmm(dst_reg, src_data)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -390,9 +389,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                         | Register::XMM15
                 ) {
                     // Moving from general-purpose register to XMM
-                    let src_value = self.engine.cpu.read_reg(src_reg) as u32; // Take lower 32 bits
+                    let src_value = self.engine.cpu.read_reg(src_reg)? as u32; // Take lower 32 bits
                     // Zero out the XMM register and set the lower 32 bits
-                    self.engine.cpu.write_xmm(dst_reg, src_value as u128);
+                    self.engine.cpu.write_xmm(dst_reg, src_value as u128)?;
                 } else if matches!(
                     src_reg,
                     Register::XMM0
@@ -413,8 +412,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                         | Register::XMM15
                 ) {
                     // Moving from XMM register to general-purpose register
-                    let src_value = self.engine.cpu.read_xmm(src_reg) as u32; // Take lower 32 bits
-                    self.engine.cpu.write_reg(dst_reg, src_value as u64);
+                    let src_value = self.engine.cpu.read_xmm(src_reg)? as u32; // Take lower 32 bits
+                    self.engine.cpu.write_reg(dst_reg, src_value as u64)?;
                 } else {
                     return Err(EmulatorError::UnsupportedInstruction(
                         "MOVD requires one XMM and one general-purpose register".to_string(),
@@ -427,14 +426,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let dst_reg = self.convert_register(inst.op_register(0))?;
                 let addr = self.calculate_memory_address(inst, 1)?;
                 let src_value = self.read_memory_sized(addr, 4)? as u32;
-                self.engine.cpu.write_xmm(dst_reg, src_value as u128);
+                self.engine.cpu.write_xmm(dst_reg, src_value as u128)?;
                 Ok(())
             }
             (OpKind::Memory, OpKind::Register) => {
                 // [mem], xmm - store lower 32 bits of XMM register to memory
                 let src_reg = self.convert_register(inst.op_register(1))?;
                 let addr = self.calculate_memory_address(inst, 0)?;
-                let src_value = self.engine.cpu.read_xmm(src_reg) as u32;
+                let src_value = self.engine.cpu.read_xmm(src_reg)? as u32;
                 self.write_memory_sized(addr, src_value as u64, 4)?;
                 Ok(())
             }
@@ -456,17 +455,17 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // Handle all combinations of XMM and general-purpose registers
                 if dst_reg.is_xmm() && src_reg.is_xmm() {
                     // XMM to XMM move - copy lower 64 bits
-                    let src_value = self.engine.cpu.read_xmm(src_reg) as u64;
-                    self.engine.cpu.write_xmm(dst_reg, src_value as u128);
+                    let src_value = self.engine.cpu.read_xmm(src_reg)? as u64;
+                    self.engine.cpu.write_xmm(dst_reg, src_value as u128)?;
                 } else if dst_reg.is_xmm() {
                     // Moving from general-purpose register to XMM
-                    let src_value = self.engine.cpu.read_reg(src_reg); // Take full 64 bits
+                    let src_value = self.engine.cpu.read_reg(src_reg)?; // Take full 64 bits
                     // Zero out the XMM register and set the lower 64 bits
-                    self.engine.cpu.write_xmm(dst_reg, src_value as u128);
+                    self.engine.cpu.write_xmm(dst_reg, src_value as u128)?;
                 } else if src_reg.is_xmm() {
                     // Moving from XMM register to general-purpose register
-                    let src_value = self.engine.cpu.read_xmm(src_reg) as u64; // Take lower 64 bits
-                    self.engine.cpu.write_reg(dst_reg, src_value);
+                    let src_value = self.engine.cpu.read_xmm(src_reg)? as u64; // Take lower 64 bits
+                    self.engine.cpu.write_reg(dst_reg, src_value)?;
                 } else {
                     return Err(EmulatorError::UnsupportedInstruction(
                         "MOVQ requires at least one XMM register".to_string(),
@@ -480,14 +479,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let addr = self.calculate_memory_address(inst, 1)?;
                 let src_value = self.read_memory_sized(addr, 8)?;
                 // Zero upper 64 bits and set lower 64 bits
-                self.engine.cpu.write_xmm(dst_reg, src_value as u128);
+                self.engine.cpu.write_xmm(dst_reg, src_value as u128)?;
                 Ok(())
             }
             (OpKind::Memory, OpKind::Register) => {
                 // [mem], xmm - store lower 64 bits of XMM register to memory
                 let src_reg = self.convert_register(inst.op_register(1))?;
                 let addr = self.calculate_memory_address(inst, 0)?;
-                let src_value = self.engine.cpu.read_xmm(src_reg) as u64;
+                let src_value = self.engine.cpu.read_xmm(src_reg)? as u64;
                 self.write_memory_sized(addr, src_value, 8)?;
                 Ok(())
             }
@@ -506,21 +505,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             (OpKind::Register, OpKind::Register) => {
                 let dst_reg = self.convert_register(inst.op_register(0))?;
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                let src_value = self.engine.cpu.read_xmm(src_reg);
-                self.engine.cpu.write_xmm(dst_reg, src_value);
+                let src_value = self.engine.cpu.read_xmm(src_reg)?;
+                self.engine.cpu.write_xmm(dst_reg, src_value)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory) => {
                 let dst_reg = self.convert_register(inst.op_register(0))?;
                 let addr = self.calculate_memory_address(inst, 1)?;
                 let src_value = self.read_memory_128(addr)?;
-                self.engine.cpu.write_xmm(dst_reg, src_value);
+                self.engine.cpu.write_xmm(dst_reg, src_value)?;
                 Ok(())
             }
             (OpKind::Memory, OpKind::Register) => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
                 let addr = self.calculate_memory_address(inst, 0)?;
-                let src_value = self.engine.cpu.read_xmm(src_reg);
+                let src_value = self.engine.cpu.read_xmm(src_reg)?;
                 self.write_memory_128(addr, src_value)?;
                 Ok(())
             }
@@ -566,14 +565,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
 
         // Read the source YMM register (ymm2)
-        let src1_data = self.engine.cpu.read_ymm(src1_reg);
+        let src1_data = self.engine.cpu.read_ymm(src1_reg)?;
 
         // Read the 128-bit value to insert (xmm3/m128)
         let src2_data = match inst.op_kind(2) {
             OpKind::Register => {
                 let src2_reg = self.convert_register(inst.op_register(2))?;
                 if src2_reg.is_xmm() {
-                    self.engine.cpu.read_xmm(src2_reg)
+                    self.engine.cpu.read_xmm(src2_reg)?
                 } else {
                     return Err(EmulatorError::UnsupportedInstruction(
                         "VINSERTF128 source operand must be XMM register or memory".to_string(),
@@ -606,7 +605,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
 
         // Write result to destination YMM register
-        self.engine.cpu.write_ymm(dst_reg, result);
+        self.engine.cpu.write_ymm(dst_reg, result)?;
 
         Ok(())
     }
@@ -634,8 +633,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     ));
                 }
 
-                let dst_value = self.engine.cpu.read_xmm(dst_reg);
-                let src_value = self.engine.cpu.read_xmm(src_reg);
+                let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+                let src_value = self.engine.cpu.read_xmm(src_reg)?;
 
                 // Take lower 64 bits from destination (unchanged)
                 let lower_64 = dst_value & 0xFFFFFFFFFFFFFFFF;
@@ -645,7 +644,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let result = lower_64 | upper_64;
 
-                self.engine.cpu.write_xmm(dst_reg, result);
+                self.engine.cpu.write_xmm(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(
@@ -672,11 +671,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 if is_256bit {
                     let src_data = self.read_ymm_memory(inst, 1)?;
-                    self.engine.cpu.write_ymm(dst_reg, src_data);
+                    self.engine.cpu.write_ymm(dst_reg, src_data)?;
                 } else {
                     let addr = self.calculate_memory_address(inst, 1)?;
                     let src_data = self.read_memory_128(addr)?;
-                    self.engine.cpu.write_xmm(dst_reg, src_data);
+                    self.engine.cpu.write_xmm(dst_reg, src_data)?;
                 }
                 Ok(())
             }
@@ -685,11 +684,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let src_reg = self.convert_register(inst.op_register(1))?;
 
                 if is_256bit {
-                    let src_data = self.engine.cpu.read_ymm(src_reg);
+                    let src_data = self.engine.cpu.read_ymm(src_reg)?;
                     self.write_ymm_memory(inst, 0, src_data)?;
                 } else {
                     let addr = self.calculate_memory_address(inst, 0)?;
-                    let src_data = self.engine.cpu.read_xmm(src_reg);
+                    let src_data = self.engine.cpu.read_xmm(src_reg)?;
                     self.write_memory_128(addr, src_data)?;
                 }
                 Ok(())
@@ -700,11 +699,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let dst_reg = self.convert_register(inst.op_register(0))?;
 
                 if is_256bit {
-                    let src_data = self.engine.cpu.read_ymm(src_reg);
-                    self.engine.cpu.write_ymm(dst_reg, src_data);
+                    let src_data = self.engine.cpu.read_ymm(src_reg)?;
+                    self.engine.cpu.write_ymm(dst_reg, src_data)?;
                 } else {
-                    let src_data = self.engine.cpu.read_xmm(src_reg);
-                    self.engine.cpu.write_xmm(dst_reg, src_data);
+                    let src_data = self.engine.cpu.read_xmm(src_reg)?;
+                    self.engine.cpu.write_xmm(dst_reg, src_data)?;
                 }
                 Ok(())
             }
@@ -734,11 +733,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 if is_256bit {
                     let src_data = self.read_ymm_memory(inst, 1)?;
-                    self.engine.cpu.write_ymm(dst_reg, src_data);
+                    self.engine.cpu.write_ymm(dst_reg, src_data)?;
                 } else {
                     let addr = self.calculate_memory_address(inst, 1)?;
                     let src_data = self.read_memory_128(addr)?;
-                    self.engine.cpu.write_xmm(dst_reg, src_data);
+                    self.engine.cpu.write_xmm(dst_reg, src_data)?;
                 }
                 Ok(())
             }
@@ -747,11 +746,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let src_reg = self.convert_register(inst.op_register(1))?;
 
                 if is_256bit {
-                    let src_data = self.engine.cpu.read_ymm(src_reg);
+                    let src_data = self.engine.cpu.read_ymm(src_reg)?;
                     self.write_ymm_memory(inst, 0, src_data)?;
                 } else {
                     let addr = self.calculate_memory_address(inst, 0)?;
-                    let src_data = self.engine.cpu.read_xmm(src_reg);
+                    let src_data = self.engine.cpu.read_xmm(src_reg)?;
                     self.write_memory_128(addr, src_data)?;
                 }
                 Ok(())
@@ -762,11 +761,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let dst_reg = self.convert_register(inst.op_register(0))?;
 
                 if is_256bit {
-                    let src_data = self.engine.cpu.read_ymm(src_reg);
-                    self.engine.cpu.write_ymm(dst_reg, src_data);
+                    let src_data = self.engine.cpu.read_ymm(src_reg)?;
+                    self.engine.cpu.write_ymm(dst_reg, src_data)?;
                 } else {
-                    let src_data = self.engine.cpu.read_xmm(src_reg);
-                    self.engine.cpu.write_xmm(dst_reg, src_data);
+                    let src_data = self.engine.cpu.read_xmm(src_reg)?;
+                    self.engine.cpu.write_xmm(dst_reg, src_data)?;
                 }
                 Ok(())
             }
@@ -808,9 +807,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Only the low bits that fit in the target width.
         let rflags_value = self.engine.cpu.rflags.bits() & ((1u64 << (width as u64 * 8)) - 1);
 
-        let rsp = self.engine.cpu.read_reg(Register::RSP);
+        let rsp = self.engine.cpu.read_reg(Register::RSP)?;
         let new_rsp = rsp.wrapping_sub(width as u64);
-        self.engine.cpu.write_reg(Register::RSP, new_rsp);
+        self.engine.cpu.write_reg(Register::RSP, new_rsp)?;
 
         self.write_memory_sized(new_rsp, rflags_value, width)?;
 
@@ -840,11 +839,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let rsp = self.engine.cpu.read_reg(Register::RSP);
+        let rsp = self.engine.cpu.read_reg(Register::RSP)?;
         let rflags_value = self.read_memory_sized(rsp, width)?;
 
         let new_rsp = rsp.wrapping_add(width as u64);
-        self.engine.cpu.write_reg(Register::RSP, new_rsp);
+        self.engine.cpu.write_reg(Register::RSP, new_rsp)?;
 
         // Restore into RFLAGS — narrower widths only affect the low
         // bits; upper bits stay whatever the CPU had before (matches
@@ -879,7 +878,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let src_value = self.read_memory_sized(addr, 4)? as u32; // Read 32-bit float
 
                 // Zero entire XMM register and set lower 32 bits
-                self.engine.cpu.write_xmm(dst_reg, src_value as u128);
+                self.engine.cpu.write_xmm(dst_reg, src_value as u128)?;
                 Ok(())
             }
             (OpKind::Memory, OpKind::Register) => {
@@ -892,7 +891,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 }
 
                 let addr = self.calculate_memory_address(inst, 0)?;
-                let src_value = self.engine.cpu.read_xmm(src_reg) as u32; // Get lower 32 bits
+                let src_value = self.engine.cpu.read_xmm(src_reg)? as u32; // Get lower 32 bits
                 self.write_memory_sized(addr, src_value as u64, 4)?;
                 Ok(())
             }
@@ -907,12 +906,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     ));
                 }
 
-                let dst_value = self.engine.cpu.read_xmm(dst_reg);
-                let src_value = self.engine.cpu.read_xmm(src_reg);
+                let dst_value = self.engine.cpu.read_xmm(dst_reg)?;
+                let src_value = self.engine.cpu.read_xmm(src_reg)?;
 
                 // Preserve upper 96 bits of destination, replace lower 32 bits with source
                 let result = (dst_value & !0xFFFFFFFF_u128) | (src_value & 0xFFFFFFFF);
-                self.engine.cpu.write_xmm(dst_reg, result);
+                self.engine.cpu.write_xmm(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(

@@ -13,7 +13,7 @@ fn test_lzcnt_basic() {
     // Test 1: LZCNT with non-zero 32-bit value (0x00008000 = 16384)
     // Binary: 0000 0000 0000 0000 1000 0000 0000 0000
     // Should have 16 leading zeros
-    engine.reg_write(Register::RAX, 0x00008000);
+    engine.reg_write(Register::RAX, 0x00008000).unwrap();
 
     let code = vec![
         0xF3, 0x0F, 0xBD, 0xC8, // lzcnt ecx, eax
@@ -25,7 +25,7 @@ fn test_lzcnt_basic() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RCX) & 0xFFFFFFFF, 16);
+    assert_eq!(engine.reg_read(Register::RCX).unwrap() & 0xFFFFFFFF, 16);
     assert!(!engine.cpu.rflags.contains(remu64::Flags::CF));
     assert!(!engine.cpu.rflags.contains(remu64::Flags::ZF));
 }
@@ -39,7 +39,7 @@ fn test_lzcnt_zero() {
 
     // Test LZCNT with zero (32-bit)
     // Should return 32 (operand size in bits) and set CF
-    engine.reg_write(Register::RAX, 0);
+    engine.reg_write(Register::RAX, 0).unwrap();
 
     let code = vec![
         0xF3, 0x0F, 0xBD, 0xC8, // lzcnt ecx, eax
@@ -51,7 +51,7 @@ fn test_lzcnt_zero() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RCX) & 0xFFFFFFFF, 32);
+    assert_eq!(engine.reg_read(Register::RCX).unwrap() & 0xFFFFFFFF, 32);
     assert!(engine.cpu.rflags.contains(remu64::Flags::CF));
     // ZF reflects the *result*, not the source (Intel SDM: ZF <- (DEST = 0)).
     // A zero source produces a count equal to the operand width, so ZF is
@@ -68,7 +68,7 @@ fn test_lzcnt_64bit() {
 
     // Test LZCNT with 64-bit value
     // 0x0000000100000000 has 31 leading zeros
-    engine.reg_write(Register::RAX, 0x0000000100000000);
+    engine.reg_write(Register::RAX, 0x0000000100000000).unwrap();
 
     let code = vec![
         0xF3, 0x48, 0x0F, 0xBD, 0xC8, // lzcnt rcx, rax
@@ -80,7 +80,7 @@ fn test_lzcnt_64bit() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RCX), 31);
+    assert_eq!(engine.reg_read(Register::RCX).unwrap(), 31);
     assert!(!engine.cpu.rflags.contains(remu64::Flags::CF));
     assert!(!engine.cpu.rflags.contains(remu64::Flags::ZF));
 }
@@ -94,7 +94,7 @@ fn test_lzcnt_16bit() {
 
     // Test LZCNT with 16-bit value
     // 0x0100 = 256 has 7 leading zeros in 16-bit
-    engine.reg_write(Register::RAX, 0x0100);
+    engine.reg_write(Register::RAX, 0x0100).unwrap();
 
     let code = vec![
         0x66, 0xF3, 0x0F, 0xBD, 0xC8, // lzcnt cx, ax (16-bit)
@@ -106,7 +106,7 @@ fn test_lzcnt_16bit() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RCX) & 0xFFFF, 7);
+    assert_eq!(engine.reg_read(Register::RCX).unwrap() & 0xFFFF, 7);
     assert!(!engine.cpu.rflags.contains(remu64::Flags::CF));
     assert!(!engine.cpu.rflags.contains(remu64::Flags::ZF));
 }
@@ -124,7 +124,7 @@ fn test_tzcnt_basic() {
     // Test 1: TZCNT with value 0x00008000 (bit 15 set)
     // Binary: 0000 0000 0000 0000 1000 0000 0000 0000
     // Should have 15 trailing zeros
-    engine.reg_write(Register::RAX, 0x00008000);
+    engine.reg_write(Register::RAX, 0x00008000).unwrap();
 
     let code = vec![
         0xF3, 0x0F, 0xBC, 0xC8, // tzcnt ecx, eax
@@ -136,7 +136,7 @@ fn test_tzcnt_basic() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RCX) & 0xFFFFFFFF, 15);
+    assert_eq!(engine.reg_read(Register::RCX).unwrap() & 0xFFFFFFFF, 15);
     assert!(!engine.cpu.rflags.contains(remu64::Flags::CF));
     assert!(!engine.cpu.rflags.contains(remu64::Flags::ZF));
 }
@@ -150,7 +150,7 @@ fn test_tzcnt_zero() {
 
     // Test TZCNT with zero (32-bit)
     // Should return 32 (operand size in bits) and set CF
-    engine.reg_write(Register::RAX, 0);
+    engine.reg_write(Register::RAX, 0).unwrap();
 
     let code = vec![
         0xF3, 0x0F, 0xBC, 0xC8, // tzcnt ecx, eax
@@ -162,7 +162,7 @@ fn test_tzcnt_zero() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RCX) & 0xFFFFFFFF, 32);
+    assert_eq!(engine.reg_read(Register::RCX).unwrap() & 0xFFFFFFFF, 32);
     assert!(engine.cpu.rflags.contains(remu64::Flags::CF));
     // ZF reflects the *result*, not the source (Intel SDM: ZF <- (DEST = 0)).
     // A zero source produces a count equal to the operand width, so ZF is
@@ -179,7 +179,7 @@ fn test_tzcnt_64bit() {
 
     // Test TZCNT with 64-bit value
     // 0x0000100000000000 has 44 trailing zeros
-    engine.reg_write(Register::RAX, 0x0000100000000000);
+    engine.reg_write(Register::RAX, 0x0000100000000000).unwrap();
 
     let code = vec![
         0xF3, 0x48, 0x0F, 0xBC, 0xC8, // tzcnt rcx, rax
@@ -191,7 +191,7 @@ fn test_tzcnt_64bit() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RCX), 44);
+    assert_eq!(engine.reg_read(Register::RCX).unwrap(), 44);
     assert!(!engine.cpu.rflags.contains(remu64::Flags::CF));
     assert!(!engine.cpu.rflags.contains(remu64::Flags::ZF));
 }
@@ -204,7 +204,7 @@ fn test_tzcnt_no_trailing_zeros() {
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
 
     // Test TZCNT with odd number (no trailing zeros)
-    engine.reg_write(Register::RAX, 0x12345679); // Odd number
+    engine.reg_write(Register::RAX, 0x12345679).unwrap(); // Odd number
 
     let code = vec![
         0xF3, 0x0F, 0xBC, 0xC8, // tzcnt ecx, eax
@@ -216,7 +216,7 @@ fn test_tzcnt_no_trailing_zeros() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RCX) & 0xFFFFFFFF, 0);
+    assert_eq!(engine.reg_read(Register::RCX).unwrap() & 0xFFFFFFFF, 0);
     assert!(!engine.cpu.rflags.contains(remu64::Flags::CF));
     // Count is 0, so ZF is set: ZF reflects the result, not the source
     // (Intel SDM: ZF <- (DEST = 0)).
@@ -231,7 +231,7 @@ fn test_lzcnt_all_ones() {
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
 
     // Test LZCNT with all ones (32-bit)
-    engine.reg_write(Register::RAX, 0xFFFFFFFF);
+    engine.reg_write(Register::RAX, 0xFFFFFFFF).unwrap();
 
     let code = vec![
         0xF3, 0x0F, 0xBD, 0xC8, // lzcnt ecx, eax
@@ -243,7 +243,7 @@ fn test_lzcnt_all_ones() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RCX) & 0xFFFFFFFF, 0);
+    assert_eq!(engine.reg_read(Register::RCX).unwrap() & 0xFFFFFFFF, 0);
     assert!(!engine.cpu.rflags.contains(remu64::Flags::CF));
     // Count is 0, so ZF is set: ZF reflects the result, not the source
     // (Intel SDM: ZF <- (DEST = 0)).
@@ -276,7 +276,7 @@ fn test_tzcnt_memory_operand() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RCX) & 0xFFFFFFFF, 12);
+    assert_eq!(engine.reg_read(Register::RCX).unwrap() & 0xFFFFFFFF, 12);
     assert!(!engine.cpu.rflags.contains(remu64::Flags::CF));
     assert!(!engine.cpu.rflags.contains(remu64::Flags::ZF));
 }
@@ -307,7 +307,7 @@ fn test_lzcnt_memory_operand() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RCX) & 0xFFFFFFFF, 11);
+    assert_eq!(engine.reg_read(Register::RCX).unwrap() & 0xFFFFFFFF, 11);
     assert!(!engine.cpu.rflags.contains(remu64::Flags::CF));
     assert!(!engine.cpu.rflags.contains(remu64::Flags::ZF));
 }

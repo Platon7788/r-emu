@@ -1,3 +1,4 @@
+use crate::error::{EmulatorError, Result};
 use bitflags::bitflags;
 use std::fmt;
 
@@ -277,6 +278,20 @@ impl Register {
     }
 }
 
+/// `reg` is too wide for the accessor that was called; `alternative` names
+/// the one that fits.
+fn wrong_class(reg: Register, alternative: &str) -> EmulatorError {
+    EmulatorError::InvalidRegister(format!(
+        "{:?} does not fit in a u64, use {} instead",
+        reg, alternative
+    ))
+}
+
+/// `reg` belongs to some other register file than the one the accessor serves.
+fn not_in_file(reg: Register, file: &str) -> EmulatorError {
+    EmulatorError::InvalidRegister(format!("{:?} is not in the {} register file", reg, file))
+}
+
 bitflags! {
     #[derive(Debug, Clone, Copy)]
     pub struct Flags: u64 {
@@ -527,9 +542,14 @@ impl CpuState {
         }
     }
 
-    pub fn read_reg(&self, reg: Register) -> u64 {
+    /// Read a register whose value is a 64-bit scalar.
+    ///
+    /// Vector registers are not: they are wider than the return type, so
+    /// asking for one here is reported rather than silently truncated.
+    /// Use [`read_xmm`](Self::read_xmm) or [`read_ymm`](Self::read_ymm).
+    pub fn read_reg(&self, reg: Register) -> Result<u64> {
         use Register::*;
-        match reg {
+        Ok(match reg {
             RAX => self.regs[0],
             RBX => self.regs[3],
             RCX => self.regs[1],
@@ -609,12 +629,12 @@ impl CpuState {
             XMM0 | XMM1 | XMM2 | XMM3 | XMM4 | XMM5 | XMM6 | XMM7 | XMM8 | XMM9 | XMM10 | XMM11
             | XMM12 | XMM13 | XMM14 | XMM15 | XMM16 | XMM17 | XMM18 | XMM19 | XMM20 | XMM21
             | XMM22 | XMM23 | XMM24 | XMM25 | XMM26 | XMM27 | XMM28 | XMM29 | XMM30 | XMM31 => {
-                panic!("Cannot read XMM register as u64, use read_xmm instead")
+                return Err(wrong_class(reg, "read_xmm"));
             }
             YMM0 | YMM1 | YMM2 | YMM3 | YMM4 | YMM5 | YMM6 | YMM7 | YMM8 | YMM9 | YMM10 | YMM11
             | YMM12 | YMM13 | YMM14 | YMM15 | YMM16 | YMM17 | YMM18 | YMM19 | YMM20 | YMM21
             | YMM22 | YMM23 | YMM24 | YMM25 | YMM26 | YMM27 | YMM28 | YMM29 | YMM30 | YMM31 => {
-                panic!("Cannot read YMM register as u64, use read_ymm instead")
+                return Err(wrong_class(reg, "read_ymm"));
             }
             K0 => self.k_regs[0],
             K1 => self.k_regs[1],
@@ -624,12 +644,12 @@ impl CpuState {
             K5 => self.k_regs[5],
             K6 => self.k_regs[6],
             K7 => self.k_regs[7],
-        }
+        })
     }
 
-    pub fn read_xmm(&self, reg: Register) -> u128 {
+    pub fn read_xmm(&self, reg: Register) -> Result<u128> {
         use Register::*;
-        match reg {
+        Ok(match reg {
             XMM0 => self.ymm_regs[0][0],
             XMM1 => self.ymm_regs[1][0],
             XMM2 => self.ymm_regs[2][0],
@@ -662,13 +682,13 @@ impl CpuState {
             XMM29 => self.ymm_regs[29][0],
             XMM30 => self.ymm_regs[30][0],
             XMM31 => self.ymm_regs[31][0],
-            _ => panic!("Not an XMM register"),
-        }
+            _ => return Err(not_in_file(reg, "XMM")),
+        })
     }
 
-    pub fn read_ymm(&self, reg: Register) -> [u128; 2] {
+    pub fn read_ymm(&self, reg: Register) -> Result<[u128; 2]> {
         use Register::*;
-        match reg {
+        Ok(match reg {
             YMM0 => self.ymm_regs[0],
             YMM1 => self.ymm_regs[1],
             YMM2 => self.ymm_regs[2],
@@ -701,11 +721,13 @@ impl CpuState {
             YMM29 => self.ymm_regs[29],
             YMM30 => self.ymm_regs[30],
             YMM31 => self.ymm_regs[31],
-            _ => panic!("Not a YMM register"),
-        }
+            _ => return Err(not_in_file(reg, "YMM")),
+        })
     }
 
-    pub fn write_reg(&mut self, reg: Register, value: u64) {
+    /// Write a register whose value is a 64-bit scalar. See
+    /// [`read_reg`](Self::read_reg) for why vector registers are rejected.
+    pub fn write_reg(&mut self, reg: Register, value: u64) -> Result<()> {
         use Register::*;
         match reg {
             RAX => self.regs[0] = value,
@@ -787,12 +809,12 @@ impl CpuState {
             XMM0 | XMM1 | XMM2 | XMM3 | XMM4 | XMM5 | XMM6 | XMM7 | XMM8 | XMM9 | XMM10 | XMM11
             | XMM12 | XMM13 | XMM14 | XMM15 | XMM16 | XMM17 | XMM18 | XMM19 | XMM20 | XMM21
             | XMM22 | XMM23 | XMM24 | XMM25 | XMM26 | XMM27 | XMM28 | XMM29 | XMM30 | XMM31 => {
-                panic!("Cannot write XMM register with u64, use write_xmm instead")
+                return Err(wrong_class(reg, "write_xmm"));
             }
             YMM0 | YMM1 | YMM2 | YMM3 | YMM4 | YMM5 | YMM6 | YMM7 | YMM8 | YMM9 | YMM10 | YMM11
             | YMM12 | YMM13 | YMM14 | YMM15 | YMM16 | YMM17 | YMM18 | YMM19 | YMM20 | YMM21
             | YMM22 | YMM23 | YMM24 | YMM25 | YMM26 | YMM27 | YMM28 | YMM29 | YMM30 | YMM31 => {
-                panic!("Cannot write YMM register with u64, use write_ymm instead")
+                return Err(wrong_class(reg, "write_ymm"));
             }
             K0 => self.k_regs[0] = value,
             K1 => self.k_regs[1] = value,
@@ -803,9 +825,10 @@ impl CpuState {
             K6 => self.k_regs[6] = value,
             K7 => self.k_regs[7] = value,
         }
+        Ok(())
     }
 
-    pub fn write_xmm(&mut self, reg: Register, value: u128) {
+    pub fn write_xmm(&mut self, reg: Register, value: u128) -> Result<()> {
         use Register::*;
         match reg {
             XMM0 => {
@@ -936,11 +959,12 @@ impl CpuState {
                 self.ymm_regs[31][0] = value;
                 self.ymm_regs[31][1] = 0;
             }
-            _ => panic!("Not an XMM register"),
+            _ => return Err(not_in_file(reg, "XMM")),
         }
+        Ok(())
     }
 
-    pub fn write_ymm(&mut self, reg: Register, value: [u128; 2]) {
+    pub fn write_ymm(&mut self, reg: Register, value: [u128; 2]) -> Result<()> {
         use Register::*;
         match reg {
             YMM0 => self.ymm_regs[0] = value,
@@ -975,8 +999,9 @@ impl CpuState {
             YMM29 => self.ymm_regs[29] = value,
             YMM30 => self.ymm_regs[30] = value,
             YMM31 => self.ymm_regs[31] = value,
-            _ => panic!("Not a YMM register"),
+            _ => return Err(not_in_file(reg, "YMM")),
         }
+        Ok(())
     }
 }
 

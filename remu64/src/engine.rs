@@ -42,28 +42,28 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         }
     }
 
-    pub fn reg_read(&self, reg: Register) -> u64 {
+    pub fn reg_read(&self, reg: Register) -> Result<u64> {
         self.cpu.read_reg(reg)
     }
 
-    pub fn reg_write(&mut self, reg: Register, value: u64) {
+    pub fn reg_write(&mut self, reg: Register, value: u64) -> Result<()> {
         self.cpu.write_reg(reg, value)
     }
 
-    pub fn xmm_read(&self, reg: Register) -> u128 {
+    pub fn xmm_read(&self, reg: Register) -> Result<u128> {
         self.cpu.read_xmm(reg)
     }
 
-    pub fn xmm_write(&mut self, reg: Register, value: u128) {
-        self.cpu.write_xmm(reg, value);
+    pub fn xmm_write(&mut self, reg: Register, value: u128) -> Result<()> {
+        self.cpu.write_xmm(reg, value)
     }
 
-    pub fn ymm_read(&self, reg: Register) -> [u128; 2] {
+    pub fn ymm_read(&self, reg: Register) -> Result<[u128; 2]> {
         self.cpu.read_ymm(reg)
     }
 
-    pub fn ymm_write(&mut self, reg: Register, value: [u128; 2]) {
-        self.cpu.write_ymm(reg, value);
+    pub fn ymm_write(&mut self, reg: Register, value: [u128; 2]) -> Result<()> {
+        self.cpu.write_ymm(reg, value)
     }
 
     pub fn context_save(&self) -> CpuState {
@@ -1058,7 +1058,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
             if inst.memory_base() != IcedRegister::None {
                 let base_reg = self.convert_register(inst.memory_base())?;
-                addr = addr.wrapping_add(self.engine.cpu.read_reg(base_reg));
+                addr = addr.wrapping_add(self.engine.cpu.read_reg(base_reg)?);
             }
 
             if inst.memory_index() != IcedRegister::None {
@@ -1067,7 +1067,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 addr = addr.wrapping_add(
                     self.engine
                         .cpu
-                        .read_reg(index_reg)
+                        .read_reg(index_reg)?
                         .wrapping_mul(scale as u64),
                 );
             }
@@ -1275,11 +1275,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let our_reg = self.convert_register(iced_reg)?;
                 // Handle XMM/YMM registers specially - return low 64 bits
                 if our_reg.is_xmm() {
-                    Ok(self.engine.cpu.read_xmm(our_reg) as u64)
+                    Ok(self.engine.cpu.read_xmm(our_reg)? as u64)
                 } else if our_reg.is_ymm() {
-                    Ok(self.engine.cpu.read_ymm(our_reg)[0] as u64)
+                    Ok(self.engine.cpu.read_ymm(our_reg)?[0] as u64)
                 } else {
-                    Ok(self.engine.cpu.read_reg(our_reg))
+                    Ok(self.engine.cpu.read_reg(our_reg)?)
                 }
             }
             OpKind::Immediate8 => Ok(inst.immediate8() as u64),
@@ -1312,11 +1312,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let our_reg = self.convert_register(iced_reg)?;
                 // Handle XMM/YMM registers specially - write to low 64 bits
                 if our_reg.is_xmm() {
-                    self.engine.cpu.write_xmm(our_reg, value as u128);
+                    self.engine.cpu.write_xmm(our_reg, value as u128)?;
                 } else if our_reg.is_ymm() {
-                    self.engine.cpu.write_ymm(our_reg, [value as u128, 0]);
+                    self.engine.cpu.write_ymm(our_reg, [value as u128, 0])?;
                 } else {
-                    self.engine.cpu.write_reg(our_reg, value);
+                    self.engine.cpu.write_reg(our_reg, value)?;
                 }
                 Ok(())
             }

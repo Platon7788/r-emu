@@ -20,7 +20,7 @@ fn test_blsmsk_basic() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RAX),
+        engine.reg_read(Register::RAX).unwrap(),
         0x03,
         "BLSMSK should create mask up to lowest set bit"
     );
@@ -54,7 +54,7 @@ fn test_blsmsk_zero() {
 
     // When src=0: 0 ^ (0-1) = 0 ^ 0xFFFFFFFFFFFFFFFF = 0xFFFFFFFFFFFFFFFF
     assert_eq!(
-        engine.reg_read(Register::RAX),
+        engine.reg_read(Register::RAX).unwrap(),
         0xFFFFFFFFFFFFFFFF,
         "BLSMSK of zero should be all 1s"
     );
@@ -95,17 +95,17 @@ fn test_blsmsk_powers_of_two() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0x01,
         "BLSMSK of 0x01 should be 0x01"
     );
     assert_eq!(
-        engine.reg_read(Register::RDX),
+        engine.reg_read(Register::RDX).unwrap(),
         0x0F,
         "BLSMSK of 0x08 should be 0x0F"
     );
     assert_eq!(
-        engine.reg_read(Register::RCX),
+        engine.reg_read(Register::RCX).unwrap(),
         0xFF,
         "BLSMSK of 0x80 should be 0xFF"
     );
@@ -135,17 +135,17 @@ fn test_blsmsk_multiple_bits() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0x01,
         "BLSMSK of 0xFF should be 0x01"
     );
     assert_eq!(
-        engine.reg_read(Register::RDX),
+        engine.reg_read(Register::RDX).unwrap(),
         0x07,
         "BLSMSK of 0x1C should be 0x07"
     );
     assert_eq!(
-        engine.reg_read(Register::RCX),
+        engine.reg_read(Register::RCX).unwrap(),
         0x1F,
         "BLSMSK of 0xF0 should be 0x1F"
     );
@@ -164,18 +164,18 @@ fn test_blsmsk_32bit() {
     ];
 
     engine.memory.write(0x1000, &code).unwrap();
-    engine.reg_write(Register::RDX, 0xFFFFFFFFFFFFFFFF); // Pre-fill with all 1s
+    engine.reg_write(Register::RDX, 0xFFFFFFFFFFFFFFFF).unwrap(); // Pre-fill with all 1s
     engine
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::EDX),
+        engine.reg_read(Register::EDX).unwrap(),
         0x1F,
         "32-bit BLSMSK of 0x30 should be 0x1F"
     );
     assert_eq!(
-        engine.reg_read(Register::RDX),
+        engine.reg_read(Register::RDX).unwrap(),
         0x1F,
         "Upper 32 bits should be cleared"
     );
@@ -204,12 +204,12 @@ fn test_blsmsk_large_values() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0xFFFFFFFFFFFFFFFF,
         "BLSMSK of MSB only should create full mask"
     );
     assert_eq!(
-        engine.reg_read(Register::RDX),
+        engine.reg_read(Register::RDX).unwrap(),
         0x1F,
         "BLSMSK of 0xFFFFFFFFFFFFFFF0 should be 0x1F"
     );

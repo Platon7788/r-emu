@@ -20,8 +20,8 @@ fn test_cmpps_equal() {
         | ((3.0_f32.to_bits() as u128) << 64)
         | ((6.0_f32.to_bits() as u128) << 96);
 
-    emu.xmm_write(Register::XMM0, xmm0_val);
-    emu.xmm_write(Register::XMM1, xmm1_val);
+    emu.xmm_write(Register::XMM0, xmm0_val).unwrap();
+    emu.xmm_write(Register::XMM1, xmm1_val).unwrap();
 
     // CMPPS XMM0, XMM1, 0 (equal comparison)
     // 0F C2 C1 00
@@ -32,7 +32,7 @@ fn test_cmpps_equal() {
         .unwrap();
 
     // Check result - should be [0xFFFFFFFF, 0, 0xFFFFFFFF, 0]
-    let result = emu.xmm_read(Register::XMM0);
+    let result = emu.xmm_read(Register::XMM0).unwrap();
     assert_eq!(result & 0xFFFFFFFF, 0xFFFFFFFF); // First element equal
     assert_eq!((result >> 32) & 0xFFFFFFFF, 0); // Second element not equal
     assert_eq!((result >> 64) & 0xFFFFFFFF, 0xFFFFFFFF); // Third element equal
@@ -57,8 +57,8 @@ fn test_cmpps_less_than() {
         | ((3.0_f32.to_bits() as u128) << 64)
         | ((3.0_f32.to_bits() as u128) << 96);
 
-    emu.xmm_write(Register::XMM0, xmm0_val);
-    emu.xmm_write(Register::XMM1, xmm1_val);
+    emu.xmm_write(Register::XMM0, xmm0_val).unwrap();
+    emu.xmm_write(Register::XMM1, xmm1_val).unwrap();
 
     // CMPPS XMM0, XMM1, 1 (less than comparison)
     let code = vec![0x0F, 0xC2, 0xC1, 0x01];
@@ -68,7 +68,7 @@ fn test_cmpps_less_than() {
         .unwrap();
 
     // Check result - should be [0xFFFFFFFF, 0, 0xFFFFFFFF, 0]
-    let result = emu.xmm_read(Register::XMM0);
+    let result = emu.xmm_read(Register::XMM0).unwrap();
     assert_eq!(result & 0xFFFFFFFF, 0xFFFFFFFF); // 1.0 < 2.0
     assert_eq!((result >> 32) & 0xFFFFFFFF, 0); // 6.0 not < 5.0
     assert_eq!((result >> 64) & 0xFFFFFFFF, 0xFFFFFFFF); // 2.0 < 3.0
@@ -90,8 +90,8 @@ fn test_cmpss_equal() {
 
     let xmm1_val: u128 = 3.0_f32.to_bits() as u128;
 
-    emu.xmm_write(Register::XMM0, xmm0_val);
-    emu.xmm_write(Register::XMM1, xmm1_val);
+    emu.xmm_write(Register::XMM0, xmm0_val).unwrap();
+    emu.xmm_write(Register::XMM1, xmm1_val).unwrap();
 
     // CMPSS XMM0, XMM1, 0 (equal comparison)
     // F3 0F C2 C1 00
@@ -102,7 +102,7 @@ fn test_cmpss_equal() {
         .unwrap();
 
     // Check result - only lowest 32 bits should be affected
-    let result = emu.xmm_read(Register::XMM0);
+    let result = emu.xmm_read(Register::XMM0).unwrap();
     assert_eq!(result & 0xFFFFFFFF, 0xFFFFFFFF); // Equal, so all 1s
     // Upper bits should remain unchanged
     assert_eq!((result >> 32) & 0xFFFFFFFF, 99.0_f32.to_bits() as u128);
@@ -121,8 +121,8 @@ fn test_comiss_equal() {
     let xmm0_val: u128 = 5.0_f32.to_bits() as u128;
     let xmm1_val: u128 = 5.0_f32.to_bits() as u128;
 
-    emu.xmm_write(Register::XMM0, xmm0_val);
-    emu.xmm_write(Register::XMM1, xmm1_val);
+    emu.xmm_write(Register::XMM0, xmm0_val).unwrap();
+    emu.xmm_write(Register::XMM1, xmm1_val).unwrap();
 
     // COMISS XMM0, XMM1
     // 0F 2F C1
@@ -150,8 +150,8 @@ fn test_comiss_less_than() {
     let xmm0_val: u128 = 3.0_f32.to_bits() as u128;
     let xmm1_val: u128 = 7.0_f32.to_bits() as u128;
 
-    emu.xmm_write(Register::XMM0, xmm0_val);
-    emu.xmm_write(Register::XMM1, xmm1_val);
+    emu.xmm_write(Register::XMM0, xmm0_val).unwrap();
+    emu.xmm_write(Register::XMM1, xmm1_val).unwrap();
 
     // COMISS XMM0, XMM1
     let code = vec![0x0F, 0x2F, 0xC1];
@@ -178,8 +178,8 @@ fn test_comiss_greater_than() {
     let xmm0_val: u128 = 9.0_f32.to_bits() as u128;
     let xmm1_val: u128 = 2.0_f32.to_bits() as u128;
 
-    emu.xmm_write(Register::XMM0, xmm0_val);
-    emu.xmm_write(Register::XMM1, xmm1_val);
+    emu.xmm_write(Register::XMM0, xmm0_val).unwrap();
+    emu.xmm_write(Register::XMM1, xmm1_val).unwrap();
 
     // COMISS XMM0, XMM1
     let code = vec![0x0F, 0x2F, 0xC1];
@@ -206,8 +206,8 @@ fn test_ucomiss_nan() {
     let xmm0_val: u128 = f32::NAN.to_bits() as u128;
     let xmm1_val: u128 = 5.0_f32.to_bits() as u128;
 
-    emu.xmm_write(Register::XMM0, xmm0_val);
-    emu.xmm_write(Register::XMM1, xmm1_val);
+    emu.xmm_write(Register::XMM0, xmm0_val).unwrap();
+    emu.xmm_write(Register::XMM1, xmm1_val).unwrap();
 
     // UCOMISS XMM0, XMM1
     // 0F 2E C1
@@ -242,8 +242,8 @@ fn test_cmpps_unordered() {
         | ((3.0_f32.to_bits() as u128) << 64)
         | ((4.0_f32.to_bits() as u128) << 96);
 
-    emu.xmm_write(Register::XMM0, xmm0_val);
-    emu.xmm_write(Register::XMM1, xmm1_val);
+    emu.xmm_write(Register::XMM0, xmm0_val).unwrap();
+    emu.xmm_write(Register::XMM1, xmm1_val).unwrap();
 
     // CMPPS XMM0, XMM1, 3 (unordered comparison)
     let code = vec![0x0F, 0xC2, 0xC1, 0x03];
@@ -253,7 +253,7 @@ fn test_cmpps_unordered() {
         .unwrap();
 
     // Check result - NaN comparisons should return true for unordered
-    let result = emu.xmm_read(Register::XMM0);
+    let result = emu.xmm_read(Register::XMM0).unwrap();
     assert_eq!(result & 0xFFFFFFFF, 0xFFFFFFFF); // NaN vs anything is unordered
     assert_eq!((result >> 32) & 0xFFFFFFFF, 0xFFFFFFFF); // anything vs NaN is unordered
     assert_eq!((result >> 64) & 0xFFFFFFFF, 0xFFFFFFFF); // NaN vs anything is unordered

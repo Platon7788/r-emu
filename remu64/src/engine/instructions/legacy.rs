@@ -18,12 +18,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             .set(Flags::PF, al.count_ones().is_multiple_of(2));
     }
 
-    fn read_ax(&self) -> u16 {
-        self.engine.cpu.read_reg(Register::AX) as u16
+    fn read_ax(&self) -> Result<u16> {
+        Ok(self.engine.cpu.read_reg(Register::AX)? as u16)
     }
 
-    fn write_ax(&mut self, value: u16) {
-        self.engine.cpu.write_reg(Register::AX, value as u64);
+    fn write_ax(&mut self, value: u16) -> Result<()> {
+        self.engine.cpu.write_reg(Register::AX, value as u64)
     }
 
     /// ARPL r/m16, r16 — Adjust RPL Field of Segment Selector.
@@ -59,7 +59,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else {
             0x00
         };
-        self.engine.cpu.write_reg(Register::AL, value);
+        self.engine.cpu.write_reg(Register::AL, value)?;
         Ok(())
     }
 
@@ -68,7 +68,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// The adjust is `AX <- AX + 106H` as a single 16-bit add, so a carry out
     /// of `AL + 6` bumps AH on top of the +1. Only AF and CF are defined.
     pub(crate) fn execute_aaa(&mut self) -> Result<()> {
-        let ax = self.read_ax();
+        let ax = self.read_ax()?;
 
         let adjusted = if (ax & 0x0F) > 9 || self.engine.cpu.rflags.contains(Flags::AF) {
             self.engine.cpu.rflags.insert(Flags::AF);
@@ -80,7 +80,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             ax
         };
 
-        self.write_ax(adjusted & 0xFF0F);
+        self.write_ax(adjusted & 0xFF0F)?;
         Ok(())
     }
 
@@ -89,7 +89,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// `AX <- AX - 6` followed by `AH <- AH - 1`, which together are a wrapping
     /// `AX - 106H`. Only AF and CF are defined.
     pub(crate) fn execute_aas(&mut self) -> Result<()> {
-        let ax = self.read_ax();
+        let ax = self.read_ax()?;
 
         let adjusted = if (ax & 0x0F) > 9 || self.engine.cpu.rflags.contains(Flags::AF) {
             self.engine.cpu.rflags.insert(Flags::AF);
@@ -101,13 +101,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             ax
         };
 
-        self.write_ax(adjusted & 0xFF0F);
+        self.write_ax(adjusted & 0xFF0F)?;
         Ok(())
     }
 
     /// DAA — Decimal Adjust AL After Addition.
     pub(crate) fn execute_daa(&mut self) -> Result<()> {
-        let old_al = self.engine.cpu.read_reg(Register::AL) as u8;
+        let old_al = self.engine.cpu.read_reg(Register::AL)? as u8;
         let old_cf = self.engine.cpu.rflags.contains(Flags::CF);
         let mut al = old_al;
 
@@ -127,7 +127,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             self.engine.cpu.rflags.remove(Flags::CF);
         }
 
-        self.engine.cpu.write_reg(Register::AL, al as u64);
+        self.engine.cpu.write_reg(Register::AL, al as u64)?;
         self.set_flags_from_al(al);
         Ok(())
     }
@@ -138,7 +138,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// high-nibble conditional has no ELSE in the Intel pseudocode, so a CF
     /// raised by the low-nibble borrow survives when it does not run.
     pub(crate) fn execute_das(&mut self) -> Result<()> {
-        let old_al = self.engine.cpu.read_reg(Register::AL) as u8;
+        let old_al = self.engine.cpu.read_reg(Register::AL)? as u8;
         let old_cf = self.engine.cpu.rflags.contains(Flags::CF);
         let mut al = old_al;
         self.engine.cpu.rflags.remove(Flags::CF);
@@ -157,7 +157,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             self.engine.cpu.rflags.insert(Flags::CF);
         }
 
-        self.engine.cpu.write_reg(Register::AL, al as u64);
+        self.engine.cpu.write_reg(Register::AL, al as u64)?;
         self.set_flags_from_al(al);
         Ok(())
     }
@@ -169,10 +169,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             return Err(EmulatorError::DivisionByZero);
         }
 
-        let al = self.engine.cpu.read_reg(Register::AL) as u8;
+        let al = self.engine.cpu.read_reg(Register::AL)? as u8;
         let (quotient, remainder) = (al / base, al % base);
 
-        self.write_ax(u16::from(quotient) << 8 | u16::from(remainder));
+        self.write_ax(u16::from(quotient) << 8 | u16::from(remainder))?;
         self.set_flags_from_al(remainder);
         Ok(())
     }
@@ -180,12 +180,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// AAD — ASCII Adjust AX Before Division. `AL <- (AL + AH * imm8) & FFh; AH <- 0`.
     pub(crate) fn execute_aad(&mut self, inst: &Instruction) -> Result<()> {
         let base = self.read_operand(inst, 0)? as u8;
-        let al = self.engine.cpu.read_reg(Register::AL) as u8;
-        let ah = self.engine.cpu.read_reg(Register::AH) as u8;
+        let al = self.engine.cpu.read_reg(Register::AL)? as u8;
+        let ah = self.engine.cpu.read_reg(Register::AH)? as u8;
 
         let result = al.wrapping_add(ah.wrapping_mul(base));
 
-        self.write_ax(u16::from(result));
+        self.write_ax(u16::from(result))?;
         self.set_flags_from_al(result);
         Ok(())
     }
@@ -201,19 +201,19 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dest_low = self.read_memory_sized(addr, 4)?;
         let dest_high = self.read_memory_sized(addr + 4, 4)?;
 
-        let matches = dest_low == self.engine.cpu.read_reg(Register::EAX)
-            && dest_high == self.engine.cpu.read_reg(Register::EDX);
+        let matches = dest_low == self.engine.cpu.read_reg(Register::EAX)?
+            && dest_high == self.engine.cpu.read_reg(Register::EDX)?;
 
         if matches {
             self.engine.cpu.rflags.insert(Flags::ZF);
-            let new_low = self.engine.cpu.read_reg(Register::EBX);
-            let new_high = self.engine.cpu.read_reg(Register::ECX);
+            let new_low = self.engine.cpu.read_reg(Register::EBX)?;
+            let new_high = self.engine.cpu.read_reg(Register::ECX)?;
             self.write_memory_sized(addr, new_low, 4)?;
             self.write_memory_sized(addr + 4, new_high, 4)?;
         } else {
             self.engine.cpu.rflags.remove(Flags::ZF);
-            self.engine.cpu.write_reg(Register::EAX, dest_low);
-            self.engine.cpu.write_reg(Register::EDX, dest_high);
+            self.engine.cpu.write_reg(Register::EAX, dest_low)?;
+            self.engine.cpu.write_reg(Register::EDX, dest_high)?;
         }
         Ok(())
     }

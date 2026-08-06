@@ -14,8 +14,8 @@ fn test_pmovsxbw() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000);
-    emu.reg_write(Register::RSP, 0x100400);
+    emu.reg_write(Register::RIP, 0x1000).unwrap();
+    emu.reg_write(Register::RSP, 0x100400).unwrap();
 
     // Test data: mix of positive and negative bytes
     let test_data = vec![
@@ -34,7 +34,7 @@ fn test_pmovsxbw() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 10)
         .unwrap();
 
-    let result = emu.xmm_read(Register::XMM1);
+    let result = emu.xmm_read(Register::XMM1).unwrap();
 
     // Check each word - sign extended
     assert_eq!((result & 0xFFFF) as i16, 127i16);
@@ -61,8 +61,8 @@ fn test_pmovsxbd() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000);
-    emu.reg_write(Register::RSP, 0x100400);
+    emu.reg_write(Register::RIP, 0x1000).unwrap();
+    emu.reg_write(Register::RSP, 0x100400).unwrap();
 
     // Test data: 4 bytes to extend
     let test_data = vec![
@@ -77,7 +77,7 @@ fn test_pmovsxbd() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 10)
         .unwrap();
 
-    let result = emu.xmm_read(Register::XMM1);
+    let result = emu.xmm_read(Register::XMM1).unwrap();
 
     // Check each doubleword - sign extended
     assert_eq!((result & 0xFFFFFFFF) as i32, 127i32);
@@ -100,8 +100,8 @@ fn test_pmovsxbq() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000);
-    emu.reg_write(Register::RSP, 0x100400);
+    emu.reg_write(Register::RIP, 0x1000).unwrap();
+    emu.reg_write(Register::RSP, 0x100400).unwrap();
 
     // Test data: 2 bytes to extend
     let test_data = vec![
@@ -114,7 +114,7 @@ fn test_pmovsxbq() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 10)
         .unwrap();
 
-    let result = emu.xmm_read(Register::XMM1);
+    let result = emu.xmm_read(Register::XMM1).unwrap();
 
     // Check each quadword - sign extended
     assert_eq!((result & 0xFFFFFFFFFFFFFFFF) as i64, 127i64);
@@ -135,8 +135,8 @@ fn test_pmovsxwd() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000);
-    emu.reg_write(Register::RSP, 0x100400);
+    emu.reg_write(Register::RIP, 0x1000).unwrap();
+    emu.reg_write(Register::RSP, 0x100400).unwrap();
 
     // Test data: 4 words to extend
     let test_data = vec![
@@ -151,7 +151,7 @@ fn test_pmovsxwd() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 10)
         .unwrap();
 
-    let result = emu.xmm_read(Register::XMM1);
+    let result = emu.xmm_read(Register::XMM1).unwrap();
 
     // Check each doubleword - sign extended
     assert_eq!((result & 0xFFFFFFFF) as i32, 32767i32);
@@ -174,8 +174,8 @@ fn test_pmovsxwq() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000);
-    emu.reg_write(Register::RSP, 0x100400);
+    emu.reg_write(Register::RIP, 0x1000).unwrap();
+    emu.reg_write(Register::RSP, 0x100400).unwrap();
 
     // Test data: 2 words to extend
     let test_data = vec![
@@ -188,7 +188,7 @@ fn test_pmovsxwq() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 10)
         .unwrap();
 
-    let result = emu.xmm_read(Register::XMM1);
+    let result = emu.xmm_read(Register::XMM1).unwrap();
 
     // Check each quadword - sign extended
     assert_eq!((result & 0xFFFFFFFFFFFFFFFF) as i64, 32767i64);
@@ -209,8 +209,8 @@ fn test_pmovsxdq() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000);
-    emu.reg_write(Register::RSP, 0x100400);
+    emu.reg_write(Register::RIP, 0x1000).unwrap();
+    emu.reg_write(Register::RSP, 0x100400).unwrap();
 
     // Test data: 2 doublewords to extend
     let test_data = vec![
@@ -223,7 +223,7 @@ fn test_pmovsxdq() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 10)
         .unwrap();
 
-    let result = emu.xmm_read(Register::XMM1);
+    let result = emu.xmm_read(Register::XMM1).unwrap();
 
     // Check each quadword - sign extended
     assert_eq!((result & 0xFFFFFFFFFFFFFFFF) as i64, 2147483647i64);
@@ -244,8 +244,8 @@ fn test_pmovzxbw() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000);
-    emu.reg_write(Register::RSP, 0x100400);
+    emu.reg_write(Register::RIP, 0x1000).unwrap();
+    emu.reg_write(Register::RSP, 0x100400).unwrap();
 
     // Test data: all bytes zero extended
     let test_data = vec![
@@ -264,7 +264,7 @@ fn test_pmovzxbw() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 10)
         .unwrap();
 
-    let result = emu.xmm_read(Register::XMM1);
+    let result = emu.xmm_read(Register::XMM1).unwrap();
 
     // Check each word - zero extended
     assert_eq!((result & 0xFFFF) as u16, 255u16);
@@ -291,8 +291,8 @@ fn test_pmovzxbd() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000);
-    emu.reg_write(Register::RSP, 0x100400);
+    emu.reg_write(Register::RIP, 0x1000).unwrap();
+    emu.reg_write(Register::RSP, 0x100400).unwrap();
 
     // Test data: 4 bytes to extend
     let test_data = vec![
@@ -307,7 +307,7 @@ fn test_pmovzxbd() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 10)
         .unwrap();
 
-    let result = emu.xmm_read(Register::XMM1);
+    let result = emu.xmm_read(Register::XMM1).unwrap();
 
     // Check each doubleword - zero extended
     assert_eq!((result & 0xFFFFFFFF) as u32, 255u32);
@@ -330,8 +330,8 @@ fn test_pmovzxbq() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000);
-    emu.reg_write(Register::RSP, 0x100400);
+    emu.reg_write(Register::RIP, 0x1000).unwrap();
+    emu.reg_write(Register::RSP, 0x100400).unwrap();
 
     // Test data: 2 bytes to extend
     let test_data = vec![
@@ -344,7 +344,7 @@ fn test_pmovzxbq() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 10)
         .unwrap();
 
-    let result = emu.xmm_read(Register::XMM1);
+    let result = emu.xmm_read(Register::XMM1).unwrap();
 
     // Check each quadword - zero extended
     assert_eq!((result & 0xFFFFFFFFFFFFFFFF) as u64, 255u64);
@@ -365,8 +365,8 @@ fn test_pmovzxwd() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000);
-    emu.reg_write(Register::RSP, 0x100400);
+    emu.reg_write(Register::RIP, 0x1000).unwrap();
+    emu.reg_write(Register::RSP, 0x100400).unwrap();
 
     // Test data: 4 words to extend
     let test_data = vec![
@@ -381,7 +381,7 @@ fn test_pmovzxwd() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 10)
         .unwrap();
 
-    let result = emu.xmm_read(Register::XMM1);
+    let result = emu.xmm_read(Register::XMM1).unwrap();
 
     // Check each doubleword - zero extended
     assert_eq!((result & 0xFFFFFFFF) as u32, 65535u32);
@@ -404,8 +404,8 @@ fn test_pmovzxwq() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000);
-    emu.reg_write(Register::RSP, 0x100400);
+    emu.reg_write(Register::RIP, 0x1000).unwrap();
+    emu.reg_write(Register::RSP, 0x100400).unwrap();
 
     // Test data: 2 words to extend
     let test_data = vec![
@@ -418,7 +418,7 @@ fn test_pmovzxwq() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 10)
         .unwrap();
 
-    let result = emu.xmm_read(Register::XMM1);
+    let result = emu.xmm_read(Register::XMM1).unwrap();
 
     // Check each quadword - zero extended
     assert_eq!((result & 0xFFFFFFFFFFFFFFFF) as u64, 65535u64);
@@ -439,8 +439,8 @@ fn test_pmovzxdq() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000);
-    emu.reg_write(Register::RSP, 0x100400);
+    emu.reg_write(Register::RIP, 0x1000).unwrap();
+    emu.reg_write(Register::RSP, 0x100400).unwrap();
 
     // Test data: 2 doublewords to extend
     let test_data = vec![
@@ -453,7 +453,7 @@ fn test_pmovzxdq() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 10)
         .unwrap();
 
-    let result = emu.xmm_read(Register::XMM1);
+    let result = emu.xmm_read(Register::XMM1).unwrap();
 
     // Check each quadword - zero extended
     assert_eq!((result & 0xFFFFFFFFFFFFFFFF) as u64, 4294967295u64);
@@ -473,8 +473,8 @@ fn test_pmovsxbw_memory() {
     emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     emu.memory.map(0x100000, 0x1000, Permission::ALL).unwrap();
     emu.memory.write(0x1000, &code).unwrap();
-    emu.reg_write(Register::RIP, 0x1000);
-    emu.reg_write(Register::RSP, 0x100400);
+    emu.reg_write(Register::RIP, 0x1000).unwrap();
+    emu.reg_write(Register::RSP, 0x100400).unwrap();
 
     // Test data: 8 bytes to sign extend
     let test_data = vec![
@@ -493,7 +493,7 @@ fn test_pmovsxbw_memory() {
     emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 10)
         .unwrap();
 
-    let result = emu.xmm_read(Register::XMM1);
+    let result = emu.xmm_read(Register::XMM1).unwrap();
 
     // Check each word - sign extended
     assert_eq!((result & 0xFFFF) as i16, 127i16);

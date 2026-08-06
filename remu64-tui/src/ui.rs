@@ -361,7 +361,10 @@ fn draw_stack<M: MemoryTrait + Clone, S: Symbolizer, H: Clone>(
         trace_result.get_entry(state.current_trace_index())
     {
         let width = 8;
-        let rsp = current_entry.cpu_state.read_reg(Register::RSP);
+        let rsp = current_entry
+            .cpu_state
+            .read_reg(Register::RSP)
+            .expect("RSP is a general-purpose register");
         let start = rsp.saturating_sub(5 * width);
 
         // Calculate how many stack entries we can display based on available height
@@ -555,8 +558,14 @@ fn draw_cpu_state<M: MemoryTrait + Clone, H: Clone>(
             .map(|entry| &entry.cpu_state);
 
         let create_reg_span = |reg: Register, name: &str, spacing: &str| -> Vec<Span<'static>> {
-            let value = cpu.read_reg(reg);
-            let next_value = next_cpu.map(|next| next.read_reg(reg));
+            // Only ever called with the general-purpose registers in
+            // `reg_pairs` below, which always read back as a u64.
+            let read = |cpu: &remu64::CpuState| {
+                cpu.read_reg(reg)
+                    .expect("the register pane only shows general-purpose registers")
+            };
+            let value = read(cpu);
+            let next_value = next_cpu.map(read);
             let name_style = Style::default().fg(Color::Green);
 
             let mut spans = vec![

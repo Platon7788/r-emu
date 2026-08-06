@@ -24,7 +24,7 @@ fn test_shld_basic() {
     // 0x8000000000000000 << 4 = 0x0000000000000000 (upper bits)
     // 0xAA55AA55AA55AA55 >> (64-4) = 0x0000000000000000A (lower bits to fill)
     // Result: 0x000000000000000A
-    assert_eq!(engine.reg_read(Register::RAX), 0x000000000000000A);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0x000000000000000A);
 }
 
 #[test]
@@ -47,7 +47,7 @@ fn test_shld_32bit() {
     // 0x80000000 << 4 = 0x00000000 (upper 28 bits)
     // 0xAA55AA55 >> (32-4) = 0x0000000A (lower 4 bits to fill)
     // Result: 0x0000000A
-    assert_eq!(engine.reg_read(Register::EAX), 0x0000000A);
+    assert_eq!(engine.reg_read(Register::EAX).unwrap(), 0x0000000A);
 }
 
 #[test]
@@ -71,7 +71,7 @@ fn test_shld_with_register_count() {
     // 0x1234 << 8 = 0x123400
     // 0xabcd >> (64-8) = 0x00 (upper 8 bits of 0xabcd)
     // Result: 0x123400
-    assert_eq!(engine.reg_read(Register::RAX), 0x123400);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0x123400);
 }
 
 #[test]
@@ -96,7 +96,7 @@ fn test_shrd_basic() {
     // 0x0000000000000001 >> 4 = 0x0000000000000000
     // 0xAA55AA55AA55AA55 << (64-4) = 0x5000000000000000 (upper bits to fill)
     // Result: 0x5000000000000000
-    assert_eq!(engine.reg_read(Register::RAX), 0x5000000000000000);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0x5000000000000000);
 }
 
 #[test]
@@ -119,7 +119,7 @@ fn test_shrd_32bit() {
     // 0x00000001 >> 4 = 0x00000000
     // 0xAA55AA55 << (32-4) = 0x50000000 (upper 4 bits to fill)
     // Result: 0x50000000
-    assert_eq!(engine.reg_read(Register::EAX), 0x50000000);
+    assert_eq!(engine.reg_read(Register::EAX).unwrap(), 0x50000000);
 }
 
 #[test]
@@ -143,7 +143,7 @@ fn test_shrd_with_register_count() {
     // 0x1234 >> 8 = 0x12
     // 0xabcd << (64-8) = 0xcd00000000000000
     // Result: 0xcd00000000000012
-    assert_eq!(engine.reg_read(Register::RAX), 0xcd00000000000012);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0xcd00000000000012);
 }
 
 #[test]
@@ -165,7 +165,7 @@ fn test_shld_carry_flag() {
 
     // The MSB (bit 31) of 0x80000000 should be shifted into CF
     assert!(engine.flags_read().contains(remu64::cpu::Flags::CF));
-    assert_eq!(engine.reg_read(Register::EAX), 0x00000000);
+    assert_eq!(engine.reg_read(Register::EAX).unwrap(), 0x00000000);
 }
 
 #[test]
@@ -187,7 +187,7 @@ fn test_shrd_carry_flag() {
 
     // The LSB (bit 0) of 0x00000001 should be shifted into CF
     assert!(engine.flags_read().contains(remu64::cpu::Flags::CF));
-    assert_eq!(engine.reg_read(Register::EAX), 0x00000000);
+    assert_eq!(engine.reg_read(Register::EAX).unwrap(), 0x00000000);
 }
 
 #[test]
@@ -208,7 +208,7 @@ fn test_shld_zero_count() {
         .unwrap();
 
     // With count=0, the destination should not change
-    assert_eq!(engine.reg_read(Register::RAX), 0x1234);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0x1234);
 }
 
 #[test]
@@ -229,5 +229,5 @@ fn test_shrd_zero_count() {
         .unwrap();
 
     // With count=0, the destination should not change
-    assert_eq!(engine.reg_read(Register::RAX), 0x1234);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap(), 0x1234);
 }

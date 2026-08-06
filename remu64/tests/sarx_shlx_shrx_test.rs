@@ -24,7 +24,7 @@ fn test_sarx_basic() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0xFFFFFFFFFFFFFFFE,
         "SARX should sign-extend"
     );
@@ -47,7 +47,7 @@ fn test_sarx_positive() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0x08,
         "SARX on positive should work like SHR"
     );
@@ -75,7 +75,7 @@ fn test_sarx_no_flags() {
         "ZF should remain set"
     );
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0xFFFFFFFFFFFFFFFF,
         "SARX should sign-extend -1"
     );
@@ -98,7 +98,7 @@ fn test_sarx_32bit() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX) & 0xFFFFFFFF,
+        engine.reg_read(Register::RBX).unwrap() & 0xFFFFFFFF,
         0xFFFFFFFF,
         "32-bit SARX should sign-extend MSB"
     );
@@ -121,7 +121,7 @@ fn test_shlx_basic() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0x10,
         "SHLX should shift left"
     );
@@ -145,7 +145,7 @@ fn test_shlx_overflow() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0,
         "SHLX should shift out MSB"
     );
@@ -168,7 +168,7 @@ fn test_shrx_basic() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0x08,
         "SHRX should shift right"
     );
@@ -192,7 +192,7 @@ fn test_shrx_no_sign_extend() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0x4000000000000000,
         "SHRX should not sign-extend"
     );
@@ -215,7 +215,7 @@ fn test_shift_modulo() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX),
+        engine.reg_read(Register::RBX).unwrap(),
         0x02,
         "Shift by 65 should be same as shift by 1"
     );
@@ -247,17 +247,17 @@ fn test_32bit_shifts() {
         .unwrap();
 
     assert_eq!(
-        engine.reg_read(Register::RBX) & 0xFFFFFFFF,
+        engine.reg_read(Register::RBX).unwrap() & 0xFFFFFFFF,
         0x100,
         "32-bit SHLX"
     );
     assert_eq!(
-        engine.reg_read(Register::RBP) & 0xFFFFFFFF,
+        engine.reg_read(Register::RBP).unwrap() & 0xFFFFFFFF,
         0x10,
         "32-bit SHRX"
     );
     assert_eq!(
-        engine.reg_read(Register::RSI) & 0xFFFFFFFF,
+        engine.reg_read(Register::RSI).unwrap() & 0xFFFFFFFF,
         0xF8000000,
         "32-bit SARX"
     );
@@ -281,7 +281,7 @@ fn test_zero_shift_count() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RBX), 0x42, "SHLX by 0");
-    assert_eq!(engine.reg_read(Register::RBP), 0x42, "SHRX by 0");
-    assert_eq!(engine.reg_read(Register::RSI), 0x42, "SARX by 0");
+    assert_eq!(engine.reg_read(Register::RBX).unwrap(), 0x42, "SHLX by 0");
+    assert_eq!(engine.reg_read(Register::RBP).unwrap(), 0x42, "SHRX by 0");
+    assert_eq!(engine.reg_read(Register::RSI).unwrap(), 0x42, "SARX by 0");
 }

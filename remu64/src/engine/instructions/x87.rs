@@ -17,7 +17,11 @@ const F80_SCALE_BIAS: i32 = 16383 + 63;
 fn f80_to_f64(bytes: [u8; 10]) -> f64 {
     let significand = u64::from_le_bytes(bytes[..8].try_into().unwrap());
     let sign_exponent = u16::from_le_bytes([bytes[8], bytes[9]]);
-    let sign = if sign_exponent & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let sign = if sign_exponent & 0x8000 != 0 {
+        -1.0
+    } else {
+        1.0
+    };
     let exponent = (sign_exponent & 0x7FFF) as i32;
 
     if exponent == 0x7FFF {
@@ -179,7 +183,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         match inst.code() {
             // FNSTSW AX writes only AX; the upper half of EAX is preserved.
             Code::Fnstsw_AX | Code::Fstsw_AX => {
-                self.engine.cpu.write_reg(Register::AX, status);
+                self.engine.cpu.write_reg(Register::AX, status)?;
                 Ok(())
             }
             Code::Fnstsw_m2byte | Code::Fstsw_m2byte => {
@@ -264,10 +268,7 @@ mod tests {
     #[test]
     fn f80_encodes_one_point_five_as_the_manual_documents() {
         // 1.5 -> significand 0xC000_0000_0000_0000, biased exponent 0x3FFF.
-        assert_eq!(
-            f64_to_f80(1.5),
-            [0, 0, 0, 0, 0, 0, 0, 0xC0, 0xFF, 0x3F]
-        );
+        assert_eq!(f64_to_f80(1.5), [0, 0, 0, 0, 0, 0, 0, 0xC0, 0xFF, 0x3F]);
     }
 
     #[test]

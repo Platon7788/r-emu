@@ -18,7 +18,7 @@ fn test_cvtps2pd() {
 
     // Store floats in XMM0
     let xmm0_value = (float1.to_bits() as u128) | ((float2.to_bits() as u128) << 32);
-    engine.xmm_write(Register::XMM0, xmm0_value);
+    engine.xmm_write(Register::XMM0, xmm0_value).unwrap();
 
     // CVTPS2PD xmm1, xmm0
     let code = vec![0x0F, 0x5A, 0xC8]; // cvtps2pd xmm1, xmm0
@@ -29,7 +29,7 @@ fn test_cvtps2pd() {
         .unwrap();
 
     // Check result
-    let result = engine.xmm_read(Register::XMM1);
+    let result = engine.xmm_read(Register::XMM1).unwrap();
     let double1 = f64::from_bits(result as u64);
     let double2 = f64::from_bits((result >> 64) as u64);
 
@@ -51,7 +51,7 @@ fn test_cvtpd2ps() {
 
     // Store doubles in XMM0
     let xmm0_value = (double1.to_bits() as u128) | ((double2.to_bits() as u128) << 64);
-    engine.xmm_write(Register::XMM0, xmm0_value);
+    engine.xmm_write(Register::XMM0, xmm0_value).unwrap();
 
     // CVTPD2PS xmm1, xmm0
     let code = vec![0x66, 0x0F, 0x5A, 0xC8]; // cvtpd2ps xmm1, xmm0
@@ -62,7 +62,7 @@ fn test_cvtpd2ps() {
         .unwrap();
 
     // Check result - two floats in lower 64 bits
-    let result = engine.xmm_read(Register::XMM1);
+    let result = engine.xmm_read(Register::XMM1).unwrap();
     let float1 = f32::from_bits(result as u32);
     let float2 = f32::from_bits((result >> 32) as u32);
 
@@ -84,7 +84,7 @@ fn test_cvtss2sd() {
 
     // Store float in XMM0
     let xmm0_value = float_val.to_bits() as u128;
-    engine.xmm_write(Register::XMM0, xmm0_value);
+    engine.xmm_write(Register::XMM0, xmm0_value).unwrap();
 
     // CVTSS2SD xmm1, xmm0
     let code = vec![0xF3, 0x0F, 0x5A, 0xC8]; // cvtss2sd xmm1, xmm0
@@ -95,7 +95,7 @@ fn test_cvtss2sd() {
         .unwrap();
 
     // Check result
-    let result = engine.xmm_read(Register::XMM1);
+    let result = engine.xmm_read(Register::XMM1).unwrap();
     let double_val = f64::from_bits(result as u64);
 
     assert_eq!(double_val, 6.25);
@@ -113,7 +113,7 @@ fn test_cvtsd2ss() {
 
     // Store double in XMM0
     let xmm0_value = double_val.to_bits() as u128;
-    engine.xmm_write(Register::XMM0, xmm0_value);
+    engine.xmm_write(Register::XMM0, xmm0_value).unwrap();
 
     // CVTSD2SS xmm1, xmm0
     let code = vec![0xF2, 0x0F, 0x5A, 0xC8]; // cvtsd2ss xmm1, xmm0
@@ -124,7 +124,7 @@ fn test_cvtsd2ss() {
         .unwrap();
 
     // Check result
-    let result = engine.xmm_read(Register::XMM1);
+    let result = engine.xmm_read(Register::XMM1).unwrap();
     let float_val = f32::from_bits(result as u32);
 
     assert_eq!(float_val, 7.125);
@@ -145,7 +145,7 @@ fn test_cvtps2dq() {
         | ((floats[1].to_bits() as u128) << 32)
         | ((floats[2].to_bits() as u128) << 64)
         | ((floats[3].to_bits() as u128) << 96);
-    engine.xmm_write(Register::XMM0, xmm0_value);
+    engine.xmm_write(Register::XMM0, xmm0_value).unwrap();
 
     // CVTPS2DQ xmm1, xmm0
     let code = vec![0x66, 0x0F, 0x5B, 0xC8]; // cvtps2dq xmm1, xmm0
@@ -156,7 +156,7 @@ fn test_cvtps2dq() {
         .unwrap();
 
     // Check result - should be rounded to nearest
-    let result = engine.xmm_read(Register::XMM1);
+    let result = engine.xmm_read(Register::XMM1).unwrap();
     assert_eq!(result as u32 as i32, 2); // 1.7 rounds to 2
     assert_eq!((result >> 32) as u32 as i32, -2); // -2.3 rounds to -2
     assert_eq!((result >> 64) as u32 as i32, 4); // 3.5 rounds to 4
@@ -178,7 +178,7 @@ fn test_cvttps2dq() {
         | ((floats[1].to_bits() as u128) << 32)
         | ((floats[2].to_bits() as u128) << 64)
         | ((floats[3].to_bits() as u128) << 96);
-    engine.xmm_write(Register::XMM0, xmm0_value);
+    engine.xmm_write(Register::XMM0, xmm0_value).unwrap();
 
     // CVTTPS2DQ xmm1, xmm0
     let code = vec![0xF3, 0x0F, 0x5B, 0xC8]; // cvttps2dq xmm1, xmm0
@@ -189,7 +189,7 @@ fn test_cvttps2dq() {
         .unwrap();
 
     // Check result - should be truncated
-    let result = engine.xmm_read(Register::XMM1);
+    let result = engine.xmm_read(Register::XMM1).unwrap();
     assert_eq!(result as u32 as i32, 1); // 1.7 truncates to 1
     assert_eq!((result >> 32) as u32 as i32, -2); // -2.3 truncates to -2
     assert_eq!((result >> 64) as u32 as i32, 3); // 3.5 truncates to 3
@@ -211,7 +211,7 @@ fn test_cvtdq2ps() {
         | ((ints[1] as u32 as u128) << 32)
         | ((ints[2] as u32 as u128) << 64)
         | ((ints[3] as u32 as u128) << 96);
-    engine.xmm_write(Register::XMM0, xmm0_value);
+    engine.xmm_write(Register::XMM0, xmm0_value).unwrap();
 
     // CVTDQ2PS xmm1, xmm0
     let code = vec![0x0F, 0x5B, 0xC8]; // cvtdq2ps xmm1, xmm0
@@ -222,7 +222,7 @@ fn test_cvtdq2ps() {
         .unwrap();
 
     // Check result
-    let result = engine.xmm_read(Register::XMM1);
+    let result = engine.xmm_read(Register::XMM1).unwrap();
     assert_eq!(f32::from_bits(result as u32), 5.0);
     assert_eq!(f32::from_bits((result >> 32) as u32), -10.0);
     assert_eq!(f32::from_bits((result >> 64) as u32), 15.0);
@@ -237,7 +237,7 @@ fn test_cvtsi2ss() {
     engine.memory.map(0x1000, 0x2000, Permission::ALL).unwrap();
 
     // Test CVTSI2SS - Convert signed integer to scalar single
-    engine.reg_write(Register::RAX, 42);
+    engine.reg_write(Register::RAX, 42).unwrap();
 
     // CVTSI2SS xmm0, rax
     let code = vec![0xF3, 0x48, 0x0F, 0x2A, 0xC0]; // cvtsi2ss xmm0, rax
@@ -248,7 +248,7 @@ fn test_cvtsi2ss() {
         .unwrap();
 
     // Check result
-    let result = engine.xmm_read(Register::XMM0);
+    let result = engine.xmm_read(Register::XMM0).unwrap();
     let float_val = f32::from_bits(result as u32);
     assert_eq!(float_val, 42.0);
 }
@@ -262,7 +262,9 @@ fn test_cvtss2si() {
 
     // Test CVTSS2SI - Convert scalar single to signed integer (with rounding)
     let float_val: f32 = 42.7;
-    engine.xmm_write(Register::XMM0, float_val.to_bits() as u128);
+    engine
+        .xmm_write(Register::XMM0, float_val.to_bits() as u128)
+        .unwrap();
 
     // CVTSS2SI rax, xmm0
     let code = vec![0xF3, 0x48, 0x0F, 0x2D, 0xC0]; // cvtss2si rax, xmm0
@@ -273,7 +275,7 @@ fn test_cvtss2si() {
         .unwrap();
 
     // Check result - should be rounded
-    assert_eq!(engine.reg_read(Register::RAX) as i64, 43);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap() as i64, 43);
 }
 
 #[test]
@@ -285,7 +287,9 @@ fn test_cvttss2si() {
 
     // Test CVTTSS2SI - Convert scalar single to signed integer (with truncation)
     let float_val: f32 = 42.7;
-    engine.xmm_write(Register::XMM0, float_val.to_bits() as u128);
+    engine
+        .xmm_write(Register::XMM0, float_val.to_bits() as u128)
+        .unwrap();
 
     // CVTTSS2SI rax, xmm0
     let code = vec![0xF3, 0x48, 0x0F, 0x2C, 0xC0]; // cvttss2si rax, xmm0
@@ -296,5 +300,5 @@ fn test_cvttss2si() {
         .unwrap();
 
     // Check result - should be truncated
-    assert_eq!(engine.reg_read(Register::RAX) as i64, 42);
+    assert_eq!(engine.reg_read(Register::RAX).unwrap() as i64, 42);
 }

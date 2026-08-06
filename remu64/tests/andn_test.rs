@@ -11,8 +11,8 @@ fn test_andn_basic() {
     // src1 = 0x0F0F0F0F, src2 = 0xAAAAAAAA
     // ~src1 = 0xF0F0F0F0
     // result = 0xF0F0F0F0 & 0xAAAAAAAA = 0xA0A0A0A0
-    engine.reg_write(Register::RAX, 0x0F0F0F0F); // src1
-    engine.reg_write(Register::RBX, 0xAAAAAAAA); // src2
+    engine.reg_write(Register::RAX, 0x0F0F0F0F).unwrap(); // src1
+    engine.reg_write(Register::RBX, 0xAAAAAAAA).unwrap(); // src2
 
     let code = vec![
         0xC4, 0xE2, 0x78, 0xF2, 0xCB, // andn ecx, eax, ebx
@@ -24,7 +24,10 @@ fn test_andn_basic() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RCX) & 0xFFFFFFFF, 0xA0A0A0A0);
+    assert_eq!(
+        engine.reg_read(Register::RCX).unwrap() & 0xFFFFFFFF,
+        0xA0A0A0A0
+    );
     assert!(!engine.cpu.rflags.contains(remu64::Flags::ZF));
     assert!(engine.cpu.rflags.contains(remu64::Flags::SF)); // Negative result
     assert!(!engine.cpu.rflags.contains(remu64::Flags::CF));
@@ -42,8 +45,8 @@ fn test_andn_zero_result() {
     // src1 = 0xFFFFFFFF, src2 = 0x00000000
     // ~src1 = 0x00000000
     // result = 0x00000000 & 0x00000000 = 0x00000000
-    engine.reg_write(Register::RAX, 0xFFFFFFFF); // src1
-    engine.reg_write(Register::RBX, 0x00000000); // src2
+    engine.reg_write(Register::RAX, 0xFFFFFFFF).unwrap(); // src1
+    engine.reg_write(Register::RBX, 0x00000000).unwrap(); // src2
 
     let code = vec![
         0xC4, 0xE2, 0x78, 0xF2, 0xCB, // andn ecx, eax, ebx
@@ -55,7 +58,7 @@ fn test_andn_zero_result() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RCX) & 0xFFFFFFFF, 0);
+    assert_eq!(engine.reg_read(Register::RCX).unwrap() & 0xFFFFFFFF, 0);
     assert!(engine.cpu.rflags.contains(remu64::Flags::ZF)); // Zero flag set
     assert!(!engine.cpu.rflags.contains(remu64::Flags::SF));
     assert!(!engine.cpu.rflags.contains(remu64::Flags::CF));
@@ -73,8 +76,8 @@ fn test_andn_64bit() {
     // src1 = 0x0F0F0F0F0F0F0F0F, src2 = 0xAAAAAAAAAAAAAAAA
     // ~src1 = 0xF0F0F0F0F0F0F0F0
     // result = 0xA0A0A0A0A0A0A0A0
-    engine.reg_write(Register::RAX, 0x0F0F0F0F0F0F0F0F);
-    engine.reg_write(Register::RBX, 0xAAAAAAAAAAAAAAAA);
+    engine.reg_write(Register::RAX, 0x0F0F0F0F0F0F0F0F).unwrap();
+    engine.reg_write(Register::RBX, 0xAAAAAAAAAAAAAAAA).unwrap();
 
     let code = vec![
         0xC4, 0xE2, 0xF8, 0xF2, 0xCB, // andn rcx, rax, rbx (64-bit)
@@ -86,7 +89,7 @@ fn test_andn_64bit() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RCX), 0xA0A0A0A0A0A0A0A0);
+    assert_eq!(engine.reg_read(Register::RCX).unwrap(), 0xA0A0A0A0A0A0A0A0);
     assert!(!engine.cpu.rflags.contains(remu64::Flags::ZF));
     assert!(engine.cpu.rflags.contains(remu64::Flags::SF)); // Negative in 64-bit
 }
@@ -100,8 +103,8 @@ fn test_andn_all_ones() {
 
     // Test ANDN where src1 = 0, src2 = all ones
     // ~0 = 0xFFFFFFFF, result = 0xFFFFFFFF
-    engine.reg_write(Register::RAX, 0x00000000); // src1
-    engine.reg_write(Register::RBX, 0xFFFFFFFF); // src2
+    engine.reg_write(Register::RAX, 0x00000000).unwrap(); // src1
+    engine.reg_write(Register::RBX, 0xFFFFFFFF).unwrap(); // src2
 
     let code = vec![
         0xC4, 0xE2, 0x78, 0xF2, 0xCB, // andn ecx, eax, ebx
@@ -113,7 +116,10 @@ fn test_andn_all_ones() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RCX) & 0xFFFFFFFF, 0xFFFFFFFF);
+    assert_eq!(
+        engine.reg_read(Register::RCX).unwrap() & 0xFFFFFFFF,
+        0xFFFFFFFF
+    );
     assert!(!engine.cpu.rflags.contains(remu64::Flags::ZF));
     assert!(engine.cpu.rflags.contains(remu64::Flags::SF)); // Sign bit set
 }
@@ -137,7 +143,7 @@ fn test_andn_memory_operand() {
     // src1 = 0xAAAAAAAA, src2 = 0x55555555
     // ~src1 = 0x55555555
     // result = 0x55555555 & 0x55555555 = 0x55555555
-    engine.reg_write(Register::RAX, 0xAAAAAAAA);
+    engine.reg_write(Register::RAX, 0xAAAAAAAA).unwrap();
 
     let code = vec![
         0xC4, 0xE2, 0x78, 0xF2, 0x0C, 0x25, 0x00, 0x20, 0x00, 0x00, // andn ecx, eax, [0x2000]
@@ -149,7 +155,10 @@ fn test_andn_memory_operand() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RCX) & 0xFFFFFFFF, 0x55555555);
+    assert_eq!(
+        engine.reg_read(Register::RCX).unwrap() & 0xFFFFFFFF,
+        0x55555555
+    );
     assert!(!engine.cpu.rflags.contains(remu64::Flags::ZF));
     assert!(!engine.cpu.rflags.contains(remu64::Flags::SF));
 }
@@ -166,8 +175,8 @@ fn test_andn_alternating_bits() {
     // src2 = 0xAAAAAAAA (1010...)
     // ~src1 = 0xAAAAAAAA
     // result = 0xAAAAAAAA & 0xAAAAAAAA = 0xAAAAAAAA
-    engine.reg_write(Register::RAX, 0x55555555);
-    engine.reg_write(Register::RBX, 0xAAAAAAAA);
+    engine.reg_write(Register::RAX, 0x55555555).unwrap();
+    engine.reg_write(Register::RBX, 0xAAAAAAAA).unwrap();
 
     let code = vec![
         0xC4, 0xE2, 0x78, 0xF2, 0xCB, // andn ecx, eax, ebx
@@ -179,7 +188,10 @@ fn test_andn_alternating_bits() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.reg_read(Register::RCX) & 0xFFFFFFFF, 0xAAAAAAAA);
+    assert_eq!(
+        engine.reg_read(Register::RCX).unwrap() & 0xFFFFFFFF,
+        0xAAAAAAAA
+    );
     assert!(!engine.cpu.rflags.contains(remu64::Flags::ZF));
     assert!(engine.cpu.rflags.contains(remu64::Flags::SF)); // Negative
 
@@ -199,7 +211,7 @@ fn test_andn_same_register() {
     // src1 = src2 = 0x12345678
     // ~src1 = 0xEDCBA987
     // result = 0xEDCBA987 & 0x12345678 = 0x00000000
-    engine.reg_write(Register::RAX, 0x12345678);
+    engine.reg_write(Register::RAX, 0x12345678).unwrap();
 
     let code = vec![
         0xC4, 0xE2, 0x78, 0xF2, 0xC8, // andn ecx, eax, eax
@@ -212,7 +224,7 @@ fn test_andn_same_register() {
         .unwrap();
 
     // ANDN with same register should always result in 0
-    assert_eq!(engine.reg_read(Register::RCX) & 0xFFFFFFFF, 0);
+    assert_eq!(engine.reg_read(Register::RCX).unwrap() & 0xFFFFFFFF, 0);
     assert!(engine.cpu.rflags.contains(remu64::Flags::ZF));
     assert!(!engine.cpu.rflags.contains(remu64::Flags::SF));
 }
