@@ -320,7 +320,27 @@ pub struct CpuState {
     pub ldtr: u16,
     /// Control register 0, as reported by `SMSW`.
     pub cr0: u64,
+    /// Time-stamp counter reported by `RDTSC`/`RDTSCP`, advanced by a
+    /// fixed [`TSC_TICKS_PER_READ`] per read.
+    ///
+    /// Deliberately a counter rather than the host clock. Emulation has to
+    /// be reproducible to be useful — a trace that reads the TSC and
+    /// branches on it otherwise takes a different path run to run, and the
+    /// same input stops producing the same output. It also keeps the
+    /// deltas an anti-debug timing check computes small and constant,
+    /// which is what such a check expects to see on an unwatched process.
+    ///
+    /// Set this directly to start from some other value.
+    pub tsc: u64,
 }
+
+/// How far [`CpuState::tsc`] advances per `RDTSC`/`RDTSCP`.
+///
+/// Nonzero so back-to-back reads strictly increase (code that spins until
+/// the TSC changes must terminate), and small so the elapsed time a
+/// timing check infers stays well under any "am I being single-stepped"
+/// threshold.
+pub const TSC_TICKS_PER_READ: u64 = 100;
 
 /// The base/limit pair a `SGDT`/`SIDT` pseudo-descriptor exposes.
 ///
@@ -503,6 +523,7 @@ impl CpuState {
             // PE|MP|ET|NE|WP|PG — what a user-mode thread on a paged
             // protected-mode OS actually observes through SMSW.
             cr0: 0x8005_0033,
+            tsc: 0,
         }
     }
 

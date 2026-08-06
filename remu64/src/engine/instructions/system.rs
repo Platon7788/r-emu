@@ -109,14 +109,15 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // RDTSC: Read Time-Stamp Counter
         // Returns the current value of the processor's time-stamp counter in EDX:EAX
 
-        // For emulation purposes, we'll use a simple counter or system time
-        // In a real implementation, this would read the actual TSC
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let tsc = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos() as u64;
+        // Reads an emulated counter, NOT the host clock. This used to
+        // return `SystemTime::now()` in nanoseconds, which made any trace
+        // that branches on the TSC nondeterministic — the same input took
+        // a different path run to run. It also reported implausibly huge
+        // deltas between consecutive reads, which is exactly what an
+        // anti-debug timing check treats as "being single-stepped".
+        // See `CpuState::tsc` / `TSC_TICKS_PER_READ`.
+        let tsc = self.engine.cpu.tsc;
+        self.engine.cpu.tsc = tsc.wrapping_add(crate::cpu::TSC_TICKS_PER_READ);
 
         // Split into EDX:EAX (high:low 32-bit parts)
         let eax = tsc as u32 as u64;
