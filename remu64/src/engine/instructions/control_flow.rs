@@ -1,8 +1,8 @@
-use super::mask_to_width;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
 use crate::{EngineMode, Flags, HookManager, Register};
+use super::mask_to_width;
 use iced_x86::{Code, Instruction, OpKind};
 
 /// Byte width of the offset half of a far pointer, or `None` if `inst` is not
@@ -214,7 +214,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         let counter_reg = Register::RCX;
-        let counter_value = self.engine.cpu.try_read_reg(counter_reg)?;
+        let counter_value = self.engine.cpu.read_reg(counter_reg);
 
         // Decrement counter based on address size
         let new_counter = match address_size {
@@ -230,7 +230,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             _ => unreachable!(),
         };
 
-        self.engine.cpu.try_write_reg(counter_reg, new_counter)?;
+        self.engine.cpu.write_reg(counter_reg, new_counter);
 
         // Check if counter is zero (based on address size)
         let counter_zero = match address_size {
@@ -258,7 +258,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         let counter_reg = Register::RCX;
-        let counter_value = self.engine.cpu.try_read_reg(counter_reg)?;
+        let counter_value = self.engine.cpu.read_reg(counter_reg);
 
         // Decrement counter
         let new_counter = match address_size {
@@ -274,7 +274,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             _ => unreachable!(),
         };
 
-        self.engine.cpu.try_write_reg(counter_reg, new_counter)?;
+        self.engine.cpu.write_reg(counter_reg, new_counter);
 
         // Check conditions
         let counter_zero = match address_size {
@@ -304,7 +304,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         let counter_reg = Register::RCX;
-        let counter_value = self.engine.cpu.try_read_reg(counter_reg)?;
+        let counter_value = self.engine.cpu.read_reg(counter_reg);
 
         // Decrement counter
         let new_counter = match address_size {
@@ -320,7 +320,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             _ => unreachable!(),
         };
 
-        self.engine.cpu.try_write_reg(counter_reg, new_counter)?;
+        self.engine.cpu.write_reg(counter_reg, new_counter);
 
         // Check conditions
         let counter_zero = match address_size {
