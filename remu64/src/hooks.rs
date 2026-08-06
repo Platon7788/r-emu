@@ -5,6 +5,7 @@ use crate::{DEFAULT_PAGE_SIZE, Engine};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HookType {
     Code,
+    Fetch,
     MemRead,
     MemWrite,
     MemAccess,
@@ -39,6 +40,23 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     ) -> Result<HookAction> {
         let _ = (engine, address, size);
         Ok(HookAction::Continue)
+    }
+
+    /// Called when the engine reads instruction bytes, before decoding.
+    ///
+    /// Fetches are reported here and *only* here — they deliberately do not
+    /// also fire `on_mem_read`/`on_mem_post_read`, so a consumer tracking real
+    /// data accesses does not have to guess which reads were the engine's own
+    /// fetches. Filtering by address does not work for that: protected code
+    /// routinely reads its own text section as data.
+    ///
+    /// `size` is the size of the chunk being read, which is the decoder's
+    /// lookahead window rather than the final instruction length. A single
+    /// instruction can produce more than one fetch when it straddles a page
+    /// boundary.
+    fn on_fetch(&mut self, engine: &mut Engine<M, PS>, address: u64, size: usize) -> Result<()> {
+        let _ = (engine, address, size);
+        Ok(())
     }
 
     fn on_mem_read(&mut self, engine: &mut Engine<M, PS>, address: u64, size: usize) -> Result<()> {

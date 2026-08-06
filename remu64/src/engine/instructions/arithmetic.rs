@@ -470,24 +470,49 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_adc(&mut self, inst: &Instruction) -> Result<()> {
-        // ADC: Add with Carry
-        // Adds the source operand and the carry flag to the destination operand
+        // ADC: DEST <- DEST + SRC + CF.
+        //
+        // CF and OF must come from the three-input sum evaluated one bit wider
+        // than the operand. Folding the incoming carry into SRC first
+        // (`SRC + CF`) wraps to zero whenever SRC is all-ones for the width,
+        // which silently drops the carry-out — the failure mode that breaks
+        // multi-limb ADC chains and CF-driven branches.
         let dst_value = self.read_operand(inst, 0)?;
         let src_value = self.read_operand(inst, 1)?;
-        let carry = if self.engine.cpu.rflags.contains(Flags::CF) {
-            1
-        } else {
-            0
-        };
+        let carry = u64::from(self.engine.cpu.rflags.contains(Flags::CF));
 
         let result = dst_value.wrapping_add(src_value).wrapping_add(carry);
 
-        // Update flags - for ADC, we need to consider the total operation
-        // The flags should be calculated as if we did: dst + (src + carry)
-        let effective_src = src_value.wrapping_add(carry);
-        self.update_flags_arithmetic_iced(dst_value, effective_src, result, false, inst)?;
+        // ZF/SF/PF/AF are correct from the true operands and the true result.
+        // CF and OF from this call are overwritten below: it models a
+        // two-operand add and has no way to account for the incoming carry.
+        self.update_flags_arithmetic_iced(dst_value, src_value, result, false, inst)?;
 
-        // Write result back to destination
+        let size = self.get_operand_size_from_instruction(inst, 0)?;
+        let (mask, sign_bit): (u64, u64) = match size {
+            1 => (0xFF, 0x80),
+            2 => (0xFFFF, 0x8000),
+            4 => (0xFFFF_FFFF, 0x8000_0000),
+            8 => (u64::MAX, 0x8000_0000_0000_0000),
+            other => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported ADC operand size: {}",
+                    other
+                )));
+            }
+        };
+
+        let wide = (dst_value & mask) as u128 + (src_value & mask) as u128 + carry as u128;
+        self.engine.cpu.rflags.set(Flags::CF, wide > mask as u128);
+
+        let dst_sign = dst_value & sign_bit != 0;
+        let src_sign = src_value & sign_bit != 0;
+        let result_sign = result & sign_bit != 0;
+        self.engine
+            .cpu
+            .rflags
+            .set(Flags::OF, dst_sign == src_sign && result_sign != dst_sign);
+
         self.write_operand(inst, 0, result)?;
         Ok(())
     }

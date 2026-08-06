@@ -4,6 +4,12 @@ use crate::memory::MemoryTrait;
 use crate::{Flags, HookManager, Register};
 use iced_x86::{Instruction, OpKind};
 
+/// The status flags LAHF/SAHF transfer through AH: SF, ZF, AF, PF, CF.
+const LOW_FLAG_MASK: u8 = 0b1101_0101;
+
+/// EFLAGS bit 1 is reserved and reads as 1 on real hardware.
+const RESERVED_FLAG_BIT: u8 = 0b10;
+
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
     pub(crate) fn execute_cdq(&mut self, _inst: &Instruction) -> Result<()> {
         // CDQ: Sign-extend EAX into EDX:EAX (32-bit version)
@@ -549,6 +555,43 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_cld(&mut self, _inst: &Instruction) -> Result<()> {
         // CLD: Clear Direction Flag
         self.engine.cpu.rflags.remove(Flags::DF);
+        Ok(())
+    }
+
+    pub(crate) fn execute_cli(&mut self, _inst: &Instruction) -> Result<()> {
+        // CLI: Clear Interrupt Flag. There is no interrupt delivery to gate, so
+        // this only has to model the architectural flag bit — code that reads
+        // it back via PUSHF must see the value it wrote.
+        self.engine.cpu.rflags.remove(Flags::IF);
+        Ok(())
+    }
+
+    pub(crate) fn execute_sti(&mut self, _inst: &Instruction) -> Result<()> {
+        // STI: Set Interrupt Flag. See `execute_cli`.
+        self.engine.cpu.rflags.insert(Flags::IF);
+        Ok(())
+    }
+
+    pub(crate) fn execute_lahf(&mut self, _inst: &Instruction) -> Result<()> {
+        // LAHF: AH <- SF:ZF:0:AF:0:PF:1:CF
+        // Bit 1 is reserved and always reads back as 1; bits 3 and 5 read 0.
+        let flags = self.engine.cpu.rflags.bits() as u8;
+        let ah = (flags & LOW_FLAG_MASK) | RESERVED_FLAG_BIT;
+        let rax = self.engine.cpu.read_reg(Register::RAX);
+        self.engine
+            .cpu
+            .write_reg(Register::RAX, (rax & !0xFF00) | ((ah as u64) << 8));
+        Ok(())
+    }
+
+    pub(crate) fn execute_sahf(&mut self, _inst: &Instruction) -> Result<()> {
+        // SAHF: SF, ZF, AF, PF and CF <- AH. Everything above the low byte —
+        // OF in particular — is left untouched.
+        let ah = ((self.engine.cpu.read_reg(Register::RAX) >> 8) & 0xFF) as u8;
+        let restored = (ah & LOW_FLAG_MASK) as u64;
+        let preserved = self.engine.cpu.rflags.bits() & !(LOW_FLAG_MASK as u64);
+        self.engine.cpu.rflags =
+            Flags::from_bits_truncate(preserved | restored) | Flags::RESERVED1;
         Ok(())
     }
 

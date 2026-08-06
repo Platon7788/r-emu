@@ -202,6 +202,10 @@ where
         Ok(user_action)
     }
 
+    fn on_fetch(&mut self, engine: &mut Engine<M, PS>, address: u64, size: usize) -> Result<()> {
+        self.user_hooks.on_fetch(engine, address, size)
+    }
+
     fn on_mem_read(&mut self, engine: &mut Engine<M, PS>, address: u64, size: usize) -> Result<()> {
         self.user_hooks.on_mem_read(engine, address, size)
     }
@@ -374,6 +378,28 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         result
     }
 
+    /// Read instruction bytes for the decoder.
+    ///
+    /// Deliberately separate from [`Self::mem_read_with_hooks`]: fetches report
+    /// through `on_fetch` so they stay out of the data-access hooks. Faults
+    /// still route through `on_mem_fault`, which is how a consumer maps code
+    /// pages on demand.
+    fn fetch_with_hooks(&mut self, address: u64, buf: &mut [u8]) -> Result<()> {
+        self.hooks.on_fetch(self.engine, address, buf.len())?;
+
+        match self.engine.memory.read(address, buf) {
+            Ok(()) => Ok(()),
+            Err(EmulatorError::UnmappedMemory(_)) => {
+                if self.hooks.on_mem_fault(self.engine, address, buf.len())? {
+                    self.engine.memory.read(address, buf)
+                } else {
+                    Err(EmulatorError::UnmappedMemory(address))
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn mem_write_with_hooks(&mut self, address: u64, buf: &[u8]) -> Result<()> {
         self.hooks.on_mem_write(self.engine, address, buf)?;
 
@@ -417,7 +443,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let chunk = &mut chunk[0..bytes_until_page_boundary.min(CHUNK_SIZE)];
 
             // Read more bytes
-            self.mem_read_with_hooks(next_addr, chunk)?;
+            self.fetch_with_hooks(next_addr, chunk)?;
 
             // Check execute permissions (memory read already handled page faults)
             let perms = self.engine.memory.permissions(next_addr)?;
@@ -713,6 +739,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Jnp => self.execute_jcc(inst, !self.engine.cpu.rflags.contains(Flags::PF)),
             Mnemonic::Cld => self.execute_cld(inst),
             Mnemonic::Std => self.execute_std(inst),
+            Mnemonic::Cli => self.execute_cli(inst),
+            Mnemonic::Sti => self.execute_sti(inst),
+            Mnemonic::Lahf => self.execute_lahf(inst),
+            Mnemonic::Sahf => self.execute_sahf(inst),
+            // PUSHA/PUSHAD and POPA/POPAD differ only in slot width, which the
+            // handlers read off the instruction itself.
+            Mnemonic::Pusha | Mnemonic::Pushad => self.execute_pushad(inst),
+            Mnemonic::Popa | Mnemonic::Popad => self.execute_popad(inst),
+            // The counter width is fixed by the mnemonic, not the CPU mode.
+            Mnemonic::Jcxz => self.execute_jcxz(inst, 2),
+            Mnemonic::Jecxz => self.execute_jcxz(inst, 4),
+            Mnemonic::Jrcxz => self.execute_jcxz(inst, 8),
             Mnemonic::Int => self.execute_int(inst),
             Mnemonic::Int3 => self.execute_int3(inst),
             // Note: INTO is not valid in 64-bit mode, only supported in 32-bit mode
@@ -1107,6 +1145,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             self.engine.cpu.rflags.remove(Flags::OF);
         }
 
+        // Auxiliary carry - carry out of, or borrow into, bit 3. The same
+        // expression covers ADD/SUB/ADC/SBB/INC/DEC/CMP/NEG because `result`
+        // already accounts for any incoming carry.
+        let aux = (masked_dst ^ masked_src ^ masked_result) & 0x10 != 0;
+        self.engine.cpu.rflags.set(Flags::AF, aux);
+
         // Parity flag - count 1-bits in low byte of result
         let low_byte = (masked_result & 0xFF) as u8;
         if low_byte.count_ones().is_multiple_of(2) {
@@ -1162,6 +1206,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Carry and Overflow are cleared for logical operations
         self.engine.cpu.rflags.remove(Flags::CF);
         self.engine.cpu.rflags.remove(Flags::OF);
+        // AF is architecturally undefined after the logical ops, but every
+        // real CPU clears it and VMP snapshots the real EFLAGS.
+        self.engine.cpu.rflags.remove(Flags::AF);
 
         // Parity flag - count 1-bits in low byte of result
         let low_byte = (masked_result & 0xFF) as u8;

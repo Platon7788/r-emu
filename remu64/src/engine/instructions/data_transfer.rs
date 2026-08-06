@@ -2,7 +2,8 @@ use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
 use crate::{HookManager, Register};
-use iced_x86::{Code, Instruction, OpKind};
+use super::{mask_to_width, stack_operand_size};
+use iced_x86::{Instruction, OpKind};
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
     pub(crate) fn execute_mov(&mut self, inst: &Instruction) -> Result<()> {
@@ -12,34 +13,100 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_push(&mut self, inst: &Instruction) -> Result<()> {
+        // Read the source before moving SP: `push [esp+4]` addresses off the
+        // pre-decrement ESP.
         let value = self.read_operand(inst, 0)?;
-        let stack_size = match inst.code() {
-            Code::Push_r64
-            | Code::Push_rm64
-            | Code::Pushd_imm32
-            | Code::Pushq_imm32
-            | Code::Pushq_imm8 => 8,
-            Code::Push_r32 | Code::Push_rm32 => 4,
-            Code::Push_r16 | Code::Push_rm16 | Code::Pushw_imm8 => 2,
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(format!(
-                    "Unsupported push variant: {:?}",
-                    inst.code()
-                )));
-            }
-        };
+        let stack_size = stack_operand_size(inst)?;
+        let sp_width = self.engine.stack_width();
 
-        // Update RSP first
-        let new_rsp = self
-            .engine
-            .cpu
-            .read_reg(Register::RSP)
-            .wrapping_sub(stack_size as u64);
-        self.engine.cpu.write_reg(Register::RSP, new_rsp);
+        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
+        let new_sp = mask_to_width(sp.wrapping_sub(stack_size as u64), sp_width);
+        self.engine.cpu.write_reg(Register::RSP, new_sp);
 
-        // Write value to stack
-        self.write_memory_sized(new_rsp, value, stack_size)?;
+        self.write_memory_sized(new_sp, value, stack_size)?;
         Ok(())
+    }
+
+    /// PUSHA/PUSHAD: push AX/EAX, CX, DX, BX, the *original* SP, BP, SI, DI.
+    pub(crate) fn execute_pushad(&mut self, inst: &Instruction) -> Result<()> {
+        // `stack_pointer_increment` is -32 for PUSHAD and -16 for PUSHAW, so
+        // one eighth of it is the per-register slot width.
+        let slot = stack_operand_size(inst)? / 8;
+        let sp_width = self.engine.stack_width();
+
+        let original_sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
+        let mut sp = original_sp;
+
+        for reg in [
+            Register::RAX,
+            Register::RCX,
+            Register::RDX,
+            Register::RBX,
+            Register::RSP,
+            Register::RBP,
+            Register::RSI,
+            Register::RDI,
+        ] {
+            // The SP slot holds the value from before the sequence started.
+            let value = if reg == Register::RSP {
+                original_sp
+            } else {
+                self.engine.cpu.read_reg(reg)
+            };
+            sp = mask_to_width(sp.wrapping_sub(slot as u64), sp_width);
+            self.write_memory_sized(sp, value, slot)?;
+        }
+
+        self.engine.cpu.write_reg(Register::RSP, sp);
+        Ok(())
+    }
+
+    /// POPA/POPAD: pop DI, SI, BP, (discard the saved SP), BX, DX, CX, AX.
+    pub(crate) fn execute_popad(&mut self, inst: &Instruction) -> Result<()> {
+        let slot = stack_operand_size(inst)? / 8;
+        let sp_width = self.engine.stack_width();
+
+        let mut sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
+
+        for reg in [
+            Register::RDI,
+            Register::RSI,
+            Register::RBP,
+            Register::RSP,
+            Register::RBX,
+            Register::RDX,
+            Register::RCX,
+            Register::RAX,
+        ] {
+            let value = self.read_memory_sized(sp, slot)?;
+            sp = mask_to_width(sp.wrapping_add(slot as u64), sp_width);
+            // The saved SP slot is read but discarded; SP ends up past the
+            // whole block regardless of what was stored there.
+            if reg != Register::RSP {
+                self.write_reg_sized(reg, value, slot);
+            }
+        }
+
+        self.engine.cpu.write_reg(Register::RSP, sp);
+        Ok(())
+    }
+
+    /// Write `value` into `reg`, narrowed to `slot` bytes so the 16-bit POPA
+    /// form leaves the upper half of each register intact.
+    fn write_reg_sized(&mut self, reg: Register, value: u64, slot: usize) {
+        if slot >= 8 {
+            self.engine.cpu.write_reg(reg, value);
+            return;
+        }
+        let mask = (1u64 << (slot * 8)) - 1;
+        let current = self.engine.cpu.read_reg(reg);
+        // A 32-bit write zero-extends, matching how the engine models EAX/RAX.
+        let merged = if slot == 4 {
+            value & mask
+        } else {
+            (current & !mask) | (value & mask)
+        };
+        self.engine.cpu.write_reg(reg, merged);
     }
 
     pub(crate) fn execute_lea(&mut self, inst: &Instruction) -> Result<()> {
@@ -50,27 +117,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_pop(&mut self, inst: &Instruction) -> Result<()> {
-        // Read value from top of stack
-        let rsp = self.engine.cpu.read_reg(Register::RSP);
-        let stack_size = match inst.code() {
-            Code::Pop_r64 | Code::Pop_rm64 => 8,
-            Code::Pop_r32 | Code::Pop_rm32 => 4,
-            Code::Pop_r16 | Code::Pop_rm16 => 2,
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(format!(
-                    "Unsupported pop variant: {:?}",
-                    inst.code()
-                )));
-            }
-        };
+        let stack_size = stack_operand_size(inst)?;
+        let sp_width = self.engine.stack_width();
 
-        let value = self.read_memory_sized(rsp, stack_size)?;
+        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
+        let value = self.read_memory_sized(sp, stack_size)?;
 
-        // Update RSP first
-        let new_rsp = rsp + stack_size as u64;
-        self.engine.cpu.write_reg(Register::RSP, new_rsp);
+        // SP moves before the destination is written, so `pop [esp+8]`
+        // addresses off the post-increment ESP and `pop esp` keeps the popped
+        // value rather than the incremented one.
+        let new_sp = mask_to_width(sp.wrapping_add(stack_size as u64), sp_width);
+        self.engine.cpu.write_reg(Register::RSP, new_sp);
 
-        // Write value to destination
         self.write_operand(inst, 0, value)?;
         Ok(())
     }
@@ -793,7 +851,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // real x86 semantics for POPFD on x86-64).
         use crate::cpu::Flags;
         let existing_high = self.engine.cpu.rflags.bits() & !((1u64 << (width as u64 * 8)) - 1);
-        self.engine.cpu.rflags = Flags::from_bits_truncate(existing_high | rflags_value);
+        // Bit 1 is hardwired to 1; a popped image with it clear must not
+        // clear it here either.
+        self.engine.cpu.rflags =
+            Flags::from_bits_truncate(existing_high | rflags_value) | Flags::RESERVED1;
 
         Ok(())
     }

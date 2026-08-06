@@ -281,6 +281,9 @@ bitflags! {
     #[derive(Debug, Clone, Copy)]
     pub struct Flags: u64 {
         const CF = 1 << 0;     // Carry Flag
+        /// Hardwired to 1 on real hardware. Modelled so PUSHF/LAHF report it
+        /// and POPF/SAHF cannot clear it.
+        const RESERVED1 = 1 << 1;
         const PF = 1 << 2;     // Parity Flag
         const AF = 1 << 4;     // Auxiliary Carry Flag
         const ZF = 1 << 6;     // Zero Flag
@@ -438,7 +441,8 @@ impl CpuState {
             ymm_regs: [[0; 2]; 32],
             k_regs: [0; 8],
             rip: 0,
-            rflags: Flags::empty(),
+            // 0x202 — what a user-mode thread actually starts with.
+            rflags: Flags::RESERVED1 | Flags::IF,
             segments: SegmentRegisters::default(),
             fpu: FpuState::default(),
         }

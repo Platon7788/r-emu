@@ -2,16 +2,8 @@ use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
 use crate::{EngineMode, Flags, HookManager, Register};
+use super::mask_to_width;
 use iced_x86::Instruction;
-
-/// Mask a value down to the low `width` bytes (width is 2, 4, or 8).
-fn mask_to_width(value: u64, width: usize) -> u64 {
-    if width >= 8 {
-        value
-    } else {
-        value & ((1u64 << (width * 8)) - 1)
-    }
-}
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
     pub(crate) fn execute_call(&mut self, inst: &Instruction) -> Result<()> {
@@ -65,6 +57,20 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         // Jump to return address
         self.engine.cpu.write_reg(Register::RIP, return_addr);
+        Ok(())
+    }
+
+    /// JCXZ / JECXZ / JRCXZ: branch when the counter register is zero.
+    ///
+    /// Which slice of RCX is consulted comes from the mnemonic, since the
+    /// address-size prefix — not the CPU mode — selects it.
+    pub(crate) fn execute_jcxz(&mut self, inst: &Instruction, counter_width: usize) -> Result<()> {
+        let counter = self.engine.cpu.read_reg(Register::RCX);
+        let masked = mask_to_width(counter, counter_width);
+
+        if masked == 0 {
+            self.engine.cpu.rip = inst.near_branch_target();
+        }
         Ok(())
     }
 

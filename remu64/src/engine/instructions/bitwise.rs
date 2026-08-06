@@ -54,6 +54,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let count_mask: u64 = if size == 8 { 0x3F } else { 0x1F };
         let shift_count = self.read_operand(inst, 1)? & count_mask;
 
+        // Intel SDM: "If the count is 0, the flags are not affected." VMP
+        // emits zero-count shifts as junk between real operations.
+        if shift_count == 0 {
+            return Ok(());
+        }
+
         let result = match size {
             1 => {
                 let val = dst_value as i8;
@@ -104,6 +110,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let count_mask: u64 = if size == 8 { 0x3F } else { 0x1F };
         let shift_count = self.read_operand(inst, 1)? & count_mask;
 
+        // Intel SDM: "If the count is 0, the flags are not affected." VMP
+        // emits zero-count shifts as junk between real operations.
+        if shift_count == 0 {
+            return Ok(());
+        }
+
         let result = match size {
             1 => ((dst_value as u8) >> shift_count) as u64,
             2 => ((dst_value as u16) >> shift_count) as u64,
@@ -153,6 +165,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let size = self.get_operand_size_from_instruction(inst, 0)?;
         let count_mask: u64 = if size == 8 { 0x3F } else { 0x1F };
         let shift_count = self.read_operand(inst, 1)? & count_mask;
+
+        // Intel SDM: "If the count is 0, the flags are not affected." VMP
+        // emits zero-count shifts as junk between real operations.
+        if shift_count == 0 {
+            return Ok(());
+        }
 
         let result = match size {
             1 => ((dst_value as u8) << shift_count) as u64,
