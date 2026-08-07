@@ -33,7 +33,10 @@
 //! `FLDZ`, `FNSTSW AX` and `FNSTSW m2byte` — which is how the TOP field and the
 //! condition codes become observable — `FNSTCW`, `FLDCW`, and `FNSTENV
 //! m28byte`, including the `fldz; fnstenv; pop` GetEIP idiom that packers use
-//! to find their own address.
+//! to find their own address. And the integer conversions `FILD m16/m32/m64int`
+//! and `FIST`/`FISTP`, and the compares — `FCOM`/`FCOMP`/`FCOMPP` and the
+//! unordered `FUCOM` forms through the status word, `FCOMI`/`FCOMIP` and
+//! `FUCOMI`/`FUCOMIP` through EFLAGS.
 //!
 //! Not covered, and why:
 //!
@@ -48,9 +51,9 @@
 //!   rather than to its tests. `x87_test.rs` covers the two conversions
 //!   hand-written, to the precision remu64 actually keeps.
 //! - **x87 arithmetic** — `FADD`, `FSUB`, `FMUL`, `FDIV` and their reversed and
-//!   popping variants. Not a scoping decision: remu64 does not implement them.
-//!   `FIDIVR` is dispatched but is the only arithmetic mnemonic that is, and it
-//!   takes an integer operand.
+//!   popping variants. Not a scoping decision: remu64 does not implement them
+//!   yet. `FIDIVR` is dispatched but is the only arithmetic mnemonic that is,
+//!   and it takes an integer operand.
 //! - **Unmasked FPU exceptions.** `FNINIT` masks all six, and the sequences
 //!   never unmask them: an unmasked invalid operation would raise #MF inside the
 //!   stub and take the test process down, the same reason DIV is excluded.
@@ -144,6 +147,124 @@ fn load_and_store_round_trips() {
     h.finish();
 }
 
+// ---------------------------------------------------------------------------
+// The integer conversions. FIST is the single most common x87 instruction in
+// the VMProtect x86 runtime, and it is where the two rules that are not an `as`
+// cast live: an unrepresentable result is the integer indefinite rather than a
+// saturated value, and rounding is to nearest with ties to even. At 16 bits the
+// indefinite is 0x8000, so a great many perfectly ordinary doubles land on it.
+//
+// The generated operands are IEEE-754 draws, so the infinities, the NaNs and
+// the values past 2^31 all reach these — which is exactly the population where
+// a saturating cast and the architecture disagree.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn integer_stores() {
+    let cases = vec![
+        Case::x87(
+            "fld m64fp; fist m16int",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fist(word_ptr(rsp + X87_DST))
+            }),
+        ),
+        Case::x87(
+            "fld m64fp; fist m32int",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fist(dword_ptr(rsp + X87_DST))
+            }),
+        ),
+        // FISTP pops; running two of them proves the pop happened, because the
+        // second store has to find the *other* operand on top.
+        Case::x87(
+            "fld m64fp x2; fistp m32int x2",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fld(qword_ptr(rsp + X87_SRC_B))?;
+                a.fistp(dword_ptr(rsp + X87_DST))?;
+                a.fistp(dword_ptr(rsp + X87_DST2))
+            }),
+        ),
+        Case::x87(
+            "fld m64fp; fistp m16int",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fistp(word_ptr(rsp + X87_DST))
+            }),
+        ),
+        Case::x87(
+            "fld m64fp; fistp m64int",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fistp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// FILD, and the round trip back out through FIST.
+///
+/// The operands are drawn as integers rather than floats — there is no NaN to
+/// feed an integer load — and the round trip is exact at 16 and 32 bits, so any
+/// difference there is a conversion mistake rather than a rounding one.
+#[test]
+fn integer_loads() {
+    let cases = vec![
+        Case::x87(
+            "fild m16int; fistp m32int",
+            64,
+            seq(|a| {
+                a.fild(word_ptr(rsp + X87_SRC_A))?;
+                a.fistp(dword_ptr(rsp + X87_DST))
+            }),
+        )
+        .integer_sources(),
+        Case::x87(
+            "fild m32int; fistp m64int",
+            64,
+            seq(|a| {
+                a.fild(dword_ptr(rsp + X87_SRC_A))?;
+                a.fistp(qword_ptr(rsp + X87_DST))
+            }),
+        )
+        .integer_sources(),
+        // Sign extension: a negative doubleword must come back out negative at
+        // the wider width, which an unsigned read would get wrong for exactly
+        // half the draws.
+        Case::x87(
+            "fild m32int; fstp m64fp",
+            64,
+            seq(|a| {
+                a.fild(dword_ptr(rsp + X87_SRC_A))?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        )
+        .integer_sources(),
+        Case::x87(
+            "fild m16int; fstp m64fp",
+            64,
+            seq(|a| {
+                a.fild(word_ptr(rsp + X87_SRC_A))?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        )
+        .integer_sources(),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
 /// The constants, and the stack discipline that reveals whether a push really
 /// moved TOP. Two loads then two pops must come back in the opposite order;
 /// an implementation that treated the stack as a single register would store
@@ -208,6 +329,155 @@ fn constants_and_stack_order() {
                 a.fld(qword_ptr(rsp + X87_SRC_B))?;
                 a.fstp(st2)?;
                 a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// The compares. FCOM reports through the status word's C3/C2/C0, which only
+// becomes visible to ordinary code through FNSTSW — so these sequences end in
+// one, and the comparison is of AX. FCOMI reports in EFLAGS directly and needs
+// no such round trip.
+//
+// The operands are IEEE-754 draws related by `gen_state`, so equality, the two
+// one-ULP neighbours of it and NaN on either side all arrive by construction.
+// That matters more here than anywhere else in this file: a compare on operands
+// in general position answers "greater" or "less" every time and never reaches
+// the equal or unordered encodings at all.
+// ---------------------------------------------------------------------------
+
+/// Load B then A, so ST(0) is A and ST(1) is B and the pair the generator
+/// related is the pair being compared.
+fn load_pair(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    a.fld(qword_ptr(rsp + X87_SRC_B))?;
+    a.fld(qword_ptr(rsp + X87_SRC_A))
+}
+
+#[test]
+fn compares_through_the_status_word() {
+    let cases = vec![
+        Case::x87(
+            "fcom st(1); fnstsw ax",
+            64,
+            seq(|a| {
+                load_pair(a)?;
+                a.fcom_2(st0, st1)?;
+                a.fnstsw(ax)
+            }),
+        ),
+        Case::x87(
+            "fcom m64fp; fnstsw ax",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fcom(qword_ptr(rsp + X87_SRC_B))?;
+                a.fnstsw(ax)
+            }),
+        ),
+        Case::x87(
+            "fcom m32fp; fnstsw ax",
+            32,
+            seq(|a| {
+                a.fld(dword_ptr(rsp + X87_SRC_A))?;
+                a.fcom(dword_ptr(rsp + X87_SRC_B))?;
+                a.fnstsw(ax)
+            }),
+        ),
+        // FCOMP pops once and FCOMPP twice, so the TOP field FNSTSW reports is
+        // what separates the three forms from each other.
+        Case::x87(
+            "fcomp st(1); fnstsw ax",
+            64,
+            seq(|a| {
+                load_pair(a)?;
+                a.fcomp_2(st0, st1)?;
+                a.fnstsw(ax)
+            }),
+        ),
+        Case::x87(
+            "fcompp; fnstsw ax",
+            64,
+            seq(|a| {
+                load_pair(a)?;
+                a.fcompp()?;
+                a.fnstsw(ax)
+            }),
+        ),
+        // FUCOM differs from FCOM only in which NaN is an invalid operation, so
+        // the two run side by side: same condition codes, different IE.
+        Case::x87(
+            "fucom st(1); fnstsw ax",
+            64,
+            seq(|a| {
+                load_pair(a)?;
+                a.fucom(st0, st1)?;
+                a.fnstsw(ax)
+            }),
+        ),
+        Case::x87(
+            "fucomp st(1); fnstsw ax",
+            64,
+            seq(|a| {
+                load_pair(a)?;
+                a.fucomp(st0, st1)?;
+                a.fnstsw(ax)
+            }),
+        ),
+        Case::x87(
+            "fucompp; fnstsw ax",
+            64,
+            seq(|a| {
+                load_pair(a)?;
+                a.fucompp()?;
+                a.fnstsw(ax)
+            }),
+        ),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// The forms that write EFLAGS. These are compared through the flag comparison
+/// every case already runs, so what they pin includes the half that is easy to
+/// miss: OF, SF and AF are *cleared*, not preserved.
+#[test]
+fn compares_through_the_flags() {
+    let cases = vec![
+        Case::x87(
+            "fcomi st(1)",
+            64,
+            seq(|a| {
+                load_pair(a)?;
+                a.fcomi(st0, st1)
+            }),
+        ),
+        Case::x87(
+            "fcomip st(1)",
+            64,
+            seq(|a| {
+                load_pair(a)?;
+                a.fcomip(st0, st1)
+            }),
+        ),
+        Case::x87(
+            "fucomi st(1)",
+            64,
+            seq(|a| {
+                load_pair(a)?;
+                a.fucomi(st0, st1)
+            }),
+        ),
+        Case::x87(
+            "fucomip st(1)",
+            64,
+            seq(|a| {
+                load_pair(a)?;
+                a.fucomip(st0, st1)
             }),
         ),
     ];

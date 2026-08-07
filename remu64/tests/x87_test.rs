@@ -511,3 +511,149 @@ fn a_subnormal_double_tags_as_valid_on_the_stack() {
         );
     }
 }
+
+// ------------------------------------------------- integer conversions
+
+/// `FIST`/`FISTP` round to nearest with ties to even, and return the *integer
+/// indefinite* rather than a saturated value when the result does not fit.
+///
+/// At 16 bits that indefinite is `0x8000`, which is why the destination width
+/// has to reach the conversion rather than being applied afterwards to a
+/// 32-bit answer — truncating a 32-bit indefinite into a word gives `0x0000`,
+/// a plausible zero in place of an unmistakable marker.
+#[test]
+fn fist_rounds_to_even_and_stores_the_integer_indefinite() {
+    // (value on the stack, expected m16int, expected m32int)
+    let cases: [(f64, u16, u32); 8] = [
+        (2.5, 2, 2),
+        (3.5, 4, 4),
+        (-2.5, (-2i16) as u16, (-2i32) as u32),
+        (1.4, 1, 1),
+        // Past a word but inside a doubleword: only the narrow store overflows.
+        (40000.0, 0x8000, 40000),
+        (f64::NAN, 0x8000, 0x8000_0000),
+        (f64::INFINITY, 0x8000, 0x8000_0000),
+        (-3e9, 0x8000, 0x8000_0000),
+    ];
+
+    for (value, expect16, expect32) in cases {
+        let mut e = engine();
+        e.memory.write(DATA, &value.to_bits().to_le_bytes()).unwrap();
+        // DD 05 <abs32>   fld qword [DATA]
+        // DF 15 <abs32>   fist word  [DATA+16]
+        // DB 15 <abs32>   fist dword [DATA+32]
+        run(
+            &mut e,
+            &[
+                0xDD, 0x05, 0x00, 0x60, 0x00, 0x00, 0xDF, 0x15, 0x10, 0x60, 0x00, 0x00, 0xDB, 0x15,
+                0x20, 0x60, 0x00, 0x00,
+            ],
+            3,
+        );
+
+        let mut word = [0u8; 2];
+        e.memory.read(DATA + 0x10, &mut word).unwrap();
+        assert_eq!(u16::from_le_bytes(word), expect16, "fist m16int of {value}");
+
+        let mut dword = [0u8; 4];
+        e.memory.read(DATA + 0x20, &mut dword).unwrap();
+        assert_eq!(u32::from_le_bytes(dword), expect32, "fist m32int of {value}");
+    }
+}
+
+/// `FILD` sign-extends from the encoded width.
+#[test]
+fn fild_sign_extends_its_source() {
+    for (bytes, expect) in [
+        (vec![0xFFu8, 0xFF], -1.0f64),
+        (vec![0x00, 0x80], -32768.0),
+        (vec![0xFF, 0x7F], 32767.0),
+    ] {
+        let mut e = engine();
+        e.memory.write(DATA, &bytes).unwrap();
+        // DF 05 <abs32>   fild word [DATA]
+        run(&mut e, &[0xDF, 0x05, 0x00, 0x60, 0x00, 0x00], 1);
+        assert_eq!(e.cpu.fpu.read_st(0), expect, "fild m16int of {bytes:?}");
+    }
+}
+
+// ------------------------------------------------- compares
+
+/// `FCOM` reports through C3/C2/C0, and an instruction that signals the
+/// invalid-operation exception does *not* also signal the denormal-operand one.
+///
+/// That precedence (Intel SDM Vol. 1 §8.5) is what the differential oracle
+/// caught: comparing a NaN against a denormal, remu64 set both IE and DE where
+/// the hardware sets IE alone.
+#[test]
+fn fcom_condition_codes_and_exception_precedence() {
+    const C0: u16 = 1 << 8;
+    const C2: u16 = 1 << 10;
+    const C3: u16 = 1 << 14;
+    const IE: u16 = 1;
+    const DE: u16 = 2;
+
+    let denormal = f64::from_bits(1);
+    for (top, source, codes) in [
+        (3.0f64, 1.0f64, 0),           // greater
+        (1.0, 3.0, C0),                // less
+        (2.0, 2.0, C3),                // equal
+        (f64::NAN, 1.0, C0 | C2 | C3), // unordered
+    ] {
+        let mut e = engine();
+        e.memory.write(DATA, &top.to_bits().to_le_bytes()).unwrap();
+        e.memory
+            .write(DATA + 0x10, &source.to_bits().to_le_bytes())
+            .unwrap();
+        // DD 05 <abs32>   fld  qword [DATA]
+        // DC 15 <abs32>   fcom qword [DATA+16]
+        run(
+            &mut e,
+            &[
+                0xDD, 0x05, 0x00, 0x60, 0x00, 0x00, 0xDC, 0x15, 0x10, 0x60, 0x00, 0x00,
+            ],
+            2,
+        );
+        assert_eq!(
+            e.cpu.fpu.status_word & (C0 | C2 | C3),
+            codes,
+            "fcom {top} vs {source}"
+        );
+    }
+
+    // A denormal source with an ordinary ST(0): DE, no IE.
+    let mut e = engine();
+    e.memory.write(DATA, &1.0f64.to_bits().to_le_bytes()).unwrap();
+    e.memory
+        .write(DATA + 0x10, &denormal.to_bits().to_le_bytes())
+        .unwrap();
+    run(
+        &mut e,
+        &[
+            0xDD, 0x05, 0x00, 0x60, 0x00, 0x00, 0xDC, 0x15, 0x10, 0x60, 0x00, 0x00,
+        ],
+        2,
+    );
+    assert_eq!(e.cpu.fpu.status_word & (IE | DE), DE, "denormal alone is DE");
+
+    // The same denormal against a NaN: the invalid operation outranks it.
+    let mut e = engine();
+    e.memory
+        .write(DATA, &f64::NAN.to_bits().to_le_bytes())
+        .unwrap();
+    e.memory
+        .write(DATA + 0x10, &denormal.to_bits().to_le_bytes())
+        .unwrap();
+    run(
+        &mut e,
+        &[
+            0xDD, 0x05, 0x00, 0x60, 0x00, 0x00, 0xDC, 0x15, 0x10, 0x60, 0x00, 0x00,
+        ],
+        2,
+    );
+    assert_eq!(
+        e.cpu.fpu.status_word & (IE | DE),
+        IE,
+        "invalid operation must suppress the denormal flag"
+    );
+}

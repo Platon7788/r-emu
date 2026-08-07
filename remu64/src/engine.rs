@@ -198,6 +198,19 @@ fn updates_fpu_instruction_pointer(mnemonic: Mnemonic) -> bool {
             | Mnemonic::Fldz
             | Mnemonic::Fst
             | Mnemonic::Fstp
+            | Mnemonic::Fild
+            | Mnemonic::Fcom
+            | Mnemonic::Fcomp
+            | Mnemonic::Fcompp
+            | Mnemonic::Fucom
+            | Mnemonic::Fucomp
+            | Mnemonic::Fucompp
+            | Mnemonic::Fcomi
+            | Mnemonic::Fcomip
+            | Mnemonic::Fucomi
+            | Mnemonic::Fucomip
+            | Mnemonic::Fist
+            | Mnemonic::Fistp
             | Mnemonic::Fidivr
     )
 }
@@ -847,6 +860,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Fld1 => self.execute_fld_const(1.0),
             Mnemonic::Fldz => self.execute_fld_const(0.0),
             Mnemonic::Fst | Mnemonic::Fstp => self.execute_fst(inst),
+            Mnemonic::Fild => self.execute_fild(inst),
+            Mnemonic::Fcom | Mnemonic::Fcomp | Mnemonic::Fcompp => self.execute_fcom(inst),
+            Mnemonic::Fucom | Mnemonic::Fucomp | Mnemonic::Fucompp => self.execute_fcom(inst),
+            Mnemonic::Fcomi | Mnemonic::Fcomip | Mnemonic::Fucomi | Mnemonic::Fucomip => {
+                self.execute_fcomi(inst)
+            }
+            Mnemonic::Fist | Mnemonic::Fistp => self.execute_fist(inst),
             Mnemonic::Fldcw => self.execute_fldcw(inst),
             Mnemonic::Fnstsw | Mnemonic::Fstsw => self.execute_fnstsw(inst),
             Mnemonic::Fnstenv => self.execute_fnstenv(inst),

@@ -50,6 +50,56 @@ pub(crate) fn mask_to_width(value: u64, width: usize) -> u64 {
     value & width_mask(width)
 }
 
+/// What a converting instruction returns when the result cannot be
+/// represented: Intel SDM Vol. 1 §4.9.2's *integer indefinite value*, which is
+/// the most negative integer of the destination width.
+pub(crate) fn integer_indefinite(dst_bits: u32) -> i64 {
+    match dst_bits {
+        16 => i16::MIN as i64,
+        32 => i32::MIN as i64,
+        _ => i64::MIN,
+    }
+}
+
+/// The integer an x86 float-to-integer conversion produces from `value`, for a
+/// destination of `dst_bits` bits, rounding or truncating as the instruction
+/// says.
+///
+/// Shared by the SSE `CVT*` family and by x87's `FIST`/`FISTP`, because the two
+/// rules that make this more than an `as` cast are the same for both.
+///
+/// **Out of range is not saturation.** When the rounded result does not fit,
+/// the conversion signals the invalid-operation exception, and masked — as it
+/// is by default and as remu64 always leaves it — returns the integer
+/// indefinite value. NaN and the infinities take the same path. Rust's `as`
+/// clamps to the destination's maximum instead, which produces a plausible
+/// number where the architecture produces an unmistakable one, and so hides the
+/// overflow from any code that checks for it.
+///
+/// **Rounding is to nearest, ties to even**, being the default in both MXCSR
+/// and the x87 control word, and the only mode remu64 models. `f64::round`
+/// rounds ties *away from zero*, so it disagrees on exactly the halfway
+/// values — 2.5 to 3 rather than to 2.
+pub(crate) fn float_to_int(value: f64, dst_bits: u32, truncate: bool) -> i64 {
+    let rounded = if truncate {
+        value.trunc()
+    } else {
+        value.round_ties_even()
+    };
+    // A destination of `b` bits holds [-2^(b-1), 2^(b-1) - 1]. Since `rounded`
+    // is integral, the upper test can be the exclusive `< 2^(b-1)`, which is
+    // the only form that works at 64 bits — `i64::MAX as f64` rounds *up* to
+    // 2^63, one past the range rather than the last value in it. NaN fails both
+    // comparisons and so lands on the indefinite value with the out-of-range
+    // cases rather than needing a test of its own.
+    let limit = 2f64.powi(dst_bits as i32 - 1);
+    if rounded >= -limit && rounded < limit {
+        rounded as i64
+    } else {
+        integer_indefinite(dst_bits)
+    }
+}
+
 /// The IEEE-754 interchange formats SSE and AVX arithmetic work in.
 pub(crate) trait SseFloat: Copy {
     /// The QNaN floating-point indefinite — what an invalid operation on

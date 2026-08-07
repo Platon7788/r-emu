@@ -19,6 +19,32 @@ const F80_SCALE_BIAS: i32 = 16383 + 63;
 const FPU_SW_INVALID: u16 = 0x0001;
 const FPU_SW_DENORMAL: u16 = 0x0002;
 
+/// The condition-code bits a comparison writes. C0/C2/C3 carry the result and
+/// C1 is cleared, since it reports a stack fault's direction rather than
+/// anything a compare computed.
+const FPU_SW_C0: u16 = 1 << 8;
+const FPU_SW_C1: u16 = 1 << 9;
+const FPU_SW_C2: u16 = 1 << 10;
+const FPU_SW_C3: u16 = 1 << 14;
+
+/// The C3/C2/C0 encoding `FCOM` writes for `a` against `b` (Intel SDM Vol. 2,
+/// FCOM): greater is all clear, less is C0, equal is C3, and unordered is all
+/// three — which is what makes `sahf` after `fnstsw ax` land the result on
+/// CF/ZF/PF in the arrangement the integer conditions already read.
+fn compare_condition_codes(a: f64, b: f64) -> u16 {
+    match a.partial_cmp(&b) {
+        Some(std::cmp::Ordering::Greater) => 0,
+        Some(std::cmp::Ordering::Less) => FPU_SW_C0,
+        Some(std::cmp::Ordering::Equal) => FPU_SW_C3,
+        None => FPU_SW_C0 | FPU_SW_C2 | FPU_SW_C3,
+    }
+}
+
+/// Is this value a signalling NaN, as the FPU stack holds it?
+fn is_signalling(value: f64) -> bool {
+    value.is_nan() && value.to_bits() & (1u64 << 51) == 0
+}
+
 /// Decode the 80-bit extended-precision format into the f64 the FPU stack holds.
 ///
 /// Layout: a 64-bit significand carrying an *explicit* integer bit, then a
@@ -105,33 +131,40 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         inst.op_register(0).number() as u8
     }
 
-    /// Apply the exception rules a memory load is defined to apply, and return
-    /// the value the FPU stack actually receives.
+    /// Apply the exception rules a memory operand is subject to, and return the
+    /// value the FPU actually sees along with whether the source was denormal.
     ///
-    /// Two of them (Intel SDM Vol. 2, FLD). A signalling NaN raises the
-    /// invalid-operation exception and — masked, which is the only way this
-    /// engine runs — is *converted to a quiet NaN* before being pushed, so a
-    /// load followed by a store does not give back the bits it was handed. A
-    /// denormal source raises the denormal-operand exception, which changes no
-    /// value but is visible to the FNSTSW that a great deal of hand-written
-    /// floating-point code reads.
+    /// A signalling NaN raises the invalid-operation exception and — masked,
+    /// which is the only way this engine runs — is *converted to a quiet NaN*
+    /// before use, so a load followed by a store does not give back the bits it
+    /// was handed.
+    ///
+    /// The denormal-operand exception is *reported* rather than raised here,
+    /// because whether it gets recorded depends on the instruction. The x87
+    /// exception classes have a precedence (Intel SDM Vol. 1, 8.5): invalid
+    /// operation is detected first, and an instruction that signals it does not
+    /// also signal denormal. FLD can never hit that — a denormal is not a NaN —
+    /// but a compare or an arithmetic operation with one NaN operand and one
+    /// denormal operand does, and the hardware sets IE alone there.
     ///
     /// `exponent_bits` and `significand_bits` describe the *source* format, not
     /// the stack's: a single-precision denormal is a perfectly ordinary double
     /// once widened, so the classification has to happen before the conversion.
-    fn note_load_exceptions(&mut self, bits: u64, exponent_bits: u32, significand_bits: u32) -> u64 {
+    fn note_load_exceptions(
+        &mut self,
+        bits: u64,
+        exponent_bits: u32,
+        significand_bits: u32,
+    ) -> (u64, bool) {
         let significand = bits & ((1u64 << significand_bits) - 1);
         let exponent = (bits >> significand_bits) & ((1u64 << exponent_bits) - 1);
         let quiet_bit = 1u64 << (significand_bits - 1);
 
         if exponent == (1 << exponent_bits) - 1 && significand != 0 && significand & quiet_bit == 0 {
             self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
-            return bits | quiet_bit;
+            return (bits | quiet_bit, false);
         }
-        if exponent == 0 && significand != 0 {
-            self.engine.cpu.fpu.status_word |= FPU_SW_DENORMAL;
-        }
-        bits
+        (bits, exponent == 0 && significand != 0)
     }
 
     pub(crate) fn execute_fld(&mut self, inst: &Instruction) -> Result<()> {
@@ -139,12 +172,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Code::Fld_m32fp => {
                 let addr = self.calculate_memory_address(inst, 0)?;
                 let bits = self.read_memory_sized(addr, 4)? as u32 as u64;
-                f32::from_bits(self.note_load_exceptions(bits, 8, 23) as u32) as f64
+                let (bits, denormal) = self.note_load_exceptions(bits, 8, 23);
+                self.record_denormal(denormal);
+                f32::from_bits(bits as u32) as f64
             }
             Code::Fld_m64fp => {
                 let addr = self.calculate_memory_address(inst, 0)?;
                 let bits = self.read_memory_sized(addr, 8)?;
-                f64::from_bits(self.note_load_exceptions(bits, 11, 52))
+                let (bits, denormal) = self.note_load_exceptions(bits, 11, 52);
+                self.record_denormal(denormal);
+                f64::from_bits(bits)
             }
             Code::Fld_m80fp => self.read_f80(inst)?,
             // FLD ST(i) resolves its source against the *current* TOP, before
@@ -205,6 +242,214 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
 
         if pops {
+            self.engine.cpu.fpu.pop();
+        }
+        Ok(())
+    }
+
+    /// FILD: push a signed integer from memory onto the FPU stack.
+    ///
+    /// The 64-bit form is the one place this engine's `f64` stack shows
+    /// through: the architecture converts to an 80-bit significand, which holds
+    /// every 64-bit integer exactly, and an `f64` holds only 53 bits. Values
+    /// past 2^53 are therefore rounded on the way in. Same root cause as the
+    /// m80fp round trip, and documented in the same place.
+    pub(crate) fn execute_fild(&mut self, inst: &Instruction) -> Result<()> {
+        let addr = self.calculate_memory_address(inst, 0)?;
+        let value = match inst.code() {
+            Code::Fild_m16int => self.read_memory_sized(addr, 2)? as u16 as i16 as f64,
+            Code::Fild_m32int => self.read_memory_sized(addr, 4)? as u32 as i32 as f64,
+            Code::Fild_m64int => self.read_memory_sized(addr, 8)? as i64 as f64,
+            code => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported FILD encoding: {:?}",
+                    code
+                )));
+            }
+        };
+        self.engine.cpu.fpu.push(value);
+        Ok(())
+    }
+
+    /// FIST / FISTP: round ST(0) to an integer and store it, popping for the
+    /// P forms.
+    ///
+    /// The rounding and the out-of-range answer are `float_to_int`'s, shared
+    /// with the SSE conversions: nearest-ties-to-even, and the integer
+    /// indefinite rather than a saturated value when the result does not fit.
+    /// At 16 bits that indefinite is `0x8000`, which is why the width has to
+    /// reach the conversion rather than being applied to a 32-bit answer
+    /// afterwards.
+    pub(crate) fn execute_fist(&mut self, inst: &Instruction) -> Result<()> {
+        let (width, pops) = match inst.code() {
+            Code::Fist_m16int => (2usize, false),
+            Code::Fist_m32int => (4, false),
+            Code::Fistp_m16int => (2, true),
+            Code::Fistp_m32int => (4, true),
+            Code::Fistp_m64int => (8, true),
+            code => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported FIST/FISTP encoding: {:?}",
+                    code
+                )));
+            }
+        };
+
+        let value = self.engine.cpu.fpu.read_st(0);
+        let bits = (width * 8) as u32;
+        let stored = super::float_to_int(value, bits, false);
+        // An unrepresentable result is an invalid operation, and the indefinite
+        // value is its masked response — the same pairing FLD makes for a
+        // signalling NaN.
+        if stored == super::integer_indefinite(bits) && value != stored as f64 {
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
+        }
+
+        let addr = self.calculate_memory_address(inst, 0)?;
+        self.write_memory_sized(addr, stored as u64, width)?;
+
+        if pops {
+            self.engine.cpu.fpu.pop();
+        }
+        Ok(())
+    }
+
+    /// Read the `ST(i)` operand at `index`, or a 32/64-bit float from memory,
+    /// applying the load exception rules a memory operand is subject to.
+    fn fpu_source(&mut self, inst: &Instruction, operand: u32) -> Result<(f64, bool)> {
+        if inst.op_kind(operand) == iced_x86::OpKind::Register {
+            let value = self
+                .engine
+                .cpu
+                .fpu
+                .read_st(inst.op_register(operand).number() as u8);
+            // A register source is already in the stack's format, where this
+            // engine's f64 has no denormal an 80-bit register would have had.
+            return Ok((value, false));
+        }
+        let addr = self.calculate_memory_address(inst, operand)?;
+        Ok(match inst.memory_size().size() {
+            4 => {
+                let bits = self.read_memory_sized(addr, 4)? as u32 as u64;
+                let (bits, denormal) = self.note_load_exceptions(bits, 8, 23);
+                (f32::from_bits(bits as u32) as f64, denormal)
+            }
+            _ => {
+                let bits = self.read_memory_sized(addr, 8)?;
+                let (bits, denormal) = self.note_load_exceptions(bits, 11, 52);
+                (f64::from_bits(bits), denormal)
+            }
+        })
+    }
+
+    /// Record the denormal-operand exception, unless this instruction has
+    /// already signalled the invalid-operation exception that outranks it.
+    fn record_denormal(&mut self, denormal: bool) {
+        if denormal {
+            self.engine.cpu.fpu.status_word |= FPU_SW_DENORMAL;
+        }
+    }
+
+    /// FCOM/FCOMP/FCOMPP and the unordered FUCOM forms: compare ST(0) against
+    /// the source and report through the status word's condition codes.
+    ///
+    /// The two families differ only in which NaN is an invalid operation. FCOM
+    /// signals on *any* NaN; FUCOM signals only on a signalling one, which is
+    /// the entire reason it exists — it lets a language compare values that may
+    /// be quiet NaNs without raising. The condition codes they write are
+    /// identical.
+    pub(crate) fn execute_fcom(&mut self, inst: &Instruction) -> Result<()> {
+        let ((source, denormal), pops, quiet_ok) = match inst.code() {
+            Code::Fcom_m32fp | Code::Fcom_m64fp => (self.fpu_source(inst, 0)?, 0, false),
+            Code::Fcomp_m32fp | Code::Fcomp_m64fp => (self.fpu_source(inst, 0)?, 1, false),
+            Code::Fcom_st0_sti | Code::Fcom_st0_sti_DCD0 => (self.fpu_source(inst, 1)?, 0, false),
+            Code::Fcomp_st0_sti | Code::Fcomp_st0_sti_DCD8 | Code::Fcomp_st0_sti_DED0 => {
+                (self.fpu_source(inst, 1)?, 1, false)
+            }
+            Code::Fcompp => ((self.engine.cpu.fpu.read_st(1), false), 2, false),
+            Code::Fucom_st0_sti => (self.fpu_source(inst, 1)?, 0, true),
+            Code::Fucomp_st0_sti => (self.fpu_source(inst, 1)?, 1, true),
+            Code::Fucompp => ((self.engine.cpu.fpu.read_st(1), false), 2, true),
+            code => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported FCOM encoding: {:?}",
+                    code
+                )));
+            }
+        };
+
+        let top = self.engine.cpu.fpu.read_st(0);
+        let codes = compare_condition_codes(top, source);
+        let invalid = if quiet_ok {
+            is_signalling(top) || is_signalling(source)
+        } else {
+            top.is_nan() || source.is_nan()
+        };
+        let fpu = &mut self.engine.cpu.fpu;
+        fpu.status_word =
+            (fpu.status_word & !(FPU_SW_C0 | FPU_SW_C1 | FPU_SW_C2 | FPU_SW_C3)) | codes;
+        if invalid {
+            fpu.status_word |= FPU_SW_INVALID;
+        } else {
+            self.record_denormal(denormal);
+        }
+
+        for _ in 0..pops {
+            self.engine.cpu.fpu.pop();
+        }
+        Ok(())
+    }
+
+    /// FCOMI/FCOMIP/FUCOMI/FUCOMIP: the same comparison, reported in EFLAGS
+    /// instead of the status word, so the result reaches a conditional jump
+    /// without a round trip through AX.
+    ///
+    /// ZF/PF/CF take the arrangement COMISS uses, and OF, SF and AF are
+    /// *cleared* — the same rule, and the same trap, as `set_comparison_flags`.
+    pub(crate) fn execute_fcomi(&mut self, inst: &Instruction) -> Result<()> {
+        let (pops, quiet_ok) = match inst.code() {
+            Code::Fcomi_st0_sti => (0, false),
+            Code::Fcomip_st0_sti => (1, false),
+            Code::Fucomi_st0_sti => (0, true),
+            Code::Fucomip_st0_sti => (1, true),
+            code => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported FCOMI encoding: {:?}",
+                    code
+                )));
+            }
+        };
+
+        let (source, denormal) = self.fpu_source(inst, 1)?;
+        let top = self.engine.cpu.fpu.read_st(0);
+
+        use crate::cpu::Flags;
+        self.engine
+            .cpu
+            .rflags
+            .remove(Flags::ZF | Flags::CF | Flags::PF | Flags::OF | Flags::SF | Flags::AF);
+        match top.partial_cmp(&source) {
+            Some(std::cmp::Ordering::Greater) => {}
+            Some(std::cmp::Ordering::Less) => self.engine.cpu.rflags.insert(Flags::CF),
+            Some(std::cmp::Ordering::Equal) => self.engine.cpu.rflags.insert(Flags::ZF),
+            None => self
+                .engine
+                .cpu
+                .rflags
+                .insert(Flags::ZF | Flags::CF | Flags::PF),
+        }
+
+        if if quiet_ok {
+            is_signalling(top) || is_signalling(source)
+        } else {
+            top.is_nan() || source.is_nan()
+        } {
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
+        } else {
+            self.record_denormal(denormal);
+        }
+
+        for _ in 0..pops {
             self.engine.cpu.fpu.pop();
         }
         Ok(())
