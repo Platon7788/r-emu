@@ -801,7 +801,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Scasd => self.execute_scasd(inst),
             Mnemonic::Scasq => self.execute_scasq(inst),
             Mnemonic::Cmpsw => self.execute_cmpsw(inst),
-            Mnemonic::Cmpsd => self.execute_cmpsd_string(inst),
+            Mnemonic::Cmpsd => self.execute_cmpsd(inst),
             Mnemonic::Cmpsq => self.execute_cmpsq(inst),
             Mnemonic::Pcmpistri => self.execute_pcmpistri(inst),
             Mnemonic::Bswap => self.execute_bswap(inst),
@@ -951,17 +951,23 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
-    fn compare_floats(&self, a: f32, b: f32, imm: u8) -> bool {
-        match imm {
-            0 => a == b,                      // Equal
-            1 => a < b,                       // Less than
-            2 => a <= b,                      // Less than or equal
-            3 => a.is_nan() || b.is_nan(),    // Unordered (NaN)
-            4 => a != b,                      // Not equal
-            5 => !(a < b),                    // Not less than
-            6 => !(a <= b),                   // Not less than or equal
-            7 => !(a.is_nan() || b.is_nan()), // Ordered (not NaN)
-            _ => false,
+    /// The predicate a CMPPS/CMPSS/CMPSD immediate selects.
+    ///
+    /// Generic over the precision so the single and double forms cannot drift
+    /// apart. "Unordered" is `partial_cmp` returning nothing, which is exactly
+    /// what IEEE-754 means by it and what `is_nan` on either operand was
+    /// spelling out longhand.
+    fn compare_floats<T: PartialOrd>(&self, a: T, b: T, imm: u8) -> bool {
+        let unordered = a.partial_cmp(&b).is_none();
+        match imm & 7 {
+            0 => a == b,      // Equal
+            1 => a < b,       // Less than
+            2 => a <= b,      // Less than or equal
+            3 => unordered,   // Unordered (NaN)
+            4 => a != b,      // Not equal — true when unordered
+            5 => !(a < b),    // Not less than
+            6 => !(a <= b),   // Not less than or equal
+            _ => !unordered,  // Ordered (not NaN)
         }
     }
 

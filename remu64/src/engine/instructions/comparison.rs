@@ -110,6 +110,55 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
+    /// `CMPSD` names two unrelated instructions — the SSE2 scalar-double
+    /// compare and the string compare — and iced reports both under
+    /// `Mnemonic::Cmpsd`, so the mnemonic alone cannot pick the handler.
+    ///
+    /// The SSE form is the one with an XMM destination; the string form has no
+    /// register operands. `MOVSD` has the identical collision and is
+    /// discriminated the identical way.
+    pub(crate) fn execute_cmpsd(&mut self, inst: &Instruction) -> Result<()> {
+        if inst.op_kind(0) == OpKind::Register && inst.op_register(0).is_xmm() {
+            self.execute_cmpsd_sse(inst)
+        } else {
+            self.execute_cmpsd_string(inst)
+        }
+    }
+
+    /// `CMPSD xmm1, xmm2/m64, imm8` — the SSE2 scalar-double compare.
+    fn execute_cmpsd_sse(&mut self, inst: &Instruction) -> Result<()> {
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)? as u64
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_sized(addr, 8)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid CMPSD source".to_string(),
+                ));
+            }
+        };
+
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let matched = self.compare_floats(
+            f64::from_bits(dst_value as u64),
+            f64::from_bits(src_value),
+            inst.immediate(2) as u8,
+        );
+
+        // The upper 64 bits of the destination are untouched.
+        let result = (dst_value & !0xFFFF_FFFF_FFFF_FFFFu128)
+            | if matched { u64::MAX as u128 } else { 0 };
+
+        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        Ok(())
+    }
+
     pub(crate) fn execute_comiss(&mut self, inst: &Instruction) -> Result<()> {
         // COMISS: Compare Ordered Scalar Single-Precision Floating-Point Values and Set EFLAGS
         let src1_reg = self.convert_register(inst.op_register(0))?;

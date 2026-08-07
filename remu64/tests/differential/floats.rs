@@ -39,7 +39,7 @@
 //! Covered at 128 bits: `ADDPS`/`SUBPS`/`MULPS`/`DIVPS`; `ANDPS`/`ORPS`/`XORPS`;
 //! `CMPPS` at all eight predicates; `SHUFPS`/`SHUFPD`, the four `UNPCK` forms,
 //! `MOVAPS`/`MOVUPS`/`MOVLHPS`; the scalar `ADDSS`/`SUBSS`/`MULSS`/`DIVSS` and
-//! their double forms, `CMPSS`; `COMISS`/`UCOMISS`, whose result is the flags;
+//! their double forms, `CMPSS`/`CMPSD`; `COMISS`/`UCOMISS`, whose result is the flags;
 //! and the conversions `CVTPS2PD`, `CVTPD2PS`,
 //! `CVTSS2SD` and `CVTSD2SS`. And the
 //! VEX.128 arithmetic, min/max, square root, logic and compare forms, which are
@@ -52,8 +52,8 @@
 //!   remu64 does not implement them. The VEX forms of the first three *are*
 //!   implemented and are covered, which is the asymmetry that made the gap
 //!   visible.
-//! - **`CMPSD` and the integer conversions.** Coming in the commits that fix
-//!   what they found.
+//! - **The integer conversions.** Coming in the commit that fixes what they
+//!   found.
 //! - **YMM widths.** The stub transfers 128 bits per vector register; the
 //!   VEX.128 cases below are comparable because their result *is* 128 bits.
 //!   See `avx.rs`.
@@ -345,6 +345,27 @@ fn scalar_compare_to_flags() {
         Case::float_to_gpr("comiss", 32, asm(|a| a.comiss(xmm0, xmm1))),
         Case::float_to_gpr("ucomiss", 32, asm(|a| a.ucomiss(xmm0, xmm1))),
     ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// The scalar double compare has a mnemonic collision behind it: iced reports
+/// `CMPSD xmm1, xmm2/m64, imm8` and the `CMPSD` *string* instruction under the
+/// same `Mnemonic::Cmpsd`, so a dispatch that switches on the mnemonic alone
+/// runs one as the other.
+#[test]
+fn scalar_double_compare() {
+    let cases: Vec<Case> = PREDICATES
+        .iter()
+        .map(|(name, imm)| {
+            Case::float(
+                format!("cmpsd {name}"),
+                64,
+                asm(|a| a.cmpsd_3(xmm0, xmm1, *imm)),
+            )
+        })
+        .collect();
     let mut h = Harness::new();
     h.run_all(cases);
     h.finish();

@@ -302,3 +302,57 @@ fn comiss_clears_the_flags_it_does_not_compute() {
         }
     }
 }
+
+/// `CMPSD xmm1, xmm2/m64, imm8` is the SSE2 scalar-double compare, not the
+/// string compare that shares its mnemonic.
+///
+/// iced reports both under `Mnemonic::Cmpsd`, and a dispatch keyed on the
+/// mnemonic alone runs the wrong one: the string form walks RSI and RDI, so the
+/// SSE instruction read memory it was never given, wrote the arithmetic flags,
+/// advanced two registers it does not name, and left the destination alone.
+/// `MOVSD` has the same collision and was already discriminated; this one was
+/// missed. Found by the differential oracle, where it showed up as remu64
+/// refusing to execute at all — the walked pointers landed outside the mapped
+/// page.
+#[test]
+fn cmpsd_is_the_scalar_double_compare_not_the_string_one() {
+    // Deliberately unmapped: if the string form runs, this is what it reads.
+    const NOWHERE: u64 = 0xDEAD_0000;
+
+    for (lhs, rhs, imm, expect) in [
+        (1.0f64, 1.0f64, 0u8, true),  // EQ
+        (1.0, 2.0, 0, false),         // EQ
+        (1.0, 2.0, 1, true),          // LT
+        (2.0, 1.0, 1, false),         // LT
+        (f64::NAN, 1.0, 3, true),     // UNORD
+        (1.0, 1.0, 3, false),         // UNORD
+        (f64::NAN, 1.0, 4, true),     // NEQ is true on unordered
+        (f64::NAN, 1.0, 7, false),    // ORD
+    ] {
+        let mut emu = Engine::new(EngineMode::Mode64);
+        emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+
+        // A distinctive upper half, which a scalar operation must preserve.
+        let upper = 0xA5A5_5A5A_A5A5_5A5Au128 << 64;
+        emu.xmm_write(Register::XMM0, upper | lhs.to_bits() as u128);
+        emu.xmm_write(Register::XMM1, upper | rhs.to_bits() as u128);
+        emu.reg_write(Register::RSI, NOWHERE);
+        emu.reg_write(Register::RDI, NOWHERE);
+
+        // F2 0F C2 C1 imm8
+        let code = vec![0xF2, 0x0F, 0xC2, 0xC1, imm];
+        emu.memory.write(0x1000, &code).unwrap();
+        emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
+            .unwrap();
+
+        let result = emu.xmm_read(Register::XMM0);
+        assert_eq!(
+            result as u64,
+            if expect { u64::MAX } else { 0 },
+            "cmpsd {lhs} vs {rhs} predicate {imm}"
+        );
+        assert_eq!(result >> 64, upper >> 64, "cmpsd disturbed the upper half");
+        assert_eq!(emu.reg_read(Register::RSI), NOWHERE, "cmpsd walked RSI");
+        assert_eq!(emu.reg_read(Register::RDI), NOWHERE, "cmpsd walked RDI");
+    }
+}
