@@ -72,11 +72,14 @@
 //! - **Rotates as the flag setter.** They write only CF and OF, so half the
 //!   conditions would be reading preserved input flags rather than anything the
 //!   rotate computed.
-//! - **JCXZ/JECXZ/JRCXZ, LOOP/LOOPE/LOOPNE, CALL/RET, and indirect or far
-//!   branches.** These read RCX or the stack rather than flags, and CALL/RET
-//!   need the harness to reason about return addresses that differ between the
-//!   two engines by construction. `loop_test.rs` and `far_branch_test.rs` cover
-//!   them hand-written; bringing them under the oracle is a separate change.
+//! - **JCXZ/JECXZ/JRCXZ and LOOP/LOOPE/LOOPNE.** These read RCX rather than
+//!   flags, so they belong to no flag writer's cross product. `loop_test.rs`
+//!   covers them hand-written.
+//! - **CALL/RET and the indirect transfers.** They compare an absolute address
+//!   rather than a flag, which needs its own normalisation; `transfers.rs` does
+//!   them under the oracle.
+//! - **Far branches**, which load CS — the oracle's stub cannot change its own
+//!   code segment and survive. `far_branch_test.rs` covers them hand-written.
 //! - **CMOVcc and SETcc.** Same condition-code evaluation, no branch. Worth
 //!   folding in later, and cheap, but they are not control flow.
 

@@ -48,6 +48,13 @@
 //! short sequence rather than a single instruction; see `branches.rs` for the
 //! shape and for what it deliberately leaves out.
 //!
+//! And the rest of near control flow — CALL, RET, `RET imm16`, and the indirect
+//! jumps and calls through a register, through memory, and through a
+//! scaled-index jump table, plus the `push; ret` and `call next; pop` idioms.
+//! Those compare an *absolute* address, which is a different number in each
+//! engine by construction; `transfers.rs` explains how it is made comparable and
+//! what each case pins.
+//!
 //! And: the SSE2 packed *integer* instructions with an XMM destination —
 //! add/subtract, the bitwise family, the equality and signed-greater-than
 //! compares, the multiplies, min/max/average, the saturating packs, the
@@ -146,6 +153,7 @@ mod packed;
 mod remu;
 mod state;
 mod strings;
+mod transfers;
 
 use std::collections::HashSet;
 
