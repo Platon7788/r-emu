@@ -6,6 +6,63 @@ use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
 use iced_x86::{Instruction, OpKind};
 
+/// What a converting instruction returns when the result cannot be
+/// represented: Intel SDM Vol. 1 §4.9.2's *integer indefinite value*, which is
+/// the most negative integer of the destination width.
+fn integer_indefinite(dst_bits: u32) -> i64 {
+    if dst_bits == 32 {
+        i32::MIN as i64
+    } else {
+        i64::MIN
+    }
+}
+
+/// The integer an x86 float-to-integer conversion produces from `value`, for a
+/// destination of `dst_bits` bits, rounding or truncating as the instruction
+/// says.
+///
+/// Two rules here are not the ones a `as` cast implements, which is why this is
+/// one shared function rather than the six near-copies it replaces.
+///
+/// **Out of range is not saturation.** When the rounded result does not fit,
+/// the conversion signals the invalid-operation exception, and masked — as it
+/// is by default and as remu64 always leaves it — returns the integer
+/// indefinite value. NaN and the infinities take the same path. Rust's `as`
+/// clamps to the destination's maximum instead, which produces a plausible
+/// number where the architecture produces an unmistakable one, and so hides the
+/// overflow from any code that checks for it.
+///
+/// **Rounding is to nearest, ties to even**, being the MXCSR default and the
+/// only mode remu64 models. `f64::round` rounds ties *away from zero*, so it
+/// disagrees on exactly the halfway values — 2.5 to 3 rather than to 2 — which
+/// no random draw is likely to produce and every compiler-emitted rounding
+/// helper eventually will.
+///
+/// The arithmetic runs at double precision for both source widths, which is
+/// exact: every f32 is an f64, and every f32 large enough to round is already
+/// an integer.
+fn float_to_int(value: f64, dst_bits: u32, truncate: bool) -> i64 {
+    let rounded = if truncate {
+        value.trunc()
+    } else {
+        value.round_ties_even()
+    };
+    // NaN fails both comparisons, so it lands on the indefinite value with the
+    // out-of-range cases rather than needing a test of its own. The upper bound
+    // is strict at 64 bits because `i64::MAX as f64` rounds *up* to 2^63, which
+    // is one past the representable range rather than the last value in it.
+    let representable = if dst_bits == 32 {
+        rounded >= -2147483648.0 && rounded <= 2147483647.0
+    } else {
+        rounded >= -9223372036854775808.0 && rounded < 9223372036854775808.0
+    };
+    if representable {
+        rounded as i64
+    } else {
+        integer_indefinite(dst_bits)
+    }
+}
+
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
     pub(crate) fn execute_cvtps2pd(&mut self, inst: &Instruction) -> Result<()> {
         // Convert Packed Single-Precision FP to Packed Double-Precision FP
@@ -163,15 +220,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Convert to signed integers with rounding
         let mut result = 0u128;
         for i in 0..4 {
-            let int_val = if floats[i].is_nan() {
-                i32::MIN // Indefinite integer value
-            } else if floats[i] > i32::MAX as f32 {
-                i32::MAX
-            } else if floats[i] < i32::MIN as f32 {
-                i32::MIN
-            } else {
-                floats[i].round() as i32
-            };
+            let int_val = float_to_int(floats[i] as f64, 32, false);
             result |= (int_val as u32 as u128) << (i * 32);
         }
 
@@ -208,15 +257,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Convert to signed integers with truncation
         let mut result = 0u128;
         for i in 0..4 {
-            let int_val = if floats[i].is_nan() {
-                i32::MIN // Indefinite integer value
-            } else if floats[i] > i32::MAX as f32 {
-                i32::MAX
-            } else if floats[i] < i32::MIN as f32 {
-                i32::MIN
-            } else {
-                floats[i].trunc() as i32
-            };
+            let int_val = float_to_int(floats[i] as f64, 32, true);
             result |= (int_val as u32 as u128) << (i * 32);
         }
 
@@ -349,27 +390,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         // Convert to signed integer with rounding
-        let int_val = if float_value.is_nan() {
-            i64::MIN // Indefinite integer value
-        } else if self.is_64bit_register(dst_reg) {
-            // 64-bit destination
-            if float_value > i64::MAX as f32 {
-                i64::MAX
-            } else if float_value < i64::MIN as f32 {
-                i64::MIN
-            } else {
-                float_value.round() as i64
-            }
-        } else {
-            // 32-bit destination
-            if float_value > i32::MAX as f32 {
-                i32::MAX as i64
-            } else if float_value < i32::MIN as f32 {
-                i32::MIN as i64
-            } else {
-                float_value.round() as i32 as i64
-            }
-        };
+        let dst_bits = if self.is_64bit_register(dst_reg) { 64 } else { 32 };
+        let int_val = float_to_int(float_value as f64, dst_bits, false);
 
         self.engine.cpu.try_write_reg(dst_reg, int_val as u64)?;
         Ok(())
@@ -395,27 +417,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         // Convert to signed integer with rounding
-        let int_val = if double_value.is_nan() {
-            i64::MIN // Indefinite integer value
-        } else if self.is_64bit_register(dst_reg) {
-            // 64-bit destination
-            if double_value > i64::MAX as f64 {
-                i64::MAX
-            } else if double_value < i64::MIN as f64 {
-                i64::MIN
-            } else {
-                double_value.round() as i64
-            }
-        } else {
-            // 32-bit destination
-            if double_value > i32::MAX as f64 {
-                i32::MAX as i64
-            } else if double_value < i32::MIN as f64 {
-                i32::MIN as i64
-            } else {
-                double_value.round() as i32 as i64
-            }
-        };
+        let dst_bits = if self.is_64bit_register(dst_reg) { 64 } else { 32 };
+        let int_val = float_to_int(double_value as f64, dst_bits, false);
 
         self.engine.cpu.try_write_reg(dst_reg, int_val as u64)?;
         Ok(())
@@ -441,27 +444,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         // Convert to signed integer with truncation
-        let int_val = if float_value.is_nan() {
-            i64::MIN // Indefinite integer value
-        } else if self.is_64bit_register(dst_reg) {
-            // 64-bit destination
-            if float_value > i64::MAX as f32 {
-                i64::MAX
-            } else if float_value < i64::MIN as f32 {
-                i64::MIN
-            } else {
-                float_value.trunc() as i64
-            }
-        } else {
-            // 32-bit destination
-            if float_value > i32::MAX as f32 {
-                i32::MAX as i64
-            } else if float_value < i32::MIN as f32 {
-                i32::MIN as i64
-            } else {
-                float_value.trunc() as i32 as i64
-            }
-        };
+        let dst_bits = if self.is_64bit_register(dst_reg) { 64 } else { 32 };
+        let int_val = float_to_int(float_value as f64, dst_bits, true);
 
         self.engine.cpu.try_write_reg(dst_reg, int_val as u64)?;
         Ok(())
@@ -487,27 +471,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         // Convert to signed integer with truncation
-        let int_val = if double_value.is_nan() {
-            i64::MIN // Indefinite integer value
-        } else if self.is_64bit_register(dst_reg) {
-            // 64-bit destination
-            if double_value > i64::MAX as f64 {
-                i64::MAX
-            } else if double_value < i64::MIN as f64 {
-                i64::MIN
-            } else {
-                double_value.trunc() as i64
-            }
-        } else {
-            // 32-bit destination
-            if double_value > i32::MAX as f64 {
-                i32::MAX as i64
-            } else if double_value < i32::MIN as f64 {
-                i32::MIN as i64
-            } else {
-                double_value.trunc() as i32 as i64
-            }
-        };
+        let dst_bits = if self.is_64bit_register(dst_reg) { 64 } else { 32 };
+        let int_val = float_to_int(double_value as f64, dst_bits, true);
 
         self.engine.cpu.try_write_reg(dst_reg, int_val as u64)?;
         Ok(())

@@ -41,7 +41,8 @@
 //! `MOVAPS`/`MOVUPS`/`MOVLHPS`; the scalar `ADDSS`/`SUBSS`/`MULSS`/`DIVSS` and
 //! their double forms, `CMPSS`/`CMPSD`; `COMISS`/`UCOMISS`, whose result is the flags;
 //! and the conversions `CVTPS2PD`, `CVTPD2PS`, `CVTSS2SD`, `CVTSD2SS`,
-//! `CVTDQ2PS`, `CVTSI2SS` and `CVTSI2SD`. And the
+//! `CVTDQ2PS`, `CVTSI2SS`, `CVTSI2SD`, `CVTPS2DQ`, `CVTTPS2DQ` and the
+//! float-to-GPR `CVTSS2SI`, `CVTTSS2SI`, `CVTSD2SI`, `CVTTSD2SI`. And the
 //! VEX.128 arithmetic, min/max, square root, logic and compare forms, which are
 //! separate code paths in remu64 from their SSE namesakes.
 //!
@@ -52,8 +53,6 @@
 //!   remu64 does not implement them. The VEX forms of the first three *are*
 //!   implemented and are covered, which is the asymmetry that made the gap
 //!   visible.
-//! - **The float-to-integer conversions.** Coming in the commit that fixes
-//!   what they found.
 //! - **YMM widths.** The stub transfers 128 bits per vector register; the
 //!   VEX.128 cases below are comparable because their result *is* 128 bits.
 //!   See `avx.rs`.
@@ -384,6 +383,30 @@ fn conversions_from_integer() {
         Case::float("cvtsi2sd r64", 64, asm(|a| a.cvtsi2sd(xmm0, rax))).integer_sources(),
         Case::float("cvtsi2ss r32", 32, asm(|a| a.cvtsi2ss(xmm0, eax))).integer_sources(),
         Case::float("cvtsi2sd r32", 64, asm(|a| a.cvtsi2sd(xmm0, eax))).integer_sources(),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// Float to integer — the direction with two rules a memory-safe language gets
+/// differently: what happens outside the representable range, and which way a
+/// halfway value rounds. Both destination widths are run for every scalar form,
+/// because the indefinite value differs between them and a 32-bit destination
+/// is the one where a 64-bit indefinite silently truncates to zero.
+#[test]
+fn conversions_to_integer() {
+    let cases = vec![
+        Case::float("cvtps2dq", 32, asm(|a| a.cvtps2dq(xmm0, xmm1))),
+        Case::float("cvttps2dq", 32, asm(|a| a.cvttps2dq(xmm0, xmm1))),
+        Case::float_to_gpr("cvtss2si r32", 32, asm(|a| a.cvtss2si(eax, xmm1))),
+        Case::float_to_gpr("cvtss2si r64", 32, asm(|a| a.cvtss2si(rax, xmm1))),
+        Case::float_to_gpr("cvttss2si r32", 32, asm(|a| a.cvttss2si(eax, xmm1))),
+        Case::float_to_gpr("cvttss2si r64", 32, asm(|a| a.cvttss2si(rax, xmm1))),
+        Case::float_to_gpr("cvtsd2si r32", 64, asm(|a| a.cvtsd2si(eax, xmm1))),
+        Case::float_to_gpr("cvtsd2si r64", 64, asm(|a| a.cvtsd2si(rax, xmm1))),
+        Case::float_to_gpr("cvttsd2si r32", 64, asm(|a| a.cvttsd2si(eax, xmm1))),
+        Case::float_to_gpr("cvttsd2si r64", 64, asm(|a| a.cvttsd2si(rax, xmm1))),
     ];
     let mut h = Harness::new();
     h.run_all(cases);

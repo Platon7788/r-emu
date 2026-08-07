@@ -351,3 +351,101 @@ fn cvtsi2ss_and_cvtsi2sd_sign_extend_a_32bit_source() {
         }
     }
 }
+
+/// A float-to-integer conversion that cannot represent its result returns the
+/// *integer indefinite value*, and rounds halfway cases to even.
+///
+/// Intel SDM Vol. 1 §4.9.2: an out-of-range conversion signals the invalid
+/// operation exception, and with it masked returns the most negative integer of
+/// the destination width — 0x8000_0000 for a doubleword, 0x8000_..._0000 for a
+/// quadword. NaN and the infinities take the same path. Rust's float-to-integer
+/// cast saturates to the destination *maximum* instead, so remu64 answered
+/// 0x7FFF_FFFF where the hardware answers 0x8000_0000: a plausible number in
+/// place of an unmistakable one, which is worse than a wrong answer because
+/// code that range-checks its input cannot see it.
+///
+/// The rounding half is the same shape of mistake: `f64::round` rounds ties
+/// away from zero, and every one of these instructions rounds to nearest with
+/// ties to even.
+///
+/// Both found by the differential oracle against the host CPU.
+#[test]
+fn float_to_integer_conversions_produce_the_integer_indefinite_value() {
+    const INDEFINITE_32: u64 = 0x8000_0000;
+    const INDEFINITE_64: u64 = 0x8000_0000_0000_0000;
+
+    // (source double, expected 32-bit destination, expected 64-bit destination)
+    let cases: [(f64, u64, u64); 8] = [
+        (f64::NAN, INDEFINITE_32, INDEFINITE_64),
+        (f64::INFINITY, INDEFINITE_32, INDEFINITE_64),
+        (f64::NEG_INFINITY, INDEFINITE_32, INDEFINITE_64),
+        // Just past the top of a doubleword, comfortably inside a quadword.
+        (2147483648.0, INDEFINITE_32, 2147483648),
+        (-2147483649.0, INDEFINITE_32, (-2147483649i64) as u64),
+        // Exactly 2^63: the first value a quadword cannot hold either.
+        (9223372036854775808.0, INDEFINITE_32, INDEFINITE_64),
+        // Ties round to even, not away from zero.
+        (2.5, 2, 2),
+        (3.5, 4, 4),
+    ];
+
+    for (value, expect32, expect64) in cases {
+        for (name, code, wide) in [
+            // F2 0F 2D C1        cvtsd2si eax, xmm1
+            ("cvtsd2si r32", vec![0xF2u8, 0x0F, 0x2D, 0xC1], false),
+            // F2 48 0F 2D C1     cvtsd2si rax, xmm1
+            ("cvtsd2si r64", vec![0xF2, 0x48, 0x0F, 0x2D, 0xC1], true),
+        ] {
+            let mut engine = Engine::new(EngineMode::Mode64);
+            engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+            engine.xmm_write(Register::XMM1, value.to_bits() as u128);
+            engine.memory.write(0x1000, &code).unwrap();
+            engine
+                .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
+                .unwrap();
+
+            assert_eq!(
+                engine.reg_read(Register::RAX),
+                if wide { expect64 } else { expect32 },
+                "{name} of {value}"
+            );
+        }
+    }
+
+    // And the packed form, whose destination is always a doubleword. CVTPS2DQ
+    // rounds; CVTTPS2DQ truncates, so 2.5 goes to 2 either way but -2.5 does
+    // not, which is what separates the two here.
+    let lanes = [f32::NAN, 3.5e10, 2.5, -2.5];
+    let packed = lanes
+        .iter()
+        .enumerate()
+        .fold(0u128, |acc, (i, f)| acc | ((f.to_bits() as u128) << (i * 32)));
+
+    for (name, code, expect) in [
+        // 66 0F 5B C1        cvtps2dq xmm0, xmm1
+        ("cvtps2dq", vec![0x66u8, 0x0F, 0x5B, 0xC1], [
+            INDEFINITE_32 as u32, INDEFINITE_32 as u32, 2, (-2i32) as u32,
+        ]),
+        // F3 0F 5B C1        cvttps2dq xmm0, xmm1
+        ("cvttps2dq", vec![0xF3, 0x0F, 0x5B, 0xC1], [
+            INDEFINITE_32 as u32, INDEFINITE_32 as u32, 2, (-2i32) as u32,
+        ]),
+    ] {
+        let mut engine = Engine::new(EngineMode::Mode64);
+        engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+        engine.xmm_write(Register::XMM1, packed);
+        engine.memory.write(0x1000, &code).unwrap();
+        engine
+            .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
+            .unwrap();
+
+        let result = engine.xmm_read(Register::XMM0);
+        for (i, want) in expect.iter().enumerate() {
+            assert_eq!(
+                ((result >> (i * 32)) & 0xFFFF_FFFF) as u32,
+                *want,
+                "{name} lane {i} of {lanes:?}"
+            );
+        }
+    }
+}
