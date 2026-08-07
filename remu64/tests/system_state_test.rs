@@ -259,3 +259,47 @@ fn cr0_defaults_to_a_protected_mode_paging_configuration() {
         "PG must be set: user code runs paged"
     );
 }
+
+// ------------------------------------------------------------------ xgetbv
+
+/// `0F 01 D0` -> `xgetbv`.
+///
+/// CPUID.1:ECX advertises OSXSAVE and AVX (both real: `avx_arithmetic_test.rs`
+/// and friends exercise the AVX dispatch), and MSVC's CRT startup checks that
+/// pair and then unconditionally runs XGETBV — the crash R64-2 fixed. Unlike
+/// XSETBV (CPL0-only, never reached from a user-mode trace), XGETBV is
+/// unprivileged and needed a real handler rather than a bit clear.
+const XGETBV: [u8; 3] = [0x0F, 0x01, 0xD0];
+
+#[test]
+fn xgetbv_reads_xcr0_into_edx_eax() {
+    let mut engine = engine(EngineMode::Mode64);
+    engine.reg_write(Register::RCX, 0);
+    engine.reg_write(Register::RAX, 0xFFFF_FFFF_FFFF_FFFF);
+    engine.reg_write(Register::RDX, 0xFFFF_FFFF_FFFF_FFFF);
+
+    run(&mut engine, &XGETBV, 1);
+
+    assert_eq!(
+        engine.reg_read(Register::EAX),
+        0x7,
+        "x87 | SSE | AVX state enabled"
+    );
+    assert_eq!(engine.reg_read(Register::EDX), 0);
+}
+
+#[test]
+fn xgetbv_faults_on_an_unsupported_xcr_index() {
+    // Only XCR0 (ECX=0) is defined; any other index is the #GP a real CPU
+    // raises, not a made-up answer.
+    let mut engine = engine(EngineMode::Mode64);
+    engine.memory.write(CODE, &XGETBV).unwrap();
+    engine.reg_write(Register::RCX, 1);
+
+    match engine.emu_start(CODE, 0, 0, 1) {
+        Err(remu64::EmulatorError::FaultsInUserMode(detail)) => {
+            assert!(detail.to_lowercase().contains("xgetbv"));
+        }
+        other => panic!("expected a user-mode fault, got {other:?}"),
+    }
+}

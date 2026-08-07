@@ -17,26 +17,42 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // Basic CPUID Information
             0x00 => {
                 // Maximum input value for basic CPUID information
-                // Vendor ID string: "GenuineIntel" or "AuthenticAMD"
-                // For emulation, we'll use a custom vendor "AMDEmu64Rust"
+                // Vendor ID string, EBX:EDX:ECX order per the real CPUID
+                // convention (e.g. "GenuineIntel" = EBX "Genu" EDX "ineI"
+                // ECX "ntel"). "RemuEmulator" — an honest, real-format
+                // vendor ID rather than the previous "AMDEmu64Rust", which
+                // (besides being a joke string) had EDX/ECX swapped
+                // relative to how hardware actually orders the chunks.
                 (
                     0x16,       // Maximum supported standard level
-                    0x444d4165, // "eAMD"
-                    0x52343665, // "e64R"
-                    0x74737565, // "eust"
+                    0x756d6552, // "Remu"
+                    0x726f7461, // "ator"
+                    0x6c756d45, // "Emul"
                 )
             }
             // Processor Info and Feature Bits
             0x01 => {
                 // EAX: Version Information (Family, Model, Stepping)
                 // EBX: Brand Index, CLFLUSH line size, Max IDs, Initial APIC ID
-                // ECX: Feature flags
-                // EDX: Feature flags
+                // ECX/EDX: Feature flags
+                //
+                // These used to be hardcoded real-CPU bitmasks claiming ~20
+                // features (AVX, SSE4.1/4.2, FMA, AES-NI, ...) this engine
+                // never dispatches. The concrete failure mode: MSVC's CRT
+                // startup (`__isa_available_init`) checks OSXSAVE+AVX here
+                // and then unconditionally executes XGETBV, which used to
+                // have nowhere to dispatch to. ECX/EDX below are pruned to
+                // what `engine.rs`'s instruction dispatch actually backs —
+                // see that match's mnemonic list as the source of truth.
+                // XGETBV itself is now implemented (`execute_xgetbv`), so
+                // OSXSAVE/AVX/XSAVE stay set rather than being hidden.
                 (
-                    0x000906EA,    // Version info
-                    0x00040800,    // Brand/Cache info
-                    0x7FFAFBBF,    // Feature flags ECX
-                    0xBFEBFBFFu32, // Feature flags EDX
+                    0x000906EA, // Version info
+                    0x00040800, // Brand/Cache info
+                    0x1C802000, // ECX: CMPXCHG16B, POPCNT, XSAVE, OSXSAVE, AVX
+                    0xBF6BFBFFu32, // EDX: unchanged except MMX cleared (no MM
+                                // registers/MMX dispatch anywhere — see
+                                // tests/differential/main.rs's own note)
                 )
             }
             // Cache and TLB Information
@@ -48,9 +64,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             0x07 if sub_function == 0 => {
                 // EAX: Maximum sub-leaves
                 // EBX, ECX, EDX: Extended feature flags
+                // EBX keeps TSC_ADJUST, BMI1, SMEP, BMI2, ERMS, "deprecates
+                // FPU CS/DS", SMAP, CLFLUSHOPT and Processor Trace, and
+                // drops AVX2 (packed-integer roster is 128-bit only, see
+                // tests/differential/main.rs), FSGSBASE, HLE/RTM, INVPCID,
+                // MPX, RDSEED and ADX: none of those are dispatched.
                 (
                     0,          // Max sub-leaves
-                    0x029C6FBB, // Extended features EBX
+                    0x0290238A, // Extended features EBX
                     0x00000000, // Extended features ECX
                     0x00000000, // Extended features EDX
                 )
@@ -100,6 +121,39 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.engine.cpu.write_reg(Register::RAX, rax);
         self.engine.cpu.write_reg(Register::RBX, rbx);
         self.engine.cpu.write_reg(Register::RCX, rcx);
+        self.engine.cpu.write_reg(Register::RDX, rdx);
+
+        Ok(())
+    }
+
+    /// XGETBV: read an extended control register (XCR) into EDX:EAX.
+    ///
+    /// CPUID.1:ECX advertises OSXSAVE (bit 27) and AVX (bit 28), and MSVC's
+    /// CRT startup (`__isa_available_init`) checks exactly that pair and then
+    /// unconditionally runs XGETBV — unprivileged, so it needs no CPL check,
+    /// unlike XSETBV which is CPL0-only and essentially never appears in a
+    /// user-mode trace, which is why only this half is implemented.
+    ///
+    /// ECX selects the XCR; only XCR0 (ECX=0) is architecturally defined here,
+    /// so any other index is the real #GP a real CPU raises for an
+    /// unsupported/reserved index, not a made-up answer. XCR0 itself is fixed
+    /// at x87 | SSE | AVX (bits 0-2), matching the AVX support CPUID.1:ECX
+    /// advertises: an OS that had enabled AVX state would report exactly this.
+    pub(crate) fn execute_xgetbv(&mut self, _inst: &Instruction) -> Result<()> {
+        let xcr = self.engine.cpu.read_reg(Register::RCX) as u32;
+        if xcr != 0 {
+            return Err(EmulatorError::FaultsInUserMode(format!(
+                "XGETBV with unsupported XCR index {xcr} (#GP)"
+            )));
+        }
+
+        // x87 (bit 0) | SSE (bit 1) | AVX (bit 2)
+        let xcr0: u64 = 0x7;
+        let rax =
+            (self.engine.cpu.read_reg(Register::RAX) & 0xFFFFFFFF00000000) | (xcr0 & 0xFFFFFFFF);
+        let rdx = (self.engine.cpu.read_reg(Register::RDX) & 0xFFFFFFFF00000000) | (xcr0 >> 32);
+
+        self.engine.cpu.write_reg(Register::RAX, rax);
         self.engine.cpu.write_reg(Register::RDX, rdx);
 
         Ok(())

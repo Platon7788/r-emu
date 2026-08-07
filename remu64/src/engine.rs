@@ -749,6 +749,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Cqo => self.execute_cqo(inst),
             Mnemonic::Xadd => self.execute_xadd(inst),
             Mnemonic::Cpuid => self.execute_cpuid(inst),
+            Mnemonic::Xgetbv => self.execute_xgetbv(inst),
             Mnemonic::Rdtsc => self.execute_rdtsc(inst),
             Mnemonic::Rdtscp => self.execute_rdtscp(inst),
             Mnemonic::Punpcklwd => self.execute_punpcklwd(inst),
