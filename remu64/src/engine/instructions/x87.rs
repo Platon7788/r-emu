@@ -40,9 +40,97 @@ fn compare_condition_codes(a: f64, b: f64) -> u16 {
     }
 }
 
+/// Widen a single-precision bit pattern to double without quieting a NaN.
+///
+/// `f32 as f64` compiles to CVTSS2SD, which *sets the quiet bit* on a
+/// signalling NaN. That is right for FLD, whose whole job is to quiet one, and
+/// wrong for an arithmetic or compare operand, where the significand decides
+/// which NaN propagates and quieting it first changes the answer. The
+/// non-NaN path is left to the hardware conversion, which is exact.
+fn widen_f32_bits(bits: u32) -> f64 {
+    const EXPONENT: u32 = 0x7F80_0000;
+    const MANTISSA: u32 = 0x007F_FFFF;
+    if bits & EXPONENT == EXPONENT && bits & MANTISSA != 0 {
+        let sign = (bits as u64 & 0x8000_0000) << 32;
+        return f64::from_bits(sign | 0x7FF0_0000_0000_0000 | ((bits & MANTISSA) as u64) << 29);
+    }
+    f32::from_bits(bits) as f64
+}
+
 /// Is this value a signalling NaN, as the FPU stack holds it?
 fn is_signalling(value: f64) -> bool {
     value.is_nan() && value.to_bits() & (1u64 << 51) == 0
+}
+
+/// The six arithmetic operations x87 provides, in the encoded operand order.
+///
+/// The reversed forms are not separate operations, only a swap: `FSUBR` is
+/// `FSUB` with its operands the other way round, and likewise `FDIVR`. Keeping
+/// that as a flag rather than as six more match arms is what stops the
+/// notorious `FSUB`/`FSUBR` confusion from having somewhere to hide.
+#[derive(Clone, Copy)]
+enum FpuOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+/// One x87 arithmetic result, under the x87 NaN rules.
+///
+/// These are *not* the SSE rules `sse_binary` implements. SSE takes source 1
+/// when both operands are NaNs (Intel SDM Vol. 1 Table 4-7); x87 takes the one
+/// with the **larger significand** (Table 8-10). The difference is not academic
+/// — the two disagree on any pair of NaNs whose payloads are not ordered the
+/// way the operands are.
+///
+/// The larger-significand rule also subsumes the manual's separate "a quiet NaN
+/// beats a signalling one" row for free, because quieting *is* the
+/// significand's top bit: every QNaN outranks every SNaN on significand alone.
+///
+/// What the manual does *not* say is which operand wins when the significands
+/// are *equal*, which is not an exotic case at all: it is what a NaN and its
+/// negation look like, and `x` and `-x` are everywhere. Measured against the
+/// hardware, the positive one wins — in both operand orders, for all six
+/// operations, for quiet and signalling pairs alike. Equal significands and
+/// equal signs means the two operands are the same bit pattern, so preferring
+/// `first` there is the same answer either way.
+///
+/// The mechanism behind that is not something the manual states and this does
+/// not guess at one; it is what the silicon does, over the tie cases the
+/// generator can reach — which are exactly the sign-inverted pairs, since two
+/// NaNs agreeing on significand and sign are indistinguishable.
+fn x87_binary(first: f64, second: f64, op: impl FnOnce(f64, f64) -> f64) -> f64 {
+    const SIGNIFICAND: u64 = (1u64 << 52) - 1;
+    let quiet = |v: f64| f64::from_bits(v.to_bits() | (1u64 << 51));
+
+    match (first.is_nan(), second.is_nan()) {
+        (true, true) => {
+            let (a, b) = (
+                first.to_bits() & SIGNIFICAND,
+                second.to_bits() & SIGNIFICAND,
+            );
+            match b.cmp(&a) {
+                std::cmp::Ordering::Greater => quiet(second),
+                std::cmp::Ordering::Less => quiet(first),
+                std::cmp::Ordering::Equal if first.is_sign_positive() => quiet(first),
+                std::cmp::Ordering::Equal => quiet(second),
+            }
+        }
+        (true, false) => quiet(first),
+        (false, true) => quiet(second),
+        // Neither source is a NaN, so a NaN result can only be an invalid
+        // operation — `inf - inf`, `0 * inf`, `0 / 0`, `inf / inf` — whose
+        // answer is the QNaN indefinite rather than whatever the host produced.
+        (false, false) => {
+            let result = op(first, second);
+            if result.is_nan() {
+                f64::from_bits(0xFFF8_0000_0000_0000)
+            } else {
+                result
+            }
+        }
+    }
 }
 
 /// Decode the 80-bit extended-precision format into the f64 the FPU stack holds.
@@ -327,16 +415,24 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // engine's f64 has no denormal an 80-bit register would have had.
             return Ok((value, false));
         }
+        // The value is handed back *unquieted*, unlike FLD's. Quieting is what
+        // an instruction does to the NaN it has chosen, and the choice is made
+        // on the significands as they arrive: a signalling NaN in memory has a
+        // smaller significand than the same payload quieted, so quieting it
+        // first would change which operand wins. Measured — `fsub st(0),
+        // qword` with a quieted NaN on the stack and a signalling one of the
+        // same payload in memory returns the stack's, which only happens if the
+        // memory operand kept its original significand.
         let addr = self.calculate_memory_address(inst, operand)?;
         Ok(match inst.memory_size().size() {
             4 => {
                 let bits = self.read_memory_sized(addr, 4)? as u32 as u64;
-                let (bits, denormal) = self.note_load_exceptions(bits, 8, 23);
-                (f32::from_bits(bits as u32) as f64, denormal)
+                let (_, denormal) = self.note_load_exceptions(bits, 8, 23);
+                (widen_f32_bits(bits as u32), denormal)
             }
             _ => {
                 let bits = self.read_memory_sized(addr, 8)?;
-                let (bits, denormal) = self.note_load_exceptions(bits, 11, 52);
+                let (_, denormal) = self.note_load_exceptions(bits, 11, 52);
                 (f64::from_bits(bits), denormal)
             }
         })
@@ -450,6 +546,93 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
 
         for _ in 0..pops {
+            self.engine.cpu.fpu.pop();
+        }
+        Ok(())
+    }
+
+    /// FADD/FSUB/FSUBR/FMUL/FDIV/FDIVR in all their forms.
+    ///
+    /// Every one of them is "combine two operands and write the first", and the
+    /// only things that vary are which stack slot is the destination, where the
+    /// second operand comes from, whether the operands are swapped, and whether
+    /// the stack is popped afterwards. Decoding those four out of the `Code` up
+    /// front leaves one path through the arithmetic itself.
+    pub(crate) fn execute_fpu_arith(&mut self, inst: &Instruction) -> Result<()> {
+        use Code::*;
+        let (op, reversed) = match inst.code() {
+            Fadd_m32fp | Fadd_m64fp | Fadd_st0_sti | Fadd_sti_st0 | Faddp_sti_st0 => {
+                (FpuOp::Add, false)
+            }
+            Fmul_m32fp | Fmul_m64fp | Fmul_st0_sti | Fmul_sti_st0 | Fmulp_sti_st0 => {
+                (FpuOp::Mul, false)
+            }
+            Fsub_m32fp | Fsub_m64fp | Fsub_st0_sti | Fsub_sti_st0 | Fsubp_sti_st0 => {
+                (FpuOp::Sub, false)
+            }
+            Fsubr_m32fp | Fsubr_m64fp | Fsubr_st0_sti | Fsubr_sti_st0 | Fsubrp_sti_st0 => {
+                (FpuOp::Sub, true)
+            }
+            Fdiv_m32fp | Fdiv_m64fp | Fdiv_st0_sti | Fdiv_sti_st0 | Fdivp_sti_st0 => {
+                (FpuOp::Div, false)
+            }
+            Fdivr_m32fp | Fdivr_m64fp | Fdivr_st0_sti | Fdivr_sti_st0 | Fdivrp_sti_st0 => {
+                (FpuOp::Div, true)
+            }
+            code => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported x87 arithmetic encoding: {:?}",
+                    code
+                )));
+            }
+        };
+
+        // The memory forms take ST(0) as their destination and have one
+        // operand; the register forms name both, destination first.
+        let (dst_index, source, denormal, pops) = match inst.code() {
+            Fadd_m32fp | Fadd_m64fp | Fmul_m32fp | Fmul_m64fp | Fsub_m32fp | Fsub_m64fp
+            | Fsubr_m32fp | Fsubr_m64fp | Fdiv_m32fp | Fdiv_m64fp | Fdivr_m32fp | Fdivr_m64fp => {
+                let (value, denormal) = self.fpu_source(inst, 0)?;
+                (0u8, value, denormal, false)
+            }
+            Faddp_sti_st0 | Fmulp_sti_st0 | Fsubp_sti_st0 | Fsubrp_sti_st0 | Fdivp_sti_st0
+            | Fdivrp_sti_st0 => {
+                let (value, denormal) = self.fpu_source(inst, 1)?;
+                (inst.op_register(0).number() as u8, value, denormal, true)
+            }
+            _ => {
+                let (value, denormal) = self.fpu_source(inst, 1)?;
+                (inst.op_register(0).number() as u8, value, denormal, false)
+            }
+        };
+
+        let dst = self.engine.cpu.fpu.read_st(dst_index);
+        // A reversed form swaps the operands and nothing else. The NaN rule is
+        // symmetric under that swap — it picks by significand, not by position
+        // — so applying it to the swapped pair is the same answer.
+        let (a, b) = if reversed { (source, dst) } else { (dst, source) };
+        let result = x87_binary(a, b, |x, y| match op {
+            FpuOp::Add => x + y,
+            FpuOp::Sub => x - y,
+            FpuOp::Mul => x * y,
+            FpuOp::Div => x / y,
+        });
+
+        // A *quiet* NaN operand is not an invalid operation — it propagates
+        // silently, which is the whole point of quieting. What signals is a
+        // signalling operand, or a NaN appearing out of operands that were not
+        // NaNs, which can only be `inf - inf`, `0 * inf`, `0 / 0` or `inf / inf`.
+        let invalid = is_signalling(dst)
+            || is_signalling(source)
+            || (!dst.is_nan() && !source.is_nan() && result.is_nan());
+        if invalid {
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
+        } else {
+            self.record_denormal(denormal);
+        }
+
+        self.engine.cpu.fpu.write_st(dst_index, result);
+        if pops {
             self.engine.cpu.fpu.pop();
         }
         Ok(())

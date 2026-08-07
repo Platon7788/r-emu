@@ -657,3 +657,111 @@ fn fcom_condition_codes_and_exception_precedence() {
         "invalid operation must suppress the denormal flag"
     );
 }
+
+// ------------------------------------------------- arithmetic
+
+/// `FSUBR`/`FDIVR` swap their operands; `FSUB`/`FDIV` do not. The two are the
+/// most confusable pair in the instruction set, so both directions are pinned
+/// against values whose difference is not symmetric.
+#[test]
+fn reversed_arithmetic_swaps_its_operands() {
+    // fld qword [DATA] (10.0); fld qword [DATA+16] (3.0) is ST(0)
+    // then the operation against ST(1) = 10.0
+    let prologue: [u8; 12] = [
+        0xDD, 0x05, 0x00, 0x60, 0x00, 0x00, // fld qword [6000h]  -> ST(0)=10, later ST(1)
+        0xDD, 0x05, 0x10, 0x60, 0x00, 0x00, // fld qword [6010h]  -> ST(0)=3
+    ];
+    for (name, modrm, expect) in [
+        ("fsub st(0), st(1)", 0xE1u8, 3.0 - 10.0),
+        ("fsubr st(0), st(1)", 0xE9, 10.0 - 3.0),
+        ("fdiv st(0), st(1)", 0xF1, 3.0 / 10.0),
+        ("fdivr st(0), st(1)", 0xF9, 10.0 / 3.0),
+    ] {
+        let mut e = engine();
+        e.memory.write(DATA, &10.0f64.to_bits().to_le_bytes()).unwrap();
+        e.memory
+            .write(DATA + 0x10, &3.0f64.to_bits().to_le_bytes())
+            .unwrap();
+        let mut code = prologue.to_vec();
+        code.extend_from_slice(&[0xD8, modrm]);
+        run(&mut e, &code, 3);
+        assert_eq!(e.cpu.fpu.read_st(0), expect, "{name}");
+    }
+}
+
+/// When both operands are NaNs, x87 propagates the one with the **larger
+/// significand** — not source 1, which is what SSE does.
+///
+/// And when the significands are equal, which is what a NaN and its negation
+/// look like, the hardware returns the positive one. Neither rule is something
+/// the manual states in a form you could implement from; both were measured by
+/// the differential oracle.
+#[test]
+fn x87_nan_propagation_takes_the_larger_significand() {
+    const BIG: u64 = 0x7FFF_FFFF_FFFF_FFFF; // quiet, maximal payload
+    const SMALL: u64 = 0x7FF8_0000_0000_0001; // quiet, minimal payload
+
+    // (ST(0) after its FLD, memory operand, expected result)
+    let cases: [(u64, u64, u64); 4] = [
+        (BIG, SMALL, BIG),
+        (SMALL, BIG, BIG),
+        // Same payload, opposite signs: the positive one wins either way round.
+        (BIG, BIG | (1 << 63), BIG),
+        (BIG | (1 << 63), BIG, BIG),
+    ];
+
+    for (top, source, expect) in cases {
+        let mut e = engine();
+        e.memory.write(DATA, &top.to_le_bytes()).unwrap();
+        e.memory.write(DATA + 0x10, &source.to_le_bytes()).unwrap();
+        // DD 05 <abs32>   fld  qword [DATA]
+        // DC 05 <abs32>   fadd qword [DATA+16]
+        run(
+            &mut e,
+            &[
+                0xDD, 0x05, 0x00, 0x60, 0x00, 0x00, 0xDC, 0x05, 0x10, 0x60, 0x00, 0x00,
+            ],
+            2,
+        );
+        assert_eq!(
+            e.cpu.fpu.read_st(0).to_bits(),
+            expect,
+            "fadd of {top:#018x} and {source:#018x}"
+        );
+    }
+}
+
+/// An invalid operation on operands that are not themselves NaNs produces the
+/// QNaN indefinite, sign bit set — not whatever the host's arithmetic returned.
+#[test]
+fn invalid_operations_produce_the_qnan_indefinite() {
+    const INDEFINITE: u64 = 0xFFF8_0000_0000_0000;
+    for (top, source) in [
+        (f64::INFINITY, f64::INFINITY),   // inf - inf via fsub
+        (0.0f64, f64::INFINITY),          // 0 * inf via fmul
+    ] {
+        // fsub first, then fmul, each from a fresh engine.
+        for (opcode, applicable) in [(0x25u8, top.is_infinite() && source.is_infinite()), (0x0D, top == 0.0)] {
+            if !applicable {
+                continue;
+            }
+            let mut e = engine();
+            e.memory.write(DATA, &top.to_bits().to_le_bytes()).unwrap();
+            e.memory
+                .write(DATA + 0x10, &source.to_bits().to_le_bytes())
+                .unwrap();
+            run(
+                &mut e,
+                &[
+                    0xDD, 0x05, 0x00, 0x60, 0x00, 0x00, 0xDC, opcode, 0x10, 0x60, 0x00, 0x00,
+                ],
+                2,
+            );
+            assert_eq!(
+                e.cpu.fpu.read_st(0).to_bits(),
+                INDEFINITE,
+                "invalid operation on {top} and {source}"
+            );
+        }
+    }
+}

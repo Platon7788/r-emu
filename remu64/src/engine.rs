@@ -198,6 +198,18 @@ fn updates_fpu_instruction_pointer(mnemonic: Mnemonic) -> bool {
             | Mnemonic::Fldz
             | Mnemonic::Fst
             | Mnemonic::Fstp
+            | Mnemonic::Fadd
+            | Mnemonic::Faddp
+            | Mnemonic::Fsub
+            | Mnemonic::Fsubp
+            | Mnemonic::Fsubr
+            | Mnemonic::Fsubrp
+            | Mnemonic::Fmul
+            | Mnemonic::Fmulp
+            | Mnemonic::Fdiv
+            | Mnemonic::Fdivp
+            | Mnemonic::Fdivr
+            | Mnemonic::Fdivrp
             | Mnemonic::Fild
             | Mnemonic::Fcom
             | Mnemonic::Fcomp
@@ -860,6 +872,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Fld1 => self.execute_fld_const(1.0),
             Mnemonic::Fldz => self.execute_fld_const(0.0),
             Mnemonic::Fst | Mnemonic::Fstp => self.execute_fst(inst),
+            Mnemonic::Fadd => self.execute_fpu_arith(inst),
+            Mnemonic::Faddp => self.execute_fpu_arith(inst),
+            Mnemonic::Fsub => self.execute_fpu_arith(inst),
+            Mnemonic::Fsubp => self.execute_fpu_arith(inst),
+            Mnemonic::Fsubr => self.execute_fpu_arith(inst),
+            Mnemonic::Fsubrp => self.execute_fpu_arith(inst),
+            Mnemonic::Fmul => self.execute_fpu_arith(inst),
+            Mnemonic::Fmulp => self.execute_fpu_arith(inst),
+            Mnemonic::Fdiv => self.execute_fpu_arith(inst),
+            Mnemonic::Fdivp => self.execute_fpu_arith(inst),
+            Mnemonic::Fdivr => self.execute_fpu_arith(inst),
+            Mnemonic::Fdivrp => self.execute_fpu_arith(inst),
             Mnemonic::Fild => self.execute_fild(inst),
             Mnemonic::Fcom | Mnemonic::Fcomp | Mnemonic::Fcompp => self.execute_fcom(inst),
             Mnemonic::Fucom | Mnemonic::Fucomp | Mnemonic::Fucompp => self.execute_fcom(inst),

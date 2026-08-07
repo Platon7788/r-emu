@@ -36,7 +36,9 @@
 //! to find their own address. And the integer conversions `FILD m16/m32/m64int`
 //! and `FIST`/`FISTP`, and the compares — `FCOM`/`FCOMP`/`FCOMPP` and the
 //! unordered `FUCOM` forms through the status word, `FCOMI`/`FCOMIP` and
-//! `FUCOMI`/`FUCOMIP` through EFLAGS.
+//! `FUCOMI`/`FUCOMIP` through EFLAGS. And the arithmetic — `FADD`, `FSUB`,
+//! `FSUBR`, `FMUL`, `FDIV`, `FDIVR` against memory at both widths, against
+//! `ST(i)` in both directions, and the popping forms.
 //!
 //! Not covered, and why:
 //!
@@ -50,10 +52,15 @@
 //!   holding the stack in the extended format, which is a change to the emulator
 //!   rather than to its tests. `x87_test.rs` covers the two conversions
 //!   hand-written, to the precision remu64 actually keeps.
-//! - **x87 arithmetic** — `FADD`, `FSUB`, `FMUL`, `FDIV` and their reversed and
-//!   popping variants. Not a scoping decision: remu64 does not implement them
-//!   yet. `FIDIVR` is dispatched but is the only arithmetic mnemonic that is,
-//!   and it takes an integer operand.
+//! - **The status word after arithmetic.** The precision, overflow, underflow
+//!   and zero-divide flags are not modelled — precision alone is set by most
+//!   inexact results, so a case that read FNSTSW after an arithmetic operation
+//!   would diverge constantly and say nothing. The invalid-operation and
+//!   denormal flags *are* modelled and are compared after the loads, stores and
+//!   compares, which is where they can be read cleanly.
+//! - **The integer-operand arithmetic** — `FIADD`, `FISUB` and friends. Only
+//!   `FIDIVR` is implemented, and nothing in the traces that motivated this
+//!   reaches the others.
 //! - **Unmasked FPU exceptions.** `FNINIT` masks all six, and the sequences
 //!   never unmask them: an unmasked invalid operation would raise #MF inside the
 //!   stub and take the test process down, the same reason DIV is excluded.
@@ -331,6 +338,166 @@ fn constants_and_stack_order() {
                 a.fstp(qword_ptr(rsp + X87_DST))
             }),
         ),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic.
+//
+// These need one thing the other cases do not: the *precision control* field of
+// the control word set to double. The hardware computes on an 80-bit stack with
+// a 64-bit significand and remu64 computes in `f64`, so the same addition
+// rounded once at 64 bits and again at 53 on the way to memory is not always
+// the same number as one rounded at 53 directly — classic double rounding.
+// Precision control exists precisely to make the FPU round each result to 53
+// bits as it goes, which is what remu64's `f64` arithmetic already does, so
+// setting it makes the two models agree by construction rather than by luck.
+//
+// It does not close the exponent range, which stays extended whatever PC says.
+// A result that overflows `f64` therefore stays finite in a register and only
+// becomes an infinity at the store, where remu64 produced an infinity outright;
+// underflow is the same story at the other end. Those are the draws where this
+// engine's stack is genuinely a different machine, and the generator is
+// deliberately biased towards them — see the coverage note below for what that
+// means for these cases.
+// ---------------------------------------------------------------------------
+
+/// Round to 53-bit significands, all exceptions masked, round-to-nearest.
+const CW_DOUBLE_PRECISION: i32 = 0x027F;
+
+/// Emit the control-word load the arithmetic cases open with.
+fn use_double_precision(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    a.mov(word_ptr(rsp + X87_DST2), CW_DOUBLE_PRECISION)?;
+    a.fldcw(word_ptr(rsp + X87_DST2))
+}
+
+/// `op` applied to the generated pair, stored back out for comparison.
+fn arith_case(
+    name: &str,
+    encode: impl Fn(&mut CodeAssembler) -> Result<(), IcedError> + 'static,
+) -> Case {
+    Case::x87(
+        name.to_string(),
+        64,
+        seq(move |a| {
+            use_double_precision(a)?;
+            a.fld(qword_ptr(rsp + X87_SRC_B))?;
+            a.fld(qword_ptr(rsp + X87_SRC_A))?;
+            encode(a)?;
+            a.fstp(qword_ptr(rsp + X87_DST))
+        }),
+    )
+}
+
+#[test]
+fn arithmetic_against_a_register() {
+    let cases = vec![
+        arith_case("fadd st(0), st(1)", |a| a.fadd_2(st0, st1)),
+        arith_case("fsub st(0), st(1)", |a| a.fsub_2(st0, st1)),
+        arith_case("fsubr st(0), st(1)", |a| a.fsubr_2(st0, st1)),
+        arith_case("fmul st(0), st(1)", |a| a.fmul_2(st0, st1)),
+        arith_case("fdiv st(0), st(1)", |a| a.fdiv_2(st0, st1)),
+        arith_case("fdivr st(0), st(1)", |a| a.fdivr_2(st0, st1)),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// The memory forms, which are what the VMProtect runtime actually emits —
+/// `fsub st, qword ptr [edx+41h]` is the shape that blocked a gate.
+#[test]
+fn arithmetic_against_memory() {
+    let cases = vec![
+        Case::x87(
+            "fadd m64fp",
+            64,
+            seq(|a| {
+                use_double_precision(a)?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fadd(qword_ptr(rsp + X87_SRC_B))?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+        Case::x87(
+            "fsub m64fp",
+            64,
+            seq(|a| {
+                use_double_precision(a)?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fsub(qword_ptr(rsp + X87_SRC_B))?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+        Case::x87(
+            "fsubr m64fp",
+            64,
+            seq(|a| {
+                use_double_precision(a)?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fsubr(qword_ptr(rsp + X87_SRC_B))?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+        Case::x87(
+            "fmul m32fp",
+            32,
+            seq(|a| {
+                use_double_precision(a)?;
+                a.fld(dword_ptr(rsp + X87_SRC_A))?;
+                a.fmul(dword_ptr(rsp + X87_SRC_B))?;
+                a.fstp(dword_ptr(rsp + X87_DST))
+            }),
+        ),
+        Case::x87(
+            "fdiv m64fp",
+            64,
+            seq(|a| {
+                use_double_precision(a)?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fdiv(qword_ptr(rsp + X87_SRC_B))?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+        Case::x87(
+            "fdivr m64fp",
+            64,
+            seq(|a| {
+                use_double_precision(a)?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fdivr(qword_ptr(rsp + X87_SRC_B))?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// The `ST(i), ST(0)` direction and the popping forms, which are where the
+/// destination is *not* the top of the stack and where FSUB and FSUBR are most
+/// easily confused with each other.
+#[test]
+fn arithmetic_into_a_lower_slot() {
+    let cases = vec![
+        arith_case("fsub st(1), st(0)", |a| {
+            a.fsub_2(st1, st0)?;
+            a.fstp(st0)
+        }),
+        arith_case("fsubr st(1), st(0)", |a| {
+            a.fsubr_2(st1, st0)?;
+            a.fstp(st0)
+        }),
+        arith_case("faddp st(1), st(0)", |a| a.faddp(st1, st0)),
+        arith_case("fsubp st(1), st(0)", |a| a.fsubp(st1, st0)),
+        arith_case("fsubrp st(1), st(0)", |a| a.fsubrp(st1, st0)),
+        arith_case("fmulp st(1), st(0)", |a| a.fmulp(st1, st0)),
+        arith_case("fdivp st(1), st(0)", |a| a.fdivp(st1, st0)),
+        arith_case("fdivrp st(1), st(0)", |a| a.fdivrp(st1, st0)),
     ];
     let mut h = Harness::new();
     h.run_all(cases);
