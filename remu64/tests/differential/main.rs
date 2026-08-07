@@ -148,6 +148,7 @@
 
 mod branches;
 mod cases;
+mod floats;
 mod oracle;
 mod packed;
 mod remu;
@@ -161,7 +162,10 @@ use iced_x86::code_asm::{CodeAssembler, IcedError};
 use iced_x86::{Decoder, DecoderOptions, Formatter, NasmFormatter};
 
 use oracle::{NativeOracle, STACK_HI, STACK_LO};
-use state::{ARITH_FLAGS, DEFAULT_LANES, DF, GPR_NAMES, Rng, X86State, gen_state, lane_of};
+use state::{
+    ARITH_FLAGS, DEFAULT_LANES, DF, GPR_NAMES, LaneKind, MXCSR_MODE, Rng, X86State, gen_state,
+    lane_is_denormal, lane_is_inf, lane_is_nan, lane_of,
+};
 use strings::{Repeat, StringPlan};
 
 const DEFAULT_ITERS: usize = 256;
@@ -264,6 +268,15 @@ pub struct Case {
     /// This case is a string operation: its input needs pointers, a count and a
     /// shaped buffer, and it is subject to the string coverage checks.
     pub string: Option<StringPlan>,
+    /// Whether this case's vector operands are drawn as packed integers or as
+    /// packed IEEE-754 values.
+    pub kind: LaneKind,
+    /// This case reads IEEE-754 source operands, so the harness must check it
+    /// was actually fed the special classes — NaN, infinity, denormal — as well
+    /// as ordinary finite ones.
+    ///
+    /// Off for a conversion *from* integers, which has no NaN to be fed.
+    pub ieee_inputs: bool,
 }
 
 impl Case {
@@ -281,6 +294,8 @@ impl Case {
             cross: LaneCross::None,
             shape: LaneShape::Free,
             string: None,
+            kind: LaneKind::Int,
+            ieee_inputs: false,
         }
     }
 
@@ -306,6 +321,40 @@ impl Case {
             lanes,
             ..Self::new(name, insn)
         }
+    }
+
+    /// A packed case over IEEE-754 lanes of `lanes` bits, writing XMM0.
+    ///
+    /// Same coverage discipline as [`Case::packed`], plus the requirement that
+    /// the special classes actually reached the instruction: see
+    /// [`Case::ieee_inputs`].
+    pub fn float(name: impl Into<String>, lanes: u32, insn: Vec<u8>) -> Self {
+        Self {
+            kind: LaneKind::Float,
+            ieee_inputs: true,
+            ..Self::packed(name, lanes, insn)
+        }
+    }
+
+    /// IEEE-754 sources of `lanes` bits, but a result that is not a packed XMM
+    /// value — a GPR, or the flags. Same operand-class discipline, none of the
+    /// packed result checks, which read XMM0.
+    pub fn float_to_gpr(name: impl Into<String>, lanes: u32, insn: Vec<u8>) -> Self {
+        Self {
+            kind: LaneKind::Float,
+            ieee_inputs: true,
+            lanes,
+            ..Self::new(name, insn)
+        }
+    }
+
+    /// Draw integer operands, and do not demand the IEEE special classes were
+    /// fed in — for an instruction whose *sources* are integers even though its
+    /// result is a float.
+    pub fn integer_sources(mut self) -> Self {
+        self.kind = LaneKind::Int;
+        self.ieee_inputs = false;
+        self
     }
 
     /// Declare the lane-boundary event this case exists to probe.
@@ -487,6 +536,8 @@ pub struct Harness {
     /// And for string cases, where the thing that has to be reached is a set of
     /// *termination* behaviours rather than a set of values.
     string_reach: Vec<StringTally>,
+    /// And for floating-point cases, where it is a set of operand *classes*.
+    float_reach: Vec<FloatTally>,
 }
 
 struct BranchTally {
@@ -537,6 +588,48 @@ struct StringTally {
     touched: bool,
 }
 
+/// What classes of IEEE-754 operand a float case was actually handed.
+///
+/// The SDM writes a separate rule for each of these, and an implementation gets
+/// them wrong independently of getting ordinary arithmetic right — Rust's
+/// `f32::max` disagrees with MAXPS only on NaN and signed zero, and a
+/// float-to-integer conversion disagrees with CVTPS2DQ only outside the
+/// representable range. A case never handed a NaN has not tested NaN
+/// propagation, however many draws it ran.
+struct FloatTally {
+    name: String,
+    lanes: u32,
+    nan: bool,
+    infinity: bool,
+    denormal: bool,
+    /// Some draw where every source lane was an ordinary finite number, so the
+    /// case was not *only* exercised on specials.
+    all_finite: bool,
+}
+
+impl FloatTally {
+    /// Fold one draw's source operands in. XMM0 and XMM1 are the pair every
+    /// packed case names.
+    fn observe(&mut self, input: &X86State) {
+        let mut finite = true;
+        for src in [input.xmm[0], input.xmm[1]] {
+            for lane in 0..128 / self.lanes {
+                let v = lane_of(src, self.lanes, lane);
+                let (nan, inf, den) = (
+                    lane_is_nan(v, self.lanes),
+                    lane_is_inf(v, self.lanes),
+                    lane_is_denormal(v, self.lanes),
+                );
+                self.nan |= nan;
+                self.infinity |= inf;
+                self.denormal |= den;
+                finite &= !nan && !inf;
+            }
+        }
+        self.all_finite |= finite;
+    }
+}
+
 /// Did any lane of `a` op `b` carry or borrow out of its lane?
 fn crosses_lane(cross: LaneCross, lanes: u32, a: u128, b: u128) -> bool {
     (0..128 / lanes).any(|lane| {
@@ -560,6 +653,7 @@ impl Harness {
             branch_sides: Vec::new(),
             packed_reach: Vec::new(),
             string_reach: Vec::new(),
+            float_reach: Vec::new(),
         }
     }
 
@@ -588,6 +682,14 @@ impl Harness {
             mixed_lanes: false,
             crossed: false,
         };
+        let mut floats = case.ieee_inputs.then(|| FloatTally {
+            name: case.name.clone(),
+            lanes: case.lanes,
+            nan: false,
+            infinity: false,
+            denormal: false,
+            all_finite: false,
+        });
         let mut strings = case.string.map(|plan| StringTally {
             name: case.name.clone(),
             plan,
@@ -601,7 +703,10 @@ impl Harness {
         });
 
         for iter in 0..self.iters {
-            let mut input = gen_state(&mut rng, rsp, case.lanes);
+            let mut input = gen_state(&mut rng, rsp, case.lanes, case.kind);
+            if let Some(t) = &mut floats {
+                t.observe(&input);
+            }
             if let Some(max) = case.cl_limit {
                 let cl = (input.gpr[1] & 0xFF) % (max + 1);
                 input.gpr[1] = (input.gpr[1] & !0xFF) | cl;
@@ -723,6 +828,9 @@ impl Harness {
         }
         if let Some(t) = strings {
             self.string_reach.push(t);
+        }
+        if let Some(t) = floats {
+            self.float_reach.push(t);
         }
     }
 
@@ -897,6 +1005,46 @@ impl Harness {
             untested.len(),
             untested.join("\n")
         );
+
+        // And the floating-point equivalent, over operand classes. Each of these
+        // is a rule the SDM states separately from ordinary arithmetic, so a
+        // case that never met one has not tested it, and passing without having
+        // met it is the same empty agreement a packed compare on unrelated
+        // operands gives.
+        let mut unmet = Vec::new();
+        for t in &self.float_reach {
+            for (ok, what) in [
+                (t.nan, "a NaN operand, so NaN propagation went untested"),
+                (
+                    t.infinity,
+                    "an infinite operand, so the overflow and invalid-operation \
+                     rules went untested",
+                ),
+                (
+                    t.denormal,
+                    "a denormal operand, so gradual underflow went untested",
+                ),
+                (
+                    t.all_finite,
+                    "a draw whose lanes were all ordinary finite numbers, so \
+                     nothing checked the arithmetic itself",
+                ),
+            ] {
+                if !ok {
+                    unmet.push(format!(
+                        "  {} ({}-bit lanes): no draw supplied {what}",
+                        t.name, t.lanes
+                    ));
+                }
+            }
+        }
+        assert!(
+            unmet.is_empty(),
+            "\n{} floating-point case(s) were never handed the operands that \
+             separate them:\n{}\n",
+            unmet.len(),
+            unmet.join("\n")
+        );
     }
 }
 
@@ -988,6 +1136,20 @@ fn compare(
         }
     }
 
+    // The rounding mode the whole floating-point comparison is predicated on.
+    // remu64 has no MXCSR to compare against — see `MXCSR_DEFAULT` — so what is
+    // checked is that the *hardware* ran in the mode the harness installed, and
+    // that the instruction under test did not change it. The six sticky
+    // exception flags below these bits are expected to move and are excluded.
+    if native.mxcsr & MXCSR_MODE != input.mxcsr & MXCSR_MODE {
+        lines.push(format!(
+            "  mxcsr: hardware left the rounding mode at {:#06x}, the run \
+             installed {:#06x}",
+            native.mxcsr & MXCSR_MODE,
+            input.mxcsr & MXCSR_MODE
+        ));
+    }
+
     for i in 0..16 {
         if native.xmm[i] != emulated.xmm[i] {
             lines.push(format!(
@@ -1067,7 +1229,7 @@ fn oracle_stub_round_trips_state_through_a_nop() {
     let stack = vec![0u8; STACK_HI - STACK_LO];
 
     for _ in 0..64 {
-        let input = gen_state(&mut rng, rsp, DEFAULT_LANES);
+        let input = gen_state(&mut rng, rsp, DEFAULT_LANES, LaneKind::Int);
         let (out, _) = oracle.run(&input, &stack);
         for i in 0..16 {
             assert_eq!(

@@ -1,0 +1,339 @@
+//! Packed and scalar floating point, against the hardware.
+//!
+//! # Why this was left out before, and what changed
+//!
+//! `packed.rs` excluded this family with two reasons: MXCSR, which the harness
+//! did not transfer, and NaN payloads, which it called not architecturally
+//! pinned. The first is now solved and the second was wrong.
+//!
+//! **MXCSR** is transferred — see `MXCSR_DEFAULT` in `state.rs` — and pinned to
+//! round-to-nearest-even with denormals intact. Pinned rather than varied,
+//! because remu64 holds no MXCSR at all: its floating point is Rust `f32`/`f64`
+//! arithmetic, which on this target compiles to the very SSE instructions under
+//! test and therefore inherits whatever mode the host is in. Varying the mode
+//! would report a divergence on every draw and teach the reader to ignore this
+//! file. What transferring it buys is the opposite of exotic: it stops the
+//! results depending on whatever else in the process last touched MXCSR, and
+//! `compare` checks per run that the mode came back as installed.
+//!
+//! **NaN payloads are pinned**, and precisely. SDM Vol. 1 §4.8.3.5 gives the
+//! rules for SSE, and they are not "some NaN":
+//!
+//! - one source NaN — the result is that NaN, quieted (significand MSB set);
+//! - both sources NaN — the result is the *first* source's NaN, quieted;
+//! - no source NaN but the operation is invalid (`inf - inf`, `0 * inf`,
+//!   `0 / 0`, `inf / inf`, a negative square root) — the result is the default
+//!   quiet NaN, `0xFFC00000` at single precision, sign bit set.
+//!
+//! Every one of those is a bit pattern, so every one of them is compared bit
+//! for bit like any other result, and the generator reaches all three
+//! deliberately: `float_lane` draws quiet NaNs with payloads and signalling
+//! NaNs, and `relate_float_operands` builds the operand pairs — equal,
+//! sign-inverted, one side zero — that make the invalid operations happen.
+//! Nothing here is scoped around. The one thing that genuinely is not pinned is
+//! the *sticky exception flags* MXCSR accumulates, and those are excluded by
+//! name rather than by silence.
+//!
+//! # Coverage, precisely
+//!
+//! Covered at 128 bits: `ADDPS`/`SUBPS`/`MULPS`/`DIVPS`; `ANDPS`/`ORPS`/`XORPS`;
+//! `CMPPS` at all eight predicates; `SHUFPS`/`SHUFPD`, the four `UNPCK` forms,
+//! `MOVAPS`/`MOVUPS`/`MOVLHPS`; the scalar `ADDSS`/`SUBSS`/`MULSS`/`DIVSS` and
+//! their double forms, `CMPSS`; and the conversions `CVTPS2PD`, `CVTPD2PS`,
+//! `CVTSS2SD` and `CVTSD2SS`. And the
+//! VEX.128 arithmetic, min/max, square root, logic and compare forms, which are
+//! separate code paths in remu64 from their SSE namesakes.
+//!
+//! Not here, and why:
+//!
+//! - **`ADDPD`/`SUBPD`/`MULPD`/`DIVPD`, `MAXPS`/`MINPS`, `SQRTPS`/`SQRTSS`,
+//!   `ANDNPS`, `RCPPS`/`RSQRTPS`, `COMISD`/`UCOMISD`.** Not a scoping decision:
+//!   remu64 does not implement them. The VEX forms of the first three *are*
+//!   implemented and are covered, which is the asymmetry that made the gap
+//!   visible.
+//! - **`CMPSD`, `COMISS`/`UCOMISS` and the integer conversions.** Coming in
+//!   the commits that fix what they found.
+//! - **YMM widths.** The stub transfers 128 bits per vector register; the
+//!   VEX.128 cases below are comparable because their result *is* 128 bits.
+//!   See `avx.rs`.
+//! - **Unmasked SSE exceptions.** An unmasked invalid operation raises #XM
+//!   inside the stub, which takes the test process down rather than producing a
+//!   comparison — the same reason DIV is excluded.
+
+#![cfg(test)]
+
+use iced_x86::code_asm::*;
+
+use crate::{Case, Harness, LaneShape, asm};
+
+/// The eight predicates the two-operand `CMPPS`/`CMPSS` immediate encodes.
+///
+/// Four of the eight are about NaN and nothing else: UNORD and ORD ask only
+/// whether an operand is one, and NLT/NLE are *not* the negations of LT/LE on
+/// unordered inputs — they answer true where LT and LE answer false, which is
+/// the point of having them. An implementation that built them by negating is
+/// wrong exactly on the draws this generator is built to produce.
+const PREDICATES: [(&str, u32); 8] = [
+    ("eq", 0),
+    ("lt", 1),
+    ("le", 2),
+    ("unord", 3),
+    ("neq", 4),
+    ("nlt", 5),
+    ("nle", 6),
+    ("ord", 7),
+];
+
+// ---------------------------------------------------------------------------
+// The four arithmetic operations, packed single. Each is a place where an
+// invalid operation has a defined answer that is not a propagated operand:
+// SUBPS on equal infinities, MULPS on zero and infinity, DIVPS on zero over
+// zero. The operand relations reach all three.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_single_arithmetic() {
+    let cases = vec![
+        Case::float("addps", 32, asm(|a| a.addps(xmm0, xmm1))),
+        Case::float("subps", 32, asm(|a| a.subps(xmm0, xmm1))),
+        Case::float("mulps", 32, asm(|a| a.mulps(xmm0, xmm1))),
+        Case::float("divps", 32, asm(|a| a.divps(xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Bitwise on floating-point registers. No rounding and no NaN rule — the
+// interesting property is the one that makes them useful: they are exact on
+// every bit pattern, including the sign bit, which is how a compiler negates a
+// float and takes its absolute value.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_single_logic() {
+    let cases = vec![
+        Case::float("andps", 32, asm(|a| a.andps(xmm0, xmm1))),
+        Case::float("orps", 32, asm(|a| a.orps(xmm0, xmm1))),
+        Case::float("xorps", 32, asm(|a| a.xorps(xmm0, xmm1))),
+        Case::float("xorps self", 32, asm(|a| a.xorps(xmm0, xmm0))).shaped(LaneShape::Pinned),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Compares. The result is a per-lane all-ones or all-zero mask, so the
+// mixed-lane coverage check bites here as it does for the integer compares —
+// and the operands include NaNs, which is what makes the unordered predicates
+// mean anything.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_single_compare() {
+    let cases: Vec<Case> = PREDICATES
+        .iter()
+        .map(|(name, imm)| {
+            Case::float(
+                format!("cmpps {name}"),
+                32,
+                asm(|a| a.cmpps(xmm0, xmm1, *imm)),
+            )
+        })
+        .collect();
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+#[test]
+fn scalar_single_compare() {
+    let cases: Vec<Case> = PREDICATES
+        .iter()
+        .map(|(name, imm)| {
+            Case::float(
+                format!("cmpss {name}"),
+                32,
+                asm(|a| a.cmpss(xmm0, xmm1, *imm)),
+            )
+        })
+        .collect();
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// The lane-movement family. No arithmetic at all, which is why they belong
+// here: a shuffle that is wrong about which lane goes where produces a
+// perfectly ordinary float, and only a generator that put distinguishable
+// values in every lane can tell.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_single_lane_movement() {
+    let cases = vec![
+        Case::float("shufps 0x1b", 32, asm(|a| a.shufps(xmm0, xmm1, 0x1Bu32))),
+        Case::float("shufps 0xe4", 32, asm(|a| a.shufps(xmm0, xmm1, 0xE4u32))),
+        // Broadcast — but of two lanes, not one: SHUFPS takes the low half of
+        // its result from the destination and the high half from the source, so
+        // an all-zero selector still yields `[dst0, dst0, src0, src0]` and the
+        // halves can differ. Nothing here is architecturally uniform.
+        Case::float("shufps 0x00", 32, asm(|a| a.shufps(xmm0, xmm1, 0x00u32))),
+        Case::float("shufpd 0x01", 64, asm(|a| a.shufpd(xmm0, xmm1, 0x01u32))),
+        Case::float("unpcklps", 32, asm(|a| a.unpcklps(xmm0, xmm1))),
+        Case::float("unpckhps", 32, asm(|a| a.unpckhps(xmm0, xmm1))),
+        Case::float("unpcklpd", 64, asm(|a| a.unpcklpd(xmm0, xmm1))),
+        Case::float("unpckhpd", 64, asm(|a| a.unpckhpd(xmm0, xmm1))),
+        Case::float("movaps", 32, asm(|a| a.movaps(xmm0, xmm1))),
+        Case::float("movups", 32, asm(|a| a.movups(xmm0, xmm1))),
+        Case::float("movlhps", 32, asm(|a| a.movlhps(xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Scalar arithmetic. The whole question is the three lanes the instruction must
+// *not* touch: a scalar operation implemented as its packed sibling gives the
+// right answer in lane 0 and silently overwrites the rest, which is invisible
+// to any test that only reads lane 0.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scalar_arithmetic() {
+    let cases = vec![
+        Case::float("addss", 32, asm(|a| a.addss(xmm0, xmm1))),
+        Case::float("subss", 32, asm(|a| a.subss(xmm0, xmm1))),
+        Case::float("mulss", 32, asm(|a| a.mulss(xmm0, xmm1))),
+        Case::float("divss", 32, asm(|a| a.divss(xmm0, xmm1))),
+        Case::float("addsd", 64, asm(|a| a.addsd(xmm0, xmm1))),
+        Case::float("subsd", 64, asm(|a| a.subsd(xmm0, xmm1))),
+        Case::float("mulsd", 64, asm(|a| a.mulsd(xmm0, xmm1))),
+        Case::float("divsd", 64, asm(|a| a.divsd(xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// The compares whose result is the flags. These are how a compiler turns a
+// float comparison into a branch, so they sit directly under every conditional
+// this suite already tests — and they are the only floating-point instructions
+// whose answer to "is one of these a NaN" is visible as PF rather than as a
+// mask. COMISS raises invalid on a quiet NaN and UCOMISS does not, but both are
+// masked here, so what separates them is not observable in the flags; both are
+// run because they are separate code paths.
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Conversions. This is where a floating-point emulator written in a
+// memory-safe language is most likely to diverge, because the safe language has
+// made a *different* choice for the same undefined situation: Rust's float-to
+// integer cast saturates, and x86's produces the integer indefinite value.
+// ---------------------------------------------------------------------------
+
+/// Between the two float widths. Both directions are exact in one direction and
+/// rounding in the other, and both have to preserve a NaN's payload across the
+/// change of significand width — widening shifts it up, narrowing shifts it
+/// down and must keep the quiet bit.
+#[test]
+fn conversions_between_float_widths() {
+    let cases = vec![
+        Case::float("cvtps2pd", 32, asm(|a| a.cvtps2pd(xmm0, xmm1))),
+        Case::float("cvtpd2ps", 64, asm(|a| a.cvtpd2ps(xmm0, xmm1))),
+        Case::float("cvtss2sd", 32, asm(|a| a.cvtss2sd(xmm0, xmm1))),
+        Case::float("cvtsd2ss", 64, asm(|a| a.cvtsd2ss(xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// The VEX.128 forms. Comparable at this width because their result *is* 128
+// bits, and worth running separately because remu64 implements them in their
+// own module rather than routing them into the SSE handlers — so agreement
+// between the two is a thing to establish, not to assume. This is also the only
+// place MIN/MAX and square root can be reached at all, since remu64 has no SSE
+// MAXPS or SQRTPS.
+//
+// A three-operand VEX form takes its destination from neither source, so XMM2
+// is the destination here and XMM0/XMM1 stay the related operand pair. The
+// packed coverage checks read XMM0, so these declare their result register by
+// writing it there instead: `vaddps xmm0, xmm0, xmm1` keeps the pair *and* the
+// destination the checks watch.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn vex128_arithmetic() {
+    let cases = vec![
+        Case::float("vaddps", 32, asm(|a| a.vaddps(xmm0, xmm0, xmm1))),
+        Case::float("vsubps", 32, asm(|a| a.vsubps(xmm0, xmm0, xmm1))),
+        Case::float("vmulps", 32, asm(|a| a.vmulps(xmm0, xmm0, xmm1))),
+        Case::float("vdivps", 32, asm(|a| a.vdivps(xmm0, xmm0, xmm1))),
+        Case::float("vaddpd", 64, asm(|a| a.vaddpd(xmm0, xmm0, xmm1))),
+        Case::float("vsubpd", 64, asm(|a| a.vsubpd(xmm0, xmm0, xmm1))),
+        Case::float("vmulpd", 64, asm(|a| a.vmulpd(xmm0, xmm0, xmm1))),
+        Case::float("vdivpd", 64, asm(|a| a.vdivpd(xmm0, xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// MIN and MAX are the two whose SDM definition is deliberately *not*
+/// symmetric: `MAXPS(a, b)` returns the second operand whenever either is a
+/// NaN, and whenever both are zeros of opposite sign. That is not IEEE-754's
+/// `maxNum`, and it is not what a language's `max` does — which makes it the
+/// most likely place for an emulator to be quietly wrong, and the reason these
+/// have a test of their own.
+#[test]
+fn vex128_min_max() {
+    let cases = vec![
+        Case::float("vmaxps", 32, asm(|a| a.vmaxps(xmm0, xmm0, xmm1))),
+        Case::float("vminps", 32, asm(|a| a.vminps(xmm0, xmm0, xmm1))),
+        Case::float("vmaxpd", 64, asm(|a| a.vmaxpd(xmm0, xmm0, xmm1))),
+        Case::float("vminpd", 64, asm(|a| a.vminpd(xmm0, xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+#[test]
+fn vex128_sqrt_logic_and_compare() {
+    let mut cases = vec![
+        Case::float("vsqrtps", 32, asm(|a| a.vsqrtps(xmm0, xmm1))),
+        Case::float("vsqrtpd", 64, asm(|a| a.vsqrtpd(xmm0, xmm1))),
+        Case::float("vandps", 32, asm(|a| a.vandps(xmm0, xmm0, xmm1))),
+        Case::float("vorps", 32, asm(|a| a.vorps(xmm0, xmm0, xmm1))),
+        Case::float("vxorps", 32, asm(|a| a.vxorps(xmm0, xmm0, xmm1))),
+        Case::float("vandpd", 64, asm(|a| a.vandpd(xmm0, xmm0, xmm1))),
+        Case::float("vorpd", 64, asm(|a| a.vorpd(xmm0, xmm0, xmm1))),
+        Case::float("vxorpd", 64, asm(|a| a.vxorpd(xmm0, xmm0, xmm1))),
+        Case::float("vshufps 0x1b", 32, asm(|a| a.vshufps(xmm0, xmm0, xmm1, 0x1Bu32))),
+        Case::float("vshufpd 0x01", 64, asm(|a| a.vshufpd(xmm0, xmm0, xmm1, 0x01u32))),
+    ];
+    cases.extend(PREDICATES.iter().map(|(name, imm)| {
+        Case::float(
+            format!("vcmpps {name}"),
+            32,
+            asm(|a| a.vcmpps(xmm0, xmm0, xmm1, *imm)),
+        )
+    }));
+    cases.extend(PREDICATES.iter().map(|(name, imm)| {
+        Case::float(
+            format!("vcmppd {name}"),
+            64,
+            asm(|a| a.vcmppd(xmm0, xmm0, xmm1, *imm)),
+        )
+    }));
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}

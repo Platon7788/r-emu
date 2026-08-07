@@ -15,19 +15,21 @@
 //!
 //! 1. save the host's callee-saved registers and stack pointer to a fixed
 //!    address (not a register — every register is about to be overwritten),
-//!    and its non-volatile XMM6-XMM15 alongside them,
-//! 2. load all 16 XMM registers, then RFLAGS — including DF, which a string
-//!    operation reads as an input — then all 16 GPRs, from the input block,
+//!    and its non-volatile XMM6-XMM15 and its MXCSR alongside them,
+//! 2. load MXCSR, then all 16 XMM registers, then RFLAGS — including DF, which
+//!    a string operation reads as an input — then all 16 GPRs, from the input
+//!    block,
 //! 3. execute the instruction under test, byte-for-byte the same encoding
 //!    remu64 is handed,
 //! 4. capture RAX via the `mov moffs64, rax` form, which needs no scratch
-//!    register, then the other 15 GPRs, then all 16 XMM registers, then RFLAGS,
-//! 5. restore the host context and return.
+//!    register, then the other 15 GPRs, then all 16 XMM registers, then MXCSR,
+//!    then RFLAGS,
+//! 5. restore the host context — MXCSR included — and return.
 //!
-//! Steps 2-4 use only MOV, MOVAPS, PUSH/POP and the instruction under test,
-//! none of which perturb the flags we are trying to observe, and none of which
-//! read DF. The stub clears DF before returning, since Rust's ABI requires it
-//! and the input state is entitled to have set it.
+//! Steps 2-4 use only MOV, MOVAPS, LDMXCSR/STMXCSR, PUSH/POP and the
+//! instruction under test, none of which perturb the flags we are trying to
+//! observe, and none of which read DF. The stub clears DF before returning,
+//! since Rust's ABI requires it and the input state is entitled to have set it.
 //!
 //! ## Out of scope for this oracle
 //!
@@ -109,6 +111,14 @@ const OFF_XMM_OUT: i32 = 0x1100;
 /// them back exactly as it found them or it corrupts its own caller.
 const OFF_HOST_XMM: i32 = 0x1200;
 const HOST_XMM_FIRST: usize = 6;
+
+// MXCSR decides how every SSE result is rounded, so it is transferred like a
+// register rather than inherited from whatever the host process left behind.
+// The host's own copy is saved and restored around the run for the same reason
+// its callee-saved registers are.
+const OFF_MXCSR_IN: i32 = 0x1300;
+const OFF_MXCSR_OUT: i32 = 0x1304;
+const OFF_HOST_MXCSR: i32 = 0x1308;
 
 /// Window of the data page that both engines treat as the scratch stack and
 /// that gets compared after every run.
@@ -218,6 +228,14 @@ impl NativeOracle {
             a.movaps(xmmword_ptr(rax + (slot as i32) * 16), *x)?;
         }
 
+        // --- MXCSR: put the host's aside and install the run's. Neither
+        // STMXCSR nor LDMXCSR writes a flag or a GPR, so this is safe anywhere
+        // before the flag load.
+        a.mov(rax, base + OFF_HOST_MXCSR as u64)?;
+        a.stmxcsr(dword_ptr(rax))?;
+        a.mov(rax, base + OFF_MXCSR_IN as u64)?;
+        a.ldmxcsr(dword_ptr(rax))?;
+
         // --- load the vector state before the flags: MOVAPS writes no flag and
         // no GPR but RAX, which the flag load overwrites anyway.
         a.mov(rax, base + OFF_XMM_IN as u64)?;
@@ -257,6 +275,9 @@ impl NativeOracle {
             a.movaps(xmmword_ptr(rbx + (i as i32) * 16), *x)?;
         }
 
+        a.mov(rbx, base + OFF_MXCSR_OUT as u64)?;
+        a.stmxcsr(dword_ptr(rbx))?;
+
         // RSP is now recorded, so the host stack can come back and PUSHFQ has
         // somewhere safe to land.
         a.mov(rbx, base + OFF_HOST as u64)?;
@@ -280,6 +301,9 @@ impl NativeOracle {
         a.mov(r14, qword_ptr(rbx + HOST_R14))?;
         a.mov(r15, qword_ptr(rbx + HOST_R15))?;
         a.mov(rbx, qword_ptr(rbx + HOST_RBX))?;
+
+        a.mov(rcx, base + OFF_HOST_MXCSR as u64)?;
+        a.ldmxcsr(dword_ptr(rcx))?;
 
         a.mov(rcx, base + OFF_HOST_XMM as u64)?;
         for (slot, x) in xmms[HOST_XMM_FIRST..].iter().enumerate() {
@@ -318,6 +342,8 @@ impl NativeOracle {
                 xmm_in.add(i).write(state.xmm[i]);
             }
 
+            (self.data.offset(OFF_MXCSR_IN as isize) as *mut u32).write(state.mxcsr);
+
             std::ptr::copy_nonoverlapping(
                 stack.as_ptr(),
                 self.data.add(STACK_LO),
@@ -338,6 +364,8 @@ impl NativeOracle {
             for i in 0..16 {
                 out.xmm[i] = xmm_out.add(i).read();
             }
+
+            out.mxcsr = (self.data.offset(OFF_MXCSR_OUT as isize) as *const u32).read();
 
             let mut stack_out = vec![0u8; STACK_HI - STACK_LO];
             std::ptr::copy_nonoverlapping(

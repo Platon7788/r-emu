@@ -80,11 +80,55 @@ pub const RDI_INDEX: usize = 7;
 /// the width the packed coverage checks in `main.rs` interpret a result at.
 pub const DEFAULT_LANES: u32 = 8;
 
+/// The MXCSR every generated state carries: all six SSE exceptions masked,
+/// round-to-nearest-even, flush-to-zero and denormals-are-zero both off.
+///
+/// It is a constant rather than something the generator varies, and that is a
+/// scope decision with a specific reason. remu64 has no MXCSR: nothing in
+/// `CpuState` holds one, and its floating point is Rust `f32`/`f64` arithmetic,
+/// which on this target compiles to the very SSE instructions under test and so
+/// inherits *the host's* mode. Handing the host a rounding mode remu64 cannot
+/// know about would report a divergence on every draw and be silenced by
+/// whoever hit it next — the same argument that keeps RDTSC out of this oracle.
+///
+/// Pinning it is not a no-op, though. The host's MXCSR at stub entry is
+/// whatever the process left there, and a library that switched flush-to-zero on
+/// would silently turn every denormal result into a signed zero and make this
+/// suite's answers depend on what else linked into the test binary. Loading it
+/// per run is what makes "these comparisons are round-to-nearest with denormals
+/// intact" true rather than assumed, and `compare` checks the mode came back
+/// unchanged.
+pub const MXCSR_DEFAULT: u32 = 0x1F80;
+
+/// The MXCSR fields that decide how a result is *rounded* rather than what
+/// happened to it: rounding control, flush-to-zero, denormals-are-zero. These
+/// must read back exactly as they went in; the six sticky exception-flag bits
+/// below them are expected to change and are not compared.
+pub const MXCSR_MODE: u32 = 0x0000_E040;
+
+/// How a case's vector operands are shaped: as packed integers, or as packed
+/// IEEE-754 values of the case's lane width.
+///
+/// Drawing float operands from the integer generator is not merely suboptimal,
+/// it is close to useless: a uniformly random 32-bit pattern is a NaN about one
+/// time in 256 and a denormal about one time in 256, and the edge values the
+/// integer generator prefers — 0, 1, 2, `0x7FFFFFFF` — are, read as floats,
+/// zero and a handful of indistinguishable denormals. Every interesting input a
+/// floating-point instruction has (the infinities, the quiet and signalling
+/// NaNs, the exponent boundaries, the values that make a product overflow or a
+/// difference cancel) has to be built deliberately.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LaneKind {
+    Int,
+    Float,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct X86State {
     pub gpr: [u64; 16],
     pub xmm: [u128; 16],
     pub rflags: u64,
+    pub mxcsr: u32,
 }
 
 impl X86State {
@@ -93,6 +137,7 @@ impl X86State {
             gpr: [0; 16],
             xmm: [0; 16],
             rflags: RFLAGS_BASE,
+            mxcsr: MXCSR_DEFAULT,
         }
     }
 
@@ -223,6 +268,108 @@ fn lane_edge(rng: &mut Rng, bits: u32) -> u64 {
     }
 }
 
+/// The shape of an IEEE-754 binary interchange format: how many exponent bits,
+/// how many significand bits. Only the two SSE supports.
+fn ieee_shape(bits: u32) -> (u32, u32) {
+    match bits {
+        32 => (8, 23),
+        64 => (11, 52),
+        other => panic!("no IEEE-754 binary format of {other} bits"),
+    }
+}
+
+/// Is this lane a NaN, read as a float of `bits` bits?
+pub fn lane_is_nan(v: u64, bits: u32) -> bool {
+    let (exp_bits, mant_bits) = ieee_shape(bits);
+    let exp = (v >> mant_bits) & ((1 << exp_bits) - 1);
+    exp == (1 << exp_bits) - 1 && v & ((1 << mant_bits) - 1) != 0
+}
+
+/// Is this lane an infinity?
+pub fn lane_is_inf(v: u64, bits: u32) -> bool {
+    let (exp_bits, mant_bits) = ieee_shape(bits);
+    let exp = (v >> mant_bits) & ((1 << exp_bits) - 1);
+    exp == (1 << exp_bits) - 1 && v & ((1 << mant_bits) - 1) == 0
+}
+
+/// Is this lane a nonzero denormal?
+pub fn lane_is_denormal(v: u64, bits: u32) -> bool {
+    let (_, mant_bits) = ieee_shape(bits);
+    let mant = v & ((1 << mant_bits) - 1);
+    (v >> mant_bits) & lane_mask(bits - mant_bits - 1) == 0 && mant != 0
+}
+
+/// One lane's worth of IEEE-754 bit pattern, drawn from the classes a
+/// floating-point instruction actually distinguishes.
+///
+/// The four special classes — zero, denormal, infinity, NaN — are what the SDM
+/// writes separate rules for, so an implementation gets them wrong
+/// independently of getting normal arithmetic right, and uniform random bits
+/// reach three of them almost never. The exponent extremes are here because
+/// overflow to infinity and underflow to a denormal are the two places a lane's
+/// result stops being the obvious one, and the small exact integers because
+/// they are where a conversion's rounding mode becomes visible: 2.5 rounds to 2
+/// under round-half-to-even and to 3 under round-half-away-from-zero, and
+/// nothing else in a random draw tells those apart.
+fn float_lane(rng: &mut Rng, bits: u32) -> u64 {
+    let (exp_bits, mant_bits) = ieee_shape(bits);
+    let max_exp = (1u64 << exp_bits) - 1;
+    let bias = (1u64 << (exp_bits - 1)) - 1;
+    let mant_max = (1u64 << mant_bits) - 1;
+    let sign = |s: u64, v: u64| (s << (bits - 1)) | v;
+    let of = |exp: u64, mant: u64| (exp << mant_bits) | mant;
+    // The value 2^k, which for k at the width of a signed integer is exactly
+    // the first float a conversion to that integer cannot represent.
+    let pow2 = |k: i64| of((bias as i64 + k) as u64, 0);
+
+    let s = rng.below(2);
+    match rng.below(18) {
+        // Zeroes, both signs: negative zero is a distinct bit pattern that a
+        // great many operations must produce or preserve exactly.
+        0 => sign(s, 0),
+        // Denormals: smallest, largest, and one at random.
+        1 => sign(s, 1),
+        2 => sign(s, mant_max),
+        3 => sign(s, rng.next_u64() & mant_max | 1),
+        // The normal range's two ends.
+        4 => sign(s, of(1, 0)),
+        5 => sign(s, of(max_exp - 1, mant_max)),
+        // Infinities.
+        6 => sign(s, of(max_exp, 0)),
+        // The default quiet NaN — the one an invalid operation produces — and a
+        // quiet NaN carrying a payload, which propagation has to preserve.
+        7 => sign(s, of(max_exp, 1 << (mant_bits - 1))),
+        8 => sign(
+            s,
+            of(max_exp, (1 << (mant_bits - 1)) | (rng.next_u64() & (mant_max >> 1))),
+        ),
+        // Signalling NaNs: quiet bit clear, significand nonzero. Quieting one is
+        // a rule of its own and the payload survives it.
+        9 => sign(s, of(max_exp, 1)),
+        10 => sign(s, of(max_exp, mant_max >> 1)),
+        // Exact small values, including the halfway cases that separate the
+        // rounding modes.
+        11 => sign(s, pow2(0)),
+        12 => sign(s, pow2(1)),
+        13 => sign(s, pow2(-1)),
+        14 => sign(s, of(bias + 1, 1 << (mant_bits - 1))), // 2.5 (and 3.5 nearby)
+        // The signed-integer conversion boundaries. 2^31 is the first f32 that
+        // CVTPS2DQ cannot represent, and 2^63 the first CVTSS2SI cannot.
+        15 => sign(s, pow2(31)),
+        16 => sign(s, pow2(63)),
+        _ => rng.next_u64() & lane_mask(bits),
+    }
+}
+
+/// A 128-bit operand of IEEE-754 lanes of `bits` bits.
+pub fn gen_xmm_float(rng: &mut Rng, bits: u32) -> u128 {
+    let mut v = 0u128;
+    for lane in 0..(128 / bits) {
+        v |= (float_lane(rng, bits) as u128) << (lane * bits);
+    }
+    v
+}
+
 /// A 128-bit operand structured for lanes of `bits` bits.
 pub fn gen_xmm(rng: &mut Rng, bits: u32) -> u128 {
     match rng.below(8) {
@@ -281,11 +428,62 @@ fn perturb_one_lane(rng: &mut Rng, v: u128, bits: u32) -> u128 {
     (v & !((mask as u128) << (lane * bits))) | ((new as u128) << (lane * bits))
 }
 
+/// Flip the sign bit of every lane.
+fn negate_lanes(v: u128, bits: u32) -> u128 {
+    map_lanes(v, bits, |x| x ^ (1u64 << (bits - 1)))
+}
+
+/// Move one lane by one unit in the last place, up or down.
+///
+/// The float analogue of `perturb_one_lane`, and it does the same job for the
+/// same reason — a mixed result is the only one that separates a per-lane
+/// implementation from one that computes a lane and broadcasts it — but it also
+/// reaches somewhere the integer version cannot: one ULP either side of a
+/// power of two is where the exponent changes, and one ULP either side of the
+/// largest normal is the overflow-to-infinity boundary.
+fn perturb_one_float_lane(rng: &mut Rng, v: u128, bits: u32) -> u128 {
+    let lanes = 128 / bits;
+    let lane = rng.below(lanes as u64) as u32;
+    let mask = lane_mask(bits);
+    let old = lane_of(v, bits, lane);
+    let new = if rng.below(2) == 0 {
+        old.wrapping_add(1) & mask
+    } else {
+        old.wrapping_sub(1) & mask
+    };
+    (v & !((mask as u128) << (lane * bits))) | ((new as u128) << (lane * bits))
+}
+
+/// Relate the float operand pair the way `gen_state` relates the integer one,
+/// and for the same reason: independent draws sit in general position, where
+/// none of the invalid operations the SDM writes a separate rule for can
+/// happen.
+///
+/// Each relation below reaches one of them by construction. Equality makes
+/// `x - x` and `x / x` produce `inf - inf` and `0 / 0` whenever a lane is an
+/// infinity or a zero; sign inversion makes `x + (-x)` do the same for
+/// addition; a zero second operand reaches `0 * inf` and division by zero. Those
+/// three are exactly the cases whose answer is the default quiet NaN rather
+/// than a propagated operand, which is the distinction an implementation is
+/// most likely to collapse.
+fn relate_float_operands(rng: &mut Rng, state: &mut X86State, lanes: u32) {
+    match rng.below(8) {
+        0 => state.xmm[1] = state.xmm[0],
+        1 => state.xmm[1] = negate_lanes(state.xmm[0], lanes),
+        2 => state.xmm[1] = 0,
+        3 => state.xmm[0] = 0,
+        4 | 5 => state.xmm[1] = perturb_one_float_lane(rng, state.xmm[0], lanes),
+        6 => state.xmm[1] = state.xmm[0].rotate_left(lanes),
+        _ => {}
+    }
+}
+
 /// Build one input state. `rsp` is pinned to the oracle's scratch stack rather
 /// than randomized: both engines must agree on where the stack lives for a
 /// memory comparison to mean anything. `lanes` is the lane width the XMM
-/// operands are structured around.
-pub fn gen_state(rng: &mut Rng, rsp: u64, lanes: u32) -> X86State {
+/// operands are structured around, and `kind` whether they are packed integers
+/// or packed IEEE-754 values.
+pub fn gen_state(rng: &mut Rng, rsp: u64, lanes: u32, kind: LaneKind) -> X86State {
     let mut state = X86State::zeroed();
     for i in 0..16 {
         state.gpr[i] = gen_value(rng);
@@ -317,7 +515,10 @@ pub fn gen_state(rng: &mut Rng, rsp: u64, lanes: u32) -> X86State {
     }
 
     for i in 0..16 {
-        state.xmm[i] = gen_xmm(rng, lanes);
+        state.xmm[i] = match kind {
+            LaneKind::Int => gen_xmm(rng, lanes),
+            LaneKind::Float => gen_xmm_float(rng, lanes),
+        };
     }
 
     // The same argument as the RBX/RAX relations above, one level up: XMM0 and
@@ -326,15 +527,18 @@ pub fn gen_state(rng: &mut Rng, rsp: u64, lanes: u32) -> X86State {
     // equal" every single time and a packed add never lands a lane on zero.
     // These relations put equality, lane-wise negation, and a one-lane
     // difference into the stream by construction.
-    match rng.below(8) {
-        0 => state.xmm[1] = state.xmm[0],
-        1 => state.xmm[1] = !state.xmm[0],
-        2 => state.xmm[1] = map_lanes(state.xmm[0], lanes, |x| x.wrapping_neg()),
-        3 | 4 => state.xmm[1] = perturb_one_lane(rng, state.xmm[0], lanes),
-        // Rotate by one lane: a result that depends on which lane a value
-        // landed in changes, so a lane-index mistake has somewhere to show.
-        5 => state.xmm[1] = state.xmm[0].rotate_left(lanes),
-        _ => {}
+    match kind {
+        LaneKind::Int => match rng.below(8) {
+            0 => state.xmm[1] = state.xmm[0],
+            1 => state.xmm[1] = !state.xmm[0],
+            2 => state.xmm[1] = map_lanes(state.xmm[0], lanes, |x| x.wrapping_neg()),
+            3 | 4 => state.xmm[1] = perturb_one_lane(rng, state.xmm[0], lanes),
+            // Rotate by one lane: a result that depends on which lane a value
+            // landed in changes, so a lane-index mistake has somewhere to show.
+            5 => state.xmm[1] = state.xmm[0].rotate_left(lanes),
+            _ => {}
+        },
+        LaneKind::Float => relate_float_operands(rng, &mut state, lanes),
     }
 
     state.gpr[RSP_INDEX] = rsp;
