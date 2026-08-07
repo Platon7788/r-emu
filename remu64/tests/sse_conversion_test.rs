@@ -298,3 +298,56 @@ fn test_cvttss2si() {
     // Check result - should be truncated
     assert_eq!(engine.reg_read(Register::RAX) as i64, 42);
 }
+
+/// `CVTSI2SS`/`CVTSI2SD` with a 32-bit source register convert EAX as a signed
+/// doubleword, not RAX and not an unsigned one.
+///
+/// The existing test above uses `cvtsi2ss xmm0, rax` with the value 42, where
+/// the register width and the sign both happen not to matter. They matter as
+/// soon as the upper half of RAX is nonzero — the whole register is a different
+/// number — or the doubleword is negative, where reading it unextended turns
+/// every negative input into a large positive float. The memory form already
+/// sign extended from the encoded width; the register form did not.
+///
+/// Found by the differential oracle against the host CPU.
+#[test]
+fn cvtsi2ss_and_cvtsi2sd_sign_extend_a_32bit_source() {
+    // Upper half deliberately nonzero and unrelated to the low half.
+    for (rax, expect) in [
+        (0xDEAD_BEEF_0000_002Au64, 42.0f64),
+        (0x1234_5678_FFFF_FFFF, -1.0),
+        (0x0000_0000_8000_0000, -2147483648.0),
+        // Largest positive doubleword that a *single*-precision significand can
+        // still hold exactly, so one expectation serves both instructions.
+        (0xFFFF_FFFF_7FFF_FF00, 2147483392.0),
+    ] {
+        // F3 0F 2A C0        cvtsi2ss xmm0, eax
+        // F2 0F 2A C0        cvtsi2sd xmm0, eax
+        for (name, code, read) in [
+            (
+                "cvtsi2ss",
+                vec![0xF3u8, 0x0F, 0x2A, 0xC0],
+                (|v: u128| f32::from_bits(v as u32) as f64) as fn(u128) -> f64,
+            ),
+            (
+                "cvtsi2sd",
+                vec![0xF2, 0x0F, 0x2A, 0xC0],
+                (|v: u128| f64::from_bits(v as u64)) as fn(u128) -> f64,
+            ),
+        ] {
+            let mut engine = Engine::new(EngineMode::Mode64);
+            engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+            engine.reg_write(Register::RAX, rax);
+            engine.memory.write(0x1000, &code).unwrap();
+            engine
+                .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
+                .unwrap();
+
+            assert_eq!(
+                read(engine.xmm_read(Register::XMM0)),
+                expect,
+                "{name} xmm0, eax with rax={rax:#x}"
+            );
+        }
+    }
+}

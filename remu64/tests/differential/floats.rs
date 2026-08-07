@@ -40,8 +40,8 @@
 //! `CMPPS` at all eight predicates; `SHUFPS`/`SHUFPD`, the four `UNPCK` forms,
 //! `MOVAPS`/`MOVUPS`/`MOVLHPS`; the scalar `ADDSS`/`SUBSS`/`MULSS`/`DIVSS` and
 //! their double forms, `CMPSS`/`CMPSD`; `COMISS`/`UCOMISS`, whose result is the flags;
-//! and the conversions `CVTPS2PD`, `CVTPD2PS`,
-//! `CVTSS2SD` and `CVTSD2SS`. And the
+//! and the conversions `CVTPS2PD`, `CVTPD2PS`, `CVTSS2SD`, `CVTSD2SS`,
+//! `CVTDQ2PS`, `CVTSI2SS` and `CVTSI2SD`. And the
 //! VEX.128 arithmetic, min/max, square root, logic and compare forms, which are
 //! separate code paths in remu64 from their SSE namesakes.
 //!
@@ -52,8 +52,8 @@
 //!   remu64 does not implement them. The VEX forms of the first three *are*
 //!   implemented and are covered, which is the asymmetry that made the gap
 //!   visible.
-//! - **The integer conversions.** Coming in the commit that fixes what they
-//!   found.
+//! - **The float-to-integer conversions.** Coming in the commit that fixes
+//!   what they found.
 //! - **YMM widths.** The stub transfers 128 bits per vector register; the
 //!   VEX.128 cases below are comparable because their result *is* 128 bits.
 //!   See `avx.rs`.
@@ -366,6 +366,25 @@ fn scalar_double_compare() {
             )
         })
         .collect();
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// Integer to float. There is no NaN to feed these, so the generator draws
+/// integer operands; the interesting inputs are the magnitudes the destination
+/// format cannot represent exactly, and — for the forms whose source is a
+/// 32-bit register — the values whose sign depends on being read at the right
+/// width.
+#[test]
+fn conversions_from_integer() {
+    let cases = vec![
+        Case::float("cvtdq2ps", 32, asm(|a| a.cvtdq2ps(xmm0, xmm1))).integer_sources(),
+        Case::float("cvtsi2ss r64", 32, asm(|a| a.cvtsi2ss(xmm0, rax))).integer_sources(),
+        Case::float("cvtsi2sd r64", 64, asm(|a| a.cvtsi2sd(xmm0, rax))).integer_sources(),
+        Case::float("cvtsi2ss r32", 32, asm(|a| a.cvtsi2ss(xmm0, eax))).integer_sources(),
+        Case::float("cvtsi2sd r32", 64, asm(|a| a.cvtsi2sd(xmm0, eax))).integer_sources(),
+    ];
     let mut h = Harness::new();
     h.run_all(cases);
     h.finish();

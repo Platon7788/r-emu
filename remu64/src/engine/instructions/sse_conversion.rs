@@ -261,27 +261,41 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
+    /// Operand 1 of `CVTSI2SS`/`CVTSI2SD`, read at the width the encoding
+    /// selects and sign extended from it.
+    ///
+    /// The width matters and the sign matters. `cvtsi2ss xmm0, eax` converts
+    /// EAX as a *signed doubleword*: reading the whole of RAX instead gives a
+    /// different number whenever the upper half is nonzero, and reading the low
+    /// 32 bits without extending gives a positive result for every negative
+    /// input. The memory form already got this right; the register form read
+    /// the full 64-bit register regardless.
+    fn read_signed_integer_source(&mut self, inst: &Instruction) -> Result<i64> {
+        match inst.op_kind(1) {
+            OpKind::Register => {
+                let narrow = inst.op_register(1).size() == 4;
+                let src = self.convert_register(inst.op_register(1))?;
+                let raw = self.engine.cpu.try_read_reg(src)?;
+                Ok(if narrow { raw as u32 as i32 as i64 } else { raw as i64 })
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                if inst.memory_size().size() == 4 {
+                    Ok(self.read_memory_32(addr)? as i32 as i64)
+                } else {
+                    Ok(self.read_memory_64(addr)? as i64)
+                }
+            }
+            _ => Err(EmulatorError::UnsupportedOperandType),
+        }
+    }
+
     pub(crate) fn execute_cvtsi2ss(&mut self, inst: &Instruction) -> Result<()> {
         // Convert Signed Integer to Scalar Single-Precision FP
         // Converts a 32/64-bit signed integer to single-precision float in lower 32 bits
         let dst_reg = self.convert_register(inst.op_register(0))?;
 
-        let int_value = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.try_read_reg(src)? as i64
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                // Check operand size to determine if we read 32 or 64 bits
-                if inst.memory_size().size() == 4 {
-                    self.read_memory_32(addr)? as i32 as i64
-                } else {
-                    self.read_memory_64(addr)? as i64
-                }
-            }
-            _ => return Err(EmulatorError::UnsupportedOperandType),
-        };
+        let int_value = self.read_signed_integer_source(inst)?;
 
         // Convert to single-precision float
         let float_val = int_value as f32;
@@ -300,22 +314,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Converts a 32/64-bit signed integer to double-precision float in lower 64 bits
         let dst_reg = self.convert_register(inst.op_register(0))?;
 
-        let int_value = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.try_read_reg(src)? as i64
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                // Check operand size to determine if we read 32 or 64 bits
-                if inst.memory_size().size() == 4 {
-                    self.read_memory_32(addr)? as i32 as i64
-                } else {
-                    self.read_memory_64(addr)? as i64
-                }
-            }
-            _ => return Err(EmulatorError::UnsupportedOperandType),
-        };
+        let int_value = self.read_signed_integer_source(inst)?;
 
         // Convert to double-precision float
         let double_val = int_value as f64;
