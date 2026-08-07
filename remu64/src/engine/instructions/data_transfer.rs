@@ -806,7 +806,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         // Only the low bits that fit in the target width.
-        let rflags_value = self.engine.cpu.rflags.bits() & ((1u64 << (width as u64 * 8)) - 1);
+        let rflags_value = super::mask_to_width(self.engine.cpu.rflags.bits(), width);
 
         let rsp = self.engine.cpu.read_reg(Register::RSP);
         let new_rsp = rsp.wrapping_sub(width as u64);
@@ -850,7 +850,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // bits; upper bits stay whatever the CPU had before (matches
         // real x86 semantics for POPFD on x86-64).
         use crate::cpu::Flags;
-        let existing_high = self.engine.cpu.rflags.bits() & !((1u64 << (width as u64 * 8)) - 1);
+        let existing_high = self.engine.cpu.rflags.bits() & !super::width_mask(width);
         // Bit 1 is hardwired to 1; a popped image with it clear must not
         // clear it here either.
         self.engine.cpu.rflags =

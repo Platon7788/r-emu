@@ -70,6 +70,11 @@
 //! input*, so the two arms are distinguishable and the harness's branch tally
 //! demands both were reached.
 //!
+//! And the flag stack moves: `PUSHFQ`/`PUSHFW`, `POPFQ`/`POPFW`, the
+//! `pushfq ... popfq` save/restore idiom, and POPF against an image the
+//! sequence builds rather than one PUSHF wrote. See the section below for why
+//! they live here.
+//!
 //! Not covered here, and why:
 //!
 //! - **Far CALL/JMP/RET.** They load CS, and the oracle's stub cannot change
@@ -495,6 +500,105 @@ fn dispatch_through_a_jump_table() {
             .defined(NO_AF)
             .branch(),
     ]);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// The flag stack moves.
+//
+// PUSHF/POPF are here rather than with the arithmetic because what they do is
+// stack traffic: they are the only instructions whose *operand* is the flags
+// and whose destination is memory, so they need a stack comparison to say
+// anything, and the harness for that lives in this file. They are also the
+// VMProtect flag save/restore idiom — a handler brackets its work in
+// `pushfq ... popfq` so the VM's own arithmetic does not disturb the guest's
+// flags — which puts them on the same hot path as everything else here.
+//
+// Both widths appear. The 64-bit form is the one where a width mask written as
+// `(1 << (width * 8)) - 1` becomes a shift by 64: a debug build panics and a
+// release build silently computes a zero mask, so PUSHFQ pushed 0 and POPFQ
+// could only ever set flags, never clear them. The 16-bit forms were correct
+// throughout and are run alongside as the contrast that localises it.
+// ---------------------------------------------------------------------------
+
+/// `pushfw` / `popfw`. iced's assembler has no encoder for the 16-bit forms in
+/// 64-bit mode, so they are the two bytes they are.
+const PUSHFW: [u8; 2] = [0x66, 0x9C];
+const POPFW: [u8; 2] = [0x66, 0x9D];
+
+/// An RFLAGS image safe to hand to POPF: IF set and bit 1 set, as every
+/// generated state carries, and TF clear — a trap flag popped inside the
+/// oracle's stub would single-step the host process rather than produce a
+/// comparison.
+const IMAGE_BASE: i32 = 0x202;
+/// The same, with every flag the comparison looks at turned on.
+const IMAGE_ALL_SET: i32 = IMAGE_BASE | 0x8D5;
+
+#[test]
+fn flag_stack_moves() {
+    let cases = vec![
+        // The image PUSHFQ writes is the live RFLAGS, and the stack comparison
+        // is what reads it: a pushed zero looks like a perfectly ordinary
+        // eight bytes to everything except a byte-for-byte check.
+        Case::new("pushfq", sequence(|a, _| a.pushfq())),
+        Case::new("pushfw", sequence(|a, _| a.db(&PUSHFW))),
+        // Round trip with nothing in between: RSP comes back and the flags are
+        // untouched.
+        Case::new(
+            "pushfq; popfq",
+            sequence(|a, _| {
+                a.pushfq()?;
+                a.popfq()
+            }),
+        ),
+        // The idiom. ADD clobbers all six flags in between, so POPFQ has to put
+        // back the ones it set *and clear the ones it set that were not set
+        // before* — which is exactly the half a mask of zero cannot do.
+        Case::new(
+            "pushfq; add r64,r64; popfq",
+            sequence(|a, _| {
+                a.pushfq()?;
+                a.add(rax, rbx)?;
+                a.popfq()
+            }),
+        ),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// POPF against an image the sequence *builds*, rather than one PUSHF wrote.
+///
+/// This is the sharper of the two shapes. The save/restore case above only
+/// separates a correct POPFQ from one that cannot clear when the clobber in
+/// between happens to set a flag the input had clear; here the answer is pinned
+/// on every single draw, because the image is a constant and the incoming flags
+/// are random. An all-clear image must come out all clear whatever went in, and
+/// an all-set image all set.
+#[test]
+fn pop_flags_installs_the_image_it_popped() {
+    let build = |image: i32, wide: bool| {
+        sequence(move |a, _| {
+            if wide {
+                a.mov(qword_ptr(r12 + RET_SLOT), image)?;
+                a.lea(rsp, qword_ptr(r12 + RET_SLOT))?;
+                a.popfq()
+            } else {
+                a.mov(word_ptr(r12 - 2), image)?;
+                a.lea(rsp, qword_ptr(r12 - 2))?;
+                a.db(&POPFW)
+            }
+        })
+    };
+    let cases = vec![
+        Case::new("popfq (all clear)", build(IMAGE_BASE, true)),
+        Case::new("popfq (all set)", build(IMAGE_ALL_SET, true)),
+        Case::new("popfw (all clear)", build(IMAGE_BASE, false)),
+        Case::new("popfw (all set)", build(IMAGE_ALL_SET, false)),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
     h.finish();
 }
 

@@ -190,3 +190,79 @@ fn push_then_pop_round_trips_in_32bit_mode() {
         "two pushes and two pops must leave ESP where it started"
     );
 }
+
+/// `PUSHFQ` pushes the live RFLAGS, and `POPFQ` installs exactly the image it
+/// popped — including *clearing* the flags that image leaves clear.
+///
+/// Both were broken by the same expression, `(1u64 << (width * 8)) - 1`, which
+/// for the 64-bit forms is a shift by 64: a debug build panics and a release
+/// build gets `1 << 64 == 1` from the hardware's six-bit shift-count mask, so
+/// the mask came out zero. PUSHFQ then wrote zero instead of the flags, and
+/// POPFQ's "keep the bits above this width" term kept *every* current bit, so
+/// the result was `current | popped` and no flag could ever be cleared.
+///
+/// Only the 64-bit forms were affected — the 32- and 16-bit ones shift by less
+/// than 64 — which is why the two widths are tested side by side here. Both
+/// sites now go through `width_mask`, which guards the full width.
+///
+/// Reported from an x64 VMProtect trace, where handlers bracket their work in
+/// `pushfq ... popfq` to keep the guest's flags intact.
+#[test]
+fn pushfq_pushes_the_live_flags_and_popfq_can_clear_them() {
+    const ZF: u64 = 1 << 6;
+    const CF: u64 = 1 << 0;
+    // Bit 1 is hardwired to 1 and IF is what any user-mode thread runs with.
+    const BASE: u64 = 0x202;
+
+    // PUSHFQ must write the flags, not zero. The 32-bit form is the control.
+    for (name, code, width) in [
+        ("pushfq", vec![0x9Cu8], 8usize),
+        ("pushfd", vec![0x66, 0x9C], 2),
+    ] {
+        let mut e = engine(EngineMode::Mode64);
+        e.reg_write(Register::RFLAGS, BASE | ZF | CF);
+        e.memory.write(CODE, &code).unwrap();
+        e.emu_start(CODE, 0, 0, 1).unwrap();
+
+        let sp = e.reg_read(Register::RSP);
+        assert_eq!(STACK_TOP - sp, width as u64, "{name} moved RSP by {width}");
+        let mut buf = [0u8; 8];
+        e.memory.read(sp, &mut buf[..width]).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(buf) & (ZF | CF),
+            ZF | CF,
+            "{name} did not push the live flags"
+        );
+    }
+
+    // POPFQ must be able to clear. Start with ZF and CF set, pop an image with
+    // both clear, and require them clear afterwards.
+    let mut e = engine(EngineMode::Mode64);
+    e.reg_write(Register::RFLAGS, BASE | ZF | CF);
+    e.memory
+        .write(STACK_TOP - 8, &BASE.to_le_bytes())
+        .unwrap();
+    e.reg_write(Register::RSP, STACK_TOP - 8);
+    e.memory.write(CODE, &[0x9D]).unwrap();
+    e.emu_start(CODE, 0, 0, 1).unwrap();
+
+    let flags = e.flags_read().bits();
+    assert_eq!(flags & ZF, 0, "popfq could not clear ZF");
+    assert_eq!(flags & CF, 0, "popfq could not clear CF");
+    assert_eq!(
+        e.reg_read(Register::RSP),
+        STACK_TOP,
+        "popfq must release its eight bytes"
+    );
+
+    // And must still be able to set.
+    let mut e = engine(EngineMode::Mode64);
+    e.reg_write(Register::RFLAGS, BASE);
+    e.memory
+        .write(STACK_TOP - 8, &(BASE | ZF | CF).to_le_bytes())
+        .unwrap();
+    e.reg_write(Register::RSP, STACK_TOP - 8);
+    e.memory.write(CODE, &[0x9D]).unwrap();
+    e.emu_start(CODE, 0, 0, 1).unwrap();
+    assert_eq!(e.flags_read().bits() & (ZF | CF), ZF | CF);
+}

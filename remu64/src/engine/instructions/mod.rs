@@ -24,17 +24,30 @@ mod x87;
 use crate::error::{EmulatorError, Result};
 use iced_x86::Instruction;
 
+/// Mask covering the low `width` bytes (width is 2, 4, or 8).
+///
+/// The guard on the full width is the whole point of this existing. Written out
+/// inline, `(1u64 << (width * 8)) - 1` is a shift by 64 when `width` is 8:
+/// a debug build panics, and a release build silently produces `1 << 64 == 1`
+/// on x86 — because the hardware masks the shift count to six bits — so the
+/// mask comes out `0` instead of all ones. That is the worst possible failure
+/// shape, since it only bites the 64-bit form and only in release. It has
+/// already happened twice, in PUSHFQ and POPFQ.
+pub(crate) fn width_mask(width: usize) -> u64 {
+    if width >= 8 {
+        u64::MAX
+    } else {
+        (1u64 << (width * 8)) - 1
+    }
+}
+
 /// Mask a value down to the low `width` bytes (width is 2, 4, or 8).
 ///
 /// Stack arithmetic has to wrap within the current mode's pointer width:
 /// pushing at `ESP == 0` in 32-bit mode must land on `0xFFFFFFFC` rather than
 /// borrowing into the upper half of the 64-bit backing register.
 pub(crate) fn mask_to_width(value: u64, width: usize) -> u64 {
-    if width >= 8 {
-        value
-    } else {
-        value & ((1u64 << (width * 8)) - 1)
-    }
+    value & width_mask(width)
 }
 
 /// The IEEE-754 interchange formats SSE and AVX arithmetic work in.
