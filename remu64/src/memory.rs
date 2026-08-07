@@ -88,8 +88,12 @@ impl MemoryRegionMut<'_> {
 }
 
 impl MemoryRegion {
+    /// Page-alignment is validated by callers (`map()`) with the actual `PS`
+    /// in effect; `copy_page` also legitimately constructs partial-page
+    /// regions here, so this constructor itself must not assume page
+    /// alignment or a full-page size.
     pub fn new(address: u64, size: usize, permissions: Permission) -> Self {
-        assert_valid_region(address, size, DEFAULT_PAGE_SIZE, "MemoryRegion::new");
+        assert!(size > 0, "MemoryRegion::new() size must > 0: {:#x}", address);
 
         Self {
             address,
@@ -554,6 +558,35 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
         self.bloom_insert(page_addr);
         Ok(())
     }
+
+    /// Bring every page in `[addr, end)` that is backed by `self.base` but not yet
+    /// in the overlay into the overlay, so `unmap`/`protect` (which only ever act
+    /// on `self.overlay`) can see and operate on base-only pages too. Pages that
+    /// are unmapped in both the overlay and the base are left alone here - the
+    /// overlay-only `unmap_range`/`protect_range` call that follows already
+    /// produces the correct `UnmappedMemory` error for a sub-range that's
+    /// unmapped everywhere.
+    fn ensure_overlay_covers_base(&mut self, addr: u64, end: u64) -> Result<()> {
+        let mut page_addr = addr & !(PS - 1);
+        while page_addr < end {
+            let page_already_in_overlay = self
+                .overlay
+                .range(..=page_addr)
+                .next_back()
+                .is_some_and(|(_, region)| region.contains(page_addr));
+
+            if !page_already_in_overlay {
+                match self.copy_page(page_addr) {
+                    Ok(()) => {}
+                    Err(EmulatorError::UnmappedMemory(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+
+            page_addr += PS;
+        }
+        Ok(())
+    }
 }
 
 impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
@@ -638,13 +671,25 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
                 current_addr += to_copy as u64;
             } else {
                 // Fall back to base memory - use base.read() instead of find_region
-                // since find_region is optimization-only and may return None for valid addresses
-                let remaining = buf.len() - offset;
-                self.base
-                    .read(current_addr, &mut buf[offset..offset + remaining])?;
+                // since find_region is optimization-only and may return None for valid addresses.
+                // Only read up to the start of the next overlay region (if any falls within
+                // the remaining span), since that region may hold CoW-modified data that
+                // must not be shadowed by a single unconditional base read of the whole tail.
+                let read_end = addr + buf.len() as u64;
+                let chunk_end = self
+                    .overlay
+                    .range(current_addr..)
+                    .next()
+                    .map(|(&start, _)| start)
+                    .filter(|&start| start < read_end)
+                    .unwrap_or(read_end);
+                let chunk_len = (chunk_end - current_addr) as usize;
 
-                // If we got here, the entire remaining buffer was read successfully
-                break;
+                self.base
+                    .read(current_addr, &mut buf[offset..offset + chunk_len])?;
+
+                offset += chunk_len;
+                current_addr += chunk_len as u64;
             }
         }
 
@@ -741,17 +786,19 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
             }
         }
 
-        // Check for overlap with base memory by testing if any part of the range is readable
-        // We test a few key points: start, middle, and end of the range
-        let test_points = [addr, addr + size as u64 / 2, end - 1];
-
-        for &test_addr in &test_points {
-            if self.base.read(test_addr, &mut [0u8; 1]).is_ok() {
+        // Check for overlap with base memory across every page in the range - base memory
+        // is itself page-granular, so a single readable byte per page is sufficient, but
+        // a fixed set of sample points (e.g. start/middle/end) can miss a base region that
+        // touches none of them.
+        let mut page_addr = addr;
+        while page_addr < end {
+            if self.base.read(page_addr, &mut [0u8; 1]).is_ok() {
                 return Err(EmulatorError::InvalidArgument(format!(
                     "Memory overlap with base at {:#x}-{:#x}",
                     addr, end
                 )));
             }
+            page_addr += PS;
         }
 
         let region = MemoryRegion::new(addr, size, perms);
@@ -768,12 +815,16 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
 
     fn unmap(&mut self, addr: u64, size: usize) -> Result<()> {
         assert_valid_region(addr, size, PS, "unmap");
-        unmap_range(&mut self.overlay, addr, addr + size as u64)
+        let end = addr + size as u64;
+        self.ensure_overlay_covers_base(addr, end)?;
+        unmap_range(&mut self.overlay, addr, end)
     }
 
     fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
         assert_valid_region(addr, size, PS, "protect");
-        protect_range(&mut self.overlay, addr, addr + size as u64, perms)
+        let end = addr + size as u64;
+        self.ensure_overlay_covers_base(addr, end)?;
+        protect_range(&mut self.overlay, addr, end, perms)
     }
 }
 
@@ -1334,5 +1385,84 @@ mod tests {
 
         // Test addresses not in either overlay or base
         assert!(cow.permissions(0x50000).is_err());
+    }
+
+    #[test]
+    fn test_cow_memory_read_crossing_into_overlay_page() {
+        // Bug 1: a read that starts on a base-only page and crosses into a page
+        // that HAS been CoW-modified must not shadow the modified page with a
+        // single unconditional base read of the whole remaining span.
+        let base = create_base_memory();
+        let mut cow = CowMemory::new(base);
+
+        // Modify the second page (0x2000-0x2fff) only.
+        cow.write_u8(0x2000, 0xAA).unwrap();
+
+        // Read spans the tail of the untouched first page and the head of the
+        // modified second page.
+        let mut buf = [0u8; 0x200];
+        cow.read(0x1f00, &mut buf).unwrap();
+
+        // Bytes from the untouched page still come from base.
+        assert_eq!(buf[0], (0x0f00u64 % 256) as u8);
+        // The byte at 0x2000 (offset 0x100 into buf) must reflect the overlay write,
+        // not the stale base value (which would be (0x1000 % 256) == 0).
+        assert_eq!(buf[0x100], 0xAA);
+    }
+
+    #[test]
+    fn test_cow_memory_map_overlap_missed_by_sampling() {
+        // Bug 2: a base region entirely between the old start/middle/end sample
+        // points must still be detected as an overlap.
+        let mut base = <OwnedMemory>::new();
+        // Base region sits inside [0x10000, 0x20000) but touches none of
+        // addr(0x10000), mid(0x18000), or end-1(0x1ffff).
+        base.map(0x14000, 0x1000, Permission::READ).unwrap();
+
+        let mut cow = CowMemory::new(base);
+
+        let result = cow.map(0x10000, 0x10000, Permission::READ | Permission::WRITE);
+        assert!(
+            result.is_err(),
+            "map() must detect base overlap missed by 3-point sampling"
+        );
+    }
+
+    #[test]
+    fn test_cow_memory_protect_base_only_page() {
+        // Bug 3: protect (and unmap) must be able to act on a page that's mapped
+        // via base memory but was never write-touched into the overlay.
+        let base = create_base_memory();
+        let mut cow = CowMemory::new(base);
+
+        // Page 0x1000 has never been through copy_page - no overlay entry exists.
+        assert_eq!(cow.overlay_regions().count(), 0);
+
+        cow.protect(0x1000, 0x1000, Permission::READ).unwrap();
+
+        // Write must now fail under the restricted permissions.
+        assert!(cow.write_u8(0x1000, 0xAA).is_err());
+        // Read must still succeed and see the original base data.
+        assert_eq!(cow.read_u8(0x1000).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_cow_memory_non_default_page_size() {
+        // Bug 4: MemoryRegion::new must not hardcode DEFAULT_PAGE_SIZE (4096) for
+        // its alignment check - a CowMemory<_, PS> with PS != 4096 must be able to
+        // map a PS-aligned-but-not-4096-aligned address.
+        type Mem = OwnedMemory<2048>;
+        let mut base = Mem::new();
+        base.map(0, 2048, Permission::READ | Permission::WRITE)
+            .unwrap();
+
+        let mut cow: CowMemory<Mem, 2048> = CowMemory::new(base);
+
+        // 0x800 (2048) is 2048-aligned but not 4096-aligned.
+        cow.map(0x800, 2048, Permission::READ | Permission::WRITE)
+            .unwrap();
+
+        cow.write_u8(0x800, 7).unwrap();
+        assert_eq!(cow.read_u8(0x800).unwrap(), 7);
     }
 }
