@@ -1,8 +1,8 @@
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
-use crate::{EngineMode, Flags, HookManager, Register};
-use super::mask_to_width;
+use crate::{Flags, HookManager, Register};
+use super::{mask_to_width, width_mask};
 use iced_x86::{Code, Instruction, OpKind};
 
 /// Byte width of the offset half of a far pointer, or `None` if `inst` is not
@@ -23,6 +23,86 @@ fn far_offset_width(inst: &Instruction) -> Option<usize> {
             Code::Jmp_m1664 | Code::Call_m1664 => Some(8),
             _ => None,
         },
+    }
+}
+
+/// Width, in bytes, of the operand near CALL/RET push or pop — 2 under a
+/// `66h` operand-size override, 4 in 32-bit mode, 8 in 64-bit mode (where
+/// `66h` has no effect on RET/CALL's default of 64, since REX.W would be the
+/// only thing able to widen it further and 64 is already the ceiling).
+///
+/// This is deliberately independent of [`ExecutionContext::engine`]'s mode:
+/// iced decodes a `66h`-prefixed near CALL/RET into a distinct `Code` variant
+/// (`Callw_rel16`/`Retnw` vs. the unprefixed `Calld_rel32`/`Retnd` or
+/// `Callq_rel32`/`Retnq`), the same way it does for [`far_offset_width`]
+/// above and for `execute_retf`'s far-return slot width — so keying off the
+/// variant is both correct and already this file's convention, rather than
+/// introducing a new way to read the prefix.
+///
+/// Not used for RET's own `imm16` adjustment: that is a separate stack-
+/// pointer displacement on top of this slot width, read directly off the
+/// operand in `execute_ret`.
+fn near_call_ret_width(inst: &Instruction) -> usize {
+    match inst.code() {
+        Code::Call_rel16 | Code::Call_rm16 | Code::Retnw | Code::Retnw_imm16 => 2,
+        Code::Call_rel32_32 | Code::Call_rm32 | Code::Retnd | Code::Retnd_imm16 => 4,
+        Code::Call_rel32_64 | Code::Call_rm64 | Code::Retnq | Code::Retnq_imm16 => 8,
+        // Not a near CALL/RET (far forms are dispatched elsewhere before this
+        // is ever consulted) — the engine mode is the only sensible fallback.
+        _ => 8,
+    }
+}
+
+/// Width, in bytes, of ENTER's/LEAVE's saved-frame-pointer slot — the same
+/// `66h`-sensitive operand size as `near_call_ret_width`, keyed off the same
+/// kind of `Code` variant split (`Enterw_imm16_imm8`/`Leavew` vs. the 32- and
+/// 64-bit forms).
+fn enter_leave_width(inst: &Instruction) -> usize {
+    match inst.code() {
+        Code::Enterw_imm16_imm8 | Code::Leavew => 2,
+        Code::Enterd_imm16_imm8 | Code::Leaved => 4,
+        Code::Enterq_imm16_imm8 | Code::Leaveq => 8,
+        _ => 8,
+    }
+}
+
+/// Counter width (2/4/8, for CX/ECX/RCX) LOOP/LOOPE/LOOPNE decrement and test.
+///
+/// The address-size attribute — not the operand-size or the engine's default
+/// mode — picks this register, exactly as it does for the string-instruction
+/// pointer/count registers (`string_addr_width` in `string_ops.rs`). iced
+/// bakes the *actual* counter register into the `Code` variant itself
+/// (`Loop_rel8_64_RCX` vs `Loop_rel8_64_ECX` is the difference a bare LOOP vs.
+/// a `67h`-prefixed LOOP decodes to in 64-bit mode), which is more direct
+/// here than re-deriving it from a prefix byte, and it is the same technique
+/// `far_offset_width` above already uses to key off a `Code` variant rather
+/// than the engine mode.
+fn loop_counter_width(inst: &Instruction) -> usize {
+    match inst.code() {
+        Code::Loop_rel8_16_CX
+        | Code::Loop_rel8_32_CX
+        | Code::Loope_rel8_16_CX
+        | Code::Loope_rel8_32_CX
+        | Code::Loopne_rel8_16_CX
+        | Code::Loopne_rel8_32_CX => 2,
+        Code::Loop_rel8_16_ECX
+        | Code::Loop_rel8_32_ECX
+        | Code::Loop_rel8_64_ECX
+        | Code::Loope_rel8_16_ECX
+        | Code::Loope_rel8_32_ECX
+        | Code::Loope_rel8_64_ECX
+        | Code::Loopne_rel8_16_ECX
+        | Code::Loopne_rel8_32_ECX
+        | Code::Loopne_rel8_64_ECX => 4,
+        Code::Loop_rel8_16_RCX
+        | Code::Loop_rel8_64_RCX
+        | Code::Loope_rel8_16_RCX
+        | Code::Loope_rel8_64_RCX
+        | Code::Loopne_rel8_16_RCX
+        | Code::Loopne_rel8_64_RCX => 8,
+        // Not a LOOP/LOOPE/LOOPNE — unreachable from execute_loop*, which
+        // only ever get one of the variants above from the dispatch table.
+        _ => 8,
     }
 }
 
@@ -178,14 +258,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             return self.execute_call_far(inst, width);
         }
 
-        let width = self.engine.stack_width();
+        // The pushed slot's width follows the `66h` operand-size override
+        // (`near_call_ret_width`); RSP's own wrap width does not — it stays
+        // keyed on the engine mode, same as every other push in this engine.
+        let slot = near_call_ret_width(inst);
+        let sp_width = self.engine.stack_width();
 
         // Push return address onto stack
         let return_addr = inst.next_ip();
-        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), width);
-        let new_sp = mask_to_width(sp.wrapping_sub(width as u64), width);
+        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
+        let new_sp = mask_to_width(sp.wrapping_sub(slot as u64), sp_width);
         self.engine.cpu.write_reg(Register::RSP, new_sp);
-        self.write_memory_sized(new_sp, return_addr, width)?;
+        self.write_memory_sized(new_sp, return_addr, slot)?;
 
         // Get target address (handles NearBranch16/32/64, Memory, and Register operands)
         let target = self.read_operand(inst, 0)?;
@@ -214,12 +298,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_ret(&mut self, inst: &Instruction) -> Result<()> {
-        let width = self.engine.stack_width();
+        let slot = near_call_ret_width(inst);
+        let sp_width = self.engine.stack_width();
 
         // Pop return address from stack
-        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), width);
-        let return_addr = self.read_memory_sized(sp, width)?;
-        let mut new_sp = sp.wrapping_add(width as u64);
+        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
+        let return_addr = self.read_memory_sized(sp, slot)?;
+        let mut new_sp = sp.wrapping_add(slot as u64);
 
         // Handle ret with immediate (ret imm16) - adjust stack pointer by additional amount
         if inst.op_count() > 0 {
@@ -228,7 +313,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         self.engine
             .cpu
-            .write_reg(Register::RSP, mask_to_width(new_sp, width));
+            .write_reg(Register::RSP, mask_to_width(new_sp, sp_width));
 
         // Jump to return address
         self.engine.cpu.write_reg(Register::RIP, return_addr);
@@ -249,141 +334,81 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
+    /// Decrement RCX/ECX/CX by the address-size-selected width `loop_counter_width`
+    /// resolves, write it back (zero-extending at 32/64 bits, preserving the
+    /// upper bits at 16, same convention `string_write_sized` uses for the
+    /// string-instruction pointer/count registers), and return the new value
+    /// masked to that same width so the caller's zero test only looks at the
+    /// bits that were actually decremented.
+    fn loop_decrement_counter(&mut self, width: usize) -> u64 {
+        let old = self.engine.cpu.read_reg(Register::RCX);
+        let new = mask_to_width(old, width).wrapping_sub(1) & width_mask(width);
+
+        let merged = if width >= 4 {
+            new
+        } else {
+            (old & !width_mask(width)) | new
+        };
+        self.engine.cpu.write_reg(Register::RCX, merged);
+
+        new
+    }
+
     pub(crate) fn execute_loop(&mut self, inst: &Instruction) -> Result<()> {
-        // LOOP: Decrement RCX/ECX and jump if not zero
-        // Get address mode to determine if using RCX or ECX
-        let address_size = match self.engine.mode {
-            EngineMode::Mode64 => 8, // Use RCX in 64-bit mode
-            EngineMode::Mode32 => 4, // Use ECX in 32-bit mode
-            EngineMode::Mode16 => 2, // Use CX in 16-bit mode
-        };
+        // LOOP: Decrement RCX/ECX/CX (per the address-size attribute) and jump
+        // if the result is not zero.
+        let width = loop_counter_width(inst);
+        let new_counter = self.loop_decrement_counter(width);
 
-        let counter_reg = Register::RCX;
-        let counter_value = self.engine.cpu.read_reg(counter_reg);
-
-        // Decrement counter based on address size
-        let new_counter = match address_size {
-            8 => counter_value.wrapping_sub(1),
-            4 => {
-                (counter_value & 0xFFFFFFFF00000000)
-                    | ((counter_value as u32).wrapping_sub(1) as u64)
-            }
-            2 => {
-                (counter_value & 0xFFFFFFFFFFFF0000)
-                    | ((counter_value as u16).wrapping_sub(1) as u64)
-            }
-            _ => unreachable!(),
-        };
-
-        self.engine.cpu.write_reg(counter_reg, new_counter);
-
-        // Check if counter is zero (based on address size)
-        let counter_zero = match address_size {
-            8 => new_counter == 0,
-            4 => (new_counter as u32) == 0,
-            2 => (new_counter as u16) == 0,
-            _ => unreachable!(),
-        };
-
-        // Jump if counter is not zero
-        if !counter_zero {
-            let target_address = inst.near_branch_target();
-            self.engine.cpu.rip = target_address;
+        if new_counter != 0 {
+            self.engine.cpu.rip = inst.near_branch_target();
         }
 
         Ok(())
     }
 
     pub(crate) fn execute_loope(&mut self, inst: &Instruction) -> Result<()> {
-        // LOOPE: Decrement RCX/ECX and jump if not zero AND ZF=1
-        let address_size = match self.engine.mode {
-            EngineMode::Mode64 => 8,
-            EngineMode::Mode32 => 4,
-            EngineMode::Mode16 => 2,
-        };
-
-        let counter_reg = Register::RCX;
-        let counter_value = self.engine.cpu.read_reg(counter_reg);
-
-        // Decrement counter
-        let new_counter = match address_size {
-            8 => counter_value.wrapping_sub(1),
-            4 => {
-                (counter_value & 0xFFFFFFFF00000000)
-                    | ((counter_value as u32).wrapping_sub(1) as u64)
-            }
-            2 => {
-                (counter_value & 0xFFFFFFFFFFFF0000)
-                    | ((counter_value as u16).wrapping_sub(1) as u64)
-            }
-            _ => unreachable!(),
-        };
-
-        self.engine.cpu.write_reg(counter_reg, new_counter);
-
-        // Check conditions
-        let counter_zero = match address_size {
-            8 => new_counter == 0,
-            4 => (new_counter as u32) == 0,
-            2 => (new_counter as u16) == 0,
-            _ => unreachable!(),
-        };
-
+        // LOOPE: Decrement RCX/ECX/CX and jump if not zero AND ZF=1
+        let width = loop_counter_width(inst);
+        let new_counter = self.loop_decrement_counter(width);
         let zero_flag_set = self.engine.cpu.rflags.contains(Flags::ZF);
 
-        // Jump if counter is not zero AND zero flag is set
-        if !counter_zero && zero_flag_set {
-            let target_address = inst.near_branch_target();
-            self.engine.cpu.rip = target_address;
+        if new_counter != 0 && zero_flag_set {
+            self.engine.cpu.rip = inst.near_branch_target();
         }
 
         Ok(())
     }
 
     pub(crate) fn execute_loopne(&mut self, inst: &Instruction) -> Result<()> {
-        // LOOPNE: Decrement RCX/ECX and jump if not zero AND ZF=0
-        let address_size = match self.engine.mode {
-            EngineMode::Mode64 => 8,
-            EngineMode::Mode32 => 4,
-            EngineMode::Mode16 => 2,
-        };
-
-        let counter_reg = Register::RCX;
-        let counter_value = self.engine.cpu.read_reg(counter_reg);
-
-        // Decrement counter
-        let new_counter = match address_size {
-            8 => counter_value.wrapping_sub(1),
-            4 => {
-                (counter_value & 0xFFFFFFFF00000000)
-                    | ((counter_value as u32).wrapping_sub(1) as u64)
-            }
-            2 => {
-                (counter_value & 0xFFFFFFFFFFFF0000)
-                    | ((counter_value as u16).wrapping_sub(1) as u64)
-            }
-            _ => unreachable!(),
-        };
-
-        self.engine.cpu.write_reg(counter_reg, new_counter);
-
-        // Check conditions
-        let counter_zero = match address_size {
-            8 => new_counter == 0,
-            4 => (new_counter as u32) == 0,
-            2 => (new_counter as u16) == 0,
-            _ => unreachable!(),
-        };
-
+        // LOOPNE: Decrement RCX/ECX/CX and jump if not zero AND ZF=0
+        let width = loop_counter_width(inst);
+        let new_counter = self.loop_decrement_counter(width);
         let zero_flag_clear = !self.engine.cpu.rflags.contains(Flags::ZF);
 
-        // Jump if counter is not zero AND zero flag is clear
-        if !counter_zero && zero_flag_clear {
-            let target_address = inst.near_branch_target();
-            self.engine.cpu.rip = target_address;
+        if new_counter != 0 && zero_flag_clear {
+            self.engine.cpu.rip = inst.near_branch_target();
         }
 
         Ok(())
+    }
+
+    /// Write `value`'s low `width` bytes into the register of that width in
+    /// `base`'s family (RBP -> BP/EBP/RBP, RSP -> SP/ESP/RSP), so the write
+    /// zero-extends at 32/64 bits or preserves the upper bits at 16 — the
+    /// same convention `try_write_reg`'s EAX/AX-style arms already give any
+    /// write through a register's own name, reused here for ENTER's/LEAVE's
+    /// `66h`-sensitive frame-pointer transfers instead of always replacing
+    /// the full 64-bit register the way a mode-only `width` would.
+    fn write_frame_reg(&mut self, base: Register, value: u64, width: usize) {
+        let reg = match (base, width) {
+            (Register::RBP, 2) => Register::BP,
+            (Register::RBP, 4) => Register::EBP,
+            (Register::RSP, 2) => Register::SP,
+            (Register::RSP, 4) => Register::ESP,
+            _ => base,
+        };
+        self.engine.cpu.write_reg(reg, value);
     }
 
     pub(crate) fn execute_enter(&mut self, inst: &Instruction) -> Result<()> {
@@ -402,43 +427,51 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             )));
         }
 
-        let width = self.engine.stack_width();
+        // The pushed/restored frame-pointer width follows the `66h`
+        // operand-size override (`enter_leave_width`); RSP's own wrap width
+        // does not — same split as `execute_call`/`execute_ret` above.
+        let slot = enter_leave_width(inst);
+        let sp_width = self.engine.stack_width();
 
         // Push RBP
         let rbp_value = self.engine.cpu.read_reg(Register::RBP);
-        let rsp_value = mask_to_width(self.engine.cpu.read_reg(Register::RSP), width);
+        let rsp_value = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
 
         // Decrement RSP and store RBP
-        let new_rsp = mask_to_width(rsp_value.wrapping_sub(width as u64), width);
-        self.write_memory_sized(new_rsp, rbp_value, width)?;
+        let new_rsp = mask_to_width(rsp_value.wrapping_sub(slot as u64), sp_width);
+        self.write_memory_sized(new_rsp, rbp_value, slot)?;
         self.engine.cpu.write_reg(Register::RSP, new_rsp);
 
-        // Set RBP to current RSP
-        self.engine.cpu.write_reg(Register::RBP, new_rsp);
+        // Set (E/R)BP to the new (E/R)SP, at the same operand-selected width.
+        self.write_frame_reg(Register::RBP, new_rsp, slot);
 
         // Allocate space for local variables (subtract frame_size from RSP)
-        let final_rsp = mask_to_width(new_rsp.wrapping_sub(frame_size), width);
+        let final_rsp = mask_to_width(new_rsp.wrapping_sub(frame_size), sp_width);
         self.engine.cpu.write_reg(Register::RSP, final_rsp);
 
         Ok(())
     }
 
-    pub(crate) fn execute_leave(&mut self, _inst: &Instruction) -> Result<()> {
+    pub(crate) fn execute_leave(&mut self, inst: &Instruction) -> Result<()> {
         // LEAVE: Destroy stack frame before returning
-        // Equivalent to: MOV RSP, RBP; POP RBP
-        let width = self.engine.stack_width();
+        // Equivalent to: (E/R)SP = (E/R)BP; POP (E/R)BP, both at the `66h`
+        // operand-selected width.
+        let slot = enter_leave_width(inst);
+        let sp_width = self.engine.stack_width();
 
-        // Set RSP to RBP
-        let rbp_value = mask_to_width(self.engine.cpu.read_reg(Register::RBP), width);
-        self.engine.cpu.write_reg(Register::RSP, rbp_value);
+        // Set (E/R)SP to (E/R)BP.
+        let rbp_value = mask_to_width(self.engine.cpu.read_reg(Register::RBP), slot);
+        self.write_frame_reg(Register::RSP, rbp_value, slot);
 
-        // Pop RBP
-        let old_rbp = self.read_memory_sized(rbp_value, width)?;
-        self.engine.cpu.write_reg(Register::RBP, old_rbp);
+        // Pop (E/R)BP from the address (E/R)SP now holds — read through the
+        // full register since only the low `slot` bytes of it just changed.
+        let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
+        let old_rbp = self.read_memory_sized(sp, slot)?;
+        self.write_frame_reg(Register::RBP, old_rbp, slot);
 
         // Increment RSP
-        let new_rsp = mask_to_width(rbp_value.wrapping_add(width as u64), width);
-        self.engine.cpu.write_reg(Register::RSP, new_rsp);
+        let new_sp = mask_to_width(sp.wrapping_add(slot as u64), sp_width);
+        self.engine.cpu.write_reg(Register::RSP, new_sp);
 
         Ok(())
     }

@@ -67,3 +67,54 @@ fn rdtscp_shares_the_counter_and_zeroes_ecx() {
     assert!(second > first, "RDTSCP must advance the same counter RDTSC does");
     assert_eq!(engine.reg_read(Register::RCX) & 0xFFFF_FFFF, 0, "processor id");
 }
+
+/// In 64-bit mode, writing EAX/EDX/ECX (32-bit register names) architecturally
+/// zero-extends into the full 64-bit RAX/RDX/RCX — it does not merge into
+/// whatever was already sitting in the upper 32 bits. RDTSC writes EAX/EDX and
+/// RDTSCP additionally writes ECX; poison the upper halves of RAX/RDX/RCX
+/// before each and check the *full* 64-bit register comes back clean, not
+/// just the low 32 bits the other tests above already mask down to.
+#[test]
+fn rdtsc_and_rdtscp_zero_extend_their_destination_registers() {
+    const POISON: u64 = 0xFFFF_FFFF_0000_0000;
+
+    let mut engine = Engine::new(EngineMode::Mode64);
+    engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+    // rdtsc ; rdtscp
+    engine.memory.write(0x1000, &[0x0F, 0x31, 0x0F, 0x01, 0xF9]).unwrap();
+
+    engine.reg_write(Register::RAX, POISON | 0x1111_1111);
+    engine.reg_write(Register::RDX, POISON | 0x2222_2222);
+    engine.reg_write(Register::RCX, POISON | 0x3333_3333);
+    engine.emu_start(0x1000, 0, 0, 1).unwrap();
+    assert_eq!(
+        engine.reg_read(Register::RAX) >> 32,
+        0,
+        "RDTSC must zero-extend EAX into RAX, not preserve the old upper half"
+    );
+    assert_eq!(
+        engine.reg_read(Register::RDX) >> 32,
+        0,
+        "RDTSC must zero-extend EDX into RDX, not preserve the old upper half"
+    );
+
+    engine.reg_write(Register::RAX, POISON | 0x1111_1111);
+    engine.reg_write(Register::RDX, POISON | 0x2222_2222);
+    engine.reg_write(Register::RCX, POISON | 0x3333_3333);
+    engine.emu_start(engine.reg_read(Register::RIP), 0, 0, 1).unwrap();
+    assert_eq!(
+        engine.reg_read(Register::RAX) >> 32,
+        0,
+        "RDTSCP must zero-extend EAX into RAX, not preserve the old upper half"
+    );
+    assert_eq!(
+        engine.reg_read(Register::RDX) >> 32,
+        0,
+        "RDTSCP must zero-extend EDX into RDX, not preserve the old upper half"
+    );
+    assert_eq!(
+        engine.reg_read(Register::RCX) >> 32,
+        0,
+        "RDTSCP must zero-extend ECX into RCX, not preserve the old upper half"
+    );
+}

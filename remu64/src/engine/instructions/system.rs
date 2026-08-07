@@ -112,16 +112,15 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        // Write results to registers (preserving upper 32 bits)
-        let rax = (self.engine.cpu.read_reg(Register::RAX) & 0xFFFFFFFF00000000) | eax as u64;
-        let rbx = (self.engine.cpu.read_reg(Register::RBX) & 0xFFFFFFFF00000000) | ebx as u64;
-        let rcx = (self.engine.cpu.read_reg(Register::RCX) & 0xFFFFFFFF00000000) | ecx as u64;
-        let rdx = (self.engine.cpu.read_reg(Register::RDX) & 0xFFFFFFFF00000000) | edx as u64;
-
-        self.engine.cpu.write_reg(Register::RAX, rax);
-        self.engine.cpu.write_reg(Register::RBX, rbx);
-        self.engine.cpu.write_reg(Register::RCX, rcx);
-        self.engine.cpu.write_reg(Register::RDX, rdx);
+        // CPUID writes EAX/EBX/ECX/EDX, and in 64-bit mode any write to a
+        // 32-bit register name architecturally zero-extends into the full
+        // 64-bit register — writing through the 32-bit register name (rather
+        // than OR-ing into the old RAX/RBX/RCX/RDX) is what gets that for
+        // free; see `CpuState::try_write_reg`'s EAX/EBX/ECX/EDX arms.
+        self.engine.cpu.write_reg(Register::EAX, eax as u64);
+        self.engine.cpu.write_reg(Register::EBX, ebx as u64);
+        self.engine.cpu.write_reg(Register::ECX, ecx as u64);
+        self.engine.cpu.write_reg(Register::EDX, edx as u64);
 
         Ok(())
     }
@@ -177,12 +176,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let eax = tsc as u32 as u64;
         let edx = (tsc >> 32) as u32 as u64;
 
-        // Write to registers (preserving upper 32 bits)
-        let rax = (self.engine.cpu.read_reg(Register::RAX) & 0xFFFFFFFF00000000) | eax;
-        let rdx = (self.engine.cpu.read_reg(Register::RDX) & 0xFFFFFFFF00000000) | edx;
-
-        self.engine.cpu.write_reg(Register::RAX, rax);
-        self.engine.cpu.write_reg(Register::RDX, rdx);
+        // Write through the 32-bit register names so the write
+        // zero-extends into the full 64-bit register, as it architecturally
+        // must in 64-bit mode — see the matching CPUID fix above.
+        self.engine.cpu.write_reg(Register::EAX, eax);
+        self.engine.cpu.write_reg(Register::EDX, edx);
 
         Ok(())
     }
@@ -194,9 +192,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // First do the same as RDTSC
         self.execute_rdtsc(_inst)?;
 
-        // Additionally, set ECX to processor ID (we'll use 0 for simplicity)
-        let rcx = self.engine.cpu.read_reg(Register::RCX) & 0xFFFFFFFF00000000;
-        self.engine.cpu.write_reg(Register::RCX, rcx);
+        // Additionally, set ECX to processor ID (we'll use 0 for simplicity).
+        // Zero-extend via the 32-bit register name, same as EAX/EDX above.
+        self.engine.cpu.write_reg(Register::ECX, 0u64);
 
         Ok(())
     }

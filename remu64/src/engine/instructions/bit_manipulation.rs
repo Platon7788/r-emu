@@ -2,99 +2,120 @@ use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
 use crate::{Flags, HookManager};
-use iced_x86::Instruction;
+use iced_x86::{Instruction, OpKind};
+
+/// A modifying BT-family form's memory write-back target, as the exact
+/// `(address, size)` `bt_operand` computed the read from — never re-derived,
+/// so the write cannot drift from what was tested.
+type BtMemoryWriteback = Option<(u64, usize)>;
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
+    /// Resolve the bit-base value and bit position shared by BT/BTS/BTR/BTC,
+    /// plus, when operand 0 is memory, the exact `(address, size)` a
+    /// modifying form must write back to.
+    ///
+    /// SDM Vol 1 4.2's "bit string" addressing applies only when the base
+    /// (operand 0) is memory *and* the bit index (operand 1) is a register:
+    /// the effective address is extended by `bit_index / 8` bytes (signed,
+    /// rounding toward negative infinity — an arithmetic right shift), and
+    /// only the single byte containing the tested bit is touched. An
+    /// immediate index, or a register base of any width, never extends the
+    /// address — the index just wraps modulo the base operand's own width,
+    /// exactly as before.
+    fn bt_operand(&mut self, inst: &Instruction) -> Result<(u64, u32, BtMemoryWriteback)> {
+        let size = self.get_operand_size_from_instruction(inst, 0)?;
+
+        if inst.op_kind(0) == OpKind::Memory && inst.op_kind(1) == OpKind::Register {
+            let raw = self.read_operand(inst, 1)?;
+            let bits = (size * 8) as u32;
+            let signed: i64 = match bits {
+                16 => raw as u16 as i16 as i64,
+                32 => raw as u32 as i32 as i64,
+                64 => raw as i64,
+                _ => {
+                    return Err(EmulatorError::UnsupportedInstruction(format!(
+                        "BT-family bit-string addressing with operand size {size}"
+                    )));
+                }
+            };
+            // Floor division by 8: an arithmetic shift, not a masked shift,
+            // so a negative bit_index walks the address backward instead of
+            // wrapping into a huge positive displacement.
+            let byte_disp = signed >> 3;
+            let bit_pos = (signed & 7) as u32;
+            let base_addr = self.effective_address(inst, 0)?;
+            let addr = base_addr.wrapping_add(byte_disp as u64);
+            let byte_val = self.read_memory_sized(addr, 1)?;
+            Ok((byte_val, bit_pos, Some((addr, 1))))
+        } else {
+            let bit_offset = self.read_operand(inst, 1)?;
+            let bit_pos = (bit_offset & ((size * 8 - 1) as u64)) as u32;
+            let value = self.read_operand(inst, 0)?;
+            let mem = if inst.op_kind(0) == OpKind::Memory {
+                Some((self.effective_address(inst, 0)?, size))
+            } else {
+                None
+            };
+            Ok((value, bit_pos, mem))
+        }
+    }
+
+    /// Write a BTS/BTR/BTC result back to wherever `bt_operand` read it from
+    /// — the exact `(address, size)` it returned for a memory destination
+    /// (never re-derived, so this cannot drift from the address that was
+    /// tested), or operand 0 itself for a register destination.
+    fn bt_write_back(
+        &mut self,
+        inst: &Instruction,
+        mem: BtMemoryWriteback,
+        value: u64,
+    ) -> Result<()> {
+        match mem {
+            Some((addr, size)) => self.write_memory_sized(addr, value, size),
+            None => self.write_operand(inst, 0, value),
+        }
+    }
+
     pub(crate) fn execute_bt(&mut self, inst: &Instruction) -> Result<()> {
         // BT: Bit Test - Test bit in first operand by second operand, set CF accordingly
-        let bit_base = self.read_operand(inst, 0)?;
-        let bit_offset = self.read_operand(inst, 1)?;
-
-        // Calculate effective bit position (modulo based on operand size)
-        let size = self.get_operand_size_from_instruction(inst, 0)?;
-        let bit_pos = (bit_offset & ((size * 8 - 1) as u64)) as u32;
-
-        // Test the bit
+        let (bit_base, bit_pos, _mem) = self.bt_operand(inst)?;
         let bit_value = (bit_base >> bit_pos) & 1;
-
-        // Set CF to the bit value
-        if bit_value != 0 {
-            self.engine.cpu.rflags.insert(Flags::CF);
-        } else {
-            self.engine.cpu.rflags.remove(Flags::CF);
-        }
-
+        self.engine.cpu.rflags.set(Flags::CF, bit_value != 0);
         Ok(())
     }
 
     pub(crate) fn execute_bts(&mut self, inst: &Instruction) -> Result<()> {
         // BTS: Bit Test and Set - Test bit and set it to 1
-        let bit_base = self.read_operand(inst, 0)?;
-        let bit_offset = self.read_operand(inst, 1)?;
-
-        // Calculate effective bit position
-        let size = self.get_operand_size_from_instruction(inst, 0)?;
-        let bit_pos = (bit_offset & ((size * 8 - 1) as u64)) as u32;
-
-        // Test the bit (set CF)
+        let (bit_base, bit_pos, mem) = self.bt_operand(inst)?;
         let bit_value = (bit_base >> bit_pos) & 1;
-        if bit_value != 0 {
-            self.engine.cpu.rflags.insert(Flags::CF);
-        } else {
-            self.engine.cpu.rflags.remove(Flags::CF);
-        }
+        self.engine.cpu.rflags.set(Flags::CF, bit_value != 0);
 
-        // Set the bit to 1
         let new_value = bit_base | (1u64 << bit_pos);
-        self.write_operand(inst, 0, new_value)?;
+        self.bt_write_back(inst, mem, new_value)?;
 
         Ok(())
     }
 
     pub(crate) fn execute_btr(&mut self, inst: &Instruction) -> Result<()> {
         // BTR: Bit Test and Reset - Test bit and set it to 0
-        let bit_base = self.read_operand(inst, 0)?;
-        let bit_offset = self.read_operand(inst, 1)?;
-
-        // Calculate effective bit position
-        let size = self.get_operand_size_from_instruction(inst, 0)?;
-        let bit_pos = (bit_offset & ((size * 8 - 1) as u64)) as u32;
-
-        // Test the bit (set CF)
+        let (bit_base, bit_pos, mem) = self.bt_operand(inst)?;
         let bit_value = (bit_base >> bit_pos) & 1;
-        if bit_value != 0 {
-            self.engine.cpu.rflags.insert(Flags::CF);
-        } else {
-            self.engine.cpu.rflags.remove(Flags::CF);
-        }
+        self.engine.cpu.rflags.set(Flags::CF, bit_value != 0);
 
-        // Reset the bit to 0
         let new_value = bit_base & !(1u64 << bit_pos);
-        self.write_operand(inst, 0, new_value)?;
+        self.bt_write_back(inst, mem, new_value)?;
 
         Ok(())
     }
 
     pub(crate) fn execute_btc(&mut self, inst: &Instruction) -> Result<()> {
         // BTC: Bit Test and Complement - Test bit and flip it
-        let bit_base = self.read_operand(inst, 0)?;
-        let bit_offset = self.read_operand(inst, 1)?;
-
-        // Calculate effective bit position
-        let size = self.get_operand_size_from_instruction(inst, 0)?;
-        let bit_pos = (bit_offset & ((size * 8 - 1) as u64)) as u32;
-
-        // Test the bit (set CF)
+        let (bit_base, bit_pos, mem) = self.bt_operand(inst)?;
         let bit_value = (bit_base >> bit_pos) & 1;
-        if bit_value != 0 {
-            self.engine.cpu.rflags.insert(Flags::CF);
-        } else {
-            self.engine.cpu.rflags.remove(Flags::CF);
-        }
+        self.engine.cpu.rflags.set(Flags::CF, bit_value != 0);
 
-        // Complement the bit
         let new_value = bit_base ^ (1u64 << bit_pos);
-        self.write_operand(inst, 0, new_value)?;
+        self.bt_write_back(inst, mem, new_value)?;
 
         Ok(())
     }

@@ -1,4 +1,4 @@
-use remu64::{Engine, EngineMode, Permission, Register, memory::MemoryTrait as _};
+use remu64::{Engine, EngineMode, Flags, Permission, Register, memory::MemoryTrait as _};
 
 #[test]
 fn test_loop_basic() {
@@ -210,4 +210,79 @@ fn test_loope_early_exit() {
     // Should have done 2 iterations
     assert_eq!(engine.reg_read(Register::RAX), 2);
     assert_eq!(engine.reg_read(Register::RCX), 0);
+}
+
+/// A `67h` address-size override on LOOP in 64-bit mode switches the counter
+/// from RCX to ECX — the decrement and the zero test only look at the low 32
+/// bits, and the result zero-extends back into RCX, exactly like any other
+/// 32-bit register write. This used to be derived purely from `EngineMode`
+/// (always RCX in 64-bit mode), so the prefix byte was decoded but never
+/// consulted.
+///
+/// RCX's upper 32 bits are poisoned so the two behaviours diverge after a
+/// single step: the correct ECX-only decrement of 1 hits zero and falls
+/// through, while the old mode-only behaviour decrements all 64 bits, stays
+/// nonzero (`0xFFFF_FFFF_0000_0001 - 1 = 0xFFFF_FFFF_0000_0000`) and wrongly
+/// takes the branch. Running exactly one instruction (rather than looping to
+/// completion) keeps this fast and deterministic regardless of which way the
+/// bug would have gone.
+#[test]
+fn test_loop_address_size_prefix_selects_ecx_not_rcx() {
+    let mut engine = Engine::new(EngineMode::Mode64);
+    engine
+        .memory
+        .map(0x1000, 0x1000, Permission::READ | Permission::WRITE | Permission::EXEC)
+        .unwrap();
+
+    // 67 loop $+1  ; rel8 = 1: target is the byte right after the fallthrough nop.
+    let code = [0x67, 0xE2, 0x01, 0x90, 0x90];
+    engine.memory.write(0x1000, &code).unwrap();
+    engine.reg_write(Register::RCX, 0xFFFF_FFFF_0000_0001);
+
+    engine.emu_start(0x1000, 0, 0, 1).unwrap();
+
+    assert_eq!(
+        engine.reg_read(Register::RIP),
+        0x1003,
+        "ECX (1 -> 0) must be zero, so the branch must NOT be taken"
+    );
+    assert_eq!(
+        engine.reg_read(Register::RCX),
+        0,
+        "the decremented ECX must zero-extend into RCX, clearing the poisoned upper half"
+    );
+}
+
+/// The same address-size selection, threaded through LOOPE's and LOOPNE's own
+/// call sites rather than LOOP's — each dispatches to the shared decrement
+/// helper independently, so a regression could in principle hit only one of
+/// the three.
+#[test]
+fn test_loope_loopne_address_size_prefix_selects_ecx_not_rcx() {
+    for (opcode, zf) in [(0xE1u8, true), (0xE0u8, false)] {
+        let mut engine = Engine::new(EngineMode::Mode64);
+        engine
+            .memory
+            .map(0x1000, 0x1000, Permission::READ | Permission::WRITE | Permission::EXEC)
+            .unwrap();
+
+        let code = [0x67, opcode, 0x01, 0x90, 0x90];
+        engine.memory.write(0x1000, &code).unwrap();
+        engine.reg_write(Register::RCX, 0xFFFF_FFFF_0000_0001);
+        engine.cpu.rflags.set(Flags::ZF, zf);
+
+        engine.emu_start(0x1000, 0, 0, 1).unwrap();
+
+        assert_eq!(
+            engine.reg_read(Register::RIP),
+            0x1003,
+            "opcode {opcode:#x}: ECX (1 -> 0) must be zero, so the branch must NOT be taken \
+             regardless of ZF"
+        );
+        assert_eq!(
+            engine.reg_read(Register::RCX),
+            0,
+            "opcode {opcode:#x}: the decremented ECX must zero-extend into RCX"
+        );
+    }
 }

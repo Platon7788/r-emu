@@ -456,7 +456,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // But iced-x86 seems to decode it as having EDX as both source and sometimes dest
         // We need to handle the VEX.vvvv encoded destination specially
 
-        // Get the source operand (should be op2 in iced-x86)
+        // Read every source this instruction needs — RDX (implicit) and the
+        // explicit src operand — before writing either destination. MULX's
+        // encoding legally allows dest_high, dest_low and src to name the
+        // same physical register (e.g. `mulx eax, ecx, eax`); computing both
+        // results into plain locals first, and only then writing dest_high
+        // and dest_low, means neither write can clobber a source the other
+        // result still needed. See `mulx_test.rs`'s aliasing cases.
         let src = self.read_operand(inst, 2)?;
 
         // Get operand size to determine which register and operation size
@@ -488,20 +494,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        // Write results to destinations
-        // MULX has a quirk in iced-x86 where the VEX.vvvv destination register
-        // isn't properly exposed in the operand list.
-        // For now, we'll write to the registers that iced-x86 provides:
-        // Op0 gets high bits (this should be correct)
-        // Op1 seems to be EDX in iced-x86, but this is actually where low bits go
-
-        self.write_operand(inst, 0, high)?;
-
-        // For the low bits destination, we need special handling
-        // In the original Intel encoding, this would come from VEX.vvvv
-        // But iced-x86 seems to treat EDX as both source and a destination
-        // So we write low bits to op1 (which iced-x86 says is EDX)
+        // Both results are fully computed from the unclobbered reads above,
+        // so the write order between them no longer matters — low is written
+        // first only as the safer default named alongside this rule.
         self.write_operand(inst, 1, low)?;
+        self.write_operand(inst, 0, high)?;
 
         // MULX does not modify any flags - this is its key difference from MUL
 

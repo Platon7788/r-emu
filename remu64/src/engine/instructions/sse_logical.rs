@@ -4,6 +4,21 @@ use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
 use iced_x86::{Instruction, OpKind};
 
+/// A 128-bit mask covering one 128-bit half of an EVEX destination, built
+/// from two consecutive one-bit-per-lane opmask flags starting at bit
+/// `lane_offset`: each flag becomes a whole 64-bit lane of all-1s (pass this
+/// lane through) or all-0s (mask it off), per the SDM's per-element EVEX
+/// masking rule for a quadword-granular instruction like VPXORQ.
+fn qword_lane_mask_128(k: u64, lane_offset: u32) -> u128 {
+    let mut mask: u128 = 0;
+    for i in 0..2u32 {
+        if (k >> (lane_offset + i)) & 1 != 0 {
+            mask |= 0xFFFF_FFFF_FFFF_FFFFu128 << (i * 64);
+        }
+    }
+    mask
+}
+
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
     pub(crate) fn execute_xorps(&mut self, inst: &Instruction) -> Result<()> {
         // XORPS: Bitwise XOR of Packed Single-Precision Floating-Point Values
@@ -592,13 +607,108 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     pub(crate) fn execute_vpxorq(&mut self, inst: &Instruction) -> Result<()> {
         // VPXORQ - Packed Logical XOR of Quadwords
-        // EVEX.512: VPXORQ zmm1 {k1}{z}, zmm2, zmm3/m512/m64bcst
         // EVEX.256: VPXORQ ymm1 {k1}{z}, ymm2, ymm3/m256/m64bcst
         // EVEX.128: VPXORQ xmm1 {k1}{z}, xmm2, xmm3/m128/m64bcst
-        // This is the same as VPXOR but specifically for 64-bit operations
+        //
+        // Unlike VEX-encoded VPXOR, VPXORQ's EVEX encoding can carry an
+        // opmask (k1-k7) selecting per-64-bit-lane merge- or zero-masking,
+        // and — for a memory source — an embedded broadcast that replicates
+        // one 64-bit element across every lane. Delegating to `execute_vpxor`
+        // silently dropped both. (EVEX.512/ZMM is not handled: this engine
+        // has no ZMM register file at all, so `convert_register` already
+        // errors out on that operand before this function's own logic would
+        // matter.)
+        if inst.op_count() != 3 {
+            return Err(EmulatorError::UnsupportedInstruction(
+                "VPXORQ requires exactly 3 operands".to_string(),
+            ));
+        }
 
-        // For now, we implement it the same as VPXOR since the underlying operation is identical
-        // The difference is mainly in the EVEX encoding and potential masking/broadcasting
-        self.execute_vpxor(inst)
+        let is_256bit = inst.op_register(0).is_ymm();
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src1_reg = self.convert_register(inst.op_register(1))?;
+
+        // The opmask, or all-lanes-pass-through if the instruction encodes
+        // none (EVEX opmask field 0 — iced represents that as
+        // `has_op_mask() == false`, which is exactly the SDM's "no masking"
+        // case, not a real K0 read).
+        let k: u64 = if inst.has_op_mask() {
+            let k_reg = self.convert_register(inst.op_mask())?;
+            self.engine.cpu.read_reg(k_reg)
+        } else {
+            u64::MAX
+        };
+        let zeroing = inst.zeroing_masking();
+
+        if is_256bit {
+            let old_dst = self.engine.cpu.try_read_ymm(dst_reg)?;
+            let src1 = self.engine.cpu.try_read_ymm(src1_reg)?;
+
+            let src2 = match inst.op_kind(2) {
+                OpKind::Register => {
+                    let reg = self.convert_register(inst.op_register(2))?;
+                    self.engine.cpu.try_read_ymm(reg)?
+                }
+                OpKind::Memory if inst.is_broadcast() => {
+                    let addr = self.calculate_memory_address(inst, 2)?;
+                    let elem = self.read_memory_64(addr)? as u128;
+                    let broadcast = elem | (elem << 64);
+                    [broadcast, broadcast]
+                }
+                OpKind::Memory => self.read_ymm_memory(inst, 2)?,
+                kind => {
+                    return Err(EmulatorError::UnsupportedInstruction(format!(
+                        "Unsupported VPXORQ source operand type: {:?}",
+                        kind
+                    )));
+                }
+            };
+
+            let xor = [src1[0] ^ src2[0], src1[1] ^ src2[1]];
+            let mask_lo = qword_lane_mask_128(k, 0);
+            let mask_hi = qword_lane_mask_128(k, 2);
+            let fill_lo = if zeroing { 0 } else { old_dst[0] };
+            let fill_hi = if zeroing { 0 } else { old_dst[1] };
+            let result = [
+                (xor[0] & mask_lo) | (fill_lo & !mask_lo),
+                (xor[1] & mask_hi) | (fill_hi & !mask_hi),
+            ];
+
+            self.engine.cpu.try_write_ymm(dst_reg, result)?;
+        } else {
+            let old_dst = self.engine.cpu.try_read_xmm(dst_reg)?;
+            let src1 = self.engine.cpu.try_read_xmm(src1_reg)?;
+
+            let src2 = match inst.op_kind(2) {
+                OpKind::Register => {
+                    let reg = self.convert_register(inst.op_register(2))?;
+                    self.engine.cpu.try_read_xmm(reg)?
+                }
+                OpKind::Memory if inst.is_broadcast() => {
+                    let addr = self.calculate_memory_address(inst, 2)?;
+                    let elem = self.read_memory_64(addr)? as u128;
+                    elem | (elem << 64)
+                }
+                OpKind::Memory => {
+                    let addr = self.calculate_memory_address(inst, 2)?;
+                    self.read_memory_128(addr)?
+                }
+                kind => {
+                    return Err(EmulatorError::UnsupportedInstruction(format!(
+                        "Unsupported VPXORQ source operand type: {:?}",
+                        kind
+                    )));
+                }
+            };
+
+            let xor = src1 ^ src2;
+            let mask = qword_lane_mask_128(k, 0);
+            let fill = if zeroing { 0 } else { old_dst };
+            let result = (xor & mask) | (fill & !mask);
+
+            self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        }
+
+        Ok(())
     }
 }

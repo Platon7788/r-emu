@@ -353,3 +353,155 @@ fn test_mulx_preserves_flags_zf_sf_set() {
         "ZF should remain set"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Destination/source aliasing.
+//
+// MULX dest_high, dest_low, src reads RDX (implicit) and src, then writes
+// dest_high and dest_low. Any of dest_high, dest_low and src can legally be
+// the same physical register — `mulx eax, ecx, eax` is a real, assemblable
+// encoding — and if the implementation ever wrote one destination before it
+// had finished *reading* every source value the other destination's result
+// still depends on, an aliased register would corrupt that read. Each case
+// here is hand-verified against the SDM's `RDX:src -> dest_high:dest_low`
+// definition and cross-checked directly against this host's BMI2 hardware
+// (`is_x86_feature_detected!("bmi2")`, ubiquitous enough on a development or
+// CI x86-64 host that this suite does not gate on it, unlike the AVX-512
+// cases in `tests/differential/avx.rs`).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mulx_32bit_dest_high_aliases_explicit_source() {
+    let mut engine = setup_engine();
+
+    // mulx eax, ecx, eax ; RDX=0xF0000000, EAX(src)=0x10
+    // 0xF0000000 * 0x10 = 0xF00000000 -> high=0xF, low=0
+    let code = vec![
+        0xBA, 0x00, 0x00, 0x00, 0xF0, // mov edx, 0xF0000000
+        0xB8, 0x10, 0x00, 0x00, 0x00, // mov eax, 0x10
+        0xC4, 0xE2, 0x73, 0xF6, 0xC0, // mulx eax, ecx, eax
+    ];
+    engine.memory.write(0x1000, &code).unwrap();
+    engine.cpu.write_reg(Register::RIP, 0x1000);
+
+    engine
+        .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
+        .unwrap();
+
+    assert_eq!(
+        engine.cpu.read_reg(Register::RAX) as u32,
+        0xF,
+        "dest_high (EAX) must be the product's high word, computed from src \
+         BEFORE dest_high's own write clobbers it"
+    );
+    assert_eq!(engine.cpu.read_reg(Register::RCX) as u32, 0, "dest_low (ECX)");
+}
+
+#[test]
+fn mulx_32bit_dest_low_aliases_explicit_source() {
+    let mut engine = setup_engine();
+
+    // mulx eax, ecx, ecx ; RDX=6, ECX(src)=11 -> 66 = 0x42
+    let code = vec![
+        0xBA, 0x06, 0x00, 0x00, 0x00, // mov edx, 6
+        0xB9, 0x0B, 0x00, 0x00, 0x00, // mov ecx, 11
+        0xC4, 0xE2, 0x73, 0xF6, 0xC1, // mulx eax, ecx, ecx
+    ];
+    engine.memory.write(0x1000, &code).unwrap();
+    engine.cpu.write_reg(Register::RIP, 0x1000);
+
+    engine
+        .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
+        .unwrap();
+
+    assert_eq!(engine.cpu.read_reg(Register::RAX) as u32, 0, "dest_high (EAX)");
+    assert_eq!(
+        engine.cpu.read_reg(Register::RCX) as u32,
+        0x42,
+        "dest_low (ECX) must be src(=ECX)'s pre-write value times RDX"
+    );
+}
+
+#[test]
+fn mulx_32bit_dest_high_aliases_implicit_rdx() {
+    let mut engine = setup_engine();
+
+    // mulx edx, ecx, eax ; RDX=4, EAX(src)=9 -> 36 = 0x24. dest_high (EDX) is
+    // the same register as the implicit multiplicand.
+    let code = vec![
+        0xBA, 0x04, 0x00, 0x00, 0x00, // mov edx, 4
+        0xB8, 0x09, 0x00, 0x00, 0x00, // mov eax, 9
+        0xC4, 0xE2, 0x73, 0xF6, 0xD0, // mulx edx, ecx, eax
+    ];
+    engine.memory.write(0x1000, &code).unwrap();
+    engine.cpu.write_reg(Register::RIP, 0x1000);
+
+    engine
+        .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
+        .unwrap();
+
+    assert_eq!(engine.cpu.read_reg(Register::RDX) as u32, 0, "dest_high (EDX)");
+    assert_eq!(
+        engine.cpu.read_reg(Register::RCX) as u32,
+        0x24,
+        "dest_low (ECX) must use RDX's pre-write value, not dest_high's write to it"
+    );
+}
+
+#[test]
+fn mulx_32bit_dest_low_aliases_implicit_rdx() {
+    let mut engine = setup_engine();
+
+    // mulx eax, edx, ecx ; RDX=3, ECX(src)=13 -> 39 = 0x27. dest_low (EDX) is
+    // the same register as the implicit multiplicand.
+    let code = vec![
+        0xBA, 0x03, 0x00, 0x00, 0x00, // mov edx, 3
+        0xB9, 0x0D, 0x00, 0x00, 0x00, // mov ecx, 13
+        0xC4, 0xE2, 0x6B, 0xF6, 0xC1, // mulx eax, edx, ecx
+    ];
+    engine.memory.write(0x1000, &code).unwrap();
+    engine.cpu.write_reg(Register::RIP, 0x1000);
+
+    engine
+        .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
+        .unwrap();
+
+    assert_eq!(engine.cpu.read_reg(Register::RAX) as u32, 0, "dest_high (EAX)");
+    assert_eq!(
+        engine.cpu.read_reg(Register::RDX) as u32,
+        0x27,
+        "dest_low (EDX) must be RDX(itself, pre-write) times src"
+    );
+}
+
+#[test]
+fn mulx_64bit_dest_high_aliases_explicit_source() {
+    let mut engine = setup_engine();
+
+    // mulx rax, rcx, rax ; RDX=0xF000000000000000, RAX(src)=0x11
+    // Hand-verified against the SDM's 64x64->128 product, and cross-checked
+    // directly against this host's BMI2 hardware.
+    let code = vec![
+        0x48, 0xBA, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xF0, // mov rdx, 0xF000000000000000
+        0x48, 0xB8, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rax, 0x11
+        0xC4, 0xE2, 0xF3, 0xF6, 0xC0, // mulx rax, rcx, rax
+    ];
+    engine.memory.write(0x1000, &code).unwrap();
+    engine.cpu.write_reg(Register::RIP, 0x1000);
+
+    engine
+        .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
+        .unwrap();
+
+    assert_eq!(
+        engine.cpu.read_reg(Register::RAX),
+        0xF,
+        "dest_high (RAX) must be computed from src BEFORE dest_high's write clobbers it"
+    );
+    assert_eq!(
+        engine.cpu.read_reg(Register::RCX),
+        0xF000000000000000,
+        "dest_low (RCX)"
+    );
+}
