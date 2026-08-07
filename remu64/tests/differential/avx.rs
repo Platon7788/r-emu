@@ -62,6 +62,12 @@ use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
 use crate::state::{LaneKind, Rng, gen_state};
 use crate::{Case, Harness, LaneShape, asm};
 
+/// How many of this binary's tests have skipped for lack of AVX. Nothing
+/// downstream reads this at runtime — it exists so a skip is countable rather
+/// than only a line of `eprintln!` that `cargo test` swallows for a passing
+/// test. See `REMU64_REQUIRE_AVX` on `avx_check` for the loud alternative.
+static AVX_SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Whether this machine can run the encodings below at all.
 ///
 /// A VEX.256 instruction on a pre-AVX host raises #UD inside the stub, which
@@ -69,11 +75,71 @@ use crate::{Case, Harness, LaneShape, asm};
 /// faulting DIV. Checking is cheap and makes the suite portable to a machine
 /// that has none.
 fn host_has_avx() -> bool {
-    if !std::arch::is_x86_feature_detected!("avx") {
-        eprintln!("skipping: this host has no AVX, so the 256-bit cases cannot run");
-        return false;
+    avx_check(
+        std::arch::is_x86_feature_detected!("avx"),
+        std::env::var("REMU64_REQUIRE_AVX").as_deref() == Ok("1"),
+    )
+}
+
+/// The decision behind `host_has_avx`, taking both inputs as arguments so the
+/// strict-mode panic path can be exercised by a unit test on a host that has
+/// AVX — there is otherwise no way to prove that path works without a machine
+/// that genuinely lacks it.
+///
+/// The default (`strict = false`) is a silent, harmless skip: a contributor
+/// on a machine without AVX should see clean `ok`s, not spurious red. But a
+/// skip and a real pass produce the identical `ok` in `cargo test`'s default
+/// output, which stops being harmless the moment something depends on these
+/// comparisons having actually run — for instance, a future fix to the
+/// emulator's AVX write path can only be trusted by this file's cases if the
+/// cases ran. `REMU64_REQUIRE_AVX=1` is the opt-in for whoever needs that
+/// proof: it turns a skip into a panic naming the test that skipped, instead
+/// of a bare `ok`.
+fn avx_check(avx_present: bool, strict: bool) -> bool {
+    if avx_present {
+        return true;
     }
-    true
+    AVX_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if strict {
+        panic!(
+            "REMU64_REQUIRE_AVX=1 but this host reports no AVX support: the \
+             256-bit comparisons in this test did not run, so it verified nothing"
+        );
+    }
+    eprintln!("skipping: this host has no AVX, so the 256-bit cases cannot run");
+    false
+}
+
+#[cfg(test)]
+mod avx_check_tests {
+    use super::*;
+
+    /// This is the path a non-AVX host would take with the opt-in set — the
+    /// one thing this file cannot otherwise prove on a machine that has AVX.
+    #[test]
+    fn strict_mode_panics_on_skip() {
+        let before = AVX_SKIPPED.load(std::sync::atomic::Ordering::Relaxed);
+        let result = std::panic::catch_unwind(|| avx_check(false, true));
+        assert!(result.is_err(), "strict mode must panic on a skip");
+        assert_eq!(
+            AVX_SKIPPED.load(std::sync::atomic::Ordering::Relaxed),
+            before + 1,
+            "a strict-mode skip must still be counted before it panics"
+        );
+    }
+
+    /// The unchanged default: no AVX, no opt-in, a quiet `false`.
+    #[test]
+    fn lenient_mode_skips_quietly() {
+        assert!(!avx_check(false, false));
+    }
+
+    /// The opt-in must never fire when AVX is actually present, whatever
+    /// `run()` or `host_has_avx()` end up doing with the env var.
+    #[test]
+    fn avx_present_short_circuits_before_the_strict_check() {
+        assert!(avx_check(true, true));
+    }
 }
 
 /// Run a batch of 256-bit cases, or skip the whole test on a host without AVX.
