@@ -173,6 +173,7 @@ mod remu;
 mod state;
 mod strings;
 mod avx;
+mod legacy_sse_wide;
 mod transfers;
 mod x87;
 

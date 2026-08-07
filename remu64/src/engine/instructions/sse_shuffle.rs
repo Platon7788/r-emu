@@ -55,7 +55,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             | ((result2 as u128) << 64)
             | ((result3 as u128) << 96);
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -89,7 +89,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             | ((dst_float1 as u128) << 64)
             | ((src_float1 as u128) << 96);
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -123,7 +123,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             | ((dst_float3 as u128) << 64)
             | ((src_float3 as u128) << 96);
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -160,7 +160,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Pack results into u128
         let result = (result0 as u128) | ((result1 as u128) << 64);
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -189,7 +189,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Result is: dst[0], src[0]
         let result = (dst_low as u128) | ((src_low as u128) << 64);
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -218,7 +218,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Result is: dst[1], src[1]
         let result = (dst_high as u128) | ((src_high as u128) << 64);
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 }

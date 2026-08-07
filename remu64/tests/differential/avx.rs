@@ -74,7 +74,7 @@ static AVX_SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 /// takes the process down rather than failing a test — the same hazard as a
 /// faulting DIV. Checking is cheap and makes the suite portable to a machine
 /// that has none.
-fn host_has_avx() -> bool {
+pub(crate) fn host_has_avx() -> bool {
     avx_check(
         std::arch::is_x86_feature_detected!("avx"),
         std::env::var("REMU64_REQUIRE_AVX").as_deref() == Ok("1"),
@@ -116,14 +116,20 @@ mod avx_check_tests {
 
     /// This is the path a non-AVX host would take with the opt-in set — the
     /// one thing this file cannot otherwise prove on a machine that has AVX.
+    ///
+    /// `AVX_SKIPPED` is a process-global counter, and `cargo test` runs this
+    /// binary's tests in parallel by default — `lenient_mode_skips_quietly`
+    /// below increments the same counter, so an exact `before + 1` is a race
+    /// with whichever sibling test happens to land in between the two reads.
+    /// `>=` is the invariant this call actually owns: its own skip is counted
+    /// before the panic, regardless of how many others land alongside it.
     #[test]
     fn strict_mode_panics_on_skip() {
         let before = AVX_SKIPPED.load(std::sync::atomic::Ordering::Relaxed);
         let result = std::panic::catch_unwind(|| avx_check(false, true));
         assert!(result.is_err(), "strict mode must panic on a skip");
-        assert_eq!(
-            AVX_SKIPPED.load(std::sync::atomic::Ordering::Relaxed),
-            before + 1,
+        assert!(
+            AVX_SKIPPED.load(std::sync::atomic::Ordering::Relaxed) > before,
             "a strict-mode skip must still be counted before it panics"
         );
     }
@@ -143,7 +149,13 @@ mod avx_check_tests {
 }
 
 /// Run a batch of 256-bit cases, or skip the whole test on a host without AVX.
-fn run(cases: Vec<Case>) {
+///
+/// Public within the crate because `legacy_sse_wide.rs` reuses it verbatim: a
+/// `.wide()` case's AVX requirement comes from the stub's VMOVUPS/YMM state
+/// transfer, not from whatever `insn` is under test, so the gate belongs here
+/// rather than being duplicated for a suite that happens to fuzz legacy
+/// encodings through the same wide stub.
+pub(crate) fn run(cases: Vec<Case>) {
     if !host_has_avx() {
         return;
     }

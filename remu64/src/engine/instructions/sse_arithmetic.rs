@@ -27,7 +27,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let result = self.packed_float_operation(dst_value, src_value, |a, b| a + b);
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -52,7 +52,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let result = self.packed_float_operation(dst_value, src_value, |a, b| a - b);
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -77,7 +77,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let result = self.packed_float_operation(dst_value, src_value, |a, b| a * b);
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -102,7 +102,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let result = self.packed_float_operation(dst_value, src_value, |a, b| a / b);
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -134,7 +134,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Replace lower 64 bits with result, preserve upper 64 bits
         let result =
             (result_double.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFF0000000000000000);
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -164,7 +164,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let result =
             (result_double.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFF0000000000000000);
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -194,7 +194,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let result =
             (result_double.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFF0000000000000000);
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -224,7 +224,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let result =
             (result_double.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFF0000000000000000);
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -256,7 +256,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Replace lower 32 bits with result, preserve upper 96 bits
         let result =
             (result_float.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFFFFFFFFFF00000000);
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -286,7 +286,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let result =
             (result_float.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFFFFFFFFFF00000000);
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -316,7 +316,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let result =
             (result_float.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFFFFFFFFFF00000000);
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -346,7 +346,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let result =
             (result_float.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFFFFFFFFFF00000000);
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 }

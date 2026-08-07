@@ -27,7 +27,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // Perform bitwise XOR
                 let result = dst_value ^ src_value;
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory) => {
@@ -46,7 +46,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // Perform bitwise XOR
                 let result = dst_value ^ src_value;
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -78,7 +78,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let result = dst_value & src_value;
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -103,7 +103,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let result = dst_value | src_value;
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 

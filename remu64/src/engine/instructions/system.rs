@@ -502,6 +502,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // FXRSTOR: Restore x87 FPU, MMX, XMM, and MXCSR register state from memory
         // Restores the x87 FPU, MMX, XMM, and MXCSR registers from a 512-byte memory area
         // Format: FXRSTOR m512byte
+        //
+        // FXRSTOR only ever touches the legacy 512-byte save image, which has
+        // no room for YMM_Hi128: per the SDM, it does not affect the upper
+        // 128 bits of the YMM registers. So this uses the legacy (preserving)
+        // XMM write, same as a legacy-SSE instruction, but for a different
+        // reason — there's no encoding here to be VEX.128 in the first place.
 
         if inst.op_count() != 1 {
             return Err(EmulatorError::UnsupportedInstruction(
@@ -550,7 +556,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                         7 => Register::XMM7,
                         _ => unreachable!(),
                     };
-                    self.engine.cpu.try_write_xmm(xmm_reg, xmm_value)?;
+                    self.engine.cpu.try_write_xmm_legacy(xmm_reg, xmm_value)?;
                 }
 
                 // Restore XMM8-XMM15 (288 bytes offset, 16 bytes each) - x86-64 only
@@ -568,7 +574,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                         7 => Register::XMM15,
                         _ => unreachable!(),
                     };
-                    self.engine.cpu.try_write_xmm(xmm_reg, xmm_value)?;
+                    self.engine.cpu.try_write_xmm_legacy(xmm_reg, xmm_value)?;
                 }
 
                 // Note: We skip restoring x87 FPU state (ST0-ST7) and MMX registers
@@ -829,6 +835,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 }
 
                 // Component 1: SSE state (MXCSR and XMM registers)
+                //
+                // This only ever restores component 1 (the legacy XMM save
+                // area) — component 2 (AVX/YMM_Hi128) isn't modeled here. Per
+                // the SDM, XRSTOR leaves YMM_Hi128 unmodified when component 2
+                // isn't part of the restore, so component 1 alone must use
+                // the preserving (legacy) XMM write, exactly like FXRSTOR.
                 if requested_features & 2 != 0 && xstate_bv & 2 != 0 {
                     // Restore XMM0-XMM15 from offsets 160-415 (16 bytes each)
                     let xmm_registers = [
@@ -853,7 +865,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     for (i, &xmm_reg) in xmm_registers.iter().enumerate() {
                         let xmm_addr = addr + 160 + (i as u64 * 16);
                         let xmm_value = self.read_memory_128(xmm_addr)?;
-                        self.engine.cpu.try_write_xmm(xmm_reg, xmm_value)?;
+                        self.engine.cpu.try_write_xmm_legacy(xmm_reg, xmm_value)?;
                     }
                 }
 

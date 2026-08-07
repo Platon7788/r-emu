@@ -79,7 +79,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= avg << shift;
                 }
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory) => {
@@ -106,7 +106,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= avg << shift;
                 }
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -146,7 +146,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= avg << shift;
                 }
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory) => {
@@ -173,7 +173,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= avg << shift;
                 }
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -212,7 +212,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= max << shift;
                 }
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory) => {
@@ -238,7 +238,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= max << shift;
                 }
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -277,7 +277,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= max << shift;
                 }
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory) => {
@@ -303,7 +303,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= max << shift;
                 }
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -342,7 +342,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= min << shift;
                 }
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory) => {
@@ -368,7 +368,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= min << shift;
                 }
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -407,7 +407,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= min << shift;
                 }
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory) => {
@@ -433,7 +433,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= min << shift;
                 }
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -472,7 +472,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= min << shift;
                 }
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory) => {
@@ -498,7 +498,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     result |= min << shift;
                 }
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -550,7 +550,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // All other bits are zeroed
                 let result = (sum_low as u128) | ((sum_high as u128) << 64);
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory) => {
@@ -588,7 +588,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // All other bits are zeroed
                 let result = (sum_low as u128) | ((sum_high as u128) << 64);
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -642,7 +642,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         // If shift_amount >= 16, all bits are shifted out, result is 0
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -664,7 +664,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         // If shift_amount >= 32, all bits are shifted out, result is 0
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -686,7 +686,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         // If shift_amount >= 64, all bits are shifted out, result is 0
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -708,7 +708,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         // If shift_amount >= 16, all bits are shifted out, result is 0
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -730,7 +730,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         // If shift_amount >= 32, all bits are shifted out, result is 0
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -752,7 +752,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         // If shift_amount >= 64, all bits are shifted out, result is 0
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -773,7 +773,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             result |= (shifted as u128) << (i * 16);
         }
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -794,7 +794,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             result |= (shifted as u128) << (i * 32);
         }
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -835,7 +835,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             dst_value >> (shift_bytes as u32 * 8)
         };
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 

@@ -50,7 +50,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     | ((dst_words[3] as u128) << 96)
                     | ((src_words[3] as u128) << 112);
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory) => {
@@ -91,7 +91,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     | ((dst_words[3] as u128) << 96)
                     | ((src_words[3] as u128) << 112);
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -149,7 +149,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     | ((src_dwords[sel2] as u128) << 64)
                     | ((src_dwords[sel3] as u128) << 96);
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory, OpKind::Immediate8) => {
@@ -185,7 +185,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     | ((src_dwords[sel2] as u128) << 64)
                     | ((src_dwords[sel3] as u128) << 96);
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -250,7 +250,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // Combine low and high parts
                 let result = low_result | high_64;
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory, OpKind::Immediate8) => {
@@ -292,7 +292,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // Combine low and high parts
                 let result = low_result | high_64;
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -359,7 +359,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // Combine low and high parts
                 let result = low_64 | high_result;
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory, OpKind::Immediate8) => {
@@ -402,7 +402,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // Combine low and high parts
                 let result = low_64 | high_result;
 
-                self.engine.cpu.try_write_xmm(dst_reg, result)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -500,7 +500,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // Clear the target word and insert the new word
                 xmm_value = (xmm_value & mask) | ((src_value as u128) << shift_amount);
 
-                self.engine.cpu.try_write_xmm(dst_reg, xmm_value)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, xmm_value)?;
                 Ok(())
             }
             (OpKind::Register, OpKind::Memory, OpKind::Immediate8) => {
@@ -531,7 +531,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // Clear the target word and insert the new word
                 xmm_value = (xmm_value & mask) | (src_value << shift_amount);
 
-                self.engine.cpu.try_write_xmm(dst_reg, xmm_value)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, xmm_value)?;
                 Ok(())
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
@@ -575,7 +575,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             result |= (src_byte as u128) << (i * 16 + 8);
         }
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -611,7 +611,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             result |= (src_byte as u128) << (i * 16 + 8);
         }
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -647,7 +647,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             result |= (src_word as u128) << (i * 32 + 16);
         }
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -684,7 +684,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         result |= (dst_dw1 as u128) << 64;
         result |= (src_dw1 as u128) << 96;
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -721,7 +721,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         result |= (dst_dw3 as u128) << 64;
         result |= (src_dw3 as u128) << 96;
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -749,7 +749,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Result contains low quadword from dst and low quadword from src
         let result = (dst_value & 0xFFFFFFFFFFFFFFFF) | ((src_value & 0xFFFFFFFFFFFFFFFF) << 64);
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 
@@ -777,7 +777,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Result contains high quadword from dst and high quadword from src
         let result = (dst_value >> 64) | ((src_value >> 64) << 64);
 
-        self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 }

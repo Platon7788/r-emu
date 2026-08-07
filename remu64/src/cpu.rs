@@ -879,6 +879,11 @@ impl CpuState {
             .unwrap_or_else(|err| panic!("{}", err))
     }
 
+    /// Writes the low 128 bits of `reg`'s XMM/YMM-aliased register, zeroing
+    /// the upper 128 bits. This is the VEX.128 write path: a VEX-encoded
+    /// 128-bit instruction architecturally zeroes YMM bits 255:128. Use
+    /// [`try_write_xmm_legacy`](Self::try_write_xmm_legacy) for legacy-SSE
+    /// instructions, which preserve the upper bits instead.
     pub fn try_write_xmm(&mut self, reg: Register, value: u128) -> Result<()> {
         use Register::*;
         match reg {
@@ -1010,6 +1015,61 @@ impl CpuState {
                 self.ymm_regs[31][0] = value;
                 self.ymm_regs[31][1] = 0;
             }
+            _ => return Err(not_in_file(reg, "XMM")),
+        }
+        Ok(())
+    }
+
+    /// # Panics
+    ///
+    /// If `reg` is not an XMM register. Use
+    /// [`try_write_xmm_legacy`](Self::try_write_xmm_legacy) for a decoded
+    /// operand.
+    pub fn write_xmm_legacy(&mut self, reg: Register, value: u128) {
+        self.try_write_xmm_legacy(reg, value)
+            .unwrap_or_else(|err| panic!("{}", err))
+    }
+
+    /// Writes the low 128 bits of `reg`'s XMM/YMM-aliased register, leaving
+    /// the upper 128 bits untouched. This is the legacy-SSE write path: a
+    /// legacy SSE instruction that writes an XMM register preserves YMM bits
+    /// 255:128. Use [`try_write_xmm`](Self::try_write_xmm) for VEX.128-encoded
+    /// instructions, which zero the upper bits instead.
+    pub fn try_write_xmm_legacy(&mut self, reg: Register, value: u128) -> Result<()> {
+        use Register::*;
+        match reg {
+            XMM0 => self.ymm_regs[0][0] = value,
+            XMM1 => self.ymm_regs[1][0] = value,
+            XMM2 => self.ymm_regs[2][0] = value,
+            XMM3 => self.ymm_regs[3][0] = value,
+            XMM4 => self.ymm_regs[4][0] = value,
+            XMM5 => self.ymm_regs[5][0] = value,
+            XMM6 => self.ymm_regs[6][0] = value,
+            XMM7 => self.ymm_regs[7][0] = value,
+            XMM8 => self.ymm_regs[8][0] = value,
+            XMM9 => self.ymm_regs[9][0] = value,
+            XMM10 => self.ymm_regs[10][0] = value,
+            XMM11 => self.ymm_regs[11][0] = value,
+            XMM12 => self.ymm_regs[12][0] = value,
+            XMM13 => self.ymm_regs[13][0] = value,
+            XMM14 => self.ymm_regs[14][0] = value,
+            XMM15 => self.ymm_regs[15][0] = value,
+            XMM16 => self.ymm_regs[16][0] = value,
+            XMM17 => self.ymm_regs[17][0] = value,
+            XMM18 => self.ymm_regs[18][0] = value,
+            XMM19 => self.ymm_regs[19][0] = value,
+            XMM20 => self.ymm_regs[20][0] = value,
+            XMM21 => self.ymm_regs[21][0] = value,
+            XMM22 => self.ymm_regs[22][0] = value,
+            XMM23 => self.ymm_regs[23][0] = value,
+            XMM24 => self.ymm_regs[24][0] = value,
+            XMM25 => self.ymm_regs[25][0] = value,
+            XMM26 => self.ymm_regs[26][0] = value,
+            XMM27 => self.ymm_regs[27][0] = value,
+            XMM28 => self.ymm_regs[28][0] = value,
+            XMM29 => self.ymm_regs[29][0] = value,
+            XMM30 => self.ymm_regs[30][0] = value,
+            XMM31 => self.ymm_regs[31][0] = value,
             _ => return Err(not_in_file(reg, "XMM")),
         }
         Ok(())
