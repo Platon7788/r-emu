@@ -58,7 +58,8 @@
 //! `main.rs` checks each of those was reached rather than assuming it.
 
 use super::state::{DF, Rng, X86State};
-use crate::{Case, Harness};
+use crate::{Case, Harness, asm};
+use iced_x86::code_asm::*;
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
 
 /// Offsets of the two windows within the data page, and where each pointer
@@ -604,4 +605,139 @@ fn string_repe_addr32() {
 #[test]
 fn string_repne_addr32() {
     run(Repeat::WhileNotEqual, 32);
+}
+
+// ---------------------------------------------------------------------------
+// PCMPISTRI: SSE4.2's "packed compare implicit-length strings, return index".
+// Unlike the REP-prefixed operations above, it does not walk memory — it is a
+// single instruction over two fixed 16-byte XMM registers — so it needs none
+// of `StringPlan`'s buffer/pointer machinery. It lives here anyway because it
+// is the other member of this file's "implicit length" family: both kinds of
+// case treat a null element as the end of the meaningful data inside a
+// fixed-size container.
+//
+// SSE4.2 reached effectively every x86-64 host by ~2010, but this still gates
+// on it exactly as `avx.rs` gates on AVX, since an unsupported encoding raises
+// #UD inside the oracle's stub and takes the test process down rather than
+// failing a test.
+//
+// # Coverage, and what is deliberately lighter here
+//
+// This runs `Case::new` (not `Case::packed`, whose lane-result assertions
+// assume the instruction *writes* XMM0 — PCMPISTRI reads XMM0/XMM1 and writes
+// only ECX and the flags) across all four aggregation modes crossed with both
+// polarity extremes, at the default unsigned-byte format and LSB index
+// selection. `gen_state`'s relations between XMM0 and XMM1 — equality,
+// bitwise complement, a one-lane perturbation — give this a real chance of
+// hitting the interesting cases (an exact substring match, a near-miss byte)
+// on top of the fully independent draws.
+//
+// What this does *not* do is guarantee an embedded null byte in either
+// operand on every run: `gen_state` fills XMM0/XMM1 with unstructured random
+// bytes, which contain a zero anywhere in a 16-byte draw only about 6% of the
+// time. Reaching the implicit-length logic (`La`/`Lb` short of the full
+// window, and with it ZF/SF and the `imm8[5:4]=11` masked-polarity case) on
+// every run would need this suite's generator to understand "a null-
+// terminated string" as its own operand shape, the way `strings.rs`'s own
+// `prepare` understands "a buffer with a count" — plumbing this file does not
+// have and this change does not add. That gap is why the hand-verified cases
+// in `tests/pcmpistri_test.rs` exist: every one of them pins an exact,
+// hand-computed IntRes1/IntRes2/flag outcome for inputs chosen specifically to
+// contain nulls at chosen offsets, including the swapped-ZF/SF regression this
+// file's random draws would only catch by chance.
+static SSE42_SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether this host can run PCMPISTRI at all. See `host_has_avx` in
+/// `avx.rs`, whose reasoning this mirrors exactly.
+fn host_has_sse42() -> bool {
+    sse42_check(
+        std::arch::is_x86_feature_detected!("sse4.2"),
+        std::env::var("REMU64_REQUIRE_SSE42").as_deref() == Ok("1"),
+    )
+}
+
+/// The decision behind `host_has_sse42`, taking both inputs as arguments so
+/// the strict-mode panic path can be exercised by a unit test on a host that
+/// does have SSE4.2. See `avx_check` in `avx.rs`.
+fn sse42_check(sse42_present: bool, strict: bool) -> bool {
+    if sse42_present {
+        return true;
+    }
+    SSE42_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if strict {
+        panic!(
+            "REMU64_REQUIRE_SSE42=1 but this host reports no SSE4.2 support: the \
+             PCMPISTRI comparisons in this test did not run, so it verified nothing"
+        );
+    }
+    eprintln!("skipping: this host has no SSE4.2, so the PCMPISTRI cases cannot run");
+    false
+}
+
+#[cfg(test)]
+mod sse42_check_tests {
+    use super::*;
+
+    /// The path a non-SSE4.2 host would take with the opt-in set — the one
+    /// thing this file cannot otherwise prove on a machine that has SSE4.2.
+    #[test]
+    fn strict_mode_panics_on_skip() {
+        let before = SSE42_SKIPPED.load(std::sync::atomic::Ordering::Relaxed);
+        let result = std::panic::catch_unwind(|| sse42_check(false, true));
+        assert!(result.is_err(), "strict mode must panic on a skip");
+        assert_eq!(
+            SSE42_SKIPPED.load(std::sync::atomic::Ordering::Relaxed),
+            before + 1,
+            "a strict-mode skip must still be counted before it panics"
+        );
+    }
+
+    /// The unchanged default: no SSE4.2, no opt-in, a quiet `false`.
+    #[test]
+    fn lenient_mode_skips_quietly() {
+        assert!(!sse42_check(false, false));
+    }
+
+    /// The opt-in must never fire when SSE4.2 is actually present, whatever
+    /// `run()` or `host_has_sse42()` end up doing with the env var.
+    #[test]
+    fn sse42_present_short_circuits_before_the_strict_check() {
+        assert!(sse42_check(true, true));
+    }
+}
+
+/// All four aggregation modes (imm8[3:2]) crossed with both polarity extremes
+/// (imm8[5:4] = positive/no-op and negate-all), at unsigned-byte format and
+/// LSB index selection. `Case::new`'s default flag mask is `ARITH_FLAGS`, the
+/// full CF/PF/AF/ZF/SF/OF set — exactly what the SDM defines for this
+/// instruction (AF and PF architecturally cleared, the rest computed), so no
+/// `.defined(..)` override is needed.
+#[test]
+fn pcmpistri_aggregation_and_polarity() {
+    if !host_has_sse42() {
+        return;
+    }
+    let imm8s: [(&str, u32); 8] = [
+        ("equal any, positive", 0x00),
+        ("equal any, negative", 0x10),
+        ("ranges, positive", 0x04),
+        ("ranges, negative", 0x14),
+        ("equal each, positive", 0x08),
+        ("equal each, negative", 0x18),
+        ("equal ordered, positive", 0x0C),
+        ("equal ordered, negative", 0x1C),
+    ];
+    let cases: Vec<Case> = imm8s
+        .into_iter()
+        .map(|(name, imm)| {
+            Case::new(
+                format!("pcmpistri {name}"),
+                asm(|a| a.pcmpistri(xmm0, xmm1, imm)),
+            )
+        })
+        .collect();
+
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
 }

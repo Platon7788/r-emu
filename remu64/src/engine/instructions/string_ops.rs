@@ -1230,136 +1230,140 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let control = inst.immediate8();
 
-        // Extract strings from XMM registers (16 bytes each)
-        let mut str1 = Vec::new();
-        let mut str2 = Vec::new();
+        // imm8[1:0]: element format. 00=unsigned byte, 01=unsigned word,
+        // 10=signed byte, 11=signed word.
+        let fmt = control & 0x03;
+        let elt_size: usize = if fmt == 0b00 || fmt == 0b10 { 1 } else { 2 };
+        let signed = fmt == 0b10 || fmt == 0b11;
+        let n: usize = 16 / elt_size;
 
-        // Convert 128-bit values to byte arrays
-        for i in 0..16 {
-            let byte1 = ((src1_data >> (i * 8)) & 0xFF) as u8;
-            let byte2 = ((src2_data >> (i * 8)) & 0xFF) as u8;
+        // imm8[3:2]: aggregation operation.
+        let agg = (control >> 2) & 0x03;
+        // imm8[5:4]: polarity.
+        let polarity = (control >> 4) & 0x03;
+        // imm8[6]: index selection, least- vs most-significant set bit.
+        let use_msb_index = control & 0x40 != 0;
 
-            str1.push(byte1);
-            str2.push(byte2);
-
-            // For implicit length strings, stop at null terminator
-            if byte1 == 0 {
-                break;
-            }
-        }
-
-        for i in 0..16 {
-            let byte2 = ((src2_data >> (i * 8)) & 0xFF) as u8;
-            if i >= str2.len() {
-                str2.push(byte2);
-            }
-            if byte2 == 0 {
-                str2.truncate(i + 1);
-                break;
-            }
-        }
-
-        // Perform comparison based on control byte
-        let result_index = match control & 0x0F {
-            0x0C => {
-                // Equal ordered: Find first character in str1 that matches any character in str2
-                let mut index = str1.len() as u32;
-                for (i, &ch1) in str1.iter().enumerate() {
-                    if ch1 == 0 {
-                        break;
-                    }
-                    for &ch2 in &str2 {
-                        if ch2 == 0 {
-                            break;
-                        }
-                        if ch1 == ch2 {
-                            index = i as u32;
-                            break;
-                        }
-                    }
-                    if index != str1.len() as u32 {
-                        break;
-                    }
-                }
-                if index == str1.len() as u32 {
-                    str1.len() as u32
-                } else {
-                    index
-                }
-            }
-            0x0D => {
-                // Ranges: More complex range-based comparison (simplified implementation)
-                let mut index = str1.len() as u32;
-                for (i, &ch1) in str1.iter().enumerate() {
-                    if ch1 == 0 {
-                        break;
-                    }
-                    // Simplified: just check if character is in reasonable ASCII range
-                    if (0x20..=0x7E).contains(&ch1) {
-                        for &ch2 in &str2 {
-                            if ch2 == 0 {
-                                break;
-                            }
-                            if ch1 == ch2 {
-                                index = i as u32;
-                                break;
-                            }
-                        }
-                    }
-                    if index != str1.len() as u32 {
-                        break;
-                    }
-                }
-                if index == str1.len() as u32 {
-                    str1.len() as u32
-                } else {
-                    index
-                }
-            }
-            _ => {
-                // Default: simple character-by-character comparison
-                let mut index = 0;
-                let min_len = std::cmp::min(str1.len(), str2.len());
-                for i in 0..min_len {
-                    if str1[i] == 0 || str2[i] == 0 {
-                        break;
-                    }
-                    if str1[i] != str2[i] {
-                        index = i as u32;
-                        break;
-                    }
-                    index = (i + 1) as u32;
-                }
-                index
+        let extract = |data: u128, i: usize| -> i64 {
+            if elt_size == 1 {
+                let byte = ((data >> (i * 8)) & 0xFF) as u8;
+                if signed { byte as i8 as i64 } else { byte as i64 }
+            } else {
+                let word = ((data >> (i * 16)) & 0xFFFF) as u16;
+                if signed { word as i16 as i64 } else { word as i64 }
             }
         };
 
-        // Store result in ECX register
-        self.engine
-            .cpu
-            .write_reg(Register::RCX, result_index as u64);
+        let a: Vec<i64> = (0..n).map(|i| extract(src1_data, i)).collect();
+        let b: Vec<i64> = (0..n).map(|i| extract(src2_data, i)).collect();
 
-        // Set flags based on result
-        if result_index < 16 {
-            self.engine.cpu.rflags.insert(Flags::CF);
-        } else {
-            self.engine.cpu.rflags.remove(Flags::CF);
+        let la = a.iter().position(|&x| x == 0).unwrap_or(n);
+        let lb = b.iter().position(|&x| x == 0).unwrap_or(n);
+
+        // IntRes1: bit j set per the aggregation operation.
+        //
+        // Equal Any, Ranges and Equal Ordered all compare against elements of
+        // `b` (xmm2/src2), and a `b` position at or beyond `lb` is not real
+        // string data — it never contributes a match, however the raw byte
+        // happens to compare. This is *not* spelled out by a naive reading of
+        // the SDM's per-mode formulas (which look like they scan the full
+        // n-element window), but the hardware oracle in
+        // `tests/differential/strings.rs` disagreed with a first
+        // implementation that scanned the whole window, on real inputs where
+        // `lb` was short and the tail of `b` happened to collide with a valid
+        // `a` element or range. Equal Each does not need this: its formula
+        // already gates every position on `i < la`/`i < lb` directly.
+        let mut int_res1: u32 = 0;
+        match agg {
+            0b00 => {
+                // Equal Any: bit j set if b[j] is itself valid (j < lb) and
+                // matches any of a[0..la].
+                for (j, &bj) in b.iter().enumerate() {
+                    if j < lb && a[..la].contains(&bj) {
+                        int_res1 |= 1 << j;
+                    }
+                }
+            }
+            0b01 => {
+                // Ranges: a[0..la] read as (lo, hi) pairs; bit j set if b[j]
+                // is valid (j < lb) and falls within any pair.
+                let mut k = 0;
+                while 2 * k + 1 < la {
+                    let (lo, hi) = (a[2 * k], a[2 * k + 1]);
+                    for (j, &bj) in b.iter().enumerate() {
+                        if j < lb && bj >= lo && bj <= hi {
+                            int_res1 |= 1 << j;
+                        }
+                    }
+                    k += 1;
+                }
+            }
+            0b10 => {
+                // Equal Each: positional compare; a position past both strings'
+                // valid length is a vacuous match.
+                for i in 0..n {
+                    let (va, vb) = (i < la, i < lb);
+                    let bit = (!va && !vb) || (va == vb && a[i] == b[i]);
+                    if bit {
+                        int_res1 |= 1 << i;
+                    }
+                }
+            }
+            0b11 => {
+                // Equal Ordered (substring search): bit j set unless some
+                // element of a[0..la] contradicts b starting at j. Running
+                // past the 16-byte register window (j+k >= n) is a vacuous
+                // pass, per the SDM; running past b's own implicit length
+                // while still inside the window (lb <= j+k < n) is real
+                // register data past the string's end and is treated as a
+                // forced mismatch, same as Equal Any/Ranges above.
+                for j in 0..n {
+                    let mismatch = (0..la).any(|k| {
+                        let idx = j + k;
+                        idx < n && (idx >= lb || a[k] != b[idx])
+                    });
+                    if !mismatch {
+                        int_res1 |= 1 << j;
+                    }
+                }
+            }
+            _ => unreachable!("2-bit field"),
         }
 
-        if str1.is_empty() || str1[0] == 0 {
-            self.engine.cpu.rflags.insert(Flags::ZF);
-        } else {
-            self.engine.cpu.rflags.remove(Flags::ZF);
-        }
+        let mask: u32 = if n == 16 { 0xFFFF } else { 0x00FF };
+        int_res1 &= mask;
 
-        if str2.is_empty() || str2[0] == 0 {
-            self.engine.cpu.rflags.insert(Flags::SF);
-        } else {
-            self.engine.cpu.rflags.remove(Flags::SF);
-        }
+        // IntRes2: IntRes1 with polarity applied.
+        let int_res2 = match polarity {
+            0b00 | 0b10 => int_res1,
+            0b01 => (!int_res1) & mask,
+            0b11 => {
+                let mut r = 0u32;
+                for i in 0..n {
+                    let bit = (int_res1 >> i) & 1;
+                    let out = if i < lb { bit ^ 1 } else { bit };
+                    r |= out << i;
+                }
+                r
+            }
+            _ => unreachable!("2-bit field"),
+        };
 
-        // Clear other flags
-        self.engine.cpu.rflags.remove(Flags::OF);
+        let ecx: u64 = if int_res2 == 0 {
+            n as u64
+        } else if use_msb_index {
+            (31 - int_res2.leading_zeros()) as u64
+        } else {
+            int_res2.trailing_zeros() as u64
+        };
+
+        // PCMPISTRI always produces a 32-bit result, zero-extended into RCX.
+        self.engine.cpu.write_reg(Register::ECX, ecx);
+
+        self.engine.cpu.rflags.set(Flags::CF, int_res2 != 0);
+        self.engine.cpu.rflags.set(Flags::ZF, lb < n);
+        self.engine.cpu.rflags.set(Flags::SF, la < n);
+        self.engine.cpu.rflags.set(Flags::OF, int_res2 & 1 != 0);
         self.engine.cpu.rflags.remove(Flags::AF);
         self.engine.cpu.rflags.remove(Flags::PF);
 
