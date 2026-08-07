@@ -8,6 +8,17 @@ use iced_x86::{Code, Instruction};
 /// i.e. the shift between an 80-bit significand and the value it denotes.
 const F80_SCALE_BIAS: i32 = 16383 + 63;
 
+/// Invalid-operation and denormal-operand flags in the x87 status word (Intel
+/// SDM Vol. 1, §8.1.3).
+///
+/// These are the only two this engine sets. The overflow, underflow,
+/// zero-divide and precision flags, and the stack-fault flag with its C1
+/// direction bit, are not modelled: they belong to arithmetic and to store
+/// rounding, neither of which the engine implements — see `x87.rs` in the
+/// differential suite for what that leaves untested and why.
+const FPU_SW_INVALID: u16 = 0x0001;
+const FPU_SW_DENORMAL: u16 = 0x0002;
+
 /// Decode the 80-bit extended-precision format into the f64 the FPU stack holds.
 ///
 /// Layout: a 64-bit significand carrying an *explicit* integer bit, then a
@@ -94,15 +105,46 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         inst.op_register(0).number() as u8
     }
 
+    /// Apply the exception rules a memory load is defined to apply, and return
+    /// the value the FPU stack actually receives.
+    ///
+    /// Two of them (Intel SDM Vol. 2, FLD). A signalling NaN raises the
+    /// invalid-operation exception and — masked, which is the only way this
+    /// engine runs — is *converted to a quiet NaN* before being pushed, so a
+    /// load followed by a store does not give back the bits it was handed. A
+    /// denormal source raises the denormal-operand exception, which changes no
+    /// value but is visible to the FNSTSW that a great deal of hand-written
+    /// floating-point code reads.
+    ///
+    /// `exponent_bits` and `significand_bits` describe the *source* format, not
+    /// the stack's: a single-precision denormal is a perfectly ordinary double
+    /// once widened, so the classification has to happen before the conversion.
+    fn note_load_exceptions(&mut self, bits: u64, exponent_bits: u32, significand_bits: u32) -> u64 {
+        let significand = bits & ((1u64 << significand_bits) - 1);
+        let exponent = (bits >> significand_bits) & ((1u64 << exponent_bits) - 1);
+        let quiet_bit = 1u64 << (significand_bits - 1);
+
+        if exponent == (1 << exponent_bits) - 1 && significand != 0 && significand & quiet_bit == 0 {
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
+            return bits | quiet_bit;
+        }
+        if exponent == 0 && significand != 0 {
+            self.engine.cpu.fpu.status_word |= FPU_SW_DENORMAL;
+        }
+        bits
+    }
+
     pub(crate) fn execute_fld(&mut self, inst: &Instruction) -> Result<()> {
         let value = match inst.code() {
             Code::Fld_m32fp => {
                 let addr = self.calculate_memory_address(inst, 0)?;
-                f32::from_bits(self.read_memory_sized(addr, 4)? as u32) as f64
+                let bits = self.read_memory_sized(addr, 4)? as u32 as u64;
+                f32::from_bits(self.note_load_exceptions(bits, 8, 23) as u32) as f64
             }
             Code::Fld_m64fp => {
                 let addr = self.calculate_memory_address(inst, 0)?;
-                f64::from_bits(self.read_memory_sized(addr, 8)?)
+                let bits = self.read_memory_sized(addr, 8)?;
+                f64::from_bits(self.note_load_exceptions(bits, 11, 52))
             }
             Code::Fld_m80fp => self.read_f80(inst)?,
             // FLD ST(i) resolves its source against the *current* TOP, before

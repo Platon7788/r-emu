@@ -437,10 +437,18 @@ impl FpuState {
     /// Tag `FSTENV`/`FNSAVE` report for a slot holding `value`
     /// (Intel SDM Vol. 1 Table 8-1): 00 valid, 01 zero, 10 special
     /// (NaN, infinity or denormal), 11 empty.
+    ///
+    /// The tag describes the *register*, and a register holds an 80-bit
+    /// extended value even though this engine stores it as an `f64`. That
+    /// distinction decides the denormal case, and decides it the other way from
+    /// the obvious reading: extended precision has an exponent range vastly
+    /// wider than double's, so every finite nonzero double — subnormal ones
+    /// included — is an ordinary normal number once it is on the stack, and
+    /// tags as valid. Only NaN and infinity are special here.
     fn tag_for(value: f64) -> u16 {
         if value == 0.0 {
             0b01
-        } else if !value.is_finite() || value.is_subnormal() {
+        } else if !value.is_finite() {
             0b10
         } else {
             0b00

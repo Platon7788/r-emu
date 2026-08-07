@@ -228,6 +228,19 @@ impl NativeOracle {
             a.movaps(xmmword_ptr(rax + (slot as i32) * 16), *x)?;
         }
 
+        // --- x87: reset the FPU to the state remu64's `FpuState::default()`
+        // describes — empty stack, TOP zero, control word 0x037F, status word
+        // zero, tag word all-empty — which is exactly what FNINIT establishes.
+        //
+        // This is how the x87 cases are made comparable without transferring
+        // FPU state at all: they are *sequences* that build the stack they need
+        // from the scratch page, so both engines only have to start from the
+        // same empty FPU. Doing it unconditionally costs nothing — no other
+        // case touches x87 — and it also removes a dependency on the host
+        // process having left the FPU stack empty, which the ABI requires but
+        // nothing checks. FNINIT writes no EFLAGS and no GPR.
+        a.fninit()?;
+
         // --- MXCSR: put the host's aside and install the run's. Neither
         // STMXCSR nor LDMXCSR writes a flag or a GPR, so this is safe anywhere
         // before the flag load.

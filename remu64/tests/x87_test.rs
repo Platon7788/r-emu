@@ -407,3 +407,107 @@ fn arithmetic_x87_instructions_do_update_the_fpu_instruction_pointer() {
 
     assert_eq!(engine.cpu.fpu.last_instruction_pointer, CODE + 2);
 }
+
+/// `FLD m32fp`/`m64fp` converts a signalling NaN to a quiet one, and records
+/// the invalid-operation exception that conversion is the masked response to.
+///
+/// Intel SDM Vol. 2, FLD: the memory forms raise #IA on a signalling NaN, and
+/// the masked response is to push the QNaN version. So a load followed by a
+/// store does *not* give back the bits it was handed — remu64 gave them back
+/// unchanged, because `f64::from_bits` is a bit-exact copy.
+///
+/// Found by the differential oracle against the host CPU.
+#[test]
+fn fld_quiets_a_signalling_nan_and_flags_the_invalid_operation() {
+    // Signalling: exponent all ones, significand nonzero, quiet bit clear.
+    const SNAN64: u64 = 0x7FF7_FFFF_FFFF_FFFF;
+    const QNAN64: u64 = 0x7FFF_FFFF_FFFF_FFFF;
+    const SNAN32: u32 = 0x7FBF_FFFF;
+    const QNAN32: u32 = 0x7FFF_FFFF;
+
+    // DD 05 <abs32>  fld qword [DATA]     DD 1D <abs32>  fstp qword [DATA+16]
+    let mut e = engine();
+    e.memory.write(DATA, &SNAN64.to_le_bytes()).unwrap();
+    run(
+        &mut e,
+        &[
+            0xDD, 0x05, 0x00, 0x60, 0x00, 0x00, 0xDD, 0x1D, 0x10, 0x60, 0x00, 0x00,
+        ],
+        2,
+    );
+    let mut stored = [0u8; 8];
+    e.memory.read(DATA + 0x10, &mut stored).unwrap();
+    assert_eq!(u64::from_le_bytes(stored), QNAN64, "double SNaN not quieted");
+    assert_eq!(
+        e.cpu.fpu.status_word & 0x0001,
+        0x0001,
+        "invalid-operation flag not set"
+    );
+
+    // D9 05 <abs32>  fld dword [DATA]     D9 1D <abs32>  fstp dword [DATA+16]
+    let mut e = engine();
+    e.memory.write(DATA, &SNAN32.to_le_bytes()).unwrap();
+    run(
+        &mut e,
+        &[
+            0xD9, 0x05, 0x00, 0x60, 0x00, 0x00, 0xD9, 0x1D, 0x10, 0x60, 0x00, 0x00,
+        ],
+        2,
+    );
+    let mut stored = [0u8; 4];
+    e.memory.read(DATA + 0x10, &mut stored).unwrap();
+    assert_eq!(u32::from_le_bytes(stored), QNAN32, "single SNaN not quieted");
+    assert_eq!(e.cpu.fpu.status_word & 0x0001, 0x0001);
+}
+
+/// A denormal memory operand raises the denormal-operand exception, whose
+/// masked response changes no value but does set a status-word bit that
+/// hand-written floating-point code reads through `FNSTSW`.
+///
+/// Found by the differential oracle: the hardware's status word had bit 1 set
+/// after `fld qword` of a subnormal double and remu64's did not.
+#[test]
+fn fld_flags_a_denormal_operand() {
+    for (value, expect, what) in [
+        (1u64, 0x0002u16, "smallest subnormal"),
+        (1.5f64.to_bits(), 0, "an ordinary normal"),
+    ] {
+        let mut e = engine();
+        e.memory.write(DATA, &value.to_le_bytes()).unwrap();
+        run(&mut e, &[0xDD, 0x05, 0x00, 0x60, 0x00, 0x00], 1);
+        assert_eq!(
+            e.cpu.fpu.status_word & 0x0002,
+            expect,
+            "denormal-operand flag wrong for {what}"
+        );
+    }
+}
+
+/// A subnormal *double* is a perfectly normal *extended* value once it is on
+/// the FPU stack, so its tag is 00 (valid), not 10 (special).
+///
+/// The tag word describes the 80-bit register, and extended precision's
+/// exponent range is vastly wider than double's — every finite nonzero double
+/// is normal there. Classifying from the `f64` this engine stores instead makes
+/// a loaded denormal read back as special. Found by the differential oracle,
+/// which compares the tag word through `FNSTENV`.
+#[test]
+fn a_subnormal_double_tags_as_valid_on_the_stack() {
+    for (value, tag, what) in [
+        (1u64, 0b00u16, "subnormal"),
+        (1.5f64.to_bits(), 0b00, "normal"),
+        (0, 0b01, "zero"),
+        (f64::INFINITY.to_bits(), 0b10, "infinity"),
+        (f64::NAN.to_bits(), 0b10, "NaN"),
+    ] {
+        let mut e = engine();
+        e.memory.write(DATA, &value.to_le_bytes()).unwrap();
+        run(&mut e, &[0xDD, 0x05, 0x00, 0x60, 0x00, 0x00], 1);
+        // One push leaves TOP at 7, so the value is in physical slot 7.
+        assert_eq!(
+            (e.cpu.fpu.tag_word >> 14) & 0b11,
+            tag,
+            "{what} tagged wrongly"
+        );
+    }
+}

@@ -155,13 +155,14 @@ mod remu;
 mod state;
 mod strings;
 mod transfers;
+mod x87;
 
 use std::collections::HashSet;
 
 use iced_x86::code_asm::{CodeAssembler, IcedError};
 use iced_x86::{Decoder, DecoderOptions, Formatter, NasmFormatter};
 
-use oracle::{NativeOracle, STACK_HI, STACK_LO};
+use oracle::{NativeOracle, STACK_HI, STACK_LO, STACK_OFF};
 use state::{
     ARITH_FLAGS, DEFAULT_LANES, DF, GPR_NAMES, LaneKind, MXCSR_MODE, Rng, X86State, gen_state,
     lane_is_denormal, lane_is_inf, lane_is_nan, lane_of,
@@ -191,6 +192,21 @@ pub const BRANCH_NOT_TAKEN: u64 = 0x4E;
 /// read. Packed instructions with a GPR destination — PMOVMSKB, PEXTRW — are
 /// outside this batch; see `packed.rs`.
 pub const DEST_XMM: usize = 0;
+
+/// Where a memory-operand case finds its two generated operands, as offsets
+/// from the entry RSP.
+///
+/// x87 has no way to be handed a value except through memory, so the XMM pair
+/// `gen_state` builds is copied into the scratch page at these offsets and the
+/// sequence addresses it there. Both are well below the window a PUSH or a CALL
+/// reaches, and well above `STACK_LO`.
+pub const X87_SRC_A: i32 = -0x700;
+pub const X87_SRC_B: i32 = -0x6E0;
+/// Where such a case is expected to write, so a divergence names a slot rather
+/// than an offset.
+pub const X87_DST: i32 = -0x6C0;
+/// And the 28-byte window `FNSTENV` fills.
+pub const X87_ENV: i32 = -0x680;
 
 /// What the architecture allows a packed case's result to look like.
 ///
@@ -277,6 +293,10 @@ pub struct Case {
     ///
     /// Off for a conversion *from* integers, which has no NaN to be fed.
     pub ieee_inputs: bool,
+    /// This case reads its floating-point operands from the scratch page rather
+    /// than from a register, so the generated XMM pair has to be planted there.
+    /// See `x87.rs`.
+    pub memory_operands: bool,
 }
 
 impl Case {
@@ -296,6 +316,7 @@ impl Case {
             string: None,
             kind: LaneKind::Int,
             ieee_inputs: false,
+            memory_operands: false,
         }
     }
 
@@ -343,6 +364,19 @@ impl Case {
         Self {
             kind: LaneKind::Float,
             ieee_inputs: true,
+            lanes,
+            ..Self::new(name, insn)
+        }
+    }
+
+    /// An x87 sequence: IEEE-754 operands of `lanes` bits, planted in the
+    /// scratch page at [`X87_SRC_A`] and [`X87_SRC_B`] because x87 reads its
+    /// operands from memory rather than from a register.
+    pub fn x87(name: impl Into<String>, lanes: u32, insn: Vec<u8>) -> Self {
+        Self {
+            kind: LaneKind::Float,
+            ieee_inputs: true,
+            memory_operands: true,
             lanes,
             ..Self::new(name, insn)
         }
@@ -718,6 +752,17 @@ impl Harness {
             let mut stack = vec![0u8; STACK_HI - STACK_LO];
             for chunk in stack.chunks_mut(8) {
                 chunk.copy_from_slice(&rng.next_u64().to_le_bytes()[..chunk.len()]);
+            }
+
+            // An x87 case reads its operands from the scratch page, so the
+            // generated pair is planted there — as part of the same buffer both
+            // engines are handed, so it is input in exactly the sense every
+            // other part of the state is.
+            if case.memory_operands {
+                for (slot, value) in [(X87_SRC_A, input.xmm[0]), (X87_SRC_B, input.xmm[1])] {
+                    let at = (STACK_OFF as i32 + slot) as usize - STACK_LO;
+                    stack[at..at + 16].copy_from_slice(&value.to_le_bytes());
+                }
             }
 
             // A string case's pointers, count and buffer contents are part of
