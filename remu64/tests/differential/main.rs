@@ -98,7 +98,10 @@
 //!   an out-of-process i686 helper, or wiring Unicorn in as a second `Oracle`
 //!   backend for the 32-bit cases only.
 //! - **Faulting instructions.** DIV/IDIV can raise #DE, which inside the JIT
-//!   stub would kill the test process rather than produce a comparison.
+//!   stub would kill the test process rather than produce a comparison. The
+//!   same excludes the whole family remu64 reports as `FaultsInUserMode` —
+//!   port I/O, IRET, INTO with OF set — which is why those are covered by
+//!   `user_mode_fault_test.rs` hand-written instead.
 //! - **MMX.** Not a scoping decision: remu64 has no MM registers and no MMX
 //!   mnemonic in its dispatch, so there is nothing to compare against.
 //! - **AVX-512 and ZMM**, for the same reason — no EVEX support to compare.

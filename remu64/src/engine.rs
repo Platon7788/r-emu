@@ -619,6 +619,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Lea => self.execute_lea(inst),
             Mnemonic::Add => self.execute_add(inst),
             Mnemonic::Pop => self.execute_pop(inst),
+            Mnemonic::In | Mnemonic::Out
+            | Mnemonic::Insb | Mnemonic::Insw | Mnemonic::Insd
+            | Mnemonic::Outsb | Mnemonic::Outsw | Mnemonic::Outsd => self.execute_port_io(inst),
+            Mnemonic::Into => self.execute_into(),
+            Mnemonic::Iret | Mnemonic::Iretd | Mnemonic::Iretq => self.execute_iret(inst),
             Mnemonic::Ret => self.execute_ret(inst),
             Mnemonic::Retf => self.execute_retf(inst),
             Mnemonic::Cdq => self.execute_cdq(inst),

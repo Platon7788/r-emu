@@ -128,6 +128,51 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
+    /// Port I/O — IN, OUT and the string forms.
+    ///
+    /// Every one of them raises #GP when CPL exceeds IOPL, which is the case
+    /// for the whole of user mode on any ordinary process: IOPL is 0 and code
+    /// runs at 3. There is no port space to model and no correct answer to
+    /// return; reporting the fault is the answer.
+    pub(crate) fn execute_port_io(&mut self, inst: &Instruction) -> Result<()> {
+        Err(EmulatorError::FaultsInUserMode(format!(
+            "{:?} (#GP: I/O privilege level)",
+            inst.mnemonic()
+        )))
+    }
+
+    /// INTO: trap to the overflow vector, but *only* if OF is set.
+    ///
+    /// With OF clear it does nothing at all and execution falls through, which
+    /// is why this is a real handler rather than an unconditional fault — that
+    /// half is ordinary, emulable behaviour and reporting it as a fault would
+    /// be wrong. Only the OF-set half raises #OF, which this engine does not
+    /// deliver.
+    ///
+    /// 64-bit mode does not have this instruction; the opcode is invalid there
+    /// and never decodes to it.
+    pub(crate) fn execute_into(&mut self) -> Result<()> {
+        if self.engine.cpu.rflags.contains(Flags::OF) {
+            return Err(EmulatorError::FaultsInUserMode(
+                "INTO with OF set (#OF trap)".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// IRET/IRETD/IRETQ: return from an interrupt handler.
+    ///
+    /// Reaching one in a user-mode trace means either that the trace is
+    /// somewhere a real run never goes, or that an exception frame was
+    /// delivered that this engine did not build. Either way the honest report
+    /// is the fault, not a guess at what the stack held.
+    pub(crate) fn execute_iret(&mut self, inst: &Instruction) -> Result<()> {
+        Err(EmulatorError::FaultsInUserMode(format!(
+            "{:?} outside an interrupt handler (#GP)",
+            inst.mnemonic()
+        )))
+    }
+
     pub(crate) fn execute_call(&mut self, inst: &Instruction) -> Result<()> {
         if let Some(width) = far_offset_width(inst) {
             return self.execute_call_far(inst, width);

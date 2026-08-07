@@ -7,6 +7,18 @@ pub enum EmulatorError {
     PermissionDenied(u64),
     InvalidInstruction(u64),
     UnsupportedInstruction(String),
+    /// The guest executed an instruction that raises an exception on real
+    /// hardware at the privilege level this engine models, and the engine does
+    /// not deliver guest exceptions.
+    ///
+    /// Distinct from [`EmulatorError::UnsupportedInstruction`] on purpose, and
+    /// the distinction is the whole point of the variant: "remu64 has not
+    /// implemented this" and "the guest ran something that would have faulted"
+    /// are different findings for whoever is reading a trace. The second one
+    /// usually means the trace is on a path a correctly-initialised run would
+    /// never have taken, so implementing the instruction as a no-op to keep the
+    /// trace moving would hide the very thing worth knowing.
+    FaultsInUserMode(String),
     InvalidRegister(String),
     EmulationStopped,
     HookError(String),
@@ -36,6 +48,9 @@ impl fmt::Display for EmulatorError {
             }
             EmulatorError::UnsupportedInstruction(instr) => {
                 write!(f, "Unsupported instruction: {}", instr)
+            }
+            EmulatorError::FaultsInUserMode(what) => {
+                write!(f, "Faults on real hardware in user mode: {}", what)
             }
             EmulatorError::InvalidRegister(reg) => write!(f, "Invalid register: {}", reg),
             EmulatorError::EmulationStopped => write!(f, "Emulation stopped"),
