@@ -781,7 +781,7 @@ impl Harness {
                                 "{} ({}): remu64 refused to execute at iter {iter}: {e:?}\n{}",
                                 case.name,
                                 disasm(&case.insn),
-                                describe_input(&input)
+                                describe_input(case, &input)
                             ));
                         }
                         continue;
@@ -809,7 +809,7 @@ impl Harness {
                     case.name,
                     disasm(&case.insn),
                     self.seed,
-                    describe_input(&input),
+                    describe_input(case, &input),
                     diff
                 ));
             }
@@ -1048,7 +1048,7 @@ impl Harness {
     }
 }
 
-fn describe_input(input: &X86State) -> String {
+fn describe_input(case: &Case, input: &X86State) -> String {
     let mut s = String::from("  in : flags=");
     s.push_str(&input.flag_names());
     for (i, name) in GPR_NAMES.iter().enumerate() {
@@ -1058,6 +1058,15 @@ fn describe_input(input: &X86State) -> String {
         s.push_str(&format!(" {name}={:#x}", input.gpr[i]));
     }
     s.push('\n');
+    // The operand pair every vector case names. Without these a packed
+    // divergence report says which lane moved but not what was in it, which is
+    // most of what you need to reproduce one by hand.
+    if case.packed || case.ieee_inputs {
+        s.push_str(&format!(
+            "  xmm0={:#034x} xmm1={:#034x}\n",
+            input.xmm[0], input.xmm[1]
+        ));
+    }
     s
 }
 

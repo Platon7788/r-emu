@@ -2,6 +2,7 @@ use crate::HookManager;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
+use super::sse_binary;
 use iced_x86::{Instruction, OpKind};
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
@@ -128,7 +129,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_double = f64::from_bits(dst_value as u64);
         let src_double = f64::from_bits(src_value);
-        let result_double = dst_double + src_double;
+        let result_double = sse_binary(dst_double, src_double, |x, y| x + y);
 
         // Replace lower 64 bits with result, preserve upper 64 bits
         let result =
@@ -159,7 +160,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_double = f64::from_bits(dst_value as u64);
         let src_double = f64::from_bits(src_value);
-        let result_double = dst_double - src_double;
+        let result_double = sse_binary(dst_double, src_double, |x, y| x - y);
 
         let result =
             (result_double.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFF0000000000000000);
@@ -189,7 +190,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_double = f64::from_bits(dst_value as u64);
         let src_double = f64::from_bits(src_value);
-        let result_double = dst_double * src_double;
+        let result_double = sse_binary(dst_double, src_double, |x, y| x * y);
 
         let result =
             (result_double.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFF0000000000000000);
@@ -219,7 +220,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_double = f64::from_bits(dst_value as u64);
         let src_double = f64::from_bits(src_value);
-        let result_double = dst_double / src_double;
+        let result_double = sse_binary(dst_double, src_double, |x, y| x / y);
 
         let result =
             (result_double.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFF0000000000000000);
@@ -250,7 +251,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_float = f32::from_bits(dst_value as u32);
         let src_float = f32::from_bits(src_value);
-        let result_float = dst_float + src_float;
+        let result_float = sse_binary(dst_float, src_float, |x, y| x + y);
 
         // Replace lower 32 bits with result, preserve upper 96 bits
         let result =
@@ -281,7 +282,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_float = f32::from_bits(dst_value as u32);
         let src_float = f32::from_bits(src_value);
-        let result_float = dst_float - src_float;
+        let result_float = sse_binary(dst_float, src_float, |x, y| x - y);
 
         let result =
             (result_float.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFFFFFFFFFF00000000);
@@ -311,7 +312,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_float = f32::from_bits(dst_value as u32);
         let src_float = f32::from_bits(src_value);
-        let result_float = dst_float * src_float;
+        let result_float = sse_binary(dst_float, src_float, |x, y| x * y);
 
         let result =
             (result_float.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFFFFFFFFFF00000000);
@@ -341,7 +342,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let dst_float = f32::from_bits(dst_value as u32);
         let src_float = f32::from_bits(src_value);
-        let result_float = dst_float / src_float;
+        let result_float = sse_binary(dst_float, src_float, |x, y| x / y);
 
         let result =
             (result_float.to_bits() as u128) | (dst_value & 0xFFFFFFFFFFFFFFFFFFFFFFFF00000000);

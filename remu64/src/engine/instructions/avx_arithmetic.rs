@@ -4,6 +4,7 @@ use crate::HookManager;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
+use super::sse_binary;
 use iced_x86::{Instruction, OpKind};
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
@@ -54,7 +55,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     // Convert bits to f32, add, convert back to bits
                     let a = f32::from_bits(a_bits);
                     let b = f32::from_bits(b_bits);
-                    let sum = a + b;
+                    let sum = sse_binary(a, b, |x, y| x + y);
                     float_results[i] = sum.to_bits();
                 }
 
@@ -98,7 +99,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let a = f32::from_bits(a_bits);
                 let b = f32::from_bits(b_bits);
-                let sum = a + b;
+                let sum = sse_binary(a, b, |x, y| x + y);
                 float_results[i] = sum.to_bits();
             }
 
@@ -161,7 +162,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     // Convert bits to f32, subtract, convert back to bits
                     let a = f32::from_bits(a_bits);
                     let b = f32::from_bits(b_bits);
-                    let diff = a - b;
+                    let diff = sse_binary(a, b, |x, y| x - y);
                     float_results[i] = diff.to_bits();
                 }
 
@@ -205,7 +206,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let a = f32::from_bits(a_bits);
                 let b = f32::from_bits(b_bits);
-                let diff = a - b;
+                let diff = sse_binary(a, b, |x, y| x - y);
                 float_results[i] = diff.to_bits();
             }
 
@@ -268,7 +269,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     // Convert bits to f32, multiply, convert back to bits
                     let a = f32::from_bits(a_bits);
                     let b = f32::from_bits(b_bits);
-                    let prod = a * b;
+                    let prod = sse_binary(a, b, |x, y| x * y);
                     float_results[i] = prod.to_bits();
                 }
 
@@ -312,7 +313,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let a = f32::from_bits(a_bits);
                 let b = f32::from_bits(b_bits);
-                let prod = a * b;
+                let prod = sse_binary(a, b, |x, y| x * y);
                 float_results[i] = prod.to_bits();
             }
 
@@ -375,7 +376,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     // Convert bits to f32, divide, convert back to bits
                     let a = f32::from_bits(a_bits);
                     let b = f32::from_bits(b_bits);
-                    let quotient = a / b;
+                    let quotient = sse_binary(a, b, |x, y| x / y);
                     float_results[i] = quotient.to_bits();
                 }
 
@@ -419,7 +420,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let a = f32::from_bits(a_bits);
                 let b = f32::from_bits(b_bits);
-                let quotient = a / b;
+                let quotient = sse_binary(a, b, |x, y| x / y);
                 float_results[i] = quotient.to_bits();
             }
 
@@ -482,7 +483,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     // Convert bits to f64, add, convert back to bits
                     let a = f64::from_bits(a_bits);
                     let b = f64::from_bits(b_bits);
-                    let sum = a + b;
+                    let sum = sse_binary(a, b, |x, y| x + y);
                     double_results[i] = sum.to_bits();
                 }
 
@@ -523,7 +524,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let a = f64::from_bits(a_bits);
                 let b = f64::from_bits(b_bits);
-                let sum = a + b;
+                let sum = sse_binary(a, b, |x, y| x + y);
                 double_results[i] = sum.to_bits();
             }
 
@@ -583,7 +584,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     // Convert bits to f64, subtract, convert back to bits
                     let a = f64::from_bits(a_bits);
                     let b = f64::from_bits(b_bits);
-                    let diff = a - b;
+                    let diff = sse_binary(a, b, |x, y| x - y);
                     double_results[i] = diff.to_bits();
                 }
 
@@ -624,7 +625,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let a = f64::from_bits(a_bits);
                 let b = f64::from_bits(b_bits);
-                let diff = a - b;
+                let diff = sse_binary(a, b, |x, y| x - y);
                 double_results[i] = diff.to_bits();
             }
 
@@ -684,7 +685,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     // Convert bits to f64, multiply, convert back to bits
                     let a = f64::from_bits(a_bits);
                     let b = f64::from_bits(b_bits);
-                    let prod = a * b;
+                    let prod = sse_binary(a, b, |x, y| x * y);
                     double_results[i] = prod.to_bits();
                 }
 
@@ -724,7 +725,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let a = f64::from_bits(a_bits);
                 let b = f64::from_bits(b_bits);
-                let prod = a * b;
+                let prod = sse_binary(a, b, |x, y| x * y);
                 double_results[i] = prod.to_bits();
             }
 
@@ -784,7 +785,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     // Convert bits to f64, divide, convert back to bits
                     let a = f64::from_bits(a_bits);
                     let b = f64::from_bits(b_bits);
-                    let quotient = a / b;
+                    let quotient = sse_binary(a, b, |x, y| x / y);
                     double_results[i] = quotient.to_bits();
                 }
 
@@ -824,7 +825,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let a = f64::from_bits(a_bits);
                 let b = f64::from_bits(b_bits);
-                let quotient = a / b;
+                let quotient = sse_binary(a, b, |x, y| x / y);
                 double_results[i] = quotient.to_bits();
             }
 

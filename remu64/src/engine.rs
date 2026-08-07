@@ -1021,12 +1021,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             f32::from_bits((src >> 96) as u32),
         ];
 
-        // Apply operation to each pair
+        // Apply operation to each pair, under the architecture's NaN rules —
+        // the destination is source 1, so it is the one whose NaN survives.
         let results = [
-            op(dst_floats[0], src_floats[0]),
-            op(dst_floats[1], src_floats[1]),
-            op(dst_floats[2], src_floats[2]),
-            op(dst_floats[3], src_floats[3]),
+            instructions::sse_binary(dst_floats[0], src_floats[0], &op),
+            instructions::sse_binary(dst_floats[1], src_floats[1], &op),
+            instructions::sse_binary(dst_floats[2], src_floats[2], &op),
+            instructions::sse_binary(dst_floats[3], src_floats[3], &op),
         ];
 
         // Pack results back into u128

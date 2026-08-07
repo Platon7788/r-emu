@@ -402,3 +402,76 @@ fn test_vdivpd_ymm() {
         3.0_f64.to_bits() as u128
     );
 }
+
+/// Which NaN comes out of a two-source floating-point operation is
+/// architecture, not host behaviour.
+///
+/// Intel SDM Vol. 1 Table 4-7: if either source is a NaN the result is that
+/// NaN, quieted if it was signalling, and *source 1* wins when both are. If
+/// neither is a NaN and the operation is invalid, the result is the QNaN
+/// indefinite — 0xFFC0_0000 at single precision, sign bit set.
+///
+/// remu64 used to get this by writing `a + b` in Rust and letting the host
+/// answer, which looks exact on an x86 host because it compiles to the very
+/// instruction being emulated. It is not exact: `fadd` is commutative, LLVM may
+/// emit the operands in either order, and ADDSS takes its NaN from whichever
+/// one landed in the destination. The differential oracle caught VADDPS,
+/// VMULPS, VADDPD and VMULPD returning source 2's NaN while the SSE forms of
+/// the same operations returned source 1's, purely because the two compiled
+/// differently — so the SSE forms were right by luck, not by construction.
+#[test]
+fn two_source_arithmetic_propagates_the_first_source_nan() {
+    const QNAN_A: u32 = 0x7FC0_1234;
+    const QNAN_B: u32 = 0xFFC0_5678;
+    const SNAN_A: u32 = 0x7F80_0001;
+    const INDEFINITE: u32 = 0xFFC0_0000;
+
+    // (src1 lane, src2 lane, expected lane)
+    let lanes: [(u32, u32, u32); 4] = [
+        // Both NaN: source 1 wins.
+        (QNAN_A, QNAN_B, QNAN_A),
+        // Source 1 signalling, source 2 quiet: source 1 still wins, quieted.
+        (SNAN_A, QNAN_B, SNAN_A | 0x0040_0000),
+        // Only source 2 is a NaN.
+        (0x3F80_0000, QNAN_B, QNAN_B),
+        // Neither is a NaN, but +inf + -inf is invalid.
+        (0x7F80_0000, 0xFF80_0000, INDEFINITE),
+    ];
+
+    let pack = |pick: fn(&(u32, u32, u32)) -> u32| {
+        lanes
+            .iter()
+            .enumerate()
+            .fold(0u128, |acc, (i, l)| acc | ((pick(l) as u128) << (i * 32)))
+    };
+    let (src1, src2, expect) = (pack(|l| l.0), pack(|l| l.1), pack(|l| l.2));
+
+    for (name, code) in [
+        // C5 E8 58 C1       vaddps xmm0, xmm2, xmm1
+        ("vaddps", vec![0xC5u8, 0xE8, 0x58, 0xC1]),
+        // 0F 58 C1          addps xmm0, xmm1   (source 1 is the destination)
+        ("addps", vec![0x0F, 0x58, 0xC1]),
+    ] {
+        let mut engine = Engine::new(EngineMode::Mode64);
+        engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+        // XMM0 doubles as source 1 for the two-operand SSE form.
+        engine.xmm_write(Register::XMM0, src1);
+        engine.xmm_write(Register::XMM2, src1);
+        engine.xmm_write(Register::XMM1, src2);
+        engine.memory.write(0x1000, &code).unwrap();
+        engine
+            .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
+            .unwrap();
+
+        let result = engine.xmm_read(Register::XMM0);
+        for i in 0..4 {
+            assert_eq!(
+                ((result >> (i * 32)) & 0xFFFF_FFFF) as u32,
+                ((expect >> (i * 32)) & 0xFFFF_FFFF) as u32,
+                "{name} lane {i}: {:#010x} + {:#010x}",
+                lanes[i].0,
+                lanes[i].1
+            );
+        }
+    }
+}
