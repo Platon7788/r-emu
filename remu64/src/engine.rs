@@ -965,23 +965,30 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
-    fn set_comparison_flags(&mut self, a: f32, b: f32, unordered_on_nan: bool) {
-        self.engine.cpu.rflags.remove(Flags::ZF);
-        self.engine.cpu.rflags.remove(Flags::CF);
-        self.engine.cpu.rflags.remove(Flags::PF);
+    /// The EFLAGS result COMISS and UCOMISS write (Intel SDM Vol. 2, COMISS).
+    ///
+    /// ZF/PF/CF encode the four outcomes — unordered 111, greater-than 000,
+    /// less-than 001, equal 100 — and OF, SF and AF are *cleared*, not
+    /// preserved. Clearing them is the whole reason this writes six flags
+    /// rather than three: leaving them alone makes a subsequent JS or JO read
+    /// whatever arithmetic ran before the compare.
+    ///
+    /// COMISS and UCOMISS differ only in which NaN raises the invalid-operation
+    /// exception — a signalling one for both, a quiet one for COMISS alone — and
+    /// not at all in the flags, so `unordered_on_nan` selects nothing here.
+    /// It stays in the signature because the exception is the distinction, and
+    /// modelling it is where the parameter becomes load-bearing.
+    fn set_comparison_flags(&mut self, a: f32, b: f32, _unordered_on_nan: bool) {
+        self.engine
+            .cpu
+            .rflags
+            .remove(Flags::ZF | Flags::CF | Flags::PF | Flags::OF | Flags::SF | Flags::AF);
 
         if a.is_nan() || b.is_nan() {
-            if unordered_on_nan {
-                // Unordered result for UCOMISS
-                self.engine.cpu.rflags.insert(Flags::ZF);
-                self.engine.cpu.rflags.insert(Flags::CF);
-                self.engine.cpu.rflags.insert(Flags::PF);
-            } else {
-                // Ordered comparison with NaN - set all flags for invalid operation
-                self.engine.cpu.rflags.insert(Flags::ZF);
-                self.engine.cpu.rflags.insert(Flags::CF);
-                self.engine.cpu.rflags.insert(Flags::PF);
-            }
+            self.engine
+                .cpu
+                .rflags
+                .insert(Flags::ZF | Flags::CF | Flags::PF);
         } else if a == b {
             self.engine.cpu.rflags.insert(Flags::ZF);
         } else if a < b {

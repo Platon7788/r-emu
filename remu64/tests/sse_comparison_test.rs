@@ -259,3 +259,46 @@ fn test_cmpps_unordered() {
     assert_eq!((result >> 64) & 0xFFFFFFFF, 0xFFFFFFFF); // NaN vs anything is unordered
     assert_eq!((result >> 96) & 0xFFFFFFFF, 0); // 4.0 vs 4.0 is ordered
 }
+
+/// COMISS and UCOMISS *clear* OF, SF and AF; they do not leave them alone.
+///
+/// Intel SDM Vol. 2, COMISS: "OF, SF, AF are cleared to 0". Preserving them
+/// instead is invisible to any test that only looks at ZF/PF/CF — every
+/// existing case above does — and it survives into the next conditional jump,
+/// so a `comiss; js` reads the sign of whatever integer arithmetic ran before
+/// the compare. Found by the differential oracle, which compares all six.
+#[test]
+fn comiss_clears_the_flags_it_does_not_compute() {
+    for (name, opcode) in [("comiss", 0x2Fu8), ("ucomiss", 0x2Eu8)] {
+        for (lhs, rhs) in [(5.0f32, 5.0f32), (3.0, 7.0), (7.0, 3.0), (f32::NAN, 1.0)] {
+            let mut emu = Engine::new(EngineMode::Mode64);
+            emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+            emu.xmm_write(Register::XMM0, lhs.to_bits() as u128);
+            emu.xmm_write(Register::XMM1, rhs.to_bits() as u128);
+
+            // Every flag the instruction is defined to clear starts out set, so
+            // "cleared" and "never touched" are distinguishable.
+            emu.reg_write(
+                Register::RFLAGS,
+                (remu64::Flags::OF | remu64::Flags::SF | remu64::Flags::AF).bits(),
+            );
+
+            let code = vec![0x0F, opcode, 0xC1];
+            emu.memory.write(0x1000, &code).unwrap();
+            emu.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
+                .unwrap();
+
+            let flags = emu.flags_read();
+            for (bit, bit_name) in [
+                (remu64::Flags::OF, "OF"),
+                (remu64::Flags::SF, "SF"),
+                (remu64::Flags::AF, "AF"),
+            ] {
+                assert!(
+                    !flags.contains(bit),
+                    "{name} {lhs} vs {rhs} left {bit_name} set"
+                );
+            }
+        }
+    }
+}
