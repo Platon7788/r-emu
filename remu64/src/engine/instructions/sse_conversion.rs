@@ -52,9 +52,9 @@ fn float_to_int(value: f64, dst_bits: u32, truncate: bool) -> i64 {
     // is strict at 64 bits because `i64::MAX as f64` rounds *up* to 2^63, which
     // is one past the representable range rather than the last value in it.
     let representable = if dst_bits == 32 {
-        rounded >= -2147483648.0 && rounded <= 2147483647.0
+        (-2147483648.0..=2147483647.0).contains(&rounded)
     } else {
-        rounded >= -9223372036854775808.0 && rounded < 9223372036854775808.0
+        (-9223372036854775808.0..9223372036854775808.0).contains(&rounded)
     };
     if representable {
         rounded as i64
@@ -418,7 +418,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         // Convert to signed integer with rounding
         let dst_bits = if self.is_64bit_register(dst_reg) { 64 } else { 32 };
-        let int_val = float_to_int(double_value as f64, dst_bits, false);
+        let int_val = float_to_int(double_value, dst_bits, false);
 
         self.engine.cpu.try_write_reg(dst_reg, int_val as u64)?;
         Ok(())
@@ -472,7 +472,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         // Convert to signed integer with truncation
         let dst_bits = if self.is_64bit_register(dst_reg) { 64 } else { 32 };
-        let int_val = float_to_int(double_value as f64, dst_bits, true);
+        let int_val = float_to_int(double_value, dst_bits, true);
 
         self.engine.cpu.try_write_reg(dst_reg, int_val as u64)?;
         Ok(())

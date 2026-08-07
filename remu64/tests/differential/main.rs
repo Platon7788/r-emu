@@ -72,6 +72,18 @@
 //! the registers, because a miscounted copy leaves entirely plausible registers
 //! behind. See `strings.rs`.
 //!
+//! And: packed and scalar floating point — the SSE arithmetic, logic, compare
+//! and lane-movement families, the scalar single and double forms, COMISS and
+//! UCOMISS, the conversions in both directions and between the two float
+//! widths, and the VEX forms at 128 *and* 256 bits. MXCSR is transferred and
+//! pinned; NaN payloads are compared bit for bit, because the SDM specifies
+//! them. See `floats.rs` and `avx.rs`.
+//!
+//! And: x87 — the loads, stores, constants, stack movement, status and control
+//! words and FNSTENV, including the `fldz; fnstenv; pop` GetEIP idiom. No FPU
+//! state is transferred; those cases build the stack they need from the scratch
+//! page and both engines start from the FNINIT state. See `x87.rs`.
+//!
 //! Every generated state also carries DF now, and every case compares it,
 //! whatever else that case defines: DF goes in as an input and no instruction in
 //! the roster writes it, so one that changed it has changed it wrongly.
@@ -87,13 +99,16 @@
 //!   backend for the 32-bit cases only.
 //! - **Faulting instructions.** DIV/IDIV can raise #DE, which inside the JIT
 //!   stub would kill the test process rather than produce a comparison.
-//! - **AVX, and anything wider than 128 bits.** The stub transfers the low 128
-//!   bits of each vector register and nothing above it, so a VEX.256 case would
-//!   run on the host with its upper half neither seeded nor compared and the
-//!   comparison would silently cover half the result. See `oracle.rs`.
-//! - **Packed floating point**, whose comparison has to reckon with MXCSR
-//!   rounding modes and NaN payloads that this harness does not transfer.
-//! - **x87 and MMX.** No FPU state is transferred.
+//! - **MMX.** Not a scoping decision: remu64 has no MM registers and no MMX
+//!   mnemonic in its dispatch, so there is nothing to compare against.
+//! - **AVX-512 and ZMM**, for the same reason — no EVEX support to compare.
+//! - **AVX2 packed integer at 256 bits.** remu64's VEX integer roster is four
+//!   mnemonics deep and 128-bit only; the gap is in the emulator. See `avx.rs`.
+//! - **A varied MXCSR rounding mode**, and **the x87 80-bit memory formats**.
+//!   Both are cases where remu64 holds less state than the hardware — it has no
+//!   MXCSR at all, and its FPU stack is `f64` — so the divergence would be
+//!   constant and uninformative rather than a finding. `floats.rs` and `x87.rs`
+//!   set out each in full.
 //! - **Memory operands beyond the scratch stack**, and RIP-relative
 //!   addressing, which cannot name the same byte in both engines.
 //! - **`EngineMode::Mode32` and `Mode16` string operations.** The `0x67` cases
@@ -154,6 +169,7 @@ mod packed;
 mod remu;
 mod state;
 mod strings;
+mod avx;
 mod transfers;
 mod x87;
 
@@ -297,6 +313,9 @@ pub struct Case {
     /// than from a register, so the generated XMM pair has to be planted there.
     /// See `x87.rs`.
     pub memory_operands: bool,
+    /// This case's result is 256 bits, so the oracle must transfer and compare
+    /// the upper half of every vector register. See `avx.rs`.
+    pub wide: bool,
 }
 
 impl Case {
@@ -317,6 +336,7 @@ impl Case {
             kind: LaneKind::Int,
             ieee_inputs: false,
             memory_operands: false,
+            wide: false,
         }
     }
 
@@ -380,6 +400,13 @@ impl Case {
             lanes,
             ..Self::new(name, insn)
         }
+    }
+
+    /// Declare that this case's result occupies all 256 bits of a YMM register,
+    /// so the oracle transfers and compares the upper half too.
+    pub fn wide(mut self) -> Self {
+        self.wide = true;
+        self
     }
 
     /// Draw integer operands, and do not demand the IEEE special classes were
@@ -699,7 +726,7 @@ impl Harness {
 
     fn run_case(&mut self, case: &Case) {
         self.oracle
-            .compile(&case.insn)
+            .compile(&case.insn, case.wide)
             .unwrap_or_else(|e| panic!("failed to JIT stub for {}: {e}", case.name));
 
         let data_base = self.oracle.data_base();
@@ -737,7 +764,7 @@ impl Harness {
         });
 
         for iter in 0..self.iters {
-            let mut input = gen_state(&mut rng, rsp, case.lanes, case.kind);
+            let mut input = gen_state(&mut rng, rsp, case.lanes, case.kind, case.wide);
             if let Some(t) = &mut floats {
                 t.observe(&input);
             }
@@ -817,7 +844,7 @@ impl Harness {
                 packed.crossed |= crosses_lane(case.cross, lanes, input.xmm[0], input.xmm[1]);
             }
             let (emulated, emulated_stack, end_rip) =
-                match remu::run(&case.insn, &input, data_base, &stack) {
+                match remu::run(&case.insn, &input, data_base, &stack, case.wide) {
                     Ok(result) => result,
                     Err(e) => {
                         if !reported {
@@ -1213,6 +1240,17 @@ fn compare(
                 lane_diff(case.lanes, native.xmm[i], emulated.xmm[i])
             ));
         }
+        // The upper half exists only for a case that declared itself 256 bits
+        // wide; for every other case it is zero on both sides by construction,
+        // and comparing it would assert something neither engine was asked.
+        if case.wide && native.ymm_hi[i] != emulated.ymm_hi[i] {
+            lines.push(format!(
+                "  ymm{i}.hi: hardware={:#034x}  remu64={:#034x}\n            lanes: {}",
+                native.ymm_hi[i],
+                emulated.ymm_hi[i],
+                lane_diff(case.lanes, native.ymm_hi[i], emulated.ymm_hi[i])
+            ));
+        }
     }
 
     // DF is compared for every case regardless of what the instruction defines,
@@ -1276,14 +1314,14 @@ fn compare(
 #[test]
 fn oracle_stub_round_trips_state_through_a_nop() {
     let mut oracle = NativeOracle::new();
-    oracle.compile(&[0x90]).unwrap();
+    oracle.compile(&[0x90], false).unwrap();
 
     let rsp = oracle.stack_pointer();
     let mut rng = Rng::new(0xA5A5_1234);
     let stack = vec![0u8; STACK_HI - STACK_LO];
 
     for _ in 0..64 {
-        let input = gen_state(&mut rng, rsp, DEFAULT_LANES, LaneKind::Int);
+        let input = gen_state(&mut rng, rsp, DEFAULT_LANES, LaneKind::Int, false);
         let (out, _) = oracle.run(&input, &stack);
         for i in 0..16 {
             assert_eq!(
@@ -1309,7 +1347,7 @@ fn oracle_stub_round_trips_state_through_a_nop() {
 #[test]
 fn oracle_stub_observes_a_vector_effect() {
     let mut oracle = NativeOracle::new();
-    oracle.compile(&[0x66, 0x0F, 0xEF, 0xC0]).unwrap(); // pxor xmm0, xmm0
+    oracle.compile(&[0x66, 0x0F, 0xEF, 0xC0], false).unwrap(); // pxor xmm0, xmm0
 
     let mut input = X86State::zeroed();
     input.gpr[state::RSP_INDEX] = oracle.stack_pointer();
@@ -1332,7 +1370,7 @@ fn oracle_stub_observes_a_vector_effect() {
 #[test]
 fn oracle_stub_observes_an_effect() {
     let mut oracle = NativeOracle::new();
-    oracle.compile(&[0xF9]).unwrap(); // stc
+    oracle.compile(&[0xF9], false).unwrap(); // stc
 
     let mut input = X86State::zeroed();
     input.gpr[state::RSP_INDEX] = oracle.stack_pointer();

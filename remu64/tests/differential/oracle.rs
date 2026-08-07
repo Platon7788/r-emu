@@ -41,14 +41,15 @@
 //!   uncovered.
 //! - RIP-relative operands: the instruction executes at a different address in
 //!   each engine, so a RIP-relative displacement would not name the same byte.
-//! - YMM/ZMM state: the stub transfers the low 128 bits of each vector register
-//!   and nothing above it. A VEX.256 instruction would run correctly on the
-//!   host but its upper half would be neither seeded nor compared, so the
-//!   comparison would silently cover only half the result. Reaching AVX means
-//!   switching the transfer to VMOVUPS on YMM (and saving the host's YMM upper
-//!   halves, which the ABI does *not* preserve across a call the way it does
-//!   XMM6-15) first.
-//! - x87/MMX state: not transferred at all.
+//! - ZMM state: no EVEX support to compare against. YMM *is* transferred, but
+//!   only for a stub compiled `wide` — see `compile` — so that a case which
+//!   never asked for 256 bits keeps running through byte-for-byte the stub it
+//!   always did.
+//! - MMX state: not transferred, and nothing to transfer it for — remu64 has no
+//!   MM registers.
+//! - x87 state: not transferred either, but reachable all the same. The stub
+//!   issues FNINIT, so both engines start from the same empty FPU, and the x87
+//!   cases build the stack they need from the scratch page. See `x87.rs`.
 
 use iced_x86::code_asm::*;
 use std::ffi::c_void;
@@ -120,6 +121,16 @@ const OFF_MXCSR_IN: i32 = 0x1300;
 const OFF_MXCSR_OUT: i32 = 0x1304;
 const OFF_HOST_MXCSR: i32 = 0x1308;
 
+// The 256-bit transfer areas, used only by a stub compiled `wide`. They are
+// separate from the XMM ones rather than replacing them so that a case that
+// does not ask for AVX runs through byte-for-byte the same stub it always did.
+const OFF_YMM_IN: i32 = 0x1400;
+const OFF_YMM_OUT: i32 = 0x1600;
+/// The low half of XMM6-XMM15 is non-volatile under the Windows x64 ABI; the
+/// upper halves of every YMM are volatile. Saving and restoring all 256 bits of
+/// YMM6-YMM15 covers the requirement without needing to distinguish.
+const OFF_HOST_YMM: i32 = 0x1800;
+
 /// Window of the data page that both engines treat as the scratch stack and
 /// that gets compared after every run.
 pub const STACK_LO: usize = 0x400;
@@ -143,6 +154,8 @@ pub struct NativeOracle {
     data: *mut u8,
     code: *mut u8,
     code_used: usize,
+    /// Whether the compiled stub transfers 256 bits per vector register.
+    wide: bool,
 }
 
 impl NativeOracle {
@@ -186,6 +199,7 @@ impl NativeOracle {
             data,
             code,
             code_used: 0,
+            wide: false,
         }
     }
 
@@ -199,7 +213,7 @@ impl NativeOracle {
 
     /// JIT the save/load/execute/capture stub around `insn` and leave it ready
     /// to run. One compile serves every input state for that instruction.
-    pub fn compile(&mut self, insn: &[u8]) -> Result<(), IcedError> {
+    pub fn compile(&mut self, insn: &[u8], wide: bool) -> Result<(), IcedError> {
         let base = self.data as u64;
         let mut a = CodeAssembler::new(64)?;
 
@@ -210,6 +224,11 @@ impl NativeOracle {
             xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13,
             xmm14, xmm15,
         ];
+        let ymms: [AsmRegisterYmm; 16] = [
+            ymm0, ymm1, ymm2, ymm3, ymm4, ymm5, ymm6, ymm7, ymm8, ymm9, ymm10, ymm11, ymm12, ymm13,
+            ymm14, ymm15,
+        ];
+        self.wide = wide;
 
         // --- prologue: stash the host context somewhere register-independent
         a.mov(rax, base + OFF_HOST as u64)?;
@@ -223,9 +242,16 @@ impl NativeOracle {
         a.mov(qword_ptr(rax + HOST_R14), r14)?;
         a.mov(qword_ptr(rax + HOST_R15), r15)?;
 
-        a.mov(rax, base + OFF_HOST_XMM as u64)?;
-        for (slot, x) in xmms[HOST_XMM_FIRST..].iter().enumerate() {
-            a.movaps(xmmword_ptr(rax + (slot as i32) * 16), *x)?;
+        if wide {
+            a.mov(rax, base + OFF_HOST_YMM as u64)?;
+            for (slot, y) in ymms[HOST_XMM_FIRST..].iter().enumerate() {
+                a.vmovups(ymmword_ptr(rax + (slot as i32) * 32), *y)?;
+            }
+        } else {
+            a.mov(rax, base + OFF_HOST_XMM as u64)?;
+            for (slot, x) in xmms[HOST_XMM_FIRST..].iter().enumerate() {
+                a.movaps(xmmword_ptr(rax + (slot as i32) * 16), *x)?;
+            }
         }
 
         // --- x87: reset the FPU to the state remu64's `FpuState::default()`
@@ -251,9 +277,16 @@ impl NativeOracle {
 
         // --- load the vector state before the flags: MOVAPS writes no flag and
         // no GPR but RAX, which the flag load overwrites anyway.
-        a.mov(rax, base + OFF_XMM_IN as u64)?;
-        for (i, x) in xmms.iter().enumerate() {
-            a.movaps(*x, xmmword_ptr(rax + (i as i32) * 16))?;
+        if wide {
+            a.mov(rax, base + OFF_YMM_IN as u64)?;
+            for (i, y) in ymms.iter().enumerate() {
+                a.vmovups(*y, ymmword_ptr(rax + (i as i32) * 32))?;
+            }
+        } else {
+            a.mov(rax, base + OFF_XMM_IN as u64)?;
+            for (i, x) in xmms.iter().enumerate() {
+                a.movaps(*x, xmmword_ptr(rax + (i as i32) * 16))?;
+            }
         }
 
         // --- load the test state. Flags first, while the host stack is still
@@ -283,9 +316,16 @@ impl NativeOracle {
 
         // RBX is recorded now, so it can carry the vector-capture pointer.
         // MOVAPS leaves the flags alone, so this stays ahead of PUSHFQ safely.
-        a.mov(rbx, base + OFF_XMM_OUT as u64)?;
-        for (i, x) in xmms.iter().enumerate() {
-            a.movaps(xmmword_ptr(rbx + (i as i32) * 16), *x)?;
+        if wide {
+            a.mov(rbx, base + OFF_YMM_OUT as u64)?;
+            for (i, y) in ymms.iter().enumerate() {
+                a.vmovups(ymmword_ptr(rbx + (i as i32) * 32), *y)?;
+            }
+        } else {
+            a.mov(rbx, base + OFF_XMM_OUT as u64)?;
+            for (i, x) in xmms.iter().enumerate() {
+                a.movaps(xmmword_ptr(rbx + (i as i32) * 16), *x)?;
+            }
         }
 
         a.mov(rbx, base + OFF_MXCSR_OUT as u64)?;
@@ -318,9 +358,16 @@ impl NativeOracle {
         a.mov(rcx, base + OFF_HOST_MXCSR as u64)?;
         a.ldmxcsr(dword_ptr(rcx))?;
 
-        a.mov(rcx, base + OFF_HOST_XMM as u64)?;
-        for (slot, x) in xmms[HOST_XMM_FIRST..].iter().enumerate() {
-            a.movaps(*x, xmmword_ptr(rcx + (slot as i32) * 16))?;
+        if wide {
+            a.mov(rcx, base + OFF_HOST_YMM as u64)?;
+            for (slot, y) in ymms[HOST_XMM_FIRST..].iter().enumerate() {
+                a.vmovups(*y, ymmword_ptr(rcx + (slot as i32) * 32))?;
+            }
+        } else {
+            a.mov(rcx, base + OFF_HOST_XMM as u64)?;
+            for (slot, x) in xmms[HOST_XMM_FIRST..].iter().enumerate() {
+                a.movaps(*x, xmmword_ptr(rcx + (slot as i32) * 16))?;
+            }
         }
         a.ret()?;
 
@@ -350,9 +397,17 @@ impl NativeOracle {
                 .add(OFF_RFLAGS as usize / 8)
                 .write(RFLAGS_BASE | (state.rflags & STATE_FLAGS));
 
-            let xmm_in = self.data.offset(OFF_XMM_IN as isize) as *mut u128;
-            for i in 0..16 {
-                xmm_in.add(i).write(state.xmm[i]);
+            if self.wide {
+                let ymm_in = self.data.offset(OFF_YMM_IN as isize) as *mut u128;
+                for i in 0..16 {
+                    ymm_in.add(2 * i).write(state.xmm[i]);
+                    ymm_in.add(2 * i + 1).write(state.ymm_hi[i]);
+                }
+            } else {
+                let xmm_in = self.data.offset(OFF_XMM_IN as isize) as *mut u128;
+                for i in 0..16 {
+                    xmm_in.add(i).write(state.xmm[i]);
+                }
             }
 
             (self.data.offset(OFF_MXCSR_IN as isize) as *mut u32).write(state.mxcsr);
@@ -373,9 +428,17 @@ impl NativeOracle {
             }
             out.rflags = out_ptr.add(OFF_RFLAGS as usize / 8).read();
 
-            let xmm_out = self.data.offset(OFF_XMM_OUT as isize) as *const u128;
-            for i in 0..16 {
-                out.xmm[i] = xmm_out.add(i).read();
+            if self.wide {
+                let ymm_out = self.data.offset(OFF_YMM_OUT as isize) as *const u128;
+                for i in 0..16 {
+                    out.xmm[i] = ymm_out.add(2 * i).read();
+                    out.ymm_hi[i] = ymm_out.add(2 * i + 1).read();
+                }
+            } else {
+                let xmm_out = self.data.offset(OFF_XMM_OUT as isize) as *const u128;
+                for i in 0..16 {
+                    out.xmm[i] = xmm_out.add(i).read();
+                }
             }
 
             out.mxcsr = (self.data.offset(OFF_MXCSR_OUT as isize) as *const u32).read();

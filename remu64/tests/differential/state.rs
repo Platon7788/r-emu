@@ -47,6 +47,25 @@ pub const XMM_REGS: [Register; 16] = [
     Register::XMM15,
 ];
 
+pub const YMM_REGS: [Register; 16] = [
+    Register::YMM0,
+    Register::YMM1,
+    Register::YMM2,
+    Register::YMM3,
+    Register::YMM4,
+    Register::YMM5,
+    Register::YMM6,
+    Register::YMM7,
+    Register::YMM8,
+    Register::YMM9,
+    Register::YMM10,
+    Register::YMM11,
+    Register::YMM12,
+    Register::YMM13,
+    Register::YMM14,
+    Register::YMM15,
+];
+
 /// The flags a data-processing instruction is defined to write: CF, PF, AF,
 /// ZF, SF, OF. Everything else in RFLAGS is either system state we deliberately
 /// hold fixed or a reserved bit whose value is not architecturally meaningful,
@@ -127,6 +146,10 @@ pub enum LaneKind {
 pub struct X86State {
     pub gpr: [u64; 16],
     pub xmm: [u128; 16],
+    /// Bits 128-255 of each vector register. Transferred and compared only for
+    /// a case that declares itself 256 bits wide; zero everywhere else, so a
+    /// case that never asked for AVX runs through the same stub it always did.
+    pub ymm_hi: [u128; 16],
     pub rflags: u64,
     pub mxcsr: u32,
 }
@@ -136,6 +159,7 @@ impl X86State {
         Self {
             gpr: [0; 16],
             xmm: [0; 16],
+            ymm_hi: [0; 16],
             rflags: RFLAGS_BASE,
             mxcsr: MXCSR_DEFAULT,
         }
@@ -483,7 +507,7 @@ fn relate_float_operands(rng: &mut Rng, state: &mut X86State, lanes: u32) {
 /// memory comparison to mean anything. `lanes` is the lane width the XMM
 /// operands are structured around, and `kind` whether they are packed integers
 /// or packed IEEE-754 values.
-pub fn gen_state(rng: &mut Rng, rsp: u64, lanes: u32, kind: LaneKind) -> X86State {
+pub fn gen_state(rng: &mut Rng, rsp: u64, lanes: u32, kind: LaneKind, wide: bool) -> X86State {
     let mut state = X86State::zeroed();
     for i in 0..16 {
         state.gpr[i] = gen_value(rng);
@@ -539,6 +563,36 @@ pub fn gen_state(rng: &mut Rng, rsp: u64, lanes: u32, kind: LaneKind) -> X86Stat
             _ => {}
         },
         LaneKind::Float => relate_float_operands(rng, &mut state, lanes),
+    }
+
+    // The upper half of each vector register, for a 256-bit case. Generated and
+    // related exactly as the low half is: a VEX.256 instruction is two
+    // independent 128-bit lanes as far as everything in the roster is
+    // concerned, so the operand relations have to hold in the upper half too or
+    // the upper half tests nothing the lower one did not.
+    if wide {
+        for i in 0..16 {
+            state.ymm_hi[i] = match kind {
+                LaneKind::Int => gen_xmm(rng, lanes),
+                LaneKind::Float => gen_xmm_float(rng, lanes),
+            };
+        }
+        let mut upper = X86State {
+            xmm: state.ymm_hi,
+            ..X86State::zeroed()
+        };
+        match kind {
+            LaneKind::Int => match rng.below(8) {
+                0 => upper.xmm[1] = upper.xmm[0],
+                1 => upper.xmm[1] = !upper.xmm[0],
+                2 => upper.xmm[1] = map_lanes(upper.xmm[0], lanes, |x| x.wrapping_neg()),
+                3 | 4 => upper.xmm[1] = perturb_one_lane(rng, upper.xmm[0], lanes),
+                5 => upper.xmm[1] = upper.xmm[0].rotate_left(lanes),
+                _ => {}
+            },
+            LaneKind::Float => relate_float_operands(rng, &mut upper, lanes),
+        }
+        state.ymm_hi = upper.xmm;
     }
 
     state.gpr[RSP_INDEX] = rsp;
