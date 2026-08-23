@@ -761,6 +761,41 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
+    pub(crate) fn execute_pcmpgtq(&mut self, inst: &Instruction) -> Result<()> {
+        // PCMPGTQ (SSE4.2): compare packed qwords for signed greater-than. Each
+        // of the two 64-bit lanes becomes all-ones when dst > src (signed),
+        // all-zero otherwise.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PCMPGTQ source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let mut result = 0u128;
+        for i in 0..2 {
+            let dst_qword = (dst_value >> (i * 64)) as u64 as i64;
+            let src_qword = (src_value >> (i * 64)) as u64 as i64;
+            if dst_qword > src_qword {
+                result |= 0xFFFF_FFFF_FFFF_FFFFu128 << (i * 64);
+            }
+        }
+
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
     pub(crate) fn execute_pcmpeqq(&mut self, inst: &Instruction) -> Result<()> {
         // PCMPEQQ (SSE4.1): compare packed qwords for equality. Each of the two
         // 64-bit lanes becomes all-ones when equal, all-zero otherwise.

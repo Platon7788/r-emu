@@ -314,6 +314,7 @@ fn packed_sse41() {
         // PCMPEQQ writes an all-ones/all-zero mask per qword lane; PHMINPOSUW
         // reduces the 8 source words to a (min, index) pair in the low dword.
         Case::packed("pcmpeqq", 64, asm(|a| a.pcmpeqq(xmm0, xmm1))),
+        Case::packed("pcmpgtq", 64, asm(|a| a.pcmpgtq(xmm0, xmm1))),
         Case::packed("phminposuw", 16, asm(|a| a.phminposuw(xmm0, xmm1))),
         // MPSADBW: two fixed imm8s so both the src block and dst offset vary.
         Case::packed("mpsadbw_0", 16, asm(|a| a.mpsadbw(xmm0, xmm1, 0))),

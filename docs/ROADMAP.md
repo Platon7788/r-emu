@@ -123,8 +123,12 @@ with the oracle. Ordered by real-world hit probability (from the coverage audit)
   blends (`blend_test`), and DPPS/DPPD on finite inputs (`dpps_test` — their NaN result is
   implementation-defined and excluded from the bit-for-bit oracle). CPUID leaf-1 ECX bit 19
   now advertised. *(gate met: full workspace + `REMU64_REQUIRE_AVX=1` green.)*
-- `[ ]` **SSE4.2:** PCMPESTRI/PCMPISTRM/PCMPESTRM (only PCMPISTRI exists), CRC32. Advertise
-  the SSE4.2 CPUID bit only after these land.
+- `[x]` **SSE4.2 (complete):** PCMPESTRI, PCMPISTRM, PCMPESTRM (built on a shared core
+  refactored out of the existing PCMPISTRI), PCMPGTQ, and CRC32. String compares
+  host-verified via the `_mm_cmp*str*` intrinsics (`pcmpstr_test`); CRC32 via
+  `_mm_crc32_*` (`crc32_test`) and the differential oracle; PCMPGTQ in the packed roster.
+  CPUID leaf-1 ECX bit 20 now advertised (ECX = 0x1C982200). **Stage 1C (SSSE3 + SSE4.1 +
+  SSE4.2) is complete.**
 
 ### 1D — AVX2 256-bit integer + AVX scalar moves
 - `[ ]` VPADD/VPSUB/VPAND/VPOR/VPXOR/VPCMPEQ*/VPCMPGT*/VPMOVMSKB on **YMM**, VMOVD/VMOVQ

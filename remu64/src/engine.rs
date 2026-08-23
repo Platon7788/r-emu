@@ -827,6 +827,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Pmuldq => self.execute_pmuldq(inst),
             Mnemonic::Packusdw => self.execute_packusdw(inst),
             Mnemonic::Pcmpeqq => self.execute_pcmpeqq(inst),
+            Mnemonic::Pcmpgtq => self.execute_pcmpgtq(inst),
             Mnemonic::Phminposuw => self.execute_phminposuw(inst),
             Mnemonic::Mpsadbw => self.execute_mpsadbw(inst),
             Mnemonic::Dpps => self.execute_dpps(inst),
