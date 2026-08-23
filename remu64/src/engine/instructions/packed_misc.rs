@@ -1072,4 +1072,135 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             ))),
         }
     }
+
+    /// Shared core for PINSRB/PINSRD/PINSRQ (SSE4.1): insert a `lane_bits`-wide
+    /// value from a GPR or memory into XMM lane `imm8 & index_mask` of
+    /// operand 0, leaving every other lane untouched. `mem_size` is the memory
+    /// operand's width in bytes (1/4/8), matching `lane_bits`.
+    fn execute_pinsr(
+        &mut self,
+        inst: &Instruction,
+        name: &str,
+        lane_bits: u32,
+        index_mask: u8,
+        mem_size: usize,
+    ) -> Result<()> {
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let imm8 = inst.immediate8();
+        let lane = (imm8 & index_mask) as u32;
+        let lane_mask: u128 = if lane_bits >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << lane_bits) - 1
+        };
+
+        let value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_reg(src_reg)? as u128 & lane_mask
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_sized(addr, mem_size)? as u128 & lane_mask
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Invalid {name} source"
+                )));
+            }
+        };
+
+        let mut dst = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let shift = lane * lane_bits;
+        dst &= !(lane_mask << shift);
+        dst |= value << shift;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, dst)?;
+        Ok(())
+    }
+
+    /// Shared core for PEXTRB/PEXTRD/PEXTRQ/EXTRACTPS (SSE4.1): extract
+    /// `lane_bits`-wide XMM lane `imm8 & index_mask` of operand 1 into a GPR
+    /// or memory destination. A GPR destination narrower than 64 bits
+    /// zero-extends to the full register, matching the x86-64 rule for
+    /// 32-bit writes; `try_write_reg` already implements that for the 32-bit
+    /// register variants, so this needs no special-casing here.
+    fn execute_pextr(
+        &mut self,
+        inst: &Instruction,
+        name: &str,
+        lane_bits: u32,
+        index_mask: u8,
+        mem_size: usize,
+    ) -> Result<()> {
+        let src_reg = self.convert_register(inst.op_register(1))?;
+        let imm8 = inst.immediate8();
+        let lane = (imm8 & index_mask) as u32;
+        let lane_mask: u128 = if lane_bits >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << lane_bits) - 1
+        };
+
+        let src = self.engine.cpu.try_read_xmm(src_reg)?;
+        let shift = lane * lane_bits;
+        let value = ((src >> shift) & lane_mask) as u64;
+
+        match inst.op_kind(0) {
+            OpKind::Register => {
+                let dst_reg = self.convert_register(inst.op_register(0))?;
+                self.engine.cpu.try_write_reg(dst_reg, value)?;
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 0)?;
+                self.write_memory_sized(addr, value, mem_size)?;
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Invalid {name} destination"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn execute_pinsrb(&mut self, inst: &Instruction) -> Result<()> {
+        // PINSRB xmm1, r32/m8, imm8 (SSE4.1): insert the low byte of r32/m8
+        // into XMM byte lane imm8[3:0].
+        self.execute_pinsr(inst, "PINSRB", 8, 0x0F, 1)
+    }
+
+    pub(crate) fn execute_pinsrd(&mut self, inst: &Instruction) -> Result<()> {
+        // PINSRD xmm1, r32/m32, imm8 (SSE4.1): insert r32/m32 into XMM dword
+        // lane imm8[1:0].
+        self.execute_pinsr(inst, "PINSRD", 32, 0x03, 4)
+    }
+
+    pub(crate) fn execute_pinsrq(&mut self, inst: &Instruction) -> Result<()> {
+        // PINSRQ xmm1, r64/m64, imm8 (SSE4.1, REX.W): insert r64/m64 into XMM
+        // qword lane imm8[0].
+        self.execute_pinsr(inst, "PINSRQ", 64, 0x01, 8)
+    }
+
+    pub(crate) fn execute_pextrb(&mut self, inst: &Instruction) -> Result<()> {
+        // PEXTRB r32/m8, xmm1, imm8 (SSE4.1): XMM byte lane imm8[3:0],
+        // zero-extended to r32 for a register destination, or the raw byte
+        // for a memory destination.
+        self.execute_pextr(inst, "PEXTRB", 8, 0x0F, 1)
+    }
+
+    pub(crate) fn execute_pextrd(&mut self, inst: &Instruction) -> Result<()> {
+        // PEXTRD r32/m32, xmm1, imm8 (SSE4.1): XMM dword lane imm8[1:0].
+        self.execute_pextr(inst, "PEXTRD", 32, 0x03, 4)
+    }
+
+    pub(crate) fn execute_pextrq(&mut self, inst: &Instruction) -> Result<()> {
+        // PEXTRQ r64/m64, xmm1, imm8 (SSE4.1, REX.W): XMM qword lane imm8[0].
+        self.execute_pextr(inst, "PEXTRQ", 64, 0x01, 8)
+    }
+
+    pub(crate) fn execute_extractps(&mut self, inst: &Instruction) -> Result<()> {
+        // EXTRACTPS r32/m32, xmm1, imm8 (SSE4.1): the float-domain mnemonic
+        // for the same dword-lane extract as PEXTRD, imm8[1:0].
+        self.execute_pextr(inst, "EXTRACTPS", 32, 0x03, 4)
+    }
 }
