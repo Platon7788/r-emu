@@ -414,6 +414,49 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
+    pub(crate) fn execute_pshufb(&mut self, inst: &Instruction) -> Result<()> {
+        // PSHUFB: Packed Shuffle Bytes (SSSE3)
+        // For each destination byte i (0..15): let b = src[i] (the shuffle
+        // control); if b's high bit (0x80) is set, dst[i] = 0; otherwise
+        // dst[i] = dst[b & 0x0F], selecting from the destination's *original*
+        // bytes. The source operand supplies the control indices, not data.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PSHUFB source".to_string(),
+                ));
+            }
+        };
+
+        // Snapshot the original destination bytes: every result byte selects
+        // from these, so the destination must not be read partially updated.
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let mut result = 0u128;
+
+        for i in 0..16 {
+            let control = ((src_value >> (i * 8)) & 0xFF) as u8;
+            if control & 0x80 != 0 {
+                // High bit set: this destination byte is forced to zero.
+                continue;
+            }
+            let index = (control & 0x0F) as u32;
+            let selected = (dst_value >> (index * 8)) & 0xFF;
+            result |= selected << (i * 8);
+        }
+
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
     pub(crate) fn execute_pextrw(&mut self, inst: &Instruction) -> Result<()> {
         // PEXTRW: Extract Word
         // Extracts a 16-bit word from an XMM register based on an immediate index

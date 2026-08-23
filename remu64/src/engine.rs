@@ -769,6 +769,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Pshufd => self.execute_pshufd(inst),
             Mnemonic::Pshuflw => self.execute_pshuflw(inst),
             Mnemonic::Pshufhw => self.execute_pshufhw(inst),
+            Mnemonic::Pshufb => self.execute_pshufb(inst),
             Mnemonic::Pextrw => self.execute_pextrw(inst),
             Mnemonic::Pinsrw => self.execute_pinsrw(inst),
             Mnemonic::Pmovmskb => self.execute_pmovmskb(inst),

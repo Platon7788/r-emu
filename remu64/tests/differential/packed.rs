@@ -225,6 +225,30 @@ fn packed_lane_movement() {
 }
 
 // ---------------------------------------------------------------------------
+// SSSE3. The byte-granular family whose destination lane is a byte selected —
+// or zeroed — by a per-byte control in the source, so like the permutations
+// above nothing is computed and the only thing to get wrong is which source
+// byte each result byte came from. PSHUFB is the roster's first SSSE3 case;
+// later ones (PSHUFB's siblings PALIGNR, the PHADD/PHSUB horizontals, PSIGN,
+// PMADDUBSW, PMULHRSW, PABS) belong here too, declared exactly the same way.
+//
+// PSHUFB's control lives in the source (XMM1) and its data in the destination
+// (XMM0), so the generator's one-lane-difference relation on the operand pair
+// keeps a mis-swapped index visible. Its high-bit-zeroing path is reached on
+// every draw the generator makes, since roughly half of a random control's
+// bytes have their top bit set; the byte lanes stay mixed and the result stays
+// varied, so the default Free shape is what the case is held to.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_ssse3() {
+    let cases = vec![Case::packed("pshufb", 8, asm(|a| a.pshufb(xmm0, xmm1)))];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
 // Packed shifts. Two things to get wrong: the arithmetic ones replicate the
 // sign bit while the logical ones bring in zeros, and an out-of-range count
 // zeroes the lane (or, for PSRA*, fills it with the sign) rather than wrapping
