@@ -880,6 +880,123 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
+    /// F2XM1: ST(0) := 2^ST(0) − 1 (Intel SDM Vol. 2, F2XM1). Architecturally
+    /// defined for ST(0) ∈ [−1, 1]; the value is simply computed here.
+    ///
+    /// # Precision (shared by every transcendental below)
+    ///
+    /// remu64 holds the FPU stack as `f64`, not the architectural 80-bit
+    /// extended format, so a transcendental *cannot* be bit-for-bit identical
+    /// to a host x87 — the hardware computes in 80 bits and then rounds, and
+    /// there is no 80-bit intermediate here to round from. These handlers are
+    /// therefore correct `f64` approximations via Rust's `std` math, and are
+    /// deliberately **not** part of the bit-for-bit differential oracle. They
+    /// are validated by hand against the mathematically-correct `f64` value
+    /// plus the flag/stack effects — the same accommodation, and for the same
+    /// reason, that the `FPREM` C2 case and the `DPPS`/`DPPD` NaN case are
+    /// documented under.
+    pub(crate) fn execute_f2xm1(&mut self, _inst: &Instruction) -> Result<()> {
+        let st0 = self.engine.cpu.fpu.read_st(0);
+        self.engine.cpu.fpu.write_st(0, st0.exp2() - 1.0);
+        Ok(())
+    }
+
+    /// FYL2X: compute ST(1) * log2(ST(0)), then pop — so the result ends up in
+    /// the new ST(0). See `execute_f2xm1` for the f64-vs-80-bit precision note.
+    pub(crate) fn execute_fyl2x(&mut self, _inst: &Instruction) -> Result<()> {
+        let st0 = self.engine.cpu.fpu.read_st(0);
+        let st1 = self.engine.cpu.fpu.read_st(1);
+        // Write into ST(1) — the slot that becomes ST(0) once the pop discards
+        // the old top — then pop.
+        self.engine.cpu.fpu.write_st(1, st1 * st0.log2());
+        self.engine.cpu.fpu.pop();
+        Ok(())
+    }
+
+    /// FYL2XP1: compute ST(1) * log2(ST(0) + 1), then pop. `ln_1p` keeps the
+    /// accuracy near ST(0) = 0 that `(st0 + 1.0).log2()` would throw away, then
+    /// the divide by `ln 2` converts to base 2. See `execute_f2xm1`.
+    pub(crate) fn execute_fyl2xp1(&mut self, _inst: &Instruction) -> Result<()> {
+        let st0 = self.engine.cpu.fpu.read_st(0);
+        let st1 = self.engine.cpu.fpu.read_st(1);
+        self.engine
+            .cpu
+            .fpu
+            .write_st(1, st1 * st0.ln_1p() / std::f64::consts::LN_2);
+        self.engine.cpu.fpu.pop();
+        Ok(())
+    }
+
+    /// FPATAN: compute atan2(ST(1), ST(0)), then pop — result in the new ST(0).
+    /// See `execute_f2xm1` for the precision note.
+    pub(crate) fn execute_fpatan(&mut self, _inst: &Instruction) -> Result<()> {
+        let st0 = self.engine.cpu.fpu.read_st(0);
+        let st1 = self.engine.cpu.fpu.read_st(1);
+        self.engine.cpu.fpu.write_st(1, st1.atan2(st0));
+        self.engine.cpu.fpu.pop();
+        Ok(())
+    }
+
+    /// FSIN: ST(0) := sin(ST(0)) when the operand is in range, clearing C2;
+    /// otherwise the argument reduction cannot run, so ST(0) is left unchanged
+    /// and C2 is set to report "source out of range" (Intel SDM Vol. 2, FSIN).
+    /// The range is `|ST(0)| < 2^63`. See `execute_f2xm1` for the precision note.
+    pub(crate) fn execute_fsin(&mut self, _inst: &Instruction) -> Result<()> {
+        let st0 = self.engine.cpu.fpu.read_st(0);
+        if st0.abs() < 2f64.powi(63) {
+            self.engine.cpu.fpu.write_st(0, st0.sin());
+            self.engine.cpu.fpu.status_word &= !FPU_SW_C2;
+        } else {
+            self.engine.cpu.fpu.status_word |= FPU_SW_C2;
+        }
+        Ok(())
+    }
+
+    /// FCOS: ST(0) := cos(ST(0)), under the same `|ST(0)| < 2^63` range rule and
+    /// C2 handling as FSIN. See `execute_f2xm1` for the precision note.
+    pub(crate) fn execute_fcos(&mut self, _inst: &Instruction) -> Result<()> {
+        let st0 = self.engine.cpu.fpu.read_st(0);
+        if st0.abs() < 2f64.powi(63) {
+            self.engine.cpu.fpu.write_st(0, st0.cos());
+            self.engine.cpu.fpu.status_word &= !FPU_SW_C2;
+        } else {
+            self.engine.cpu.fpu.status_word |= FPU_SW_C2;
+        }
+        Ok(())
+    }
+
+    /// FSINCOS: when in range, ST(0) := sin(ST(0)) then push cos(original
+    /// ST(0)), leaving ST(0) = cos and ST(1) = sin, and clear C2; when out of
+    /// range leave the stack untouched and set C2. Range is `|ST(0)| < 2^63`.
+    /// See `execute_f2xm1` for the precision note.
+    pub(crate) fn execute_fsincos(&mut self, _inst: &Instruction) -> Result<()> {
+        let st0 = self.engine.cpu.fpu.read_st(0);
+        if st0.abs() < 2f64.powi(63) {
+            self.engine.cpu.fpu.write_st(0, st0.sin());
+            self.engine.cpu.fpu.push(st0.cos());
+            self.engine.cpu.fpu.status_word &= !FPU_SW_C2;
+        } else {
+            self.engine.cpu.fpu.status_word |= FPU_SW_C2;
+        }
+        Ok(())
+    }
+
+    /// FPTAN: when in range, ST(0) := tan(ST(0)) then push the constant 1.0,
+    /// leaving ST(0) = 1.0 and ST(1) = tan, and clear C2; when out of range
+    /// leave the stack untouched and set C2. Range is `|ST(0)| < 2^63`. See
+    /// `execute_f2xm1` for the precision note.
+    pub(crate) fn execute_fptan(&mut self, _inst: &Instruction) -> Result<()> {
+        let st0 = self.engine.cpu.fpu.read_st(0);
+        if st0.abs() < 2f64.powi(63) {
+            self.engine.cpu.fpu.write_st(0, st0.tan());
+            self.engine.cpu.fpu.push(1.0);
+            self.engine.cpu.fpu.status_word &= !FPU_SW_C2;
+        } else {
+            self.engine.cpu.fpu.status_word |= FPU_SW_C2;
+        }
+        Ok(())
+    }
+
     /// FXCH: swap ST(0) and ST(i) — values and tags both, which `write_st`
     /// gives for free since a tag is only ever a function of the value it
     /// describes.

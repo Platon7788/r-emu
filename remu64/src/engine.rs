@@ -239,6 +239,14 @@ fn updates_fpu_instruction_pointer(mnemonic: Mnemonic) -> bool {
             | Mnemonic::Fprem
             | Mnemonic::Fprem1
             | Mnemonic::Fscale
+            | Mnemonic::F2xm1
+            | Mnemonic::Fyl2x
+            | Mnemonic::Fyl2xp1
+            | Mnemonic::Fsin
+            | Mnemonic::Fcos
+            | Mnemonic::Fsincos
+            | Mnemonic::Fptan
+            | Mnemonic::Fpatan
             | Mnemonic::Fldpi
             | Mnemonic::Fldl2e
             | Mnemonic::Fldl2t
@@ -1120,6 +1128,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Frndint => self.execute_frndint(inst),
             Mnemonic::Fprem | Mnemonic::Fprem1 => self.execute_fprem(inst),
             Mnemonic::Fscale => self.execute_fscale(inst),
+            Mnemonic::F2xm1 => self.execute_f2xm1(inst),
+            Mnemonic::Fyl2x => self.execute_fyl2x(inst),
+            Mnemonic::Fyl2xp1 => self.execute_fyl2xp1(inst),
+            Mnemonic::Fsin => self.execute_fsin(inst),
+            Mnemonic::Fcos => self.execute_fcos(inst),
+            Mnemonic::Fsincos => self.execute_fsincos(inst),
+            Mnemonic::Fptan => self.execute_fptan(inst),
+            Mnemonic::Fpatan => self.execute_fpatan(inst),
             Mnemonic::Fldpi => self.execute_fld_const(std::f64::consts::PI),
             Mnemonic::Fldl2e => self.execute_fld_const(std::f64::consts::LOG2_E),
             Mnemonic::Fldl2t => self.execute_fld_const(std::f64::consts::LOG2_10),

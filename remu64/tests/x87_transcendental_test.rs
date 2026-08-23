@@ -1,0 +1,298 @@
+//! Hand tests for the x87 transcendental instructions: `F2XM1`, `FYL2X`,
+//! `FYL2XP1`, `FSIN`, `FCOS`, `FSINCOS`, `FPTAN` and `FPATAN`.
+//!
+//! # Why these are hand tests and not part of the differential oracle
+//!
+//! remu64 holds the FPU stack as `f64`, not the architectural 80-bit extended
+//! format (see `FpuState::st_regs` in `cpu.rs`). A host x87 computes a
+//! transcendental in 80 bits and then rounds, so its result cannot be
+//! reproduced bit-for-bit from an `f64` — there is no 80-bit intermediate here
+//! to round from. These handlers are therefore correct `f64` approximations
+//! computed through Rust's `std` math, and are deliberately excluded from the
+//! bit-for-bit differential suite. They are validated here against the
+//! mathematically-correct `f64` value (to a small relative tolerance) plus the
+//! stack-pointer and condition-code effects. This is the same accommodation the
+//! `FPREM` C2 case and the `DPPS`/`DPPD` NaN case document, and it is spelled
+//! out in the handler doc comments in `engine/instructions/x87.rs`.
+//!
+//! Reference semantics (Intel SDM Vol. 2, per instruction):
+//!
+//! * `F2XM1`: ST(0) := 2^ST(0) − 1. No stack motion.
+//! * `FYL2X`: ST(1) := ST(1) * log2(ST(0)), then pop — result in the new ST(0).
+//! * `FYL2XP1`: ST(1) := ST(1) * log2(ST(0) + 1), then pop.
+//! * `FPATAN`: ST(1) := atan2(ST(1), ST(0)), then pop.
+//! * `FSIN`/`FCOS`: replace ST(0) with sin/cos when `|ST(0)| < 2^63` (C2
+//!   cleared); otherwise leave ST(0) unchanged and set C2 ("source out of
+//!   range").
+//! * `FSINCOS`: ST(0) := sin(ST(0)) then push cos(original), so ST(0)=cos and
+//!   ST(1)=sin, C2 cleared; out of range leaves the stack alone and sets C2.
+//! * `FPTAN`: ST(0) := tan(ST(0)) then push 1.0, so ST(0)=1.0 and ST(1)=tan,
+//!   C2 cleared; out of range leaves the stack alone and sets C2.
+
+use iced_x86::code_asm::*;
+use remu64::{Engine, EngineMode, Permission, Register, memory::MemoryTrait as _};
+
+const CODE: u64 = 0x1000;
+const DATA: u64 = 0x6000;
+
+/// C2 in the x87 status word — the "source out of range" bit for the
+/// trigonometric reductions.
+const FPU_SW_C2: u16 = 1 << 10;
+
+/// The relative tolerance every value assertion uses. These are `f64`
+/// approximations, not the hardware's 80-bit-then-rounded results, so a small
+/// relative slack rather than bit-exact equality is the right gate.
+fn assert_close(got: f64, expect: f64, what: &str) {
+    let tol = 1e-12 * expect.abs().max(1.0);
+    assert!(
+        (got - expect).abs() <= tol,
+        "{what}: got {got}, expected {expect} (tol {tol})"
+    );
+}
+
+fn engine() -> Engine<remu64::OwnedMemory> {
+    let mut engine = Engine::new(EngineMode::Mode64);
+    engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    engine
+        .memory
+        .map(DATA, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    engine.reg_write(Register::RSP, 0x1_0000);
+    engine.reg_write(Register::RAX, DATA);
+    engine
+}
+
+fn assemble(f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<u8> {
+    let mut a = CodeAssembler::new(64).expect("assembler init");
+    f(&mut a).expect("assemble");
+    a.assemble(CODE).expect("encode")
+}
+
+fn run(engine: &mut Engine<remu64::OwnedMemory>, code: &[u8], count: usize) {
+    engine.memory.write(CODE, code).unwrap();
+    engine.emu_start(CODE, 0, 0, count).unwrap();
+}
+
+/// Plant one f64 operand at [DATA] and load it into ST(0) (RAX = DATA).
+fn load_one(engine: &mut Engine<remu64::OwnedMemory>, x: f64) -> Vec<u8> {
+    engine.memory.write(DATA, &x.to_le_bytes()).unwrap();
+    assemble(|a| a.fld(qword_ptr(rax)))
+}
+
+/// Plant two f64 operands: `y` at [DATA] (loaded first, so it lands in ST(1))
+/// and `x` at [DATA+8] (loaded second, into ST(0)).
+fn load_two(engine: &mut Engine<remu64::OwnedMemory>, y: f64, x: f64) -> Vec<u8> {
+    engine.memory.write(DATA, &y.to_le_bytes()).unwrap();
+    engine.memory.write(DATA + 8, &x.to_le_bytes()).unwrap();
+    assemble(|a| {
+        a.fld(qword_ptr(rax))?; // ST(0) = y, TOP -> 7
+        a.fld(qword_ptr(rax + 8i32)) // ST(0) = x, ST(1) = y, TOP -> 6
+    })
+}
+
+// --------------------------------------------------------------------- f2xm1
+
+#[test]
+fn f2xm1_computes_two_to_the_x_minus_one() {
+    for x in [0.5f64, -0.5, 0.0, 1.0, -1.0, 0.25] {
+        let mut e = engine();
+        let mut code = load_one(&mut e, x);
+        code.extend_from_slice(&assemble(|a| a.f2xm1()));
+        run(&mut e, &code, 2);
+
+        assert_eq!(e.cpu.fpu.top, 7, "f2xm1 does not move the stack");
+        assert_close(e.cpu.fpu.read_st(0), x.exp2() - 1.0, &format!("f2xm1({x})"));
+    }
+}
+
+// ---------------------------------------------------------------------- fyl2x
+
+#[test]
+fn fyl2x_computes_y_log2_x_and_pops() {
+    // y at [DATA] -> ST(1); x at [DATA+8] -> ST(0).
+    for (y, x) in [(3.0f64, 8.0f64), (1.0, 2.0), (2.5, 10.0), (-4.0, 0.5)] {
+        let mut e = engine();
+        let mut code = load_two(&mut e, y, x);
+        code.extend_from_slice(&assemble(|a| a.fyl2x()));
+        run(&mut e, &code, 3);
+
+        assert_eq!(e.cpu.fpu.top, 7, "fyl2x pops: two pushes then one pop -> 7");
+        assert_close(
+            e.cpu.fpu.read_st(0),
+            y * x.log2(),
+            &format!("{y}*log2({x})"),
+        );
+    }
+}
+
+// -------------------------------------------------------------------- fyl2xp1
+
+#[test]
+fn fyl2xp1_computes_y_log2_x_plus_one_and_pops() {
+    // Includes a value very near zero, where ln_1p earns its keep.
+    for (y, x) in [(3.0f64, 7.0f64), (2.0, 1e-9), (5.0, -0.5), (1.0, 0.0)] {
+        let mut e = engine();
+        let mut code = load_two(&mut e, y, x);
+        code.extend_from_slice(&assemble(|a| a.fyl2xp1()));
+        run(&mut e, &code, 3);
+
+        assert_eq!(e.cpu.fpu.top, 7, "fyl2xp1 pops");
+        let expect = y * x.ln_1p() / std::f64::consts::LN_2;
+        assert_close(e.cpu.fpu.read_st(0), expect, &format!("{y}*log2({x}+1)"));
+    }
+}
+
+// --------------------------------------------------------------------- fpatan
+
+#[test]
+fn fpatan_computes_atan2_and_pops() {
+    // y at [DATA] -> ST(1); x at [DATA+8] -> ST(0); result = atan2(y, x).
+    for (y, x) in [(1.0f64, 1.0f64), (1.0, 0.0), (-1.0, 2.0), (3.0, -4.0)] {
+        let mut e = engine();
+        let mut code = load_two(&mut e, y, x);
+        code.extend_from_slice(&assemble(|a| a.fpatan()));
+        run(&mut e, &code, 3);
+
+        assert_eq!(e.cpu.fpu.top, 7, "fpatan pops");
+        assert_close(e.cpu.fpu.read_st(0), y.atan2(x), &format!("atan2({y},{x})"));
+    }
+}
+
+// ----------------------------------------------------------------------- fsin
+
+#[test]
+fn fsin_computes_sine_and_clears_c2() {
+    for x in [0.0f64, 0.5, 1.0, -1.0, std::f64::consts::FRAC_PI_2, 3.0] {
+        let mut e = engine();
+        let mut code = load_one(&mut e, x);
+        code.extend_from_slice(&assemble(|a| a.fsin()));
+        run(&mut e, &code, 2);
+
+        assert_eq!(e.cpu.fpu.top, 7, "fsin does not move the stack");
+        assert_eq!(
+            e.cpu.fpu.status_word & FPU_SW_C2,
+            0,
+            "in-range fsin clears C2"
+        );
+        assert_close(e.cpu.fpu.read_st(0), x.sin(), &format!("sin({x})"));
+    }
+}
+
+#[test]
+fn fsin_out_of_range_sets_c2_and_leaves_the_operand() {
+    // 2^70 is outside the |ST(0)| < 2^63 window the argument reduction accepts.
+    let x = 2f64.powi(70);
+    let mut e = engine();
+    let mut code = load_one(&mut e, x);
+    code.extend_from_slice(&assemble(|a| a.fsin()));
+    run(&mut e, &code, 2);
+
+    assert_eq!(
+        e.cpu.fpu.status_word & FPU_SW_C2,
+        FPU_SW_C2,
+        "out-of-range fsin sets C2"
+    );
+    assert_eq!(
+        e.cpu.fpu.read_st(0),
+        x,
+        "out-of-range fsin leaves ST(0) unchanged"
+    );
+    assert_eq!(
+        e.cpu.fpu.top, 7,
+        "out-of-range fsin does not touch the stack"
+    );
+}
+
+// ----------------------------------------------------------------------- fcos
+
+#[test]
+fn fcos_computes_cosine_and_clears_c2() {
+    for x in [0.0f64, 0.5, 1.0, -1.0, std::f64::consts::PI, 2.0] {
+        let mut e = engine();
+        let mut code = load_one(&mut e, x);
+        code.extend_from_slice(&assemble(|a| a.fcos()));
+        run(&mut e, &code, 2);
+
+        assert_eq!(e.cpu.fpu.top, 7);
+        assert_eq!(
+            e.cpu.fpu.status_word & FPU_SW_C2,
+            0,
+            "in-range fcos clears C2"
+        );
+        assert_close(e.cpu.fpu.read_st(0), x.cos(), &format!("cos({x})"));
+    }
+}
+
+// -------------------------------------------------------------------- fsincos
+
+#[test]
+fn fsincos_pushes_cos_over_sin_and_clears_c2() {
+    for x in [0.3f64, 1.0, -0.7, std::f64::consts::FRAC_PI_4] {
+        let mut e = engine();
+        let mut code = load_one(&mut e, x);
+        code.extend_from_slice(&assemble(|a| a.fsincos()));
+        run(&mut e, &code, 2);
+
+        // fld -> TOP 7; fsincos pushes -> TOP 6. ST(0)=cos, ST(1)=sin.
+        assert_eq!(e.cpu.fpu.top, 6, "fsincos pushes the second result");
+        assert_eq!(
+            e.cpu.fpu.status_word & FPU_SW_C2,
+            0,
+            "in-range fsincos clears C2"
+        );
+        assert_close(e.cpu.fpu.read_st(0), x.cos(), &format!("fsincos cos({x})"));
+        assert_close(e.cpu.fpu.read_st(1), x.sin(), &format!("fsincos sin({x})"));
+    }
+}
+
+#[test]
+fn fsincos_out_of_range_sets_c2_and_leaves_the_stack() {
+    let x = 2f64.powi(70);
+    let mut e = engine();
+    let mut code = load_one(&mut e, x);
+    code.extend_from_slice(&assemble(|a| a.fsincos()));
+    run(&mut e, &code, 2);
+
+    assert_eq!(e.cpu.fpu.status_word & FPU_SW_C2, FPU_SW_C2);
+    assert_eq!(e.cpu.fpu.top, 7, "out-of-range fsincos does not push");
+    assert_eq!(e.cpu.fpu.read_st(0), x, "out-of-range fsincos leaves ST(0)");
+}
+
+// ----------------------------------------------------------------------- fptan
+
+#[test]
+fn fptan_pushes_one_over_tan_and_clears_c2() {
+    for x in [0.3f64, 1.0, -0.7, 0.9] {
+        let mut e = engine();
+        let mut code = load_one(&mut e, x);
+        code.extend_from_slice(&assemble(|a| a.fptan()));
+        run(&mut e, &code, 2);
+
+        // fld -> TOP 7; fptan pushes 1.0 -> TOP 6. ST(0)=1.0, ST(1)=tan.
+        assert_eq!(e.cpu.fpu.top, 6, "fptan pushes the constant 1.0");
+        assert_eq!(
+            e.cpu.fpu.status_word & FPU_SW_C2,
+            0,
+            "in-range fptan clears C2"
+        );
+        assert_eq!(
+            e.cpu.fpu.read_st(0),
+            1.0,
+            "fptan's pushed second result is 1.0"
+        );
+        assert_close(e.cpu.fpu.read_st(1), x.tan(), &format!("tan({x})"));
+    }
+}
+
+#[test]
+fn fptan_out_of_range_sets_c2_and_leaves_the_stack() {
+    let x = 2f64.powi(70);
+    let mut e = engine();
+    let mut code = load_one(&mut e, x);
+    code.extend_from_slice(&assemble(|a| a.fptan()));
+    run(&mut e, &code, 2);
+
+    assert_eq!(e.cpu.fpu.status_word & FPU_SW_C2, FPU_SW_C2);
+    assert_eq!(e.cpu.fpu.top, 7, "out-of-range fptan does not push");
+    assert_eq!(e.cpu.fpu.read_st(0), x, "out-of-range fptan leaves ST(0)");
+}
