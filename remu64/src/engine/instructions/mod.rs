@@ -1,4 +1,5 @@
 mod arithmetic;
+mod avx2_integer;
 mod avx_arithmetic;
 mod bit_manipulation;
 mod bitwise;

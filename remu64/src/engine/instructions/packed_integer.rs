@@ -7,7 +7,12 @@ use iced_x86::{Instruction, OpKind};
 
 /// Sign-extend the low `lane_bits` bits of `raw` to `i128`, so a lane pulled
 /// out of a `u128` can be fed to `i128::wrapping_abs`/`wrapping_neg`.
-fn sign_extend_lane(raw: u128, lane_bits: u32) -> i128 {
+///
+/// `pub(super)`: the VEX/AVX2 integer handlers in `avx2_integer.rs` reuse this
+/// (and `packed_abs`/`packed_sign`/`packed_minmax` below) so the 256-bit forms
+/// share the exact same per-lane math as the SSE forms here rather than
+/// re-deriving it.
+pub(super) fn sign_extend_lane(raw: u128, lane_bits: u32) -> i128 {
     let sign_bit = 1u128 << (lane_bits - 1);
     if raw & sign_bit != 0 {
         (raw as i128) - (1i128 << lane_bits)
@@ -21,7 +26,7 @@ fn sign_extend_lane(raw: u128, lane_bits: u32) -> i128 {
 /// this widens to `i128` before calling `wrapping_abs` and truncates back —
 /// the same wraparound the hardware performs at the lane's own width, since
 /// the magnitude only ever needs one extra bit.
-fn packed_abs(src: u128, lane_bits: u32) -> u128 {
+pub(super) fn packed_abs(src: u128, lane_bits: u32) -> u128 {
     let lane_mask = (1u128 << lane_bits) - 1;
     let mut result = 0u128;
     let mut shift = 0;
@@ -38,7 +43,7 @@ fn packed_abs(src: u128, lane_bits: u32) -> u128 {
 /// the matching `src` lane is negative, zero it if `src` is zero, or leave it
 /// unchanged if `src` is positive. Uses `wrapping_neg` so a signed-minimum
 /// `dst` lane negates back to itself, matching the hardware.
-fn packed_sign(dst: u128, src: u128, lane_bits: u32) -> u128 {
+pub(super) fn packed_sign(dst: u128, src: u128, lane_bits: u32) -> u128 {
     let lane_mask = (1u128 << lane_bits) - 1;
     let mut result = 0u128;
     let mut shift = 0;
@@ -109,7 +114,13 @@ fn packed_horizontal(dst: u128, src: u128, lane_bits: u32, is_add: bool, saturat
 /// `lane_bits`-wide lanes, either signed or unsigned per `signed`. Reuses
 /// `sign_extend_lane` for the signed lanes so the comparison (and the stored
 /// result) both happen in `i128`/`u128` before truncating back to the lane.
-fn packed_minmax(dst: u128, src: u128, lane_bits: u32, signed: bool, is_max: bool) -> u128 {
+pub(super) fn packed_minmax(
+    dst: u128,
+    src: u128,
+    lane_bits: u32,
+    signed: bool,
+    is_max: bool,
+) -> u128 {
     let lane_mask = (1u128 << lane_bits) - 1;
     let mut result = 0u128;
     let mut shift = 0;

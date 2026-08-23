@@ -29,13 +29,22 @@
 //! whole purpose is the boundary between the halves; and `VZEROUPPER`, whose
 //! whole purpose is to clear the half this file exists to compare.
 //!
+//! Also covered, at both 128 and 256 bits: the AVX/AVX2 packed-integer
+//! ARITHMETIC family — `VPADDB/W/D/Q`, `VPSUBB/W/D/Q`, the saturating add/sub
+//! forms, the multiply family (`VPMULLW/LD/HW/HUW/HRSW`, `VPMULUDQ`,
+//! `VPMULDQ`), `VPAVGB/W`, the min/max family, `VPABSB/W/D`, `VPSIGNB/W/D` and
+//! `VPSADBW` — in `wide_avx2_integer_*` below. `VPCMPEQB`/`VPCMPEQW`/
+//! `VPCMPGT*` and the rest of the packed-integer *compare* family are not: see
+//! the next paragraph.
+//!
 //! Not covered, and why:
 //!
-//! - **AVX2 integer at 256 bits** — `VPADDD`, `VPCMPEQB` and the rest of the
-//!   packed-integer family on YMM. remu64 dispatches `Vpxor`, `Vpcmpeqb`,
-//!   `Vpcmpeqw` and `Vpmovmskb`, but only the 128-bit paths; the roster stops
-//!   well short of a useful AVX2 integer set, so there is little here to
-//!   compare and the gap is in the emulator rather than in the tests.
+//! - **AVX2 packed-integer compares and lane movement** — `VPCMPEQB` and the
+//!   rest of that family beyond `VPCMPEQW`, plus shuffles/unpacks/shifts.
+//!   remu64 dispatches `Vpcmpeqb` as an AVX-512-style mask write (not the
+//!   VEX.256 form this file could compare) and `Vpcmpeqw`/`Vpmovmskb` only at
+//!   128 bits; the roster stops short of a useful set here, so there is
+//!   little to compare and the gap is in the emulator rather than the tests.
 //! - **AVX-512 and ZMM.** No `EVEX` support to compare against.
 //! - **The mixed-width transition penalty**, and the "dirty upper state" a
 //!   legacy SSE instruction leaves. That is microarchitecture, not
@@ -60,7 +69,7 @@ use iced_x86::code_asm::*;
 
 use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
 use crate::state::{LaneKind, Rng, gen_state};
-use crate::{Case, Harness, LaneShape, asm};
+use crate::{Case, Harness, LaneCross, LaneShape, asm};
 
 /// How many of this binary's tests have skipped for lack of AVX. Nothing
 /// downstream reads this at runtime — it exists so a skip is countable rather
@@ -169,6 +178,20 @@ fn wide_float(name: impl Into<String>, lanes: u32, insn: Vec<u8>) -> Case {
     Case::float(name, lanes, insn).wide()
 }
 
+/// A 128-bit packed-integer case over lanes of `lanes` bits — XMM0 dst,
+/// XMM1 src(s), same shape as `packed.rs`'s SSE cases but VEX-encoded, so it
+/// still needs the AVX gate `run()` provides even though it never touches the
+/// upper half.
+fn vex_int(name: impl Into<String>, lanes: u32, insn: Vec<u8>) -> Case {
+    Case::packed(name, lanes, insn)
+}
+
+/// The 256-bit counterpart: YMM0 dst, YMM1 src(s), upper half seeded and
+/// compared like every other case in this file.
+fn wide_int(name: impl Into<String>, lanes: u32, insn: Vec<u8>) -> Case {
+    Case::packed(name, lanes, insn).wide()
+}
+
 /// The eight predicates, as `floats.rs` enumerates them.
 const PREDICATES: [(&str, u32); 8] = [
     ("eq", 0),
@@ -252,6 +275,145 @@ fn wide_compare() {
         )
     }));
     run(cases);
+}
+
+// ---------------------------------------------------------------------------
+// AVX2 packed-integer ARITHMETIC, at both VEX.128 and VEX.256. Every one of
+// these instructions is architecturally two independent 128-bit lane blocks
+// at 256 bits — no cross-lane carry, borrow or rounding — so each mnemonic
+// below gets one `vex_int` case (XMM0/XMM1, exercising VEX.128's zero-upper
+// write) and one `wide_int` case (YMM0/YMM1, exercising the two-halves write
+// and comparing the upper half like every other case in this file).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wide_avx2_integer_add_sub() {
+    run(vec![
+        vex_int("vpaddb xmm", 8, asm(|a| a.vpaddb(xmm0, xmm0, xmm1))).crossing(LaneCross::Add),
+        wide_int("vpaddb ymm", 8, asm(|a| a.vpaddb(ymm0, ymm0, ymm1))).crossing(LaneCross::Add),
+        vex_int("vpaddw xmm", 16, asm(|a| a.vpaddw(xmm0, xmm0, xmm1))).crossing(LaneCross::Add),
+        wide_int("vpaddw ymm", 16, asm(|a| a.vpaddw(ymm0, ymm0, ymm1))).crossing(LaneCross::Add),
+        vex_int("vpaddd xmm", 32, asm(|a| a.vpaddd(xmm0, xmm0, xmm1))).crossing(LaneCross::Add),
+        wide_int("vpaddd ymm", 32, asm(|a| a.vpaddd(ymm0, ymm0, ymm1))).crossing(LaneCross::Add),
+        vex_int("vpaddq xmm", 64, asm(|a| a.vpaddq(xmm0, xmm0, xmm1))).crossing(LaneCross::Add),
+        wide_int("vpaddq ymm", 64, asm(|a| a.vpaddq(ymm0, ymm0, ymm1))).crossing(LaneCross::Add),
+        vex_int("vpsubb xmm", 8, asm(|a| a.vpsubb(xmm0, xmm0, xmm1))).crossing(LaneCross::Sub),
+        wide_int("vpsubb ymm", 8, asm(|a| a.vpsubb(ymm0, ymm0, ymm1))).crossing(LaneCross::Sub),
+        vex_int("vpsubw xmm", 16, asm(|a| a.vpsubw(xmm0, xmm0, xmm1))).crossing(LaneCross::Sub),
+        wide_int("vpsubw ymm", 16, asm(|a| a.vpsubw(ymm0, ymm0, ymm1))).crossing(LaneCross::Sub),
+        vex_int("vpsubd xmm", 32, asm(|a| a.vpsubd(xmm0, xmm0, xmm1))).crossing(LaneCross::Sub),
+        wide_int("vpsubd ymm", 32, asm(|a| a.vpsubd(ymm0, ymm0, ymm1))).crossing(LaneCross::Sub),
+        vex_int("vpsubq xmm", 64, asm(|a| a.vpsubq(xmm0, xmm0, xmm1))).crossing(LaneCross::Sub),
+        wide_int("vpsubq ymm", 64, asm(|a| a.vpsubq(ymm0, ymm0, ymm1))).crossing(LaneCross::Sub),
+    ]);
+}
+
+#[test]
+fn wide_avx2_integer_saturating() {
+    run(vec![
+        vex_int("vpaddsb xmm", 8, asm(|a| a.vpaddsb(xmm0, xmm0, xmm1))),
+        wide_int("vpaddsb ymm", 8, asm(|a| a.vpaddsb(ymm0, ymm0, ymm1))),
+        vex_int("vpaddsw xmm", 16, asm(|a| a.vpaddsw(xmm0, xmm0, xmm1))),
+        wide_int("vpaddsw ymm", 16, asm(|a| a.vpaddsw(ymm0, ymm0, ymm1))),
+        vex_int("vpaddusb xmm", 8, asm(|a| a.vpaddusb(xmm0, xmm0, xmm1))),
+        wide_int("vpaddusb ymm", 8, asm(|a| a.vpaddusb(ymm0, ymm0, ymm1))),
+        vex_int("vpaddusw xmm", 16, asm(|a| a.vpaddusw(xmm0, xmm0, xmm1))),
+        wide_int("vpaddusw ymm", 16, asm(|a| a.vpaddusw(ymm0, ymm0, ymm1))),
+        vex_int("vpsubsb xmm", 8, asm(|a| a.vpsubsb(xmm0, xmm0, xmm1))),
+        wide_int("vpsubsb ymm", 8, asm(|a| a.vpsubsb(ymm0, ymm0, ymm1))),
+        vex_int("vpsubsw xmm", 16, asm(|a| a.vpsubsw(xmm0, xmm0, xmm1))),
+        wide_int("vpsubsw ymm", 16, asm(|a| a.vpsubsw(ymm0, ymm0, ymm1))),
+        vex_int("vpsubusb xmm", 8, asm(|a| a.vpsubusb(xmm0, xmm0, xmm1))),
+        wide_int("vpsubusb ymm", 8, asm(|a| a.vpsubusb(ymm0, ymm0, ymm1))),
+        vex_int("vpsubusw xmm", 16, asm(|a| a.vpsubusw(xmm0, xmm0, xmm1))),
+        wide_int("vpsubusw ymm", 16, asm(|a| a.vpsubusw(ymm0, ymm0, ymm1))),
+    ]);
+}
+
+#[test]
+fn wide_avx2_integer_multiply() {
+    run(vec![
+        vex_int("vpmullw xmm", 16, asm(|a| a.vpmullw(xmm0, xmm0, xmm1))),
+        wide_int("vpmullw ymm", 16, asm(|a| a.vpmullw(ymm0, ymm0, ymm1))),
+        vex_int("vpmulld xmm", 32, asm(|a| a.vpmulld(xmm0, xmm0, xmm1))),
+        wide_int("vpmulld ymm", 32, asm(|a| a.vpmulld(ymm0, ymm0, ymm1))),
+        vex_int("vpmulhw xmm", 16, asm(|a| a.vpmulhw(xmm0, xmm0, xmm1))),
+        wide_int("vpmulhw ymm", 16, asm(|a| a.vpmulhw(ymm0, ymm0, ymm1))),
+        vex_int("vpmulhuw xmm", 16, asm(|a| a.vpmulhuw(xmm0, xmm0, xmm1))),
+        wide_int("vpmulhuw ymm", 16, asm(|a| a.vpmulhuw(ymm0, ymm0, ymm1))),
+        vex_int("vpmulhrsw xmm", 16, asm(|a| a.vpmulhrsw(xmm0, xmm0, xmm1))),
+        wide_int("vpmulhrsw ymm", 16, asm(|a| a.vpmulhrsw(ymm0, ymm0, ymm1))),
+        vex_int("vpmuludq xmm", 64, asm(|a| a.vpmuludq(xmm0, xmm0, xmm1))),
+        wide_int("vpmuludq ymm", 64, asm(|a| a.vpmuludq(ymm0, ymm0, ymm1))),
+        vex_int("vpmuldq xmm", 64, asm(|a| a.vpmuldq(xmm0, xmm0, xmm1))),
+        wide_int("vpmuldq ymm", 64, asm(|a| a.vpmuldq(ymm0, ymm0, ymm1))),
+    ]);
+}
+
+#[test]
+fn wide_avx2_integer_avg() {
+    run(vec![
+        vex_int("vpavgb xmm", 8, asm(|a| a.vpavgb(xmm0, xmm0, xmm1))),
+        wide_int("vpavgb ymm", 8, asm(|a| a.vpavgb(ymm0, ymm0, ymm1))),
+        vex_int("vpavgw xmm", 16, asm(|a| a.vpavgw(xmm0, xmm0, xmm1))),
+        wide_int("vpavgw ymm", 16, asm(|a| a.vpavgw(ymm0, ymm0, ymm1))),
+    ]);
+}
+
+#[test]
+fn wide_avx2_integer_min_max() {
+    run(vec![
+        vex_int("vpminsb xmm", 8, asm(|a| a.vpminsb(xmm0, xmm0, xmm1))),
+        wide_int("vpminsb ymm", 8, asm(|a| a.vpminsb(ymm0, ymm0, ymm1))),
+        vex_int("vpminsw xmm", 16, asm(|a| a.vpminsw(xmm0, xmm0, xmm1))),
+        wide_int("vpminsw ymm", 16, asm(|a| a.vpminsw(ymm0, ymm0, ymm1))),
+        vex_int("vpminsd xmm", 32, asm(|a| a.vpminsd(xmm0, xmm0, xmm1))),
+        wide_int("vpminsd ymm", 32, asm(|a| a.vpminsd(ymm0, ymm0, ymm1))),
+        vex_int("vpminub xmm", 8, asm(|a| a.vpminub(xmm0, xmm0, xmm1))),
+        wide_int("vpminub ymm", 8, asm(|a| a.vpminub(ymm0, ymm0, ymm1))),
+        vex_int("vpminuw xmm", 16, asm(|a| a.vpminuw(xmm0, xmm0, xmm1))),
+        wide_int("vpminuw ymm", 16, asm(|a| a.vpminuw(ymm0, ymm0, ymm1))),
+        vex_int("vpminud xmm", 32, asm(|a| a.vpminud(xmm0, xmm0, xmm1))),
+        wide_int("vpminud ymm", 32, asm(|a| a.vpminud(ymm0, ymm0, ymm1))),
+        vex_int("vpmaxsb xmm", 8, asm(|a| a.vpmaxsb(xmm0, xmm0, xmm1))),
+        wide_int("vpmaxsb ymm", 8, asm(|a| a.vpmaxsb(ymm0, ymm0, ymm1))),
+        vex_int("vpmaxsw xmm", 16, asm(|a| a.vpmaxsw(xmm0, xmm0, xmm1))),
+        wide_int("vpmaxsw ymm", 16, asm(|a| a.vpmaxsw(ymm0, ymm0, ymm1))),
+        vex_int("vpmaxsd xmm", 32, asm(|a| a.vpmaxsd(xmm0, xmm0, xmm1))),
+        wide_int("vpmaxsd ymm", 32, asm(|a| a.vpmaxsd(ymm0, ymm0, ymm1))),
+        vex_int("vpmaxub xmm", 8, asm(|a| a.vpmaxub(xmm0, xmm0, xmm1))),
+        wide_int("vpmaxub ymm", 8, asm(|a| a.vpmaxub(ymm0, ymm0, ymm1))),
+        vex_int("vpmaxuw xmm", 16, asm(|a| a.vpmaxuw(xmm0, xmm0, xmm1))),
+        wide_int("vpmaxuw ymm", 16, asm(|a| a.vpmaxuw(ymm0, ymm0, ymm1))),
+        vex_int("vpmaxud xmm", 32, asm(|a| a.vpmaxud(xmm0, xmm0, xmm1))),
+        wide_int("vpmaxud ymm", 32, asm(|a| a.vpmaxud(ymm0, ymm0, ymm1))),
+    ]);
+}
+
+#[test]
+fn wide_avx2_integer_abs_sign() {
+    run(vec![
+        vex_int("vpabsb xmm", 8, asm(|a| a.vpabsb(xmm0, xmm1))),
+        wide_int("vpabsb ymm", 8, asm(|a| a.vpabsb(ymm0, ymm1))),
+        vex_int("vpabsw xmm", 16, asm(|a| a.vpabsw(xmm0, xmm1))),
+        wide_int("vpabsw ymm", 16, asm(|a| a.vpabsw(ymm0, ymm1))),
+        vex_int("vpabsd xmm", 32, asm(|a| a.vpabsd(xmm0, xmm1))),
+        wide_int("vpabsd ymm", 32, asm(|a| a.vpabsd(ymm0, ymm1))),
+        vex_int("vpsignb xmm", 8, asm(|a| a.vpsignb(xmm0, xmm0, xmm1))),
+        wide_int("vpsignb ymm", 8, asm(|a| a.vpsignb(ymm0, ymm0, ymm1))),
+        vex_int("vpsignw xmm", 16, asm(|a| a.vpsignw(xmm0, xmm0, xmm1))),
+        wide_int("vpsignw ymm", 16, asm(|a| a.vpsignw(ymm0, ymm0, ymm1))),
+        vex_int("vpsignd xmm", 32, asm(|a| a.vpsignd(xmm0, xmm0, xmm1))),
+        wide_int("vpsignd ymm", 32, asm(|a| a.vpsignd(ymm0, ymm0, ymm1))),
+    ]);
+}
+
+#[test]
+fn wide_avx2_integer_sad() {
+    run(vec![
+        vex_int("vpsadbw xmm", 64, asm(|a| a.vpsadbw(xmm0, xmm0, xmm1))),
+        wide_int("vpsadbw ymm", 64, asm(|a| a.vpsadbw(ymm0, ymm0, ymm1))),
+    ]);
 }
 
 // ---------------------------------------------------------------------------
