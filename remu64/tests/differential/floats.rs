@@ -436,6 +436,14 @@ fn packed_sse41_round() {
     h.finish();
 }
 
+// DPPS/DPPD are deliberately NOT in the differential oracle. Their result on a
+// NaN operand is implementation-defined — real Intel silicon does not broadcast
+// the add tree's Temp4 through its NaN network the way the SDM pseudocode says,
+// so no portable implementation matches a given host bit-for-bit on NaN payloads
+// (the same reason the suite excludes x87 transcendentals and MXCSR rounding).
+// The clean SDM implementation is exercised on finite inputs by
+// tests/dpps_test.rs instead, where the dot product is exact and unambiguous.
+
 /// PTEST is an *integer* instruction, but its only result is the flags, so it
 /// belongs with the flag-writing float compares rather than the packed-integer
 /// cases (which read a result out of XMM0 that PTEST never writes). The float

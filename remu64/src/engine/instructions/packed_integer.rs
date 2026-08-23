@@ -761,6 +761,126 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
+    pub(crate) fn execute_pcmpeqq(&mut self, inst: &Instruction) -> Result<()> {
+        // PCMPEQQ (SSE4.1): compare packed qwords for equality. Each of the two
+        // 64-bit lanes becomes all-ones when equal, all-zero otherwise.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PCMPEQQ source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let mut result = 0u128;
+        for i in 0..2 {
+            let dst_qword = (dst_value >> (i * 64)) as u64;
+            let src_qword = (src_value >> (i * 64)) as u64;
+            if dst_qword == src_qword {
+                result |= 0xFFFF_FFFF_FFFF_FFFFu128 << (i * 64);
+            }
+        }
+
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_phminposuw(&mut self, inst: &Instruction) -> Result<()> {
+        // PHMINPOSUW (SSE4.1): find the minimum UNSIGNED word among the 8 words
+        // of the SOURCE (operand 1). result.word[0] = min value,
+        // result.word[1] = its index, result.word[2..8] = 0. On ties the lowest
+        // index wins, so only a strictly-smaller word replaces the running min.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PHMINPOSUW source".to_string(),
+                ));
+            }
+        };
+
+        let mut min_val = ((src_value) & 0xFFFF) as u16;
+        let mut min_idx = 0u16;
+        for i in 1..8u32 {
+            let word = ((src_value >> (i * 16)) & 0xFFFF) as u16;
+            if word < min_val {
+                min_val = word;
+                min_idx = i as u16;
+            }
+        }
+
+        let result = (min_val as u128) | ((min_idx as u128) << 16);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_mpsadbw(&mut self, inst: &Instruction) -> Result<()> {
+        // MPSADBW (SSE4.1): eight sums of absolute differences of unsigned
+        // bytes. imm8 selects a 4-byte block from the source and a 4-byte
+        // starting offset in the destination:
+        //   src_off = ((imm8 >> 2) & 1) * 4
+        //   dst_off = (imm8 & 3) * 4
+        // For output word j (0..8):
+        //   result.word[j] = sum over k in 0..4 of
+        //       |dst.bytes[dst_off + j + k] - src.bytes[src_off + k]|
+        // computed as signed differences of two unsigned bytes; the sum fits a
+        // u16.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid MPSADBW source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let imm8 = inst.immediate8();
+
+        let src_off = (((imm8 >> 2) & 1) * 4) as u32;
+        let dst_off = ((imm8 & 3) * 4) as u32;
+
+        let dst_byte = |i: u32| ((dst_value >> (i * 8)) & 0xFF) as i32;
+        let src_byte = |i: u32| ((src_value >> (i * 8)) & 0xFF) as i32;
+
+        let mut result = 0u128;
+        for j in 0..8u32 {
+            let mut sum = 0i32;
+            for k in 0..4u32 {
+                sum += (dst_byte(dst_off + j + k) - src_byte(src_off + k)).abs();
+            }
+            result |= (sum as u16 as u128) << (j * 16);
+        }
+
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
     pub(crate) fn execute_pcmpgtb(&mut self, inst: &Instruction) -> Result<()> {
         // PCMPGTB: Compare packed signed bytes for greater than
         let dst_reg = self.convert_register(inst.op_register(0))?;

@@ -634,4 +634,90 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
+
+    pub(crate) fn execute_dpps(&mut self, inst: &Instruction) -> Result<()> {
+        // DPPS (SSE4.1): dot product of packed single-precision floats. The SDM
+        // fixes both the set of products that enter the sum (imm8[7:4]) and the
+        // exact add tree, so the arithmetic is done in native f32 in precisely
+        // that order rather than as a fold. (On a NaN operand the result is
+        // implementation-defined — real silicon diverges from its own pseudocode
+        // — so DPPS is validated on finite inputs by tests/dpps_test.rs rather
+        // than by the bit-for-bit differential oracle.)
+        //   T[i]  = (imm8 bit 4+i) ? dst[i] * src[i] : +0.0   for i in 0..4
+        //   T4    = (T[0] + T[1]) + (T[2] + T[3])             (this pairing)
+        //   res[i]= (imm8 bit i) ? T4 : +0.0                  for i in 0..4
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => return Err(EmulatorError::UnsupportedOperandType),
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let imm8 = inst.immediate8();
+
+        let mut t = [0.0f32; 4];
+        for i in 0..4 {
+            if imm8 & (1 << (4 + i)) != 0 {
+                let d = f32::from_bits((dst_value >> (i * 32)) as u32);
+                let s = f32::from_bits((src_value >> (i * 32)) as u32);
+                t[i] = d * s;
+            }
+        }
+        let t4 = (t[0] + t[1]) + (t[2] + t[3]);
+
+        let mut result = 0u128;
+        for i in 0..4 {
+            let lane = if imm8 & (1 << i) != 0 { t4 } else { 0.0f32 };
+            result |= (lane.to_bits() as u128) << (i * 32);
+        }
+
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_dppd(&mut self, inst: &Instruction) -> Result<()> {
+        // DPPD (SSE4.1): dot product of packed double-precision floats.
+        //   T[i]  = (imm8 bit 4+i) ? dst[i] * src[i] : +0.0   for i in 0..2
+        //   T4    = T[0] + T[1]
+        //   res[i]= (imm8 bit i) ? T4 : +0.0                  for i in 0..2
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => return Err(EmulatorError::UnsupportedOperandType),
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let imm8 = inst.immediate8();
+
+        let mut t = [0.0f64; 2];
+        for i in 0..2 {
+            if imm8 & (1 << (4 + i)) != 0 {
+                let d = f64::from_bits((dst_value >> (i * 64)) as u64);
+                let s = f64::from_bits((src_value >> (i * 64)) as u64);
+                t[i] = d * s;
+            }
+        }
+        let t4 = t[0] + t[1];
+
+        let mut result = 0u128;
+        for i in 0..2 {
+            let lane = if imm8 & (1 << i) != 0 { t4 } else { 0.0f64 };
+            result |= (lane.to_bits() as u128) << (i * 64);
+        }
+
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
 }

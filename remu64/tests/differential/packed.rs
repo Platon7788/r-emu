@@ -311,6 +311,13 @@ fn packed_sse41() {
         Case::packed("blendvps", 32, asm(|a| a.blendvps(xmm0, xmm1))),
         Case::packed("blendvpd", 64, asm(|a| a.blendvpd(xmm0, xmm1))),
         Case::packed("pblendvb", 8, asm(|a| a.pblendvb(xmm0, xmm1))),
+        // PCMPEQQ writes an all-ones/all-zero mask per qword lane; PHMINPOSUW
+        // reduces the 8 source words to a (min, index) pair in the low dword.
+        Case::packed("pcmpeqq", 64, asm(|a| a.pcmpeqq(xmm0, xmm1))),
+        Case::packed("phminposuw", 16, asm(|a| a.phminposuw(xmm0, xmm1))),
+        // MPSADBW: two fixed imm8s so both the src block and dst offset vary.
+        Case::packed("mpsadbw_0", 16, asm(|a| a.mpsadbw(xmm0, xmm1, 0))),
+        Case::packed("mpsadbw_5", 16, asm(|a| a.mpsadbw(xmm0, xmm1, 5))),
     ];
     let mut h = Harness::new();
     h.run_all(cases);
