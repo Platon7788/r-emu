@@ -1127,6 +1127,131 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
+    pub(crate) fn execute_pmaddubsw(&mut self, inst: &Instruction) -> Result<()> {
+        // PMADDUBSW: Multiply and add packed unsigned/signed bytes (SSSE3).
+        // Eight output word lanes. For output word j (0..8) the two DESTINATION
+        // bytes are treated as UNSIGNED u8, the two SOURCE bytes as SIGNED i8:
+        //   out[j] = saturate_i16( dst[2j]*src[2j] + dst[2j+1]*src[2j+1] )
+        // Note the asymmetry — dst unsigned, src signed — and the signed
+        // saturation of the 16-bit sum to [-32768, 32767].
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PMADDUBSW source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let mut result = 0u128;
+        for j in 0..8 {
+            let lo = 2 * j;
+            let hi = 2 * j + 1;
+            // Destination bytes are UNSIGNED, source bytes are SIGNED.
+            let dst_lo = ((dst_value >> (lo * 8)) & 0xFF) as u8 as i32;
+            let dst_hi = ((dst_value >> (hi * 8)) & 0xFF) as u8 as i32;
+            let src_lo = ((src_value >> (lo * 8)) & 0xFF) as u8 as i8 as i32;
+            let src_hi = ((src_value >> (hi * 8)) & 0xFF) as u8 as i8 as i32;
+            let sum = dst_lo * src_lo + dst_hi * src_hi;
+            let saturated = sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            result |= (saturated as u16 as u128) << (j * 16);
+        }
+
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_pmulhrsw(&mut self, inst: &Instruction) -> Result<()> {
+        // PMULHRSW: Packed Multiply High with Round and Scale (SSSE3).
+        // Eight output word lanes, all operands signed i16. For lane i:
+        //   temp = (dst as i32) * (src as i32)
+        //   out  = (((temp >> 14) + 1) >> 1) as i16   (arithmetic shifts)
+        // Keep the high bits of the product, round, then scale.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PMULHRSW source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let mut result = 0u128;
+        for i in 0..8 {
+            let dst_word = ((dst_value >> (i * 16)) & 0xFFFF) as u16 as i16 as i32;
+            let src_word = ((src_value >> (i * 16)) & 0xFFFF) as u16 as i16 as i32;
+            let temp = dst_word * src_word;
+            let rounded = (((temp >> 14) + 1) >> 1) as i16;
+            result |= (rounded as u16 as u128) << (i * 16);
+        }
+
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_palignr(&mut self, inst: &Instruction) -> Result<()> {
+        // PALIGNR: Packed Align Right (SSSE3). Concatenate dst:src into a
+        // 32-byte value with DST as the HIGH 16 bytes and SRC as the LOW 16
+        // bytes, shift the whole thing right by imm8 bytes, and take the low 16
+        // bytes as the result. Bytes shifted in from above the concatenation
+        // are zero, so imm8 >= 32 yields 0, and 16 <= imm8 < 32 shifts dst down
+        // with zero fill. Computed byte-by-byte to sidestep u128 shift-by-128+.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PALIGNR source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let imm8 = inst.immediate8() as usize;
+
+        // bytes[0..16] = src (low half), bytes[16..32] = dst (high half).
+        let mut bytes = [0u8; 32];
+        for k in 0..16 {
+            bytes[k] = ((src_value >> (k * 8)) & 0xFF) as u8;
+            bytes[k + 16] = ((dst_value >> (k * 8)) & 0xFF) as u8;
+        }
+
+        let mut result = 0u128;
+        for k in 0..16 {
+            let idx = k + imm8;
+            if idx < 32 {
+                result |= (bytes[idx] as u128) << (k * 8);
+            }
+        }
+
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
     pub(crate) fn execute_vpcmpeqw(&mut self, inst: &Instruction) -> Result<()> {
         // VPCMPEQW - Compare packed words for equality (AVX)
         // VEX.256: VPCMPEQW ymm1, ymm2, ymm3/m256

@@ -256,6 +256,21 @@ fn packed_ssse3() {
         Case::packed("phsubw", 16, asm(|a| a.phsubw(xmm0, xmm1))),
         Case::packed("phsubd", 32, asm(|a| a.phsubd(xmm0, xmm1))),
         Case::packed("phsubsw", 16, asm(|a| a.phsubsw(xmm0, xmm1))),
+        // PMADDUBSW multiplies unsigned dst bytes by signed src bytes, sums
+        // adjacent pairs into a signed-saturated word — the dst/src signedness
+        // asymmetry is exactly what an edge-value draw exercises.
+        Case::packed("pmaddubsw", 16, asm(|a| a.pmaddubsw(xmm0, xmm1))),
+        // PMULHRSW keeps the rounded high bits of a signed word product.
+        Case::packed("pmulhrsw", 16, asm(|a| a.pmulhrsw(xmm0, xmm1))),
+        // PALIGNR concatenates dst:src and shifts right by imm8 bytes. Cover
+        // the in-range shift (3, 8), the boundary where only dst survives (16),
+        // the partial-dst range (20), and the past-the-end all-zero case (255).
+        Case::packed("palignr3", 8, asm(|a| a.palignr(xmm0, xmm1, 3))),
+        Case::packed("palignr8", 8, asm(|a| a.palignr(xmm0, xmm1, 8))),
+        Case::packed("palignr16", 8, asm(|a| a.palignr(xmm0, xmm1, 16))),
+        Case::packed("palignr20", 8, asm(|a| a.palignr(xmm0, xmm1, 20))),
+        Case::packed("palignr255", 8, asm(|a| a.palignr(xmm0, xmm1, 255)))
+            .shaped(LaneShape::Pinned),
     ];
     let mut h = Harness::new();
     h.run_all(cases);
