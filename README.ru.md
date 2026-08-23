@@ -203,7 +203,7 @@ flowchart LR
 ## Дорожная карта
 
 Куда движется remu64 — по этапам, correctness-first, с **test-gate на каждой задаче** —
-отслеживается в [ROADMAP.md](ROADMAP.md).
+отслеживается в [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Благодарности
 

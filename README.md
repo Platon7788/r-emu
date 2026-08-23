@@ -202,7 +202,7 @@ ops, packed-integer SSE2, scalar/packed floating point, x87, and 256-bit AVX. Se
 ## Roadmap
 
 Where remu64 is headed — staged, correctness-first, with a **test gate on every task** —
-is tracked in [ROADMAP.md](ROADMAP.md).
+is tracked in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Credits
 
