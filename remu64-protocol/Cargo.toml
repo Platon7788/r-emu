@@ -2,8 +2,9 @@
 name = "remu64-protocol"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Binary protocol for remote memory access in remu64"
 license.workspace = true
 
 [dependencies]
-byteorder = "1.4"
+byteorder = "1.5"

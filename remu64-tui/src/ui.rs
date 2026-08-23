@@ -331,7 +331,8 @@ fn draw_instructions<M: MemoryTrait + Clone, S: Symbolizer, H: Clone>(
         .highlight_symbol("");
 
     // Adjust list state to reflect the local index within the visible range
-    let mut local_list_state = state.instruction_list_state.clone();
+    // ratatui 0.30 made ListState `Copy`, so this is a copy, not a clone.
+    let mut local_list_state = state.instruction_list_state;
     if current_index >= start_index && current_index < end_index {
         local_list_state.select(Some(current_index - start_index));
     } else {

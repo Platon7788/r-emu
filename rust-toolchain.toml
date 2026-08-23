@@ -1,0 +1,6 @@
+[toolchain]
+# Pinned so every contributor and CI run builds remu64 on the same compiler.
+# Bump this and the `rust-version` field in the workspace Cargo.toml together.
+channel = "1.98.0"
+components = ["rustfmt", "clippy"]
+profile = "default"

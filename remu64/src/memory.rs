@@ -495,7 +495,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     /// and returning to the original base memory state
     pub fn reset_to_base(&mut self) {
         self.overlay.clear();
-        self.page_filter.clear();
+        self.page_filter.fill(false);
     }
 
     fn bloom_hash(&self, page_addr: u64) -> usize {
