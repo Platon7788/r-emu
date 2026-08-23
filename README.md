@@ -199,6 +199,11 @@ branches for all 16 condition codes, near control flow (CALL/RET/indirect), REP 
 ops, packed-integer SSE2, scalar/packed floating point, x87, and 256-bit AVX. See
 [`remu64/tests/differential`](remu64/tests/differential).
 
+## Roadmap
+
+Where remu64 is headed — staged, correctness-first, with a **test gate on every task** —
+is tracked in [ROADMAP.md](ROADMAP.md).
+
 ## Credits
 
 - Original author: [@trumank](https://github.com/trumank) — [`trumank/remu64`](https://github.com/trumank/remu64).

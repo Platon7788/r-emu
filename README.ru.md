@@ -200,6 +200,11 @@ flowchart LR
 операции REP, packed-integer SSE2, скалярную/упакованную плавающую точку, x87 и 256-битный AVX.
 См. [`remu64/tests/differential`](remu64/tests/differential).
 
+## Дорожная карта
+
+Куда движется remu64 — по этапам, correctness-first, с **test-gate на каждой задаче** —
+отслеживается в [ROADMAP.md](ROADMAP.md).
+
 ## Благодарности
 
 - Оригинальный автор: [@trumank](https://github.com/trumank) — [`trumank/remu64`](https://github.com/trumank/remu64).

@@ -1,0 +1,216 @@
+# remu64 Roadmap
+
+A staged plan to take remu64 from a correct-but-partial functional interpreter to a
+high-quality, capable, and fast x86-64 emulator. Derived from a grounded 5-axis code
+audit (ISA coverage, performance, API-vs-Unicorn, robustness/CI, rdex/TUI), 2026-08.
+
+## How to read this
+
+Every task lists a **Test Gate** — the concrete, automated check that proves the task is
+done. remu64's core discipline is *correctness proven against real silicon*: the
+differential oracle (`remu64/tests/differential/`) runs the same instruction on remu64
+and on the host CPU and compares state. **A new or changed instruction is not "done"
+until the oracle covers it** (or, where the oracle structurally cannot — 80-bit x87,
+faulting instructions — a hand-written test citing the Intel SDM stands in, and that
+limitation is noted).
+
+### Definition of Done (applies to every task)
+
+- `cargo build --workspace --all-targets` clean.
+- `cargo test --workspace` green, **and** `REMU64_REQUIRE_AVX=1 cargo test` green on an
+  AVX host (so oracle coverage cannot silently skip).
+- `cargo fmt --all --check` clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` clean.
+- New semantics carry differential-oracle coverage (preferred) or an SDM-cited test.
+
+### Status legend
+
+`[ ]` todo · `[~]` in progress · `[x]` done · `(gate: …)` the test that closes it.
+
+---
+
+## Stage 0 — Foundation & hygiene
+
+*Goal: make quality mechanically enforced before adding features. Cheap, high-leverage.*
+
+- `[x]` **0.1 Format the whole tree** — one-time `cargo fmt`.
+  *(gate: `cargo fmt --all --check` clean.)*
+- `[ ]` **0.2 Clear the 8 pre-existing clippy warnings** (loop-index → iterators, complex
+  type → alias, `chunks_exact` const, `Default for Harness`, dead `string` field in the
+  `fname` example).
+  *(gate: `cargo clippy --workspace --all-targets -- -D warnings` clean.)*
+- `[ ]` **0.3 Add `.gitattributes`** (`*.rs text eol=lf`) to stop CRLF churn on Windows.
+  *(gate: `git add` no longer warns; `git diff` stable across platforms.)*
+- `[ ]` **0.4 Fix `CowMemory::copy_page` byte-by-byte probe** (`memory.rs`): replace the
+  up-to-4096 single-byte `base.read` calls with one region-extent query + one bulk read.
+  *(gate: existing `memory_region_split_test` + a new test that a CoW page-in over a
+  partially-readable page copies the correct readable extent; behavior identical, fewer
+  lookups.)*
+- `[ ]` **0.5 Remove the redundant per-step permission lookup** (`engine.rs`: EXEC checked
+  at decode-entry and again inside the decode loop for the same address).
+  *(gate: `fetch_hook_test` + full suite green; one fewer region lookup per step.)*
+- `[ ]` **0.6 Route the one guest-derived register read through the fallible lane**
+  (`sse_logical.rs`: VPXORQ opmask `read_reg` → `try_read_reg`).
+  *(gate: `vpxorq_test` green + a new test that a bad opmask class returns `Err`, not a
+  panic.)*
+- `[ ]` **0.7 Document timeout wall-clock nondeterminism** on `emu_start`; steer
+  reproducible runs to the instruction-`count` limit.
+  *(gate: doc-only; `cargo doc` clean.)*
+- `[ ]` **0.8 CI — GitHub Actions** (`.github/workflows/ci.yml`):
+  - `fmt --check`, `clippy -D warnings`, `cargo test --workspace` on ubuntu + windows.
+  - a **windows-x86_64** job running the differential oracle with `REMU64_REQUIRE_AVX=1`.
+  - (optional nightly) `REMU64_DIFF_ITERS=200000` deep-fuzz job.
+  *(gate: CI green on the first push; a deliberately introduced divergence makes it red.)*
+
+**Stage 0 exit criterion:** CI is green and enforces fmt + clippy + the AVX oracle on
+every push.
+
+---
+
+## Stage 1 — ISA correctness *(chosen focus)*
+
+*Goal: close the instruction gaps that make real modern x86-64 code fault, and prove each
+with the oracle. Ordered by real-world hit probability (from the coverage audit).*
+
+### 1A — MXCSR state + SSE/AVX rounding fidelity
+- `[ ]` Add `mxcsr` to `CpuState`; implement **LDMXCSR** (currently absent — emitted
+  unconditionally by the MSVC CRT FP init, a top crash risk); make **STMXCSR** read the
+  real value (today it stores a constant `0x1F80`); honor the rounding-control field in
+  scalar/packed SSE/SSE2 conversions and rounding ops.
+  **Test Gate:** extend `differential/floats.rs` to run the FP conversions/`ROUND` family
+  under all four MXCSR rounding modes vs host; add an `LDMXCSR`/`STMXCSR` round-trip test.
+
+### 1B — x87 completeness
+- `[ ]` Implement **FNINIT, FSQRT, FABS, FCHS, FXCH, FRNDINT, FPREM/FPREM1**, the extra
+  constants (FLDPI/FLDL2E/…), and the transcendentals **F2XM1, FYL2X, FYL2XP1, FSIN,
+  FCOS, FSINCOS, FPTAN, FPATAN, FSCALE**; make **FXSAVE/FXRSTOR/XSAVE/XRSTOR** save &
+  restore x87 + MXCSR faithfully (today they drop x87 and MXCSR).
+  **Test Gate:** extend `differential/x87.rs` for the algebraic ops (exact match). For
+  transcendentals, add tests asserting agreement with the host x87 within a documented ULP
+  bound (the oracle's FPU stack is `f64`, so 80-bit-exact cases get SDM-cited hand tests —
+  note the limitation inline).
+
+### 1C — SSSE3 + SSE4.1/4.2 integer & misc
+- `[ ]` **SSSE3:** PSHUFB, PALIGNR, PHADD/PHSUB(SW), PMADDUBSW, PABS/PSIGN. **SSE4.1/4.2:**
+  PMULLD, PMULDQ, PTEST, ROUNDPS/PD/SS/SD, INSERTPS, BLENDV(B/PS/PD), PINSR/PEXTR B/D/Q,
+  PCMPESTRI/PCMPISTRM/PCMPESTRM (only PCMPISTRI exists). Advertise SSSE3/SSE4 bits in CPUID
+  **only after** the ops are implemented and verified.
+  **Test Gate:** add these mnemonics to the `differential/packed.rs` roster; add a CPUID
+  feature-bit test asserting the advertised bits match what is dispatched.
+
+### 1D — AVX2 256-bit integer + AVX scalar moves
+- `[ ]` VPADD/VPSUB/VPAND/VPOR/VPXOR/VPCMPEQ*/VPCMPGT*/VPMOVMSKB on **YMM**, VMOVD/VMOVQ
+  scalar, VPBROADCAST*, VPERM*/VPERMQ, VEXTRACTI128/VINSERTI128, VPSHUFB ymm. Advertise
+  AVX2 in CPUID after verification. *(Audit named 256-bit integer the single biggest
+  unverified area.)*
+  **Test Gate:** extend `differential/avx.rs` to a 256-bit integer roster (host must have
+  AVX2; gate with the existing `host_has_avx` pattern, add an AVX2 check).
+
+### 1E — Oracle expansion for AVX-512 masking
+- `[ ]` Lift the K-register + embedded-broadcast axis out of the bespoke `vpxorq_test` into
+  a reusable masked-op harness; validate the existing masked VPXORQ path and any new EVEX
+  ops (VMOVDQU64 masked, VPADDD masked, VPTERNLOGD).
+  **Test Gate:** masked cases run under `REMU64_REQUIRE_AVX512F=1` on a capable host and
+  match hardware for both merge- and zero-masking.
+
+### 1F — Coverage-guided fuzzing
+- `[ ]` Add a `cargo-fuzz` target that mutates the encoded-instruction bytes + seed and
+  reuses the oracle's compare, to surface decode-path divergences the hand-authored roster
+  doesn't enumerate.
+  **Test Gate:** the fuzz target builds and runs a bounded iteration count in the nightly
+  CI job without a divergence.
+
+**Stage 1 exit criterion:** a representative modern MSVC-compiled function (SSE/AVX
+memcpy/strlen + CRT FP init) runs to completion without hitting the `UnsupportedInstruction`
+catch-all, and every newly implemented instruction is oracle-covered.
+
+---
+
+## Stage 2 — Real-code execution capability
+
+*Goal: run a real function out of a minidump end-to-end. Unlocks the flagship use case.*
+
+- `[ ]` **`emu_stop()`** + let interrupt/syscall/invalid/port/mem hooks steer control flow
+  (Stop/Skip/redirect), not just `on_code`. *(gate: hook-control tests — a mem hook stops
+  cleanly; a syscall hook redirects RIP; unit tests per hook type.)*
+- `[ ]` **Syscall + minimal Windows API layer in rdex** (heap, GetProcAddress/LoadLibrary,
+  NtProtectVirtualMemory, TLS, GetLastError). *(gate: an end-to-end test that executes a
+  dumped function which performs one kernel transition and returns the correct value.)*
+- `[ ]` **Fix the Win64 calling convention** — XMM0-3 float/double args, correct >4-arg
+  stack layout (8-byte stride, retaddr at `[RSP]`, shadow above), entry alignment
+  `RSP % 16 == 8`. *(gate: rewrite the `vm_context`/`fastcall` tests to assert the correct
+  ABI; add float-arg and 6-arg call tests validated against a known function.)*
+- `[ ]` **Load real thread CONTEXT** (RIP/RSP/RFLAGS/GPR/XMM) from the minidump; on-demand
+  zero-page mapping on fault; reconstruct & honor page protections (stop forcing RWX).
+  *(gate: a test that resumes a dumped thread from its captured registers and reaches a
+  known instruction; a protection-fault test.)*
+- `[ ]` **Port-I/O hook**, **protection-fault hook + map-and-continue**, and
+  **access-typed/sized error variants** (read vs write vs fetch). *(gate: unit tests per
+  new hook/error path.)*
+
+**Stage 2 exit criterion:** the `string_encryption_fun` example generalizes — an arbitrary
+dumped function with a non-trivial signature can be called and returns correctly.
+
+---
+
+## Stage 3 — Performance
+
+*Goal: make the hot path fast without sacrificing the interpreter's clarity.*
+
+- `[ ]` **Decode cache keyed by RIP** — cache the decoded `iced_x86::Instruction` (+ length,
+  + pre-resolved local operands) so a hot loop pays iced decode once per address, not per
+  iteration; invalidate on code writes / `reset_to_base`. Removes the per-step `vec![]`
+  alloc and redundant lookups. *(gate: a criterion bench showing throughput up on a
+  loop-heavy block; full suite still green incl. a self-modifying-code invalidation test.)*
+- `[ ]` `convert_register` → lookup table indexed by `iced_reg as usize`. *(gate: bench +
+  green suite.)*
+- `[ ]` **(long-term)** basic-block translation / threaded code — removes per-instruction
+  dispatch misprediction. Large refactor; revisit after the decode cache lands.
+
+**Stage 3 exit criterion:** ≥2–3× interpreter throughput on a loop-heavy benchmark, no
+correctness regression.
+
+---
+
+## Stage 4 — TUI as a real debugger
+
+- `[ ]` Interactive **breakpoints** (address / conditional / data-watchpoints) wired into
+  the hook path; finish the stubbed skip toggle. *(gate: TUI integration test / manual
+  script hitting a breakpoint.)*
+- `[ ]` **Editable state** (registers + memory patch), a **general hex/memory panel with
+  search** (bytes/address/symbol, go-to-function, follow call targets), **XMM/YMM/FPU
+  views**. *(gate: unit tests on the edit/search backends.)*
+- `[ ]` Fix the `Duration::ZERO` busy-poll loop (spins the CPU); enable mouse events.
+  *(gate: idle CPU near zero; manual check.)*
+
+**Stage 4 exit criterion:** the TUI supports breakpoint-driven inspection and state
+editing, not just linear trace scrubbing.
+
+---
+
+## Stage 5 — Polish
+
+- `[ ]` Crate-level `//!` overviews on all four crates + `#![warn(missing_docs)]` on
+  `remu64`. *(gate: `cargo doc` clean, no missing-docs warnings on the public API.)*
+- `[ ]` `rustfmt.toml` / `clippy.toml` to lock style once CI enforces it.
+- `[ ]` `criterion` benches under `remu64/benches/`; reconsider `[profile.release] debug`
+  for the bench profile. *(gate: `cargo bench` runs.)*
+
+---
+
+## CI gate matrix (target end state)
+
+| Check | Stage introduced | Command |
+|-------|------------------|---------|
+| Format | 0 | `cargo fmt --all --check` |
+| Lint | 0 | `cargo clippy --workspace --all-targets -- -D warnings` |
+| Unit/integration | 0 | `cargo test --workspace` |
+| Hardware oracle | 0 | `REMU64_REQUIRE_AVX=1 cargo test -p remu64` (windows-x86_64 runner) |
+| AVX-512 oracle | 1E | `REMU64_REQUIRE_AVX512F=1 …` (capable runner, optional) |
+| Deep fuzz | 1F | nightly `REMU64_DIFF_ITERS=200000` + `cargo fuzz run` |
+| Benchmarks | 3 | `cargo bench` (informational) |
+
+---
+
+*This roadmap is a living document — tick tasks as their Test Gate goes green, and let the
+oracle, not intuition, decide when an instruction is correct.*
