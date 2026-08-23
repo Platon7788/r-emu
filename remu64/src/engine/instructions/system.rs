@@ -64,14 +64,15 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             0x07 if sub_function == 0 => {
                 // EAX: Maximum sub-leaves
                 // EBX, ECX, EDX: Extended feature flags
-                // EBX keeps TSC_ADJUST, BMI1, SMEP, BMI2, ERMS, "deprecates
-                // FPU CS/DS", SMAP, CLFLUSHOPT and Processor Trace, and
-                // drops AVX2 (packed-integer roster is 128-bit only, see
-                // tests/differential/main.rs), FSGSBASE, HLE/RTM, INVPCID,
-                // MPX, RDSEED and ADX: none of those are dispatched.
+                // EBX keeps TSC_ADJUST, BMI1, AVX2, SMEP, BMI2, ERMS,
+                // "deprecates FPU CS/DS", SMAP, CLFLUSHOPT and Processor Trace.
+                // AVX2 (bit 5) is now backed — the full VEX.256 integer roster
+                // is implemented (see engine/instructions/avx2_integer.rs).
+                // Still dropped, as none are dispatched: FSGSBASE, HLE/RTM,
+                // INVPCID, MPX, RDSEED and ADX.
                 (
                     0,          // Max sub-leaves
-                    0x0290238A, // Extended features EBX
+                    0x029023AA, // Extended features EBX
                     0x00000000, // Extended features ECX
                     0x00000000, // Extended features EDX
                 )

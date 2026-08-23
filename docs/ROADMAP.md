@@ -130,7 +130,15 @@ with the oracle. Ordered by real-world hit probability (from the coverage audit)
   CPUID leaf-1 ECX bit 20 now advertised (ECX = 0x1C982200). **Stage 1C (SSSE3 + SSE4.1 +
   SSE4.2) is complete.**
 
-### 1D — AVX2 256-bit integer + AVX scalar moves
+### 1D — AVX2 256-bit integer + AVX scalar moves  ✅ COMPLETE
+- `[x]` The full VEX.128 + VEX.256 integer roster in `avx2_integer.rs`: arithmetic
+  (add/sub/saturating/multiply/avg/min-max/abs/sign/sadbw), logical/compare/shift
+  (incl. variable VPSLLV/SRLV/SRAV), per-128-lane shuffle/unpack/pack/align/blend, cross-lane
+  permute/broadcast/insert-extract/VPBLENDVB, and masked load/store + VSIB gather. Plus a fix
+  to VPCMPEQB's VEX form (it wrote a mask instead of a vector). Every one is host-verified via
+  the 256-bit differential oracle (`.wide()`) or host intrinsics (gather/maskmov). CPUID
+  leaf-7 EBX bit 5 (AVX2) now advertised. Known limitation (documented): gather is functional,
+  not SDM fault-restartable.
 - `[ ]` VPADD/VPSUB/VPAND/VPOR/VPXOR/VPCMPEQ*/VPCMPGT*/VPMOVMSKB on **YMM**, VMOVD/VMOVQ
   scalar, VPBROADCAST*, VPERM*/VPERMQ, VEXTRACTI128/VINSERTI128, VPSHUFB ymm. Advertise
   AVX2 in CPUID after verification. *(Audit named 256-bit integer the single biggest
