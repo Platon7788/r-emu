@@ -814,6 +814,23 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Vpalignr => self.execute_vpalignr(inst),
             Mnemonic::Vpblendw => self.execute_vpblendw(inst),
             Mnemonic::Vpblendd => self.execute_vpblendd(inst),
+            // AVX2 CROSS-LANE permute/broadcast/insert-extract/variable-blend —
+            // these move data across the 128-bit lane boundary, so they are
+            // handled on the full 256-bit value rather than per 128-bit half
+            // (see engine/instructions/avx2_integer.rs).
+            Mnemonic::Vpermd | Mnemonic::Vpermps => self.execute_vpermd(inst),
+            Mnemonic::Vpermq | Mnemonic::Vpermpd => self.execute_vpermq(inst),
+            Mnemonic::Vperm2i128 => self.execute_vperm2i128(inst),
+            Mnemonic::Vinserti128 => self.execute_vinserti128(inst),
+            Mnemonic::Vextracti128 => self.execute_vextracti128(inst),
+            Mnemonic::Vpbroadcastb => self.execute_vpbroadcastb(inst),
+            Mnemonic::Vpbroadcastw => self.execute_vpbroadcastw(inst),
+            Mnemonic::Vpbroadcastd => self.execute_vpbroadcastd(inst),
+            Mnemonic::Vpbroadcastq => self.execute_vpbroadcastq(inst),
+            Mnemonic::Vbroadcastss => self.execute_vbroadcastss(inst),
+            Mnemonic::Vbroadcastsd => self.execute_vbroadcastsd(inst),
+            Mnemonic::Vbroadcasti128 => self.execute_vbroadcasti128(inst),
+            Mnemonic::Vpblendvb => self.execute_vpblendvb(inst),
             Mnemonic::Vcmpps => self.execute_vcmpps(inst),
             Mnemonic::Vcmppd => self.execute_vcmppd(inst),
             Mnemonic::Vshufps => self.execute_vshufps(inst),

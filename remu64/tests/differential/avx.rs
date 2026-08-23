@@ -75,7 +75,7 @@ use iced_x86::code_asm::*;
 
 use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
 use crate::state::{LaneKind, Rng, gen_state};
-use crate::{Case, Harness, LaneCross, LaneShape, asm};
+use crate::{Case, Harness, LaneCross, LaneShape, X87_SRC_A, asm};
 
 /// How many of this binary's tests have skipped for lack of AVX. Nothing
 /// downstream reads this at runtime — it exists so a skip is countable rather
@@ -803,6 +803,176 @@ fn wide_avx2_align_blend() {
             "vpblendd ymm 0x5a",
             32,
             asm(|a| a.vpblendd(ymm0, ymm0, ymm1, 0x5Au32)),
+        ),
+    ]);
+}
+
+// ---------------------------------------------------------------------------
+// AVX2 CROSS-LANE permute/broadcast/insert-extract/variable-blend. Unlike
+// every family above, these genuinely move data across the 128-bit lane
+// boundary, so remu64 handles them on the full 256-bit value rather than per
+// 128-bit half. The permutes are therefore the cases where getting the two
+// halves the wrong way round, or masking an index to the wrong lane, actually
+// shows — an index that reaches across the boundary is the whole point.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wide_avx2_cross_lane_permute() {
+    run(vec![
+        // Indices in src1 (ymm1), data in src2 (ymm2); each result dword can
+        // come from any of the eight source dwords. 256-bit only.
+        wide_int("vpermd ymm", 32, asm(|a| a.vpermd(ymm0, ymm1, ymm2))),
+        // VPERMPS is the bit-identical dword permute spelled for floats.
+        wide_int("vpermps ymm", 32, asm(|a| a.vpermps(ymm0, ymm1, ymm2))),
+        // imm8 0x1B reverses the four source qwords across the whole register.
+        wide_int(
+            "vpermq ymm 0x1b",
+            64,
+            asm(|a| a.vpermq(ymm0, ymm1, 0x1Bu32)),
+        ),
+        wide_int(
+            "vpermpd ymm 0x1b",
+            64,
+            asm(|a| a.vpermpd(ymm0, ymm1, 0x1Bu32)),
+        ),
+        // VPERM2I128 assembles each output 128-bit lane from any of the four
+        // input lanes. 0x20: lane0 <- src1.lo, lane1 <- src2.lo. 0x31: lane0 <-
+        // src1.hi, lane1 <- src2.hi — between them all four sources and both
+        // imm8 nibbles are exercised.
+        wide_int(
+            "vperm2i128 ymm 0x20",
+            64,
+            asm(|a| a.vperm2i128(ymm0, ymm1, ymm2, 0x20u32)),
+        ),
+        wide_int(
+            "vperm2i128 ymm 0x31",
+            64,
+            asm(|a| a.vperm2i128(ymm0, ymm1, ymm2, 0x31u32)),
+        ),
+        // 0x28: lane0's selector has bit 3 set, so that whole lane is zeroed
+        // (architecturally pinned to 0, whatever the inputs); lane1 <- src2.lo,
+        // which the wide upper-half comparison still checks bit-exact.
+        wide_int(
+            "vperm2i128 ymm 0x28 zero-lane",
+            64,
+            asm(|a| a.vperm2i128(ymm0, ymm1, ymm2, 0x28u32)),
+        )
+        .shaped(LaneShape::Pinned),
+    ]);
+}
+
+// ---------------------------------------------------------------------------
+// Insert/extract a 128-bit lane — the integer twins of VINSERTF128, and the
+// only way to move a whole lane between XMM and YMM width. Each is tried with
+// both selector values, since an implementation that ignored the immediate
+// would pass one and fail the other. VEXTRACTI128 must be wide: its source is
+// the upper half of a YMM, which only the wide stub loads.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wide_avx2_insert_extract_128() {
+    run(vec![
+        // Replace the upper (imm 1) / lower (imm 0) 128-bit lane of ymm0 with
+        // the whole of xmm2, leaving the other lane alone.
+        wide_int(
+            "vinserti128 ymm, xmm, 1",
+            64,
+            asm(|a| a.vinserti128(ymm0, ymm0, xmm2, 1u32)),
+        ),
+        wide_int(
+            "vinserti128 ymm, xmm, 0",
+            64,
+            asm(|a| a.vinserti128(ymm0, ymm0, xmm2, 0u32)),
+        ),
+        // Extract the high (imm 1) / low (imm 0) 128-bit lane of ymm1 into
+        // xmm0, VEX-zeroing the upper half of ymm0 — which the wide compare
+        // verifies.
+        wide_int(
+            "vextracti128 xmm, ymm, 1",
+            64,
+            asm(|a| a.vextracti128(xmm0, ymm1, 1u32)),
+        ),
+        wide_int(
+            "vextracti128 xmm, ymm, 0",
+            64,
+            asm(|a| a.vextracti128(xmm0, ymm1, 0u32)),
+        ),
+    ]);
+}
+
+// ---------------------------------------------------------------------------
+// Broadcasts: replicate one source element across every element of the
+// destination. Every result lane is architecturally identical, so each case is
+// LaneShape::Uniform — Free would (correctly) reject "one lane broadcast" as
+// untested, which is exactly what a broadcast does. VBROADCASTI128 is the
+// exception: it replicates a 128-bit chunk, whose sub-lanes still differ, and
+// its only encoding is a memory source, so it is fed from the scratch page.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wide_avx2_broadcast() {
+    run(vec![
+        vex_int("vpbroadcastb xmm", 8, asm(|a| a.vpbroadcastb(xmm0, xmm1)))
+            .shaped(LaneShape::Uniform),
+        wide_int("vpbroadcastb ymm", 8, asm(|a| a.vpbroadcastb(ymm0, xmm1)))
+            .shaped(LaneShape::Uniform),
+        vex_int("vpbroadcastw xmm", 16, asm(|a| a.vpbroadcastw(xmm0, xmm1)))
+            .shaped(LaneShape::Uniform),
+        wide_int("vpbroadcastw ymm", 16, asm(|a| a.vpbroadcastw(ymm0, xmm1)))
+            .shaped(LaneShape::Uniform),
+        vex_int("vpbroadcastd xmm", 32, asm(|a| a.vpbroadcastd(xmm0, xmm1)))
+            .shaped(LaneShape::Uniform),
+        wide_int("vpbroadcastd ymm", 32, asm(|a| a.vpbroadcastd(ymm0, xmm1)))
+            .shaped(LaneShape::Uniform),
+        vex_int("vpbroadcastq xmm", 64, asm(|a| a.vpbroadcastq(xmm0, xmm1)))
+            .shaped(LaneShape::Uniform),
+        wide_int("vpbroadcastq ymm", 64, asm(|a| a.vpbroadcastq(ymm0, xmm1)))
+            .shaped(LaneShape::Uniform),
+        vex_int("vbroadcastss xmm", 32, asm(|a| a.vbroadcastss(xmm0, xmm1)))
+            .shaped(LaneShape::Uniform),
+        wide_int("vbroadcastss ymm", 32, asm(|a| a.vbroadcastss(ymm0, xmm1)))
+            .shaped(LaneShape::Uniform),
+        // VBROADCASTSD is 256-bit only.
+        wide_int("vbroadcastsd ymm", 64, asm(|a| a.vbroadcastsd(ymm0, xmm1)))
+            .shaped(LaneShape::Uniform),
+    ]);
+}
+
+/// VBROADCASTI128 (66 0F 38 5A; ymm, m128): the 128-bit memory operand fills
+/// both lanes. Memory-only, 256-bit only — so it reads from the scratch page
+/// (where `memory_operands` plants the generated XMM0 at `X87_SRC_A`) rather
+/// than from a register. Its 64-bit sub-lanes still differ, so it is Free, not
+/// Uniform, unlike the element broadcasts above.
+#[test]
+fn wide_avx2_broadcast_i128() {
+    run(vec![Case {
+        memory_operands: true,
+        ..wide_int(
+            "vbroadcasti128 ymm, m128",
+            64,
+            asm(|a| a.vbroadcasti128(ymm0, xmmword_ptr(rsp + X87_SRC_A))),
+        )
+    }]);
+}
+
+// ---------------------------------------------------------------------------
+// VPBLENDVB: per-byte variable blend whose mask is an EXPLICIT 4th operand
+// (ymm3/xmm3 via the VEX is4 field), NOT the implicit XMM0 of SSE PBLENDVB.
+// Each mask byte's high bit picks src2 over src1. 128-bit and 256-bit.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wide_avx2_variable_blend() {
+    run(vec![
+        vex_int(
+            "vpblendvb xmm",
+            8,
+            asm(|a| a.vpblendvb(xmm0, xmm1, xmm2, xmm3)),
+        ),
+        wide_int(
+            "vpblendvb ymm",
+            8,
+            asm(|a| a.vpblendvb(ymm0, ymm1, ymm2, ymm3)),
         ),
     ]);
 }

@@ -689,6 +689,108 @@ fn blend_dwords(a: u128, b: u128, mask4: u8) -> u128 {
     result
 }
 
+// ===========================================================================
+// CROSS-LANE helpers. Unlike everything above, these genuinely move data
+// across the 128-bit lane boundary, so they operate on the full 256-bit value
+// (`[u128; 2]`, low half then high half) rather than on one 128-bit half at a
+// time. None of them fit `execute_vex_binop`/`_unop`'s per-half closure shape.
+// ===========================================================================
+
+/// Read dword `i` (0..8) of a 256-bit value laid out as `[low128, high128]`:
+/// dwords 0..4 live in the low half, 4..8 in the high half.
+fn get_dword(v: &[u128; 2], i: usize) -> u32 {
+    ((v[i / 4] >> ((i % 4) * 32)) & 0xFFFF_FFFF) as u32
+}
+
+/// Read qword `i` (0..4) of a 256-bit value laid out as `[low128, high128]`.
+fn get_qword(v: &[u128; 2], i: usize) -> u64 {
+    ((v[i / 2] >> ((i % 2) * 64)) & 0xFFFF_FFFF_FFFF_FFFF) as u64
+}
+
+/// VPERMD / VPERMPS: `for i in 0..8 { dst.dword[i] = data.dword[idx.dword[i] &
+/// 7] }`. The `& 7` lets any of the eight source dwords land in any result
+/// dword, so this crosses the 128-bit lane boundary — the whole point of the
+/// full-256-bit `[u128; 2]` shape. VPERMPS is bit-for-bit identical (its
+/// "floats" are just these same dwords), so both share this.
+fn permute_dwords(idx: &[u128; 2], data: &[u128; 2]) -> [u128; 2] {
+    let mut out = [0u128; 2];
+    for i in 0..8 {
+        let sel = (get_dword(idx, i) & 7) as usize;
+        out[i / 4] |= (get_dword(data, sel) as u128) << ((i % 4) * 32);
+    }
+    out
+}
+
+/// VPERMQ / VPERMPD: `for i in 0..4 { dst.qword[i] = src.qword[(imm8 >> (2*i))
+/// & 3] }`. Each 2-bit field of `imm8` picks any of the four source qwords for
+/// a result qword, crossing the lane boundary. VPERMPD is the bit-identical
+/// double-precision spelling of the same permute.
+fn permute_qwords(src: &[u128; 2], imm8: u8) -> [u128; 2] {
+    let mut out = [0u128; 2];
+    for i in 0..4 {
+        let sel = ((imm8 >> (2 * i)) & 3) as usize;
+        out[i / 2] |= (get_qword(src, sel) as u128) << ((i % 2) * 64);
+    }
+    out
+}
+
+/// VPERM2I128: each output 128-bit lane is chosen by a 4-bit `imm8` field —
+/// lane0 by `imm8[3:0]`, lane1 by `imm8[7:4]`. Within a field `s`, bits
+/// `s[1:0]` pick the source 128-bit lane among {src1.low, src1.high, src2.low,
+/// src2.high} = (0,1,2,3), and bit `s[3]` set zeroes that whole output lane
+/// instead (bit `s[2]` is ignored). `a` is src1 (op1), `b` is src2 (op2).
+fn perm2i128(a: &[u128; 2], b: &[u128; 2], imm8: u8) -> [u128; 2] {
+    let pick = |sel: u8| -> u128 {
+        if sel & 0x8 != 0 {
+            0
+        } else {
+            match sel & 0x3 {
+                0 => a[0],
+                1 => a[1],
+                2 => b[0],
+                _ => b[1],
+            }
+        }
+    };
+    [pick(imm8 & 0xF), pick((imm8 >> 4) & 0xF)]
+}
+
+/// Replicate the low `elem_bits`-wide element of `value` across a whole 128-bit
+/// lane — the per-lane content every broadcast writes. `elem_bits == 128` is
+/// the VBROADCASTI128 degenerate case: the element already fills the lane.
+fn splat_lane(value: u128, elem_bits: u32) -> u128 {
+    if elem_bits >= 128 {
+        return value;
+    }
+    let mask = (1u128 << elem_bits) - 1;
+    let v = value & mask;
+    let mut lane = 0u128;
+    let mut shift = 0;
+    while shift < 128 {
+        lane |= v << shift;
+        shift += elem_bits;
+    }
+    lane
+}
+
+/// VPBLENDVB's per-128-bit-half byte select: for each of 16 bytes, `mask`'s
+/// byte high bit (0x80) set takes `b` (src2), clear takes `a` (src1). Unlike
+/// the SSE PBLENDVB whose mask is the implicit XMM0, the VEX form's mask is an
+/// explicit operand (op3), read by the caller and handed in here per half.
+fn blend_bytes(a: u128, b: u128, mask: u128) -> u128 {
+    let mut result = 0u128;
+    for i in 0..16 {
+        let shift = i * 8;
+        let byte = if (mask >> shift) & 0x80 != 0 {
+            (b >> shift) & 0xFF
+        } else {
+            (a >> shift) & 0xFF
+        };
+        result |= byte << shift;
+    }
+    result
+}
+
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
     /// The VEX 3-operand plumbing shared by every instruction in this file:
     /// `dst = op0`, `src1 = op1`, `src2 = op2/m128/m256`. Applies `op`
@@ -1435,5 +1537,267 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
 
         Ok(())
+    }
+
+    // -- Cross-lane permutes (256-bit only) ----------------------------------
+
+    /// Read a full 256-bit source: a YMM register or an m256 operand. Used by
+    /// the cross-lane handlers, which — unlike the per-half family — need the
+    /// whole `[u128; 2]` at once.
+    fn read_ymm_source(
+        &mut self,
+        inst: &Instruction,
+        operand_idx: u32,
+        mnemonic: &str,
+    ) -> Result<[u128; 2]> {
+        match inst.op_kind(operand_idx) {
+            OpKind::Register => {
+                let reg = self.convert_register(inst.op_register(operand_idx))?;
+                self.engine.cpu.try_read_ymm(reg)
+            }
+            OpKind::Memory => self.read_ymm_memory(inst, operand_idx),
+            kind => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Unsupported {mnemonic} source operand type: {kind:?}"
+            ))),
+        }
+    }
+
+    /// VPERMD / VPERMPS (ymm1, ymm2, ymm3/m256): indices in src1 (op1), data in
+    /// src2 (op2/m256). 256-bit only. See [`permute_dwords`].
+    pub(crate) fn execute_vpermd(&mut self, inst: &Instruction) -> Result<()> {
+        if inst.op_count() != 3 {
+            return Err(EmulatorError::UnsupportedInstruction(
+                "VPERMD requires exactly 3 operands".to_string(),
+            ));
+        }
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let idx_reg = self.convert_register(inst.op_register(1))?;
+        let idx = self.engine.cpu.try_read_ymm(idx_reg)?;
+        let data = self.read_ymm_source(inst, 2, "VPERMD")?;
+        self.engine
+            .cpu
+            .try_write_ymm(dst_reg, permute_dwords(&idx, &data))
+    }
+
+    /// VPERMQ / VPERMPD (ymm1, ymm2/m256, imm8): permute the four source qwords
+    /// by `imm8`. 256-bit only. See [`permute_qwords`].
+    pub(crate) fn execute_vpermq(&mut self, inst: &Instruction) -> Result<()> {
+        if inst.op_count() != 3 {
+            return Err(EmulatorError::UnsupportedInstruction(
+                "VPERMQ requires exactly 3 operands".to_string(),
+            ));
+        }
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src = self.read_ymm_source(inst, 1, "VPERMQ")?;
+        let imm8 = inst.immediate8();
+        self.engine
+            .cpu
+            .try_write_ymm(dst_reg, permute_qwords(&src, imm8))
+    }
+
+    /// VPERM2I128 (ymm1, ymm2, ymm3/m256, imm8): assemble the two output lanes
+    /// from the four input 128-bit lanes per `imm8`. 256-bit only. See
+    /// [`perm2i128`].
+    pub(crate) fn execute_vperm2i128(&mut self, inst: &Instruction) -> Result<()> {
+        if inst.op_count() != 4 {
+            return Err(EmulatorError::UnsupportedInstruction(
+                "VPERM2I128 requires exactly 4 operands".to_string(),
+            ));
+        }
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src1_reg = self.convert_register(inst.op_register(1))?;
+        let src1 = self.engine.cpu.try_read_ymm(src1_reg)?;
+        let src2 = self.read_ymm_source(inst, 2, "VPERM2I128")?;
+        let imm8 = inst.immediate8();
+        self.engine
+            .cpu
+            .try_write_ymm(dst_reg, perm2i128(&src1, &src2, imm8))
+    }
+
+    // -- Insert / extract 128-bit lane ---------------------------------------
+
+    /// Read a 128-bit operand: an XMM register or an m128 operand.
+    fn read_xmm_source(
+        &mut self,
+        inst: &Instruction,
+        operand_idx: u32,
+        mnemonic: &str,
+    ) -> Result<u128> {
+        match inst.op_kind(operand_idx) {
+            OpKind::Register => {
+                let reg = self.convert_register(inst.op_register(operand_idx))?;
+                self.engine.cpu.try_read_xmm(reg)
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, operand_idx)?;
+                self.read_memory_128(addr)
+            }
+            kind => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Unsupported {mnemonic} source operand type: {kind:?}"
+            ))),
+        }
+    }
+
+    /// VINSERTI128 (ymm1, ymm2, xmm3/m128, imm8): dst = src1 (op1); then dst's
+    /// 128-bit lane `imm8 & 1` is replaced by src2 (op2, xmm/m128). The integer
+    /// twin of VINSERTF128.
+    pub(crate) fn execute_vinserti128(&mut self, inst: &Instruction) -> Result<()> {
+        if inst.op_count() != 4 {
+            return Err(EmulatorError::UnsupportedInstruction(
+                "VINSERTI128 requires exactly 4 operands".to_string(),
+            ));
+        }
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src1_reg = self.convert_register(inst.op_register(1))?;
+        let mut result = self.engine.cpu.try_read_ymm(src1_reg)?;
+        let insert = self.read_xmm_source(inst, 2, "VINSERTI128")?;
+        result[(inst.immediate8() & 1) as usize] = insert;
+        self.engine.cpu.try_write_ymm(dst_reg, result)
+    }
+
+    /// VEXTRACTI128 (xmm1/m128, ymm2, imm8): the 128-bit lane `imm8 & 1` of src
+    /// (op1) goes to the destination — an XMM register (VEX-zeroing its upper
+    /// half via `try_write_xmm`) or an m128 memory location.
+    pub(crate) fn execute_vextracti128(&mut self, inst: &Instruction) -> Result<()> {
+        if inst.op_count() != 3 {
+            return Err(EmulatorError::UnsupportedInstruction(
+                "VEXTRACTI128 requires exactly 3 operands".to_string(),
+            ));
+        }
+        let src_reg = self.convert_register(inst.op_register(1))?;
+        let src = self.engine.cpu.try_read_ymm(src_reg)?;
+        let lane = src[(inst.immediate8() & 1) as usize];
+        match inst.op_kind(0) {
+            OpKind::Register => {
+                let dst_reg = self.convert_register(inst.op_register(0))?;
+                self.engine.cpu.try_write_xmm(dst_reg, lane)
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 0)?;
+                self.write_memory_128(addr, lane)
+            }
+            kind => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Unsupported VEXTRACTI128 destination operand type: {kind:?}"
+            ))),
+        }
+    }
+
+    // -- Broadcasts ----------------------------------------------------------
+
+    /// The shared broadcast plumbing: read the low `elem_bits`-wide element of
+    /// the source (op1: an XMM register's low element, or an `m{elem_bits}`
+    /// memory element), replicate it across each 128-bit lane, and write it to
+    /// the destination — both lanes at YMM width, one (VEX-zeroing the upper
+    /// half) at XMM width. `elem_bits == 128` is VBROADCASTI128, whose source is
+    /// an m128 and whose destination is always a YMM.
+    fn execute_vbroadcast(
+        &mut self,
+        inst: &Instruction,
+        mnemonic: &str,
+        elem_bits: u32,
+    ) -> Result<()> {
+        if inst.op_count() != 2 {
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{mnemonic} requires exactly 2 operands"
+            )));
+        }
+
+        let value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                match elem_bits {
+                    8 => {
+                        let mut buf = [0u8; 1];
+                        self.mem_read_with_hooks(addr, &mut buf)?;
+                        buf[0] as u128
+                    }
+                    16 => {
+                        let mut buf = [0u8; 2];
+                        self.mem_read_with_hooks(addr, &mut buf)?;
+                        u16::from_le_bytes(buf) as u128
+                    }
+                    32 => self.read_memory_32(addr)? as u128,
+                    64 => self.read_memory_64(addr)? as u128,
+                    _ => self.read_memory_128(addr)?,
+                }
+            }
+            kind => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported {mnemonic} source operand type: {kind:?}"
+                )));
+            }
+        };
+
+        let lane = splat_lane(value, elem_bits);
+        if inst.op_register(0).is_ymm() {
+            let dst_reg = self.convert_register(inst.op_register(0))?;
+            self.engine.cpu.try_write_ymm(dst_reg, [lane, lane])
+        } else {
+            let dst_reg = self.convert_register(inst.op_register(0))?;
+            self.engine.cpu.try_write_xmm(dst_reg, lane)
+        }
+    }
+
+    pub(crate) fn execute_vpbroadcastb(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vbroadcast(inst, "VPBROADCASTB", 8)
+    }
+    pub(crate) fn execute_vpbroadcastw(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vbroadcast(inst, "VPBROADCASTW", 16)
+    }
+    pub(crate) fn execute_vpbroadcastd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vbroadcast(inst, "VPBROADCASTD", 32)
+    }
+    pub(crate) fn execute_vpbroadcastq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vbroadcast(inst, "VPBROADCASTQ", 64)
+    }
+    pub(crate) fn execute_vbroadcastss(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vbroadcast(inst, "VBROADCASTSS", 32)
+    }
+    pub(crate) fn execute_vbroadcastsd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vbroadcast(inst, "VBROADCASTSD", 64)
+    }
+    pub(crate) fn execute_vbroadcasti128(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vbroadcast(inst, "VBROADCASTI128", 128)
+    }
+
+    // -- Variable byte blend -------------------------------------------------
+
+    /// VPBLENDVB (dst=op0, src1=op1, src2=op2/m, mask=op3): per byte, the mask
+    /// byte's high bit selects src2, else src1. 128-bit and 256-bit. The mask
+    /// is an EXPLICIT 4th operand (a register via the VEX is4 field), NOT the
+    /// implicit XMM0 of the SSE PBLENDVB. See [`blend_bytes`].
+    pub(crate) fn execute_vpblendvb(&mut self, inst: &Instruction) -> Result<()> {
+        if inst.op_count() != 4 {
+            return Err(EmulatorError::UnsupportedInstruction(
+                "VPBLENDVB requires exactly 4 operands".to_string(),
+            ));
+        }
+
+        let is_256bit = inst.op_register(0).is_ymm();
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src1_reg = self.convert_register(inst.op_register(1))?;
+        let mask_reg = self.convert_register(inst.op_register(3))?;
+
+        if is_256bit {
+            let src1 = self.engine.cpu.try_read_ymm(src1_reg)?;
+            let src2 = self.read_ymm_source(inst, 2, "VPBLENDVB")?;
+            let mask = self.engine.cpu.try_read_ymm(mask_reg)?;
+            let result = [
+                blend_bytes(src1[0], src2[0], mask[0]),
+                blend_bytes(src1[1], src2[1], mask[1]),
+            ];
+            self.engine.cpu.try_write_ymm(dst_reg, result)
+        } else {
+            let src1 = self.engine.cpu.try_read_xmm(src1_reg)?;
+            let src2 = self.read_xmm_source(inst, 2, "VPBLENDVB")?;
+            let mask = self.engine.cpu.try_read_xmm(mask_reg)?;
+            self.engine
+                .cpu
+                .try_write_xmm(dst_reg, blend_bytes(src1, src2, mask))
+        }
     }
 }
