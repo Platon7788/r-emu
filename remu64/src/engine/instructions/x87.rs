@@ -367,12 +367,15 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// FIST / FISTP: round ST(0) to an integer and store it, popping for the
     /// P forms.
     ///
-    /// The rounding and the out-of-range answer are `float_to_int`'s, shared
-    /// with the SSE conversions: nearest-ties-to-even, and the integer
-    /// indefinite rather than a saturated value when the result does not fit.
-    /// At 16 bits that indefinite is `0x8000`, which is why the width has to
-    /// reach the conversion rather than being applied to a 32-bit answer
-    /// afterwards.
+    /// The out-of-range answer is `float_to_int`'s, shared with the SSE
+    /// conversions: the integer indefinite rather than a saturated value when
+    /// the result does not fit. At 16 bits that indefinite is `0x8000`, which
+    /// is why the width has to reach the conversion rather than being applied
+    /// to a 32-bit answer afterwards.
+    ///
+    /// Rounding is fixed at nearest-ties-to-even. FIST should really follow the
+    /// x87 control-word RC field (bits 10-11), the x87 analogue of the MXCSR RC
+    /// the SSE conversions now honor; wiring that up is Stage 1B.
     pub(crate) fn execute_fist(&mut self, inst: &Instruction) -> Result<()> {
         let (width, pops) = match inst.code() {
             Code::Fist_m16int => (2usize, false),
@@ -390,7 +393,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let value = self.engine.cpu.fpu.read_st(0);
         let bits = (width * 8) as u32;
-        let stored = super::float_to_int(value, bits, false);
+        let stored = super::float_to_int(value, bits, super::RoundingMode::Nearest);
         // An unrepresentable result is an invalid operation, and the indefinite
         // value is its masked response — the same pairing FLD makes for a
         // signalling NaN.

@@ -85,10 +85,19 @@ with the oracle. Ordered by real-world hit probability (from the coverage audit)
   constant; the VEX forms (VLDMXCSR/VSTMXCSR) share the handlers. Reserved bits 16-31 are
   masked off. *(gate met: `tests/mxcsr_test.rs` — default, round-trip, reserved-bit
   masking — green; full suite + `REMU64_REQUIRE_AVX=1` green.)*
-- `[ ]` **1A.2 Honor the rounding-control field** (MXCSR[13:14]) in scalar/packed SSE/SSE2
-  conversions and the `ROUND*` family, instead of always rounding to nearest.
-  **Test Gate:** extend `differential/floats.rs` to run the FP conversions / `ROUND` family
-  under all four rounding modes vs host.
+- `[x]` **1A.2 Honor MXCSR.RC in the float-to-int conversions.** CVTPS2DQ / CVTSS2SI /
+  CVTSD2SI now round under MXCSR[13:14] (nearest-even / down / up / zero) via a shared
+  `RoundingMode` type; the truncating CVTT* forms pin round-toward-zero regardless of RC.
+  *(gate met: `tests/cvt_rounding_test.rs` exercises all four modes on scalar and packed
+  forms plus the CVTT-ignores-RC case, against the SDM-defined results; full suite +
+  `REMU64_REQUIRE_AVX=1` green.)*
+- `[ ]` **1A.3 RC for the rounding float-to-float and int-to-float conversions**
+  (CVTSD2SS/CVTPD2PS narrowing, CVTDQ2PS / 64-bit CVTSI2SS/SD). These need a
+  rounding-mode-aware narrowing — Rust's `as f32` is round-to-nearest only — i.e. a small
+  soft-float round, so they are split out rather than bodged. `float_to_int`'s
+  `RoundingMode` is already the hook.
+- The SSE4.1 `ROUND*` family (ROUNDPS/PD/SS/SD) is unimplemented and belongs with the rest
+  of SSE4.1 in **1C**, not here.
 
 ### 1B — x87 completeness
 - `[ ]` Implement **FNINIT, FSQRT, FABS, FCHS, FXCH, FRNDINT, FPREM/FPREM1**, the extra

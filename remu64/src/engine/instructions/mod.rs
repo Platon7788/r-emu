@@ -76,16 +76,12 @@ pub(crate) fn integer_indefinite(dst_bits: u32) -> i64 {
 /// number where the architecture produces an unmistakable one, and so hides the
 /// overflow from any code that checks for it.
 ///
-/// **Rounding is to nearest, ties to even**, being the default in both MXCSR
-/// and the x87 control word, and the only mode remu64 models. `f64::round`
-/// rounds ties *away from zero*, so it disagrees on exactly the halfway
-/// values — 2.5 to 3 rather than to 2.
-pub(crate) fn float_to_int(value: f64, dst_bits: u32, truncate: bool) -> i64 {
-    let rounded = if truncate {
-        value.trunc()
-    } else {
-        value.round_ties_even()
-    };
+/// The rounding is chosen by `mode`. For the round-to-nearest case note that
+/// `f64::round` rounds ties *away from zero* and so disagrees on the halfway
+/// values (2.5 to 3 rather than to 2); [`RoundingMode::Nearest`] uses
+/// `round_ties_even`, which is what MXCSR RC = 00 actually does.
+pub(crate) fn float_to_int(value: f64, dst_bits: u32, mode: RoundingMode) -> i64 {
+    let rounded = mode.round(value);
     // A destination of `b` bits holds [-2^(b-1), 2^(b-1) - 1]. Since `rounded`
     // is integral, the upper test can be the exclusive `< 2^(b-1)`, which is
     // the only form that works at 64 bits — `i64::MAX as f64` rounds *up* to
@@ -97,6 +93,45 @@ pub(crate) fn float_to_int(value: f64, dst_bits: u32, truncate: bool) -> i64 {
         rounded as i64
     } else {
         integer_indefinite(dst_bits)
+    }
+}
+
+/// IEEE-754 rounding-control. The same two-bit encoding is used by the SSE
+/// control word MXCSR (bits 13-14) and the x87 FPU control word (bits 10-11).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RoundingMode {
+    /// Round to nearest, ties to even (RC = 00). The architectural default.
+    Nearest,
+    /// Round toward negative infinity (RC = 01).
+    Down,
+    /// Round toward positive infinity (RC = 10).
+    Up,
+    /// Round toward zero — truncate (RC = 11). Also what the `CVTT*` /
+    /// truncating conversions do unconditionally, regardless of RC.
+    Zero,
+}
+
+impl RoundingMode {
+    /// Decode the rounding-control field of an `MXCSR` value (bits 13-14).
+    pub(crate) fn from_mxcsr(mxcsr: u32) -> Self {
+        match (mxcsr >> 13) & 0b11 {
+            0b00 => RoundingMode::Nearest,
+            0b01 => RoundingMode::Down,
+            0b10 => RoundingMode::Up,
+            _ => RoundingMode::Zero,
+        }
+    }
+
+    /// Round `value` to an integral `f64` under this mode. A NaN or infinity
+    /// stays a NaN or infinity, so `float_to_int`'s range test routes it to the
+    /// integer indefinite exactly as before.
+    fn round(self, value: f64) -> f64 {
+        match self {
+            RoundingMode::Nearest => value.round_ties_even(),
+            RoundingMode::Down => value.floor(),
+            RoundingMode::Up => value.ceil(),
+            RoundingMode::Zero => value.trunc(),
+        }
     }
 }
 

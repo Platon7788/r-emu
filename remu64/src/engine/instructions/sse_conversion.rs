@@ -1,6 +1,6 @@
 #![allow(clippy::needless_range_loop)]
 
-use super::float_to_int;
+use super::{RoundingMode, float_to_int};
 use crate::HookManager;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
@@ -161,10 +161,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             f32::from_bits((src_value >> 96) as u32),
         ];
 
-        // Convert to signed integers with rounding
+        // Convert to signed integers under the current MXCSR rounding mode.
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
         let mut result = 0u128;
         for i in 0..4 {
-            let int_val = float_to_int(floats[i] as f64, 32, false);
+            let int_val = float_to_int(floats[i] as f64, 32, mode);
             result |= (int_val as u32 as u128) << (i * 32);
         }
 
@@ -198,10 +199,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             f32::from_bits((src_value >> 96) as u32),
         ];
 
-        // Convert to signed integers with truncation
+        // Truncation (round-toward-zero) regardless of MXCSR.RC.
         let mut result = 0u128;
         for i in 0..4 {
-            let int_val = float_to_int(floats[i] as f64, 32, true);
+            let int_val = float_to_int(floats[i] as f64, 32, RoundingMode::Zero);
             result |= (int_val as u32 as u128) << (i * 32);
         }
 
@@ -337,13 +338,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             _ => return Err(EmulatorError::UnsupportedOperandType),
         };
 
-        // Convert to signed integer with rounding
+        // Convert to signed integer under the current MXCSR rounding mode.
         let dst_bits = if self.is_64bit_register(dst_reg) {
             64
         } else {
             32
         };
-        let int_val = float_to_int(float_value as f64, dst_bits, false);
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let int_val = float_to_int(float_value as f64, dst_bits, mode);
 
         self.engine.cpu.try_write_reg(dst_reg, int_val as u64)?;
         Ok(())
@@ -368,13 +370,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             _ => return Err(EmulatorError::UnsupportedOperandType),
         };
 
-        // Convert to signed integer with rounding
+        // Convert to signed integer under the current MXCSR rounding mode.
         let dst_bits = if self.is_64bit_register(dst_reg) {
             64
         } else {
             32
         };
-        let int_val = float_to_int(double_value, dst_bits, false);
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let int_val = float_to_int(double_value, dst_bits, mode);
 
         self.engine.cpu.try_write_reg(dst_reg, int_val as u64)?;
         Ok(())
@@ -405,7 +408,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else {
             32
         };
-        let int_val = float_to_int(float_value as f64, dst_bits, true);
+        let int_val = float_to_int(float_value as f64, dst_bits, RoundingMode::Zero);
 
         self.engine.cpu.try_write_reg(dst_reg, int_val as u64)?;
         Ok(())
@@ -436,7 +439,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else {
             32
         };
-        let int_val = float_to_int(double_value, dst_bits, true);
+        let int_val = float_to_int(double_value, dst_bits, RoundingMode::Zero);
 
         self.engine.cpu.try_write_reg(dst_reg, int_val as u64)?;
         Ok(())
