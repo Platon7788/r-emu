@@ -74,10 +74,8 @@ fn process_single_string(
             .memory
             .read(data_ptr, &mut wide_char_data)?;
 
-        let wide_chars: Vec<u16> = wide_char_data
-            .chunks_exact(2)
-            .map(|chunk| u16::from_le_bytes(chunk.try_into().unwrap()))
-            .collect();
+        let (pairs, _) = wide_char_data.as_chunks::<2>();
+        let wide_chars: Vec<u16> = pairs.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
 
         return Ok(String::from_utf16(&wide_chars)?);
     }

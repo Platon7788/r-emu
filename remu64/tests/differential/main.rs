@@ -707,6 +707,12 @@ fn crosses_lane(cross: LaneCross, lanes: u32, a: u128, b: u128) -> bool {
     })
 }
 
+impl Default for Harness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Harness {
     pub fn new() -> Self {
         Self {
@@ -1327,6 +1333,8 @@ fn oracle_stub_round_trips_state_through_a_nop() {
     for _ in 0..64 {
         let input = gen_state(&mut rng, rsp, DEFAULT_LANES, LaneKind::Int, false);
         let (out, _) = oracle.run(&input, &stack);
+        // `i` indexes gpr, xmm and GPR_NAMES together — not a single-slice loop.
+        #[allow(clippy::needless_range_loop)]
         for i in 0..16 {
             assert_eq!(
                 out.gpr[i], input.gpr[i],

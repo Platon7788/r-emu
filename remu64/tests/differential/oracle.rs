@@ -294,6 +294,8 @@ impl NativeOracle {
         a.mov(rax, base + OFF_IN as u64)?;
         a.push(qword_ptr(rax + OFF_RFLAGS))?;
         a.popfq()?;
+        // `i` indexes `regs` and drives the OFF_IN byte offset in lockstep.
+        #[allow(clippy::needless_range_loop)]
         for i in 1..16 {
             a.mov(regs[i], qword_ptr(rax + OFF_IN + (i as i32) * 8))?;
         }
@@ -310,6 +312,8 @@ impl NativeOracle {
         a.db(&moffs)?;
 
         a.mov(rax, base + OFF_OUT as u64)?;
+        // `i` indexes `regs` and drives the OFF_OUT byte offset in lockstep.
+        #[allow(clippy::needless_range_loop)]
         for i in 1..16 {
             a.mov(qword_ptr(rax + (i as i32) * 8), regs[i])?;
         }

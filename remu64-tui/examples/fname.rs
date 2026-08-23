@@ -125,6 +125,8 @@ fn push_bytes_to_stack<M: MemoryTrait>(engine: &mut Engine<M>, data: &[u8]) -> R
 #[derive(Clone)]
 struct FNameHooks {
     fname_addr: u64,
+    // Kept for symmetry with `new`; not read by this example's hook logic.
+    #[allow(dead_code)]
     string: (u64, usize),
 }
 impl FNameHooks {

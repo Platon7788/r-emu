@@ -332,6 +332,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             return Err(EmulatorError::DivisionByZero);
         }
 
+        // A one-off per-operand-size dispatch bundle; a named alias would not
+        // read more clearly than the destructured tuple it feeds.
+        #[allow(clippy::type_complexity)]
         let (dividend, quotient_min, quotient_max, ax_reg, dx_reg, mask, sign_extend): (
             i128,
             i128,

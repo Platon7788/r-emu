@@ -464,13 +464,13 @@ fn two_source_arithmetic_propagates_the_first_source_nan() {
             .unwrap();
 
         let result = engine.xmm_read(Register::XMM0);
-        for i in 0..4 {
+        for (i, lane) in lanes.iter().enumerate() {
             assert_eq!(
                 ((result >> (i * 32)) & 0xFFFF_FFFF) as u32,
                 ((expect >> (i * 32)) & 0xFFFF_FFFF) as u32,
                 "{name} lane {i}: {:#010x} + {:#010x}",
-                lanes[i].0,
-                lanes[i].1
+                lane.0,
+                lane.1
             );
         }
     }
