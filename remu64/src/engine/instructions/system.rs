@@ -49,7 +49,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 (
                     0x000906EA, // Version info
                     0x00040800, // Brand/Cache info
-                    0x1C802000, // ECX: CMPXCHG16B, POPCNT, XSAVE, OSXSAVE, AVX
+                    0x1C802200, // ECX: SSSE3, CMPXCHG16B, POPCNT, XSAVE, OSXSAVE, AVX
                     0xBF6BFBFFu32, // EDX: unchanged except MMX cleared (no MM
                                 // registers/MMX dispatch anywhere — see
                                 // tests/differential/main.rs's own note)

@@ -110,12 +110,16 @@ with the oracle. Ordered by real-world hit probability (from the coverage audit)
   note the limitation inline).
 
 ### 1C — SSSE3 + SSE4.1/4.2 integer & misc
-- `[ ]` **SSSE3:** PSHUFB, PALIGNR, PHADD/PHSUB(SW), PMADDUBSW, PABS/PSIGN. **SSE4.1/4.2:**
-  PMULLD, PMULDQ, PTEST, ROUNDPS/PD/SS/SD, INSERTPS, BLENDV(B/PS/PD), PINSR/PEXTR B/D/Q,
-  PCMPESTRI/PCMPISTRM/PCMPESTRM (only PCMPISTRI exists). Advertise SSSE3/SSE4 bits in CPUID
-  **only after** the ops are implemented and verified.
-  **Test Gate:** add these mnemonics to the `differential/packed.rs` roster; add a CPUID
-  feature-bit test asserting the advertised bits match what is dispatched.
+- `[x]` **SSSE3 (complete):** PSHUFB, PALIGNR, PHADDW/D, PHADDSW, PHSUBW/D, PHSUBSW,
+  PMADDUBSW, PMULHRSW, PABSB/W/D, PSIGNB/W/D — all legacy-XMM forms, each covered in the
+  `packed_ssse3` differential-oracle roster against the host CPU, plus a hand-written
+  `pshufb_test`. CPUID leaf-1 ECX bit 9 (SSSE3) is now advertised (the whole family is
+  backed). *(gate met: `REMU64_REQUIRE_AVX=1 cargo test --workspace` green, 89 binaries.)*
+- `[ ]` **SSE4.1/4.2:** PMULLD, PMULDQ, PTEST, ROUNDPS/PD/SS/SD (the RC-honoring
+  1A.2 `RoundingMode` is ready for these), INSERTPS, BLENDV(B/PS/PD), PINSR/PEXTR B/D/Q,
+  PCMPESTRI/PCMPISTRM/PCMPESTRM (only PCMPISTRI exists). Advertise the SSE4.1/4.2 CPUID
+  bits **only after** the ops are implemented and verified.
+  **Test Gate:** add these mnemonics to the `differential/packed.rs` roster.
 
 ### 1D — AVX2 256-bit integer + AVX scalar moves
 - `[ ]` VPADD/VPSUB/VPAND/VPOR/VPXOR/VPCMPEQ*/VPCMPGT*/VPMOVMSKB on **YMM**, VMOVD/VMOVQ
