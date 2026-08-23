@@ -78,12 +78,17 @@ and passes `REMU64_REQUIRE_AVX=1 cargo test --workspace` locally.
 with the oracle. Ordered by real-world hit probability (from the coverage audit).*
 
 ### 1A — MXCSR state + SSE/AVX rounding fidelity
-- `[ ]` Add `mxcsr` to `CpuState`; implement **LDMXCSR** (currently absent — emitted
-  unconditionally by the MSVC CRT FP init, a top crash risk); make **STMXCSR** read the
-  real value (today it stores a constant `0x1F80`); honor the rounding-control field in
-  scalar/packed SSE/SSE2 conversions and rounding ops.
-  **Test Gate:** extend `differential/floats.rs` to run the FP conversions/`ROUND` family
-  under all four MXCSR rounding modes vs host; add an `LDMXCSR`/`STMXCSR` round-trip test.
+- `[x]` **1A.1 MXCSR state + LDMXCSR/STMXCSR + save-restore fidelity.** Added `mxcsr` to
+  `CpuState` (default `0x1F80`); implemented **LDMXCSR** (was absent — the top crash risk,
+  emitted by MSVC CRT FP init); **STMXCSR** now stores the live value, not a constant;
+  FXRSTOR / XSAVEC / XRSTOR now round-trip MXCSR instead of dropping it or writing a
+  constant; the VEX forms (VLDMXCSR/VSTMXCSR) share the handlers. Reserved bits 16-31 are
+  masked off. *(gate met: `tests/mxcsr_test.rs` — default, round-trip, reserved-bit
+  masking — green; full suite + `REMU64_REQUIRE_AVX=1` green.)*
+- `[ ]` **1A.2 Honor the rounding-control field** (MXCSR[13:14]) in scalar/packed SSE/SSE2
+  conversions and the `ROUND*` family, instead of always rounding to nearest.
+  **Test Gate:** extend `differential/floats.rs` to run the FP conversions / `ROUND` family
+  under all four rounding modes vs host.
 
 ### 1B — x87 completeness
 - `[ ]` Implement **FNINIT, FSQRT, FABS, FCHS, FXCH, FRNDINT, FPREM/FPREM1**, the extra

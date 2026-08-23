@@ -915,7 +915,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Fnstenv => self.execute_fnstenv(inst),
             Mnemonic::Fnstcw | Mnemonic::Fstcw => self.execute_fnstcw(inst),
             Mnemonic::Fidivr => self.execute_fidivr(inst),
-            Mnemonic::Stmxcsr => self.execute_stmxcsr(inst),
+            Mnemonic::Ldmxcsr | Mnemonic::Vldmxcsr => self.execute_ldmxcsr(inst),
+            Mnemonic::Stmxcsr | Mnemonic::Vstmxcsr => self.execute_stmxcsr(inst),
             Mnemonic::Fxrstor => self.execute_fxrstor(inst),
             Mnemonic::Rdsspq => self.execute_rdsspq(inst),
             Mnemonic::Clflushopt => self.execute_clflush(inst), // Same as CLFLUSH for emulation

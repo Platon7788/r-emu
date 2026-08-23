@@ -418,6 +418,22 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
+    pub(crate) fn execute_ldmxcsr(&mut self, inst: &Instruction) -> Result<()> {
+        // LDMXCSR m32: load the SSE control/status register from memory.
+        // Only the low 16 bits are defined; the reserved upper bits are held
+        // at zero (a real CPU #GPs if any is set, but a functional emulator
+        // has no reason to fault a benign nonzero-reserved image).
+        if inst.op_count() != 1 || inst.op_kind(0) != OpKind::Memory {
+            return Err(EmulatorError::UnsupportedInstruction(
+                "LDMXCSR requires a single memory operand".to_string(),
+            ));
+        }
+        let addr = self.calculate_memory_address(inst, 0)?;
+        let value = self.read_memory_32(addr)?;
+        self.engine.cpu.mxcsr = value & 0x0000_FFFF;
+        Ok(())
+    }
+
     pub(crate) fn execute_stmxcsr(&mut self, inst: &Instruction) -> Result<()> {
         // STMXCSR: Store SSE Control and Status Register (MXCSR)
         // Stores the current value of the MXCSR register to the specified memory location
@@ -432,17 +448,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         match inst.op_kind(0) {
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 0)?;
-
-                // Default MXCSR value
-                // Bit 0-5: Exception flags (sticky)
-                // Bit 6: Denormals are zeros
-                // Bit 7-12: Exception mask bits (all masked = 1)
-                // Bit 13-14: Rounding control (00 = round to nearest)
-                // Bit 15: Flush to zero
-                // Standard default value is 0x1F80 (all exceptions masked, round to nearest)
-                let mxcsr_value: u32 = 0x1F80;
-
-                // Store as 32-bit value
+                // Store the live MXCSR (bits: 0-5 exception flags, 6 DAZ,
+                // 7-12 masks, 13-14 rounding control, 15 FTZ).
+                let mxcsr_value = self.engine.cpu.mxcsr;
                 self.write_memory_sized(addr, mxcsr_value as u64, 4)?;
                 Ok(())
             }
@@ -535,9 +543,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // - MXCSR (SSE control/status register)
                 // - XMM registers (XMM0-XMM15)
 
-                // Read MXCSR from offset 24
-                let _mxcsr = self.read_memory_32(addr + 24)?;
-                // For emulation, we don't need to actually restore MXCSR as we use default behavior
+                // Restore MXCSR from offset 24 (keep only the defined bits).
+                let mxcsr = self.read_memory_32(addr + 24)?;
+                self.engine.cpu.mxcsr = mxcsr & 0x0000_FFFF;
 
                 // Restore XMM0-XMM7 (160 bytes offset, 16 bytes each)
                 for i in 0..8 {
@@ -749,8 +757,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 // Component 1: SSE state (MXCSR and XMM registers)
                 if requested_features & 2 != 0 {
-                    // Save MXCSR at offset 24
-                    let mxcsr: u32 = 0x1F80; // Default value (all exceptions masked)
+                    // Save the live MXCSR at offset 24.
+                    let mxcsr = self.engine.cpu.mxcsr;
                     self.write_memory_sized(addr + 24, mxcsr as u64, 4)?;
 
                     // Save MXCSR_MASK at offset 28
@@ -840,6 +848,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // isn't part of the restore, so component 1 alone must use
                 // the preserving (legacy) XMM write, exactly like FXRSTOR.
                 if requested_features & 2 != 0 && xstate_bv & 2 != 0 {
+                    // Restore MXCSR from offset 24 (defined bits only).
+                    let mxcsr = self.read_memory_32(addr + 24)?;
+                    self.engine.cpu.mxcsr = mxcsr & 0x0000_FFFF;
+
                     // Restore XMM0-XMM15 from offsets 160-415 (16 bytes each)
                     let xmm_registers = [
                         Register::XMM0,

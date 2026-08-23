@@ -323,6 +323,10 @@ pub struct CpuState {
     pub regs: [u64; 16],
     pub ymm_regs: [[u128; 2]; 32], // YMM as two u128 parts: [low_128, high_128] - XMM is ymm_regs[i][0]
     pub k_regs: [u64; 8],          // Mask registers K0-K7
+    /// SSE control/status register (MXCSR): bits 0-5 exception flags (sticky),
+    /// 6 DAZ, 7-12 exception masks, 13-14 rounding control, 15 FTZ. Only the
+    /// low 16 bits are defined; 16-31 are reserved and read as zero.
+    pub mxcsr: u32,
     pub rip: u64,
     pub rflags: Flags,
     pub segments: SegmentRegisters,
@@ -535,6 +539,9 @@ impl CpuState {
             regs: [0; 16],
             ymm_regs: [[0; 2]; 32],
             k_regs: [0; 8],
+            // 0x1F80: all exceptions masked, round-to-nearest, FTZ/DAZ off —
+            // the architectural power-on / thread-start default.
+            mxcsr: 0x1F80,
             rip: 0,
             // 0x202 — what a user-mode thread actually starts with.
             rflags: Flags::RESERVED1 | Flags::IF,
