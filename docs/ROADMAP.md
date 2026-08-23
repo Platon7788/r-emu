@@ -56,14 +56,17 @@ limitation is noted).
 - `[ ]` **0.7 Document timeout wall-clock nondeterminism** on `emu_start`; steer
   reproducible runs to the instruction-`count` limit.
   *(gate: doc-only; `cargo doc` clean.)*
-- `[ ]` **0.8 CI — GitHub Actions** (`.github/workflows/ci.yml`):
-  - `fmt --check`, `clippy -D warnings`, `cargo test --workspace` on ubuntu + windows.
-  - a **windows-x86_64** job running the differential oracle with `REMU64_REQUIRE_AVX=1`.
-  - (optional nightly) `REMU64_DIFF_ITERS=200000` deep-fuzz job.
-  *(gate: CI green on the first push; a deliberately introduced divergence makes it red.)*
+- `[~]` **0.8 CI — deferred by choice.** Development is local-first on a Windows
+  x86-64 + AVX machine, and the GitHub repo is private without Actions billing, so the
+  gates run **locally** rather than in CI (the host here is itself the oracle's reference
+  CPU, so local runs are the real gate, not a proxy). Re-enable later by making the repo
+  public (Actions is free for public repos) or enabling Actions billing; the recipe is
+  the CI gate matrix at the bottom of this file — `fmt --check`, `clippy -D warnings`,
+  `cargo test --workspace`, and a windows job with `REMU64_REQUIRE_AVX=1`.
+  *(gate, run locally before each commit: all four commands green.)*
 
-**Stage 0 exit criterion:** CI is green and enforces fmt + clippy + the AVX oracle on
-every push.
+**Stage 0 exit criterion:** every commit is fmt-clean, clippy-clean under `-D warnings`,
+and passes `REMU64_REQUIRE_AVX=1 cargo test --workspace` locally.
 
 ---
 
