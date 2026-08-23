@@ -1,11 +1,48 @@
 #![allow(clippy::needless_range_loop)]
 
-use super::{RoundingMode, float_to_int};
+use super::{RoundingMode, SseFloat, float_to_int};
 use crate::HookManager;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
 use iced_x86::{Instruction, OpKind};
+
+/// The rounding mode a `ROUND*` instruction operates in, from its `imm8` and the
+/// current `MXCSR`. Bit 2 of the immediate ("round using MXCSR.RC") selects the
+/// current SSE rounding mode; otherwise `imm8[1:0]` names the mode directly with
+/// the same two-bit encoding MXCSR uses. Bit 3 (suppress precision exception)
+/// changes no result and is ignored.
+fn round_mode(imm8: u8, mxcsr: u32) -> RoundingMode {
+    if imm8 & 0x04 != 0 {
+        RoundingMode::from_mxcsr(mxcsr)
+    } else {
+        RoundingMode::from_imm2(imm8)
+    }
+}
+
+/// Round one single-precision lane to an integral value under `mode`. A NaN is
+/// returned quieted (SDM: a signalling NaN raises the masked invalid-operation
+/// exception and yields its quiet form; a quiet NaN is unchanged); every other
+/// value — including the infinities and denormals — is exact after rounding, so
+/// widening to `f64` to reuse [`RoundingMode::round`] and narrowing back is
+/// lossless.
+fn round_f32(value: f32, mode: RoundingMode) -> f32 {
+    if value.is_nan() {
+        value.quieted()
+    } else {
+        mode.round(value as f64) as f32
+    }
+}
+
+/// Round one double-precision lane to an integral value under `mode`, with the
+/// same NaN-quieting rule as [`round_f32`].
+fn round_f64(value: f64, mode: RoundingMode) -> f64 {
+    if value.is_nan() {
+        value.quieted()
+    } else {
+        mode.round(value)
+    }
+}
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
     pub(crate) fn execute_cvtps2pd(&mut self, inst: &Instruction) -> Result<()> {
@@ -489,5 +526,112 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
             _ => Err(EmulatorError::UnsupportedOperandType),
         }
+    }
+
+    pub(crate) fn execute_roundps(&mut self, inst: &Instruction) -> Result<()> {
+        // ROUNDPS (SSE4.1): round all four packed single-precision lanes to an
+        // integral value, under the mode the imm8 selects.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => return Err(EmulatorError::UnsupportedOperandType),
+        };
+
+        let mode = round_mode(inst.immediate8(), self.engine.cpu.mxcsr);
+        let mut result = 0u128;
+        for i in 0..4 {
+            let lane = f32::from_bits((src_value >> (i * 32)) as u32);
+            let rounded = round_f32(lane, mode);
+            result |= (rounded.to_bits() as u128) << (i * 32);
+        }
+
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_roundpd(&mut self, inst: &Instruction) -> Result<()> {
+        // ROUNDPD (SSE4.1): round both packed double-precision lanes.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => return Err(EmulatorError::UnsupportedOperandType),
+        };
+
+        let mode = round_mode(inst.immediate8(), self.engine.cpu.mxcsr);
+        let mut result = 0u128;
+        for i in 0..2 {
+            let lane = f64::from_bits((src_value >> (i * 64)) as u64);
+            let rounded = round_f64(lane, mode);
+            result |= (rounded.to_bits() as u128) << (i * 64);
+        }
+
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_roundss(&mut self, inst: &Instruction) -> Result<()> {
+        // ROUNDSS (SSE4.1): round only the low single-precision lane of the
+        // source; bits [127:32] are copied unchanged from the destination.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_32(addr)? as u128
+            }
+            _ => return Err(EmulatorError::UnsupportedOperandType),
+        };
+
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let mode = round_mode(inst.immediate8(), self.engine.cpu.mxcsr);
+        let rounded = round_f32(f32::from_bits(src_value as u32), mode);
+
+        // Low 32 bits are the rounded lane; the upper 96 come from the destination.
+        let result = (rounded.to_bits() as u128) | (dst_value & !0xFFFF_FFFFu128);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_roundsd(&mut self, inst: &Instruction) -> Result<()> {
+        // ROUNDSD (SSE4.1): round only the low double-precision lane of the
+        // source; bits [127:64] are copied unchanged from the destination.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_64(addr)? as u128
+            }
+            _ => return Err(EmulatorError::UnsupportedOperandType),
+        };
+
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let mode = round_mode(inst.immediate8(), self.engine.cpu.mxcsr);
+        let rounded = round_f64(f64::from_bits(src_value as u64), mode);
+
+        // Low 64 bits are the rounded lane; the upper 64 come from the destination.
+        let result = (rounded.to_bits() as u128) | (dst_value & !0xFFFF_FFFF_FFFF_FFFFu128);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
     }
 }

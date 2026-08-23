@@ -122,10 +122,25 @@ impl RoundingMode {
         }
     }
 
+    /// Decode the two-bit rounding-control field the `ROUND*` immediate carries
+    /// in `imm8[1:0]`. The SDM defines it with the *same* encoding as MXCSR's RC
+    /// (00 nearest, 01 down, 10 up, 11 zero), which is why the two decoders map
+    /// identically — see `ROUNDPS`/`ROUNDPD`/`ROUNDSS`/`ROUNDSD`, whose imm8
+    /// bit 2 chooses between this field and [`from_mxcsr`](Self::from_mxcsr).
+    pub(crate) fn from_imm2(imm: u8) -> Self {
+        match imm & 0b11 {
+            0b00 => RoundingMode::Nearest,
+            0b01 => RoundingMode::Down,
+            0b10 => RoundingMode::Up,
+            _ => RoundingMode::Zero,
+        }
+    }
+
     /// Round `value` to an integral `f64` under this mode. A NaN or infinity
     /// stays a NaN or infinity, so `float_to_int`'s range test routes it to the
-    /// integer indefinite exactly as before.
-    fn round(self, value: f64) -> f64 {
+    /// integer indefinite exactly as before, and the `ROUND*` handlers route a
+    /// NaN through the SDM's quieting rule before ever reaching here.
+    pub(crate) fn round(self, value: f64) -> f64 {
         match self {
             RoundingMode::Nearest => value.round_ties_even(),
             RoundingMode::Down => value.floor(),

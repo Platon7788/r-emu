@@ -397,6 +397,66 @@ fn conversions_from_integer() {
     h.finish();
 }
 
+/// ROUND* — round each float lane to an *integral float* under the mode the
+/// imm8 names. The result is exactly representable, so the interesting rules are
+/// the ones a naive round drops: which way a halfway value goes (round-nearest
+/// is ties-to-even, not ties-away), that each explicit mode (nearest/down/up/
+/// zero) is decoded from imm8[1:0] rather than guessed, and that a NaN comes
+/// back quieted while an infinity and a denormal survive. The scalar forms round
+/// only the low lane and must copy the destination's high bits unchanged, which
+/// the packed coverage check on XMM0 (its high lanes are the untouched
+/// destination) exercises for free.
+#[test]
+fn packed_sse41_round() {
+    let mut cases = Vec::new();
+    for imm in 0..4u32 {
+        cases.push(Case::float(
+            format!("roundps imm{imm}"),
+            32,
+            asm(|a| a.roundps(xmm0, xmm1, imm)),
+        ));
+        cases.push(Case::float(
+            format!("roundpd imm{imm}"),
+            64,
+            asm(|a| a.roundpd(xmm0, xmm1, imm)),
+        ));
+        cases.push(Case::float(
+            format!("roundss imm{imm}"),
+            32,
+            asm(|a| a.roundss(xmm0, xmm1, imm)),
+        ));
+        cases.push(Case::float(
+            format!("roundsd imm{imm}"),
+            64,
+            asm(|a| a.roundsd(xmm0, xmm1, imm)),
+        ));
+    }
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// PTEST is an *integer* instruction, but its only result is the flags, so it
+/// belongs with the flag-writing float compares rather than the packed-integer
+/// cases (which read a result out of XMM0 that PTEST never writes). The float
+/// operand generator earns its keep here for a different reason than usual: its
+/// `equal` relation makes `NOT dst AND src` vanish, driving CF to 1, and its
+/// `one operand zero` relation makes `dst AND src` vanish, driving ZF to 1 —
+/// the two flag transitions independent operands practically never reach. The
+/// comparison holds all six ARITH_FLAGS, so a wrong ZF/CF *or* a failure to
+/// clear OF/AF/PF/SF both show up.
+#[test]
+fn ptest_sets_flags() {
+    let cases = vec![Case::float_to_gpr(
+        "ptest",
+        32,
+        asm(|a| a.ptest(xmm0, xmm1)),
+    )];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
 /// Float to integer — the direction with two rules a memory-safe language gets
 /// differently: what happens outside the representable range, and which way a
 /// halfway value rounds. Both destination widths are run for every scalar form,

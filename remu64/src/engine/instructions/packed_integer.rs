@@ -1,4 +1,5 @@
 use crate::HookManager;
+use crate::cpu::Flags;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
@@ -1747,6 +1748,44 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let result = packed_minmax(dst_value, src_value, 32, false, true);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_ptest(&mut self, inst: &Instruction) -> Result<()> {
+        // PTEST (SSE4.1): a bitwise test over the whole 128-bit operand that sets
+        // flags and writes NO register. Both operands are sources — op0 is the
+        // read-only destination `dst`, op1 the source `src`. Per Intel SDM:
+        //   ZF = ((dst AND src) == 0)
+        //   CF = ((NOT dst AND src) == 0)   -- src has no bits outside dst
+        //   OF = AF = PF = SF = 0
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PTEST source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let zf = (dst_value & src_value) == 0;
+        let cf = ((!dst_value) & src_value) == 0;
+
+        // OF/AF/PF/SF are cleared unconditionally; ZF and CF take the test result.
+        self.engine
+            .cpu
+            .rflags
+            .remove(Flags::OF | Flags::AF | Flags::PF | Flags::SF | Flags::ZF | Flags::CF);
+        self.engine.cpu.rflags.set(Flags::ZF, zf);
+        self.engine.cpu.rflags.set(Flags::CF, cf);
         Ok(())
     }
 }
