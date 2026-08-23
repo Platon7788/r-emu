@@ -298,6 +298,19 @@ fn packed_sse41() {
         Case::packed("pmaxuw", 16, asm(|a| a.pmaxuw(xmm0, xmm1))),
         Case::packed("pminud", 32, asm(|a| a.pminud(xmm0, xmm1))),
         Case::packed("pmaxud", 32, asm(|a| a.pmaxud(xmm0, xmm1))),
+        // INSERTPS and the blends. The immediate blends carry a fixed mask, so
+        // the coverage check sees mixed src/dst lanes on a random operand pair.
+        // The variable blends use XMM0 as both destination and implicit mask —
+        // the oracle randomises XMM0 each draw, so each lane's high bit still
+        // selects between the two operands and the host is the ground truth.
+        Case::packed("blendps_5", 32, asm(|a| a.blendps(xmm0, xmm1, 0b0101))),
+        Case::packed("blendpd_2", 64, asm(|a| a.blendpd(xmm0, xmm1, 0b10))),
+        Case::packed("pblendw_a5", 16, asm(|a| a.pblendw(xmm0, xmm1, 0xA5))),
+        // imm8 0x62 = count_s 01, count_d 10, zmask 0010 (zero one dword lane).
+        Case::packed("insertps", 32, asm(|a| a.insertps(xmm0, xmm1, 0b0110_0010))),
+        Case::packed("blendvps", 32, asm(|a| a.blendvps(xmm0, xmm1))),
+        Case::packed("blendvpd", 64, asm(|a| a.blendvpd(xmm0, xmm1))),
+        Case::packed("pblendvb", 8, asm(|a| a.pblendvb(xmm0, xmm1))),
     ];
     let mut h = Harness::new();
     h.run_all(cases);

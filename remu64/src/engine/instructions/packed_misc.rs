@@ -1,10 +1,171 @@
 use crate::HookManager;
+use crate::Register;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
 use iced_x86::{Instruction, OpKind};
 
+/// Per-lane blend of `dst` and `src` at `lane_bits`-wide lanes (8, 16, 32, or
+/// 64). For lane `i`, `select_src(i)` decides whether the result lane comes from
+/// `src` (true) or `dst` (false). Both the immediate blends (bit `i` of the
+/// imm8 mask) and the variable blends (the high bit of lane `i` of XMM0) reduce
+/// to this once the boolean is computed, so the two families share one core and
+/// differ only in how they produce the selector.
+fn blend_lanes(dst: u128, src: u128, lane_bits: u32, select_src: impl Fn(u32) -> bool) -> u128 {
+    let lane_mask = (1u128 << lane_bits) - 1;
+    let lanes = 128 / lane_bits;
+    let mut result = 0u128;
+    for i in 0..lanes {
+        let shift = i * lane_bits;
+        let lane = if select_src(i) {
+            (src >> shift) & lane_mask
+        } else {
+            (dst >> shift) & lane_mask
+        };
+        result |= lane << shift;
+    }
+    result
+}
+
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
+    /// Read operand 1 as a 128-bit XMM-or-`m128` source — the shape shared by
+    /// every blend below.
+    fn read_blend_source(&mut self, inst: &Instruction, name: &str) -> Result<u128> {
+        match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)
+            }
+            _ => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Invalid {name} source"
+            ))),
+        }
+    }
+
+    pub(crate) fn execute_insertps(&mut self, inst: &Instruction) -> Result<()> {
+        // INSERTPS xmm1, xmm2/m32, imm8 (SSE4.1). imm8 fields:
+        //   count_s = imm8[7:6], count_d = imm8[5:4], zmask = imm8[3:0].
+        // Pick one 32-bit dword out of the source, drop it into dword[count_d]
+        // of the destination, then zero each destination dword whose zmask bit
+        // is set — the zeroing applies AFTER the insert, so a zmask bit covering
+        // count_d wins and clears the just-inserted lane.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let imm8 = inst.immediate8();
+        let count_s = ((imm8 >> 6) & 0x3) as u32;
+        let count_d = ((imm8 >> 4) & 0x3) as u32;
+        let zmask = imm8 & 0x0F;
+
+        // For a register source, take dword[count_s]; for an m32 source the
+        // loaded value is the whole operand and count_s does not apply.
+        let tmp = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                let src = self.engine.cpu.try_read_xmm(src_reg)?;
+                ((src >> (count_s * 32)) & 0xFFFF_FFFF) as u32
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_32(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid INSERTPS source".to_string(),
+                ));
+            }
+        };
+
+        let mut dst = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let d_shift = count_d * 32;
+        dst &= !(0xFFFF_FFFFu128 << d_shift);
+        dst |= (tmp as u128) << d_shift;
+
+        // Apply zmask after the insert.
+        for i in 0..4 {
+            if (zmask >> i) & 1 != 0 {
+                dst &= !(0xFFFF_FFFFu128 << (i * 32));
+            }
+        }
+
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, dst)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_blendps(&mut self, inst: &Instruction) -> Result<()> {
+        // BLENDPS xmm1, xmm2/m128, imm8 (SSE4.1): 4 dword lanes, mask imm8[3:0];
+        // a set bit takes the src lane, a clear bit keeps the dst lane.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src = self.read_blend_source(inst, "BLENDPS")?;
+        let dst = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let mask = inst.immediate8();
+        let result = blend_lanes(dst, src, 32, |i| (mask >> i) & 1 != 0);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_blendpd(&mut self, inst: &Instruction) -> Result<()> {
+        // BLENDPD xmm1, xmm2/m128, imm8 (SSE4.1): 2 qword lanes, mask imm8[1:0].
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src = self.read_blend_source(inst, "BLENDPD")?;
+        let dst = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let mask = inst.immediate8();
+        let result = blend_lanes(dst, src, 64, |i| (mask >> i) & 1 != 0);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_pblendw(&mut self, inst: &Instruction) -> Result<()> {
+        // PBLENDW xmm1, xmm2/m128, imm8 (SSE4.1): 8 word lanes, mask imm8[7:0].
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src = self.read_blend_source(inst, "PBLENDW")?;
+        let dst = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let mask = inst.immediate8();
+        let result = blend_lanes(dst, src, 16, |i| (mask >> i) & 1 != 0);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_blendvps(&mut self, inst: &Instruction) -> Result<()> {
+        // BLENDVPS xmm1, xmm2/m128, <XMM0> (SSE4.1): 4 dword lanes; each result
+        // lane comes from src when the matching XMM0 dword's bit 31 is set, else
+        // from dst. XMM0 is the implicit mask register regardless of whether
+        // iced surfaces it as an operand.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src = self.read_blend_source(inst, "BLENDVPS")?;
+        let dst = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let mask = self.engine.cpu.try_read_xmm(Register::XMM0)?;
+        let result = blend_lanes(dst, src, 32, |i| (mask >> (i * 32 + 31)) & 1 != 0);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_blendvpd(&mut self, inst: &Instruction) -> Result<()> {
+        // BLENDVPD xmm1, xmm2/m128, <XMM0> (SSE4.1): 2 qword lanes; mask is each
+        // XMM0 qword's bit 63.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src = self.read_blend_source(inst, "BLENDVPD")?;
+        let dst = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let mask = self.engine.cpu.try_read_xmm(Register::XMM0)?;
+        let result = blend_lanes(dst, src, 64, |i| (mask >> (i * 64 + 63)) & 1 != 0);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_pblendvb(&mut self, inst: &Instruction) -> Result<()> {
+        // PBLENDVB xmm1, xmm2/m128, <XMM0> (SSE4.1): 16 byte lanes; mask is each
+        // XMM0 byte's bit 7.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src = self.read_blend_source(inst, "PBLENDVB")?;
+        let dst = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let mask = self.engine.cpu.try_read_xmm(Register::XMM0)?;
+        let result = blend_lanes(dst, src, 8, |i| (mask >> (i * 8 + 7)) & 1 != 0);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
     pub(crate) fn execute_pmovmskb(&mut self, inst: &Instruction) -> Result<()> {
         // PMOVMSKB: Move Byte Mask
         // Creates a 16-bit mask from the most significant bits of each byte in an XMM register
