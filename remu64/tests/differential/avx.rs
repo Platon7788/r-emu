@@ -34,23 +34,23 @@
 //! forms, the multiply family (`VPMULLW/LD/HW/HUW/HRSW`, `VPMULUDQ`,
 //! `VPMULDQ`), `VPAVGB/W`, the min/max family, `VPABSB/W/D`, `VPSIGNB/W/D` and
 //! `VPSADBW`; the LOGICAL family `VPAND/VPANDN/VPOR`; the COMPARE family
-//! `VPCMPEQD/Q` and `VPCMPGTB/W/D/Q` (`VPCMPEQB`/`VPCMPEQW` are not — see the
-//! next paragraph); and the SHIFT families — the scalar-count
-//! `VPSLLW/D/Q`/`VPSRLW/D/Q`/`VPSRAW/D` (both an imm8 case and an XMM-count
-//! case each), the per-128-bit-lane byte shifts `VPSLLDQ`/`VPSRLDQ`, and the
-//! AVX2-only variable per-element shifts `VPSLLVD/Q`/`VPSRLVD/Q`/`VPSRAVD` —
-//! all in `wide_avx2_integer_*` below.
+//! `VPCMPEQD/Q` and `VPCMPGTB/W/D/Q`; and the SHIFT families — the
+//! scalar-count `VPSLLW/D/Q`/`VPSRLW/D/Q`/`VPSRAW/D` (both an imm8 case and
+//! an XMM-count case each), the per-128-bit-lane byte shifts
+//! `VPSLLDQ`/`VPSRLDQ`, and the AVX2-only variable per-element shifts
+//! `VPSLLVD/Q`/`VPSRLVD/Q`/`VPSRAVD` — all in `wide_avx2_integer_*` below.
+//!
+//! Also covered, same two widths: the PER-128-LANE SHUFFLE/UNPACK/PACK/
+//! ALIGN/BLEND family — `VPSHUFB/D/HW/LW`, `VPUNPCKL/H{BW,WD,DQ,QDQ}`, the
+//! saturating `VPACKSSWB/SSDW/USWB/USDW`, `VPALIGNR` and `VPBLENDW` — in
+//! `wide_avx2_shuffle`/`wide_avx2_unpack`/`wide_avx2_pack_saturating`/
+//! `wide_avx2_align_blend` below. `VPBLENDD` is in the last of those too,
+//! with a 256-bit case whose imm8 deliberately disagrees between its top and
+//! bottom nibble — the one instruction in this group whose imm8 selects
+//! across the whole 256-bit result rather than repeating per 128-bit half.
 //!
 //! Not covered, and why:
 //!
-//! - **`VPCMPEQB`/`VPCMPEQW`, and packed-integer lane movement** (shuffles,
-//!   unpacks, `PALIGNR`'s VEX form). remu64 dispatches `Vpcmpeqb` as an
-//!   AVX-512-style mask write (not the VEX.256 form this file could compare);
-//!   `Vpcmpeqw` is a correct VEX.128/VEX.256 vector write but was left
-//!   untested here before this file's compare coverage existed, and adding it
-//!   now would mean also fixing `Vpcmpeqb`'s dispatch, which is out of scope
-//!   for the logical/compare/shift work this file's `wide_avx2_integer_*`
-//!   compare and shift sections were added for.
 //! - **AVX-512 and ZMM.** No `EVEX` support to compare against.
 //! - **The mixed-width transition penalty**, and the "dirty upper state" a
 //!   legacy SSE instruction leaves. That is microarchitecture, not
@@ -597,6 +597,213 @@ fn wide_avx2_integer_shift_variable() {
         wide_int("vpsrlvq ymm", 64, asm(|a| a.vpsrlvq(ymm0, ymm0, ymm1))),
         vex_int("vpsravd xmm", 32, asm(|a| a.vpsravd(xmm0, xmm0, xmm1))),
         wide_int("vpsravd ymm", 32, asm(|a| a.vpsravd(ymm0, ymm0, ymm1))),
+    ]);
+}
+
+// ---------------------------------------------------------------------------
+// AVX2 packed-integer PER-128-LANE shuffle/permute. Nothing here computes
+// anything — every one is a permutation, or a per-byte select/zero — so like
+// `packed_lane_movement`/`packed_ssse3` in packed.rs the only thing to get
+// wrong is which source lane went where, and selectors are chosen to move
+// every lane rather than leaving an identity mapping that would pass against
+// a broken shuffle. VPSHUFD gets an extra broadcast-selector case (every
+// result lane takes source lane 0) precisely because that is the one input
+// where identical lanes are the *correct* answer rather than a weak draw.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wide_avx2_shuffle() {
+    run(vec![
+        vex_int("vpshufb xmm", 8, asm(|a| a.vpshufb(xmm0, xmm0, xmm1))),
+        wide_int("vpshufb ymm", 8, asm(|a| a.vpshufb(ymm0, ymm0, ymm1))),
+        vex_int(
+            "vpshufd xmm 0x1b",
+            32,
+            asm(|a| a.vpshufd(xmm0, xmm1, 0x1Bu32)),
+        ),
+        wide_int(
+            "vpshufd ymm 0x1b",
+            32,
+            asm(|a| a.vpshufd(ymm0, ymm1, 0x1Bu32)),
+        ),
+        vex_int(
+            "vpshufd xmm 0x00",
+            32,
+            asm(|a| a.vpshufd(xmm0, xmm1, 0x00u32)),
+        )
+        .shaped(LaneShape::Uniform),
+        vex_int(
+            "vpshuflw xmm 0x1b",
+            16,
+            asm(|a| a.vpshuflw(xmm0, xmm1, 0x1Bu32)),
+        ),
+        wide_int(
+            "vpshuflw ymm 0x1b",
+            16,
+            asm(|a| a.vpshuflw(ymm0, ymm1, 0x1Bu32)),
+        ),
+        vex_int(
+            "vpshufhw xmm 0x1b",
+            16,
+            asm(|a| a.vpshufhw(xmm0, xmm1, 0x1Bu32)),
+        ),
+        wide_int(
+            "vpshufhw ymm 0x1b",
+            16,
+            asm(|a| a.vpshufhw(ymm0, ymm1, 0x1Bu32)),
+        ),
+    ]);
+}
+
+// ---------------------------------------------------------------------------
+// AVX2 packed-integer PER-128-LANE unpack/interleave — the VEX non-destructive
+// counterparts of `packed_lane_movement`'s PUNPCKL*/PUNPCKH* pairs.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wide_avx2_unpack() {
+    run(vec![
+        vex_int("vpunpcklbw xmm", 8, asm(|a| a.vpunpcklbw(xmm0, xmm0, xmm1))),
+        wide_int("vpunpcklbw ymm", 8, asm(|a| a.vpunpcklbw(ymm0, ymm0, ymm1))),
+        vex_int("vpunpckhbw xmm", 8, asm(|a| a.vpunpckhbw(xmm0, xmm0, xmm1))),
+        wide_int("vpunpckhbw ymm", 8, asm(|a| a.vpunpckhbw(ymm0, ymm0, ymm1))),
+        vex_int(
+            "vpunpcklwd xmm",
+            16,
+            asm(|a| a.vpunpcklwd(xmm0, xmm0, xmm1)),
+        ),
+        wide_int(
+            "vpunpcklwd ymm",
+            16,
+            asm(|a| a.vpunpcklwd(ymm0, ymm0, ymm1)),
+        ),
+        vex_int(
+            "vpunpckhwd xmm",
+            16,
+            asm(|a| a.vpunpckhwd(xmm0, xmm0, xmm1)),
+        ),
+        wide_int(
+            "vpunpckhwd ymm",
+            16,
+            asm(|a| a.vpunpckhwd(ymm0, ymm0, ymm1)),
+        ),
+        vex_int(
+            "vpunpckldq xmm",
+            32,
+            asm(|a| a.vpunpckldq(xmm0, xmm0, xmm1)),
+        ),
+        wide_int(
+            "vpunpckldq ymm",
+            32,
+            asm(|a| a.vpunpckldq(ymm0, ymm0, ymm1)),
+        ),
+        vex_int(
+            "vpunpckhdq xmm",
+            32,
+            asm(|a| a.vpunpckhdq(xmm0, xmm0, xmm1)),
+        ),
+        wide_int(
+            "vpunpckhdq ymm",
+            32,
+            asm(|a| a.vpunpckhdq(ymm0, ymm0, ymm1)),
+        ),
+        vex_int(
+            "vpunpcklqdq xmm",
+            64,
+            asm(|a| a.vpunpcklqdq(xmm0, xmm0, xmm1)),
+        ),
+        wide_int(
+            "vpunpcklqdq ymm",
+            64,
+            asm(|a| a.vpunpcklqdq(ymm0, ymm0, ymm1)),
+        ),
+        vex_int(
+            "vpunpckhqdq xmm",
+            64,
+            asm(|a| a.vpunpckhqdq(xmm0, xmm0, xmm1)),
+        ),
+        wide_int(
+            "vpunpckhqdq ymm",
+            64,
+            asm(|a| a.vpunpckhqdq(ymm0, ymm0, ymm1)),
+        ),
+    ]);
+}
+
+// ---------------------------------------------------------------------------
+// AVX2 packed-integer saturating pack — the VEX non-destructive counterparts
+// of `packed_pack_saturating`'s PACKSSWB/PACKSSDW/PACKUSWB and
+// `packed_sse41`'s PACKUSDW. `lanes` here is the RESULT lane width (bytes for
+// the *WB forms, words for the *DW forms), matching packed.rs's convention —
+// the generator's signed lane-boundary draws in the wider SOURCE lanes are
+// what actually reach the saturating clamp on both sides.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wide_avx2_pack_saturating() {
+    run(vec![
+        vex_int("vpacksswb xmm", 8, asm(|a| a.vpacksswb(xmm0, xmm0, xmm1))),
+        wide_int("vpacksswb ymm", 8, asm(|a| a.vpacksswb(ymm0, ymm0, ymm1))),
+        vex_int("vpackssdw xmm", 16, asm(|a| a.vpackssdw(xmm0, xmm0, xmm1))),
+        wide_int("vpackssdw ymm", 16, asm(|a| a.vpackssdw(ymm0, ymm0, ymm1))),
+        vex_int("vpackuswb xmm", 8, asm(|a| a.vpackuswb(xmm0, xmm0, xmm1))),
+        wide_int("vpackuswb ymm", 8, asm(|a| a.vpackuswb(ymm0, ymm0, ymm1))),
+        vex_int("vpackusdw xmm", 16, asm(|a| a.vpackusdw(xmm0, xmm0, xmm1))),
+        wide_int("vpackusdw ymm", 16, asm(|a| a.vpackusdw(ymm0, ymm0, ymm1))),
+    ]);
+}
+
+// ---------------------------------------------------------------------------
+// AVX2 PALIGNR/BLENDW/BLENDD — the imm8-carrying members of the per-lane
+// family. VPALIGNR repeats `packed_ssse3`'s PALIGNR boundary coverage (an
+// in-range shift, and the past-the-end all-zero case at imm8 255, which is
+// architecturally pinned regardless of the operands). VPBLENDD is the one
+// case in this whole file — not just this test — whose imm8 does NOT repeat
+// per 128-bit half: `0x5A`'s low nibble (`0xA`) and high nibble (`0x5`) pick
+// different dwords, so its 256-bit case only passes if the upper half
+// actually consulted bits [7:4] instead of reusing bits [3:0] the way every
+// other imm8 case here does.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wide_avx2_align_blend() {
+    run(vec![
+        vex_int(
+            "vpalignr xmm 3",
+            8,
+            asm(|a| a.vpalignr(xmm0, xmm0, xmm1, 3u32)),
+        ),
+        wide_int(
+            "vpalignr ymm 3",
+            8,
+            asm(|a| a.vpalignr(ymm0, ymm0, ymm1, 3u32)),
+        ),
+        vex_int(
+            "vpalignr xmm 255",
+            8,
+            asm(|a| a.vpalignr(xmm0, xmm0, xmm1, 255u32)),
+        )
+        .shaped(LaneShape::Pinned),
+        vex_int(
+            "vpblendw xmm 0xa5",
+            16,
+            asm(|a| a.vpblendw(xmm0, xmm0, xmm1, 0xA5u32)),
+        ),
+        wide_int(
+            "vpblendw ymm 0xa5",
+            16,
+            asm(|a| a.vpblendw(ymm0, ymm0, ymm1, 0xA5u32)),
+        ),
+        vex_int(
+            "vpblendd xmm 0x5",
+            32,
+            asm(|a| a.vpblendd(xmm0, xmm0, xmm1, 0x5u32)),
+        ),
+        wide_int(
+            "vpblendd ymm 0x5a",
+            32,
+            asm(|a| a.vpblendd(ymm0, ymm0, ymm1, 0x5Au32)),
+        ),
     ]);
 }
 

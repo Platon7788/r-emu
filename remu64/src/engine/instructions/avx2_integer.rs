@@ -32,6 +32,23 @@
 //! forms) has no SSE counterpart in this codebase at all — see the note in
 //! `tests/differential/packed.rs` — so `sat_add_sub` below is new math, not a
 //! reuse, built directly on `i8`/`u8`/`i16`/`u16::saturating_add`/`saturating_sub`.
+//!
+//! # Lane movement: shuffle, unpack, pack, align, blend
+//!
+//! The same per-128-bit-half shape covers the SHUFFLE/UNPACK/PACK/ALIGN/
+//! BLEND family too — VPSHUFB/D/HW/LW, VPUNPCKL/H{BW,WD,DQ,QDQ}, the four
+//! saturating PACK* forms, VPALIGNR and VPBLENDW all repeat one 128-bit
+//! lane's worth of index/select math identically in each half, reusing
+//! [`ExecutionContext::execute_vex_binop`]/[`ExecutionContext::execute_vex_unop`]
+//! or their imm8-carrying counterparts
+//! [`ExecutionContext::execute_vex_binop_imm`]/[`ExecutionContext::execute_vex_unop_imm`]
+//! added below. VPBLENDD is the one exception: its imm8 selects across the
+//! *whole* 256-bit result rather than repeating a per-half mask, so it is
+//! handled by its own [`ExecutionContext::execute_vpblendd`] instead of
+//! going through the imm8 helper. Every closure here reproduces an existing
+//! SSE handler's math (`packed_shuffle.rs`, `packed_integer.rs`,
+//! `packed_conversion.rs`, `packed_misc.rs`'s `blend_lanes`), extracted or
+//! generalised over lane width just like this file's arithmetic closures.
 
 use super::packed_integer::{packed_abs, packed_minmax, packed_sign};
 use crate::HookManager;
@@ -454,6 +471,224 @@ fn sad_halves(a: u128, b: u128) -> u128 {
     (sum_low as u128) | ((sum_high as u128) << 64)
 }
 
+/// VPSHUFB: for each destination byte `i` in a 128-bit half, let `c` be
+/// `control`'s byte `i`; if `c`'s high bit (0x80) is set, the result byte is
+/// zero, otherwise it is `data`'s byte at index `c & 0x0F`. Reproduces
+/// `packed_shuffle.rs`'s `execute_pshufb` math, taking data and control as
+/// separate arguments rather than dst/src since the VEX form is
+/// non-destructive (`dst = op0`, `data = src1 = op1`, `control = src2 =
+/// op2`). Because this is only ever called on one 128-bit half at a time —
+/// [`ExecutionContext::execute_vex_binop`] applies it independently to each
+/// half — `c & 0x0F` can only select a byte from *this* half: the SDM's rule
+/// that VPSHUFB never crosses the 128-bit lane boundary falls out of the
+/// per-half closure shape rather than needing an explicit check here.
+fn shuffle_bytes(data: u128, control: u128) -> u128 {
+    let mut result = 0u128;
+    for i in 0..16 {
+        let c = ((control >> (i * 8)) & 0xFF) as u8;
+        if c & 0x80 != 0 {
+            continue;
+        }
+        let idx = (c & 0x0F) as u32;
+        let selected = (data >> (idx * 8)) & 0xFF;
+        result |= selected << (i * 8);
+    }
+    result
+}
+
+/// VPSHUFD: reorder `src`'s four dwords per `imm8`'s four 2-bit selectors
+/// (bits `[1:0]` -> result dword 0, `[3:2]` -> dword 1, `[5:4]` -> dword 2,
+/// `[7:6]` -> dword 3). Reproduces `packed_shuffle.rs`'s `execute_pshufd`
+/// math.
+fn shuffle_dwords(src: u128, imm8: u8) -> u128 {
+    let dwords = [
+        (src & 0xFFFF_FFFF) as u32,
+        ((src >> 32) & 0xFFFF_FFFF) as u32,
+        ((src >> 64) & 0xFFFF_FFFF) as u32,
+        ((src >> 96) & 0xFFFF_FFFF) as u32,
+    ];
+    let sel = |shift: u32| dwords[((imm8 >> shift) & 0x03) as usize] as u128;
+    sel(0) | (sel(2) << 32) | (sel(4) << 64) | (sel(6) << 96)
+}
+
+/// VPSHUFLW: reorder `src`'s low four words per `imm8`, same 2-bit-selector
+/// layout as [`shuffle_dwords`]; the high 64 bits pass through unchanged.
+/// Reproduces `packed_shuffle.rs`'s `execute_pshuflw` math.
+fn shuffle_words_low(src: u128, imm8: u8) -> u128 {
+    let words = [
+        (src & 0xFFFF) as u16,
+        ((src >> 16) & 0xFFFF) as u16,
+        ((src >> 32) & 0xFFFF) as u16,
+        ((src >> 48) & 0xFFFF) as u16,
+    ];
+    let sel = |shift: u32| words[((imm8 >> shift) & 0x03) as usize] as u128;
+    let low = sel(0) | (sel(2) << 16) | (sel(4) << 32) | (sel(6) << 48);
+    let high = src & 0xFFFF_FFFF_FFFF_FFFF_0000_0000_0000_0000u128;
+    low | high
+}
+
+/// VPSHUFHW: reorder `src`'s high four words per `imm8`, same 2-bit-selector
+/// layout as [`shuffle_dwords`]; the low 64 bits pass through unchanged.
+/// Reproduces `packed_shuffle.rs`'s `execute_pshufhw` math.
+fn shuffle_words_high(src: u128, imm8: u8) -> u128 {
+    let words = [
+        ((src >> 64) & 0xFFFF) as u16,
+        ((src >> 80) & 0xFFFF) as u16,
+        ((src >> 96) & 0xFFFF) as u16,
+        ((src >> 112) & 0xFFFF) as u16,
+    ];
+    let sel = |shift: u32| words[((imm8 >> shift) & 0x03) as usize] as u128;
+    let high = (sel(0) << 64) | (sel(2) << 80) | (sel(4) << 96) | (sel(6) << 112);
+    let low = src & 0xFFFF_FFFF_FFFF_FFFFu128;
+    low | high
+}
+
+/// VPUNPCKL{BW,WD,DQ,QDQ}: interleave the LOW half of `a`'s and `b`'s lanes
+/// at `lane_bits`-wide lanes (8, 16, 32 or 64), `a`'s lane going to the even
+/// result position and `b`'s to the odd one — generic over lane width the
+/// same way `packed_integer.rs`'s arithmetic helpers are, reproducing
+/// `packed_shuffle.rs`'s `execute_punpcklbw`/`wd`/`dq` and
+/// `execute_punpcklqdq` math (`a` plays dst's role, `b` plays src's).
+fn unpack_lo(a: u128, b: u128, lane_bits: u32) -> u128 {
+    let lane_mask = (1u128 << lane_bits) - 1;
+    let lanes = 64 / lane_bits;
+    let mut result = 0u128;
+    for i in 0..lanes {
+        let av = (a >> (i * lane_bits)) & lane_mask;
+        let bv = (b >> (i * lane_bits)) & lane_mask;
+        result |= av << (i * lane_bits * 2);
+        result |= bv << (i * lane_bits * 2 + lane_bits);
+    }
+    result
+}
+
+/// VPUNPCKH{BW,WD,DQ,QDQ}: [`unpack_lo`]'s mirror over the HIGH half of each
+/// operand's lanes. Reproduces `execute_punpckhbw`/`wd`/`dq`/`qdq`.
+fn unpack_hi(a: u128, b: u128, lane_bits: u32) -> u128 {
+    let lane_mask = (1u128 << lane_bits) - 1;
+    let lanes = 64 / lane_bits;
+    let mut result = 0u128;
+    for i in 0..lanes {
+        let av = (a >> (64 + i * lane_bits)) & lane_mask;
+        let bv = (b >> (64 + i * lane_bits)) & lane_mask;
+        result |= av << (i * lane_bits * 2);
+        result |= bv << (i * lane_bits * 2 + lane_bits);
+    }
+    result
+}
+
+/// The saturating narrow a single [`pack_saturate`] source lane goes through:
+/// a word (`src_bits == 16`) clamped into a signed or unsigned byte, or a
+/// dword (`src_bits == 32`) clamped into a signed or unsigned word. `signed`
+/// selects PACKSS* (clamped into the destination's signed range) vs PACKUS*
+/// (clamped into `[0, max]`, so a negative source goes to zero rather than
+/// wrapping). Matches `packed_conversion.rs`'s inlined PACKSSWB/PACKSSDW and
+/// PACKUSWB clamps and `packed_integer.rs`'s PACKUSDW `clamp`.
+fn clamp_pack_lane(raw: u128, src_bits: u32, signed: bool) -> u128 {
+    match (src_bits, signed) {
+        (16, true) => {
+            let v = raw as u16 as i16;
+            v.clamp(i8::MIN as i16, i8::MAX as i16) as i8 as u8 as u128
+        }
+        (16, false) => {
+            let v = raw as u16 as i16;
+            v.clamp(0, u8::MAX as i16) as u8 as u128
+        }
+        (32, true) => {
+            let v = raw as u32 as i32;
+            v.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16 as u128
+        }
+        (32, false) => {
+            let v = raw as u32 as i32;
+            v.clamp(0, u16::MAX as i32) as u16 as u128
+        }
+        _ => unreachable!("pack saturate is only defined at word or dword source lanes"),
+    }
+}
+
+/// VPACKSSWB/VPACKSSDW/VPACKUSWB/VPACKUSDW: saturate `a`'s `src_bits`-wide
+/// lanes into the result's low half and `b`'s into the high half, each
+/// narrowed to half its source width via [`clamp_pack_lane`]. `a` plays
+/// dst's role and `b` plays src's, matching every PACK* handler this
+/// reproduces (`packed_conversion.rs`'s `execute_packsswb`/`packssdw`/
+/// `packuswb`, `packed_integer.rs`'s `execute_packusdw`).
+fn pack_saturate(a: u128, b: u128, src_bits: u32, signed: bool) -> u128 {
+    let src_mask = (1u128 << src_bits) - 1;
+    let lanes = 128 / src_bits;
+    let dst_bits = src_bits / 2;
+    let dst_mask = (1u128 << dst_bits) - 1;
+    let mut result = 0u128;
+    for i in 0..lanes {
+        let raw = (a >> (i * src_bits)) & src_mask;
+        result |= (clamp_pack_lane(raw, src_bits, signed) & dst_mask) << (i * dst_bits);
+    }
+    for i in 0..lanes {
+        let raw = (b >> (i * src_bits)) & src_mask;
+        result |= (clamp_pack_lane(raw, src_bits, signed) & dst_mask) << ((lanes + i) * dst_bits);
+    }
+    result
+}
+
+/// VPALIGNR: concatenate `a:b` (`a` — src1 — as the HIGH 16 bytes, `b` — src2
+/// — as the LOW 16 bytes) into a 32-byte value, shift it right by `imm8`
+/// bytes, and take the low 16 bytes. Bytes shifted in from above the
+/// concatenation are zero, so `imm8 >= 32` yields 0. Reproduces
+/// `packed_integer.rs`'s `execute_palignr` math (there, dst plays `a`'s role
+/// and src plays `b`'s) — computed byte-by-byte to sidestep a `u128`
+/// shift-by-128-or-more.
+fn align_lanes(a: u128, b: u128, imm8: u8) -> u128 {
+    let imm = imm8 as usize;
+    let mut bytes = [0u8; 32];
+    for k in 0..16 {
+        bytes[k] = ((b >> (k * 8)) & 0xFF) as u8;
+        bytes[k + 16] = ((a >> (k * 8)) & 0xFF) as u8;
+    }
+    let mut result = 0u128;
+    for k in 0..16 {
+        let idx = k + imm;
+        if idx < 32 {
+            result |= (bytes[idx] as u128) << (k * 8);
+        }
+    }
+    result
+}
+
+/// VPBLENDW: select each of 8 word lanes from `b` (src2) when `mask`'s
+/// matching bit is 1, from `a` (src1) when it is 0 — the VEX non-destructive
+/// counterpart of `packed_misc.rs`'s `blend_lanes(dst, src, 16, ...)` used by
+/// `execute_pblendw` (there dst plays `a`'s role, src plays `b`'s and the
+/// mask is `imm8` directly rather than a predicate closure).
+fn blend_words(a: u128, b: u128, mask: u8) -> u128 {
+    let mut result = 0u128;
+    for i in 0..8 {
+        let lane = if (mask >> i) & 1 != 0 {
+            (b >> (i * 16)) & 0xFFFF
+        } else {
+            (a >> (i * 16)) & 0xFFFF
+        };
+        result |= lane << (i * 16);
+    }
+    result
+}
+
+/// VPBLENDD's per-half dword select: lane `i` (0..4) comes from `b` (src2)
+/// when `mask4`'s bit `i` is 1, from `a` (src1) when it is 0. Named
+/// separately from [`blend_words`] because VPBLENDD's *caller* — unlike
+/// every other instruction in this file — cannot just hand the same imm8 to
+/// both halves; see [`ExecutionContext::execute_vpblendd`]'s doc comment.
+fn blend_dwords(a: u128, b: u128, mask4: u8) -> u128 {
+    let mut result = 0u128;
+    for i in 0..4 {
+        let lane = if (mask4 >> i) & 1 != 0 {
+            (b >> (i * 32)) & 0xFFFF_FFFF
+        } else {
+            (a >> (i * 32)) & 0xFFFF_FFFF
+        };
+        result |= lane << (i * 32);
+    }
+    result
+}
+
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
     /// The VEX 3-operand plumbing shared by every instruction in this file:
     /// `dst = op0`, `src1 = op1`, `src2 = op2/m128/m256`. Applies `op`
@@ -572,6 +807,136 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             };
 
             let result = op(src);
+            self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        }
+
+        Ok(())
+    }
+
+    /// The VEX 3-operand-plus-imm8 plumbing for VPSHUFB's imm8-carrying
+    /// siblings (VPALIGNR, VPBLENDW): `dst = op0`, `src1 = op1`, `src2 =
+    /// op2/m128/m256`, `imm8 = op3` — the immediate is always the LAST
+    /// operand. Same per-half application and width-correct write as
+    /// [`execute_vex_binop`], with `imm8` threaded into `op` unchanged for
+    /// both halves (every instruction that uses this applies the *same*
+    /// imm8 to each 128-bit lane — VPBLENDD, whose imm8 instead spans the
+    /// whole 256-bit result, is handled by its own
+    /// [`execute_vpblendd`](Self::execute_vpblendd) rather than through
+    /// this helper).
+    pub(crate) fn execute_vex_binop_imm(
+        &mut self,
+        inst: &Instruction,
+        mnemonic: &str,
+        op: impl Fn(u128, u128, u8) -> u128,
+    ) -> Result<()> {
+        if inst.op_count() != 4 {
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{mnemonic} requires exactly 4 operands"
+            )));
+        }
+
+        let is_256bit = inst.op_register(0).is_ymm();
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src1_reg = self.convert_register(inst.op_register(1))?;
+        let imm8 = inst.immediate8();
+
+        if is_256bit {
+            let src1 = self.engine.cpu.try_read_ymm(src1_reg)?;
+            let src2 = match inst.op_kind(2) {
+                OpKind::Register => {
+                    let src2_reg = self.convert_register(inst.op_register(2))?;
+                    self.engine.cpu.try_read_ymm(src2_reg)?
+                }
+                OpKind::Memory => self.read_ymm_memory(inst, 2)?,
+                kind => {
+                    return Err(EmulatorError::UnsupportedInstruction(format!(
+                        "Unsupported {mnemonic} source operand type: {kind:?}"
+                    )));
+                }
+            };
+
+            let result = [op(src1[0], src2[0], imm8), op(src1[1], src2[1], imm8)];
+            self.engine.cpu.try_write_ymm(dst_reg, result)?;
+        } else {
+            let src1 = self.engine.cpu.try_read_xmm(src1_reg)?;
+            let src2 = match inst.op_kind(2) {
+                OpKind::Register => {
+                    let src2_reg = self.convert_register(inst.op_register(2))?;
+                    self.engine.cpu.try_read_xmm(src2_reg)?
+                }
+                OpKind::Memory => {
+                    let addr = self.calculate_memory_address(inst, 2)?;
+                    self.read_memory_128(addr)?
+                }
+                kind => {
+                    return Err(EmulatorError::UnsupportedInstruction(format!(
+                        "Unsupported {mnemonic} source operand type: {kind:?}"
+                    )));
+                }
+            };
+
+            let result = op(src1, src2, imm8);
+            self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        }
+
+        Ok(())
+    }
+
+    /// The VEX 2-operand-plus-imm8 plumbing for VPSHUFD/VPSHUFHW/VPSHUFLW:
+    /// `dst = op0`, `src = op1/m128/m256`, `imm8 = op2`. Same per-half
+    /// application and width-correct write as [`execute_vex_unop`], with the
+    /// same `imm8` applied to both halves (VPSHUFD/HW/LW use one imm8 for
+    /// the whole 256-bit result, unlike VPBLENDD).
+    pub(crate) fn execute_vex_unop_imm(
+        &mut self,
+        inst: &Instruction,
+        mnemonic: &str,
+        op: impl Fn(u128, u8) -> u128,
+    ) -> Result<()> {
+        if inst.op_count() != 3 {
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{mnemonic} requires exactly 3 operands"
+            )));
+        }
+
+        let is_256bit = inst.op_register(0).is_ymm();
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let imm8 = inst.immediate8();
+
+        if is_256bit {
+            let src = match inst.op_kind(1) {
+                OpKind::Register => {
+                    let src_reg = self.convert_register(inst.op_register(1))?;
+                    self.engine.cpu.try_read_ymm(src_reg)?
+                }
+                OpKind::Memory => self.read_ymm_memory(inst, 1)?,
+                kind => {
+                    return Err(EmulatorError::UnsupportedInstruction(format!(
+                        "Unsupported {mnemonic} source operand type: {kind:?}"
+                    )));
+                }
+            };
+
+            let result = [op(src[0], imm8), op(src[1], imm8)];
+            self.engine.cpu.try_write_ymm(dst_reg, result)?;
+        } else {
+            let src = match inst.op_kind(1) {
+                OpKind::Register => {
+                    let src_reg = self.convert_register(inst.op_register(1))?;
+                    self.engine.cpu.try_read_xmm(src_reg)?
+                }
+                OpKind::Memory => {
+                    let addr = self.calculate_memory_address(inst, 1)?;
+                    self.read_memory_128(addr)?
+                }
+                kind => {
+                    return Err(EmulatorError::UnsupportedInstruction(format!(
+                        "Unsupported {mnemonic} source operand type: {kind:?}"
+                    )));
+                }
+            };
+
+            let result = op(src, imm8);
             self.engine.cpu.try_write_xmm(dst_reg, result)?;
         }
 
@@ -936,5 +1301,139 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
     pub(crate) fn execute_vpsravd(&mut self, inst: &Instruction) -> Result<()> {
         self.execute_vex_binop(inst, "VPSRAVD", varshift_arith_right_d)
+    }
+
+    // -- Shuffle / permute within each 128-bit lane --------------------------
+
+    pub(crate) fn execute_vpshufb(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPSHUFB", shuffle_bytes)
+    }
+    pub(crate) fn execute_vpshufd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_unop_imm(inst, "VPSHUFD", shuffle_dwords)
+    }
+    pub(crate) fn execute_vpshufhw(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_unop_imm(inst, "VPSHUFHW", shuffle_words_high)
+    }
+    pub(crate) fn execute_vpshuflw(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_unop_imm(inst, "VPSHUFLW", shuffle_words_low)
+    }
+
+    // -- Unpack/interleave ----------------------------------------------------
+
+    pub(crate) fn execute_vpunpcklbw(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPUNPCKLBW", |a, b| unpack_lo(a, b, 8))
+    }
+    pub(crate) fn execute_vpunpckhbw(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPUNPCKHBW", |a, b| unpack_hi(a, b, 8))
+    }
+    pub(crate) fn execute_vpunpcklwd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPUNPCKLWD", |a, b| unpack_lo(a, b, 16))
+    }
+    pub(crate) fn execute_vpunpckhwd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPUNPCKHWD", |a, b| unpack_hi(a, b, 16))
+    }
+    pub(crate) fn execute_vpunpckldq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPUNPCKLDQ", |a, b| unpack_lo(a, b, 32))
+    }
+    pub(crate) fn execute_vpunpckhdq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPUNPCKHDQ", |a, b| unpack_hi(a, b, 32))
+    }
+    pub(crate) fn execute_vpunpcklqdq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPUNPCKLQDQ", |a, b| unpack_lo(a, b, 64))
+    }
+    pub(crate) fn execute_vpunpckhqdq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPUNPCKHQDQ", |a, b| unpack_hi(a, b, 64))
+    }
+
+    // -- Pack with saturation ---------------------------------------------------
+
+    pub(crate) fn execute_vpacksswb(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPACKSSWB", |a, b| pack_saturate(a, b, 16, true))
+    }
+    pub(crate) fn execute_vpackssdw(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPACKSSDW", |a, b| pack_saturate(a, b, 32, true))
+    }
+    pub(crate) fn execute_vpackuswb(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPACKUSWB", |a, b| pack_saturate(a, b, 16, false))
+    }
+    pub(crate) fn execute_vpackusdw(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPACKUSDW", |a, b| pack_saturate(a, b, 32, false))
+    }
+
+    // -- Align / blend ----------------------------------------------------------
+
+    pub(crate) fn execute_vpalignr(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop_imm(inst, "VPALIGNR", align_lanes)
+    }
+    pub(crate) fn execute_vpblendw(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop_imm(inst, "VPBLENDW", blend_words)
+    }
+
+    /// VPBLENDD: unlike every other instruction in this file, its imm8 is
+    /// NOT applied identically to both 128-bit halves at VEX.256 — the SDM
+    /// defines it as a single `FOR j = 0 to 7` loop over the whole
+    /// destination, so bits `[3:0]` select the low half's four dwords and
+    /// bits `[7:4]` select the high half's. That is a different byte of the
+    /// same imm8 per half rather than a repeated 4-bit mask, so this cannot
+    /// go through [`execute_vex_binop_imm`] (which always hands the *same*
+    /// `imm8` to both halves) — it repeats that helper's VEX-operand
+    /// plumbing directly instead. At VEX.128 there is only the one half, so
+    /// only bits `[3:0]` are ever consulted, matching the SDM's VEX.128 form.
+    pub(crate) fn execute_vpblendd(&mut self, inst: &Instruction) -> Result<()> {
+        let mnemonic = "VPBLENDD";
+        if inst.op_count() != 4 {
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{mnemonic} requires exactly 4 operands"
+            )));
+        }
+
+        let is_256bit = inst.op_register(0).is_ymm();
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src1_reg = self.convert_register(inst.op_register(1))?;
+        let imm8 = inst.immediate8();
+
+        if is_256bit {
+            let src1 = self.engine.cpu.try_read_ymm(src1_reg)?;
+            let src2 = match inst.op_kind(2) {
+                OpKind::Register => {
+                    let src2_reg = self.convert_register(inst.op_register(2))?;
+                    self.engine.cpu.try_read_ymm(src2_reg)?
+                }
+                OpKind::Memory => self.read_ymm_memory(inst, 2)?,
+                kind => {
+                    return Err(EmulatorError::UnsupportedInstruction(format!(
+                        "Unsupported {mnemonic} source operand type: {kind:?}"
+                    )));
+                }
+            };
+
+            let result = [
+                blend_dwords(src1[0], src2[0], imm8 & 0x0F),
+                blend_dwords(src1[1], src2[1], (imm8 >> 4) & 0x0F),
+            ];
+            self.engine.cpu.try_write_ymm(dst_reg, result)?;
+        } else {
+            let src1 = self.engine.cpu.try_read_xmm(src1_reg)?;
+            let src2 = match inst.op_kind(2) {
+                OpKind::Register => {
+                    let src2_reg = self.convert_register(inst.op_register(2))?;
+                    self.engine.cpu.try_read_xmm(src2_reg)?
+                }
+                OpKind::Memory => {
+                    let addr = self.calculate_memory_address(inst, 2)?;
+                    self.read_memory_128(addr)?
+                }
+                kind => {
+                    return Err(EmulatorError::UnsupportedInstruction(format!(
+                        "Unsupported {mnemonic} source operand type: {kind:?}"
+                    )));
+                }
+            };
+
+            let result = blend_dwords(src1, src2, imm8 & 0x0F);
+            self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        }
+
+        Ok(())
     }
 }
