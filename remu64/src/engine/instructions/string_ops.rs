@@ -1195,17 +1195,15 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    pub(crate) fn execute_pcmpistri(&mut self, inst: &Instruction) -> Result<()> {
-        // PCMPISTRI: Packed Compare Implicit Length Strings, Return Index
-        // Compares two null-terminated strings and returns the index of first matching/non-matching character
-        // Format: PCMPISTRI xmm1, xmm2/m128, imm8
-
+    /// Read the two vector operands and the imm8 control byte shared by all
+    /// four PCMPxSTRx forms: src1 is always an XMM register (op0), src2 is an
+    /// XMM register or m128 (op1), and the control byte is the imm8.
+    fn pcmpstr_operands(&mut self, inst: &Instruction) -> Result<(u128, u128, u8)> {
         use crate::error::EmulatorError;
-        use iced_x86::OpKind;
 
         if inst.op_count() != 3 {
             return Err(EmulatorError::UnsupportedInstruction(
-                "PCMPISTRI requires exactly 3 operands".to_string(),
+                "PCMPxSTRx requires exactly 3 operands".to_string(),
             ));
         }
 
@@ -1223,140 +1221,35 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
             _ => {
                 return Err(EmulatorError::UnsupportedInstruction(
-                    "Invalid PCMPISTRI operand types".to_string(),
+                    "Invalid PCMPxSTRx operand types".to_string(),
                 ));
             }
         };
 
-        let control = inst.immediate8();
+        Ok((src1_data, src2_data, inst.immediate8()))
+    }
 
-        // imm8[1:0]: element format. 00=unsigned byte, 01=unsigned word,
-        // 10=signed byte, 11=signed word.
-        let fmt = control & 0x03;
-        let elt_size: usize = if fmt == 0b00 || fmt == 0b10 { 1 } else { 2 };
-        let signed = fmt == 0b10 || fmt == 0b11;
-        let n: usize = 16 / elt_size;
-
-        // imm8[3:2]: aggregation operation.
-        let agg = (control >> 2) & 0x03;
-        // imm8[5:4]: polarity.
-        let polarity = (control >> 4) & 0x03;
-        // imm8[6]: index selection, least- vs most-significant set bit.
-        let use_msb_index = control & 0x40 != 0;
-
-        let extract = |data: u128, i: usize| -> i64 {
-            if elt_size == 1 {
-                let byte = ((data >> (i * 8)) & 0xFF) as u8;
-                if signed {
-                    byte as i8 as i64
-                } else {
-                    byte as i64
-                }
-            } else {
-                let word = ((data >> (i * 16)) & 0xFFFF) as u16;
-                if signed {
-                    word as i16 as i64
-                } else {
-                    word as i64
-                }
-            }
+    /// Explicit valid lengths (ESTR forms): len1 from EAX, len2 from EDX. Each
+    /// is the absolute value of the signed 32-bit register value, saturated to
+    /// the element count (16 for byte formats, 8 for word formats), per the
+    /// SDM. `unsigned_abs` avoids the overflow of negating `i32::MIN`.
+    fn pcmpstr_explicit_lengths(&self, imm8: u8) -> (usize, usize) {
+        let n = pcmpstr_elem_count(imm8);
+        let clamp = |raw: u64| -> usize {
+            let signed = (raw & 0xFFFF_FFFF) as u32 as i32;
+            (signed as i64).unsigned_abs().min(n as u64) as usize
         };
+        let len1 = clamp(self.engine.cpu.read_reg(Register::RAX));
+        let len2 = clamp(self.engine.cpu.read_reg(Register::RDX));
+        (len1, len2)
+    }
 
-        let a: Vec<i64> = (0..n).map(|i| extract(src1_data, i)).collect();
-        let b: Vec<i64> = (0..n).map(|i| extract(src2_data, i)).collect();
-
-        let la = a.iter().position(|&x| x == 0).unwrap_or(n);
-        let lb = b.iter().position(|&x| x == 0).unwrap_or(n);
-
-        // IntRes1: bit j set per the aggregation operation.
-        //
-        // Equal Any, Ranges and Equal Ordered all compare against elements of
-        // `b` (xmm2/src2), and a `b` position at or beyond `lb` is not real
-        // string data — it never contributes a match, however the raw byte
-        // happens to compare. This is *not* spelled out by a naive reading of
-        // the SDM's per-mode formulas (which look like they scan the full
-        // n-element window), but the hardware oracle in
-        // `tests/differential/strings.rs` disagreed with a first
-        // implementation that scanned the whole window, on real inputs where
-        // `lb` was short and the tail of `b` happened to collide with a valid
-        // `a` element or range. Equal Each does not need this: its formula
-        // already gates every position on `i < la`/`i < lb` directly.
-        let mut int_res1: u32 = 0;
-        match agg {
-            0b00 => {
-                // Equal Any: bit j set if b[j] is itself valid (j < lb) and
-                // matches any of a[0..la].
-                for (j, &bj) in b.iter().enumerate() {
-                    if j < lb && a[..la].contains(&bj) {
-                        int_res1 |= 1 << j;
-                    }
-                }
-            }
-            0b01 => {
-                // Ranges: a[0..la] read as (lo, hi) pairs; bit j set if b[j]
-                // is valid (j < lb) and falls within any pair.
-                let mut k = 0;
-                while 2 * k + 1 < la {
-                    let (lo, hi) = (a[2 * k], a[2 * k + 1]);
-                    for (j, &bj) in b.iter().enumerate() {
-                        if j < lb && bj >= lo && bj <= hi {
-                            int_res1 |= 1 << j;
-                        }
-                    }
-                    k += 1;
-                }
-            }
-            0b10 => {
-                // Equal Each: positional compare; a position past both strings'
-                // valid length is a vacuous match.
-                for i in 0..n {
-                    let (va, vb) = (i < la, i < lb);
-                    let bit = (!va && !vb) || (va == vb && a[i] == b[i]);
-                    if bit {
-                        int_res1 |= 1 << i;
-                    }
-                }
-            }
-            0b11 => {
-                // Equal Ordered (substring search): bit j set unless some
-                // element of a[0..la] contradicts b starting at j. Running
-                // past the 16-byte register window (j+k >= n) is a vacuous
-                // pass, per the SDM; running past b's own implicit length
-                // while still inside the window (lb <= j+k < n) is real
-                // register data past the string's end and is treated as a
-                // forced mismatch, same as Equal Any/Ranges above.
-                for j in 0..n {
-                    let mismatch = (0..la).any(|k| {
-                        let idx = j + k;
-                        idx < n && (idx >= lb || a[k] != b[idx])
-                    });
-                    if !mismatch {
-                        int_res1 |= 1 << j;
-                    }
-                }
-            }
-            _ => unreachable!("2-bit field"),
-        }
-
-        let mask: u32 = if n == 16 { 0xFFFF } else { 0x00FF };
-        int_res1 &= mask;
-
-        // IntRes2: IntRes1 with polarity applied.
-        let int_res2 = match polarity {
-            0b00 | 0b10 => int_res1,
-            0b01 => (!int_res1) & mask,
-            0b11 => {
-                let mut r = 0u32;
-                for i in 0..n {
-                    let bit = (int_res1 >> i) & 1;
-                    let out = if i < lb { bit ^ 1 } else { bit };
-                    r |= out << i;
-                }
-                r
-            }
-            _ => unreachable!("2-bit field"),
-        };
-
+    /// Write the index result to ECX (the I forms). imm8[6] selects least- vs
+    /// most-significant set bit of IntRes2; an all-zero IntRes2 yields the
+    /// element count. The result is 32-bit, zero-extended into RCX.
+    fn pcmpstr_write_index(&mut self, int_res2: u32, imm8: u8) {
+        let n = pcmpstr_elem_count(imm8);
+        let use_msb_index = imm8 & 0x40 != 0;
         let ecx: u64 = if int_res2 == 0 {
             n as u64
         } else if use_msb_index {
@@ -1364,17 +1257,262 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else {
             int_res2.trailing_zeros() as u64
         };
-
-        // PCMPISTRI always produces a 32-bit result, zero-extended into RCX.
         self.engine.cpu.write_reg(Register::ECX, ecx);
+    }
 
-        self.engine.cpu.rflags.set(Flags::CF, int_res2 != 0);
-        self.engine.cpu.rflags.set(Flags::ZF, lb < n);
-        self.engine.cpu.rflags.set(Flags::SF, la < n);
-        self.engine.cpu.rflags.set(Flags::OF, int_res2 & 1 != 0);
+    /// Write the mask result to XMM0 (the M forms). imm8[6]=0 stores IntRes2
+    /// zero-extended into XMM0's low bits (bit mask); imm8[6]=1 stores an
+    /// element-wide mask, each element all-ones or all-zero per its IntRes2 bit
+    /// (expanded mask). Uses the legacy-SSE write path, preserving YMM[255:128].
+    fn pcmpstr_write_mask(&mut self, int_res2: u32, imm8: u8) -> Result<()> {
+        let n = pcmpstr_elem_count(imm8);
+        let elt_size = 16 / n;
+        let expand = imm8 & 0x40 != 0;
+        let value: u128 = if !expand {
+            int_res2 as u128
+        } else {
+            let elem_mask: u128 = if elt_size == 1 { 0xFF } else { 0xFFFF };
+            let mut out = 0u128;
+            for i in 0..n {
+                if (int_res2 >> i) & 1 != 0 {
+                    out |= elem_mask << (i * elt_size * 8);
+                }
+            }
+            out
+        };
+        self.engine.cpu.try_write_xmm_legacy(Register::XMM0, value)
+    }
+
+    /// Apply the flag values PCMPxSTRx defines. AF and PF are architecturally
+    /// cleared; CF/ZF/SF/OF come from the shared core.
+    fn pcmpstr_set_flags(&mut self, flags: StringFlags) {
+        self.engine.cpu.rflags.set(Flags::CF, flags.cf);
+        self.engine.cpu.rflags.set(Flags::ZF, flags.zf);
+        self.engine.cpu.rflags.set(Flags::SF, flags.sf);
+        self.engine.cpu.rflags.set(Flags::OF, flags.of);
         self.engine.cpu.rflags.remove(Flags::AF);
         self.engine.cpu.rflags.remove(Flags::PF);
+    }
 
+    /// PCMPISTRI: Packed Compare Implicit Length Strings, Return Index.
+    /// Format: PCMPISTRI xmm1, xmm2/m128, imm8.
+    pub(crate) fn execute_pcmpistri(&mut self, inst: &Instruction) -> Result<()> {
+        let (src1, src2, imm8) = self.pcmpstr_operands(inst)?;
+        let (len1, len2) = pcmpstr_implicit_lengths(src1, src2, imm8);
+        let (int_res2, flags) = pcmpstr_core(src1, src2, len1, len2, imm8);
+        self.pcmpstr_write_index(int_res2, imm8);
+        self.pcmpstr_set_flags(flags);
         Ok(())
     }
+
+    /// PCMPESTRI: Packed Compare Explicit Length Strings, Return Index.
+    /// Lengths come from EAX (src1) and EDX (src2). Result → ECX.
+    pub(crate) fn execute_pcmpestri(&mut self, inst: &Instruction) -> Result<()> {
+        let (src1, src2, imm8) = self.pcmpstr_operands(inst)?;
+        let (len1, len2) = self.pcmpstr_explicit_lengths(imm8);
+        let (int_res2, flags) = pcmpstr_core(src1, src2, len1, len2, imm8);
+        self.pcmpstr_write_index(int_res2, imm8);
+        self.pcmpstr_set_flags(flags);
+        Ok(())
+    }
+
+    /// PCMPISTRM: Packed Compare Implicit Length Strings, Return Mask.
+    /// Result → XMM0.
+    pub(crate) fn execute_pcmpistrm(&mut self, inst: &Instruction) -> Result<()> {
+        let (src1, src2, imm8) = self.pcmpstr_operands(inst)?;
+        let (len1, len2) = pcmpstr_implicit_lengths(src1, src2, imm8);
+        let (int_res2, flags) = pcmpstr_core(src1, src2, len1, len2, imm8);
+        self.pcmpstr_write_mask(int_res2, imm8)?;
+        self.pcmpstr_set_flags(flags);
+        Ok(())
+    }
+
+    /// PCMPESTRM: Packed Compare Explicit Length Strings, Return Mask.
+    /// Lengths come from EAX (src1) and EDX (src2). Result → XMM0.
+    pub(crate) fn execute_pcmpestrm(&mut self, inst: &Instruction) -> Result<()> {
+        let (src1, src2, imm8) = self.pcmpstr_operands(inst)?;
+        let (len1, len2) = self.pcmpstr_explicit_lengths(imm8);
+        let (int_res2, flags) = pcmpstr_core(src1, src2, len1, len2, imm8);
+        self.pcmpstr_write_mask(int_res2, imm8)?;
+        self.pcmpstr_set_flags(flags);
+        Ok(())
+    }
+}
+
+/// The subset of RFLAGS that PCMPxSTRx computes. AF and PF are cleared
+/// separately by the caller.
+pub(crate) struct StringFlags {
+    pub cf: bool,
+    pub zf: bool,
+    pub sf: bool,
+    pub of: bool,
+}
+
+/// Number of elements in the 128-bit window for this data format: 16 for the
+/// byte formats (imm8[0]=0), 8 for the word formats (imm8[0]=1).
+fn pcmpstr_elem_count(imm8: u8) -> usize {
+    if imm8 & 0x01 == 0 { 16 } else { 8 }
+}
+
+/// Implicit valid lengths (ISTR forms): scan each operand for the first null
+/// element (byte or word per imm8[0]); the length is that element's index, or
+/// the element count if there is no null in the window.
+fn pcmpstr_implicit_lengths(xmm1: u128, xmm2: u128, imm8: u8) -> (usize, usize) {
+    let n = pcmpstr_elem_count(imm8);
+    let elt_size = 16 / n;
+    let scan = |data: u128| -> usize {
+        for i in 0..n {
+            let elem = if elt_size == 1 {
+                (data >> (i * 8)) & 0xFF
+            } else {
+                (data >> (i * 16)) & 0xFFFF
+            };
+            if elem == 0 {
+                return i;
+            }
+        }
+        n
+    };
+    (scan(xmm1), scan(xmm2))
+}
+
+/// Shared PCMPxSTRx core: given the two 128-bit operands and their EXPLICIT
+/// valid lengths, compute IntRes2 (the polarity-adjusted intermediate result,
+/// up to 16 bits) and the CF/ZF/SF/OF flag values. The output form (index vs
+/// mask, and how IntRes2 is rendered) is applied by the caller.
+fn pcmpstr_core(xmm1: u128, xmm2: u128, len1: usize, len2: usize, imm8: u8) -> (u32, StringFlags) {
+    // imm8[1:0]: element format. 00=unsigned byte, 01=unsigned word,
+    // 10=signed byte, 11=signed word.
+    let fmt = imm8 & 0x03;
+    let elt_size: usize = if fmt == 0b00 || fmt == 0b10 { 1 } else { 2 };
+    let signed = fmt == 0b10 || fmt == 0b11;
+    let n: usize = 16 / elt_size;
+
+    // imm8[3:2]: aggregation operation. imm8[5:4]: polarity.
+    let agg = (imm8 >> 2) & 0x03;
+    let polarity = (imm8 >> 4) & 0x03;
+
+    let extract = |data: u128, i: usize| -> i64 {
+        if elt_size == 1 {
+            let byte = ((data >> (i * 8)) & 0xFF) as u8;
+            if signed {
+                byte as i8 as i64
+            } else {
+                byte as i64
+            }
+        } else {
+            let word = ((data >> (i * 16)) & 0xFFFF) as u16;
+            if signed {
+                word as i16 as i64
+            } else {
+                word as i64
+            }
+        }
+    };
+
+    let a: Vec<i64> = (0..n).map(|i| extract(xmm1, i)).collect();
+    let b: Vec<i64> = (0..n).map(|i| extract(xmm2, i)).collect();
+
+    // Valid lengths are supplied explicitly by the caller (implicit forms
+    // pass the null-scan result; explicit forms pass the saturated EAX/EDX).
+    let la = len1;
+    let lb = len2;
+
+    // IntRes1: bit j set per the aggregation operation.
+    //
+    // Equal Any, Ranges and Equal Ordered all compare against elements of
+    // `b` (xmm2/src2), and a `b` position at or beyond `lb` is not real
+    // string data — it never contributes a match, however the raw byte
+    // happens to compare. This is *not* spelled out by a naive reading of
+    // the SDM's per-mode formulas (which look like they scan the full
+    // n-element window), but the hardware oracle in
+    // `tests/differential/strings.rs` disagreed with a first
+    // implementation that scanned the whole window, on real inputs where
+    // `lb` was short and the tail of `b` happened to collide with a valid
+    // `a` element or range. Equal Each does not need this: its formula
+    // already gates every position on `i < la`/`i < lb` directly.
+    let mut int_res1: u32 = 0;
+    match agg {
+        0b00 => {
+            // Equal Any: bit j set if b[j] is itself valid (j < lb) and
+            // matches any of a[0..la].
+            for (j, &bj) in b.iter().enumerate() {
+                if j < lb && a[..la].contains(&bj) {
+                    int_res1 |= 1 << j;
+                }
+            }
+        }
+        0b01 => {
+            // Ranges: a[0..la] read as (lo, hi) pairs; bit j set if b[j]
+            // is valid (j < lb) and falls within any pair.
+            let mut k = 0;
+            while 2 * k + 1 < la {
+                let (lo, hi) = (a[2 * k], a[2 * k + 1]);
+                for (j, &bj) in b.iter().enumerate() {
+                    if j < lb && bj >= lo && bj <= hi {
+                        int_res1 |= 1 << j;
+                    }
+                }
+                k += 1;
+            }
+        }
+        0b10 => {
+            // Equal Each: positional compare; a position past both strings'
+            // valid length is a vacuous match.
+            for i in 0..n {
+                let (va, vb) = (i < la, i < lb);
+                let bit = (!va && !vb) || (va == vb && a[i] == b[i]);
+                if bit {
+                    int_res1 |= 1 << i;
+                }
+            }
+        }
+        0b11 => {
+            // Equal Ordered (substring search): bit j set unless some
+            // element of a[0..la] contradicts b starting at j. Running
+            // past the 16-byte register window (j+k >= n) is a vacuous
+            // pass, per the SDM; running past b's own implicit length
+            // while still inside the window (lb <= j+k < n) is real
+            // register data past the string's end and is treated as a
+            // forced mismatch, same as Equal Any/Ranges above.
+            for j in 0..n {
+                let mismatch = (0..la).any(|k| {
+                    let idx = j + k;
+                    idx < n && (idx >= lb || a[k] != b[idx])
+                });
+                if !mismatch {
+                    int_res1 |= 1 << j;
+                }
+            }
+        }
+        _ => unreachable!("2-bit field"),
+    }
+
+    let mask: u32 = if n == 16 { 0xFFFF } else { 0x00FF };
+    int_res1 &= mask;
+
+    // IntRes2: IntRes1 with polarity applied.
+    let int_res2 = match polarity {
+        0b00 | 0b10 => int_res1,
+        0b01 => (!int_res1) & mask,
+        0b11 => {
+            let mut r = 0u32;
+            for i in 0..n {
+                let bit = (int_res1 >> i) & 1;
+                let out = if i < lb { bit ^ 1 } else { bit };
+                r |= out << i;
+            }
+            r
+        }
+        _ => unreachable!("2-bit field"),
+    };
+
+    let flags = StringFlags {
+        cf: int_res2 != 0,
+        zf: lb < n,
+        sf: la < n,
+        of: int_res2 & 1 != 0,
+    };
+
+    (int_res2, flags)
 }

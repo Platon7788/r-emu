@@ -1,0 +1,410 @@
+//! PCMPESTRI / PCMPISTRM / PCMPESTRM (and PCMPISTRI for good measure),
+//! validated against the host CPU's own SSE4.2 units.
+//!
+//! Each case builds two 16-byte operands, loads them into XMM1/XMM2 with
+//! MOVDQA (XMM0 is left for the mask forms to write), sets EAX/EDX for the
+//! explicit-length forms, and executes the instruction under remu64. The exact
+//! same operands (and lengths) are fed to the matching `std::arch::x86_64`
+//! intrinsic, and remu64's ECX / XMM0 / flags are asserted equal to what the
+//! silicon produced. The oracle is the hardware, so no result is hand-computed
+//! here — the inputs only have to *reach* each imm8 mode and output form.
+//!
+//! The imm8 must be a compile-time constant for the intrinsics, so the cases
+//! are enumerated with literal imm8 bytes rather than looped.
+
+#![cfg(target_arch = "x86_64")]
+
+use remu64::{Engine, EngineMode, Flags, Permission, Register, memory::MemoryTrait as _};
+use std::arch::x86_64::*;
+
+/// Whether this host can run the SSE4.2 string intrinsics. If not (rare on
+/// x86-64), the cases below skip: they compare against instructions the host
+/// cannot execute.
+fn host_has_sse42() -> bool {
+    is_x86_feature_detected!("sse4.2")
+}
+
+/// Pad a short byte sequence out to 16 bytes with `filler`.
+fn padded(bytes: &[u8], filler: u8) -> [u8; 16] {
+    let mut out = [filler; 16];
+    out[..bytes.len()].copy_from_slice(bytes);
+    out
+}
+
+/// Build a 16-byte operand of 16-bit little-endian elements, zero-filling the
+/// tail (which supplies the null-word terminator the implicit forms scan for).
+fn words(ws: &[u16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (i, w) in ws.iter().enumerate() {
+        out[i * 2..i * 2 + 2].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+/// Assemble `movdqa xmm1,[a]; movdqa xmm2,[b]; <instr>`, run it under remu64
+/// with EAX=`eax`, EDX=`edx`, and return (RCX, XMM0, RFLAGS). `instr` is the
+/// six raw bytes of the packed-compare instruction (opcode + ModRM 0xCA
+/// selecting xmm1 as src1 and xmm2 as src2 + imm8).
+fn run(instr: [u8; 6], a: [u8; 16], b: [u8; 16], eax: u32, edx: u32) -> (u64, u128, Flags) {
+    const CODE_BASE: u64 = 0x1000;
+    const CODE_LEN: u64 = 8 + 8 + 6;
+    let a_addr = CODE_BASE + CODE_LEN;
+    let b_addr = a_addr + 16;
+
+    let mut code = Vec::new();
+    // movdqa xmm1, [rip+disp32] at CODE_BASE, next RIP = CODE_BASE+8
+    code.extend_from_slice(&[0x66, 0x0F, 0x6F, 0x0D]);
+    code.extend_from_slice(&((a_addr as i64 - (CODE_BASE + 8) as i64) as i32).to_le_bytes());
+    // movdqa xmm2, [rip+disp32] at CODE_BASE+8, next RIP = CODE_BASE+16
+    code.extend_from_slice(&[0x66, 0x0F, 0x6F, 0x15]);
+    code.extend_from_slice(&((b_addr as i64 - (CODE_BASE + 16) as i64) as i32).to_le_bytes());
+    code.extend_from_slice(&instr);
+    assert_eq!(code.len() as u64, CODE_LEN);
+
+    let mut engine = Engine::new(EngineMode::Mode64);
+    engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+    engine.memory.write(CODE_BASE, &code).unwrap();
+    engine.memory.write(a_addr, &a).unwrap();
+    engine.memory.write(b_addr, &b).unwrap();
+    engine.reg_write(Register::RIP, CODE_BASE);
+    // Upper halves stay zero; the explicit forms read only EAX/EDX.
+    engine.reg_write(Register::RAX, eax as u64);
+    engine.reg_write(Register::RDX, edx as u64);
+
+    engine
+        .emu_start(CODE_BASE, CODE_BASE + CODE_LEN, 0, 0)
+        .unwrap();
+
+    (
+        engine.reg_read(Register::RCX),
+        engine.xmm_read(Register::XMM0),
+        engine.cpu.rflags,
+    )
+}
+
+#[target_feature(enable = "sse4.2")]
+unsafe fn load(bytes: &[u8; 16]) -> __m128i {
+    // SSE2 load: not covered by this fn's sse4.2 feature, so it needs the block.
+    unsafe { _mm_loadu_si128(bytes.as_ptr() as *const __m128i) }
+}
+
+#[target_feature(enable = "sse4.2")]
+unsafe fn to_u128(v: __m128i) -> u128 {
+    let mut buf = [0u8; 16];
+    // SSE2 store: not covered by this fn's sse4.2 feature, so it needs the block.
+    unsafe { _mm_storeu_si128(buf.as_mut_ptr() as *mut __m128i, v) };
+    u128::from_le_bytes(buf)
+}
+
+/// Host oracle for the implicit-length index form (PCMPISTRI):
+/// (index, CF, ZF, SF, OF).
+#[target_feature(enable = "sse4.2")]
+unsafe fn host_istri<const IMM: i32>(a: __m128i, b: __m128i) -> (i32, bool, bool, bool, bool) {
+    (
+        _mm_cmpistri::<IMM>(a, b),
+        _mm_cmpistrc::<IMM>(a, b) != 0,
+        _mm_cmpistrz::<IMM>(a, b) != 0,
+        _mm_cmpistrs::<IMM>(a, b) != 0,
+        _mm_cmpistro::<IMM>(a, b) != 0,
+    )
+}
+
+/// Host oracle for the explicit-length index form (PCMPESTRI).
+#[target_feature(enable = "sse4.2")]
+unsafe fn host_estri<const IMM: i32>(
+    a: __m128i,
+    la: i32,
+    b: __m128i,
+    lb: i32,
+) -> (i32, bool, bool, bool, bool) {
+    (
+        _mm_cmpestri::<IMM>(a, la, b, lb),
+        _mm_cmpestrc::<IMM>(a, la, b, lb) != 0,
+        _mm_cmpestrz::<IMM>(a, la, b, lb) != 0,
+        _mm_cmpestrs::<IMM>(a, la, b, lb) != 0,
+        _mm_cmpestro::<IMM>(a, la, b, lb) != 0,
+    )
+}
+
+/// Host oracle for the implicit-length mask form (PCMPISTRM):
+/// (XMM0 as u128, CF, ZF, SF, OF).
+#[target_feature(enable = "sse4.2")]
+unsafe fn host_istrm<const IMM: i32>(a: __m128i, b: __m128i) -> (u128, bool, bool, bool, bool) {
+    unsafe {
+        (
+            to_u128(_mm_cmpistrm::<IMM>(a, b)),
+            _mm_cmpistrc::<IMM>(a, b) != 0,
+            _mm_cmpistrz::<IMM>(a, b) != 0,
+            _mm_cmpistrs::<IMM>(a, b) != 0,
+            _mm_cmpistro::<IMM>(a, b) != 0,
+        )
+    }
+}
+
+/// Host oracle for the explicit-length mask form (PCMPESTRM).
+#[target_feature(enable = "sse4.2")]
+unsafe fn host_estrm<const IMM: i32>(
+    a: __m128i,
+    la: i32,
+    b: __m128i,
+    lb: i32,
+) -> (u128, bool, bool, bool, bool) {
+    unsafe {
+        (
+            to_u128(_mm_cmpestrm::<IMM>(a, la, b, lb)),
+            _mm_cmpestrc::<IMM>(a, la, b, lb) != 0,
+            _mm_cmpestrz::<IMM>(a, la, b, lb) != 0,
+            _mm_cmpestrs::<IMM>(a, la, b, lb) != 0,
+            _mm_cmpestro::<IMM>(a, la, b, lb) != 0,
+        )
+    }
+}
+
+/// The four flags PCMPxSTRx defines must match the host, and AF/PF must be
+/// cleared (the SDM defines them as architecturally zero).
+#[track_caller]
+fn assert_flags(flags: Flags, cf: bool, zf: bool, sf: bool, of: bool, imm: i32) {
+    assert_eq!(flags.contains(Flags::CF), cf, "CF, imm={imm:#04x}");
+    assert_eq!(flags.contains(Flags::ZF), zf, "ZF, imm={imm:#04x}");
+    assert_eq!(flags.contains(Flags::SF), sf, "SF, imm={imm:#04x}");
+    assert_eq!(flags.contains(Flags::OF), of, "OF, imm={imm:#04x}");
+    assert!(
+        !flags.contains(Flags::AF),
+        "AF must be clear, imm={imm:#04x}"
+    );
+    assert!(
+        !flags.contains(Flags::PF),
+        "PF must be clear, imm={imm:#04x}"
+    );
+}
+
+/// PCMPISTRI: implicit-length index. remu64 == host.
+macro_rules! check_istri {
+    ($a:expr, $b:expr, $imm:literal) => {{
+        let a = $a;
+        let b = $b;
+        let (ecx, _xmm, flags) = run([0x66, 0x0F, 0x3A, 0x63, 0xCA, $imm], a, b, 0, 0);
+        let (want, cf, zf, sf, of) = unsafe { host_istri::<$imm>(load(&a), load(&b)) };
+        assert_eq!(ecx as i32, want, "PCMPISTRI ECX, imm={:#04x}", $imm);
+        assert_flags(flags, cf, zf, sf, of, $imm);
+    }};
+}
+
+/// PCMPESTRI: explicit-length index. remu64 == host, same EAX/EDX.
+macro_rules! check_estri {
+    ($a:expr, $la:expr, $b:expr, $lb:expr, $imm:literal) => {{
+        let a = $a;
+        let b = $b;
+        let la: i32 = $la;
+        let lb: i32 = $lb;
+        let (ecx, _xmm, flags) = run(
+            [0x66, 0x0F, 0x3A, 0x61, 0xCA, $imm],
+            a,
+            b,
+            la as u32,
+            lb as u32,
+        );
+        let (want, cf, zf, sf, of) = unsafe { host_estri::<$imm>(load(&a), la, load(&b), lb) };
+        assert_eq!(
+            ecx as i32, want,
+            "PCMPESTRI ECX, imm={:#04x}, la={}, lb={}",
+            $imm, la, lb
+        );
+        assert_flags(flags, cf, zf, sf, of, $imm);
+    }};
+}
+
+/// PCMPISTRM: implicit-length mask. remu64 == host.
+macro_rules! check_istrm {
+    ($a:expr, $b:expr, $imm:literal) => {{
+        let a = $a;
+        let b = $b;
+        let (_ecx, xmm, flags) = run([0x66, 0x0F, 0x3A, 0x62, 0xCA, $imm], a, b, 0, 0);
+        let (want, cf, zf, sf, of) = unsafe { host_istrm::<$imm>(load(&a), load(&b)) };
+        assert_eq!(xmm, want, "PCMPISTRM XMM0, imm={:#04x}", $imm);
+        assert_flags(flags, cf, zf, sf, of, $imm);
+    }};
+}
+
+/// PCMPESTRM: explicit-length mask. remu64 == host, same EAX/EDX.
+macro_rules! check_estrm {
+    ($a:expr, $la:expr, $b:expr, $lb:expr, $imm:literal) => {{
+        let a = $a;
+        let b = $b;
+        let la: i32 = $la;
+        let lb: i32 = $lb;
+        let (_ecx, xmm, flags) = run(
+            [0x66, 0x0F, 0x3A, 0x60, 0xCA, $imm],
+            a,
+            b,
+            la as u32,
+            lb as u32,
+        );
+        let (want, cf, zf, sf, of) = unsafe { host_estrm::<$imm>(load(&a), la, load(&b), lb) };
+        assert_eq!(
+            xmm, want,
+            "PCMPESTRM XMM0, imm={:#04x}, la={}, lb={}",
+            $imm, la, lb
+        );
+        assert_flags(flags, cf, zf, sf, of, $imm);
+    }};
+}
+
+// ---------------------------------------------------------------------------
+// PCMPISTRI — the template, re-checked here against the host across every
+// aggregation mode, both formats, both polarities, and the MSB-index bit.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn istri_all_modes() {
+    if !host_has_sse42() {
+        return;
+    }
+    let abc = padded(b"abc\0", 0xFF);
+    let xbz = padded(b"xbz\0", 0xFF);
+    let needle = padded(b"bc\0", 0xFF);
+    let hay = padded(b"abcabc\0", 0xFF);
+    let az = padded(b"az\0", 0xFF); // Ranges: the single pair 'a'..'z'.
+    let mixed = padded(b"Hq9m\0", 0xFF);
+    let disjoint_a = padded(b"abc\0", 0xFE);
+    let disjoint_b = padded(b"xyz\0", 0xFD); // shares no byte with disjoint_a
+
+    // Equal Any, byte, positive / negative / MSB-index.
+    check_istri!(abc, xbz, 0x00);
+    check_istri!(abc, xbz, 0x10);
+    check_istri!(abc, xbz, 0x40);
+    // Ranges, byte.
+    check_istri!(az, mixed, 0x04);
+    check_istri!(az, mixed, 0x14);
+    // Equal Each, byte (identical and not).
+    check_istri!(abc, abc, 0x08);
+    check_istri!(abc, xbz, 0x08);
+    // Equal Ordered (substring search), byte, positive / MSB.
+    check_istri!(needle, hay, 0x0C);
+    check_istri!(needle, hay, 0x4C);
+    // IntRes2 == 0 → index is the element count (16).
+    check_istri!(disjoint_a, disjoint_b, 0x00);
+
+    // Word format (imm8[0]=1) across the modes.
+    let w_abc = words(&[b'a' as u16, b'b' as u16, b'c' as u16]);
+    let w_xbz = words(&[b'x' as u16, b'b' as u16, b'z' as u16]);
+    check_istri!(w_abc, w_xbz, 0x01); // Equal Any, word
+    check_istri!(w_abc, w_abc, 0x09); // Equal Each, word
+    check_istri!(w_abc, w_xbz, 0x0D); // Equal Ordered, word
+}
+
+// ---------------------------------------------------------------------------
+// PCMPESTRI — explicit lengths from EAX/EDX, including the saturation edges.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn estri_explicit_lengths() {
+    if !host_has_sse42() {
+        return;
+    }
+    // No embedded nulls, so only the explicit lengths bound the strings.
+    let mut a = [0u8; 16];
+    for (i, x) in a.iter_mut().enumerate() {
+        *x = b'a' + i as u8; // "abcdefghijklmnop"
+    }
+    let mut b = [0u8; 16];
+    for (i, x) in b.iter_mut().enumerate() {
+        *x = b'c' + (i as u8 % 4); // repeating "cdef"
+    }
+
+    // A spread of explicit lengths, including > element count (saturates to 16),
+    // negative (absolute value taken), i32::MIN (whose negation would overflow),
+    // and zero.
+    check_estri!(a, 3, b, 5, 0x00); // Equal Any
+    check_estri!(a, 16, b, 16, 0x00);
+    check_estri!(a, 100, b, 40, 0x00); // both saturate to 16
+    check_estri!(a, -3, b, -5, 0x00); // |len| = 3, 5
+    check_estri!(a, i32::MIN, b, 8, 0x00); // |MIN| saturates to 16
+    check_estri!(a, 0, b, 6, 0x00); // empty src1
+    check_estri!(a, 6, b, 0, 0x00); // empty src2
+
+    // Same length spread under the other aggregation modes and negation.
+    check_estri!(a, 4, b, 8, 0x04); // Ranges
+    check_estri!(a, 8, b, 8, 0x08); // Equal Each
+    check_estri!(a, 2, b, 12, 0x0C); // Equal Ordered
+    check_estri!(a, 5, b, 7, 0x10); // Equal Any, negated
+    check_estri!(a, 5, b, 7, 0x40); // Equal Any, MSB index
+
+    // Word format with explicit lengths (counts are elements, max 8).
+    let wa = words(&[10, 20, 30, 40, 50, 60, 70, 80]);
+    let wb = words(&[30, 40, 99, 20, 10, 60, 1, 2]);
+    check_estri!(wa, 3, wb, 5, 0x01); // Equal Any, word
+    check_estri!(wa, 100, wb, 100, 0x01); // saturate to 8
+    check_estri!(wa, -2, wb, 6, 0x09); // Equal Each, word, |len|=2
+    check_estri!(wa, 4, wb, 8, 0x0D); // Equal Ordered, word
+}
+
+// ---------------------------------------------------------------------------
+// PCMPISTRM / PCMPESTRM — mask output to XMM0, both the bit-mask (imm8[6]=0)
+// and expanded-mask (imm8[6]=1) forms, at byte and word formats.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn istrm_bit_and_expanded_masks() {
+    if !host_has_sse42() {
+        return;
+    }
+    let abc = padded(b"abc\0", 0xFF);
+    let xbz = padded(b"xbz\0", 0xFF);
+    let needle = padded(b"bc\0", 0xFF);
+    let hay = padded(b"abcabc\0", 0xFF);
+
+    // Bit mask (imm8[6]=0): IntRes2 zero-extended into XMM0's low bits.
+    check_istrm!(abc, xbz, 0x00); // Equal Any
+    check_istrm!(abc, abc, 0x08); // Equal Each
+    check_istrm!(needle, hay, 0x0C); // Equal Ordered
+    check_istrm!(abc, xbz, 0x10); // negated
+
+    // Expanded mask (imm8[6]=1): per-element all-ones / all-zero.
+    check_istrm!(abc, xbz, 0x40); // Equal Any, expanded byte
+    check_istrm!(abc, abc, 0x48); // Equal Each, expanded byte
+    check_istrm!(needle, hay, 0x4C); // Equal Ordered, expanded byte
+    check_istrm!(abc, xbz, 0x50); // negated, expanded
+
+    // Word format, both output forms.
+    let w_abc = words(&[b'a' as u16, b'b' as u16, b'c' as u16]);
+    let w_xbz = words(&[b'x' as u16, b'b' as u16, b'z' as u16]);
+    check_istrm!(w_abc, w_xbz, 0x01); // bit mask, word
+    check_istrm!(w_abc, w_xbz, 0x41); // expanded mask, word
+    check_istrm!(w_abc, w_abc, 0x49); // Equal Each, expanded word
+}
+
+#[test]
+fn estrm_bit_and_expanded_masks() {
+    if !host_has_sse42() {
+        return;
+    }
+    let mut a = [0u8; 16];
+    for (i, x) in a.iter_mut().enumerate() {
+        *x = b'a' + i as u8;
+    }
+    let mut b = [0u8; 16];
+    for (i, x) in b.iter_mut().enumerate() {
+        *x = b'c' + (i as u8 % 4);
+    }
+
+    // Bit mask, byte, with a spread of explicit lengths incl. saturation/negative.
+    check_estrm!(a, 6, b, 8, 0x00);
+    check_estrm!(a, 100, b, 40, 0x00); // saturate
+    check_estrm!(a, -4, b, 5, 0x08); // Equal Each, |len|=4
+    check_estrm!(a, 3, b, 10, 0x0C); // Equal Ordered
+    check_estrm!(a, 6, b, 8, 0x10); // negated
+
+    // Expanded mask, byte.
+    check_estrm!(a, 6, b, 8, 0x40);
+    check_estrm!(a, i32::MIN, b, 9, 0x40); // saturate, expanded
+    check_estrm!(a, 5, b, 7, 0x48); // Equal Each, expanded
+    check_estrm!(a, 4, b, 12, 0x4C); // Equal Ordered, expanded
+
+    // Word format, explicit lengths, both output forms.
+    let wa = words(&[10, 20, 30, 40, 50, 60, 70, 80]);
+    let wb = words(&[30, 40, 99, 20, 10, 60, 1, 2]);
+    check_estrm!(wa, 4, wb, 6, 0x01); // bit mask, word
+    check_estrm!(wa, 4, wb, 6, 0x41); // expanded mask, word
+    check_estrm!(wa, 100, wb, 100, 0x49); // Equal Each, expanded word, saturate
+}
