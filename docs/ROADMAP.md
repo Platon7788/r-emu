@@ -115,11 +115,16 @@ with the oracle. Ordered by real-world hit probability (from the coverage audit)
   `packed_ssse3` differential-oracle roster against the host CPU, plus a hand-written
   `pshufb_test`. CPUID leaf-1 ECX bit 9 (SSSE3) is now advertised (the whole family is
   backed). *(gate met: `REMU64_REQUIRE_AVX=1 cargo test --workspace` green, 89 binaries.)*
-- `[ ]` **SSE4.1/4.2:** PMULLD, PMULDQ, PTEST, ROUNDPS/PD/SS/SD (the RC-honoring
-  1A.2 `RoundingMode` is ready for these), INSERTPS, BLENDV(B/PS/PD), PINSR/PEXTR B/D/Q,
-  PCMPESTRI/PCMPISTRM/PCMPESTRM (only PCMPISTRI exists). Advertise the SSE4.1/4.2 CPUID
-  bits **only after** the ops are implemented and verified.
-  **Test Gate:** add these mnemonics to the `differential/packed.rs` roster.
+- `[x]` **SSE4.1 (complete):** PMULLD, PMULDQ, PACKUSDW, PMINSB/SD/UW/UD & PMAXSB/SD/UW/UD,
+  PTEST, ROUNDPS/PD/SS/SD (via the 1A.2 `RoundingMode`), INSERTPS, EXTRACTPS,
+  BLENDPS/PD, PBLENDW, BLENDVPS/PD, PBLENDVB, PINSRB/D/Q, PEXTRB/D/Q, PCMPEQQ, PHMINPOSUW,
+  MPSADBW, DPPS, DPPD. All in the `packed_sse41` differential-oracle roster (host-verified),
+  with hand tests for the GPR<->XMM moves (`pinsr_pextr_test`), PTEST (`ptest_test`), the
+  blends (`blend_test`), and DPPS/DPPD on finite inputs (`dpps_test` — their NaN result is
+  implementation-defined and excluded from the bit-for-bit oracle). CPUID leaf-1 ECX bit 19
+  now advertised. *(gate met: full workspace + `REMU64_REQUIRE_AVX=1` green.)*
+- `[ ]` **SSE4.2:** PCMPESTRI/PCMPISTRM/PCMPESTRM (only PCMPISTRI exists), CRC32. Advertise
+  the SSE4.2 CPUID bit only after these land.
 
 ### 1D — AVX2 256-bit integer + AVX scalar moves
 - `[ ]` VPADD/VPSUB/VPAND/VPOR/VPXOR/VPCMPEQ*/VPCMPGT*/VPMOVMSKB on **YMM**, VMOVD/VMOVQ
