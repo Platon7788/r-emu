@@ -44,8 +44,14 @@ fn run(op2: u8, ecx: u32, overrides: &[(i64, u8)]) -> (Vec<u8>, Flags) {
     }
 
     let mut engine = Engine::new(EngineMode::Mode64);
-    engine.memory.map(CODE_BASE, 0x1000, Permission::ALL).unwrap();
-    engine.memory.map(DATA_BASE, DATA_LEN, Permission::ALL).unwrap();
+    engine
+        .memory
+        .map(CODE_BASE, 0x1000, Permission::ALL)
+        .unwrap();
+    engine
+        .memory
+        .map(DATA_BASE, DATA_LEN, Permission::ALL)
+        .unwrap();
     // bt/bts/btr/btc dword ptr [rax], ecx  (ModRM 0x08: mod=00 reg=ecx(001) rm=rax(000))
     let code = [0x0Fu8, op2, 0x08];
     engine.memory.write(CODE_BASE, &code).unwrap();
@@ -72,8 +78,11 @@ const FORWARD_INDEX: u32 = 40;
 fn bt_memory_reads_the_extended_address_not_the_base_dword() {
     // Base dword all zero (so the wrong reading sees CF=0); the true target
     // byte's bit 0 is set (so the right reading sees CF=1).
-    let (page, flags) =
-        run(0xA3, FORWARD_INDEX, &[(0, 0x00), (1, 0x00), (2, 0x00), (3, 0x00), (5, 0x01)]);
+    let (page, flags) = run(
+        0xA3,
+        FORWARD_INDEX,
+        &[(0, 0x00), (1, 0x00), (2, 0x00), (3, 0x00), (5, 0x01)],
+    );
 
     assert!(
         flags.contains(Flags::CF),
@@ -103,7 +112,10 @@ fn bts_memory_sets_the_extended_byte_and_leaves_the_base_dword_alone() {
         "BTS must not touch byte base+1 — that is where the old width-modulo \
          bug wrote instead"
     );
-    assert_eq!(page[PTR_OFF], 0x00, "the base dword's low byte is untouched");
+    assert_eq!(
+        page[PTR_OFF], 0x00,
+        "the base dword's low byte is untouched"
+    );
 }
 
 #[test]
@@ -160,15 +172,17 @@ fn btc_memory_with_negative_index_walks_the_address_backward() {
     let neg8_as_u32 = (-8i32) as u32;
     let (page, flags) = run(0xBB, neg8_as_u32, &[(-1, 0x00), (0, 0xFF)]);
 
-    assert!(!flags.contains(Flags::CF), "the bit at base-1 was 0 before BTC");
+    assert!(
+        !flags.contains(Flags::CF),
+        "the bit at base-1 was 0 before BTC"
+    );
     assert_eq!(
         page[PTR_OFF - 1],
         0x01,
         "BTC with offset -8 must complement bit 0 of the byte one before the base address"
     );
     assert_eq!(
-        page[PTR_OFF],
-        0xFF,
+        page[PTR_OFF], 0xFF,
         "the base operand's own first byte must be untouched by a negative offset"
     );
 }

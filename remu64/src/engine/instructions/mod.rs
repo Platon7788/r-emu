@@ -164,7 +164,11 @@ pub(crate) fn sse_binary<T: SseFloat>(src1: T, src2: T, op: impl FnOnce(T, T) ->
         // invalid operation, whose answer is the indefinite rather than
         // whatever the host chose to produce.
         let result = op(src1, src2);
-        if result.is_nan() { T::INDEFINITE } else { result }
+        if result.is_nan() {
+            T::INDEFINITE
+        } else {
+            result
+        }
     }
 }
 

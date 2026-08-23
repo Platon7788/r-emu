@@ -22,7 +22,10 @@ const STACK_BASE: u64 = 0x7000;
 
 fn new_engine() -> Engine<OwnedMemory> {
     let mut engine = Engine::new(EngineMode::Mode64);
-    engine.memory.map(CODE_BASE, 0x1000, Permission::ALL).unwrap();
+    engine
+        .memory
+        .map(CODE_BASE, 0x1000, Permission::ALL)
+        .unwrap();
     engine
         .memory
         .map(STACK_BASE, 0x1000, Permission::READ | Permission::WRITE)

@@ -365,7 +365,10 @@ fn float_lane(rng: &mut Rng, bits: u32) -> u64 {
         7 => sign(s, of(max_exp, 1 << (mant_bits - 1))),
         8 => sign(
             s,
-            of(max_exp, (1 << (mant_bits - 1)) | (rng.next_u64() & (mant_max >> 1))),
+            of(
+                max_exp,
+                (1 << (mant_bits - 1)) | (rng.next_u64() & (mant_max >> 1)),
+            ),
         ),
         // Signalling NaNs: quiet bit clear, significand nonzero. Quieting one is
         // a rule of its own and the payload survives it.

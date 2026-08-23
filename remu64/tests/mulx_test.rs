@@ -394,7 +394,11 @@ fn mulx_32bit_dest_high_aliases_explicit_source() {
         "dest_high (EAX) must be the product's high word, computed from src \
          BEFORE dest_high's own write clobbers it"
     );
-    assert_eq!(engine.cpu.read_reg(Register::RCX) as u32, 0, "dest_low (ECX)");
+    assert_eq!(
+        engine.cpu.read_reg(Register::RCX) as u32,
+        0,
+        "dest_low (ECX)"
+    );
 }
 
 #[test]
@@ -414,7 +418,11 @@ fn mulx_32bit_dest_low_aliases_explicit_source() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RAX) as u32, 0, "dest_high (EAX)");
+    assert_eq!(
+        engine.cpu.read_reg(Register::RAX) as u32,
+        0,
+        "dest_high (EAX)"
+    );
     assert_eq!(
         engine.cpu.read_reg(Register::RCX) as u32,
         0x42,
@@ -440,7 +448,11 @@ fn mulx_32bit_dest_high_aliases_implicit_rdx() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RDX) as u32, 0, "dest_high (EDX)");
+    assert_eq!(
+        engine.cpu.read_reg(Register::RDX) as u32,
+        0,
+        "dest_high (EDX)"
+    );
     assert_eq!(
         engine.cpu.read_reg(Register::RCX) as u32,
         0x24,
@@ -466,7 +478,11 @@ fn mulx_32bit_dest_low_aliases_implicit_rdx() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 
-    assert_eq!(engine.cpu.read_reg(Register::RAX) as u32, 0, "dest_high (EAX)");
+    assert_eq!(
+        engine.cpu.read_reg(Register::RAX) as u32,
+        0,
+        "dest_high (EAX)"
+    );
     assert_eq!(
         engine.cpu.read_reg(Register::RDX) as u32,
         0x27,

@@ -38,7 +38,10 @@ fn push_once(mode: EngineMode, code: &[u8], read_len: usize) -> (u64, u64) {
 fn push_imm8_is_supported_in_32bit_mode() {
     // 6A 10 -> push imm8, sign-extended to the 32-bit operand size.
     let (delta, value) = push_once(EngineMode::Mode32, &[0x6A, 0x10], 4);
-    assert_eq!(delta, 4, "push imm8 must move ESP by the 32-bit operand size");
+    assert_eq!(
+        delta, 4,
+        "push imm8 must move ESP by the 32-bit operand size"
+    );
     assert_eq!(value, 0x10);
 }
 
@@ -92,7 +95,13 @@ fn push_imm8_with_operand_size_prefix_moves_esp_by_two() {
 #[test]
 fn push_segment_registers_is_supported_in_32bit_mode() {
     // 1E = push ds, 06 = push es, 0E = push cs, 16 = push ss, 0F A0 = push fs.
-    for code in [&[0x1E][..], &[0x06][..], &[0x0E][..], &[0x16][..], &[0x0F, 0xA0][..]] {
+    for code in [
+        &[0x1E][..],
+        &[0x06][..],
+        &[0x0E][..],
+        &[0x16][..],
+        &[0x0F, 0xA0][..],
+    ] {
         let mut engine = engine(EngineMode::Mode32);
         engine.memory.write(CODE, code).unwrap();
         engine
@@ -112,7 +121,10 @@ fn pop_segment_registers_is_supported_in_32bit_mode() {
     for code in [&[0x1F][..], &[0x07][..], &[0x17][..], &[0x0F, 0xA1][..]] {
         let mut engine = engine(EngineMode::Mode32);
         engine.reg_write(Register::RSP, 0x7000);
-        engine.memory.write(0x7000, &0x0000_002Bu32.to_le_bytes()).unwrap();
+        engine
+            .memory
+            .write(0x7000, &0x0000_002Bu32.to_le_bytes())
+            .unwrap();
         engine.memory.write(CODE, code).unwrap();
         engine
             .emu_start(CODE, 0, 0, 1)
@@ -178,7 +190,10 @@ fn push_then_pop_round_trips_in_32bit_mode() {
     // push 0x12345678 ; push 0x10 ; pop eax ; pop ecx
     engine
         .memory
-        .write(CODE, &[0x68, 0x78, 0x56, 0x34, 0x12, 0x6A, 0x10, 0x58, 0x59])
+        .write(
+            CODE,
+            &[0x68, 0x78, 0x56, 0x34, 0x12, 0x6A, 0x10, 0x58, 0x59],
+        )
         .unwrap();
     engine.emu_start(CODE, 0, 0, 4).unwrap();
 
@@ -239,9 +254,7 @@ fn pushfq_pushes_the_live_flags_and_popfq_can_clear_them() {
     // both clear, and require them clear afterwards.
     let mut e = engine(EngineMode::Mode64);
     e.reg_write(Register::RFLAGS, BASE | ZF | CF);
-    e.memory
-        .write(STACK_TOP - 8, &BASE.to_le_bytes())
-        .unwrap();
+    e.memory.write(STACK_TOP - 8, &BASE.to_le_bytes()).unwrap();
     e.reg_write(Register::RSP, STACK_TOP - 8);
     e.memory.write(CODE, &[0x9D]).unwrap();
     e.emu_start(CODE, 0, 0, 1).unwrap();

@@ -1247,10 +1247,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let extract = |data: u128, i: usize| -> i64 {
             if elt_size == 1 {
                 let byte = ((data >> (i * 8)) & 0xFF) as u8;
-                if signed { byte as i8 as i64 } else { byte as i64 }
+                if signed {
+                    byte as i8 as i64
+                } else {
+                    byte as i64
+                }
             } else {
                 let word = ((data >> (i * 16)) & 0xFFFF) as u16;
-                if signed { word as i16 as i64 } else { word as i64 }
+                if signed {
+                    word as i16 as i64
+                } else {
+                    word as i64
+                }
             }
         };
 

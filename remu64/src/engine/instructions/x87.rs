@@ -142,7 +142,11 @@ fn x87_binary(first: f64, second: f64, op: impl FnOnce(f64, f64) -> f64) -> f64 
 fn f80_to_f64(bytes: [u8; 10]) -> f64 {
     let significand = u64::from_le_bytes(bytes[..8].try_into().unwrap());
     let sign_exponent = u16::from_le_bytes([bytes[8], bytes[9]]);
-    let sign = if sign_exponent & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let sign = if sign_exponent & 0x8000 != 0 {
+        -1.0
+    } else {
+        1.0
+    };
     let exponent = (sign_exponent & 0x7FFF) as i32;
 
     if exponent == 0x7FFF {
@@ -248,7 +252,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let exponent = (bits >> significand_bits) & ((1u64 << exponent_bits) - 1);
         let quiet_bit = 1u64 << (significand_bits - 1);
 
-        if exponent == (1 << exponent_bits) - 1 && significand != 0 && significand & quiet_bit == 0 {
+        if exponent == (1 << exponent_bits) - 1 && significand != 0 && significand & quiet_bit == 0
+        {
             self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
             return (bits | quiet_bit, false);
         }
@@ -610,7 +615,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // A reversed form swaps the operands and nothing else. The NaN rule is
         // symmetric under that swap — it picks by significand, not by position
         // — so applying it to the swapped pair is the same answer.
-        let (a, b) = if reversed { (source, dst) } else { (dst, source) };
+        let (a, b) = if reversed {
+            (source, dst)
+        } else {
+            (dst, source)
+        };
         let result = x87_binary(a, b, |x, y| match op {
             FpuOp::Add => x + y,
             FpuOp::Sub => x - y,
@@ -734,10 +743,7 @@ mod tests {
     #[test]
     fn f80_encodes_one_point_five_as_the_manual_documents() {
         // 1.5 -> significand 0xC000_0000_0000_0000, biased exponent 0x3FFF.
-        assert_eq!(
-            f64_to_f80(1.5),
-            [0, 0, 0, 0, 0, 0, 0, 0xC0, 0xFF, 0x3F]
-        );
+        assert_eq!(f64_to_f80(1.5), [0, 0, 0, 0, 0, 0, 0, 0xC0, 0xFF, 0x3F]);
     }
 
     #[test]

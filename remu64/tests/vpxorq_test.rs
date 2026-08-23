@@ -308,7 +308,10 @@ fn remu64_vpxorq_xmm_reg(
     let code = a.assemble(CODE_BASE).unwrap();
 
     let mut engine = Engine::new(EngineMode::Mode64);
-    engine.memory.map(CODE_BASE, 0x1000, Permission::ALL).unwrap();
+    engine
+        .memory
+        .map(CODE_BASE, 0x1000, Permission::ALL)
+        .unwrap();
     engine.memory.write(CODE_BASE, &code).unwrap();
 
     engine.cpu.try_write_xmm(Register::XMM0, dst).unwrap();
@@ -337,10 +340,19 @@ fn remu64_vpxorq_xmm_bcst(
     let code = a.assemble(CODE_BASE).unwrap();
 
     let mut engine = Engine::new(EngineMode::Mode64);
-    engine.memory.map(CODE_BASE, 0x1000, Permission::ALL).unwrap();
-    engine.memory.map(DATA_BASE, 0x1000, Permission::ALL).unwrap();
+    engine
+        .memory
+        .map(CODE_BASE, 0x1000, Permission::ALL)
+        .unwrap();
+    engine
+        .memory
+        .map(DATA_BASE, 0x1000, Permission::ALL)
+        .unwrap();
     engine.memory.write(CODE_BASE, &code).unwrap();
-    engine.memory.write(DATA_BASE, &bcst_val.to_le_bytes()).unwrap();
+    engine
+        .memory
+        .write(DATA_BASE, &bcst_val.to_le_bytes())
+        .unwrap();
 
     engine.cpu.try_write_xmm(Register::XMM0, dst).unwrap();
     engine.cpu.try_write_xmm(Register::XMM1, src1).unwrap();
@@ -366,7 +378,10 @@ fn remu64_vpxorq_ymm_reg(
     let code = a.assemble(CODE_BASE).unwrap();
 
     let mut engine = Engine::new(EngineMode::Mode64);
-    engine.memory.map(CODE_BASE, 0x1000, Permission::ALL).unwrap();
+    engine
+        .memory
+        .map(CODE_BASE, 0x1000, Permission::ALL)
+        .unwrap();
     engine.memory.write(CODE_BASE, &code).unwrap();
 
     engine.cpu.try_write_ymm(Register::YMM0, dst).unwrap();
@@ -395,10 +410,19 @@ fn remu64_vpxorq_ymm_bcst(
     let code = a.assemble(CODE_BASE).unwrap();
 
     let mut engine = Engine::new(EngineMode::Mode64);
-    engine.memory.map(CODE_BASE, 0x1000, Permission::ALL).unwrap();
-    engine.memory.map(DATA_BASE, 0x1000, Permission::ALL).unwrap();
+    engine
+        .memory
+        .map(CODE_BASE, 0x1000, Permission::ALL)
+        .unwrap();
+    engine
+        .memory
+        .map(DATA_BASE, 0x1000, Permission::ALL)
+        .unwrap();
     engine.memory.write(CODE_BASE, &code).unwrap();
-    engine.memory.write(DATA_BASE, &bcst_val.to_le_bytes()).unwrap();
+    engine
+        .memory
+        .write(DATA_BASE, &bcst_val.to_le_bytes())
+        .unwrap();
 
     engine.cpu.try_write_ymm(Register::YMM0, dst).unwrap();
     engine.cpu.try_write_ymm(Register::YMM1, src1).unwrap();
@@ -430,7 +454,10 @@ fn xmm_no_opmask_matches_hardware() {
     }
     let native = unsafe { native_xmm_nomask(SRC1, SRC2) };
     let remu = remu64_vpxorq_xmm_reg(|a| a.vpxorq(xmm0, xmm1, xmm2), DST, SRC1, SRC2, None);
-    assert_eq!(remu, native, "no-opmask VPXORQ must be a flat XOR, same as VPXOR");
+    assert_eq!(
+        remu, native,
+        "no-opmask VPXORQ must be a flat XOR, same as VPXOR"
+    );
 }
 
 #[test]
@@ -442,12 +469,24 @@ fn xmm_merging_mask_matches_hardware() {
     // DST's old value.
     let k = 0b01u64;
     let native = unsafe { native_xmm_merge(DST, SRC1, SRC2, k) };
-    let remu = remu64_vpxorq_xmm_reg(|a| a.vpxorq(xmm0.k1(), xmm1, xmm2), DST, SRC1, SRC2, Some(k));
-    assert_eq!(remu, native, "merging-masking must preserve the masked-off lane's old value");
+    let remu = remu64_vpxorq_xmm_reg(
+        |a| a.vpxorq(xmm0.k1(), xmm1, xmm2),
+        DST,
+        SRC1,
+        SRC2,
+        Some(k),
+    );
+    assert_eq!(
+        remu, native,
+        "merging-masking must preserve the masked-off lane's old value"
+    );
     // Falsify against the bug this replaces: a flat, unmasked XOR would not
     // preserve DST's upper 64 bits at all.
     let flat_xor = SRC1 ^ SRC2;
-    assert_ne!(remu, flat_xor, "the masked-off lane must differ from an unmasked flat XOR");
+    assert_ne!(
+        remu, flat_xor,
+        "the masked-off lane must differ from an unmasked flat XOR"
+    );
 }
 
 #[test]
@@ -457,9 +496,22 @@ fn xmm_zeroing_mask_matches_hardware() {
     }
     let k = 0b01u64;
     let native = unsafe { native_xmm_zero(DST, SRC1, SRC2, k) };
-    let remu = remu64_vpxorq_xmm_reg(|a| a.vpxorq(xmm0.k1().z(), xmm1, xmm2), DST, SRC1, SRC2, Some(k));
-    assert_eq!(remu, native, "zeroing-masking must zero the masked-off lane");
-    assert_eq!(remu >> 64, 0, "the masked-off (high) lane must be exactly zero, not DST's old value");
+    let remu = remu64_vpxorq_xmm_reg(
+        |a| a.vpxorq(xmm0.k1().z(), xmm1, xmm2),
+        DST,
+        SRC1,
+        SRC2,
+        Some(k),
+    );
+    assert_eq!(
+        remu, native,
+        "zeroing-masking must zero the masked-off lane"
+    );
+    assert_eq!(
+        remu >> 64,
+        0,
+        "the masked-off (high) lane must be exactly zero, not DST's old value"
+    );
 }
 
 #[test]
@@ -469,12 +521,24 @@ fn xmm_broadcast_matches_hardware() {
     }
     let k = 0b11u64;
     let native = unsafe { native_xmm_bcst_merge(DST, SRC1, BCST, k) };
-    let remu = remu64_vpxorq_xmm_bcst(|a| a.vpxorq(xmm0.k1(), xmm1, bcst(qword_ptr(rax))), DST, SRC1, BCST, k);
-    assert_eq!(remu, native, "embedded broadcast must replicate one qword across every lane before the XOR");
+    let remu = remu64_vpxorq_xmm_bcst(
+        |a| a.vpxorq(xmm0.k1(), xmm1, bcst(qword_ptr(rax))),
+        DST,
+        SRC1,
+        BCST,
+        k,
+    );
+    assert_eq!(
+        remu, native,
+        "embedded broadcast must replicate one qword across every lane before the XOR"
+    );
     // Falsify against the bug: a plain (non-broadcast) 128-bit memory read
     // would need 16 bytes, not 8, and would not repeat the same qword twice.
     let naive_non_broadcast = SRC1 ^ ((BCST as u128) | ((BCST as u128) << 64));
-    assert_eq!(remu, naive_non_broadcast, "sanity: broadcasting one qword to both lanes here is the same as XOR-ing the replicated pattern directly");
+    assert_eq!(
+        remu, naive_non_broadcast,
+        "sanity: broadcasting one qword to both lanes here is the same as XOR-ing the replicated pattern directly"
+    );
 }
 
 #[test]
@@ -503,10 +567,24 @@ fn ymm_zeroing_mask_matches_hardware() {
     // through and zeros lanes 0 and 2.
     let k = 0b1010u64;
     let native = unsafe { native_ymm_zero(dst, src1, src2, k) };
-    let remu = remu64_vpxorq_ymm_reg(|a| a.vpxorq(ymm0.k1().z(), ymm1, ymm2), dst, src1, src2, Some(k));
+    let remu = remu64_vpxorq_ymm_reg(
+        |a| a.vpxorq(ymm0.k1().z(), ymm1, ymm2),
+        dst,
+        src1,
+        src2,
+        Some(k),
+    );
     assert_eq!(remu, native);
-    assert_eq!(remu[0] & (u64::MAX as u128), 0, "lane 0 (low qword of the low 128 bits) must be zeroed");
-    assert_eq!(remu[1] & (u64::MAX as u128), 0, "lane 2 (low qword of the high 128 bits) must be zeroed");
+    assert_eq!(
+        remu[0] & (u64::MAX as u128),
+        0,
+        "lane 0 (low qword of the low 128 bits) must be zeroed"
+    );
+    assert_eq!(
+        remu[1] & (u64::MAX as u128),
+        0,
+        "lane 2 (low qword of the high 128 bits) must be zeroed"
+    );
 }
 
 #[test]
@@ -518,6 +596,15 @@ fn ymm_broadcast_matches_hardware() {
     let src1 = [SRC1, !SRC1];
     let k = 0b1111u64;
     let native = unsafe { native_ymm_bcst_merge(dst, src1, BCST, k) };
-    let remu = remu64_vpxorq_ymm_bcst(|a| a.vpxorq(ymm0.k1(), ymm1, bcst(qword_ptr(rax))), dst, src1, BCST, k);
-    assert_eq!(remu, native, "embedded broadcast must replicate one qword across all four lanes");
+    let remu = remu64_vpxorq_ymm_bcst(
+        |a| a.vpxorq(ymm0.k1(), ymm1, bcst(qword_ptr(rax))),
+        dst,
+        src1,
+        BCST,
+        k,
+    );
+    assert_eq!(
+        remu, native,
+        "embedded broadcast must replicate one qword across all four lanes"
+    );
 }

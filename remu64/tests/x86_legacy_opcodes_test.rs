@@ -188,7 +188,10 @@ fn sahf_clears_flags_absent_from_ah_but_preserves_of() {
 fn lahf_sahf_round_trip_preserves_the_low_flag_byte() {
     let mut engine = engine(EngineMode::Mode32);
     // stc ; lahf ; clc ; sahf  -> CF back to 1
-    engine.memory.write(CODE, &[0xF9, 0x9F, 0xF8, 0x9E]).unwrap();
+    engine
+        .memory
+        .write(CODE, &[0xF9, 0x9F, 0xF8, 0x9E])
+        .unwrap();
     engine.emu_start(CODE, 0, 0, 4).unwrap();
     assert!(engine.flags_read().contains(Flags::CF));
 }
@@ -205,12 +208,18 @@ fn jecxz_jumps_when_ecx_is_zero() {
         .memory
         .write(
             CODE,
-            &[0xE3, 0x05, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xB8, 0x02, 0x00, 0x00, 0x00],
+            &[
+                0xE3, 0x05, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xB8, 0x02, 0x00, 0x00, 0x00,
+            ],
         )
         .unwrap();
     engine.reg_write(Register::RCX, 0);
     engine.emu_start(CODE, 0, 0, 2).unwrap();
-    assert_eq!(engine.reg_read(Register::EAX), 2, "jecxz should have jumped");
+    assert_eq!(
+        engine.reg_read(Register::EAX),
+        2,
+        "jecxz should have jumped"
+    );
 }
 
 #[test]
@@ -220,12 +229,18 @@ fn jecxz_falls_through_when_ecx_is_nonzero() {
         .memory
         .write(
             CODE,
-            &[0xE3, 0x05, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xB8, 0x02, 0x00, 0x00, 0x00],
+            &[
+                0xE3, 0x05, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xB8, 0x02, 0x00, 0x00, 0x00,
+            ],
         )
         .unwrap();
     engine.reg_write(Register::RCX, 1);
     engine.emu_start(CODE, 0, 0, 2).unwrap();
-    assert_eq!(engine.reg_read(Register::EAX), 1, "jecxz should have fallen through");
+    assert_eq!(
+        engine.reg_read(Register::EAX),
+        1,
+        "jecxz should have fallen through"
+    );
 }
 
 /// In 32-bit mode JECXZ tests ECX, so a value that is only nonzero above bit 31
@@ -237,7 +252,9 @@ fn jecxz_ignores_bits_above_ecx() {
         .memory
         .write(
             CODE,
-            &[0xE3, 0x05, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xB8, 0x02, 0x00, 0x00, 0x00],
+            &[
+                0xE3, 0x05, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xB8, 0x02, 0x00, 0x00, 0x00,
+            ],
         )
         .unwrap();
     engine.reg_write(Register::RCX, 0x0000_0001_0000_0000);
@@ -252,7 +269,9 @@ fn jrcxz_tests_the_full_rcx_in_64bit_mode() {
         .memory
         .write(
             CODE,
-            &[0xE3, 0x05, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xB8, 0x02, 0x00, 0x00, 0x00],
+            &[
+                0xE3, 0x05, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xB8, 0x02, 0x00, 0x00, 0x00,
+            ],
         )
         .unwrap();
     engine.reg_write(Register::RCX, 0x0000_0001_0000_0000);

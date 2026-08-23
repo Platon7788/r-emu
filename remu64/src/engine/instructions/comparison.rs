@@ -152,8 +152,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         );
 
         // The upper 64 bits of the destination are untouched.
-        let result = (dst_value & !0xFFFF_FFFF_FFFF_FFFFu128)
-            | if matched { u64::MAX as u128 } else { 0 };
+        let result =
+            (dst_value & !0xFFFF_FFFF_FFFF_FFFFu128) | if matched { u64::MAX as u128 } else { 0 };
 
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())

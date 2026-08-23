@@ -316,8 +316,16 @@ fn vex128_sqrt_logic_and_compare() {
         Case::float("vandpd", 64, asm(|a| a.vandpd(xmm0, xmm0, xmm1))),
         Case::float("vorpd", 64, asm(|a| a.vorpd(xmm0, xmm0, xmm1))),
         Case::float("vxorpd", 64, asm(|a| a.vxorpd(xmm0, xmm0, xmm1))),
-        Case::float("vshufps 0x1b", 32, asm(|a| a.vshufps(xmm0, xmm0, xmm1, 0x1Bu32))),
-        Case::float("vshufpd 0x01", 64, asm(|a| a.vshufpd(xmm0, xmm0, xmm1, 0x01u32))),
+        Case::float(
+            "vshufps 0x1b",
+            32,
+            asm(|a| a.vshufps(xmm0, xmm0, xmm1, 0x1Bu32)),
+        ),
+        Case::float(
+            "vshufpd 0x01",
+            64,
+            asm(|a| a.vshufpd(xmm0, xmm0, xmm1, 0x01u32)),
+        ),
     ];
     cases.extend(PREDICATES.iter().map(|(name, imm)| {
         Case::float(

@@ -62,8 +62,14 @@ fn equal_any_lsb_index() {
 
     assert_eq!(rcx, 1, "b[1]='b' is the only match, at the lowest index");
     assert!(flags.contains(Flags::CF), "IntRes2 is nonzero");
-    assert!(flags.contains(Flags::ZF), "b contains a null within its window");
-    assert!(flags.contains(Flags::SF), "a contains a null within its window");
+    assert!(
+        flags.contains(Flags::ZF),
+        "b contains a null within its window"
+    );
+    assert!(
+        flags.contains(Flags::SF),
+        "a contains a null within its window"
+    );
 }
 
 /// Equal Ordered / substring search (imm8 = 0x0C). Needle "bc" first matches
@@ -78,8 +84,14 @@ fn equal_ordered_substring_search() {
 
     assert_eq!(rcx, 1, "first substring match is at offset 1");
     assert!(flags.contains(Flags::CF));
-    assert!(flags.contains(Flags::ZF), "b='abcabc' has a null within its window");
-    assert!(flags.contains(Flags::SF), "a='bc' has a null within its window");
+    assert!(
+        flags.contains(Flags::ZF),
+        "b='abcabc' has a null within its window"
+    );
+    assert!(
+        flags.contains(Flags::SF),
+        "a='bc' has a null within its window"
+    );
     // IntRes2 bit 0 is not set (offset 0 is not a match), so OF is clear.
     assert!(!flags.contains(Flags::OF));
 }
@@ -121,7 +133,10 @@ fn negative_polarity_flips_the_result() {
     let (negative_rcx, negative_flags) = run_pcmpistri(a, b, 0x10);
 
     assert_eq!(positive_rcx, 1);
-    assert!(!positive_flags.contains(Flags::OF), "bit 0 of 0x0002 is clear");
+    assert!(
+        !positive_flags.contains(Flags::OF),
+        "bit 0 of 0x0002 is clear"
+    );
 
     assert_eq!(
         negative_rcx, 0,

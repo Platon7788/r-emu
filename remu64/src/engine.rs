@@ -619,9 +619,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Lea => self.execute_lea(inst),
             Mnemonic::Add => self.execute_add(inst),
             Mnemonic::Pop => self.execute_pop(inst),
-            Mnemonic::In | Mnemonic::Out
-            | Mnemonic::Insb | Mnemonic::Insw | Mnemonic::Insd
-            | Mnemonic::Outsb | Mnemonic::Outsw | Mnemonic::Outsd => self.execute_port_io(inst),
+            Mnemonic::In
+            | Mnemonic::Out
+            | Mnemonic::Insb
+            | Mnemonic::Insw
+            | Mnemonic::Insd
+            | Mnemonic::Outsb
+            | Mnemonic::Outsw
+            | Mnemonic::Outsd => self.execute_port_io(inst),
             Mnemonic::Into => self.execute_into(),
             Mnemonic::Iret | Mnemonic::Iretd | Mnemonic::Iretq => self.execute_iret(inst),
             Mnemonic::Ret => self.execute_ret(inst),
@@ -1010,14 +1015,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     fn compare_floats<T: PartialOrd>(&self, a: T, b: T, imm: u8) -> bool {
         let unordered = a.partial_cmp(&b).is_none();
         match imm & 7 {
-            0 => a == b,      // Equal
-            1 => a < b,       // Less than
-            2 => a <= b,      // Less than or equal
-            3 => unordered,   // Unordered (NaN)
-            4 => a != b,      // Not equal — true when unordered
-            5 => !(a < b),    // Not less than
-            6 => !(a <= b),   // Not less than or equal
-            _ => !unordered,  // Ordered (not NaN)
+            0 => a == b,     // Equal
+            1 => a < b,      // Less than
+            2 => a <= b,     // Less than or equal
+            3 => unordered,  // Unordered (NaN)
+            4 => a != b,     // Not equal — true when unordered
+            5 => !(a < b),   // Not less than
+            6 => !(a <= b),  // Not less than or equal
+            _ => !unordered, // Ordered (not NaN)
         }
     }
 

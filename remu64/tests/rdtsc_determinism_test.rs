@@ -27,7 +27,10 @@ fn rdtsc_is_reproducible_across_engines() {
     let code = [0x0F, 0x31, 0x0F, 0x31, 0x0F, 0x31];
     let first = read_tsc(&code, 3);
     let second = read_tsc(&code, 3);
-    assert_eq!(first, second, "two fresh engines must observe the same TSC sequence");
+    assert_eq!(
+        first, second,
+        "two fresh engines must observe the same TSC sequence"
+    );
 }
 
 #[test]
@@ -57,15 +60,27 @@ fn rdtscp_shares_the_counter_and_zeroes_ecx() {
     let mut engine = Engine::new(EngineMode::Mode64);
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     engine.reg_write(Register::RCX, 0xDEAD_BEEF_DEAD_BEEF);
-    engine.memory.write(0x1000, &[0x0F, 0x31, 0x0F, 0x01, 0xF9]).unwrap();
+    engine
+        .memory
+        .write(0x1000, &[0x0F, 0x31, 0x0F, 0x01, 0xF9])
+        .unwrap();
 
     engine.emu_start(0x1000, 0, 0, 1).unwrap();
     let first = engine.reg_read(Register::RAX) & 0xFFFF_FFFF;
-    engine.emu_start(engine.reg_read(Register::RIP), 0, 0, 1).unwrap();
+    engine
+        .emu_start(engine.reg_read(Register::RIP), 0, 0, 1)
+        .unwrap();
     let second = engine.reg_read(Register::RAX) & 0xFFFF_FFFF;
 
-    assert!(second > first, "RDTSCP must advance the same counter RDTSC does");
-    assert_eq!(engine.reg_read(Register::RCX) & 0xFFFF_FFFF, 0, "processor id");
+    assert!(
+        second > first,
+        "RDTSCP must advance the same counter RDTSC does"
+    );
+    assert_eq!(
+        engine.reg_read(Register::RCX) & 0xFFFF_FFFF,
+        0,
+        "processor id"
+    );
 }
 
 /// In 64-bit mode, writing EAX/EDX/ECX (32-bit register names) architecturally
@@ -81,7 +96,10 @@ fn rdtsc_and_rdtscp_zero_extend_their_destination_registers() {
     let mut engine = Engine::new(EngineMode::Mode64);
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
     // rdtsc ; rdtscp
-    engine.memory.write(0x1000, &[0x0F, 0x31, 0x0F, 0x01, 0xF9]).unwrap();
+    engine
+        .memory
+        .write(0x1000, &[0x0F, 0x31, 0x0F, 0x01, 0xF9])
+        .unwrap();
 
     engine.reg_write(Register::RAX, POISON | 0x1111_1111);
     engine.reg_write(Register::RDX, POISON | 0x2222_2222);
@@ -101,7 +119,9 @@ fn rdtsc_and_rdtscp_zero_extend_their_destination_registers() {
     engine.reg_write(Register::RAX, POISON | 0x1111_1111);
     engine.reg_write(Register::RDX, POISON | 0x2222_2222);
     engine.reg_write(Register::RCX, POISON | 0x3333_3333);
-    engine.emu_start(engine.reg_read(Register::RIP), 0, 0, 1).unwrap();
+    engine
+        .emu_start(engine.reg_read(Register::RIP), 0, 0, 1)
+        .unwrap();
     assert_eq!(
         engine.reg_read(Register::RAX) >> 32,
         0,

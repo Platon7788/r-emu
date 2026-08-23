@@ -231,7 +231,11 @@ fn test_loop_address_size_prefix_selects_ecx_not_rcx() {
     let mut engine = Engine::new(EngineMode::Mode64);
     engine
         .memory
-        .map(0x1000, 0x1000, Permission::READ | Permission::WRITE | Permission::EXEC)
+        .map(
+            0x1000,
+            0x1000,
+            Permission::READ | Permission::WRITE | Permission::EXEC,
+        )
         .unwrap();
 
     // 67 loop $+1  ; rel8 = 1: target is the byte right after the fallthrough nop.
@@ -263,7 +267,11 @@ fn test_loope_loopne_address_size_prefix_selects_ecx_not_rcx() {
         let mut engine = Engine::new(EngineMode::Mode64);
         engine
             .memory
-            .map(0x1000, 0x1000, Permission::READ | Permission::WRITE | Permission::EXEC)
+            .map(
+                0x1000,
+                0x1000,
+                Permission::READ | Permission::WRITE | Permission::EXEC,
+            )
             .unwrap();
 
         let code = [0x67, opcode, 0x01, 0x90, 0x90];

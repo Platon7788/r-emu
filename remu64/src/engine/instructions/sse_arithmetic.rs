@@ -1,8 +1,8 @@
+use super::sse_binary;
 use crate::HookManager;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
-use super::sse_binary;
 use iced_x86::{Instruction, OpKind};
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {

@@ -59,10 +59,7 @@ fn run(engine: &mut Engine<remu64::OwnedMemory>, code: &[u8], count: usize) {
 fn fld_m32fp_pushes_the_single_precision_value() {
     // D9 05 00 60 00 00 -> fld dword ptr [6000h]
     let mut engine = engine();
-    engine
-        .memory
-        .write(DATA, &1.5f32.to_le_bytes())
-        .unwrap();
+    engine.memory.write(DATA, &1.5f32.to_le_bytes()).unwrap();
     let top_before = engine.cpu.fpu.top;
 
     run(&mut engine, &[0xD9, 0x05, 0x00, 0x60, 0x00, 0x00], 1);
@@ -97,10 +94,7 @@ fn fld_m80fp_decodes_the_extended_precision_format() {
     let mut engine = engine();
     engine
         .memory
-        .write(
-            DATA,
-            &[0, 0, 0, 0, 0, 0, 0, 0xC0, 0xFF, 0x3F],
-        )
+        .write(DATA, &[0, 0, 0, 0, 0, 0, 0, 0xC0, 0xFF, 0x3F])
         .unwrap();
 
     run(&mut engine, &[0xDB, 0x2D, 0x00, 0x60, 0x00, 0x00], 1);
@@ -228,7 +222,10 @@ fn fstp_sti_copies_then_pops() {
     run(&mut engine, &code, 3);
 
     assert_eq!(engine.cpu.fpu.read_st(0), 2.0);
-    assert_eq!(engine.cpu.fpu.top, 7, "two pushes and one pop leave TOP at 7");
+    assert_eq!(
+        engine.cpu.fpu.top, 7,
+        "two pushes and one pop leave TOP at 7"
+    );
 }
 
 // ------------------------------------------------------- control / status
@@ -244,7 +241,10 @@ fn fnstcw_stores_the_live_control_word_not_a_constant() {
 
     run(&mut engine, &code, 2);
 
-    assert_eq!(engine.cpu.fpu.control_word, 0x0E7F, "fldcw must take effect");
+    assert_eq!(
+        engine.cpu.fpu.control_word, 0x0E7F,
+        "fldcw must take effect"
+    );
     assert_eq!(
         engine.memory.read_u16(DATA + 8).unwrap(),
         0x0E7F,
@@ -437,7 +437,11 @@ fn fld_quiets_a_signalling_nan_and_flags_the_invalid_operation() {
     );
     let mut stored = [0u8; 8];
     e.memory.read(DATA + 0x10, &mut stored).unwrap();
-    assert_eq!(u64::from_le_bytes(stored), QNAN64, "double SNaN not quieted");
+    assert_eq!(
+        u64::from_le_bytes(stored),
+        QNAN64,
+        "double SNaN not quieted"
+    );
     assert_eq!(
         e.cpu.fpu.status_word & 0x0001,
         0x0001,
@@ -456,7 +460,11 @@ fn fld_quiets_a_signalling_nan_and_flags_the_invalid_operation() {
     );
     let mut stored = [0u8; 4];
     e.memory.read(DATA + 0x10, &mut stored).unwrap();
-    assert_eq!(u32::from_le_bytes(stored), QNAN32, "single SNaN not quieted");
+    assert_eq!(
+        u32::from_le_bytes(stored),
+        QNAN32,
+        "single SNaN not quieted"
+    );
     assert_eq!(e.cpu.fpu.status_word & 0x0001, 0x0001);
 }
 
@@ -538,7 +546,9 @@ fn fist_rounds_to_even_and_stores_the_integer_indefinite() {
 
     for (value, expect16, expect32) in cases {
         let mut e = engine();
-        e.memory.write(DATA, &value.to_bits().to_le_bytes()).unwrap();
+        e.memory
+            .write(DATA, &value.to_bits().to_le_bytes())
+            .unwrap();
         // DD 05 <abs32>   fld qword [DATA]
         // DF 15 <abs32>   fist word  [DATA+16]
         // DB 15 <abs32>   fist dword [DATA+32]
@@ -557,7 +567,11 @@ fn fist_rounds_to_even_and_stores_the_integer_indefinite() {
 
         let mut dword = [0u8; 4];
         e.memory.read(DATA + 0x20, &mut dword).unwrap();
-        assert_eq!(u32::from_le_bytes(dword), expect32, "fist m32int of {value}");
+        assert_eq!(
+            u32::from_le_bytes(dword),
+            expect32,
+            "fist m32int of {value}"
+        );
     }
 }
 
@@ -623,7 +637,9 @@ fn fcom_condition_codes_and_exception_precedence() {
 
     // A denormal source with an ordinary ST(0): DE, no IE.
     let mut e = engine();
-    e.memory.write(DATA, &1.0f64.to_bits().to_le_bytes()).unwrap();
+    e.memory
+        .write(DATA, &1.0f64.to_bits().to_le_bytes())
+        .unwrap();
     e.memory
         .write(DATA + 0x10, &denormal.to_bits().to_le_bytes())
         .unwrap();
@@ -634,7 +650,11 @@ fn fcom_condition_codes_and_exception_precedence() {
         ],
         2,
     );
-    assert_eq!(e.cpu.fpu.status_word & (IE | DE), DE, "denormal alone is DE");
+    assert_eq!(
+        e.cpu.fpu.status_word & (IE | DE),
+        DE,
+        "denormal alone is DE"
+    );
 
     // The same denormal against a NaN: the invalid operation outranks it.
     let mut e = engine();
@@ -678,7 +698,9 @@ fn reversed_arithmetic_swaps_its_operands() {
         ("fdivr st(0), st(1)", 0xF9, 10.0 / 3.0),
     ] {
         let mut e = engine();
-        e.memory.write(DATA, &10.0f64.to_bits().to_le_bytes()).unwrap();
+        e.memory
+            .write(DATA, &10.0f64.to_bits().to_le_bytes())
+            .unwrap();
         e.memory
             .write(DATA + 0x10, &3.0f64.to_bits().to_le_bytes())
             .unwrap();
@@ -737,11 +759,14 @@ fn x87_nan_propagation_takes_the_larger_significand() {
 fn invalid_operations_produce_the_qnan_indefinite() {
     const INDEFINITE: u64 = 0xFFF8_0000_0000_0000;
     for (top, source) in [
-        (f64::INFINITY, f64::INFINITY),   // inf - inf via fsub
-        (0.0f64, f64::INFINITY),          // 0 * inf via fmul
+        (f64::INFINITY, f64::INFINITY), // inf - inf via fsub
+        (0.0f64, f64::INFINITY),        // 0 * inf via fmul
     ] {
         // fsub first, then fmul, each from a fresh engine.
-        for (opcode, applicable) in [(0x25u8, top.is_infinite() && source.is_infinite()), (0x0D, top == 0.0)] {
+        for (opcode, applicable) in [
+            (0x25u8, top.is_infinite() && source.is_infinite()),
+            (0x0D, top == 0.0),
+        ] {
             if !applicable {
                 continue;
             }

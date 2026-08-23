@@ -93,7 +93,11 @@ impl MemoryRegion {
     /// regions here, so this constructor itself must not assume page
     /// alignment or a full-page size.
     pub fn new(address: u64, size: usize, permissions: Permission) -> Self {
-        assert!(size > 0, "MemoryRegion::new() size must > 0: {:#x}", address);
+        assert!(
+            size > 0,
+            "MemoryRegion::new() size must > 0: {:#x}",
+            address
+        );
 
         Self {
             address,

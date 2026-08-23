@@ -164,16 +164,16 @@
 // nothing rather than failing the build.
 #![cfg(all(windows, target_arch = "x86_64"))]
 
+mod avx;
 mod branches;
 mod cases;
 mod floats;
+mod legacy_sse_wide;
 mod oracle;
 mod packed;
 mod remu;
 mod state;
 mod strings;
-mod avx;
-mod legacy_sse_wide;
 mod transfers;
 mod x87;
 

@@ -320,14 +320,14 @@ fn cmpsd_is_the_scalar_double_compare_not_the_string_one() {
     const NOWHERE: u64 = 0xDEAD_0000;
 
     for (lhs, rhs, imm, expect) in [
-        (1.0f64, 1.0f64, 0u8, true),  // EQ
-        (1.0, 2.0, 0, false),         // EQ
-        (1.0, 2.0, 1, true),          // LT
-        (2.0, 1.0, 1, false),         // LT
-        (f64::NAN, 1.0, 3, true),     // UNORD
-        (1.0, 1.0, 3, false),         // UNORD
-        (f64::NAN, 1.0, 4, true),     // NEQ is true on unordered
-        (f64::NAN, 1.0, 7, false),    // ORD
+        (1.0f64, 1.0f64, 0u8, true), // EQ
+        (1.0, 2.0, 0, false),        // EQ
+        (1.0, 2.0, 1, true),         // LT
+        (2.0, 1.0, 1, false),        // LT
+        (f64::NAN, 1.0, 3, true),    // UNORD
+        (1.0, 1.0, 3, false),        // UNORD
+        (f64::NAN, 1.0, 4, true),    // NEQ is true on unordered
+        (f64::NAN, 1.0, 7, false),   // ORD
     ] {
         let mut emu = Engine::new(EngineMode::Mode64);
         emu.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();

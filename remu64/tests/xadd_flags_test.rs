@@ -36,7 +36,14 @@ fn xadd_sets_addition_flags_not_subtraction_flags() {
     assert_eq!(xadd_edx, ECX, "original destination written to source");
 
     assert_eq!(xadd_ecx, add_ecx, "xadd and add must agree on the sum");
-    for flag in [Flags::CF, Flags::ZF, Flags::SF, Flags::OF, Flags::AF, Flags::PF] {
+    for flag in [
+        Flags::CF,
+        Flags::ZF,
+        Flags::SF,
+        Flags::OF,
+        Flags::AF,
+        Flags::PF,
+    ] {
         assert_eq!(
             xadd_flags.contains(flag),
             add_flags.contains(flag),
@@ -63,5 +70,9 @@ fn xadd_overflow_flag_drives_jge() {
     engine.emu_start(0x1000, 0, 0, 2).unwrap();
 
     // SF=0, OF=1 => SF != OF => jge not taken.
-    assert_eq!(engine.reg_read(Register::RIP), 0x1005, "jge must fall through");
+    assert_eq!(
+        engine.reg_read(Register::RIP),
+        0x1005,
+        "jge must fall through"
+    );
 }

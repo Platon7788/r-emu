@@ -46,11 +46,9 @@ fn with_carry_set(
 fn adc_32bit_all_ones_source_sets_carry_out() {
     // stc; adc eax, 0xFFFFFFFF  with eax = 0
     //   0 + 0xFFFFFFFF + 1 = 0x1_0000_0000 -> EAX = 0, CF = 1, ZF = 1
-    let engine = with_carry_set(
-        EngineMode::Mode32,
-        &[0x15, 0xFF, 0xFF, 0xFF, 0xFF],
-        |e| e.reg_write(Register::RAX, 0),
-    );
+    let engine = with_carry_set(EngineMode::Mode32, &[0x15, 0xFF, 0xFF, 0xFF, 0xFF], |e| {
+        e.reg_write(Register::RAX, 0)
+    });
     assert_eq!(engine.reg_read(Register::EAX), 0);
     assert!(
         engine.flags_read().contains(Flags::CF),
@@ -62,11 +60,9 @@ fn adc_32bit_all_ones_source_sets_carry_out() {
 #[test]
 fn adc_32bit_all_ones_source_carries_with_nonzero_dest() {
     // stc; adc eax, 0xFFFFFFFF  with eax = 1 -> 0x1_0000_0001 -> EAX = 1, CF = 1
-    let engine = with_carry_set(
-        EngineMode::Mode32,
-        &[0x15, 0xFF, 0xFF, 0xFF, 0xFF],
-        |e| e.reg_write(Register::RAX, 1),
-    );
+    let engine = with_carry_set(EngineMode::Mode32, &[0x15, 0xFF, 0xFF, 0xFF, 0xFF], |e| {
+        e.reg_write(Register::RAX, 1)
+    });
     assert_eq!(engine.reg_read(Register::EAX), 1);
     assert!(engine.flags_read().contains(Flags::CF));
     assert!(!engine.flags_read().contains(Flags::ZF));
@@ -157,11 +153,9 @@ fn adc_overflow_flag_uses_the_full_sum() {
     // stc; adc eax, 0x7FFFFFFF  with eax = 0
     //   0 + 0x7FFFFFFF + 1 = 0x80000000: signed overflow (positive + positive
     //   yielding a negative result), so OF = 1, SF = 1, CF = 0.
-    let engine = with_carry_set(
-        EngineMode::Mode32,
-        &[0x15, 0xFF, 0xFF, 0xFF, 0x7F],
-        |e| e.reg_write(Register::RAX, 0),
-    );
+    let engine = with_carry_set(EngineMode::Mode32, &[0x15, 0xFF, 0xFF, 0xFF, 0x7F], |e| {
+        e.reg_write(Register::RAX, 0)
+    });
     assert_eq!(engine.reg_read(Register::EAX), 0x8000_0000);
     assert!(
         engine.flags_read().contains(Flags::OF),

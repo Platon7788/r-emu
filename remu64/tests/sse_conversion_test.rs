@@ -416,20 +416,33 @@ fn float_to_integer_conversions_produce_the_integer_indefinite_value() {
     // rounds; CVTTPS2DQ truncates, so 2.5 goes to 2 either way but -2.5 does
     // not, which is what separates the two here.
     let lanes = [f32::NAN, 3.5e10, 2.5, -2.5];
-    let packed = lanes
-        .iter()
-        .enumerate()
-        .fold(0u128, |acc, (i, f)| acc | ((f.to_bits() as u128) << (i * 32)));
+    let packed = lanes.iter().enumerate().fold(0u128, |acc, (i, f)| {
+        acc | ((f.to_bits() as u128) << (i * 32))
+    });
 
     for (name, code, expect) in [
         // 66 0F 5B C1        cvtps2dq xmm0, xmm1
-        ("cvtps2dq", vec![0x66u8, 0x0F, 0x5B, 0xC1], [
-            INDEFINITE_32 as u32, INDEFINITE_32 as u32, 2, (-2i32) as u32,
-        ]),
+        (
+            "cvtps2dq",
+            vec![0x66u8, 0x0F, 0x5B, 0xC1],
+            [
+                INDEFINITE_32 as u32,
+                INDEFINITE_32 as u32,
+                2,
+                (-2i32) as u32,
+            ],
+        ),
         // F3 0F 5B C1        cvttps2dq xmm0, xmm1
-        ("cvttps2dq", vec![0xF3, 0x0F, 0x5B, 0xC1], [
-            INDEFINITE_32 as u32, INDEFINITE_32 as u32, 2, (-2i32) as u32,
-        ]),
+        (
+            "cvttps2dq",
+            vec![0xF3, 0x0F, 0x5B, 0xC1],
+            [
+                INDEFINITE_32 as u32,
+                INDEFINITE_32 as u32,
+                2,
+                (-2i32) as u32,
+            ],
+        ),
     ] {
         let mut engine = Engine::new(EngineMode::Mode64);
         engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();

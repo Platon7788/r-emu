@@ -310,7 +310,9 @@ fn wide_lane_movement() {
 /// changed nothing else.
 #[test]
 fn wide_zeroupper() {
-    run(vec![Case::new("vzeroupper", asm(|a| a.vzeroupper())).wide()]);
+    run(vec![
+        Case::new("vzeroupper", asm(|a| a.vzeroupper())).wide(),
+    ]);
 }
 
 /// The wide transfer needs its own scaffolding test for the same reason the

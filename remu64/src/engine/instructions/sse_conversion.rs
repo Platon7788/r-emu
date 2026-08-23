@@ -1,10 +1,10 @@
 #![allow(clippy::needless_range_loop)]
 
+use super::float_to_int;
 use crate::HookManager;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
-use super::float_to_int;
 use iced_x86::{Instruction, OpKind};
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
@@ -261,7 +261,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let narrow = inst.op_register(1).size() == 4;
                 let src = self.convert_register(inst.op_register(1))?;
                 let raw = self.engine.cpu.try_read_reg(src)?;
-                Ok(if narrow { raw as u32 as i32 as i64 } else { raw as i64 })
+                Ok(if narrow {
+                    raw as u32 as i32 as i64
+                } else {
+                    raw as i64
+                })
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
@@ -334,7 +338,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         // Convert to signed integer with rounding
-        let dst_bits = if self.is_64bit_register(dst_reg) { 64 } else { 32 };
+        let dst_bits = if self.is_64bit_register(dst_reg) {
+            64
+        } else {
+            32
+        };
         let int_val = float_to_int(float_value as f64, dst_bits, false);
 
         self.engine.cpu.try_write_reg(dst_reg, int_val as u64)?;
@@ -361,7 +369,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         // Convert to signed integer with rounding
-        let dst_bits = if self.is_64bit_register(dst_reg) { 64 } else { 32 };
+        let dst_bits = if self.is_64bit_register(dst_reg) {
+            64
+        } else {
+            32
+        };
         let int_val = float_to_int(double_value, dst_bits, false);
 
         self.engine.cpu.try_write_reg(dst_reg, int_val as u64)?;
@@ -388,7 +400,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         // Convert to signed integer with truncation
-        let dst_bits = if self.is_64bit_register(dst_reg) { 64 } else { 32 };
+        let dst_bits = if self.is_64bit_register(dst_reg) {
+            64
+        } else {
+            32
+        };
         let int_val = float_to_int(float_value as f64, dst_bits, true);
 
         self.engine.cpu.try_write_reg(dst_reg, int_val as u64)?;
@@ -415,7 +431,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         // Convert to signed integer with truncation
-        let dst_bits = if self.is_64bit_register(dst_reg) { 64 } else { 32 };
+        let dst_bits = if self.is_64bit_register(dst_reg) {
+            64
+        } else {
+            32
+        };
         let int_val = float_to_int(double_value, dst_bits, true);
 
         self.engine.cpu.try_write_reg(dst_reg, int_val as u64)?;
