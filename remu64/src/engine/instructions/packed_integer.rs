@@ -1541,11 +1541,24 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_vpcmpeqb(&mut self, inst: &Instruction) -> Result<()> {
-        // VPCMPEQB: Compare packed bytes for equality (AVX-512)
-        // Format: VPCMPEQB k1 {k2}, zmm2, zmm3/m512
-        //         VPCMPEQB k1 {k2}, ymm2, ymm3/m256
-        //         VPCMPEQB k1 {k2}, xmm2, xmm3/m128
+        // iced uses one mnemonic for both encodings. The VEX form
+        // (VPCMPEQB xmm/ymm1, xmm/ymm2, xmm/ymm3/m) writes an all-ones/all-zero
+        // vector — the common one, in memchr/strlen-style byte scans — while the
+        // EVEX form (VPCMPEQB k1 {k2}, ...) writes a mask register. Route on the
+        // destination's register class; the mask form is handled below.
+        if inst.op_register(0).is_xmm() || inst.op_register(0).is_ymm() {
+            return self.execute_vex_binop(inst, "VPCMPEQB", |a, b| {
+                let mut r = 0u128;
+                for i in 0..16 {
+                    if (a >> (i * 8)) & 0xFF == (b >> (i * 8)) & 0xFF {
+                        r |= 0xFFu128 << (i * 8);
+                    }
+                }
+                r
+            });
+        }
 
+        // EVEX mask form: VPCMPEQB k1 {k2}, {z}mm2, {z}mm3/m.
         if inst.op_count() != 3 {
             return Err(EmulatorError::UnsupportedInstruction(
                 "VPCMPEQB requires exactly 3 operands".to_string(),

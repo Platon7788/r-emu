@@ -454,6 +454,12 @@ fn wide_avx2_integer_logical() {
 #[test]
 fn wide_avx2_integer_compare() {
     run(vec![
+        // VPCMPEQB/W share a mnemonic with their EVEX mask forms; these VEX
+        // vector forms are the memchr/strlen path and must write a vector.
+        vex_int("vpcmpeqb xmm", 8, asm(|a| a.vpcmpeqb(xmm0, xmm0, xmm1))),
+        wide_int("vpcmpeqb ymm", 8, asm(|a| a.vpcmpeqb(ymm0, ymm0, ymm1))),
+        vex_int("vpcmpeqw xmm", 16, asm(|a| a.vpcmpeqw(xmm0, xmm0, xmm1))),
+        wide_int("vpcmpeqw ymm", 16, asm(|a| a.vpcmpeqw(ymm0, ymm0, ymm1))),
         vex_int("vpcmpeqd xmm", 32, asm(|a| a.vpcmpeqd(xmm0, xmm0, xmm1))),
         wide_int("vpcmpeqd ymm", 32, asm(|a| a.vpcmpeqd(ymm0, ymm0, ymm1))),
         vex_int("vpcmpeqq xmm", 64, asm(|a| a.vpcmpeqq(xmm0, xmm0, xmm1))),
