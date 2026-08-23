@@ -278,6 +278,33 @@ fn packed_ssse3() {
 }
 
 // ---------------------------------------------------------------------------
+// SSE4.1 packed-integer family: PMULLD/PMULDQ, PACKUSDW, and the signed/
+// unsigned min/max instructions (PMINSB/PMAXSB, PMINSD/PMAXSD, PMINUW/PMAXUW,
+// PMINUD/PMAXUD — PMINUD predates SSE4.1 and already had coverage elsewhere).
+// Extend this case list as more of the SSE4.1 set lands.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_sse41() {
+    let cases = vec![
+        Case::packed("pmulld", 32, asm(|a| a.pmulld(xmm0, xmm1))),
+        Case::packed("pmuldq", 64, asm(|a| a.pmuldq(xmm0, xmm1))),
+        Case::packed("packusdw", 16, asm(|a| a.packusdw(xmm0, xmm1))),
+        Case::packed("pminsb", 8, asm(|a| a.pminsb(xmm0, xmm1))),
+        Case::packed("pmaxsb", 8, asm(|a| a.pmaxsb(xmm0, xmm1))),
+        Case::packed("pminsd", 32, asm(|a| a.pminsd(xmm0, xmm1))),
+        Case::packed("pmaxsd", 32, asm(|a| a.pmaxsd(xmm0, xmm1))),
+        Case::packed("pminuw", 16, asm(|a| a.pminuw(xmm0, xmm1))),
+        Case::packed("pmaxuw", 16, asm(|a| a.pmaxuw(xmm0, xmm1))),
+        Case::packed("pminud", 32, asm(|a| a.pminud(xmm0, xmm1))),
+        Case::packed("pmaxud", 32, asm(|a| a.pmaxud(xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
 // Packed shifts. Two things to get wrong: the arithmetic ones replicate the
 // sign bit while the logical ones bring in zeros, and an out-of-range count
 // zeroes the lane (or, for PSRA*, fills it with the sign) rather than wrapping

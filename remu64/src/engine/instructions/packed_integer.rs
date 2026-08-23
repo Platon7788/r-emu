@@ -103,6 +103,38 @@ fn packed_horizontal(dst: u128, src: u128, lane_bits: u32, is_add: bool, saturat
     result
 }
 
+/// PMINSB/PMAXSB/PMINSD/PMAXSD/PMINUW/PMAXUW/PMAXUD (SSE4.1, and PMINUD which
+/// predates this family): elementwise `min`/`max` of `dst` and `src` at
+/// `lane_bits`-wide lanes, either signed or unsigned per `signed`. Reuses
+/// `sign_extend_lane` for the signed lanes so the comparison (and the stored
+/// result) both happen in `i128`/`u128` before truncating back to the lane.
+fn packed_minmax(dst: u128, src: u128, lane_bits: u32, signed: bool, is_max: bool) -> u128 {
+    let lane_mask = (1u128 << lane_bits) - 1;
+    let mut result = 0u128;
+    let mut shift = 0;
+    while shift < 128 {
+        let dst_raw = (dst >> shift) & lane_mask;
+        let src_raw = (src >> shift) & lane_mask;
+        let chosen = if signed {
+            let dst_signed = sign_extend_lane(dst_raw, lane_bits);
+            let src_signed = sign_extend_lane(src_raw, lane_bits);
+            let pick = if is_max {
+                dst_signed.max(src_signed)
+            } else {
+                dst_signed.min(src_signed)
+            };
+            pick as u128 & lane_mask
+        } else if is_max {
+            dst_raw.max(src_raw)
+        } else {
+            dst_raw.min(src_raw)
+        };
+        result |= chosen << shift;
+        shift += lane_bits;
+    }
+    result
+}
+
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
     pub(crate) fn execute_paddb(&mut self, inst: &Instruction) -> Result<()> {
         // PADDB: Add packed byte integers
@@ -1432,6 +1464,289 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             self.engine.cpu.try_write_reg(dst_reg, mask)?;
         }
 
+        Ok(())
+    }
+
+    pub(crate) fn execute_pmulld(&mut self, inst: &Instruction) -> Result<()> {
+        // PMULLD: Multiply packed signed doublewords, keep the low 32 bits of
+        // each 64-bit product (SSE4.1).
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PMULLD source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let mut result = 0u128;
+        for i in 0..4 {
+            let shift = i * 32;
+            let dst_dword = ((dst_value >> shift) & 0xFFFFFFFF) as u32 as i32;
+            let src_dword = ((src_value >> shift) & 0xFFFFFFFF) as u32 as i32;
+            let product = dst_dword.wrapping_mul(src_dword);
+            result |= (product as u32 as u128) << shift;
+        }
+
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_pmuldq(&mut self, inst: &Instruction) -> Result<()> {
+        // PMULDQ: Signed 32x32->64 multiply of the EVEN doublewords (SSE4.1).
+        // dword 0 of dst/src feeds result qword 0; dword 2 feeds result qword
+        // 1. Dwords 1 and 3 are ignored entirely.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PMULDQ source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let dst_dword0 = (dst_value & 0xFFFFFFFF) as u32 as i32 as i64;
+        let src_dword0 = (src_value & 0xFFFFFFFF) as u32 as i32 as i64;
+        let product_low = dst_dword0.wrapping_mul(src_dword0);
+
+        let dst_dword2 = ((dst_value >> 64) & 0xFFFFFFFF) as u32 as i32 as i64;
+        let src_dword2 = ((src_value >> 64) & 0xFFFFFFFF) as u32 as i32 as i64;
+        let product_high = dst_dword2.wrapping_mul(src_dword2);
+
+        let result = (product_low as u64 as u128) | ((product_high as u64 as u128) << 64);
+
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_packusdw(&mut self, inst: &Instruction) -> Result<()> {
+        // PACKUSDW: Pack signed doublewords into UNSIGNED words with
+        // saturation to [0, 65535] (SSE4.1). dst's 4 dwords become result
+        // words 0..4, src's 4 dwords become result words 4..8.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PACKUSDW source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let mut result = 0u128;
+        for i in 0..4 {
+            let dword = ((dst_value >> (i * 32)) & 0xFFFFFFFF) as u32 as i32;
+            let word = dword.clamp(0, u16::MAX as i32) as u16;
+            result |= (word as u128) << (i * 16);
+        }
+        for i in 0..4 {
+            let dword = ((src_value >> (i * 32)) & 0xFFFFFFFF) as u32 as i32;
+            let word = dword.clamp(0, u16::MAX as i32) as u16;
+            result |= (word as u128) << ((4 + i) * 16);
+        }
+
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_pminsb(&mut self, inst: &Instruction) -> Result<()> {
+        // PMINSB: Packed Minimum, signed byte lanes (SSE4.1)
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PMINSB source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let result = packed_minmax(dst_value, src_value, 8, true, false);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_pmaxsb(&mut self, inst: &Instruction) -> Result<()> {
+        // PMAXSB: Packed Maximum, signed byte lanes (SSE4.1)
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PMAXSB source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let result = packed_minmax(dst_value, src_value, 8, true, true);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_pminsd(&mut self, inst: &Instruction) -> Result<()> {
+        // PMINSD: Packed Minimum, signed doubleword lanes (SSE4.1)
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PMINSD source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let result = packed_minmax(dst_value, src_value, 32, true, false);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_pmaxsd(&mut self, inst: &Instruction) -> Result<()> {
+        // PMAXSD: Packed Maximum, signed doubleword lanes (SSE4.1)
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PMAXSD source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let result = packed_minmax(dst_value, src_value, 32, true, true);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_pminuw(&mut self, inst: &Instruction) -> Result<()> {
+        // PMINUW: Packed Minimum, unsigned word lanes (SSE4.1)
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PMINUW source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let result = packed_minmax(dst_value, src_value, 16, false, false);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_pmaxuw(&mut self, inst: &Instruction) -> Result<()> {
+        // PMAXUW: Packed Maximum, unsigned word lanes (SSE4.1)
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PMAXUW source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let result = packed_minmax(dst_value, src_value, 16, false, true);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_pmaxud(&mut self, inst: &Instruction) -> Result<()> {
+        // PMAXUD: Packed Maximum, unsigned doubleword lanes (SSE4.1)
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PMAXUD source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let result = packed_minmax(dst_value, src_value, 32, false, true);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
 }
