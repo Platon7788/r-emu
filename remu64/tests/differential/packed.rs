@@ -242,7 +242,15 @@ fn packed_lane_movement() {
 
 #[test]
 fn packed_ssse3() {
-    let cases = vec![Case::packed("pshufb", 8, asm(|a| a.pshufb(xmm0, xmm1)))];
+    let cases = vec![
+        Case::packed("pshufb", 8, asm(|a| a.pshufb(xmm0, xmm1))),
+        Case::packed("pabsb", 8, asm(|a| a.pabsb(xmm0, xmm1))),
+        Case::packed("pabsw", 16, asm(|a| a.pabsw(xmm0, xmm1))),
+        Case::packed("pabsd", 32, asm(|a| a.pabsd(xmm0, xmm1))),
+        Case::packed("psignb", 8, asm(|a| a.psignb(xmm0, xmm1))),
+        Case::packed("psignw", 16, asm(|a| a.psignw(xmm0, xmm1))),
+        Case::packed("psignd", 32, asm(|a| a.psignd(xmm0, xmm1))),
+    ];
     let mut h = Harness::new();
     h.run_all(cases);
     h.finish();

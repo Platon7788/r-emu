@@ -4,6 +4,57 @@ use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
 use iced_x86::{Instruction, OpKind};
 
+/// Sign-extend the low `lane_bits` bits of `raw` to `i128`, so a lane pulled
+/// out of a `u128` can be fed to `i128::wrapping_abs`/`wrapping_neg`.
+fn sign_extend_lane(raw: u128, lane_bits: u32) -> i128 {
+    let sign_bit = 1u128 << (lane_bits - 1);
+    if raw & sign_bit != 0 {
+        (raw as i128) - (1i128 << lane_bits)
+    } else {
+        raw as i128
+    }
+}
+
+/// PABSB/PABSW/PABSD (SSSE3): `dst = abs(src)` per lane of `lane_bits` bits
+/// (8, 16, or 32). The signed-minimum lane has no positive representation, so
+/// this widens to `i128` before calling `wrapping_abs` and truncates back —
+/// the same wraparound the hardware performs at the lane's own width, since
+/// the magnitude only ever needs one extra bit.
+fn packed_abs(src: u128, lane_bits: u32) -> u128 {
+    let lane_mask = (1u128 << lane_bits) - 1;
+    let mut result = 0u128;
+    let mut shift = 0;
+    while shift < 128 {
+        let raw = (src >> shift) & lane_mask;
+        let abs = sign_extend_lane(raw, lane_bits).wrapping_abs();
+        result |= (abs as u128 & lane_mask) << shift;
+        shift += lane_bits;
+    }
+    result
+}
+
+/// PSIGNB/PSIGNW/PSIGND (SSSE3): per lane of `lane_bits` bits, negate `dst` if
+/// the matching `src` lane is negative, zero it if `src` is zero, or leave it
+/// unchanged if `src` is positive. Uses `wrapping_neg` so a signed-minimum
+/// `dst` lane negates back to itself, matching the hardware.
+fn packed_sign(dst: u128, src: u128, lane_bits: u32) -> u128 {
+    let lane_mask = (1u128 << lane_bits) - 1;
+    let mut result = 0u128;
+    let mut shift = 0;
+    while shift < 128 {
+        let dst_raw = (dst >> shift) & lane_mask;
+        let src_signed = sign_extend_lane((src >> shift) & lane_mask, lane_bits);
+        let lane = match src_signed.signum() {
+            0 => 0,
+            s if s < 0 => sign_extend_lane(dst_raw, lane_bits).wrapping_neg() as u128 & lane_mask,
+            _ => dst_raw,
+        };
+        result |= lane << shift;
+        shift += lane_bits;
+    }
+    result
+}
+
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
     pub(crate) fn execute_paddb(&mut self, inst: &Instruction) -> Result<()> {
         // PADDB: Add packed byte integers
@@ -727,6 +778,153 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         }
 
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_pabsb(&mut self, inst: &Instruction) -> Result<()> {
+        // PABSB: Packed Absolute Value, byte lanes (SSSE3)
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PABSB source".to_string(),
+                ));
+            }
+        };
+
+        let result = packed_abs(src_value, 8);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_pabsw(&mut self, inst: &Instruction) -> Result<()> {
+        // PABSW: Packed Absolute Value, word lanes (SSSE3)
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PABSW source".to_string(),
+                ));
+            }
+        };
+
+        let result = packed_abs(src_value, 16);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_pabsd(&mut self, inst: &Instruction) -> Result<()> {
+        // PABSD: Packed Absolute Value, doubleword lanes (SSSE3)
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PABSD source".to_string(),
+                ));
+            }
+        };
+
+        let result = packed_abs(src_value, 32);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_psignb(&mut self, inst: &Instruction) -> Result<()> {
+        // PSIGNB: Packed Sign, byte lanes (SSSE3)
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PSIGNB source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let result = packed_sign(dst_value, src_value, 8);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_psignw(&mut self, inst: &Instruction) -> Result<()> {
+        // PSIGNW: Packed Sign, word lanes (SSSE3)
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PSIGNW source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let result = packed_sign(dst_value, src_value, 16);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_psignd(&mut self, inst: &Instruction) -> Result<()> {
+        // PSIGND: Packed Sign, doubleword lanes (SSSE3)
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PSIGND source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let result = packed_sign(dst_value, src_value, 32);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
