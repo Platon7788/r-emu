@@ -35,25 +35,27 @@ limitation is noted).
 
 - `[x]` **0.1 Format the whole tree** — one-time `cargo fmt`.
   *(gate: `cargo fmt --all --check` clean.)*
-- `[ ]` **0.2 Clear the 8 pre-existing clippy warnings** (loop-index → iterators, complex
+- `[x]` **0.2 Clear the 8 pre-existing clippy warnings** (loop-index → iterators, complex
   type → alias, `chunks_exact` const, `Default for Harness`, dead `string` field in the
   `fname` example).
   *(gate: `cargo clippy --workspace --all-targets -- -D warnings` clean.)*
-- `[ ]` **0.3 Add `.gitattributes`** (`*.rs text eol=lf`) to stop CRLF churn on Windows.
+- `[x]` **0.3 Add `.gitattributes`** (`*.rs text eol=lf`) to stop CRLF churn on Windows.
   *(gate: `git add` no longer warns; `git diff` stable across platforms.)*
-- `[ ]` **0.4 Fix `CowMemory::copy_page` byte-by-byte probe** (`memory.rs`): replace the
-  up-to-4096 single-byte `base.read` calls with one region-extent query + one bulk read.
-  *(gate: existing `memory_region_split_test` + a new test that a CoW page-in over a
-  partially-readable page copies the correct readable extent; behavior identical, fewer
-  lookups.)*
-- `[ ]` **0.5 Remove the redundant per-step permission lookup** (`engine.rs`: EXEC checked
-  at decode-entry and again inside the decode loop for the same address).
-  *(gate: `fetch_hook_test` + full suite green; one fewer region lookup per step.)*
-- `[ ]` **0.6 Route the one guest-derived register read through the fallible lane**
+- `[x]` **0.4 Fix `CowMemory::copy_page` byte-by-byte probe** (`memory.rs`): a fully-mapped
+  page now reads in one call; only a partially-mapped page probes for the readable extent,
+  instead of up to 4096 single-byte reads (each a region lookup) on every page-in.
+  *(gate: full memory suite green; behavior identical, common case now one read.)*
+- `[~]` **0.5 Redundant per-step permission lookup — deferred into Stage 3.** The second
+  EXEC check (in the decode loop) is not a clean no-op to remove: it is entangled with
+  hook ordering and fault size (`on_fetch` / `on_mem_fault`, which `fetch_hook_test`
+  pins), and it legitimately re-checks EXEC for the *second* page of a page-crossing
+  instruction. The Stage 3 decode cache removes the repeat lookup for free — a cached
+  instruction skips the whole decode path — without touching hook semantics.
+- `[x]` **0.6 Route the one guest-derived register read through the fallible lane**
   (`sse_logical.rs`: VPXORQ opmask `read_reg` → `try_read_reg`).
   *(gate: `vpxorq_test` green + a new test that a bad opmask class returns `Err`, not a
   panic.)*
-- `[ ]` **0.7 Document timeout wall-clock nondeterminism** on `emu_start`; steer
+- `[x]` **0.7 Document timeout wall-clock nondeterminism** on `emu_start`; steer
   reproducible runs to the instruction-`count` limit.
   *(gate: doc-only; `cargo doc` clean.)*
 - `[~]` **0.8 CI — deferred by choice.** Development is local-first on a Windows

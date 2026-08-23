@@ -634,7 +634,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // case, not a real K0 read).
         let k: u64 = if inst.has_op_mask() {
             let k_reg = self.convert_register(inst.op_mask())?;
-            self.engine.cpu.read_reg(k_reg)
+            // Guest-derived register: use the fallible lane so a wrong class
+            // returns an error instead of panicking, per the accessor policy.
+            self.engine.cpu.try_read_reg(k_reg)?
         } else {
             u64::MAX
         };

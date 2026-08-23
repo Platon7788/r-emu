@@ -531,25 +531,36 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
             return Ok(());
         }
 
-        // Try to read a full page from base memory to determine actual accessible size
+        // Fast path: a fully-mapped page reads in a single call, which is the
+        // overwhelmingly common case. Only a partially-mapped page (e.g. a
+        // minidump region that ends mid-page) falls back to probing for the
+        // readable extent, instead of paying a per-byte `read` — and per-byte
+        // region lookup — across the whole page.
         let mut page_data = vec![0u8; PS as usize];
-        let mut actual_size = 0;
-
-        // Read byte by byte to find the extent of readable memory
-        for offset in 0..PS as usize {
-            match self.base.read(page_addr + offset as u64, &mut [0u8; 1]) {
-                Ok(_) => actual_size += 1,
-                Err(_) => break, // Stop at first inaccessible byte
+        let actual_size = if self.base.read(page_addr, &mut page_data).is_ok() {
+            PS as usize
+        } else {
+            let mut size = 0usize;
+            let mut probe = [0u8; 1];
+            for offset in 0..PS as usize {
+                if self
+                    .base
+                    .read(page_addr + offset as u64, &mut probe)
+                    .is_ok()
+                {
+                    size += 1;
+                } else {
+                    break; // Stop at the first inaccessible byte.
+                }
             }
-        }
-
-        if actual_size == 0 {
-            return Err(EmulatorError::UnmappedMemory(page_addr));
-        }
-
-        // Read the actual accessible data
-        page_data.resize(actual_size, 0);
-        self.base.read(page_addr, &mut page_data)?;
+            if size == 0 {
+                return Err(EmulatorError::UnmappedMemory(page_addr));
+            }
+            // Read the accessible prefix in one call.
+            page_data.truncate(size);
+            self.base.read(page_addr, &mut page_data)?;
+            size
+        };
 
         // Get permissions from the base memory
         let perms = self.base.permissions(page_addr)?;
