@@ -237,6 +237,202 @@ fn avg_lanes(a: u128, b: u128, lane_bits: u32) -> u128 {
     result
 }
 
+/// Packed equality compare at `lane_bits`-wide lanes: each lane becomes
+/// all-ones when `a`'s lane equals `b`'s, all-zero otherwise. No reusable
+/// helper exists for this beyond the SSE PCMPEQW/PCMPEQB this crate already
+/// has VEX forms of (see `packed_integer.rs`) — VPCMPEQD/VPCMPEQQ have no SSE
+/// counterpart factored out the same way `packed_abs`/`packed_minmax`/
+/// `packed_sign` are, so this reproduces the inlined `execute_pcmpeqd`/
+/// `execute_pcmpeqq` math instead, generically over lane width.
+fn cmpeq_lanes(a: u128, b: u128, lane_bits: u32) -> u128 {
+    let lane_mask = (1u128 << lane_bits) - 1;
+    let mut result = 0u128;
+    let mut shift = 0;
+    while shift < 128 {
+        let av = (a >> shift) & lane_mask;
+        let bv = (b >> shift) & lane_mask;
+        if av == bv {
+            result |= lane_mask << shift;
+        }
+        shift += lane_bits;
+    }
+    result
+}
+
+/// Packed SIGNED greater-than compare at `lane_bits`-wide lanes: each lane
+/// becomes all-ones when `a`'s lane is signed-greater than `b`'s, all-zero
+/// otherwise. Reproduces `execute_pcmpgtb`/`w`/`d` and SSE4.2's
+/// `execute_pcmpgtq` generically, the same way [`cmpeq_lanes`] does for
+/// PCMPEQ*.
+fn cmpgt_lanes(a: u128, b: u128, lane_bits: u32) -> u128 {
+    let lane_mask = (1u128 << lane_bits) - 1;
+    let sign_bit = 1u128 << (lane_bits - 1);
+    let bias = 1i128 << lane_bits;
+    let mut result = 0u128;
+    let mut shift = 0;
+    while shift < 128 {
+        let araw = (a >> shift) & lane_mask;
+        let braw = (b >> shift) & lane_mask;
+        let av = if araw & sign_bit != 0 {
+            araw as i128 - bias
+        } else {
+            araw as i128
+        };
+        let bv = if braw & sign_bit != 0 {
+            braw as i128 - bias
+        } else {
+            braw as i128
+        };
+        if av > bv {
+            result |= lane_mask << shift;
+        }
+        shift += lane_bits;
+    }
+    result
+}
+
+/// Packed shift left logical at `lane_bits`-wide lanes, taking the *whole*
+/// count the way [`ExecutionContext::read_vex_shift_count`] reads it: a count
+/// at or past the lane width zeroes the lane outright, matching the SSE rule
+/// `packed_misc.rs`'s `execute_psllw`/`pslld`/`psllq` already implement (see
+/// that file's `packed_shift_count` doc comment for why the whole count, not
+/// a masked one, is what makes the out-of-range case behave). `count` is
+/// guaranteed < `lane_bits` past the early return, so the shift below never
+/// overflows the lane's own primitive width.
+fn shl_lanes(a: u128, count: u64, lane_bits: u32) -> u128 {
+    if count >= lane_bits as u64 {
+        return 0;
+    }
+    let lane_mask = (1u128 << lane_bits) - 1;
+    let mut result = 0u128;
+    let mut shift = 0;
+    while shift < 128 {
+        let v = (a >> shift) & lane_mask;
+        result |= ((v << count) & lane_mask) << shift;
+        shift += lane_bits;
+    }
+    result
+}
+
+/// Packed shift right logical at `lane_bits`-wide lanes — the mirror of
+/// [`shl_lanes`], same whole-count rule, same SSE reuse (`execute_psrlw`/
+/// `psrld`/`psrlq`).
+fn shr_lanes(a: u128, count: u64, lane_bits: u32) -> u128 {
+    if count >= lane_bits as u64 {
+        return 0;
+    }
+    let lane_mask = (1u128 << lane_bits) - 1;
+    let mut result = 0u128;
+    let mut shift = 0;
+    while shift < 128 {
+        let v = (a >> shift) & lane_mask;
+        result |= (v >> count) << shift;
+        shift += lane_bits;
+    }
+    result
+}
+
+/// Packed shift right ARITHMETIC at `lane_bits`-wide lanes. Unlike the
+/// logical forms, an out-of-range count does not zero the lane — it clamps to
+/// `lane_bits - 1`, which (arithmetic shift of a sign-extended value) fills
+/// the lane with its own sign bit. Matches `execute_psraw`/`psrad`'s
+/// `shift_amount.min(lane_bits - 1)` clamp in `packed_misc.rs`.
+fn sar_lanes(a: u128, count: u64, lane_bits: u32) -> u128 {
+    let shift_amt = count.min(lane_bits as u64 - 1) as u32;
+    let lane_mask = (1u128 << lane_bits) - 1;
+    let sign_bit = 1u128 << (lane_bits - 1);
+    let bias = 1i128 << lane_bits;
+    let mut result = 0u128;
+    let mut shift = 0;
+    while shift < 128 {
+        let raw = (a >> shift) & lane_mask;
+        let signed = if raw & sign_bit != 0 {
+            raw as i128 - bias
+        } else {
+            raw as i128
+        };
+        let shifted = ((signed >> shift_amt) as u128) & lane_mask;
+        result |= shifted << shift;
+        shift += lane_bits;
+    }
+    result
+}
+
+/// VPSLLVD: variable per-element shift left logical, dword lanes — element
+/// `i` of `a` shifted by element `i` of `b` (unsigned count). A per-element
+/// count >= 32 gives that element 0, same rule as the scalar-count forms but
+/// applied independently per lane instead of once for the whole register.
+fn varshift_left_d(a: u128, b: u128) -> u128 {
+    let mut result = 0u128;
+    for i in 0..4 {
+        let shift = i * 32;
+        let av = ((a >> shift) & 0xFFFF_FFFF) as u32;
+        let count = ((b >> shift) & 0xFFFF_FFFF) as u32;
+        let shifted = if count >= 32 { 0 } else { av << count };
+        result |= (shifted as u128) << shift;
+    }
+    result
+}
+
+/// VPSLLVQ: [`varshift_left_d`]'s qword-lane counterpart — element `i` of `a`
+/// shifted by element `i` of `b`, both 64 bits wide, count >= 64 gives 0.
+fn varshift_left_q(a: u128, b: u128) -> u128 {
+    let mut result = 0u128;
+    for i in 0..2 {
+        let shift = i * 64;
+        let av = ((a >> shift) & 0xFFFF_FFFF_FFFF_FFFF) as u64;
+        let count = ((b >> shift) & 0xFFFF_FFFF_FFFF_FFFF) as u64;
+        let shifted = if count >= 64 { 0 } else { av << count };
+        result |= (shifted as u128) << shift;
+    }
+    result
+}
+
+/// VPSRLVD: [`varshift_left_d`]'s logical-right-shift mirror.
+fn varshift_right_d(a: u128, b: u128) -> u128 {
+    let mut result = 0u128;
+    for i in 0..4 {
+        let shift = i * 32;
+        let av = ((a >> shift) & 0xFFFF_FFFF) as u32;
+        let count = ((b >> shift) & 0xFFFF_FFFF) as u32;
+        let shifted = if count >= 32 { 0 } else { av >> count };
+        result |= (shifted as u128) << shift;
+    }
+    result
+}
+
+/// VPSRLVQ: [`varshift_left_q`]'s logical-right-shift mirror.
+fn varshift_right_q(a: u128, b: u128) -> u128 {
+    let mut result = 0u128;
+    for i in 0..2 {
+        let shift = i * 64;
+        let av = ((a >> shift) & 0xFFFF_FFFF_FFFF_FFFF) as u64;
+        let count = ((b >> shift) & 0xFFFF_FFFF_FFFF_FFFF) as u64;
+        let shifted = if count >= 64 { 0 } else { av >> count };
+        result |= (shifted as u128) << shift;
+    }
+    result
+}
+
+/// VPSRAVD: variable per-element shift right ARITHMETIC, dword lanes. Unlike
+/// VPSRLVD/VPSLLVD's "count >= width gives 0", a per-element count is clamped
+/// to 31 (element width minus one) rather than zeroed — an arithmetic shift
+/// by 31 fills the dword with its own sign bit, the same clamp [`sar_lanes`]
+/// applies for the scalar-count VPSRAD/PSRAD. AVX2 has no qword form of this
+/// (VPSRAVQ is EVEX/AVX-512-only), so there is no `varshift_arith_right_q`.
+fn varshift_arith_right_d(a: u128, b: u128) -> u128 {
+    let mut result = 0u128;
+    for i in 0..4 {
+        let shift = i * 32;
+        let av = ((a >> shift) & 0xFFFF_FFFF) as u32 as i32;
+        let count = ((b >> shift) & 0xFFFF_FFFF) as u32;
+        let shift_amt = count.min(31);
+        let shifted = (av >> shift_amt) as u32;
+        result |= (shifted as u128) << shift;
+    }
+    result
+}
+
 /// PSADBW: eight unsigned byte |a - b| differences, summed into the low
 /// quadword; the same for the high eight bytes, summed into the high
 /// quadword. Matches `packed_misc.rs`'s `execute_psadbw`.
@@ -537,5 +733,208 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     pub(crate) fn execute_vpsadbw(&mut self, inst: &Instruction) -> Result<()> {
         self.execute_vex_binop(inst, "VPSADBW", sad_halves)
+    }
+
+    // -- Logical --------------------------------------------------------------
+
+    pub(crate) fn execute_vpand(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPAND", |a, b| a & b)
+    }
+    pub(crate) fn execute_vpandn(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPANDN", |a, b| (!a) & b)
+    }
+    pub(crate) fn execute_vpor(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPOR", |a, b| a | b)
+    }
+
+    // -- Compare ----------------------------------------------------------------
+
+    pub(crate) fn execute_vpcmpeqd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPCMPEQD", |a, b| cmpeq_lanes(a, b, 32))
+    }
+    pub(crate) fn execute_vpcmpeqq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPCMPEQQ", |a, b| cmpeq_lanes(a, b, 64))
+    }
+    pub(crate) fn execute_vpcmpgtb(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPCMPGTB", |a, b| cmpgt_lanes(a, b, 8))
+    }
+    pub(crate) fn execute_vpcmpgtw(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPCMPGTW", |a, b| cmpgt_lanes(a, b, 16))
+    }
+    pub(crate) fn execute_vpcmpgtd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPCMPGTD", |a, b| cmpgt_lanes(a, b, 32))
+    }
+    pub(crate) fn execute_vpcmpgtq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPCMPGTQ", |a, b| cmpgt_lanes(a, b, 64))
+    }
+
+    // -- Shift by a scalar count -----------------------------------------------
+
+    /// The scalar shift count for a VEX packed shift's operand 2: an imm8, or
+    /// the low 64 bits of an XMM register — never a full YMM, even at
+    /// VEX.256: the SDM's register-count encoding is always
+    /// `.../m128`/`xmm3`, e.g. `VPSLLW ymm1, ymm2, xmm3/m128`, so both 128-bit
+    /// halves shift by the *same* count taken from an XMM-width source. Same
+    /// "whole count" rule as `packed_misc.rs`'s `packed_shift_count` (see its
+    /// doc comment), reimplemented here rather than shared because that one
+    /// reads operand 1 of a 2-operand SSE instruction and this one reads
+    /// operand 2 of a 3-operand VEX one.
+    fn read_vex_shift_count(&mut self, inst: &Instruction, mnemonic: &str) -> Result<u64> {
+        match inst.op_kind(2) {
+            OpKind::Immediate8 => Ok(inst.immediate8() as u64),
+            OpKind::Register => {
+                let reg = self.convert_register(inst.op_register(2))?;
+                Ok(self.engine.cpu.try_read_xmm(reg)? as u64)
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 2)?;
+                Ok(self.read_memory_128(addr)? as u64)
+            }
+            kind => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Unsupported {mnemonic} count operand type: {kind:?}"
+            ))),
+        }
+    }
+
+    /// The VEX plumbing for a scalar-count packed shift: `dst = op0`,
+    /// `src1 = op1`, and a *scalar* count at `op2` (imm8 or xmm/m128) rather
+    /// than [`execute_vex_binop`]'s full-width `src2` — the same count
+    /// applies to both 128-bit halves at VEX.256, per
+    /// [`read_vex_shift_count`]'s doc comment.
+    fn execute_vex_shift(
+        &mut self,
+        inst: &Instruction,
+        mnemonic: &str,
+        op: impl Fn(u128, u64) -> u128,
+    ) -> Result<()> {
+        if inst.op_count() != 3 {
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{mnemonic} requires exactly 3 operands"
+            )));
+        }
+
+        let is_256bit = inst.op_register(0).is_ymm();
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src1_reg = self.convert_register(inst.op_register(1))?;
+        let count = self.read_vex_shift_count(inst, mnemonic)?;
+
+        if is_256bit {
+            let src1 = self.engine.cpu.try_read_ymm(src1_reg)?;
+            let result = [op(src1[0], count), op(src1[1], count)];
+            self.engine.cpu.try_write_ymm(dst_reg, result)?;
+        } else {
+            let src1 = self.engine.cpu.try_read_xmm(src1_reg)?;
+            let result = op(src1, count);
+            self.engine.cpu.try_write_xmm(dst_reg, result)?;
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn execute_vpsllw(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_shift(inst, "VPSLLW", |a, c| shl_lanes(a, c, 16))
+    }
+    pub(crate) fn execute_vpslld(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_shift(inst, "VPSLLD", |a, c| shl_lanes(a, c, 32))
+    }
+    pub(crate) fn execute_vpsllq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_shift(inst, "VPSLLQ", |a, c| shl_lanes(a, c, 64))
+    }
+    pub(crate) fn execute_vpsrlw(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_shift(inst, "VPSRLW", |a, c| shr_lanes(a, c, 16))
+    }
+    pub(crate) fn execute_vpsrld(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_shift(inst, "VPSRLD", |a, c| shr_lanes(a, c, 32))
+    }
+    pub(crate) fn execute_vpsrlq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_shift(inst, "VPSRLQ", |a, c| shr_lanes(a, c, 64))
+    }
+    pub(crate) fn execute_vpsraw(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_shift(inst, "VPSRAW", |a, c| sar_lanes(a, c, 16))
+    }
+    pub(crate) fn execute_vpsrad(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_shift(inst, "VPSRAD", |a, c| sar_lanes(a, c, 32))
+    }
+
+    // -- Byte shift of each 128-bit lane, by imm8 bytes ------------------------
+
+    /// The VEX plumbing for VPSLLDQ/VPSRLDQ: `dst = op0`, `src = op1`, a byte
+    /// count at imm8 `op2`. Unlike the scalar element shifts above, this one
+    /// is not a per-element operation at all — it shifts the entire 128-bit
+    /// lane by whole bytes, zero-filling — and at VEX.256 that shift is
+    /// applied to *each* 128-bit half independently (never sliding a byte
+    /// across the lane boundary), matching this file's module-level note that
+    /// no AVX2 packed-integer instruction here crosses that boundary. A count
+    /// of 16 or more zeroes the lane outright, same saturation as the SSE
+    /// `execute_psrldq`.
+    fn execute_vex_byte_shift(
+        &mut self,
+        inst: &Instruction,
+        mnemonic: &str,
+        left: bool,
+    ) -> Result<()> {
+        if inst.op_count() != 3 {
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{mnemonic} requires exactly 3 operands"
+            )));
+        }
+
+        let is_256bit = inst.op_register(0).is_ymm();
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src1_reg = self.convert_register(inst.op_register(1))?;
+        let shift_bytes = match inst.op_kind(2) {
+            OpKind::Immediate8 => inst.immediate8() as u32,
+            kind => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported {mnemonic} count operand type: {kind:?}"
+                )));
+            }
+        };
+
+        let op = |half: u128| -> u128 {
+            if shift_bytes >= 16 {
+                0
+            } else if left {
+                half << (shift_bytes * 8)
+            } else {
+                half >> (shift_bytes * 8)
+            }
+        };
+
+        if is_256bit {
+            let src1 = self.engine.cpu.try_read_ymm(src1_reg)?;
+            let result = [op(src1[0]), op(src1[1])];
+            self.engine.cpu.try_write_ymm(dst_reg, result)?;
+        } else {
+            let src1 = self.engine.cpu.try_read_xmm(src1_reg)?;
+            self.engine.cpu.try_write_xmm(dst_reg, op(src1))?;
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn execute_vpslldq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_byte_shift(inst, "VPSLLDQ", true)
+    }
+    pub(crate) fn execute_vpsrldq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_byte_shift(inst, "VPSRLDQ", false)
+    }
+
+    // -- Variable per-element shift (AVX2) --------------------------------------
+
+    pub(crate) fn execute_vpsllvd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPSLLVD", varshift_left_d)
+    }
+    pub(crate) fn execute_vpsllvq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPSLLVQ", varshift_left_q)
+    }
+    pub(crate) fn execute_vpsrlvd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPSRLVD", varshift_right_d)
+    }
+    pub(crate) fn execute_vpsrlvq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPSRLVQ", varshift_right_q)
+    }
+    pub(crate) fn execute_vpsravd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPSRAVD", varshift_arith_right_d)
     }
 }

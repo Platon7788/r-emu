@@ -33,18 +33,24 @@
 //! ARITHMETIC family — `VPADDB/W/D/Q`, `VPSUBB/W/D/Q`, the saturating add/sub
 //! forms, the multiply family (`VPMULLW/LD/HW/HUW/HRSW`, `VPMULUDQ`,
 //! `VPMULDQ`), `VPAVGB/W`, the min/max family, `VPABSB/W/D`, `VPSIGNB/W/D` and
-//! `VPSADBW` — in `wide_avx2_integer_*` below. `VPCMPEQB`/`VPCMPEQW`/
-//! `VPCMPGT*` and the rest of the packed-integer *compare* family are not: see
-//! the next paragraph.
+//! `VPSADBW`; the LOGICAL family `VPAND/VPANDN/VPOR`; the COMPARE family
+//! `VPCMPEQD/Q` and `VPCMPGTB/W/D/Q` (`VPCMPEQB`/`VPCMPEQW` are not — see the
+//! next paragraph); and the SHIFT families — the scalar-count
+//! `VPSLLW/D/Q`/`VPSRLW/D/Q`/`VPSRAW/D` (both an imm8 case and an XMM-count
+//! case each), the per-128-bit-lane byte shifts `VPSLLDQ`/`VPSRLDQ`, and the
+//! AVX2-only variable per-element shifts `VPSLLVD/Q`/`VPSRLVD/Q`/`VPSRAVD` —
+//! all in `wide_avx2_integer_*` below.
 //!
 //! Not covered, and why:
 //!
-//! - **AVX2 packed-integer compares and lane movement** — `VPCMPEQB` and the
-//!   rest of that family beyond `VPCMPEQW`, plus shuffles/unpacks/shifts.
-//!   remu64 dispatches `Vpcmpeqb` as an AVX-512-style mask write (not the
-//!   VEX.256 form this file could compare) and `Vpcmpeqw`/`Vpmovmskb` only at
-//!   128 bits; the roster stops short of a useful set here, so there is
-//!   little to compare and the gap is in the emulator rather than the tests.
+//! - **`VPCMPEQB`/`VPCMPEQW`, and packed-integer lane movement** (shuffles,
+//!   unpacks, `PALIGNR`'s VEX form). remu64 dispatches `Vpcmpeqb` as an
+//!   AVX-512-style mask write (not the VEX.256 form this file could compare);
+//!   `Vpcmpeqw` is a correct VEX.128/VEX.256 vector write but was left
+//!   untested here before this file's compare coverage existed, and adding it
+//!   now would mean also fixing `Vpcmpeqb`'s dispatch, which is out of scope
+//!   for the logical/compare/shift work this file's `wide_avx2_integer_*`
+//!   compare and shift sections were added for.
 //! - **AVX-512 and ZMM.** No `EVEX` support to compare against.
 //! - **The mixed-width transition penalty**, and the "dirty upper state" a
 //!   legacy SSE instruction leaves. That is microarchitecture, not
@@ -413,6 +419,178 @@ fn wide_avx2_integer_sad() {
     run(vec![
         vex_int("vpsadbw xmm", 64, asm(|a| a.vpsadbw(xmm0, xmm0, xmm1))),
         wide_int("vpsadbw ymm", 64, asm(|a| a.vpsadbw(ymm0, ymm0, ymm1))),
+    ]);
+}
+
+// ---------------------------------------------------------------------------
+// LOGICAL. Same "no lanes to get wrong" character as `packed_logic` in
+// packed.rs — these are 128-bit bitwise ops applied per half — so the one
+// thing worth pinning down is VPANDN's operand order: `(NOT src1) AND src2`,
+// which is the pair people get backwards.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wide_avx2_integer_logical() {
+    run(vec![
+        vex_int("vpand xmm", 32, asm(|a| a.vpand(xmm0, xmm0, xmm1))),
+        wide_int("vpand ymm", 32, asm(|a| a.vpand(ymm0, ymm0, ymm1))),
+        vex_int("vpandn xmm", 32, asm(|a| a.vpandn(xmm0, xmm0, xmm1))),
+        wide_int("vpandn ymm", 32, asm(|a| a.vpandn(ymm0, ymm0, ymm1))),
+        vex_int("vpor xmm", 32, asm(|a| a.vpor(xmm0, xmm0, xmm1))),
+        wide_int("vpor ymm", 32, asm(|a| a.vpor(ymm0, ymm0, ymm1))),
+    ]);
+}
+
+// ---------------------------------------------------------------------------
+// COMPARE. Each lane becomes all-ones or all-zero, so — as `packed_compare`'s
+// comment notes for the SSE forms — the mixed-lane coverage check has real
+// teeth: it fails unless some draw produced both kinds of lane, which is
+// exactly what separates a per-lane compare from a whole-register one. The
+// generator's one-lane-perturbation relation between XMM0/XMM1 (and,
+// independently, between the YMM upper halves) is what supplies that. GT is
+// signed, which the generator's signed lane-boundary draws reach.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wide_avx2_integer_compare() {
+    run(vec![
+        vex_int("vpcmpeqd xmm", 32, asm(|a| a.vpcmpeqd(xmm0, xmm0, xmm1))),
+        wide_int("vpcmpeqd ymm", 32, asm(|a| a.vpcmpeqd(ymm0, ymm0, ymm1))),
+        vex_int("vpcmpeqq xmm", 64, asm(|a| a.vpcmpeqq(xmm0, xmm0, xmm1))),
+        wide_int("vpcmpeqq ymm", 64, asm(|a| a.vpcmpeqq(ymm0, ymm0, ymm1))),
+        vex_int("vpcmpgtb xmm", 8, asm(|a| a.vpcmpgtb(xmm0, xmm0, xmm1))),
+        wide_int("vpcmpgtb ymm", 8, asm(|a| a.vpcmpgtb(ymm0, ymm0, ymm1))),
+        vex_int("vpcmpgtw xmm", 16, asm(|a| a.vpcmpgtw(xmm0, xmm0, xmm1))),
+        wide_int("vpcmpgtw ymm", 16, asm(|a| a.vpcmpgtw(ymm0, ymm0, ymm1))),
+        vex_int("vpcmpgtd xmm", 32, asm(|a| a.vpcmpgtd(xmm0, xmm0, xmm1))),
+        wide_int("vpcmpgtd ymm", 32, asm(|a| a.vpcmpgtd(ymm0, ymm0, ymm1))),
+        vex_int("vpcmpgtq xmm", 64, asm(|a| a.vpcmpgtq(xmm0, xmm0, xmm1))),
+        wide_int("vpcmpgtq ymm", 64, asm(|a| a.vpcmpgtq(ymm0, ymm0, ymm1))),
+    ]);
+}
+
+// ---------------------------------------------------------------------------
+// SHIFT by a scalar count, imm8 or the low 64 bits of an XMM (iced picks the
+// mnemonic the same way either way; `op_kind(2)` is what tells the two
+// apart). Each gets an imm8 case and an XMM-count case: the imm8 case at a
+// count comfortably inside the lane width, plus the whole-count rule's
+// out-of-range boundary, and the XMM-count case reusing XMM1 the way
+// `packed_shift` reuses it for the SSE forms — the generator's ordinary
+// random fill regularly produces a low quadword past every lane width here,
+// which is exactly the out-of-range path PSLLW/PSRLW/PSRAW's "whole count"
+// rule exists for. PSRA* does not zero past the lane width the way the
+// logical forms do — it fills with the sign bit instead — so it keeps
+// varying and is not marked Pinned.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wide_avx2_integer_shift_scalar() {
+    run(vec![
+        vex_int("vpsllw xmm imm", 16, asm(|a| a.vpsllw(xmm0, xmm0, 3u32))),
+        wide_int("vpsllw ymm imm", 16, asm(|a| a.vpsllw(ymm0, ymm0, 3u32))),
+        vex_int("vpsllw xmm count", 16, asm(|a| a.vpsllw(xmm0, xmm0, xmm1))),
+        wide_int("vpsllw ymm count", 16, asm(|a| a.vpsllw(ymm0, ymm0, xmm1))),
+        vex_int(
+            "vpsllw xmm imm 16",
+            16,
+            asm(|a| a.vpsllw(xmm0, xmm0, 16u32)),
+        )
+        .shaped(LaneShape::Pinned),
+        vex_int("vpslld xmm imm", 32, asm(|a| a.vpslld(xmm0, xmm0, 3u32))),
+        wide_int("vpslld ymm imm", 32, asm(|a| a.vpslld(ymm0, ymm0, 3u32))),
+        vex_int("vpslld xmm count", 32, asm(|a| a.vpslld(xmm0, xmm0, xmm1))),
+        wide_int("vpslld ymm count", 32, asm(|a| a.vpslld(ymm0, ymm0, xmm1))),
+        vex_int("vpsllq xmm imm", 64, asm(|a| a.vpsllq(xmm0, xmm0, 3u32))),
+        wide_int("vpsllq ymm imm", 64, asm(|a| a.vpsllq(ymm0, ymm0, 3u32))),
+        vex_int("vpsllq xmm count", 64, asm(|a| a.vpsllq(xmm0, xmm0, xmm1))),
+        wide_int("vpsllq ymm count", 64, asm(|a| a.vpsllq(ymm0, ymm0, xmm1))),
+        vex_int("vpsrlw xmm imm", 16, asm(|a| a.vpsrlw(xmm0, xmm0, 3u32))),
+        wide_int("vpsrlw ymm imm", 16, asm(|a| a.vpsrlw(ymm0, ymm0, 3u32))),
+        vex_int("vpsrlw xmm count", 16, asm(|a| a.vpsrlw(xmm0, xmm0, xmm1))),
+        wide_int("vpsrlw ymm count", 16, asm(|a| a.vpsrlw(ymm0, ymm0, xmm1))),
+        vex_int(
+            "vpsrlw xmm imm 16",
+            16,
+            asm(|a| a.vpsrlw(xmm0, xmm0, 16u32)),
+        )
+        .shaped(LaneShape::Pinned),
+        vex_int("vpsrld xmm imm", 32, asm(|a| a.vpsrld(xmm0, xmm0, 3u32))),
+        wide_int("vpsrld ymm imm", 32, asm(|a| a.vpsrld(ymm0, ymm0, 3u32))),
+        vex_int("vpsrld xmm count", 32, asm(|a| a.vpsrld(xmm0, xmm0, xmm1))),
+        wide_int("vpsrld ymm count", 32, asm(|a| a.vpsrld(ymm0, ymm0, xmm1))),
+        vex_int("vpsrlq xmm imm", 64, asm(|a| a.vpsrlq(xmm0, xmm0, 3u32))),
+        wide_int("vpsrlq ymm imm", 64, asm(|a| a.vpsrlq(ymm0, ymm0, 3u32))),
+        vex_int("vpsrlq xmm count", 64, asm(|a| a.vpsrlq(xmm0, xmm0, xmm1))),
+        wide_int("vpsrlq ymm count", 64, asm(|a| a.vpsrlq(ymm0, ymm0, xmm1))),
+        vex_int("vpsraw xmm imm", 16, asm(|a| a.vpsraw(xmm0, xmm0, 3u32))),
+        wide_int("vpsraw ymm imm", 16, asm(|a| a.vpsraw(ymm0, ymm0, 3u32))),
+        vex_int("vpsraw xmm count", 16, asm(|a| a.vpsraw(xmm0, xmm0, xmm1))),
+        wide_int("vpsraw ymm count", 16, asm(|a| a.vpsraw(ymm0, ymm0, xmm1))),
+        vex_int(
+            "vpsraw xmm imm 16",
+            16,
+            asm(|a| a.vpsraw(xmm0, xmm0, 16u32)),
+        ),
+        vex_int("vpsrad xmm imm", 32, asm(|a| a.vpsrad(xmm0, xmm0, 3u32))),
+        wide_int("vpsrad ymm imm", 32, asm(|a| a.vpsrad(ymm0, ymm0, 3u32))),
+        vex_int("vpsrad xmm count", 32, asm(|a| a.vpsrad(xmm0, xmm0, xmm1))),
+        wide_int("vpsrad ymm count", 32, asm(|a| a.vpsrad(ymm0, ymm0, xmm1))),
+        vex_int(
+            "vpsrad xmm imm 32",
+            32,
+            asm(|a| a.vpsrad(xmm0, xmm0, 32u32)),
+        ),
+    ]);
+}
+
+// ---------------------------------------------------------------------------
+// SHIFT of each 128-bit lane by imm8 BYTES, zero-filled, never crossing the
+// 128-bit boundary at 256 bits — the byte-granular sibling of the
+// scalar-count word/dword/qword shifts above. Count 16 saturates to an
+// all-zero lane, the same off-by-one boundary `packed_lane_movement`'s
+// `psrldq 16`/`psrldq 15` pair checks for the SSE form.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wide_avx2_integer_shift_byte() {
+    run(vec![
+        vex_int("vpslldq xmm", 8, asm(|a| a.vpslldq(xmm0, xmm0, 5u32))),
+        wide_int("vpslldq ymm", 8, asm(|a| a.vpslldq(ymm0, ymm0, 5u32))),
+        vex_int("vpslldq xmm 16", 8, asm(|a| a.vpslldq(xmm0, xmm0, 16u32)))
+            .shaped(LaneShape::Pinned),
+        vex_int("vpslldq xmm 15", 8, asm(|a| a.vpslldq(xmm0, xmm0, 15u32))),
+        vex_int("vpsrldq xmm", 8, asm(|a| a.vpsrldq(xmm0, xmm0, 5u32))),
+        wide_int("vpsrldq ymm", 8, asm(|a| a.vpsrldq(ymm0, ymm0, 5u32))),
+        vex_int("vpsrldq xmm 16", 8, asm(|a| a.vpsrldq(xmm0, xmm0, 16u32)))
+            .shaped(LaneShape::Pinned),
+        vex_int("vpsrldq xmm 15", 8, asm(|a| a.vpsrldq(xmm0, xmm0, 15u32))),
+    ]);
+}
+
+// ---------------------------------------------------------------------------
+// VARIABLE per-element shift (AVX2 only — no SSE form exists to compare
+// against). Element `i` of the destination shifts by element `i` of XMM1/
+// YMM1's own count, so unlike the scalar-count family above the out-of-range
+// path is reached per-lane rather than for the whole register — and the
+// generator's ordinary random fill supplies that on essentially every draw,
+// since a uniformly random dword or qword is far more often >= the lane width
+// than under it. VPSRAVD's clamp-to-31 (fill with sign, never zero) is the one
+// rule here that differs from VPSLLV/VPSRLV's "count >= width gives 0".
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wide_avx2_integer_shift_variable() {
+    run(vec![
+        vex_int("vpsllvd xmm", 32, asm(|a| a.vpsllvd(xmm0, xmm0, xmm1))),
+        wide_int("vpsllvd ymm", 32, asm(|a| a.vpsllvd(ymm0, ymm0, ymm1))),
+        vex_int("vpsllvq xmm", 64, asm(|a| a.vpsllvq(xmm0, xmm0, xmm1))),
+        wide_int("vpsllvq ymm", 64, asm(|a| a.vpsllvq(ymm0, ymm0, ymm1))),
+        vex_int("vpsrlvd xmm", 32, asm(|a| a.vpsrlvd(xmm0, xmm0, xmm1))),
+        wide_int("vpsrlvd ymm", 32, asm(|a| a.vpsrlvd(ymm0, ymm0, ymm1))),
+        vex_int("vpsrlvq xmm", 64, asm(|a| a.vpsrlvq(xmm0, xmm0, xmm1))),
+        wide_int("vpsrlvq ymm", 64, asm(|a| a.vpsrlvq(ymm0, ymm0, ymm1))),
+        vex_int("vpsravd xmm", 32, asm(|a| a.vpsravd(xmm0, xmm0, xmm1))),
+        wide_int("vpsravd ymm", 32, asm(|a| a.vpsravd(ymm0, ymm0, ymm1))),
     ]);
 }
 
