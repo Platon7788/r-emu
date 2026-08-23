@@ -1,0 +1,253 @@
+//! Regression tests for the x87 instructions whose effect is on the FPU's
+//! control/status/tag state or its memory image, rather than a comparable
+//! `ST` value — see `tests/differential/x87.rs`'s module doc for why
+//! `FNINIT`, `FNCLEX`, `FDECSTP`, `FINCSTP`, `FFREE` and `FXSAVE` are
+//! hand-written here instead of run through the oracle.
+//!
+//! Also covers the two changes that only show up through `FpuState` directly
+//! rather than through a value on the stack: `FIST`/`FISTP` now round by the
+//! control word's RC field (bits 10-11) instead of being pinned to
+//! nearest-ties-to-even, and `FXSAVE`'s image is checked both byte-for-byte
+//! at the offsets `FXRSTOR` reads and by round-tripping through it.
+//!
+//! Reference semantics:
+//!
+//! * Intel SDM Vol. 2 "FINIT/FNINIT": resets FCW to 0x037F, FSW to 0, the tag
+//!   word to 0xFFFF (every register empty) and TOP to 0.
+//! * Intel SDM Vol. 2 "FCLEX/FNCLEX": clears the six exception flags, the
+//!   exception-summary flag and the stack-fault flag — status word bits 0-7 —
+//!   and leaves TOP and the condition codes alone.
+//! * Intel SDM Vol. 2 "FINCSTP/FDECSTP": step TOP by one, mod 8, "does not
+//!   affect the tag for the previous top-of-stack register" or the value in
+//!   any register — no data movement at all, only the pointer.
+//! * Intel SDM Vol. 2 "FFREE": sets the tag for `ST(i)` to empty (11) without
+//!   changing the register's contents.
+//! * Intel SDM Vol. 2 "FXSAVE"/"FXRSTOR": the 512-byte legacy image, with FCW
+//!   at +0, FSW at +2, the abridged (one bit per *physical* register) tag
+//!   word at +4, MXCSR at +24, the eight `ST(i)` slots (in top-relative
+//!   order) at +32 with a 16-byte stride, and XMM0-XMM15 at +160.
+
+use iced_x86::code_asm::*;
+use remu64::{Engine, EngineMode, Permission, Register, memory::MemoryTrait as _};
+
+const CODE: u64 = 0x1000;
+const DATA: u64 = 0x6000;
+
+fn engine() -> Engine<remu64::OwnedMemory> {
+    let mut engine = Engine::new(EngineMode::Mode64);
+    engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    engine
+        .memory
+        .map(DATA, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    engine.reg_write(Register::RSP, 0x1_0000);
+    engine
+}
+
+fn assemble(f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<u8> {
+    let mut a = CodeAssembler::new(64).expect("assembler init");
+    f(&mut a).expect("assemble");
+    a.assemble(CODE).expect("encode")
+}
+
+fn run(engine: &mut Engine<remu64::OwnedMemory>, code: &[u8], count: usize) {
+    engine.memory.write(CODE, code).unwrap();
+    engine.emu_start(CODE, 0, 0, count).unwrap();
+}
+
+// ------------------------------------------------------------------ fninit
+
+#[test]
+fn fninit_resets_control_status_tag_and_top() {
+    let mut engine = engine();
+    // Dirty every piece of state fninit is responsible for resetting first,
+    // so a handler that only clears some of them still fails.
+    engine.cpu.fpu.status_word = 0xFFFF;
+    let code = assemble(|a| {
+        a.fld1()?; // pushes: TOP moves off 0, a tag becomes non-empty.
+        a.fninit()
+    });
+    run(&mut engine, &code, 2);
+
+    assert_eq!(engine.cpu.fpu.control_word, 0x037F);
+    assert_eq!(engine.cpu.fpu.status_word, 0);
+    assert_eq!(engine.cpu.fpu.tag_word, 0xFFFF);
+    assert_eq!(engine.cpu.fpu.top, 0);
+}
+
+// ------------------------------------------------------------------ fnclex
+
+#[test]
+fn fnclex_clears_only_the_exception_bits() {
+    let mut engine = engine();
+    // Every status-word bit set, including ones fnclex must leave alone
+    // (TOP, the condition codes): only bits 0-7 may come back clear.
+    engine.cpu.fpu.status_word = 0xFFFF;
+    let code = assemble(|a| a.fnclex());
+    run(&mut engine, &code, 1);
+
+    assert_eq!(
+        engine.cpu.fpu.status_word, 0xFF00,
+        "fnclex clears bits 0-7 and nothing else"
+    );
+}
+
+// ------------------------------------------------------- fdecstp / fincstp
+
+#[test]
+fn fdecstp_and_fincstp_step_top_without_retagging() {
+    let mut engine = engine();
+    run(&mut engine, &assemble(|a| a.fld1()), 1); // TOP: 0 -> 7
+    let tag_before = engine.cpu.fpu.tag_word;
+
+    run(&mut engine, &assemble(|a| a.fdecstp()), 1);
+    assert_eq!(engine.cpu.fpu.top, 6, "fdecstp steps TOP back by one");
+    assert_eq!(
+        engine.cpu.fpu.tag_word, tag_before,
+        "fdecstp must not touch any tag"
+    );
+
+    run(&mut engine, &assemble(|a| a.fincstp()), 1);
+    assert_eq!(engine.cpu.fpu.top, 7);
+    run(&mut engine, &assemble(|a| a.fincstp()), 1);
+    assert_eq!(engine.cpu.fpu.top, 0, "fincstp wraps mod 8, 7 -> 0");
+    assert_eq!(
+        engine.cpu.fpu.tag_word, tag_before,
+        "fincstp must not touch any tag either"
+    );
+}
+
+// ------------------------------------------------------------------- ffree
+
+#[test]
+fn ffree_marks_the_register_empty_without_changing_its_value() {
+    let mut engine = engine();
+    engine.memory.write(DATA, &2.0f64.to_le_bytes()).unwrap();
+    engine.reg_write(Register::RAX, DATA);
+    let code = assemble(|a| {
+        a.fld1()?; // ST0 = 1.0, TOP = 7
+        a.fld(qword_ptr(rax))?; // ST0 = 2.0, ST1 = 1.0, TOP = 6
+        a.ffree(st1)
+    });
+    run(&mut engine, &code, 3);
+
+    assert_eq!(
+        engine.cpu.fpu.read_st(1),
+        1.0,
+        "ffree must not change the register's value"
+    );
+    let physical = engine.cpu.fpu.st_index(1);
+    assert_eq!(
+        (engine.cpu.fpu.tag_word >> (physical * 2)) & 0b11,
+        0b11,
+        "ffree must mark the physical register's tag empty"
+    );
+}
+
+// -------------------------------------------------------- fist rounding
+
+#[test]
+fn fist_rounds_by_the_control_words_rc_field() {
+    // Each pair's value is chosen so that particular RC disagrees with
+    // round-to-nearest — a decoder that ignored RC (or read the wrong bits)
+    // would produce the nearest-ties-even answer for every one of these.
+    let cases: [(u16, f64, i32); 8] = [
+        (0b00, 2.5, 2),   // nearest, ties to even
+        (0b00, -2.5, -2), // nearest, ties to even
+        (0b01, 2.7, 2),   // toward -infinity
+        (0b01, -2.3, -3), // toward -infinity
+        (0b10, 2.3, 3),   // toward +infinity
+        (0b10, -2.7, -2), // toward +infinity
+        (0b11, 2.9, 2),   // toward zero
+        (0b11, -2.9, -2), // toward zero
+    ];
+    for (rc, value, expected) in cases {
+        let mut engine = engine();
+        // All exceptions masked (bits 0-5), RC in bits 10-11, everything
+        // else at its power-up default.
+        engine.cpu.fpu.control_word = 0x003F | (rc << 10);
+        engine.memory.write(DATA, &value.to_le_bytes()).unwrap();
+        engine.reg_write(Register::RAX, DATA);
+        let code = assemble(|a| {
+            a.fld(qword_ptr(rax))?;
+            a.fistp(dword_ptr(rax + 8i32))
+        });
+        run(&mut engine, &code, 2);
+
+        let stored = engine.memory.read_u32(DATA + 8).unwrap() as i32;
+        assert_eq!(
+            stored, expected,
+            "rc={rc:02b} value={value}: expected {expected}, got {stored}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------- fxsave
+
+/// FXSAVE lays out ST(0) as 80-bit extended at offset 32, in the register
+/// stack's `ST(i)` order rather than physical-register order, and its
+/// abridged tag byte at offset 4 is one bit per *physical* register.
+#[test]
+fn fxsave_stores_st0_as_80_bit_extended_with_the_abridged_tag_word() {
+    let mut engine = engine();
+    engine.memory.write(DATA, &1.5f64.to_le_bytes()).unwrap();
+    engine.reg_write(Register::RAX, DATA); // fld source
+    engine.reg_write(Register::RBX, DATA + 0x200); // fxsave image
+    let code = assemble(|a| {
+        a.fld(qword_ptr(rax))?; // TOP: 0 -> 7, physical register 7 holds 1.5
+        a.fxsave(ptr(rbx))
+    });
+    run(&mut engine, &code, 2);
+
+    // 1.5 as 80-bit extended: significand 0xC000_0000_0000_0000 (the
+    // explicit integer bit plus 0.5), biased exponent 0x3FFF — the same
+    // pattern `x87_test.rs`'s FSTP m80fp case pins.
+    let mut st0_bytes = [0u8; 10];
+    engine
+        .memory
+        .read(DATA + 0x200 + 32, &mut st0_bytes)
+        .unwrap();
+    assert_eq!(
+        st0_bytes,
+        [0, 0, 0, 0, 0, 0, 0, 0xC0, 0xFF, 0x3F],
+        "ST(0) must be widened to 80-bit extended at offset 32"
+    );
+
+    let ftw = engine.memory.read_u8(DATA + 0x200 + 4).unwrap();
+    assert_eq!(
+        ftw, 0x80,
+        "one fld leaves TOP=7, so only physical register 7 is non-empty"
+    );
+}
+
+/// The MXCSR and XMM state FXRSTOR actually reads back — a genuine
+/// save/clobber/restore round trip, through the same 512-byte image the
+/// previous test pins the ST(0)/FTW offsets of.
+#[test]
+fn fxsave_fxrstor_round_trips_mxcsr_and_xmm() {
+    let mut engine = engine();
+    engine.cpu.mxcsr = 0x5A5A;
+    engine.xmm_write(Register::XMM0, 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00);
+    engine.xmm_write(Register::XMM15, 0xFEDC_BA98_7654_3210_0123_4567_89AB_CDEF);
+    engine.reg_write(Register::RAX, DATA);
+
+    run(&mut engine, &assemble(|a| a.fxsave(ptr(rax))), 1);
+
+    // Clobber the live state so the restore is proven to have moved data,
+    // not to have found it already there.
+    engine.cpu.mxcsr = 0;
+    engine.xmm_write(Register::XMM0, 0);
+    engine.xmm_write(Register::XMM15, 0);
+
+    run(&mut engine, &assemble(|a| a.fxrstor(ptr(rax))), 1);
+
+    assert_eq!(engine.cpu.mxcsr, 0x5A5A);
+    assert_eq!(
+        engine.xmm_read(Register::XMM0),
+        0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00
+    );
+    assert_eq!(
+        engine.xmm_read(Register::XMM15),
+        0xFEDC_BA98_7654_3210_0123_4567_89AB_CDEF
+    );
+}

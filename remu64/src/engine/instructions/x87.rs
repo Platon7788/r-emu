@@ -373,9 +373,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// is why the width has to reach the conversion rather than being applied
     /// to a 32-bit answer afterwards.
     ///
-    /// Rounding is fixed at nearest-ties-to-even. FIST should really follow the
-    /// x87 control-word RC field (bits 10-11), the x87 analogue of the MXCSR RC
-    /// the SSE conversions now honor; wiring that up is Stage 1B.
+    /// Rounding follows the x87 control-word RC field (bits 10-11), the x87
+    /// analogue of the MXCSR RC the SSE conversions honor.
     pub(crate) fn execute_fist(&mut self, inst: &Instruction) -> Result<()> {
         let (width, pops) = match inst.code() {
             Code::Fist_m16int => (2usize, false),
@@ -393,7 +392,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let value = self.engine.cpu.fpu.read_st(0);
         let bits = (width * 8) as u32;
-        let stored = super::float_to_int(value, bits, super::RoundingMode::Nearest);
+        let mode = super::RoundingMode::from_x87_control_word(self.engine.cpu.fpu.control_word);
+        let stored = super::float_to_int(value, bits, mode);
         // An unrepresentable result is an invalid operation, and the indefinite
         // value is its masked response — the same pairing FLD makes for a
         // signalling NaN.
@@ -720,6 +720,296 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         self.engine.cpu.fpu.control_word |= 0x3F;
         Ok(())
+    }
+
+    /// Quiet a NaN operand, flagging invalid-operation first if it was
+    /// signalling. Shared by every unary op below that must propagate a NaN
+    /// rather than compute through it.
+    fn quiet_nan_operand(&mut self, value: f64) -> f64 {
+        if is_signalling(value) {
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
+        }
+        f64::from_bits(value.to_bits() | (1u64 << 51))
+    }
+
+    /// FSQRT: square root of ST(0), replacing it.
+    ///
+    /// A negative operand (other than -0, which is its own square root under
+    /// IEEE-754) is an invalid operation whose masked result is the QNaN
+    /// indefinite, the same pairing every other invalid operation in this
+    /// module uses.
+    pub(crate) fn execute_fsqrt(&mut self, _inst: &Instruction) -> Result<()> {
+        let value = self.engine.cpu.fpu.read_st(0);
+        let result = if value.is_nan() {
+            self.quiet_nan_operand(value)
+        } else if value.is_sign_negative() && value != 0.0 {
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
+            f64::from_bits(0xFFF8_0000_0000_0000)
+        } else {
+            value.sqrt()
+        };
+        self.engine.cpu.fpu.write_st(0, result);
+        Ok(())
+    }
+
+    /// FABS / FCHS: clear or flip ST(0)'s sign bit. Per the SDM neither one
+    /// raises an exception for any operand, including a signalling NaN, so
+    /// the payload — and its signalling bit — passes through untouched.
+    pub(crate) fn execute_fabs(&mut self, _inst: &Instruction) -> Result<()> {
+        let value = self.engine.cpu.fpu.read_st(0).abs();
+        self.engine.cpu.fpu.write_st(0, value);
+        Ok(())
+    }
+
+    pub(crate) fn execute_fchs(&mut self, _inst: &Instruction) -> Result<()> {
+        let value = -self.engine.cpu.fpu.read_st(0);
+        self.engine.cpu.fpu.write_st(0, value);
+        Ok(())
+    }
+
+    /// FRNDINT: round ST(0) to an integral value, by the control word's RC
+    /// field — the same field, and the same decoder, `FIST`/`FISTP` use.
+    pub(crate) fn execute_frndint(&mut self, _inst: &Instruction) -> Result<()> {
+        let value = self.engine.cpu.fpu.read_st(0);
+        let result = if value.is_nan() {
+            self.quiet_nan_operand(value)
+        } else {
+            let mode = super::RoundingMode::from_x87_control_word(self.engine.cpu.fpu.control_word);
+            mode.round(value)
+        };
+        self.engine.cpu.fpu.write_st(0, result);
+        Ok(())
+    }
+
+    /// FPREM / FPREM1: partial remainder of ST(0) by ST(1), replacing ST(0).
+    /// FPREM's quotient truncates toward zero (the legacy, non-IEEE form);
+    /// FPREM1's rounds to nearest with ties to even, which makes it the
+    /// IEEE-754 remainder operation.
+    ///
+    /// The real instruction may need several partial reductions when the
+    /// operands' exponents differ by 64 or more, and reports that with C2=1,
+    /// leaving the job unfinished for a follow-up FPREM. A single `f64`
+    /// division always reduces fully in one step here — there is no wider
+    /// exponent range for the gap to hide in — so C2 is always 0; this is the
+    /// "at minimum C2" documented as acceptable in lieu of a genuine
+    /// multi-step reduction. The three low-order quotient bits (Intel SDM
+    /// Vol. 1 8.3.4) are still tracked into C0/C1/C3.
+    pub(crate) fn execute_fprem(&mut self, inst: &Instruction) -> Result<()> {
+        let ieee = matches!(inst.code(), Code::Fprem1);
+        let st0 = self.engine.cpu.fpu.read_st(0);
+        let st1 = self.engine.cpu.fpu.read_st(1);
+
+        let quotient = |a: f64, b: f64| {
+            if ieee {
+                (a / b).round_ties_even()
+            } else {
+                (a / b).trunc()
+            }
+        };
+
+        let result = x87_binary(st0, st1, |a, b| a - b * quotient(a, b));
+        let invalid = is_signalling(st0) || is_signalling(st1);
+
+        let fpu = &mut self.engine.cpu.fpu;
+        fpu.status_word &= !(FPU_SW_C0 | FPU_SW_C1 | FPU_SW_C2 | FPU_SW_C3);
+        if invalid {
+            fpu.status_word |= FPU_SW_INVALID;
+        }
+        if !st0.is_nan() && !st1.is_nan() {
+            let q = quotient(st0, st1);
+            if q.is_finite() {
+                let bits = q.abs() as u64;
+                if bits & 1 != 0 {
+                    fpu.status_word |= FPU_SW_C1; // Q0
+                }
+                if bits & 2 != 0 {
+                    fpu.status_word |= FPU_SW_C3; // Q1
+                }
+                if bits & 4 != 0 {
+                    fpu.status_word |= FPU_SW_C0; // Q2
+                }
+            }
+        }
+        fpu.write_st(0, result);
+        Ok(())
+    }
+
+    /// FSCALE: ST(0) := ST(0) * 2^trunc(ST(1)), leaving ST(1) in place.
+    ///
+    /// Built on the same NaN-propagation and invalid-operand rules the
+    /// arithmetic ops share (`x87_binary`), plus one correction for an
+    /// artifact `2f64.powi` introduces at extreme scales.
+    ///
+    /// A *finite* scale, however huge, moves zero or infinity by a
+    /// well-defined amount that leaves both unchanged: `0 * 2^n` is exactly 0
+    /// for any real `n`, and infinity has no finite exponent left to move —
+    /// confirmed against the hardware, whose `FSCALE(-inf, -9.2e18)` is still
+    /// `-inf`. `powi` cannot see that, because it can only return an `f64`:
+    /// past a point it reports even a huge *finite* power of two as the
+    /// *float* infinity, an artifact of the return type. Multiplied straight
+    /// through, that artifact turns `0 * (huge finite)` into `0 * f64::INFINITY`
+    /// — a spurious NaN — and would do the same to an infinite `ST(0)` scaled
+    /// far enough negative to underflow the artifact to `0.0`. The special
+    /// case below intercepts both before the multiplication ever sees them.
+    ///
+    /// A genuinely infinite *scale* — `ST(1)` itself ±infinity, so `trunc`
+    /// leaves it infinite rather than merely huge — is not an artifact: the
+    /// real instruction meets it with the QNaN indefinite too, e.g.
+    /// `FSCALE(+inf, -inf)`. That case is left to the plain multiplication,
+    /// where `powi` saturates the now-genuinely-unbounded scale to a real
+    /// `0.0` or `f64::INFINITY` and the resulting `inf * 0` (or `0 * inf`)
+    /// lands on the indefinite the same way the arithmetic ops' own
+    /// `inf - inf` does.
+    pub(crate) fn execute_fscale(&mut self, _inst: &Instruction) -> Result<()> {
+        let st0 = self.engine.cpu.fpu.read_st(0);
+        let st1 = self.engine.cpu.fpu.read_st(1);
+        let result = x87_binary(st0, st1, |a, b| {
+            let scale = b.trunc();
+            if (a == 0.0 || !a.is_finite()) && scale.is_finite() {
+                return a;
+            }
+            // `as i32` saturates rather than panicking or wrapping, which is
+            // exactly what turns an out-of-range finite scale, or a genuinely
+            // infinite one, into `powi`'s own infinity or zero.
+            a * 2f64.powi(scale as i32)
+        });
+        if is_signalling(st0) || is_signalling(st1) {
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
+        }
+        self.engine.cpu.fpu.write_st(0, result);
+        Ok(())
+    }
+
+    /// FXCH: swap ST(0) and ST(i) — values and tags both, which `write_st`
+    /// gives for free since a tag is only ever a function of the value it
+    /// describes.
+    pub(crate) fn execute_fxch(&mut self, inst: &Instruction) -> Result<()> {
+        let index = inst.op_register(1).number() as u8;
+        let fpu = &mut self.engine.cpu.fpu;
+        let a = fpu.read_st(0);
+        let b = fpu.read_st(index);
+        fpu.write_st(0, b);
+        fpu.write_st(index, a);
+        Ok(())
+    }
+
+    /// FNINIT: reset the FPU to its power-up state.
+    pub(crate) fn execute_fninit(&mut self) -> Result<()> {
+        let fpu = &mut self.engine.cpu.fpu;
+        fpu.control_word = 0x037F;
+        fpu.status_word = 0;
+        fpu.tag_word = 0xFFFF;
+        fpu.top = 0;
+        Ok(())
+    }
+
+    /// FNCLEX: clear the exception flags (IE, DE, ZE, OE, UE, PE), the
+    /// exception-summary bit and the stack-fault bit — status word bits 0-7 —
+    /// leaving TOP and the condition codes alone.
+    pub(crate) fn execute_fnclex(&mut self) -> Result<()> {
+        self.engine.cpu.fpu.status_word &= !0x00FF;
+        Ok(())
+    }
+
+    /// FDECSTP / FINCSTP: step TOP by one, mod 8, without touching any
+    /// register's value or tag.
+    pub(crate) fn execute_fdecstp(&mut self) -> Result<()> {
+        let fpu = &mut self.engine.cpu.fpu;
+        fpu.top = fpu.top.wrapping_sub(1) & 7;
+        Ok(())
+    }
+
+    pub(crate) fn execute_fincstp(&mut self) -> Result<()> {
+        let fpu = &mut self.engine.cpu.fpu;
+        fpu.top = (fpu.top + 1) & 7;
+        Ok(())
+    }
+
+    /// FFREE: mark ST(i) empty without disturbing its value — the tag moves,
+    /// the bits underneath do not.
+    pub(crate) fn execute_ffree(&mut self, inst: &Instruction) -> Result<()> {
+        let index = Self::sti_index(inst);
+        let fpu = &mut self.engine.cpu.fpu;
+        let physical = fpu.st_index(index);
+        fpu.tag_word |= 0b11 << (physical * 2);
+        Ok(())
+    }
+
+    /// FXSAVE / FXSAVE64: store x87 FPU, MMX, XMM and MXCSR state to a
+    /// 512-byte memory image — the inverse of `execute_fxrstor` in
+    /// `system.rs`, at the offsets that handler reads. FXSAVE64 differs from
+    /// FXSAVE only in the width of the FIP/FDP fields, which this engine
+    /// leaves zero either way (it tracks neither an opcode nor a data
+    /// pointer), so one body serves both.
+    ///
+    /// Layout (Intel SDM Vol. 2A "FXSAVE"): FCW/FSW at 0/2, the abridged FTW
+    /// at 4, FOP/FIP/FDP left zero at 6-23, MXCSR and its mask at 24/28, the
+    /// eight ST/MMX slots at 32 (16-byte stride, each an 80-bit extended
+    /// value in its low 10 bytes), and XMM0-XMM15 at 160 (16-byte stride).
+    ///
+    /// The ST/MMX slots are stored in `ST(i)` order — the register stack's
+    /// logical order, the same one FSAVE and FLDENV/FSTENV use — while the
+    /// abridged tag byte is per *physical* register, matching `FpuState`'s
+    /// own `tag_word` and letting it be copied across with no reindexing.
+    pub(crate) fn execute_fxsave(&mut self, inst: &Instruction) -> Result<()> {
+        let addr = self.calculate_memory_address(inst, 0)?;
+
+        let fpu = &self.engine.cpu.fpu;
+        let control_word = fpu.control_word;
+        let status_word = fpu.status_word_with_top();
+        let tag_word = fpu.tag_word;
+        let st_values: [f64; 8] = std::array::from_fn(|i| fpu.read_st(i as u8));
+
+        // The abridged FTW packs one bit per physical register: clear when
+        // that register's two-bit tag is 11 (empty), set otherwise — the
+        // "zero" and "special" tags both count as "not empty" here.
+        let mut abridged_tag = 0u8;
+        for i in 0..8u16 {
+            if (tag_word >> (i * 2)) & 0b11 != 0b11 {
+                abridged_tag |= 1 << i;
+            }
+        }
+
+        let mut image = [0u8; 512];
+        image[0..2].copy_from_slice(&control_word.to_le_bytes());
+        image[2..4].copy_from_slice(&status_word.to_le_bytes());
+        image[4] = abridged_tag;
+        // Byte 5 reserved; bytes 6-7 (FOP) and 8-23 (FIP/FDP) stay zero.
+
+        image[24..28].copy_from_slice(&self.engine.cpu.mxcsr.to_le_bytes());
+        image[28..32].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // MXCSR_MASK
+
+        for (i, value) in st_values.into_iter().enumerate() {
+            let off = 32 + i * 16;
+            image[off..off + 10].copy_from_slice(&f64_to_f80(value));
+            // Bytes 10-15 of each slot are the MMX alias's unused padding.
+        }
+
+        const XMM: [Register; 16] = [
+            Register::XMM0,
+            Register::XMM1,
+            Register::XMM2,
+            Register::XMM3,
+            Register::XMM4,
+            Register::XMM5,
+            Register::XMM6,
+            Register::XMM7,
+            Register::XMM8,
+            Register::XMM9,
+            Register::XMM10,
+            Register::XMM11,
+            Register::XMM12,
+            Register::XMM13,
+            Register::XMM14,
+            Register::XMM15,
+        ];
+        for (i, reg) in XMM.into_iter().enumerate() {
+            let value = self.engine.cpu.try_read_xmm(reg)?;
+            let off = 160 + i * 16;
+            image[off..off + 16].copy_from_slice(&value.to_le_bytes());
+        }
+
+        self.mem_write_with_hooks(addr, &image)
     }
 }
 

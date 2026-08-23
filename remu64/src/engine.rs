@@ -232,6 +232,22 @@ fn updates_fpu_instruction_pointer(mnemonic: Mnemonic) -> bool {
             | Mnemonic::Fist
             | Mnemonic::Fistp
             | Mnemonic::Fidivr
+            | Mnemonic::Fsqrt
+            | Mnemonic::Fabs
+            | Mnemonic::Fchs
+            | Mnemonic::Frndint
+            | Mnemonic::Fprem
+            | Mnemonic::Fprem1
+            | Mnemonic::Fscale
+            | Mnemonic::Fldpi
+            | Mnemonic::Fldl2e
+            | Mnemonic::Fldl2t
+            | Mnemonic::Fldlg2
+            | Mnemonic::Fldln2
+            | Mnemonic::Fxch
+            | Mnemonic::Fdecstp
+            | Mnemonic::Fincstp
+            | Mnemonic::Ffree
     )
 }
 
@@ -1097,6 +1113,24 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Ldmxcsr | Mnemonic::Vldmxcsr => self.execute_ldmxcsr(inst),
             Mnemonic::Stmxcsr | Mnemonic::Vstmxcsr => self.execute_stmxcsr(inst),
             Mnemonic::Fxrstor => self.execute_fxrstor(inst),
+            Mnemonic::Fxsave | Mnemonic::Fxsave64 => self.execute_fxsave(inst),
+            Mnemonic::Fsqrt => self.execute_fsqrt(inst),
+            Mnemonic::Fabs => self.execute_fabs(inst),
+            Mnemonic::Fchs => self.execute_fchs(inst),
+            Mnemonic::Frndint => self.execute_frndint(inst),
+            Mnemonic::Fprem | Mnemonic::Fprem1 => self.execute_fprem(inst),
+            Mnemonic::Fscale => self.execute_fscale(inst),
+            Mnemonic::Fldpi => self.execute_fld_const(std::f64::consts::PI),
+            Mnemonic::Fldl2e => self.execute_fld_const(std::f64::consts::LOG2_E),
+            Mnemonic::Fldl2t => self.execute_fld_const(std::f64::consts::LOG2_10),
+            Mnemonic::Fldlg2 => self.execute_fld_const(std::f64::consts::LOG10_2),
+            Mnemonic::Fldln2 => self.execute_fld_const(std::f64::consts::LN_2),
+            Mnemonic::Fxch => self.execute_fxch(inst),
+            Mnemonic::Fninit => self.execute_fninit(),
+            Mnemonic::Fnclex => self.execute_fnclex(),
+            Mnemonic::Fdecstp => self.execute_fdecstp(),
+            Mnemonic::Fincstp => self.execute_fincstp(),
+            Mnemonic::Ffree => self.execute_ffree(inst),
             Mnemonic::Rdsspq => self.execute_rdsspq(inst),
             Mnemonic::Clflushopt => self.execute_clflush(inst), // Same as CLFLUSH for emulation
             Mnemonic::Adc => self.execute_adc(inst),

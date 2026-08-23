@@ -137,6 +137,18 @@ impl RoundingMode {
         }
     }
 
+    /// Decode the rounding-control field of an x87 FPU control word (bits
+    /// 10-11) — the same two-bit encoding as MXCSR's RC, just at a different
+    /// bit position. What `FIST`/`FISTP` and `FRNDINT` round by.
+    pub(crate) fn from_x87_control_word(cw: u16) -> Self {
+        match (cw >> 10) & 0b11 {
+            0b00 => RoundingMode::Nearest,
+            0b01 => RoundingMode::Down,
+            0b10 => RoundingMode::Up,
+            _ => RoundingMode::Zero,
+        }
+    }
+
     /// Round `value` to an integral `f64` under this mode. A NaN or infinity
     /// stays a NaN or infinity, so `float_to_int`'s range test routes it to the
     /// integer indefinite exactly as before, and the `ROUND*` handlers route a

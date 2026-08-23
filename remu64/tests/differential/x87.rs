@@ -38,7 +38,10 @@
 //! unordered `FUCOM` forms through the status word, `FCOMI`/`FCOMIP` and
 //! `FUCOMI`/`FUCOMIP` through EFLAGS. And the arithmetic — `FADD`, `FSUB`,
 //! `FSUBR`, `FMUL`, `FDIV`, `FDIVR` against memory at both widths, against
-//! `ST(i)` in both directions, and the popping forms.
+//! `ST(i)` in both directions, and the popping forms. And the exact/algebraic
+//! unary and stack-control instructions — `FABS`, `FCHS`, `FSQRT`,
+//! `FRNDINT`, `FSCALE`, `FXCH` — and the five constant loads (`FLDPI`,
+//! `FLDL2E`, `FLDL2T`, `FLDLG2`, `FLDLN2`).
 //!
 //! Not covered, and why:
 //!
@@ -72,6 +75,20 @@
 //!   one the *operand size* selects rather than the mode, so the 28-byte image
 //!   is the one this process's code actually gets; `x87_test.rs` covers the
 //!   other hand-written.
+//! - **`FPREM`/`FPREM1`.** The quotient's C0/C1/C3 bits and the "did this
+//!   fully reduce" C2 bit are not comparable against the hardware here for the
+//!   same reason the arithmetic status flags are not: remu64's single `f64`
+//!   division always reduces in one step, so C2 never has a reason to be 1,
+//!   while the hardware's 80-bit stack sometimes needs several. The remainder
+//!   value itself is exact algebra and could be added later.
+//! - **`FNINIT`, `FNCLEX`, `FDECSTP`, `FINCSTP`, `FFREE`, `FXSAVE`.** These
+//!   touch control, status or tag state rather than producing a comparable
+//!   `ST` value — `FNINIT`/`FNCLEX` reset or clear status bits with nothing to
+//!   diff against a single hardware run, `FDECSTP`/`FINCSTP`/`FFREE` move or
+//!   retag the stack without changing any value in it, and `FXSAVE`'s
+//!   512-byte image is the same "no FPU state crosses the oracle boundary"
+//!   problem the module preamble already explains. `x87_state_test.rs` covers
+//!   all six hand-written, directly against `FpuState`.
 
 #![cfg(test)]
 
@@ -498,6 +515,136 @@ fn arithmetic_into_a_lower_slot() {
         arith_case("fmulp st(1), st(0)", |a| a.fmulp(st1, st0)),
         arith_case("fdivp st(1), st(0)", |a| a.fdivp(st1, st0)),
         arith_case("fdivrp st(1), st(0)", |a| a.fdivrp(st1, st0)),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// The exact/algebraic unary and stack-control instructions. FABS/FCHS are
+// bit-level and exact by construction; FSQRT and FRNDINT need the same
+// double-precision control word the binary arithmetic above needs, for the
+// same double-rounding reason. FSCALE is exact algebra over ST(0) and ST(1)
+// and needs it too. FXCH is pure stack bookkeeping.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unary_operations() {
+    let cases = vec![
+        Case::x87(
+            "fabs",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fabs()?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+        Case::x87(
+            "fchs",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fchs()?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+        Case::x87(
+            "fsqrt",
+            64,
+            seq(|a| {
+                use_double_precision(a)?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fsqrt()?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+        Case::x87(
+            "frndint",
+            64,
+            seq(|a| {
+                use_double_precision(a)?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.frndint()?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+#[test]
+fn fscale_and_fxch() {
+    let cases = vec![
+        // ST(0) = A, ST(1) = B: FSCALE multiplies A by 2^trunc(B).
+        arith_case("fscale", |a| a.fscale()),
+        // ST(0) = A, ST(1) = B going in; the store after the swap must come
+        // back as B, not A, or the exchange did not happen.
+        Case::x87(
+            "fxch st(1)",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_B))?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fxch(st0, st1)?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// The constants. Each is pushed and immediately stored, so this pins the
+/// bit pattern `std::f64::consts` produces against the hardware's, not
+/// anything about the stack.
+#[test]
+fn constant_loads() {
+    let cases = vec![
+        Case::x87(
+            "fldpi",
+            64,
+            seq(|a| {
+                a.fldpi()?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+        Case::x87(
+            "fldl2e",
+            64,
+            seq(|a| {
+                a.fldl2e()?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+        Case::x87(
+            "fldl2t",
+            64,
+            seq(|a| {
+                a.fldl2t()?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+        Case::x87(
+            "fldlg2",
+            64,
+            seq(|a| {
+                a.fldlg2()?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+        Case::x87(
+            "fldln2",
+            64,
+            seq(|a| {
+                a.fldln2()?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
     ];
     let mut h = Harness::new();
     h.run_all(cases);
