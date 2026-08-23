@@ -100,9 +100,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let double1 = f64::from_bits(src_value as u64);
         let double2 = f64::from_bits((src_value >> 64) as u64);
 
-        // Convert to single-precision
-        let float1 = double1 as f32;
-        let float2 = double2 as f32;
+        // Narrow to single-precision under the current MXCSR rounding mode.
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let float1 = mode.narrow_f64_to_f32(double1);
+        let float2 = mode.narrow_f64_to_f32(double2);
 
         // Pack the two floats into the lower 64 bits, upper 64 bits are zeroed
         let result = float1.to_bits() as u128 | ((float2.to_bits() as u128) << 32);
@@ -160,8 +161,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Extract the double-precision float
         let double = f64::from_bits(src_value as u64);
 
-        // Convert to single-precision
-        let float = double as f32;
+        // Narrow to single-precision under the current MXCSR rounding mode.
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let float = mode.narrow_f64_to_f32(double);
 
         // Get current destination value to preserve upper bits
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
@@ -273,10 +275,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             (src_value >> 96) as u32 as i32,
         ];
 
-        // Convert to single-precision floats
+        // Convert to single-precision floats under the current MXCSR rounding
+        // mode (an i32 whose magnitude exceeds 2^24 can round).
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
         let mut result = 0u128;
         for i in 0..4 {
-            let float_val = ints[i] as f32;
+            let float_val = mode.round_i64_to_f32(ints[i] as i64);
             result |= (float_val.to_bits() as u128) << (i * 32);
         }
 
@@ -324,8 +328,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let int_value = self.read_signed_integer_source(inst)?;
 
-        // Convert to single-precision float
-        let float_val = int_value as f32;
+        // Convert to single-precision float under the current MXCSR rounding
+        // mode (a 32-bit source above 2^24, or any 64-bit source, can round).
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let float_val = mode.round_i64_to_f32(int_value);
 
         // Get current destination value to preserve upper bits
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
@@ -343,8 +349,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let int_value = self.read_signed_integer_source(inst)?;
 
-        // Convert to double-precision float
-        let double_val = int_value as f64;
+        // Convert to double-precision float under the current MXCSR rounding
+        // mode. The 32-bit source form is exact; only a 64-bit source above
+        // 2^53 can round.
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let double_val = mode.round_i64_to_f64(int_value);
 
         // Get current destination value to preserve upper bits
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;

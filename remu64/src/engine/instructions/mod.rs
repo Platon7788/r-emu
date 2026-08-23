@@ -161,6 +161,123 @@ impl RoundingMode {
             RoundingMode::Zero => value.trunc(),
         }
     }
+
+    /// Narrow an `f64` to `f32` under this rounding mode — the directed rounding
+    /// `CVTSD2SS` / `CVTPD2PS` need and that `x as f32` (round-to-nearest only)
+    /// cannot give.
+    ///
+    /// The nearest result is `x as f32`. When `x` is already exactly
+    /// representable — or is a NaN or an infinity — every mode agrees on it, so
+    /// it is returned directly. (For a NaN the `as` cast is deliberate: it
+    /// narrows the payload and quiets a signalling NaN, which is what CVTSD2SS
+    /// does.) Otherwise `x` falls strictly between two adjacent f32 values
+    /// `lo < x < hi`, and the mode chooses which side to land on.
+    ///
+    /// **Overflow edge.** When `|x|` exceeds `f32::MAX` the nearest value can be
+    /// an infinity while `x` itself is finite. There the directed modes must
+    /// still yield the finite `±f32::MAX` where the SDM says so: round-toward-
+    /// zero and the "away from the infinity" direction cap at `±f32::MAX`, and
+    /// only rounding *toward* the relevant infinity produces one. The two forms
+    /// below cover this: when nearest is already `±inf` it is handled explicitly;
+    /// when nearest is the finite `f32::MAX` but `x` is larger still, the
+    /// bracket's `hi = f32::MAX.next_up() = +inf` supplies the infinity for the
+    /// round-up case and `lo = f32::MAX` the finite cap for the others.
+    pub(crate) fn narrow_f64_to_f32(self, x: f64) -> f32 {
+        let n = x as f32;
+        if x.is_nan() || x.is_infinite() || (n as f64) == x {
+            return n;
+        }
+        // |x| > f32::MAX but finite, so nearest overflowed to an infinity.
+        if n.is_infinite() {
+            return match (self, x > 0.0) {
+                (RoundingMode::Nearest, _) => n,
+                (RoundingMode::Down, true) => f32::MAX,
+                (RoundingMode::Down, false) => f32::NEG_INFINITY,
+                (RoundingMode::Up, true) => f32::INFINITY,
+                (RoundingMode::Up, false) => -f32::MAX,
+                (RoundingMode::Zero, true) => f32::MAX,
+                (RoundingMode::Zero, false) => -f32::MAX,
+            };
+        }
+        // x lies strictly between the adjacent f32 values lo < x < hi.
+        let (lo, hi) = if (n as f64) < x {
+            (n, n.next_up())
+        } else {
+            (n.next_down(), n)
+        };
+        match self {
+            RoundingMode::Nearest => n,
+            RoundingMode::Down => lo,
+            RoundingMode::Up => hi,
+            RoundingMode::Zero => {
+                if x > 0.0 {
+                    lo
+                } else {
+                    hi
+                }
+            }
+        }
+    }
+
+    /// Convert a signed 64-bit integer to `f32` under this rounding mode — the
+    /// directed rounding `CVTSI2SS` and `CVTDQ2PS` need.
+    ///
+    /// `i as f32` is the nearest value. Bracketing against the *exact* integer
+    /// (`i as i128`, which every i64 fits without loss) is what keeps a 64-bit
+    /// source correct: routing through `i as f64` first would round twice.
+    /// `|i64|` never reaches `f32`'s overflow threshold, so no infinity edge
+    /// arises here.
+    pub(crate) fn round_i64_to_f32(self, i: i64) -> f32 {
+        let n = i as f32;
+        if (n as i128) == (i as i128) {
+            return n; // exact — every mode agrees
+        }
+        let (lo, hi) = if (n as i128) < (i as i128) {
+            (n, n.next_up())
+        } else {
+            (n.next_down(), n)
+        };
+        match self {
+            RoundingMode::Nearest => n,
+            RoundingMode::Down => lo,
+            RoundingMode::Up => hi,
+            RoundingMode::Zero => {
+                if i >= 0 {
+                    lo
+                } else {
+                    hi
+                }
+            }
+        }
+    }
+
+    /// Convert a signed 64-bit integer to `f64` under this rounding mode — the
+    /// directed rounding the 64-bit `CVTSI2SD` needs. Only `|i| > 2^53` can
+    /// round; smaller values are exact and returned as-is. `|i64|` never reaches
+    /// `f64`'s overflow threshold.
+    pub(crate) fn round_i64_to_f64(self, i: i64) -> f64 {
+        let n = i as f64;
+        if (n as i128) == (i as i128) {
+            return n; // exact — every mode agrees
+        }
+        let (lo, hi) = if (n as i128) < (i as i128) {
+            (n, n.next_up())
+        } else {
+            (n.next_down(), n)
+        };
+        match self {
+            RoundingMode::Nearest => n,
+            RoundingMode::Down => lo,
+            RoundingMode::Up => hi,
+            RoundingMode::Zero => {
+                if i >= 0 {
+                    lo
+                } else {
+                    hi
+                }
+            }
+        }
+    }
 }
 
 /// The IEEE-754 interchange formats SSE and AVX arithmetic work in.
