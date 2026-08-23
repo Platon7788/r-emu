@@ -143,7 +143,15 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         }
     }
 
-    /// Start emulation with default no-op hooks
+    /// Start emulation with default no-op hooks.
+    ///
+    /// `timeout` is in microseconds and `0` means no timeout. **It is measured
+    /// against the host wall clock, so a run bounded only by `timeout` is not
+    /// reproducible** — the number of instructions executed before it fires
+    /// varies with host speed and load. For a deterministic bound use `count`
+    /// (a maximum instruction count; `0` means unlimited), which depends only on
+    /// the guest program. `until` stops when execution reaches that address
+    /// (`0` means no address stop).
     pub fn emu_start(&mut self, begin: u64, until: u64, timeout: u64, count: usize) -> Result<()> {
         let mut no_hooks = NoHooks;
         self.emu_start_with_hooks(begin, until, timeout, count, &mut no_hooks)
