@@ -831,6 +831,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Vbroadcastsd => self.execute_vbroadcastsd(inst),
             Mnemonic::Vbroadcasti128 => self.execute_vbroadcasti128(inst),
             Mnemonic::Vpblendvb => self.execute_vpblendvb(inst),
+            // AVX2 masked load/store (per-element vector mask) and gather (VSIB
+            // per-element index + per-element mask) — see
+            // engine/instructions/avx2_integer.rs.
+            Mnemonic::Vpmaskmovd => self.execute_vpmaskmovd(inst),
+            Mnemonic::Vpmaskmovq => self.execute_vpmaskmovq(inst),
+            Mnemonic::Vmaskmovps => self.execute_vmaskmovps(inst),
+            Mnemonic::Vmaskmovpd => self.execute_vmaskmovpd(inst),
+            Mnemonic::Vpgatherdd => self.execute_vpgatherdd(inst),
+            Mnemonic::Vpgatherqd => self.execute_vpgatherqd(inst),
+            Mnemonic::Vpgatherdq => self.execute_vpgatherdq(inst),
+            Mnemonic::Vpgatherqq => self.execute_vpgatherqq(inst),
+            Mnemonic::Vgatherdps => self.execute_vgatherdps(inst),
+            Mnemonic::Vgatherqps => self.execute_vgatherqps(inst),
+            Mnemonic::Vgatherdpd => self.execute_vgatherdpd(inst),
+            Mnemonic::Vgatherqpd => self.execute_vgatherqpd(inst),
             Mnemonic::Vcmpps => self.execute_vcmpps(inst),
             Mnemonic::Vcmppd => self.execute_vcmppd(inst),
             Mnemonic::Vshufps => self.execute_vshufps(inst),

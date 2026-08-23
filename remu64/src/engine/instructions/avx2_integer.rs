@@ -52,10 +52,11 @@
 
 use super::packed_integer::{packed_abs, packed_minmax, packed_sign};
 use crate::HookManager;
+use crate::cpu::Register;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
-use iced_x86::{Instruction, OpKind};
+use iced_x86::{CodeSize, Instruction, OpKind, Register as IcedRegister};
 
 /// Wrapping add/sub at `lane_bits`-wide lanes (8, 16, 32 or 64). `u128` is wide
 /// enough that the widest lane (64 bits) never risks overflowing the
@@ -1799,5 +1800,296 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 .cpu
                 .try_write_xmm(dst_reg, blend_bytes(src1, src2, mask))
         }
+    }
+
+    // -- Masked load/store & gather (VSIB) -----------------------------------
+
+    /// Read a whole vector register (XMM or YMM) into a flat little-endian byte
+    /// buffer. The low 128 bits occupy `[0..16]`, the high 128 (YMM only) live
+    /// in `[16..32]`; an XMM read leaves `[16..32]` zero. Used by the masked
+    /// load/store and gather handlers, which walk their operands element by
+    /// element rather than as a `u128`/`[u128; 2]` and so want raw bytes.
+    fn read_vec_bytes(&mut self, reg: Register, is_ymm: bool) -> Result<[u8; 32]> {
+        let mut bytes = [0u8; 32];
+        if is_ymm {
+            let v = self.engine.cpu.try_read_ymm(reg)?;
+            bytes[0..16].copy_from_slice(&v[0].to_le_bytes());
+            bytes[16..32].copy_from_slice(&v[1].to_le_bytes());
+        } else {
+            let v = self.engine.cpu.try_read_xmm(reg)?;
+            bytes[0..16].copy_from_slice(&v.to_le_bytes());
+        }
+        Ok(bytes)
+    }
+
+    /// Write a flat little-endian byte buffer back to a vector register. A YMM
+    /// write stores all 256 bits; an XMM write stores the low 128 and — via
+    /// `try_write_xmm` — architecturally zeroes YMM bits 255:128, which is
+    /// exactly the zero-extension the gather forms whose destination is an XMM
+    /// (e.g. VPGATHERQD's) require.
+    fn write_vec_bytes(&mut self, reg: Register, is_ymm: bool, bytes: [u8; 32]) -> Result<()> {
+        let lo = u128::from_le_bytes(bytes[0..16].try_into().unwrap());
+        if is_ymm {
+            let hi = u128::from_le_bytes(bytes[16..32].try_into().unwrap());
+            self.engine.cpu.try_write_ymm(reg, [lo, hi])
+        } else {
+            self.engine.cpu.try_write_xmm(reg, lo)
+        }
+    }
+
+    /// The instruction's address size in bits (16/32/64), used to wrap an
+    /// effective address the way real x86 does at the address-size boundary —
+    /// mirrors [`ExecutionContext::effective_address`]. Gather is only ever
+    /// encoded in 32- or 64-bit code, so an `Unknown` code size (never seen on
+    /// a decoded instruction) conservatively falls back to 64 (no wrap).
+    fn addr_bits(inst: &Instruction) -> u32 {
+        match inst.code_size() {
+            CodeSize::Code16 => 16,
+            CodeSize::Code32 => 32,
+            _ => 64,
+        }
+    }
+
+    /// VMASKMOV{PS,PD} / VPMASKMOV{D,Q}: a masked move between a vector
+    /// register and memory whose per-element MASK is a vector operand — each
+    /// element's HIGH bit gates whether that element participates. Both the
+    /// integer (VPMASKMOV) and float (VMASKMOV) forms are bit-identical, so
+    /// they share this; `elem_bits` is 32 (D / PS) or 64 (Q / PD).
+    ///
+    /// The load and store directions are the *same* mnemonic, distinguished by
+    /// whether operand 0 is memory:
+    ///   * Load  `VMASKMOV dst, mask, m`: dst=op0 (reg), mask=op1, mem=op2. A
+    ///     masked-in element is loaded from memory; a masked-out element's
+    ///     destination lane is set to 0.
+    ///   * Store `VMASKMOV m, mask, src`: mem=op0, mask=op1, src=op2 (reg). A
+    ///     masked-in element is written to memory; a masked-out element leaves
+    ///     memory unchanged.
+    ///
+    /// Fault safety: only masked-in elements touch memory, and each does so
+    /// with an element-sized access at `base + i*elem_bytes`. A masked-out
+    /// element is never read or written, so it never faults even if its address
+    /// is unmapped — matching the SDM's guarantee — and a masked store leaves
+    /// the surrounding bytes exactly as they were.
+    fn execute_vmaskmov(
+        &mut self,
+        inst: &Instruction,
+        mnemonic: &str,
+        elem_bits: u32,
+    ) -> Result<()> {
+        if inst.op_count() != 3 {
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{mnemonic} requires exactly 3 operands"
+            )));
+        }
+        let elem_bytes = (elem_bits / 8) as usize;
+        let is_store = inst.op_kind(0) == OpKind::Memory;
+
+        if is_store {
+            let mask_reg = self.convert_register(inst.op_register(1))?;
+            let src_reg = self.convert_register(inst.op_register(2))?;
+            let is_ymm = inst.op_register(2).is_ymm();
+            let num_elem = if is_ymm { 256 } else { 128 } / elem_bits as usize;
+
+            let mask_bytes = self.read_vec_bytes(mask_reg, is_ymm)?;
+            let src_bytes = self.read_vec_bytes(src_reg, is_ymm)?;
+            let addr = self.calculate_memory_address(inst, 0)?;
+
+            for i in 0..num_elem {
+                let off = i * elem_bytes;
+                if mask_bytes[off + elem_bytes - 1] & 0x80 != 0 {
+                    let mut v = [0u8; 8];
+                    v[..elem_bytes].copy_from_slice(&src_bytes[off..off + elem_bytes]);
+                    let value = u64::from_le_bytes(v);
+                    self.write_memory_sized(addr.wrapping_add(off as u64), value, elem_bytes)?;
+                }
+            }
+            Ok(())
+        } else {
+            let dst_reg = self.convert_register(inst.op_register(0))?;
+            let mask_reg = self.convert_register(inst.op_register(1))?;
+            let is_ymm = inst.op_register(0).is_ymm();
+            let num_elem = if is_ymm { 256 } else { 128 } / elem_bits as usize;
+
+            let mask_bytes = self.read_vec_bytes(mask_reg, is_ymm)?;
+            let addr = self.calculate_memory_address(inst, 2)?;
+
+            let mut dst_bytes = [0u8; 32];
+            for i in 0..num_elem {
+                let off = i * elem_bytes;
+                if mask_bytes[off + elem_bytes - 1] & 0x80 != 0 {
+                    let value =
+                        self.read_memory_sized(addr.wrapping_add(off as u64), elem_bytes)?;
+                    let vb = value.to_le_bytes();
+                    dst_bytes[off..off + elem_bytes].copy_from_slice(&vb[..elem_bytes]);
+                }
+                // Masked-out load element stays 0 (dst_bytes' initial value).
+            }
+            self.write_vec_bytes(dst_reg, is_ymm, dst_bytes)
+        }
+    }
+
+    pub(crate) fn execute_vpmaskmovd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vmaskmov(inst, "VPMASKMOVD", 32)
+    }
+    pub(crate) fn execute_vpmaskmovq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vmaskmov(inst, "VPMASKMOVQ", 64)
+    }
+    pub(crate) fn execute_vmaskmovps(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vmaskmov(inst, "VMASKMOVPS", 32)
+    }
+    pub(crate) fn execute_vmaskmovpd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vmaskmov(inst, "VMASKMOVPD", 64)
+    }
+
+    /// VPGATHER{DD,QD,DQ,QQ} / VGATHER{DPS,QPS,DPD,QPD}: gather from a VSIB
+    /// memory operand — `base + sign_extend(vector_index[i]) * scale + disp` —
+    /// under a per-element vector MASK. Integer and float forms are
+    /// bit-identical, so they share this; `idx_bits` is the index-element size
+    /// (32 for D…, 64 for Q…) and `elem_bits` the destination-element size (32
+    /// for …D/…PS, 64 for …Q/…PD).
+    ///
+    /// Operands: `VPGATHER dst, vm, mask` — dst=op0, the VSIB memory=op1,
+    /// mask=op2. iced hands the VSIB parts back as `memory_base()` (a GPR or
+    /// None), `memory_index()` (the *vector* index register, XMM or YMM),
+    /// `memory_index_scale()` (1/2/4/8) and `memory_displacement64()`.
+    ///
+    /// Element count: the destination and mask share a width; the number of
+    /// active elements is `min(dst_bits/elem_bits, idx_bits/idx_bits)` — the
+    /// smaller of what the destination can hold and what the index vector can
+    /// supply. This is what makes the mixed-size DQ/QD forms use only the low
+    /// half of the wider operand (e.g. VPGATHERQD-128 gathers 2, VPGATHERDQ-256
+    /// gathers 4). Destination elements at or above that count are zeroed
+    /// (e.g. VPGATHERQD-128's upper 64 bits).
+    ///
+    /// Per element `i` in `0..n`: if `mask[i]`'s high bit is set, load the
+    /// element from its computed address into `dst[i]`; otherwise leave `dst[i]`
+    /// unchanged. Only masked-in elements are read, so a masked-out element
+    /// never faults. On completion the ENTIRE mask register is set to 0 (per
+    /// the SDM), regardless of which elements were gathered.
+    fn execute_vgather(
+        &mut self,
+        inst: &Instruction,
+        mnemonic: &str,
+        idx_bits: u32,
+        elem_bits: u32,
+    ) -> Result<()> {
+        if inst.op_count() != 3 {
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{mnemonic} requires exactly 3 operands"
+            )));
+        }
+        if inst.op_kind(1) != OpKind::Memory {
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{mnemonic} operand 1 must be a VSIB memory operand"
+            )));
+        }
+
+        let dst_iced = inst.op_register(0);
+        let mask_iced = inst.op_register(2);
+        let idx_iced = inst.memory_index();
+        if idx_iced == IcedRegister::None {
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{mnemonic} has no VSIB vector index register"
+            )));
+        }
+
+        let dst_reg = self.convert_register(dst_iced)?;
+        let mask_reg = self.convert_register(mask_iced)?;
+        let idx_reg = self.convert_register(idx_iced)?;
+
+        let dst_is_ymm = dst_iced.is_ymm();
+        // The mask register is always the same width as the destination.
+        let idx_is_ymm = idx_iced.is_ymm();
+        let dst_bits = if dst_is_ymm { 256 } else { 128 };
+        let vidx_bits = if idx_is_ymm { 256 } else { 128 };
+
+        let elem_bytes = (elem_bits / 8) as usize;
+        let idx_bytes = (idx_bits / 8) as usize;
+        let dst_elems = (dst_bits / elem_bits) as usize;
+        let idx_elems = (vidx_bits / idx_bits) as usize;
+        let n = dst_elems.min(idx_elems);
+
+        let mut dst_bytes = self.read_vec_bytes(dst_reg, dst_is_ymm)?;
+        let mask_bytes = self.read_vec_bytes(mask_reg, dst_is_ymm)?;
+        let index_bytes = self.read_vec_bytes(idx_reg, idx_is_ymm)?;
+
+        // base + disp: the non-index part of the VSIB address. The vector index
+        // is applied per element below, so it is deliberately excluded here.
+        let mut base_disp = inst.memory_displacement64();
+        let base = inst.memory_base();
+        if base != IcedRegister::None && base != IcedRegister::RIP {
+            let base_reg = self.convert_register(base)?;
+            base_disp = base_disp.wrapping_add(self.engine.cpu.try_read_reg(base_reg)?);
+        }
+        let scale = inst.memory_index_scale() as i64;
+        let addr_bits = Self::addr_bits(inst);
+        let seg_base = if inst.has_segment_prefix() {
+            self.get_segment_base(inst.segment_prefix())?
+        } else {
+            0
+        };
+
+        for i in 0..n {
+            let moff = i * elem_bytes;
+            // The mask element's high bit is the top bit of its last byte.
+            let masked_in = mask_bytes[moff + elem_bytes - 1] & 0x80 != 0;
+            if masked_in {
+                let ioff = i * idx_bytes;
+                let index_val: i64 = if idx_bits == 32 {
+                    i32::from_le_bytes(index_bytes[ioff..ioff + 4].try_into().unwrap()) as i64
+                } else {
+                    i64::from_le_bytes(index_bytes[ioff..ioff + 8].try_into().unwrap())
+                };
+                let mut addr = base_disp.wrapping_add(index_val.wrapping_mul(scale) as u64);
+                if addr_bits < 64 {
+                    addr &= (1u64 << addr_bits) - 1;
+                }
+                addr = addr.wrapping_add(seg_base);
+
+                let value = self.read_memory_sized(addr, elem_bytes)?;
+                let vb = value.to_le_bytes();
+                dst_bytes[moff..moff + elem_bytes].copy_from_slice(&vb[..elem_bytes]);
+            }
+            // A masked-out element leaves dst[i] unchanged.
+        }
+        // Destination elements above the active count are zeroed.
+        for i in n..dst_elems {
+            let moff = i * elem_bytes;
+            dst_bytes[moff..moff + elem_bytes].fill(0);
+        }
+
+        self.write_vec_bytes(dst_reg, dst_is_ymm, dst_bytes)?;
+
+        // Per the SDM, the entire mask register is cleared to 0 on completion.
+        if dst_is_ymm {
+            self.engine.cpu.try_write_ymm(mask_reg, [0, 0])
+        } else {
+            self.engine.cpu.try_write_xmm(mask_reg, 0)
+        }
+    }
+
+    pub(crate) fn execute_vpgatherdd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vgather(inst, "VPGATHERDD", 32, 32)
+    }
+    pub(crate) fn execute_vpgatherqd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vgather(inst, "VPGATHERQD", 64, 32)
+    }
+    pub(crate) fn execute_vpgatherdq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vgather(inst, "VPGATHERDQ", 32, 64)
+    }
+    pub(crate) fn execute_vpgatherqq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vgather(inst, "VPGATHERQQ", 64, 64)
+    }
+    pub(crate) fn execute_vgatherdps(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vgather(inst, "VGATHERDPS", 32, 32)
+    }
+    pub(crate) fn execute_vgatherqps(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vgather(inst, "VGATHERQPS", 64, 32)
+    }
+    pub(crate) fn execute_vgatherdpd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vgather(inst, "VGATHERDPD", 32, 64)
+    }
+    pub(crate) fn execute_vgatherqpd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vgather(inst, "VGATHERQPD", 64, 64)
     }
 }
