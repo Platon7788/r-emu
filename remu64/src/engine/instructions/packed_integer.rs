@@ -55,6 +55,54 @@ fn packed_sign(dst: u128, src: u128, lane_bits: u32) -> u128 {
     result
 }
 
+/// PHADDW/PHADDD/PHADDSW/PHSUBW/PHSUBD/PHSUBSW (SSSE3): horizontal add/subtract
+/// of adjacent lanes within each 128-bit source, `dst` supplying the low half
+/// of the result and `src` the high half. For `lane_bits`-wide lanes there are
+/// `128 / lane_bits` lanes per operand, paired up `(0,1), (2,3), ...`; output
+/// lane `k` (for `k` in `0..lanes/2`) is `dst_lane[2k] op dst_lane[2k+1]`, and
+/// output lane `lanes/2 + k` is `src_lane[2k] op src_lane[2k+1]`. The
+/// subtract forms compute first-minus-second. Only the word forms (16-bit
+/// lanes) saturate; the dword forms always wrap, so `saturate` is expected
+/// `false` whenever `lane_bits == 32`.
+fn packed_horizontal(dst: u128, src: u128, lane_bits: u32, is_add: bool, saturate: bool) -> u128 {
+    let lane_mask = (1u128 << lane_bits) - 1;
+    let lanes_per_operand = 128 / lane_bits;
+    let half = lanes_per_operand / 2;
+
+    let combine = |operand: u128, pair_idx: u32| -> i128 {
+        let lo = sign_extend_lane(
+            (operand >> (2 * pair_idx * lane_bits)) & lane_mask,
+            lane_bits,
+        );
+        let hi = sign_extend_lane(
+            (operand >> ((2 * pair_idx + 1) * lane_bits)) & lane_mask,
+            lane_bits,
+        );
+        if is_add { lo + hi } else { lo - hi }
+    };
+
+    let mut result = 0u128;
+    for k in 0..half {
+        let value = combine(dst, k);
+        let lane = if saturate {
+            (value.clamp(i16::MIN as i128, i16::MAX as i128) as u128) & lane_mask
+        } else {
+            (value as u128) & lane_mask
+        };
+        result |= lane << (k * lane_bits);
+    }
+    for k in 0..half {
+        let value = combine(src, k);
+        let lane = if saturate {
+            (value.clamp(i16::MIN as i128, i16::MAX as i128) as u128) & lane_mask
+        } else {
+            (value as u128) & lane_mask
+        };
+        result |= lane << ((half + k) * lane_bits);
+    }
+    result
+}
+
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
     pub(crate) fn execute_paddb(&mut self, inst: &Instruction) -> Result<()> {
         // PADDB: Add packed byte integers
@@ -925,6 +973,156 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
 
         let result = packed_sign(dst_value, src_value, 32);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_phaddw(&mut self, inst: &Instruction) -> Result<()> {
+        // PHADDW: Packed Horizontal Add, word lanes, wrapping (SSSE3)
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PHADDW source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let result = packed_horizontal(dst_value, src_value, 16, true, false);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_phaddd(&mut self, inst: &Instruction) -> Result<()> {
+        // PHADDD: Packed Horizontal Add, doubleword lanes, wrapping (SSSE3)
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PHADDD source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let result = packed_horizontal(dst_value, src_value, 32, true, false);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_phaddsw(&mut self, inst: &Instruction) -> Result<()> {
+        // PHADDSW: Packed Horizontal Add, word lanes, signed saturation (SSSE3)
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PHADDSW source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let result = packed_horizontal(dst_value, src_value, 16, true, true);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_phsubw(&mut self, inst: &Instruction) -> Result<()> {
+        // PHSUBW: Packed Horizontal Subtract, word lanes, wrapping (SSSE3)
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PHSUBW source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let result = packed_horizontal(dst_value, src_value, 16, false, false);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_phsubd(&mut self, inst: &Instruction) -> Result<()> {
+        // PHSUBD: Packed Horizontal Subtract, doubleword lanes, wrapping (SSSE3)
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PHSUBD source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let result = packed_horizontal(dst_value, src_value, 32, false, false);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_phsubsw(&mut self, inst: &Instruction) -> Result<()> {
+        // PHSUBSW: Packed Horizontal Subtract, word lanes, signed saturation (SSSE3)
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)?
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)?
+            }
+            _ => {
+                return Err(EmulatorError::UnsupportedInstruction(
+                    "Invalid PHSUBSW source".to_string(),
+                ));
+            }
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+
+        let result = packed_horizontal(dst_value, src_value, 16, false, true);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }

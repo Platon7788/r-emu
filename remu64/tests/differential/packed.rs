@@ -250,6 +250,12 @@ fn packed_ssse3() {
         Case::packed("psignb", 8, asm(|a| a.psignb(xmm0, xmm1))),
         Case::packed("psignw", 16, asm(|a| a.psignw(xmm0, xmm1))),
         Case::packed("psignd", 32, asm(|a| a.psignd(xmm0, xmm1))),
+        Case::packed("phaddw", 16, asm(|a| a.phaddw(xmm0, xmm1))),
+        Case::packed("phaddd", 32, asm(|a| a.phaddd(xmm0, xmm1))),
+        Case::packed("phaddsw", 16, asm(|a| a.phaddsw(xmm0, xmm1))),
+        Case::packed("phsubw", 16, asm(|a| a.phsubw(xmm0, xmm1))),
+        Case::packed("phsubd", 32, asm(|a| a.phsubd(xmm0, xmm1))),
+        Case::packed("phsubsw", 16, asm(|a| a.phsubsw(xmm0, xmm1))),
     ];
     let mut h = Harness::new();
     h.run_all(cases);
