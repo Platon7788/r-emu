@@ -283,4 +283,40 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         Ok(())
     }
+
+    /// CRC32: accumulate a source operand into a running CRC-32C
+    /// (Castagnoli, polynomial 0x82F63B78) checksum held in the low 32 bits
+    /// of the destination register.
+    ///
+    /// iced exposes every width combination — `r32, r/m8`, `r32, r/m16`,
+    /// `r32, r/m32`, `r64, r/m8`, `r64, r/m64` — as the single
+    /// `Mnemonic::Crc32`. The source width (how many bytes get folded in,
+    /// and the register/memory size actually read) comes from
+    /// `get_operand_size_from_instruction`/`read_operand` on operand 1,
+    /// which iced already sizes correctly per opcode form (the F0 vs F1
+    /// opcode byte and the 66/REX.W prefixes it decoded). The destination
+    /// width (r32 vs r64) needs no separate branch: the running CRC only
+    /// ever occupies 32 bits, so writing that value back through
+    /// `write_operand` zero-extends it correctly whether operand 0 is a
+    /// 32-bit or a 64-bit register — the same zero-extension a plain 32-bit
+    /// GPR write already gets, and exactly the explicit zeroing the SDM
+    /// specifies for the 64-bit destination form.
+    ///
+    /// CRC32 does not affect any flags.
+    pub(crate) fn execute_crc32(&mut self, inst: &Instruction) -> Result<()> {
+        let mut crc = self.read_operand(inst, 0)? as u32;
+        let source = self.read_operand(inst, 1)?;
+        let size = self.get_operand_size_from_instruction(inst, 1)?;
+
+        for i in 0..size {
+            let byte = ((source >> (i * 8)) & 0xFF) as u8;
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                let mask = 0u32.wrapping_sub(crc & 1);
+                crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+            }
+        }
+
+        self.write_operand(inst, 0, crc as u64)
+    }
 }

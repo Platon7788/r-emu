@@ -647,9 +647,11 @@ fn string_repne_addr32() {
 // file's random draws would only catch by chance.
 static SSE42_SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Whether this host can run PCMPISTRI at all. See `host_has_avx` in
-/// `avx.rs`, whose reasoning this mirrors exactly.
-fn host_has_sse42() -> bool {
+/// Whether this host can run SSE4.2 instructions (PCMPISTRI, CRC32, ...) at
+/// all. See `host_has_avx` in `avx.rs`, whose reasoning this mirrors
+/// exactly. `pub(crate)` because `cases.rs` also gates its CRC32 cases on
+/// it.
+pub(crate) fn host_has_sse42() -> bool {
     sse42_check(
         std::arch::is_x86_feature_detected!("sse4.2"),
         std::env::var("REMU64_REQUIRE_SSE42").as_deref() == Ok("1"),

@@ -281,6 +281,37 @@ fn bit_ops() {
 }
 
 // ---------------------------------------------------------------------------
+// CRC32 (SSE4.2). Every register/register-source width combination the
+// mnemonic covers: the destination is always r32 or r64, and the source can
+// independently be r/m8, r/m16, r/m32 (r32 destination only) or r/m64 (r64
+// destination only). The destination doubles as the running accumulator —
+// the same "reads its own destination" shape as `sbb r64,rsame` above — so
+// the harness's per-draw random GPR fill already exercises that without any
+// special-casing. CRC32 defines no flags, so the default flag mask just
+// checks both engines left them alone. Memory-operand forms aren't covered
+// here (`Case`/`asm` only builds register/immediate operands); see
+// `tests/crc32_test.rs` for those, plus a from-scratch host-intrinsic check
+// of the algorithm itself.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn crc32c() {
+    if !crate::strings::host_has_sse42() {
+        return;
+    }
+    let cases = vec![
+        Case::new("crc32 r32,r8", asm(|a| a.crc32(eax, bl))),
+        Case::new("crc32 r32,r16", asm(|a| a.crc32(eax, bx))),
+        Case::new("crc32 r32,r32", asm(|a| a.crc32(eax, ebx))),
+        Case::new("crc32 r64,r8", asm(|a| a.crc32(rax, bl))),
+        Case::new("crc32 r64,r64", asm(|a| a.crc32(rax, rbx))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
 // Multiplication. Only CF and OF are defined; the interesting part is the
 // full-width result landing correctly in RDX:RAX, which the register
 // comparison covers regardless of flags. DIV/IDIV are absent on purpose — a

@@ -743,6 +743,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Bsr => self.execute_bsr(inst),
             Mnemonic::Enter => self.execute_enter(inst),
             Mnemonic::Leave => self.execute_leave(inst),
+            Mnemonic::Crc32 => self.execute_crc32(inst),
             Mnemonic::Popcnt => self.execute_popcnt(inst),
             Mnemonic::Lzcnt => self.execute_lzcnt(inst),
             Mnemonic::Tzcnt => self.execute_tzcnt(inst),
