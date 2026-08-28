@@ -1,4 +1,4 @@
-use crate::error::Result;
+use crate::error::{AccessKind, Result};
 use crate::memory::MemoryTrait;
 use crate::{DEFAULT_PAGE_SIZE, Engine};
 
@@ -9,7 +9,8 @@ pub enum HookType {
     MemRead,
     MemWrite,
     MemAccess,
-    MemFault, // Called when memory access fails
+    MemFault,  // Called when an access hits unmapped memory
+    ProtFault, // Called when an access hits a mapped page with the wrong permissions
     Interrupt,
     Invalid,
 }
@@ -37,13 +38,14 @@ pub enum HookAction {
 /// [`Engine::emu_stop`] ends the run with `Ok(())`, not an error. Where it
 /// takes effect depends on when the hook runs:
 ///
-/// - `on_pre_code`, `on_fetch`, and `on_mem_fault` on a *fetch* run before
-///   decoding finishes, so a stop from them prevents the current instruction
-///   from executing at all and leaves RIP pointing *at* it.
+/// - `on_pre_code`, `on_fetch`, and `on_mem_fault`/`on_prot_fault` on a *fetch*
+///   run before decoding finishes, so a stop from them prevents the current
+///   instruction from executing at all and leaves RIP pointing *at* it.
 /// - `on_code`, `on_mem_read`, `on_mem_post_read`, `on_mem_write`,
-///   `on_mem_fault` on a *data* access, `on_interrupt` and `on_invalid` run
-///   during execution, so a stop from them lets the current instruction finish
-///   — instructions are never torn in half — and RIP ends up past it.
+///   `on_mem_fault`/`on_prot_fault` on a *data* access, `on_interrupt` and
+///   `on_invalid` run during execution, so a stop from them lets the current
+///   instruction finish — instructions are never torn in half — and RIP ends up
+///   past it.
 ///
 /// The first group needs care when resuming: the stop flag is cleared on
 /// entry to a run, so resuming with the same hooks re-runs the fetch that
@@ -53,22 +55,34 @@ pub enum HookAction {
 /// ## Redirect — only from hooks that run during execution
 ///
 /// `engine.reg_write(Register::RIP, target)` moves execution, but only from
-/// `on_mem_read`, `on_mem_post_read`, `on_mem_write`, `on_mem_fault` on a data
-/// access, `on_interrupt`, and `on_invalid`. Those run after `step` has already
-/// advanced RIP past the instruction, and the instruction itself only
-/// overwrites RIP when it is a control transfer, so the hook's write survives.
+/// `on_mem_read`, `on_mem_post_read`, `on_mem_write`,
+/// `on_mem_fault`/`on_prot_fault` on a data access, `on_interrupt`, and
+/// `on_invalid`. Those run after `step` has already advanced RIP past the
+/// instruction, and the instruction itself only overwrites RIP when it is a
+/// control transfer, so the hook's write survives.
 /// Writing RIP from `on_interrupt` on a `SYSCALL`, for example, lands the next
 /// step at the target rather than after the `SYSCALL`.
 ///
-/// A RIP write from `on_pre_code`, `on_fetch`, `on_code`, or `on_mem_fault` on
-/// a fetch is **silently discarded**: `step` snapshots RIP before `on_pre_code`
-/// and unconditionally rewrites it from that snapshot once the instruction is
-/// decoded. To redirect from those, write RIP *and* call
+/// A RIP write from `on_pre_code`, `on_fetch`, `on_code`, or
+/// `on_mem_fault`/`on_prot_fault` on a fetch is **silently discarded**: `step`
+/// snapshots RIP before `on_pre_code` and unconditionally rewrites it from that
+/// snapshot once the instruction is decoded. To redirect from those, write RIP
+/// *and* call
 /// [`Engine::emu_stop`] — the stop leaves RIP where you put it — then start or
 /// resume the run again.
 ///
 /// Returning `Err` from a hook aborts the run with that error — use it only for
 /// an actual failure, never as a way to stop a run that is going fine.
+///
+/// # Repairing a fault
+///
+/// [`on_mem_fault`](Self::on_mem_fault) and
+/// [`on_prot_fault`](Self::on_prot_fault) are the two hooks that can *fix* a
+/// failed access instead of merely watching it fail. Both answer the same
+/// question — "did you handle it?" — and both are subject to the same retry
+/// discipline: the engine retries the faulting operation **exactly once**, so a
+/// hook that claims `Ok(true)` without fixing anything produces the second
+/// attempt's error rather than an infinite loop.
 ///
 /// [`Engine::emu_stop`]: crate::Engine::emu_stop
 pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
@@ -131,13 +145,63 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
         Ok(())
     }
 
+    /// Called when an access finds **nothing mapped** at `address`.
+    ///
+    /// `kind` says what the access was doing — a data read, a data write, or
+    /// the engine fetching instruction bytes — and `size` how many bytes it
+    /// still wanted from `address`. The three want different repairs, which is
+    /// why the kind is worth branching on: mapping a data page, mapping a
+    /// writable page, and paging in code are different decisions.
+    ///
+    /// Return `Ok(true)` to say the memory is now there: the engine retries the
+    /// faulting operation **exactly once** and, if it fails again, returns the
+    /// error from that retry. There is deliberately no loop — a hook that
+    /// returns `Ok(true)` without mapping anything ends the run with an error
+    /// rather than spinning. Return `Ok(false)` (the default) to let the
+    /// original [`UnmappedMemory`](crate::EmulatorError::UnmappedMemory) error
+    /// propagate.
+    ///
+    /// A mapped page with the wrong permissions is *not* this hook — see
+    /// [`on_prot_fault`](Self::on_prot_fault).
     fn on_mem_fault(
         &mut self,
         engine: &mut Engine<M, PS>,
+        kind: AccessKind,
         address: u64,
         size: usize,
     ) -> Result<bool> {
-        let _ = (engine, address, size);
+        let _ = (engine, kind, address, size);
+        Ok(false)
+    }
+
+    /// Called when an access finds a page mapped at `address` but **without the
+    /// permission it needs** — a write to a read-only page, a read of a page
+    /// with no `READ`, or execution from a page with no `EXEC`.
+    ///
+    /// The counterpart of [`on_mem_fault`](Self::on_mem_fault), kept separate
+    /// on purpose: "map me a page" and "change this page's protection" are
+    /// different repairs, and a consumer usually wants exactly one of them.
+    ///
+    /// Return `Ok(true)` to say the protection is now right — typically after
+    /// `engine.memory.protect(..)`. The engine retries the faulting operation
+    /// **exactly once** and, if it fails again, returns the error from that
+    /// retry; there is no loop, so a hook that lies about having fixed the
+    /// protection ends the run with an error. Return `Ok(false)` (the default)
+    /// to let the original
+    /// [`PermissionDenied`](crate::EmulatorError::PermissionDenied) error
+    /// propagate.
+    ///
+    /// For an instruction fetch the retry re-checks the page's permissions
+    /// rather than re-reading it, so a hook only has to make the page
+    /// executable, not rewrite its bytes.
+    fn on_prot_fault(
+        &mut self,
+        engine: &mut Engine<M, PS>,
+        kind: AccessKind,
+        address: u64,
+        size: usize,
+    ) -> Result<bool> {
+        let _ = (engine, kind, address, size);
         Ok(false)
     }
 

@@ -1,5 +1,5 @@
 use crate::DEFAULT_PAGE_SIZE;
-use crate::error::{EmulatorError, Result};
+use crate::error::{AccessKind, EmulatorError, Result};
 use bit_vec::BitVec;
 use bitflags::bitflags;
 use std::{collections::BTreeMap, ops::Range};
@@ -188,7 +188,11 @@ fn overlapping_starts(regions: &BTreeMap<u64, MemoryRegion>, addr: u64, end: u64
 fn unmap_range(regions: &mut BTreeMap<u64, MemoryRegion>, addr: u64, end: u64) -> Result<()> {
     let overlapping = overlapping_starts(regions, addr, end);
     if overlapping.is_empty() {
-        return Err(EmulatorError::UnmappedMemory(addr));
+        return Err(EmulatorError::UnmappedMemory {
+            address: addr,
+            size: (end - addr) as usize,
+            kind: AccessKind::Write,
+        });
     }
 
     for start in overlapping {
@@ -213,7 +217,11 @@ fn protect_range(
 ) -> Result<()> {
     let overlapping = overlapping_starts(regions, addr, end);
     if overlapping.is_empty() {
-        return Err(EmulatorError::UnmappedMemory(addr));
+        return Err(EmulatorError::UnmappedMemory {
+            address: addr,
+            size: (end - addr) as usize,
+            kind: AccessKind::Write,
+        });
     }
 
     for start in overlapping {
@@ -250,6 +258,14 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// Returns the permissions if the address is valid, or an error if unmapped.
     fn permissions(&self, addr: u64) -> Result<Permission>;
 
+    /// Read `buf.len()` bytes starting at `addr`.
+    ///
+    /// A fault names the first byte that could not be satisfied and how many
+    /// bytes were still wanted from there, so a consumer that maps
+    /// `[address, address + size)` has fixed the whole remaining access.
+    ///
+    /// The kind is always [`AccessKind::Read`]: memory cannot tell that a read
+    /// is really an instruction fetch. The engine's fetch path relabels it.
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
         let mut offset = 0;
         let mut current_addr = addr;
@@ -257,10 +273,18 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
         while offset < buf.len() {
             let region = self
                 .find_region(current_addr)
-                .ok_or(EmulatorError::UnmappedMemory(current_addr))?;
+                .ok_or(EmulatorError::UnmappedMemory {
+                    address: current_addr,
+                    size: buf.len() - offset,
+                    kind: AccessKind::Read,
+                })?;
 
             if !region.permissions.contains(Permission::READ) {
-                return Err(EmulatorError::PermissionDenied(current_addr));
+                return Err(EmulatorError::PermissionDenied {
+                    address: current_addr,
+                    size: buf.len() - offset,
+                    kind: AccessKind::Read,
+                });
             }
 
             let region_offset = region.offset(current_addr);
@@ -277,17 +301,30 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
         Ok(())
     }
 
+    /// Write `data` starting at `addr`.
+    ///
+    /// A fault names the first byte that could not be satisfied and how many
+    /// bytes were still wanted from there, and always reports
+    /// [`AccessKind::Write`].
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
         let mut offset = 0;
         let mut current_addr = addr;
 
         while offset < data.len() {
-            let region = self
-                .find_region_mut(current_addr)
-                .ok_or(EmulatorError::UnmappedMemory(current_addr))?;
+            let region =
+                self.find_region_mut(current_addr)
+                    .ok_or(EmulatorError::UnmappedMemory {
+                        address: current_addr,
+                        size: data.len() - offset,
+                        kind: AccessKind::Write,
+                    })?;
 
             if !region.permissions.contains(Permission::WRITE) {
-                return Err(EmulatorError::PermissionDenied(current_addr));
+                return Err(EmulatorError::PermissionDenied {
+                    address: current_addr,
+                    size: data.len() - offset,
+                    kind: AccessKind::Write,
+                });
             }
 
             let region_offset = region.offset(current_addr);
@@ -310,9 +347,13 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
         let mut current_addr = addr;
 
         while offset < data.len() {
-            let region = self
-                .find_region_mut(current_addr)
-                .ok_or(EmulatorError::UnmappedMemory(current_addr))?;
+            let region =
+                self.find_region_mut(current_addr)
+                    .ok_or(EmulatorError::UnmappedMemory {
+                        address: current_addr,
+                        size: data.len() - offset,
+                        kind: AccessKind::Write,
+                    })?;
 
             let region_offset = region.offset(current_addr);
             let available = region.size() - region_offset;
@@ -438,10 +479,17 @@ impl<const PS: u64> MemoryTrait<PS> for OwnedMemory<PS> {
             })
     }
 
+    /// A permission query concerns a single address, so a miss is reported as
+    /// a 1-byte [`AccessKind::Read`]; a caller that knows better — the engine's
+    /// executability check, for one — relabels it.
     fn permissions(&self, addr: u64) -> Result<Permission> {
         let region = self
             .find_region(addr)
-            .ok_or(EmulatorError::UnmappedMemory(addr))?;
+            .ok_or(EmulatorError::UnmappedMemory {
+                address: addr,
+                size: 1,
+                kind: AccessKind::Read,
+            })?;
         Ok(region.permissions)
     }
 
@@ -554,7 +602,11 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
                 }
             }
             if size == 0 {
-                return Err(EmulatorError::UnmappedMemory(page_addr));
+                return Err(EmulatorError::UnmappedMemory {
+                    address: page_addr,
+                    size: PS as usize,
+                    kind: AccessKind::Read,
+                });
             }
             // Read the accessible prefix in one call.
             page_data.truncate(size);
@@ -593,7 +645,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
             if !page_already_in_overlay {
                 match self.copy_page(page_addr) {
                     Ok(()) => {}
-                    Err(EmulatorError::UnmappedMemory(_)) => {}
+                    Err(EmulatorError::UnmappedMemory { .. }) => {}
                     Err(e) => return Err(e),
                 }
             }
@@ -729,12 +781,20 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
                 self.copy_page(current_addr)?;
             }
 
-            let region = self
-                .find_region_mut(current_addr)
-                .ok_or(EmulatorError::UnmappedMemory(current_addr))?;
+            let region =
+                self.find_region_mut(current_addr)
+                    .ok_or(EmulatorError::UnmappedMemory {
+                        address: current_addr,
+                        size: data.len() - offset,
+                        kind: AccessKind::Write,
+                    })?;
 
             if !region.permissions.contains(Permission::WRITE) {
-                return Err(EmulatorError::PermissionDenied(current_addr));
+                return Err(EmulatorError::PermissionDenied {
+                    address: current_addr,
+                    size: data.len() - offset,
+                    kind: AccessKind::Write,
+                });
             }
 
             let region_offset = region.offset(current_addr);
@@ -769,9 +829,13 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
                 self.copy_page(current_addr)?;
             }
 
-            let region = self
-                .find_region_mut(current_addr)
-                .ok_or(EmulatorError::UnmappedMemory(current_addr))?;
+            let region =
+                self.find_region_mut(current_addr)
+                    .ok_or(EmulatorError::UnmappedMemory {
+                        address: current_addr,
+                        size: data.len() - offset,
+                        kind: AccessKind::Write,
+                    })?;
 
             let region_offset = region.offset(current_addr);
             let available = region.size() - region_offset;

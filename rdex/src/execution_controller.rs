@@ -56,9 +56,15 @@ impl ExecutionController {
     ) -> Result<()> {
         match engine.emu_start_with_hooks(start_address, end_address, 0, 0, hooks) {
             Ok(()) => Ok(()),
-            Err(EmulatorError::UnmappedMemory(addr)) => Err(anyhow::anyhow!(
-                "Attempted to access unmapped page at 0x{:x}",
-                addr
+            Err(EmulatorError::UnmappedMemory {
+                address,
+                size,
+                kind,
+            }) => Err(anyhow::anyhow!(
+                "Attempted a {}-byte {} of an unmapped page at 0x{:x}",
+                size,
+                kind,
+                address
             )),
             Err(e) => Err(anyhow::anyhow!("Emulation error: {}", e)),
         }

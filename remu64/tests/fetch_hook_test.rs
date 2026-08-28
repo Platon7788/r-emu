@@ -8,7 +8,9 @@
 //! code legitimately reads its own text section as data.
 
 use remu64::hooks::{HookAction, HookManager};
-use remu64::{Engine, EngineMode, OwnedMemory, Permission, Register, memory::MemoryTrait as _};
+use remu64::{
+    AccessKind, Engine, EngineMode, OwnedMemory, Permission, Register, memory::MemoryTrait as _,
+};
 
 const CODE: u64 = 0x1000;
 const DATA: u64 = 0x7000;
@@ -57,6 +59,7 @@ impl HookManager<OwnedMemory> for Spy {
     fn on_mem_fault(
         &mut self,
         _e: &mut Engine<OwnedMemory>,
+        _k: AccessKind,
         a: u64,
         _s: usize,
     ) -> remu64::Result<bool> {
@@ -199,6 +202,7 @@ fn a_handled_fetch_fault_lets_execution_continue() {
         fn on_mem_fault(
             &mut self,
             e: &mut Engine<OwnedMemory>,
+            _k: AccessKind,
             a: u64,
             _s: usize,
         ) -> remu64::Result<bool> {

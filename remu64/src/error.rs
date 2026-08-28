@@ -1,10 +1,55 @@
 use std::fmt;
 
+/// What the guest (or the engine on its behalf) was trying to do to memory
+/// when a fault was raised.
+///
+/// A bare address cannot tell a failed load from a failed store from a failed
+/// instruction fetch, and those want different repairs: mapping a data page,
+/// making a page writable, and mapping code are three different consumer
+/// decisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AccessKind {
+    /// A data read.
+    Read,
+    /// A data write.
+    Write,
+    /// An instruction fetch by the engine's decoder.
+    ///
+    /// [`MemoryTrait`](crate::memory::MemoryTrait) cannot produce this: from
+    /// inside memory a fetch is just a read. The engine's fetch path is what
+    /// labels it, either by constructing the error itself or by rewriting the
+    /// kind of one that came back from `read` (see
+    /// [`EmulatorError::with_access_kind`]).
+    Fetch,
+}
+
+impl fmt::Display for AccessKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            AccessKind::Read => "read",
+            AccessKind::Write => "write",
+            AccessKind::Fetch => "fetch",
+        })
+    }
+}
+
 #[derive(Debug)]
 pub enum EmulatorError {
     InvalidAddress(u64),
-    UnmappedMemory(u64),
-    PermissionDenied(u64),
+    /// Nothing is mapped at `address`. `size` is how many bytes the access
+    /// still wanted from there, and `kind` is what it was trying to do.
+    UnmappedMemory {
+        address: u64,
+        size: usize,
+        kind: AccessKind,
+    },
+    /// Something *is* mapped at `address`, but not with the permission `kind`
+    /// needs. `size` is how many bytes the access still wanted from there.
+    PermissionDenied {
+        address: u64,
+        size: usize,
+        kind: AccessKind,
+    },
     InvalidInstruction(u64),
     UnsupportedInstruction(String),
     /// The guest executed an instruction that raises an exception on real
@@ -37,11 +82,27 @@ impl fmt::Display for EmulatorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EmulatorError::InvalidAddress(addr) => write!(f, "Invalid memory address: {:#x}", addr),
-            EmulatorError::UnmappedMemory(addr) => {
-                write!(f, "Memory not mapped at address: {:#x}", addr)
+            EmulatorError::UnmappedMemory {
+                address,
+                size,
+                kind,
+            } => {
+                write!(
+                    f,
+                    "Memory not mapped for {}-byte {} at address: {:#x}",
+                    size, kind, address
+                )
             }
-            EmulatorError::PermissionDenied(addr) => {
-                write!(f, "Permission denied for operation at address: {:#x}", addr)
+            EmulatorError::PermissionDenied {
+                address,
+                size,
+                kind,
+            } => {
+                write!(
+                    f,
+                    "Permission denied for {}-byte {} at address: {:#x}",
+                    size, kind, address
+                )
             }
             EmulatorError::InvalidInstruction(addr) => {
                 write!(f, "Invalid instruction at address: {:#x}", addr)
@@ -66,6 +127,38 @@ impl fmt::Display for EmulatorError {
                 write!(f, "Unaligned memory access at address: {:#x}", addr)
             }
             EmulatorError::InternalError(msg) => write!(f, "Internal error: {}", msg),
+        }
+    }
+}
+
+impl EmulatorError {
+    /// Relabel a memory fault's [`AccessKind`], keeping its address and size.
+    ///
+    /// Only [`EmulatorError::UnmappedMemory`] and
+    /// [`EmulatorError::PermissionDenied`] carry a kind; every other variant
+    /// passes through untouched.
+    ///
+    /// This exists for the engine's instruction-fetch path.
+    /// [`MemoryTrait::read`](crate::memory::MemoryTrait::read) has no way to
+    /// know that a particular read is really a fetch, so it always reports
+    /// [`AccessKind::Read`]; where the fetch path forwards such an error it
+    /// rewrites the kind to [`AccessKind::Fetch`] on the way out.
+    #[must_use]
+    pub fn with_access_kind(self, kind: AccessKind) -> Self {
+        match self {
+            EmulatorError::UnmappedMemory { address, size, .. } => EmulatorError::UnmappedMemory {
+                address,
+                size,
+                kind,
+            },
+            EmulatorError::PermissionDenied { address, size, .. } => {
+                EmulatorError::PermissionDenied {
+                    address,
+                    size,
+                    kind,
+                }
+            }
+            other => other,
         }
     }
 }

@@ -1,6 +1,6 @@
 use minidump::{MmapMinidump, UnifiedMemory};
 use remu64::{
-    EmulatorError, Permission, Result,
+    AccessKind, EmulatorError, Permission, Result,
     memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait},
 };
 use std::cell::RefCell;
@@ -94,7 +94,11 @@ impl<'a> MemoryTrait for MinidumpMemory<'a> {
     fn permissions(&self, addr: u64) -> Result<Permission> {
         let region = self
             .find_region(addr)
-            .ok_or(EmulatorError::UnmappedMemory(addr))?;
+            .ok_or(EmulatorError::UnmappedMemory {
+                address: addr,
+                size: 1,
+                kind: AccessKind::Read,
+            })?;
         Ok(region.permissions)
     }
 
@@ -121,7 +125,11 @@ impl<'a> MemoryTrait for MinidumpMemory<'a> {
         }
 
         if regions_to_update.is_empty() {
-            return Err(EmulatorError::UnmappedMemory(addr));
+            return Err(EmulatorError::UnmappedMemory {
+                address: addr,
+                size,
+                kind: AccessKind::Write,
+            });
         }
 
         for start in regions_to_update {

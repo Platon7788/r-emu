@@ -6,7 +6,7 @@ pub mod memory;
 
 pub use cpu::{CpuState, Flags, Register};
 pub use engine::{Engine, EngineMode};
-pub use error::{EmulatorError, Result};
+pub use error::{AccessKind, EmulatorError, Result};
 pub use hooks::{HookAction, HookManager, HookType};
 pub use memory::{CowMemory, MemoryRegion, OwnedMemory, Permission};
 

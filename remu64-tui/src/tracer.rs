@@ -1,6 +1,7 @@
 use anyhow::Result;
 use remu64::{
-    CowMemory, CpuState, Engine, HookAction, HookManager, hooks::NoHooks, memory::MemoryTrait,
+    AccessKind, CowMemory, CpuState, Engine, HookAction, HookManager, hooks::NoHooks,
+    memory::MemoryTrait,
 };
 use std::collections::{BTreeMap, HashMap};
 use tracing::{debug, info, warn};
@@ -108,6 +109,7 @@ pub trait TracerHook<M: MemoryTrait>: Clone {
         &mut self,
         _tui_context: TuiContext,
         _engine: &mut Engine<CowMemory<M>>,
+        _kind: AccessKind,
         _address: u64,
         _size: usize,
     ) -> remu64::Result<bool> {
@@ -366,6 +368,7 @@ impl<'a, M: MemoryTrait + Clone, H: TracerHook<M>> HookManager<CowMemory<M>>
     fn on_mem_fault(
         &mut self,
         engine: &mut Engine<CowMemory<M>>,
+        kind: AccessKind,
         address: u64,
         size: usize,
     ) -> remu64::Result<bool> {
@@ -375,7 +378,7 @@ impl<'a, M: MemoryTrait + Clone, H: TracerHook<M>> HookManager<CowMemory<M>>
         };
         self.config
             .hooks
-            .on_mem_fault(tui_context, engine, address, size)
+            .on_mem_fault(tui_context, engine, kind, address, size)
     }
 
     fn on_interrupt(
