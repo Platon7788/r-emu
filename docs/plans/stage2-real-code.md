@@ -412,6 +412,10 @@ than crashing.
   `FunctionExecutor` and assert the return value. This is the spec's "one kernel transition
   and returns the correct value" gate.
 - `GetProcAddress` for a registered API returns a trampoline address; calling it dispatches.
+- `LoadLibraryA` on a module that is present in the dump's module list returns that module's
+  real base address; on a module that is absent it fails loudly rather than returning 0.
+- A `TlsSetValue` / `TlsGetValue` round-trip through the TEB slot array returns the stored
+  value, and a read of a never-written slot returns 0.
 - An unregistered API produces the loud error, with the API name in the message.
 - `NtProtectVirtualMemory` makes a read-only page writable and the guest's subsequent store
   succeeds (composes with Task 2's protection-fault path).
