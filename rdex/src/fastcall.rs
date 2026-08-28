@@ -24,12 +24,57 @@ pub enum ArgumentType {
     FString(FString),
 }
 
+/// An argument reduced to the only two things the ABI cares about: which
+/// register bank it travels in, and the 64 bits that travel. By-reference
+/// arguments have already become pointers by the time one of these is built.
+#[derive(Debug, Clone, Copy)]
+enum ArgumentSlot {
+    Int(u64),
+    Float(f64),
+}
+
+impl ArgumentSlot {
+    /// The 8 bytes this argument occupies in a stack slot — Win64 spills a
+    /// floating-point stack argument as its raw bit pattern.
+    fn to_bits(self) -> u64 {
+        match self {
+            ArgumentSlot::Int(value) => value,
+            ArgumentSlot::Float(value) => value.to_bits(),
+        }
+    }
+}
+
 pub struct CallingConvention;
 
 impl CallingConvention {
+    /// The Microsoft x64 integer/pointer argument registers, indexed by the
+    /// argument's *position*.
     pub const INTEGER_REGISTERS: [Register; 4] =
         [Register::RCX, Register::RDX, Register::R8, Register::R9];
 
+    /// The Microsoft x64 floating-point argument registers, indexed by the
+    /// argument's *position* — XMM`i` pairs with the integer register at the
+    /// same index, and the pair is never both used.
+    pub const SSE_REGISTERS: [Register; 4] = [
+        Register::XMM0,
+        Register::XMM1,
+        Register::XMM2,
+        Register::XMM3,
+    ];
+
+    /// Bytes of home space the caller owes the callee: room to spill
+    /// RCX/RDX/R8/R9, sitting directly above the return address.
+    pub const SHADOW_SPACE_SIZE: u64 = 32;
+
+    /// Offset from the callee's entry RSP to the fifth argument — 8 bytes of
+    /// return address plus the 32-byte shadow space.
+    pub const FIRST_STACK_ARG_OFFSET: u64 = 8 + Self::SHADOW_SPACE_SIZE;
+
+    /// Place up to four *integer* arguments in RCX/RDX/R8/R9 by position.
+    ///
+    /// Only correct for a signature with no floating-point arguments; the
+    /// general case is [`setup_fastcall`](Self::setup_fastcall), which has to
+    /// pick between the integer and the SSE register at each position.
     pub fn set_register_args<M: MemoryTrait>(engine: &mut Engine<M>, args: &[u64]) {
         for (i, &value) in args.iter().enumerate() {
             if i < Self::INTEGER_REGISTERS.len() {
@@ -65,46 +110,99 @@ impl CallingConvention {
         vm_context.push_bytes_to_stack(&fstring_bytes)
     }
 
+    /// Build a Microsoft x64 call frame for `args` and leave the machine as it
+    /// would be on the first instruction of the callee.
+    ///
+    /// By-reference arguments (`FName`, `FString`) are marshalled into the
+    /// stack data area first and passed as pointers; their addresses come back
+    /// in the two returned vectors so the caller can read results out again.
+    ///
+    /// The frame that follows is, from the callee's entry RSP upwards:
+    ///
+    /// ```text
+    ///   [RSP]              return address
+    ///   [RSP+0x08 .. 0x27] 32-byte shadow space (home for RCX/RDX/R8/R9)
+    ///   [RSP+0x28]         argument 5
+    ///   [RSP+0x30]         argument 6, and so on at an 8-byte stride
+    /// ```
+    ///
+    /// with `RSP % 16 == 8` on entry — the ABI aligns RSP to 16 at the call
+    /// site, and the pushed return address accounts for the remaining 8.
+    ///
+    /// The first four arguments go in registers chosen by **position**, not by
+    /// a running count of how many floats have been seen: argument `i` goes to
+    /// `INTEGER_REGISTERS[i]` or `SSE_REGISTERS[i]` according to its own type,
+    /// and the register of the other class at that index is left alone. So
+    /// `(int, double, int, double)` uses RCX, XMM1, R8, XMM3.
+    ///
+    /// **Varargs limitation.** When the callee is variadic the ABI also
+    /// requires each floating-point argument to be duplicated into the integer
+    /// register at the same position, because the callee cannot know the caller
+    /// passed a `double`. We are handed a value list, not the callee's
+    /// signature, so we cannot tell a variadic callee from a fixed one and do
+    /// not duplicate. Calling a variadic function with a `Float` argument will
+    /// therefore see garbage in the corresponding integer register; pass the
+    /// bit pattern as an `Integer` if you need that.
     pub fn setup_fastcall(
         vm_context: &mut VMContext,
         args: Vec<ArgumentType>,
         return_address: u64,
     ) -> Result<(Vec<u64>, Vec<u64>)> {
-        let mut register_args = Vec::new();
-        let mut stack_args = Vec::new();
         let mut struct_addresses = Vec::new();
         let mut fstring_addresses = Vec::new();
 
+        // Marshal the by-reference arguments into the data area first, while
+        // RSP is still above the frame we are about to carve out.
+        let mut slots = Vec::with_capacity(args.len());
         for arg in args.into_iter() {
-            let arg_value = match arg {
-                ArgumentType::Integer(val) | ArgumentType::Pointer(val) => val,
-                ArgumentType::Float(val) => val.to_bits(),
+            slots.push(match arg {
+                ArgumentType::Integer(val) | ArgumentType::Pointer(val) => ArgumentSlot::Int(val),
+                ArgumentType::Float(val) => ArgumentSlot::Float(val),
                 ArgumentType::FName(fname) => {
                     let addr = Self::push_fname_to_stack(vm_context, &fname)?;
                     struct_addresses.push(addr);
-                    addr
+                    ArgumentSlot::Int(addr)
                 }
                 ArgumentType::FString(fstring) => {
                     let addr = Self::push_fstring_to_stack(vm_context, &fstring)?;
                     fstring_addresses.push(addr);
-                    addr
+                    ArgumentSlot::Int(addr)
                 }
-            };
-
-            if register_args.len() < 4 {
-                register_args.push(arg_value);
-            } else {
-                stack_args.push(arg_value);
-            }
+            });
         }
 
-        Self::set_register_args(&mut vm_context.engine, &register_args);
+        // Everything past the fourth argument gets an 8-byte slot above the
+        // shadow space; the first four are register-only and own no stack slot.
+        let stack_arg_count = slots.len().saturating_sub(Self::INTEGER_REGISTERS.len()) as u64;
+        let frame_size = Self::FIRST_STACK_ARG_OFFSET + 8 * stack_arg_count;
+        let entry_rsp = vm_context.reserve_call_frame(frame_size);
 
-        vm_context.reserve_stack_space(32); // shadow space
-        vm_context.push_u64(return_address)?;
+        vm_context.write_u64_at(entry_rsp, return_address)?;
+        // The shadow space is left uninitialised on purpose: a real `call`
+        // leaves it undefined, and the callee owns it.
 
-        for &arg in stack_args.iter().rev() {
-            vm_context.push_u64(arg)?;
+        for (index, slot) in slots.iter().enumerate() {
+            match Self::INTEGER_REGISTERS.get(index) {
+                // Register argument: the index picks the register, the slot's
+                // own type picks which bank it comes from. Both registers are
+                // read out of this file's own constant tables — never out of
+                // decoded or caller-supplied input — so the panicking
+                // accessors are the right ones here.
+                Some(&integer_register) => match *slot {
+                    ArgumentSlot::Int(value) => {
+                        vm_context.engine.reg_write(integer_register, value)
+                    }
+                    ArgumentSlot::Float(value) => vm_context
+                        .engine
+                        .xmm_write(Self::SSE_REGISTERS[index], value.to_bits() as u128),
+                },
+                // Stack argument: 8 bytes at [RSP + 0x28 + 8*(i-4)].
+                None => {
+                    let offset = Self::FIRST_STACK_ARG_OFFSET
+                        + 8 * (index - Self::INTEGER_REGISTERS.len()) as u64;
+                    vm_context.write_u64_at(entry_rsp + offset, slot.to_bits())?;
+                }
+            }
         }
 
         Ok((struct_addresses, fstring_addresses))

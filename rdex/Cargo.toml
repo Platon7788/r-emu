@@ -15,3 +15,8 @@ iced-x86 = "1.21"
 clap = { version = "4.6", features = ["derive"] }
 colored = "3.1"
 pdb = { git = "https://github.com/trumank/pdb", version = "0.8.0" }
+
+[dev-dependencies]
+# The Win64 ABI test hand-assembles the callee it calls. Same crate rdex
+# already decodes with, so this adds a feature rather than a dependency.
+iced-x86 = { version = "1.21", features = ["code_asm"] }

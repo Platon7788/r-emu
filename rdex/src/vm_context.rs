@@ -28,8 +28,15 @@ impl VMContext {
         Ok(())
     }
 
-    /// Push raw bytes to the stack and return a pointer to them
-    /// This operates directly on RSP and maintains 16-byte alignment
+    /// Push raw bytes to the stack and return a pointer to them.
+    ///
+    /// This is the *data blob* helper — it is what a by-reference argument
+    /// (`FName`, `FString`, an output buffer) is marshalled with, so it keeps
+    /// the data area 16-byte aligned: every blob is rounded up to a multiple of
+    /// 16 and the tail padding is zeroed. It is deliberately **not** how the
+    /// Win64 stack-argument area is built; that area has an 8-byte stride (see
+    /// [`reserve_call_frame`](Self::reserve_call_frame) and
+    /// [`write_u64_at`](Self::write_u64_at)).
     pub fn push_bytes_to_stack(&mut self, data: &[u8]) -> Result<u64> {
         let current_rsp = self.engine.reg_read(Register::RSP);
 
@@ -48,43 +55,73 @@ impl VMContext {
             self.engine.memory.write(padding_start, &zero_padding)?;
         }
 
-        // Update RSP (maintains 16-byte alignment)
+        // Update RSP (the data area stays 16-byte aligned)
         self.engine.reg_write(Register::RSP, new_rsp);
 
         Ok(new_rsp)
     }
 
-    /// Push a 64-bit value to the stack (maintains 16-byte alignment)
+    /// Push a 64-bit value, moving RSP down by exactly 8 bytes — what the
+    /// hardware `push` does.
+    ///
+    /// A single push therefore *flips* the 16-byte alignment of RSP, and that
+    /// is correct: Win64 aligns RSP to 16 at the call site, and the `call`'s
+    /// pushed return address is precisely what makes the callee see
+    /// `RSP % 16 == 8`. Callers that need a whole aligned frame should use
+    /// [`reserve_call_frame`](Self::reserve_call_frame) rather than a run of
+    /// pushes.
     pub fn push_u64(&mut self, value: u64) -> Result<()> {
-        let current_rsp = self.engine.reg_read(Register::RSP);
-        // Allocate 16 bytes to maintain alignment (even though we only need 8)
-        let new_rsp = current_rsp - 16;
-
-        let bytes = value.to_le_bytes();
-        self.engine.memory.write(new_rsp, &bytes)?;
-
-        // Zero out the padding for security
-        let padding = [0u8; 8];
-        self.engine.memory.write(new_rsp + 8, &padding)?;
-
+        let new_rsp = self.engine.reg_read(Register::RSP) - 8;
+        self.engine.memory.write(new_rsp, &value.to_le_bytes())?;
         self.engine.reg_write(Register::RSP, new_rsp);
-
         Ok(())
     }
 
-    /// Reserve space on the stack (like shadow space) maintaining 16-byte alignment
+    /// Reserve exactly `size` bytes on the stack without writing them.
+    ///
+    /// No rounding: the caller decides the alignment, because the pieces of a
+    /// Win64 frame have different granularities — a 32-byte shadow space,
+    /// 8-byte argument slots, 16-byte data blobs.
     pub fn reserve_stack_space(&mut self, size: u64) {
         let current_rsp = self.engine.reg_read(Register::RSP);
-        // Round up to next 16-byte boundary
-        let aligned_size = (size + 15) & !15;
-        self.engine
-            .reg_write(Register::RSP, current_rsp - aligned_size);
+        self.engine.reg_write(Register::RSP, current_rsp - size);
+    }
+
+    /// Carve a `size`-byte call frame off the stack and leave RSP where the
+    /// callee expects to find it on entry: `RSP % 16 == 8`.
+    ///
+    /// The Microsoft x64 ABI guarantees `RSP % 16 == 0` *at the call site*, so
+    /// once the `call` has pushed its 8-byte return address the callee starts
+    /// with `RSP % 16 == 8`. RSP is rounded *down* to the nearest such address,
+    /// so the frame is never smaller than `size`.
+    ///
+    /// The frame is reserved, not written: the caller fills the return-address
+    /// slot and the argument slots with [`write_u64_at`](Self::write_u64_at)
+    /// and leaves the shadow space uninitialised, exactly as a real `call`
+    /// does. Returns the callee's entry RSP.
+    pub fn reserve_call_frame(&mut self, size: u64) -> u64 {
+        let raw = self.engine.reg_read(Register::RSP) - size;
+        let entry_rsp = ((raw - 8) & !15) + 8;
+        self.engine.reg_write(Register::RSP, entry_rsp);
+        entry_rsp
+    }
+
+    /// Write a 64-bit value at an absolute address without moving RSP.
+    ///
+    /// This is how a frame carved by
+    /// [`reserve_call_frame`](Self::reserve_call_frame) is filled in: Win64
+    /// gives every stack argument exactly 8 bytes, so the slots are *addressed*
+    /// rather than pushed.
+    pub fn write_u64_at(&mut self, address: u64, value: u64) -> Result<()> {
+        self.engine.memory.write(address, &value.to_le_bytes())?;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fastcall::{ArgumentType, CallingConvention};
     use remu64::memory::OwnedMemory;
 
     // Mock process for testing
@@ -126,188 +163,212 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_stack_alignment_failure() {
-        let process = MockProcess::new();
-        let mut ctx = VMContext::new(&process).unwrap();
+    const STACK_BASE: u64 = 0x0001_0000_0000;
+    const STACK_SIZE: u64 = 0x100000; // 1 MiB
+    const RETURN_ADDRESS: u64 = 0xFFFF_8000_0000_0000;
 
-        // Setup stack
-        let stack_base = 0x0001_0000_0000u64;
-        let stack_size = 0x100000u64; // 1MB
-        ctx.setup_stack(stack_base, stack_size).unwrap();
+    /// A context whose RSP sits where the ABI says a call site's RSP sits:
+    /// 16-byte aligned, with room below it for the whole frame.
+    fn context_at_a_call_site() -> VMContext {
+        let mut ctx = VMContext::new(&MockProcess::new()).unwrap();
+        ctx.setup_stack(STACK_BASE, STACK_SIZE).unwrap();
 
-        // Set initial RSP to be 16-byte aligned
-        let initial_rsp = stack_base - 0x1000;
-        ctx.engine.reg_write(Register::RSP, initial_rsp);
-
-        // Verify initial alignment
-        assert_eq!(initial_rsp % 16, 0, "Initial RSP should be 16-byte aligned");
-
-        // Push some odd-sized data that will break alignment
-        let test_data = b"hello"; // 5 bytes
-        ctx.push_bytes_to_stack(test_data).unwrap();
-
-        let rsp_after_push = ctx.engine.reg_read(Register::RSP);
-
-        // This should fail - RSP is no longer 16-byte aligned
+        let call_site_rsp = STACK_BASE - 0x1000;
         assert_eq!(
-            rsp_after_push % 16,
+            call_site_rsp % 16,
             0,
-            "RSP should remain 16-byte aligned after push, but it's at {:#x}",
-            rsp_after_push
+            "the ABI requires RSP % 16 == 0 at the call site, so the fixture must start there"
+        );
+        ctx.engine.reg_write(Register::RSP, call_site_rsp);
+        ctx
+    }
+
+    #[test]
+    fn setup_fastcall_leaves_rsp_at_8_mod_16_because_the_call_pushed_a_return_address() {
+        let mut ctx = context_at_a_call_site();
+
+        CallingConvention::setup_fastcall(
+            &mut ctx,
+            vec![ArgumentType::Integer(1), ArgumentType::Integer(2)],
+            RETURN_ADDRESS,
+        )
+        .unwrap();
+
+        let entry_rsp = ctx.engine.reg_read(Register::RSP);
+        assert_eq!(
+            entry_rsp % 16,
+            8,
+            "Win64 aligns RSP to 16 *before* the call, so with the return address pushed the \
+             callee must see RSP % 16 == 8, but entry RSP is {:#x}",
+            entry_rsp
         );
     }
 
     #[test]
-    fn test_push_u64_alignment() {
-        let process = MockProcess::new();
-        let mut ctx = VMContext::new(&process).unwrap();
+    fn setup_fastcall_holds_the_entry_alignment_for_every_argument_count() {
+        // Both parities of the stack-argument count matter: an odd number of
+        // 8-byte slots is what a frame built with an 8-byte stride has to pad
+        // for, and getting that wrong is invisible until the callee executes an
+        // aligned SSE spill.
+        for argc in 0..=10usize {
+            let mut ctx = context_at_a_call_site();
+            let args = (0..argc)
+                .map(|i| ArgumentType::Integer(i as u64))
+                .collect::<Vec<_>>();
 
-        // Setup stack
-        let stack_base = 0x0001_0000_0000u64;
-        let stack_size = 0x100000u64;
-        ctx.setup_stack(stack_base, stack_size).unwrap();
+            CallingConvention::setup_fastcall(&mut ctx, args, RETURN_ADDRESS).unwrap();
 
-        // Set initial RSP to be 16-byte aligned
-        let initial_rsp = stack_base - 0x1000;
-        ctx.engine.reg_write(Register::RSP, initial_rsp);
-
-        // Push one u64 (8 bytes) - this breaks 16-byte alignment
-        ctx.push_u64(0x1234567890abcdef).unwrap();
-
-        let rsp_after_push = ctx.engine.reg_read(Register::RSP);
-
-        // This should fail - after pushing 8 bytes, we're no longer 16-byte aligned
-        assert_eq!(
-            rsp_after_push % 16,
-            0,
-            "RSP should remain 16-byte aligned after push_u64, but it's at {:#x}",
-            rsp_after_push
-        );
-    }
-
-    #[test]
-    fn test_reserve_stack_space_alignment() {
-        let process = MockProcess::new();
-        let mut ctx = VMContext::new(&process).unwrap();
-
-        // Setup stack
-        let stack_base = 0x0001_0000_0000u64;
-        let stack_size = 0x100000u64;
-        ctx.setup_stack(stack_base, stack_size).unwrap();
-
-        // Set initial RSP to be 16-byte aligned
-        let initial_rsp = stack_base - 0x1000;
-        ctx.engine.reg_write(Register::RSP, initial_rsp);
-
-        // Reserve odd amount of space (e.g., 12 bytes) - breaks alignment
-        ctx.reserve_stack_space(12);
-
-        let rsp_after_reserve = ctx.engine.reg_read(Register::RSP);
-
-        // This should fail - RSP is no longer 16-byte aligned
-        assert_eq!(
-            rsp_after_reserve % 16,
-            0,
-            "RSP should remain 16-byte aligned after reserving space, but it's at {:#x}",
-            rsp_after_reserve
-        );
-    }
-
-    #[test]
-    fn test_multiple_stack_operations_maintain_alignment() {
-        let process = MockProcess::new();
-        let mut ctx = VMContext::new(&process).unwrap();
-
-        // Setup stack
-        let stack_base = 0x0001_0000_0000u64;
-        let stack_size = 0x100000u64;
-        ctx.setup_stack(stack_base, stack_size).unwrap();
-
-        // Set initial RSP to be 16-byte aligned
-        let initial_rsp = stack_base - 0x1000;
-        ctx.engine.reg_write(Register::RSP, initial_rsp);
-
-        // Perform multiple operations and verify alignment is maintained throughout
-
-        // Push a u64
-        ctx.push_u64(0x1111111111111111).unwrap();
-        let rsp1 = ctx.engine.reg_read(Register::RSP);
-        assert_eq!(
-            rsp1 % 16,
-            0,
-            "RSP should be 16-byte aligned after push_u64: {:#x}",
-            rsp1
-        );
-
-        // Push some bytes
-        ctx.push_bytes_to_stack(b"test data").unwrap();
-        let rsp2 = ctx.engine.reg_read(Register::RSP);
-        assert_eq!(
-            rsp2 % 16,
-            0,
-            "RSP should be 16-byte aligned after push_bytes_to_stack: {:#x}",
-            rsp2
-        );
-
-        // Reserve some space
-        ctx.reserve_stack_space(40);
-        let rsp3 = ctx.engine.reg_read(Register::RSP);
-        assert_eq!(
-            rsp3 % 16,
-            0,
-            "RSP should be 16-byte aligned after reserve_stack_space: {:#x}",
-            rsp3
-        );
-
-        // Push another u64
-        ctx.push_u64(0x2222222222222222).unwrap();
-        let rsp4 = ctx.engine.reg_read(Register::RSP);
-        assert_eq!(
-            rsp4 % 16,
-            0,
-            "RSP should be 16-byte aligned after second push_u64: {:#x}",
-            rsp4
-        );
-
-        // Verify we moved down from the original RSP
-        assert!(rsp4 < initial_rsp, "RSP should have moved down the stack");
-
-        // Verify the data we pushed is still there
-        let mut buffer = [0u8; 8];
-        ctx.engine.memory.read(rsp4, &mut buffer).unwrap();
-        assert_eq!(u64::from_le_bytes(buffer), 0x2222222222222222);
-    }
-
-    #[test]
-    fn test_alignment_with_various_data_sizes() {
-        let process = MockProcess::new();
-        let mut ctx = VMContext::new(&process).unwrap();
-
-        // Setup stack
-        let stack_base = 0x0001_0000_0000u64;
-        let stack_size = 0x100000u64;
-        ctx.setup_stack(stack_base, stack_size).unwrap();
-
-        // Set initial RSP to be 16-byte aligned
-        let initial_rsp = stack_base - 0x1000;
-        ctx.engine.reg_write(Register::RSP, initial_rsp);
-
-        // Test various data sizes
-        let test_sizes = [1, 5, 8, 12, 16, 17, 24, 32, 33];
-
-        for &size in &test_sizes {
-            let test_data = vec![0x42u8; size];
-            ctx.push_bytes_to_stack(&test_data).unwrap();
-
-            let rsp = ctx.engine.reg_read(Register::RSP);
+            let entry_rsp = ctx.engine.reg_read(Register::RSP);
             assert_eq!(
-                rsp % 16,
-                0,
-                "RSP should be 16-byte aligned after pushing {} bytes: {:#x}",
-                size,
-                rsp
+                entry_rsp % 16,
+                8,
+                "the ABI's entry invariant RSP % 16 == 8 must hold for every argument count, but \
+                 with {} arguments entry RSP is {:#x}",
+                argc,
+                entry_rsp
             );
         }
+    }
+
+    #[test]
+    fn setup_fastcall_lays_out_the_return_address_shadow_space_and_8_byte_argument_slots() {
+        let mut ctx = context_at_a_call_site();
+
+        CallingConvention::setup_fastcall(
+            &mut ctx,
+            vec![
+                ArgumentType::Integer(1),
+                ArgumentType::Integer(2),
+                ArgumentType::Integer(3),
+                ArgumentType::Integer(4),
+                ArgumentType::Integer(5),
+                ArgumentType::Integer(6),
+            ],
+            RETURN_ADDRESS,
+        )
+        .unwrap();
+
+        let entry_rsp = ctx.engine.reg_read(Register::RSP);
+        let read = |ctx: &mut VMContext, addr: u64| {
+            let mut bytes = [0u8; 8];
+            ctx.engine.memory.read(addr, &mut bytes).unwrap();
+            u64::from_le_bytes(bytes)
+        };
+
+        assert_eq!(
+            read(&mut ctx, entry_rsp),
+            RETURN_ADDRESS,
+            "the ABI puts the return address at [RSP] on entry"
+        );
+        assert_eq!(
+            read(&mut ctx, entry_rsp + 0x28),
+            5,
+            "the ABI puts the fifth argument at [RSP+0x28], just above the 32-byte shadow space"
+        );
+        assert_eq!(
+            read(&mut ctx, entry_rsp + 0x30),
+            6,
+            "the ABI gives each stack argument exactly 8 bytes, so the sixth lands at [RSP+0x30]"
+        );
+
+        // The shadow space is the callee's to spill RCX/RDX/R8/R9 into: it must
+        // be mapped and writable even though the caller leaves it undefined.
+        for offset in (8..0x28).step_by(8) {
+            ctx.write_u64_at(entry_rsp + offset, 0xdead_beef).unwrap();
+            assert_eq!(
+                read(&mut ctx, entry_rsp + offset),
+                0xdead_beef,
+                "the 32-byte shadow space at [RSP+8..RSP+0x28] must be writable home space"
+            );
+        }
+    }
+
+    #[test]
+    fn push_bytes_to_stack_keeps_the_data_area_16_byte_aligned() {
+        let mut ctx = context_at_a_call_site();
+
+        // A by-reference argument's storage must be 16-byte aligned so the
+        // callee can use aligned SSE loads on it, whatever the blob's length.
+        for &size in &[1usize, 5, 8, 12, 16, 17, 24, 32, 33] {
+            let pointer = ctx.push_bytes_to_stack(&vec![0x42u8; size]).unwrap();
+
+            assert_eq!(
+                pointer % 16,
+                0,
+                "a {}-byte data blob must be handed out 16-byte aligned, but it landed at {:#x}",
+                size,
+                pointer
+            );
+            assert_eq!(
+                ctx.engine.reg_read(Register::RSP) % 16,
+                0,
+                "the data area must stay 16-byte aligned after pushing {} bytes",
+                size
+            );
+        }
+    }
+
+    #[test]
+    fn push_u64_moves_rsp_by_exactly_eight_bytes_like_the_hardware_push() {
+        let mut ctx = context_at_a_call_site();
+        let before = ctx.engine.reg_read(Register::RSP);
+
+        ctx.push_u64(0x1234_5678_90ab_cdef).unwrap();
+
+        let after = ctx.engine.reg_read(Register::RSP);
+        assert_eq!(
+            before - after,
+            8,
+            "a 64-bit push moves RSP by 8 — padding it to 16 would make every stack slot twice \
+             the width the ABI gives it"
+        );
+
+        let mut bytes = [0u8; 8];
+        ctx.engine.memory.read(after, &mut bytes).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(bytes),
+            0x1234_5678_90ab_cdef,
+            "the pushed value belongs at the new [RSP]"
+        );
+    }
+
+    #[test]
+    fn a_data_blob_pushed_before_a_call_survives_the_frame_setup_and_stays_aligned() {
+        let mut ctx = context_at_a_call_site();
+
+        let blob = b"hello"; // deliberately not a multiple of 16
+        let blob_pointer = ctx.push_bytes_to_stack(blob).unwrap();
+        assert_eq!(
+            blob_pointer % 16,
+            0,
+            "the data area is 16-byte granular, so a 5-byte blob is still 16-byte aligned"
+        );
+
+        CallingConvention::setup_fastcall(
+            &mut ctx,
+            vec![ArgumentType::Pointer(blob_pointer)],
+            RETURN_ADDRESS,
+        )
+        .unwrap();
+
+        let entry_rsp = ctx.engine.reg_read(Register::RSP);
+        assert_eq!(
+            entry_rsp % 16,
+            8,
+            "a 16-byte-granular data area must not disturb the ABI's RSP % 16 == 8 on entry"
+        );
+        assert!(
+            entry_rsp < blob_pointer,
+            "the call frame must be carved out below the data area, leaving the blob intact"
+        );
+        assert_eq!(
+            ctx.engine.reg_read(Register::RCX),
+            blob_pointer,
+            "the first argument is passed in RCX"
+        );
+
+        let mut bytes = [0u8; 5];
+        ctx.engine.memory.read(blob_pointer, &mut bytes).unwrap();
+        assert_eq!(&bytes, blob, "the frame setup must not overwrite the blob");
     }
 }

@@ -44,14 +44,22 @@ impl<'a> FunctionExecutor<'a> {
         Ok(executor)
     }
 
+    /// Map the stack and put RSP where a Microsoft x64 *call site* would have
+    /// it: 16-byte aligned, one page below the top of the mapped region.
+    ///
+    /// `setup_fastcall` builds the callee's entry frame downwards from here and
+    /// re-establishes the entry invariant `RSP % 16 == 8` itself, so the only
+    /// thing this has to get right is that RSP starts inside the mapping with
+    /// the alignment the ABI specifies at a call site. The page of headroom
+    /// above RSP is slack for anything that pokes above the stack pointer.
     fn setup_stack(&mut self) -> Result<()> {
         let stack_size = 0x10000000;
         self.vm_context.setup_stack(self.stack_base, stack_size)?;
 
-        // Set initial stack pointer
+        let call_site_rsp = (self.stack_base - 0x1000) & !0xf;
         self.vm_context
             .engine
-            .reg_write(Register::RSP, self.stack_base - 8);
+            .reg_write(Register::RSP, call_site_rsp);
         Ok(())
     }
 
