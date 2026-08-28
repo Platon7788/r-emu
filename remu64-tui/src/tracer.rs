@@ -130,8 +130,8 @@ pub trait TracerHook<M: MemoryTrait>: Clone {
         _engine: &mut Engine<CowMemory<M>>,
         _address: u64,
         _size: usize,
-    ) -> remu64::Result<()> {
-        Ok(())
+    ) -> remu64::Result<bool> {
+        Ok(false)
     }
 }
 
@@ -398,7 +398,7 @@ impl<'a, M: MemoryTrait + Clone, H: TracerHook<M>> HookManager<CowMemory<M>>
         engine: &mut Engine<CowMemory<M>>,
         address: u64,
         size: usize,
-    ) -> remu64::Result<()> {
+    ) -> remu64::Result<bool> {
         let tui_context = TuiContext {
             instruction_index: self.instruction_index,
             logs: self.logs,

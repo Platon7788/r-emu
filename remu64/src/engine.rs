@@ -22,6 +22,8 @@ pub struct Engine<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     pub cpu: CpuState,
     pub memory: M,
     mode: EngineMode,
+    /// Set by [`Engine::emu_stop`]; consumed at the top of each step.
+    stop_requested: bool,
 }
 
 impl Engine<OwnedMemory, DEFAULT_PAGE_SIZE> {
@@ -30,6 +32,7 @@ impl Engine<OwnedMemory, DEFAULT_PAGE_SIZE> {
             cpu: CpuState::new(),
             memory: OwnedMemory::new(),
             mode,
+            stop_requested: false,
         }
     }
 }
@@ -39,7 +42,34 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
             cpu: CpuState::new(),
             memory,
             mode,
+            stop_requested: false,
         }
+    }
+
+    /// Request that emulation stop, from anywhere that holds `&mut Engine` —
+    /// most usefully from inside a hook that has no other way to halt a run.
+    ///
+    /// This mirrors Unicorn's `uc_emu_stop`. The flag is checked at the top of
+    /// each instruction step, *before* `on_pre_code`, so:
+    ///
+    /// - A hook that stops from inside instruction execution (`on_mem_read`,
+    ///   `on_mem_write`, `on_interrupt`, …) lets the **current** instruction
+    ///   run to completion; the engine then stops before the next one.
+    ///   Instructions are never torn in half.
+    /// - The run ends cleanly with `Ok(())`. Stopping is not an error.
+    ///
+    /// The flag is cleared at the entry of both
+    /// [`emu_start_with_hooks`](Self::emu_start_with_hooks) and
+    /// [`emu_resume_with_hooks`](Self::emu_resume_with_hooks), so a stop from a
+    /// previous run never leaks into the next one.
+    pub fn emu_stop(&mut self) {
+        self.stop_requested = true;
+    }
+
+    /// Whether a stop has been requested and not yet consumed. See
+    /// [`emu_stop`](Self::emu_stop).
+    pub fn stop_requested(&self) -> bool {
+        self.stop_requested
     }
 
     /// # Panics
@@ -164,6 +194,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// - Simply executes instructions until hook returns Stop
     /// - Returns Ok(()) on normal completion, Err on execution error
     pub fn emu_resume_with_hooks<H: HookManager<M, PS>>(&mut self, hooks: &mut H) -> Result<()> {
+        self.stop_requested = false;
         ExecutionContext {
             engine: self,
             hooks,
@@ -179,6 +210,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         count: usize,
         hooks: &mut H,
     ) -> Result<()> {
+        self.stop_requested = false;
         ExecutionContext {
             engine: self,
             hooks,
@@ -365,7 +397,12 @@ where
         self.user_hooks.on_interrupt(engine, intno, size)
     }
 
-    fn on_invalid(&mut self, engine: &mut Engine<M, PS>, address: u64, size: usize) -> Result<()> {
+    fn on_invalid(
+        &mut self,
+        engine: &mut Engine<M, PS>,
+        address: u64,
+        size: usize,
+    ) -> Result<bool> {
         self.user_hooks.on_invalid(engine, address, size)
     }
 }
@@ -409,6 +446,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     fn step(&mut self) -> Result<bool> {
+        // A stop requested from anywhere — including a hook that ran in the
+        // middle of the previous instruction — takes effect here, at an
+        // instruction boundary, so no instruction is ever torn in half.
+        if self.engine.stop_requested {
+            return Ok(false);
+        }
+
         let rip = self.engine.cpu.rip;
 
         // Call pre-code hook before any memory access or decoding
@@ -456,13 +500,42 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let inst = self.decode_instruction_with_page_boundaries(rip, bitness)?;
 
+        // `on_fetch` runs inside the decode above, and a stop from there must
+        // prevent this instruction from executing at all — fetching has no
+        // guest-visible side effects, so there is nothing to finish. RIP is
+        // left untouched, pointing at the instruction that did not run.
+        if self.engine.stop_requested {
+            return Ok(false);
+        }
+
         let hook_action = self.hooks.on_code(self.engine, rip, inst.len())?;
 
         match hook_action {
             HookAction::Continue => {
                 self.engine.cpu.rip = rip + inst.len() as u64;
-                self.execute_instruction(&inst)?;
-                Ok(true) // Continue emulation
+                match self.execute_instruction(&inst) {
+                    Ok(()) => Ok(true), // Continue emulation
+                    // "remu64 cannot decode/execute this" — offer it to the
+                    // invalid-instruction hook, which may emulate it itself.
+                    // `FaultsInUserMode` is deliberately excluded: that is a
+                    // statement about the guest, not about remu64's coverage,
+                    // and stays fatal.
+                    Err(
+                        err @ (EmulatorError::UnsupportedInstruction(_)
+                        | EmulatorError::InvalidInstruction(_)
+                        | EmulatorError::InvalidOpcode),
+                    ) => {
+                        if self.hooks.on_invalid(self.engine, rip, inst.len())? {
+                            // Handled. RIP was advanced past the instruction
+                            // before execution, so resume from wherever it now
+                            // points — the hook may have redirected it.
+                            Ok(true)
+                        } else {
+                            Err(err)
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
             }
             HookAction::Skip => {
                 // Just advance RIP, don't execute the instruction
