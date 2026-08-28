@@ -549,20 +549,29 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // untouched, pointing at the instruction that did not run.
             DecodeOutcome::Stopped => return Ok(false),
             DecodeOutcome::Invalid { len } => {
-                // Bytes that are not any instruction at all. Same contract as
-                // the execute-time arm below: RIP is advanced past them before
-                // the hook runs, so a hook that handles them can just return
-                // and the run continues after them.
+                // Bytes that are not any instruction at all.
                 if len == 0 {
                     // Cannot skip a zero-length nothing without looping
                     // forever. iced does not do this, but its API does not
                     // forbid it.
                     return Err(EmulatorError::InvalidInstruction(rip));
                 }
+                // RIP goes past the bytes before the hook runs, so a hook that
+                // takes responsibility for them can just return and the run
+                // continues after them.
                 self.engine.cpu.rip = rip + len as u64;
                 return if self.hooks.on_invalid(self.engine, rip, len)? {
                     Ok(true)
                 } else {
+                    // Declined, and nothing executed — so put RIP back on the
+                    // faulting bytes, where it was before this task existed and
+                    // where `InvalidInstruction(rip)` says it is. A consumer
+                    // that patches those bytes and resumes must re-run them,
+                    // not skip them. (The execute-time arm below cannot do
+                    // this: RIP is past the instruction there because
+                    // `execute_instruction` requires it, not because
+                    // `on_invalid` moved it.)
+                    self.engine.cpu.rip = rip;
                     Err(EmulatorError::InvalidInstruction(rip))
                 };
             }

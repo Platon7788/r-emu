@@ -147,24 +147,44 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     }
 
     /// Called when the engine cannot decode or execute the instruction at
-    /// `address` — `UnsupportedInstruction`, `InvalidInstruction` or
-    /// `InvalidOpcode`.
+    /// `address`. Two distinct situations reach it, and they differ in what has
+    /// already happened:
+    ///
+    /// - **Decode-time** — the bytes are not any instruction
+    ///   (`InvalidInstruction`). Nothing ran. `size` is what the decoder
+    ///   consumed before giving up.
+    /// - **Execute-time** — the bytes decoded but remu64 has no handler, or the
+    ///   instruction is architecturally undefined (`UnsupportedInstruction`,
+    ///   `InvalidOpcode`). Here the instruction **may already have applied part
+    ///   of its effect**: `UnsupportedInstruction` is raised from hundreds of
+    ///   sites, including `write_operand`'s catch-all, which runs after the
+    ///   handler has done whatever it does. A hook that emulates the
+    ///   instruction should compute the result from scratch rather than assume
+    ///   the guest state it sees is untouched.
     ///
     /// Return `Ok(true)` to say "I handled it": the hook emulated the
-    /// instruction itself and the run continues. RIP has already been advanced
-    /// past the `size` bytes of the instruction, so continuation resumes at the
-    /// following instruction unless the hook redirects RIP itself.
+    /// instruction itself and the run continues. Return `Ok(false)` (the
+    /// default) to let the original error propagate and end the run.
     ///
-    /// For the bytes-do-not-decode case nothing ran before the hook. For the
-    /// decoded-but-unhandled case the instruction **may already have applied
-    /// part of its effect**: `UnsupportedInstruction` is raised from hundreds
-    /// of sites, including `write_operand`'s catch-all, which runs after the
-    /// handler has done whatever it does. A hook that emulates the instruction
-    /// should therefore compute the result from scratch rather than assume the
-    /// guest state it sees is untouched.
+    /// # What RIP holds
     ///
-    /// Return `Ok(false)` (the default) to let the original error propagate and
-    /// end the run.
+    /// On entry RIP is always `address + size`, so a hook that handles the
+    /// instruction can simply return and the run resumes after it — or write
+    /// RIP to redirect instead. What differs is the *declined* case:
+    ///
+    /// | | `Ok(true)` | `Ok(false)` |
+    /// | --- | --- | --- |
+    /// | decode-time | `address + size` (or wherever the hook wrote) | **restored to `address`** |
+    /// | execute-time | `address + size` (or wherever the hook wrote) | left at `address + size` |
+    ///
+    /// The asymmetry on decline is deliberate. Nothing executed at decode time,
+    /// so RIP goes back onto the faulting bytes — the address the error names —
+    /// and a consumer that patches them and resumes re-runs them instead of
+    /// skipping them. At execute time RIP is past the instruction because
+    /// `step` must advance it *before* executing (or `CALL` would push the
+    /// wrong return address), not because `on_invalid` moved it; and the
+    /// instruction may have half-run, so there is nothing coherent to restore
+    /// to.
     ///
     /// `FaultsInUserMode` is deliberately *not* routed here: that variant means
     /// "the guest ran something that faults on real hardware", which is a

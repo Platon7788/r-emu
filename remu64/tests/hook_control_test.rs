@@ -334,6 +334,11 @@ fn on_invalid_returning_false_still_yields_the_original_unsupported_error() {
         other => panic!("expected UnsupportedInstruction, got {other:?}"),
     }
     assert_eq!(hooks.handled, vec![(CODE, RDRAND_RAX.len())]);
+    // Execute-time decline leaves RIP past the instruction. Not an `on_invalid`
+    // decision: `step` must advance RIP before executing anything, or `CALL`
+    // would push the wrong return address, and the instruction may have applied
+    // part of its effect already, so there is nothing coherent to restore to.
+    assert_eq!(e.reg_read(Register::RIP), CODE + RDRAND_RAX.len() as u64);
 }
 
 #[test]
@@ -448,6 +453,11 @@ fn on_invalid_returning_false_still_yields_the_original_invalid_instruction_erro
     assert_eq!(hooks.handled, vec![(CODE, UNDECODABLE.len())]);
     // The hook declined, so the run never reached the following instruction.
     assert_eq!(e.reg_read(Register::RDX), 0);
+    // Nothing executed, so RIP is put back on the faulting bytes — the address
+    // the error names. A consumer that patches them and resumes must re-run
+    // them, not skip them. Deliberately the opposite of the execute-time
+    // decline above; see `HookManager::on_invalid`.
+    assert_eq!(e.reg_read(Register::RIP), CODE);
 }
 
 #[test]
