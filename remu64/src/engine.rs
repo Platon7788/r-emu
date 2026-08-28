@@ -611,43 +611,58 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     /// Read data for the guest, offering a fault to the hook that can repair it.
     ///
+    /// The hook is told what *memory* reported - the first byte that could not
+    /// be satisfied and the bytes still wanted from there - not the base and
+    /// full length of the access. For an access that straddles two regions
+    /// those differ, and only the former names a page a page-granular repair
+    /// can act on.
+    ///
     /// Either repair gets **one** retry and no more: see
     /// [`HookManager::on_mem_fault`](crate::hooks::HookManager::on_mem_fault).
     fn mem_read_with_hooks(&mut self, address: u64, buf: &mut [u8]) -> Result<()> {
         self.hooks.on_mem_read(self.engine, address, buf.len())?;
-        let size = buf.len();
 
         // Try to read memory, handle faults with hooks
         let result = match self.engine.memory.read(address, buf) {
             Ok(()) => Ok(()),
-            Err(EmulatorError::UnmappedMemory { .. }) => {
+            Err(EmulatorError::UnmappedMemory {
+                address: fault_addr,
+                size: fault_size,
+                ..
+            }) => {
                 // Nothing mapped there - the mapping hook may fix it.
                 if self
                     .hooks
-                    .on_mem_fault(self.engine, AccessKind::Read, address, size)?
+                    .on_mem_fault(self.engine, AccessKind::Read, fault_addr, fault_size)?
                 {
-                    // Hook handled the fault, try reading again - exactly once.
+                    // Hook handled the fault, retry the whole access - once.
                     self.engine.memory.read(address, buf)
                 } else {
-                    // No hook handled the fault, return original error
+                    // No hook handled the fault, return the original error
                     Err(EmulatorError::UnmappedMemory {
-                        address,
-                        size,
+                        address: fault_addr,
+                        size: fault_size,
                         kind: AccessKind::Read,
                     })
                 }
             }
-            Err(EmulatorError::PermissionDenied { .. }) => {
+            Err(EmulatorError::PermissionDenied {
+                address: fault_addr,
+                size: fault_size,
+                ..
+            }) => {
                 // Mapped but not readable - the protection hook may fix it.
-                if self
-                    .hooks
-                    .on_prot_fault(self.engine, AccessKind::Read, address, size)?
-                {
+                if self.hooks.on_prot_fault(
+                    self.engine,
+                    AccessKind::Read,
+                    fault_addr,
+                    fault_size,
+                )? {
                     self.engine.memory.read(address, buf)
                 } else {
                     Err(EmulatorError::PermissionDenied {
-                        address,
-                        size,
+                        address: fault_addr,
+                        size: fault_size,
                         kind: AccessKind::Read,
                     })
                 }
@@ -672,91 +687,128 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///
     /// This is also where a fetch stops looking like a read: `memory.read`
     /// labels everything [`AccessKind::Read`] because memory has no way to know
-    /// better, so every error leaving here is relabelled
-    /// [`AccessKind::Fetch`].
+    /// better, so the kind is rewritten to [`AccessKind::Fetch`] on the way out.
+    /// Address and size are memory's - the byte that faulted and the bytes
+    /// still wanted from it - so a hook repairing a fetch that straddles a page
+    /// boundary is told the page that actually needs the repair.
+    ///
+    /// Unlike [`Self::check_executable`], the retry here is a real re-read: a
+    /// code page that is mapped `EXEC` but not `READ` reaches this, and a hook
+    /// that only grants `EXEC` will fault again.
     fn fetch_with_hooks(&mut self, address: u64, buf: &mut [u8]) -> Result<()> {
         self.hooks.on_fetch(self.engine, address, buf.len())?;
-        let size = buf.len();
 
         match self.engine.memory.read(address, buf) {
             Ok(()) => Ok(()),
-            Err(EmulatorError::UnmappedMemory { .. }) => {
-                if self
-                    .hooks
-                    .on_mem_fault(self.engine, AccessKind::Fetch, address, size)?
-                {
+            Err(EmulatorError::UnmappedMemory {
+                address: fault_addr,
+                size: fault_size,
+                ..
+            }) => {
+                if self.hooks.on_mem_fault(
+                    self.engine,
+                    AccessKind::Fetch,
+                    fault_addr,
+                    fault_size,
+                )? {
                     self.engine
                         .memory
                         .read(address, buf)
                         .map_err(|e| e.with_access_kind(AccessKind::Fetch))
                 } else {
                     Err(EmulatorError::UnmappedMemory {
-                        address,
-                        size,
+                        address: fault_addr,
+                        size: fault_size,
                         kind: AccessKind::Fetch,
                     })
                 }
             }
-            Err(EmulatorError::PermissionDenied { .. }) => {
-                if self
-                    .hooks
-                    .on_prot_fault(self.engine, AccessKind::Fetch, address, size)?
-                {
+            Err(EmulatorError::PermissionDenied {
+                address: fault_addr,
+                size: fault_size,
+                ..
+            }) => {
+                if self.hooks.on_prot_fault(
+                    self.engine,
+                    AccessKind::Fetch,
+                    fault_addr,
+                    fault_size,
+                )? {
                     self.engine
                         .memory
                         .read(address, buf)
                         .map_err(|e| e.with_access_kind(AccessKind::Fetch))
                 } else {
                     Err(EmulatorError::PermissionDenied {
-                        address,
-                        size,
+                        address: fault_addr,
+                        size: fault_size,
                         kind: AccessKind::Fetch,
                     })
                 }
             }
-            Err(e) => Err(e.with_access_kind(AccessKind::Fetch)),
+            // Every error that gets here is some other variant - the two arms
+            // above take both kinds `with_access_kind` would touch - so there
+            // is nothing to relabel.
+            Err(e) => Err(e),
         }
     }
 
     /// Write data for the guest, offering a fault to the hook that can repair it.
     ///
+    /// As with [`Self::mem_read_with_hooks`], the hook is told the byte that
+    /// actually faulted and the bytes still wanted from it. A `mov [0x1FFC],
+    /// rax` across a writable page into a read-only one reports `0x2000`, not
+    /// `0x1FFC` - the latter names a page that is already perfectly writable,
+    /// and a hook that re-protected it would fault again on the retry.
+    ///
     /// Either repair gets **one** retry and no more: see
     /// [`HookManager::on_prot_fault`](crate::hooks::HookManager::on_prot_fault).
     fn mem_write_with_hooks(&mut self, address: u64, buf: &[u8]) -> Result<()> {
         self.hooks.on_mem_write(self.engine, address, buf)?;
-        let size = buf.len();
 
         // Try to write memory, handle faults with hooks
         match self.engine.memory.write(address, buf) {
             Ok(()) => Ok(()),
-            Err(EmulatorError::UnmappedMemory { .. }) => {
+            Err(EmulatorError::UnmappedMemory {
+                address: fault_addr,
+                size: fault_size,
+                ..
+            }) => {
                 // Nothing mapped there - the mapping hook may fix it.
-                if self
-                    .hooks
-                    .on_mem_fault(self.engine, AccessKind::Write, address, size)?
-                {
-                    // Hook handled the fault, try writing again - exactly once.
+                if self.hooks.on_mem_fault(
+                    self.engine,
+                    AccessKind::Write,
+                    fault_addr,
+                    fault_size,
+                )? {
+                    // Hook handled the fault, retry the whole access - once.
                     self.engine.memory.write(address, buf)
                 } else {
-                    // No hook handled the fault, return original error
+                    // No hook handled the fault, return the original error
                     Err(EmulatorError::UnmappedMemory {
-                        address,
-                        size,
+                        address: fault_addr,
+                        size: fault_size,
                         kind: AccessKind::Write,
                     })
                 }
             }
-            Err(EmulatorError::PermissionDenied { .. }) => {
+            Err(EmulatorError::PermissionDenied {
+                address: fault_addr,
+                size: fault_size,
+                ..
+            }) => {
                 // Mapped read-only - the protection hook may fix it.
-                if self
-                    .hooks
-                    .on_prot_fault(self.engine, AccessKind::Write, address, size)?
-                {
+                if self.hooks.on_prot_fault(
+                    self.engine,
+                    AccessKind::Write,
+                    fault_addr,
+                    fault_size,
+                )? {
                     self.engine.memory.write(address, buf)
                 } else {
                     Err(EmulatorError::PermissionDenied {
-                        address,
-                        size,
+                        address: fault_addr,
+                        size: fault_size,
                         kind: AccessKind::Write,
                     })
                 }
@@ -780,6 +832,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// falls through to `on_prot_fault` - still one attempt each, never a loop.
     /// A hook that returns `Ok(true)` without fixing anything ends the run with
     /// an error.
+    ///
+    /// This fall-through makes it the **only** path where one access can reach
+    /// both hooks, and it is deliberate: mapping a page and making it
+    /// executable are two repairs, and a page can need both. The three
+    /// data/fetch paths return their retry's failure raw and never re-offer it,
+    /// so they are strictly one hook per access.
+    ///
+    /// The retry here re-reads nothing - it only asks for the permissions
+    /// again - so a hook that grants `EXEC` has done enough. That is *not* true
+    /// of [`Self::fetch_with_hooks`], which really does re-read.
     fn check_executable(&mut self, address: u64) -> Result<()> {
         /// A permission check knows only that *some* instruction byte is wanted.
         const PROBE_SIZE: usize = 1;
@@ -811,7 +873,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     .permissions(address)
                     .map_err(|e| e.with_access_kind(AccessKind::Fetch))?
             }
-            Err(e) => return Err(e), // Other errors are fatal
+            // Any other variant is fatal. Relabel it anyway, so a custom
+            // `MemoryTrait` that answers with something else does not have its
+            // error escape unlabelled while everything around it is labelled.
+            Err(e) => return Err(e.with_access_kind(AccessKind::Fetch)),
         };
 
         if perms.contains(Permission::EXEC) {

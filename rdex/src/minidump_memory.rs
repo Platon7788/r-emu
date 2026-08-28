@@ -91,6 +91,9 @@ impl<'a> MemoryTrait for MinidumpMemory<'a> {
         None
     }
 
+    /// A permission query concerns a single address, so a miss is reported as
+    /// a 1-byte [`AccessKind::Read`] — the same convention `OwnedMemory` uses.
+    /// A caller that knows the access was really a fetch relabels it.
     fn permissions(&self, addr: u64) -> Result<Permission> {
         let region = self
             .find_region(addr)
@@ -114,6 +117,12 @@ impl<'a> MemoryTrait for MinidumpMemory<'a> {
         ))
     }
 
+    /// Re-protect `[addr, addr + size)`.
+    ///
+    /// Managing the map is not a guest access, so a miss is reported the way
+    /// `remu64`'s own `protect_range` reports one: the whole requested range,
+    /// as an [`AccessKind::Write`], that being the kind that describes
+    /// modifying the mapping.
     fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
         let end = addr + size as u64;
 

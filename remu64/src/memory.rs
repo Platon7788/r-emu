@@ -174,6 +174,62 @@ impl MemoryRegion {
     }
 }
 
+/// Restate a fault raised by one step of a composite access in terms of the
+/// whole access.
+///
+/// [`CowMemory`] satisfies an access in steps - faulting a page into the
+/// overlay, or handing a chunk to its base - and each step raises a fault
+/// describing *itself*: a page-sized `Read` when the caller asked to write four
+/// bytes, or a chunk's tail when the caller wanted the whole span. Left alone,
+/// those reach a fault hook as a lie about all three fields, and the hook is
+/// expected to *act* on them. So every step that can fault runs its error
+/// through here, restoring the contract [`MemoryTrait::read`] and
+/// [`MemoryTrait::write`] promise: the first byte that could not be satisfied,
+/// the bytes still wanted from there, and what the caller was actually doing.
+///
+/// `from` is where this step began. The address the step reported is kept when
+/// it names a byte inside `[from, access_end)` - that is the faulting byte, and
+/// it is more precise than `from` - and replaced by `from` otherwise, which is
+/// what a page fault-in needs: it names the page base, which can sit before the
+/// access even starts.
+fn restate_fault(
+    error: EmulatorError,
+    from: u64,
+    access_end: u64,
+    kind: AccessKind,
+) -> EmulatorError {
+    // `from < access_end` whenever there are bytes left to satisfy, so the
+    // restated size is always at least 1.
+    let restate = |reported: u64| {
+        let address = if (from..access_end).contains(&reported) {
+            reported
+        } else {
+            from
+        };
+        (address, (access_end - address) as usize)
+    };
+
+    match error {
+        EmulatorError::UnmappedMemory { address, .. } => {
+            let (address, size) = restate(address);
+            EmulatorError::UnmappedMemory {
+                address,
+                size,
+                kind,
+            }
+        }
+        EmulatorError::PermissionDenied { address, .. } => {
+            let (address, size) = restate(address);
+            EmulatorError::PermissionDenied {
+                address,
+                size,
+                kind,
+            }
+        }
+        other => other,
+    }
+}
+
 /// Keys of every region that overlaps `[addr, end)`, in address order.
 fn overlapping_starts(regions: &BTreeMap<u64, MemoryRegion>, addr: u64, end: u64) -> Vec<u64> {
     regions
@@ -185,6 +241,11 @@ fn overlapping_starts(regions: &BTreeMap<u64, MemoryRegion>, addr: u64, end: u64
 
 /// Remove `[addr, end)` from `regions`, splitting any region it only
 /// partially covers so the rest of that region stays mapped as it was.
+///
+/// Managing the map is not a guest access, so there is no truly right
+/// [`AccessKind`] for "there was nothing here to unmap". It reports the whole
+/// requested range as an [`AccessKind::Write`], that being the kind that
+/// describes *modifying* the mapping.
 fn unmap_range(regions: &mut BTreeMap<u64, MemoryRegion>, addr: u64, end: u64) -> Result<()> {
     let overlapping = overlapping_starts(regions, addr, end);
     if overlapping.is_empty() {
@@ -209,6 +270,10 @@ fn unmap_range(regions: &mut BTreeMap<u64, MemoryRegion>, addr: u64, end: u64) -
 
 /// Apply `perms` to `[addr, end)`, splitting any region it only partially
 /// covers so the rest of that region keeps its own permissions.
+///
+/// Reports a miss the way [`unmap_range`] does: the whole requested range, as
+/// an [`AccessKind::Write`], because re-protecting modifies the mapping rather
+/// than reading or writing guest data.
 fn protect_range(
     regions: &mut BTreeMap<u64, MemoryRegion>,
     addr: u64,
@@ -264,6 +329,10 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// bytes were still wanted from there, so a consumer that maps
     /// `[address, address + size)` has fixed the whole remaining access.
     ///
+    /// That pair — not the access base and its full length — is what the engine
+    /// forwards verbatim to `on_mem_fault`/`on_prot_fault`, because it is the
+    /// one that names a page a repair can act on.
+    ///
     /// The kind is always [`AccessKind::Read`]: memory cannot tell that a read
     /// is really an instruction fetch. The engine's fetch path relabels it.
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
@@ -305,7 +374,8 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
     ///
     /// A fault names the first byte that could not be satisfied and how many
     /// bytes were still wanted from there, and always reports
-    /// [`AccessKind::Write`].
+    /// [`AccessKind::Write`]. As with [`MemoryTrait::read`], that pair is what
+    /// reaches a fault hook unchanged.
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
         let mut offset = 0;
         let mut current_addr = addr;
@@ -572,6 +642,19 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
         self.overlay.values()
     }
 
+    /// Bring the page containing `addr` into the overlay, copying it out of the
+    /// base.
+    ///
+    /// The faults raised here describe *this page copy*, not whatever access
+    /// asked for it: a page-sized [`AccessKind::Read`] at the page base. Any
+    /// caller servicing a guest access must therefore pass the error through
+    /// [`restate_fault`] - see [`CowMemory::write`].
+    ///
+    /// One limit worth knowing, and older than this: the probe loop below can
+    /// only ask the base whether a byte *reads*, so a base page that is mapped
+    /// but not readable is indistinguishable from one that is not mapped, and
+    /// is reported as [`EmulatorError::UnmappedMemory`]. A guest write to such
+    /// a page therefore reaches `on_mem_fault` rather than `on_prot_fault`.
     fn copy_page(&mut self, addr: u64) -> Result<()> {
         let page_addr = addr & !(PS - 1);
 
@@ -752,8 +835,12 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
                     .unwrap_or(read_end);
                 let chunk_len = (chunk_end - current_addr) as usize;
 
+                // The base is only being asked for this chunk, so a fault
+                // from it reports the bytes remaining in the *chunk*. The
+                // caller asked for the whole span; restate against that.
                 self.base
-                    .read(current_addr, &mut buf[offset..offset + chunk_len])?;
+                    .read(current_addr, &mut buf[offset..offset + chunk_len])
+                    .map_err(|e| restate_fault(e, current_addr, read_end, AccessKind::Read))?;
 
                 offset += chunk_len;
                 current_addr += chunk_len as u64;
@@ -766,6 +853,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
         let mut offset = 0;
         let mut current_addr = addr;
+        let access_end = addr + data.len() as u64;
 
         while offset < data.len() {
             let page_addr = current_addr & !(PS - 1);
@@ -778,7 +866,8 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
                 .is_some_and(|(_, region)| region.contains(page_addr));
 
             if !page_already_in_overlay {
-                self.copy_page(current_addr)?;
+                self.copy_page(current_addr)
+                    .map_err(|e| restate_fault(e, current_addr, access_end, AccessKind::Write))?;
             }
 
             let region =
@@ -814,6 +903,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     fn write_code(&mut self, addr: u64, data: &[u8]) -> Result<()> {
         let mut offset = 0;
         let mut current_addr = addr;
+        let access_end = addr + data.len() as u64;
 
         while offset < data.len() {
             let page_addr = current_addr & !(PS - 1);
@@ -826,7 +916,8 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
                 .is_some_and(|(_, region)| region.contains(page_addr));
 
             if !page_already_in_overlay {
-                self.copy_page(current_addr)?;
+                self.copy_page(current_addr)
+                    .map_err(|e| restate_fault(e, current_addr, access_end, AccessKind::Write))?;
             }
 
             let region =

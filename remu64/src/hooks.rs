@@ -84,6 +84,29 @@ pub enum HookAction {
 /// hook that claims `Ok(true)` without fixing anything produces the second
 /// attempt's error rather than an infinite loop.
 ///
+/// ## What `address` and `size` mean
+///
+/// Not the access — the *fault*. An access is satisfied region by region, and
+/// what both hooks receive is the first byte that could not be satisfied and
+/// how many bytes were still wanted from there. For an access wholly inside one
+/// region those are just its address and length; for one that straddles a
+/// boundary they are not, and only the faulting address names the page a repair
+/// has to act on. A `mov [0x1FFC], rax` running off a writable page into a
+/// read-only one reports `0x2000`/`4`, because re-protecting `0x1FFC`'s page
+/// would fix nothing.
+///
+/// Two honest limits:
+///
+/// - `[address, address + size)` is what still needs to work, not a span you
+///   can necessarily hand straight to
+///   [`map`](crate::memory::MemoryTrait::map): part of it may already be
+///   mapped, and `map` rejects an overlap with `InvalidArgument`. Map the page
+///   the address falls in, or the sub-range that is actually missing.
+/// - The engine's executability check has no size or kind to report — it asks
+///   memory about a single address — so it reports `1` and
+///   [`AccessKind::Fetch`], meaning "at least one instruction byte is wanted
+///   here".
+///
 /// [`Engine::emu_stop`]: crate::Engine::emu_stop
 pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// Called before instruction decode/execution at the given address
@@ -191,9 +214,19 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// [`PermissionDenied`](crate::EmulatorError::PermissionDenied) error
     /// propagate.
     ///
-    /// For an instruction fetch the retry re-checks the page's permissions
-    /// rather than re-reading it, so a hook only has to make the page
-    /// executable, not rewrite its bytes.
+    /// A fetch reaches this hook from two different places, and they retry
+    /// differently:
+    ///
+    /// - The **executability check** before an instruction is fetched fires
+    ///   when a page lacks `EXEC`, and its retry only asks for the permissions
+    ///   again. Granting `EXEC` is enough; the page's bytes are not re-read
+    ///   because they were never read.
+    /// - The **fetch itself** fires when the code page cannot be *read* — it is
+    ///   mapped `EXEC` but without `READ` — and its retry is a real re-read. A
+    ///   hook that grants only `EXEC` there has not fixed anything and will get
+    ///   the retry's error.
+    ///
+    /// Granting both is the way to be right in either case.
     fn on_prot_fault(
         &mut self,
         engine: &mut Engine<M, PS>,
