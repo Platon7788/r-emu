@@ -22,7 +22,9 @@ pub struct Engine<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     pub cpu: CpuState,
     pub memory: M,
     mode: EngineMode,
-    /// Set by [`Engine::emu_stop`]; consumed at the top of each step.
+    /// Set by [`Engine::emu_stop`]. Nothing consumes it: it is cleared only at
+    /// the entry of a run, so [`Engine::stop_requested`] still answers
+    /// truthfully after the run a stop ended.
     stop_requested: bool,
 }
 
@@ -48,26 +50,50 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
 
     /// Request that emulation stop, from anywhere that holds `&mut Engine` —
     /// most usefully from inside a hook that has no other way to halt a run.
+    /// Mirrors Unicorn's `uc_emu_stop`. The run ends cleanly with `Ok(())`;
+    /// stopping is not an error.
     ///
-    /// This mirrors Unicorn's `uc_emu_stop`. The flag is checked at the top of
-    /// each instruction step, *before* `on_pre_code`, so:
+    /// # Where the run actually stops
     ///
-    /// - A hook that stops from inside instruction execution (`on_mem_read`,
-    ///   `on_mem_write`, `on_interrupt`, …) lets the **current** instruction
-    ///   run to completion; the engine then stops before the next one.
-    ///   Instructions are never torn in half.
-    /// - The run ends cleanly with `Ok(())`. Stopping is not an error.
+    /// The flag is checked at two boundaries, and **which one you hit decides
+    /// whether the current instruction runs**:
     ///
-    /// The flag is cleared at the entry of both
-    /// [`emu_start_with_hooks`](Self::emu_start_with_hooks) and
-    /// [`emu_resume_with_hooks`](Self::emu_resume_with_hooks), so a stop from a
-    /// previous run never leaks into the next one.
+    /// - **Before the instruction, RIP unchanged.** A stop from a hook that
+    ///   runs before decoding finishes — `on_pre_code`, `on_fetch`, or
+    ///   `on_mem_fault` on a fetch — prevents the current instruction from
+    ///   executing at all. Fetching has no guest-visible effect, so there is
+    ///   nothing to finish. RIP still points *at* the instruction that did not
+    ///   run.
+    /// - **After the instruction, RIP past it.** A stop from a hook that runs
+    ///   *during* execution — `on_code`, `on_mem_read`, `on_mem_post_read`,
+    ///   `on_mem_write`, `on_mem_fault` on a data access, `on_interrupt`,
+    ///   `on_invalid` — lets the **current** instruction run to completion; the
+    ///   engine then stops before the next one. Instructions are never torn in
+    ///   half.
+    ///
+    /// The first case needs care when resuming. Because the flag is cleared at
+    /// the entry of a run, calling
+    /// [`emu_resume_with_hooks`](Self::emu_resume_with_hooks) with the same
+    /// hooks re-runs the very fetch that stopped you, which stops you again at
+    /// the same address: a livelock with no error to show for it. Either
+    /// disarm the hook before resuming, or move RIP first.
+    ///
+    /// # A REP string operation is one instruction
+    ///
+    /// remu64 runs the entire repeat inside a single `execute_instruction`,
+    /// unlike Unicorn, which can stop mid-`REP`. So `emu_stop()` from an
+    /// `on_mem_write` hook on the first iteration of
+    /// `rep stosb` with `RCX = 0x1000_0000` still runs all 268M iterations
+    /// before the engine looks at the flag. Bound such a run with `count`
+    /// or `timeout`, not with a hook.
     pub fn emu_stop(&mut self) {
         self.stop_requested = true;
     }
 
-    /// Whether a stop has been requested and not yet consumed. See
-    /// [`emu_stop`](Self::emu_stop).
+    /// Whether a stop has been requested. Set by [`emu_stop`](Self::emu_stop)
+    /// and cleared only at the entry of a run, so after a run that a stop ended
+    /// this still reports `true` — which is how a caller tells "the hooks
+    /// stopped it" from "it reached `until`".
     pub fn stop_requested(&self) -> bool {
         self.stop_requested
     }
@@ -296,6 +322,24 @@ struct ExecutionContext<'a, H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS:
     hooks: &'a mut H,
 }
 
+/// What came back from trying to turn the bytes at RIP into an instruction.
+///
+/// Fetching runs hooks (`on_fetch`, and `on_mem_fault` when a fetch crosses
+/// into unmapped memory), so decoding is not a pure operation: it can be told
+/// to stop, and it can fail in a way a consumer may want to handle rather than
+/// treat as fatal. Both need to reach `step` as outcomes rather than as errors.
+enum DecodeOutcome {
+    /// The bytes decoded.
+    Decoded(Instruction),
+    /// A hook called [`Engine::emu_stop`] while fetching. Nothing has executed
+    /// and RIP is untouched.
+    Stopped,
+    /// The bytes are not a valid instruction. `len` is what the decoder
+    /// consumed before giving up — non-zero in practice, but not guaranteed by
+    /// iced's API, so callers must handle zero.
+    Invalid { len: usize },
+}
+
 /// Orchestrating hook wrapper that adds timeout, instruction counting, and until address logic
 /// on top of user-provided hooks for the high-level emu_start functions
 struct OrchestratingHooks<'a, H, M, const PS: u64>
@@ -498,15 +542,31 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             EngineMode::Mode64 => 64,
         };
 
-        let inst = self.decode_instruction_with_page_boundaries(rip, bitness)?;
-
-        // `on_fetch` runs inside the decode above, and a stop from there must
-        // prevent this instruction from executing at all — fetching has no
-        // guest-visible side effects, so there is nothing to finish. RIP is
-        // left untouched, pointing at the instruction that did not run.
-        if self.engine.stop_requested {
-            return Ok(false);
-        }
+        let inst = match self.decode_instruction_with_page_boundaries(rip, bitness)? {
+            DecodeOutcome::Decoded(inst) => inst,
+            // A hook stopped us while fetching. Fetching has no guest-visible
+            // side effects, so there is nothing to finish: RIP is left
+            // untouched, pointing at the instruction that did not run.
+            DecodeOutcome::Stopped => return Ok(false),
+            DecodeOutcome::Invalid { len } => {
+                // Bytes that are not any instruction at all. Same contract as
+                // the execute-time arm below: RIP is advanced past them before
+                // the hook runs, so a hook that handles them can just return
+                // and the run continues after them.
+                if len == 0 {
+                    // Cannot skip a zero-length nothing without looping
+                    // forever. iced does not do this, but its API does not
+                    // forbid it.
+                    return Err(EmulatorError::InvalidInstruction(rip));
+                }
+                self.engine.cpu.rip = rip + len as u64;
+                return if self.hooks.on_invalid(self.engine, rip, len)? {
+                    Ok(true)
+                } else {
+                    Err(EmulatorError::InvalidInstruction(rip))
+                };
+            }
+        };
 
         let hook_action = self.hooks.on_code(self.engine, rip, inst.len())?;
 
@@ -621,13 +681,22 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         &mut self,
         rip: u64,
         bitness: u32,
-    ) -> Result<Instruction> {
+    ) -> Result<DecodeOutcome> {
         const CHUNK_SIZE: usize = 16;
 
         let mut inst_bytes = vec![];
         let mut chunk = [0u8; CHUNK_SIZE];
 
         loop {
+            // A stop requested before we got here (from `on_pre_code`) or by a
+            // hook that ran during the previous iteration's fetch. Bailing out
+            // here rather than after the loop matters: an instruction that
+            // straddles into unmapped memory would otherwise keep fetching and
+            // turn the consumer's clean stop into `UnmappedMemory`.
+            if self.engine.stop_requested {
+                return Ok(DecodeOutcome::Stopped);
+            }
+
             // Calculate the next address to read from
             let next_addr = rip + inst_bytes.len() as u64;
 
@@ -642,6 +711,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // Read more bytes
             self.fetch_with_hooks(next_addr, chunk)?;
 
+            // `on_fetch` / `on_mem_fault` just ran and may have asked to stop.
+            if self.engine.stop_requested {
+                return Ok(DecodeOutcome::Stopped);
+            }
+
             // Check execute permissions (memory read already handled page faults)
             let perms = self.engine.memory.permissions(next_addr)?;
             if !perms.contains(Permission::EXEC) {
@@ -655,9 +729,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let inst = decoder.decode();
 
             match decoder.last_error() {
-                iced_x86::DecoderError::None => return Ok(inst),
+                iced_x86::DecoderError::None => return Ok(DecodeOutcome::Decoded(inst)),
                 iced_x86::DecoderError::InvalidInstruction => {
-                    return Err(EmulatorError::InvalidInstruction(rip));
+                    // iced still reports how many bytes it consumed before
+                    // giving up, which is what lets `on_invalid` skip past
+                    // undecodable bytes instead of the run dying here.
+                    return Ok(DecodeOutcome::Invalid { len: inst.len() });
                 }
                 iced_x86::DecoderError::NoMoreBytes => {}
                 err => unreachable!("Unhandled iced_x86 error {err:?}"),

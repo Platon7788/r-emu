@@ -26,23 +26,46 @@ pub enum HookAction {
 
 /// Callbacks the engine invokes while emulating.
 ///
-/// # Steering emulation from any hook
+/// # Steering emulation from a hook
 ///
 /// Every hook receives `&mut Engine`, so *all* of them — not just the two that
-/// return a [`HookAction`] — can steer the run:
+/// return a [`HookAction`] — can **stop** the run. Only some of them can
+/// **redirect** it.
 ///
-/// - **Stop:** [`Engine::emu_stop`] sets a flag the engine checks at the top of
-///   each instruction. A hook that stops from inside instruction execution
-///   (`on_mem_read`, `on_mem_write`, `on_interrupt`, …) lets the *current*
-///   instruction finish and the engine stops before the next one; instructions
-///   are never torn in half. The run then ends with `Ok(())`, not an error.
-/// - **Redirect:** `engine.reg_write(Register::RIP, target)` moves execution.
-///   A redirect performed from a hook that runs *during* instruction execution
-///   wins, because the engine advances RIP past the instruction *before*
-///   executing it and the instruction itself only overwrites RIP when it is a
-///   control transfer. So writing RIP from `on_interrupt` on a `SYSCALL`, for
-///   example, lands the next step at the target rather than after the
-///   `SYSCALL`.
+/// ## Stop — available to every hook
+///
+/// [`Engine::emu_stop`] ends the run with `Ok(())`, not an error. Where it
+/// takes effect depends on when the hook runs:
+///
+/// - `on_pre_code`, `on_fetch`, and `on_mem_fault` on a *fetch* run before
+///   decoding finishes, so a stop from them prevents the current instruction
+///   from executing at all and leaves RIP pointing *at* it.
+/// - `on_code`, `on_mem_read`, `on_mem_post_read`, `on_mem_write`,
+///   `on_mem_fault` on a *data* access, `on_interrupt` and `on_invalid` run
+///   during execution, so a stop from them lets the current instruction finish
+///   — instructions are never torn in half — and RIP ends up past it.
+///
+/// The first group needs care when resuming: the stop flag is cleared on
+/// entry to a run, so resuming with the same hooks re-runs the fetch that
+/// stopped you and stops again at the same address. See [`Engine::emu_stop`]
+/// for that and for why a `REP` string operation counts as one instruction.
+///
+/// ## Redirect — only from hooks that run during execution
+///
+/// `engine.reg_write(Register::RIP, target)` moves execution, but only from
+/// `on_mem_read`, `on_mem_post_read`, `on_mem_write`, `on_mem_fault` on a data
+/// access, `on_interrupt`, and `on_invalid`. Those run after `step` has already
+/// advanced RIP past the instruction, and the instruction itself only
+/// overwrites RIP when it is a control transfer, so the hook's write survives.
+/// Writing RIP from `on_interrupt` on a `SYSCALL`, for example, lands the next
+/// step at the target rather than after the `SYSCALL`.
+///
+/// A RIP write from `on_pre_code`, `on_fetch`, `on_code`, or `on_mem_fault` on
+/// a fetch is **silently discarded**: `step` snapshots RIP before `on_pre_code`
+/// and unconditionally rewrites it from that snapshot once the instruction is
+/// decoded. To redirect from those, write RIP *and* call
+/// [`Engine::emu_stop`] — the stop leaves RIP where you put it — then start or
+/// resume the run again.
 ///
 /// Returning `Err` from a hook aborts the run with that error — use it only for
 /// an actual failure, never as a way to stop a run that is going fine.
@@ -131,6 +154,14 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// instruction itself and the run continues. RIP has already been advanced
     /// past the `size` bytes of the instruction, so continuation resumes at the
     /// following instruction unless the hook redirects RIP itself.
+    ///
+    /// For the bytes-do-not-decode case nothing ran before the hook. For the
+    /// decoded-but-unhandled case the instruction **may already have applied
+    /// part of its effect**: `UnsupportedInstruction` is raised from hundreds
+    /// of sites, including `write_operand`'s catch-all, which runs after the
+    /// handler has done whatever it does. A hook that emulates the instruction
+    /// should therefore compute the result from scratch rather than assume the
+    /// guest state it sees is untouched.
     ///
     /// Return `Ok(false)` (the default) to let the original error propagate and
     /// end the run.

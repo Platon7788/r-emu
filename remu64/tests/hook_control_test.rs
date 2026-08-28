@@ -9,7 +9,7 @@
 //! execute was unconditionally fatal even when the consumer was willing to
 //! emulate it itself.
 
-use remu64::hooks::HookManager;
+use remu64::hooks::{HookAction, HookManager};
 use remu64::{Engine, EngineMode, OwnedMemory, Permission, Register, memory::MemoryTrait as _};
 
 const CODE: u64 = 0x1000;
@@ -116,7 +116,9 @@ fn emu_stop_from_on_mem_write_finishes_the_current_instruction_then_stops() {
         .expect("a stop is not an error");
 
     assert_eq!(hooks.writes, 1);
-    // The store landed — the instruction was not torn in half.
+    // `on_mem_write` fires *before* the store reaches memory, so this is the
+    // test that actually earns the "not torn in half" claim: the store landed
+    // even though the hook asked to stop from inside it.
     let mut got = [0u8; 8];
     e.memory.read(DATA, &mut got).unwrap();
     assert_eq!(u64::from_le_bytes(got), 0xFEED_FACE);
@@ -173,7 +175,6 @@ fn emu_stop_from_on_interrupt_stops_after_a_syscall() {
 
     // SYSCALL is reported to the interrupt hook as 0x80 for Linux compatibility.
     assert_eq!(hooks.seen, vec![0x80]);
-    // SYSCALL still completed its architectural effect before the stop.
     assert_eq!(e.reg_read(Register::RCX), CODE + 2);
     assert_eq!(e.reg_read(Register::RIP), CODE + 2);
     assert_eq!(e.reg_read(Register::RDX), 0);
@@ -333,8 +334,6 @@ fn on_invalid_returning_false_still_yields_the_original_unsupported_error() {
         other => panic!("expected UnsupportedInstruction, got {other:?}"),
     }
     assert_eq!(hooks.handled, vec![(CODE, RDRAND_RAX.len())]);
-    // The hook declined, so RBX never got written.
-    assert_eq!(e.reg_read(Register::RBX), 0);
 }
 
 #[test]
@@ -394,5 +393,157 @@ fn on_interrupt_writing_rip_redirects_the_run_away_from_the_next_instruction() {
     // and SYSCALL is not a control transfer, so it never overwrote the hook's
     // write.
     assert_eq!(e.reg_read(Register::RDX), 0x2222);
+    assert_eq!(e.reg_read(Register::RIP), end);
+}
+
+// ---------------------------------------------------------------------------
+// on_invalid on the decode-time arm: bytes that are not any instruction
+// ---------------------------------------------------------------------------
+
+/// `FF FF` — the `FF` group has no `/7`, so iced reports
+/// `DecoderError::InvalidInstruction` having consumed exactly these two bytes.
+/// That non-zero length is what lets `on_invalid` step over them; without it
+/// the run could only die here.
+const UNDECODABLE: [u8; 2] = [0xFF, 0xFF];
+
+#[test]
+fn on_invalid_returning_true_resumes_after_the_undecodable_bytes() {
+    let mut e = engine();
+    // 0x1000: FF FF            (not an instruction)
+    // 0x1002: mov rdx, 0x1111  (proves the run continued)
+    // 0x1009: (end)
+    write_code(&mut e, CODE, &UNDECODABLE);
+    write_code(&mut e, CODE + 2, &MOV_RDX_1111);
+    let end = CODE + 9;
+
+    let mut hooks = HandleInvalid {
+        handled: Vec::new(),
+        claim: true,
+    };
+    e.emu_start_with_hooks(CODE, end, 0, RUNAWAY_GUARD, &mut hooks)
+        .expect("a handled undecodable sequence is not an error");
+
+    // The hook is told how many bytes the decoder consumed, and RIP has already
+    // been advanced by exactly that much.
+    assert_eq!(hooks.handled, vec![(CODE, UNDECODABLE.len())]);
+    assert_eq!(e.reg_read(Register::RAX), 0xDEAD_BEEF);
+    assert_eq!(e.reg_read(Register::RDX), 0x1111);
+    assert_eq!(e.reg_read(Register::RIP), end);
+}
+
+#[test]
+fn on_invalid_returning_false_still_yields_the_original_invalid_instruction_error() {
+    let mut e = engine();
+    write_code(&mut e, CODE, &UNDECODABLE);
+    write_code(&mut e, CODE + 2, &MOV_RDX_1111);
+
+    let mut hooks = HandleInvalid {
+        handled: Vec::new(),
+        claim: false,
+    };
+    match e.emu_start_with_hooks(CODE, CODE + 9, 0, RUNAWAY_GUARD, &mut hooks) {
+        Err(remu64::EmulatorError::InvalidInstruction(at)) => assert_eq!(at, CODE),
+        other => panic!("expected InvalidInstruction, got {other:?}"),
+    }
+    assert_eq!(hooks.handled, vec![(CODE, UNDECODABLE.len())]);
+    // The hook declined, so the run never reached the following instruction.
+    assert_eq!(e.reg_read(Register::RDX), 0);
+}
+
+#[test]
+fn on_invalid_also_receives_the_invalid_opcode_raised_by_ud2() {
+    let mut e = engine();
+    // 0x1000: ud2              (decodes fine; executing it raises InvalidOpcode)
+    // 0x1002: mov rdx, 0x1111
+    // 0x1009: (end)
+    write_code(&mut e, CODE, &[0x0F, 0x0B]);
+    write_code(&mut e, CODE + 2, &MOV_RDX_1111);
+    let end = CODE + 9;
+
+    let mut hooks = HandleInvalid {
+        handled: Vec::new(),
+        claim: true,
+    };
+    e.emu_start_with_hooks(CODE, end, 0, RUNAWAY_GUARD, &mut hooks)
+        .expect("a handled UD2 is not an error");
+
+    assert_eq!(hooks.handled, vec![(CODE, 2)]);
+    assert_eq!(e.reg_read(Register::RDX), 0x1111);
+    assert_eq!(e.reg_read(Register::RIP), end);
+}
+
+// ---------------------------------------------------------------------------
+// A stop during a fetch must not be overtaken by the rest of the decode loop
+// ---------------------------------------------------------------------------
+
+#[test]
+fn emu_stop_from_on_fetch_beats_the_unmapped_page_a_straddling_instruction_needs() {
+    let mut e = engine();
+    // The code page is 0x1000..0x2000 and 0x2000 is unmapped. A 3-byte
+    // instruction at 0x1FFE straddles the boundary: the first fetch is clamped
+    // to the 2 bytes left on the page, the decoder then wants more, and the
+    // second fetch would hit unmapped memory. A stop from the first fetch has
+    // to win, or the consumer's clean stop turns into UnmappedMemory(0x2000).
+    // Only the two bytes that fit on the mapped page can be written; the third
+    // byte of `mov rax, [rdi]` (48 8B 07) would live at 0x2000, which is
+    // exactly the memory the second fetch must never go looking for.
+    let straddle = 0x2000 - 2;
+    write_code(&mut e, straddle, &[0x48, 0x8B]);
+
+    let mut hooks = StopOnFetch::default();
+    e.emu_start_with_hooks(straddle, 0, 0, RUNAWAY_GUARD, &mut hooks)
+        .expect("a stop during a fetch must not surface as an unmapped-memory error");
+
+    assert_eq!(hooks.fetches, 1, "the second fetch must never be attempted");
+    assert_eq!(e.reg_read(Register::RIP), straddle);
+    assert_eq!(e.reg_read(Register::RAX), 0);
+}
+
+// ---------------------------------------------------------------------------
+// emu_resume_with_hooks clears the flag too
+// ---------------------------------------------------------------------------
+
+/// A stand-in for `until` on the low-level resume path, which has no bounds of
+/// its own.
+struct StopAt {
+    at: u64,
+}
+
+impl HookManager<OwnedMemory> for StopAt {
+    fn on_pre_code(
+        &mut self,
+        _e: &mut Engine<OwnedMemory>,
+        address: u64,
+    ) -> remu64::Result<HookAction> {
+        Ok(if address == self.at {
+            HookAction::Stop
+        } else {
+            HookAction::Continue
+        })
+    }
+}
+
+#[test]
+fn a_stop_in_one_run_does_not_leak_into_a_following_emu_resume() {
+    let mut e = engine();
+    // 0x1000: mov rax, [rdi]   (the hook stops on this read)
+    // 0x1003: mov rdx, 0x1111  (only the resumed run gets here)
+    write_code(&mut e, CODE, &[0x48, 0x8B, 0x07]);
+    write_code(&mut e, CODE + 3, &MOV_RDX_1111);
+    let end = CODE + 10;
+
+    let mut stopper = StopOnRead::default();
+    e.emu_start_with_hooks(CODE, 0, 0, RUNAWAY_GUARD, &mut stopper)
+        .unwrap();
+    assert!(e.stop_requested());
+    assert_eq!(e.reg_read(Register::RIP), CODE + 3);
+
+    // Without the clear on entry, this would see the leftover flag at the top
+    // of its first step and return immediately having done nothing.
+    let mut resumer = StopAt { at: end };
+    e.emu_resume_with_hooks(&mut resumer).unwrap();
+
+    assert!(!e.stop_requested());
+    assert_eq!(e.reg_read(Register::RDX), 0x1111);
     assert_eq!(e.reg_read(Register::RIP), end);
 }

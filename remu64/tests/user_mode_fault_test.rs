@@ -130,3 +130,43 @@ fn an_unimplemented_instruction_is_still_reported_as_unsupported() {
         other => panic!("expected UnsupportedInstruction, got {other:?}"),
     }
 }
+
+/// The `on_invalid` hook exists so a consumer can emulate an instruction remu64
+/// cannot execute. `FaultsInUserMode` is deliberately *not* offered to it: the
+/// finding is about the guest, not about remu64's coverage, and letting a hook
+/// wave it through would put the trace back on the branch a real run never took
+/// — the exact failure this variant was introduced to make visible.
+#[test]
+fn a_user_mode_fault_is_never_offered_to_the_on_invalid_hook() {
+    use remu64::hooks::HookManager;
+
+    #[derive(Default)]
+    struct GreedyInvalid {
+        calls: usize,
+    }
+
+    impl HookManager<remu64::OwnedMemory> for GreedyInvalid {
+        fn on_invalid(
+            &mut self,
+            _e: &mut Engine<remu64::OwnedMemory>,
+            _address: u64,
+            _size: usize,
+        ) -> remu64::Result<bool> {
+            self.calls += 1;
+            // Claims everything it is shown — so if the hook is reached at all,
+            // the run continues and the assertions below fail loudly.
+            Ok(true)
+        }
+    }
+
+    // out 7Ah, al — #GP(0) at IOPL 0.
+    let mut e = engine(EngineMode::Mode32);
+    e.memory.write(CODE, &[0xE6, 0x7A]).unwrap();
+
+    let mut hooks = GreedyInvalid::default();
+    match e.emu_start_with_hooks(CODE, 0, 0, 1, &mut hooks) {
+        Err(remu64::EmulatorError::FaultsInUserMode(_)) => {}
+        other => panic!("expected a user-mode fault to stay fatal, got {other:?}"),
+    }
+    assert_eq!(hooks.calls, 0, "on_invalid must not see a user-mode fault");
+}
