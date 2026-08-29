@@ -102,7 +102,10 @@ pub enum HookAction {
 ///   can necessarily hand straight to
 ///   [`map`](crate::memory::MemoryTrait::map): part of it may already be
 ///   mapped, and `map` rejects an overlap with `InvalidArgument`. Map the page
-///   the address falls in, or the sub-range that is actually missing.
+///   the address falls in, or the sub-range that is actually missing —
+///   [`is_mapped`](crate::memory::MemoryTrait::is_mapped) is how to ask which
+///   is which, and note that a read probe is not: it says "no" for a page that
+///   is mapped without `READ`.
 /// - The engine's executability check has no size or kind to report — it asks
 ///   memory about a single address — so it reports `1` and
 ///   [`AccessKind::Fetch`], meaning "at least one instruction byte is wanted

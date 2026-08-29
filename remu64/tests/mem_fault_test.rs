@@ -20,7 +20,7 @@
 use remu64::hooks::HookManager;
 use remu64::{
     AccessKind, CowMemory, EmulatorError, Engine, EngineMode, OwnedMemory, Permission, Register,
-    memory::MemoryTrait as _,
+    memory::{MemoryRegion, MemoryRegionMut, MemoryRegionRef, MemoryTrait},
 };
 
 const CODE: u64 = 0x1000;
@@ -896,4 +896,308 @@ fn a_cow_read_reports_the_bytes_the_caller_still_wanted_not_the_chunks() {
         ),
         other => panic!("expected an unmapped-memory error, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// "Nothing here" and "here, but not readable" are different faults
+// ---------------------------------------------------------------------------
+//
+// `CowMemory` used to settle both questions with the same read probe, so a base
+// page mapped without `READ` looked exactly like no page at all. Two things
+// followed, and they chained: a guest write to such a page raised
+// `UnmappedMemory` and so reached `on_mem_fault`, and the repair that hook's
+// documentation recommends — `engine.memory.map(page, ..)` — was *accepted*,
+// because `map`'s base-overlap check used the same probe. The result was a
+// fresh zeroed overlay shadowing a live base region at permissions of the
+// hook's choosing: data and permission corruption reached by following the
+// documentation.
+
+type Cow = CowMemory<OwnedMemory>;
+
+/// Bytes written into [`WRITE_ONLY`] while it was still readable. Nothing may
+/// read them afterwards — they are here so that a page silently replaced by a
+/// zeroed overlay is distinguishable from the real one.
+const BASE_MARKER: u8 = 0xA5;
+
+/// A `CowMemory` whose base holds [`CODE`] and [`DATA`] normally, and
+/// [`WRITE_ONLY`] mapped `WRITE` without `READ` — present, but not readable.
+fn cow_engine() -> Engine<Cow> {
+    let mut base: OwnedMemory = OwnedMemory::new();
+    base.map(CODE, 0x1000, Permission::ALL).unwrap();
+    base.map(DATA, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    base.map(WRITE_ONLY, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    base.write(WRITE_ONLY, &[BASE_MARKER; 4]).unwrap();
+    base.protect(WRITE_ONLY, 0x1000, Permission::WRITE).unwrap();
+
+    let mut engine = Engine::new_memory(EngineMode::Mode64, CowMemory::new(base));
+    engine.reg_write(Register::RSP, DATA + 0x800);
+    engine
+}
+
+/// [`arm`], for the copy-on-write engine.
+fn arm_cow(engine: &mut Engine<Cow>, bytes: &[u8], target: u64) {
+    engine.memory.write(CODE, bytes).unwrap();
+    engine.reg_write(Register::RDI, target);
+}
+
+/// [`FaultSpy`], for the copy-on-write engine.
+#[derive(Default)]
+struct CowFaultSpy {
+    mem_faults: Vec<(AccessKind, u64, usize)>,
+    prot_faults: Vec<(AccessKind, u64, usize)>,
+}
+
+impl HookManager<Cow> for CowFaultSpy {
+    fn on_mem_fault(
+        &mut self,
+        _e: &mut Engine<Cow>,
+        kind: AccessKind,
+        address: u64,
+        size: usize,
+    ) -> remu64::Result<bool> {
+        self.mem_faults.push((kind, address, size));
+        Ok(false)
+    }
+
+    fn on_prot_fault(
+        &mut self,
+        _e: &mut Engine<Cow>,
+        kind: AccessKind,
+        address: u64,
+        size: usize,
+    ) -> remu64::Result<bool> {
+        self.prot_faults.push((kind, address, size));
+        Ok(false)
+    }
+}
+
+/// Performs the repair [`HookManager::on_mem_fault`] documents — map the
+/// faulting page — and counts both hooks, so a test can say which one ran.
+#[derive(Default)]
+struct CowMapper {
+    mapped: usize,
+    prot_faults: usize,
+}
+
+impl HookManager<Cow> for CowMapper {
+    fn on_mem_fault(
+        &mut self,
+        e: &mut Engine<Cow>,
+        _kind: AccessKind,
+        address: u64,
+        _size: usize,
+    ) -> remu64::Result<bool> {
+        self.mapped += 1;
+        e.memory.map(
+            address & !0xFFF,
+            0x1000,
+            Permission::READ | Permission::WRITE,
+        )?;
+        Ok(true)
+    }
+
+    fn on_prot_fault(
+        &mut self,
+        _e: &mut Engine<Cow>,
+        _kind: AccessKind,
+        _address: u64,
+        _size: usize,
+    ) -> remu64::Result<bool> {
+        self.prot_faults += 1;
+        Ok(false)
+    }
+}
+
+#[test]
+fn a_cow_write_to_a_mapped_but_unreadable_base_page_is_a_protection_fault() {
+    let mut engine = cow_engine();
+    arm_cow(&mut engine, &MOV_MEM_RDI_EAX, WRITE_ONLY);
+    engine.reg_write(Register::RAX, 0xDEAD_BEEF);
+
+    let mut spy = CowFaultSpy::default();
+    let result = engine.emu_start_with_hooks(CODE, 0, 0, 1, &mut spy);
+
+    assert_eq!(
+        spy.mem_faults,
+        vec![],
+        "the base page is mapped, so nothing here is a mapping fault"
+    );
+    assert_eq!(
+        spy.prot_faults,
+        vec![(AccessKind::Write, WRITE_ONLY, 4)],
+        "the page copy cannot read the base page: that is a protection fault, \
+         and it must still describe the guest's four-byte write"
+    );
+    expect_denied(
+        result,
+        AccessKind::Write,
+        WRITE_ONLY,
+        4,
+        "cow write to a mapped, unreadable base page",
+    );
+}
+
+#[test]
+fn a_cow_map_refuses_to_shadow_a_mapped_but_unreadable_base_page() {
+    let mut engine = cow_engine();
+
+    match engine
+        .memory
+        .map(WRITE_ONLY, 0x1000, Permission::READ | Permission::WRITE)
+    {
+        Err(EmulatorError::InvalidArgument(message)) => assert!(
+            message.contains("overlap with base"),
+            "the refusal must name the base overlap, got {message:?}"
+        ),
+        other => panic!("mapping over a live base region must be refused, got {other:?}"),
+    }
+
+    // Nothing was shadowed: the page still has exactly the base's permissions,
+    // and it still refuses to be read. A zeroed overlay at `READ|WRITE` would
+    // answer both differently — and would have buried `BASE_MARKER`.
+    assert_eq!(
+        engine.memory.permissions(WRITE_ONLY).unwrap().bits(),
+        Permission::WRITE.bits(),
+        "the base region's permissions must survive the refused map"
+    );
+    expect_denied(
+        engine.memory.read(WRITE_ONLY, &mut [0u8; 4]),
+        AccessKind::Read,
+        WRITE_ONLY,
+        4,
+        "reading the still-unreadable base page",
+    );
+}
+
+#[test]
+fn a_cow_write_to_a_genuinely_unmapped_page_is_still_a_mapping_fault() {
+    let mut engine = cow_engine();
+    arm_cow(&mut engine, &MOV_MEM_RDI_EAX, UNMAPPED);
+    engine.reg_write(Register::RAX, 0xDEAD_BEEF);
+
+    let mut spy = CowFaultSpy::default();
+    let result = engine.emu_start_with_hooks(CODE, 0, 0, 1, &mut spy);
+
+    assert_eq!(
+        spy.prot_faults,
+        vec![],
+        "nothing is mapped there, so there is no protection to fix"
+    );
+    assert_eq!(spy.mem_faults, vec![(AccessKind::Write, UNMAPPED, 4)]);
+    expect_unmapped(
+        result,
+        AccessKind::Write,
+        UNMAPPED,
+        4,
+        "cow write to an unmapped page",
+    );
+}
+
+#[test]
+fn a_cow_mapping_hook_still_repairs_a_genuinely_unmapped_page() {
+    let mut engine = cow_engine();
+    arm_cow(&mut engine, &MOV_MEM_RDI_EAX, UNMAPPED);
+    engine.reg_write(Register::RAX, 0xDEAD_BEEF);
+
+    let mut hooks = CowMapper::default();
+    engine
+        .emu_start_with_hooks(CODE, 0, 0, 1, &mut hooks)
+        .expect("the mapped page should satisfy the retried write");
+
+    assert_eq!((hooks.mapped, hooks.prot_faults), (1, 0));
+    let mut got = [0u8; 4];
+    engine.memory.read(UNMAPPED, &mut got).unwrap();
+    assert_eq!(u32::from_le_bytes(got), 0xDEAD_BEEF);
+}
+
+/// The end of the [`RaggedBase`] region, three quarters of the way into a page.
+const RAGGED_END: u64 = DATA + 0xC00;
+
+/// A base whose one region ends mid-page — the shape a minidump memory
+/// descriptor has, and the only way to reach `copy_page`'s partial-extent path,
+/// since [`OwnedMemory::map`] insists on a page-aligned size.
+struct RaggedBase {
+    region: MemoryRegion,
+}
+
+impl RaggedBase {
+    fn new() -> Self {
+        let mut region = MemoryRegion::new(
+            DATA,
+            (RAGGED_END - DATA) as usize,
+            Permission::READ | Permission::WRITE,
+        );
+        let len = region.data.len();
+        region.data[len - 4..].copy_from_slice(&[BASE_MARKER; 4]);
+        Self { region }
+    }
+}
+
+impl MemoryTrait for RaggedBase {
+    fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+        if self.region.contains(addr) {
+            Some(self.region.as_ref())
+        } else {
+            None
+        }
+    }
+
+    fn find_region_mut(&mut self, addr: u64) -> Option<MemoryRegionMut<'_>> {
+        if self.region.contains(addr) {
+            Some(self.region.as_mut())
+        } else {
+            None
+        }
+    }
+
+    fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
+        self.find_region(addr)
+            .map(|r| r.permissions)
+            .ok_or(EmulatorError::UnmappedMemory {
+                address: addr,
+                size: 1,
+                kind: AccessKind::Read,
+            })
+    }
+
+    fn map(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument("read-only base".into()))
+    }
+
+    fn unmap(&mut self, _addr: u64, _size: usize) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument("read-only base".into()))
+    }
+
+    fn protect(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument("read-only base".into()))
+    }
+}
+
+/// The extent of a partially-backed page is measured by what the base *has*,
+/// and the copy has to carry every one of those bytes. The old probe loop
+/// measured readability instead; the two agree here, which is exactly why this
+/// guards the rewrite.
+#[test]
+fn a_cow_page_copy_carries_a_base_region_that_ends_mid_page() {
+    let mut mem: CowMemory<RaggedBase> = CowMemory::new(RaggedBase::new());
+
+    // Fault the page in by writing to the front of it.
+    mem.write(DATA, &[1u8; 4]).unwrap();
+
+    let mut got = [0u8; 4];
+    mem.read(RAGGED_END - 4, &mut got).unwrap();
+    assert_eq!(
+        got, [BASE_MARKER; 4],
+        "the copy must reach the end of the base region, not stop short of it"
+    );
+
+    expect_unmapped(
+        mem.read(RAGGED_END, &mut [0u8; 4]),
+        AccessKind::Read,
+        RAGGED_END,
+        4,
+        "past the end of the base region",
+    );
 }

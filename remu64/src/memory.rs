@@ -323,6 +323,27 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// Returns the permissions if the address is valid, or an error if unmapped.
     fn permissions(&self, addr: u64) -> Result<Permission>;
 
+    /// Is anything mapped at `addr`?
+    ///
+    /// This asks about *presence* only. A region is mapped whether or not it
+    /// is readable, writable or executable — a page with no permissions at all
+    /// is still a page, and mapping something else over it destroys a real
+    /// region.
+    ///
+    /// That is the distinction a read probe cannot make: `read(addr, &mut [0;
+    /// 1]).is_ok()` is `false` both for "nothing here" and for "here, but not
+    /// readable", so any caller using one as a mapping test treats a
+    /// protected region as absent. Ask this instead.
+    ///
+    /// The default is written in terms of [`MemoryTrait::permissions`], which
+    /// already tells [`EmulatorError::UnmappedMemory`] apart from a successful
+    /// lookup of a zero-permission region. Override it only to answer presence
+    /// more cheaply, or if an implementor's `permissions` can fail for an
+    /// address that is nevertheless mapped.
+    fn is_mapped(&self, addr: u64) -> bool {
+        self.permissions(addr).is_ok()
+    }
+
     /// Read `buf.len()` bytes starting at `addr`.
     ///
     /// A fault names the first byte that could not be satisfied and how many
@@ -650,11 +671,17 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     /// caller servicing a guest access must therefore pass the error through
     /// [`restate_fault`] - see [`CowMemory::write`].
     ///
-    /// One limit worth knowing, and older than this: the probe loop below can
-    /// only ask the base whether a byte *reads*, so a base page that is mapped
-    /// but not readable is indistinguishable from one that is not mapped, and
-    /// is reported as [`EmulatorError::UnmappedMemory`]. A guest write to such
-    /// a page therefore reaches `on_mem_fault` rather than `on_prot_fault`.
+    /// Two kinds of failure, and they route to different hooks. If the base
+    /// has nothing at this page, that is [`EmulatorError::UnmappedMemory`] and
+    /// `on_mem_fault` can repair it by mapping. If the base *has* the page but
+    /// will not let it be read, that is [`EmulatorError::PermissionDenied`] and
+    /// only `on_prot_fault` can repair it — mapping over a real base region
+    /// would shadow it with a fresh zeroed overlay at different permissions.
+    /// Telling the two apart is why presence is asked of
+    /// [`MemoryTrait::is_mapped`] and never of a read probe.
+    ///
+    /// A page the base will not hand over is *not* copied. There is no honest
+    /// way to fill it, so the fault is raised instead.
     fn copy_page(&mut self, addr: u64) -> Result<()> {
         let page_addr = addr & !(PS - 1);
 
@@ -662,36 +689,39 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
             return Ok(());
         }
 
-        // Fast path: a fully-mapped page reads in a single call, which is the
-        // overwhelmingly common case. Only a partially-mapped page (e.g. a
-        // minidump region that ends mid-page) falls back to probing for the
-        // readable extent, instead of paying a per-byte `read` — and per-byte
-        // region lookup — across the whole page.
+        // Presence, asked as a presence question. A read probe cannot answer
+        // it: it fails identically for "nothing here" and "here, but not
+        // readable", and treating the second as the first is what lets a
+        // consumer map over a live base region.
+        if !self.base.is_mapped(page_addr) {
+            return Err(EmulatorError::UnmappedMemory {
+                address: page_addr,
+                size: PS as usize,
+                kind: AccessKind::Read,
+            });
+        }
+
+        // Fast path: a fully-mapped, fully-readable page copies in a single
+        // call, which is the overwhelmingly common case. This read keeps its
+        // bytes — it is the copy, not a probe — so failing it only means
+        // falling back to the slower, more careful path below.
         let mut page_data = vec![0u8; PS as usize];
         let actual_size = if self.base.read(page_addr, &mut page_data).is_ok() {
             PS as usize
         } else {
-            let mut size = 0usize;
-            let mut probe = [0u8; 1];
-            for offset in 0..PS as usize {
-                if self
-                    .base
-                    .read(page_addr + offset as u64, &mut probe)
-                    .is_ok()
-                {
-                    size += 1;
-                } else {
-                    break; // Stop at the first inaccessible byte.
-                }
+            // Short of the whole page. Measure how much of it the base *has*
+            // — a partially-backed page, e.g. a minidump region that ends
+            // mid-page — again by presence, so that a byte which is mapped but
+            // unreadable is not mistaken for the end of the region and
+            // silently dropped from the copy.
+            let mut size = 1usize; // `page_addr` itself: checked just above.
+            while (size as u64) < PS && self.base.is_mapped(page_addr + size as u64) {
+                size += 1;
             }
-            if size == 0 {
-                return Err(EmulatorError::UnmappedMemory {
-                    address: page_addr,
-                    size: PS as usize,
-                    kind: AccessKind::Read,
-                });
-            }
-            // Read the accessible prefix in one call.
+
+            // The base has these bytes. Insist on them: if it refuses, its
+            // `PermissionDenied` is the truthful answer and is passed straight
+            // through, so a guest access lands on `on_prot_fault`.
             page_data.truncate(size);
             self.base.read(page_addr, &mut page_data)?;
             size
@@ -716,6 +746,13 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     /// overlay-only `unmap_range`/`protect_range` call that follows already
     /// produces the correct `UnmappedMemory` error for a sub-range that's
     /// unmapped everywhere.
+    ///
+    /// A base page that is mapped but unreadable is neither of those cases: it
+    /// exists, so it must not be skipped, and it cannot be copied, so it is
+    /// reported. [`CowMemory::copy_page`]'s `PermissionDenied` propagates and
+    /// `unmap`/`protect` fail with it. That is a real limitation — `protect`
+    /// cannot currently make an unreadable base page readable — but it is the
+    /// truthful failure: the alternative is fabricating the page's contents.
     fn ensure_overlay_covers_base(&mut self, addr: u64, end: u64) -> Result<()> {
         let mut page_addr = addr & !(PS - 1);
         while page_addr < end {
@@ -956,13 +993,16 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
             }
         }
 
-        // Check for overlap with base memory across every page in the range - base memory
-        // is itself page-granular, so a single readable byte per page is sufficient, but
-        // a fixed set of sample points (e.g. start/middle/end) can miss a base region that
-        // touches none of them.
+        // Check for overlap with base memory across every page in the range.
+        // Presence, not readability: a base region that is mapped without
+        // `READ` is still there, and a fresh overlay laid over it would shadow
+        // it - different contents, different permissions, and the real region
+        // unreachable. Base memory is itself page-granular, so one query per
+        // page is enough, but a fixed set of sample points (e.g.
+        // start/middle/end) can miss a base region that touches none of them.
         let mut page_addr = addr;
         while page_addr < end {
-            if self.base.read(page_addr, &mut [0u8; 1]).is_ok() {
+            if self.base.is_mapped(page_addr) {
                 return Err(EmulatorError::InvalidArgument(format!(
                     "Memory overlap with base at {:#x}-{:#x}",
                     addr, end
@@ -1012,6 +1052,10 @@ impl<const PS: u64> MemoryTrait<PS> for Box<dyn MemoryTrait<PS> + 'static> {
         (**self).permissions(addr)
     }
 
+    fn is_mapped(&self, addr: u64) -> bool {
+        (**self).is_mapped(addr)
+    }
+
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
         (**self).read(addr, buf)
     }
@@ -1053,6 +1097,10 @@ impl<M: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for std::rc::Rc<M> {
 
     fn permissions(&self, addr: u64) -> Result<Permission> {
         (**self).permissions(addr)
+    }
+
+    fn is_mapped(&self, addr: u64) -> bool {
+        (**self).is_mapped(addr)
     }
 
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
@@ -1115,6 +1163,10 @@ impl<const PS: u64> MemoryTrait<PS> for std::rc::Rc<dyn MemoryTrait<PS> + 'stati
 
     fn permissions(&self, addr: u64) -> Result<Permission> {
         (**self).permissions(addr)
+    }
+
+    fn is_mapped(&self, addr: u64) -> bool {
+        (**self).is_mapped(addr)
     }
 
     fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
