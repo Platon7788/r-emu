@@ -38,7 +38,7 @@
 //!
 //! Covered at 128 bits: `ADDPS`/`SUBPS`/`MULPS`/`DIVPS`; `ANDPS`/`ORPS`/`XORPS`;
 //! `CMPPS` at all eight predicates; `SHUFPS`/`SHUFPD`, the four `UNPCK` forms,
-//! `MOVAPS`/`MOVUPS`/`MOVLHPS`; the scalar `ADDSS`/`SUBSS`/`MULSS`/`DIVSS` and
+//! `MOVAPS`/`MOVUPS`/`MOVAPD`/`MOVUPD`/`MOVLHPS`; the scalar `ADDSS`/`SUBSS`/`MULSS`/`DIVSS` and
 //! their double forms, `CMPSS`/`CMPSD`; `COMISS`/`UCOMISS`, whose result is the flags;
 //! and the conversions `CVTPS2PD`, `CVTPD2PS`, `CVTSS2SD`, `CVTSD2SS`,
 //! `CVTDQ2PS`, `CVTSI2SS`, `CVTSI2SD`, `CVTPS2DQ`, `CVTTPS2DQ` and the
@@ -189,6 +189,12 @@ fn packed_single_lane_movement() {
         Case::float("unpckhpd", 64, asm(|a| a.unpckhpd(xmm0, xmm1))),
         Case::float("movaps", 32, asm(|a| a.movaps(xmm0, xmm1))),
         Case::float("movups", 32, asm(|a| a.movups(xmm0, xmm1))),
+        // MOVAPD/MOVUPD: bit-for-bit the same move as MOVAPS/MOVUPS (see the
+        // dispatch-site comment in src/engine.rs), run at 64-bit lanes so the
+        // generator's double-precision NaN/value draws exercise the bit
+        // patterns these mnemonics actually appear with in compiled code.
+        Case::float("movapd", 64, asm(|a| a.movapd(xmm0, xmm1))),
+        Case::float("movupd", 64, asm(|a| a.movupd(xmm0, xmm1))),
         Case::float("movlhps", 32, asm(|a| a.movlhps(xmm0, xmm1))),
     ];
     let mut h = Harness::new();

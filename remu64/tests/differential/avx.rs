@@ -25,9 +25,11 @@
 //! `VMINPS`, `VMAXPD`, `VMINPD`; `VSQRTPS`, `VSQRTPD`; `VANDPS`, `VORPS`,
 //! `VXORPS` and their double forms; `VCMPPS` and `VCMPPD` at all eight
 //! predicates; `VSHUFPS`, `VSHUFPD`; the moves `VMOVAPS`, `VMOVUPS`,
-//! `VMOVDQA`, `VMOVDQU`; `VINSERTF128`, which is the one instruction here whose
-//! whole purpose is the boundary between the halves; and `VZEROUPPER`, whose
-//! whole purpose is to clear the half this file exists to compare.
+//! `VMOVAPD`, `VMOVUPD`, `VMOVDQA`, `VMOVDQU`; `VINSERTF128`, which is the one
+//! instruction here whose whole purpose is the boundary between the halves;
+//! `VZEROUPPER`, whose whole purpose is to clear the half this file exists to
+//! compare; and, at VEX.128 specifically, `VMOVAPD`/`VMOVUPD` proving the
+//! general VEX.128 "zero the upper half" rule on XMM operands.
 //!
 //! Also covered, at both 128 and 256 bits: the AVX/AVX2 packed-integer
 //! ARITHMETIC family — `VPADDB/W/D/Q`, `VPSUBB/W/D/Q`, the saturating add/sub
@@ -1001,6 +1003,12 @@ fn wide_lane_movement() {
         ),
         wide_float("vmovaps ymm", 32, asm(|a| a.vmovaps(ymm0, ymm1))),
         wide_float("vmovups ymm", 32, asm(|a| a.vmovups(ymm0, ymm1))),
+        // VMOVAPD/VMOVUPD: bit-for-bit the same move as VMOVAPS/VMOVUPS (see
+        // the dispatch-site comment in src/engine.rs) — run at 64-bit lanes so
+        // the double-precision generator exercises them, and at VEX.256 so
+        // this case proves the whole 256 bits move, not just the low half.
+        wide_float("vmovapd ymm", 64, asm(|a| a.vmovapd(ymm0, ymm1))),
+        wide_float("vmovupd ymm", 64, asm(|a| a.vmovupd(ymm0, ymm1))),
         wide_float("vmovdqa ymm", 32, asm(|a| a.vmovdqa(ymm0, ymm1))).integer_sources(),
         wide_float("vmovdqu ymm", 32, asm(|a| a.vmovdqu(ymm0, ymm1))).integer_sources(),
         // Replace the upper half of YMM0 with the whole of XMM2, leaving the
@@ -1019,6 +1027,23 @@ fn wide_lane_movement() {
             32,
             asm(|a| a.vinsertf128(ymm0, ymm0, xmm2, 0u32)),
         ),
+    ]);
+}
+
+/// VEX.128 zeroes bits 255:128 of the destination YMM register — the general
+/// VEX.128 rule (SDM Vol. 1 §3.4.1.1, "Instructions with a VEX prefix ... and
+/// vector length of 128 bits ... zero the upper bits"), not something special
+/// to these two mnemonics. `wide_float`'s `.wide()` seeds every register's
+/// upper half, including the destination's, with a distinguishable nonzero
+/// pattern before the case runs, so an implementation that forgot to zero it
+/// (or zeroed the wrong register) would show up as a mismatch in `ymm_hi`.
+/// These two encode on XMM registers, which is what makes them a VEX.128 case
+/// rather than the VEX.256 `wide_lane_movement` cases above.
+#[test]
+fn wide_vex128_movpd_zeroes_upper() {
+    run(vec![
+        wide_float("vmovapd xmm", 64, asm(|a| a.vmovapd(xmm0, xmm1))),
+        wide_float("vmovupd xmm", 64, asm(|a| a.vmovupd(xmm0, xmm1))),
     ]);
 }
 

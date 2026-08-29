@@ -1117,8 +1117,24 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Vmovdqu => self.execute_vmovdqu(inst),
             Mnemonic::Vmovdqa => self.execute_vmovdqa(inst),
             Mnemonic::Movups => self.execute_movups(inst),
+            // MOVUPD is bit-for-bit identical to MOVUPS: both move 128 bits unaligned with no
+            // numeric interpretation. The only architectural difference between the SSE packed
+            // move mnemonics is the domain (float vs. integer) tag used by real hardware to avoid
+            // a bypass-forwarding delay when an operation in one domain consumes data produced in
+            // another; remu64 does not model execution timing, so that penalty is invisible here
+            // and reusing the PS handler is exact, not an approximation.
+            Mnemonic::Movupd => self.execute_movups(inst),
             Mnemonic::Vmovups => self.execute_vmovups(inst),
+            // VMOVUPD vs. VMOVUPS: same reasoning as MOVUPD/MOVUPS above, extended to the VEX
+            // encoding (128-bit zeros the upper YMM half; 256-bit moves the full register) that
+            // execute_vmovups already implements width-generically.
+            Mnemonic::Vmovupd => self.execute_vmovups(inst),
             Mnemonic::Vmovaps => self.execute_vmovaps(inst),
+            // VMOVAPD vs. VMOVAPS: same bit move, same VEX zero/full-width behavior as above.
+            // execute_vmovaps ignores the 16/32-byte alignment requirement the SDM specifies for
+            // the aligned forms (see the comment on execute_vmovaps itself); VMOVAPD inherits that
+            // same documented gap rather than getting a stricter policy of its own.
+            Mnemonic::Vmovapd => self.execute_vmovaps(inst),
             Mnemonic::Movdqu => self.execute_movdqu(inst),
             Mnemonic::Movdqa => self.execute_movdqa(inst),
             Mnemonic::Movd => self.execute_movd(inst),
@@ -1389,6 +1405,15 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Comiss => self.execute_comiss(inst),
             Mnemonic::Ucomiss => self.execute_ucomiss(inst),
             Mnemonic::Movaps => self.execute_movaps(inst),
+            // MOVAPD is bit-for-bit identical to MOVAPS: a 128-bit register/memory move with no
+            // numeric interpretation of the bits it copies. The only real architectural
+            // difference between the packed-single and packed-double move mnemonics is the
+            // float-domain tag used by real hardware to avoid an SSE domain-crossing forwarding
+            // penalty; remu64 does not model execution timing, so aliasing the handler is exact.
+            // Alignment: execute_movaps ignores the 16-byte alignment MOVAPS/MOVAPD require on
+            // real hardware (see its own comment) instead of #GP-ing on a misaligned operand;
+            // MOVAPD keeps that same documented gap rather than becoming a stricter lone opcode.
+            Mnemonic::Movapd => self.execute_movaps(inst),
             Mnemonic::Addps => self.execute_addps(inst),
             Mnemonic::Subps => self.execute_subps(inst),
             Mnemonic::Mulps => self.execute_mulps(inst),
