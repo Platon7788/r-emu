@@ -1,0 +1,170 @@
+//! Changing page protections: `NtProtectVirtualMemory` and `VirtualProtect`.
+//!
+//! Both delegate to [`MemoryTrait::protect`], so they compose with the
+//! protection-fault path: a page the dump captured as read-only really is
+//! read-only in the engine, a guest store to it really does raise
+//! `PermissionDenied`, and a `VirtualProtect` to `PAGE_READWRITE` really does
+//! make the retry succeed. Self-modifying and self-unpacking code depends on
+//! exactly that sequence working.
+//!
+//! # Divergence from Windows
+//!
+//! - `ProcessHandle` is ignored. There is one address space here and it is the
+//!   dumped process's; a call naming another process could not be honoured by
+//!   any means, so refusing to notice is no worse than pretending.
+//! - `PAGE_GUARD`, `PAGE_NOCACHE` and `PAGE_WRITECOMBINE` are accepted and
+//!   dropped. remu64's [`Permission`] has three bits and no one-shot guard
+//!   semantics; a guard page here would have to be `Permission::NONE`, which
+//!   traps *every* access rather than the first, and silently turning a
+//!   protection change into a permanent trap is worse than ignoring the
+//!   modifier.
+//! - `OldProtect` is reconstructed from the three permission bits, so it is the
+//!   simplest `PAGE_*` value with those rights rather than the exact value the
+//!   process last set. `PAGE_WRITECOPY` comes back as `PAGE_READWRITE`.
+
+use remu64::memory::MemoryTrait;
+use remu64::{Permission, Result};
+
+use super::ApiCall;
+use crate::minidump_memory::protection_to_permission;
+use crate::syscall::{STATUS_INVALID_PAGE_PROTECTION, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
+
+pub const PAGE_NOACCESS: u32 = 0x01;
+pub const PAGE_READONLY: u32 = 0x02;
+pub const PAGE_READWRITE: u32 = 0x04;
+pub const PAGE_EXECUTE: u32 = 0x10;
+pub const PAGE_EXECUTE_READ: u32 = 0x20;
+pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+/// remu64's page size, which is what a protection change is rounded to.
+const PAGE_SIZE: u64 = remu64::DEFAULT_PAGE_SIZE;
+
+/// The simplest `PAGE_*` constant carrying `permission`'s rights.
+///
+/// The inverse of [`protection_to_permission`] is not a function — several
+/// `PAGE_*` values map to the same three bits — so this picks the canonical one.
+pub fn permission_to_protection(permission: Permission) -> u32 {
+    let read = permission.contains(Permission::READ);
+    let write = permission.contains(Permission::WRITE);
+    let exec = permission.contains(Permission::EXEC);
+
+    match (exec, write, read) {
+        (true, true, _) => PAGE_EXECUTE_READWRITE,
+        (true, false, true) => PAGE_EXECUTE_READ,
+        (true, false, false) => PAGE_EXECUTE,
+        (false, true, _) => PAGE_READWRITE,
+        (false, false, true) => PAGE_READONLY,
+        (false, false, false) => PAGE_NOACCESS,
+    }
+}
+
+/// `NTSTATUS NtProtectVirtualMemory(HANDLE ProcessHandle, PVOID *BaseAddress,
+/// PSIZE_T RegionSize, ULONG NewProtect, PULONG OldProtect)`
+///
+/// `BaseAddress` and `RegionSize` are in/out: the kernel rounds the range out
+/// to whole pages and writes the rounded values back, and callers rely on
+/// reading them afterwards. Both are written back here for the same reason.
+pub fn nt_protect_virtual_memory(call: &mut ApiCall<'_>) -> Result<u64> {
+    let base_pointer = call.arg(1)?;
+    let size_pointer = call.arg(2)?;
+    let new_protect = call.arg_u32(3)?;
+    let old_protect_pointer = call.arg(4)?;
+
+    if base_pointer == 0 || size_pointer == 0 {
+        return Ok(u64::from(STATUS_INVALID_PARAMETER));
+    }
+
+    let requested_base = call.engine_ref().memory.read_u64(base_pointer)?;
+    let requested_size = call.engine_ref().memory.read_u64(size_pointer)?;
+
+    let (base, size, old) = match protect(call, requested_base, requested_size, new_protect)? {
+        Ok(rounded) => rounded,
+        Err(status) => return Ok(u64::from(status)),
+    };
+
+    call.engine().memory.write_u64(base_pointer, base)?;
+    call.engine().memory.write_u64(size_pointer, size)?;
+    if old_protect_pointer != 0 {
+        call.engine()
+            .memory
+            .write_u32(old_protect_pointer, permission_to_protection(old))?;
+    }
+
+    Ok(u64::from(STATUS_SUCCESS))
+}
+
+/// `BOOL VirtualProtect(LPVOID lpAddress, SIZE_T dwSize, DWORD flNewProtect,
+/// PDWORD lpflOldProtect)`
+///
+/// The Win32 face of the same operation. Windows requires `lpflOldProtect` to be
+/// non-null and fails the call otherwise; so does this.
+pub fn virtual_protect(call: &mut ApiCall<'_>) -> Result<u64> {
+    let address = call.arg(0)?;
+    let size = call.arg(1)?;
+    let new_protect = call.arg_u32(2)?;
+    let old_protect_pointer = call.arg(3)?;
+
+    if old_protect_pointer == 0 {
+        return Ok(0);
+    }
+
+    let old = match protect(call, address, size, new_protect)? {
+        Ok((_, _, old)) => old,
+        Err(_) => return Ok(0),
+    };
+
+    call.engine()
+        .memory
+        .write_u32(old_protect_pointer, permission_to_protection(old))?;
+    Ok(1)
+}
+
+/// Round the range out to whole pages and re-protect it.
+///
+/// Returns `Ok((base, size, old_permission))` on success, or `Err(status)` for a
+/// request that is malformed rather than merely unlucky. A `protect` that fails
+/// because part of the range is unmapped is reported as
+/// `STATUS_INVALID_PARAMETER`, matching the kernel, rather than propagated: the
+/// guest asked a question about its own address space and the answer "no" is a
+/// real answer, not an emulator failure.
+fn protect(
+    call: &mut ApiCall<'_>,
+    address: u64,
+    size: u64,
+    new_protect: u32,
+) -> Result<std::result::Result<(u64, u64, Permission), u32>> {
+    if size == 0 {
+        return Ok(Err(STATUS_INVALID_PARAMETER));
+    }
+
+    let permission = protection_to_permission(new_protect);
+    if permission.is_empty() && new_protect != PAGE_NOACCESS {
+        // `protection_to_permission` collapses everything it does not know to
+        // `NONE`, so an unrecognised constant would otherwise silently become a
+        // page that traps on every access.
+        return Ok(Err(STATUS_INVALID_PAGE_PROTECTION));
+    }
+
+    let base = address & !(PAGE_SIZE - 1);
+    let end = match address.checked_add(size) {
+        Some(end) => end.next_multiple_of(PAGE_SIZE),
+        None => return Ok(Err(STATUS_INVALID_PARAMETER)),
+    };
+    let rounded_size = end - base;
+
+    // The old protection is the first page's, which is what the kernel reports
+    // for a multi-page range too.
+    let old = match call.engine_ref().memory.permissions(base) {
+        Ok(old) => old,
+        Err(_) => return Ok(Err(STATUS_INVALID_PARAMETER)),
+    };
+
+    match call
+        .engine()
+        .memory
+        .protect(base, rounded_size as usize, permission)
+    {
+        Ok(()) => Ok(Ok((base, rounded_size, old))),
+        Err(_) => Ok(Err(STATUS_INVALID_PARAMETER)),
+    }
+}

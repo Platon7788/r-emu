@@ -4,6 +4,8 @@ use crate::process_trait::ProcessTrait;
 use crate::symbolizer::Symbolizer;
 use crate::tracer::InstructionTracer;
 use crate::vm_context::VMContext;
+use crate::winapi::WindowsEnvironment;
+use crate::zero_fill::ZeroPageFiller;
 use anyhow::Result;
 use remu64::Register;
 
@@ -14,6 +16,14 @@ pub struct FunctionExecutor<'a> {
     pub tracer: InstructionTracer,
     pub fstring_addresses: Vec<u64>,
     pub symbolizer: Option<Box<dyn Symbolizer>>,
+    /// The emulated Windows API layer, once
+    /// [`install_windows_environment`](Self::install_windows_environment) has
+    /// put one in. Absent by default: a caller who does not ask for it gets the
+    /// engine's own behaviour, where a `SYSCALL` is a no-op.
+    pub environment: Option<WindowsEnvironment>,
+    /// The opt-in zero-page responder for pages the dump never captured.
+    /// Disabled until [`set_zero_fill`](Self::set_zero_fill) turns it on.
+    pub zero_fill: ZeroPageFiller,
 }
 
 impl<'a> FunctionExecutor<'a> {
@@ -29,10 +39,98 @@ impl<'a> FunctionExecutor<'a> {
             tracer,
             fstring_addresses: Vec::new(),
             symbolizer: None,
+            environment: None,
+            zero_fill: ZeroPageFiller::new(),
         };
 
         executor.setup_stack()?;
         Ok(executor)
+    }
+
+    /// Give the guest an emulated Windows to call into.
+    ///
+    /// Reserves the API trampoline page, maps a heap, and registers the default
+    /// API set against this executor's engine, then leaves the environment in
+    /// place so the caller can register or declare more imports before running
+    /// anything. Idempotent: calling it twice returns the same environment.
+    ///
+    /// Nothing about this happens implicitly. Without it a `SYSCALL` stays the
+    /// engine's no-op and there are no emulated imports, which is the behaviour
+    /// every existing caller already has.
+    pub fn install_windows_environment(&mut self) -> Result<&mut WindowsEnvironment> {
+        if self.environment.is_none() {
+            self.environment = Some(WindowsEnvironment::from_process(self.process)?);
+        }
+
+        let environment = self
+            .environment
+            .as_mut()
+            .expect("the environment was just installed");
+        environment.install(&mut self.vm_context.engine)?;
+        Ok(environment)
+    }
+
+    /// The emulated Windows API layer, if one has been installed.
+    pub fn windows_environment(&mut self) -> Option<&mut WindowsEnvironment> {
+        self.environment.as_mut()
+    }
+
+    /// Answer a read or write of a page the dump never captured with a zeroed
+    /// page instead of failing the run.
+    ///
+    /// Off by default, and deliberately so: the alternative to failing is
+    /// inventing data the process never had. Every page invented while this is
+    /// on is recorded and readable back through
+    /// [`synthesized_pages`](Self::synthesized_pages), and any result that
+    /// depends on one should be reported as resting on invented zeroes.
+    ///
+    /// `captured_ranges` are the `(start, end)` spans the backing really holds,
+    /// and they are a **required** argument rather than an optional extra
+    /// because the filler is unsafe without them: left to the backing's own
+    /// overlap check — one probe per page base — it will map a zero page over a
+    /// dump region that does not start on a page boundary, and those real bytes
+    /// then read as zeroes for the rest of the run with nothing recording it.
+    /// Non-page-aligned regions are normal in triage dumps.
+    ///
+    /// For a minidump, pass
+    /// [`MinidumpMemory::memory_ranges`](crate::MinidumpMemory::memory_ranges).
+    /// Pass an empty iterator only for a backing that genuinely has no captured
+    /// ranges to declare, such as an empty `OwnedMemory` in a test.
+    ///
+    /// ## Why the ranges are not fetched automatically
+    ///
+    /// They should be, and cannot be from here. The engine's memory is
+    /// `CowMemory<Rc<dyn MemoryTrait>>`, which has erased the `MinidumpMemory`
+    /// underneath, and [`ProcessTrait`] — the one thing this executor still
+    /// holds concretely — has no method that exposes them. The fix is a
+    /// `ProcessTrait::captured_ranges(&self) -> Vec<(u64, u64)>` with a default
+    /// of `Vec::new()`, forwarding to `MinidumpMemory::memory_ranges` in the
+    /// minidump implementation; until that exists the caller supplies them.
+    pub fn enable_zero_fill(&mut self, captured_ranges: impl IntoIterator<Item = (u64, u64)>) {
+        self.zero_fill.set_captured_ranges(captured_ranges);
+        self.zero_fill.set_enabled(true);
+    }
+
+    /// Go back to failing the run on a page the dump never captured.
+    pub fn disable_zero_fill(&mut self) {
+        self.zero_fill.set_enabled(false);
+    }
+
+    /// Whether the zero-page responder is on.
+    pub fn is_zero_fill_enabled(&self) -> bool {
+        self.zero_fill.is_enabled()
+    }
+
+    /// Every page the zero-page responder invented, as `(page_base, size)`.
+    pub fn synthesized_pages(&self) -> &[(u64, usize)] {
+        self.zero_fill.synthesized_pages()
+    }
+
+    /// Every page base the responder refused because it overlaps a captured
+    /// range. A non-empty list means a fault hit bytes the dump really has,
+    /// which usually points at something else being wrong.
+    pub fn declined_pages(&self) -> &[u64] {
+        self.zero_fill.declined_pages()
     }
 
     pub fn new_with_symbolizer(
@@ -86,6 +184,8 @@ impl<'a> FunctionExecutor<'a> {
                 Some(symbolizer) => Some(symbolizer.as_mut()),
                 None => None,
             },
+            environment: self.environment.as_mut(),
+            zero_fill: Some(&mut self.zero_fill),
         };
 
         ExecutionController::execute_with_hooks(
@@ -138,10 +238,20 @@ impl<'a> FunctionExecutor<'a> {
 
     /// Reset the VM state for reuse while keeping the base minidump memory
     /// This clears the CowMemory overlay and rebuilds the stack
+    ///
+    /// The overlay is where the trampoline page, the heap and every synthesized
+    /// zero page live, so all three go with it. The environment is therefore
+    /// dropped and the filler's record cleared, and a caller that wants an
+    /// emulated Windows for the next run must call
+    /// [`install_windows_environment`](Self::install_windows_environment)
+    /// again. Keeping the old environment would leave it holding addresses that
+    /// are no longer mapped and a heap whose blocks no longer exist.
     pub fn reset_for_reuse(&mut self) -> Result<()> {
         self.vm_context.engine.memory.reset_to_base();
         self.setup_stack()?;
         self.fstring_addresses.clear();
+        self.environment = None;
+        self.zero_fill.clear();
         Ok(())
     }
 

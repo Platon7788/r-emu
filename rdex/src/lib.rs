@@ -7,9 +7,11 @@ pub mod pe_symbolizer;
 pub mod process_trait;
 pub mod stack_manager;
 pub mod symbolizer;
+pub mod syscall;
 pub mod thread_context;
 pub mod tracer;
 pub mod vm_context;
+pub mod winapi;
 pub mod zero_fill;
 
 pub use execution_controller::{ExecutionController, ExecutionHooks};
@@ -19,8 +21,10 @@ pub use minidump_loader::MinidumpLoader;
 pub use minidump_memory::{MinidumpMemory, protection_to_permission};
 pub use process_trait::{MemoryRegion, ModuleInfo, ProcessArchitecture, ProcessTrait};
 pub use stack_manager::StackManager;
+pub use syscall::{CallAbi, GuestEngine, NtStatus, SyscallDispatcher};
 pub use thread_context::{ThreadContext, apply_thread_context};
 pub use vm_context::VMContext;
+pub use winapi::{ApiCall, ApiHandler, WinEnvState, WindowsEnvironment};
 pub use zero_fill::ZeroPageFiller;
 
 use anyhow::Result;

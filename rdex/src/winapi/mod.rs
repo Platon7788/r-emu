@@ -1,0 +1,689 @@
+//! A minimal Windows API layer for code lifted out of a minidump.
+//!
+//! # The emulated-import trampoline
+//!
+//! Dumped user-mode code does not call `NtAllocateVirtualMemory`; it calls
+//! `HeapAlloc`. The interesting boundary is therefore not the `SYSCALL`
+//! instruction but the *import*, and this module's centre is the trampoline
+//! mechanism in [`trampoline`]: a reserved page of guest address space where
+//! every registered API owns a 16-byte slot whose first byte is `INT3`. Calling
+//! one traps into [`WindowsEnvironment::on_interrupt`], which reads the
+//! arguments per the Microsoft x64 ABI, runs a Rust handler, puts the result in
+//! RAX, and returns to `[RSP]` exactly as a `ret` would.
+//!
+//! Guest code reaches a trampoline the same three ways it reaches a real import:
+//! by having its address written into an import thunk, by getting it back from
+//! [`GetProcAddress`](loader), or by being handed it directly.
+//!
+//! # Silence is the bug
+//!
+//! Every path out of here either does the right thing or fails with an error
+//! naming what was missing. There is no "return zero and hope": an unregistered
+//! trampoline names the API, an unbound syscall names the number, a heap handle
+//! from nowhere is refused. A dumped function that quietly returns a wrong
+//! answer is worse than one that stops, because nothing downstream can tell.
+//!
+//! # What this is not
+//!
+//! It is not Windows. Handlers preserve the volatile registers the ABI says they
+//! may destroy, the heap keeps its bookkeeping outside the guest, and an import
+//! resolves to a page containing no code. Each divergence is documented where it
+//! is made. The goal is that a dumped function which allocates, resolves an
+//! import or touches TLS produces the *right answer*, not that a hostile program
+//! cannot tell it is being emulated.
+
+pub mod heap;
+pub mod last_error;
+pub mod loader;
+pub mod memory;
+pub mod tls;
+pub mod trampoline;
+
+use std::collections::HashMap;
+
+use anyhow::Context;
+use remu64::memory::MemoryTrait;
+use remu64::{EmulatorError, Register, Result};
+
+use crate::process_trait::{ModuleInfo, ProcessTrait};
+use crate::syscall::{CallAbi, GuestEngine, SyscallDispatcher, float_argument, integer_argument};
+
+pub use heap::{DEFAULT_HEAP_BASE, DEFAULT_HEAP_SIZE, HEAP_ZERO_MEMORY, HeapAllocator};
+pub use last_error::TEB_LAST_ERROR_OFFSET;
+pub use tls::{TEB_TLS_SLOTS_OFFSET, TLS_MINIMUM_AVAILABLE, TlsSlots};
+pub use trampoline::{DEFAULT_TRAMPOLINE_BASE, TRAMPOLINE_STRIDE, Trampolines};
+
+/// The interrupt number remu64 reports for `SYSCALL`.
+///
+/// remu64 routes `SYSCALL` through `on_interrupt` with `0x80` — a Linux-ism
+/// baked into the engine rather than a Windows fact. A literal `INT 0x80` in
+/// dumped Windows code would land here too; that is vanishingly rare and, if it
+/// happens, being told the RAX value was not a syscall number is a better
+/// outcome than the instruction doing nothing.
+const SYSCALL_INTERRUPT: u64 = 0x80;
+
+/// The longest string an API will read out of guest memory before deciding the
+/// pointer is not a string at all. Generous next to `MAX_PATH`, small enough
+/// that a bad pointer fails fast instead of walking the address space.
+const MAX_GUEST_STRING_BYTES: usize = 0x2000;
+
+/// The mutable world an API handler acts on, minus the handlers themselves.
+///
+/// Split out from [`WindowsEnvironment`] so a handler can hold `&mut` to the
+/// state and the environment can hold `&mut` to the handler at the same time —
+/// they are disjoint fields, and the borrow checker only sees that if they are
+/// separate types.
+pub struct WinEnvState {
+    /// The reserved page and the name registered in each slot.
+    pub trampolines: Trampolines,
+    /// The process heap `GetProcessHeap` hands out.
+    pub heap: HeapAllocator,
+    /// Which `TlsAlloc` indices are taken. The values live in the TEB.
+    pub tls: TlsSlots,
+    /// Base of the thread environment block. `VMContext::new` has already
+    /// pointed GS at it, so `gs:[0x68]` and `&teb[0x68]` are the same byte.
+    pub teb: u64,
+    /// The dump's module list, snapshotted at construction so a handler does
+    /// not have to borrow the process.
+    pub modules: Vec<ModuleInfo>,
+}
+
+impl WinEnvState {
+    /// The module whose name matches `name`, comparing case-insensitively and
+    /// ignoring any directory part, with a missing `.dll` suffix tolerated —
+    /// `LoadLibraryA("kernel32")` and `LoadLibraryA("C:\\Windows\\System32\\KERNEL32.DLL")`
+    /// both have to find the same module.
+    pub fn find_module(&self, name: &str) -> Option<&ModuleInfo> {
+        let wanted = normalise_module_name(name);
+        self.modules
+            .iter()
+            .find(|module| normalise_module_name(&module.name) == wanted)
+    }
+}
+
+/// Reduce a module name or path to the key module lookup compares on.
+fn normalise_module_name(name: &str) -> String {
+    let leaf = name
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    match leaf.strip_suffix(".dll") {
+        Some(stem) => stem.to_string(),
+        None => leaf,
+    }
+}
+
+/// One emulated Windows API.
+///
+/// Returns the value to place in RAX. Returning `Err` ends the run with that
+/// error, which is what an API does when it cannot honestly answer — see the
+/// module docs.
+pub type ApiHandler = Box<dyn FnMut(&mut ApiCall<'_>) -> Result<u64>>;
+
+/// Everything a handler needs about the call it is servicing.
+pub struct ApiCall<'a> {
+    /// The API's registered name, for error messages.
+    pub name: &'a str,
+    /// Which register table the arguments arrived in.
+    pub abi: CallAbi,
+    /// RSP as the callee saw it on entry: `[entry_rsp]` is the return address
+    /// and `[entry_rsp + 0x28]` the fifth argument.
+    pub entry_rsp: u64,
+    engine: &'a mut GuestEngine,
+    state: &'a mut WinEnvState,
+}
+
+impl<'a> ApiCall<'a> {
+    /// Integer or pointer argument `index`, counting from zero.
+    ///
+    /// Follows the same rule `CallingConvention::setup_fastcall` builds to: the
+    /// first four arguments come from the register at that *position*, the rest
+    /// from 8-byte stack slots starting at `[RSP+0x28]`.
+    pub fn arg(&mut self, index: usize) -> Result<u64> {
+        integer_argument(self.engine, self.abi, self.entry_rsp, index)
+    }
+
+    /// Argument `index` truncated to a `DWORD`, which is what most of the Win32
+    /// surface actually declares.
+    pub fn arg_u32(&mut self, index: usize) -> Result<u32> {
+        Ok(self.arg(index)? as u32)
+    }
+
+    /// Floating-point argument `index`, from XMM0-XMM3 by position.
+    pub fn float_arg(&mut self, index: usize) -> Result<f64> {
+        float_argument(self.engine, self.entry_rsp, index)
+    }
+
+    /// The engine this call is happening on.
+    pub fn engine(&mut self) -> &mut GuestEngine {
+        self.engine
+    }
+
+    /// The engine, for a handler that only reads guest memory. Separate from
+    /// [`engine`](Self::engine) so a read can share an expression with
+    /// [`fail`](Self::fail) or [`state`](Self::state).
+    pub fn engine_ref(&self) -> &GuestEngine {
+        self.engine
+    }
+
+    /// The environment's state.
+    pub fn state(&self) -> &WinEnvState {
+        self.state
+    }
+
+    /// The environment's state, mutably — for the heap and the TLS index
+    /// bookkeeping.
+    pub fn state_mut(&mut self) -> &mut WinEnvState {
+        self.state
+    }
+
+    /// Both at once, for a handler that needs guest memory and the heap in the
+    /// same expression.
+    pub fn split(&mut self) -> (&mut GuestEngine, &mut WinEnvState) {
+        (self.engine, self.state)
+    }
+
+    /// Base of the thread environment block.
+    pub fn teb(&self) -> u64 {
+        self.state.teb
+    }
+
+    /// A failure that names this API, for a handler that cannot answer.
+    pub fn fail(&self, detail: impl std::fmt::Display) -> EmulatorError {
+        EmulatorError::HookError(format!("{}: {}", self.name, detail))
+    }
+
+    /// Read a NUL-terminated ANSI string out of guest memory.
+    ///
+    /// The bytes are taken as Latin-1 rather than as the process's real ANSI
+    /// code page: everything an import name or a DLL path can contain is ASCII,
+    /// and guessing a code page would be a fiction with no upside.
+    pub fn read_c_string(&self, pointer: u64) -> Result<String> {
+        if pointer == 0 {
+            return Err(self.fail("null string pointer"));
+        }
+
+        let mut out = String::new();
+        for offset in 0..MAX_GUEST_STRING_BYTES as u64 {
+            let byte = self.engine.memory.read_u8(pointer + offset)?;
+            if byte == 0 {
+                return Ok(out);
+            }
+            out.push(byte as char);
+        }
+
+        Err(self.fail(format!(
+            "no NUL within {} bytes of the string at {:#x}",
+            MAX_GUEST_STRING_BYTES, pointer
+        )))
+    }
+
+    /// Read a NUL-terminated UTF-16 string out of guest memory.
+    pub fn read_wide_string(&self, pointer: u64) -> Result<String> {
+        if pointer == 0 {
+            return Err(self.fail("null string pointer"));
+        }
+
+        let mut units = Vec::new();
+        for offset in (0..MAX_GUEST_STRING_BYTES as u64).step_by(2) {
+            let unit = self.engine.memory.read_u16(pointer + offset)?;
+            if unit == 0 {
+                return Ok(String::from_utf16_lossy(&units));
+            }
+            units.push(unit);
+        }
+
+        Err(self.fail(format!(
+            "no NUL within {} bytes of the wide string at {:#x}",
+            MAX_GUEST_STRING_BYTES, pointer
+        )))
+    }
+}
+
+/// The emulated Windows a dumped function runs against.
+///
+/// Build one, [`install`](Self::install) it into an engine (which reserves the
+/// trampoline page, maps the heap, and registers the default API set), then let
+/// [`ExecutionHooks`](crate::ExecutionHooks) route `on_interrupt` to it.
+/// [`FunctionExecutor::install_windows_environment`](crate::FunctionExecutor::install_windows_environment)
+/// does all of that in one call.
+pub struct WindowsEnvironment {
+    state: WinEnvState,
+    /// Upper-cased API name to its implementation. A name can have a
+    /// trampoline slot with no entry here — that is a *declared* import, and
+    /// calling it is the loud failure in [`Self::declare`].
+    handlers: HashMap<String, ApiHandler>,
+    /// Syscall number to the API name bound to it. Empty by default; see
+    /// [`crate::syscall`] for why no numbers are guessed.
+    syscalls: HashMap<u64, String>,
+    installed: bool,
+}
+
+impl WindowsEnvironment {
+    /// An environment for a thread whose TEB is at `teb`, with no modules.
+    pub fn new(teb: u64) -> Self {
+        Self {
+            state: WinEnvState {
+                trampolines: Trampolines::new(DEFAULT_TRAMPOLINE_BASE),
+                heap: HeapAllocator::default(),
+                tls: TlsSlots::new(),
+                teb,
+                modules: Vec::new(),
+            },
+            handlers: HashMap::new(),
+            syscalls: HashMap::new(),
+            installed: false,
+        }
+    }
+
+    /// An environment matching `process`: its TEB and its module list.
+    pub fn from_process(process: &dyn ProcessTrait) -> anyhow::Result<Self> {
+        let teb = process
+            .get_teb_address()
+            .context("the Windows API layer needs a TEB for GetLastError and TLS")?;
+        let mut environment = Self::new(teb);
+        environment.state.modules = process.list_modules();
+        Ok(environment)
+    }
+
+    /// Put the trampoline page somewhere other than
+    /// [`DEFAULT_TRAMPOLINE_BASE`]. Only meaningful before [`install`](Self::install).
+    #[must_use]
+    pub fn with_trampoline_base(mut self, base: u64) -> Self {
+        self.state.trampolines = Trampolines::new(base);
+        self
+    }
+
+    /// Put the heap somewhere other than [`DEFAULT_HEAP_BASE`], or give it a
+    /// different size. Only meaningful before [`install`](Self::install).
+    #[must_use]
+    pub fn with_heap_region(mut self, base: u64, size: u64) -> Self {
+        self.state.heap = HeapAllocator::new(base, size);
+        self
+    }
+
+    /// Reserve the trampoline page, map the heap, and register the default API
+    /// set into `engine`.
+    ///
+    /// Idempotent, so re-running a function through the same executor does not
+    /// double-map anything.
+    pub fn install(&mut self, engine: &mut GuestEngine) -> Result<()> {
+        if self.installed {
+            return Ok(());
+        }
+
+        self.state.trampolines.install(engine)?;
+        self.state.heap.install(engine)?;
+        self.installed = true;
+
+        self.register_defaults()?;
+        Ok(())
+    }
+
+    /// Whether [`install`](Self::install) has run.
+    pub fn is_installed(&self) -> bool {
+        self.installed
+    }
+
+    /// Read-only view of the heap, TLS bookkeeping, modules and trampolines.
+    pub fn state(&self) -> &WinEnvState {
+        &self.state
+    }
+
+    /// Mutable view, for a caller that wants to seed the module list or inspect
+    /// the heap after a run.
+    pub fn state_mut(&mut self) -> &mut WinEnvState {
+        &mut self.state
+    }
+
+    /// Give `name` a trampoline address and an implementation.
+    ///
+    /// Registering a name that already has one replaces the implementation and
+    /// keeps the address, so a caller can override a default without
+    /// invalidating a pointer the guest already holds.
+    pub fn register(
+        &mut self,
+        name: &str,
+        handler: impl FnMut(&mut ApiCall<'_>) -> Result<u64> + 'static,
+    ) -> Result<u64> {
+        let address = self.state.trampolines.reserve(name)?;
+        self.handlers.insert(name.to_uppercase(), Box::new(handler));
+        Ok(address)
+    }
+
+    /// Give `name` a trampoline address but no implementation.
+    ///
+    /// This is how an import that the guest resolves but this layer does not
+    /// implement is made to behave correctly: `GetProcAddress` hands back a
+    /// real, non-null pointer — a guest that checks for null carries on down the
+    /// path it would take on Windows — and the failure arrives at the moment of
+    /// the *call*, naming the API. Failing at resolve time instead would send
+    /// the guest down its error path and hide what it actually wanted.
+    pub fn declare(&mut self, name: &str) -> Result<u64> {
+        self.state.trampolines.reserve(name)
+    }
+
+    /// The trampoline address of `name`, if it has been registered or declared.
+    pub fn trampoline(&self, name: &str) -> Option<u64> {
+        self.state.trampolines.address_of(name)
+    }
+
+    /// Whether `name` has an implementation, as opposed to only a slot.
+    pub fn is_implemented(&self, name: &str) -> bool {
+        self.handlers.contains_key(&name.to_uppercase())
+    }
+
+    /// Route system-call number `number` to the API registered as `name`, whose
+    /// handler will then read its arguments with the NT syscall register table
+    /// (R10, RDX, R8, R9) instead of the Win64 one.
+    ///
+    /// There are no default bindings on purpose: syscall numbers change between
+    /// Windows builds and nothing in a dump pins them down. See
+    /// [`crate::syscall`].
+    pub fn bind_syscall(&mut self, number: u64, name: &str) -> Result<()> {
+        if !self.is_implemented(name) {
+            return Err(EmulatorError::HookError(format!(
+                "cannot bind syscall {:#x} to `{}`: no handler is registered under that name",
+                number, name
+            )));
+        }
+        self.syscalls.insert(number, name.to_string());
+        Ok(())
+    }
+
+    /// Service an interrupt: an emulated import, a `SYSCALL`, or neither.
+    ///
+    /// `size` is the length of the trapping instruction, so `RIP - size` is the
+    /// address it was at — RIP has already been advanced past it by the time a
+    /// hook runs.
+    ///
+    /// An `INT` that is neither an emulated import nor a `SYSCALL` is left
+    /// alone, which is what remu64 did before this layer existed: a stray `INT3`
+    /// in dumped code is a debugger breakpoint, not a kernel transition, and
+    /// turning it into a hard error would break tracing workflows that predate
+    /// this task.
+    pub fn on_interrupt(
+        &mut self,
+        engine: &mut GuestEngine,
+        interrupt: u64,
+        size: usize,
+    ) -> Result<()> {
+        let rip = engine.try_reg_read(Register::RIP)?;
+        let site = rip.wrapping_sub(size as u64);
+
+        if self.state.trampolines.contains(site) {
+            return self.service_trampoline(engine, site);
+        }
+
+        if interrupt == SYSCALL_INTERRUPT {
+            let number = engine.try_reg_read(Register::RAX)?;
+            let status = self.dispatch_syscall(engine, number)?;
+            engine.try_reg_write(Register::RAX, status)?;
+        }
+
+        Ok(())
+    }
+
+    /// Run the API whose slot is at `site`, then return to the caller.
+    ///
+    /// The `ret` is done by hand because nothing executed one: the return
+    /// address comes out of `[RSP]`, RSP moves up by the 8 bytes it occupied,
+    /// and RIP goes to the target. A RIP write from `on_interrupt` survives —
+    /// see [`trampoline`] for why that is the hook this has to be serviced from.
+    ///
+    /// ## Divergence from Windows
+    ///
+    /// A real API destroys the volatile registers (RCX, RDX, R8-R11, XMM0-XMM5).
+    /// These handlers write only RAX and leave the rest as the caller set them.
+    /// Scrambling them would model Windows more faithfully and catch guest code
+    /// that wrongly relies on a volatile register surviving a call, but it would
+    /// also make every run depend on the particular garbage chosen, and an
+    /// analysis result that changes when the garbage changes is not worth
+    /// having. Determinism wins.
+    fn service_trampoline(&mut self, engine: &mut GuestEngine, site: u64) -> Result<()> {
+        let name = self.state.trampolines.name_at(site)?.to_string();
+        let entry_rsp = engine.try_reg_read(Register::RSP)?;
+        let return_address = engine.memory.read_u64(entry_rsp)?;
+
+        let value = self.invoke(engine, &name, CallAbi::Fastcall, entry_rsp)?;
+
+        engine.try_reg_write(Register::RAX, value)?;
+        engine.try_reg_write(Register::RSP, entry_rsp + 8)?;
+        engine.try_reg_write(Register::RIP, return_address)?;
+        Ok(())
+    }
+
+    /// Look up and run a handler. The name is taken by reference and the
+    /// handler map and the state are borrowed separately, which is the whole
+    /// reason [`WinEnvState`] is its own type.
+    fn invoke(
+        &mut self,
+        engine: &mut GuestEngine,
+        name: &str,
+        abi: CallAbi,
+        entry_rsp: u64,
+    ) -> Result<u64> {
+        let WindowsEnvironment {
+            state, handlers, ..
+        } = self;
+
+        let handler = handlers.get_mut(&name.to_uppercase()).ok_or_else(|| {
+            EmulatorError::HookError(format!(
+                "unimplemented Windows API `{}` called at {:#x}: the import was declared so the \
+                 guest could resolve it, but this environment has no handler for it",
+                name, entry_rsp
+            ))
+        })?;
+
+        let mut call = ApiCall {
+            name,
+            abi,
+            entry_rsp,
+            engine,
+            state,
+        };
+        handler(&mut call)
+    }
+
+    /// Register everything [`install`](Self::install) provides out of the box.
+    fn register_defaults(&mut self) -> Result<()> {
+        self.register("GetProcessHeap", heap_api::get_process_heap)?;
+        self.register("RtlAllocateHeap", heap_api::allocate)?;
+        self.register("HeapAlloc", heap_api::allocate)?;
+        self.register("RtlFreeHeap", heap_api::free)?;
+        self.register("HeapFree", heap_api::free)?;
+        self.register("HeapSize", heap_api::size)?;
+
+        self.register("LoadLibraryA", loader::load_library_a)?;
+        self.register("LoadLibraryW", loader::load_library_w)?;
+        self.register("GetModuleHandleA", loader::get_module_handle_a)?;
+        self.register("GetModuleHandleW", loader::get_module_handle_w)?;
+        self.register("GetProcAddress", loader::get_proc_address)?;
+
+        self.register("NtProtectVirtualMemory", memory::nt_protect_virtual_memory)?;
+        self.register("VirtualProtect", memory::virtual_protect)?;
+
+        self.register("TlsAlloc", tls_api::alloc)?;
+        self.register("TlsFree", tls_api::free)?;
+        self.register("TlsGetValue", tls_api::get_value)?;
+        self.register("TlsSetValue", tls_api::set_value)?;
+
+        self.register("GetLastError", last_error_api::get)?;
+        self.register("SetLastError", last_error_api::set)?;
+
+        Ok(())
+    }
+}
+
+impl SyscallDispatcher for WindowsEnvironment {
+    /// Dispatch by number, or fail naming the number.
+    ///
+    /// The arguments are read with [`CallAbi::Syscall`], so a handler shared
+    /// with the import trampoline reads R10 instead of RCX for its first
+    /// argument without knowing which door it came in by.
+    fn dispatch_syscall(&mut self, engine: &mut GuestEngine, number: u64) -> Result<u64> {
+        let name = self.syscalls.get(&number).cloned().ok_or_else(|| {
+            EmulatorError::HookError(format!(
+                "unhandled Windows syscall {:#x}: no API is bound to that number. Syscall numbers \
+                 are build-specific, so none are bound by default — use \
+                 WindowsEnvironment::bind_syscall to bind the ones this target uses.",
+                number
+            ))
+        })?;
+
+        let entry_rsp = engine.try_reg_read(Register::RSP)?;
+        self.invoke(engine, &name, CallAbi::Syscall, entry_rsp)
+    }
+}
+
+/// `GetProcessHeap`, `RtlAllocateHeap`/`HeapAlloc`, `RtlFreeHeap`/`HeapFree`,
+/// `HeapSize`.
+mod heap_api {
+    use super::{ApiCall, HEAP_ZERO_MEMORY};
+    use remu64::Result;
+
+    /// `HANDLE GetProcessHeap(void)` — the base of the mapped heap region.
+    pub fn get_process_heap(call: &mut ApiCall<'_>) -> Result<u64> {
+        Ok(call.state().heap.handle())
+    }
+
+    /// Reject an `hHeap` this environment did not hand out.
+    fn check_handle(call: &ApiCall<'_>, handle: u64) -> Result<()> {
+        if call.state().heap.owns_handle(handle) {
+            Ok(())
+        } else {
+            Err(call.fail(format!(
+                "heap handle {:#x} was not produced by GetProcessHeap (expected {:#x})",
+                handle,
+                call.state().heap.handle()
+            )))
+        }
+    }
+
+    /// `PVOID RtlAllocateHeap(HANDLE HeapHandle, ULONG Flags, SIZE_T Size)`,
+    /// which is also `HeapAlloc`'s signature.
+    ///
+    /// A failed allocation returns null, as the real function does. That is not
+    /// the "plausible zero" this layer forbids: null *is* the documented answer
+    /// for "out of memory", and the guest's own out-of-memory path is the
+    /// correct thing to exercise. A bad *handle*, by contrast, is a programming
+    /// error rather than a resource limit, so it fails loudly.
+    pub fn allocate(call: &mut ApiCall<'_>) -> Result<u64> {
+        let handle = call.arg(0)?;
+        let flags = call.arg(1)?;
+        let size = call.arg(2)?;
+
+        check_handle(call, handle)?;
+
+        let zero = flags & HEAP_ZERO_MEMORY != 0;
+        let (engine, state) = call.split();
+        Ok(state.heap.allocate(engine, size, zero)?.unwrap_or(0))
+    }
+
+    /// `BOOLEAN RtlFreeHeap(HANDLE HeapHandle, ULONG Flags, PVOID BaseAddress)`,
+    /// which is also `HeapFree`'s signature.
+    ///
+    /// Freeing null is a no-op that succeeds, matching `RtlFreeHeap`. Freeing an
+    /// address this heap never handed out — or freeing twice — fails loudly
+    /// rather than returning `FALSE`: on Windows that is heap corruption, and
+    /// quietly reporting failure would let the run continue past a bug that has
+    /// already invalidated everything after it.
+    pub fn free(call: &mut ApiCall<'_>) -> Result<u64> {
+        let handle = call.arg(0)?;
+        let address = call.arg(2)?;
+
+        check_handle(call, handle)?;
+
+        if address == 0 {
+            return Ok(1);
+        }
+
+        if call.state_mut().heap.free(address) {
+            Ok(1)
+        } else {
+            Err(call.fail(format!(
+                "{:#x} is not a live block of this heap — a double free, or a pointer from \
+                 somewhere else",
+                address
+            )))
+        }
+    }
+
+    /// `SIZE_T HeapSize(HANDLE hHeap, DWORD dwFlags, LPCVOID lpMem)`.
+    ///
+    /// Reports the *committed* size, which is the request rounded up to the
+    /// heap's 16-byte granularity — the same over-report the real allocator
+    /// makes.
+    pub fn size(call: &mut ApiCall<'_>) -> Result<u64> {
+        let address = call.arg(2)?;
+        match call.state().heap.block_size(address) {
+            Some(size) => Ok(size),
+            None => Err(call.fail(format!("{:#x} is not a live block of this heap", address))),
+        }
+    }
+}
+
+/// `TlsAlloc`, `TlsFree`, `TlsGetValue`, `TlsSetValue`.
+mod tls_api {
+    use super::{ApiCall, tls};
+    use remu64::Result;
+
+    /// `DWORD TlsAlloc(void)`.
+    pub fn alloc(call: &mut ApiCall<'_>) -> Result<u64> {
+        Ok(call
+            .state_mut()
+            .tls
+            .alloc()
+            .map_or(tls::TLS_OUT_OF_INDEXES, u64::from))
+    }
+
+    /// `BOOL TlsFree(DWORD dwTlsIndex)`.
+    pub fn free(call: &mut ApiCall<'_>) -> Result<u64> {
+        let index = call.arg_u32(0)?;
+        Ok(call.state_mut().tls.free(index) as u64)
+    }
+
+    /// `LPVOID TlsGetValue(DWORD dwTlsIndex)`.
+    ///
+    /// Reads the TEB slot whether or not `TlsAlloc` handed the index out.
+    /// Windows does not check either, and dumped code frequently uses an index
+    /// that was allocated long before the dump was taken — refusing it would
+    /// break the common case. A never-written slot reads as the zero the TEB
+    /// holds, which is what Windows guarantees.
+    pub fn get_value(call: &mut ApiCall<'_>) -> Result<u64> {
+        let index = call.arg_u32(0)?;
+        let teb = call.teb();
+        tls::get(call.engine(), teb, index)
+    }
+
+    /// `BOOL TlsSetValue(DWORD dwTlsIndex, LPVOID lpTlsValue)`.
+    pub fn set_value(call: &mut ApiCall<'_>) -> Result<u64> {
+        let index = call.arg_u32(0)?;
+        let value = call.arg(1)?;
+        let teb = call.teb();
+        tls::set(call.engine(), teb, index, value)?;
+        Ok(1)
+    }
+}
+
+/// `GetLastError`, `SetLastError`.
+mod last_error_api {
+    use super::{ApiCall, last_error};
+    use remu64::Result;
+
+    /// `DWORD GetLastError(void)`.
+    pub fn get(call: &mut ApiCall<'_>) -> Result<u64> {
+        let teb = call.teb();
+        Ok(u64::from(last_error::get(call.engine(), teb)?))
+    }
+
+    /// `void SetLastError(DWORD dwErrCode)`. Returns 0 because the function
+    /// returns `void`; nothing reads RAX after it.
+    pub fn set(call: &mut ApiCall<'_>) -> Result<u64> {
+        let value = call.arg_u32(0)?;
+        let teb = call.teb();
+        last_error::set(call.engine(), teb, value)?;
+        Ok(0)
+    }
+}
