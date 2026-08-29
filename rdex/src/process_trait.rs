@@ -1,3 +1,4 @@
+use crate::thread_context::ThreadContext;
 use anyhow::Result;
 use remu64::memory::MemoryTrait;
 use std::rc::Rc;
@@ -18,6 +19,21 @@ pub trait ProcessTrait {
 
     /// Thread context (for TEB and other thread-specific data)
     fn get_teb_address(&self) -> Result<u64>;
+
+    /// The captured CPU state of the process's main thread, if this process
+    /// source has one.
+    ///
+    /// Defaults to `Ok(None)` — "I have no register state to offer" — so an
+    /// implementor that only knows about modules and memory keeps compiling and
+    /// behaving exactly as before. A caller that gets `None` should set up
+    /// registers itself rather than assume zeroes were intended.
+    ///
+    /// `Err` is reserved for "there should be thread state here and it is
+    /// broken": a truncated context, or a dump of a process that is not
+    /// x86-64.
+    fn get_thread_context(&self) -> Result<Option<ThreadContext>> {
+        Ok(None)
+    }
 
     /// Architecture information
     fn get_architecture(&self) -> ProcessArchitecture;

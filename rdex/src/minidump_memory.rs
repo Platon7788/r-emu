@@ -1,4 +1,5 @@
-use minidump::{MmapMinidump, UnifiedMemory};
+use minidump::format::MemoryProtection;
+use minidump::{MinidumpMemoryInfoList, MmapMinidump, UnifiedMemory};
 use remu64::{
     AccessKind, EmulatorError, Permission, Result,
     memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait},
@@ -6,15 +7,99 @@ use remu64::{
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
+/// Translate a Win32 memory-protection constant into a `remu64`
+/// [`Permission`] set.
+///
+/// This is the whole of the protection story and it is deliberately a free
+/// function over a plain `u32`: it is pure, so it can be tested exhaustively
+/// without a minidump anywhere in sight.
+///
+/// The mapping follows the Win32 [memory protection constants]:
+///
+/// | Win32 | `Permission` |
+/// |---|---|
+/// | `PAGE_NOACCESS` | *(none)* |
+/// | `PAGE_READONLY` | `READ` |
+/// | `PAGE_READWRITE`, `PAGE_WRITECOPY` | `READ \| WRITE` |
+/// | `PAGE_EXECUTE` | `EXEC` |
+/// | `PAGE_EXECUTE_READ` | `READ \| EXEC` |
+/// | `PAGE_EXECUTE_READWRITE`, `PAGE_EXECUTE_WRITECOPY` | `READ \| WRITE \| EXEC` |
+///
+/// Two details are easy to get wrong:
+///
+/// - `PAGE_NOCACHE` (0x200) and `PAGE_WRITECOMBINE` (0x400) are *cache*
+///   modifiers, not access bits. They are masked off before the match; a
+///   `PAGE_READONLY | PAGE_NOCACHE` region is still `READ`.
+/// - `PAGE_GUARD` (0x100) is a one-shot trap, not a permission. A guard page
+///   faults on the first touch, so the honest emulation of it is no access at
+///   all — it clears everything, whatever the access bits say. remu64 has no
+///   way to model "faults once then behaves", so a guard page stays
+///   inaccessible rather than pretending the first access already happened.
+///
+/// An unrecognised value maps to no access. That is the conservative
+/// direction: an emulated access to such a page fails loudly instead of
+/// succeeding against a protection nobody understood.
+///
+/// [memory protection constants]: https://learn.microsoft.com/en-us/windows/win32/Memory/memory-protection-constants
+pub fn protection_to_permission(protection: u32) -> Permission {
+    // A guard page traps on first access regardless of its access bits.
+    if protection & MemoryProtection::PAGE_GUARD.bits() != 0 {
+        return Permission::NONE;
+    }
+
+    // Drop the cache modifiers; only the low byte carries access rights.
+    let access = protection & MemoryProtection::ACCESS_MASK.bits();
+
+    if access == MemoryProtection::PAGE_READONLY.bits() {
+        Permission::READ
+    } else if access == MemoryProtection::PAGE_READWRITE.bits()
+        || access == MemoryProtection::PAGE_WRITECOPY.bits()
+    {
+        Permission::READ | Permission::WRITE
+    } else if access == MemoryProtection::PAGE_EXECUTE.bits() {
+        Permission::EXEC
+    } else if access == MemoryProtection::PAGE_EXECUTE_READ.bits() {
+        Permission::READ | Permission::EXEC
+    } else if access == MemoryProtection::PAGE_EXECUTE_READWRITE.bits()
+        || access == MemoryProtection::PAGE_EXECUTE_WRITECOPY.bits()
+    {
+        Permission::READ | Permission::WRITE | Permission::EXEC
+    } else {
+        // PAGE_NOACCESS, and anything we do not recognise.
+        Permission::NONE
+    }
+}
+
 // MinidumpMemoryRegion holds a slice directly from the mmap'd minidump
 pub struct MinidumpMemory<'a> {
     regions: BTreeMap<u64, MemoryRegionRef<'a>>,
     last_region: RefCell<Option<MemoryRegionRef<'a>>>,
+    /// True when the dump carried no `MemoryInfoListStream` at all, so every
+    /// region's protection is a guess. See
+    /// [`protections_are_synthetic`](Self::protections_are_synthetic).
+    protections_synthetic: bool,
+    /// Regions that *were* covered by a memory-info stream that did not
+    /// describe them individually, as `(base_address, size)`.
+    guessed_regions: Vec<(u64, usize)>,
 }
 
 impl<'a> MinidumpMemory<'a> {
+    /// Build the memory view of `dump`, giving each region the protection the
+    /// dump recorded for it.
+    ///
+    /// A dump written with `MiniDumpWithFullMemoryInfo` carries a
+    /// `MemoryInfoListStream` holding the real Win32 protection of every range,
+    /// and that is what is used here. Dumps written without it have no
+    /// protection information at all; those regions keep the historical
+    /// `READ | WRITE | EXEC`, and
+    /// [`protections_are_synthetic`](Self::protections_are_synthetic) says so
+    /// rather than leaving a caller to assume the dump meant RWX.
     pub fn new(dump: &'a MmapMinidump) -> Result<Self> {
         let mut regions = BTreeMap::new();
+        let mut guessed_regions = Vec::new();
+
+        let info_list = dump.get_stream::<MinidumpMemoryInfoList>().ok();
+        let protections_synthetic = info_list.is_none();
 
         if let Some(memory_list) = dump.get_memory() {
             for memory in memory_list.iter() {
@@ -28,10 +113,27 @@ impl<'a> MinidumpMemory<'a> {
                     continue;
                 }
 
+                let permissions = match info_list
+                    .as_ref()
+                    .and_then(|list| list.memory_info_at_address(base_address))
+                {
+                    Some(info) => protection_to_permission(info.raw.protection),
+                    None => {
+                        // Either there is no memory-info stream, or there is one
+                        // and it does not cover this range. Both are guesses; the
+                        // second is recorded per-region so a caller can see
+                        // exactly which ranges were invented.
+                        if !protections_synthetic {
+                            guessed_regions.push((base_address, size));
+                        }
+                        Permission::READ | Permission::WRITE | Permission::EXEC
+                    }
+                };
+
                 let region = MemoryRegionRef {
                     address: base_address,
                     data: bytes,
-                    permissions: Permission::READ | Permission::WRITE | Permission::EXEC, // Minidump doesn't preserve original permissions
+                    permissions,
                 };
 
                 regions.insert(base_address, region);
@@ -41,7 +143,34 @@ impl<'a> MinidumpMemory<'a> {
         Ok(MinidumpMemory {
             regions,
             last_region: RefCell::new(None),
+            protections_synthetic,
+            guessed_regions,
         })
+    }
+
+    /// Whether the region protections are invented rather than read from the
+    /// dump.
+    ///
+    /// `true` means the dump had no `MemoryInfoListStream`, so every region was
+    /// stamped `READ | WRITE | EXEC` because nothing better was available. An
+    /// analysis that concludes "this page was writable" off such a dump has
+    /// concluded nothing; this is how it finds out.
+    ///
+    /// `false` means the protections came from the dump — but note that a
+    /// memory-info stream can still fail to describe an individual range. Those
+    /// ranges also keep `READ | WRITE | EXEC` and are listed by
+    /// [`guessed_protection_regions`](Self::guessed_protection_regions).
+    pub fn protections_are_synthetic(&self) -> bool {
+        self.protections_synthetic
+    }
+
+    /// Ranges, as `(base_address, size)`, that the dump's memory-info stream
+    /// did not describe and which therefore kept a guessed `READ|WRITE|EXEC`.
+    ///
+    /// Always empty when [`protections_are_synthetic`](Self::protections_are_synthetic)
+    /// is `true` — there, *every* region is a guess and the flag already says so.
+    pub fn guessed_protection_regions(&self) -> &[(u64, usize)] {
+        &self.guessed_regions
     }
 
     pub fn regions(&self) -> impl Iterator<Item = &MemoryRegionRef<'a>> {
@@ -180,33 +309,78 @@ impl<'a> MemoryTrait for &MinidumpMemory<'a> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
-    // Note: These tests would need actual minidump data to run properly
-    // For now they serve as documentation of the intended behavior
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_READONLY: u32 = 0x02;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_WRITECOPY: u32 = 0x08;
+    const PAGE_EXECUTE: u32 = 0x10;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+    const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+    const PAGE_GUARD: u32 = 0x100;
+    const PAGE_NOCACHE: u32 = 0x200;
+    const PAGE_WRITECOMBINE: u32 = 0x400;
 
-    #[test]
-    fn test_minidump_memory_read_basic() {
-        // This test would verify basic read operations work
-        // let dump = create_test_minidump();
-        // let memory = MinidumpMemory::new(&dump).unwrap();
-        // assert_eq!(memory.read_u8(0x1000).unwrap(), expected_value);
+    /// `Permission` is a `bitflags` type without `PartialEq`, so tests compare
+    /// the raw bits rather than the flag sets.
+    #[track_caller]
+    fn assert_perm(protection: u32, expected: Permission) {
+        let got = protection_to_permission(protection);
+        assert_eq!(
+            got.bits(),
+            expected.bits(),
+            "protection {protection:#x}: got {got:?}, expected {expected:?}"
+        );
     }
 
     #[test]
-    fn test_minidump_memory_region_lookup() {
-        // This test would verify region lookup works correctly
-        // let dump = create_test_minidump();
-        // let memory = MinidumpMemory::new(&dump).unwrap();
-        // assert!(memory.find_region(0x1000).is_some());
-        // assert!(memory.find_region(0x500).is_none());
+    fn every_win32_protection_maps_to_the_right_permission() {
+        assert_perm(PAGE_NOACCESS, Permission::NONE);
+        assert_perm(PAGE_READONLY, Permission::READ);
+        assert_perm(PAGE_READWRITE, Permission::READ | Permission::WRITE);
+        assert_perm(PAGE_WRITECOPY, Permission::READ | Permission::WRITE);
+        assert_perm(PAGE_EXECUTE, Permission::EXEC);
+        assert_perm(PAGE_EXECUTE_READ, Permission::READ | Permission::EXEC);
+        assert_perm(
+            PAGE_EXECUTE_READWRITE,
+            Permission::READ | Permission::WRITE | Permission::EXEC,
+        );
+        assert_perm(
+            PAGE_EXECUTE_WRITECOPY,
+            Permission::READ | Permission::WRITE | Permission::EXEC,
+        );
     }
 
     #[test]
-    fn test_minidump_memory_immutable_operations() {
-        // This test would verify that map/unmap operations fail appropriately
-        // let dump = create_test_minidump();
-        // let mut memory = MinidumpMemory::new(&dump).unwrap();
-        // assert!(memory.map(0x50000, 4096, Permission::READ).is_err());
-        // assert!(memory.unmap(0x1000, 4096).is_err());
+    fn cache_modifiers_are_masked_off_and_do_not_change_access() {
+        // NOCACHE and WRITECOMBINE say how the page is cached, not who may
+        // touch it.
+        assert_perm(PAGE_READONLY | PAGE_NOCACHE, Permission::READ);
+        assert_perm(
+            PAGE_EXECUTE_READ | PAGE_WRITECOMBINE,
+            Permission::READ | Permission::EXEC,
+        );
+        assert_perm(
+            PAGE_READWRITE | PAGE_NOCACHE | PAGE_WRITECOMBINE,
+            Permission::READ | Permission::WRITE,
+        );
+    }
+
+    #[test]
+    fn a_guard_page_has_no_access_whatever_its_access_bits_say() {
+        assert_perm(PAGE_READWRITE | PAGE_GUARD, Permission::NONE);
+        assert_perm(PAGE_EXECUTE_READWRITE | PAGE_GUARD, Permission::NONE);
+        // Guard wins even alongside a cache modifier.
+        assert_perm(PAGE_READONLY | PAGE_GUARD | PAGE_NOCACHE, Permission::NONE);
+    }
+
+    #[test]
+    fn an_unrecognised_protection_is_denied_rather_than_waved_through() {
+        assert_perm(0, Permission::NONE);
+        assert_perm(0x1000, Permission::NONE);
+        // Two access bits at once is not a thing Win32 produces.
+        assert_perm(PAGE_READONLY | PAGE_EXECUTE, Permission::NONE);
     }
 }

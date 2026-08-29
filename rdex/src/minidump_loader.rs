@@ -1,6 +1,7 @@
 use crate::minidump_memory::MinidumpMemory;
 use crate::process_trait::{ModuleInfo, ProcessArchitecture, ProcessTrait, VmMemory};
-use anyhow::{Context, Result};
+use crate::thread_context::ThreadContext;
+use anyhow::{Context, Result, anyhow, bail};
 use minidump::*;
 use std::collections::HashMap;
 use std::path::Path;
@@ -113,6 +114,80 @@ impl<'a> MinidumpLoader<'a> {
 
         Ok(teb_address)
     }
+
+    /// The identifiers of every thread in the dump, in the order the dump
+    /// stored them. The first is the one
+    /// [`main_thread_context`](Self::main_thread_context) uses.
+    pub fn thread_ids(&self) -> Vec<u32> {
+        match self.dump.get_stream::<MinidumpThreadList>() {
+            Ok(thread_list) => thread_list
+                .threads
+                .iter()
+                .map(|thread| thread.raw.thread_id)
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Recover the CPU state of thread `thread_id`.
+    ///
+    /// Parsing a CPU context needs the dump's `SystemInfoStream`: the flavour
+    /// of the `CONTEXT_` struct is not self-describing, so the `minidump` crate
+    /// requires the processor architecture to decide how to read it. A dump
+    /// without that stream, or one describing a non-x86-64 process, is an error
+    /// here — better a clear refusal than a plausible-looking register file
+    /// read at the wrong offsets.
+    pub fn get_thread_context(&self, thread_id: u32) -> Result<ThreadContext> {
+        let thread_list = self
+            .dump
+            .get_stream::<MinidumpThreadList>()
+            .map_err(|e| anyhow!("failed to get thread list from minidump: {e}"))?;
+
+        let thread = thread_list
+            .get_thread(thread_id)
+            .ok_or_else(|| anyhow!("minidump has no thread with id {thread_id}"))?;
+
+        let system_info = self.dump.get_stream::<MinidumpSystemInfo>().map_err(|e| {
+            anyhow!(
+                "minidump has no system-info stream, so its thread contexts cannot be \
+                 parsed (the CONTEXT flavour is not self-describing): {e}"
+            )
+        })?;
+
+        if system_info.raw.processor_architecture
+            != format::ProcessorArchitecture::PROCESSOR_ARCHITECTURE_AMD64 as u16
+        {
+            bail!(
+                "minidump is not an x86-64 process (processor_architecture = {}); \
+                 rdex cannot emulate it",
+                system_info.raw.processor_architecture
+            );
+        }
+
+        let misc = self.dump.get_stream::<MinidumpMiscInfo>().ok();
+
+        let context = thread
+            .context(&system_info, misc.as_ref())
+            .ok_or_else(|| anyhow!("minidump thread {thread_id} has no usable CPU context"))?;
+
+        ThreadContext::from_minidump_context(thread_id, thread.raw.teb, &context)
+    }
+
+    /// Recover the CPU state of the dump's first thread — the same thread
+    /// [`get_teb_address`](Self::get_teb_address) reports the TEB of.
+    pub fn main_thread_context(&self) -> Result<ThreadContext> {
+        let thread_list = self
+            .dump
+            .get_stream::<MinidumpThreadList>()
+            .map_err(|e| anyhow!("failed to get thread list from minidump: {e}"))?;
+
+        let first = thread_list
+            .threads
+            .first()
+            .ok_or_else(|| anyhow!("no threads found in minidump"))?;
+
+        MinidumpLoader::get_thread_context(self, first.raw.thread_id)
+    }
 }
 
 impl<'a> ProcessTrait for MinidumpLoader<'a>
@@ -150,6 +225,9 @@ where
     fn get_teb_address(&self) -> Result<u64> {
         MinidumpLoader::get_teb_address(self)
     }
+    fn get_thread_context(&self) -> Result<Option<ThreadContext>> {
+        MinidumpLoader::main_thread_context(self).map(Some)
+    }
     fn get_architecture(&self) -> ProcessArchitecture {
         ProcessArchitecture::X64
     }
@@ -177,6 +255,9 @@ where
     }
     fn get_teb_address(&self) -> Result<u64> {
         <MinidumpLoader<'a> as ProcessTrait>::get_teb_address(*self)
+    }
+    fn get_thread_context(&self) -> Result<Option<ThreadContext>> {
+        <MinidumpLoader<'a> as ProcessTrait>::get_thread_context(*self)
     }
     fn get_architecture(&self) -> ProcessArchitecture {
         <MinidumpLoader<'a> as ProcessTrait>::get_architecture(*self)
