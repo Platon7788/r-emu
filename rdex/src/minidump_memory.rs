@@ -421,6 +421,11 @@ impl<'a> MemoryTrait for MinidumpMemory<'a> {
     /// `remu64`'s own `protect_range` reports one: the whole requested range,
     /// as an [`AccessKind::Write`], that being the kind that describes
     /// modifying the mapping.
+    ///
+    /// Any mutation of `self.regions` must also clear the `find_region` memo —
+    /// it caches a *clone* of the region it last returned, permissions and all,
+    /// so a re-protection of a page somebody has already touched would
+    /// otherwise read back as a no-op. See the invalidation below.
     fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
         let end = addr + size as u64;
 
@@ -444,6 +449,15 @@ impl<'a> MemoryTrait for MinidumpMemory<'a> {
                 region.permissions = perms;
             }
         }
+
+        // The memo in `last_region` is a by-value clone of whatever region was
+        // looked up last, so it now may carry the permissions this call just
+        // replaced. Drop it wholesale rather than trying to patch it: `protect`
+        // is a setup-time call, the next lookup repopulates from the tree, and
+        // a blanket clear cannot be wrong about which entries went stale.
+        // `&mut self` means no `borrow_mut` is needed and no runtime borrow can
+        // conflict.
+        *self.last_region.get_mut() = None;
 
         Ok(())
     }

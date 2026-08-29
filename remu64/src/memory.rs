@@ -268,6 +268,21 @@ fn unmap_range(regions: &mut BTreeMap<u64, MemoryRegion>, addr: u64, end: u64) -
     Ok(())
 }
 
+/// The message [`CowMemory::unmap`] refuses a base-backed page with.
+///
+/// One function so the wording is stated once. `tests/memory_model_test.rs`'s
+/// reference model repeats it verbatim — the property test compares
+/// `InvalidArgument` messages by equality, so any edit here that is not
+/// mirrored there fails immediately rather than drifting.
+fn cow_unmap_refusal(page_addr: u64) -> String {
+    format!(
+        "Cannot unmap {page_addr:#x} from a CowMemory: the base still holds this page, \
+         and only the overlay can be edited. Dropping the overlay copy would leave the \
+         page mapped with the base's original bytes and silently discard the \
+         copy-on-write modifications. Use reset_to_base() to discard modifications."
+    )
+}
+
 /// Apply `perms` to `[addr, end)`, splitting any region it only partially
 /// covers so the rest of that region keeps its own permissions.
 ///
@@ -740,27 +755,29 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     }
 
     /// Bring every page in `[addr, end)` that is backed by `self.base` but not yet
-    /// in the overlay into the overlay, so `unmap`/`protect` (which only ever act
-    /// on `self.overlay`) can see and operate on base-only pages too. Pages that
+    /// in the overlay into the overlay, so `protect` (which only ever acts on
+    /// `self.overlay`) can see and operate on base-only pages too. Pages that
     /// are unmapped in both the overlay and the base are left alone here - the
-    /// overlay-only `unmap_range`/`protect_range` call that follows already
-    /// produces the correct `UnmappedMemory` error for a sub-range that's
-    /// unmapped everywhere.
+    /// overlay-only `protect_range` call that follows already produces the
+    /// correct `UnmappedMemory` error for a sub-range that's unmapped
+    /// everywhere.
+    ///
+    /// `unmap` deliberately does *not* use this: dropping an overlay copy of a
+    /// base-backed page would revert it rather than unmap it, so `unmap`
+    /// refuses such a page outright. See [`CowMemory::unmap`].
     ///
     /// A base page that is mapped but unreadable is neither of those cases: it
     /// exists, so it must not be skipped, and it cannot be copied, so it is
     /// reported. [`CowMemory::copy_page`]'s `PermissionDenied` propagates and
-    /// `unmap`/`protect` fail with it. That is a real limitation — `protect`
-    /// cannot currently make an unreadable base page readable — but it is the
+    /// `protect` fails with it. That is a real limitation — `protect` cannot
+    /// currently make an unreadable base page readable — but it is the
     /// truthful failure: the alternative is fabricating the page's contents.
     ///
     /// Because this function is private and never reaches `cargo doc`, that
     /// limitation is stated for consumers on the surfaces they actually read:
     /// `CowMemory`'s [`protect`](CowMemory::protect) and
-    /// [`unmap`](CowMemory::unmap), and
     /// [`HookManager::on_prot_fault`](crate::hooks::HookManager::on_prot_fault),
-    /// which is what recommends the repair that hits it. Keep the three in
-    /// step.
+    /// which is what recommends the repair that hits it. Keep the two in step.
     fn ensure_overlay_covers_base(&mut self, addr: u64, end: u64) -> Result<()> {
         let mut page_addr = addr & !(PS - 1);
         while page_addr < end {
@@ -1074,29 +1091,67 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
         Ok(())
     }
 
-    /// Unmap `[addr, addr + size)`.
+    /// Unmap `[addr, addr + size)` — **overlay-only pages, or nothing**.
     ///
-    /// `CowMemory` only ever edits its overlay, so any page in the range that
-    /// is still base-only is first copied in. That copy is a read of the base.
+    /// A page that exists only in the overlay (one this `CowMemory` mapped
+    /// itself, over an address its base does not cover) is removed exactly as
+    /// [`OwnedMemory::unmap`] removes one, splitting a partially covered
+    /// region so the rest of it stays mapped. A range that is unmapped
+    /// everywhere reports [`EmulatorError::UnmappedMemory`], as it always did.
     ///
-    /// # Limitation: a base page that is mapped but not readable
+    /// # Why a base-backed page is refused
     ///
-    /// If the base holds a page here that it will not let be read, there is no
-    /// honest way to bring it into the overlay — fabricating its contents is
-    /// the only alternative — so this returns that page's
-    /// [`EmulatorError::PermissionDenied`] and unmaps nothing. **Such a page
-    /// cannot currently be unmapped through a `CowMemory`.** A caller that
-    /// needs to is stuck until the *base* is made readable, which `CowMemory`
-    /// has no way to ask for.
+    /// If the base holds *any* page in the range, this returns
+    /// [`EmulatorError::InvalidArgument`] and changes nothing.
     ///
-    /// This bites hardest inside an `on_prot_fault` hook: see
-    /// [`HookManager::on_prot_fault`](crate::hooks::HookManager::on_prot_fault).
-    /// It does not arise over an [`OwnedMemory`] base, whose pages are always
-    /// copyable, only over a base that reports a mapped-but-unreadable page.
+    /// `CowMemory` can only edit its overlay; it has no way to edit or mask its
+    /// base. So the most an "unmap" of a base-backed page could do is drop the
+    /// overlay copy — after which the page is *still mapped*, reads fall
+    /// straight through to the base's original bytes, and every copy-on-write
+    /// modification the page was carrying is gone. A subsequent
+    /// [`map`](MemoryTrait::map) of that address is then refused as overlapping
+    /// the base, so the caller cannot even put back what they thought they had
+    /// removed. That is a revert wearing the name of a removal, and it is
+    /// exactly the kind of confidently-wrong answer this type must not give:
+    /// silently doing something other than what the method promises is worse
+    /// than refusing.
+    ///
+    /// A caller who wants "throw away my modifications to this backing" already
+    /// has [`reset_to_base`](CowMemory::reset_to_base), which says so in its
+    /// name.
+    ///
+    /// # If real unmapping is ever needed
+    ///
+    /// Genuinely removing a base-backed page needs a *tombstone* set in
+    /// `CowMemory` — a record of pages that have been unmapped — consulted by
+    /// `is_mapped`, `permissions`, `read`, `write`, `copy_page` and `map`, so
+    /// that a read over the hole faults as unmapped instead of falling through
+    /// to the base, and a later `map` may fill it. That is a feature with
+    /// fault-routing consequences across the whole type, not a tweak to this
+    /// method; nothing in the tree needs it today, so it is deliberately not
+    /// bolted on here.
+    ///
+    /// # Deliberate divergence
+    ///
+    /// A real MMU can of course unmap any page. This is a limitation of the
+    /// copy-on-write backing, reported rather than papered over; see above for
+    /// what it would take to lift it.
+    ///
+    /// The base is checked over the whole range before anything is touched, so
+    /// a refusal leaves the overlay byte-for-byte as it was — no half-applied
+    /// unmap, and no pages copied in as a side effect.
     fn unmap(&mut self, addr: u64, size: usize) -> Result<()> {
         assert_valid_region(addr, size, PS, "unmap");
         let end = addr + size as u64;
-        self.ensure_overlay_covers_base(addr, end)?;
+
+        let mut page_addr = addr;
+        while page_addr < end {
+            if self.base.is_mapped(page_addr) {
+                return Err(EmulatorError::InvalidArgument(cow_unmap_refusal(page_addr)));
+            }
+            page_addr += PS;
+        }
+
         unmap_range(&mut self.overlay, addr, end)
     }
 
@@ -1484,29 +1539,79 @@ mod tests {
         assert!(cow.write_u8(0x1000, 99).is_err());
     }
 
+    /// A page the overlay owns outright — one `CowMemory` mapped itself, over
+    /// an address the base does not cover — unmaps exactly like any other.
     #[test]
-    fn test_cow_memory_unmap_overlay_pages() {
+    fn test_cow_memory_unmap_overlay_only_pages() {
+        let base = create_base_memory(); // maps 0x1000..0x4000, nothing above
+        let mut cow = CowMemory::new(base);
+
+        // Three pages that exist only in the overlay.
+        for page in [0x5000u64, 0x6000, 0x7000] {
+            cow.map(page, 0x1000, Permission::READ | Permission::WRITE)
+                .unwrap();
+            cow.write_u8(page, (page >> 12) as u8).unwrap();
+        }
+        assert_eq!(cow.overlay_regions().count(), 3);
+
+        // Unmap the middle one.
+        cow.unmap(0x6000, 0x1000).unwrap();
+
+        assert_eq!(cow.overlay_regions().count(), 2);
+        assert!(
+            !cow.is_mapped(0x6000),
+            "an overlay-only page really goes away"
+        );
+        assert!(cow.read_u8(0x6000).is_err());
+
+        // The neighbours are untouched.
+        assert_eq!(cow.read_u8(0x5000).unwrap(), 5);
+        assert_eq!(cow.read_u8(0x7000).unwrap(), 7);
+    }
+
+    /// A page the base holds cannot be unmapped, and says so instead of
+    /// quietly reverting it to the base's bytes.
+    #[test]
+    fn test_cow_memory_unmap_refuses_a_base_backed_page() {
         let base = create_base_memory();
         let mut cow = CowMemory::new(base);
 
-        // Create some overlay pages
-        cow.write_u8(0x1000, 1).unwrap();
-        cow.write_u8(0x2000, 2).unwrap();
-        cow.write_u8(0x3000, 3).unwrap();
+        cow.write_u8(0x2000, 99).unwrap();
 
-        assert_eq!(cow.overlay_regions().count(), 3);
+        let err = cow
+            .unmap(0x2000, 0x1000)
+            .expect_err("the base still holds this page");
+        assert!(
+            matches!(&err, EmulatorError::InvalidArgument(m)
+                     if m.contains("the base still holds this page")
+                        && m.contains("reset_to_base()")),
+            "unexpected error: {err:?}"
+        );
 
-        // Unmap middle page
-        cow.unmap(0x2000, 0x1000).unwrap();
+        // Nothing changed: the modification is still there.
+        assert_eq!(cow.read_u8(0x2000).unwrap(), 99);
+        assert_eq!(cow.overlay_regions().count(), 1);
 
-        assert_eq!(cow.overlay_regions().count(), 2);
+        // And the deliberate way to throw it away still works.
+        cow.reset_to_base();
+        assert_eq!(cow.read_u8(0x2000).unwrap(), 0);
+    }
 
-        // Verify other pages still work
-        assert_eq!(cow.read_u8(0x1000).unwrap(), 1);
-        assert_eq!(cow.read_u8(0x3000).unwrap(), 3);
+    /// A range refused for one of its pages is refused whole: the pages that
+    /// *could* have gone are still there.
+    #[test]
+    fn test_cow_memory_unmap_of_a_mixed_range_changes_nothing() {
+        let base = create_base_memory(); // 0x1000..0x4000
+        let mut cow = CowMemory::new(base);
+        cow.map(0x4000, 0x1000, Permission::READ | Permission::WRITE)
+            .unwrap();
 
-        // Verify unmapped page falls back to base (if it exists there)
-        assert_eq!(cow.read_u8(0x2000).unwrap(), 0); // Original base value
+        // 0x3000 is base-backed, 0x4000 is overlay-only.
+        assert!(cow.unmap(0x3000, 0x2000).is_err());
+
+        assert!(cow.is_mapped(0x3000));
+        assert!(cow.is_mapped(0x4000), "the overlay-only page must survive");
+        assert_eq!(cow.overlay_regions().count(), 1);
     }
 
     #[test]

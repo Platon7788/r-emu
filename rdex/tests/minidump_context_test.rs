@@ -1588,27 +1588,28 @@ fn a_dump_backed_memory_refuses_to_map_or_unmap() {
     assert_perms(&memory, CODE_BASE, Permission::READ | Permission::EXEC);
 }
 
-/// `protect` re-permissions the region it names, and only that one.
+/// `protect` re-permissions the region it names, and only that one — and it
+/// does so in the ordinary order of operations, where the page has already
+/// been looked at.
 ///
-/// # A live bug this test is written around
-///
-/// `MinidumpMemory::find_region` memoises its last hit in a `RefCell`, by
-/// *value*, and `protect` edits `self.regions` without invalidating it. So a
-/// `permissions()`/`read()` on a page **before** re-protecting it leaves a
-/// stale copy in that cache and the `protect` then reads back as a no-op. That
-/// is a source bug in `rdex/src/minidump_memory.rs`, not a property of the
-/// dump, and fixing it is out of scope here — so the "before" reading is taken
-/// from a *separate, fresh* view rather than from `memory`, which keeps this
-/// test about `protect` instead of about the cache. Restore the natural
-/// ordering once the cache is invalidated on write, and delete this note.
+/// The "before" reading is taken from `memory` itself, on purpose.
+/// `MinidumpMemory::find_region` memoises its last hit by *value*, so a
+/// `permissions()`/`read()` ahead of the `protect` leaves a clone carrying the
+/// old permissions in that cache; unless `protect` invalidates it, the
+/// re-protection reads back as a no-op. Reading through a throwaway view first
+/// would step around exactly the bug worth testing.
 #[test]
 fn protect_changes_one_regions_permissions_and_leaves_the_others_alone() {
     let (_file, dump) = standard_dump();
 
-    // What the dump says, read through a view that is then thrown away.
-    assert_perms(&MinidumpMemory::new(&dump), RODATA_BASE, Permission::READ);
-
     let mut memory = MinidumpMemory::new(&dump);
+
+    // Populate the `find_region` memo with the pre-`protect` permissions, both
+    // ways a caller reaches it: the permission query and an actual read.
+    assert_perms(&memory, RODATA_BASE, Permission::READ);
+    let mut buf = [0u8; 4];
+    MemoryTrait::read(&memory, RODATA_BASE, &mut buf).expect("the dump captured this page");
+
     MemoryTrait::protect(
         &mut memory,
         RODATA_BASE,
@@ -1674,11 +1675,7 @@ fn protect_starting_at_the_byte_above_a_region_does_not_reach_back_into_it() {
     let err = MemoryTrait::protect(&mut memory, CODE_BASE + 0x1000, 0x1000, Permission::ALL)
         .expect_err("the range begins where the region ends, so it covers nothing");
     assert!(matches!(err, EmulatorError::UnmappedMemory { .. }));
-    assert_perms(
-        &MinidumpMemory::new(&dump),
-        CODE_BASE,
-        Permission::READ | Permission::EXEC,
-    );
+    assert_perms(&memory, CODE_BASE, Permission::READ | Permission::EXEC);
 }
 
 #[test]

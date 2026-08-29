@@ -36,12 +36,14 @@
 //! - **The readability probe standing in for a presence check.** `copy_page`
 //!   deciding "is this page in the base?" with `base.read(page, &mut [0; 1])
 //!   .is_ok()` instead of `base.is_mapped(page)`. Counterexample: a base whose
-//!   first page is mapped `-w-`, and `unmap(0x10000, 0x1000)`. The probe fails,
-//!   the page is called absent, `ensure_overlay_covers_base` swallows the
+//!   first page is mapped `-w-`, and `protect(0x10000, 0x1000, ..)`. The probe
+//!   fails, the page is called absent, `ensure_overlay_covers_base` swallows the
 //!   `UnmappedMemory` it was never supposed to see, and the caller is told
 //!   `unmapped write @0x10000 size 0x1000` instead of the truthful
 //!   `denied read @0x10000 size 0x1000` — the wrong hook, and a repair that
-//!   would map over a live base region.
+//!   would map over a live base region. (`unmap` used to reach the same probe;
+//!   it no longer does — it refuses a base-backed page before copying anything
+//!   — so `protect` is now the operation that exposes this.)
 //! - **The overlay read bypass.** Dropping `CowMemory::read`'s `READ` check on
 //!   the overlay branch. Counterexample: `map(0x12000, 0x1000, -w-)`, then read
 //!   the page — 4096 bytes handed back from a page with no read permission.
@@ -336,16 +338,30 @@ impl Model {
         Ok(())
     }
 
-    /// Mirrors `CowMemory::unmap`.
+    /// Mirrors `CowMemory::unmap`: overlay-only pages, or nothing.
     ///
-    /// Note what this does *not* do: it removes the overlay's copy of the page
-    /// and leaves the base's alone, because `CowMemory` has no way to edit its
-    /// base. A base-backed page therefore survives being unmapped — reads fall
-    /// straight back through to the base — and any copy-on-write modification
-    /// it was carrying is discarded. `map` will then refuse to re-map it,
-    /// overlapping the base. See `an_unmap_of_a_base_backed_page_reverts_it`.
+    /// A base-backed page is refused rather than unmapped, because `CowMemory`
+    /// has no way to edit its base and dropping the overlay copy would revert
+    /// the page instead of removing it. The check runs over the whole range
+    /// before anything is touched, and notably *without* `cover_base` — a
+    /// refused `unmap` must not leave pages copied into the overlay as a side
+    /// effect. See
+    /// `an_unmap_of_a_base_backed_page_is_refused_instead_of_silently_reverting_it`.
+    ///
+    /// The message is `CowMemory`'s `cow_unmap_refusal`, repeated here
+    /// verbatim: the comparison is by string equality, so a change on either
+    /// side that is not mirrored on the other fails this test rather than
+    /// drifting.
     fn unmap(&mut self, first: usize, count: usize) -> Outcome {
-        self.cover_base(first, count)?;
+        if let Some(p) = (first..first + count).find(|&p| self.base[p].is_some()) {
+            let page_addr = page_addr(p);
+            return Err(EmulatorError::InvalidArgument(format!(
+                "Cannot unmap {page_addr:#x} from a CowMemory: the base still holds this page, \
+                 and only the overlay can be edited. Dropping the overlay copy would leave the \
+                 page mapped with the base's original bytes and silently discard the \
+                 copy-on-write modifications. Use reset_to_base() to discard modifications."
+            )));
+        }
         if !(first..first + count).any(|p| self.overlay[p].is_some()) {
             return Err(EmulatorError::UnmappedMemory {
                 address: page_addr(first),
@@ -885,17 +901,20 @@ proptest! {
     }
 }
 
-/// A `CowMemory` cannot unmap what its base holds, and unmapping discards the
-/// copy-on-write modifications instead.
+/// A `CowMemory` cannot unmap what its base holds, so it refuses — it does not
+/// quietly revert the page to the base's bytes.
 ///
-/// This is not a bug being pinned as correct — it is a sharp edge the property
-/// tests above kept walking into, written down so the next reader meets it here
-/// rather than in a shrunk counterexample. `unmap` edits the overlay, and
-/// `CowMemory` has no way to edit its base, so the page is still there
-/// afterwards, reading as the base's original bytes. `map` will not put it
-/// back, either: it refuses to shadow a base region.
+/// This pins the sharp edge the property tests above kept walking into, written
+/// down so the next reader meets it here rather than in a shrunk
+/// counterexample. `unmap` can only edit the overlay, and dropping the overlay
+/// copy of a base-backed page would leave the page *still mapped*, reading as
+/// the base's original bytes, with every copy-on-write modification silently
+/// gone — and `map` would then refuse to put it back, overlapping the base. A
+/// removal that is really a discard is the confidently-wrong answer this whole
+/// type is being cleaned of, so the discard has to be asked for by name:
+/// `reset_to_base()`.
 #[test]
-fn an_unmap_of_a_base_backed_page_reverts_it() {
+fn an_unmap_of_a_base_backed_page_is_refused_instead_of_silently_reverting_it() {
     let mut base = OwnedMemory::<PS>::new();
     base.map(ORIGIN, PS as usize, Permission::READ | Permission::WRITE)
         .unwrap();
@@ -908,22 +927,52 @@ fn an_unmap_of_a_base_backed_page_reverts_it() {
     mem.read(ORIGIN, &mut buf).unwrap();
     assert_eq!(buf, [0x11; 4], "the copy-on-write modification is visible");
 
-    mem.unmap(ORIGIN, PS as usize).unwrap();
-
-    // Still mapped, and back to the base's bytes.
-    assert!(mem.is_mapped(ORIGIN), "the base still holds the page");
-    mem.read(ORIGIN, &mut buf).unwrap();
-    assert_eq!(
-        buf, [0xaa; 4],
-        "the modification was discarded, not unmapped"
-    );
-
-    // And it cannot be replaced, because the base region is still underneath.
     let err = mem
-        .map(ORIGIN, PS as usize, Permission::ALL)
-        .expect_err("mapping over a live base region must be refused");
+        .unmap(ORIGIN, PS as usize)
+        .expect_err("a base-backed page cannot be unmapped, and must say so");
     assert!(
-        matches!(&err, EmulatorError::InvalidArgument(m) if m.contains("overlap with base")),
-        "unexpected error: {err:?}"
+        matches!(&err, EmulatorError::InvalidArgument(m)
+                 if m.contains("the base still holds this page")
+                    && m.contains("reset_to_base()")),
+        "the refusal must name the limitation and the alternative: {err:?}"
     );
+
+    // The refusal changed nothing at all — in particular the modification is
+    // still there, which is the whole point of refusing.
+    assert!(mem.is_mapped(ORIGIN));
+    mem.read(ORIGIN, &mut buf).unwrap();
+    assert_eq!(buf, [0x11; 4], "a refusal must not discard anything");
+
+    // Discarding it is available, but only by asking for that.
+    mem.reset_to_base();
+    mem.read(ORIGIN, &mut buf).unwrap();
+    assert_eq!(buf, [0xaa; 4], "reset_to_base() is the deliberate discard");
+}
+
+/// The other half of the ruling: a page that exists *only* in the overlay is
+/// unmapped for real, hole and all.
+#[test]
+fn an_unmap_of_an_overlay_only_page_still_removes_it() {
+    let mut base = OwnedMemory::<PS>::new();
+    base.map(ORIGIN, PS as usize, Permission::READ | Permission::WRITE)
+        .unwrap();
+
+    let mut mem = Cow::new(base);
+    let elsewhere = ORIGIN + 4 * PS;
+    mem.map(elsewhere, PS as usize, Permission::ALL).unwrap();
+    mem.write(elsewhere, &[0x11; 4]).unwrap();
+
+    mem.unmap(elsewhere, PS as usize)
+        .expect("nothing in the base covers this page");
+
+    assert!(!mem.is_mapped(elsewhere), "the page is really gone");
+    let mut buf = [0u8; 4];
+    assert!(matches!(
+        mem.read(elsewhere, &mut buf),
+        Err(EmulatorError::UnmappedMemory { .. })
+    ));
+
+    // And with no base underneath it, the address can be mapped again.
+    mem.map(elsewhere, PS as usize, Permission::ALL)
+        .expect("the hole is a real hole");
 }

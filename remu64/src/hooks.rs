@@ -401,7 +401,10 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     ///   readable, that copy cannot be made, and
     ///   [`protect`](crate::memory::CowMemory) returns
     ///   [`PermissionDenied`](crate::EmulatorError::PermissionDenied) having
-    ///   changed nothing. The same goes for `unmap`.
+    ///   changed nothing. `unmap` is further out of reach still: it refuses
+    ///   *any* base-backed page, readable or not, with
+    ///   [`InvalidArgument`](crate::EmulatorError::InvalidArgument) — see
+    ///   [`CowMemory::unmap`](crate::memory::CowMemory::unmap) for why.
     ///
     /// So a hook written for the documented pattern can get an error back from
     /// the repair itself. **Do not propagate it with `?`** — that aborts the
