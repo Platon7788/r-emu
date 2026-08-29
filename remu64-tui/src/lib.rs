@@ -1,3 +1,7 @@
+//! Terminal UI over remu64. Rendering and input only — the emulation it
+//! displays happens in `remu64` and `rdex` — so nothing here needs `unsafe`.
+#![forbid(unsafe_code)]
+
 use anyhow::Result;
 use rdex::symbolizer::Symbolizer;
 use remu64::{CowMemory, memory::MemoryTrait};

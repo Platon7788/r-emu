@@ -160,7 +160,20 @@ See more in [`remu64/examples`](remu64/examples) and [`rdex/examples`](rdex/exam
 cargo build --workspace
 cargo test  --workspace          # unit + integration + the differential oracle
 cargo clippy --workspace --all-targets
+cargo xtask gate                 # everything above, in order, as the gate
 ```
+
+**Enable the pre-push hook once per clone:**
+
+```bash
+git config core.hooksPath .githooks
+```
+
+The hook runs `cargo xtask gate` — `fmt --check`, then `clippy -D warnings`, then the suite
+with `REMU64_REQUIRE_AVX=1` — stopping at the first failure and naming it. It refuses to start
+on a host that cannot execute the differential oracle, because a green run that quietly skipped
+the oracle is exactly what this project must not believe. `git push --no-verify` bypasses it on
+purpose; skipping it *by accident* is what it exists to prevent.
 
 - **Toolchain is pinned to Rust 1.98.0** (`rust-toolchain.toml`); the workspace MSRV is `1.98`.
 - **Tests must run on an x86-64 host with AVX** — the differential oracle JITs the

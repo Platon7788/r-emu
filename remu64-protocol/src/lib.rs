@@ -1,3 +1,7 @@
+//! A pure-serialization crate: byte buffers in, enum out. There is no reason
+//! for `unsafe` to appear here, so it cannot.
+#![forbid(unsafe_code)]
+
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::io::{Cursor, Read, Result as IoResult, Write};
 

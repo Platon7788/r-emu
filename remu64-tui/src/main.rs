@@ -1,3 +1,7 @@
+//! Binary entry point for the TUI. A separate crate root from `lib.rs`, so it
+//! needs its own copy of the crate-level lint.
+#![forbid(unsafe_code)]
+
 use anyhow::Result;
 use clap::Parser;
 use remu64_tui::{Config, MinidumpSetupProvider, TuiConfig};

@@ -1,0 +1,7 @@
+# `cargo xtask <task>` — the workspace's maintenance entry point.
+#
+# Kept as an alias rather than a script so the same words work in PowerShell, in
+# Git Bash, and inside the `pre-push` hook, which Git runs under its own shell.
+# See xtask/src/main.rs.
+[alias]
+xtask = "run --package xtask --quiet --"

@@ -1,0 +1,436 @@
+//! Workspace maintenance tasks, run as `cargo xtask <task>`.
+//!
+//! # Why this exists
+//!
+//! Every green result this project has ever reported rested on someone
+//! remembering to type three commands in the right order. `cargo xtask gate`
+//! is that memory, written down and executable: it runs the formatter check,
+//! then clippy as a hard error, then the whole test suite with the differential
+//! oracle's skip turned into a failure — and it stops at the first step that
+//! fails, naming it, with a non-zero exit code.
+//!
+//! # Why a Rust binary and not a shell script
+//!
+//! This repo is developed on Windows from both PowerShell and Git Bash, and the
+//! gate is invoked from a `pre-push` hook, which Git runs under its own bundled
+//! `sh`. A script would have to be written for whichever of those three it
+//! expected. A binary is the same program in all of them, and — the part that
+//! actually mattered here — the decisions it makes can be unit-tested, which is
+//! why the step list and the host pre-flight below are pure data and pure
+//! functions with tests underneath them rather than a sequence of statements.
+//!
+//! # Why the pre-flight refuses to run on the wrong host
+//!
+//! `remu64/tests/differential/` is this project's defining asset, and it is
+//! `#![cfg(all(windows, target_arch = "x86_64"))]` with a further `host_has_avx()`
+//! check inside. On a host that fails any of those three, it does not report a
+//! problem — it reports `ok`, having compared nothing. That is the exact failure
+//! `REMU64_REQUIRE_AVX=1` was introduced to prevent, and a gate that can pass
+//! without the oracle having run is not a gate. So the pre-flight makes the
+//! host's capability an explicit, loud precondition instead of a silent
+//! subtraction from coverage.
+
+#![forbid(unsafe_code)]
+
+use std::process::{Command, ExitCode};
+use std::time::Instant;
+
+/// One command in the gate, in the order it runs.
+struct Step {
+    /// Short name used in the banners and in the failure line.
+    name: &'static str,
+    /// What this step proves, printed when it fails so the message says why it
+    /// mattered and not only that it happened.
+    proves: &'static str,
+    /// Arguments passed to `cargo`.
+    args: &'static [&'static str],
+    /// Environment overlaid on the child, on top of the inherited environment.
+    env: &'static [(&'static str, &'static str)],
+}
+
+/// The gate, in order. First failure wins.
+///
+/// This list is the requirement, so it is asserted on in the tests below:
+/// `fmt` must be `--check` (a gate reports, it does not quietly rewrite the
+/// tree under a push), clippy must be `-D warnings` across every target, and
+/// the test step must carry `REMU64_REQUIRE_AVX=1`.
+const GATE: &[Step] = &[
+    Step {
+        name: "fmt",
+        proves: "the tree is formatted",
+        args: &["fmt", "--all", "--check"],
+        env: &[],
+    },
+    Step {
+        name: "clippy",
+        proves: "no lint fires in any target, tests and examples included",
+        args: &[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+        env: &[],
+    },
+    Step {
+        name: "test",
+        proves: "the suite passes and the differential oracle actually ran",
+        args: &["test", "--workspace"],
+        env: &[("REMU64_REQUIRE_AVX", "1")],
+    },
+];
+
+/// What the host can offer the differential oracle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HostFacts {
+    /// The oracle allocates and marks its stub executable through the Win32
+    /// API; the whole module is `cfg(windows)`.
+    windows: bool,
+    /// It assembles x86-64 and jumps into it.
+    x86_64: bool,
+    /// The 256-bit cases need it, and `REMU64_REQUIRE_AVX=1` turns its absence
+    /// from a skip into a panic.
+    avx: bool,
+}
+
+impl HostFacts {
+    fn detect() -> Self {
+        HostFacts {
+            windows: cfg!(windows),
+            x86_64: cfg!(target_arch = "x86_64"),
+            avx: host_has_avx(),
+        }
+    }
+}
+
+/// AVX as the running machine reports it.
+///
+/// Mirrors `host_has_avx()` in `remu64/tests/differential/avx.rs` — deliberately
+/// the same detection, so the pre-flight's answer and the oracle's answer cannot
+/// disagree. Off x86-64 the question does not arise and the honest answer is
+/// `false`; `HostFacts::x86_64` is what names that case in the message.
+fn host_has_avx() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Whether this host can run the gate meaningfully.
+///
+/// Takes its facts as an argument rather than detecting them, so every branch
+/// can be tested from the one machine that happens to satisfy all of them.
+///
+/// The error text names each missing capability *and* what its absence would
+/// silently subtract, because the person reading it is being told "no" by a
+/// tool that could just as easily have said "ok" and skipped 122 comparisons.
+fn preflight(facts: HostFacts) -> Result<(), String> {
+    let mut missing = Vec::new();
+    if !facts.windows {
+        missing.push(
+            "  - not Windows: remu64/tests/differential is \
+             #![cfg(all(windows, target_arch = \"x86_64\"))], so the entire oracle \
+             compiles to nothing here and its binary passes having compared nothing",
+        );
+    }
+    if !facts.x86_64 {
+        missing.push(
+            "  - not x86-64: the oracle assembles the instruction under test and \
+             executes it on this CPU; there is nothing to compare against on \
+             another architecture",
+        );
+    }
+    if !facts.avx {
+        missing.push(
+            "  - no AVX: the 256-bit cases would skip, and REMU64_REQUIRE_AVX=1 \
+             turns that skip into a panic rather than a quiet `ok`",
+        );
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "this host cannot run the gate honestly:\n{}\n\n\
+         The gate is not a formality that can be satisfied by a green run on a \
+         machine that skipped the interesting half. Run it on an x86-64 Windows \
+         host with AVX. To push without it, `git push --no-verify` — that is a \
+         deliberate, visible bypass, which is the point.",
+        missing.join("\n")
+    ))
+}
+
+/// The step as a line a human can paste into a shell to reproduce it.
+///
+/// Env goes in front in `VAR=value cmd` form: that is what the project's own
+/// documentation uses for `REMU64_REQUIRE_AVX`, and it keeps the failure
+/// message copy-pasteable in the Git Bash the hook runs under.
+fn describe(step: &Step) -> String {
+    let mut line = String::new();
+    for (key, value) in step.env {
+        line.push_str(key);
+        line.push('=');
+        line.push_str(value);
+        line.push(' ');
+    }
+    line.push_str("cargo ");
+    line.push_str(&step.args.join(" "));
+    line
+}
+
+/// Squeeze a child's exit status into the byte this process can return.
+///
+/// A Windows child can exit with a value that does not fit in a byte at all
+/// (`0xC0000409` for a stack-check failure, say), and a signal-derived code is
+/// negative. Anything that does not fit — and anything that would truncate to
+/// `0` and be read as success — becomes `1`. The gate's contract is "non-zero
+/// on failure", and that must survive the narrowing.
+fn exit_code_byte(code: i32) -> u8 {
+    match u8::try_from(code) {
+        Ok(0) => 1,
+        Ok(byte) => byte,
+        Err(_) => 1,
+    }
+}
+
+fn usage() {
+    eprintln!(
+        "usage: cargo xtask <task>\n\
+         \n\
+         tasks:\n\
+         \x20 gate    fmt --check, clippy -D warnings, then the suite with \
+         REMU64_REQUIRE_AVX=1;\n\
+         \x20         stops at the first failure and exits non-zero\n\
+         \n\
+         The pre-push hook in .githooks/ runs `cargo xtask gate`. Enable it with:\n\
+         \x20 git config core.hooksPath .githooks"
+    );
+}
+
+fn fail(step: &str, detail: &str, code: u8) -> ExitCode {
+    eprintln!("\n=============================================================");
+    eprintln!("GATE FAILED at step `{step}`");
+    eprintln!("{detail}");
+    eprintln!("=============================================================");
+    ExitCode::from(code)
+}
+
+fn run_gate() -> ExitCode {
+    let started = Instant::now();
+    let total = GATE.len() + 1;
+
+    eprintln!("== [1/{total}] preflight ==");
+    if let Err(why) = preflight(HostFacts::detect()) {
+        return fail("preflight", &why, 1);
+    }
+    eprintln!("host: x86-64 Windows with AVX — the differential oracle will really run");
+
+    // `CARGO` is set by cargo itself when it launches this binary through the
+    // alias, and points at the exact toolchain's cargo. Using it keeps the
+    // inner commands on the same toolchain as the outer one even if `cargo` on
+    // PATH resolves elsewhere.
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+
+    for (index, step) in GATE.iter().enumerate() {
+        let line = describe(step);
+        eprintln!("\n== [{}/{total}] {} ==", index + 2, step.name);
+        eprintln!("$ {line}");
+        let step_started = Instant::now();
+
+        let mut command = Command::new(&cargo);
+        command.args(step.args);
+        for (key, value) in step.env {
+            command.env(key, value);
+        }
+
+        let status = match command.status() {
+            Ok(status) => status,
+            Err(err) => {
+                return fail(step.name, &format!("could not launch `{cargo}`: {err}"), 1);
+            }
+        };
+
+        if !status.success() {
+            let code = status.code().unwrap_or(1);
+            return fail(
+                step.name,
+                &format!(
+                    "`{line}` exited with {code}.\nThis step proves: {}.\nRe-run it \
+                     on its own to see the failure in isolation.",
+                    step.proves
+                ),
+                exit_code_byte(code),
+            );
+        }
+
+        eprintln!(
+            "-- {} ok in {:.1}s --",
+            step.name,
+            step_started.elapsed().as_secs_f64()
+        );
+    }
+
+    eprintln!(
+        "\ngate: all {total} steps passed in {:.1}s",
+        started.elapsed().as_secs_f64()
+    );
+    ExitCode::SUCCESS
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("gate") if args.len() == 1 => run_gate(),
+        Some("gate") => {
+            eprintln!("xtask: `gate` takes no arguments, got {:?}", &args[1..]);
+            ExitCode::from(2)
+        }
+        Some("help" | "-h" | "--help") => {
+            usage();
+            ExitCode::SUCCESS
+        }
+        Some(other) => {
+            eprintln!("xtask: unknown task `{other}`");
+            usage();
+            ExitCode::from(2)
+        }
+        None => {
+            eprintln!("xtask: no task given");
+            usage();
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CAPABLE: HostFacts = HostFacts {
+        windows: true,
+        x86_64: true,
+        avx: true,
+    };
+
+    #[test]
+    fn a_capable_host_passes_preflight() {
+        assert!(preflight(CAPABLE).is_ok());
+    }
+
+    /// The case the whole pre-flight exists for: an x86-64 Windows box that
+    /// simply has no AVX. Everything compiles, everything runs, and the 256-bit
+    /// comparisons quietly do not happen.
+    #[test]
+    fn a_host_without_avx_is_refused_and_told_why() {
+        let err = preflight(HostFacts {
+            avx: false,
+            ..CAPABLE
+        })
+        .expect_err("no AVX must not pass the gate's pre-flight");
+        assert!(err.contains("no AVX"), "{err}");
+        assert!(err.contains("REMU64_REQUIRE_AVX=1"), "{err}");
+        assert!(
+            err.contains("--no-verify"),
+            "the refusal must name the deliberate bypass: {err}"
+        );
+    }
+
+    #[test]
+    fn a_non_windows_host_is_refused_and_told_what_vanishes() {
+        let err = preflight(HostFacts {
+            windows: false,
+            ..CAPABLE
+        })
+        .expect_err("the oracle does not exist off Windows");
+        assert!(err.contains("not Windows"), "{err}");
+        assert!(err.contains("differential"), "{err}");
+    }
+
+    #[test]
+    fn a_non_x86_host_is_refused() {
+        let err = preflight(HostFacts {
+            x86_64: false,
+            ..CAPABLE
+        })
+        .expect_err("there is no host oracle on another architecture");
+        assert!(err.contains("not x86-64"), "{err}");
+    }
+
+    /// Every missing capability is reported at once. Being told "no AVX", then
+    /// after a fix "also not x86-64", is the worst version of this message.
+    #[test]
+    fn every_missing_capability_is_named_in_one_message() {
+        let err = preflight(HostFacts {
+            windows: false,
+            x86_64: false,
+            avx: false,
+        })
+        .expect_err("nothing about this host can run the oracle");
+        assert!(err.contains("not Windows"), "{err}");
+        assert!(err.contains("not x86-64"), "{err}");
+        assert!(err.contains("no AVX"), "{err}");
+    }
+
+    /// The gate's shape is the requirement, not an implementation detail, so it
+    /// is pinned here rather than left to whoever next edits the list.
+    #[test]
+    fn the_gate_runs_the_three_documented_steps_in_order() {
+        let names: Vec<&str> = GATE.iter().map(|step| step.name).collect();
+        assert_eq!(names, vec!["fmt", "clippy", "test"]);
+    }
+
+    /// A gate that reformats the tree during a push would turn a failure into a
+    /// silent mutation of what is about to be pushed.
+    #[test]
+    fn fmt_checks_rather_than_rewrites() {
+        let fmt = &GATE[0];
+        assert!(fmt.args.contains(&"--check"), "{:?}", fmt.args);
+        assert!(fmt.args.contains(&"--all"), "{:?}", fmt.args);
+    }
+
+    #[test]
+    fn clippy_is_a_hard_error_across_every_target() {
+        let clippy = &GATE[1];
+        assert!(clippy.args.contains(&"--all-targets"), "{:?}", clippy.args);
+        assert!(clippy.args.contains(&"--workspace"), "{:?}", clippy.args);
+        let line = describe(clippy);
+        assert!(line.ends_with("-- -D warnings"), "{line}");
+    }
+
+    /// Requirement: a skipped oracle must fail the gate. This is the flag that
+    /// makes the skip loud, and it belongs to the test step specifically.
+    #[test]
+    fn the_test_step_forbids_a_silent_oracle_skip() {
+        let test = &GATE[2];
+        assert_eq!(test.env, &[("REMU64_REQUIRE_AVX", "1")]);
+        assert!(test.args.contains(&"--workspace"), "{:?}", test.args);
+    }
+
+    #[test]
+    fn describe_renders_a_pasteable_command_line() {
+        assert_eq!(
+            describe(&GATE[2]),
+            "REMU64_REQUIRE_AVX=1 cargo test --workspace"
+        );
+        assert_eq!(describe(&GATE[0]), "cargo fmt --all --check");
+    }
+
+    #[test]
+    fn a_failing_child_never_narrows_to_success() {
+        assert_eq!(exit_code_byte(1), 1);
+        assert_eq!(exit_code_byte(101), 101);
+        // 0x100 truncates to 0 in a naive `as u8`, which would report success.
+        assert_eq!(exit_code_byte(256), 1);
+        // Windows likes wide status codes; they must not become 9 either.
+        assert_eq!(exit_code_byte(0xC000_0409u32 as i32), 1);
+        assert_eq!(exit_code_byte(-1), 1);
+        // A child that says 0 is never routed here, but if it were, the gate's
+        // contract still holds.
+        assert_eq!(exit_code_byte(0), 1);
+    }
+}

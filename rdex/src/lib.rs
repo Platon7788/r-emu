@@ -1,3 +1,15 @@
+//! `deny` rather than `forbid`, because unlike `remu64` this crate has exactly
+//! one `unsafe` block and cannot honestly claim otherwise: the mmap keepalive
+//! in `minidump_memory.rs`, which extends an `Arc`'s target to `'static` and
+//! carries a page of argument for why that is sound. It is marked with an
+//! explicit `#[allow(unsafe_code)]` at the site.
+//!
+//! The difference matters: `deny` means the next `unsafe` block here is a
+//! compile error until someone writes an `allow` for it, and an `allow` is a
+//! line a reviewer sees in the diff. A crate that already contains `unsafe`
+//! cannot use `forbid`, but it can still make each instance argue for itself.
+#![deny(unsafe_code)]
+
 pub mod execution_controller;
 pub mod executor;
 pub mod fastcall;

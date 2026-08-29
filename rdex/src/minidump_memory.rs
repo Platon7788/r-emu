@@ -287,6 +287,13 @@ impl<'a> MinidumpMemory<'a> {
         //
         // Anything added to this type that returns `'a` in its output must
         // either shorten to `&self` or be `pub(crate)`.
+
+        // The crate is `#![deny(unsafe_code)]`; this is the one exception, and
+        // the argument for it is everything above. The `allow` is here rather
+        // than at the crate root so that the next `unsafe` block in `rdex` is a
+        // compile error until someone writes its own line like this one — and
+        // writes it where a reviewer reads the reasoning next to it.
+        #[allow(unsafe_code)]
         let dump_ref: &'static MmapMinidump = unsafe { &*Arc::as_ptr(&dump) };
         let mut memory = MinidumpMemory::new(dump_ref);
         memory._dump = Some(dump);

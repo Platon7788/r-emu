@@ -1,0 +1,39 @@
+#!/bin/sh
+#
+# remu64's pre-push gate: fmt --check, clippy -D warnings, then the whole test
+# suite with REMU64_REQUIRE_AVX=1 so a skipped differential oracle fails instead
+# of reporting a green run that compared nothing.
+#
+# ENABLE IT (once per clone — hooks are not cloned, only their contents are):
+#
+#     git config core.hooksPath .githooks
+#
+# This directory is version-controlled, so the hook itself travels with the
+# repo and is reviewed like any other file; only the one line above is local.
+#
+# BYPASS IT, deliberately and visibly:
+#
+#     git push --no-verify
+#
+# That is a supported thing to do — pushing a work-in-progress branch to back it
+# up, say. What is not supported is the gate passing without having run: hence
+# the pre-flight in `cargo xtask gate`, which refuses a host that cannot execute
+# the oracle rather than skipping it.
+
+set -eu
+
+# Git runs hooks from the top level of the working tree already, but a worktree
+# or a `--git-dir` invocation can put us somewhere else, and every command below
+# is relative to the workspace root.
+root=$(git rev-parse --show-toplevel) || exit 1
+cd "$root" || exit 1
+
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "pre-push: cargo is not on PATH, so the gate cannot run." >&2
+    echo "pre-push: install the pinned toolchain, or push with --no-verify if" >&2
+    echo "pre-push: you mean to skip the gate on purpose." >&2
+    exit 1
+fi
+
+echo "pre-push: running the full gate (cargo xtask gate); --no-verify skips it."
+exec cargo xtask gate

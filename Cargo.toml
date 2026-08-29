@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["remu64", "rdex", "remu64-tui", "remu64-protocol"]
+# `xtask` is a member so that `cargo clippy --workspace --all-targets` and
+# `cargo test --workspace` cover the gate itself — the tool that guards the
+# other four crates should not be the one thing nothing checks. It is a
+# `publish = false` binary with no dependencies, so it adds one small test
+# binary to the run and nothing else; `cargo build --workspace` picks it up too.
+members = ["remu64", "rdex", "remu64-tui", "remu64-protocol", "xtask"]
 
 [profile.release]
 debug = true
