@@ -177,9 +177,10 @@ environment). The exit criterion — a modern MSVC SSE/AVX function running with
 
 *Goal: run a real function out of a minidump end-to-end. Unlocks the flagship use case.*
 
-**COMPLETE (2026-08-29)** as five planned items plus four the reviews turned up. 26 commits,
-+14.4k lines, 106 test binaries / 1119 tests green with the differential oracle actually
-running. See `docs/plans/stage2-real-code.md` for the task-by-task argument.
+**COMPLETE (2026-08-29)** as five planned items plus four the reviews turned up. Roughly
++14.5k lines, 106 test binaries / 1119 tests green with the differential oracle actually
+running. (No commit count here on purpose: any line stating one is wrong the moment the
+commit stating it lands. `git log f9e01b1..` is the answer that stays true.) See `docs/plans/stage2-real-code.md` for the task-by-task argument.
 
 - `[x]` **`emu_stop()`** + let interrupt/syscall/invalid/port/mem hooks steer control flow.
   Any hook can halt; `on_invalid` was dead code and now handles both undecodable bytes and
