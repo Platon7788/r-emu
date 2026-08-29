@@ -14,6 +14,10 @@
 //!   through [`synthesized_pages`](ZeroPageFiller::synthesized_pages). This is
 //!   a documented lie about the process image, and an analysis whose result
 //!   rests on invented zeroes has to be able to find that out.
+//! - **Never over real bytes.** A synthesized page must not shadow bytes the
+//!   dump actually captured. That check cannot be left to the memory backing —
+//!   see [`captured_ranges`](ZeroPageFiller::captured_ranges) — so a caller
+//!   working over a dump has to hand the filler the captured ranges.
 //!
 //! [`EmulatorError::UnmappedMemory`]: remu64::EmulatorError::UnmappedMemory
 
@@ -56,6 +60,33 @@ use remu64::{AccessKind, Engine, HookManager, Permission, Result};
 pub struct ZeroPageFiller {
     enabled: bool,
     synthesized: Vec<(u64, usize)>,
+    /// Pages refused because they overlap a captured range — see
+    /// [`declined_pages`](ZeroPageFiller::declined_pages).
+    declined: Vec<u64>,
+    /// Byte ranges `[start, end)` the dump really captured, sorted and
+    /// coalesced. A page overlapping any of these is never synthesized.
+    captured: Vec<(u64, u64)>,
+}
+
+/// Sort `ranges` by start and merge everything that touches or overlaps, so an
+/// intersection query is one binary search.
+///
+/// Empty ranges are dropped: they cannot be intersected and would break the
+/// `end <= start` invariant the search relies on.
+fn coalesce(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.retain(|&(start, end)| start < end);
+    ranges.sort_unstable();
+
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            // Sorted by start, so `start >= last.0`; overlapping or adjacent
+            // when it has not yet passed the running end.
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
 }
 
 impl Default for ZeroPageFiller {
@@ -71,6 +102,8 @@ impl ZeroPageFiller {
         Self {
             enabled: false,
             synthesized: Vec::new(),
+            declined: Vec::new(),
+            captured: Vec::new(),
         }
     }
 
@@ -91,6 +124,63 @@ impl ZeroPageFiller {
         self.enabled
     }
 
+    /// Tell the filler which byte ranges `[start, end)` the dump really
+    /// captured, so it never invents a page on top of them. Returns `self` so
+    /// it can be chained onto [`new`](Self::new).
+    ///
+    /// Pass [`MinidumpMemory::memory_ranges`](crate::MinidumpMemory::memory_ranges)
+    /// straight in.
+    ///
+    /// # Why this cannot be left to the memory backing
+    ///
+    /// [`CowMemory::map`](remu64::CowMemory) does check for an overlap with its
+    /// read-only base, but it does so by reading **one byte at each page base**
+    /// and never samples inside the page. Two real cases slip through it:
+    ///
+    /// 1. A dump short of `MiniDumpWithFullMemory` — say
+    ///    `MiniDumpWithIndirectlyReferencedMemory`, which captures arbitrary
+    ///    windows around register values — holds ranges that are not
+    ///    page-aligned. A region at `0x2_0800` of length `0x200` is invisible to
+    ///    a probe at `0x2_0000`, so the fill would map the page, the overlay
+    ///    would win every subsequent read, and the dump's real bytes would come
+    ///    back as zeroes for the rest of the run.
+    /// 2. The probe treats *any* error as "nothing there", including a
+    ///    `PermissionDenied`. A captured region that is `PAGE_NOACCESS`,
+    ///    execute-only, or a guard page therefore fails to register as an
+    ///    overlap even when it is perfectly page-aligned.
+    ///
+    /// Both shadow real data silently, which is the one thing this type exists
+    /// not to do. A filler with **no** captured ranges falls back on the
+    /// backing's own probe and inherits both holes; over a dump, supply them.
+    pub fn captured_ranges_from(mut self, ranges: impl IntoIterator<Item = (u64, u64)>) -> Self {
+        self.set_captured_ranges(ranges);
+        self
+    }
+
+    /// Set the captured ranges in place, replacing any already held. See
+    /// [`captured_ranges_from`](Self::captured_ranges_from).
+    pub fn set_captured_ranges(&mut self, ranges: impl IntoIterator<Item = (u64, u64)>) {
+        self.captured = coalesce(ranges.into_iter().collect());
+    }
+
+    /// The captured ranges this filler will refuse to invent over, sorted and
+    /// coalesced.
+    ///
+    /// Empty means *nothing was supplied*, not *the dump captured nothing* —
+    /// and an empty list is exactly the configuration that can shadow real
+    /// bytes. See [`captured_ranges_from`](Self::captured_ranges_from).
+    pub fn captured_ranges(&self) -> &[(u64, u64)] {
+        &self.captured
+    }
+
+    /// Whether `[start, end)` touches any range the dump captured.
+    fn intersects_captured(&self, start: u64, end: u64) -> bool {
+        // `captured` is coalesced, so the first range that has not already
+        // ended at or before `start` is the only candidate.
+        let idx = self.captured.partition_point(|&(_, e)| e <= start);
+        self.captured.get(idx).is_some_and(|&(s, _)| s < end)
+    }
+
     /// Every page this filler invented, as `(page_base, size)`, in the order
     /// they were synthesized.
     ///
@@ -101,61 +191,110 @@ impl ZeroPageFiller {
         &self.synthesized
     }
 
-    /// Forget the record of synthesized pages. Call this alongside a
-    /// `CowMemory` reset, which discards the pages themselves.
-    pub fn clear(&mut self) {
-        self.synthesized.clear();
+    /// Page bases the filler **refused** to invent because the page overlaps a
+    /// captured range, in the order they were refused.
+    ///
+    /// A refusal is a fault the fill deliberately did not service: the run will
+    /// have died on it unless the dump's own bytes covered the access. It is
+    /// recorded because the alternative — mapping zeroes over captured data —
+    /// is silent corruption, and because a caller seeing an
+    /// `UnmappedMemory` at an address listed here knows the fill was not the
+    /// missing piece.
+    pub fn declined_pages(&self) -> &[u64] {
+        &self.declined
     }
 
-    /// Map a zeroed page covering `address` into `engine`'s memory, and record
-    /// it.
+    /// Forget the record of synthesized and declined pages. Call this alongside
+    /// a `CowMemory` reset, which discards the pages themselves.
     ///
-    /// Returns `Ok(true)` if a page was mapped (the caller's `on_mem_fault`
-    /// should return this so the engine retries the access), `Ok(false)` if the
-    /// policy is off or the page could not be mapped.
+    /// The captured ranges are configuration, not a record, and survive.
+    pub fn clear(&mut self) {
+        self.synthesized.clear();
+        self.declined.clear();
+    }
+
+    /// Map zeroed pages covering the whole of `[address, address + size)` into
+    /// `engine`'s memory, and record every page invented.
     ///
-    /// `address` comes from a guest access, so it is page-aligned here before
-    /// it reaches [`MemoryTrait::map`] — that function asserts alignment and
-    /// would otherwise panic on a guest-chosen address.
+    /// `address` and `size` are the pair an
+    /// [`on_mem_fault`](HookManager::on_mem_fault) was handed: the first byte
+    /// that could not be satisfied and how many bytes the access still wanted
+    /// from there. **Both matter.** The engine retries the faulting access
+    /// *exactly once*, so a fill that repaired only the page containing
+    /// `address` would leave an access straddling a page boundary — a `movdqu`
+    /// at `page_end - 8`, an ordinary 8-byte stack read — to fault again on the
+    /// next page and die anyway, having invented a page that did not help.
     ///
-    /// A failed `map` is reported as "not handled" rather than propagated: the
-    /// usual reason is that the range overlaps something already mapped, in
-    /// which case the original fault is the more informative error. Per the
-    /// [`on_mem_fault`](HookManager::on_mem_fault) contract the engine retries
-    /// at most once, so returning `true` without having mapped anything would
-    /// end the run with a confusing second fault instead of the first.
+    /// Returns `Ok(true)` if at least one page was mapped, which is the value
+    /// the caller's `on_mem_fault` should return so the engine retries.
+    /// `Ok(false)` means nothing changed — the policy is off, or every page in
+    /// the range was refused or already backed — and the original fault, which
+    /// names the first unsatisfiable byte, is the better error to surface.
+    ///
+    /// A page is refused, and recorded in [`declined_pages`](Self::declined_pages),
+    /// when it overlaps a range the dump captured: mapping there would shadow
+    /// real bytes with zeroes for the rest of the run. See
+    /// [`captured_ranges_from`](Self::captured_ranges_from) for why the memory
+    /// backing cannot be trusted to catch that itself.
+    ///
+    /// A page whose `map` fails is skipped rather than propagated. The only way
+    /// `map` fails here is an overlap with something already mapped, so the page
+    /// is already backed and there is nothing to invent.
+    ///
+    /// Addresses come from a guest access, so every page base is aligned here
+    /// before it reaches [`MemoryTrait::map`] — that function asserts alignment
+    /// and would otherwise panic on a guest-chosen address.
     pub fn fill_page<M: MemoryTrait<PS>, const PS: u64>(
         &mut self,
         engine: &mut Engine<M, PS>,
         address: u64,
+        size: usize,
     ) -> Result<bool> {
         if !self.enabled {
             return Ok(false);
         }
 
-        let page_base = address & !(PS - 1);
-        let size = PS as usize;
+        // The last byte the access wanted. A zero-size fault still names one
+        // page — the one holding `address` — rather than none.
+        let last_byte = address.saturating_add(size.saturating_sub(1) as u64);
+        let first_page = address & !(PS - 1);
+        let last_page = last_byte & !(PS - 1);
 
-        // A dump page that was never captured stands in for ordinary committed
-        // memory, so it is readable and writable but never executable: nothing
-        // justifies inventing code.
-        match engine
-            .memory
-            .map(page_base, size, Permission::READ | Permission::WRITE)
-        {
-            Ok(()) => {
-                self.synthesized.push((page_base, size));
-                Ok(true)
+        let mut mapped_any = false;
+        let mut page_base = first_page;
+        // The top page of the address space has no `page_base + PS`; a region
+        // that would wrap is not one `map` can express, so the walk stops there
+        // rather than overflowing back to zero.
+        while let Some(page_end) = page_base.checked_add(PS) {
+            if self.intersects_captured(page_base, page_end) {
+                self.declined.push(page_base);
+            } else if engine
+                .memory
+                // A dump page that was never captured stands in for ordinary
+                // committed memory, so it is readable and writable but never
+                // executable: nothing justifies inventing code.
+                .map(page_base, PS as usize, Permission::READ | Permission::WRITE)
+                .is_ok()
+            {
+                self.synthesized.push((page_base, PS as usize));
+                mapped_any = true;
             }
-            Err(_) => Ok(false),
+
+            if page_base == last_page {
+                break;
+            }
+            page_base = page_end;
         }
+
+        Ok(mapped_any)
     }
 }
 
 impl<M: MemoryTrait<PS>, const PS: u64> HookManager<M, PS> for ZeroPageFiller {
-    /// Service a miss by mapping a zeroed page.
+    /// Service a miss by mapping zeroed pages over the whole of the remaining
+    /// access.
     ///
-    /// All three access kinds are served the same way — the page is mapped
+    /// All three access kinds are served the same way — the pages are mapped
     /// `READ | WRITE`. A *fetch* miss is deliberately included but the page is
     /// still not made executable: paging in a zero page and calling it code
     /// would turn "the dump did not capture this function" into a run of
@@ -167,9 +306,9 @@ impl<M: MemoryTrait<PS>, const PS: u64> HookManager<M, PS> for ZeroPageFiller {
         engine: &mut Engine<M, PS>,
         _kind: AccessKind,
         address: u64,
-        _size: usize,
+        size: usize,
     ) -> Result<bool> {
-        self.fill_page(engine, address)
+        self.fill_page(engine, address, size)
     }
 }
 
@@ -224,10 +363,120 @@ mod tests {
     }
 
     #[test]
+    fn a_fault_straddling_two_pages_fills_both() {
+        let mut engine = engine();
+        let mut filler = ZeroPageFiller::new().enabled(true);
+
+        // 16 bytes from 8 before a page boundary: the classic `movdqu` case.
+        let address = 0x9_0000 - 8;
+        let handled =
+            HookManager::on_mem_fault(&mut filler, &mut engine, AccessKind::Read, address, 16)
+                .unwrap();
+
+        assert!(handled);
+        assert_eq!(
+            filler.synthesized_pages(),
+            &[(0x8_f000, 0x1000), (0x9_0000, 0x1000)],
+            "the fault's size spans two pages; both must be invented"
+        );
+
+        // The whole access — not just its first page — now reads back.
+        let mut buf = [0xffu8; 16];
+        engine.memory.read(address, &mut buf).unwrap();
+        assert_eq!(buf, [0u8; 16]);
+    }
+
+    #[test]
+    fn a_fault_spanning_many_pages_fills_all_of_them() {
+        let mut engine = engine();
+        let mut filler = ZeroPageFiller::new().enabled(true);
+
+        // Three pages' worth, starting mid-page.
+        filler.fill_page(&mut engine, 0xa_0800, 0x2000).unwrap();
+
+        assert_eq!(
+            filler.synthesized_pages(),
+            &[(0xa_0000, 0x1000), (0xa_1000, 0x1000), (0xa_2000, 0x1000)]
+        );
+    }
+
+    #[test]
+    fn a_zero_sized_fault_still_fills_the_page_holding_the_address() {
+        let mut engine = engine();
+        let mut filler = ZeroPageFiller::new().enabled(true);
+
+        assert!(filler.fill_page(&mut engine, 0xb_0040, 0).unwrap());
+        assert_eq!(filler.synthesized_pages(), &[(0xb_0000, 0x1000)]);
+    }
+
+    #[test]
+    fn a_page_overlapping_a_captured_range_is_refused_and_recorded() {
+        let mut engine = engine();
+        // A triage dump's window: not page-aligned, and entirely inside the
+        // page the fault would otherwise invent.
+        let mut filler = ZeroPageFiller::new()
+            .enabled(true)
+            .captured_ranges_from([(0x2_0800, 0x2_0a00)]);
+
+        let handled = filler.fill_page(&mut engine, 0x2_0010, 8).unwrap();
+
+        assert!(!handled, "mapping here would shadow captured bytes");
+        assert!(filler.synthesized_pages().is_empty());
+        assert_eq!(filler.declined_pages(), &[0x2_0000]);
+    }
+
+    #[test]
+    fn a_straddling_fault_fills_the_free_page_and_refuses_the_captured_one() {
+        let mut engine = engine();
+        let mut filler = ZeroPageFiller::new()
+            .enabled(true)
+            .captured_ranges_from([(0x9_0800, 0x9_0a00)]);
+
+        let handled = filler.fill_page(&mut engine, 0x9_0000 - 8, 16).unwrap();
+
+        assert!(
+            handled,
+            "the first page was invented, so a retry is worth it"
+        );
+        assert_eq!(filler.synthesized_pages(), &[(0x8_f000, 0x1000)]);
+        assert_eq!(filler.declined_pages(), &[0x9_0000]);
+    }
+
+    #[test]
+    fn captured_ranges_are_sorted_and_coalesced() {
+        let filler = ZeroPageFiller::new().captured_ranges_from([
+            (0x3000, 0x4000),
+            (0x1000, 0x2000),
+            (0x2000, 0x2800), // adjacent to the previous one
+            (0x5000, 0x5000), // empty: dropped
+        ]);
+
+        assert_eq!(
+            filler.captured_ranges(),
+            &[(0x1000, 0x2800), (0x3000, 0x4000)]
+        );
+    }
+
+    #[test]
+    fn the_captured_check_looks_at_the_whole_page_not_one_byte() {
+        // Every corner: a range ending exactly at the page base does not
+        // intersect it, one starting exactly at the page end does not either,
+        // and anything inside does.
+        let filler = ZeroPageFiller::new()
+            .enabled(true)
+            .captured_ranges_from([(0x1_0000, 0x1_1000)]);
+
+        assert!(!filler.intersects_captured(0xf000, 0x1_0000));
+        assert!(!filler.intersects_captured(0x1_1000, 0x1_2000));
+        assert!(filler.intersects_captured(0x1_0fff, 0x1_1fff));
+        assert!(filler.intersects_captured(0x0, 0x2_0000));
+    }
+
+    #[test]
     fn a_synthesized_page_is_writable_but_not_executable() {
         let mut engine = engine();
         let mut filler = ZeroPageFiller::new().enabled(true);
-        filler.fill_page(&mut engine, 0x2_0000).unwrap();
+        filler.fill_page(&mut engine, 0x2_0000, 8).unwrap();
 
         engine.memory.write(0x2_0000, &[1, 2, 3, 4]).unwrap();
         let perms = engine.memory.permissions(0x2_0000).unwrap();
@@ -248,20 +497,30 @@ mod tests {
             .unwrap();
 
         let mut filler = ZeroPageFiller::new().enabled(true);
-        let handled = filler.fill_page(&mut engine, 0x3_0800).unwrap();
+        let handled = filler.fill_page(&mut engine, 0x3_0800, 8).unwrap();
 
         assert!(!handled, "the page is already mapped; do not claim a fix");
         assert!(filler.synthesized_pages().is_empty());
     }
 
     #[test]
-    fn clear_forgets_the_record() {
+    fn clear_forgets_the_records_but_keeps_the_captured_ranges() {
         let mut engine = engine();
-        let mut filler = ZeroPageFiller::new().enabled(true);
-        filler.fill_page(&mut engine, 0x4_0000).unwrap();
+        let mut filler = ZeroPageFiller::new()
+            .enabled(true)
+            .captured_ranges_from([(0x5_0800, 0x5_0a00)]);
+        filler.fill_page(&mut engine, 0x4_0000, 8).unwrap();
+        filler.fill_page(&mut engine, 0x5_0000, 8).unwrap();
         assert_eq!(filler.synthesized_pages().len(), 1);
+        assert_eq!(filler.declined_pages().len(), 1);
 
         filler.clear();
         assert!(filler.synthesized_pages().is_empty());
+        assert!(filler.declined_pages().is_empty());
+        assert_eq!(
+            filler.captured_ranges(),
+            &[(0x5_0800, 0x5_0a00)],
+            "the ranges are configuration, not a record of this run"
+        );
     }
 }

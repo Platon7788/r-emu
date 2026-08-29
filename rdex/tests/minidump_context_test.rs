@@ -24,6 +24,7 @@ use remu64::{AccessKind, Engine, EngineMode, HookManager, Permission, Register};
 // Win32 memory-protection constants used by the fixture.
 // ---------------------------------------------------------------------------
 
+const PAGE_NOACCESS: u32 = 0x01;
 const PAGE_READONLY: u32 = 0x02;
 const PAGE_READWRITE: u32 = 0x04;
 const PAGE_EXECUTE_READ: u32 = 0x20;
@@ -252,7 +253,11 @@ fn build_minidump(spec: &DumpSpec) -> Vec<u8> {
         for region in &spec.regions {
             body.u64(region.address) // base_address
                 .u64(region.address) // allocation_base
-                .u32(region.protection) // allocation_protection
+                // Deliberately *not* `region.protection`: the protection at
+                // allocation time and the current protection are different
+                // fields, and a reader that picked the wrong one must fail
+                // rather than coincidentally agree.
+                .u32(PAGE_NOACCESS) // allocation_protection
                 .u32(0) // __alignment1
                 .u64(region.data.len() as u64) // region_size
                 .u32(0x1000) // state: MEM_COMMIT
@@ -344,6 +349,15 @@ const CODE_BASE: u64 = 0x0001_0000;
 const RODATA_BASE: u64 = 0x0002_0000;
 const STACK_BASE: u64 = 0x0003_0000;
 const NEVER_CAPTURED: u64 = 0x0009_0000;
+/// The page after [`NEVER_CAPTURED`], also absent from the dump: an access
+/// straddling the boundary between the two needs both.
+const NEVER_CAPTURED_NEXT: u64 = NEVER_CAPTURED + 0x1000;
+/// A window a triage dump captured around some register value: **not**
+/// page-aligned, and entirely inside a page that is otherwise absent. Only
+/// [`triage_spec`] includes it.
+const TRIAGE_WINDOW: u64 = 0x0005_0800;
+const TRIAGE_WINDOW_SIZE: usize = 0x200;
+const TRIAGE_PAGE: u64 = 0x0005_0000;
 const RIP: u64 = CODE_BASE + 0x40;
 const RSP: u64 = STACK_BASE + 0x800;
 const TEB: u64 = 0x7ff7_1234_0000;
@@ -377,6 +391,26 @@ fn standard_spec(arch: u16, with_memory_info: bool) -> DumpSpec {
             },
         ],
     }
+}
+
+/// The standard fixture plus a captured window that is **not** page-aligned —
+/// what a dump short of `MiniDumpWithFullMemory` (say
+/// `MiniDumpWithIndirectlyReferencedMemory`) actually looks like.
+fn triage_spec() -> DumpSpec {
+    let mut spec = standard_spec(ARCH_AMD64, true);
+    spec.regions.push(Region {
+        address: TRIAGE_WINDOW,
+        data: vec![0x5a; TRIAGE_WINDOW_SIZE],
+        protection: PAGE_READWRITE,
+    });
+    spec
+}
+
+/// The byte ranges the dump at `path` really captured, straight out of
+/// [`MinidumpMemory::memory_ranges`] — what a caller must hand the filler.
+fn captured_ranges(path: &std::path::Path) -> Vec<(u64, u64)> {
+    let dump = minidump::Minidump::read_path(path).unwrap();
+    MinidumpMemory::new(&dump).unwrap().memory_ranges()
 }
 
 // ---------------------------------------------------------------------------
@@ -633,14 +667,274 @@ fn the_fill_never_invents_a_page_over_one_the_dump_captured() {
     let memory = CowMemory::new(ProcessTrait::create_memory(&loader).unwrap());
     let mut engine = Engine::new_memory(EngineMode::Mode64, memory);
 
-    let mut filler = ZeroPageFiller::new().enabled(true);
-    let handled = filler.fill_page(&mut engine, RODATA_BASE).unwrap();
+    let mut filler = ZeroPageFiller::new()
+        .enabled(true)
+        .captured_ranges_from(captured_ranges(file.path()));
+    let handled = filler.fill_page(&mut engine, RODATA_BASE, 8).unwrap();
 
     assert!(!handled, "a captured page must not be overwritten");
     assert!(filler.synthesized_pages().is_empty());
+    assert_eq!(filler.declined_pages(), &[RODATA_BASE]);
 
     // The dump's real bytes are untouched.
     let mut buf = [0u8; 4];
     engine.memory.read(RODATA_BASE, &mut buf).unwrap();
     assert_eq!(buf, [0xaa; 4]);
+}
+
+/// Finding 2, the case the page-aligned fixture above cannot reach.
+///
+/// `CowMemory::map` probes its base for an overlap by reading one byte at each
+/// *page base*. A triage dump's window sits at `0x5_0800`, so the probe at
+/// `0x5_0000` finds nothing, the map succeeds, and every later read of
+/// `0x5_0800` comes back zero out of the overlay. The captured ranges are what
+/// stops that.
+#[test]
+fn the_fill_refuses_a_page_holding_a_captured_window_that_is_not_page_aligned() {
+    let file = DumpFile::new("triage", &build_minidump(&triage_spec()));
+    let loader = MinidumpLoader::load(file.path()).unwrap();
+    let memory = CowMemory::new(ProcessTrait::create_memory(&loader).unwrap());
+    let mut engine = Engine::new_memory(EngineMode::Mode64, memory);
+
+    // Sanity: the window really is captured, and the byte the fault would
+    // target really is not.
+    let mut real = [0u8; 4];
+    engine.memory.read(TRIAGE_WINDOW, &mut real).unwrap();
+    assert_eq!(real, [0x5a; 4]);
+    assert!(engine.memory.read(TRIAGE_PAGE + 0x10, &mut real).is_err());
+
+    let mut filler = ZeroPageFiller::new()
+        .enabled(true)
+        .captured_ranges_from(captured_ranges(file.path()));
+
+    let handled = filler
+        .fill_page(&mut engine, TRIAGE_PAGE + 0x10, 8)
+        .unwrap();
+
+    assert!(
+        !handled,
+        "the page holds captured bytes; inventing over it would shadow them"
+    );
+    assert!(filler.synthesized_pages().is_empty());
+    assert_eq!(filler.declined_pages(), &[TRIAGE_PAGE]);
+
+    // The whole point: the dump's real bytes still read back.
+    let mut after = [0u8; 4];
+    engine.memory.read(TRIAGE_WINDOW, &mut after).unwrap();
+    assert_eq!(
+        after, [0x5a; 4],
+        "a synthesized page must never shadow captured data"
+    );
+}
+
+/// The same fixture with the captured ranges withheld — the configuration the
+/// docs warn about. This pins the failure mode rather than blessing it: if a
+/// future `CowMemory::map` learns to probe inside the page, this test is the one
+/// that says so.
+#[test]
+fn without_the_captured_ranges_the_backings_own_probe_is_not_enough() {
+    let file = DumpFile::new("triage-blind", &build_minidump(&triage_spec()));
+    let loader = MinidumpLoader::load(file.path()).unwrap();
+    let memory = CowMemory::new(ProcessTrait::create_memory(&loader).unwrap());
+    let mut engine = Engine::new_memory(EngineMode::Mode64, memory);
+
+    let mut filler = ZeroPageFiller::new().enabled(true);
+    assert!(
+        filler.captured_ranges().is_empty(),
+        "nothing was supplied, which is exactly the risky setup"
+    );
+
+    let handled = filler
+        .fill_page(&mut engine, TRIAGE_PAGE + 0x10, 8)
+        .unwrap();
+
+    let mut after = [0u8; 4];
+    engine.memory.read(TRIAGE_WINDOW, &mut after).unwrap();
+    if handled {
+        assert_eq!(
+            after, [0u8; 4],
+            "an unguarded fill shadows the window; that is why the ranges matter"
+        );
+    } else {
+        assert_eq!(after, [0x5a; 4], "the backing caught it after all");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Requirement 3, through the engine.
+//
+// The tests above drive `on_mem_fault` by hand. These run real instructions
+// through `emu_start_with_hooks`, which is the only place the engine's
+// retry-exactly-once contract is actually exercised.
+// ---------------------------------------------------------------------------
+
+/// `movdqu xmm0, [rax]` — a 16-byte load, the shortest way to straddle a page.
+const MOVDQU_XMM0_RAX: [u8; 4] = [0xf3, 0x0f, 0x6f, 0x00];
+
+/// Build an engine over the fixture with `code` planted at [`RIP`] and `rax`
+/// pointing at `data_address`.
+///
+/// `write_code` rather than `write`: the code page is `READ | EXEC` now that
+/// the real protections are recovered, so an ordinary write would be denied.
+fn engine_running(
+    loader: &MinidumpLoader<'static>,
+    code: &[u8],
+    data_address: u64,
+) -> Engine<CowMemory<rdex::process_trait::VmMemory>> {
+    let memory = CowMemory::new(ProcessTrait::create_memory(loader).unwrap());
+    let mut engine = Engine::new_memory(EngineMode::Mode64, memory);
+    apply_thread_context(&mut engine, &loader.main_thread_context().unwrap());
+    engine.memory.write_code(RIP, code).unwrap();
+    engine.reg_write(Register::RAX, data_address);
+    engine
+}
+
+#[test]
+fn the_engine_runs_an_instruction_over_a_page_the_fill_invented() {
+    let file = DumpFile::new(
+        "run-fill",
+        &build_minidump(&standard_spec(ARCH_AMD64, true)),
+    );
+    let loader = MinidumpLoader::load(file.path()).unwrap();
+    let mut engine = engine_running(&loader, &MOVDQU_XMM0_RAX, NEVER_CAPTURED + 0x40);
+
+    let mut filler = ZeroPageFiller::new()
+        .enabled(true)
+        .captured_ranges_from(captured_ranges(file.path()));
+
+    engine
+        .emu_start_with_hooks(RIP, RIP + MOVDQU_XMM0_RAX.len() as u64, 0, 0, &mut filler)
+        .expect("the fill must carry the run past an uncaptured page");
+
+    assert_eq!(engine.xmm_read(Register::XMM0), 0);
+    assert_eq!(filler.synthesized_pages(), &[(NEVER_CAPTURED, 0x1000)]);
+}
+
+/// Finding 1, through the engine — the test that actually proves the fix.
+///
+/// The load starts 8 bytes before a page boundary, so it wants bytes from two
+/// uncaptured pages. The engine retries **exactly once**, so a fill that
+/// repaired only the page holding the faulting address would fault again on the
+/// next page and the run would die at the very address the fill was enabled to
+/// cover.
+#[test]
+fn the_engine_survives_a_load_straddling_two_uncaptured_pages() {
+    let file = DumpFile::new(
+        "run-straddle",
+        &build_minidump(&standard_spec(ARCH_AMD64, true)),
+    );
+    let loader = MinidumpLoader::load(file.path()).unwrap();
+    let mut engine = engine_running(&loader, &MOVDQU_XMM0_RAX, NEVER_CAPTURED_NEXT - 8);
+
+    let mut filler = ZeroPageFiller::new()
+        .enabled(true)
+        .captured_ranges_from(captured_ranges(file.path()));
+
+    engine
+        .emu_start_with_hooks(RIP, RIP + MOVDQU_XMM0_RAX.len() as u64, 0, 0, &mut filler)
+        .expect("a straddling access needs every page of the fault, not just the first");
+
+    assert_eq!(engine.xmm_read(Register::XMM0), 0);
+    assert_eq!(
+        filler.synthesized_pages(),
+        &[(NEVER_CAPTURED, 0x1000), (NEVER_CAPTURED_NEXT, 0x1000)],
+        "both pages of the straddling access must be invented, and both recorded"
+    );
+}
+
+#[test]
+fn the_engine_still_dies_on_an_uncaptured_page_when_the_fill_is_off() {
+    let file = DumpFile::new(
+        "run-nofill",
+        &build_minidump(&standard_spec(ARCH_AMD64, true)),
+    );
+    let loader = MinidumpLoader::load(file.path()).unwrap();
+    let mut engine = engine_running(&loader, &MOVDQU_XMM0_RAX, NEVER_CAPTURED_NEXT - 8);
+
+    let mut filler = ZeroPageFiller::new();
+    let err = engine
+        .emu_start_with_hooks(RIP, RIP + MOVDQU_XMM0_RAX.len() as u64, 0, 0, &mut filler)
+        .unwrap_err();
+
+    assert!(
+        matches!(err, remu64::EmulatorError::UnmappedMemory { .. }),
+        "expected UnmappedMemory, got {err:?}"
+    );
+    assert!(filler.synthesized_pages().is_empty());
+}
+
+/// Finding 2, through the engine: a refused page must leave the run dead rather
+/// than quietly zeroing the dump's captured window.
+#[test]
+fn an_engine_run_never_shadows_a_captured_window_with_zeroes() {
+    let file = DumpFile::new("run-triage", &build_minidump(&triage_spec()));
+    let loader = MinidumpLoader::load(file.path()).unwrap();
+    let mut engine = engine_running(&loader, &MOVDQU_XMM0_RAX, TRIAGE_PAGE + 0x10);
+
+    let mut filler = ZeroPageFiller::new()
+        .enabled(true)
+        .captured_ranges_from(captured_ranges(file.path()));
+
+    let err = engine
+        .emu_start_with_hooks(RIP, RIP + MOVDQU_XMM0_RAX.len() as u64, 0, 0, &mut filler)
+        .unwrap_err();
+
+    assert!(
+        matches!(err, remu64::EmulatorError::UnmappedMemory { .. }),
+        "expected UnmappedMemory, got {err:?}"
+    );
+    assert!(filler.synthesized_pages().is_empty());
+    assert_eq!(filler.declined_pages(), &[TRIAGE_PAGE]);
+
+    let mut after = [0u8; 4];
+    engine.memory.read(TRIAGE_WINDOW, &mut after).unwrap();
+    assert_eq!(after, [0x5a; 4]);
+}
+
+// ---------------------------------------------------------------------------
+// Finding 3 — an unrecognised protection is a guess, and says so.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_blank_protection_field_is_recorded_as_a_guess() {
+    let mut spec = standard_spec(ARCH_AMD64, true);
+    // A dump writer that emitted a memory-info stream but never filled the
+    // protection in. The region is denied all access, which is defensible; the
+    // caller must be able to find out that we chose that, not the dump.
+    spec.regions[1].protection = 0;
+
+    let file = DumpFile::new("blankprot", &build_minidump(&spec));
+    let dump = minidump::Minidump::read_path(file.path()).unwrap();
+    let memory = MinidumpMemory::new(&dump).unwrap();
+
+    assert!(
+        !memory.protections_are_synthetic(),
+        "the stream is present; only this one entry is unusable"
+    );
+    assert_eq!(
+        memory.guessed_protection_regions(),
+        &[(RODATA_BASE, 0x1000)],
+        "an unrecognised protection must not be silent"
+    );
+
+    assert_perms(&memory, RODATA_BASE, Permission::NONE);
+    // The entries that *were* usable are unaffected.
+    assert_perms(&memory, CODE_BASE, Permission::READ | Permission::EXEC);
+    assert_perms(&memory, STACK_BASE, Permission::READ | Permission::WRITE);
+}
+
+#[test]
+fn a_deliberate_page_noaccess_is_not_reported_as_a_guess() {
+    let mut spec = standard_spec(ARCH_AMD64, true);
+    spec.regions[1].protection = PAGE_NOACCESS;
+
+    let file = DumpFile::new("noaccess", &build_minidump(&spec));
+    let dump = minidump::Minidump::read_path(file.path()).unwrap();
+    let memory = MinidumpMemory::new(&dump).unwrap();
+
+    assert_perms(&memory, RODATA_BASE, Permission::NONE);
+    assert!(
+        memory.guessed_protection_regions().is_empty(),
+        "PAGE_NOACCESS is what the dump said, not something we invented"
+    );
 }

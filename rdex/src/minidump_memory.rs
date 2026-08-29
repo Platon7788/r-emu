@@ -38,35 +38,58 @@ use std::collections::BTreeMap;
 ///
 /// An unrecognised value maps to no access. That is the conservative
 /// direction: an emulated access to such a page fails loudly instead of
-/// succeeding against a protection nobody understood.
+/// succeeding against a protection nobody understood. It is *not* silent,
+/// though — see [`protection_is_recognised`] and
+/// [`guessed_protection_regions`](MinidumpMemory::guessed_protection_regions).
 ///
 /// [memory protection constants]: https://learn.microsoft.com/en-us/windows/win32/Memory/memory-protection-constants
 pub fn protection_to_permission(protection: u32) -> Permission {
+    translate_protection(protection).unwrap_or(Permission::NONE)
+}
+
+/// Whether `protection` is a value [`protection_to_permission`] actually
+/// understood, as opposed to one it denied because it had no idea.
+///
+/// The distinction matters because both answer `Permission::NONE`:
+/// `PAGE_NOACCESS` is a deliberate "nobody may touch this" the dump recorded,
+/// while `0` — which a dump writer that never filled the field in emits — is a
+/// blank the reader turned into a denial. The first is the process's real
+/// protection; the second is this code's guess, and a caller deserves to know
+/// which it got. `MinidumpMemory` records the second in
+/// [`guessed_protection_regions`](MinidumpMemory::guessed_protection_regions).
+pub fn protection_is_recognised(protection: u32) -> bool {
+    translate_protection(protection).is_some()
+}
+
+/// The single translation both public functions read: `None` for a protection
+/// value this code does not understand.
+fn translate_protection(protection: u32) -> Option<Permission> {
     // A guard page traps on first access regardless of its access bits.
     if protection & MemoryProtection::PAGE_GUARD.bits() != 0 {
-        return Permission::NONE;
+        return Some(Permission::NONE);
     }
 
     // Drop the cache modifiers; only the low byte carries access rights.
     let access = protection & MemoryProtection::ACCESS_MASK.bits();
 
-    if access == MemoryProtection::PAGE_READONLY.bits() {
-        Permission::READ
+    if access == MemoryProtection::PAGE_NOACCESS.bits() {
+        Some(Permission::NONE)
+    } else if access == MemoryProtection::PAGE_READONLY.bits() {
+        Some(Permission::READ)
     } else if access == MemoryProtection::PAGE_READWRITE.bits()
         || access == MemoryProtection::PAGE_WRITECOPY.bits()
     {
-        Permission::READ | Permission::WRITE
+        Some(Permission::READ | Permission::WRITE)
     } else if access == MemoryProtection::PAGE_EXECUTE.bits() {
-        Permission::EXEC
+        Some(Permission::EXEC)
     } else if access == MemoryProtection::PAGE_EXECUTE_READ.bits() {
-        Permission::READ | Permission::EXEC
+        Some(Permission::READ | Permission::EXEC)
     } else if access == MemoryProtection::PAGE_EXECUTE_READWRITE.bits()
         || access == MemoryProtection::PAGE_EXECUTE_WRITECOPY.bits()
     {
-        Permission::READ | Permission::WRITE | Permission::EXEC
+        Some(Permission::READ | Permission::WRITE | Permission::EXEC)
     } else {
-        // PAGE_NOACCESS, and anything we do not recognise.
-        Permission::NONE
+        None
     }
 }
 
@@ -78,8 +101,11 @@ pub struct MinidumpMemory<'a> {
     /// region's protection is a guess. See
     /// [`protections_are_synthetic`](Self::protections_are_synthetic).
     protections_synthetic: bool,
-    /// Regions that *were* covered by a memory-info stream that did not
-    /// describe them individually, as `(base_address, size)`.
+    /// Regions whose permission this code chose rather than read out of the
+    /// dump, as `(base_address, size)` — either not described by the
+    /// memory-info stream at all, or described with a protection value that is
+    /// not a Win32 constant. See
+    /// [`guessed_protection_regions`](Self::guessed_protection_regions).
     guessed_regions: Vec<(u64, usize)>,
 }
 
@@ -117,7 +143,20 @@ impl<'a> MinidumpMemory<'a> {
                     .as_ref()
                     .and_then(|list| list.memory_info_at_address(base_address))
                 {
-                    Some(info) => protection_to_permission(info.raw.protection),
+                    Some(info) => {
+                        // A described range whose protection value means
+                        // nothing to us — `0` from a writer that left the field
+                        // blank, most often — is denied outright, which is the
+                        // safe direction but not one the dump asked for. That
+                        // is a guess like any other and goes on the record;
+                        // otherwise the caller sees bytes that were readable
+                        // under the old blanket-RWX behaviour turn into a hard
+                        // `PermissionDenied` with nothing to explain it.
+                        if !protection_is_recognised(info.raw.protection) {
+                            guessed_regions.push((base_address, size));
+                        }
+                        protection_to_permission(info.raw.protection)
+                    }
                     None => {
                         // Either there is no memory-info stream, or there is one
                         // and it does not cover this range. Both are guesses; the
@@ -157,15 +196,23 @@ impl<'a> MinidumpMemory<'a> {
     /// concluded nothing; this is how it finds out.
     ///
     /// `false` means the protections came from the dump — but note that a
-    /// memory-info stream can still fail to describe an individual range. Those
-    /// ranges also keep `READ | WRITE | EXEC` and are listed by
+    /// memory-info stream can still fail to describe an individual range, or
+    /// describe it with a value nobody recognises. Those ranges are listed by
     /// [`guessed_protection_regions`](Self::guessed_protection_regions).
     pub fn protections_are_synthetic(&self) -> bool {
         self.protections_synthetic
     }
 
-    /// Ranges, as `(base_address, size)`, that the dump's memory-info stream
-    /// did not describe and which therefore kept a guessed `READ|WRITE|EXEC`.
+    /// Ranges, as `(base_address, size)`, whose permission this code chose
+    /// rather than read out of the dump. Two things land here:
+    ///
+    /// - a range the memory-info stream did not describe at all, which keeps a
+    ///   guessed `READ | WRITE | EXEC`;
+    /// - a range it *did* describe with a protection value that is not a Win32
+    ///   constant — `0` from a writer that never filled the field in — which is
+    ///   conservatively denied all access. Left unlisted this is the nastier of
+    ///   the two: bytes that used to read fine become a hard `PermissionDenied`
+    ///   with no signal anywhere that a guess was involved.
     ///
     /// Always empty when [`protections_are_synthetic`](Self::protections_are_synthetic)
     /// is `true` — there, *every* region is a guess and the flag already says so.
@@ -382,5 +429,27 @@ mod tests {
         assert_perm(0x1000, Permission::NONE);
         // Two access bits at once is not a thing Win32 produces.
         assert_perm(PAGE_READONLY | PAGE_EXECUTE, Permission::NONE);
+    }
+
+    #[test]
+    fn a_deliberate_denial_is_told_apart_from_one_we_invented() {
+        // Recognised: the dump said what it meant.
+        assert!(protection_is_recognised(PAGE_NOACCESS));
+        assert!(protection_is_recognised(PAGE_READONLY));
+        assert!(protection_is_recognised(PAGE_EXECUTE_WRITECOPY));
+        assert!(protection_is_recognised(PAGE_READWRITE | PAGE_NOCACHE));
+        // A guard page is a protection we understand, even though we model it
+        // as no access at all.
+        assert!(protection_is_recognised(PAGE_READWRITE | PAGE_GUARD));
+
+        // Not recognised: `Permission::NONE` here is this code's guess.
+        assert!(
+            !protection_is_recognised(0),
+            "a blank protection field is a guess, not a denial the dump asked for"
+        );
+        assert!(!protection_is_recognised(0x1000));
+        assert!(!protection_is_recognised(PAGE_READONLY | PAGE_EXECUTE));
+        // Cache bits alone carry no access rights.
+        assert!(!protection_is_recognised(PAGE_NOCACHE));
     }
 }
