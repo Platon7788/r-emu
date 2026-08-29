@@ -212,13 +212,63 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///
     /// Every one of them raises #GP when CPL exceeds IOPL, which is the case
     /// for the whole of user mode on any ordinary process: IOPL is 0 and code
-    /// runs at 3. There is no port space to model and no correct answer to
-    /// return; reporting the fault is the answer.
+    /// runs at 3. Real analysed code legitimately probes ports anyway — VM
+    /// detection via the VMware backdoor port `0x5658` is the common case —
+    /// so IN and OUT's register/immediate forms consult
+    /// [`HookManager::on_port_in`]/[`HookManager::on_port_out`] before
+    /// reporting the fault: a hook that declines (the `NoHooks` default)
+    /// gets exactly the fault this always reported.
+    ///
+    /// `INS*`/`OUTS*` (the string forms) are deliberately **not** offered to
+    /// a hook and keep unconditionally faulting: on top of the port, they
+    /// also move a memory operand and adjust RSI/RDI/RCX on every iteration,
+    /// which is a separate piece of work this change does not attempt.
     pub(crate) fn execute_port_io(&mut self, inst: &Instruction) -> Result<()> {
-        Err(EmulatorError::FaultsInUserMode(format!(
-            "{:?} (#GP: I/O privilege level)",
-            inst.mnemonic()
-        )))
+        // (operand size in bytes, true for IN / false for OUT). Every IN/OUT
+        // `Code` variant keeps the same operand layout: IN's operand 0 is the
+        // AL/AX/EAX destination and operand 1 the port; OUT's operand 0 is the
+        // port and operand 1 the AL/AX/EAX source. `INS*`/`OUTS*` fall through
+        // the wildcard arm below, unconditionally faulting as documented above.
+        let (size, is_in) = match inst.code() {
+            Code::In_AL_imm8 | Code::In_AL_DX => (1, true),
+            Code::In_AX_imm8 | Code::In_AX_DX => (2, true),
+            Code::In_EAX_imm8 | Code::In_EAX_DX => (4, true),
+            Code::Out_imm8_AL | Code::Out_DX_AL => (1, false),
+            Code::Out_imm8_AX | Code::Out_DX_AX => (2, false),
+            Code::Out_imm8_EAX | Code::Out_DX_EAX => (4, false),
+            _ => {
+                return Err(EmulatorError::FaultsInUserMode(format!(
+                    "{:?} (#GP: I/O privilege level)",
+                    inst.mnemonic()
+                )));
+            }
+        };
+
+        let (port_idx, accum_idx) = if is_in { (1, 0) } else { (0, 1) };
+        let port = self.read_operand(inst, port_idx)? as u16;
+
+        if is_in {
+            match self.hooks.on_port_in(self.engine, port, size)? {
+                Some(value) => {
+                    self.write_operand(inst, accum_idx, value)?;
+                    Ok(())
+                }
+                None => Err(EmulatorError::FaultsInUserMode(format!(
+                    "{:?} (#GP: I/O privilege level)",
+                    inst.mnemonic()
+                ))),
+            }
+        } else {
+            let value = self.read_operand(inst, accum_idx)?;
+            if self.hooks.on_port_out(self.engine, port, size, value)? {
+                Ok(())
+            } else {
+                Err(EmulatorError::FaultsInUserMode(format!(
+                    "{:?} (#GP: I/O privilege level)",
+                    inst.mnemonic()
+                )))
+            }
+        }
     }
 
     /// INTO: trap to the overflow vector, but *only* if OF is set.

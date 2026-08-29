@@ -13,6 +13,7 @@ pub enum HookType {
     ProtFault, // Called when an access hits a mapped page with the wrong permissions
     Interrupt,
     Invalid,
+    Port, // Called for IN/OUT's register/immediate forms; INS*/OUTS* still fault unconditionally
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,10 +43,10 @@ pub enum HookAction {
 ///   run before decoding finishes, so a stop from them prevents the current
 ///   instruction from executing at all and leaves RIP pointing *at* it.
 /// - `on_code`, `on_mem_read`, `on_mem_post_read`, `on_mem_write`,
-///   `on_mem_fault`/`on_prot_fault` on a *data* access, `on_interrupt` and
-///   `on_invalid` run during execution, so a stop from them lets the current
-///   instruction finish — instructions are never torn in half — and RIP ends up
-///   past it.
+///   `on_mem_fault`/`on_prot_fault` on a *data* access, `on_interrupt`,
+///   `on_port_in`/`on_port_out`, and `on_invalid` run during execution, so a
+///   stop from them lets the current instruction finish — instructions are
+///   never torn in half — and RIP ends up past it.
 ///
 /// The first group needs care when resuming: the stop flag is cleared on
 /// entry to a run, so resuming with the same hooks re-runs the fetch that
@@ -56,10 +57,10 @@ pub enum HookAction {
 ///
 /// `engine.reg_write(Register::RIP, target)` moves execution, but only from
 /// `on_mem_read`, `on_mem_post_read`, `on_mem_write`,
-/// `on_mem_fault`/`on_prot_fault` on a data access, `on_interrupt`, and
-/// `on_invalid`. Those run after `step` has already advanced RIP past the
-/// instruction, and the instruction itself only overwrites RIP when it is a
-/// control transfer, so the hook's write survives.
+/// `on_mem_fault`/`on_prot_fault` on a data access, `on_interrupt`,
+/// `on_port_in`/`on_port_out`, and `on_invalid`. Those run after `step` has
+/// already advanced RIP past the instruction, and the instruction itself only
+/// overwrites RIP when it is a control transfer, so the hook's write survives.
 /// Writing RIP from `on_interrupt` on a `SYSCALL`, for example, lands the next
 /// step at the target rather than after the `SYSCALL`.
 ///
@@ -241,6 +242,55 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     fn on_interrupt(&mut self, engine: &mut Engine<M, PS>, intno: u64, size: usize) -> Result<()> {
         let _ = (engine, intno, size);
         Ok(())
+    }
+
+    /// Called for `IN`'s register/immediate forms — `on_port_out` is the
+    /// write side. `port` is the I/O port and `size` the operand width in
+    /// bytes (1, 2, or 4; the accumulator register is AL/AX/EAX accordingly).
+    ///
+    /// Real hardware #GPs every port access in user mode (CPL 3 vs. IOPL 0),
+    /// which is what happens by default here too: return `Ok(None)` (the
+    /// default) to say "not handled" and the engine raises the same
+    /// `FaultsInUserMode` it always has. Return `Ok(Some(value))` to model a
+    /// device or a VM-detection port (e.g. the VMware backdoor port `0x5658`)
+    /// — `value` is written into AL/AX/EAX truncated to `size`, following the
+    /// engine's normal partial-register rules (a 4-byte write to EAX
+    /// zero-extends into RAX; 1- and 2-byte writes preserve the rest of RAX).
+    ///
+    /// `INS*` (the string form) is deliberately **not** routed here: it moves
+    /// memory and adjusts RSI/RCX on every iteration, which is a separate
+    /// piece of work, so it keeps unconditionally faulting regardless of what
+    /// this hook returns.
+    fn on_port_in(
+        &mut self,
+        engine: &mut Engine<M, PS>,
+        port: u16,
+        size: usize,
+    ) -> Result<Option<u64>> {
+        let _ = (engine, port, size);
+        Ok(None)
+    }
+
+    /// Called for `OUT`'s register/immediate forms — the write counterpart of
+    /// [`on_port_in`](Self::on_port_in). `port` and `size` mean the same
+    /// thing; `value` is the source already read from AL/AX/EAX and masked to
+    /// `size`.
+    ///
+    /// Return `Ok(true)` to say "handled" and the run continues past the
+    /// `OUT`. Return `Ok(false)` (the default) to let the same
+    /// `FaultsInUserMode` propagate as when no hook is installed.
+    ///
+    /// `OUTS*` (the string form) is not routed here either — see
+    /// [`on_port_in`](Self::on_port_in).
+    fn on_port_out(
+        &mut self,
+        engine: &mut Engine<M, PS>,
+        port: u16,
+        size: usize,
+        value: u64,
+    ) -> Result<bool> {
+        let _ = (engine, port, size, value);
+        Ok(false)
     }
 
     /// Called when the engine cannot decode or execute the instruction at

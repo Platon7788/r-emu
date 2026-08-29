@@ -453,6 +453,25 @@ where
         self.user_hooks.on_interrupt(engine, intno, size)
     }
 
+    fn on_port_in(
+        &mut self,
+        engine: &mut Engine<M, PS>,
+        port: u16,
+        size: usize,
+    ) -> Result<Option<u64>> {
+        self.user_hooks.on_port_in(engine, port, size)
+    }
+
+    fn on_port_out(
+        &mut self,
+        engine: &mut Engine<M, PS>,
+        port: u16,
+        size: usize,
+        value: u64,
+    ) -> Result<bool> {
+        self.user_hooks.on_port_out(engine, port, size, value)
+    }
+
     fn on_invalid(
         &mut self,
         engine: &mut Engine<M, PS>,
