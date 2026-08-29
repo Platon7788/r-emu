@@ -420,7 +420,7 @@ fn triage_spec() -> DumpSpec {
 /// [`MinidumpMemory::memory_ranges`] — what a caller must hand the filler.
 fn captured_ranges(path: &std::path::Path) -> Vec<(u64, u64)> {
     let dump = minidump::Minidump::read_path(path).unwrap();
-    MinidumpMemory::new(&dump).unwrap().memory_ranges()
+    MinidumpMemory::new(&dump).memory_ranges()
 }
 
 // ---------------------------------------------------------------------------
@@ -558,7 +558,7 @@ fn assert_perms(memory: &MinidumpMemory<'_>, address: u64, expected: Permission)
 fn protections_come_from_the_dumps_memory_info_stream() {
     let file = DumpFile::new("prot", &build_minidump(&standard_spec(ARCH_AMD64, true)));
     let dump = minidump::Minidump::read_path(file.path()).unwrap();
-    let memory = MinidumpMemory::new(&dump).unwrap();
+    let memory = MinidumpMemory::new(&dump);
 
     assert!(
         !memory.protections_are_synthetic(),
@@ -575,7 +575,7 @@ fn protections_come_from_the_dumps_memory_info_stream() {
 fn a_dump_without_a_memory_info_stream_says_its_protections_are_guessed() {
     let file = DumpFile::new("noinfo", &build_minidump(&standard_spec(ARCH_AMD64, false)));
     let dump = minidump::Minidump::read_path(file.path()).unwrap();
-    let memory = MinidumpMemory::new(&dump).unwrap();
+    let memory = MinidumpMemory::new(&dump);
 
     assert!(
         memory.protections_are_synthetic(),
@@ -932,7 +932,7 @@ fn a_blank_protection_field_is_recorded_as_a_guess() {
 
     let file = DumpFile::new("blankprot", &build_minidump(&spec));
     let dump = minidump::Minidump::read_path(file.path()).unwrap();
-    let memory = MinidumpMemory::new(&dump).unwrap();
+    let memory = MinidumpMemory::new(&dump);
 
     assert!(
         !memory.protections_are_synthetic(),
@@ -957,7 +957,7 @@ fn a_deliberate_page_noaccess_is_not_reported_as_a_guess() {
 
     let file = DumpFile::new("noaccess", &build_minidump(&spec));
     let dump = minidump::Minidump::read_path(file.path()).unwrap();
-    let memory = MinidumpMemory::new(&dump).unwrap();
+    let memory = MinidumpMemory::new(&dump);
 
     assert_perms(&memory, RODATA_BASE, Permission::NONE);
     assert!(
@@ -1176,21 +1176,33 @@ fn the_dumps_thread_context_reaches_the_engine_the_call_then_runs_on() {
     let loader = MinidumpLoader::load(file.path()).unwrap();
     let mut executor = FunctionExecutor::new(&loader).unwrap();
 
-    // Applying the context overwrites RSP with the dump thread's stack pointer,
-    // which is not where this call's frame goes. Save and restore the call-site
-    // RSP the executor set up rather than recomputing it: there is no public
-    // "re-establish the call stack" on `FunctionExecutor`, and a second copy of
-    // its arithmetic here would be a second thing to drift.
+    // The call-site RSP the executor set up, captured only so the assertion
+    // below can check that `reset_call_stack` puts exactly it back.
     let call_site_rsp = executor.vm_context.engine.reg_read(Register::RSP);
 
     let context = ProcessTrait::get_thread_context(&loader)
         .unwrap()
         .expect("the fixture's thread has a CONTEXT");
     apply_thread_context(&mut executor.vm_context.engine, &context);
-    executor
-        .vm_context
-        .engine
-        .reg_write(Register::RSP, call_site_rsp);
+
+    // Applying the context faithfully overwrites RSP with the dumped thread's
+    // stack pointer, which points into the dump's stack and not into the region
+    // this executor mapped. Everything else the context carries is what the
+    // call should run under; only RSP has to be taken back, and
+    // `reset_call_stack` is the executor telling us where its own call site is.
+    // This used to be a hand-rolled save/restore here, which is a second copy
+    // of `setup_stack`'s arithmetic and a second thing to drift.
+    assert_ne!(
+        executor.vm_context.engine.reg_read(Register::RSP),
+        call_site_rsp,
+        "the fixture must actually move RSP, or this test proves nothing"
+    );
+    executor.reset_call_stack();
+    assert_eq!(
+        executor.vm_context.engine.reg_read(Register::RSP),
+        call_site_rsp,
+        "reset_call_stack must reproduce the RSP the executor started with"
+    );
 
     executor.execute_function(CALLEE, vec![]).unwrap();
 
@@ -1202,5 +1214,283 @@ fn the_dumps_thread_context_reaches_the_engine_the_call_then_runs_on() {
     assert_eq!(
         executor.vm_context.engine.cpu.mxcsr, MXCSR,
         "the recovered MXCSR must still be the one the call ran under"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// What the crate already knows, a caller no longer has to rediscover.
+// ---------------------------------------------------------------------------
+
+/// A `ProcessTrait` implementor that overrides nothing optional — the shape of
+/// a non-minidump process source, and the witness that the additions to the
+/// trait have usable defaults instead of forcing every implementor to answer.
+struct BareProcess;
+
+impl ProcessTrait for BareProcess {
+    fn get_module_by_name(&self, _name: &str) -> Option<rdex::ModuleInfo> {
+        None
+    }
+    fn get_module_base_address(&self, _name: &str) -> Option<u64> {
+        None
+    }
+    fn list_modules(&self) -> Vec<rdex::ModuleInfo> {
+        Vec::new()
+    }
+    fn find_module_for_address(&self, _address: u64) -> Option<(String, u64, u64)> {
+        None
+    }
+    fn create_memory(&self) -> anyhow::Result<rdex::process_trait::VmMemory> {
+        Ok(std::rc::Rc::new(remu64::OwnedMemory::new()))
+    }
+    fn get_teb_address(&self) -> anyhow::Result<u64> {
+        Ok(0)
+    }
+    fn get_architecture(&self) -> rdex::ProcessArchitecture {
+        rdex::ProcessArchitecture::X64
+    }
+}
+
+#[test]
+fn the_process_reports_the_ranges_the_dump_captured() {
+    // The zero-page filler needs these and could not fetch them: by the time
+    // the engine holds the memory it is a `CowMemory<Rc<dyn MemoryTrait>>` with
+    // the `MinidumpMemory` erased. The process is the way through, so what the
+    // process answers must be exactly what the memory would have said.
+    let file = DumpFile::new("ranges", &build_minidump(&triage_spec()));
+    let loader = MinidumpLoader::load(file.path()).unwrap();
+
+    let from_the_process = ProcessTrait::captured_ranges(&loader);
+    assert_eq!(
+        from_the_process,
+        captured_ranges(file.path()),
+        "captured_ranges() must return what MinidumpMemory::memory_ranges() does"
+    );
+    assert!(
+        !from_the_process.is_empty(),
+        "the fixture captures memory, so an empty answer would make the \
+         comparison above vacuous"
+    );
+}
+
+#[test]
+fn a_process_that_knows_nothing_extra_gets_empty_defaults() {
+    // The three additions are defaulted so an existing implementor keeps
+    // compiling. Empty/false is the honest "I have nothing to declare".
+    let bare = BareProcess;
+    assert_eq!(ProcessTrait::captured_ranges(&bare), Vec::new());
+    assert!(!ProcessTrait::protections_are_synthetic(&bare));
+    assert_eq!(
+        ProcessTrait::guessed_protection_regions(&bare),
+        Vec::<(u64, usize)>::new()
+    );
+}
+
+#[test]
+fn enabling_the_fill_from_the_process_configures_it_exactly_as_the_hand_form() {
+    // The convenience must be the explicit call with the ranges filled in, not
+    // a second policy: same enable, same ranges after whatever normalisation
+    // the filler does. If these two ever diverge, the safety property the
+    // ranges exist for — never invent a page over captured bytes — would hold
+    // for one caller and not the other.
+    let file = DumpFile::new("fill-from-process", &build_minidump(&triage_spec()));
+    let loader = MinidumpLoader::load(file.path()).unwrap();
+
+    let mut fetched = FunctionExecutor::new(&loader).unwrap();
+    fetched.enable_zero_fill_from_process();
+
+    let mut by_hand = FunctionExecutor::new(&loader).unwrap();
+    by_hand.enable_zero_fill(captured_ranges(file.path()));
+
+    assert!(fetched.is_zero_fill_enabled());
+    assert_eq!(
+        fetched.zero_fill.captured_ranges(),
+        by_hand.zero_fill.captured_ranges()
+    );
+    assert!(
+        !fetched.zero_fill.captured_ranges().is_empty(),
+        "an empty range list is what the filler reads as \"nothing is \
+         protected\"; the fixture has captured memory, so this must not be it"
+    );
+}
+
+#[test]
+fn the_process_passes_on_what_the_dump_will_not_say_about_protections() {
+    let described = DumpFile::new(
+        "prot-through",
+        &build_minidump(&standard_spec(ARCH_AMD64, true)),
+    );
+    let loader = MinidumpLoader::load(described.path()).unwrap();
+    let executor = FunctionExecutor::new(&loader).unwrap();
+    assert!(
+        !ProcessTrait::protections_are_synthetic(&loader),
+        "this dump has a memory-info stream"
+    );
+    assert!(
+        !executor.protections_are_synthetic(),
+        "and the executor must report the same thing its process does"
+    );
+    assert!(
+        ProcessTrait::guessed_protection_regions(&loader).is_empty(),
+        "every protection in this fixture is a value we recognise"
+    );
+
+    let blind = DumpFile::new(
+        "prot-through-blind",
+        &build_minidump(&standard_spec(ARCH_AMD64, false)),
+    );
+    let loader = MinidumpLoader::load(blind.path()).unwrap();
+    assert!(
+        ProcessTrait::protections_are_synthetic(&loader),
+        "a dump with no memory-info stream must say so through the process too"
+    );
+    assert!(
+        ProcessTrait::guessed_protection_regions(&loader).is_empty(),
+        "when every region is a guess the flag says so and the list stays empty"
+    );
+}
+
+#[test]
+fn a_guessed_protection_reaches_a_caller_holding_only_the_process() {
+    // The three assertions above are all satisfied by a stub returning an
+    // empty `Vec`: the described fixture has nothing to report and the blind
+    // one is correctly empty. This is the case that is not — a dump that *does*
+    // carry a memory-info stream, with one entry whose protection value means
+    // nothing, so exactly one region is a guess. `a_blank_protection_field_is_
+    // recorded_as_a_guess` pins the same value at the `MinidumpMemory` level;
+    // the point here is that it survives the trip out through `ProcessTrait`
+    // and the executor, which is where the `CowMemory<Rc<dyn MemoryTrait>>`
+    // erasure used to lose it.
+    let mut spec = standard_spec(ARCH_AMD64, true);
+    spec.regions[1].protection = 0;
+
+    let file = DumpFile::new("guessed-through", &build_minidump(&spec));
+    let loader = MinidumpLoader::load(file.path()).unwrap();
+    let executor = FunctionExecutor::new(&loader).unwrap();
+
+    assert!(
+        !ProcessTrait::protections_are_synthetic(&loader),
+        "the stream is present; only this one entry is unusable"
+    );
+    assert_eq!(
+        ProcessTrait::guessed_protection_regions(&loader),
+        vec![(RODATA_BASE, 0x1000)],
+        "the one region whose protection we chose must be named through the \
+         process, not just inside MinidumpMemory"
+    );
+    assert_eq!(
+        executor.guessed_protection_regions(),
+        vec![(RODATA_BASE, 0x1000)],
+        "and a caller holding only the executor must get the same answer"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The mapping is owned, not leaked.
+// ---------------------------------------------------------------------------
+
+/// Open `path` denying all sharing — succeeds only when nothing else in the
+/// system holds the file, a live mmap section included.
+///
+/// This is the probe that actually distinguishes "the mapping was released"
+/// from "the mapping is still there". Deleting is *not*: current Windows
+/// unlinks with POSIX semantics, so `remove_file` happily removes the name of a
+/// file that still has a section over it, and the data lives on until the last
+/// mapping goes. (Which is worth knowing — the leak's most-quoted symptom, a
+/// temp directory filling with undeletable `.dmp` files, does not reproduce on
+/// a current Windows and Rust. The leak was still entirely real: an
+/// `MmapMinidump` per `load`, never freed.)
+#[cfg(windows)]
+fn open_denying_all_sharing(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+}
+
+#[test]
+fn the_mapping_lives_exactly_as_long_as_the_things_that_use_it() {
+    // `load` used to `Box::leak` the whole `MmapMinidump` to manufacture the
+    // `'static` borrow the `ProcessTrait` impl wants — on every call, in
+    // library code, so a process that loaded dumps in a loop mapped every one
+    // of them until it exited. The fix is for the loader to own the mapping;
+    // this pins both halves of "own", because getting either wrong is a bug:
+    // released too late is the leak back again, released too early is a
+    // dangling slice in a memory view (`MinidumpMemory` holds slices straight
+    // into the mapping, and `create_memory` hands one out in an `Rc` that may
+    // outlive the loader).
+    //
+    // Deliberately not a `DumpFile`: this test owns the file's lifetime.
+    let mut path = std::env::temp_dir();
+    path.push(format!(
+        "rdex-test-{}-{}-owned.dmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(&path, build_minidump(&standard_spec(ARCH_AMD64, true))).unwrap();
+
+    let memory = {
+        let loader = MinidumpLoader::load(&path).unwrap();
+
+        #[cfg(windows)]
+        assert!(
+            open_denying_all_sharing(&path).is_err(),
+            "a loaded dump must be mapped — if this passes, the probe below \
+             proves nothing about the mapping being released"
+        );
+
+        ProcessTrait::create_memory(&loader).unwrap()
+    };
+
+    // The loader is gone but its memory view is not, and that view's region
+    // slices point into the mapping. It must therefore still be held.
+    #[cfg(windows)]
+    assert!(
+        open_denying_all_sharing(&path).is_err(),
+        "a memory view outliving its loader must keep the mapping alive; \
+         releasing it here would leave the view's slices dangling"
+    );
+
+    drop(memory);
+
+    // Nothing refers to the mapping any more, so it must be gone.
+    #[cfg(windows)]
+    open_denying_all_sharing(&path).expect(
+        "with the loader and its memory view both dropped nothing should hold \
+         the dump; if this fails, the mapping is still alive and `load` is \
+         still leaking",
+    );
+
+    std::fs::remove_file(&path).expect("and the dump file itself must be removable");
+}
+
+#[test]
+fn a_memory_view_outlives_the_loader_that_made_it() {
+    // `create_memory` returns an `Rc<dyn MemoryTrait + 'static>` a caller may
+    // keep past the loader. The view therefore has to keep the mapping alive on
+    // its own account rather than borrowing the loader's — and every region
+    // slice inside it points straight into that mapping, so if it did not, this
+    // read would be a use-after-free rather than a compile error. Reading the
+    // dump's own bytes back after the loader is gone is the check.
+    let file = DumpFile::new(
+        "outlives",
+        &build_minidump(&standard_spec(ARCH_AMD64, true)),
+    );
+
+    let memory = {
+        let loader = MinidumpLoader::load(file.path()).unwrap();
+        ProcessTrait::create_memory(&loader).unwrap()
+    };
+
+    let mut buffer = [0u8; 4];
+    memory
+        .read(CODE_BASE, &mut buffer)
+        .expect("the dump's code page must still be readable after the loader is dropped");
+    assert_eq!(
+        buffer, [0xcc; 4],
+        "and must still hold the dump's bytes, not freed memory"
     );
 }

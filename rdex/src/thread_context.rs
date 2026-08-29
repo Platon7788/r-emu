@@ -8,7 +8,6 @@
 //! state, and [`apply_thread_context`] puts it back into an engine.
 
 use anyhow::{Result, bail};
-use minidump::format as md;
 use minidump::{MinidumpContext, MinidumpRawContext};
 use remu64::memory::MemoryTrait;
 use remu64::{Engine, Flags, Register};
@@ -127,21 +126,21 @@ impl ThreadContext {
         // and holds the YMM high halves, which a plain CONTEXT does not fill
         // in. Reading XMM out of `vector_register` is the obvious-looking
         // mistake and yields zeroes on every real dump.
-        let save_area = read_fxsave(&raw.float_save);
+        let (xmm, fxsave_mxcsr) = read_fxsave(&raw.float_save);
 
         Ok(ThreadContext {
             thread_id,
             rip: raw.rip,
             gpr,
             rflags: u64::from(raw.eflags),
-            xmm: save_area.xmm_registers,
+            xmm,
             // `CONTEXT_AMD64` carries MXCSR twice: once as its own `mx_csr`
             // field and once inside the FXSAVE image. Windows fills both and
             // they agree; the FXSAVE copy is the architectural one, so prefer
             // it and fall back to the CONTEXT field if it reads as zero (some
             // dump writers leave the save area blank).
-            mxcsr: if save_area.mx_csr != 0 {
-                save_area.mx_csr
+            mxcsr: if fxsave_mxcsr != 0 {
+                fxsave_mxcsr
             } else {
                 raw.mx_csr
             },
@@ -150,56 +149,40 @@ impl ThreadContext {
     }
 }
 
-/// Decode the 512-byte `CONTEXT_AMD64::float_save` blob as an FXSAVE image.
+/// Pull the XMM register file and MXCSR out of the 512-byte
+/// `CONTEXT_AMD64::float_save` blob, which the SDM lays out as an FXSAVE image.
 ///
-/// `minidump-common` derives `Pread` for `XMM_SAVE_AREA32` but the `minidump`
-/// crate re-exports only `scroll::Endian`, not the `Pread` trait itself, so the
-/// derived reader is not reachable from here without taking a direct
-/// dependency on `scroll`. The layout is fixed by the SDM (FXSAVE) and is not
-/// going to change, so it is decoded by hand instead. Every field sits at a
-/// fixed offset inside a fixed-size array, so this cannot fail.
-fn read_fxsave(bytes: &[u8; 512]) -> md::XMM_SAVE_AREA32 {
+/// Returns `([u128; 16], u32)` — the sixteen XMM registers and MXCSR — because
+/// those are the only two things [`ThreadContext`] carries. An earlier version
+/// built a whole `XMM_SAVE_AREA32` here, which read as a faithful decode of the
+/// save area but was not one: eleven of its thirteen fields were never looked
+/// at, and `reserved4` was hardcoded to zeroes rather than read. Returning the
+/// two values actually used claims exactly the fidelity this has. Should the
+/// x87 stack or the FPU control/status words ever be needed, widen the tuple
+/// (or introduce a struct then) — the offsets are all in the same table.
+///
+/// The layout is fixed by the SDM and is decoded by hand: `minidump-common`
+/// derives `Pread` for `XMM_SAVE_AREA32`, but the `minidump` crate re-exports
+/// only `scroll::Endian` and not the `Pread` trait, so the derived reader is
+/// not reachable without a direct dependency on `scroll`. Both values sit at
+/// fixed offsets inside a fixed-size array, so this cannot fail.
+fn read_fxsave(bytes: &[u8; 512]) -> ([u128; 16], u32) {
     /// Byte offset of `xmm_registers` in an FXSAVE image (SDM Vol. 1, table
     /// "Non-64-bit-Mode Layout of the FXSAVE Area"): 32 bytes of control/status
     /// fields followed by the eight 16-byte x87 slots.
     const XMM_OFFSET: usize = 160;
     /// Byte offset of `mx_csr`.
     const MXCSR_OFFSET: usize = 24;
-    /// Byte offset of the eight x87 register slots.
-    const FLOAT_OFFSET: usize = 32;
-
-    let u16_at = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]);
-    let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
-    let u128_at = |o: usize| u128::from_le_bytes(bytes[o..o + 16].try_into().unwrap());
-
-    let mut float_registers = [0u128; 8];
-    for (i, slot) in float_registers.iter_mut().enumerate() {
-        *slot = u128_at(FLOAT_OFFSET + i * 16);
-    }
 
     let mut xmm_registers = [0u128; 16];
     for (i, slot) in xmm_registers.iter_mut().enumerate() {
-        *slot = u128_at(XMM_OFFSET + i * 16);
+        let o = XMM_OFFSET + i * 16;
+        *slot = u128::from_le_bytes(bytes[o..o + 16].try_into().unwrap());
     }
 
-    md::XMM_SAVE_AREA32 {
-        control_word: u16_at(0),
-        status_word: u16_at(2),
-        tag_word: bytes[4],
-        reserved1: bytes[5],
-        error_opcode: u16_at(6),
-        error_offset: u32_at(8),
-        error_selector: u16_at(12),
-        reserved2: u16_at(14),
-        data_offset: u32_at(16),
-        data_selector: u16_at(20),
-        reserved3: u16_at(22),
-        mx_csr: u32_at(MXCSR_OFFSET),
-        mx_csr_mask: u32_at(28),
-        float_registers,
-        xmm_registers,
-        reserved4: [0u8; 96],
-    }
+    let mx_csr = u32::from_le_bytes(bytes[MXCSR_OFFSET..MXCSR_OFFSET + 4].try_into().unwrap());
+
+    (xmm_registers, mx_csr)
 }
 
 /// A human-readable name for a non-AMD64 context flavour, for error messages.
@@ -256,6 +239,7 @@ pub fn apply_thread_context<M: MemoryTrait<PS>, const PS: u64>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use minidump::format as md;
     use remu64::{EngineMode, OwnedMemory};
 
     /// Build a `CONTEXT_AMD64` with recognisable values in every field the

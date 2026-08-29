@@ -93,23 +93,51 @@ impl<'a> FunctionExecutor<'a> {
     /// then read as zeroes for the rest of the run with nothing recording it.
     /// Non-page-aligned regions are normal in triage dumps.
     ///
-    /// For a minidump, pass
-    /// [`MinidumpMemory::memory_ranges`](crate::MinidumpMemory::memory_ranges).
-    /// Pass an empty iterator only for a backing that genuinely has no captured
-    /// ranges to declare, such as an empty `OwnedMemory` in a test.
-    ///
-    /// ## Why the ranges are not fetched automatically
-    ///
-    /// They should be, and cannot be from here. The engine's memory is
-    /// `CowMemory<Rc<dyn MemoryTrait>>`, which has erased the `MinidumpMemory`
-    /// underneath, and [`ProcessTrait`] — the one thing this executor still
-    /// holds concretely — has no method that exposes them. The fix is a
-    /// `ProcessTrait::captured_ranges(&self) -> Vec<(u64, u64)>` with a default
-    /// of `Vec::new()`, forwarding to `MinidumpMemory::memory_ranges` in the
-    /// minidump implementation; until that exists the caller supplies them.
+    /// Most callers want
+    /// [`enable_zero_fill_from_process`](Self::enable_zero_fill_from_process),
+    /// which asks the process for its own ranges. This explicit form stays for
+    /// the case that one cannot serve: a backing whose captured ranges the
+    /// [`ProcessTrait`] does not know — a hand-built `OwnedMemory`, or a
+    /// process implementation whose `captured_ranges` is still the empty
+    /// default. Pass an empty iterator only for a backing that genuinely has no
+    /// captured ranges to declare.
     pub fn enable_zero_fill(&mut self, captured_ranges: impl IntoIterator<Item = (u64, u64)>) {
         self.zero_fill.set_captured_ranges(captured_ranges);
         self.zero_fill.set_enabled(true);
+    }
+
+    /// Turn the zero-page responder on with the captured ranges this
+    /// executor's own process reports.
+    ///
+    /// Same guarantees and the same warning as
+    /// [`enable_zero_fill`](Self::enable_zero_fill) — the ranges are simply
+    /// fetched rather than demanded. For a `MinidumpLoader` they are exactly
+    /// `MinidumpMemory::memory_ranges`, so this is what a minidump caller
+    /// should use.
+    ///
+    /// One caveat worth knowing: a [`ProcessTrait`] implementation that has not
+    /// overridden [`captured_ranges`](ProcessTrait::captured_ranges) returns
+    /// the empty default, and empty means "nothing is protected" to the filler
+    /// — the unsafe configuration the explicit argument exists to prevent. This
+    /// is safe for a `MinidumpLoader`; for a process source you did not write,
+    /// check that it answers before relying on this.
+    pub fn enable_zero_fill_from_process(&mut self) {
+        let captured_ranges = self.process.captured_ranges();
+        self.enable_zero_fill(captured_ranges);
+    }
+
+    /// Whether the memory permissions behind this executor are guessed rather
+    /// than recorded — see
+    /// [`ProcessTrait::protections_are_synthetic`]. `true` means no conclusion
+    /// about what a page was allowed to do is worth drawing.
+    pub fn protections_are_synthetic(&self) -> bool {
+        self.process.protections_are_synthetic()
+    }
+
+    /// The individual `(base_address, size)` ranges whose permission was
+    /// guessed — see [`ProcessTrait::guessed_protection_regions`].
+    pub fn guessed_protection_regions(&self) -> Vec<(u64, usize)> {
+        self.process.guessed_protection_regions()
     }
 
     /// Go back to failing the run on a page the dump never captured.
@@ -154,12 +182,37 @@ impl<'a> FunctionExecutor<'a> {
     fn setup_stack(&mut self) -> Result<()> {
         let stack_size = 0x10000000;
         self.vm_context.setup_stack(self.stack_base, stack_size)?;
+        self.reset_call_stack();
+        Ok(())
+    }
 
+    /// Put RSP back where this executor's own call site is, without touching
+    /// the stack mapping or anything else in the engine.
+    ///
+    /// The one caller that needs this is "restore a dumped thread, then call a
+    /// function into it". [`apply_thread_context`](crate::apply_thread_context)
+    /// faithfully overwrites RSP with the dumped thread's stack pointer, which
+    /// points into the dump's own stack — not into the region this executor
+    /// mapped, and not at a frame this call may overwrite. Before Stage 2 the
+    /// only way through was to read RSP off the engine before applying the
+    /// context and write it back afterwards, because the arithmetic lived in
+    /// the private `setup_stack`. Now the value is computed here and
+    /// `setup_stack` delegates, so there is exactly one definition of "where a
+    /// call starts" and no caller has to keep a copy of it.
+    ///
+    /// Applying the dumped context first and calling this second is the right
+    /// order: everything else the context carries (the callee-saved registers,
+    /// RFLAGS, the XMM file, MXCSR) is what the call should run under, and only
+    /// RSP has to be taken back.
+    ///
+    /// This does *not* re-map or clear the stack — the bytes already written to
+    /// it stay written. For a full teardown use
+    /// [`reset_for_reuse`](Self::reset_for_reuse).
+    pub fn reset_call_stack(&mut self) {
         let call_site_rsp = (self.stack_base - 0x1000) & !0xf;
         self.vm_context
             .engine
             .reg_write(Register::RSP, call_site_rsp);
-        Ok(())
     }
 
     pub fn execute_function(

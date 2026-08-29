@@ -6,6 +6,7 @@ use remu64::{
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Translate a Win32 memory-protection constant into a `remu64`
 /// [`Permission`] set.
@@ -107,6 +108,13 @@ pub struct MinidumpMemory<'a> {
     /// not a Win32 constant. See
     /// [`guessed_protection_regions`](Self::guessed_protection_regions).
     guessed_regions: Vec<(u64, usize)>,
+    /// The mapping every slice in `regions` points into, when this view owns it
+    /// rather than borrowing it — see [`from_arc`](Self::from_arc). `None` for
+    /// a view built by [`new`](Self::new) from a borrow the caller keeps alive.
+    ///
+    /// Declared last so it is dropped last: fields are dropped in declaration
+    /// order, and the mapping must outlive the slices that point into it.
+    _dump: Option<Arc<MmapMinidump>>,
 }
 
 impl<'a> MinidumpMemory<'a> {
@@ -120,7 +128,22 @@ impl<'a> MinidumpMemory<'a> {
     /// `READ | WRITE | EXEC`, and
     /// [`protections_are_synthetic`](Self::protections_are_synthetic) says so
     /// rather than leaving a caller to assume the dump meant RWX.
-    pub fn new(dump: &'a MmapMinidump) -> Result<Self> {
+    /// Infallible: every stream this reads is optional, and a dump missing all
+    /// of them yields an empty view rather than an error. It used to return
+    /// `Result` — with a single `Ok` and no `?` in the body — and that unused
+    /// error channel was a live hazard rather than harmless future-proofing.
+    /// [`ProcessTrait::captured_ranges`](crate::ProcessTrait::captured_ranges)
+    /// returns a bare `Vec`, so a loader forwarding to this had to turn any
+    /// error into an empty range list, and empty is precisely what
+    /// [`ZeroPageFiller`](crate::ZeroPageFiller) reads as "nothing is captured,
+    /// invent freely" — the configuration the required argument on
+    /// `enable_zero_fill` exists to prevent. An error here would have quietly
+    /// become zero pages written over real dump bytes.
+    ///
+    /// So: if this ever needs a failing path, adding one is deliberately a
+    /// breaking change. Whoever adds it has to look at every caller and decide
+    /// what the failure means there, which is the point.
+    pub fn new(dump: &'a MmapMinidump) -> Self {
         let mut regions = BTreeMap::new();
         let mut guessed_regions = Vec::new();
 
@@ -179,12 +202,95 @@ impl<'a> MinidumpMemory<'a> {
             }
         }
 
-        Ok(MinidumpMemory {
+        MinidumpMemory {
             regions,
             last_region: RefCell::new(None),
             protections_synthetic,
             guessed_regions,
-        })
+            _dump: None,
+        }
+    }
+
+    /// Build the memory view of a dump this view will keep alive itself.
+    ///
+    /// Identical to [`new`](Self::new) in what it reads; the difference is
+    /// ownership. `new` borrows, so the caller must hold the `MmapMinidump`
+    /// for at least as long as the view — and that is impossible to arrange
+    /// for the value [`MinidumpLoader::create_memory`](crate::MinidumpLoader)
+    /// has to return, an `Rc<dyn MemoryTrait + 'static>` that may outlive the
+    /// loader it came from. That impossibility is why `MinidumpLoader::load`
+    /// used to `Box::leak` the whole mapping. Here the view holds a clone of
+    /// the `Arc` instead, so the mapping is unmapped when the last view and
+    /// loader referring to it are dropped, and the dump file becomes deletable
+    /// again (on Windows a live mapping keeps the file open).
+    ///
+    /// `Arc` rather than `Rc` only so that `MinidumpMemory` and
+    /// `MinidumpLoader` keep whatever `Send`/`Sync` the dump itself has; the
+    /// clone happens twice per load and the atomics do not matter.
+    ///
+    /// # Why this is `pub(crate)`
+    ///
+    /// It produces the only `MinidumpMemory<'static>` in the crate, and
+    /// `'static` here is a claim the type system cannot check: it is true only
+    /// because the value keeps its own share of the mapping. Handing that
+    /// value to outside code means handing out a type whose lifetime parameter
+    /// lies about where its bytes come from, and every borrow-shortening rule
+    /// below then has to hold against arbitrary callers rather than one.
+    ///
+    /// Its single caller, `MinidumpLoader::create_memory`, immediately erases
+    /// it to `Rc<dyn MemoryTrait>`, through which the only way to reach a
+    /// region is `MemoryTrait::find_region` — whose `MemoryRegionRef<'_>` is
+    /// tied to the borrow of the trait object. So no caller outside this crate
+    /// can name, construct, or borrow from a `MinidumpMemory<'static>` at all.
+    pub(crate) fn from_arc(dump: Arc<MmapMinidump>) -> MinidumpMemory<'static> {
+        // SAFETY: the borrow is extended to `'static` and then confined to a
+        // value that owns a clone of the `Arc` it came from. The extension is
+        // sound only while the confinement holds, so both halves are load-
+        // bearing and both are checked here.
+        //
+        // The extension:
+        //
+        // - The `MmapMinidump` lives in the `Arc`'s allocation, at an address
+        //   that does not change for the life of that allocation. A reference
+        //   taken through `Arc::as_ptr` therefore stays valid as long as any
+        //   clone of the `Arc` is alive.
+        // - The clone stored in `_dump` below is alive for exactly as long as
+        //   the returned `MinidumpMemory`, so every slice `new` takes out of
+        //   the mapping outlives its use and dies before the mapping does.
+        //   `_dump` is the last-declared field, so it is also dropped last.
+        // - The reference is shared, and nothing can obtain a `&mut` to contend
+        //   with it: `Arc::get_mut`/`make_mut` need the sole `Arc`, and the
+        //   clone this function stores is a private field of a type with no
+        //   `Clone`, no `Copy` and no accessor for it.
+        //
+        // The confinement — no `&'static [u8]` may escape the returned value,
+        // because the mapping dies with it. `'a` is `'static` for a view built
+        // here, so any public signature mentioning `'a` in its return type
+        // hands out a borrow that outlives the mapping. Every one of them is
+        // therefore either owned or re-tied to `&self`:
+        //
+        // - `regions()` yields `&MemoryRegionRef<'_>`, not `&MemoryRegionRef<'a>`
+        //   — this is the whole reason for that signature. `MemoryRegionRef` is
+        //   covariant in its lifetime, so the shortening is a free coercion.
+        //   Written with `'a` it let a caller copy `MemoryRegionRef::data` (a
+        //   public `Copy` field of type `&'a [u8]`) straight out as a
+        //   `&'static [u8]` and read it after the view dropped.
+        // - `find_region` / `find_region_mut` (the `MemoryTrait` impls) return
+        //   `MemoryRegionRef<'_>` / `MemoryRegionMut<'_>`, tied to `&self` by
+        //   the trait's own signature.
+        // - `memory_ranges()` returns an owned `Vec<(u64, u64)>` of addresses,
+        //   which borrow nothing.
+        // - `guessed_protection_regions()` returns `&[(u64, usize)]` tied to
+        //   `&self`, and its elements are integers regardless.
+        // - `region_count()`, `protections_are_synthetic()` return scalars.
+        // - `last_region` is private, and `_dump` has no accessor.
+        //
+        // Anything added to this type that returns `'a` in its output must
+        // either shorten to `&self` or be `pub(crate)`.
+        let dump_ref: &'static MmapMinidump = unsafe { &*Arc::as_ptr(&dump) };
+        let mut memory = MinidumpMemory::new(dump_ref);
+        memory._dump = Some(dump);
+        memory
     }
 
     /// Whether the region protections are invented rather than read from the
@@ -220,7 +326,16 @@ impl<'a> MinidumpMemory<'a> {
         &self.guessed_regions
     }
 
-    pub fn regions(&self) -> impl Iterator<Item = &MemoryRegionRef<'a>> {
+    /// The regions this view holds, borrowed for no longer than the view.
+    ///
+    /// The item is `&MemoryRegionRef<'_>` and **not** `&MemoryRegionRef<'a>`,
+    /// deliberately. For a view built by [`from_arc`](Self::from_arc) `'a` is
+    /// `'static`, and `MemoryRegionRef::data` is a public `Copy` field of type
+    /// `&'a [u8]`, so the wider signature let a caller copy a `&'static [u8]`
+    /// out of the iterator and read it after the view — and with it the mapping
+    /// those bytes live in — had dropped. `MemoryRegionRef` is covariant in its
+    /// lifetime, so shortening it costs nothing.
+    pub fn regions(&self) -> impl Iterator<Item = &MemoryRegionRef<'_>> {
         self.regions.values()
     }
 

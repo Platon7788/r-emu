@@ -5,22 +5,75 @@ use anyhow::{Context, Result, anyhow, bail};
 use minidump::*;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
+
+/// How a [`MinidumpLoader`] came by its mapping.
+///
+/// [`MinidumpLoader::load`] opens the file itself and must keep the mapping
+/// alive for as long as the loader — and for as long as any memory view the
+/// loader hands out, which can outlive it. [`MinidumpLoader::from_minidump`]
+/// is handed a mapping the caller already owns and keeps. One type has to
+/// serve both, so it holds either.
+///
+/// Note what this deliberately is *not*: a `&'a MmapMinidump` pointing into an
+/// owned `Arc` in the same struct. Every borrow of the mapping here is derived
+/// from the handle on demand and tied to `&self`, so the owning case needs no
+/// self-reference and no unsafe. The single lifetime extension this design
+/// needs is confined to
+/// [`MinidumpMemory::from_arc`](crate::MinidumpMemory::from_arc), which is the
+/// one place that must produce a value outliving the loader.
+enum DumpHandle<'a> {
+    /// The loader owns the mapping and drops it with itself.
+    Owned(Arc<MmapMinidump>),
+    /// The caller owns the mapping and outlives the loader.
+    Borrowed(&'a MmapMinidump),
+}
+
+impl DumpHandle<'_> {
+    fn get(&self) -> &MmapMinidump {
+        match self {
+            DumpHandle::Owned(dump) => dump,
+            DumpHandle::Borrowed(dump) => dump,
+        }
+    }
+}
 
 pub struct MinidumpLoader<'a> {
-    dump: &'a MmapMinidump,
+    dump: DumpHandle<'a>,
     modules: Vec<MinidumpModule>,
     memory_regions: HashMap<u64, (u64, usize)>, // (base_address, size)
 }
 
 impl<'a> MinidumpLoader<'a> {
+    /// Open the minidump at `path` and take ownership of the mapping.
+    ///
+    /// The returned loader owns its `MmapMinidump`: dropping it (and any
+    /// memory view [`create_memory`](ProcessTrait::create_memory) produced from
+    /// it) unmaps the file. That is worth stating because it did not used to be
+    /// true — this leaked the whole mapping with `Box::leak` to manufacture the
+    /// `'static` borrow the [`ProcessTrait`] impl needs, on every call, in
+    /// library code. Beyond the obvious unbounded growth for a caller that
+    /// loads more than one dump, on Windows a live mapping keeps its file
+    /// handle open, so the dump file could not be deleted for the rest of the
+    /// process's life.
+    ///
+    /// The signature is unchanged: `MinidumpLoader<'static>` is still what you
+    /// get, since a loader that owns its mapping borrows nothing.
     pub fn load<P: AsRef<Path>>(path: P) -> Result<MinidumpLoader<'static>> {
-        let dump = Box::leak(Box::new(MmapMinidump::read_path(&path).with_context(
-            || format!("Failed to read minidump file: {:?}", path.as_ref()),
-        )?));
-        MinidumpLoader::from_minidump(dump)
+        let dump = Arc::new(
+            MmapMinidump::read_path(&path)
+                .with_context(|| format!("Failed to read minidump file: {:?}", path.as_ref()))?,
+        );
+        MinidumpLoader::from_handle(DumpHandle::Owned(dump))
     }
 
+    /// Build a loader over a mapping the caller owns and will outlive it with.
     pub fn from_minidump(dump: &'a MmapMinidump) -> Result<MinidumpLoader<'a>> {
+        MinidumpLoader::from_handle(DumpHandle::Borrowed(dump))
+    }
+
+    fn from_handle(handle: DumpHandle<'a>) -> Result<MinidumpLoader<'a>> {
+        let dump = handle.get();
         let modules = if let Ok(module_list) = dump.get_stream::<MinidumpModuleList>() {
             module_list.iter().cloned().collect()
         } else {
@@ -39,7 +92,7 @@ impl<'a> MinidumpLoader<'a> {
         }
 
         Ok(MinidumpLoader {
-            dump,
+            dump: handle,
             modules,
             memory_regions,
         })
@@ -97,12 +150,50 @@ impl<'a> MinidumpLoader<'a> {
     }
 
     pub fn get_dump(&self) -> &MmapMinidump {
-        self.dump
+        self.dump.get()
+    }
+
+    /// A fresh memory view of this dump, borrowed from the loader.
+    ///
+    /// Cheap enough for the occasional metadata question — it walks the memory
+    /// and memory-info streams once and builds a `BTreeMap` of slice
+    /// references, copying no dump bytes. The three `ProcessTrait` queries
+    /// below go through it rather than caching one, because caching would
+    /// mean storing a view that borrows `self` inside `self`.
+    ///
+    /// [`MinidumpMemory::new`] is infallible, which matters here: these three
+    /// answer through `ProcessTrait` signatures that have no error channel, so
+    /// an error would have had to become an empty/`false` answer — and for
+    /// `captured_ranges` empty is the reading that tells the zero-page filler
+    /// nothing is protected. There is no such degradation to make.
+    fn memory_view(&self) -> MinidumpMemory<'_> {
+        MinidumpMemory::new(self.dump.get())
+    }
+
+    /// The `(start, end)` ranges this dump actually captured — exactly
+    /// [`MinidumpMemory::memory_ranges`], which is what
+    /// [`FunctionExecutor::enable_zero_fill`](crate::FunctionExecutor::enable_zero_fill)
+    /// wants.
+    pub fn captured_ranges(&self) -> Vec<(u64, u64)> {
+        self.memory_view().memory_ranges()
+    }
+
+    /// Whether this dump's region protections are guessed rather than
+    /// recorded — see [`MinidumpMemory::protections_are_synthetic`].
+    pub fn protections_are_synthetic(&self) -> bool {
+        self.memory_view().protections_are_synthetic()
+    }
+
+    /// The individual ranges whose protection was guessed — see
+    /// [`MinidumpMemory::guessed_protection_regions`].
+    pub fn guessed_protection_regions(&self) -> Vec<(u64, usize)> {
+        self.memory_view().guessed_protection_regions().to_vec()
     }
 
     pub fn get_teb_address(&self) -> Result<u64> {
         let thread_list = self
             .dump
+            .get()
             .get_stream::<MinidumpThreadList>()
             .with_context(|| "Failed to get thread list from minidump")?;
 
@@ -119,7 +210,7 @@ impl<'a> MinidumpLoader<'a> {
     /// stored them. The first is the one
     /// [`main_thread_context`](Self::main_thread_context) uses.
     pub fn thread_ids(&self) -> Vec<u32> {
-        match self.dump.get_stream::<MinidumpThreadList>() {
+        match self.dump.get().get_stream::<MinidumpThreadList>() {
             Ok(thread_list) => thread_list
                 .threads
                 .iter()
@@ -140,6 +231,7 @@ impl<'a> MinidumpLoader<'a> {
     pub fn get_thread_context(&self, thread_id: u32) -> Result<ThreadContext> {
         let thread_list = self
             .dump
+            .get()
             .get_stream::<MinidumpThreadList>()
             .map_err(|e| anyhow!("failed to get thread list from minidump: {e}"))?;
 
@@ -147,12 +239,16 @@ impl<'a> MinidumpLoader<'a> {
             .get_thread(thread_id)
             .ok_or_else(|| anyhow!("minidump has no thread with id {thread_id}"))?;
 
-        let system_info = self.dump.get_stream::<MinidumpSystemInfo>().map_err(|e| {
-            anyhow!(
-                "minidump has no system-info stream, so its thread contexts cannot be \
+        let system_info = self
+            .dump
+            .get()
+            .get_stream::<MinidumpSystemInfo>()
+            .map_err(|e| {
+                anyhow!(
+                    "minidump has no system-info stream, so its thread contexts cannot be \
                  parsed (the CONTEXT flavour is not self-describing): {e}"
-            )
-        })?;
+                )
+            })?;
 
         if system_info.raw.processor_architecture
             != format::ProcessorArchitecture::PROCESSOR_ARCHITECTURE_AMD64 as u16
@@ -164,7 +260,7 @@ impl<'a> MinidumpLoader<'a> {
             );
         }
 
-        let misc = self.dump.get_stream::<MinidumpMiscInfo>().ok();
+        let misc = self.dump.get().get_stream::<MinidumpMiscInfo>().ok();
 
         let context = thread
             .context(&system_info, misc.as_ref())
@@ -178,6 +274,7 @@ impl<'a> MinidumpLoader<'a> {
     pub fn main_thread_context(&self) -> Result<ThreadContext> {
         let thread_list = self
             .dump
+            .get()
             .get_stream::<MinidumpThreadList>()
             .map_err(|e| anyhow!("failed to get thread list from minidump: {e}"))?;
 
@@ -220,13 +317,31 @@ where
         MinidumpLoader::find_module_for_address(self, address)
     }
     fn create_memory(&self) -> Result<VmMemory> {
-        Ok(std::rc::Rc::new(MinidumpMemory::new(self.dump)?))
+        // The returned `Rc<dyn MemoryTrait + 'static>` may outlive this loader,
+        // so the owning case hands the view its own share of the mapping rather
+        // than a borrow. The borrowing case is already `'static` by the `'a:
+        // 'static` bound on this impl — the caller is holding the mapping.
+        match &self.dump {
+            DumpHandle::Owned(dump) => {
+                Ok(std::rc::Rc::new(MinidumpMemory::from_arc(Arc::clone(dump))))
+            }
+            DumpHandle::Borrowed(dump) => Ok(std::rc::Rc::new(MinidumpMemory::new(dump))),
+        }
     }
     fn get_teb_address(&self) -> Result<u64> {
         MinidumpLoader::get_teb_address(self)
     }
     fn get_thread_context(&self) -> Result<Option<ThreadContext>> {
         MinidumpLoader::main_thread_context(self).map(Some)
+    }
+    fn captured_ranges(&self) -> Vec<(u64, u64)> {
+        MinidumpLoader::captured_ranges(self)
+    }
+    fn protections_are_synthetic(&self) -> bool {
+        MinidumpLoader::protections_are_synthetic(self)
+    }
+    fn guessed_protection_regions(&self) -> Vec<(u64, usize)> {
+        MinidumpLoader::guessed_protection_regions(self)
     }
     fn get_architecture(&self) -> ProcessArchitecture {
         ProcessArchitecture::X64
@@ -258,6 +373,15 @@ where
     }
     fn get_thread_context(&self) -> Result<Option<ThreadContext>> {
         <MinidumpLoader<'a> as ProcessTrait>::get_thread_context(*self)
+    }
+    fn captured_ranges(&self) -> Vec<(u64, u64)> {
+        <MinidumpLoader<'a> as ProcessTrait>::captured_ranges(*self)
+    }
+    fn protections_are_synthetic(&self) -> bool {
+        <MinidumpLoader<'a> as ProcessTrait>::protections_are_synthetic(*self)
+    }
+    fn guessed_protection_regions(&self) -> Vec<(u64, usize)> {
+        <MinidumpLoader<'a> as ProcessTrait>::guessed_protection_regions(*self)
     }
     fn get_architecture(&self) -> ProcessArchitecture {
         <MinidumpLoader<'a> as ProcessTrait>::get_architecture(*self)

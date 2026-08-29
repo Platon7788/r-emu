@@ -35,6 +35,48 @@ pub trait ProcessTrait {
         Ok(None)
     }
 
+    /// The `(start, end)` byte ranges this process source actually captured.
+    ///
+    /// The zero-page filler needs these to know which faults it must *not*
+    /// answer, and until this existed there was no way to ask: by the time the
+    /// engine holds the memory it is a `CowMemory<Rc<dyn MemoryTrait>>`, which
+    /// has erased whichever concrete backing knows the answer. The process is
+    /// the one thing a [`FunctionExecutor`](crate::FunctionExecutor) still
+    /// holds concretely, so the question belongs here.
+    ///
+    /// Defaults to empty — "I have no captured-range list to offer" — which is
+    /// the honest answer for a source that maps everything it has. Note that
+    /// empty is also what the filler treats as "nothing is protected", so a
+    /// backing that *does* have partial coverage must override this rather than
+    /// leave the default.
+    fn captured_ranges(&self) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
+
+    /// Whether the memory permissions this process source reports are invented
+    /// rather than recorded.
+    ///
+    /// `true` means nothing in the source described protections at all, so
+    /// every region was stamped with a guess. An analysis that concludes "this
+    /// page was writable" off such a source has concluded nothing.
+    ///
+    /// Defaults to `false`: a source that says nothing about this is taken to
+    /// be reporting real permissions, which is the pre-existing assumption
+    /// every caller already makes.
+    fn protections_are_synthetic(&self) -> bool {
+        false
+    }
+
+    /// Individual `(base_address, size)` ranges whose permission was guessed,
+    /// for a source whose protections are otherwise real.
+    ///
+    /// Always empty when [`protections_are_synthetic`](Self::protections_are_synthetic)
+    /// is `true` — there, *every* region is a guess and the flag already says
+    /// so. Defaults to empty.
+    fn guessed_protection_regions(&self) -> Vec<(u64, usize)> {
+        Vec::new()
+    }
+
     /// Architecture information
     fn get_architecture(&self) -> ProcessArchitecture;
 }
