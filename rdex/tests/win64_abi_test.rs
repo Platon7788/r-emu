@@ -499,3 +499,98 @@ fn an_fname_and_an_fstring_in_one_call_get_storage_neither_the_other_nor_the_fra
          was carved out below it"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The frame must actually *reserve* the space it hands out.
+// ---------------------------------------------------------------------------
+
+/// A callee that uses its home space does not destroy a by-reference argument
+/// of the same call.
+///
+/// `the_shadow_space_above_the_return_address_is_writable_home_space` proves
+/// the home space is *writable*, and
+/// `an_fname_argument_arrives_as_a_pointer_to_its_two_int32_fields` proves an
+/// `FName` arrives by reference. Neither is a test where both are true at once,
+/// and a mutation run found the gap: `setup_fastcall` computes its frame as
+/// `FIRST_STACK_ARG_OFFSET + 8 * stack_arg_count`, and with `+` mutated to `*`
+/// and four or fewer arguments the frame becomes **zero bytes** — every offset
+/// the marshaller writes is relative to the entry RSP `reserve_call_frame`
+/// returns, so the frame being the wrong size is invisible until something
+/// lands on top of something else. With a zero-byte frame the callee's home
+/// space starts exactly where the marshalled `FName` was pushed, and the first
+/// register spill overwrites it.
+///
+/// So the callee here does both: it spills RCX into its home space the way a
+/// real prologue does, and *then* dereferences RCX. The value it reads back is
+/// the assertion.
+#[test]
+fn a_callee_that_uses_its_home_space_does_not_destroy_its_own_fname_argument() {
+    // mov [rsp+8], rcx   — the ordinary "spill my first argument home" prologue
+    // rax = (u32)[rcx] << 32 | (u32)[rcx+4]
+    let body = assemble(|a| {
+        a.mov(qword_ptr(rsp + 8), rcx)?;
+        a.mov(eax, dword_ptr(rcx))?;
+        a.shl(rax, 32)?;
+        a.mov(edx, dword_ptr(rcx + 4))?;
+        a.or(rax, rdx)?;
+        a.ret()
+    });
+
+    let executor = call_with(
+        &body,
+        vec![ArgumentType::FName(FName {
+            comparison_index: 0x1234_5678,
+            value: -2,
+        })],
+    );
+
+    assert_eq!(
+        executor.get_return_value(),
+        0x1234_5678_ffff_fffe,
+        "the 32 bytes of home space the caller owes the callee must be *reserved* below the \
+         marshalled arguments, not overlaid on them: spilling RCX home must not overwrite the \
+         FName that RCX points at"
+    );
+}
+
+/// An `FString` with no characters comes back as no characters.
+///
+/// `read_fstring_output` reads the buffer only `if data_ptr != 0 && num > 0`.
+/// Weakening either half — `&&` to `||`, or `num > 0` to `num >= 0` — turns an
+/// empty string from `data: None` into `data: Some(vec![])`, and no test round
+/// tripped an `FString` whose `num` was zero, so nothing noticed. An empty
+/// `FString` is the ordinary result of a function that returned nothing, so
+/// the distinction is one a caller reads.
+#[test]
+fn an_fstring_with_no_characters_comes_back_with_no_buffer() {
+    // The callee only reports num, so the assertion is about the marshalling
+    // and the read-back, not about anything the guest did.
+    let body = assemble(|a| {
+        a.mov(eax, dword_ptr(rcx + 8))?; // FString::num
+        a.ret()
+    });
+
+    let mut executor = call_with(
+        &body,
+        vec![ArgumentType::FString(FString {
+            // A real buffer, so `data_ptr` is non-zero: this is the case that
+            // tells the two halves of the guard apart. `num` is what says the
+            // string is empty.
+            data: Some(utf16("x")),
+            num: 0,
+            max: 16,
+        })],
+    );
+
+    assert_eq!(executor.get_return_value(), 0, "num arrived as zero");
+
+    let outputs = executor.read_fstring_outputs().unwrap();
+    assert_eq!(outputs.len(), 1);
+    assert!(
+        outputs[0].data.is_none(),
+        "an FString of length zero has no characters to read, and `None` is not the same answer \
+         as an empty buffer: got {:?}",
+        outputs[0].data
+    );
+    assert_eq!(outputs[0].num, 0);
+}

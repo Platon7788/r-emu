@@ -1,0 +1,272 @@
+//! The three adapter impls of [`MemoryTrait`]: `Box<dyn MemoryTrait>`,
+//! `Rc<M>`, and `Rc<dyn MemoryTrait>`.
+//!
+//! # Why this file exists
+//!
+//! `Engine` is generic over `MemoryTrait` so a backing can be swapped, and
+//! these three impls are what make swapping possible — a boxed trait object for
+//! "any memory, chosen at run time", and the two `Rc` forms for a memory shared
+//! with something outside the engine. Each forwards eleven methods to its inner
+//! memory, and forwarding is exactly the kind of code nobody writes a test for.
+//!
+//! A mutation run over `src/memory.rs` said so plainly: 66 of the file's 95
+//! surviving mutants lived in these three impls, and *every* method of *every*
+//! one of them could be replaced by `Ok(())`, `None`, `true` or `false` without
+//! a single test in the workspace failing. Three of those survivors were worse
+//! than a wrong answer: the `Rc::strong_count(self) > 1` guard — which exists to
+//! turn an aliasing bug into a named panic instead of a silent one — could be
+//! flipped to `>= 1`, making every write panic, and nothing noticed.
+//!
+//! # What is asserted
+//!
+//! Each adapter is driven through the whole trait and compared against what the
+//! same operations do on a bare `OwnedMemory`: forwarding means "the adapter is
+//! not observable", so the assertion is that the answers are identical, not
+//! merely plausible. The `Rc` guard is pinned from *both* sides, which is what
+//! a boundary needs: with one handle every mutating method must work, and with
+//! a second handle alive every one of them must panic with its own message.
+
+use std::rc::Rc;
+
+use remu64::memory::{MemoryTrait, OwnedMemory};
+use remu64::{EmulatorError, Permission};
+
+const PAGE: u64 = 0x1000;
+const A: u64 = 0x1_0000;
+const B: u64 = 0x1_1000;
+/// Nothing is ever mapped here.
+const UNMAPPED: u64 = 0x9_0000;
+
+const PATTERN: [u8; 4] = [0xDE, 0xAD, 0xBE, 0xEF];
+
+/// The layout every adapter below is driven through, so the expected answers
+/// are the same for all of them.
+fn seed<M: MemoryTrait>(memory: &mut M) {
+    memory.map(A, PAGE as usize, Permission::ALL).unwrap();
+    memory
+        .map(B, PAGE as usize, Permission::READ | Permission::WRITE)
+        .unwrap();
+    memory.write(A, &PATTERN).unwrap();
+}
+
+/// Drive the whole trait and return an answer for every method, so a forwarding
+/// impl can be compared against the memory it forwards to rather than against a
+/// hand-written expectation.
+///
+/// Taking `&mut` and returning owned data keeps this usable for `Box<dyn ..>`,
+/// `Rc<M>` and `Rc<dyn ..>` alike, none of which can hand out a borrow of the
+/// inner memory.
+#[derive(Debug, PartialEq, Eq)]
+struct Answers {
+    is_mapped: (bool, bool),
+    permissions: (Option<u32>, Option<u32>),
+    region: Option<(u64, u64, u32)>,
+    region_mut: Option<(u64, u64, u32)>,
+    read: Result<Vec<u8>, String>,
+    read_unmapped: Result<Vec<u8>, String>,
+    after_write: Vec<u8>,
+    after_write_code: Vec<u8>,
+    after_protect: Option<u32>,
+    after_unmap: bool,
+}
+
+fn describe<E: std::fmt::Debug>(e: E) -> String {
+    format!("{e:?}")
+}
+
+fn exercise<M: MemoryTrait>(memory: &mut M) -> Answers {
+    let is_mapped = (memory.is_mapped(A), memory.is_mapped(UNMAPPED));
+    let permissions = (
+        memory.permissions(A).ok().map(|p| p.bits()),
+        memory.permissions(UNMAPPED).ok().map(|p| p.bits()),
+    );
+    let region = memory
+        .find_region(A)
+        .map(|r| (r.start(), r.end(), r.permissions.bits()));
+    let region_mut = memory
+        .find_region_mut(A)
+        .map(|r| (r.start(), r.end(), r.permissions.bits()));
+
+    let mut buf = [0u8; 4];
+    let read = memory
+        .read(A, &mut buf)
+        .map(|()| buf.to_vec())
+        .map_err(describe);
+    let read_unmapped = memory
+        .read(UNMAPPED, &mut buf)
+        .map(|()| buf.to_vec())
+        .map_err(describe);
+
+    memory.write(B, &[1, 2, 3, 4]).unwrap();
+    let mut got = [0u8; 4];
+    memory.read(B, &mut got).unwrap();
+    let after_write = got.to_vec();
+
+    // `write_code` ignores permissions, so it must reach a page that `write`
+    // could not: drop WRITE from B first.
+    memory.protect(B, PAGE as usize, Permission::READ).unwrap();
+    assert!(
+        matches!(
+            memory.write(B, &[9, 9, 9, 9]),
+            Err(EmulatorError::PermissionDenied { .. })
+        ),
+        "B is READ-only now, so an ordinary write must be denied"
+    );
+    memory.write_code(B, &[5, 6, 7, 8]).unwrap();
+    memory.read(B, &mut got).unwrap();
+    let after_write_code = got.to_vec();
+    let after_protect = memory.permissions(B).ok().map(|p| p.bits());
+
+    memory.unmap(B, PAGE as usize).unwrap();
+    let after_unmap = memory.is_mapped(B);
+
+    Answers {
+        is_mapped,
+        permissions,
+        region,
+        region_mut,
+        read,
+        read_unmapped,
+        after_write,
+        after_write_code,
+        after_protect,
+        after_unmap,
+    }
+}
+
+/// What a bare `OwnedMemory` answers. Every adapter must answer the same.
+fn reference() -> Answers {
+    let mut owned = OwnedMemory::new();
+    seed(&mut owned);
+    exercise(&mut owned)
+}
+
+#[test]
+fn a_boxed_trait_object_forwards_every_method_to_the_memory_inside_it() {
+    let mut boxed: Box<dyn MemoryTrait> = Box::new(OwnedMemory::new());
+    seed(&mut boxed);
+    assert_eq!(exercise(&mut boxed), reference());
+}
+
+#[test]
+fn an_rc_of_a_concrete_memory_forwards_every_method_to_the_memory_inside_it() {
+    let mut shared = Rc::new(OwnedMemory::new());
+    seed(&mut shared);
+    assert_eq!(exercise(&mut shared), reference());
+}
+
+#[test]
+fn an_rc_of_a_trait_object_forwards_every_method_to_the_memory_inside_it() {
+    let mut shared: Rc<dyn MemoryTrait> = Rc::new(OwnedMemory::new());
+    seed(&mut shared);
+    assert_eq!(exercise(&mut shared), reference());
+}
+
+// ---------------------------------------------------------------------------
+// The `Rc` aliasing guard, from both sides.
+//
+// Each mutating method on both `Rc` impls checks `Rc::strong_count(self) > 1`
+// and panics with its own message. The three tests above hold the guard's
+// *false* side: with one handle, all six methods must work, so a guard widened
+// to `>= 1` (or narrowed to `== 1`) fails them. The tests below hold the *true*
+// side, one per method per impl, and they assert the message rather than merely
+// that something panicked - which is what catches a guard weakened to `< 1`,
+// where the check falls through and `Rc::get_mut(..).unwrap()` panics with an
+// unrelated message a few lines later.
+// ---------------------------------------------------------------------------
+
+/// A second handle makes `$body` panic with `$msg`.
+macro_rules! aliased {
+    ($name:ident, $ctor:expr, $msg:literal, |$m:ident| $body:expr) => {
+        #[test]
+        #[should_panic(expected = $msg)]
+        fn $name() {
+            let mut $m = $ctor;
+            seed(&mut $m);
+            let _second_handle = Rc::clone(&$m);
+            let _ = $body;
+        }
+    };
+}
+
+fn rc_owned() -> Rc<OwnedMemory> {
+    Rc::new(OwnedMemory::new())
+}
+
+fn rc_dyn() -> Rc<dyn MemoryTrait> {
+    Rc::new(OwnedMemory::new())
+}
+
+aliased!(
+    an_aliased_rc_refuses_find_region_mut,
+    rc_owned(),
+    "Cannot get mutable reference to Rc with multiple references",
+    |m| m.find_region_mut(A)
+);
+aliased!(
+    an_aliased_rc_refuses_write,
+    rc_owned(),
+    "Cannot write to Rc with multiple references",
+    |m| m.write(A, &PATTERN)
+);
+aliased!(
+    an_aliased_rc_refuses_write_code,
+    rc_owned(),
+    "Cannot write to Rc with multiple references",
+    |m| m.write_code(A, &PATTERN)
+);
+aliased!(
+    an_aliased_rc_refuses_map,
+    rc_owned(),
+    "Cannot map to Rc with multiple references",
+    |m| m.map(UNMAPPED, PAGE as usize, Permission::ALL)
+);
+aliased!(
+    an_aliased_rc_refuses_unmap,
+    rc_owned(),
+    "Cannot unmap from Rc with multiple references",
+    |m| m.unmap(A, PAGE as usize)
+);
+aliased!(
+    an_aliased_rc_refuses_protect,
+    rc_owned(),
+    "Cannot protect Rc with multiple references",
+    |m| m.protect(A, PAGE as usize, Permission::READ)
+);
+
+aliased!(
+    an_aliased_dyn_rc_refuses_find_region_mut,
+    rc_dyn(),
+    "Cannot get mutable reference to Rc<dyn MemoryTrait> with multiple references",
+    |m| m.find_region_mut(A)
+);
+aliased!(
+    an_aliased_dyn_rc_refuses_write,
+    rc_dyn(),
+    "Cannot write to Rc<dyn MemoryTrait> with multiple references",
+    |m| m.write(A, &PATTERN)
+);
+aliased!(
+    an_aliased_dyn_rc_refuses_write_code,
+    rc_dyn(),
+    "Cannot write to Rc<dyn MemoryTrait> with multiple references",
+    |m| m.write_code(A, &PATTERN)
+);
+aliased!(
+    an_aliased_dyn_rc_refuses_map,
+    rc_dyn(),
+    "Cannot map to Rc<dyn MemoryTrait> with multiple references",
+    |m| m.map(UNMAPPED, PAGE as usize, Permission::ALL)
+);
+aliased!(
+    an_aliased_dyn_rc_refuses_unmap,
+    rc_dyn(),
+    "Cannot unmap from Rc<dyn MemoryTrait> with multiple references",
+    |m| m.unmap(A, PAGE as usize)
+);
+aliased!(
+    an_aliased_dyn_rc_refuses_protect,
+    rc_dyn(),
+    "Cannot protect Rc<dyn MemoryTrait> with multiple references",
+    |m| m.protect(A, PAGE as usize, Permission::READ)
+);

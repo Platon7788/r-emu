@@ -685,3 +685,56 @@ fn a_stop_in_one_run_does_not_leak_into_a_following_emu_resume() {
     assert_eq!(e.reg_read(Register::RDX), 0x1111);
     assert_eq!(e.reg_read(Register::RIP), end);
 }
+
+// ---------------------------------------------------------------------------
+// `emu_start`'s wall-clock timeout
+// ---------------------------------------------------------------------------
+
+/// `inc rax; jmp $-5` — a loop that makes visible progress and never ends on
+/// its own. The progress is the point: a run that stopped *before* the first
+/// instruction and a run that stopped *at the timeout* both end `Ok(())` with
+/// RIP on the loop, and only RAX tells them apart.
+const INC_RAX_FOREVER: [u8; 5] = [0x48, 0xFF, 0xC0, 0xEB, 0xFB];
+
+/// A non-zero `timeout` ends a run that nothing else would end — and not before.
+///
+/// This is the only place in the workspace that passes a non-zero `timeout` to
+/// `emu_start`. Every other call site — 458 of them — passes `0`, which is the
+/// "no timeout" sentinel, so the whole feature was dead as far as the suite was
+/// concerned: a mutation run found that `elapsed() > timeout` could be `<` or
+/// `==`, and `if timeout > 0` could be `if timeout < 0`, with nothing failing.
+///
+/// `count` and `until` are deliberately left at their "no bound" values so the
+/// timeout is the *only* thing that can stop this, which is what makes the
+/// assertion about the timeout rather than about the other two. That does mean
+/// a regression that never fires the timeout hangs the suite instead of failing
+/// it — the same trade the two "lies about handling it" tests in
+/// `mem_fault_test.rs` make, and for the same reason: a bound that could
+/// substitute for the one under test would let the test pass without it.
+///
+/// The `>= ` direction is deliberately *not* claimed: `elapsed() >= timeout`
+/// and `elapsed() > timeout` differ only if the clock lands on exactly that
+/// nanosecond, so no test can tell them apart and none should pretend to.
+#[test]
+fn a_nonzero_timeout_ends_a_run_that_would_otherwise_never_finish() {
+    let mut e = engine();
+    write_code(&mut e, CODE, &INC_RAX_FOREVER);
+    e.reg_write(Register::RAX, 0);
+
+    // Microseconds. Small enough to keep the suite quick, long enough that a
+    // great many iterations fit inside it.
+    e.emu_start(CODE, 0, 1_000, 0)
+        .expect("a timeout ends the run cleanly; it is not a failure");
+
+    assert!(
+        e.reg_read(Register::RAX) > 0,
+        "the run must stop *at* the timeout, not before it: RAX counts the iterations that          actually ran, and a check that fires immediately leaves it at zero"
+    );
+    // Either instruction of the loop, depending on which one the check landed
+    // in front of — but never anywhere else, because the loop has no exit.
+    let rip = e.reg_read(Register::RIP);
+    assert!(
+        rip == CODE || rip == CODE + 3,
+        "the loop never leaves its own two instructions, so nothing but the timeout can have          ended the run — RIP was {rip:#x}"
+    );
+}

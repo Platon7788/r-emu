@@ -616,6 +616,74 @@ fn a_read_running_off_the_end_of_a_page_reports_the_unmapped_remainder() {
     );
 }
 
+/// The permission-denied half of the test above.
+///
+/// `MemoryTrait::read` reports `size: buf.len() - offset` in two arms seven
+/// lines apart — one for `UnmappedMemory`, one for `PermissionDenied` — and
+/// only the first had a test. A mutation run found the second: `- offset`
+/// could become `+ offset` and nothing failed.
+///
+/// `tests/memory_model_test.rs` does not reach it either. Its `CowMemory` arm
+/// cannot: that backing hands its base a clipped chunk and then `restate_fault`
+/// *recomputes* the size from the access, discarding whatever the base
+/// reported. Its `OwnedMemory` arm starts from an empty memory, so producing
+/// two adjacent regions with different permissions and then reading across
+/// their boundary takes a specific three-operation sequence its cases did not
+/// generate.
+///
+/// `NO_EXEC` is `READ|WRITE` and `EXEC_ONLY` is the page directly above it,
+/// mapped `EXEC` with no `READ`. A four-byte read starting two bytes below the
+/// boundary is therefore half satisfied and then denied.
+#[test]
+fn a_read_running_into_an_unreadable_page_reports_the_denied_remainder() {
+    let mut engine = engine();
+    arm(&mut engine, &MOV_EAX_MEM_RDI, EXEC_ONLY - 2);
+
+    let mut spy = FaultSpy::default();
+    let result = engine.emu_start_with_hooks(CODE, 0, 0, 1, &mut spy);
+
+    // Two bytes were already satisfied, so two are still wanted from the
+    // faulting address — not four from the access base.
+    assert_eq!(spy.prot_faults, vec![(AccessKind::Read, EXEC_ONLY, 2)]);
+    expect_denied(
+        result,
+        AccessKind::Read,
+        EXEC_ONLY,
+        2,
+        "read running into an unreadable page",
+    );
+}
+
+/// `write_code` sizes its fault the same way every other access does.
+///
+/// It bypasses the permission checks, so `UnmappedMemory` is the only fault it
+/// can raise — and that arm carried the same untested `- offset` as the read
+/// above. Driven directly rather than through the engine, because nothing in
+/// the guest reaches `write_code`: it is the API a *host* uses to seed memory.
+#[test]
+fn write_code_running_off_the_end_of_a_page_reports_the_unmapped_remainder() {
+    let mut engine = engine();
+
+    // Two bytes inside READ_ONLY, two bytes past its end into nothing.
+    let err = engine
+        .memory
+        .write_code(PAST_READ_ONLY - 2, &[0xAA; 4])
+        .expect_err("the last two bytes have nowhere to go");
+
+    match err {
+        EmulatorError::UnmappedMemory {
+            address,
+            size,
+            kind,
+        } => assert_eq!(
+            (kind, address, size),
+            (AccessKind::Write, PAST_READ_ONLY, 2),
+            "two bytes were already written, so two are still wanted from the faulting address"
+        ),
+        other => panic!("expected an unmapped-memory error, got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The decode loop's executability check: a straddling instruction
 // ---------------------------------------------------------------------------

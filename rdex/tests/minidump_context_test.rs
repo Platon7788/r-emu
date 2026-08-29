@@ -28,7 +28,9 @@ use rdex::thread_context::apply_thread_context;
 use rdex::zero_fill::ZeroPageFiller;
 use rdex::{ArgumentType, FunctionExecutor};
 use remu64::memory::{CowMemory, MemoryTrait};
-use remu64::{AccessKind, Engine, EngineMode, FaultOutcome, HookManager, Permission, Register};
+use remu64::{
+    AccessKind, EmulatorError, Engine, EngineMode, FaultOutcome, HookManager, Permission, Register,
+};
 
 // ---------------------------------------------------------------------------
 // Win32 memory-protection constants used by the fixture.
@@ -1533,4 +1535,230 @@ fn a_memory_view_outlives_the_loader_that_made_it() {
         buffer, [0xcc; 4],
         "and must still hold the dump's bytes, not freed memory"
     );
+}
+
+// ---------------------------------------------------------------------------
+// `MinidumpMemory` as a `MemoryTrait`: the mapping half of the trait.
+//
+// Everything above reads a dump. Nothing exercised the three operations that
+// *modify* the map, and a mutation run said so: `protect`'s whole body, its
+// `addr + size` end computation and both halves of its overlap test could all
+// be changed without a test failing, and `map`/`unmap` — which exist to
+// **refuse**, because a dump has no pages to hand out — could each be replaced
+// by `Ok(())`, so a caller would be told its mapping had succeeded.
+// ---------------------------------------------------------------------------
+
+/// A `MinidumpMemory` over the standard fixture, and the file that backs it.
+///
+/// The `DumpFile` is returned alongside because the dump borrows the mapping
+/// and the mapping borrows the path; dropping the file first unmaps underneath
+/// the view.
+fn standard_dump() -> (DumpFile, minidump::Minidump<'static, memmap2::Mmap>) {
+    let file = DumpFile::new(
+        "memtrait",
+        &build_minidump(&standard_spec(ARCH_AMD64, true)),
+    );
+    let dump = minidump::Minidump::read_path(file.path()).unwrap();
+    (file, dump)
+}
+
+#[test]
+fn a_dump_backed_memory_refuses_to_map_or_unmap() {
+    let (_file, dump) = standard_dump();
+    let mut memory = MinidumpMemory::new(&dump);
+
+    // Silently answering `Ok(())` here would tell a caller it now has a page at
+    // an address the dump never captured.
+    let mapped = MemoryTrait::map(&mut memory, NEVER_CAPTURED, 0x1000, Permission::ALL);
+    assert!(
+        matches!(&mapped, Err(EmulatorError::InvalidArgument(m))
+                 if m.contains("Cannot map new memory regions")),
+        "a dump has no pages to hand out, so `map` must refuse: got {mapped:?}"
+    );
+
+    let unmapped = MemoryTrait::unmap(&mut memory, CODE_BASE, 0x1000);
+    assert!(
+        matches!(&unmapped, Err(EmulatorError::InvalidArgument(m))
+                 if m.contains("Cannot unmap memory regions")),
+        "the dump's regions are the dump's, so `unmap` must refuse: got {unmapped:?}"
+    );
+
+    // And the refusals must be refusals, not quiet no-ops that changed things.
+    assert!(!memory.is_mapped(NEVER_CAPTURED));
+    assert_perms(&memory, CODE_BASE, Permission::READ | Permission::EXEC);
+}
+
+/// `protect` re-permissions the region it names, and only that one.
+///
+/// # A live bug this test is written around
+///
+/// `MinidumpMemory::find_region` memoises its last hit in a `RefCell`, by
+/// *value*, and `protect` edits `self.regions` without invalidating it. So a
+/// `permissions()`/`read()` on a page **before** re-protecting it leaves a
+/// stale copy in that cache and the `protect` then reads back as a no-op. That
+/// is a source bug in `rdex/src/minidump_memory.rs`, not a property of the
+/// dump, and fixing it is out of scope here — so the "before" reading is taken
+/// from a *separate, fresh* view rather than from `memory`, which keeps this
+/// test about `protect` instead of about the cache. Restore the natural
+/// ordering once the cache is invalidated on write, and delete this note.
+#[test]
+fn protect_changes_one_regions_permissions_and_leaves_the_others_alone() {
+    let (_file, dump) = standard_dump();
+
+    // What the dump says, read through a view that is then thrown away.
+    assert_perms(&MinidumpMemory::new(&dump), RODATA_BASE, Permission::READ);
+
+    let mut memory = MinidumpMemory::new(&dump);
+    MemoryTrait::protect(
+        &mut memory,
+        RODATA_BASE,
+        0x1000,
+        Permission::READ | Permission::WRITE,
+    )
+    .expect("the region is in the dump, so re-protecting it must succeed");
+
+    assert_perms(&memory, RODATA_BASE, Permission::READ | Permission::WRITE);
+    // The neighbours are the other half of the claim: an `end` computed as
+    // `addr * size` rather than `addr + size` still covers the requested
+    // region, and sweeps up everything above it as well.
+    assert_perms(&memory, CODE_BASE, Permission::READ | Permission::EXEC);
+    assert_perms(&memory, STACK_BASE, Permission::READ | Permission::WRITE);
+}
+
+#[test]
+fn protect_on_a_range_the_dump_does_not_cover_reports_the_whole_request() {
+    let (_file, dump) = standard_dump();
+    let mut memory = MinidumpMemory::new(&dump);
+
+    let err = MemoryTrait::protect(&mut memory, NEVER_CAPTURED, 0x2000, Permission::ALL)
+        .expect_err("nothing is mapped there");
+
+    // Managing the map is not a guest access, so the miss is reported as the
+    // whole requested range, as a `Write` — the same convention `remu64`'s own
+    // `protect_range` follows.
+    match err {
+        EmulatorError::UnmappedMemory {
+            address,
+            size,
+            kind,
+        } => assert_eq!(
+            (kind, address, size),
+            (AccessKind::Write, NEVER_CAPTURED, 0x2000),
+        ),
+        other => panic!("expected an unmapped-memory error, got {other:?}"),
+    }
+}
+
+#[test]
+fn protect_stops_at_the_byte_below_a_region_rather_than_touching_it() {
+    let (_file, dump) = standard_dump();
+    let mut memory = MinidumpMemory::new(&dump);
+
+    // A range whose *end* is exactly `RODATA_BASE`. Half-open means it does not
+    // include that page, so this must miss entirely — the boundary case that
+    // tells `region.start() < end` apart from `<=`.
+    let err = MemoryTrait::protect(&mut memory, RODATA_BASE - 0x1000, 0x1000, Permission::ALL)
+        .expect_err("the range ends where the region begins, so it covers nothing");
+    assert!(matches!(err, EmulatorError::UnmappedMemory { .. }));
+    assert_perms(&memory, RODATA_BASE, Permission::READ);
+}
+
+#[test]
+fn protect_starting_at_the_byte_above_a_region_does_not_reach_back_into_it() {
+    let (_file, dump) = standard_dump();
+    let mut memory = MinidumpMemory::new(&dump);
+
+    // The mirror of the test above, on the other bound: a range that *begins*
+    // exactly where a region ends. Half-open again, so it covers nothing —
+    // this is what tells `addr < region.end()` apart from `<=`.
+    let err = MemoryTrait::protect(&mut memory, CODE_BASE + 0x1000, 0x1000, Permission::ALL)
+        .expect_err("the range begins where the region ends, so it covers nothing");
+    assert!(matches!(err, EmulatorError::UnmappedMemory { .. }));
+    assert_perms(
+        &MinidumpMemory::new(&dump),
+        CODE_BASE,
+        Permission::READ | Permission::EXEC,
+    );
+}
+
+#[test]
+fn the_view_reports_one_region_per_captured_range() {
+    let (_file, dump) = standard_dump();
+    let memory = MinidumpMemory::new(&dump);
+
+    let mut starts: Vec<u64> = memory.regions().map(|r| r.start()).collect();
+    starts.sort_unstable();
+    assert_eq!(starts, vec![CODE_BASE, RODATA_BASE, STACK_BASE]);
+    assert_eq!(memory.region_count(), starts.len());
+}
+
+#[test]
+fn the_by_reference_view_reads_the_dump_and_refuses_every_modification() {
+    let (_file, dump) = standard_dump();
+    let owned = MinidumpMemory::new(&dump);
+
+    // `&MinidumpMemory` is its own `MemoryTrait` impl, for handing a read-only
+    // view somewhere that wants ownership of one. Its `read` is the trait's
+    // default, which walks `find_region` — so a `find_region` that answers
+    // `None` makes every read fail rather than merely losing an optimisation.
+    let mut view: &MinidumpMemory<'_> = &owned;
+    let mut buf = [0u8; 4];
+    MemoryTrait::read(&view, CODE_BASE, &mut buf).expect("the dump captured this page");
+    assert_eq!(buf, [0xcc; 4]);
+    assert!(MemoryTrait::find_region(&view, CODE_BASE).is_some());
+    assert_eq!(
+        MemoryTrait::permissions(&view, CODE_BASE).unwrap().bits(),
+        (Permission::READ | Permission::EXEC).bits()
+    );
+
+    for (what, result) in [
+        (
+            "map",
+            MemoryTrait::map(&mut view, NEVER_CAPTURED, 0x1000, Permission::ALL),
+        ),
+        ("unmap", MemoryTrait::unmap(&mut view, CODE_BASE, 0x1000)),
+        (
+            "protect",
+            MemoryTrait::protect(&mut view, CODE_BASE, 0x1000, Permission::ALL),
+        ),
+    ] {
+        assert!(
+            matches!(result, Err(EmulatorError::InvalidArgument(_))),
+            "a by-reference view cannot {what}, and must say so: got {result:?}"
+        );
+    }
+    // It cannot hand out a mutable region either, whatever the address.
+    assert!(MemoryTrait::find_region_mut(&mut view, CODE_BASE).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// `ZeroPageFiller`'s in-place setter, beside its already-tested builder.
+// ---------------------------------------------------------------------------
+
+/// `set_stop_on_declined` does what `stop_on_declined` does, and the getter
+/// reports it.
+///
+/// The consuming builder is covered several times above; the in-place setter
+/// and its getter were not, and a mutation run replaced the setter's body with
+/// `()` and hard-wired the getter to `false` without a test failing. Exactly
+/// the asymmetry that `enabled`/`set_enabled`/`is_enabled` does not have.
+#[test]
+fn the_in_place_stop_setter_agrees_with_the_builder() {
+    let mut filler = ZeroPageFiller::new();
+    assert!(!filler.stops_on_declined(), "off by default");
+
+    filler.set_stop_on_declined(true);
+    assert!(
+        filler.stops_on_declined(),
+        "the setter must be visible through the getter"
+    );
+    assert!(
+        ZeroPageFiller::new()
+            .stop_on_declined(true)
+            .stops_on_declined(),
+        "and must agree with the builder it mirrors"
+    );
+
+    filler.set_stop_on_declined(false);
+    assert!(!filler.stops_on_declined(), "and it must turn back off");
 }

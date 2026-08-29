@@ -296,3 +296,39 @@ fn cow_unmap_middle_of_overlay_region_leaves_both_neighbours() {
     assert_eq!(cow.read_u8(0x5000).unwrap(), 0xBB);
     assert!(cow.read_u8(0x2000).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// The alignment preconditions the three mapping operations assert on
+// ---------------------------------------------------------------------------
+//
+// `map`, `unmap` and `protect` all begin with `assert_valid_region`, which
+// insists on a page-aligned address, a non-zero size, and a page-aligned size.
+// A mutation run deleted all three assertions at once and nothing failed —
+// these were the whole file's, and very nearly the whole workspace's, missing
+// `#[should_panic]` tests. They are load-bearing: `rdex`'s `ZeroPageFiller`
+// documents this assert as the reason it aligns a guest-chosen address before
+// it ever reaches `map`.
+//
+// One test per assertion, and each names the operation it goes through, so all
+// three of the `operation` labels are covered too.
+
+#[test]
+#[should_panic(expected = "map() addr must be page-aligned")]
+fn map_refuses_an_address_that_is_not_page_aligned() {
+    let mut memory: OwnedMemory = OwnedMemory::new();
+    let _ = memory.map(PAGE + 1, PAGE as usize, Permission::READ);
+}
+
+#[test]
+#[should_panic(expected = "unmap() size must be page-aligned")]
+fn unmap_refuses_a_size_that_is_not_page_aligned() {
+    let mut memory = owned_with_region(PAGE, PAGE as usize, Permission::READ);
+    let _ = memory.unmap(PAGE, 1);
+}
+
+#[test]
+#[should_panic(expected = "protect() size must > 0")]
+fn protect_refuses_a_zero_size() {
+    let mut memory = owned_with_region(PAGE, PAGE as usize, Permission::READ);
+    let _ = memory.protect(PAGE, 0, Permission::ALL);
+}
