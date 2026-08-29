@@ -62,6 +62,34 @@ pub use trampoline::{DEFAULT_TRAMPOLINE_BASE, TRAMPOLINE_STRIDE, Trampolines};
 /// outcome than the instruction doing nothing.
 const SYSCALL_INTERRUPT: u64 = 0x80;
 
+/// `INT 0x29` — `__fastfail`, the x64 fail-fast path.
+///
+/// The compiler emits `mov ecx, <code>; int 0x29` for `__fastfail(code)`, and
+/// the CRT and every `/GS` and CFG check reach it. It is not a service request:
+/// the kernel raises `STATUS_STACK_BUFFER_OVERRUN` and the process is gone. See
+/// [`FATAL_INTERRUPTS`] for why that has to end the run.
+const FAST_FAIL_INTERRUPT: u64 = 0x29;
+
+/// `INT 0x2D` — the kernel debug-service interrupt (`DebugService`).
+///
+/// `DbgBreakPoint`-adjacent code, `DbgUiRemoteBreakin`, and a great deal of
+/// anti-debug uses it. With no debugger attached — and there is none here —
+/// it raises an unhandled `STATUS_BREAKPOINT` and the process dies.
+const DEBUG_SERVICE_INTERRUPT: u64 = 0x2D;
+
+/// Interrupts that mean the process deliberately ended, with what to call each.
+///
+/// An `INT` this layer does not recognise stays the no-op it has always been,
+/// because a stray `INT3` in dumped code is a debugger breakpoint rather than a
+/// kernel transition. These two are not that: on Windows the instruction is the
+/// last one the thread executes. Stepping over it and carrying on produces a
+/// return value from a function that, on the real machine, never returned —
+/// precisely the quiet wrong answer this layer exists to remove.
+const FATAL_INTERRUPTS: [(u64, &str); 2] = [
+    (FAST_FAIL_INTERRUPT, "__fastfail"),
+    (DEBUG_SERVICE_INTERRUPT, "the kernel debug service"),
+];
+
 /// The longest string an API will read out of guest memory before deciding the
 /// pointer is not a string at all. Generous next to `MAX_PATH`, small enough
 /// that a bad pointer fails fast instead of walking the address space.
@@ -111,6 +139,20 @@ fn normalise_module_name(name: &str) -> String {
     match leaf.strip_suffix(".dll") {
         Some(stem) => stem.to_string(),
         None => leaf,
+    }
+}
+
+/// Reject a value [`MemoryTrait::map`] would assert on rather than reject.
+fn check_page_aligned(what: &str, value: u64) -> Result<()> {
+    if value.is_multiple_of(remu64::DEFAULT_PAGE_SIZE) {
+        Ok(())
+    } else {
+        Err(EmulatorError::InvalidArgument(format!(
+            "{} {:#x} is not a multiple of the {:#x}-byte page size",
+            what,
+            value,
+            remu64::DEFAULT_PAGE_SIZE
+        )))
     }
 }
 
@@ -289,18 +331,33 @@ impl WindowsEnvironment {
 
     /// Put the trampoline page somewhere other than
     /// [`DEFAULT_TRAMPOLINE_BASE`]. Only meaningful before [`install`](Self::install).
-    #[must_use]
-    pub fn with_trampoline_base(mut self, base: u64) -> Self {
+    ///
+    /// `base` must be page-aligned. This is the escape hatch for a dump that
+    /// already owns the default range, so it is used by hand with an address
+    /// read off a memory map — and [`MemoryTrait::map`] *asserts* alignment
+    /// rather than returning an error, so an unaligned value would abort the
+    /// process inside `install` instead of being reported here.
+    pub fn with_trampoline_base(mut self, base: u64) -> Result<Self> {
+        check_page_aligned("trampoline base", base)?;
         self.state.trampolines = Trampolines::new(base);
-        self
+        Ok(self)
     }
 
     /// Put the heap somewhere other than [`DEFAULT_HEAP_BASE`], or give it a
     /// different size. Only meaningful before [`install`](Self::install).
-    #[must_use]
-    pub fn with_heap_region(mut self, base: u64, size: u64) -> Self {
+    ///
+    /// `base` and `size` must both be page-aligned and `size` non-zero, for the
+    /// reason given on [`with_trampoline_base`](Self::with_trampoline_base).
+    pub fn with_heap_region(mut self, base: u64, size: u64) -> Result<Self> {
+        check_page_aligned("heap base", base)?;
+        check_page_aligned("heap size", size)?;
+        if size == 0 {
+            return Err(EmulatorError::InvalidArgument(
+                "heap size must not be zero".to_string(),
+            ));
+        }
         self.state.heap = HeapAllocator::new(base, size);
-        self
+        Ok(self)
     }
 
     /// Reserve the trampoline page, map the heap, and register the default API
@@ -315,9 +372,13 @@ impl WindowsEnvironment {
 
         self.state.trampolines.install(engine)?;
         self.state.heap.install(engine)?;
-        self.installed = true;
 
+        // `installed` is set last, after the default API set is in place. Set
+        // before, a failure inside `register_defaults` would leave a
+        // half-registered environment that reports `is_installed()` and whose
+        // idempotence check then refuses to try again.
         self.register_defaults()?;
+        self.installed = true;
         Ok(())
     }
 
@@ -398,11 +459,13 @@ impl WindowsEnvironment {
     /// address it was at — RIP has already been advanced past it by the time a
     /// hook runs.
     ///
-    /// An `INT` that is neither an emulated import nor a `SYSCALL` is left
-    /// alone, which is what remu64 did before this layer existed: a stray `INT3`
-    /// in dumped code is a debugger breakpoint, not a kernel transition, and
-    /// turning it into a hard error would break tracing workflows that predate
-    /// this task.
+    /// An `INT` that is none of those is left alone, which is what remu64 did
+    /// before this layer existed: a stray `INT3` in dumped code is a debugger
+    /// breakpoint, not a kernel transition, and turning it into a hard error
+    /// would break tracing workflows that predate this task. The exceptions are
+    /// `INT 0x29` (`__fastfail`) and `INT 0x2D` (the kernel debug service),
+    /// which are not requests for a service but the thread's last instruction,
+    /// and so end the run naming themselves.
     pub fn on_interrupt(
         &mut self,
         engine: &mut GuestEngine,
@@ -414,6 +477,22 @@ impl WindowsEnvironment {
 
         if self.state.trampolines.contains(site) {
             return self.service_trampoline(engine, site);
+        }
+
+        if let Some((_, what)) = FATAL_INTERRUPTS
+            .iter()
+            .find(|&&(vector, _)| vector == interrupt)
+        {
+            // RCX carries `__fastfail`'s code and the debug service's service
+            // number; both are worth naming, and neither is worth failing the
+            // report for if the register read somehow cannot happen.
+            let rcx = engine.try_reg_read(Register::RCX)?;
+            return Err(EmulatorError::HookError(format!(
+                "INT {:#04x} ({}) at {:#x}, RCX = {:#x}: the code under analysis deliberately \
+                 ended the process here. On Windows this instruction does not return, so \
+                 continuing past it would produce a result the real thread never reached.",
+                interrupt, what, site, rcx
+            )));
         }
 
         if interrupt == SYSCALL_INTERRUPT {
@@ -612,9 +691,21 @@ mod heap_api {
 
     /// `SIZE_T HeapSize(HANDLE hHeap, DWORD dwFlags, LPCVOID lpMem)`.
     ///
-    /// Reports the *committed* size, which is the request rounded up to the
-    /// heap's 16-byte granularity — the same over-report the real allocator
-    /// makes.
+    /// ## Divergence from Windows
+    ///
+    /// Reports the *committed* size — the request rounded up to the heap's
+    /// 16-byte granularity, or the whole of a reused block whose remainder was
+    /// too small to split — where `RtlSizeHeap` reports the **requested** size
+    /// exactly. The real NT heap can: `_HEAP_ENTRY.UnusedBytes` records the
+    /// difference between the block and the request for precisely this purpose.
+    /// This allocator keeps no per-block header (see [`heap`](super::heap)) and
+    /// records only the committed size, so the request is not recoverable.
+    ///
+    /// The over-report is safe for the thing guests do with the answer — sizing
+    /// a copy or a realloc, where the extra bytes are real and writable — and
+    /// wrong for a guest that compares it against the value it asked for. The
+    /// alternative is tracking both numbers per block; it is not done because
+    /// nothing observed needs it, not because Windows behaves this way.
     pub fn size(call: &mut ApiCall<'_>) -> Result<u64> {
         let address = call.arg(2)?;
         match call.state().heap.block_size(address) {
@@ -685,5 +776,70 @@ mod last_error_api {
         let teb = call.teb();
         last_error::set(call.engine(), teb, value)?;
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEB: u64 = 0x7fff_0000_0000;
+
+    /// The address-space escape hatches are used by hand, with a base read off
+    /// a memory map, and `MemoryTrait::map` *asserts* alignment rather than
+    /// returning an error — so an unaligned value would abort the process from
+    /// inside `install` rather than being reported to whoever chose it.
+    #[test]
+    fn an_unaligned_trampoline_base_is_refused_rather_than_reaching_the_map_assert() {
+        let error = match WindowsEnvironment::new(TEB).with_trampoline_base(0x7ffe_0000_0001) {
+            Ok(_) => panic!("an unaligned trampoline base must be refused"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("page size"),
+            "the refusal must say why, but said: {}",
+            error
+        );
+    }
+
+    #[test]
+    fn an_unaligned_heap_base_or_size_is_refused() {
+        assert!(
+            WindowsEnvironment::new(TEB)
+                .with_heap_region(0x7ffc_0000_0800, 0x1000)
+                .is_err(),
+            "an unaligned base is refused"
+        );
+        assert!(
+            WindowsEnvironment::new(TEB)
+                .with_heap_region(0x7ffc_0000_0000, 0x800)
+                .is_err(),
+            "so is a size that is not a whole number of pages"
+        );
+        assert!(
+            WindowsEnvironment::new(TEB)
+                .with_heap_region(0x7ffc_0000_0000, 0)
+                .is_err(),
+            "and so is a zero-sized region, which `map` also asserts on"
+        );
+    }
+
+    #[test]
+    fn an_aligned_override_is_accepted() {
+        let environment = WindowsEnvironment::new(TEB)
+            .with_trampoline_base(0x7ffe_0001_0000)
+            .unwrap()
+            .with_heap_region(0x7ffc_0001_0000, 0x2000)
+            .unwrap();
+        assert!(!environment.is_installed());
+    }
+
+    /// A name that was never registered has no slot, and asking for one is
+    /// `None` rather than an address that happens to be in range.
+    #[test]
+    fn an_unregistered_name_has_no_trampoline() {
+        let environment = WindowsEnvironment::new(TEB);
+        assert_eq!(environment.trampoline("HeapAlloc"), None);
+        assert!(!environment.is_implemented("HeapAlloc"));
     }
 }

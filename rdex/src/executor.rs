@@ -22,7 +22,8 @@ pub struct FunctionExecutor<'a> {
     /// engine's own behaviour, where a `SYSCALL` is a no-op.
     pub environment: Option<WindowsEnvironment>,
     /// The opt-in zero-page responder for pages the dump never captured.
-    /// Disabled until [`set_zero_fill`](Self::set_zero_fill) turns it on.
+    /// Disabled until [`enable_zero_fill`](Self::enable_zero_fill) turns it on,
+    /// and [`disable_zero_fill`](Self::disable_zero_fill) turns it back off.
     pub zero_fill: ZeroPageFiller,
 }
 
@@ -176,17 +177,15 @@ impl<'a> FunctionExecutor<'a> {
             .engine
             .reg_write(Register::RIP, function_address);
 
-        let mut hooks = ExecutionHooks {
-            process: self.process,
-            tracer: &mut self.tracer,
-            instruction_count: 0,
-            symbolizer: match &mut self.symbolizer {
-                Some(symbolizer) => Some(symbolizer.as_mut()),
-                None => None,
-            },
-            environment: self.environment.as_mut(),
-            zero_fill: Some(&mut self.zero_fill),
+        let symbolizer: Option<&mut dyn Symbolizer> = match &mut self.symbolizer {
+            Some(symbolizer) => Some(symbolizer.as_mut()),
+            None => None,
         };
+        let mut hooks = ExecutionHooks::new(self.process, &mut self.tracer, symbolizer)
+            .with_zero_fill(&mut self.zero_fill);
+        if let Some(environment) = self.environment.as_mut() {
+            hooks = hooks.with_environment(environment);
+        }
 
         ExecutionController::execute_with_hooks(
             &mut self.vm_context.engine,

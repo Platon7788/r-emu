@@ -21,7 +21,7 @@ use anyhow::Result;
 use iced_x86::IcedError;
 use iced_x86::code_asm::*;
 use rdex::process_trait::VmMemory;
-use rdex::winapi::memory::PAGE_READWRITE;
+use rdex::winapi::memory::{PAGE_READONLY, PAGE_READWRITE};
 use rdex::winapi::{TEB_LAST_ERROR_OFFSET, TEB_TLS_SLOTS_OFFSET};
 use rdex::{ApiCall, FunctionExecutor, ModuleInfo, ProcessArchitecture, ProcessTrait};
 use remu64::Permission;
@@ -158,8 +158,26 @@ fn write_c_string(executor: &mut FunctionExecutor<'_>, address: u64, text: &str)
         .unwrap();
 }
 
+/// Put a NUL-terminated UTF-16 string where the guest can pass a pointer to it.
+fn write_wide_string(executor: &mut FunctionExecutor<'_>, address: u64, text: &str) {
+    let mut bytes = Vec::new();
+    for unit in text.encode_utf16().chain(std::iter::once(0)) {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write(address, &bytes)
+        .unwrap();
+}
+
 fn read_u64(executor: &mut FunctionExecutor<'_>, address: u64) -> u64 {
     executor.vm_context.engine.memory.read_u64(address).unwrap()
+}
+
+fn read_u32(executor: &mut FunctionExecutor<'_>, address: u64) -> u32 {
+    executor.vm_context.engine.memory.read_u32(address).unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -551,24 +569,46 @@ fn nt_protect_virtual_memory_makes_a_read_only_page_writable() {
     let nt_protect = trampoline(&mut executor, "NtProtectVirtualMemory");
 
     let body = assemble(|a| {
-        // 0x58 bytes: shadow space, the fifth argument slot at [rsp+0x28], and
-        // three locals above it. Entry RSP % 16 == 8, so this leaves the call
-        // site at 0.
+        // 0x58 bytes: 0x20 of shadow space, the fifth argument slot at
+        // [rsp+0x20], and locals above that. Entry RSP % 16 == 8, so this
+        // leaves the call site at 0.
+        //
+        // The fifth argument lives at `[rsp+0x20]` **here**, at the call site,
+        // and at `[entry_rsp+0x28]` inside the callee — the difference is the
+        // 8 bytes the `call` pushes. Writing it at `[rsp+0x28]` from here would
+        // land one slot too high, the handler would read the untouched slot
+        // below it as a null `OldProtect`, skip the write-back, and the test
+        // would still pass while pinning nothing.
         a.sub(rsp, 0x58)?;
 
         a.mov(rax, READ_ONLY)?;
         a.mov(qword_ptr(rsp + 0x30), rax)?; // in/out BaseAddress
         a.mov(rax, 0x1000u64)?;
         a.mov(qword_ptr(rsp + 0x38), rax)?; // in/out RegionSize
+        // Poison the OldProtect local, so a handler that never writes it back
+        // cannot be mistaken for one that wrote PAGE_READONLY.
+        a.mov(rax, 0xdead_beefu64)?;
+        a.mov(qword_ptr(rsp + 0x40), rax)?;
 
         a.mov(rcx, 0xffff_ffff_ffff_ffffu64)?; // NtCurrentProcess()
         a.lea(rdx, qword_ptr(rsp + 0x30))?;
         a.lea(r8, qword_ptr(rsp + 0x38))?;
         a.mov(r9d, PAGE_READWRITE)?;
-        a.lea(rax, qword_ptr(rsp + 0x40))?; // OldProtect
-        a.mov(qword_ptr(rsp + 0x28), rax)?;
+        a.lea(rax, qword_ptr(rsp + 0x40))?; // OldProtect, the fifth argument
+        a.mov(qword_ptr(rsp + 0x20), rax)?;
         a.mov(rax, nt_protect)?;
         a.call(rax)?;
+
+        // Copy the three out-parameters somewhere the host can read them.
+        a.mov(r10d, eax)?; // NTSTATUS
+        a.mov(rcx, DATA + 0x100)?;
+        a.mov(dword_ptr(rcx), r10d)?;
+        a.mov(r10, qword_ptr(rsp + 0x30))?; // rounded BaseAddress
+        a.mov(qword_ptr(rcx + 8), r10)?;
+        a.mov(r10, qword_ptr(rsp + 0x38))?; // rounded RegionSize
+        a.mov(qword_ptr(rcx + 0x10), r10)?;
+        a.mov(r10d, dword_ptr(rsp + 0x40))?; // OldProtect
+        a.mov(dword_ptr(rcx + 0x18), r10d)?;
 
         // The store is the real assertion; it faults if the page is still
         // read-only.
@@ -595,6 +635,23 @@ fn nt_protect_virtual_memory_makes_a_read_only_page_writable() {
             .unwrap()
             .contains(Permission::WRITE),
         "the change must reach MemoryTrait::protect, not just satisfy the one store"
+    );
+    assert_eq!(read_u32(&mut executor, DATA + 0x100), 0, "STATUS_SUCCESS");
+    assert_eq!(
+        read_u64(&mut executor, DATA + 0x108),
+        READ_ONLY,
+        "the rounded BaseAddress must be written back through the in/out pointer"
+    );
+    assert_eq!(
+        read_u64(&mut executor, DATA + 0x110),
+        0x1000,
+        "the rounded RegionSize must be written back too"
+    );
+    assert_eq!(
+        read_u32(&mut executor, DATA + 0x118),
+        PAGE_READONLY,
+        "OldProtect is the fifth argument, read from [entry_rsp+0x28]; it must come back as the \
+         protection the page had, not the 0xdeadbeef the guest left in the local"
     );
 }
 
@@ -773,5 +830,599 @@ fn a_read_straddling_two_uncaptured_pages_succeeds_on_the_single_retry() {
         executor.synthesized_pages(),
         &[(UNCAPTURED, 0x1000), (UNCAPTURED + 0x1000, 0x1000)],
         "both pages the access touches must be synthesized on the one fault"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The heap's loud-failure paths, reached the way a guest reaches them
+// ---------------------------------------------------------------------------
+
+#[test]
+fn freeing_the_process_heap_handle_itself_fails_loudly() {
+    // `GetProcessHeap` returns the region's base, and a guest that confuses its
+    // heap handle with a block will pass it to `HeapFree`. That has to take the
+    // loud path — which it can only do if the first allocation is not sitting at
+    // the base address, so this also pins the reserved granule.
+    let mut executor = executor();
+    let get_process_heap = trampoline(&mut executor, "GetProcessHeap");
+    let heap_alloc = trampoline(&mut executor, "HeapAlloc");
+    let heap_free = trampoline(&mut executor, "HeapFree");
+
+    let body = assemble(|a| {
+        a.push(rbx)?;
+        a.sub(rsp, 0x20)?;
+
+        a.mov(rax, get_process_heap)?;
+        a.call(rax)?;
+        a.mov(rbx, rax)?;
+
+        // A live allocation first: with the block sitting at the handle's own
+        // address, the free below would find it and succeed.
+        a.mov(rcx, rbx)?;
+        a.xor(edx, edx)?;
+        a.mov(r8d, 0x20u32)?;
+        a.mov(rax, heap_alloc)?;
+        a.call(rax)?;
+
+        a.mov(rcx, rbx)?;
+        a.xor(edx, edx)?;
+        a.mov(r8, rbx)?; // free the heap handle
+        a.mov(rax, heap_free)?;
+        a.call(rax)?;
+
+        a.add(rsp, 0x20)?;
+        a.pop(rbx)?;
+        a.ret()
+    });
+
+    let error = run(&mut executor, &body).unwrap_err().to_string();
+    assert!(
+        error.contains("not a live block"),
+        "freeing the heap handle must be refused rather than quietly succeeding on the first \
+         block, but the error said: {}",
+        error
+    );
+}
+
+#[test]
+fn freeing_the_same_block_twice_ends_the_run() {
+    let mut executor = executor();
+    let get_process_heap = trampoline(&mut executor, "GetProcessHeap");
+    let heap_alloc = trampoline(&mut executor, "HeapAlloc");
+    let heap_free = trampoline(&mut executor, "HeapFree");
+
+    let body = assemble(|a| {
+        a.push(rbx)?;
+        a.push(rdi)?;
+        a.sub(rsp, 0x28)?;
+
+        a.mov(rax, get_process_heap)?;
+        a.call(rax)?;
+        a.mov(rbx, rax)?;
+
+        a.mov(rcx, rbx)?;
+        a.xor(edx, edx)?;
+        a.mov(r8d, 0x20u32)?;
+        a.mov(rax, heap_alloc)?;
+        a.call(rax)?;
+        a.mov(rdi, rax)?;
+
+        for _ in 0..2 {
+            a.mov(rcx, rbx)?;
+            a.xor(edx, edx)?;
+            a.mov(r8, rdi)?;
+            a.mov(rax, heap_free)?;
+            a.call(rax)?;
+        }
+
+        a.add(rsp, 0x28)?;
+        a.pop(rdi)?;
+        a.pop(rbx)?;
+        a.ret()
+    });
+
+    let error = run(&mut executor, &body).unwrap_err().to_string();
+    assert!(
+        error.contains("double free"),
+        "a second free of the same block is heap corruption and must end the run, but said: {}",
+        error
+    );
+}
+
+#[test]
+fn an_allocation_size_that_overflows_the_rounding_returns_null_rather_than_a_pointer() {
+    // The guest computes a length from a corrupt header and asks for ~2^64
+    // bytes. Rounding that up to the heap's granularity overflows: unchecked it
+    // panics in debug and in release wraps to a zero-byte request that the
+    // allocator happily services, handing back a plausible non-null pointer
+    // that aliases another block.
+    let mut executor = executor();
+    let get_process_heap = trampoline(&mut executor, "GetProcessHeap");
+    let heap_alloc = trampoline(&mut executor, "HeapAlloc");
+
+    let body = assemble(|a| {
+        a.push(rbx)?;
+        a.sub(rsp, 0x20)?;
+
+        a.mov(rax, get_process_heap)?;
+        a.call(rax)?;
+        a.mov(rbx, rax)?;
+
+        a.mov(rcx, rbx)?;
+        a.xor(edx, edx)?;
+        a.mov(r8, 0xffff_ffff_ffff_ffffu64)?;
+        a.mov(rax, heap_alloc)?;
+        a.call(rax)?;
+
+        a.add(rsp, 0x20)?;
+        a.pop(rbx)?;
+        a.ret()
+    });
+
+    assert_eq!(
+        run(&mut executor, &body).unwrap(),
+        0,
+        "a request that cannot be honoured must come back NULL, which is the documented \
+         out-of-memory answer and the path the guest's own error handling takes"
+    );
+}
+
+#[test]
+fn heap_size_reports_the_committed_size_of_a_live_block() {
+    let mut executor = executor();
+    let get_process_heap = trampoline(&mut executor, "GetProcessHeap");
+    let heap_alloc = trampoline(&mut executor, "HeapAlloc");
+    let heap_size = trampoline(&mut executor, "HeapSize");
+
+    let body = assemble(|a| {
+        a.push(rbx)?;
+        a.push(rdi)?;
+        a.sub(rsp, 0x28)?;
+
+        a.mov(rax, get_process_heap)?;
+        a.call(rax)?;
+        a.mov(rbx, rax)?;
+
+        a.mov(rcx, rbx)?;
+        a.xor(edx, edx)?;
+        a.mov(r8d, 20u32)?; // not a multiple of the 16-byte granularity
+        a.mov(rax, heap_alloc)?;
+        a.call(rax)?;
+        a.mov(rdi, rax)?;
+
+        a.mov(rcx, rbx)?;
+        a.xor(edx, edx)?;
+        a.mov(r8, rdi)?;
+        a.mov(rax, heap_size)?;
+        a.call(rax)?;
+
+        a.add(rsp, 0x28)?;
+        a.pop(rdi)?;
+        a.pop(rbx)?;
+        a.ret()
+    });
+
+    assert_eq!(
+        run(&mut executor, &body).unwrap(),
+        32,
+        "HeapSize reports the committed size — 20 bytes rounded up to the heap's granularity. \
+         See the divergence note on the handler: RtlSizeHeap would say 20."
+    );
+}
+
+#[test]
+fn heap_size_of_a_pointer_the_heap_does_not_know_fails_loudly() {
+    let mut executor = executor();
+    let get_process_heap = trampoline(&mut executor, "GetProcessHeap");
+    let heap_size = trampoline(&mut executor, "HeapSize");
+
+    let body = assemble(|a| {
+        a.push(rbx)?;
+        a.sub(rsp, 0x20)?;
+
+        a.mov(rax, get_process_heap)?;
+        a.call(rax)?;
+        a.mov(rbx, rax)?;
+
+        a.mov(rcx, rbx)?;
+        a.xor(edx, edx)?;
+        a.mov(r8, DATA)?; // a real address, but not a heap block
+        a.mov(rax, heap_size)?;
+        a.call(rax)?;
+
+        a.add(rsp, 0x20)?;
+        a.pop(rbx)?;
+        a.ret()
+    });
+
+    let error = run(&mut executor, &body).unwrap_err().to_string();
+    assert!(
+        error.contains("HeapSize") && error.contains("not a live block"),
+        "HeapSize on a foreign pointer must name it rather than inventing a length, but the \
+         error said: {}",
+        error
+    );
+}
+
+// ---------------------------------------------------------------------------
+// GetModuleHandle and the wide-string APIs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn get_module_handle_a_answers_with_the_base_and_reports_absence_as_null() {
+    // Unlike LoadLibraryA, probing for a module that may not be there is
+    // GetModuleHandle's documented purpose, so absence is NULL rather than a
+    // failed run. Both halves are checked in one guest so neither can pass by
+    // the handler simply always returning the same thing.
+    let mut executor = executor();
+    let get_module_handle = trampoline(&mut executor, "GetModuleHandleA");
+    write_c_string(&mut executor, DATA, "NTDLL.DLL");
+    write_c_string(&mut executor, DATA + 0x40, "definitely-not-loaded.dll");
+
+    let body = assemble(|a| {
+        a.push(rbx)?;
+        a.push(rsi)?;
+        a.sub(rsp, 0x28)?;
+
+        a.mov(rcx, DATA)?;
+        a.mov(rax, get_module_handle)?;
+        a.call(rax)?;
+        a.mov(rbx, rax)?;
+
+        a.mov(rcx, DATA + 0x40)?;
+        a.mov(rax, get_module_handle)?;
+        a.call(rax)?;
+        a.mov(rsi, rax)?;
+
+        a.mov(rcx, DATA + 0x100)?;
+        a.mov(qword_ptr(rcx), rbx)?;
+        a.mov(qword_ptr(rcx + 8), rsi)?;
+
+        a.mov(rax, rbx)?;
+        a.add(rsp, 0x28)?;
+        a.pop(rsi)?;
+        a.pop(rbx)?;
+        a.ret()
+    });
+
+    assert_eq!(
+        run(&mut executor, &body).unwrap(),
+        0x7ff8_2000_0000,
+        "a module the dump holds must resolve to its base, case-insensitively"
+    );
+    assert_eq!(
+        read_u64(&mut executor, DATA + 0x108),
+        0,
+        "GetModuleHandle reports an absent module as NULL, which is what it documents"
+    );
+}
+
+#[test]
+fn the_wide_apis_read_utf16_and_resolve_the_same_module_as_the_ansi_ones() {
+    // Pins read_wide_string as well as the two W entry points: the same module
+    // name, spelled in UTF-16, has to reach the same base address.
+    let mut executor = executor();
+    let load_library_w = trampoline(&mut executor, "LoadLibraryW");
+    let get_module_handle_w = trampoline(&mut executor, "GetModuleHandleW");
+    write_wide_string(&mut executor, DATA, "kernel32.dll");
+
+    let body = assemble(|a| {
+        a.push(rbx)?;
+        a.push(rsi)?;
+        a.sub(rsp, 0x28)?;
+
+        a.mov(rcx, DATA)?;
+        a.mov(rax, load_library_w)?;
+        a.call(rax)?;
+        a.mov(rbx, rax)?;
+
+        a.mov(rcx, DATA)?;
+        a.mov(rax, get_module_handle_w)?;
+        a.call(rax)?;
+        a.mov(rsi, rax)?;
+
+        a.mov(rcx, DATA + 0x100)?;
+        a.mov(qword_ptr(rcx), rsi)?;
+
+        a.mov(rax, rbx)?;
+        a.add(rsp, 0x28)?;
+        a.pop(rsi)?;
+        a.pop(rbx)?;
+        a.ret()
+    });
+
+    assert_eq!(
+        run(&mut executor, &body).unwrap(),
+        0x7ff8_1000_0000,
+        "LoadLibraryW must decode the UTF-16 name and find the dump's kernel32"
+    );
+    assert_eq!(
+        read_u64(&mut executor, DATA + 0x100),
+        0x7ff8_1000_0000,
+        "GetModuleHandleW must agree with it"
+    );
+}
+
+#[test]
+fn get_proc_address_refuses_an_ordinal_rather_than_guessing_an_export() {
+    // An ordinal only means something against a real export directory. Mapping
+    // it to *some* registered API would invent a call the guest never made.
+    let mut executor = executor();
+    let get_proc_address = trampoline(&mut executor, "GetProcAddress");
+
+    let body = assemble(|a| {
+        a.sub(rsp, 0x28)?;
+        a.xor(ecx, ecx)?;
+        a.mov(rdx, 0x11u64)?; // MAKEINTRESOURCEA(17)
+        a.mov(rax, get_proc_address)?;
+        a.call(rax)?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    });
+
+    let error = run(&mut executor, &body).unwrap_err().to_string();
+    assert!(
+        error.contains("ordinal") && error.contains("17"),
+        "resolution by ordinal must be refused and the ordinal named, but the error said: {}",
+        error
+    );
+}
+
+// ---------------------------------------------------------------------------
+// VirtualProtect, the Win32 face of the protection change
+// ---------------------------------------------------------------------------
+
+#[test]
+fn virtual_protect_makes_a_read_only_page_writable_and_reports_the_old_protection() {
+    let mut executor = executor();
+    let virtual_protect = trampoline(&mut executor, "VirtualProtect");
+
+    let body = assemble(|a| {
+        // 0x20 of shadow space plus one local for lpflOldProtect. Entry
+        // RSP % 16 == 8, so 0x38 leaves the call site at 0.
+        a.sub(rsp, 0x38)?;
+        a.mov(rax, 0xdead_beefu64)?;
+        a.mov(qword_ptr(rsp + 0x20), rax)?; // poison, so a skipped write-back shows
+
+        a.mov(rcx, READ_ONLY)?;
+        a.mov(edx, 0x1000u32)?;
+        a.mov(r8d, PAGE_READWRITE)?;
+        a.lea(r9, qword_ptr(rsp + 0x20))?;
+        a.mov(rax, virtual_protect)?;
+        a.call(rax)?;
+
+        a.mov(rcx, DATA + 0x100)?;
+        a.mov(dword_ptr(rcx), eax)?; // the BOOL
+        a.mov(r10d, dword_ptr(rsp + 0x20))?;
+        a.mov(dword_ptr(rcx + 4), r10d)?; // the old protection
+
+        // Faults unless the change really reached MemoryTrait::protect.
+        a.mov(rcx, READ_ONLY)?;
+        a.mov(rax, 0x1234u64)?;
+        a.mov(qword_ptr(rcx), rax)?;
+        a.mov(rax, qword_ptr(rcx))?;
+
+        a.add(rsp, 0x38)?;
+        a.ret()
+    });
+
+    assert_eq!(
+        run(&mut executor, &body).unwrap(),
+        0x1234,
+        "after VirtualProtect(PAGE_READWRITE) the guest's store must succeed"
+    );
+    assert_eq!(
+        read_u32(&mut executor, DATA + 0x100),
+        1,
+        "VirtualProtect returns a non-zero BOOL on success"
+    );
+    assert_eq!(
+        read_u32(&mut executor, DATA + 0x104),
+        PAGE_READONLY,
+        "lpflOldProtect must receive the protection the page had, not the guest's poison"
+    );
+    assert!(
+        executor
+            .vm_context
+            .engine
+            .memory
+            .permissions(READ_ONLY)
+            .unwrap()
+            .contains(Permission::WRITE),
+    );
+}
+
+#[test]
+fn virtual_protect_on_a_range_that_overflows_the_page_rounding_fails_rather_than_wrapping() {
+    // `address + size` fits, but rounding the end up to a page boundary does
+    // not. Unchecked that panics in debug; in release the end wraps to 0 and
+    // `end - base` underflows into an enormous length handed to
+    // MemoryTrait::protect.
+    let mut executor = executor();
+    let virtual_protect = trampoline(&mut executor, "VirtualProtect");
+
+    let body = assemble(|a| {
+        a.sub(rsp, 0x38)?;
+        a.mov(rcx, 0xffff_ffff_ffff_f000u64)?;
+        a.mov(edx, 0x100u32)?;
+        a.mov(r8d, PAGE_READWRITE)?;
+        a.lea(r9, qword_ptr(rsp + 0x20))?;
+        a.mov(rax, virtual_protect)?;
+        a.call(rax)?;
+        a.add(rsp, 0x38)?;
+        a.ret()
+    });
+
+    assert_eq!(
+        run(&mut executor, &body).unwrap(),
+        0,
+        "a range whose rounded end overflows must come back FALSE"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// TLS index bookkeeping
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tls_alloc_hands_out_distinct_indices_and_tls_free_returns_them() {
+    let mut executor = executor();
+    let tls_alloc = trampoline(&mut executor, "TlsAlloc");
+    let tls_free = trampoline(&mut executor, "TlsFree");
+
+    let body = assemble(|a| {
+        a.push(rbx)?;
+        a.push(rsi)?;
+        a.sub(rsp, 0x28)?;
+
+        a.mov(rax, tls_alloc)?;
+        a.call(rax)?;
+        a.mov(ebx, eax)?; // first index
+
+        a.mov(rax, tls_alloc)?;
+        a.call(rax)?;
+        a.mov(esi, eax)?; // second index
+
+        a.mov(rcx, DATA + 0x100)?;
+        a.mov(dword_ptr(rcx), ebx)?;
+        a.mov(dword_ptr(rcx + 4), esi)?;
+
+        a.mov(ecx, ebx)?;
+        a.mov(rax, tls_free)?;
+        a.call(rax)?;
+        a.mov(rcx, DATA + 0x100)?;
+        a.mov(dword_ptr(rcx + 8), eax)?; // freeing an allocated index
+
+        a.mov(ecx, ebx)?;
+        a.mov(rax, tls_free)?;
+        a.call(rax)?;
+        a.mov(rcx, DATA + 0x100)?;
+        a.mov(dword_ptr(rcx + 12), eax)?; // freeing it again
+
+        // The released index must come back round.
+        a.mov(rax, tls_alloc)?;
+        a.call(rax)?;
+
+        a.add(rsp, 0x28)?;
+        a.pop(rsi)?;
+        a.pop(rbx)?;
+        a.ret()
+    });
+
+    let reallocated = run(&mut executor, &body).unwrap();
+    let first = read_u32(&mut executor, DATA + 0x100);
+    let second = read_u32(&mut executor, DATA + 0x104);
+
+    assert_ne!(
+        first, second,
+        "two TlsAlloc calls must not hand out the same slot"
+    );
+    assert_ne!(first, 0xFFFF_FFFF, "a fresh TEB has 64 slots free");
+    assert_eq!(
+        read_u32(&mut executor, DATA + 0x108),
+        1,
+        "TlsFree of an allocated index succeeds"
+    );
+    assert_eq!(
+        read_u32(&mut executor, DATA + 0x10c),
+        0,
+        "TlsFree of an index that is no longer allocated reports failure"
+    );
+    assert_eq!(
+        reallocated, first as u64,
+        "a freed index must become available again"
+    );
+}
+
+#[test]
+fn a_tls_index_in_the_expansion_array_fails_naming_it() {
+    // Index 64 and up live in TEB.TlsExpansionSlots, which the kernel allocates
+    // lazily and a dump may not have captured. Inventing a pointer for it would
+    // read or write bytes that mean nothing.
+    let mut executor = executor();
+    let tls_get_value = trampoline(&mut executor, "TlsGetValue");
+
+    let body = assemble(|a| {
+        a.sub(rsp, 0x28)?;
+        a.mov(ecx, 64u32)?;
+        a.mov(rax, tls_get_value)?;
+        a.call(rax)?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    });
+
+    let error = run(&mut executor, &body).unwrap_err().to_string();
+    assert!(
+        error.contains("expansion") && error.contains("64"),
+        "an expansion-array index must be named rather than serviced from nowhere, but the \
+         error said: {}",
+        error
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Interrupts that are not a service request
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_fastfail_ends_the_run_naming_the_vector() {
+    // `__fastfail` compiles to `mov ecx, <code>; int 0x29`. On Windows the
+    // thread does not come back from it. Treating it as a no-op would let the
+    // run walk off the end of a function that, on the real machine, never
+    // returned — and hand the caller its "result".
+    let mut executor = executor();
+
+    let body = assemble(|a| {
+        a.mov(ecx, 2u32)?; // FAST_FAIL_LEGACY_GS_VIOLATION
+        a.int(0x29u32)?;
+        a.mov(eax, 0x1234u32)?;
+        a.ret()
+    });
+
+    let error = run(&mut executor, &body).unwrap_err().to_string();
+    assert!(
+        error.contains("__fastfail") && error.contains("0x29"),
+        "INT 0x29 must end the run naming itself, but the error said: {}",
+        error
+    );
+}
+
+#[test]
+fn the_kernel_debug_service_interrupt_ends_the_run_naming_the_vector() {
+    let mut executor = executor();
+
+    let body = assemble(|a| {
+        a.int(0x2du32)?;
+        a.ret()
+    });
+
+    let error = run(&mut executor, &body).unwrap_err().to_string();
+    assert!(
+        error.contains("debug service") && error.contains("0x2d"),
+        "INT 0x2D raises an unhandled breakpoint with no debugger attached, so it must end the \
+         run, but the error said: {}",
+        error
+    );
+}
+
+#[test]
+fn an_ordinary_int3_outside_the_trampoline_page_is_still_a_no_op() {
+    // The falsifier for the two above. A stray INT3 in dumped code is a
+    // debugger breakpoint left behind by a tool, not a kernel transition;
+    // making *every* interrupt fatal would break tracing workflows that predate
+    // this layer. Only the two vectors that really do end a Windows process are
+    // loud.
+    let mut executor = executor();
+
+    let body = assemble(|a| {
+        a.int3()?;
+        a.mov(eax, 0x1234u32)?;
+        a.ret()
+    });
+
+    assert_eq!(
+        run(&mut executor, &body).unwrap(),
+        0x1234,
+        "an INT3 that is not a trampoline slot must be stepped over, as it always has been"
     );
 }

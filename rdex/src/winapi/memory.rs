@@ -146,8 +146,18 @@ fn protect(
     }
 
     let base = address & !(PAGE_SIZE - 1);
-    let end = match address.checked_add(size) {
-        Some(end) => end.next_multiple_of(PAGE_SIZE),
+    // Both steps are checked. `address` and `size` are guest values — Win32
+    // registers for `VirtualProtect`, guest memory for `NtProtectVirtualMemory`'s
+    // in/out pair — and rounding the sum up to a page overflows for any range
+    // ending in the last page of the address space even when the sum itself did
+    // not. Unchecked, that panics in debug and in release wraps `end` to 0, so
+    // `end - base` underflows into an enormous `usize` handed straight to
+    // `MemoryTrait::protect`.
+    let end = match address
+        .checked_add(size)
+        .and_then(|end| end.checked_next_multiple_of(PAGE_SIZE))
+    {
+        Some(end) => end,
         None => return Ok(Err(STATUS_INVALID_PARAMETER)),
     };
     let rounded_size = end - base;

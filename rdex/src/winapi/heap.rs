@@ -108,7 +108,14 @@ impl HeapAllocator {
                 .is_ok()
             {
                 self.base = candidate;
-                self.brk = candidate;
+                // The first granule is reserved and never handed out. The
+                // handle `GetProcessHeap` returns *is* `base`, so allocating
+                // there would make the heap handle and the first block
+                // numerically identical: a guest that freed its own handle
+                // would silently succeed instead of taking the loud path built
+                // for exactly that, and a test could not tell an allocator that
+                // works from one that echoes its `hHeap` argument back.
+                self.brk = candidate + HEAP_GRANULARITY;
                 self.installed = true;
                 return Ok(());
             }
@@ -166,7 +173,16 @@ impl HeapAllocator {
             return Ok(None);
         }
 
-        let want = bytes.max(1).next_multiple_of(HEAP_GRANULARITY);
+        // `checked_next_multiple_of`, not `next_multiple_of`: `bytes` is a
+        // guest register, and rounding a request within 15 bytes of `u64::MAX`
+        // up to the granularity overflows — a debug panic, and in release a
+        // silent wrap to `0` that the free list and the bump path both service
+        // as a valid zero-byte block. `None` here is the same answer as an
+        // exhausted region: NULL, which is what an allocator that cannot honour
+        // a request is supposed to return.
+        let Some(want) = bytes.max(1).checked_next_multiple_of(HEAP_GRANULARITY) else {
+            return Ok(None);
+        };
 
         let (address, block) = match self.take_free_block(want) {
             Some(reused) => reused,
@@ -232,5 +248,270 @@ impl HeapAllocator {
 impl Default for HeapAllocator {
     fn default() -> Self {
         Self::new(DEFAULT_HEAP_BASE, DEFAULT_HEAP_SIZE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use remu64::memory::{CowMemory, OwnedMemory};
+    use remu64::{Engine, EngineMode};
+    use std::rc::Rc;
+
+    use crate::process_trait::VmMemory;
+
+    /// An engine over an empty backing, which is all the allocator needs: the
+    /// only time it touches guest memory is the `HEAP_ZERO_MEMORY` fill.
+    fn engine() -> GuestEngine {
+        let backing: VmMemory = Rc::new(OwnedMemory::new());
+        Engine::new_memory(EngineMode::Mode64, CowMemory::new(backing))
+    }
+
+    /// A small installed heap at a page-aligned base of its own.
+    fn heap(engine: &mut GuestEngine, size: u64) -> HeapAllocator {
+        let mut heap = HeapAllocator::new(DEFAULT_HEAP_BASE, size);
+        heap.install(engine).expect("nothing else is mapped");
+        heap
+    }
+
+    fn overlaps(a: u64, a_size: u64, b: u64, b_size: u64) -> bool {
+        a < b + b_size && b < a + a_size
+    }
+
+    #[test]
+    fn the_heap_handle_is_not_also_the_first_block() {
+        let mut engine = engine();
+        let mut heap = heap(&mut engine, 0x1000);
+
+        let first = heap.allocate(&mut engine, 16, false).unwrap().unwrap();
+        assert_ne!(
+            first,
+            heap.handle(),
+            "the first allocation must not land on the address GetProcessHeap returns, or a \
+             guest freeing its own heap handle would silently succeed"
+        );
+        assert!(
+            !heap.is_live(heap.handle()),
+            "the reserved granule is never a live block"
+        );
+    }
+
+    #[test]
+    fn a_freed_block_is_reused_by_the_next_allocation_of_the_same_size() {
+        let mut engine = engine();
+        let mut heap = heap(&mut engine, 0x1000);
+
+        let first = heap.allocate(&mut engine, 32, false).unwrap().unwrap();
+        assert!(heap.free(first));
+        let second = heap.allocate(&mut engine, 32, false).unwrap().unwrap();
+
+        assert_eq!(
+            first, second,
+            "a free block that fits must be reused rather than bumping the break"
+        );
+    }
+
+    #[test]
+    fn a_reused_block_reports_the_size_committed_to_it_not_the_request() {
+        let mut engine = engine();
+        let mut heap = heap(&mut engine, 0x1000);
+
+        // 48 bytes freed, then 32 asked for: the 16-byte remainder is below
+        // MIN_SPLIT_REMAINDER, so the whole block is committed and HeapSize has
+        // to say 48. Recording the request instead would leak the tail on the
+        // next free.
+        let big = heap.allocate(&mut engine, 48, false).unwrap().unwrap();
+        assert!(heap.free(big));
+        let reused = heap.allocate(&mut engine, 32, false).unwrap().unwrap();
+
+        assert_eq!(reused, big);
+        assert_eq!(
+            heap.block_size(reused),
+            Some(48),
+            "a remainder too small to split is committed to the block, and HeapSize must say so"
+        );
+    }
+
+    #[test]
+    fn a_split_remainder_becomes_a_second_usable_block() {
+        let mut engine = engine();
+        let mut heap = heap(&mut engine, 0x1000);
+
+        // 128 freed, 32 taken: the 96-byte remainder is well above
+        // MIN_SPLIT_REMAINDER, so it goes back on the free list and the next
+        // request must come out of it rather than off the break.
+        let big = heap.allocate(&mut engine, 128, false).unwrap().unwrap();
+        assert!(heap.free(big));
+
+        let head = heap.allocate(&mut engine, 32, false).unwrap().unwrap();
+        assert_eq!(head, big);
+        assert_eq!(heap.block_size(head), Some(32), "the block was split");
+
+        let tail = heap.allocate(&mut engine, 32, false).unwrap().unwrap();
+        assert_eq!(
+            tail,
+            big + 32,
+            "the split remainder must be handed out next, not fresh address space"
+        );
+        assert!(
+            !overlaps(head, 32, tail, 32),
+            "two live blocks must never overlap"
+        );
+    }
+
+    #[test]
+    fn freeing_the_same_block_twice_is_refused() {
+        let mut engine = engine();
+        let mut heap = heap(&mut engine, 0x1000);
+
+        let block = heap.allocate(&mut engine, 16, false).unwrap().unwrap();
+        assert!(heap.free(block), "the first free owns the block");
+        assert!(
+            !heap.free(block),
+            "a double free must be reported so the caller can fail the run"
+        );
+    }
+
+    #[test]
+    fn freeing_a_pointer_this_heap_never_handed_out_is_refused() {
+        let mut engine = engine();
+        let mut heap = heap(&mut engine, 0x1000);
+
+        let block = heap.allocate(&mut engine, 64, false).unwrap().unwrap();
+        assert!(
+            !heap.free(block + 8),
+            "an interior pointer is not a block start"
+        );
+        assert!(!heap.free(0xdead_beef), "nor is an address from nowhere");
+        let handle = heap.handle();
+        assert!(!heap.free(handle), "nor is the heap handle itself");
+        assert!(
+            heap.is_live(block),
+            "a refused free must leave the real block alone"
+        );
+    }
+
+    #[test]
+    fn a_request_larger_than_the_region_returns_null_rather_than_a_pointer() {
+        let mut engine = engine();
+        let mut heap = heap(&mut engine, 0x1000);
+
+        assert_eq!(
+            heap.allocate(&mut engine, 0x1_0000, false).unwrap(),
+            None,
+            "exhaustion is NULL, which is the documented answer and the guest's own OOM path"
+        );
+        // The failed request must not have moved the break: a small one after
+        // it still succeeds.
+        assert!(heap.allocate(&mut engine, 16, false).unwrap().is_some());
+    }
+
+    #[test]
+    fn exhausting_the_region_one_block_at_a_time_ends_in_null() {
+        let mut engine = engine();
+        let mut heap = heap(&mut engine, 0x1000);
+
+        let mut handed_out = 0u64;
+        while heap.allocate(&mut engine, 256, false).unwrap().is_some() {
+            handed_out += 1;
+            assert!(handed_out <= 0x1000 / 256, "the region cannot be endless");
+        }
+        assert!(handed_out > 0, "the region must serve at least one block");
+    }
+
+    #[test]
+    fn a_size_that_overflows_the_granularity_rounding_returns_null() {
+        let mut engine = engine();
+        let mut heap = heap(&mut engine, 0x1000);
+
+        // The value a corrupt length field produces. `next_multiple_of` would
+        // panic in debug and wrap to 0 in release, and a `want` of 0 is
+        // serviceable by both the free list and the bump path - two guest
+        // pointers aliasing, from a request that cannot possibly be honoured.
+        for bytes in [u64::MAX, u64::MAX - 14, u64::MAX / 2 + 1] {
+            assert_eq!(
+                heap.allocate(&mut engine, bytes, false).unwrap(),
+                None,
+                "a {:#x}-byte request must fail, not wrap into a valid-looking address",
+                bytes
+            );
+        }
+
+        // Nothing was recorded and the break did not move: an ordinary
+        // allocation afterwards still behaves.
+        let block = heap.allocate(&mut engine, 16, false).unwrap().unwrap();
+        assert_eq!(heap.block_size(block), Some(16));
+    }
+
+    #[test]
+    fn an_overflowing_size_cannot_alias_a_free_block() {
+        let mut engine = engine();
+        let mut heap = heap(&mut engine, 0x1000);
+
+        // The release-mode failure in full: with a free block available, a
+        // wrapped `want` of 0 matched it, handed its address back, and pushed
+        // the same address onto the free list - live and free at once.
+        let block = heap.allocate(&mut engine, 64, false).unwrap().unwrap();
+        assert!(heap.free(block));
+
+        assert_eq!(heap.allocate(&mut engine, u64::MAX, false).unwrap(), None);
+
+        let reused = heap.allocate(&mut engine, 64, false).unwrap().unwrap();
+        assert_eq!(reused, block, "the free block must still be intact");
+        assert_eq!(heap.block_size(reused), Some(64));
+    }
+
+    #[test]
+    fn a_zero_byte_request_still_gets_a_distinct_non_null_address() {
+        let mut engine = engine();
+        let mut heap = heap(&mut engine, 0x1000);
+
+        let first = heap.allocate(&mut engine, 0, false).unwrap().unwrap();
+        let second = heap.allocate(&mut engine, 0, false).unwrap().unwrap();
+
+        assert_ne!(first, 0);
+        assert_ne!(
+            first, second,
+            "RtlAllocateHeap(0) hands out distinct blocks"
+        );
+    }
+
+    #[test]
+    fn heap_zero_memory_clears_what_the_previous_owner_left() {
+        let mut engine = engine();
+        let mut heap = heap(&mut engine, 0x1000);
+
+        let block = heap.allocate(&mut engine, 32, false).unwrap().unwrap();
+        engine.memory.write(block, &[0xAA; 32]).unwrap();
+        assert!(heap.free(block));
+
+        let reused = heap.allocate(&mut engine, 32, true).unwrap().unwrap();
+        assert_eq!(
+            reused, block,
+            "the test only means anything if it is reused"
+        );
+
+        let mut bytes = [0xFFu8; 32];
+        engine.memory.read(reused, &mut bytes).unwrap();
+        assert_eq!(bytes, [0u8; 32], "HEAP_ZERO_MEMORY must clear the payload");
+    }
+
+    #[test]
+    fn a_handle_this_heap_did_not_issue_is_not_owned() {
+        let mut engine = engine();
+        let heap = heap(&mut engine, 0x1000);
+
+        assert!(heap.owns_handle(heap.handle()));
+        assert!(!heap.owns_handle(0), "a null handle is never accepted");
+        assert!(!heap.owns_handle(heap.handle() + 16));
+    }
+
+    #[test]
+    fn an_uninstalled_heap_owns_nothing_and_allocates_nothing() {
+        let mut engine = engine();
+        let mut heap = HeapAllocator::new(DEFAULT_HEAP_BASE, 0x1000);
+
+        assert!(!heap.owns_handle(DEFAULT_HEAP_BASE));
+        assert_eq!(heap.allocate(&mut engine, 16, false).unwrap(), None);
     }
 }
