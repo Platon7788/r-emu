@@ -405,6 +405,14 @@ than crashing.
    returns a distinguishable error naming the API, and an unknown syscall number returns an
    error naming the number. Never return a plausible-looking zero — the whole point of the
    task is that silence is the current bug.
+5. **Wire up Task 5's `ZeroPageFiller`** (`rdex/src/zero_fill.rs`). Task 5 built it but could
+   not connect it, because `ExecutionController`/`ExecutionHooks` are in *this* task's file
+   list and `HookManager` allows only one impl per type. `ExecutionHooks` must own a
+   `ZeroPageFiller` and delegate to it from its own `on_mem_fault`, forwarding the `bool`.
+   Until that happens the opt-in zero-fill only reaches callers who bypass `ExecutionController`
+   and call `emu_start_with_hooks` directly. *(gate: an `rdex` test that runs a function
+   touching an uncaptured page through `FunctionExecutor` — it faults with the filler off and
+   succeeds with it on, and the range shows up in `synthesized_pages()`.)*
 
 **Gate.** `rdex/tests/winapi_test.rs`:
 - End-to-end: a hand-assembled function that calls `HeapAlloc`, writes a byte through the
