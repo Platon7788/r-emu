@@ -382,7 +382,34 @@ const EFLAGS: u32 = 0x47;
 /// one in `the_dumps_thread_context_reaches_the_engine_the_call_then_runs_on`,
 /// which is the only check that the dumped value survives all the way to the
 /// call — passes whether or not `apply_thread_context` writes MXCSR at all.
+///
+/// Read it through [`dumped_mxcsr`], not directly, wherever the comparison is
+/// against engine state.
 const MXCSR: u32 = 0x9fc0;
+
+/// [`MXCSR`], having first checked it is still distinguishable from what a
+/// fresh engine holds.
+///
+/// Every assertion comparing *engine state* against the fixture's MXCSR goes
+/// through here, and that is the whole point: the guard cannot be attached to
+/// one test and forgotten at the other, which is what a copy-pasted
+/// `assert_ne!` invites. If the constant is ever moved back toward
+/// `CpuState::default().mxcsr`, every such site fails loudly, instead of one
+/// failing while the other quietly passes against an `apply_thread_context`
+/// that never wrote MXCSR at all.
+///
+/// A `const` assertion would be tidier, but `CpuState::default()` is not a
+/// `const fn`, so the check has to run at run time — hence a function each
+/// user calls rather than a `const _: () = assert!(..)`.
+fn dumped_mxcsr() -> u32 {
+    assert_ne!(
+        MXCSR,
+        remu64::CpuState::default().mxcsr,
+        "the fixture's MXCSR must differ from the engine's default, or every assertion made \
+         against it holds whether or not the dumped value ever reaches the engine"
+    );
+    MXCSR
+}
 
 fn standard_spec(arch: u16, with_memory_info: bool) -> DumpSpec {
     DumpSpec {
@@ -499,7 +526,7 @@ fn applying_the_dumped_context_sets_up_an_engine() {
     assert_eq!(engine.reg_read(Register::R15), 0xa000_0000_0000_0010);
     assert_eq!(engine.xmm_read(Register::XMM0), ctx.xmm[0]);
     assert_eq!(engine.xmm_read(Register::XMM15), ctx.xmm[15]);
-    assert_eq!(engine.cpu.mxcsr, MXCSR);
+    assert_eq!(engine.cpu.mxcsr, dumped_mxcsr());
     // On x86-64 Windows the TEB is the GS base.
     assert_eq!(engine.cpu.segments.gs.base, TEB);
 
@@ -1219,20 +1246,13 @@ fn the_dumps_thread_context_reaches_the_engine_the_call_then_runs_on() {
         0xa000_0000_0000_0004,
         "the callee must see the RBX the dump's CONTEXT carried, not a zeroed register"
     );
-    // The assertion below is only worth anything if the fixture's MXCSR is a
-    // value the engine would not already be holding: with `CpuState::default()`
-    // in the fixture it passes against an `apply_thread_context` that ignores
-    // MXCSR entirely. Checked here rather than assumed, so that changing either
-    // constant to match the other is caught instead of quietly hollowing this
-    // test out.
-    assert_ne!(
-        MXCSR,
-        remu64::CpuState::default().mxcsr,
-        "the fixture's MXCSR must differ from the engine's default, or the next assertion holds \
-         whether or not the dumped value ever reaches the engine"
-    );
+    // `dumped_mxcsr()`, not `MXCSR`: this assertion is only worth anything if
+    // the fixture's value is one the engine would not already be holding, and
+    // that check lives with the constant so every engine-facing MXCSR
+    // assertion in this file gets it rather than just this one.
     assert_eq!(
-        executor.vm_context.engine.cpu.mxcsr, MXCSR,
+        executor.vm_context.engine.cpu.mxcsr,
+        dumped_mxcsr(),
         "the recovered MXCSR must still be the one the call ran under"
     );
 }

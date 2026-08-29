@@ -240,10 +240,17 @@ pub fn apply_thread_context<M: MemoryTrait<PS>, const PS: u64>(
 mod tests {
     use super::*;
     use minidump::format as md;
-    use remu64::{EngineMode, OwnedMemory};
+    use remu64::{CpuState, EngineMode, OwnedMemory};
 
     /// Build a `CONTEXT_AMD64` with recognisable values in every field the
     /// loader is supposed to recover.
+    ///
+    /// MXCSR is `0x9fc0` in both places a dump can carry it, and deliberately
+    /// **not** `CpuState::default()`'s `0x1f80`: it is that value plus FTZ
+    /// (bit 15) and DAZ (bit 6), the flush-to-zero pair a `/fp:fast` build
+    /// leaves behind. With the default here, every MXCSR assertion below would
+    /// pass against an `apply_thread_context` that never writes MXCSR at all,
+    /// because a fresh engine already holds it.
     fn sample_raw() -> md::CONTEXT_AMD64 {
         let mut raw = md::CONTEXT_AMD64 {
             context_flags: md::ContextFlagsAmd64::CONTEXT_AMD64_ALL.bits(),
@@ -266,12 +273,12 @@ mod tests {
             rip: 0x7ff6_1234_5678,
             // CF | PF | ZF, plus the hardwired bit 1.
             eflags: 0x0000_0047,
-            mx_csr: 0x1f80,
+            mx_csr: 0x9fc0,
             ..Default::default()
         };
 
         // Lay out an FXSAVE image inside float_save: MXCSR at 24, XMM at 160.
-        raw.float_save[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+        raw.float_save[24..28].copy_from_slice(&0x9fc0u32.to_le_bytes());
         for i in 0..16 {
             let value = ((i as u128) + 1) * 0x0001_0002_0003_0004_0005_0006_0007_0008;
             raw.float_save[160 + i * 16..160 + (i + 1) * 16].copy_from_slice(&value.to_le_bytes());
@@ -289,7 +296,7 @@ mod tests {
         assert_eq!(tc.rip, 0x7ff6_1234_5678);
         assert_eq!(tc.teb, 0xdead_0000);
         assert_eq!(tc.rflags, 0x47);
-        assert_eq!(tc.mxcsr, 0x1f80);
+        assert_eq!(tc.mxcsr, 0x9fc0);
 
         // Encoding order: RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8..
         assert_eq!(tc.gpr[0], 0x1111_1111_1111_1111);
@@ -327,10 +334,12 @@ mod tests {
     fn mxcsr_falls_back_to_the_context_field_when_fxsave_is_blank() {
         let mut raw = sample_raw();
         raw.float_save[24..28].copy_from_slice(&0u32.to_le_bytes());
-        raw.mx_csr = 0x9fc0;
+        // Distinct from the fixture's `0x9fc0` FXSAVE copy (now blanked) so the
+        // recovered value can only have come from the context field.
+        raw.mx_csr = 0x9f80;
         let ctx = MinidumpContext::from_raw(MinidumpRawContext::Amd64(raw));
         let tc = ThreadContext::from_minidump_context(1, 0, &ctx).unwrap();
-        assert_eq!(tc.mxcsr, 0x9fc0);
+        assert_eq!(tc.mxcsr, 0x9f80);
     }
 
     #[test]
@@ -367,7 +376,17 @@ mod tests {
         assert_eq!(engine.xmm_read(Register::XMM0), tc.xmm[0]);
         assert_eq!(engine.xmm_read(Register::XMM15), tc.xmm[15]);
 
-        assert_eq!(engine.cpu.mxcsr, 0x1f80);
+        // Only load-bearing because the fixture's MXCSR is not the value a
+        // fresh engine already holds — see `sample_raw`. Asserted rather than
+        // assumed, so moving either constant to match the other is caught
+        // instead of quietly hollowing this test out.
+        assert_ne!(
+            tc.mxcsr,
+            CpuState::default().mxcsr,
+            "the fixture's MXCSR must differ from the engine's default, or the next \
+             assertion holds whether or not `apply_thread_context` writes MXCSR"
+        );
+        assert_eq!(engine.cpu.mxcsr, 0x9fc0);
         assert_eq!(engine.cpu.segments.gs.base, 0x7ff7_0000_0000);
 
         let flags = engine.flags_read();

@@ -74,7 +74,10 @@ fn main() -> Result<()> {
     // result may rest on invented data, which `report_invented_pages` prints.
     executor.enable_zero_fill_from_process();
 
-    let output_buffer = heap_alloc(&mut executor, OUTPUT_BUFFER_BYTES)?;
+    // Out of the emulated process heap — the same allocator the guest's own
+    // `HeapAlloc` is serviced by, and zeroed, so the decrypted string is sure
+    // to have a terminator to stop at.
+    let output_buffer = executor.heap_alloc(OUTPUT_BUFFER_BYTES)?;
 
     executor
         .execute_function(
@@ -91,30 +94,6 @@ fn main() -> Result<()> {
 
     report_invented_pages(&executor);
     Ok(())
-}
-
-/// Take a block out of the emulated process heap — the same allocator the
-/// guest's own `HeapAlloc` is serviced by, and the same handle
-/// `GetProcessHeap` hands out.
-///
-/// The two field borrows are deliberate: the heap lives in the environment and
-/// zeroes the block through the engine, and those are disjoint fields of the
-/// executor. Going through `windows_environment()` would borrow the whole
-/// executor and the engine would then be unreachable.
-fn heap_alloc(executor: &mut FunctionExecutor<'_>, bytes: u64) -> Result<u64> {
-    let environment = executor.environment.as_mut().context(
-        "install_windows_environment() must run before there is a heap to allocate from",
-    )?;
-    let engine = &mut executor.vm_context.engine;
-
-    // `true` is `HEAP_ZERO_MEMORY`: a fresh block otherwise holds whatever the
-    // last owner left, exactly as on Windows, and a decrypted string read out
-    // of a buffer that was never zeroed would have no reliable terminator.
-    environment
-        .state_mut()
-        .heap
-        .allocate(engine, bytes, true)?
-        .with_context(|| format!("the emulated process heap could not satisfy {bytes} bytes"))
 }
 
 /// Read a NUL-terminated byte string out of guest memory, giving up at

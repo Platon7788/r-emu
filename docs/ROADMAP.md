@@ -177,15 +177,20 @@ environment). The exit criterion — a modern MSVC SSE/AVX function running with
 
 *Goal: run a real function out of a minidump end-to-end. Unlocks the flagship use case.*
 
-**COMPLETE (2026-08-29)** as five planned items plus four the reviews turned up. 19 commits,
-+11.4k lines, 106 test binaries / 1080 tests green with the differential oracle actually
+**COMPLETE (2026-08-29)** as five planned items plus four the reviews turned up. 26 commits,
++14.4k lines, 106 test binaries / 1119 tests green with the differential oracle actually
 running. See `docs/plans/stage2-real-code.md` for the task-by-task argument.
 
 - `[x]` **`emu_stop()`** + let interrupt/syscall/invalid/port/mem hooks steer control flow.
   Any hook can halt; `on_invalid` was dead code and now handles both undecodable bytes and
-  unsupported instructions. **Known limit:** a stop from a hook that *declines* (returns
-  `Ok(false)`/`Ok(None)`) is overridden by the fault's own error — documented and pinned by a
-  test, not fixed, because making it succeed would swallow real errors.
+  unsupported instructions. The five fault-ish hooks (`on_mem_fault`, `on_prot_fault`,
+  `on_invalid`, `on_port_in`, `on_port_out`) answer with a **three-way outcome** —
+  `FaultOutcome::{Handled, Declined, Stop}`, and `PortInOutcome::{Value, Declined, Stop}` —
+  rather than a boolean. `Declined` raises the fault's own error, as no hook at all would;
+  `Stop` ends the run with `Ok(())` and sets the stop flag, discarding that error
+  deliberately. Declining and stopping are therefore distinct answers, so a hook that wants a
+  clean halt on an unhandled fault gets one without the boolean's old ambiguity swallowing
+  real errors. Every arm is pinned by a test.
 - `[x]` **Syscall + minimal Windows API layer in rdex.** Heap, `LoadLibraryA/W`,
   `GetProcAddress`, `NtProtectVirtualMemory`, TLS, `Get/SetLastError`, plus
   `GetProcessHeap`/`HeapSize`/`GetModuleHandleA/W`/`VirtualProtect`/`TlsAlloc`/`TlsFree`.
@@ -209,22 +214,33 @@ running. See `docs/plans/stage2-real-code.md` for the task-by-task argument.
 - `[x]` **Check `READ` on the overlay read path** *(not planned; found by review).* A live
   permission bypass: fault a page in, take `READ` away, and the next read still returned the
   real bytes.
+- `[x]` **Stop `MinidumpLoader` leaking its mapping** *(not planned; found by review).*
+  `create_memory` used `Box::leak` on every call to manufacture the `'static` borrow
+  `ProcessTrait` wants — unbounded growth, and on Windows a live mapping holds the dump file's
+  handle open for the rest of the process. The loader now holds either an owned `Arc` or a
+  borrowed reference, and the one lifetime extension left is confined to
+  `MinidumpMemory::from_arc`, whose value owns a clone of the `Arc` it borrowed from.
 
 **Stage 2 exit criterion:** the `string_encryption_fun` example generalizes — an arbitrary
 dumped function with a non-trivial signature can be called and returns correctly.
 
-**Status of that criterion: every capability it requires exists and is tested, and the join is
-now demonstrated — three tests call a function out of a synthetic minidump through
-`FunctionExecutor` with mixed integer and double arguments including stack arguments. The
-named example itself is still NOT runnable here: it loads a `.dmp` that is not in the
-repository, and it predates the stage (it passes only `ArgumentType::Pointer` and hand-maps a
-buffer instead of using the emulated `HeapAlloc`). Re-pointing it at the new machinery, and
-either committing a fixture or synthesizing one, is the honest remaining work.**
+**Status of that criterion: met, with one honest caveat about the sample.** Every capability
+it requires exists and is tested, and the join is demonstrated — tests call a function out of
+a synthetic minidump through `FunctionExecutor` with mixed integer and double arguments
+including stack arguments, and one restores the dumped thread's CONTEXT first and still calls
+correctly. The named example has been re-pointed at the stage's machinery: it installs the
+emulated Windows, takes its output buffer out of the emulated process heap rather than
+hand-mapping a page, and opts into zero-fill while printing every page it invented. What
+remains is not a capability gap: the example still needs `StringEncryptionFun_x64.dmp`, a
+third-party sample that is deliberately **not** committed and cannot be synthesized (a
+stand-in would not contain the routine it calls). Run without it, the example says so and
+exits.
 
-**Known gap for a later stage:** `apply_thread_context` overwrites RSP with the dump thread's
-stack pointer and `FunctionExecutor` exposes no public way to re-establish its own call-site
-RSP (`setup_stack` is private). A caller wanting "restore the dumped thread, then call a
-function" has to save and restore RSP by hand.
+**Resolved since:** `apply_thread_context` still overwrites RSP with the dump thread's stack
+pointer — that is the faithful thing to do — but a caller no longer has to save and restore it
+by hand. `FunctionExecutor::reset_call_stack()` re-establishes the executor's own call-site
+RSP, sharing its one definition with `setup_stack`, so "restore the dumped thread, then call a
+function" is two public calls in that order.
 
 ---
 

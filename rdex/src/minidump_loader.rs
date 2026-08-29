@@ -149,6 +149,32 @@ impl<'a> MinidumpLoader<'a> {
         })
     }
 
+    /// The mapping this loader reads from, borrowed for as long as the loader
+    /// is borrowed.
+    ///
+    /// **The elision here is load-bearing.** `&MmapMinidump` means
+    /// `&'_ MmapMinidump` tied to `&self`, *not* `&'a MmapMinidump`: `'a` is
+    /// the caller's mapping in the [`Borrowed`](DumpHandle::Borrowed) case and
+    /// unconstrained in the [`Owned`](DumpHandle::Owned) one, where the mapping
+    /// dies with the loader. Widening the return to the struct's `'a` would
+    /// hand out a borrow that outlives what backs it whenever the loader owns
+    /// its `Arc`.
+    ///
+    /// Rust catches the naive widening: write `-> &'a MmapMinidump` and the
+    /// owned arm stops compiling, because a `&MmapMinidump` derived from an
+    /// `Arc` this struct owns cannot satisfy an arbitrary `'a`. So this is not
+    /// a latent bug — it is a trap for whoever tries to *fix* that compile
+    /// error. The tempting fix is the `Arc::as_ptr` lifetime extension
+    /// [`MinidumpMemory::from_arc`](crate::MinidumpMemory::from_arc) uses,
+    /// which would silence the borrow checker and produce exactly the
+    /// use-after-unmap the checker was refusing. Do not reach for it. That
+    /// extension is sound only inside `from_arc`, where the value it is handed
+    /// to owns a clone of the same `Arc`; nothing keeps a bare
+    /// `&'a MmapMinidump` returned from here alive that way.
+    ///
+    /// A caller that needs the mapping to outlive the loader should own it —
+    /// keep an `Arc`/`MmapMinidump` of its own and build the loader with
+    /// [`from_minidump`](Self::from_minidump) — rather than widening this.
     pub fn get_dump(&self) -> &MmapMinidump {
         self.dump.get()
     }

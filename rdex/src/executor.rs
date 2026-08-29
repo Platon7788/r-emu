@@ -6,7 +6,7 @@ use crate::tracer::InstructionTracer;
 use crate::vm_context::VMContext;
 use crate::winapi::WindowsEnvironment;
 use crate::zero_fill::ZeroPageFiller;
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow};
 use remu64::Register;
 
 pub struct FunctionExecutor<'a> {
@@ -311,5 +311,63 @@ impl<'a> FunctionExecutor<'a> {
     /// Convenience method that delegates to VMContext
     pub fn push_bytes_to_stack(&mut self, data: &[u8]) -> Result<u64> {
         self.vm_context.push_bytes_to_stack(data)
+    }
+
+    /// Take a block out of the emulated process heap — the same allocator the
+    /// guest's own `HeapAlloc` is serviced by, and the same handle
+    /// `GetProcessHeap` hands out.
+    ///
+    /// The block is zeroed, which is `HEAP_ZERO_MEMORY`: a fresh block
+    /// otherwise holds whatever the last owner left, exactly as on Windows, and
+    /// a host-side caller reading a result back out of a buffer that was never
+    /// zeroed has no reliable terminator to stop at. A caller that wants the
+    /// uninitialised behaviour on purpose can still reach
+    /// [`environment`](Self::environment) and `vm_context.engine` as the
+    /// disjoint fields they are and call `heap.allocate(.., false)` itself.
+    ///
+    /// Errors if [`install_windows_environment`](Self::install_windows_environment)
+    /// has not run — there is no heap before it does — or if the heap region is
+    /// exhausted.
+    pub fn heap_alloc(&mut self, bytes: u64) -> Result<u64> {
+        // Two disjoint field borrows, deliberately. The heap lives in the
+        // environment and zeroes the block *through the engine*, and those are
+        // separate fields of this struct — so the borrows do not overlap and
+        // the compiler can see it. Going through `windows_environment()`
+        // instead would borrow all of `self` and leave the engine unreachable
+        // for the rest of the expression. Doing the dance here is why callers
+        // no longer have to.
+        let environment = self.environment.as_mut().context(
+            "install_windows_environment() must run before there is a heap to allocate from",
+        )?;
+        let engine = &mut self.vm_context.engine;
+
+        environment
+            .state_mut()
+            .heap
+            .allocate(engine, bytes, true)?
+            .with_context(|| format!("the emulated process heap could not satisfy {bytes} bytes"))
+    }
+
+    /// Return a block [`heap_alloc`](Self::heap_alloc) handed out.
+    ///
+    /// Unlike the allocation path this needs no engine — the heap's bookkeeping
+    /// is host-side — so it is symmetric in shape only, not in why it exists.
+    ///
+    /// Errors on an address this heap never handed out, or one already freed.
+    /// That is a real bug in whatever asked, not something to shrug at, which
+    /// is why it is an error rather than a `bool` a caller can drop.
+    pub fn heap_free(&mut self, address: u64) -> Result<()> {
+        let environment = self.environment.as_mut().context(
+            "install_windows_environment() must run before there is a heap to free a block back to",
+        )?;
+
+        if environment.state_mut().heap.free(address) {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "{address:#x} is not a live block of the emulated process heap \
+                 (never allocated, or already freed)"
+            ))
+        }
     }
 }
