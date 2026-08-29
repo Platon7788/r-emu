@@ -177,26 +177,54 @@ environment). The exit criterion — a modern MSVC SSE/AVX function running with
 
 *Goal: run a real function out of a minidump end-to-end. Unlocks the flagship use case.*
 
-- `[ ]` **`emu_stop()`** + let interrupt/syscall/invalid/port/mem hooks steer control flow
-  (Stop/Skip/redirect), not just `on_code`. *(gate: hook-control tests — a mem hook stops
-  cleanly; a syscall hook redirects RIP; unit tests per hook type.)*
-- `[ ]` **Syscall + minimal Windows API layer in rdex** (heap, GetProcAddress/LoadLibrary,
-  NtProtectVirtualMemory, TLS, GetLastError). *(gate: an end-to-end test that executes a
-  dumped function which performs one kernel transition and returns the correct value.)*
-- `[ ]` **Fix the Win64 calling convention** — XMM0-3 float/double args, correct >4-arg
-  stack layout (8-byte stride, retaddr at `[RSP]`, shadow above), entry alignment
-  `RSP % 16 == 8`. *(gate: rewrite the `vm_context`/`fastcall` tests to assert the correct
-  ABI; add float-arg and 6-arg call tests validated against a known function.)*
-- `[ ]` **Load real thread CONTEXT** (RIP/RSP/RFLAGS/GPR/XMM) from the minidump; on-demand
-  zero-page mapping on fault; reconstruct & honor page protections (stop forcing RWX).
-  *(gate: a test that resumes a dumped thread from its captured registers and reaches a
-  known instruction; a protection-fault test.)*
-- `[ ]` **Port-I/O hook**, **protection-fault hook + map-and-continue**, and
-  **access-typed/sized error variants** (read vs write vs fetch). *(gate: unit tests per
-  new hook/error path.)*
+**COMPLETE (2026-08-29)** as five planned items plus four the reviews turned up. 19 commits,
++11.4k lines, 106 test binaries / 1080 tests green with the differential oracle actually
+running. See `docs/plans/stage2-real-code.md` for the task-by-task argument.
+
+- `[x]` **`emu_stop()`** + let interrupt/syscall/invalid/port/mem hooks steer control flow.
+  Any hook can halt; `on_invalid` was dead code and now handles both undecodable bytes and
+  unsupported instructions. **Known limit:** a stop from a hook that *declines* (returns
+  `Ok(false)`/`Ok(None)`) is overridden by the fault's own error — documented and pinned by a
+  test, not fixed, because making it succeed would swallow real errors.
+- `[x]` **Syscall + minimal Windows API layer in rdex.** Heap, `LoadLibraryA/W`,
+  `GetProcAddress`, `NtProtectVirtualMemory`, TLS, `Get/SetLastError`, plus
+  `GetProcessHeap`/`HeapSize`/`GetModuleHandleA/W`/`VirtualProtect`/`TlsAlloc`/`TlsFree`.
+  Imports are serviced by an `INT3` trampoline, not `SYSCALL`, because `SYSCALL` clobbers RCX
+  before any hook runs. No syscall numbers are bound by default — they are build-specific and
+  a guess table would recreate the silent-wrong-answer bug this layer exists to remove.
+- `[x]` **Fix the Win64 calling convention** — four independent bugs: floats went to integer
+  registers, the stack-argument area was laid out inverted, every push was 16-byte granular,
+  and the tests asserted the caller's alignment invariant rather than the callee's.
+- `[x]` **Load real thread CONTEXT**, reconstruct page protections from
+  `MINIDUMP_MEMORY_INFO_LIST`, and answer an uncaptured page with zeroes on fault. The
+  zero-fill is opt-in and every invented range is recorded, because an analysis resting on
+  made-up zeroes has to be able to find that out.
+- `[x]` **Port-I/O hook**, **protection-fault hook + map-and-continue**, and
+  **access-typed/sized error variants**.
+- `[x]` **Implement MOVAPD/MOVUPD/VMOVAPD/VMOVUPD** *(not planned; found when Task 4's gate hit
+  an unsupported instruction).* LLVM routinely emits the VEX forms for `<2 x double>` spills.
+- `[x]` **Tell "unmapped" apart from "mapped but unreadable"** *(not planned; found by review).*
+  `CowMemory` probed presence by reading a byte, so an unreadable page looked absent, routed to
+  the wrong repair hook, and the documented repair then shadowed the real region.
+- `[x]` **Check `READ` on the overlay read path** *(not planned; found by review).* A live
+  permission bypass: fault a page in, take `READ` away, and the next read still returned the
+  real bytes.
 
 **Stage 2 exit criterion:** the `string_encryption_fun` example generalizes — an arbitrary
 dumped function with a non-trivial signature can be called and returns correctly.
+
+**Status of that criterion: every capability it requires exists and is tested, and the join is
+now demonstrated — three tests call a function out of a synthetic minidump through
+`FunctionExecutor` with mixed integer and double arguments including stack arguments. The
+named example itself is still NOT runnable here: it loads a `.dmp` that is not in the
+repository, and it predates the stage (it passes only `ArgumentType::Pointer` and hand-maps a
+buffer instead of using the emulated `HeapAlloc`). Re-pointing it at the new machinery, and
+either committing a fixture or synthesizing one, is the honest remaining work.**
+
+**Known gap for a later stage:** `apply_thread_context` overwrites RSP with the dump thread's
+stack pointer and `FunctionExecutor` exposes no public way to re-establish its own call-site
+RSP (`setup_stack` is private). A caller wanting "restore the dumped thread, then call a
+function" has to save and restore RSP by hand.
 
 ---
 
