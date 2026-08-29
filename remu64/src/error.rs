@@ -74,7 +74,14 @@ pub enum EmulatorError {
     /// only way to abandon what is in flight is to fail out of it. This variant
     /// is that failure, and `step` absorbs it: it **never escapes a run**, which
     /// ends `Ok(())` with [`Engine::stop_requested`](crate::Engine::stop_requested)
-    /// set. Returning it from a hook by hand has the same effect.
+    /// set.
+    ///
+    /// A hook may raise it by hand and will get that clean ending — but it is
+    /// not interchangeable with the `Stop` outcome. `Stop` is answered *at* the
+    /// call site, so the engine can still fix up guest state before unwinding;
+    /// the raw sentinel unwinds immediately. The difference is observable at
+    /// `on_invalid`'s decode-time arm, where `Stop` restores RIP to the
+    /// faulting bytes and the sentinel leaves it past them. Prefer the outcome.
     EmulationStopped,
     HookError(String),
     InvalidArgument(String),

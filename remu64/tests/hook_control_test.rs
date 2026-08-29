@@ -385,6 +385,94 @@ fn on_invalid_is_not_called_when_nothing_is_invalid() {
 }
 
 // ---------------------------------------------------------------------------
+// The internal stop sentinel, raised by hand
+// ---------------------------------------------------------------------------
+
+/// `EmulatorError::EmulationStopped` is the engine's internal "unwind out of
+/// this instruction and end the run cleanly" signal. It is documented as
+/// absorbed rather than reported, which makes it part of the contract even
+/// though no hook has to know it exists.
+#[derive(Default)]
+struct RaiseTheSentinel {
+    reads: usize,
+}
+
+impl HookManager<OwnedMemory> for RaiseTheSentinel {
+    fn on_mem_read(
+        &mut self,
+        _e: &mut Engine<OwnedMemory>,
+        _a: u64,
+        _s: usize,
+    ) -> remu64::Result<()> {
+        self.reads += 1;
+        Err(remu64::EmulatorError::EmulationStopped)
+    }
+}
+
+#[test]
+fn a_hand_raised_stop_sentinel_ends_the_run_cleanly_instead_of_being_reported() {
+    let mut e = engine();
+    // 0x1000: mov rax, [rdi]   (the hook raises the sentinel on this read)
+    // 0x1003: mov rdx, 0x1111  (must not run)
+    write_code(&mut e, CODE, &[0x48, 0x8B, 0x07]);
+    write_code(&mut e, CODE + 3, &MOV_RDX_1111);
+    e.memory.write(DATA, &0xCAFE_F00Du64.to_le_bytes()).unwrap();
+
+    let mut hooks = RaiseTheSentinel::default();
+    e.emu_start_with_hooks(CODE, 0, 0, RUNAWAY_GUARD, &mut hooks)
+        .expect("the sentinel is absorbed, never reported");
+
+    assert_eq!(hooks.reads, 1);
+    assert!(e.stop_requested(), "the funnel sets the flag on its behalf");
+    // Unlike `emu_stop()` from the same hook, the sentinel aborts the access:
+    // the load never happened, so RAX is untouched.
+    assert_eq!(e.reg_read(Register::RAX), 0);
+    assert_eq!(e.reg_read(Register::RDX), 0);
+}
+
+/// The sentinel is **not** interchangeable with `FaultOutcome::Stop`, and this
+/// is the site that proves it.
+///
+/// Raised from `on_invalid` at decode time, it unwinds through the `?` at the
+/// call site before `step` reaches the arm that would have restored RIP, so RIP
+/// is left *past* the undecodable bytes where `Stop` puts it back *on* them. A
+/// consumer that halted here, patched the bytes and resumed would skip the
+/// bytes it just fixed. Both `HookManager` and `EmulatorError::EmulationStopped`
+/// say so; this keeps them honest.
+struct SentinelFromInvalid;
+
+impl HookManager<OwnedMemory> for SentinelFromInvalid {
+    fn on_invalid(
+        &mut self,
+        _e: &mut Engine<OwnedMemory>,
+        _address: u64,
+        _size: usize,
+    ) -> remu64::Result<FaultOutcome> {
+        Err(remu64::EmulatorError::EmulationStopped)
+    }
+}
+
+#[test]
+fn the_sentinel_skips_the_decode_time_rip_restore_that_stop_performs() {
+    let mut e = engine();
+    write_code(&mut e, CODE, &UNDECODABLE);
+    write_code(&mut e, CODE + 2, &MOV_RDX_1111);
+
+    let mut hooks = SentinelFromInvalid;
+    e.emu_start_with_hooks(CODE, CODE + 9, 0, RUNAWAY_GUARD, &mut hooks)
+        .expect("the sentinel still ends the run cleanly");
+
+    assert!(e.stop_requested());
+    assert_eq!(e.reg_read(Register::RDX), 0, "the run never got past them");
+    // The difference from `FaultOutcome::Stop`, which asserts `CODE` here.
+    assert_eq!(
+        e.reg_read(Register::RIP),
+        CODE + UNDECODABLE.len() as u64,
+        "the sentinel unwinds before the restore; use the outcome to get it"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Redirecting RIP from a hook that runs during instruction execution
 // ---------------------------------------------------------------------------
 

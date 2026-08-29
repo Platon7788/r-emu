@@ -32,11 +32,19 @@ const VM_PORT: u16 = 0x5658;
 /// What the DX-addressed tests actually load into RDX: [`VM_PORT`] in DX with
 /// every bit above it set to something else.
 ///
-/// The port operand is DX, 16 bits, and nothing wider. Loading a bare
-/// `VM_PORT` would leave the upper 48 bits zero, so the test would pass just
-/// as happily against an engine that read EDX or the whole of RDX and
-/// truncated late — or not at all. Poisoning them means only a real 16-bit
-/// read of DX produces [`VM_PORT`].
+/// **What this documents, and what it does not pin.** The port operand of the
+/// DX forms is DX — 16 bits, nothing wider — and the poisoned upper bits say
+/// so far better than a bare `VM_PORT` with 48 zeroes above it, which reads
+/// like the width simply never came up.
+///
+/// It is not a test of the width, and no test at this level can be one.
+/// `execute_port_io` does `read_operand(inst, port_idx)? as u16`, and iced
+/// hard-wires the operand of `In_AX_DX` and friends to `DX`, so an
+/// implementation that read EDX or the whole of RDX would still be truncated
+/// to `0x5658` on the way out. The two guarantees are the unconditional
+/// `as u16` and iced's operand table; both are upstream of anything a hook can
+/// observe, which is why the honest thing here is a comment rather than an
+/// assertion that would pass either way.
 const POISONED_RDX: u64 = 0xDEAD_BEEF_1234_0000 | VM_PORT as u64;
 
 fn engine() -> Engine<OwnedMemory> {

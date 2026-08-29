@@ -514,7 +514,7 @@ mod tests {
         assert_eq!(
             outcome,
             FaultOutcome::Declined,
-            "mapping here would shadow captured bytes, and the default is to let              the fault's own error stand"
+            "mapping here would shadow captured bytes, and the default is to let the fault's own error stand"
         );
         assert!(filler.synthesized_pages().is_empty());
         assert_eq!(filler.declined_pages(), &[0x2_0000]);

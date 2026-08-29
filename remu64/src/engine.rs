@@ -527,11 +527,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///
     /// A fault is raised from deep inside an instruction, so the only way to
     /// abandon what is in flight is to fail out of it. The returned error is
-    /// the engine's internal stop signal: [`Self::step`] absorbs it and ends
-    /// the run with `Ok(())`, and the flag is set so
-    /// [`Engine::stop_requested`] answers truthfully afterwards.
-    fn hook_requested_stop(&mut self) -> EmulatorError {
-        self.engine.stop_requested = true;
+    /// the engine's internal stop signal, and [`Self::step`] is what turns it
+    /// back into a clean ending — including setting the stop flag. Deliberately
+    /// not set here as well: nothing between this raise and that funnel reads
+    /// the flag, so a second writer would only be a second place to keep right.
+    fn hook_requested_stop(&self) -> EmulatorError {
         EmulatorError::EmulationStopped
     }
 
@@ -540,7 +540,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// Every hook outcome that means "end the run cleanly" from inside an
     /// instruction arrives here as [`EmulatorError::EmulationStopped`]; this is
     /// the single place it stops being an error, which is what keeps it from
-    /// ever escaping a run.
+    /// ever escaping a run, and the single place the stop flag is set on its
+    /// behalf.
     fn step(&mut self) -> Result<bool> {
         match self.step_inner() {
             Err(EmulatorError::EmulationStopped) => {
@@ -623,11 +624,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     // A decline that ends the run cleanly instead of reporting
                     // the error. Everything else matches the arm above — RIP
                     // included: nothing ran, so it belongs on the bytes that
-                    // did not run.
+                    // did not run. Restore it first, then hand the stop to the
+                    // funnel like every other `Stop` does.
                     FaultOutcome::Stop => {
                         self.engine.cpu.rip = rip;
-                        self.engine.stop_requested = true;
-                        Ok(false)
+                        Err(self.hook_requested_stop())
                     }
                 };
             }
@@ -660,10 +661,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                             // of reporting `err`. RIP stays past the
                             // instruction: there is nothing coherent to restore
                             // to, since it may already have half-run.
-                            FaultOutcome::Stop => {
-                                self.engine.stop_requested = true;
-                                Ok(false)
-                            }
+                            FaultOutcome::Stop => Err(self.hook_requested_stop()),
                         }
                     }
                     Err(e) => Err(e),

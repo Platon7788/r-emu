@@ -196,8 +196,15 @@ pub enum PortInOutcome {
 /// Returning `Err` from a hook aborts the run with that error — use it only for
 /// an actual failure, never as a way to stop a run that is going fine. The one
 /// exception is [`EmulatorError::EmulationStopped`](crate::EmulatorError::EmulationStopped),
-/// the engine's internal stop signal: it is absorbed rather than reported, and
-/// returning it is equivalent to the `Stop` outcome above.
+/// the engine's internal stop signal: it is absorbed rather than reported, so
+/// the run still ends `Ok(())` with the flag set.
+///
+/// It is **not** a substitute for the `Stop` outcome, and one site proves it:
+/// raised from `on_invalid` at **decode time**, the sentinel unwinds through
+/// the call before `step` can restore RIP, so RIP is left at `address + size`
+/// where `FaultOutcome::Stop` would have put it back on `address`. A consumer
+/// that halts on undecodable bytes, patches them and resumes would skip the
+/// bytes it just fixed. Return the outcome, not the error.
 ///
 /// # Repairing a fault
 ///

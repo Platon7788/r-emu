@@ -706,16 +706,20 @@ fn a_stop_from_the_decode_loops_protection_hook_keeps_the_instruction_from_runni
 /// recorded."
 struct RefuseWith {
     outcome: FaultOutcome,
-    mem_calls: usize,
-    prot_calls: usize,
+    /// Recorded, not just counted: the engine raises each outcome from its own
+    /// match arm, and the `(kind, address, size)` triple is what says *which*
+    /// arm a test actually reached. Two tests can both see one `on_prot_fault`
+    /// call and still be exercising different code.
+    mem_faults: Vec<(AccessKind, u64, usize)>,
+    prot_faults: Vec<(AccessKind, u64, usize)>,
 }
 
 impl RefuseWith {
     fn new(outcome: FaultOutcome) -> Self {
         Self {
             outcome,
-            mem_calls: 0,
-            prot_calls: 0,
+            mem_faults: Vec::new(),
+            prot_faults: Vec::new(),
         }
     }
 }
@@ -724,22 +728,22 @@ impl HookManager<OwnedMemory> for RefuseWith {
     fn on_mem_fault(
         &mut self,
         _e: &mut Engine<OwnedMemory>,
-        _kind: AccessKind,
-        _address: u64,
-        _size: usize,
+        kind: AccessKind,
+        address: u64,
+        size: usize,
     ) -> remu64::Result<FaultOutcome> {
-        self.mem_calls += 1;
+        self.mem_faults.push((kind, address, size));
         Ok(self.outcome)
     }
 
     fn on_prot_fault(
         &mut self,
         _e: &mut Engine<OwnedMemory>,
-        _kind: AccessKind,
-        _address: u64,
-        _size: usize,
+        kind: AccessKind,
+        address: u64,
+        size: usize,
     ) -> remu64::Result<FaultOutcome> {
-        self.prot_calls += 1;
+        self.prot_faults.push((kind, address, size));
         Ok(self.outcome)
     }
 }
@@ -767,7 +771,11 @@ fn a_fault_hook_answering_stop_ends_the_run_cleanly_and_discards_the_error() {
         .emu_start_with_hooks(CODE, 0, 0, 2, &mut hooks)
         .expect("a stop from a declining fault hook is not an error");
 
-    assert_eq!(hooks.mem_calls, 1, "stopping must not be retried");
+    assert_eq!(
+        hooks.mem_faults,
+        vec![(AccessKind::Read, UNMAPPED, 4)],
+        "stopping must not be retried"
+    );
     // The flag is what tells "the hooks stopped it" from "it reached `until`",
     // so `Stop` has to set it exactly as `emu_stop()` would.
     assert!(engine.stop_requested());
@@ -795,7 +803,11 @@ fn a_fault_hook_answering_declined_still_propagates_the_original_error() {
     let mut hooks = RefuseWith::new(FaultOutcome::Declined);
     let result = engine.emu_start_with_hooks(CODE, 0, 0, 2, &mut hooks);
 
-    assert_eq!(hooks.mem_calls, 1, "declining must not be retried");
+    assert_eq!(
+        hooks.mem_faults,
+        vec![(AccessKind::Read, UNMAPPED, 4)],
+        "declining must not be retried"
+    );
     expect_unmapped(result, AccessKind::Read, UNMAPPED, 4, "a declined fault");
     assert!(
         !engine.stop_requested(),
@@ -864,7 +876,7 @@ fn a_protection_hook_answering_stop_ends_the_run_cleanly() {
         .emu_start_with_hooks(CODE, 0, 0, 2, &mut hooks)
         .expect("a stop from a declining protection hook is not an error");
 
-    assert_eq!(hooks.prot_calls, 1);
+    assert_eq!(hooks.prot_faults, vec![(AccessKind::Write, READ_ONLY, 4)]);
     assert!(engine.stop_requested());
     // The write never landed: the page is still what it was.
     let mut got = [0xFFu8; 4];
@@ -886,7 +898,9 @@ fn a_fetch_fault_answering_stop_leaves_rip_on_the_instruction_that_did_not_run()
         .emu_start_with_hooks(UNMAPPED, 0, 0, 2, &mut hooks)
         .expect("a stop from a declining fetch fault is not an error");
 
-    assert_eq!(hooks.mem_calls, 1);
+    // Size 1 and kind Fetch: `check_executable` asks memory about a single
+    // address, so this is its arm and not `fetch_with_hooks`' 16-byte one.
+    assert_eq!(hooks.mem_faults, vec![(AccessKind::Fetch, UNMAPPED, 1)]);
     assert!(engine.stop_requested());
     assert_eq!(engine.reg_read(Register::RIP), UNMAPPED);
 }
@@ -904,14 +918,133 @@ fn a_non_executable_page_whose_protection_hook_stops_ends_the_run_cleanly() {
         .emu_start_with_hooks(NO_EXEC, 0, 0, 2, &mut hooks)
         .expect("a stop from the executability check is not an error");
 
-    assert_eq!(hooks.prot_calls, 1);
-    assert_eq!(
-        hooks.mem_calls, 0,
+    assert_eq!(hooks.prot_faults, vec![(AccessKind::Fetch, NO_EXEC, 1)]);
+    assert!(
+        hooks.mem_faults.is_empty(),
         "the page is mapped; only the EXEC bit is wrong"
     );
     assert!(engine.stop_requested());
     assert_eq!(engine.reg_read(Register::RAX), 0, "nothing ran");
     assert_eq!(engine.reg_read(Register::RIP), NO_EXEC);
+}
+
+/// `Stop` from `on_prot_fault` on a **data read** — `mem_read_with_hooks`'
+/// protection arm, the sibling of the write arm above.
+///
+/// Each of the engine's eight `Stop` arms is its own two-line match arm, so a
+/// copy-paste slip in one of them turns a requested clean halt back into the
+/// old error while every other test still passes. The four tests here are what
+/// make that impossible; the mirror of each is an existing `Declined`-form test
+/// against the same fixture.
+#[test]
+fn a_read_of_an_unreadable_page_whose_protection_hook_stops_ends_the_run_cleanly() {
+    let mut engine = engine();
+    arm(&mut engine, &MOV_EAX_MEM_RDI, WRITE_ONLY);
+
+    let mut hooks = RefuseWith::new(FaultOutcome::Stop);
+    engine
+        .emu_start_with_hooks(CODE, 0, 0, 2, &mut hooks)
+        .expect("a stop from a declining protection hook is not an error");
+
+    assert_eq!(hooks.prot_faults, vec![(AccessKind::Read, WRITE_ONLY, 4)]);
+    assert!(
+        hooks.mem_faults.is_empty(),
+        "the page is mapped, so the mapping hook must stay out of it"
+    );
+    assert!(engine.stop_requested());
+    // The load never produced a value.
+    assert_eq!(engine.reg_read(Register::RAX), 0);
+    assert_eq!(
+        engine.reg_read(Register::RIP),
+        CODE + MOV_EAX_MEM_RDI.len() as u64
+    );
+}
+
+/// `Stop` from `on_mem_fault` on a **data write** — `mem_write_with_hooks`'
+/// mapping arm. Mirrors the read-side test above [`UNMAPPED`] covers.
+#[test]
+fn an_unmapped_write_whose_mapping_hook_stops_ends_the_run_cleanly() {
+    let mut engine = engine();
+    arm(&mut engine, &MOV_MEM_RDI_EAX, PAST_READ_ONLY);
+    engine.reg_write(Register::RAX, 0xDEAD_BEEF);
+
+    let mut hooks = RefuseWith::new(FaultOutcome::Stop);
+    engine
+        .emu_start_with_hooks(CODE, 0, 0, 2, &mut hooks)
+        .expect("a stop from a declining mapping hook is not an error");
+
+    assert_eq!(
+        hooks.mem_faults,
+        vec![(AccessKind::Write, PAST_READ_ONLY, 4)]
+    );
+    assert!(hooks.prot_faults.is_empty());
+    assert!(engine.stop_requested());
+    // The store never landed, and nothing was mapped for it to land in.
+    assert!(!engine.memory.is_mapped(PAST_READ_ONLY));
+}
+
+/// `Stop` from `on_prot_fault` on a **fetch** — `fetch_with_hooks`' protection
+/// arm, which only [`EXEC_ONLY`] reaches: the executability check demands only
+/// `EXEC`, which that page has, so it passes and the *read* of the code bytes
+/// is what faults.
+#[test]
+fn a_fetch_of_an_unreadable_code_page_whose_protection_hook_stops_ends_the_run_cleanly() {
+    let mut engine = engine();
+    engine.memory.write_code(EXEC_ONLY, &MOV_RAX_7).unwrap();
+
+    let mut hooks = RefuseWith::new(FaultOutcome::Stop);
+    engine
+        .emu_start_with_hooks(EXEC_ONLY, 0, 0, 2, &mut hooks)
+        .expect("a stop from a declining fetch-protection hook is not an error");
+
+    // Size 16 is the decoder's lookahead window, which is what distinguishes
+    // this arm from `check_executable`'s single-address probe.
+    assert_eq!(hooks.prot_faults, vec![(AccessKind::Fetch, EXEC_ONLY, 16)]);
+    assert!(
+        hooks.mem_faults.is_empty(),
+        "the page is mapped; only its readability is wrong"
+    );
+    assert!(engine.stop_requested());
+    // Nothing decoded, so nothing ran and RIP is still on the instruction.
+    assert_eq!(engine.reg_read(Register::RAX), 0);
+    assert_eq!(engine.reg_read(Register::RIP), EXEC_ONLY);
+}
+
+/// `Stop` from `on_mem_fault` on a **fetch** — `fetch_with_hooks`' mapping arm,
+/// the last of the eight.
+///
+/// Reaching it needs a fetch that gets *past* the executability check and then
+/// finds nothing to read, which only a straddling instruction produces: the
+/// first page is mapped and executable, the decoder wants more bytes, and the
+/// continuation page is not there. Starting a run at an unmapped address
+/// instead lands on `check_executable`'s mapping arm, which is a different one.
+#[test]
+fn a_fetch_running_off_an_executable_page_whose_mapping_hook_stops_ends_the_run_cleanly() {
+    /// The page directly before [`UNMAPPED`], mapped here and nowhere else, so
+    /// running off its end lands in memory that is guaranteed absent.
+    const RUNWAY: u64 = UNMAPPED - 0x1000;
+    let straddle = UNMAPPED - 2;
+
+    let mut engine = engine();
+    engine.memory.map(RUNWAY, 0x1000, Permission::ALL).unwrap();
+    // Only the two bytes that fit on the page: the third byte of
+    // `mov rax, [rdi]` would live at `UNMAPPED`, which is exactly the memory
+    // the second fetch has to go looking for.
+    engine.memory.write_code(straddle, &[0x48, 0x8B]).unwrap();
+
+    let mut hooks = RefuseWith::new(FaultOutcome::Stop);
+    engine
+        .emu_start_with_hooks(straddle, 0, 0, 2, &mut hooks)
+        .expect("a stop from a declining fetch-mapping hook is not an error");
+
+    // The continuation page, asked for in full: 16 bytes, not the single-byte
+    // probe `check_executable` would have reported.
+    assert_eq!(hooks.mem_faults, vec![(AccessKind::Fetch, UNMAPPED, 16)]);
+    assert!(hooks.prot_faults.is_empty());
+    assert!(engine.stop_requested());
+    // The instruction never finished decoding, so nothing ran.
+    assert_eq!(engine.reg_read(Register::RAX), 0);
+    assert_eq!(engine.reg_read(Register::RIP), straddle);
 }
 
 /// `Stop` from the decode loop's protection hook, on the continuation page of a
@@ -928,7 +1061,7 @@ fn a_stop_from_the_decode_loops_protection_hook_also_ends_the_run_cleanly() {
         .emu_start_with_hooks(STRADDLE, 0, 0, 2, &mut hooks)
         .expect("a stop mid-decode is not an error");
 
-    assert_eq!(hooks.prot_calls, 1);
+    assert_eq!(hooks.prot_faults, vec![(AccessKind::Fetch, CODE_TAIL, 1)]);
     assert!(engine.stop_requested());
     assert_eq!(
         engine.reg_read(Register::RAX),

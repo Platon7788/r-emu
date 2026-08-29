@@ -231,3 +231,137 @@ impl ExecutionController {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process_trait::VmMemory;
+    use crate::tracer::InstructionTracer;
+    use crate::zero_fill::ZeroPageFiller;
+    use remu64::{EngineMode, FaultOutcome, OwnedMemory, Permission};
+    use std::rc::Rc;
+
+    /// The least a [`ProcessTrait`] can be. `ExecutionHooks` needs one to exist,
+    /// but the fault delegation under test never consults it.
+    struct NoProcess;
+
+    impl ProcessTrait for NoProcess {
+        fn get_module_by_name(&self, _name: &str) -> Option<crate::process_trait::ModuleInfo> {
+            None
+        }
+        fn get_module_base_address(&self, _name: &str) -> Option<u64> {
+            None
+        }
+        fn list_modules(&self) -> Vec<crate::process_trait::ModuleInfo> {
+            Vec::new()
+        }
+        fn find_module_for_address(&self, _address: u64) -> Option<(String, u64, u64)> {
+            None
+        }
+        fn create_memory(&self) -> Result<VmMemory> {
+            Ok(Rc::new(OwnedMemory::new()))
+        }
+        fn get_teb_address(&self) -> Result<u64> {
+            Ok(0)
+        }
+        fn get_architecture(&self) -> crate::process_trait::ProcessArchitecture {
+            crate::process_trait::ProcessArchitecture::X64
+        }
+    }
+
+    fn engine() -> Engine<CowMemory<VmMemory>> {
+        let base: VmMemory = Rc::new(OwnedMemory::new());
+        Engine::new_memory(EngineMode::Mode64, CowMemory::new(base))
+    }
+
+    /// Every outcome the filler can produce has to survive the delegation
+    /// unchanged — `Stop` included, since that is the one that turns a failing
+    /// run into a clean one and the controller is the only path a real rdex run
+    /// takes to reach the filler at all.
+    #[track_caller]
+    fn delegated_outcome(filler: Option<&mut ZeroPageFiller>, address: u64) -> FaultOutcome {
+        let process = NoProcess;
+        let mut tracer = InstructionTracer::new(false);
+        let mut engine = engine();
+        let mut hooks = ExecutionHooks::new(&process, &mut tracer, None);
+        hooks.zero_fill = filler;
+        HookManager::on_mem_fault(&mut hooks, &mut engine, AccessKind::Read, address, 8).unwrap()
+    }
+
+    #[test]
+    fn with_no_filler_the_controller_declines_exactly_as_it_always_did() {
+        assert_eq!(delegated_outcome(None, 0x1_0000), FaultOutcome::Declined);
+    }
+
+    #[test]
+    fn the_controller_forwards_the_fillers_handled() {
+        let mut filler = ZeroPageFiller::new().enabled(true);
+        assert_eq!(
+            delegated_outcome(Some(&mut filler), 0x1_0000),
+            FaultOutcome::Handled
+        );
+        assert_eq!(filler.synthesized_pages(), &[(0x1_0000, 0x1000)]);
+    }
+
+    #[test]
+    fn the_controller_forwards_the_fillers_declined() {
+        let mut filler = ZeroPageFiller::new()
+            .enabled(true)
+            .captured_ranges_from([(0x2_0800, 0x2_0a00)]);
+        assert_eq!(
+            delegated_outcome(Some(&mut filler), 0x2_0010),
+            FaultOutcome::Declined
+        );
+        assert_eq!(filler.declined_pages(), &[0x2_0000]);
+    }
+
+    #[test]
+    fn the_controller_forwards_the_fillers_stop() {
+        let mut filler = ZeroPageFiller::new()
+            .enabled(true)
+            .stop_on_declined(true)
+            .captured_ranges_from([(0x2_0800, 0x2_0a00)]);
+        assert_eq!(
+            delegated_outcome(Some(&mut filler), 0x2_0010),
+            FaultOutcome::Stop,
+            "a swallowed `Stop` here would silently restore the old error-wins behaviour"
+        );
+        assert_eq!(
+            filler.declined_pages(),
+            &[0x2_0000],
+            "the record the caller reads instead of an error"
+        );
+    }
+
+    /// The delegation end to end: a real run through the controller's hooks,
+    /// ending `Ok(())` because the filler refused a page.
+    #[test]
+    fn a_run_through_the_controller_ends_cleanly_when_the_filler_refuses() {
+        const CODE: u64 = 0x1000;
+        const REFUSED_PAGE: u64 = 0x2_0000;
+        /// `mov eax, [rdi]`
+        const MOV_EAX_MEM_RDI: [u8; 2] = [0x8B, 0x07];
+
+        let process = NoProcess;
+        let mut tracer = InstructionTracer::new(false);
+        let mut filler = ZeroPageFiller::new()
+            .enabled(true)
+            .stop_on_declined(true)
+            .captured_ranges_from([(REFUSED_PAGE + 0x800, REFUSED_PAGE + 0xa00)]);
+
+        let mut engine = engine();
+        engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+        engine.memory.write(CODE, &MOV_EAX_MEM_RDI).unwrap();
+        engine.reg_write(remu64::Register::RDI, REFUSED_PAGE + 0x10);
+
+        let mut hooks =
+            ExecutionHooks::new(&process, &mut tracer, None).with_zero_fill(&mut filler);
+        engine
+            .emu_start_with_hooks(CODE, 0, 0, 2, &mut hooks)
+            .expect("the refusal asked for a clean halt, not a failure");
+
+        assert!(engine.stop_requested());
+        assert_eq!(filler.declined_pages(), &[REFUSED_PAGE]);
+        assert!(filler.synthesized_pages().is_empty());
+    }
+}
