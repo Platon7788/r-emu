@@ -524,3 +524,65 @@ That is data and permission corruption reached by following the documentation.
 - `map()` over that page is refused rather than silently shadowing it.
 - The existing behaviour for a genuinely unmapped page is unchanged — still `on_mem_fault`,
   still repairable by mapping.
+
+---
+
+## Task 9 — The overlay read path ignores permissions
+
+*Found by Task 8, confirmed by its reviewer as a live permission bypass. Pre-existing, but
+Task 8's "refuse a partially-unreadable page wholesale" decision is only load-bearing because
+of it, so the two belong together.*
+
+**Files:** `remu64/src/memory.rs`, `remu64/src/hooks.rs` (docs), `remu64/tests/mem_fault_test.rs`.
+
+**Problem 1 — the bypass.** `CowMemory::read`'s overlay branch (`memory.rs:848-856`) copies
+straight out of `overlay_region.data` with no `READ` check, unlike the default
+`MemoryTrait::read` (`memory.rs:371-376`) and unlike `CowMemory::write`'s own `WRITE` check
+(`memory.rs:918-922`).
+
+Failure scenario, confirmed by code trace: `base.map(A, PS, READ|WRITE)`; `cow.write(A, data)`
+faults `A` into the overlay at `READ|WRITE`; `cow.protect(A, PS, Permission::WRITE)` takes
+`READ` away; `cow.read(A, &mut buf)` **succeeds and returns the real bytes**. Silent — not
+even a loud failure. It needs a deliberate protect-after-fault sequence rather than being hit
+on the ordinary repair path, which is why it is Important rather than Critical, but for an
+emulator that now advertises honest protection semantics it is data disclosure across a
+boundary the caller explicitly set.
+
+**Problem 2 — a limitation documented where nobody will read it.** Task 8 correctly declined
+to invent a permission-bypass accessor and documented instead that `CowMemory::protect` /
+`unmap` cannot repair an unreadable *base* page. But it wrote that on
+`ensure_overlay_covers_base` (`memory.rs:742-756`), which is **private** and never appears in
+`cargo doc`. The public surfaces that matter — `HookManager::on_prot_fault`'s doc
+(`hooks.rs:204-220`, which tells a hook author to call `engine.memory.protect(..)`) and
+`CowMemory`'s `protect`/`unmap` (`memory.rs:1026-1037`, which carry no doc at all) — say
+nothing. A hook author following the documented pattern gets `Err(PermissionDenied)` back from
+the repair; propagated with `?` that aborts the whole run rather than going through the
+documented one-retry flow. It fails truthfully, but unwarned.
+
+**Problem 3 — a test gap Task 8 left.** Nothing pins the scenario that made Task 8's
+requirement-3 fix necessary: a *single page* holding a readable prefix and a mapped-but-
+unreadable tail. `RaggedBase` only exercises readable-then-genuinely-absent at a region
+boundary, where the old readable-extent probe and the new mapped-extent probe agree — so that
+test would pass even without the fix. The mixed-permission case needs a custom multi-region
+`MemoryTrait` base, since neither `OwnedMemory` nor `RaggedBase` can produce two
+differently-permissioned regions inside one page.
+
+**Requirements.**
+
+1. Make `CowMemory::read`'s overlay branch check `READ` and raise
+   `PermissionDenied { address, size, kind: AccessKind::Read }` with the same
+   first-faulting-byte / bytes-still-wanted convention the rest of `memory.rs` uses.
+   Check the base branch of the same function for the mirror problem while you are there.
+2. Move the `protect`/`unmap` limitation onto surfaces a consumer actually reads: a `///` note
+   on `CowMemory`'s `protect` and `unmap`, and a sentence in `HookManager::on_prot_fault`'s doc
+   saying which backings can and cannot complete the repair it recommends.
+3. Add the missing test from Problem 3 — a base with two differently-permissioned regions
+   inside one page — and confirm it fails against Task 8's pre-fix probe (state how you
+   checked).
+
+**Gate.** In `remu64/tests/mem_fault_test.rs`:
+- The bypass scenario above now returns `PermissionDenied` with `AccessKind::Read`, and the
+  same read succeeds again once `READ` is restored.
+- A read of an overlay region that never lost `READ` is unaffected — no regression in the 33
+  tests already there.
+- The mixed-permission single page from Problem 3.
