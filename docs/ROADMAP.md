@@ -264,9 +264,51 @@ function" is two public calls in that order.
 
 ---
 
-## Stage 3 — Performance
+## Stage 3 — Performance, and the debt Stage 2 named
 
-*Goal: make the hot path fast without sacrificing the interpreter's clarity.*
+*Goal: make the hot path fast without sacrificing the interpreter's clarity — but pay down the
+things Stage 2 measured first, because Stage 3 rewrites the very code Stage 2 learned to check.*
+
+### 3A — Carried over from Stage 2, do these before touching the hot path
+
+Each of these was found by review, mutation testing or a property test during Stage 2, recorded
+rather than rushed. They are small, and they are in the code the decode cache will disturb.
+
+- `[ ]` **Eleven surviving mutants.** Mutation testing over the Stage 2 surface found 648
+  mutants, 136 survivors, 108 of them real coverage holes; 96 are killed. The largest one left
+  is `CowMemory::write_code`'s multi-region walk (8 mutants). Ranked list in the H3 report.
+  *(gate: re-run `cargo mutants` over the same scope and show the count drop.)*
+- `[ ]` **`rdex` cannot return a struct by value.** Win64 returns anything wider than 8 bytes
+  through a hidden pointer in RCX, which shifts every declared argument one position right.
+  `setup_fastcall` takes a value list with no return-type information and has no such concept,
+  so any dumped function returning an `FString`/`FVector`-shaped type is called wrongly. A
+  reviewer ranked this **the likely next bug** — the crate's own worked example calls exactly
+  such functions. *(gate: extend the Win64 ABI oracle, which is where this will show up
+  honestly.)*
+- `[ ]` **`rdex` cannot pass an `f32`.** `ArgumentType::Float(f64)` is the only float carrier;
+  a callee taking `float` reads the low 32 bits of the XMM register, so `Float(x as f64)`
+  delivers garbage. There is no correct way to call such a function today.
+- `[ ]` **`copy_page`'s fallback extent measurement is a per-byte loop** — up to 4096
+  `permissions()` calls, each a `BTreeMap` lookup, per partially-backed page. Partially-backed
+  pages are the *normal* case at minidump region edges, so this is on the hot path for the
+  crate's main use. A `region_end`-style query or a binary search over the page fixes it.
+- `[ ]` **`check_executable` runs twice per instruction** (from `step` and again from the
+  decode loop), so a hook that *counts* faults sees up to three offers for one instruction. The
+  redundant first call is probably removable; at minimum the doubling must be documented.
+- `[ ]` **`PAGE_EXECUTE` translates to `EXEC` without `READ`**, which makes such a dump region
+  unfetchable — `check_executable` passes, then `fetch_with_hooks` faults, and `ExecutionHooks`
+  implements no `on_prot_fault`. On x86-64 without execute-only support a Windows
+  `PAGE_EXECUTE` page *is* readable, so `READ|EXEC` is the more faithful translation.
+- `[ ]` **`CowMemory` has no tombstones**, so a genuine unmap of a base-backed page is
+  impossible; Stage 2 made that case fail loudly instead. If a caller ever needs a real hole
+  over the base, this is the feature.
+- `[ ]` **The exit-criterion example still needs a dump nobody may vendor.**
+  `string_encryption_fun` now runs on the stage's own machinery but requires
+  `StringEncryptionFun_x64.dmp`, a real sample from a public exercise. Either ship a synthesized
+  fixture (the minidump builder in `rdex/tests/minidump_context_test.rs` already knows how) or
+  keep the honest refusal.
+
+### 3B — The performance work itself
 
 - `[ ]` **Decode cache keyed by RIP** — cache the decoded `iced_x86::Instruction` (+ length,
   + pre-resolved local operands) so a hot loop pays iced decode once per address, not per
@@ -279,7 +321,15 @@ function" is two public calls in that order.
   dispatch misprediction. Large refactor; revisit after the decode cache lands.
 
 **Stage 3 exit criterion:** ≥2–3× interpreter throughput on a loop-heavy benchmark, no
-correctness regression.
+correctness regression — measured with `cargo xtask gate` green and the mutation-survivor count
+no higher than it starts.
+
+**A standing rule Stage 2 earned:** the differential oracle covers instruction semantics and
+the Win64 ABI oracle covers argument marshalling; everything else is hand-written tests, and
+this repo has produced four vacuous assertions of one shape — a fixture constant equal to a
+`Default`, so a fresh object satisfies the assertion whether or not the code under test does
+anything. Any fixture value that could coincide with a default needs an `assert_ne!` against
+that default, placed where every test using the fixture must go through it.
 
 ---
 
