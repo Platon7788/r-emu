@@ -374,7 +374,15 @@ const TEB: u64 = 0x7ff7_1234_0000;
 const THREAD_ID: u32 = 0x1a2b;
 /// CF | RESERVED1 | PF | ZF.
 const EFLAGS: u32 = 0x47;
-const MXCSR: u32 = 0x1f80;
+/// Deliberately **not** `CpuState::default()`'s `0x1f80`: this is that value
+/// plus FTZ (bit 15) and DAZ (bit 6), the flush-to-zero pair a `/fp:fast`
+/// build leaves in MXCSR. Nothing in the engine produces it by accident.
+///
+/// With the default here every MXCSR assertion in this file — including the
+/// one in `the_dumps_thread_context_reaches_the_engine_the_call_then_runs_on`,
+/// which is the only check that the dumped value survives all the way to the
+/// call — passes whether or not `apply_thread_context` writes MXCSR at all.
+const MXCSR: u32 = 0x9fc0;
 
 fn standard_spec(arch: u16, with_memory_info: bool) -> DumpSpec {
     DumpSpec {
@@ -1210,6 +1218,18 @@ fn the_dumps_thread_context_reaches_the_engine_the_call_then_runs_on() {
         executor.get_return_value(),
         0xa000_0000_0000_0004,
         "the callee must see the RBX the dump's CONTEXT carried, not a zeroed register"
+    );
+    // The assertion below is only worth anything if the fixture's MXCSR is a
+    // value the engine would not already be holding: with `CpuState::default()`
+    // in the fixture it passes against an `apply_thread_context` that ignores
+    // MXCSR entirely. Checked here rather than assumed, so that changing either
+    // constant to match the other is caught instead of quietly hollowing this
+    // test out.
+    assert_ne!(
+        MXCSR,
+        remu64::CpuState::default().mxcsr,
+        "the fixture's MXCSR must differ from the engine's default, or the next assertion holds \
+         whether or not the dumped value ever reaches the engine"
     );
     assert_eq!(
         executor.vm_context.engine.cpu.mxcsr, MXCSR,

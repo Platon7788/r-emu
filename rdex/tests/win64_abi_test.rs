@@ -23,7 +23,9 @@ use anyhow::Result;
 use iced_x86::IcedError;
 use iced_x86::code_asm::*;
 use rdex::process_trait::VmMemory;
-use rdex::{ArgumentType, FunctionExecutor, ModuleInfo, ProcessArchitecture, ProcessTrait};
+use rdex::{
+    ArgumentType, FName, FString, FunctionExecutor, ModuleInfo, ProcessArchitecture, ProcessTrait,
+};
 use remu64::memory::{MemoryTrait as _, OwnedMemory};
 use remu64::{Permission, Register};
 
@@ -326,5 +328,174 @@ fn the_shadow_space_above_the_return_address_is_writable_home_space() {
         0x9000,
         "the caller owes the callee 32 bytes of writable home space for RCX/RDX/R8/R9 at \
          [RSP+8 .. RSP+0x27]"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// By-reference arguments: `FName` and `FString`.
+//
+// These two are the only argument kinds `setup_fastcall` marshals itself — it
+// pushes the struct into the stack data area and passes its *address* in the
+// argument register. `rdex`'s own CLI (`src/main.rs`) builds both from the
+// command line, and until these tests nothing exercised that marshalling: the
+// nearest thing was a `push_bytes_to_stack` plus an `ArgumentType::Pointer`,
+// which is the caller doing by hand what these arguments exist to do, and so
+// covers a different path.
+//
+// The struct layouts are Unreal Engine's, and `setup_fastcall` writes them
+// little-endian:
+//
+// ```text
+//   FName   { i32 comparison_index @ 0; i32 value @ 4 }              // 8 bytes
+//   FString { wchar_t* data @ 0; i32 num @ 8; i32 max @ 12 }         // 16 bytes
+// ```
+// ---------------------------------------------------------------------------
+
+/// The wide characters behind an `FString`, as the guest would see them.
+fn utf16(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
+#[test]
+fn an_fname_argument_arrives_as_a_pointer_to_its_two_int32_fields() {
+    // The callee is handed a pointer, not a value: it dereferences RCX, so a
+    // pointer to nothing faults the run rather than returning a wrong answer.
+    //
+    // rax = (u32)[rcx] << 32 | (u32)[rcx+4] — the two fields kept apart in the
+    // return value, so swapping them fails rather than summing to the same
+    // total. `mov eax, m32` and `mov edx, m32` zero the upper halves for us.
+    let body = assemble(|a| {
+        a.mov(eax, dword_ptr(rcx))?; // comparison_index
+        a.shl(rax, 32)?;
+        a.mov(edx, dword_ptr(rcx + 4))?; // value
+        a.or(rax, rdx)?;
+        a.ret()
+    });
+
+    // A negative `value`: `FName::value` is an `i32`, and a marshaller that
+    // wrote it as anything other than its two's-complement little-endian bytes
+    // would show up here and nowhere in a test that only uses small positives.
+    let executor = call_with(
+        &body,
+        vec![ArgumentType::FName(FName {
+            comparison_index: 0x1234_5678,
+            value: -2,
+        })],
+    );
+
+    assert_eq!(
+        executor.get_return_value(),
+        0x1234_5678_ffff_fffe,
+        "an FName argument is passed by reference: RCX must hold the address of an 8-byte struct \
+         whose first i32 is comparison_index and whose second is value"
+    );
+}
+
+#[test]
+fn an_fstring_argument_reaches_the_callee_and_its_edits_come_back_out() {
+    // The full round trip the CLI depends on: `setup_fastcall` marshals the
+    // wide-character buffer and the 16-byte header, the callee edits the buffer
+    // in place through the header's data pointer, and `read_fstring_outputs`
+    // reads the result back from the address the marshaller recorded.
+    //
+    // The edit is `-= 0x20` per wide character, i.e. lowercase to uppercase, so
+    // the output depends on the *input*: a header whose data pointer went
+    // somewhere else, or a buffer that arrived zeroed, cannot produce "REMU".
+    let body = assemble(|a| {
+        a.mov(rdx, qword_ptr(rcx))?; // FString::data
+        a.mov(eax, dword_ptr(rcx + 8))?; // FString::num, returned as the witness
+        a.sub(word_ptr(rdx), 0x20)?;
+        a.sub(word_ptr(rdx + 2), 0x20)?;
+        a.sub(word_ptr(rdx + 4), 0x20)?;
+        a.sub(word_ptr(rdx + 6), 0x20)?;
+        a.ret()
+    });
+
+    let mut executor = call_with(
+        &body,
+        vec![ArgumentType::FString(FString {
+            data: Some(utf16("remu")),
+            num: 4,
+            // Deliberately not equal to `num`: a marshaller that wrote the same
+            // value into both fields, or read `max` where `num` lives, would
+            // pass with max == num and fails here.
+            max: 16,
+        })],
+    );
+
+    assert_eq!(
+        executor.get_return_value(),
+        4,
+        "FString::num sits at offset 8 of the struct RCX points at"
+    );
+
+    let outputs = executor.read_fstring_outputs().unwrap();
+    assert_eq!(
+        outputs.len(),
+        1,
+        "one FString argument means one recorded address to read back"
+    );
+    assert_eq!(
+        outputs[0].data.as_deref(),
+        Some(utf16("REMU").as_slice()),
+        "the callee edited the wide-character buffer the marshaller pushed, and read_fstring_outputs \
+         must follow the same data pointer to see it"
+    );
+    assert_eq!(outputs[0].num, 4, "the callee left num alone");
+    assert_eq!(
+        outputs[0].max, 16,
+        "max sits at offset 12, above num, and is not the same field"
+    );
+}
+
+#[test]
+fn an_fname_and_an_fstring_in_one_call_get_storage_neither_the_other_nor_the_frame_touches() {
+    // Two by-reference arguments and a call frame, all carved out of the same
+    // stack. Each blob must land somewhere the next push and the frame setup
+    // both leave alone — the property the old `push_bytes_to_stack` +
+    // `Pointer` test stood in for, now checked against the marshalling the CLI
+    // actually uses.
+    //
+    // rax = comparison_index + value + data[0] + max, four distinct powers of
+    // two, so an overlap that replaces one contribution with another cannot
+    // still add up to 15.
+    let body = assemble(|a| {
+        a.mov(eax, dword_ptr(rcx))?; // FName::comparison_index  = 1
+        a.add(eax, dword_ptr(rcx + 4))?; // FName::value          = 2
+        a.mov(r9, qword_ptr(rdx))?; // FString::data
+        a.movzx(r8d, word_ptr(r9))?; // data[0]                  = 4
+        a.add(eax, r8d)?;
+        a.add(eax, dword_ptr(rdx + 12))?; // FString::max         = 8
+        a.ret()
+    });
+
+    let mut executor = call_with(
+        &body,
+        vec![
+            ArgumentType::FName(FName {
+                comparison_index: 1,
+                value: 2,
+            }),
+            ArgumentType::FString(FString {
+                data: Some(vec![4u16]),
+                num: 1,
+                max: 8,
+            }),
+        ],
+    );
+
+    assert_eq!(
+        executor.get_return_value(),
+        15,
+        "both by-reference arguments must survive intact: RCX points at the FName, RDX at the \
+         FString, and neither blob overlaps the other or the call frame"
+    );
+
+    let outputs = executor.read_fstring_outputs().unwrap();
+    assert_eq!(
+        outputs[0].data.as_deref(),
+        Some([4u16].as_slice()),
+        "the FString's buffer must still hold what was marshalled into it after the call frame \
+         was carved out below it"
     );
 }
