@@ -85,9 +85,20 @@ const DEBUG_SERVICE_INTERRUPT: u64 = 0x2D;
 /// last one the thread executes. Stepping over it and carrying on produces a
 /// return value from a function that, on the real machine, never returned —
 /// precisely the quiet wrong answer this layer exists to remove.
-const FATAL_INTERRUPTS: [(u64, &str); 2] = [
-    (FAST_FAIL_INTERRUPT, "__fastfail"),
-    (DEBUG_SERVICE_INTERRUPT, "the kernel debug service"),
+///
+/// Each row also carries the register holding that vector's argument, because
+/// it is not the same register twice: `__fastfail(code)` compiles to
+/// `mov ecx, <code>; int 0x29`, so its fail-fast code is in ECX, while
+/// `INT 0x2D` takes its debug-service index in EAX. Printing RCX for both
+/// would put an unrelated value in half the diagnostics.
+const FATAL_INTERRUPTS: [(u64, &str, Register, &str); 2] = [
+    (FAST_FAIL_INTERRUPT, "__fastfail", Register::RCX, "RCX"),
+    (
+        DEBUG_SERVICE_INTERRUPT,
+        "the kernel debug service",
+        Register::RAX,
+        "RAX",
+    ),
 ];
 
 /// The longest string an API will read out of guest memory before deciding the
@@ -479,19 +490,20 @@ impl WindowsEnvironment {
             return self.service_trampoline(engine, site);
         }
 
-        if let Some((_, what)) = FATAL_INTERRUPTS
+        if let Some(&(_, what, arg_register, arg_name)) = FATAL_INTERRUPTS
             .iter()
-            .find(|&&(vector, _)| vector == interrupt)
+            .find(|&&(vector, ..)| vector == interrupt)
         {
-            // RCX carries `__fastfail`'s code and the debug service's service
-            // number; both are worth naming, and neither is worth failing the
-            // report for if the register read somehow cannot happen.
-            let rcx = engine.try_reg_read(Register::RCX)?;
+            // Which register carries the argument depends on the vector —
+            // `__fastfail`'s code is in RCX, the debug service's index in RAX
+            // — so the table says which, rather than this naming one and being
+            // wrong for the other half.
+            let arg = engine.try_reg_read(arg_register)?;
             return Err(EmulatorError::HookError(format!(
-                "INT {:#04x} ({}) at {:#x}, RCX = {:#x}: the code under analysis deliberately \
+                "INT {:#04x} ({}) at {:#x}, {} = {:#x}: the code under analysis deliberately \
                  ended the process here. On Windows this instruction does not return, so \
                  continuing past it would produce a result the real thread never reached.",
-                interrupt, what, site, rcx
+                interrupt, what, site, arg_name, arg
             )));
         }
 

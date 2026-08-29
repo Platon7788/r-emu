@@ -31,10 +31,11 @@ pub enum HookAction {
 /// # Steering emulation from a hook
 ///
 /// Every hook receives `&mut Engine`, so *all* of them — not just the two that
-/// return a [`HookAction`] — can **stop** the run. Only some of them can
-/// **redirect** it.
+/// return a [`HookAction`] — can ask the run to **stop**. Only some of them can
+/// **redirect** it, and for five of them the stop lands only alongside the
+/// right return value (see [below](#a-stop-from-a-declining-hook-does-not-stop-the-run)).
 ///
-/// ## Stop — available to every hook
+/// ## Stop
 ///
 /// [`Engine::emu_stop`] ends the run with `Ok(())`, not an error. Where it
 /// takes effect depends on when the hook runs:
@@ -53,6 +54,35 @@ pub enum HookAction {
 /// stopped you and stops again at the same address. See [`Engine::emu_stop`]
 /// for that and for why a `REP` string operation counts as one instruction.
 ///
+/// ### A stop from a *declining* hook does not stop the run
+///
+/// Five hooks answer with handled-ness instead of a [`HookAction`]:
+/// [`on_mem_fault`](Self::on_mem_fault), [`on_prot_fault`](Self::on_prot_fault),
+/// [`on_invalid`](Self::on_invalid), [`on_port_in`](Self::on_port_in), and
+/// [`on_port_out`](Self::on_port_out). "Handled" means two different things
+/// across them, and it is worth keeping straight: `Ok(true)` from
+/// `on_mem_fault`/`on_prot_fault` means **retry the same access**, while
+/// `Ok(true)` (or `Ok(Some(..))`) from `on_invalid`/`on_port_in`/`on_port_out`
+/// means **continue past it** — the hook did the instruction's job itself and
+/// nothing is retried.
+///
+/// For all five, a [`Engine::emu_stop`] takes effect **only when the hook also
+/// claims the situation is handled** — `Ok(true)`, or `Ok(Some(..))` for
+/// `on_port_in`. Decline, and the engine raises the original error right there;
+/// it propagates out of `step` and the run ends `Err(..)` while the stop flag —
+/// still set, still visible to [`Engine::stop_requested`] — is never reached.
+/// The error wins, silently.
+///
+/// This is deliberate, not an oversight: turning decline-plus-stop into
+/// `Ok(())` would swallow an accurate error that the caller needs. The
+/// consequence is that "I cannot repair this — halt cleanly so my caller can
+/// inspect what I recorded" is **not expressible** from these five. A hook
+/// that wants a clean halt has to claim the situation (and, for the two fault
+/// hooks, actually make the one retry succeed) and then stop; a hook that
+/// wants the failure reported declines and lets the `Err` be the run's result.
+/// Either way the hook's own state is still there to inspect afterwards, so
+/// recording the reason and declining loses nothing but the exit code.
+///
 /// ## Redirect — only from hooks that run during execution
 ///
 /// `engine.reg_write(Register::RIP, target)` moves execution, but only from
@@ -63,6 +93,13 @@ pub enum HookAction {
 /// overwrites RIP when it is a control transfer, so the hook's write survives.
 /// Writing RIP from `on_interrupt` on a `SYSCALL`, for example, lands the next
 /// step at the target rather than after the `SYSCALL`.
+///
+/// One carve-out: `on_invalid` fires from two places, and the **decode-time**
+/// one keeps the hook's RIP write only on `Ok(true)`. Decline there and `step`
+/// restores RIP to the faulting bytes before returning the error, discarding
+/// whatever the hook wrote — nothing executed, so the address the error names
+/// is where RIP belongs. The execute-time arm has no such restore. See
+/// [`on_invalid`](Self::on_invalid) for the full table.
 ///
 /// A RIP write from `on_pre_code`, `on_fetch`, `on_code`, or
 /// `on_mem_fault`/`on_prot_fault` on a fetch is **silently discarded**: `step`
@@ -110,6 +147,26 @@ pub enum HookAction {
 ///   memory about a single address — so it reports `1` and
 ///   [`AccessKind::Fetch`], meaning "at least one instruction byte is wanted
 ///   here".
+///
+/// ### The one exception: a copy-on-write page copy
+///
+/// [`CowMemory`](crate::memory::CowMemory) has to copy a page out of its base
+/// before it can write to it, and that copy reads the **whole page** — bytes
+/// the access itself never touches. When the byte the copy trips over lies
+/// *outside* `[address, address + size)`, the reported address is deliberately
+/// replaced by the access base rather than naming that byte, because a byte
+/// nobody asked for is not something a hook should be told to repair.
+///
+/// So a base with `[DATA, DATA+0x800)` mapped `READ | WRITE` and
+/// `[DATA+0x800, DATA+0x1000)` mapped `WRITE`-only — one page, two regions —
+/// answers a 4-byte write at `DATA` with
+/// `PermissionDenied { address: DATA, size: 4, kind: Write }`, even though
+/// `DATA` itself is perfectly writable and the unsatisfiable byte is at
+/// `DATA+0x800`. The address names the access, the page it falls in is still
+/// the page a repair must act on, and the error is still an honest "this write
+/// cannot be completed" — but a hook that assumes the address is always the
+/// exact offending byte will be wrong here. It is the only place the
+/// convention above bends.
 ///
 /// [`Engine::emu_stop`]: crate::Engine::emu_stop
 pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
@@ -269,6 +326,45 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
         Ok(false)
     }
 
+    /// Called when the guest traps: `INT imm8`, `INT3`, or `SYSCALL`.
+    ///
+    /// There is no default delivery — remu64 has no IDT and no kernel — so if
+    /// this hook returns `Ok(())` the trap is simply a no-op and the run
+    /// continues at the next instruction. Everything a trap is supposed to
+    /// *do* is this hook's job. Returning `Err` ends the run with that error;
+    /// that is how "this trap is fatal, and here is why" is expressed.
+    ///
+    /// `intno` is the vector: the immediate for `INT imm8`, `3` for the
+    /// one-byte `INT3`, and — the one synthetic value — **`0x80` for
+    /// `SYSCALL`**, which has no vector of its own. A hook servicing both
+    /// Linux `int 0x80` and `SYSCALL` cannot tell them apart from `intno`
+    /// alone; nothing in this engine emits `int 0x80` for anything else, but
+    /// a guest can.
+    ///
+    /// # Where the trap was, and where RIP is
+    ///
+    /// `size` is the length of the **trapping instruction**, so
+    /// `RIP - size` is the address it sits at. RIP itself has already been
+    /// advanced past it — `step` advances RIP before executing, and none of
+    /// the three trap instructions rewrites it — so a hook that wants the trap
+    /// site must compute it, not read RIP.
+    ///
+    /// That also makes this hook one of the ones that can **redirect**:
+    /// `engine.reg_write(Register::RIP, target)` from here survives, because
+    /// nothing downstream overwrites RIP. Writing `[RSP]` into RIP and adding
+    /// 8 to RSP is a hand-rolled `ret`, which is how a one-byte `INT3` planted
+    /// at a synthetic address becomes a callable stand-in for a real function.
+    /// See the "Steering emulation from a hook" section above.
+    ///
+    /// # `SYSCALL` has already clobbered RCX and R11
+    ///
+    /// Per the architecture, `SYSCALL` writes the return address into RCX and
+    /// RFLAGS into R11, and remu64 does both **before** calling this hook. A
+    /// hook reading arguments out of a `SYSCALL` therefore sees the return
+    /// address in RCX, not whatever the guest put there — which matters most
+    /// for the Win64 calling convention, where RCX is the *first* argument.
+    /// `INT3` and `INT imm8` touch no registers at all, which is what makes a
+    /// one-byte `INT3` the right trap for an emulated-function trampoline.
     fn on_interrupt(&mut self, engine: &mut Engine<M, PS>, intno: u64, size: usize) -> Result<()> {
         let _ = (engine, intno, size);
         Ok(())
@@ -358,10 +454,9 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// so RIP goes back onto the faulting bytes — the address the error names —
     /// and a consumer that patches them and resumes re-runs them instead of
     /// skipping them. At execute time RIP is past the instruction because
-    /// `step` must advance it *before* executing (or `CALL` would push the
-    /// wrong return address), not because `on_invalid` moved it; and the
-    /// instruction may have half-run, so there is nothing coherent to restore
-    /// to.
+    /// `execute_instruction` requires it, not because `on_invalid` moved it;
+    /// and the instruction may have half-run, so there is nothing coherent to
+    /// restore to.
     ///
     /// `FaultsInUserMode` is deliberately *not* routed here: that variant means
     /// "the guest ran something that faults on real hardware", which is a

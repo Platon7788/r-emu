@@ -13,9 +13,12 @@
 //! full comment.
 //!
 //! This file proves the bit-move behaviour directly. The differential oracle
-//! (`tests/differential/floats.rs`, `avx.rs`, `legacy_sse_wide.rs`) separately
-//! validates the four mnemonics against the host CPU, per the project
-//! convention that an instruction is done when the oracle covers it.
+//! (`tests/differential/floats.rs` and `avx.rs`) separately validates the four
+//! mnemonics against the host CPU, per the project convention that an
+//! instruction is done when the oracle covers it. `legacy_sse_wide.rs` names
+//! none of them; what it covers is the *shared* write path — that a legacy
+//! 128-bit move leaves YMM's upper half alone — through its pre-existing
+//! `MOVAPS` case, which is the handler MOVAPD is dispatched onto.
 
 use iced_x86::code_asm::*;
 use remu64::{Engine, EngineMode, Permission, Register, memory::MemoryTrait as _};

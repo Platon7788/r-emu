@@ -150,6 +150,44 @@ fn a_seven_integer_callee_reads_an_odd_stack_argument_count_at_an_8_byte_stride(
 }
 
 #[test]
+fn a_six_double_callee_finds_two_of_its_arguments_in_stack_slots() {
+    // The float path *into a stack slot*. Arguments 5 and 6 get no register at
+    // all, so `setup_fastcall` writes `slot.to_bits()` into `[RSP+0x28]` and
+    // `[RSP+0x30]` — the same 8-byte slot an integer argument would get, holding
+    // the IEEE-754 bit pattern rather than the value converted to an integer.
+    // A path that wrote `value as u64` instead would put 16 and 32 there and
+    // this callee would read denormals.
+    //
+    // Powers of two again, and exactly representable, so a slot read from the
+    // wrong offset cannot sum to the right answer.
+    let body = assemble(|a| {
+        a.addsd(xmm0, xmm1)?;
+        a.addsd(xmm0, xmm2)?;
+        a.addsd(xmm0, xmm3)?;
+        a.addsd(xmm0, qword_ptr(rsp + 0x28))?;
+        a.addsd(xmm0, qword_ptr(rsp + 0x30))?;
+        a.ret()
+    });
+
+    let args = vec![
+        ArgumentType::Float(1.0),
+        ArgumentType::Float(2.0),
+        ArgumentType::Float(4.0),
+        ArgumentType::Float(8.0),
+        ArgumentType::Float(16.0),
+        ArgumentType::Float(32.0),
+    ];
+
+    let executor = call_with(&body, args);
+    assert_eq!(
+        xmm_low_f64(&executor, Register::XMM0),
+        63.0,
+        "a `double` past the fourth argument goes into its 8-byte stack slot as its bit pattern, \
+         which is what `movsd xmm, [rsp+0x28]` expects to find"
+    );
+}
+
+#[test]
 fn a_two_double_callee_finds_its_arguments_in_xmm0_and_xmm1() {
     // addsd xmm0, xmm1
     let body = assemble(|a| {
@@ -213,16 +251,26 @@ fn a_callee_finds_its_return_address_at_rsp_on_entry() {
     // mov rax, [rsp] — and then `ret` consumes that very slot, which is the
     // other half of the claim: the frame the setup code built is one a real
     // `ret` can unwind.
+    //
+    // Five arguments, not one. With a single argument there are no stack slots,
+    // so [RSP] holds the return address no matter which end of the frame the
+    // setup code writes from — the test passes against a frame laid out
+    // backwards. The fifth argument puts a slot above the shadow space and
+    // makes the return address's position load-bearing: get the layout wrong
+    // and [RSP] holds an argument, `ret` jumps into one, and this fails twice
+    // over.
     let body = assemble(|a| {
         a.mov(rax, qword_ptr(rsp))?;
         a.ret()
     });
 
-    let executor = call_with(&body, vec![ArgumentType::Integer(0)]);
+    let args = (0..5).map(|i| ArgumentType::Integer(1 << i)).collect();
+    let executor = call_with(&body, args);
     assert_eq!(
         executor.get_return_value(),
         0xFFFF_8000_0000_0000,
-        "the ABI puts the return address at [RSP] on entry, and `ret` must find it there"
+        "the ABI puts the return address at [RSP] on entry — below the shadow space and the \
+         stack arguments, not above them — and `ret` must find it there"
     );
 }
 

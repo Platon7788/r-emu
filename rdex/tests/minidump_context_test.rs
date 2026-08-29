@@ -1,6 +1,13 @@
 //! End-to-end tests for what `rdex` recovers from a minidump: the thread's
 //! CONTEXT, the real page protections, and the opt-in zero-fill for pages the
-//! dump never captured.
+//! dump never captured — and, at the end of the file, for *calling a function
+//! out of one*, which is the join the rest of the suite leaves untested.
+//!
+//! Those last tests live here rather than in a file of their own because the
+//! synthetic-dump builder below is the only one there is: integration tests do
+//! not share code without a `tests/common` module, and duplicating three
+//! hundred lines of minidump serialisation to get a second copy of it would be
+//! worse than the topical stretch.
 //!
 //! There is no minidump fixture checked into the repo, so these tests build
 //! one. The builder below emits a real minidump byte-for-byte — header, stream
@@ -12,11 +19,14 @@
 //! The dump is written to a temporary file because `MinidumpMemory` borrows
 //! from an `MmapMinidump`, which only comes from a path.
 
+use iced_x86::IcedError;
+use iced_x86::code_asm::*;
 use rdex::minidump_loader::MinidumpLoader;
 use rdex::minidump_memory::MinidumpMemory;
 use rdex::process_trait::ProcessTrait;
 use rdex::thread_context::apply_thread_context;
 use rdex::zero_fill::ZeroPageFiller;
+use rdex::{ArgumentType, FunctionExecutor};
 use remu64::memory::{CowMemory, MemoryTrait};
 use remu64::{AccessKind, Engine, EngineMode, HookManager, Permission, Register};
 
@@ -125,7 +135,7 @@ struct DumpSpec {
 }
 
 /// Build a `CONTEXT_AMD64` blob with recognisable values.
-fn build_context(rip: u64, rsp: u64, eflags: u32, mxcsr: u32) -> [u8; CONTEXT_SIZE] {
+fn build_context(rip: u64, stack_pointer: u64, eflags: u32, mxcsr: u32) -> [u8; CONTEXT_SIZE] {
     let mut ctx = [0u8; CONTEXT_SIZE];
     let put32 =
         |c: &mut [u8], off: usize, v: u32| c[off..off + 4].copy_from_slice(&v.to_le_bytes());
@@ -143,7 +153,7 @@ fn build_context(rip: u64, rsp: u64, eflags: u32, mxcsr: u32) -> [u8; CONTEXT_SI
         0xa000_0000_0000_0002, // rcx
         0xa000_0000_0000_0003, // rdx
         0xa000_0000_0000_0004, // rbx
-        rsp,                   // rsp
+        stack_pointer,         // rsp
         0xa000_0000_0000_0006, // rbp
         0xa000_0000_0000_0007, // rsi
         0xa000_0000_0000_0008, // rdi
@@ -748,16 +758,23 @@ fn without_the_captured_ranges_the_backings_own_probe_is_not_enough() {
         .fill_page(&mut engine, TRIAGE_PAGE + 0x10, 8)
         .unwrap();
 
+    // Pinned, not branched on: with nothing to stop it the fill *does* invent
+    // the page, and `CowMemory::map`'s page-base probe does not catch it. If
+    // that probe ever learns to look inside the page, this assertion is the one
+    // that fails and says so.
+    assert!(
+        handled,
+        "the unguarded fill must actually happen — that is the failure mode being pinned"
+    );
+    assert_eq!(filler.declined_pages(), &[] as &[u64]);
+    assert_eq!(filler.synthesized_pages(), &[(TRIAGE_PAGE, 0x1000usize)]);
+
     let mut after = [0u8; 4];
     engine.memory.read(TRIAGE_WINDOW, &mut after).unwrap();
-    if handled {
-        assert_eq!(
-            after, [0u8; 4],
-            "an unguarded fill shadows the window; that is why the ranges matter"
-        );
-    } else {
-        assert_eq!(after, [0x5a; 4], "the backing caught it after all");
-    }
+    assert_eq!(
+        after, [0u8; 4],
+        "an unguarded fill shadows the window; that is why the ranges matter"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -936,5 +953,244 @@ fn a_deliberate_page_noaccess_is_not_reported_as_a_guess() {
     assert!(
         memory.guessed_protection_regions().is_empty(),
         "PAGE_NOACCESS is what the dump said, not something we invented"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The join: load a dump, then call a function out of it.
+//
+// Everything above stops at the engine's edge — it loads a dump and steps raw
+// instructions. `win64_abi_test.rs` and `winapi_test.rs` start at the other
+// edge — they call functions through `FunctionExecutor`, but over a
+// hand-written bare process with no dump behind it. Each half is well tested
+// against a stub of the other, and the seam between them — a real
+// `MinidumpLoader` handed to a real `FunctionExecutor`, with a real callee
+// living in the dump's own read-only executable pages — is what these tests
+// cover. Nothing here writes the callee into the engine: the bytes come out of
+// the minidump file, through `CowMemory`, as they would from a real dump.
+// ---------------------------------------------------------------------------
+
+/// Where the planted callee sits. Offset from [`CODE_BASE`] so it is visibly
+/// distinct from the [`RIP`] the fixture's CONTEXT carries.
+const CALLEE: u64 = CODE_BASE + 0x100;
+/// A writable region standing in for an import address table: the test fills it
+/// with real trampoline addresses after the Windows environment is installed,
+/// exactly as a loader would.
+const IAT_BASE: u64 = 0x0004_0000;
+/// How much of the TEB the fixture backs. A real dump captures it; this one has
+/// to as well, because `VMContext` points GS there.
+const TEB_SIZE: usize = 0x2000;
+
+/// Assemble a body positioned at [`CALLEE`].
+fn assemble_callee(build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<u8> {
+    let mut assembler = CodeAssembler::new(64).unwrap();
+    build(&mut assembler).unwrap();
+    assembler.assemble(CALLEE).unwrap()
+}
+
+/// The standard fixture with `callee` planted in the executable region, an
+/// import table beside it, and the TEB the thread points at.
+///
+/// The code region keeps its `PAGE_EXECUTE_READ` protection, so the callee runs
+/// out of pages that are genuinely not writable — the same shape a dumped
+/// function has.
+fn callable_spec(callee: &[u8]) -> DumpSpec {
+    let mut spec = standard_spec(ARCH_AMD64, true);
+
+    let code = &mut spec.regions[0];
+    assert_eq!(code.address, CODE_BASE, "region 0 is the executable one");
+    let at = (CALLEE - CODE_BASE) as usize;
+    assert!(
+        at + callee.len() <= code.data.len(),
+        "the callee overruns the captured code page"
+    );
+    code.data[at..at + callee.len()].copy_from_slice(callee);
+
+    spec.regions.push(Region {
+        address: IAT_BASE,
+        data: vec![0u8; 0x1000],
+        protection: PAGE_READWRITE,
+    });
+    spec.regions.push(Region {
+        address: TEB,
+        data: vec![0u8; TEB_SIZE],
+        protection: PAGE_READWRITE,
+    });
+    spec
+}
+
+#[test]
+fn a_function_living_in_a_dump_is_called_with_a_mixed_integer_and_double_signature() {
+    // The stage's whole point in one test: bytes come out of a minidump file
+    // and run as a function, with arguments marshalled per the Microsoft x64
+    // ABI, and the answer comes back.
+    //
+    // `(int, double, int, double, int, double)`. Positions 0-3 are register
+    // arguments — RCX, XMM1, R8, XMM3, chosen by position and not by a running
+    // float count — and positions 4 and 5 are *stack* arguments at [RSP+0x28]
+    // and [RSP+0x30], one of each class. Powers of two, so a misplaced argument
+    // cannot coincidentally sum to the right total.
+    let body = assemble_callee(|a| {
+        a.mov(rax, rcx)?; // 1
+        a.add(rax, r8)?; // + 4
+        a.add(rax, qword_ptr(rsp + 0x28))?; // + 16    -> 21
+        a.addsd(xmm1, xmm3)?; // 2.0 + 8.0
+        a.addsd(xmm1, qword_ptr(rsp + 0x30))?; // + 32.0 -> 42.0
+        a.cvttsd2si(rdx, xmm1)?;
+        a.add(rax, rdx)?; // 21 + 42
+        a.ret()
+    });
+
+    let file = DumpFile::new("callable", &build_minidump(&callable_spec(&body)));
+    let loader = MinidumpLoader::load(file.path()).unwrap();
+    let mut executor = FunctionExecutor::new(&loader).unwrap();
+
+    executor
+        .execute_function(
+            CALLEE,
+            vec![
+                ArgumentType::Integer(1),
+                ArgumentType::Float(2.0),
+                ArgumentType::Integer(4),
+                ArgumentType::Float(8.0),
+                ArgumentType::Integer(16),
+                ArgumentType::Float(32.0),
+            ],
+        )
+        .expect("a function planted in the dump must run to its `ret`");
+
+    assert_eq!(
+        executor.get_return_value(),
+        63,
+        "21 from the integers (RCX + R8 + [RSP+0x28]) plus 42 from the doubles (XMM1 + XMM3 + \
+         [RSP+0x30]); any other total means an argument landed in the wrong place"
+    );
+}
+
+#[test]
+fn a_function_living_in_a_dump_calls_heapalloc_through_its_import_table() {
+    // The other half of the stage, joined to the first: the dumped function
+    // does not just compute, it calls out to Windows. It reaches the emulated
+    // imports the way compiled code does — an indirect `call` through a slot in
+    // its import table — rather than through an address baked into the
+    // assembly, because the trampoline addresses do not exist until the
+    // environment is installed. Filling those slots afterwards is what a loader
+    // does, and it also proves the dump's `PAGE_READWRITE` region really is
+    // writable through the copy-on-write overlay.
+    //
+    // GetProcessHeap -> HeapAlloc(32) -> store 0x5a -> read it back ->
+    // HeapFree -> return the byte. A wrong heap handle, a null allocation, or a
+    // pointer the heap does not recognise each fails the run rather than
+    // quietly returning something else.
+    let body = assemble_callee(|a| {
+        // Entry RSP % 16 == 8; 0x48 brings the call sites to 0 and leaves four
+        // 8-byte locals above the 32-byte shadow space this callee owes.
+        a.sub(rsp, 0x48)?;
+        a.mov(rax, IAT_BASE)?;
+        a.mov(qword_ptr(rsp + 0x20), rax)?; // the IAT itself
+
+        a.call(qword_ptr(rax))?; // GetProcessHeap()
+        a.mov(qword_ptr(rsp + 0x28), rax)?; // hHeap
+
+        a.mov(rcx, rax)?;
+        a.xor(edx, edx)?;
+        a.mov(r8d, 32u32)?;
+        a.mov(rax, qword_ptr(rsp + 0x20))?;
+        a.call(qword_ptr(rax + 8))?; // HeapAlloc(hHeap, 0, 32)
+        a.mov(qword_ptr(rsp + 0x30), rax)?; // the block
+
+        a.mov(byte_ptr(rax), 0x5au32)?;
+        a.movzx(eax, byte_ptr(rax))?;
+        a.mov(qword_ptr(rsp + 0x38), rax)?; // the byte, read back
+
+        a.mov(rcx, qword_ptr(rsp + 0x28))?;
+        a.xor(edx, edx)?;
+        a.mov(r8, qword_ptr(rsp + 0x30))?;
+        a.mov(rax, qword_ptr(rsp + 0x20))?;
+        a.call(qword_ptr(rax + 0x10))?; // HeapFree(hHeap, 0, block)
+
+        a.mov(rax, qword_ptr(rsp + 0x38))?;
+        a.add(rsp, 0x48)?;
+        a.ret()
+    });
+
+    let file = DumpFile::new("callable-imports", &build_minidump(&callable_spec(&body)));
+    let loader = MinidumpLoader::load(file.path()).unwrap();
+    let mut executor = FunctionExecutor::new(&loader).unwrap();
+
+    let environment = executor.install_windows_environment().unwrap();
+    let imports: Vec<u64> = ["GetProcessHeap", "HeapAlloc", "HeapFree"]
+        .iter()
+        .map(|name| {
+            environment
+                .trampoline(name)
+                .unwrap_or_else(|| panic!("`{name}` is part of the default API set"))
+        })
+        .collect();
+
+    // Bind the import table, as a loader would. This is a write into a page the
+    // dump captured read/write, so it goes through the copy-on-write overlay.
+    for (index, address) in imports.iter().enumerate() {
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write(IAT_BASE + 8 * index as u64, &address.to_le_bytes())
+            .unwrap();
+    }
+
+    executor
+        .execute_function(CALLEE, vec![])
+        .expect("the dumped function's calls into the emulated Windows must all succeed");
+
+    assert_eq!(
+        executor.get_return_value(),
+        0x5a,
+        "the byte the function stored in its own heap block must survive the round trip"
+    );
+}
+
+#[test]
+fn the_dumps_thread_context_reaches_the_engine_the_call_then_runs_on() {
+    // `get_thread_context` and `apply_thread_context` have no non-test caller,
+    // so nothing else checks that what the dump recovers is what a called
+    // function actually sees. RBX is the witness: callee-saved, so
+    // `setup_fastcall` never touches it, and the fixture's CONTEXT puts a
+    // recognisable value there.
+    let body = assemble_callee(|a| {
+        a.mov(rax, rbx)?;
+        a.ret()
+    });
+
+    let file = DumpFile::new("callable-context", &build_minidump(&callable_spec(&body)));
+    let loader = MinidumpLoader::load(file.path()).unwrap();
+    let mut executor = FunctionExecutor::new(&loader).unwrap();
+
+    // Applying the context overwrites RSP with the dump thread's stack pointer,
+    // which is not where this call's frame goes. Save and restore the call-site
+    // RSP the executor set up rather than recomputing it: there is no public
+    // "re-establish the call stack" on `FunctionExecutor`, and a second copy of
+    // its arithmetic here would be a second thing to drift.
+    let call_site_rsp = executor.vm_context.engine.reg_read(Register::RSP);
+
+    let context = ProcessTrait::get_thread_context(&loader)
+        .unwrap()
+        .expect("the fixture's thread has a CONTEXT");
+    apply_thread_context(&mut executor.vm_context.engine, &context);
+    executor
+        .vm_context
+        .engine
+        .reg_write(Register::RSP, call_site_rsp);
+
+    executor.execute_function(CALLEE, vec![]).unwrap();
+
+    assert_eq!(
+        executor.get_return_value(),
+        0xa000_0000_0000_0004,
+        "the callee must see the RBX the dump's CONTEXT carried, not a zeroed register"
+    );
+    assert_eq!(
+        executor.vm_context.engine.cpu.mxcsr, MXCSR,
+        "the recovered MXCSR must still be the one the call ran under"
     );
 }

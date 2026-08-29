@@ -335,9 +335,9 @@ fn on_invalid_returning_false_still_yields_the_original_unsupported_error() {
     }
     assert_eq!(hooks.handled, vec![(CODE, RDRAND_RAX.len())]);
     // Execute-time decline leaves RIP past the instruction. Not an `on_invalid`
-    // decision: `step` must advance RIP before executing anything, or `CALL`
-    // would push the wrong return address, and the instruction may have applied
-    // part of its effect already, so there is nothing coherent to restore to.
+    // decision: RIP is past the instruction there because `execute_instruction`
+    // requires it, and the instruction may have applied part of its effect
+    // already, so there is nothing coherent to restore to.
     assert_eq!(e.reg_read(Register::RIP), CODE + RDRAND_RAX.len() as u64);
 }
 

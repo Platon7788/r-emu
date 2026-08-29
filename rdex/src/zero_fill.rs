@@ -241,6 +241,20 @@ impl ZeroPageFiller {
     /// `map` fails here is an overlap with something already mapped, so the page
     /// is already backed and there is nothing to invent.
     ///
+    /// # A partial repair can surface an error naming a different address
+    ///
+    /// When a straddling access is only partly repaired — one page mapped, the
+    /// next declined — the engine's single retry runs the access again and
+    /// faults somewhere new, so the error the caller finally sees need not name
+    /// the address this hook was given. Over a
+    /// [`CowMemory`](remu64::memory::CowMemory) *write* it need not even name
+    /// the offending byte: that backing copies a whole page before writing to
+    /// it, and when the byte the copy trips over lies outside the access it
+    /// reports the access base instead. Both are correct and both fail safe,
+    /// but neither address should be matched against the one passed in here.
+    /// [`declined_pages`](Self::declined_pages) is the reliable record of which
+    /// pages this policy refused.
+    ///
     /// Addresses come from a guest access, so every page base is aligned here
     /// before it reaches [`MemoryTrait::map`] — that function asserts alignment
     /// and would otherwise panic on a guest-chosen address.

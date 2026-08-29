@@ -59,17 +59,22 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// whether the current instruction runs**:
     ///
     /// - **Before the instruction, RIP unchanged.** A stop from a hook that
-    ///   runs before decoding finishes — `on_pre_code`, `on_fetch`, or
-    ///   `on_mem_fault`/`on_prot_fault` on a fetch — prevents the current
-    ///   instruction from executing at all. Fetching has no guest-visible
-    ///   effect, so there is nothing to finish. RIP still points *at* the
-    ///   instruction that did not run.
+    ///   runs before decoding finishes prevents the current instruction from
+    ///   executing at all. Fetching has no guest-visible effect, so there is
+    ///   nothing to finish. RIP still points *at* the instruction that did not
+    ///   run.
     /// - **After the instruction, RIP past it.** A stop from a hook that runs
-    ///   *during* execution — `on_code`, `on_mem_read`, `on_mem_post_read`,
-    ///   `on_mem_write`, `on_mem_fault`/`on_prot_fault` on a data access,
-    ///   `on_interrupt`, `on_invalid` — lets the **current** instruction run to
+    ///   *during* execution lets the **current** instruction run to
     ///   completion; the engine then stops before the next one. Instructions
     ///   are never torn in half.
+    ///
+    /// Which hooks fall in which group — and the carve-out for the five that
+    /// report handled-ness, whose stop is honoured only when they also claim
+    /// the situation is handled — is listed **once**, under "Steering
+    /// emulation from a hook" on
+    /// [`HookManager`]. It is deliberately not
+    /// repeated here: two copies of that list drifted apart the first time a
+    /// hook was added.
     ///
     /// The first case needs care when resuming. Because the flag is cleared at
     /// the entry of a run, calling

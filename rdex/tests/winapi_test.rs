@@ -22,8 +22,11 @@ use iced_x86::IcedError;
 use iced_x86::code_asm::*;
 use rdex::process_trait::VmMemory;
 use rdex::winapi::memory::{PAGE_READONLY, PAGE_READWRITE};
-use rdex::winapi::{TEB_LAST_ERROR_OFFSET, TEB_TLS_SLOTS_OFFSET};
-use rdex::{ApiCall, FunctionExecutor, ModuleInfo, ProcessArchitecture, ProcessTrait};
+use rdex::winapi::trampoline::TRAMPOLINE_REGION_SIZE;
+use rdex::winapi::{TEB_LAST_ERROR_OFFSET, TEB_TLS_SLOTS_OFFSET, TRAMPOLINE_STRIDE};
+use rdex::{
+    ApiCall, FunctionExecutor, ModuleInfo, ProcessArchitecture, ProcessTrait, WindowsEnvironment,
+};
 use remu64::Permission;
 use remu64::memory::{MemoryTrait as _, OwnedMemory};
 
@@ -38,6 +41,10 @@ const UNCAPTURED: u64 = 0x3_0000_0000;
 
 /// The TEB [`BareProcess`] reports.
 const TEB: u64 = 0x7fff_0000_0000;
+
+/// How many APIs the trampoline page has room for. Derived, not guessed, so it
+/// tracks the page size and stride rather than pinning today's numbers.
+const TRAMPOLINE_SLOTS: u64 = TRAMPOLINE_REGION_SIZE as u64 / TRAMPOLINE_STRIDE;
 
 /// How much of the TEB the fixture backs with real pages.
 ///
@@ -1385,6 +1392,13 @@ fn a_fastfail_ends_the_run_naming_the_vector() {
         "INT 0x29 must end the run naming itself, but the error said: {}",
         error
     );
+    // `__fastfail`'s argument is in ECX, so RCX is the register worth printing
+    // here — and the value has to be the one the guest set.
+    assert!(
+        error.contains("RCX = 0x2"),
+        "the diagnostic must report the fail-fast code out of RCX, but said: {}",
+        error
+    );
 }
 
 #[test]
@@ -1392,6 +1406,11 @@ fn the_kernel_debug_service_interrupt_ends_the_run_naming_the_vector() {
     let mut executor = executor();
 
     let body = assemble(|a| {
+        // `INT 0x2D` takes its service index in EAX, not ECX. RCX is loaded
+        // with a decoy so a diagnostic that prints the wrong register prints a
+        // visibly wrong number rather than an accidentally right one.
+        a.mov(ecx, 0xdeadu32)?;
+        a.mov(eax, 3u32)?; // BREAKPOINT_PRINT
         a.int(0x2du32)?;
         a.ret()
     });
@@ -1401,6 +1420,12 @@ fn the_kernel_debug_service_interrupt_ends_the_run_naming_the_vector() {
         error.contains("debug service") && error.contains("0x2d"),
         "INT 0x2D raises an unhandled breakpoint with no debugger attached, so it must end the \
          run, but the error said: {}",
+        error
+    );
+    assert!(
+        error.contains("RAX = 0x3") && !error.contains("0xdead"),
+        "the debug service's index lives in EAX, so the diagnostic must report RAX and not RCX, \
+         but the error said: {}",
         error
     );
 }
@@ -1425,4 +1450,81 @@ fn an_ordinary_int3_outside_the_trampoline_page_is_still_a_no_op() {
         0x1234,
         "an INT3 that is not a trampoline slot must be stepped over, as it always has been"
     );
+}
+
+// ---------------------------------------------------------------------------
+// `install` leaves nothing half-built when the default set cannot be registered
+// ---------------------------------------------------------------------------
+
+/// A failure inside `register_defaults` must not leave the environment
+/// claiming to be installed.
+///
+/// `WindowsEnvironment::install` maps the trampoline page, maps the heap, and
+/// only then registers the default APIs — and it sets its `installed` flag
+/// *last*, after all three. Set before, a `register_defaults` failure would
+/// leave a half-built environment that answers `is_installed()` with `true`,
+/// whose own idempotence check then refuses to try again: no defaults, no
+/// error on the next attempt, and a run that fails much later with
+/// "GetProcessHeap is not registered".
+///
+/// The failure is reachable through public API alone. The trampoline page holds
+/// exactly `0x1000 / 16 = 256` slots, so installing the table directly and
+/// reserving all of them leaves `register_defaults`' very first `register` with
+/// nowhere to go. `Trampolines::install` is idempotent, so the environment's
+/// own later call to it is a harmless no-op and the run reaches the
+/// registration step exactly as it would in the failing case this guards.
+#[test]
+fn a_failure_registering_the_defaults_leaves_the_environment_uninstalled() {
+    let mut executor = FunctionExecutor::new(&PROCESS).unwrap();
+    let mut environment = WindowsEnvironment::new(TEB);
+
+    // Claim the page first, then take every slot in it.
+    environment
+        .state_mut()
+        .trampolines
+        .install(&mut executor.vm_context.engine)
+        .unwrap();
+    for index in 0..TRAMPOLINE_SLOTS {
+        environment
+            .state_mut()
+            .trampolines
+            .reserve(&format!("dummy{index}"))
+            .unwrap();
+    }
+    assert!(
+        environment
+            .state_mut()
+            .trampolines
+            .reserve("one-too-many")
+            .is_err(),
+        "the fixture is only meaningful if the table is genuinely full"
+    );
+
+    let error = environment
+        .install(&mut executor.vm_context.engine)
+        .expect_err("registering the defaults cannot succeed with no slots left")
+        .to_string();
+    assert!(
+        error.contains("out of API trampoline slots"),
+        "the error must name what ran out, but said: {}",
+        error
+    );
+
+    // The point of the ordering: nothing pretends the install happened.
+    assert!(
+        !environment.is_installed(),
+        "a failed install must not report itself as installed"
+    );
+    assert!(
+        !environment.is_implemented("GetProcessHeap"),
+        "the defaults never got registered, and nothing should claim otherwise"
+    );
+
+    // And because the flag stayed false, the idempotence check does not swallow
+    // the retry: asking again really tries again, and really fails again.
+    let second = environment
+        .install(&mut executor.vm_context.engine)
+        .expect_err("a second attempt must retry, not report a success that never happened")
+        .to_string();
+    assert!(second.contains("out of API trampoline slots"), "{}", second);
 }

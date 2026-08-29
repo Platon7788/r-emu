@@ -691,6 +691,69 @@ fn a_stop_from_the_decode_loops_protection_hook_keeps_the_instruction_from_runni
     assert_eq!(engine.reg_read(Register::RIP), STRADDLE);
 }
 
+/// Records the fault, repairs nothing, asks to stop, and **declines**.
+///
+/// This is the shape a real consumer reaches for — rdex's `ZeroPageFiller`
+/// refusing a page that overlaps captured dump bytes is exactly it: "I cannot
+/// fix this; halt cleanly so my caller can read what I recorded."
+#[derive(Default)]
+struct DeclineThenStop {
+    calls: usize,
+}
+
+impl HookManager<OwnedMemory> for DeclineThenStop {
+    fn on_mem_fault(
+        &mut self,
+        e: &mut Engine<OwnedMemory>,
+        _kind: AccessKind,
+        _address: u64,
+        _size: usize,
+    ) -> remu64::Result<bool> {
+        self.calls += 1;
+        e.emu_stop();
+        Ok(false)
+    }
+}
+
+/// The stop a *declining* fault hook requests is silently overridden.
+///
+/// Every other stop test in this suite repairs-and-claims-handled, so this gap
+/// is invisible from inside them: the five handled-ness hooks
+/// (`on_mem_fault`, `on_prot_fault`, `on_invalid`, `on_port_in`,
+/// `on_port_out`) raise the declined error from the same call, and it
+/// propagates out through `step` before anything looks at the stop flag.
+///
+/// Pinning the current behaviour, not blessing it as pleasant: turning this
+/// into `Ok(())` would swallow a real, accurate error. `HookManager`'s
+/// "Steering emulation from a hook" section documents the consequence — a
+/// clean halt is not expressible from these five — and this test is what stops
+/// that paragraph from quietly becoming wrong.
+#[test]
+fn a_stop_from_a_declining_fault_hook_is_overridden_by_the_faults_own_error() {
+    let mut engine = engine();
+    engine.memory.write_code(CODE, &MOV_EAX_MEM_RDI).unwrap();
+    engine.reg_write(Register::RDI, UNMAPPED);
+
+    let mut hooks = DeclineThenStop::default();
+    let result = engine.emu_start_with_hooks(CODE, 0, 0, 2, &mut hooks);
+
+    assert_eq!(hooks.calls, 1, "declining must not be retried");
+    expect_unmapped(
+        result,
+        AccessKind::Read,
+        UNMAPPED,
+        4,
+        "a declined fault whose hook also asked to stop",
+    );
+    // The request was recorded — it simply never got looked at, because the
+    // error left `step` first. A caller that wants to tell "the hook asked to
+    // halt" from "the run just failed" has to ask here.
+    assert!(
+        engine.stop_requested(),
+        "the flag is set; it is the error that wins, not the flag being lost"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The remaining `on_prot_fault` call sites
 // ---------------------------------------------------------------------------

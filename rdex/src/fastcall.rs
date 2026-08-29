@@ -70,19 +70,6 @@ impl CallingConvention {
     /// return address plus the 32-byte shadow space.
     pub const FIRST_STACK_ARG_OFFSET: u64 = 8 + Self::SHADOW_SPACE_SIZE;
 
-    /// Place up to four *integer* arguments in RCX/RDX/R8/R9 by position.
-    ///
-    /// Only correct for a signature with no floating-point arguments; the
-    /// general case is [`setup_fastcall`](Self::setup_fastcall), which has to
-    /// pick between the integer and the SSE register at each position.
-    pub fn set_register_args<M: MemoryTrait>(engine: &mut Engine<M>, args: &[u64]) {
-        for (i, &value) in args.iter().enumerate() {
-            if i < Self::INTEGER_REGISTERS.len() {
-                engine.reg_write(Self::INTEGER_REGISTERS[i], value);
-            }
-        }
-    }
-
     pub fn push_fname_to_stack(vm_context: &mut VMContext, fname: &FName) -> Result<u64> {
         let fname_bytes = [
             fname.comparison_index.to_le_bytes(),

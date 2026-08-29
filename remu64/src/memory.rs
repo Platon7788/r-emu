@@ -918,6 +918,26 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
         Ok(())
     }
 
+    /// Write through the overlay, copying each page out of the base first.
+    ///
+    /// # The reported fault address is the access base, not always the
+    /// offending byte
+    ///
+    /// `copy_page` reads the **whole page** — including
+    /// bytes this write never touches — so it can fault on a byte nobody asked
+    /// for. When that byte falls outside `[addr, addr + data.len())`,
+    /// `restate_fault` deliberately replaces it with `addr`: reporting a byte
+    /// the caller did not request would send a hook off repairing the wrong
+    /// thing, and the page a repair must act on is the same either way.
+    ///
+    /// So a base with `[DATA, DATA+0x800)` mapped `READ | WRITE` and
+    /// `[DATA+0x800, DATA+0x1000)` mapped `WRITE`-only — one page, two regions
+    /// — answers `write(DATA, &[0; 4])` with
+    /// `PermissionDenied { address: DATA, size: 4, kind: Write }`, even though
+    /// `DATA` itself is writable and `DATA+0x800` is the unsatisfiable byte.
+    /// The error is still correct and still fails safe; only the address is
+    /// coarser than the general contract on
+    /// [`MemoryTrait::write`] suggests.
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
         let mut offset = 0;
         let mut current_addr = addr;
