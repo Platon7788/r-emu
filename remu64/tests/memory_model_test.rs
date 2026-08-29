@@ -1,0 +1,929 @@
+//! The memory model, checked against a reference model on random sequences.
+//!
+//! `tests/mem_fault_test.rs` pins this surface by example, and examples were
+//! enough to find the two bugs that motivated it — the mapped-but-unreadable
+//! conflation and the overlay read bypass — because someone went looking. What
+//! examples cannot do is cover the *sequences*: `CowMemory` is a state machine
+//! whose overlay, its base, and three mapping operations that only ever edit
+//! the overlay interact in ways nobody writes a test for until it breaks. A
+//! page copied in by a failed write, then re-protected, then unmapped, then
+//! read, is four lines nobody would think to write and exactly the shape a
+//! property test produces on its own.
+//!
+//! # What is asserted
+//!
+//! Every operation's result is compared against the reference model, and a
+//! failure is compared on **kind, address and size**, not merely on being a
+//! failure. That triple is a contract, not a diagnostic: [`MemoryTrait::read`]
+//! and [`MemoryTrait::write`] promise the **first byte that could not be
+//! satisfied** and **how many bytes were still wanted from there**, the engine
+//! forwards both to `on_mem_fault`/`on_prot_fault` verbatim, and a repair hook
+//! maps or re-protects the page the error names. A fault that names the access
+//! base instead of the offending page sends a hook off repairing the wrong
+//! thing, so "it failed" is not the assertion worth making.
+//!
+//! After every operation the whole address space is re-probed —
+//! `is_mapped`, `permissions` and a full-page read per page — so a divergence
+//! is caught at the operation that caused it rather than at whichever later
+//! operation happened to observe it.
+//!
+//! # It has been shown to fail
+//!
+//! A property test nobody has watched fail is an untested test, so both of the
+//! bugs that motivated this file were put back and the test was made to catch
+//! them. Each was found within twenty cases and shrank to a single operation:
+//!
+//! - **The readability probe standing in for a presence check.** `copy_page`
+//!   deciding "is this page in the base?" with `base.read(page, &mut [0; 1])
+//!   .is_ok()` instead of `base.is_mapped(page)`. Counterexample: a base whose
+//!   first page is mapped `-w-`, and `unmap(0x10000, 0x1000)`. The probe fails,
+//!   the page is called absent, `ensure_overlay_covers_base` swallows the
+//!   `UnmappedMemory` it was never supposed to see, and the caller is told
+//!   `unmapped write @0x10000 size 0x1000` instead of the truthful
+//!   `denied read @0x10000 size 0x1000` — the wrong hook, and a repair that
+//!   would map over a live base region.
+//! - **The overlay read bypass.** Dropping `CowMemory::read`'s `READ` check on
+//!   the overlay branch. Counterexample: `map(0x12000, 0x1000, -w-)`, then read
+//!   the page — 4096 bytes handed back from a page with no read permission.
+//!
+//! # What is deliberately not covered
+//!
+//! [`CowMemory::write`] documents one exception to the address convention: when
+//! `copy_page` faults on a byte *outside* `[addr, addr + data.len())`,
+//! `restate_fault` substitutes the access base. That case cannot arise here and
+//! is excluded rather than modelled. It needs a base whose presence or
+//! permissions change *within* a page, and an [`OwnedMemory`] base cannot have
+//! one: `map`, `unmap` and `protect` all run `assert_valid_region`, so every
+//! region boundary and every permission change is page-aligned, and `carve`
+//! only ever cuts where those operations ask. With a page-uniform base,
+//! `copy_page` always faults at the page containing the first unsatisfied byte,
+//! and `restate_fault` always yields that byte — the general rule. The
+//! exception is pinned by example in `mem_fault_test.rs`, over a base built to
+//! hold two regions inside one page.
+//!
+//! Also out of scope: partial-page base regions (same reason), `write_code`
+//! (it bypasses the permission checks this file is about), and `find_region`,
+//! which is documented as an optimization that may return `None` for a valid
+//! address and so has no single right answer to compare.
+
+use proptest::prelude::*;
+use remu64::memory::MemoryTrait;
+use remu64::{AccessKind, CowMemory, EmulatorError, OwnedMemory, Permission};
+
+/// Page size under test. Deliberately the real [`remu64::DEFAULT_PAGE_SIZE`]
+/// rather than something small: `CowMemory`'s bloom filter hashes
+/// `page_addr >> 12`, so pages closer together than `0x1000` all collide onto
+/// one bit and the filter degenerates into "always maybe". A false negative
+/// there is precisely the overlay-read-bypass bug class, so the pages have to
+/// be far enough apart for the filter to be able to answer "no".
+const PS: u64 = 0x1000;
+
+/// Four pages is enough for every shape that matters — a hole between two
+/// mapped pages, an access straddling one boundary, an access straddling two —
+/// and small enough that a counterexample is readable.
+const NPAGES: usize = 4;
+
+const SPACE: u64 = NPAGES as u64 * PS;
+
+/// Somewhere non-zero, so a stray zero address in a counterexample is
+/// obviously wrong rather than plausibly page 0.
+const ORIGIN: u64 = 0x1_0000;
+
+type Cow = CowMemory<OwnedMemory<PS>, PS>;
+
+/// The byte the base holds at `addr`.
+///
+/// Always has its high bit set, so the three sources of a byte stay
+/// distinguishable in a counterexample: base content is `>= 0x80`, a
+/// freshly-mapped or freshly-copied overlay page is `0x00`, and anything the
+/// generator writes is in `0x01..=0x7f`.
+fn base_byte(addr: u64) -> u8 {
+    (addr as u8).wrapping_mul(37).wrapping_add(0x9d) | 0x80
+}
+
+fn page_index(addr: u64) -> usize {
+    ((addr - ORIGIN) / PS) as usize
+}
+
+fn page_addr(index: usize) -> u64 {
+    ORIGIN + index as u64 * PS
+}
+
+// ---------------------------------------------------------------------------
+// The reference model
+// ---------------------------------------------------------------------------
+
+/// One page of the overlay: the permissions it carries and the bytes it holds.
+#[derive(Clone)]
+struct OverlayPage {
+    perms: Permission,
+    data: Vec<u8>,
+}
+
+/// A plain map of the address space, page by page.
+///
+/// Permissions are held per page rather than per byte. That is not an
+/// approximation: `map`, `unmap` and `protect` all assert page alignment on
+/// both address and size, so no operation can ever produce a permission
+/// boundary inside a page. Bytes are held per page for the same reason the
+/// implementation does — a page is the unit `copy_page` deals in.
+struct Model {
+    /// The base, fixed for the life of a case: `CowMemory` exposes `base()` by
+    /// shared reference only, so nothing under test can change it.
+    base: [Option<Permission>; NPAGES],
+    overlay: [Option<OverlayPage>; NPAGES],
+}
+
+/// What an operation produced: bytes for a read, nothing for the rest.
+type Outcome = Result<Option<Vec<u8>>, EmulatorError>;
+
+impl Model {
+    fn new(base: [Option<Permission>; NPAGES]) -> Self {
+        Self {
+            base,
+            overlay: [const { None }; NPAGES],
+        }
+    }
+
+    fn is_mapped(&self, page: usize) -> bool {
+        self.overlay[page].is_some() || self.base[page].is_some()
+    }
+
+    /// Mirrors `CowMemory::permissions`: the overlay answers if it has the
+    /// page, otherwise the base does.
+    fn permissions(&self, page: usize) -> Result<Permission, EmulatorError> {
+        if let Some(ov) = &self.overlay[page] {
+            return Ok(ov.perms);
+        }
+        self.base[page].ok_or(EmulatorError::UnmappedMemory {
+            address: page_addr(page),
+            size: 1,
+            kind: AccessKind::Read,
+        })
+    }
+
+    /// Walk `[addr, addr + len)` a page at a time, taking bytes from the
+    /// overlay where it has the page and from the base otherwise.
+    ///
+    /// The single fault rule for both sources: stop at the first byte that
+    /// cannot be satisfied, and report every byte still wanted from there. On
+    /// the base side the implementation reaches that answer the long way round
+    /// — it hands the base a chunk clipped to the next overlay region, the base
+    /// faults describing only the chunk, and `restate_fault` widens the size
+    /// back out to the whole access — but the answer is the same, which is what
+    /// this asserts.
+    fn read(&self, addr: u64, len: u64) -> Outcome {
+        let end = addr + len;
+        let mut out = Vec::with_capacity(len as usize);
+        let mut cur = addr;
+
+        while cur < end {
+            let page = page_index(cur);
+            let stop = (page_addr(page) + PS).min(end);
+            let perms = match &self.overlay[page] {
+                Some(ov) => ov.perms,
+                None => match self.base[page] {
+                    Some(perms) => perms,
+                    None => {
+                        return Err(EmulatorError::UnmappedMemory {
+                            address: cur,
+                            size: (end - cur) as usize,
+                            kind: AccessKind::Read,
+                        });
+                    }
+                },
+            };
+
+            if !perms.contains(Permission::READ) {
+                return Err(EmulatorError::PermissionDenied {
+                    address: cur,
+                    size: (end - cur) as usize,
+                    kind: AccessKind::Read,
+                });
+            }
+
+            for a in cur..stop {
+                out.push(match &self.overlay[page] {
+                    Some(ov) => ov.data[(a - page_addr(page)) as usize],
+                    None => base_byte(a),
+                });
+            }
+            cur = stop;
+        }
+
+        Ok(Some(out))
+    }
+
+    /// Bring `page` into the overlay out of the base, as `copy_page` does.
+    ///
+    /// Presence is asked as presence. A base page that is mapped but not
+    /// readable is *not* absent: it fails with `PermissionDenied` so the fault
+    /// routes to `on_prot_fault`, because mapping over a live base region would
+    /// shadow it with a zeroed page at different permissions. Conflating the
+    /// two is the bug this file exists to keep from coming back.
+    ///
+    /// The error is stated the way `copy_page` states it — at the page base,
+    /// page-sized, as a `Read` — because that is what the callers see: `unmap`
+    /// and `protect` propagate it untouched, and only `write` runs it through
+    /// `restate_fault`.
+    fn copy_page(&mut self, page: usize) -> Result<(), EmulatorError> {
+        if self.overlay[page].is_some() {
+            return Ok(());
+        }
+        let Some(perms) = self.base[page] else {
+            return Err(EmulatorError::UnmappedMemory {
+                address: page_addr(page),
+                size: PS as usize,
+                kind: AccessKind::Read,
+            });
+        };
+        if !perms.contains(Permission::READ) {
+            return Err(EmulatorError::PermissionDenied {
+                address: page_addr(page),
+                size: PS as usize,
+                kind: AccessKind::Read,
+            });
+        }
+        let start = page_addr(page);
+        self.overlay[page] = Some(OverlayPage {
+            perms,
+            data: (start..start + PS).map(base_byte).collect(),
+        });
+        Ok(())
+    }
+
+    /// Mirrors `CowMemory::write`: copy the page in first, then check `WRITE`
+    /// against the copy.
+    ///
+    /// The order is observable and deliberate. A base page that is writable but
+    /// not writable-through — say `READ` only — is still copied into the
+    /// overlay before the check rejects the write, and it stays there: a later
+    /// `protect` now edits a real overlay page instead of having to copy one.
+    /// A failed write is not a no-op.
+    fn write(&mut self, addr: u64, data: &[u8]) -> Outcome {
+        let end = addr + data.len() as u64;
+        let mut cur = addr;
+
+        while cur < end {
+            let page = page_index(cur);
+            if let Err(e) = self.copy_page(page) {
+                // `restate_fault(e, cur, end, Write)`. `copy_page` names the
+                // page base, which is at or before `cur`, so the reported byte
+                // lands inside the access only when `cur` is page-aligned and
+                // is replaced by `cur` otherwise — the same answer either way.
+                return Err(restate_at(e, cur, end, AccessKind::Write));
+            }
+            let ov = self.overlay[page].as_mut().expect("just copied in");
+            if !ov.perms.contains(Permission::WRITE) {
+                return Err(EmulatorError::PermissionDenied {
+                    address: cur,
+                    size: (end - cur) as usize,
+                    kind: AccessKind::Write,
+                });
+            }
+            let stop = (page_addr(page) + PS).min(end);
+            for a in cur..stop {
+                ov.data[(a - page_addr(page)) as usize] = data[(a - addr) as usize];
+            }
+            cur = stop;
+        }
+
+        Ok(None)
+    }
+
+    /// Mirrors `CowMemory::map`. The overlay is checked for overlap before the
+    /// base, and the two report different messages, so the order is observable.
+    fn map(&mut self, first: usize, count: usize, perms: Permission) -> Outcome {
+        let addr = page_addr(first);
+        let end = addr + count as u64 * PS;
+
+        if (first..first + count).any(|p| self.overlay[p].is_some()) {
+            return Err(EmulatorError::InvalidArgument(format!(
+                "Memory overlap at {:#x}-{:#x}",
+                addr, end
+            )));
+        }
+        if (first..first + count).any(|p| self.base[p].is_some()) {
+            return Err(EmulatorError::InvalidArgument(format!(
+                "Memory overlap with base at {:#x}-{:#x}",
+                addr, end
+            )));
+        }
+        for p in first..first + count {
+            self.overlay[p] = Some(OverlayPage {
+                perms,
+                data: vec![0; PS as usize],
+            });
+        }
+        Ok(None)
+    }
+
+    /// `ensure_overlay_covers_base`: `unmap` and `protect` only ever edit the
+    /// overlay, so a base-backed page has to be copied in before they can see
+    /// it.
+    ///
+    /// A page absent from both is skipped — the overlay-only carve that follows
+    /// already reports the right thing. A page the base holds but will not hand
+    /// over is neither absent nor copyable, so it fails the whole operation,
+    /// and the pages before it stay copied in.
+    fn cover_base(&mut self, first: usize, count: usize) -> Result<(), EmulatorError> {
+        for p in first..first + count {
+            match self.copy_page(p) {
+                Ok(()) | Err(EmulatorError::UnmappedMemory { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Mirrors `CowMemory::unmap`.
+    ///
+    /// Note what this does *not* do: it removes the overlay's copy of the page
+    /// and leaves the base's alone, because `CowMemory` has no way to edit its
+    /// base. A base-backed page therefore survives being unmapped — reads fall
+    /// straight back through to the base — and any copy-on-write modification
+    /// it was carrying is discarded. `map` will then refuse to re-map it,
+    /// overlapping the base. See `an_unmap_of_a_base_backed_page_reverts_it`.
+    fn unmap(&mut self, first: usize, count: usize) -> Outcome {
+        self.cover_base(first, count)?;
+        if !(first..first + count).any(|p| self.overlay[p].is_some()) {
+            return Err(EmulatorError::UnmappedMemory {
+                address: page_addr(first),
+                size: count * PS as usize,
+                kind: AccessKind::Write,
+            });
+        }
+        for p in first..first + count {
+            self.overlay[p] = None;
+        }
+        Ok(None)
+    }
+
+    /// Mirrors `CowMemory::protect`. Pages absent from both overlay and base
+    /// are passed over rather than created; the operation fails only when the
+    /// whole range is absent.
+    fn protect(&mut self, first: usize, count: usize, perms: Permission) -> Outcome {
+        self.cover_base(first, count)?;
+        if !(first..first + count).any(|p| self.overlay[p].is_some()) {
+            return Err(EmulatorError::UnmappedMemory {
+                address: page_addr(first),
+                size: count * PS as usize,
+                kind: AccessKind::Write,
+            });
+        }
+        for p in first..first + count {
+            if let Some(ov) = &mut self.overlay[p] {
+                ov.perms = perms;
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// The reference model's copy of `restate_fault`, for the one caller that uses
+/// it: keep the reported byte when it falls inside the access, replace it with
+/// the first byte still wanted otherwise, and re-size against the access end.
+fn restate_at(e: EmulatorError, from: u64, access_end: u64, kind: AccessKind) -> EmulatorError {
+    let restate = |reported: u64| {
+        let address = if (from..access_end).contains(&reported) {
+            reported
+        } else {
+            from
+        };
+        (address, (access_end - address) as usize)
+    };
+    match e {
+        EmulatorError::UnmappedMemory { address, .. } => {
+            let (address, size) = restate(address);
+            EmulatorError::UnmappedMemory {
+                address,
+                size,
+                kind,
+            }
+        }
+        EmulatorError::PermissionDenied { address, .. } => {
+            let (address, size) = restate(address);
+            EmulatorError::PermissionDenied {
+                address,
+                size,
+                kind,
+            }
+        }
+        other => other,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Comparing outcomes
+// ---------------------------------------------------------------------------
+
+/// Compare two outcomes on everything a consumer can observe: the bytes on
+/// success, and the **kind, address and size** on failure.
+fn agree(a: &Outcome, b: &Outcome) -> bool {
+    match (a, b) {
+        (Ok(x), Ok(y)) => x == y,
+        (
+            Err(EmulatorError::UnmappedMemory {
+                address: a1,
+                size: s1,
+                kind: k1,
+            }),
+            Err(EmulatorError::UnmappedMemory {
+                address: a2,
+                size: s2,
+                kind: k2,
+            }),
+        )
+        | (
+            Err(EmulatorError::PermissionDenied {
+                address: a1,
+                size: s1,
+                kind: k1,
+            }),
+            Err(EmulatorError::PermissionDenied {
+                address: a2,
+                size: s2,
+                kind: k2,
+            }),
+        ) => a1 == a2 && s1 == s2 && k1 == k2,
+        (Err(EmulatorError::InvalidArgument(m1)), Err(EmulatorError::InvalidArgument(m2))) => {
+            m1 == m2
+        }
+        _ => false,
+    }
+}
+
+/// Render an outcome the way a counterexample wants to read it: hex addresses,
+/// and bytes summarised rather than dumped, since a page read is 4096 of them.
+fn describe(o: &Outcome) -> String {
+    match o {
+        Ok(None) => "ok".to_string(),
+        Ok(Some(bytes)) if bytes.len() <= 16 => format!("ok {:02x?}", bytes),
+        Ok(Some(bytes)) => format!("ok {} bytes {:02x?}..", bytes.len(), &bytes[..8]),
+        Err(EmulatorError::UnmappedMemory {
+            address,
+            size,
+            kind,
+        }) => format!("unmapped {kind} @{address:#x} size {size:#x}"),
+        Err(EmulatorError::PermissionDenied {
+            address,
+            size,
+            kind,
+        }) => format!("denied {kind} @{address:#x} size {size:#x}"),
+        Err(other) => format!("{other:?}"),
+    }
+}
+
+/// Where two byte runs first differ, for a message that names an offset instead
+/// of printing two pages.
+fn first_difference(a: &Outcome, b: &Outcome) -> String {
+    if let (Ok(Some(x)), Ok(Some(y))) = (a, b)
+        && let Some(i) = (0..x.len().min(y.len())).find(|&i| x[i] != y[i])
+    {
+        return format!(
+            " (first differing byte at +{i:#x}: {:#04x} vs {:#04x})",
+            x[i], y[i]
+        );
+    }
+    String::new()
+}
+
+// ---------------------------------------------------------------------------
+// The generated program
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+enum Op {
+    /// `map(page_addr(first), count * PS, perms)`
+    Map {
+        first: u8,
+        count: u8,
+        perms: Perms,
+    },
+    Unmap {
+        first: u8,
+        count: u8,
+    },
+    Protect {
+        first: u8,
+        count: u8,
+        perms: Perms,
+    },
+    /// `read(ORIGIN + at, len)`
+    Read {
+        at: u16,
+        len: u16,
+    },
+    /// `write(ORIGIN + at, [fill, fill+1, ..])`
+    Write {
+        at: u16,
+        len: u16,
+        fill: u8,
+    },
+}
+
+/// The permission sets worth generating. `Write` and `None` are the interesting
+/// ones and the reason the list is not just `R`/`RW`/`RWX`: a page that is
+/// mapped and unreadable is the case the readability probe used to get wrong,
+/// and it is unreachable if every generated page can be read.
+#[derive(Clone, Copy)]
+enum Perms {
+    None,
+    R,
+    W,
+    Rw,
+    Rx,
+    Rwx,
+}
+
+impl Perms {
+    fn get(self) -> Permission {
+        match self {
+            Perms::None => Permission::NONE,
+            Perms::R => Permission::READ,
+            Perms::W => Permission::WRITE,
+            Perms::Rw => Permission::READ | Permission::WRITE,
+            Perms::Rx => Permission::READ | Permission::EXEC,
+            Perms::Rwx => Permission::ALL,
+        }
+    }
+}
+
+/// `rwx`-style, because a counterexample containing `Some(None)` — a page that
+/// is mapped, with no permissions — is a sentence nobody should have to parse
+/// twice.
+impl std::fmt::Debug for Perms {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let p = self.get();
+        for (bit, set) in [
+            (Permission::READ, "r"),
+            (Permission::WRITE, "w"),
+            (Permission::EXEC, "x"),
+        ] {
+            f.write_str(if p.contains(bit) { set } else { "-" })?;
+        }
+        Ok(())
+    }
+}
+
+fn perms_strategy() -> impl Strategy<Value = Perms> {
+    prop_oneof![
+        Just(Perms::None),
+        Just(Perms::R),
+        Just(Perms::W),
+        Just(Perms::Rw),
+        Just(Perms::Rx),
+        Just(Perms::Rwx),
+    ]
+}
+
+/// A page range inside the space, biased to one page.
+fn range_strategy() -> impl Strategy<Value = (u8, u8)> {
+    (0u8..NPAGES as u8).prop_flat_map(|first| {
+        let room = NPAGES as u8 - first;
+        (Just(first), prop_oneof![3 => Just(1u8), 1 => 1u8..=room])
+    })
+}
+
+/// An offset into the space, pulled towards page boundaries.
+///
+/// A uniform offset with a short length almost never straddles a page — the
+/// odds are a few in a thousand — and straddling is where the address
+/// convention actually gets tested, so the boundary-adjacent points are
+/// generated on purpose rather than waited for.
+fn offset_strategy() -> impl Strategy<Value = u16> {
+    (
+        0u16..NPAGES as u16,
+        prop_oneof![
+            2 => Just(0u16),
+            2 => Just(PS as u16 - 1),
+            1 => Just(1u16),
+            1 => Just(PS as u16 - 2),
+            1 => Just(PS as u16 / 2),
+            2 => 0u16..PS as u16,
+        ],
+    )
+        .prop_map(|(page, delta)| page * PS as u16 + delta)
+}
+
+/// A length, biased short, occasionally long enough to cross two boundaries.
+fn len_strategy() -> impl Strategy<Value = u16> {
+    prop_oneof![
+        6 => 1u16..=8,
+        2 => 1u16..=(PS as u16),
+        1 => 1u16..=(2 * PS as u16),
+    ]
+}
+
+fn op_strategy() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        1 => (range_strategy(), perms_strategy())
+            .prop_map(|((first, count), perms)| Op::Map { first, count, perms }),
+        1 => range_strategy().prop_map(|(first, count)| Op::Unmap { first, count }),
+        1 => (range_strategy(), perms_strategy())
+            .prop_map(|((first, count), perms)| Op::Protect { first, count, perms }),
+        // Reads and writes are what the mapping operations exist to affect, so
+        // there are twice as many of them.
+        2 => (offset_strategy(), len_strategy())
+            .prop_map(|(at, len)| Op::Read { at, len: clamp_len(at, len) }),
+        2 => (offset_strategy(), len_strategy(), 0x01u8..=0x70)
+            .prop_map(|(at, len, fill)| Op::Write { at, len: clamp_len(at, len), fill }),
+    ]
+}
+
+/// Keep an access inside the space. Every offset is `< SPACE`, so at least one
+/// byte always remains and the length never reaches zero (which `map`'s
+/// alignment assert would reject and `read` would treat as a no-op).
+fn clamp_len(at: u16, len: u16) -> u16 {
+    len.min(SPACE as u16 - at).max(1)
+}
+
+fn base_strategy() -> impl Strategy<Value = [Option<Perms>; NPAGES]> {
+    proptest::array::uniform(prop_oneof![
+        3 => perms_strategy().prop_map(Some),
+        1 => Just(None),
+    ])
+}
+
+/// Build the base: map each page the layout asks for, fill it through
+/// `write_code` (which bypasses the permission checks, so an unwritable or
+/// unreadable page still gets its content), and leave the rest unmapped.
+fn build_base(layout: &[Option<Perms>; NPAGES]) -> OwnedMemory<PS> {
+    let mut base = OwnedMemory::<PS>::new();
+    for (i, slot) in layout.iter().enumerate() {
+        let Some(perms) = slot else { continue };
+        let addr = page_addr(i);
+        base.map(addr, PS as usize, perms.get())
+            .expect("pages are distinct and page-aligned");
+        let fill: Vec<u8> = (addr..addr + PS).map(base_byte).collect();
+        base.write_code(addr, &fill)
+            .expect("just mapped, and write_code ignores permissions");
+    }
+    base
+}
+
+/// Run one operation against a real memory.
+fn apply<M: MemoryTrait<PS>>(mem: &mut M, op: Op) -> Outcome {
+    match op {
+        Op::Map {
+            first,
+            count,
+            perms,
+        } => mem
+            .map(
+                page_addr(first as usize),
+                count as usize * PS as usize,
+                perms.get(),
+            )
+            .map(|()| None),
+        Op::Unmap { first, count } => mem
+            .unmap(page_addr(first as usize), count as usize * PS as usize)
+            .map(|()| None),
+        Op::Protect {
+            first,
+            count,
+            perms,
+        } => mem
+            .protect(
+                page_addr(first as usize),
+                count as usize * PS as usize,
+                perms.get(),
+            )
+            .map(|()| None),
+        Op::Read { at, len } => {
+            let mut buf = vec![0u8; len as usize];
+            mem.read(ORIGIN + at as u64, &mut buf).map(|()| Some(buf))
+        }
+        Op::Write { at, len, fill } => {
+            let data: Vec<u8> = (0..len).map(|i| fill.wrapping_add(i as u8) | 1).collect();
+            mem.write(ORIGIN + at as u64, &data).map(|()| None)
+        }
+    }
+}
+
+/// Run one operation against the reference model.
+fn apply_model(model: &mut Model, op: Op) -> Outcome {
+    match op {
+        Op::Map {
+            first,
+            count,
+            perms,
+        } => model.map(first as usize, count as usize, perms.get()),
+        Op::Unmap { first, count } => model.unmap(first as usize, count as usize),
+        Op::Protect {
+            first,
+            count,
+            perms,
+        } => model.protect(first as usize, count as usize, perms.get()),
+        Op::Read { at, len } => model.read(ORIGIN + at as u64, len as u64),
+        Op::Write { at, len, fill } => {
+            let data: Vec<u8> = (0..len).map(|i| fill.wrapping_add(i as u8) | 1).collect();
+            model.write(ORIGIN + at as u64, &data)
+        }
+    }
+}
+
+/// Re-probe the whole space: presence, permissions and contents of every page.
+///
+/// `is_mapped` is probed separately from `permissions` on purpose. It answers
+/// *presence*, and the bug it exists to prevent is answering it with a read: a
+/// page that is mapped without `READ` is present, and a caller that decides
+/// otherwise maps over a live region.
+fn probe<M: MemoryTrait<PS>>(mem: &M, model: &Model) -> Result<(), String> {
+    for page in 0..NPAGES {
+        let addr = page_addr(page);
+
+        if mem.is_mapped(addr) != model.is_mapped(page) {
+            return Err(format!(
+                "is_mapped({addr:#x}): {} vs model {}",
+                mem.is_mapped(addr),
+                model.is_mapped(page)
+            ));
+        }
+
+        let real = mem.permissions(addr).map(|p| p.bits());
+        let want = model.permissions(page).map(|p| p.bits());
+        match (&real, &want) {
+            (Ok(a), Ok(b)) if a == b => {}
+            (
+                Err(EmulatorError::UnmappedMemory { .. }),
+                Err(EmulatorError::UnmappedMemory { .. }),
+            ) => {}
+            _ => {
+                return Err(format!(
+                    "permissions({addr:#x}): {real:?} vs model {want:?}"
+                ));
+            }
+        }
+
+        let mut buf = vec![0u8; PS as usize];
+        let real = mem.read(addr, &mut buf).map(|()| Some(buf));
+        let want = model.read(addr, PS);
+        if !agree(&real, &want) {
+            return Err(format!(
+                "read({addr:#x}, {PS:#x}): {} vs model {}{}",
+                describe(&real),
+                describe(&want),
+                first_difference(&real, &want),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Drive one generated program against a real memory and the reference model,
+/// comparing after every step.
+fn compare<M: MemoryTrait<PS>>(
+    mem: &mut M,
+    model: &mut Model,
+    ops: &[Op],
+) -> Result<(), TestCaseError> {
+    for (i, &op) in ops.iter().enumerate() {
+        let real = apply(mem, op);
+        let want = apply_model(model, op);
+        prop_assert!(
+            agree(&real, &want),
+            "op {i} {op:?}: got {}, model says {}{}",
+            describe(&real),
+            describe(&want),
+            first_difference(&real, &want),
+        );
+        if let Err(why) = probe(mem, model) {
+            prop_assert!(false, "after op {i} {op:?}: {why}");
+        }
+    }
+    Ok(())
+}
+
+/// 1024 cases over sequences of at most six operations: about 1.1s for the
+/// whole file in a debug build, which is what a pre-push gate can afford.
+///
+/// Short sequences on purpose. A counterexample that shrinks to forty
+/// operations is a puzzle; the two below shrink to one operation over one page,
+/// which is a bug report. Both numbers are one-line changes when this needs to
+/// be run harder — it has been run at 40000 cases over sequences of up to
+/// fourteen operations, in release, with no divergence, so the gate's job is to
+/// catch a regression rather than to keep searching.
+///
+/// `failure_persistence: None` keeps a failing run from writing a
+/// `proptest-regressions/` file into the tree. The seed is printed on failure
+/// either way, and a gate that edits the working tree when it fails is worse
+/// than one that does not.
+fn config() -> ProptestConfig {
+    ProptestConfig {
+        cases: 1024,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    }
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// The whole point: a `CowMemory` over a real `OwnedMemory` base, driven
+    /// through random mapping and access sequences, agreeing with the model on
+    /// every result and on the whole address space after every step.
+    #[test]
+    fn cow_over_owned_agrees_with_the_reference_model(
+        layout in base_strategy(),
+        ops in prop::collection::vec(op_strategy(), 1..=6),
+    ) {
+        let mut mem = Cow::new(build_base(&layout));
+        let mut model = Model::new(std::array::from_fn(|i| layout[i].map(Perms::get)));
+        compare(&mut mem, &mut model, &ops)?;
+    }
+
+    /// The same model with an empty base describes a bare `OwnedMemory`, so the
+    /// two implementations are checked against one specification rather than
+    /// two. Where they genuinely differ — `CowMemory`'s page copies, its
+    /// base-overlap check, its base fallback on read — the difference is driven
+    /// by the base being non-empty, and an empty base makes it vanish.
+    #[test]
+    fn owned_alone_agrees_with_the_same_model(
+        ops in prop::collection::vec(op_strategy(), 1..=6),
+    ) {
+        let mut mem = OwnedMemory::<PS>::new();
+        let mut model = Model::new([const { None }; NPAGES]);
+        compare(&mut mem, &mut model, &ops)?;
+    }
+
+    /// Presence is not readability.
+    ///
+    /// `is_mapped` must answer for every page the base holds, whatever its
+    /// permissions, and a read probe cannot: it fails identically for "nothing
+    /// here" and "here, but not readable". This is the narrow statement of the
+    /// bug the other two properties catch in passing, kept separate so a
+    /// regression names itself.
+    #[test]
+    fn is_mapped_answers_presence_whatever_the_permissions(
+        layout in base_strategy(),
+    ) {
+        let mem = Cow::new(build_base(&layout));
+        for (page, slot) in layout.iter().enumerate() {
+            let addr = page_addr(page);
+            prop_assert_eq!(
+                mem.is_mapped(addr),
+                slot.is_some(),
+                "is_mapped({:#x}) with base {:?}",
+                addr,
+                slot
+            );
+            if slot.is_some() {
+                // Every page in the space is either present or absent; a page
+                // present but unreadable must not be reported as absent just
+                // because reading it fails.
+                let mut byte = [0u8; 1];
+                let readable = mem.read(addr, &mut byte).is_ok();
+                prop_assert!(
+                    mem.is_mapped(addr),
+                    "page {:#x} is mapped but is_mapped said no (readable: {})",
+                    addr,
+                    readable
+                );
+            }
+        }
+    }
+}
+
+/// A `CowMemory` cannot unmap what its base holds, and unmapping discards the
+/// copy-on-write modifications instead.
+///
+/// This is not a bug being pinned as correct — it is a sharp edge the property
+/// tests above kept walking into, written down so the next reader meets it here
+/// rather than in a shrunk counterexample. `unmap` edits the overlay, and
+/// `CowMemory` has no way to edit its base, so the page is still there
+/// afterwards, reading as the base's original bytes. `map` will not put it
+/// back, either: it refuses to shadow a base region.
+#[test]
+fn an_unmap_of_a_base_backed_page_reverts_it() {
+    let mut base = OwnedMemory::<PS>::new();
+    base.map(ORIGIN, PS as usize, Permission::READ | Permission::WRITE)
+        .unwrap();
+    base.write_code(ORIGIN, &[0xaa; 4]).unwrap();
+
+    let mut mem = Cow::new(base);
+    mem.write(ORIGIN, &[0x11; 4]).unwrap();
+
+    let mut buf = [0u8; 4];
+    mem.read(ORIGIN, &mut buf).unwrap();
+    assert_eq!(buf, [0x11; 4], "the copy-on-write modification is visible");
+
+    mem.unmap(ORIGIN, PS as usize).unwrap();
+
+    // Still mapped, and back to the base's bytes.
+    assert!(mem.is_mapped(ORIGIN), "the base still holds the page");
+    mem.read(ORIGIN, &mut buf).unwrap();
+    assert_eq!(
+        buf, [0xaa; 4],
+        "the modification was discarded, not unmapped"
+    );
+
+    // And it cannot be replaced, because the base region is still underneath.
+    let err = mem
+        .map(ORIGIN, PS as usize, Permission::ALL)
+        .expect_err("mapping over a live base region must be refused");
+    assert!(
+        matches!(&err, EmulatorError::InvalidArgument(m) if m.contains("overlap with base")),
+        "unexpected error: {err:?}"
+    );
+}

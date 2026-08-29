@@ -16,3 +16,12 @@ iced-x86 = "1.21.0"
 # stub that runs it on the host CPU. Same crate the emulator already decodes
 # with, so this adds a feature rather than a dependency.
 iced-x86 = { version = "1.21.0", features = ["code_asm"] }
+# `tests/memory_model_test.rs` runs the memory model against a reference model.
+# `default-features = false` drops `fork` and `timeout`, which exist to isolate
+# a test that may abort the process; nothing here can, and dropping them keeps
+# `rusty-fork` and `wait-timeout` out of the dev tree. `bit-set` is kept because
+# the shrinker uses it, and shrinking is the whole point.
+proptest = { version = "1.11", default-features = false, features = [
+    "std",
+    "bit-set",
+] }
