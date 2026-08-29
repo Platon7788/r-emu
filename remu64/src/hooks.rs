@@ -231,6 +231,33 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     ///   the retry's error.
     ///
     /// Granting both is the way to be right in either case.
+    ///
+    /// # Not every backing can complete the repair
+    ///
+    /// `engine.memory.protect(..)` is the recommended repair, but whether it
+    /// can actually run depends on what is behind `engine.memory`:
+    ///
+    /// - [`OwnedMemory`](crate::memory::OwnedMemory) owns its pages and can
+    ///   always re-protect them. The repair works.
+    /// - [`CowMemory`](crate::memory::CowMemory) edits only its overlay, so it
+    ///   must first copy the page out of its base — and copying is a *read*.
+    ///   When the fault is precisely that the **base** page is mapped but not
+    ///   readable, that copy cannot be made, and
+    ///   [`protect`](crate::memory::CowMemory) returns
+    ///   [`PermissionDenied`](crate::EmulatorError::PermissionDenied) having
+    ///   changed nothing. The same goes for `unmap`.
+    ///
+    /// So a hook written for the documented pattern can get an error back from
+    /// the repair itself. **Do not propagate it with `?`** — that aborts the
+    /// run outright and skips the one-retry flow described above. Either
+    /// handle it and return `Ok(false)`, which lets the original, accurate
+    /// `PermissionDenied` reach the caller, or return `Ok(true)` only when the
+    /// `protect` actually succeeded.
+    ///
+    /// A page the overlay already owns re-protects normally; only a page still
+    /// held solely by an unreadable base is out of reach. If a hook needs to
+    /// service those, it has to make the base readable by whatever means the
+    /// base itself offers — `CowMemory` has no way to ask on its behalf.
     fn on_prot_fault(
         &mut self,
         engine: &mut Engine<M, PS>,

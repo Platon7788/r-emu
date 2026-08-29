@@ -1201,3 +1201,266 @@ fn a_cow_page_copy_carries_a_base_region_that_ends_mid_page() {
         "past the end of the base region",
     );
 }
+
+// ---------------------------------------------------------------------------
+// An overlay region answers to its permissions like any other region
+// ---------------------------------------------------------------------------
+//
+// `CowMemory::read`'s overlay branch used to copy straight out of
+// `overlay_region.data` with no `READ` check — unlike the default
+// `MemoryTrait::read`, and unlike `CowMemory::write`'s own `WRITE` check right
+// beside it. Since `protect` edits only the overlay, taking `READ` away from a
+// faulted-in page left it fully readable: a silent permission bypass on the
+// exact boundary a caller had just gone out of its way to draw.
+
+/// The scenario in full: fault a page in, take `READ` away, and try to read it.
+#[test]
+fn a_read_of_an_overlay_page_that_lost_read_is_denied() {
+    let mut base: OwnedMemory = OwnedMemory::new();
+    base.map(DATA, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    let mut mem: Cow = CowMemory::new(base);
+
+    // Faults DATA into the overlay at the base's READ|WRITE.
+    mem.write(DATA, &[BASE_MARKER; 4]).unwrap();
+
+    // Sanity: while the overlay page still has READ, it reads back.
+    let mut got = [0u8; 4];
+    mem.read(DATA, &mut got).unwrap();
+    assert_eq!(got, [BASE_MARKER; 4]);
+
+    // Now take READ away. `protect` acts on the overlay, which is where the
+    // page now lives, so this really does change the page being read.
+    mem.protect(DATA, 0x1000, Permission::WRITE).unwrap();
+
+    expect_denied(
+        mem.read(DATA, &mut [0u8; 4]),
+        AccessKind::Read,
+        DATA,
+        4,
+        "an overlay page stripped of READ must not hand its bytes back",
+    );
+}
+
+/// The fault names the first byte it could not satisfy and the bytes still
+/// wanted from there — not the access base and its full length — so a hook can
+/// repair the page the error actually names.
+#[test]
+fn a_read_running_into_an_unreadable_overlay_page_reports_from_that_page() {
+    const SECOND: u64 = DATA + 0x1000;
+
+    let mut base: OwnedMemory = OwnedMemory::new();
+    base.map(DATA, 0x2000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    let mut mem: Cow = CowMemory::new(base);
+
+    // Fault both pages in, then strip READ from the second only.
+    mem.write(DATA, &[1u8]).unwrap();
+    mem.write(SECOND, &[1u8]).unwrap();
+    mem.protect(SECOND, 0x1000, Permission::WRITE).unwrap();
+
+    // Eight bytes starting four before the boundary: the first four are
+    // readable, the last four are not.
+    expect_denied(
+        mem.read(SECOND - 4, &mut [0u8; 8]),
+        AccessKind::Read,
+        SECOND,
+        4,
+        "the first unreadable byte and the bytes still wanted from it",
+    );
+}
+
+/// Restoring `READ` restores the real bytes — the check gates the read, it does
+/// not discard the page.
+#[test]
+fn restoring_read_on_an_overlay_page_makes_it_readable_again() {
+    let mut base: OwnedMemory = OwnedMemory::new();
+    base.map(DATA, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    let mut mem: Cow = CowMemory::new(base);
+
+    mem.write(DATA, &[BASE_MARKER; 4]).unwrap();
+    mem.protect(DATA, 0x1000, Permission::WRITE).unwrap();
+    expect_denied(
+        mem.read(DATA, &mut [0u8; 4]),
+        AccessKind::Read,
+        DATA,
+        4,
+        "denied while READ is absent",
+    );
+
+    mem.protect(DATA, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+
+    let mut got = [0u8; 4];
+    mem.read(DATA, &mut got).unwrap();
+    assert_eq!(
+        got, [BASE_MARKER; 4],
+        "the CoW-modified bytes must survive the round trip through protect"
+    );
+}
+
+/// The no-regression side of the same check: an overlay page that never lost
+/// `READ` is untouched by it, including one whose permissions are narrower than
+/// the base's in some *other* bit.
+#[test]
+fn an_overlay_page_that_kept_read_is_unaffected() {
+    let mut base: OwnedMemory = OwnedMemory::new();
+    base.map(DATA, 0x1000, Permission::ALL).unwrap();
+    let mut mem: Cow = CowMemory::new(base);
+
+    mem.write(DATA, &[BASE_MARKER; 4]).unwrap();
+
+    // Drop WRITE and EXEC but keep READ.
+    mem.protect(DATA, 0x1000, Permission::READ).unwrap();
+
+    let mut got = [0u8; 4];
+    mem.read(DATA, &mut got).unwrap();
+    assert_eq!(got, [BASE_MARKER; 4], "READ is present; the read stands");
+
+    // And the write check still bites, as it always did.
+    expect_denied(
+        mem.write(DATA, &[0u8; 4]),
+        AccessKind::Write,
+        DATA,
+        4,
+        "dropping WRITE must still deny a write",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A single page holding a readable prefix and an unreadable tail
+// ---------------------------------------------------------------------------
+
+/// Where [`SplitPermBase`]'s readable first region ends — halfway into the page
+/// at [`DATA`], so both of its regions live inside one page.
+const SPLIT_MID: u64 = DATA + 0x800;
+
+/// A base with two regions of *different permissions inside a single page*:
+/// `[DATA, SPLIT_MID)` readable, `[SPLIT_MID, DATA + 0x1000)` mapped `WRITE`
+/// only. Neither [`OwnedMemory`] nor [`RaggedBase`] can produce this —
+/// `OwnedMemory::map` is page-granular, and `RaggedBase` has one region that
+/// simply ends — yet it is the shape that separates the two ways of measuring
+/// how much of a page a base has.
+///
+/// `copy_page` measures the extent by presence ([`MemoryTrait::is_mapped`]), so
+/// it sees the whole page, insists on all of it, and surfaces the base's honest
+/// `PermissionDenied`. The probe it replaced measured *readability*, so it
+/// stopped at [`SPLIT_MID`], copied the prefix, and reported success — silently
+/// dropping a mapped half-page and giving the overlay the prefix's permissions.
+/// [`RaggedBase`] cannot catch that: with nothing at all past its end, the two
+/// measurements agree.
+struct SplitPermBase {
+    readable: MemoryRegion,
+    unreadable: MemoryRegion,
+}
+
+impl SplitPermBase {
+    fn new() -> Self {
+        let mut readable = MemoryRegion::new(
+            DATA,
+            (SPLIT_MID - DATA) as usize,
+            Permission::READ | Permission::WRITE,
+        );
+        let len = readable.data.len();
+        readable.data[len - 4..].copy_from_slice(&[BASE_MARKER; 4]);
+
+        let unreadable = MemoryRegion::new(
+            SPLIT_MID,
+            (DATA + 0x1000 - SPLIT_MID) as usize,
+            Permission::WRITE,
+        );
+
+        Self {
+            readable,
+            unreadable,
+        }
+    }
+
+    fn region_at(&self, addr: u64) -> Option<&MemoryRegion> {
+        [&self.readable, &self.unreadable]
+            .into_iter()
+            .find(|r| r.contains(addr))
+    }
+}
+
+impl MemoryTrait for SplitPermBase {
+    fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+        self.region_at(addr).map(|r| r.as_ref())
+    }
+
+    fn find_region_mut(&mut self, addr: u64) -> Option<MemoryRegionMut<'_>> {
+        if self.readable.contains(addr) {
+            Some(self.readable.as_mut())
+        } else if self.unreadable.contains(addr) {
+            Some(self.unreadable.as_mut())
+        } else {
+            None
+        }
+    }
+
+    fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
+        self.region_at(addr)
+            .map(|r| r.permissions)
+            .ok_or(EmulatorError::UnmappedMemory {
+                address: addr,
+                size: 1,
+                kind: AccessKind::Read,
+            })
+    }
+
+    fn map(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument("read-only base".into()))
+    }
+
+    fn unmap(&mut self, _addr: u64, _size: usize) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument("read-only base".into()))
+    }
+
+    fn protect(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+        Err(EmulatorError::InvalidArgument("read-only base".into()))
+    }
+}
+
+/// A page whose tail the base holds but will not read cannot be copied, and the
+/// attempt must say so rather than quietly copying the readable prefix.
+///
+/// Against the readability probe this replaced, the write below *succeeds*: the
+/// probe stops at [`SPLIT_MID`], the prefix is copied, and half a mapped page
+/// vanishes from the overlay's view of the world.
+#[test]
+fn a_cow_page_copy_refuses_a_page_whose_tail_is_mapped_but_unreadable() {
+    let mut mem: CowMemory<SplitPermBase> = CowMemory::new(SplitPermBase::new());
+
+    // The write targets the *readable* half, so nothing about the access
+    // itself is at fault — it is the page copy underneath that cannot be made.
+    // The fault is restated against the caller's access: the page copy's own
+    // address lies outside it, so the error names the access base and the
+    // bytes still wanted from there.
+    expect_denied(
+        mem.write(DATA, &[1u8; 4]),
+        AccessKind::Write,
+        DATA,
+        4,
+        "a page with an unreadable tail must not be copied in on the sly",
+    );
+
+    // Nothing was copied, so no partial overlay now shadows the base: the
+    // readable half still reads through to the real bytes.
+    let mut got = [0u8; 4];
+    mem.read(SPLIT_MID - 4, &mut got).unwrap();
+    assert_eq!(
+        got, [BASE_MARKER; 4],
+        "the failed copy must leave the base reachable, not a truncated overlay"
+    );
+
+    // And the unreadable half is still reported as a protection fault, not as
+    // absent — it is mapped, the base just will not read it.
+    expect_denied(
+        mem.read(SPLIT_MID, &mut [0u8; 4]),
+        AccessKind::Read,
+        SPLIT_MID,
+        4,
+        "the mapped-but-unreadable tail",
+    );
+}

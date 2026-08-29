@@ -753,6 +753,14 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     /// `unmap`/`protect` fail with it. That is a real limitation — `protect`
     /// cannot currently make an unreadable base page readable — but it is the
     /// truthful failure: the alternative is fabricating the page's contents.
+    ///
+    /// Because this function is private and never reaches `cargo doc`, that
+    /// limitation is stated for consumers on the surfaces they actually read:
+    /// `CowMemory`'s [`protect`](CowMemory::protect) and
+    /// [`unmap`](CowMemory::unmap), and
+    /// [`HookManager::on_prot_fault`](crate::hooks::HookManager::on_prot_fault),
+    /// which is what recommends the repair that hits it. Keep the three in
+    /// step.
     fn ensure_overlay_covers_base(&mut self, addr: u64, end: u64) -> Result<()> {
         let mut page_addr = addr & !(PS - 1);
         while page_addr < end {
@@ -847,6 +855,22 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
         while offset < buf.len() {
             // First check overlay
             if let Some(overlay_region) = self.find_region(current_addr) {
+                // An overlay region is a real region and carries real
+                // permissions, so it answers to them exactly as the base
+                // would. Without this the overlay is a hole in the protection
+                // model: a page faulted in readable and then re-protected
+                // without `READ` — `protect` only ever edits the overlay —
+                // would still hand its bytes back, while the same page read
+                // straight from the base, or written through
+                // [`CowMemory::write`]'s own `WRITE` check, correctly faults.
+                if !overlay_region.permissions.contains(Permission::READ) {
+                    return Err(EmulatorError::PermissionDenied {
+                        address: current_addr,
+                        size: buf.len() - offset,
+                        kind: AccessKind::Read,
+                    });
+                }
+
                 let region_offset = overlay_region.offset(current_addr);
                 let available = overlay_region.size() - region_offset;
                 let to_copy = std::cmp::min(available, buf.len() - offset);
@@ -862,6 +886,13 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
                 // Only read up to the start of the next overlay region (if any falls within
                 // the remaining span), since that region may hold CoW-modified data that
                 // must not be shadowed by a single unconditional base read of the whole tail.
+                //
+                // Going through `base.read` rather than a region's bytes is
+                // also what keeps this branch honest about permissions: the
+                // base enforces its own `READ`, and its `PermissionDenied`
+                // reaches the caller restated below. Only the overlay branch
+                // above has to check for itself, because it copies out of a
+                // region directly.
                 let read_end = addr + buf.len() as u64;
                 let chunk_end = self
                     .overlay
@@ -1023,6 +1054,25 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
         Ok(())
     }
 
+    /// Unmap `[addr, addr + size)`.
+    ///
+    /// `CowMemory` only ever edits its overlay, so any page in the range that
+    /// is still base-only is first copied in. That copy is a read of the base.
+    ///
+    /// # Limitation: a base page that is mapped but not readable
+    ///
+    /// If the base holds a page here that it will not let be read, there is no
+    /// honest way to bring it into the overlay — fabricating its contents is
+    /// the only alternative — so this returns that page's
+    /// [`EmulatorError::PermissionDenied`] and unmaps nothing. **Such a page
+    /// cannot currently be unmapped through a `CowMemory`.** A caller that
+    /// needs to is stuck until the *base* is made readable, which `CowMemory`
+    /// has no way to ask for.
+    ///
+    /// This bites hardest inside an `on_prot_fault` hook: see
+    /// [`HookManager::on_prot_fault`](crate::hooks::HookManager::on_prot_fault).
+    /// It does not arise over an [`OwnedMemory`] base, whose pages are always
+    /// copyable, only over a base that reports a mapped-but-unreadable page.
     fn unmap(&mut self, addr: u64, size: usize) -> Result<()> {
         assert_valid_region(addr, size, PS, "unmap");
         let end = addr + size as u64;
@@ -1030,6 +1080,27 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
         unmap_range(&mut self.overlay, addr, end)
     }
 
+    /// Set the permissions of `[addr, addr + size)`.
+    ///
+    /// `CowMemory` only ever edits its overlay, so any page in the range that
+    /// is still base-only is first copied in. That copy is a read of the base.
+    ///
+    /// # Limitation: a base page that is mapped but not readable
+    ///
+    /// If the base holds a page here that it will not let be read, the copy
+    /// cannot be made — fabricating its contents is the only alternative — so
+    /// this returns that page's [`EmulatorError::PermissionDenied`] and
+    /// changes no permissions. **`protect` therefore cannot make an unreadable
+    /// base page readable**, which is the one repair a caller most wants it
+    /// for. The failure is truthful rather than silent, but it is a failure:
+    /// the page stays exactly as it was.
+    ///
+    /// This is the case an `on_prot_fault` hook must plan for — see
+    /// [`HookManager::on_prot_fault`](crate::hooks::HookManager::on_prot_fault)
+    /// for what a hook can do instead. It does not arise over an
+    /// [`OwnedMemory`] base, whose pages are always copyable, only over a base
+    /// that reports a mapped-but-unreadable page, such as a read-only
+    /// minidump backing.
     fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
         assert_valid_region(addr, size, PS, "protect");
         let end = addr + size as u64;
