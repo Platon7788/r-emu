@@ -440,3 +440,87 @@ REMU64_REQUIRE_AVX=1 cargo test --workspace
 ```
 
 All three clean, with the differential-oracle test binaries actually running (not skipped).
+
+---
+
+## Task 7 — The packed-double moves
+
+*Discovered during Task 4, confirmed by its reviewer against the dispatch table.*
+
+**Files:** `remu64/src/engine.rs`, new `remu64/tests/movapd_test.rs`, and the differential
+oracle roster under `remu64/tests/differential/`.
+
+**Problem.** `remu64` implements no `MOVAPD`, `MOVUPD`, `VMOVAPD` or `VMOVUPD` — grep returns
+zero occurrences in `src/` in any casing. `MOVAPS`/`MOVUPS`/`MOVDQA`/`MOVDQU` and the VEX forms
+of those are all present, so it is specifically the packed-*double* moves that are missing;
+anything else falls to the catch-all and becomes `UnsupportedInstruction`. Task 4 hit this
+writing a `(double, double)` test callee and had to work around it.
+
+How much it matters: compilers prefer `movaps` even for `double` data (the `0x66` prefix costs
+a byte and the semantics of a bit move are identical), so the SSE forms show up mainly via
+`_mm_load_pd`/`_mm_store_pd` intrinsics and some MSVC vectorized loops. **The VEX forms are
+the real gap** — LLVM routinely emits `vmovapd`/`vmovupd` for `<2 x double>` / `<4 x double>`
+spills and reloads, so an AVX-vectorized floating-point routine in a dumped binary hits it.
+
+**Requirements.**
+
+1. Dispatch `Movapd` → `execute_movaps`, `Movupd` → `execute_movups`, `Vmovapd` →
+   `execute_vmovaps`, `Vmovupd` → `execute_vmovups`. These are bit-for-bit the same operation:
+   the only architectural difference is the SSE domain-crossing forwarding penalty, which this
+   engine does not model. **Say that in a comment** at the dispatch site — a reader must not
+   have to guess whether the aliasing is a shortcut or a fact.
+2. Before writing any of it, verify the claim yourself: grep `src/` for each of the four
+   mnemonics and confirm the four handlers being reused exist and are width-correct. If any
+   part of the premise is wrong, report that instead of implementing around it.
+3. Check whether the alignment-checking story differs. `MOVAPD` requires a 16-byte-aligned
+   memory operand and `#GP`s otherwise on real hardware; find out what `execute_movaps` does
+   about alignment today and match it rather than inventing a second policy. If it ignores
+   alignment, say so in the comment and do the same — consistency beats a lone strict opcode.
+
+**Gate.** `remu64/tests/movapd_test.rs` plus differential-oracle coverage:
+- Register-to-register, load, and store forms of all four mnemonics move the right bits.
+- `VMOVAPD`/`VMOVUPD` at VEX.128 zero the upper 128 bits of the destination YMM; at VEX.256
+  they move all 256.
+- Add the four mnemonics to the differential oracle roster so the host CPU validates them,
+  per the project convention that an instruction is done when the oracle covers it.
+
+---
+
+## Task 8 — Tell "unmapped" apart from "mapped but unreadable"
+
+*Surfaced by Task 2's re-review. Pre-existing, but Task 2 shipped hook-driven repair as its
+headline feature, which turns this from a latent wart into a documented way to corrupt memory.*
+
+**Files:** `remu64/src/memory.rs`, `remu64/src/hooks.rs` (docs only, if needed),
+`rdex/src/minidump_memory.rs` (trait impl), `remu64-tui` if it implements `MemoryTrait`,
+new tests in `remu64/tests/mem_fault_test.rs`.
+
+**Problem.** `CowMemory::copy_page` decides whether the base has a page by probing
+`self.base.read(addr, &mut [0u8; 1]).is_ok()`, which cannot distinguish "no region here" from
+"a region that is not readable". Two consequences chain into one bug:
+
+1. A `CowMemory` write to a mapped-but-`READ`-less base page raises `UnmappedMemory`, so it
+   routes to `on_mem_fault` instead of `on_prot_fault`.
+2. `CowMemory::map`'s own base-overlap check uses the identical probe. So the consumer's
+   natural repair — `engine.memory.map(faulting_page, PS, perms)` — **succeeds**, silently
+   shadowing the real base region with a fresh zeroed overlay at different permissions.
+
+That is data and permission corruption reached by following the documentation.
+
+**Requirements.**
+
+1. Add a `MemoryTrait` method that answers "is this address mapped?" independently of whether
+   it is readable — with a default implementation in terms of `permissions()` so existing
+   implementors outside this workspace keep compiling (Global Constraint 10).
+2. Use it in `copy_page` and in `CowMemory::map`'s overlap check, so a mapped-but-unreadable
+   base page is recognised as present: `copy_page` raises `PermissionDenied` (routing to
+   `on_prot_fault`, the hook that can actually repair it) and `map` refuses to shadow it.
+3. Re-check every other `read(..).is_ok()`-as-a-mapping-test in `memory.rs` — grep for the
+   pattern; if the probe loop in `copy_page` has siblings, they have the same bug.
+
+**Gate.** In `remu64/tests/mem_fault_test.rs`:
+- A `CowMemory` whose base holds a mapped, non-`READ` page: a guest write to it reaches
+  `on_prot_fault` (not `on_mem_fault`) with `AccessKind::Write`.
+- `map()` over that page is refused rather than silently shadowing it.
+- The existing behaviour for a genuinely unmapped page is unchanged — still `on_mem_fault`,
+  still repairable by mapping.
