@@ -2,7 +2,7 @@ use super::{mask_to_width, width_mask};
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
-use crate::{Flags, HookManager, Register};
+use crate::{FaultOutcome, Flags, HookManager, PortInOutcome, Register};
 use iced_x86::{Code, Instruction, OpKind};
 
 /// Byte width of the offset half of a far pointer, or `None` if `inst` is not
@@ -217,7 +217,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// so IN and OUT's register/immediate forms consult
     /// [`HookManager::on_port_in`]/[`HookManager::on_port_out`] before
     /// reporting the fault: a hook that declines (the `NoHooks` default)
-    /// gets exactly the fault this always reported.
+    /// gets exactly the fault this always reported, and one that answers
+    /// [`PortInOutcome::Stop`]/[`FaultOutcome::Stop`] declines it *and* ends
+    /// the run cleanly, the fault discarded.
     ///
     /// `INS*`/`OUTS*` (the string forms) are deliberately **not** offered to
     /// a hook and keep unconditionally faulting: on top of the port, they
@@ -247,26 +249,31 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let (port_idx, accum_idx) = if is_in { (1, 0) } else { (0, 1) };
         let port = self.read_operand(inst, port_idx)? as u16;
 
+        let iopl_fault = || {
+            EmulatorError::FaultsInUserMode(format!(
+                "{:?} (#GP: I/O privilege level)",
+                inst.mnemonic()
+            ))
+        };
+
         if is_in {
             match self.hooks.on_port_in(self.engine, port, size)? {
-                Some(value) => {
+                PortInOutcome::Value(value) => {
                     self.write_operand(inst, accum_idx, value)?;
                     Ok(())
                 }
-                None => Err(EmulatorError::FaultsInUserMode(format!(
-                    "{:?} (#GP: I/O privilege level)",
-                    inst.mnemonic()
-                ))),
+                PortInOutcome::Declined => Err(iopl_fault()),
+                // Declined, and the run is to end cleanly rather than report
+                // the fault: the `IN` does not complete and the accumulator is
+                // left alone.
+                PortInOutcome::Stop => Err(self.hook_requested_stop()),
             }
         } else {
             let value = self.read_operand(inst, accum_idx)?;
-            if self.hooks.on_port_out(self.engine, port, size, value)? {
-                Ok(())
-            } else {
-                Err(EmulatorError::FaultsInUserMode(format!(
-                    "{:?} (#GP: I/O privilege level)",
-                    inst.mnemonic()
-                )))
+            match self.hooks.on_port_out(self.engine, port, size, value)? {
+                FaultOutcome::Handled => Ok(()),
+                FaultOutcome::Declined => Err(iopl_fault()),
+                FaultOutcome::Stop => Err(self.hook_requested_stop()),
             }
         }
     }

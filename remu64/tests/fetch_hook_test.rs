@@ -7,7 +7,7 @@
 //! stack pointer, say) cannot filter those out by address, because protected
 //! code legitimately reads its own text section as data.
 
-use remu64::hooks::{HookAction, HookManager};
+use remu64::hooks::{FaultOutcome, HookAction, HookManager};
 use remu64::{
     AccessKind, Engine, EngineMode, OwnedMemory, Permission, Register, memory::MemoryTrait as _,
 };
@@ -62,9 +62,9 @@ impl HookManager<OwnedMemory> for Spy {
         _k: AccessKind,
         a: u64,
         _s: usize,
-    ) -> remu64::Result<bool> {
+    ) -> remu64::Result<FaultOutcome> {
         self.faults.push(a);
-        Ok(false)
+        Ok(FaultOutcome::Declined)
     }
 }
 
@@ -205,14 +205,14 @@ fn a_handled_fetch_fault_lets_execution_continue() {
             _k: AccessKind,
             a: u64,
             _s: usize,
-        ) -> remu64::Result<bool> {
+        ) -> remu64::Result<FaultOutcome> {
             let page = a & !0xFFF;
             e.memory.map(page, 0x1000, Permission::ALL).unwrap();
             // mov rax, 7
             e.memory
                 .write(page, &[0x48, 0xC7, 0xC0, 0x07, 0x00, 0x00, 0x00])
                 .unwrap();
-            Ok(true)
+            Ok(FaultOutcome::Handled)
         }
     }
 

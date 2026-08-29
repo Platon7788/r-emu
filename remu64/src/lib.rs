@@ -7,7 +7,7 @@ pub mod memory;
 pub use cpu::{CpuState, Flags, Register};
 pub use engine::{Engine, EngineMode};
 pub use error::{AccessKind, EmulatorError, Result};
-pub use hooks::{HookAction, HookManager, HookType};
+pub use hooks::{FaultOutcome, HookAction, HookManager, HookType, PortInOutcome};
 pub use memory::{CowMemory, MemoryRegion, OwnedMemory, Permission};
 
 pub const VERSION_MAJOR: u32 = 0;

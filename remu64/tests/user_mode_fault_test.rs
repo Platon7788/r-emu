@@ -138,7 +138,7 @@ fn an_unimplemented_instruction_is_still_reported_as_unsupported() {
 /// — the exact failure this variant was introduced to make visible.
 #[test]
 fn a_user_mode_fault_is_never_offered_to_the_on_invalid_hook() {
-    use remu64::hooks::HookManager;
+    use remu64::hooks::{FaultOutcome, HookManager};
 
     #[derive(Default)]
     struct GreedyInvalid {
@@ -151,11 +151,11 @@ fn a_user_mode_fault_is_never_offered_to_the_on_invalid_hook() {
             _e: &mut Engine<remu64::OwnedMemory>,
             _address: u64,
             _size: usize,
-        ) -> remu64::Result<bool> {
+        ) -> remu64::Result<FaultOutcome> {
             self.calls += 1;
             // Claims everything it is shown — so if the hook is reached at all,
             // the run continues and the assertions below fail loudly.
-            Ok(true)
+            Ok(FaultOutcome::Handled)
         }
     }
 

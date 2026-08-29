@@ -12,14 +12,21 @@
 //! because mapping a page and re-protecting one are different repairs and a
 //! consumer usually wants exactly one of them.
 //!
-//! Both repairs are retried **exactly once**. A hook that claims `Ok(true)`
-//! without fixing anything must end the run with the retry's error — never spin
-//! — and the two "lies about handling it" tests below are what hold that line:
-//! a regression there hangs the suite instead of failing an assertion.
+//! Both repairs are retried **exactly once**. A hook that claims
+//! [`FaultOutcome::Handled`] without fixing anything must end the run with the
+//! retry's error — never spin — and the two "lies about handling it" tests
+//! below are what hold that line: a regression there hangs the suite instead of
+//! failing an assertion.
+//!
+//! The third answer is [`FaultOutcome::Stop`]: decline, *and* end the run
+//! cleanly with the fault's own error discarded. That is the outcome a
+//! consumer takes when it has already recorded why it cannot repair the fault
+//! and would rather hand its caller that record than an `Err`.
 
 use remu64::hooks::HookManager;
 use remu64::{
-    AccessKind, CowMemory, EmulatorError, Engine, EngineMode, OwnedMemory, Permission, Register,
+    AccessKind, CowMemory, EmulatorError, Engine, EngineMode, FaultOutcome, OwnedMemory,
+    Permission, Register,
     memory::{MemoryRegion, MemoryRegionMut, MemoryRegionRef, MemoryTrait},
 };
 
@@ -156,9 +163,9 @@ impl HookManager<OwnedMemory> for FaultSpy {
         kind: AccessKind,
         address: u64,
         size: usize,
-    ) -> remu64::Result<bool> {
+    ) -> remu64::Result<FaultOutcome> {
         self.mem_faults.push((kind, address, size));
-        Ok(false)
+        Ok(FaultOutcome::Declined)
     }
 
     fn on_prot_fault(
@@ -167,9 +174,9 @@ impl HookManager<OwnedMemory> for FaultSpy {
         kind: AccessKind,
         address: u64,
         size: usize,
-    ) -> remu64::Result<bool> {
+    ) -> remu64::Result<FaultOutcome> {
         self.prot_faults.push((kind, address, size));
-        Ok(false)
+        Ok(FaultOutcome::Declined)
     }
 }
 
@@ -235,7 +242,7 @@ impl HookManager<OwnedMemory> for Mapper {
         kind: AccessKind,
         address: u64,
         _size: usize,
-    ) -> remu64::Result<bool> {
+    ) -> remu64::Result<FaultOutcome> {
         self.calls += 1;
         let page = address & !0xFFF;
         let perms = match kind {
@@ -249,7 +256,7 @@ impl HookManager<OwnedMemory> for Mapper {
             AccessKind::Read => e.memory.write(address, &0x1234_5678u32.to_le_bytes())?,
             AccessKind::Write => {}
         }
-        Ok(true)
+        Ok(FaultOutcome::Handled)
     }
 }
 
@@ -353,11 +360,11 @@ impl HookManager<OwnedMemory> for Reprotector {
         _kind: AccessKind,
         address: u64,
         _size: usize,
-    ) -> remu64::Result<bool> {
+    ) -> remu64::Result<FaultOutcome> {
         self.calls += 1;
         e.memory
             .protect(address & !0xFFF, 0x1000, Permission::ALL)?;
-        Ok(true)
+        Ok(FaultOutcome::Handled)
     }
 }
 
@@ -410,9 +417,9 @@ impl HookManager<OwnedMemory> for Liar {
         _kind: AccessKind,
         _address: u64,
         _size: usize,
-    ) -> remu64::Result<bool> {
+    ) -> remu64::Result<FaultOutcome> {
         self.mem_calls += 1;
-        Ok(true)
+        Ok(FaultOutcome::Handled)
     }
 
     fn on_prot_fault(
@@ -421,9 +428,9 @@ impl HookManager<OwnedMemory> for Liar {
         _kind: AccessKind,
         _address: u64,
         _size: usize,
-    ) -> remu64::Result<bool> {
+    ) -> remu64::Result<FaultOutcome> {
         self.prot_calls += 1;
-        Ok(true)
+        Ok(FaultOutcome::Handled)
     }
 }
 
@@ -660,12 +667,12 @@ impl HookManager<OwnedMemory> for RepairThenStop {
         _kind: AccessKind,
         address: u64,
         _size: usize,
-    ) -> remu64::Result<bool> {
+    ) -> remu64::Result<FaultOutcome> {
         self.calls += 1;
         e.memory
             .protect(address & !0xFFF, 0x1000, Permission::ALL)?;
         e.emu_stop();
-        Ok(true)
+        Ok(FaultOutcome::Handled)
     }
 }
 
@@ -691,67 +698,244 @@ fn a_stop_from_the_decode_loops_protection_hook_keeps_the_instruction_from_runni
     assert_eq!(engine.reg_read(Register::RIP), STRADDLE);
 }
 
-/// Records the fault, repairs nothing, asks to stop, and **declines**.
+/// Records the fault, repairs nothing, and answers with a fixed outcome.
 ///
-/// This is the shape a real consumer reaches for — rdex's `ZeroPageFiller`
-/// refusing a page that overlaps captured dump bytes is exactly it: "I cannot
-/// fix this; halt cleanly so my caller can read what I recorded."
+/// With [`FaultOutcome::Stop`] this is the shape a real consumer reaches for —
+/// rdex's `ZeroPageFiller` refusing a page that overlaps captured dump bytes is
+/// exactly it: "I cannot fix this; halt cleanly so my caller can read what I
+/// recorded."
+struct RefuseWith {
+    outcome: FaultOutcome,
+    mem_calls: usize,
+    prot_calls: usize,
+}
+
+impl RefuseWith {
+    fn new(outcome: FaultOutcome) -> Self {
+        Self {
+            outcome,
+            mem_calls: 0,
+            prot_calls: 0,
+        }
+    }
+}
+
+impl HookManager<OwnedMemory> for RefuseWith {
+    fn on_mem_fault(
+        &mut self,
+        _e: &mut Engine<OwnedMemory>,
+        _kind: AccessKind,
+        _address: u64,
+        _size: usize,
+    ) -> remu64::Result<FaultOutcome> {
+        self.mem_calls += 1;
+        Ok(self.outcome)
+    }
+
+    fn on_prot_fault(
+        &mut self,
+        _e: &mut Engine<OwnedMemory>,
+        _kind: AccessKind,
+        _address: u64,
+        _size: usize,
+    ) -> remu64::Result<FaultOutcome> {
+        self.prot_calls += 1;
+        Ok(self.outcome)
+    }
+}
+
+/// A *declining* fault hook can now end the run cleanly, by saying so.
+///
+/// This is what the whole three-way outcome exists for. Every other stop test
+/// in this suite repairs-and-claims-handled, and before `FaultOutcome` the five
+/// hooks that answer a fault had no way to express "I cannot repair this — halt
+/// cleanly so my caller can read what I recorded": an `emu_stop()` alongside a
+/// decline was overridden by the fault's own error, because a bare `false`
+/// could not tell the engine whether losing that error was intended.
+///
+/// `Stop` says it is. The error is discarded, the run ends `Ok(())`, and
+/// nothing else about the decline changes — which is the property the sibling
+/// test below pins.
+#[test]
+fn a_fault_hook_answering_stop_ends_the_run_cleanly_and_discards_the_error() {
+    let mut engine = engine();
+    engine.memory.write_code(CODE, &MOV_EAX_MEM_RDI).unwrap();
+    engine.reg_write(Register::RDI, UNMAPPED);
+
+    let mut hooks = RefuseWith::new(FaultOutcome::Stop);
+    engine
+        .emu_start_with_hooks(CODE, 0, 0, 2, &mut hooks)
+        .expect("a stop from a declining fault hook is not an error");
+
+    assert_eq!(hooks.mem_calls, 1, "stopping must not be retried");
+    // The flag is what tells "the hooks stopped it" from "it reached `until`",
+    // so `Stop` has to set it exactly as `emu_stop()` would.
+    assert!(engine.stop_requested());
+    // The faulting instruction did not complete: the read never produced a
+    // value, so EAX is untouched. RIP is past it because `step` advances RIP
+    // before executing — a fault ends an instruction wherever it got to.
+    assert_eq!(engine.reg_read(Register::RAX), 0);
+    assert_eq!(
+        engine.reg_read(Register::RIP),
+        CODE + MOV_EAX_MEM_RDI.len() as u64
+    );
+}
+
+/// `Declined` still propagates the original error, untouched.
+///
+/// The counterweight to the test above: adding a third outcome must not have
+/// turned decline into anything softer. Same hook, same fault, one different
+/// answer — and the error, its kind, its address and its size all still arrive.
+#[test]
+fn a_fault_hook_answering_declined_still_propagates_the_original_error() {
+    let mut engine = engine();
+    engine.memory.write_code(CODE, &MOV_EAX_MEM_RDI).unwrap();
+    engine.reg_write(Register::RDI, UNMAPPED);
+
+    let mut hooks = RefuseWith::new(FaultOutcome::Declined);
+    let result = engine.emu_start_with_hooks(CODE, 0, 0, 2, &mut hooks);
+
+    assert_eq!(hooks.mem_calls, 1, "declining must not be retried");
+    expect_unmapped(result, AccessKind::Read, UNMAPPED, 4, "a declined fault");
+    assert!(
+        !engine.stop_requested(),
+        "declining alone must not look like a requested halt"
+    );
+}
+
+/// `emu_stop()` *and* decline is still the old, error-wins behaviour — and now
+/// that is a choice rather than the only option.
+///
+/// Worth pinning separately: the flag cannot make the engine drop an error, so
+/// a hook that wants the run to end `Ok(())` has to return `Stop`. A consumer
+/// that reaches for `emu_stop()` here gets exactly what it always got.
 #[derive(Default)]
-struct DeclineThenStop {
+struct StopFlagThenDecline {
     calls: usize,
 }
 
-impl HookManager<OwnedMemory> for DeclineThenStop {
+impl HookManager<OwnedMemory> for StopFlagThenDecline {
     fn on_mem_fault(
         &mut self,
         e: &mut Engine<OwnedMemory>,
         _kind: AccessKind,
         _address: u64,
         _size: usize,
-    ) -> remu64::Result<bool> {
+    ) -> remu64::Result<FaultOutcome> {
         self.calls += 1;
         e.emu_stop();
-        Ok(false)
+        Ok(FaultOutcome::Declined)
     }
 }
 
-/// The stop a *declining* fault hook requests is silently overridden.
-///
-/// Every other stop test in this suite repairs-and-claims-handled, so this gap
-/// is invisible from inside them: the five handled-ness hooks
-/// (`on_mem_fault`, `on_prot_fault`, `on_invalid`, `on_port_in`,
-/// `on_port_out`) raise the declined error from the same call, and it
-/// propagates out through `step` before anything looks at the stop flag.
-///
-/// Pinning the current behaviour, not blessing it as pleasant: turning this
-/// into `Ok(())` would swallow a real, accurate error. `HookManager`'s
-/// "Steering emulation from a hook" section documents the consequence — a
-/// clean halt is not expressible from these five — and this test is what stops
-/// that paragraph from quietly becoming wrong.
 #[test]
-fn a_stop_from_a_declining_fault_hook_is_overridden_by_the_faults_own_error() {
+fn emu_stop_alongside_a_decline_still_loses_to_the_faults_own_error() {
     let mut engine = engine();
     engine.memory.write_code(CODE, &MOV_EAX_MEM_RDI).unwrap();
     engine.reg_write(Register::RDI, UNMAPPED);
 
-    let mut hooks = DeclineThenStop::default();
+    let mut hooks = StopFlagThenDecline::default();
     let result = engine.emu_start_with_hooks(CODE, 0, 0, 2, &mut hooks);
 
-    assert_eq!(hooks.calls, 1, "declining must not be retried");
+    assert_eq!(hooks.calls, 1);
     expect_unmapped(
         result,
         AccessKind::Read,
         UNMAPPED,
         4,
-        "a declined fault whose hook also asked to stop",
+        "a declined fault whose hook also set the stop flag",
     );
-    // The request was recorded — it simply never got looked at, because the
-    // error left `step` first. A caller that wants to tell "the hook asked to
-    // halt" from "the run just failed" has to ask here.
     assert!(
         engine.stop_requested(),
-        "the flag is set; it is the error that wins, not the flag being lost"
+        "the flag is set, it just did not win"
     );
+}
+
+/// `Stop` from `on_prot_fault`, on a data access — the other fault hook, and
+/// the write path rather than the read path.
+#[test]
+fn a_protection_hook_answering_stop_ends_the_run_cleanly() {
+    let mut engine = engine();
+    arm(&mut engine, &MOV_MEM_RDI_EAX, READ_ONLY);
+    engine.reg_write(Register::RAX, 0xDEAD_BEEF);
+
+    let mut hooks = RefuseWith::new(FaultOutcome::Stop);
+    engine
+        .emu_start_with_hooks(CODE, 0, 0, 2, &mut hooks)
+        .expect("a stop from a declining protection hook is not an error");
+
+    assert_eq!(hooks.prot_calls, 1);
+    assert!(engine.stop_requested());
+    // The write never landed: the page is still what it was.
+    let mut got = [0xFFu8; 4];
+    engine.memory.read(READ_ONLY, &mut got).unwrap();
+    assert_eq!(u32::from_le_bytes(got), 0);
+}
+
+/// `Stop` from a *fetch* fault, which runs before the instruction is decoded.
+///
+/// The pre-execution case: nothing ran, so RIP must still point at the
+/// instruction that did not run — the same place every other pre-decode stop
+/// leaves it.
+#[test]
+fn a_fetch_fault_answering_stop_leaves_rip_on_the_instruction_that_did_not_run() {
+    let mut engine = engine();
+
+    let mut hooks = RefuseWith::new(FaultOutcome::Stop);
+    engine
+        .emu_start_with_hooks(UNMAPPED, 0, 0, 2, &mut hooks)
+        .expect("a stop from a declining fetch fault is not an error");
+
+    assert_eq!(hooks.mem_calls, 1);
+    assert!(engine.stop_requested());
+    assert_eq!(engine.reg_read(Register::RIP), UNMAPPED);
+}
+
+/// `Stop` from the executability check's *protection* hook — the second of the
+/// two hooks that a single fetch can reach, and the only fall-through path in
+/// the engine.
+#[test]
+fn a_non_executable_page_whose_protection_hook_stops_ends_the_run_cleanly() {
+    let mut engine = engine();
+    engine.memory.write(NO_EXEC, &MOV_RAX_7).unwrap();
+
+    let mut hooks = RefuseWith::new(FaultOutcome::Stop);
+    engine
+        .emu_start_with_hooks(NO_EXEC, 0, 0, 2, &mut hooks)
+        .expect("a stop from the executability check is not an error");
+
+    assert_eq!(hooks.prot_calls, 1);
+    assert_eq!(
+        hooks.mem_calls, 0,
+        "the page is mapped; only the EXEC bit is wrong"
+    );
+    assert!(engine.stop_requested());
+    assert_eq!(engine.reg_read(Register::RAX), 0, "nothing ran");
+    assert_eq!(engine.reg_read(Register::RIP), NO_EXEC);
+}
+
+/// `Stop` from the decode loop's protection hook, on the continuation page of a
+/// straddling instruction. The mirror of
+/// [`a_stop_from_the_decode_loops_protection_hook_keeps_the_instruction_from_running`],
+/// which repairs and claims `Handled` first.
+#[test]
+fn a_stop_from_the_decode_loops_protection_hook_also_ends_the_run_cleanly() {
+    let mut engine = engine();
+    arm_straddling(&mut engine);
+
+    let mut hooks = RefuseWith::new(FaultOutcome::Stop);
+    engine
+        .emu_start_with_hooks(STRADDLE, 0, 0, 2, &mut hooks)
+        .expect("a stop mid-decode is not an error");
+
+    assert_eq!(hooks.prot_calls, 1);
+    assert!(engine.stop_requested());
+    assert_eq!(
+        engine.reg_read(Register::RAX),
+        0,
+        "the instruction must not have run"
+    );
+    assert_eq!(engine.reg_read(Register::RIP), STRADDLE);
 }
 
 // ---------------------------------------------------------------------------
@@ -858,14 +1042,14 @@ impl HookManager<OwnedMemory> for MapThenGrantExec {
         kind: AccessKind,
         address: u64,
         _size: usize,
-    ) -> remu64::Result<bool> {
+    ) -> remu64::Result<FaultOutcome> {
         assert_eq!(kind, AccessKind::Fetch);
         self.mapped += 1;
         let page = address & !0xFFF;
         e.memory
             .map(page, 0x1000, Permission::READ | Permission::WRITE)?;
         e.memory.write_code(page, &MOV_RAX_7)?;
-        Ok(true)
+        Ok(FaultOutcome::Handled)
     }
 
     fn on_prot_fault(
@@ -874,12 +1058,12 @@ impl HookManager<OwnedMemory> for MapThenGrantExec {
         kind: AccessKind,
         address: u64,
         _size: usize,
-    ) -> remu64::Result<bool> {
+    ) -> remu64::Result<FaultOutcome> {
         assert_eq!(kind, AccessKind::Fetch);
         self.granted += 1;
         e.memory
             .protect(address & !0xFFF, 0x1000, Permission::ALL)?;
-        Ok(true)
+        Ok(FaultOutcome::Handled)
     }
 }
 
@@ -1019,9 +1203,9 @@ impl HookManager<Cow> for CowFaultSpy {
         kind: AccessKind,
         address: u64,
         size: usize,
-    ) -> remu64::Result<bool> {
+    ) -> remu64::Result<FaultOutcome> {
         self.mem_faults.push((kind, address, size));
-        Ok(false)
+        Ok(FaultOutcome::Declined)
     }
 
     fn on_prot_fault(
@@ -1030,9 +1214,9 @@ impl HookManager<Cow> for CowFaultSpy {
         kind: AccessKind,
         address: u64,
         size: usize,
-    ) -> remu64::Result<bool> {
+    ) -> remu64::Result<FaultOutcome> {
         self.prot_faults.push((kind, address, size));
-        Ok(false)
+        Ok(FaultOutcome::Declined)
     }
 }
 
@@ -1051,14 +1235,14 @@ impl HookManager<Cow> for CowMapper {
         _kind: AccessKind,
         address: u64,
         _size: usize,
-    ) -> remu64::Result<bool> {
+    ) -> remu64::Result<FaultOutcome> {
         self.mapped += 1;
         e.memory.map(
             address & !0xFFF,
             0x1000,
             Permission::READ | Permission::WRITE,
         )?;
-        Ok(true)
+        Ok(FaultOutcome::Handled)
     }
 
     fn on_prot_fault(
@@ -1067,9 +1251,9 @@ impl HookManager<Cow> for CowMapper {
         _kind: AccessKind,
         _address: u64,
         _size: usize,
-    ) -> remu64::Result<bool> {
+    ) -> remu64::Result<FaultOutcome> {
         self.prot_faults += 1;
-        Ok(false)
+        Ok(FaultOutcome::Declined)
     }
 }
 

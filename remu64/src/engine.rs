@@ -6,7 +6,7 @@ use crate::DEFAULT_PAGE_SIZE;
 use crate::OwnedMemory;
 use crate::cpu::{CpuState, Flags, Register};
 use crate::error::{AccessKind, EmulatorError, Result};
-use crate::hooks::{HookAction, HookManager, NoHooks};
+use crate::hooks::{FaultOutcome, HookAction, HookManager, NoHooks, PortInOutcome};
 use crate::memory::{MemoryTrait, Permission};
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register as IcedRegister};
 
@@ -68,13 +68,11 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     ///   completion; the engine then stops before the next one. Instructions
     ///   are never torn in half.
     ///
-    /// Which hooks fall in which group — and the carve-out for the five that
-    /// report handled-ness, whose stop is honoured only when they also claim
-    /// the situation is handled — is listed **once**, under "Steering
-    /// emulation from a hook" on
-    /// [`HookManager`]. It is deliberately not
-    /// repeated here: two copies of that list drifted apart the first time a
-    /// hook was added.
+    /// Which hooks fall in which group — and how the five that answer a fault
+    /// with an outcome say "stop" through that outcome instead of through this
+    /// flag — is written down **once**, under "Steering emulation from a hook"
+    /// on [`HookManager`]. It is deliberately not repeated here: two copies of
+    /// that list drifted apart the first time a hook was added.
     ///
     /// The first case needs care when resuming. Because the flag is cleared at
     /// the entry of a run, calling
@@ -440,7 +438,7 @@ where
         kind: AccessKind,
         address: u64,
         size: usize,
-    ) -> Result<bool> {
+    ) -> Result<FaultOutcome> {
         self.user_hooks.on_mem_fault(engine, kind, address, size)
     }
 
@@ -450,7 +448,7 @@ where
         kind: AccessKind,
         address: u64,
         size: usize,
-    ) -> Result<bool> {
+    ) -> Result<FaultOutcome> {
         self.user_hooks.on_prot_fault(engine, kind, address, size)
     }
 
@@ -463,7 +461,7 @@ where
         engine: &mut Engine<M, PS>,
         port: u16,
         size: usize,
-    ) -> Result<Option<u64>> {
+    ) -> Result<PortInOutcome> {
         self.user_hooks.on_port_in(engine, port, size)
     }
 
@@ -473,7 +471,7 @@ where
         port: u16,
         size: usize,
         value: u64,
-    ) -> Result<bool> {
+    ) -> Result<FaultOutcome> {
         self.user_hooks.on_port_out(engine, port, size, value)
     }
 
@@ -482,7 +480,7 @@ where
         engine: &mut Engine<M, PS>,
         address: u64,
         size: usize,
-    ) -> Result<bool> {
+    ) -> Result<FaultOutcome> {
         self.user_hooks.on_invalid(engine, address, size)
     }
 }
@@ -525,7 +523,39 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         .emu_resume()
     }
 
+    /// Ask a hook that answered a fault with `Stop` to be obeyed.
+    ///
+    /// A fault is raised from deep inside an instruction, so the only way to
+    /// abandon what is in flight is to fail out of it. The returned error is
+    /// the engine's internal stop signal: [`Self::step`] absorbs it and ends
+    /// the run with `Ok(())`, and the flag is set so
+    /// [`Engine::stop_requested`] answers truthfully afterwards.
+    fn hook_requested_stop(&mut self) -> EmulatorError {
+        self.engine.stop_requested = true;
+        EmulatorError::EmulationStopped
+    }
+
+    /// One instruction, with the internal stop signal absorbed.
+    ///
+    /// Every hook outcome that means "end the run cleanly" from inside an
+    /// instruction arrives here as [`EmulatorError::EmulationStopped`]; this is
+    /// the single place it stops being an error, which is what keeps it from
+    /// ever escaping a run.
     fn step(&mut self) -> Result<bool> {
+        match self.step_inner() {
+            Err(EmulatorError::EmulationStopped) => {
+                // A hook returned `Stop` (or raised the signal by hand). The
+                // fault's own error is deliberately discarded here — that is
+                // the whole point of the outcome — and the flag records that
+                // the ending was asked for.
+                self.engine.stop_requested = true;
+                Ok(false)
+            }
+            other => other,
+        }
+    }
+
+    fn step_inner(&mut self) -> Result<bool> {
         // A stop requested from anywhere — including a hook that ran in the
         // middle of the previous instruction — takes effect here, at an
         // instruction boundary, so no instruction is ever torn in half.
@@ -576,9 +606,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // takes responsibility for them can just return and the run
                 // continues after them.
                 self.engine.cpu.rip = rip + len as u64;
-                return if self.hooks.on_invalid(self.engine, rip, len)? {
-                    Ok(true)
-                } else {
+                return match self.hooks.on_invalid(self.engine, rip, len)? {
+                    FaultOutcome::Handled => Ok(true),
                     // Declined, and nothing executed — so put RIP back on the
                     // faulting bytes, where it was before this task existed and
                     // where `InvalidInstruction(rip)` says it is. A consumer
@@ -587,8 +616,19 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     // this: RIP is past the instruction there because
                     // `execute_instruction` requires it, not because
                     // `on_invalid` moved it.)
-                    self.engine.cpu.rip = rip;
-                    Err(EmulatorError::InvalidInstruction(rip))
+                    FaultOutcome::Declined => {
+                        self.engine.cpu.rip = rip;
+                        Err(EmulatorError::InvalidInstruction(rip))
+                    }
+                    // A decline that ends the run cleanly instead of reporting
+                    // the error. Everything else matches the arm above — RIP
+                    // included: nothing ran, so it belongs on the bytes that
+                    // did not run.
+                    FaultOutcome::Stop => {
+                        self.engine.cpu.rip = rip;
+                        self.engine.stop_requested = true;
+                        Ok(false)
+                    }
                 };
             }
         };
@@ -610,13 +650,20 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                         | EmulatorError::InvalidInstruction(_)
                         | EmulatorError::InvalidOpcode),
                     ) => {
-                        if self.hooks.on_invalid(self.engine, rip, inst.len())? {
+                        match self.hooks.on_invalid(self.engine, rip, inst.len())? {
                             // Handled. RIP was advanced past the instruction
                             // before execution, so resume from wherever it now
                             // points — the hook may have redirected it.
-                            Ok(true)
-                        } else {
-                            Err(err)
+                            FaultOutcome::Handled => Ok(true),
+                            FaultOutcome::Declined => Err(err),
+                            // The same decline, ending the run cleanly instead
+                            // of reporting `err`. RIP stays past the
+                            // instruction: there is nothing coherent to restore
+                            // to, since it may already have half-run.
+                            FaultOutcome::Stop => {
+                                self.engine.stop_requested = true;
+                                Ok(false)
+                            }
                         }
                     }
                     Err(e) => Err(e),
@@ -655,19 +702,23 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 ..
             }) => {
                 // Nothing mapped there - the mapping hook may fix it.
-                if self
-                    .hooks
-                    .on_mem_fault(self.engine, AccessKind::Read, fault_addr, fault_size)?
-                {
+                match self.hooks.on_mem_fault(
+                    self.engine,
+                    AccessKind::Read,
+                    fault_addr,
+                    fault_size,
+                )? {
                     // Hook handled the fault, retry the whole access - once.
-                    self.engine.memory.read(address, buf)
-                } else {
+                    FaultOutcome::Handled => self.engine.memory.read(address, buf),
                     // No hook handled the fault, return the original error
-                    Err(EmulatorError::UnmappedMemory {
+                    FaultOutcome::Declined => Err(EmulatorError::UnmappedMemory {
                         address: fault_addr,
                         size: fault_size,
                         kind: AccessKind::Read,
-                    })
+                    }),
+                    // Declined, and the run is to end cleanly rather than
+                    // report it.
+                    FaultOutcome::Stop => Err(self.hook_requested_stop()),
                 }
             }
             Err(EmulatorError::PermissionDenied {
@@ -676,19 +727,19 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 ..
             }) => {
                 // Mapped but not readable - the protection hook may fix it.
-                if self.hooks.on_prot_fault(
+                match self.hooks.on_prot_fault(
                     self.engine,
                     AccessKind::Read,
                     fault_addr,
                     fault_size,
                 )? {
-                    self.engine.memory.read(address, buf)
-                } else {
-                    Err(EmulatorError::PermissionDenied {
+                    FaultOutcome::Handled => self.engine.memory.read(address, buf),
+                    FaultOutcome::Declined => Err(EmulatorError::PermissionDenied {
                         address: fault_addr,
                         size: fault_size,
                         kind: AccessKind::Read,
-                    })
+                    }),
+                    FaultOutcome::Stop => Err(self.hook_requested_stop()),
                 }
             }
             Err(e) => Err(e),
@@ -729,22 +780,23 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 size: fault_size,
                 ..
             }) => {
-                if self.hooks.on_mem_fault(
+                match self.hooks.on_mem_fault(
                     self.engine,
                     AccessKind::Fetch,
                     fault_addr,
                     fault_size,
                 )? {
-                    self.engine
+                    FaultOutcome::Handled => self
+                        .engine
                         .memory
                         .read(address, buf)
-                        .map_err(|e| e.with_access_kind(AccessKind::Fetch))
-                } else {
-                    Err(EmulatorError::UnmappedMemory {
+                        .map_err(|e| e.with_access_kind(AccessKind::Fetch)),
+                    FaultOutcome::Declined => Err(EmulatorError::UnmappedMemory {
                         address: fault_addr,
                         size: fault_size,
                         kind: AccessKind::Fetch,
-                    })
+                    }),
+                    FaultOutcome::Stop => Err(self.hook_requested_stop()),
                 }
             }
             Err(EmulatorError::PermissionDenied {
@@ -752,22 +804,23 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 size: fault_size,
                 ..
             }) => {
-                if self.hooks.on_prot_fault(
+                match self.hooks.on_prot_fault(
                     self.engine,
                     AccessKind::Fetch,
                     fault_addr,
                     fault_size,
                 )? {
-                    self.engine
+                    FaultOutcome::Handled => self
+                        .engine
                         .memory
                         .read(address, buf)
-                        .map_err(|e| e.with_access_kind(AccessKind::Fetch))
-                } else {
-                    Err(EmulatorError::PermissionDenied {
+                        .map_err(|e| e.with_access_kind(AccessKind::Fetch)),
+                    FaultOutcome::Declined => Err(EmulatorError::PermissionDenied {
                         address: fault_addr,
                         size: fault_size,
                         kind: AccessKind::Fetch,
-                    })
+                    }),
+                    FaultOutcome::Stop => Err(self.hook_requested_stop()),
                 }
             }
             // Every error that gets here is some other variant - the two arms
@@ -799,21 +852,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 ..
             }) => {
                 // Nothing mapped there - the mapping hook may fix it.
-                if self.hooks.on_mem_fault(
+                match self.hooks.on_mem_fault(
                     self.engine,
                     AccessKind::Write,
                     fault_addr,
                     fault_size,
                 )? {
                     // Hook handled the fault, retry the whole access - once.
-                    self.engine.memory.write(address, buf)
-                } else {
+                    FaultOutcome::Handled => self.engine.memory.write(address, buf),
                     // No hook handled the fault, return the original error
-                    Err(EmulatorError::UnmappedMemory {
+                    FaultOutcome::Declined => Err(EmulatorError::UnmappedMemory {
                         address: fault_addr,
                         size: fault_size,
                         kind: AccessKind::Write,
-                    })
+                    }),
+                    FaultOutcome::Stop => Err(self.hook_requested_stop()),
                 }
             }
             Err(EmulatorError::PermissionDenied {
@@ -822,19 +875,19 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 ..
             }) => {
                 // Mapped read-only - the protection hook may fix it.
-                if self.hooks.on_prot_fault(
+                match self.hooks.on_prot_fault(
                     self.engine,
                     AccessKind::Write,
                     fault_addr,
                     fault_size,
                 )? {
-                    self.engine.memory.write(address, buf)
-                } else {
-                    Err(EmulatorError::PermissionDenied {
+                    FaultOutcome::Handled => self.engine.memory.write(address, buf),
+                    FaultOutcome::Declined => Err(EmulatorError::PermissionDenied {
                         address: fault_addr,
                         size: fault_size,
                         kind: AccessKind::Write,
-                    })
+                    }),
+                    FaultOutcome::Stop => Err(self.hook_requested_stop()),
                 }
             }
             Err(e) => Err(e),
@@ -854,8 +907,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// Each repair is retried **exactly once**. An unmapped page goes to
     /// `on_mem_fault`, and if that hook maps something non-executable the flow
     /// falls through to `on_prot_fault` - still one attempt each, never a loop.
-    /// A hook that returns `Ok(true)` without fixing anything ends the run with
-    /// an error.
+    /// A hook that returns `FaultOutcome::Handled` without fixing anything ends
+    /// the run with an error.
     ///
     /// This fall-through makes it the **only** path where one access can reach
     /// both hooks, and it is deliberate: mapping a page and making it
@@ -884,12 +937,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let perms = match self.engine.memory.permissions(address) {
             Ok(perms) => perms,
             Err(EmulatorError::UnmappedMemory { .. }) => {
-                if !self
-                    .hooks
-                    .on_mem_fault(self.engine, AccessKind::Fetch, address, PROBE_SIZE)?
-                {
+                match self.hooks.on_mem_fault(
+                    self.engine,
+                    AccessKind::Fetch,
+                    address,
+                    PROBE_SIZE,
+                )? {
+                    FaultOutcome::Handled => {}
                     // Hook couldn't handle it, return the original error
-                    return Err(unmapped());
+                    FaultOutcome::Declined => return Err(unmapped()),
+                    FaultOutcome::Stop => return Err(self.hook_requested_stop()),
                 }
                 // The hook says it mapped the page: look exactly once more.
                 self.engine
@@ -907,11 +964,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             return Ok(());
         }
 
-        if !self
+        match self
             .hooks
             .on_prot_fault(self.engine, AccessKind::Fetch, address, PROBE_SIZE)?
         {
-            return Err(denied());
+            FaultOutcome::Handled => {}
+            FaultOutcome::Declined => return Err(denied()),
+            FaultOutcome::Stop => return Err(self.hook_requested_stop()),
         }
 
         // The hook says it fixed the protection: check exactly once more. If it

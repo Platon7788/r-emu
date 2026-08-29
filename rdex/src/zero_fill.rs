@@ -18,11 +18,16 @@
 //!   dump actually captured. That check cannot be left to the memory backing —
 //!   see [`captured_ranges`](ZeroPageFiller::captured_ranges) — so a caller
 //!   working over a dump has to hand the filler the captured ranges.
+//! - **A refusal can halt the run cleanly, on request.** By default a refused
+//!   page lets the original fault stand and the run ends `Err`. A caller that
+//!   would rather read [`declined_pages`](ZeroPageFiller::declined_pages) than
+//!   an error can say [`stop_on_declined`](ZeroPageFiller::stop_on_declined),
+//!   which discards the error — another explicit trade, off unless asked for.
 //!
 //! [`EmulatorError::UnmappedMemory`]: remu64::EmulatorError::UnmappedMemory
 
 use remu64::memory::MemoryTrait;
-use remu64::{AccessKind, Engine, HookManager, Permission, Result};
+use remu64::{AccessKind, Engine, FaultOutcome, HookManager, Permission, Result};
 
 /// Fills never-captured pages with zeroes, on request, and keeps a record of
 /// every page it invented.
@@ -59,6 +64,10 @@ use remu64::{AccessKind, Engine, HookManager, Permission, Result};
 /// return value.
 pub struct ZeroPageFiller {
     enabled: bool,
+    /// Whether a refusal that repaired nothing should halt the run cleanly
+    /// instead of letting the fault's error stand — see
+    /// [`stop_on_declined`](ZeroPageFiller::stop_on_declined).
+    stop_on_declined: bool,
     synthesized: Vec<(u64, usize)>,
     /// Pages refused because they overlap a captured range — see
     /// [`declined_pages`](ZeroPageFiller::declined_pages).
@@ -101,6 +110,7 @@ impl ZeroPageFiller {
     pub fn new() -> Self {
         Self {
             enabled: false,
+            stop_on_declined: false,
             synthesized: Vec::new(),
             declined: Vec::new(),
             captured: Vec::new(),
@@ -122,6 +132,49 @@ impl ZeroPageFiller {
     /// Whether the policy is currently on.
     pub fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// End the run **cleanly** when a fault is refused rather than letting the
+    /// fault's own error stand. Off by default. Returns `self` so it can be
+    /// chained onto [`new`](Self::new).
+    ///
+    /// A refusal means the filler will not invent a page because it overlaps
+    /// bytes the dump really captured. There are two honest things to do about
+    /// that, and which one a caller wants depends on what it is going to do
+    /// next:
+    ///
+    /// - **Off (the default).** The fill declines, the engine raises the
+    ///   original [`UnmappedMemory`](remu64::EmulatorError::UnmappedMemory),
+    ///   and the run ends `Err`. The error is accurate and names the address,
+    ///   which is what a caller reporting a failure wants.
+    /// - **On.** The fill answers [`FaultOutcome::Stop`]: the run ends
+    ///   `Ok(())` with [`Engine::stop_requested`] set, and the error is
+    ///   **discarded**. The caller is expected to read
+    ///   [`declined_pages`](Self::declined_pages) — the record is why losing
+    ///   the error costs nothing here, and it is the only reason this is
+    ///   offered at all.
+    ///
+    /// It is opt-in for the same reason [`FaultOutcome::Stop`] exists: turning
+    /// an error into a success is a decision, not a default. Only a refusal
+    /// that repaired **nothing** stops the run; a straddling access with one
+    /// page invented and one refused still answers
+    /// [`FaultOutcome::Handled`], because a retry is worth attempting.
+    ///
+    /// [`Engine::stop_requested`]: remu64::Engine::stop_requested
+    pub fn stop_on_declined(mut self, stop: bool) -> Self {
+        self.stop_on_declined = stop;
+        self
+    }
+
+    /// Set the stop-on-refusal policy in place. See
+    /// [`stop_on_declined`](Self::stop_on_declined).
+    pub fn set_stop_on_declined(&mut self, stop: bool) {
+        self.stop_on_declined = stop;
+    }
+
+    /// Whether a refusal that repaired nothing will halt the run cleanly.
+    pub fn stops_on_declined(&self) -> bool {
+        self.stop_on_declined
     }
 
     /// Tell the filler which byte ranges `[start, end)` the dump really
@@ -194,12 +247,13 @@ impl ZeroPageFiller {
     /// Page bases the filler **refused** to invent because the page overlaps a
     /// captured range, in the order they were refused.
     ///
-    /// A refusal is a fault the fill deliberately did not service: the run will
-    /// have died on it unless the dump's own bytes covered the access. It is
-    /// recorded because the alternative — mapping zeroes over captured data —
-    /// is silent corruption, and because a caller seeing an
-    /// `UnmappedMemory` at an address listed here knows the fill was not the
-    /// missing piece.
+    /// A refusal is a fault the fill deliberately did not service: unless the
+    /// dump's own bytes covered the access, the run will have died on it — or,
+    /// with [`stop_on_declined`](Self::stop_on_declined) on, halted cleanly
+    /// with this list as the only account of why. It is recorded because the
+    /// alternative — mapping zeroes over captured data — is silent corruption,
+    /// and because a caller seeing an `UnmappedMemory` at an address listed
+    /// here knows the fill was not the missing piece.
     pub fn declined_pages(&self) -> &[u64] {
         &self.declined
     }
@@ -225,11 +279,21 @@ impl ZeroPageFiller {
     /// at `page_end - 8`, an ordinary 8-byte stack read — to fault again on the
     /// next page and die anyway, having invented a page that did not help.
     ///
-    /// Returns `Ok(true)` if at least one page was mapped, which is the value
-    /// the caller's `on_mem_fault` should return so the engine retries.
-    /// `Ok(false)` means nothing changed — the policy is off, or every page in
-    /// the range was refused or already backed — and the original fault, which
-    /// names the first unsatisfiable byte, is the better error to surface.
+    /// Returns the [`FaultOutcome`] the caller's `on_mem_fault` should return
+    /// verbatim:
+    ///
+    /// - [`Handled`](FaultOutcome::Handled) if at least one page was mapped, so
+    ///   the engine retries the access.
+    /// - [`Declined`](FaultOutcome::Declined) if nothing changed — the policy
+    ///   is off, or every page in the range was refused or already backed — and
+    ///   the original fault, which names the first unsatisfiable byte, is the
+    ///   better error to surface.
+    /// - [`Stop`](FaultOutcome::Stop) instead of `Declined` when
+    ///   [`stop_on_declined`](Self::stop_on_declined) is on *and* the reason
+    ///   nothing changed was a refusal: the run then ends `Ok(())` and the
+    ///   caller reads [`declined_pages`](Self::declined_pages) rather than an
+    ///   error. A page that was merely already backed is not a refusal and
+    ///   still declines.
     ///
     /// A page is refused, and recorded in [`declined_pages`](Self::declined_pages),
     /// when it overlaps a range the dump captured: mapping there would shadow
@@ -263,9 +327,9 @@ impl ZeroPageFiller {
         engine: &mut Engine<M, PS>,
         address: u64,
         size: usize,
-    ) -> Result<bool> {
+    ) -> Result<FaultOutcome> {
         if !self.enabled {
-            return Ok(false);
+            return Ok(FaultOutcome::Declined);
         }
 
         // The last byte the access wanted. A zero-size fault still names one
@@ -275,6 +339,7 @@ impl ZeroPageFiller {
         let last_page = last_byte & !(PS - 1);
 
         let mut mapped_any = false;
+        let mut refused_any = false;
         let mut page_base = first_page;
         // The top page of the address space has no `page_base + PS`; a region
         // that would wrap is not one `map` can express, so the walk stops there
@@ -282,6 +347,7 @@ impl ZeroPageFiller {
         while let Some(page_end) = page_base.checked_add(PS) {
             if self.intersects_captured(page_base, page_end) {
                 self.declined.push(page_base);
+                refused_any = true;
             } else if engine
                 .memory
                 // A dump page that was never captured stands in for ordinary
@@ -300,7 +366,15 @@ impl ZeroPageFiller {
             page_base = page_end;
         }
 
-        Ok(mapped_any)
+        Ok(if mapped_any {
+            // Something was repaired, so the retry is worth attempting even if
+            // another page in the range was refused.
+            FaultOutcome::Handled
+        } else if refused_any && self.stop_on_declined {
+            FaultOutcome::Stop
+        } else {
+            FaultOutcome::Declined
+        })
     }
 }
 
@@ -321,7 +395,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> HookManager<M, PS> for ZeroPageFiller {
         _kind: AccessKind,
         address: u64,
         size: usize,
-    ) -> Result<bool> {
+    ) -> Result<FaultOutcome> {
         self.fill_page(engine, address, size)
     }
 }
@@ -347,11 +421,11 @@ mod tests {
         let mut engine = engine();
         let mut filler = ZeroPageFiller::new();
 
-        let handled =
+        let outcome =
             HookManager::on_mem_fault(&mut filler, &mut engine, AccessKind::Read, 0x1_4000, 8)
                 .unwrap();
 
-        assert!(!handled);
+        assert_eq!(outcome, FaultOutcome::Declined);
         assert!(filler.synthesized_pages().is_empty());
         // Nothing was mapped, so the read still fails.
         let mut buf = [0u8; 8];
@@ -364,11 +438,11 @@ mod tests {
         let mut filler = ZeroPageFiller::new().enabled(true);
 
         // A mid-page address: the fill must align it down before mapping.
-        let handled =
+        let outcome =
             HookManager::on_mem_fault(&mut filler, &mut engine, AccessKind::Read, 0x1_4abc, 8)
                 .unwrap();
 
-        assert!(handled);
+        assert_eq!(outcome, FaultOutcome::Handled);
         assert_eq!(filler.synthesized_pages(), &[(0x1_4000, 0x1000)]);
 
         let mut buf = [0xffu8; 8];
@@ -383,11 +457,11 @@ mod tests {
 
         // 16 bytes from 8 before a page boundary: the classic `movdqu` case.
         let address = 0x9_0000 - 8;
-        let handled =
+        let outcome =
             HookManager::on_mem_fault(&mut filler, &mut engine, AccessKind::Read, address, 16)
                 .unwrap();
 
-        assert!(handled);
+        assert_eq!(outcome, FaultOutcome::Handled);
         assert_eq!(
             filler.synthesized_pages(),
             &[(0x8_f000, 0x1000), (0x9_0000, 0x1000)],
@@ -419,7 +493,10 @@ mod tests {
         let mut engine = engine();
         let mut filler = ZeroPageFiller::new().enabled(true);
 
-        assert!(filler.fill_page(&mut engine, 0xb_0040, 0).unwrap());
+        assert_eq!(
+            filler.fill_page(&mut engine, 0xb_0040, 0).unwrap(),
+            FaultOutcome::Handled
+        );
         assert_eq!(filler.synthesized_pages(), &[(0xb_0000, 0x1000)]);
     }
 
@@ -432,9 +509,13 @@ mod tests {
             .enabled(true)
             .captured_ranges_from([(0x2_0800, 0x2_0a00)]);
 
-        let handled = filler.fill_page(&mut engine, 0x2_0010, 8).unwrap();
+        let outcome = filler.fill_page(&mut engine, 0x2_0010, 8).unwrap();
 
-        assert!(!handled, "mapping here would shadow captured bytes");
+        assert_eq!(
+            outcome,
+            FaultOutcome::Declined,
+            "mapping here would shadow captured bytes, and the default is to let              the fault's own error stand"
+        );
         assert!(filler.synthesized_pages().is_empty());
         assert_eq!(filler.declined_pages(), &[0x2_0000]);
     }
@@ -446,14 +527,161 @@ mod tests {
             .enabled(true)
             .captured_ranges_from([(0x9_0800, 0x9_0a00)]);
 
-        let handled = filler.fill_page(&mut engine, 0x9_0000 - 8, 16).unwrap();
+        let outcome = filler.fill_page(&mut engine, 0x9_0000 - 8, 16).unwrap();
 
-        assert!(
-            handled,
+        assert_eq!(
+            outcome,
+            FaultOutcome::Handled,
             "the first page was invented, so a retry is worth it"
         );
         assert_eq!(filler.synthesized_pages(), &[(0x8_f000, 0x1000)]);
         assert_eq!(filler.declined_pages(), &[0x9_0000]);
+    }
+
+    #[test]
+    fn a_new_filler_does_not_stop_on_a_refusal() {
+        assert!(
+            !ZeroPageFiller::new().stops_on_declined(),
+            "turning an error into a success has to be asked for"
+        );
+    }
+
+    #[test]
+    fn a_refusal_answers_stop_once_the_caller_has_asked_for_it() {
+        let mut engine = engine();
+        let mut filler = ZeroPageFiller::new()
+            .enabled(true)
+            .stop_on_declined(true)
+            .captured_ranges_from([(0x2_0800, 0x2_0a00)]);
+
+        let outcome = filler.fill_page(&mut engine, 0x2_0010, 8).unwrap();
+
+        assert_eq!(outcome, FaultOutcome::Stop);
+        assert_eq!(filler.declined_pages(), &[0x2_0000]);
+        assert!(filler.synthesized_pages().is_empty());
+    }
+
+    #[test]
+    fn a_partial_repair_still_answers_handled_even_when_stopping_is_asked_for() {
+        let mut engine = engine();
+        let mut filler = ZeroPageFiller::new()
+            .enabled(true)
+            .stop_on_declined(true)
+            .captured_ranges_from([(0x9_0800, 0x9_0a00)]);
+
+        let outcome = filler.fill_page(&mut engine, 0x9_0000 - 8, 16).unwrap();
+
+        assert_eq!(
+            outcome,
+            FaultOutcome::Handled,
+            "a page was invented, so the retry is worth attempting before giving up"
+        );
+        assert_eq!(filler.declined_pages(), &[0x9_0000]);
+    }
+
+    #[test]
+    fn a_page_that_was_merely_already_backed_is_not_a_refusal_and_does_not_stop() {
+        let mut engine = engine();
+        engine
+            .memory
+            .map(0x3_0000, 0x1000, Permission::READ)
+            .unwrap();
+
+        let mut filler = ZeroPageFiller::new().enabled(true).stop_on_declined(true);
+        let outcome = filler.fill_page(&mut engine, 0x3_0800, 8).unwrap();
+
+        assert_eq!(
+            outcome,
+            FaultOutcome::Declined,
+            "nothing was refused, so the fault's own error is still the honest answer"
+        );
+        assert!(filler.declined_pages().is_empty());
+    }
+
+    #[test]
+    fn a_disabled_filler_declines_rather_than_stopping_even_when_asked_to_stop() {
+        let mut engine = engine();
+        let mut filler = ZeroPageFiller::new()
+            .stop_on_declined(true)
+            .captured_ranges_from([(0x2_0800, 0x2_0a00)]);
+
+        assert_eq!(
+            filler.fill_page(&mut engine, 0x2_0010, 8).unwrap(),
+            FaultOutcome::Declined,
+            "an off filler never looked at the page, so it refused nothing"
+        );
+        assert!(filler.declined_pages().is_empty());
+    }
+
+    /// The whole point of the option, through a real run: a refusal ends the
+    /// emulation with `Ok(())` and the caller reads the record instead of an
+    /// error.
+    #[test]
+    fn a_refusal_can_end_a_real_run_cleanly_with_the_page_on_record() {
+        use remu64::Register;
+
+        const CODE: u64 = 0x1000;
+        /// `mov eax, [rdi]` — faults on a page the filler will refuse.
+        const MOV_EAX_MEM_RDI: [u8; 2] = [0x8B, 0x07];
+        const REFUSED_PAGE: u64 = 0x2_0000;
+
+        let mut engine = engine();
+        engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+        engine.memory.write(CODE, &MOV_EAX_MEM_RDI).unwrap();
+        engine.reg_write(Register::RDI, REFUSED_PAGE + 0x10);
+
+        let mut filler = ZeroPageFiller::new()
+            .enabled(true)
+            .stop_on_declined(true)
+            // A triage window inside the page the fault would otherwise invent.
+            .captured_ranges_from([(REFUSED_PAGE + 0x800, REFUSED_PAGE + 0xa00)]);
+
+        engine
+            .emu_start_with_hooks(CODE, 0, 0, 2, &mut filler)
+            .expect("the refusal asked for a clean halt, not a failure");
+
+        assert!(
+            engine.stop_requested(),
+            "the halt was requested, not reached"
+        );
+        assert_eq!(
+            filler.declined_pages(),
+            &[REFUSED_PAGE],
+            "the record is the whole reason discarding the error is acceptable"
+        );
+        assert!(filler.synthesized_pages().is_empty());
+        // The load never completed, so nothing invented a value for EAX.
+        assert_eq!(engine.reg_read(Register::RAX), 0);
+    }
+
+    /// The default, through the same run: the fault's own error stands.
+    #[test]
+    fn without_the_option_the_same_refusal_still_fails_the_run() {
+        use remu64::Register;
+
+        const CODE: u64 = 0x1000;
+        const MOV_EAX_MEM_RDI: [u8; 2] = [0x8B, 0x07];
+        const REFUSED_PAGE: u64 = 0x2_0000;
+
+        let mut engine = engine();
+        engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+        engine.memory.write(CODE, &MOV_EAX_MEM_RDI).unwrap();
+        engine.reg_write(Register::RDI, REFUSED_PAGE + 0x10);
+
+        let mut filler = ZeroPageFiller::new()
+            .enabled(true)
+            .captured_ranges_from([(REFUSED_PAGE + 0x800, REFUSED_PAGE + 0xa00)]);
+
+        let err = engine
+            .emu_start_with_hooks(CODE, 0, 0, 2, &mut filler)
+            .unwrap_err();
+
+        assert!(
+            matches!(err, remu64::EmulatorError::UnmappedMemory { .. }),
+            "expected the original fault, got {err:?}"
+        );
+        assert!(!engine.stop_requested());
+        assert_eq!(filler.declined_pages(), &[REFUSED_PAGE]);
     }
 
     #[test]
@@ -511,9 +739,13 @@ mod tests {
             .unwrap();
 
         let mut filler = ZeroPageFiller::new().enabled(true);
-        let handled = filler.fill_page(&mut engine, 0x3_0800, 8).unwrap();
+        let outcome = filler.fill_page(&mut engine, 0x3_0800, 8).unwrap();
 
-        assert!(!handled, "the page is already mapped; do not claim a fix");
+        assert_eq!(
+            outcome,
+            FaultOutcome::Declined,
+            "the page is already mapped; do not claim a fix"
+        );
         assert!(filler.synthesized_pages().is_empty());
     }
 

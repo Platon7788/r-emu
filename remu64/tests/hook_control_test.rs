@@ -9,7 +9,7 @@
 //! execute was unconditionally fatal even when the consumer was willing to
 //! emulate it itself.
 
-use remu64::hooks::{HookAction, HookManager};
+use remu64::hooks::{FaultOutcome, HookAction, HookManager};
 use remu64::{Engine, EngineMode, OwnedMemory, Permission, Register, memory::MemoryTrait as _};
 
 const CODE: u64 = 0x1000;
@@ -275,7 +275,16 @@ const RDRAND_RAX: [u8; 4] = [0x48, 0x0F, 0xC7, 0xF0];
 
 struct HandleInvalid {
     handled: Vec<(u64, usize)>,
-    claim: bool,
+    answer: FaultOutcome,
+}
+
+impl HandleInvalid {
+    fn answering(answer: FaultOutcome) -> Self {
+        Self {
+            handled: Vec::new(),
+            answer,
+        }
+    }
 }
 
 impl HookManager<OwnedMemory> for HandleInvalid {
@@ -284,18 +293,18 @@ impl HookManager<OwnedMemory> for HandleInvalid {
         e: &mut Engine<OwnedMemory>,
         address: u64,
         size: usize,
-    ) -> remu64::Result<bool> {
+    ) -> remu64::Result<FaultOutcome> {
         self.handled.push((address, size));
-        if self.claim {
+        if self.answer == FaultOutcome::Handled {
             // Fake what the instruction would have done.
             e.reg_write(Register::RAX, 0xDEAD_BEEF);
         }
-        Ok(self.claim)
+        Ok(self.answer)
     }
 }
 
 #[test]
-fn on_invalid_returning_true_resumes_after_the_unexecutable_instruction() {
+fn on_invalid_answering_handled_resumes_after_the_unexecutable_instruction() {
     let mut e = engine();
     // 0x1000: rdrand rax        (unsupported — the hook emulates it)
     // 0x1004: mov rbx, rax      (proves the run continued)
@@ -304,10 +313,7 @@ fn on_invalid_returning_true_resumes_after_the_unexecutable_instruction() {
     write_code(&mut e, CODE + 4, &[0x48, 0x89, 0xC3]);
     let end = CODE + 7;
 
-    let mut hooks = HandleInvalid {
-        handled: Vec::new(),
-        claim: true,
-    };
+    let mut hooks = HandleInvalid::answering(FaultOutcome::Handled);
     e.emu_start_with_hooks(CODE, end, 0, RUNAWAY_GUARD, &mut hooks)
         .expect("a handled invalid instruction is not an error");
 
@@ -318,15 +324,12 @@ fn on_invalid_returning_true_resumes_after_the_unexecutable_instruction() {
 }
 
 #[test]
-fn on_invalid_returning_false_still_yields_the_original_unsupported_error() {
+fn on_invalid_answering_declined_still_yields_the_original_unsupported_error() {
     let mut e = engine();
     write_code(&mut e, CODE, &RDRAND_RAX);
     write_code(&mut e, CODE + 4, &[0x48, 0x89, 0xC3]);
 
-    let mut hooks = HandleInvalid {
-        handled: Vec::new(),
-        claim: false,
-    };
+    let mut hooks = HandleInvalid::answering(FaultOutcome::Declined);
     match e.emu_start_with_hooks(CODE, CODE + 7, 0, RUNAWAY_GUARD, &mut hooks) {
         Err(remu64::EmulatorError::UnsupportedInstruction(what)) => {
             assert!(what.contains("Rdrand"), "reported {what:?}");
@@ -341,15 +344,39 @@ fn on_invalid_returning_false_still_yields_the_original_unsupported_error() {
     assert_eq!(e.reg_read(Register::RIP), CODE + RDRAND_RAX.len() as u64);
 }
 
+/// The third answer at the **execute-time** arm: decline, and end the run
+/// cleanly with the `UnsupportedInstruction` discarded.
+///
+/// RIP stays past the instruction, exactly as it does for a decline — the
+/// instruction may already have applied part of its effect, so there is nothing
+/// coherent to restore to, and `Stop` changes only what the run returns.
+#[test]
+fn on_invalid_answering_stop_ends_the_run_cleanly_at_the_execute_time_arm() {
+    let mut e = engine();
+    // 0x1000: rdrand rax        (unsupported — the hook refuses it)
+    // 0x1004: mov rbx, rax      (must not run)
+    write_code(&mut e, CODE, &RDRAND_RAX);
+    write_code(&mut e, CODE + 4, &[0x48, 0x89, 0xC3]);
+
+    let mut hooks = HandleInvalid::answering(FaultOutcome::Stop);
+    e.emu_start_with_hooks(CODE, CODE + 7, 0, RUNAWAY_GUARD, &mut hooks)
+        .expect("a stop from a declining on_invalid is not an error");
+
+    assert_eq!(hooks.handled, vec![(CODE, RDRAND_RAX.len())]);
+    assert!(e.stop_requested());
+    // The hook refused, so it never wrote RAX, and the next instruction never
+    // ran to copy it.
+    assert_eq!(e.reg_read(Register::RAX), 0);
+    assert_eq!(e.reg_read(Register::RBX), 0);
+    assert_eq!(e.reg_read(Register::RIP), CODE + RDRAND_RAX.len() as u64);
+}
+
 #[test]
 fn on_invalid_is_not_called_when_nothing_is_invalid() {
     let mut e = engine();
     write_code(&mut e, CODE, &MOV_RDX_1111);
 
-    let mut hooks = HandleInvalid {
-        handled: Vec::new(),
-        claim: true,
-    };
+    let mut hooks = HandleInvalid::answering(FaultOutcome::Handled);
     e.emu_start_with_hooks(CODE, CODE + 7, 0, RUNAWAY_GUARD, &mut hooks)
         .unwrap();
 
@@ -412,7 +439,7 @@ fn on_interrupt_writing_rip_redirects_the_run_away_from_the_next_instruction() {
 const UNDECODABLE: [u8; 2] = [0xFF, 0xFF];
 
 #[test]
-fn on_invalid_returning_true_resumes_after_the_undecodable_bytes() {
+fn on_invalid_answering_handled_resumes_after_the_undecodable_bytes() {
     let mut e = engine();
     // 0x1000: FF FF            (not an instruction)
     // 0x1002: mov rdx, 0x1111  (proves the run continued)
@@ -421,10 +448,7 @@ fn on_invalid_returning_true_resumes_after_the_undecodable_bytes() {
     write_code(&mut e, CODE + 2, &MOV_RDX_1111);
     let end = CODE + 9;
 
-    let mut hooks = HandleInvalid {
-        handled: Vec::new(),
-        claim: true,
-    };
+    let mut hooks = HandleInvalid::answering(FaultOutcome::Handled);
     e.emu_start_with_hooks(CODE, end, 0, RUNAWAY_GUARD, &mut hooks)
         .expect("a handled undecodable sequence is not an error");
 
@@ -437,15 +461,12 @@ fn on_invalid_returning_true_resumes_after_the_undecodable_bytes() {
 }
 
 #[test]
-fn on_invalid_returning_false_still_yields_the_original_invalid_instruction_error() {
+fn on_invalid_answering_declined_still_yields_the_original_invalid_instruction_error() {
     let mut e = engine();
     write_code(&mut e, CODE, &UNDECODABLE);
     write_code(&mut e, CODE + 2, &MOV_RDX_1111);
 
-    let mut hooks = HandleInvalid {
-        handled: Vec::new(),
-        claim: false,
-    };
+    let mut hooks = HandleInvalid::answering(FaultOutcome::Declined);
     match e.emu_start_with_hooks(CODE, CODE + 9, 0, RUNAWAY_GUARD, &mut hooks) {
         Err(remu64::EmulatorError::InvalidInstruction(at)) => assert_eq!(at, CODE),
         other => panic!("expected InvalidInstruction, got {other:?}"),
@@ -460,6 +481,28 @@ fn on_invalid_returning_false_still_yields_the_original_invalid_instruction_erro
     assert_eq!(e.reg_read(Register::RIP), CODE);
 }
 
+/// The third answer at the **decode-time** arm: decline, end the run cleanly,
+/// and — because nothing executed — put RIP back on the undecodable bytes.
+///
+/// That restore is what makes `Stop` a decline rather than a skip: a consumer
+/// that halts here, patches the bytes and resumes re-runs them instead of
+/// stepping over them.
+#[test]
+fn on_invalid_answering_stop_ends_the_run_cleanly_with_rip_back_on_the_bad_bytes() {
+    let mut e = engine();
+    write_code(&mut e, CODE, &UNDECODABLE);
+    write_code(&mut e, CODE + 2, &MOV_RDX_1111);
+
+    let mut hooks = HandleInvalid::answering(FaultOutcome::Stop);
+    e.emu_start_with_hooks(CODE, CODE + 9, 0, RUNAWAY_GUARD, &mut hooks)
+        .expect("a stop from a declining on_invalid is not an error");
+
+    assert_eq!(hooks.handled, vec![(CODE, UNDECODABLE.len())]);
+    assert!(e.stop_requested());
+    assert_eq!(e.reg_read(Register::RDX), 0, "the run never got past them");
+    assert_eq!(e.reg_read(Register::RIP), CODE);
+}
+
 #[test]
 fn on_invalid_also_receives_the_invalid_opcode_raised_by_ud2() {
     let mut e = engine();
@@ -470,10 +513,7 @@ fn on_invalid_also_receives_the_invalid_opcode_raised_by_ud2() {
     write_code(&mut e, CODE + 2, &MOV_RDX_1111);
     let end = CODE + 9;
 
-    let mut hooks = HandleInvalid {
-        handled: Vec::new(),
-        claim: true,
-    };
+    let mut hooks = HandleInvalid::answering(FaultOutcome::Handled);
     e.emu_start_with_hooks(CODE, end, 0, RUNAWAY_GUARD, &mut hooks)
         .expect("a handled UD2 is not an error");
 

@@ -6,7 +6,7 @@ use crate::zero_fill::ZeroPageFiller;
 use anyhow::Result;
 use iced_x86::Formatter;
 use remu64::memory::MemoryTrait;
-use remu64::{AccessKind, CowMemory, EmulatorError, Engine, HookAction, HookManager};
+use remu64::{AccessKind, CowMemory, EmulatorError, Engine, FaultOutcome, HookAction, HookManager};
 
 /// The one [`HookManager`] rdex installs, and therefore the place every
 /// hook-driven behaviour has to be composed.
@@ -100,11 +100,14 @@ where
 
     /// Hand an unmapped-memory fault to the zero-page filler.
     ///
-    /// The filler's own `bool` is forwarded unchanged: `true` means it mapped
-    /// the pages and the engine should retry the access exactly once, `false`
-    /// means the original fault stands. With no filler installed — the default
-    /// — this is the trait's own "not handled", which is the behaviour rdex has
-    /// always had.
+    /// The filler's own [`FaultOutcome`] is forwarded unchanged:
+    /// `Handled` means it mapped the pages and the engine should retry the
+    /// access exactly once, `Declined` means the original fault stands, and
+    /// `Stop` — which the filler only returns if the caller asked for
+    /// [`ZeroPageFiller::stop_on_declined`] — ends the run cleanly so the
+    /// caller can read [`ZeroPageFiller::declined_pages`] instead of an error.
+    /// With no filler installed — the default — this is the trait's own "not
+    /// handled", which is the behaviour rdex has always had.
     ///
     /// `size` is forwarded verbatim rather than dropped: the fault's size is
     /// what tells the filler how many pages the access spans, and the engine's
@@ -120,10 +123,10 @@ where
         _kind: AccessKind,
         address: u64,
         size: usize,
-    ) -> remu64::Result<bool> {
+    ) -> remu64::Result<FaultOutcome> {
         match self.zero_fill.as_deref_mut() {
             Some(filler) => filler.fill_page(engine, address, size),
-            None => Ok(false),
+            None => Ok(FaultOutcome::Declined),
         }
     }
 

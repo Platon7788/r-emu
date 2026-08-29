@@ -28,7 +28,7 @@ use rdex::thread_context::apply_thread_context;
 use rdex::zero_fill::ZeroPageFiller;
 use rdex::{ArgumentType, FunctionExecutor};
 use remu64::memory::{CowMemory, MemoryTrait};
-use remu64::{AccessKind, Engine, EngineMode, HookManager, Permission, Register};
+use remu64::{AccessKind, Engine, EngineMode, FaultOutcome, HookManager, Permission, Register};
 
 // ---------------------------------------------------------------------------
 // Win32 memory-protection constants used by the fixture.
@@ -634,7 +634,7 @@ fn an_uncaptured_page_is_an_error_when_the_fill_is_off() {
     );
 
     // The hook declines, so the engine would propagate that error.
-    let handled = HookManager::on_mem_fault(
+    let outcome = HookManager::on_mem_fault(
         &mut filler,
         &mut engine,
         AccessKind::Read,
@@ -642,7 +642,7 @@ fn an_uncaptured_page_is_an_error_when_the_fill_is_off() {
         8,
     )
     .unwrap();
-    assert!(!handled);
+    assert_eq!(outcome, FaultOutcome::Declined);
     assert!(filler.synthesized_pages().is_empty());
 }
 
@@ -657,9 +657,13 @@ fn an_uncaptured_page_reads_as_zeroes_when_the_fill_is_on_and_is_recorded() {
 
     // A mid-page address, as a real faulting access would give.
     let address = NEVER_CAPTURED + 0x123;
-    let handled =
+    let outcome =
         HookManager::on_mem_fault(&mut filler, &mut engine, AccessKind::Read, address, 8).unwrap();
-    assert!(handled, "the fill must service the fault");
+    assert_eq!(
+        outcome,
+        FaultOutcome::Handled,
+        "the fill must service the fault"
+    );
 
     // The retry the engine would perform now succeeds, and reads zeroes.
     let mut buf = [0xffu8; 8];
@@ -680,9 +684,13 @@ fn the_fill_never_invents_a_page_over_one_the_dump_captured() {
     let mut filler = ZeroPageFiller::new()
         .enabled(true)
         .captured_ranges_from(captured_ranges(file.path()));
-    let handled = filler.fill_page(&mut engine, RODATA_BASE, 8).unwrap();
+    let outcome = filler.fill_page(&mut engine, RODATA_BASE, 8).unwrap();
 
-    assert!(!handled, "a captured page must not be overwritten");
+    assert_eq!(
+        outcome,
+        FaultOutcome::Declined,
+        "a captured page must not be overwritten"
+    );
     assert!(filler.synthesized_pages().is_empty());
     assert_eq!(filler.declined_pages(), &[RODATA_BASE]);
 
@@ -717,12 +725,13 @@ fn the_fill_refuses_a_page_holding_a_captured_window_that_is_not_page_aligned() 
         .enabled(true)
         .captured_ranges_from(captured_ranges(file.path()));
 
-    let handled = filler
+    let outcome = filler
         .fill_page(&mut engine, TRIAGE_PAGE + 0x10, 8)
         .unwrap();
 
-    assert!(
-        !handled,
+    assert_eq!(
+        outcome,
+        FaultOutcome::Declined,
         "the page holds captured bytes; inventing over it would shadow them"
     );
     assert!(filler.synthesized_pages().is_empty());
@@ -754,7 +763,7 @@ fn without_the_captured_ranges_the_backings_own_probe_is_not_enough() {
         "nothing was supplied, which is exactly the risky setup"
     );
 
-    let handled = filler
+    let outcome = filler
         .fill_page(&mut engine, TRIAGE_PAGE + 0x10, 8)
         .unwrap();
 
@@ -762,8 +771,9 @@ fn without_the_captured_ranges_the_backings_own_probe_is_not_enough() {
     // the page, and `CowMemory::map`'s page-base probe does not catch it. If
     // that probe ever learns to look inside the page, this assertion is the one
     // that fails and says so.
-    assert!(
-        handled,
+    assert_eq!(
+        outcome,
+        FaultOutcome::Handled,
         "the unguarded fill must actually happen — that is the failure mode being pinned"
     );
     assert_eq!(filler.declined_pages(), &[] as &[u64]);

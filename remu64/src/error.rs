@@ -65,6 +65,16 @@ pub enum EmulatorError {
     /// trace moving would hide the very thing worth knowing.
     FaultsInUserMode(String),
     InvalidRegister(String),
+    /// The engine's internal "unwind out of this instruction and end the run
+    /// cleanly" signal, raised when a hook answers a fault with
+    /// [`FaultOutcome::Stop`](crate::hooks::FaultOutcome::Stop) or
+    /// [`PortInOutcome::Stop`](crate::hooks::PortInOutcome::Stop).
+    ///
+    /// A fault reaches the engine from deep inside an instruction, where the
+    /// only way to abandon what is in flight is to fail out of it. This variant
+    /// is that failure, and `step` absorbs it: it **never escapes a run**, which
+    /// ends `Ok(())` with [`Engine::stop_requested`](crate::Engine::stop_requested)
+    /// set. Returning it from a hook by hand has the same effect.
     EmulationStopped,
     HookError(String),
     InvalidArgument(String),

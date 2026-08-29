@@ -16,7 +16,7 @@
 //! every iteration, a separate piece of work — so they keep faulting
 //! unconditionally even with a hook installed that would answer every port.
 
-use remu64::hooks::HookManager;
+use remu64::hooks::{FaultOutcome, HookManager, PortInOutcome};
 use remu64::{Engine, EngineMode, OwnedMemory, Permission, Register, memory::MemoryTrait as _};
 
 const CODE: u64 = 0x1000;
@@ -29,6 +29,15 @@ const RUNAWAY_GUARD: usize = 8;
 /// The VMware backdoor port — used here purely as a realistic 16-bit port
 /// value for the DX-addressed forms, which the imm8 forms cannot express.
 const VM_PORT: u16 = 0x5658;
+/// What the DX-addressed tests actually load into RDX: [`VM_PORT`] in DX with
+/// every bit above it set to something else.
+///
+/// The port operand is DX, 16 bits, and nothing wider. Loading a bare
+/// `VM_PORT` would leave the upper 48 bits zero, so the test would pass just
+/// as happily against an engine that read EDX or the whole of RDX and
+/// truncated late — or not at all. Poisoning them means only a real 16-bit
+/// read of DX produces [`VM_PORT`].
+const POISONED_RDX: u64 = 0xDEAD_BEEF_1234_0000 | VM_PORT as u64;
 
 fn engine() -> Engine<OwnedMemory> {
     let mut engine = Engine::new(EngineMode::Mode64);
@@ -79,9 +88,9 @@ impl HookManager<OwnedMemory> for FixedPortIn {
         _e: &mut Engine<OwnedMemory>,
         port: u16,
         size: usize,
-    ) -> remu64::Result<Option<u64>> {
+    ) -> remu64::Result<PortInOutcome> {
         self.calls.push((port, size));
-        Ok(Some(self.value))
+        Ok(PortInOutcome::Value(self.value))
     }
 }
 
@@ -108,7 +117,7 @@ fn in_ax_dx_reads_the_port_from_dx_and_masks_to_the_low_word() {
     let mut e = engine();
     // 66 ED        in ax, dx
     write_code(&mut e, CODE, &[0x66, 0xED]);
-    e.reg_write(Register::RDX, VM_PORT as u64);
+    e.reg_write(Register::RDX, POISONED_RDX);
     e.reg_write(Register::RAX, 0xFEDC_BA98_7654_3210);
 
     let mut hooks = FixedPortIn {
@@ -128,7 +137,7 @@ fn in_eax_dx_zero_extends_the_truncated_value_into_rax() {
     let mut e = engine();
     // ED           in eax, dx
     write_code(&mut e, CODE, &[0xED]);
-    e.reg_write(Register::RDX, VM_PORT as u64);
+    e.reg_write(Register::RDX, POISONED_RDX);
     e.reg_write(Register::RAX, 0xFFFF_FFFF_FFFF_FFFF);
 
     let mut hooks = FixedPortIn {
@@ -146,10 +155,18 @@ fn in_eax_dx_zero_extends_the_truncated_value_into_rax() {
 // OUT: a hook that observes the port, size, and value
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
 struct RecordingPortOut {
     calls: Vec<(u16, usize, u64)>,
-    handle: bool,
+    answer: FaultOutcome,
+}
+
+impl RecordingPortOut {
+    fn answering(answer: FaultOutcome) -> Self {
+        Self {
+            calls: Vec::new(),
+            answer,
+        }
+    }
 }
 
 impl HookManager<OwnedMemory> for RecordingPortOut {
@@ -159,9 +176,9 @@ impl HookManager<OwnedMemory> for RecordingPortOut {
         port: u16,
         size: usize,
         value: u64,
-    ) -> remu64::Result<bool> {
+    ) -> remu64::Result<FaultOutcome> {
         self.calls.push((port, size, value));
-        Ok(self.handle)
+        Ok(self.answer)
     }
 }
 
@@ -172,10 +189,7 @@ fn out_imm8_al_reports_the_port_size_and_masked_value() {
     write_code(&mut e, CODE, &[0xE6, 0x60]);
     e.reg_write(Register::RAX, 0xFFFF_FFFF_FFFF_FFAB);
 
-    let mut hooks = RecordingPortOut {
-        handle: true,
-        ..Default::default()
-    };
+    let mut hooks = RecordingPortOut::answering(FaultOutcome::Handled);
     e.emu_start_with_hooks(CODE, 0, 0, 1, &mut hooks).unwrap();
 
     assert_eq!(hooks.calls, vec![(0x60, 1, 0xAB)]);
@@ -186,13 +200,10 @@ fn out_dx_eax_reports_the_port_from_dx_and_the_32_bit_value() {
     let mut e = engine();
     // EF           out dx, eax
     write_code(&mut e, CODE, &[0xEF]);
-    e.reg_write(Register::RDX, VM_PORT as u64);
+    e.reg_write(Register::RDX, POISONED_RDX);
     e.reg_write(Register::RAX, 0x1122_3344_CAFE_BABE);
 
-    let mut hooks = RecordingPortOut {
-        handle: true,
-        ..Default::default()
-    };
+    let mut hooks = RecordingPortOut::answering(FaultOutcome::Handled);
     e.emu_start_with_hooks(CODE, 0, 0, 1, &mut hooks).unwrap();
 
     assert_eq!(hooks.calls, vec![(VM_PORT, 4, 0xCAFE_BABE)]);
@@ -229,8 +240,8 @@ impl HookManager<OwnedMemory> for DecliningHooks {
         _e: &mut Engine<OwnedMemory>,
         _port: u16,
         _size: usize,
-    ) -> remu64::Result<Option<u64>> {
-        Ok(None)
+    ) -> remu64::Result<PortInOutcome> {
+        Ok(PortInOutcome::Declined)
     }
 
     fn on_port_out(
@@ -239,8 +250,8 @@ impl HookManager<OwnedMemory> for DecliningHooks {
         _port: u16,
         _size: usize,
         _value: u64,
-    ) -> remu64::Result<bool> {
-        Ok(false)
+    ) -> remu64::Result<FaultOutcome> {
+        Ok(FaultOutcome::Declined)
     }
 }
 
@@ -268,8 +279,8 @@ impl HookManager<OwnedMemory> for AnswersEverything {
         _e: &mut Engine<OwnedMemory>,
         _port: u16,
         _size: usize,
-    ) -> remu64::Result<Option<u64>> {
-        Ok(Some(0))
+    ) -> remu64::Result<PortInOutcome> {
+        Ok(PortInOutcome::Value(0))
     }
 
     fn on_port_out(
@@ -278,8 +289,8 @@ impl HookManager<OwnedMemory> for AnswersEverything {
         _port: u16,
         _size: usize,
         _value: u64,
-    ) -> remu64::Result<bool> {
-        Ok(true)
+    ) -> remu64::Result<FaultOutcome> {
+        Ok(FaultOutcome::Handled)
     }
 }
 
@@ -312,10 +323,10 @@ impl HookManager<OwnedMemory> for StopOnPortIn {
         e: &mut Engine<OwnedMemory>,
         _port: u16,
         _size: usize,
-    ) -> remu64::Result<Option<u64>> {
+    ) -> remu64::Result<PortInOutcome> {
         self.calls += 1;
         e.emu_stop();
-        Ok(Some(0xAB))
+        Ok(PortInOutcome::Value(0xAB))
     }
 }
 
@@ -352,10 +363,10 @@ impl HookManager<OwnedMemory> for StopOnPortOut {
         _port: u16,
         _size: usize,
         _value: u64,
-    ) -> remu64::Result<bool> {
+    ) -> remu64::Result<FaultOutcome> {
         self.calls += 1;
         e.emu_stop();
-        Ok(true)
+        Ok(FaultOutcome::Handled)
     }
 }
 
@@ -375,4 +386,100 @@ fn emu_stop_from_on_port_out_finishes_the_current_instruction_then_stops() {
     assert_eq!(hooks.calls, 1);
     assert_eq!(e.reg_read(Register::RIP), CODE + 2);
     assert_eq!(e.reg_read(Register::RDX), 0);
+}
+
+// ---------------------------------------------------------------------------
+// The third outcome: decline *and* end the run cleanly
+// ---------------------------------------------------------------------------
+
+/// Declines every port and asks for a clean halt rather than the `#GP`.
+///
+/// The distinction this pins is the one `Ok(None)`/`Ok(false)` could not make:
+/// "I do not model this port, and the run should fail" versus "I do not model
+/// this port, but stop rather than report it". A consumer probing for VM
+/// detection wants the second when it has already recorded which ports were
+/// asked for.
+#[derive(Default)]
+struct StopInsteadOfFaulting {
+    ports: Vec<u16>,
+}
+
+impl HookManager<OwnedMemory> for StopInsteadOfFaulting {
+    fn on_port_in(
+        &mut self,
+        _e: &mut Engine<OwnedMemory>,
+        port: u16,
+        _size: usize,
+    ) -> remu64::Result<PortInOutcome> {
+        self.ports.push(port);
+        Ok(PortInOutcome::Stop)
+    }
+
+    fn on_port_out(
+        &mut self,
+        _e: &mut Engine<OwnedMemory>,
+        port: u16,
+        _size: usize,
+        _value: u64,
+    ) -> remu64::Result<FaultOutcome> {
+        self.ports.push(port);
+        Ok(FaultOutcome::Stop)
+    }
+}
+
+#[test]
+fn on_port_in_answering_stop_ends_the_run_cleanly_instead_of_faulting() {
+    let mut e = engine();
+    // 0x1000: in al, 0x60      (2 bytes — the hook refuses it)
+    // 0x1002: mov rdx, 0x1111  (must not run)
+    write_code(&mut e, CODE, &[0xE4, 0x60]);
+    write_code(&mut e, CODE + 2, &MOV_RDX_1111);
+    e.reg_write(Register::RAX, 0xFFFF_FFFF_FFFF_FFFF);
+
+    let mut hooks = StopInsteadOfFaulting::default();
+    e.emu_start_with_hooks(CODE, 0, 0, RUNAWAY_GUARD, &mut hooks)
+        .expect("a stop from a declining port hook is not an error");
+
+    assert_eq!(hooks.ports, vec![0x60]);
+    assert!(e.stop_requested());
+    // The `IN` did not complete, so the accumulator is untouched — the hook
+    // refused to answer, and nothing invented a value for it.
+    assert_eq!(e.reg_read(Register::RAX), 0xFFFF_FFFF_FFFF_FFFF);
+    assert_eq!(e.reg_read(Register::RDX), 0);
+}
+
+#[test]
+fn on_port_out_answering_stop_ends_the_run_cleanly_instead_of_faulting() {
+    let mut e = engine();
+    // 0x1000: out 0x60, al     (2 bytes — the hook refuses it)
+    // 0x1002: mov rdx, 0x1111  (must not run)
+    write_code(&mut e, CODE, &[0xE6, 0x60]);
+    write_code(&mut e, CODE + 2, &MOV_RDX_1111);
+    e.reg_write(Register::RAX, 0xAB);
+
+    let mut hooks = StopInsteadOfFaulting::default();
+    e.emu_start_with_hooks(CODE, 0, 0, RUNAWAY_GUARD, &mut hooks)
+        .expect("a stop from a declining port hook is not an error");
+
+    assert_eq!(hooks.ports, vec![0x60]);
+    assert!(e.stop_requested());
+    assert_eq!(e.reg_read(Register::RDX), 0);
+}
+
+#[test]
+fn a_declining_port_hook_still_faults_and_does_not_look_like_a_stop() {
+    // The counterweight: `Declined` must not have gone soft now that `Stop`
+    // exists next to it. Same shape as the two tests above, one answer
+    // different, and the run must still die on the `#GP`.
+    let mut e = engine();
+    write_code(&mut e, CODE, &[0xE4, 0x60]); // in al, 0x60
+    let mut hooks = DecliningHooks;
+    assert_user_mode_fault(e.emu_start_with_hooks(CODE, 0, 0, 1, &mut hooks), "in");
+    assert!(!e.stop_requested());
+
+    let mut e = engine();
+    write_code(&mut e, CODE, &[0xE6, 0x60]); // out 0x60, al
+    let mut hooks = DecliningHooks;
+    assert_user_mode_fault(e.emu_start_with_hooks(CODE, 0, 0, 1, &mut hooks), "out");
+    assert!(!e.stop_requested());
 }

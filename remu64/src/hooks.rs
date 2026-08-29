@@ -26,14 +26,74 @@ pub enum HookAction {
     Stop,
 }
 
+/// What a hook that was handed a fault decided to do about it.
+///
+/// Returned by [`HookManager::on_mem_fault`], [`HookManager::on_prot_fault`],
+/// [`HookManager::on_invalid`] and [`HookManager::on_port_out`];
+/// [`HookManager::on_port_in`] answers with a [`PortInOutcome`] instead,
+/// because its "handled" carries the value the port read produced.
+///
+/// The question is three-way, not two, because *declining* and *halting* are
+/// different intentions and the engine cannot tell them apart from a bare
+/// `false`. See ["Handled, declined, or
+/// stop"](HookManager#handled-declined-or-stop) for the whole contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultOutcome {
+    /// The hook dealt with the situation.
+    ///
+    /// For [`on_mem_fault`](HookManager::on_mem_fault) and
+    /// [`on_prot_fault`](HookManager::on_prot_fault) this means **retry the
+    /// faulting access**, which the engine does exactly once. For
+    /// [`on_invalid`](HookManager::on_invalid) and
+    /// [`on_port_out`](HookManager::on_port_out) it means **continue past the
+    /// instruction**: the hook did the instruction's job itself and nothing is
+    /// retried.
+    Handled,
+    /// The hook did not deal with it. The engine raises the original error,
+    /// which propagates out of the run as `Err(..)`. This is the default for
+    /// every one of these hooks, and it is exactly what happens with no hook
+    /// installed at all.
+    Declined,
+    /// The hook did not deal with it and wants the run to end **cleanly**
+    /// anyway: `Ok(())`, with the fault's own error discarded.
+    ///
+    /// Identical to [`Declined`](Self::Declined) in every other respect — no
+    /// retry, the faulting operation does not complete — and it sets the stop
+    /// flag, so [`Engine::stop_requested`] answers `true` afterwards.
+    ///
+    /// Choosing this is choosing to lose an accurate error, so record whatever
+    /// the caller will need before returning it.
+    Stop,
+}
+
+/// What [`HookManager::on_port_in`] decided about a port read.
+///
+/// The same three outcomes as [`FaultOutcome`], except that "handled" has to
+/// carry the value the port produced — which is the whole point of the hook,
+/// so it is named for the value rather than for the handling. The two arms
+/// that produce no value keep the [`FaultOutcome`] names, so the three-way
+/// shape reads the same across all five hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortInOutcome {
+    /// The hook answered the read. `value` is written into AL/AX/EAX truncated
+    /// to the operand size, and the run continues past the `IN`.
+    Value(u64),
+    /// The hook did not answer. The engine raises the same `FaultsInUserMode`
+    /// it raises with no hook installed. The default.
+    Declined,
+    /// The hook did not answer and wants the run to end cleanly: `Ok(())`,
+    /// with the `FaultsInUserMode` discarded. See [`FaultOutcome::Stop`].
+    Stop,
+}
+
 /// Callbacks the engine invokes while emulating.
 ///
 /// # Steering emulation from a hook
 ///
 /// Every hook receives `&mut Engine`, so *all* of them — not just the two that
 /// return a [`HookAction`] — can ask the run to **stop**. Only some of them can
-/// **redirect** it, and for five of them the stop lands only alongside the
-/// right return value (see [below](#a-stop-from-a-declining-hook-does-not-stop-the-run)).
+/// **redirect** it, and five of them say so through their return value instead
+/// (see [below](#handled-declined-or-stop)).
 ///
 /// ## Stop
 ///
@@ -54,34 +114,58 @@ pub enum HookAction {
 /// stopped you and stops again at the same address. See [`Engine::emu_stop`]
 /// for that and for why a `REP` string operation counts as one instruction.
 ///
-/// ### A stop from a *declining* hook does not stop the run
+/// ### Handled, declined, or stop
 ///
-/// Five hooks answer with handled-ness instead of a [`HookAction`]:
+/// Five hooks are handed a situation the engine cannot proceed through on its
+/// own and answer with an outcome rather than a [`HookAction`]:
 /// [`on_mem_fault`](Self::on_mem_fault), [`on_prot_fault`](Self::on_prot_fault),
 /// [`on_invalid`](Self::on_invalid), [`on_port_in`](Self::on_port_in), and
-/// [`on_port_out`](Self::on_port_out). "Handled" means two different things
-/// across them, and it is worth keeping straight: `Ok(true)` from
-/// `on_mem_fault`/`on_prot_fault` means **retry the same access**, while
-/// `Ok(true)` (or `Ok(Some(..))`) from `on_invalid`/`on_port_in`/`on_port_out`
-/// means **continue past it** — the hook did the instruction's job itself and
-/// nothing is retried.
+/// [`on_port_out`](Self::on_port_out). Four return a [`FaultOutcome`];
+/// `on_port_in` returns a [`PortInOutcome`], whose "handled" carries the value
+/// the port read produced. All three answers are reachable from every one of
+/// them:
 ///
-/// For all five, a [`Engine::emu_stop`] takes effect **only when the hook also
-/// claims the situation is handled** — `Ok(true)`, or `Ok(Some(..))` for
-/// `on_port_in`. Decline, and the engine raises the original error right there;
-/// it propagates out of `step` and the run ends `Err(..)` while the stop flag —
-/// still set, still visible to [`Engine::stop_requested`] — is never reached.
-/// The error wins, silently.
+/// - **Handled** ([`FaultOutcome::Handled`], [`PortInOutcome::Value`]) — the
+///   hook dealt with it. That means two different things across the five, and
+///   it is worth keeping straight: for `on_mem_fault`/`on_prot_fault` it means
+///   **retry the same access**, exactly once; for
+///   `on_invalid`/`on_port_in`/`on_port_out` it means **continue past it** —
+///   the hook did the instruction's job itself and nothing is retried.
+/// - **Declined** — the hook did not deal with it. The engine raises the
+///   original error right there; it propagates out of `step` and the run ends
+///   `Err(..)`. This is every one of these hooks' default, and it is exactly
+///   what happens with no hook installed.
+/// - **Stop** — the hook did not deal with it *and* wants the run to end
+///   cleanly regardless. The engine's state matches `Declined` in every
+///   respect — no retry, the faulting operation does not complete, and (for
+///   `on_invalid` at decode time) RIP goes back onto the faulting bytes. The
+///   one difference is the run's result: `Ok(())`, with **the fault's own
+///   error discarded**. `Stop` also sets the stop flag, so
+///   [`Engine::stop_requested`] answers `true` afterwards, which is how a
+///   caller tells this ending from reaching `until`.
 ///
-/// This is deliberate, not an oversight: turning decline-plus-stop into
-/// `Ok(())` would swallow an accurate error that the caller needs. The
-/// consequence is that "I cannot repair this — halt cleanly so my caller can
-/// inspect what I recorded" is **not expressible** from these five. A hook
-/// that wants a clean halt has to claim the situation (and, for the two fault
-/// hooks, actually make the one retry succeed) and then stop; a hook that
-/// wants the failure reported declines and lets the `Err` be the run's result.
-/// Either way the hook's own state is still there to inspect afterwards, so
-/// recording the reason and declining loses nothing but the exit code.
+/// `Stop` is a consumer explicitly choosing to lose an accurate error, and the
+/// only reason that is honest is that it had to say so. A hook taking it is
+/// expected to have recorded whatever its caller will need *first*: rdex's
+/// `ZeroPageFiller` is the shape — refuse the page, record the refusal in
+/// `declined_pages()`, halt cleanly, and let the caller read the record rather
+/// than an `Err`. If the failure should be reported instead, decline and let
+/// the `Err` be the run's result; nothing is lost either way but the exit
+/// code.
+///
+/// Calling [`Engine::emu_stop`] and *declining* is not the same thing and
+/// cannot be: the flag alone cannot tell the engine to drop the error, which
+/// is precisely why the outcome has to say it. Such a hook still ends the run
+/// with the fault's `Err`, and the flag it set is simply visible afterwards.
+///
+/// One caveat, and it is the same for `Stop` as for `Declined`: a fault raised
+/// **during** an instruction aborts that instruction. It does not run to
+/// completion, it may already have applied part of its effect, and RIP is left
+/// past it (`step` advances RIP before executing). That is the one place the
+/// "instructions are never torn in half" rule above does not hold — a failing
+/// access ends the instruction wherever it got to, and choosing `Stop` only
+/// changes what the *run* returns. Halting without tearing anything is what
+/// [`Engine::emu_stop`] from an ordinary hook is for.
 ///
 /// ## Redirect — only from hooks that run during execution
 ///
@@ -95,11 +179,11 @@ pub enum HookAction {
 /// step at the target rather than after the `SYSCALL`.
 ///
 /// One carve-out: `on_invalid` fires from two places, and the **decode-time**
-/// one keeps the hook's RIP write only on `Ok(true)`. Decline there and `step`
-/// restores RIP to the faulting bytes before returning the error, discarding
+/// one keeps the hook's RIP write only on [`FaultOutcome::Handled`]. Decline
+/// or stop there and `step` restores RIP to the faulting bytes, discarding
 /// whatever the hook wrote — nothing executed, so the address the error names
-/// is where RIP belongs. The execute-time arm has no such restore. See
-/// [`on_invalid`](Self::on_invalid) for the full table.
+/// (or would have named) is where RIP belongs. The execute-time arm has no
+/// such restore. See [`on_invalid`](Self::on_invalid) for the full table.
 ///
 /// A RIP write from `on_pre_code`, `on_fetch`, `on_code`, or
 /// `on_mem_fault`/`on_prot_fault` on a fetch is **silently discarded**: `step`
@@ -110,7 +194,10 @@ pub enum HookAction {
 /// resume the run again.
 ///
 /// Returning `Err` from a hook aborts the run with that error — use it only for
-/// an actual failure, never as a way to stop a run that is going fine.
+/// an actual failure, never as a way to stop a run that is going fine. The one
+/// exception is [`EmulatorError::EmulationStopped`](crate::EmulatorError::EmulationStopped),
+/// the engine's internal stop signal: it is absorbed rather than reported, and
+/// returning it is equivalent to the `Stop` outcome above.
 ///
 /// # Repairing a fault
 ///
@@ -119,8 +206,8 @@ pub enum HookAction {
 /// failed access instead of merely watching it fail. Both answer the same
 /// question — "did you handle it?" — and both are subject to the same retry
 /// discipline: the engine retries the faulting operation **exactly once**, so a
-/// hook that claims `Ok(true)` without fixing anything produces the second
-/// attempt's error rather than an infinite loop.
+/// hook that returns [`FaultOutcome::Handled`] without fixing anything produces
+/// the second attempt's error rather than an infinite loop.
 ///
 /// ## What `address` and `size` mean
 ///
@@ -237,13 +324,16 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// why the kind is worth branching on: mapping a data page, mapping a
     /// writable page, and paging in code are different decisions.
     ///
-    /// Return `Ok(true)` to say the memory is now there: the engine retries the
-    /// faulting operation **exactly once** and, if it fails again, returns the
-    /// error from that retry. There is deliberately no loop — a hook that
-    /// returns `Ok(true)` without mapping anything ends the run with an error
-    /// rather than spinning. Return `Ok(false)` (the default) to let the
-    /// original [`UnmappedMemory`](crate::EmulatorError::UnmappedMemory) error
-    /// propagate.
+    /// Return [`FaultOutcome::Handled`] to say the memory is now there: the
+    /// engine retries the faulting operation **exactly once** and, if it fails
+    /// again, returns the error from that retry. There is deliberately no
+    /// loop — a hook that claims `Handled` without mapping anything ends the
+    /// run with an error rather than spinning. Return
+    /// [`FaultOutcome::Declined`] (the default) to let the original
+    /// [`UnmappedMemory`](crate::EmulatorError::UnmappedMemory) error
+    /// propagate, or [`FaultOutcome::Stop`] to decline *and* end the run
+    /// cleanly with `Ok(())`, discarding that error — see ["Handled, declined,
+    /// or stop"](#handled-declined-or-stop).
     ///
     /// A mapped page with the wrong permissions is *not* this hook — see
     /// [`on_prot_fault`](Self::on_prot_fault).
@@ -253,9 +343,9 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
         kind: AccessKind,
         address: u64,
         size: usize,
-    ) -> Result<bool> {
+    ) -> Result<FaultOutcome> {
         let _ = (engine, kind, address, size);
-        Ok(false)
+        Ok(FaultOutcome::Declined)
     }
 
     /// Called when an access finds a page mapped at `address` but **without the
@@ -266,14 +356,16 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// on purpose: "map me a page" and "change this page's protection" are
     /// different repairs, and a consumer usually wants exactly one of them.
     ///
-    /// Return `Ok(true)` to say the protection is now right — typically after
-    /// `engine.memory.protect(..)`. The engine retries the faulting operation
-    /// **exactly once** and, if it fails again, returns the error from that
-    /// retry; there is no loop, so a hook that lies about having fixed the
-    /// protection ends the run with an error. Return `Ok(false)` (the default)
-    /// to let the original
+    /// Return [`FaultOutcome::Handled`] to say the protection is now right —
+    /// typically after `engine.memory.protect(..)`. The engine retries the
+    /// faulting operation **exactly once** and, if it fails again, returns the
+    /// error from that retry; there is no loop, so a hook that lies about
+    /// having fixed the protection ends the run with an error. Return
+    /// [`FaultOutcome::Declined`] (the default) to let the original
     /// [`PermissionDenied`](crate::EmulatorError::PermissionDenied) error
-    /// propagate.
+    /// propagate, or [`FaultOutcome::Stop`] to decline *and* end the run
+    /// cleanly with `Ok(())`, discarding that error — see ["Handled, declined,
+    /// or stop"](#handled-declined-or-stop).
     ///
     /// A fetch reaches this hook from two different places, and they retry
     /// differently:
@@ -307,8 +399,10 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// So a hook written for the documented pattern can get an error back from
     /// the repair itself. **Do not propagate it with `?`** — that aborts the
     /// run outright and skips the one-retry flow described above. Either
-    /// handle it and return `Ok(false)`, which lets the original, accurate
-    /// `PermissionDenied` reach the caller, or return `Ok(true)` only when the
+    /// handle it and return [`FaultOutcome::Declined`], which lets the
+    /// original, accurate `PermissionDenied` reach the caller (or
+    /// [`FaultOutcome::Stop`], if the run should end cleanly instead of
+    /// reporting it), or return [`FaultOutcome::Handled`] only when the
     /// `protect` actually succeeded.
     ///
     /// A page the overlay already owns re-protects normally; only a page still
@@ -321,9 +415,9 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
         kind: AccessKind,
         address: u64,
         size: usize,
-    ) -> Result<bool> {
+    ) -> Result<FaultOutcome> {
         let _ = (engine, kind, address, size);
-        Ok(false)
+        Ok(FaultOutcome::Declined)
     }
 
     /// Called when the guest traps: `INT imm8`, `INT3`, or `SYSCALL`.
@@ -375,13 +469,23 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// bytes (1, 2, or 4; the accumulator register is AL/AX/EAX accordingly).
     ///
     /// Real hardware #GPs every port access in user mode (CPL 3 vs. IOPL 0),
-    /// which is what happens by default here too: return `Ok(None)` (the
-    /// default) to say "not handled" and the engine raises the same
-    /// `FaultsInUserMode` it always has. Return `Ok(Some(value))` to model a
-    /// device or a VM-detection port (e.g. the VMware backdoor port `0x5658`)
-    /// — `value` is written into AL/AX/EAX truncated to `size`, following the
+    /// which is what happens by default here too: return
+    /// [`PortInOutcome::Declined`] (the default) to say "not answered" and the
+    /// engine raises the same `FaultsInUserMode` it always has. Return
+    /// [`PortInOutcome::Value(value)`](PortInOutcome::Value) to model a device
+    /// or a VM-detection port (e.g. the VMware backdoor port `0x5658`) —
+    /// `value` is written into AL/AX/EAX truncated to `size`, following the
     /// engine's normal partial-register rules (a 4-byte write to EAX
     /// zero-extends into RAX; 1- and 2-byte writes preserve the rest of RAX).
+    /// Return [`PortInOutcome::Stop`] to decline *and* end the run cleanly
+    /// with `Ok(())`, discarding the fault — see ["Handled, declined, or
+    /// stop"](#handled-declined-or-stop).
+    ///
+    /// This is the one of the five whose outcome carries a payload, which is
+    /// why it has its own enum rather than reusing [`FaultOutcome`]: the value
+    /// *is* the answer, and `Value(v)` says so where a unit `Handled` beside
+    /// an out-parameter would not. The other two arms keep the `FaultOutcome`
+    /// names.
     ///
     /// `INS*` (the string form) is deliberately **not** routed here: it moves
     /// memory and adjusts RSI/RCX on every iteration, which is a separate
@@ -392,9 +496,9 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
         engine: &mut Engine<M, PS>,
         port: u16,
         size: usize,
-    ) -> Result<Option<u64>> {
+    ) -> Result<PortInOutcome> {
         let _ = (engine, port, size);
-        Ok(None)
+        Ok(PortInOutcome::Declined)
     }
 
     /// Called for `OUT`'s register/immediate forms — the write counterpart of
@@ -402,9 +506,12 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// thing; `value` is the source already read from AL/AX/EAX and masked to
     /// `size`.
     ///
-    /// Return `Ok(true)` to say "handled" and the run continues past the
-    /// `OUT`. Return `Ok(false)` (the default) to let the same
-    /// `FaultsInUserMode` propagate as when no hook is installed.
+    /// Return [`FaultOutcome::Handled`] to say "handled" and the run continues
+    /// past the `OUT`. Return [`FaultOutcome::Declined`] (the default) to let
+    /// the same `FaultsInUserMode` propagate as when no hook is installed, or
+    /// [`FaultOutcome::Stop`] to decline *and* end the run cleanly with
+    /// `Ok(())`, discarding that fault — see ["Handled, declined, or
+    /// stop"](#handled-declined-or-stop).
     ///
     /// `OUTS*` (the string form) is not routed here either — see
     /// [`on_port_in`](Self::on_port_in).
@@ -414,9 +521,9 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
         port: u16,
         size: usize,
         value: u64,
-    ) -> Result<bool> {
+    ) -> Result<FaultOutcome> {
         let _ = (engine, port, size, value);
-        Ok(false)
+        Ok(FaultOutcome::Declined)
     }
 
     /// Called when the engine cannot decode or execute the instruction at
@@ -435,17 +542,21 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     ///   instruction should compute the result from scratch rather than assume
     ///   the guest state it sees is untouched.
     ///
-    /// Return `Ok(true)` to say "I handled it": the hook emulated the
-    /// instruction itself and the run continues. Return `Ok(false)` (the
-    /// default) to let the original error propagate and end the run.
+    /// Return [`FaultOutcome::Handled`] to say "I handled it": the hook
+    /// emulated the instruction itself and the run continues. Return
+    /// [`FaultOutcome::Declined`] (the default) to let the original error
+    /// propagate and end the run, or [`FaultOutcome::Stop`] to decline *and*
+    /// end the run cleanly with `Ok(())`, discarding that error — see
+    /// ["Handled, declined, or stop"](#handled-declined-or-stop).
     ///
     /// # What RIP holds
     ///
     /// On entry RIP is always `address + size`, so a hook that handles the
     /// instruction can simply return and the run resumes after it — or write
-    /// RIP to redirect instead. What differs is the *declined* case:
+    /// RIP to redirect instead. What differs is the *declined* case, and
+    /// `Stop` follows `Declined` here exactly:
     ///
-    /// | | `Ok(true)` | `Ok(false)` |
+    /// | | `Handled` | `Declined` / `Stop` |
     /// | --- | --- | --- |
     /// | decode-time | `address + size` (or wherever the hook wrote) | **restored to `address`** |
     /// | execute-time | `address + size` (or wherever the hook wrote) | left at `address + size` |
@@ -458,6 +569,12 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// and the instruction may have half-run, so there is nothing coherent to
     /// restore to.
     ///
+    /// `Stop` shares the restore because it is a decline: a run halted at
+    /// decode time leaves RIP pointing *at* the bytes that did not run, which
+    /// is the same place every other pre-execution stop leaves it. A hook that
+    /// wants to redirect and then halt should return `Handled` with RIP
+    /// written and call [`Engine::emu_stop`] instead.
+    ///
     /// `FaultsInUserMode` is deliberately *not* routed here: that variant means
     /// "the guest ran something that faults on real hardware", which is a
     /// different finding from "remu64 cannot decode/execute this", and stays
@@ -467,9 +584,9 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
         engine: &mut Engine<M, PS>,
         address: u64,
         size: usize,
-    ) -> Result<bool> {
+    ) -> Result<FaultOutcome> {
         let _ = (engine, address, size);
-        Ok(false)
+        Ok(FaultOutcome::Declined)
     }
 }
 
