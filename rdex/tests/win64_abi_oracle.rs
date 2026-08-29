@@ -85,6 +85,26 @@
 //! off on a host that can run it perfectly well. See [`oracle_check`] for the
 //! skip and for `RDEX_REQUIRE_WIN64_ORACLE=1`, which turns the skip into a
 //! failure.
+//!
+//! # How the skip actually works here, and why it is not shaped like `avx.rs`
+//!
+//! **The `#[cfg(target_arch = "x86_64")]` on `mod oracle` is the skip.** On any
+//! other architecture the cases do not exist; on x86-64 every one of them runs,
+//! unconditionally. The strict-mode failure is the single
+//! `#[cfg(not(target_arch = "x86_64"))]` test below, which is the only thing
+//! that can observe a host the module was compiled away on.
+//!
+//! So no case in `mod oracle` calls [`host_can_run_the_oracle`], and none
+//! should. `remu64/tests/differential/avx.rs` opens each case with a runtime
+//! guard because AVX is a *runtime* property of the executing CPU: the module
+//! compiles either way and the guard genuinely decides something. x86-64 is a
+//! *compile-time* property, so the same guard inside a `cfg`-gated module is a
+//! condition that is false by construction — a branch that can never be taken,
+//! wearing the costume of a check. Nine of them stood here once. In a file
+//! whose entire reason for existing is that a test which cannot fail is not a
+//! test, they were the worst possible thing to leave lying around for the next
+//! person to copy. [`oracle_check`] is still exercised — directly, by the unit
+//! tests below, which feed it both answers.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -96,6 +116,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static ORACLE_SKIPPED: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether this machine can run the comparisons below at all.
+///
+/// Only the `cfg(not(target_arch = "x86_64"))` test below calls this, which is
+/// why it carries an `allow` for the host builds where nothing does. On an
+/// x86-64 host the module-level `#[cfg]` has already decided, and a runtime
+/// call would be the always-false condition the module docs describe.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
 fn host_can_run_the_oracle() -> bool {
     oracle_check(
         cfg!(target_arch = "x86_64"),
@@ -177,8 +203,6 @@ fn the_win64_abi_oracle_needs_an_x86_64_host() {
 
 #[cfg(target_arch = "x86_64")]
 mod oracle {
-    use super::host_can_run_the_oracle;
-
     use anyhow::Result;
     use iced_x86::{
         Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind,
@@ -221,6 +245,25 @@ mod oracle {
         decoder.decode()
     }
 
+    /// Follow a `jmp` thunk to the body it forwards to.
+    ///
+    /// A debug build behind an incremental linker can hand out the address of a
+    /// one-instruction `jmp` thunk rather than the body. Follow at most a
+    /// couple of those. (A genuine tail call looks the same, and following it
+    /// would still land on the code that does the work.)
+    fn resolve_entry(entry: usize) -> usize {
+        let mut entry = entry;
+        for _ in 0..2 {
+            let insn = unsafe { decode_at(entry) };
+            if insn.mnemonic() == Mnemonic::Jmp && insn.op0_kind() == OpKind::NearBranch64 {
+                entry = insn.near_branch64() as usize;
+            } else {
+                break;
+            }
+        }
+        entry
+    }
+
     /// The machine code of the callee entered at `entry`, byte for byte as the
     /// host executes it.
     ///
@@ -232,19 +275,7 @@ mod oracle {
     /// which is the only kind whose behaviour is identical in the two runs by
     /// construction.
     fn callee_code(entry: usize) -> Vec<u8> {
-        // A debug build behind an incremental linker can hand out the address
-        // of a one-instruction `jmp` thunk rather than the body. Follow at most
-        // a couple of those. (A genuine tail call looks the same, and following
-        // it would still land on the code that does the work.)
-        let mut entry = entry;
-        for _ in 0..2 {
-            let insn = unsafe { decode_at(entry) };
-            if insn.mnemonic() == Mnemonic::Jmp && insn.op0_kind() == OpKind::NearBranch64 {
-                entry = insn.near_branch64() as usize;
-            } else {
-                break;
-            }
-        }
+        let entry = resolve_entry(entry);
 
         let mut bytes = Vec::new();
         let mut addr = entry;
@@ -618,10 +649,6 @@ mod oracle {
 
     #[test]
     fn six_integer_arguments_land_where_rustc_puts_them() {
-        if !host_can_run_the_oracle() {
-            return;
-        }
-
         let (native, args) = both_ways!(six_integers(
             int 0x0123_4567_89ab_cdef,
             int 0xfedc_ba98_7654_3210,
@@ -642,10 +669,6 @@ mod oracle {
 
     #[test]
     fn seven_integer_arguments_survive_an_odd_stack_argument_count() {
-        if !host_can_run_the_oracle() {
-            return;
-        }
-
         let (native, args) = both_ways!(seven_integers(
             int 0x1111_1111_1111_1111,
             int 0x2222_2222_2222_2222,
@@ -667,10 +690,6 @@ mod oracle {
 
     #[test]
     fn two_doubles_travel_in_the_sse_register_bank() {
-        if !host_can_run_the_oracle() {
-            return;
-        }
-
         let (native, args) = both_ways!(two_doubles(flt 1.5, flt 0.25));
 
         let executor = run_under_emulator(two_doubles as *const () as usize, args);
@@ -683,10 +702,6 @@ mod oracle {
 
     #[test]
     fn six_doubles_reach_two_stack_slots_as_bit_patterns() {
-        if !host_can_run_the_oracle() {
-            return;
-        }
-
         // Exactly representable, so the comparison is about placement rather
         // than about rounding.
         let (native, args) = both_ways!(six_doubles(
@@ -705,10 +720,6 @@ mod oracle {
 
     #[test]
     fn a_mixed_signature_picks_registers_by_position() {
-        if !host_can_run_the_oracle() {
-            return;
-        }
-
         // A quiet NaN with a payload, and a negative zero: both survive the
         // journey intact, and both are values an implementation routing a float
         // through an integer path would mangle.
@@ -730,10 +741,6 @@ mod oracle {
 
     #[test]
     fn every_argument_of_a_mixed_eight_argument_frame_arrives_byte_for_byte() {
-        if !host_can_run_the_oracle() {
-            return;
-        }
-
         const A: u64 = 0x0123_4567_89ab_cdef;
         const B: u64 = 0xfedc_ba98_7654_3210;
         const C: u64 = 0x8000_0000_0000_0001;
@@ -808,10 +815,6 @@ mod oracle {
 
     #[test]
     fn an_fname_marshalled_by_reference_matches_a_compiler_laid_out_struct() {
-        if !host_can_run_the_oracle() {
-            return;
-        }
-
         const COMPARISON_INDEX: i32 = 0x1234_5678;
         // Negative, so a marshaller writing anything other than the two's
         // complement little-endian bytes shows up here.
@@ -843,10 +846,6 @@ mod oracle {
 
     #[test]
     fn an_fstring_marshalled_by_reference_matches_a_compiler_laid_out_struct() {
-        if !host_can_run_the_oracle() {
-            return;
-        }
-
         const NUM: i32 = 4;
         // Deliberately not equal to `num`: a marshaller writing the same value
         // into both fields, or reading one where the other lives, passes when
@@ -880,17 +879,56 @@ mod oracle {
     // The extractor checking itself.
     // -----------------------------------------------------------------------
 
+    /// The instruction sequence at `addr` in this process's own text, walked
+    /// independently of [`callee_code`]: mnemonic and encoded length, up to and
+    /// including the first return.
+    ///
+    /// Deliberately *not* built by calling `callee_code` and decoding what came
+    /// back — that is the thing under test. This walks the host image directly.
+    /// Entry resolution ([`resolve_entry`]) is shared, because "which address
+    /// is the body" is not what this check is about; everything after it —
+    /// where the walk stops, and therefore how many bytes get lifted — is
+    /// derived here on its own.
+    fn host_instruction_shape(addr: usize) -> Vec<(Mnemonic, usize)> {
+        let mut shape = Vec::new();
+        let mut addr = resolve_entry(addr);
+        loop {
+            let insn = unsafe { decode_at(addr) };
+            assert!(!insn.is_invalid(), "undecodable byte at {addr:#x}");
+            shape.push((insn.mnemonic(), insn.len()));
+            match insn.flow_control() {
+                FlowControl::Return => break,
+                _ => addr += insn.len(),
+            }
+            assert!(
+                shape.len() < MAX_CALLEE_BYTES,
+                "no return within {MAX_CALLEE_BYTES} instructions of the callee body at                  {addr:#x}"
+            );
+        }
+        shape
+    }
+
     /// Everything above rests on `callee_code` lifting the *same* program the
     /// host ran. If it quietly returned something short — a prologue and
     /// nothing else — every case would still be comparing two runs of
-    /// something, and might well agree. So: the lifted bytes must end at a
-    /// return, and be long enough to be a body rather than a stub.
+    /// something, and might well agree.
+    ///
+    /// So: re-decode the lifted bytes *at the guest address they will be mapped
+    /// at*, and require the resulting instruction sequence — mnemonics and
+    /// encoded lengths, in order — to be exactly the sequence a separate walk
+    /// of the host image produces from the same entry point. A lift that
+    /// stopped early, started late, or landed off an instruction boundary
+    /// disagrees here; so does one whose bytes mean something different at
+    /// `CODE` than they did where they were linked.
+    ///
+    /// This replaces an assertion that the last byte was `0xc3`, which could
+    /// not fail: `callee_code`'s loop has exactly one non-panicking exit,
+    /// `FlowControl::Return`, and appends that instruction's bytes last, so
+    /// `0xc3` was guaranteed by the loop's own control flow. (Its `0xc2`
+    /// alternative was wrong as well — `ret imm16` is `C2 iw`, so its *last*
+    /// byte is the high half of the immediate.)
     #[test]
     fn the_lifted_bytes_are_a_whole_function() {
-        if !host_can_run_the_oracle() {
-            return;
-        }
-
         for (name, entry) in [
             ("six_integers", six_integers as *const () as usize),
             ("two_doubles", two_doubles as *const () as usize),
@@ -907,10 +945,39 @@ mod oracle {
                 code.len()
             );
 
-            let last = *code.last().unwrap();
+            let expected = host_instruction_shape(entry);
+
+            let mut lifted = Vec::new();
+            let mut decoder = Decoder::with_ip(64, &code, CODE, DecoderOptions::NONE);
+            while decoder.can_decode() {
+                let insn = decoder.decode();
+                assert!(
+                    !insn.is_invalid(),
+                    "{name}: the lifted bytes do not decode at {CODE:#x} — byte {} of {} \
+                     begins an invalid instruction, so the lift is not aligned to instruction \
+                     boundaries",
+                    insn.ip() - CODE,
+                    code.len()
+                );
+                lifted.push((insn.mnemonic(), insn.len()));
+            }
+
+            assert_eq!(
+                lifted,
+                expected,
+                "{name}: the lifted bytes are not the callee. Decoded at {CODE:#x} they are {} \
+                 instruction(s) in {} bytes; the host image holds {} instruction(s) from the \
+                 same entry point. A truncated, over-long or misaligned lift means every case \
+                 above compared the emulator against a different program than the host ran",
+                lifted.len(),
+                code.len(),
+                expected.len()
+            );
+
+            let (last, _) = *lifted.last().unwrap();
             assert!(
-                last == 0xc3 || last == 0xc2,
-                "{name}: the lifted bytes must end at the callee's `ret`, not at {last:#04x}"
+                last == Mnemonic::Ret,
+                "{name}: the lifted bytes must end at the callee's return, not at {last:?}"
             );
         }
     }

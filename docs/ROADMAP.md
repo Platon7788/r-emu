@@ -237,6 +237,25 @@ third-party sample that is deliberately **not** committed and cannot be synthesi
 stand-in would not contain the routine it calls). Run without it, the example says so and
 exits.
 
+**Known `rdex` API gaps.** These are *capability* limitations of the calling machinery, not
+holes in the Win64 ABI oracle's coverage — the oracle checks what `setup_fastcall` can express,
+and these are things it cannot express at all, so no test can be added without an API change
+first. The review ranked them as the likely next bugs.
+
+- `[ ]` **Hidden-pointer struct returns are not modelled.** Win64 returns anything wider than
+  8 bytes (and anything not 1/2/4/8 bytes) through a caller-allocated buffer whose address is a
+  *hidden first argument* in RCX, shifting every declared argument one position right and
+  returning that same pointer in RAX. `setup_fastcall` receives a flat value list with no
+  return-type information and has no concept of the hidden slot, so calling such a function
+  today places every argument one register early and leaves the callee writing its result
+  through whatever happened to be in RCX. For a crate whose worked example calls Unreal
+  functions returning `FString`/`FVector`, this is not hypothetical.
+- `[ ]` **`f32` cannot be passed.** `ArgumentType::Float(f64)` is the only float carrier, and a
+  callee declaring `float` reads the *low 32 bits* of its XMM register. Passing
+  `Float(x as f64)` therefore delivers the low half of a double's bit pattern — garbage, not
+  `x`. There is no correct way to call a function taking a `float` today; it needs its own
+  variant that converts and stores the single-precision encoding.
+
 **Resolved since:** `apply_thread_context` still overwrites RSP with the dump thread's stack
 pointer — that is the faithful thing to do — but a caller no longer has to save and restore it
 by hand. `FunctionExecutor::reset_call_stack()` re-establishes the executor's own call-site

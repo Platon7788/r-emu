@@ -160,7 +160,7 @@ See more in [`remu64/examples`](remu64/examples) and [`rdex/examples`](rdex/exam
 cargo build --workspace
 cargo test  --workspace          # unit + integration + the differential oracle
 cargo clippy --workspace --all-targets
-cargo xtask gate                 # everything above, in order, as the gate
+cargo xtask gate                 # fmt --check, clippy -D warnings, then the suite
 ```
 
 **Enable the pre-push hook once per clone:**
@@ -170,9 +170,10 @@ git config core.hooksPath .githooks
 ```
 
 The hook runs `cargo xtask gate` — `fmt --check`, then `clippy -D warnings`, then the suite
-with `REMU64_REQUIRE_AVX=1` — stopping at the first failure and naming it. It refuses to start
-on a host that cannot execute the differential oracle, because a green run that quietly skipped
-the oracle is exactly what this project must not believe. `git push --no-verify` bypasses it on
+with `REMU64_REQUIRE_AVX=1` and `RDEX_REQUIRE_WIN64_ORACLE=1` — stopping at the first failure
+and naming it. It refuses to start on a host that cannot execute the differential oracle,
+because a green run that quietly skipped the oracle is exactly what this project must not
+believe. `git push --no-verify` bypasses it on
 purpose; skipping it *by accident* is what it exists to prevent.
 
 - **Toolchain is pinned to Rust 1.98.0** (`rust-toolchain.toml`); the workspace MSRV is `1.98`.
@@ -184,6 +185,7 @@ purpose; skipping it *by accident* is what it exists to prevent.
 | `REMU64_DIFF_ITERS`, `REMU64_DIFF_SEED` | Fuzz harder / reproduce a failure (deterministic, seeded SplitMix64). |
 | `REMU64_REQUIRE_AVX=1` | Turn an AVX host-capability *skip* into a hard failure (use in CI on capable hardware). |
 | `REMU64_REQUIRE_AVX512F=1` | Same, for the AVX-512F comparisons. |
+| `RDEX_REQUIRE_WIN64_ORACLE=1` | Turn the Win64 ABI oracle's non-x86-64 *skip* into a hard failure (`rdex/tests/win64_abi_oracle.rs`). |
 
 ```bash
 # example: hammer the oracle

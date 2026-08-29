@@ -53,7 +53,17 @@ struct Step {
 /// This list is the requirement, so it is asserted on in the tests below:
 /// `fmt` must be `--check` (a gate reports, it does not quietly rewrite the
 /// tree under a push), clippy must be `-D warnings` across every target, and
-/// the test step must carry `REMU64_REQUIRE_AVX=1`.
+/// the test step must carry the strict-mode variable of **every** oracle in the
+/// workspace — today `REMU64_REQUIRE_AVX=1` and `RDEX_REQUIRE_WIN64_ORACLE=1`.
+///
+/// The second one is registered here rather than left to the pre-flight on
+/// purpose. `preflight` already demands x86-64, which happens to make the
+/// Win64 oracle's only skip condition unreachable — so the variable is inert
+/// today. That is an accident of two independent conditions coinciding, not a
+/// guarantee: the moment that oracle's gate grows a term the pre-flight does
+/// not check, an unset variable means it skips while the gate stays green.
+/// Carrying every strict-mode variable explicitly costs nothing and does not
+/// depend on the coincidence holding.
 const GATE: &[Step] = &[
     Step {
         name: "fmt",
@@ -76,9 +86,12 @@ const GATE: &[Step] = &[
     },
     Step {
         name: "test",
-        proves: "the suite passes and the differential oracle actually ran",
+        proves: "the suite passes and both differential oracles actually ran",
         args: &["test", "--workspace"],
-        env: &[("REMU64_REQUIRE_AVX", "1")],
+        env: &[
+            ("REMU64_REQUIRE_AVX", "1"),
+            ("RDEX_REQUIRE_WIN64_ORACLE", "1"),
+        ],
     },
 ];
 
@@ -407,7 +420,13 @@ mod tests {
     #[test]
     fn the_test_step_forbids_a_silent_oracle_skip() {
         let test = &GATE[2];
-        assert_eq!(test.env, &[("REMU64_REQUIRE_AVX", "1")]);
+        assert_eq!(
+            test.env,
+            &[
+                ("REMU64_REQUIRE_AVX", "1"),
+                ("RDEX_REQUIRE_WIN64_ORACLE", "1"),
+            ]
+        );
         assert!(test.args.contains(&"--workspace"), "{:?}", test.args);
     }
 
@@ -415,7 +434,7 @@ mod tests {
     fn describe_renders_a_pasteable_command_line() {
         assert_eq!(
             describe(&GATE[2]),
-            "REMU64_REQUIRE_AVX=1 cargo test --workspace"
+            "REMU64_REQUIRE_AVX=1 RDEX_REQUIRE_WIN64_ORACLE=1 cargo test --workspace"
         );
         assert_eq!(describe(&GATE[0]), "cargo fmt --all --check");
     }

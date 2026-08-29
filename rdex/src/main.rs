@@ -1,3 +1,10 @@
+//! The `rdex` command-line front end.
+//!
+//! A crate-level lint on `lib.rs` does not reach a sibling bin target: this is
+//! a separate crate root and needs its own attribute. See `lib.rs` for why the
+//! guard is `deny` rather than `forbid`.
+#![deny(unsafe_code)]
+
 use anyhow::Result;
 use clap::Parser;
 use rdex::pe_symbolizer::PeSymbolizer;
