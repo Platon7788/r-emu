@@ -27,12 +27,44 @@
 //!   comparable in principle, but the coverage checks read the packed result
 //!   out of XMM0, so admitting them means a second notion of "the result" for
 //!   two instructions. They are covered only by the hand-written tests.
-//! - **Saturating add and subtract** — PADDSB/PADDUSB/PSUBSB/PSUBUSB and their
-//!   word forms. Not a scoping decision: remu64 does not implement them, so
-//!   there is nothing to compare against. They are the natural next case to add
-//!   the day they land, and the generator is already biased to the values that
-//!   would test them, since the saturation boundary is the signed lane boundary
-//!   `lane_edge` draws from.
+//! - **The legacy SSE/SSE2 integer encodings with no dispatch arm.** Not a
+//!   scoping decision — remu64 does not implement them, so there is nothing to
+//!   compare against. Measured by the P1.5 probe, which builds every `Code`
+//!   variant `iced_x86` has from its own operand kinds and executes it: over
+//!   SSE/SSE2/SSE3/SSSE3/SSE4.1/SSE4.2 plus AES and PCLMULQDQ, **365 legacy
+//!   encodings were probed, 336 dispatch and 29 do not.** SSE3, SSSE3 and
+//!   SSE4.1 have no missing arm at all. The 29, by name:
+//!
+//!   * **Saturating add and subtract, XMM forms (8).** `PADDSB`/`PADDSW`/
+//!     `PADDUSB`/`PADDUSW` and `PSUBSB`/`PSUBSW`/`PSUBUSB`/`PSUBUSW`. Their
+//!     **VEX siblings `VPADDSB`… do dispatch**, which is the wrong way round
+//!     and is exactly why a reader's list never caught it. They are the natural
+//!     next case to add the day they land, and the generator is already biased
+//!     to the values that would test them, since the saturation boundary is the
+//!     signed lane boundary `lane_edge` draws from.
+//!   * **`PSLLDQ` (1).** The byte-shift-left of a whole XMM register — and
+//!     `PSRLDQ`, its mirror image, *is* implemented and is dispatched two lines
+//!     away in `engine.rs`. `_mm_slli_si128` is ordinary compiler output.
+//!   * **The REX.W string compares (2).** `PCMPESTRI64` and `PCMPESTRM64`.
+//!     The 32-bit-operand `PCMPESTRI`/`PCMPESTRM` dispatch; only the `W=1`
+//!     forms, which read RAX/RDX as 64-bit lengths, do not.
+//!   * **AES and PCLMULQDQ (7).** `AESENC`, `AESENCLAST`, `AESDEC`,
+//!     `AESDECLAST`, `AESIMC`, `AESKEYGENASSIST`, `PCLMULQDQ`. The whole of
+//!     both, legacy and VEX alike (`avx.rs` has the VEX half). CPUID does not
+//!     advertise either bit, so this is consistent rather than a lie — but a
+//!     packer that uses AES-NI unconditionally still stops here.
+//!   * **The MMX-register interop (11).** `CVTPI2PS`/`CVTPS2PI`/`CVTTPS2PI`,
+//!     `CVTPI2PD`/`CVTPD2PI`/`CVTTPD2PI`, `MOVDQ2Q`/`MOVQ2DQ`, `MASKMOVQ`,
+//!     `MOVNTQ`, `PSHUFW`. These are the SSE/SSE2 instructions that name an MM
+//!     register, so they are MMX by another name and belong with it.
+//! - **MMX.** Deliberately unimplemented, and the probe says so cleanly: of 60
+//!   MMX-family encodings, 9 have no dispatch arm and the other 51 reach a
+//!   handler that **refuses the MM operand** — not one of the 60 runs to
+//!   completion. The 51 only "dispatch" because iced gives the MM and XMM forms
+//!   the same `Mnemonic` (`PADDB mm, mm/m64` and `PADDB xmm, xmm/m128` are both
+//!   `Mnemonic::Paddb`), so the arm is the XMM handler and it rejects what it
+//!   is handed. CPUID clears the MMX bit to match. The 9 with no arm at all are
+//!   `EMMS` and the MM forms of the saturating add/sub family above.
 //! - **VEX/AVX encodings and YMM widths.** The oracle transfers only the low
 //!   128 bits of each vector register; see `oracle.rs`.
 //! - **Packed floating point** — ADDPS/CMPPS and friends. The comparison would

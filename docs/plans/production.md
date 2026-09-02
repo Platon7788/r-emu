@@ -73,9 +73,51 @@ is gated by the differential oracle; that is what makes "implemented" mean anyth
   the conversions under all four MXCSR modes, and both catch a hardcoded
   `RoundingMode::Nearest`. Green at `REMU64_DIFF_ITERS=100000` — the count matters here, because
   wave 3C.1's one-ulp square-root bug surfaced only at iteration 3869.
-- [ ] **P1.5 Re-probe and close.** Re-run the systematic probe over the full SSE/SSE2/SSE3/
-  SSSE3/SSE4/AVX/AVX2 surface and record the count. **The list is never the authority** — every
-  wave so far found instructions missing that no list named.
+- [x] **P1.5 the closing measurement — done, and Phase 1's goal is *not* met.** A probe built
+  from `iced_x86`'s own tables — every `Code` variant, built generically from its `OpCodeInfo`,
+  encoded, decoded back for a round-trip check, and executed — covered the whole 64-bit
+  Legacy+VEX surface: **2,536 encodings, 1,754 dispatch**. Restricted to the families remu64
+  claims: **2,085 probed, 1,748 dispatch, 337 do not.** Zero panics across 2,700 executions.
+  Complete with zero gaps: **SSE3, SSSE3, SSE4.1, AVX2, BMI1, BMI2, CMOV**.
+  The by-name gap lists now live in `remu64/tests/differential/` beside the cases that would
+  close them, replacing four stale lists — the x87 one is the first in this project ever to
+  survive a re-probe unchanged.
+
+- [ ] **P1.6 EVEX is executed as VEX — a silent wrong answer, and the most urgent thing in this
+  plan.** Found by P1.5 and verified by hand: `vaddps xmm0{k1}, xmm1, xmm2` in its EVEX.128
+  encoding decodes to `Mnemonic::Vaddps`, lands on the 128-bit VEX handler, and **runs to
+  completion with `k1` ignored** — every lane written where merge-masking with `k1 = 0` must
+  leave the destination untouched. 561 of 1,733 EVEX encodings reach a handler this way.
+  ZMM operands are refused by the register-class check, so the exposure is EVEX.128/256, which
+  is exactly what a compiler emits under `-mavx512vl`.
+  This is the confidently-wrong-answer shape the whole project exists to remove, and it
+  outranks every missing instruction below: a halt is honest, a wrong vector is not.
+  *(gate: the refusal must be per-feature, not blanket — remu64 genuinely models some opmask
+  behaviour, `VPXORQ` among it, so a handler that models the mask must keep working while one
+  that does not must refuse.)*
+
+- [ ] **P1.7 FMA — the whole family, 96 encodings, nothing dispatches.** `VFMADD`/`VFMSUB`/
+  `VFNMADD`/`VFNMSUB`/`VFMADDSUB`/`VFMSUBADD` × `132`/`213`/`231` × `ps`/`pd`/`ss`/`sd`.
+  `-march=haswell` or `-ffp-contract=fast` turns every `a*b+c` in a float loop into
+  `VFMADD231PS`, so any AVX2-era numeric binary halts on its first one. **This is the single
+  largest thing between here and Phase 1's goal.** Rust's `f32::mul_add`/`f64::mul_add` are the
+  fused primitive; the trap is that a non-fused `a*b+c` differs in the last bit and the oracle
+  will say so.
+
+- [ ] **P1.8 The singletons a list could never have found.** Each is present in one encoding and
+  missing in its sibling, which is why they survived nine waves:
+  `PSLLDQ` missing while `PSRLDQ` dispatches two lines away; the eight saturating
+  `PADDS*`/`PADDUS*`/`PSUBS*`/`PSUBUS*` missing in their **legacy** XMM form while every `VPADDS*`
+  dispatches; `VANDNPS`/`VANDNPD` missing while `VANDPS`/`VORPS`/`VXORPS` and legacy `ANDNPS` all
+  dispatch; `VMOVD`/`VMOVQ` — the scalar↔vector boundary; `PCMPESTRI`/`PCMPESTRM` dispatching
+  while their REX.W forms do not; `XSAVE`/`XRSTOR`/`XSETBV` missing while `XSAVEC64`/`XRSTOR64`/
+  `XGETBV` dispatch. Then `MOVBE`, `ADCX`/`ADOX`, `VPEXTR*`/`VPINSR*`, `VPERMILPS`/`VPERMILPD`,
+  F16C, and AES/PCLMUL (whose CPUID bits are correctly clear, so it is honest rather than
+  broken).
+  *(worth building alongside: the inverse test P1.5 recommends — **every mnemonic with a
+  dispatch arm must dispatch in all of its `Code` forms**. That catches exactly the half-present
+  shape above, which no reader and no mnemonic-level list can see, and it only fails when
+  something is genuinely half-done.)*
 
 ## Phase 2 — PE images (new capability, x64 only, no 32-bit work needed)
 

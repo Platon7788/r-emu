@@ -33,10 +33,14 @@
 //!   enforced rather than merely requested.
 //!
 //! What this cannot catch: a bit whose promised instruction set is only
-//! *partially* dispatched. SSE, SSE2, SSE4.1, AVX and AVX2 each promise dozens
-//! of instructions and each still has real gaps (VMOVD/VMOVQ, VPEXTRB/VPINSRB,
-//! VPERMILPS, VTESTPS, VPCMPISTRI and the FMA family have no dispatch arm); the
-//! probes below are the defining members of each set, not its closure. The
+//! *partially* dispatched. SSE, SSE2 and AVX each promise dozens of
+//! instructions and each still has real gaps — PADDSB and the rest of the
+//! saturating family, PSLLDQ, VMOVD/VMOVQ, VPEXTRB/VPINSRB, VPERMILPS,
+//! VTESTPS, VPCMPISTRI and the whole of FMA have no dispatch arm. (SSE3,
+//! SSSE3, SSE4.1, AVX2, BMI1 and BMI2 have none left; the P1.5 probe measured
+//! that.) The probes below are the defining members of each set, not its
+//! closure, and `tests/differential/{packed,avx,x87,main}.rs` carry the
+//! measured gap lists in full. The
 //! examples named here used to be SQRTPS, ADDPD and MOVNTDQA, then
 //! VEXTRACTF128, VPERM2F128, VPMADDWD and the VPMOVSX/VPMOVZX family, and then
 //! VCVTPS2PD, VHADDPS, VMOVMSKPS, VCMPSS, VBLENDPS, VROUNDPS and VPTEST — every

@@ -73,21 +73,48 @@
 //! Not covered, and why:
 //!
 //! - **AVX-512 and ZMM.** No `EVEX` support to compare against.
-//! - **The VEX encodings that still have no dispatch arm**, measured by
-//!   probing 164 of them the way `cpuid_honesty_test.rs` does — assembling
-//!   each, running it, and looking for the one fall-through arm — rather than
-//!   by reading a list. Seventeen are left, and they are none of the float
-//!   surface: `VMOVD`/`VMOVQ`, `VPEXTRB`/`VPINSRB`, `VPHMINPOSUW`,
-//!   `VPCMPISTRI`/`VPCMPESTRI`, `VPERMILPS`/`VPERMILPD`, `VTESTPS`/`VTESTPD`,
-//!   the FMA family, `VPCLMULQDQ` and `VAESENC`. They are missing from the
-//!   *emulator*, not from this file, so a case for one would report "refused
-//!   to execute" on every draw. Follow-up waves.
+//! - **The VEX encodings that still have no dispatch arm.** Measured, not
+//!   listed: the P1.5 probe enumerated every `Code` variant `iced_x86` has,
+//!   built each one from its own `OpCodeInfo` operand kinds, executed it, and
+//!   looked for the dispatch table's single fall-through arm the way
+//!   `cpuid_honesty_test.rs` does. Over the VEX surface remu64 claims — AVX,
+//!   AVX2, F16C, FMA, and the VEX forms of AES and PCLMULQDQ — **669 encodings
+//!   were probed, 518 dispatch and 151 do not** (`BMI1`/`BMI2` are VEX too, but
+//!   they are general-purpose and are counted with them in `main.rs`; both are
+//!   complete). AVX2 is complete as well: 172 of 172.
+//!   The 151, by family and by name:
 //!
-//!   The previous count here was 56, and the probe that replaced it found
-//!   **130**. That is the third time a list in this repository has been an
-//!   undercount, and it is why the probe is the authority: `VMAXSS`,
-//!   `VMINSD`, `VRCPPS`, `VUNPCKLPD` and the whole of `VCVT*` were missing
-//!   with their packed or legacy siblings dispatching happily beside them.
+//!   * **FMA — the whole family, 96 encodings, 60 mnemonics.** `VFMADD`,
+//!     `VFMSUB`, `VFNMADD`, `VFNMSUB`, `VFMADDSUB` and `VFMSUBADD`, each in its
+//!     `132`/`213`/`231` operand orders and its `ps`/`pd`/`ss`/`sd` widths.
+//!     Nothing here dispatches at all. This is the single largest gap in the
+//!     tree and the one a modern compiler is likeliest to hit: `-march=haswell`
+//!     contracts every `a*b+c` in a float loop into one of these.
+//!   * **AVX, 44 encodings, 24 mnemonics.** `VANDNPS`/`VANDNPD` — with
+//!     `VANDPS`, `VORPS`, `VXORPS` and legacy `ANDNPS` all dispatching beside
+//!     them; the GPR/XMM moves `VMOVD` and `VMOVQ`; the insert/extract lanes
+//!     `VPEXTRB`/`VPEXTRD`/`VPEXTRQ`/`VPEXTRW` and
+//!     `VPINSRB`/`VPINSRD`/`VPINSRQ`/`VPINSRW`; `VPERMILPS`/`VPERMILPD` (both
+//!     the variable and the imm8 forms, both widths); `VTESTPS`/`VTESTPD`;
+//!     `VPHMINPOSUW`; `VMASKMOVDQU`; and the whole VEX string-compare set
+//!     `VPCMPESTRI`/`VPCMPESTRI64`/`VPCMPESTRM`/`VPCMPESTRM64`/`VPCMPISTRI`/
+//!     `VPCMPISTRM`.
+//!   * **F16C, 4 encodings.** `VCVTPH2PS` and `VCVTPS2PH`, both widths.
+//!   * **The VEX crypto forms, 7 encodings.** `VAESENC`, `VAESENCLAST`,
+//!     `VAESDEC`, `VAESDECLAST`, `VAESIMC`, `VAESKEYGENASSIST` and
+//!     `VPCLMULQDQ` — matching their legacy siblings, which are also missing;
+//!     see `packed.rs`.
+//!
+//!   They are missing from the *emulator*, not from this file, so a case for
+//!   one would report "refused to execute" on every draw. Follow-up waves.
+//!
+//!   **Every hand-written version of this list has been an undercount.** It
+//!   said 56 when the truth was 130; then it said seventeen, naming a set that
+//!   left out `VANDNPS`/`VANDNPD`, `VMASKMOVDQU`, `VPCMPESTRM`/`VPCMPISTRM` and
+//!   the `d`/`q`/`w` widths of `VPEXTR`/`VPINSR` entirely. Both times the
+//!   missing instructions had their packed or legacy siblings dispatching
+//!   happily next to them, which is exactly the shape a reader cannot see. Only
+//!   the probe is the authority.
 //! - **`VDPPS`/`VDPPD`**, which dispatch but are gated by
 //!   `tests/dpps_test.rs` rather than from here, for the reason `floats.rs`
 //!   gives for `DPPS`: on a NaN operand the result is implementation-defined —

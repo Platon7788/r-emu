@@ -157,11 +157,25 @@
 //!   same excludes the whole family remu64 reports as `FaultsInUserMode` —
 //!   port I/O, IRET, INTO with OF set — which is why those are covered by
 //!   `user_mode_fault_test.rs` hand-written instead.
-//! - **MMX.** Not a scoping decision: remu64 has no MM registers and no MMX
-//!   mnemonic in its dispatch, so there is nothing to compare against.
-//! - **AVX-512 and ZMM**, for the same reason — no EVEX support to compare.
-//! - **AVX2 packed integer at 256 bits.** remu64's VEX integer roster is four
-//!   mnemonics deep and 128-bit only; the gap is in the emulator. See `avx.rs`.
+//! - **MMX.** Not a scoping decision: remu64 has no MM registers, so there is
+//!   nothing to compare against. (The *dispatch table* is not empty of MMX
+//!   mnemonics — iced names `PADDB mm, mm/m64` and `PADDB xmm, xmm/m128` alike
+//!   — but the handler behind the arm refuses an MM operand, and CPUID clears
+//!   the bit to match. `packed.rs` has the measured breakdown.)
+//! - **AVX-512 and ZMM** — no EVEX support to compare against. What does exist
+//!   is a hazard rather than a feature, and it is recorded here because it is
+//!   invisible from the dispatch table: EVEX-encoded instructions **decode**
+//!   (remu64 hands iced no `DecoderOptions` that would refuse them) and then
+//!   dispatch on `Mnemonic`, which for `EVEX_Vaddps_zmm_k1z_zmm_zmmm512b32_er`
+//!   is plain `Mnemonic::Vaddps` — the VEX handler. So `vaddps zmm0{k1}, zmm1,
+//!   zmm2` reaches a 128/256-bit handler that knows nothing of the mask
+//!   register, the broadcast, or the upper 256 bits. The P1.5 probe measured
+//!   561 of 1733 EVEX encodings landing on some handler this way. None of them
+//!   should. That is a correctness question for whoever adds EVEX, not a gap in
+//!   this file.
+//! - **The AVX/AVX2/FMA encodings with no dispatch arm**, which `avx.rs` names
+//!   in full. AVX2 is complete (172 of 172); AVX has 44 encodings missing and
+//!   FMA has all 96.
 //! - **A varied MXCSR rounding mode, for everything but the square roots**, and
 //!   **the x87 80-bit memory formats**. Both are cases where remu64 holds less
 //!   state than the hardware — its ordinary floating point is Rust arithmetic
@@ -193,6 +207,39 @@
 //!   be silenced by whoever hit it next. Do not add one. If the TSC ever needs
 //!   testing, it needs a state-machine test (does it advance monotonically by
 //!   the documented step?), not a hardware comparison.
+//! - **The general-purpose and system encodings with no dispatch arm.** The
+//!   P1.5 probe enumerated every `Code` variant `iced_x86` has, built each from
+//!   its own `OpCodeInfo` operand kinds, executed it in the engine and looked
+//!   for the dispatch table's one fall-through arm. Over the general-purpose
+//!   integer, `CMOV`, string, `BMI1`/`BMI2`, `POPCNT`/`LZCNT`, cache, `XSAVE`
+//!   and system families in 64-bit mode: **843 encodings probed, 728 dispatch,
+//!   115 do not.** By name, and split by whether user-mode code can reach them:
+//!
+//!   * **User-mode, and a compiler or a packer emits these.** `MOVBE` (6
+//!     encodings — GCC/Clang emit it for byte swaps at `-march=haswell`);
+//!     `ADCX`/`ADOX` (4 — bignum and crypto code); `RDRAND`/`RDSEED` (6);
+//!     `CLWB` (1); `UD0`/`UD1` (6 — `UD2` dispatches, its two siblings do not);
+//!     `XSAVE`/`XSAVE64`/`XRSTOR`/`XSAVEC`/`XSAVEOPT`/`XSAVEOPT64`/`XSAVES`/
+//!     `XSAVES64`/`XRSTORS`/`XRSTORS64`/`XSETBV` (11 — note the asymmetry:
+//!     `XSAVEC64`, `XRSTOR64` and `XGETBV` *do* dispatch); and `RESERVEDNOP`
+//!     (27 — the `0F 0D` and `0F 18`–`0F 1F` multi-byte-NOP encodings other
+//!     than the canonical `0F 1F /0`, which does dispatch as `Mnemonic::Nop`.
+//!     No compiler emits these; obfuscators do).
+//!   * **Segment and descriptor-table access.** `LAR`, `LSL`, `VERR`, `VERW`,
+//!     `STR`, `LLDT`, `LTR`, `LGDT`, `LIDT`, `LMSW`, `CLTS`, `SWAPGS`, and the
+//!     far-pointer loads `LFS`/`LGS`/`LSS`. The **read** half of this family
+//!     dispatches — `SGDT`, `SIDT`, `SMSW` all have arms — and only the write
+//!     half and the segment-limit queries do not.
+//!   * **Privileged and mode-transfer.** `HLT`, `INVD`, `INVLPG`, `WBINVD`,
+//!     `RSM`, `INT1`, `RDMSR`/`WRMSR`, `RDPMC`, `MONITOR`/`MWAIT`,
+//!     `SYSENTER`/`SYSEXIT`/`SYSEXITQ`, `SYSRET`/`SYSRETQ`. `cpuid_honesty_test.rs`
+//!     asserts the last two groups stay missing while their CPUID bits stay
+//!     clear, so implementing one without setting its bit fails there.
+//!
+//!   In **32-bit mode**, the same probe over the 183 encodings reachable only
+//!   there finds 133 dispatching and 50 not; the in-scope ones are `BOUND`,
+//!   `LDS`/`LES`, the 32-bit `LGDT`/`LIDT` and `LOADALL`. That confirms the
+//!   mode-dependent bullet at the top of this list rather than adding to it.
 //!
 //! None of the above can leak into the covered cases by accident. A comparison
 //! executes only the bytes its case names — one instruction for `cases.rs` and

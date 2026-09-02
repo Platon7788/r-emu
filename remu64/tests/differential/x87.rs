@@ -116,15 +116,27 @@
 //!   state crosses the oracle boundary" problem the module preamble already
 //!   explains. `x87_state_test.rs` covers all seven hand-written, directly
 //!   against `FpuState`.
-//! - **The x87 instructions that do not dispatch yet.** An execution probe over
-//!   the whole `D8`-`DF` opcode space plus `FXSAVE`/`FXRSTOR`/`PREFETCH` finds
-//!   `FLDENV`, `FNSAVE`/`FRSTOR`, `FTST`, `FXAM`, `FXTRACT`, the
-//!   integer-operand arithmetic (`FIADD`, `FIMUL`, `FISUB`, `FISUBR`, `FIDIV`,
-//!   `FICOM`, `FICOMP` — only `FIDIVR` exists), `FISTTP`, `FBLD`/`FBSTP`,
-//!   `FFREEP`, `FSTPNCE` and the obsolete 287 no-ops `FNENI`/`FNDISI`/
-//!   `FNSETPM`. Nothing here can cover an instruction that does not run; they
-//!   are listed so the next probe's count has something to be measured
-//!   against.
+//! - **The x87 instructions that do not dispatch yet.** Re-measured by the P1.5
+//!   probe, which enumerates every x87 `Code` variant `iced_x86` has rather
+//!   than an opcode range someone typed: of the 148 encodings in the
+//!   FPU/FPU287/FPU387/FPU+CMOV/FPU+SSE3 families, **115 dispatch and 33 do
+//!   not** (the other 12 `Code` variants are the `FWAIT` aliases below). That is
+//!   the same 33 the previous probe found — this list is confirmed rather than
+//!   corrected, which is the first time that has happened here. By name:
+//!   `FLDENV` (both images), `FNSAVE`/`FRSTOR` (both images), `FTST`, `FXAM`,
+//!   `FXTRACT`, the integer-operand arithmetic at both operand sizes (`FIADD`,
+//!   `FIMUL`, `FISUB`, `FISUBR`, `FIDIV`, `FICOM`, `FICOMP` — only `FIDIVR`
+//!   exists), `FISTTP` at all three widths, `FBLD`/`FBSTP`, `FFREEP`,
+//!   `FSTPNCE` and the obsolete 287 no-ops `FNENI`/`FNDISI`/`FNSETPM`.
+//!
+//!   The `FWAIT`-prefixed aliases — `FSTENV`, `FSTCW`, `FCLEX`, `FINIT`,
+//!   `FSTSW`, `FSAVE` — are *not* on that list and are not a gap: each is two
+//!   instructions, and since `9b9cf9b` gave `WAIT` a dispatch arm the prefix
+//!   executes and the `FN` form behind it runs. `FSAVE`/`FRSTOR` are missing
+//!   for their own reason, above, not for the prefix's.
+//!
+//!   Nothing here can cover an instruction that does not run; they are listed
+//!   so the next probe's count has something to be measured against.
 
 #![cfg(test)]
 
