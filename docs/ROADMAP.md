@@ -373,6 +373,49 @@ rather than rushed. They are small, and they are in the code the decode cache wi
   implying it had reproduced someone else's exercise. Anyone wanting a runnable fixture has the
   supported path: the minidump builder in `rdex/tests/minidump_context_test.rs`.
 
+### 3C — Base SSE/SSE2 holes, found by the CPUID honesty audit (2026-09-02)
+
+**This is the most consequential thing found since Stage 2 closed, and it contradicts a claim
+this file makes.** Stage 1 records SSE4.1 and SSE4.2 as *complete* and advertises their CPUID
+bits. Base **SSE and SSE2** do not have the same coverage: a large set of instructions has **no
+arm in `engine.rs`'s dispatch at all** and returns `UnsupportedInstruction`. Verified by grep
+over the single dispatch site and spot-checked by execution — `addpd`, `sqrtps`, `maxps`,
+`movmskps`, `comisd` and `xorpd` all fail, while the single-precision controls `addps` and
+`xorps` dispatch fine.
+
+The pattern is that packed-**double** forms and several packed-single ones were never written
+while their `ps` siblings were. These are not exotic: any double-precision arithmetic uses
+`ADDPD`/`MULPD`/`SUBPD`/`DIVPD`, every comparison of doubles uses `COMISD`/`UCOMISD`, and
+`MOVMSKPS` appears in essentially every vectorised loop. A dumped function doing floating-point
+work will hit one within a few hundred instructions, so this bears directly on Stage 2's
+"can run real code" claim.
+
+- `[ ]` **SSE:** `SQRTPS`, `SQRTSS`, `MAXPS`, `MINPS`, `MAXSS`, `MINSS`, `ANDNPS`, `RCPPS`,
+  `RSQRTPS`, `MOVMSKPS`, `MOVNTPS`.
+- `[ ]` **SSE2:** `ADDPD`, `MULPD`, `SUBPD`, `DIVPD`, `SQRTPD`, `SQRTSD`, `COMISD`, `UCOMISD`,
+  `ANDPD`, `XORPD`, `MOVHPS`, `MOVLPS`, `MOVHPD`, `MOVLPD`, `MOVHLPS`, `CVTPD2DQ`,
+  `CVTTPD2DQ`, `CVTDQ2PD`.
+- `[ ]` **SSE4.1:** `MOVNTDQA` — the one gap under a bit this file calls complete.
+- `[ ]` **AVX:** `VEXTRACTF128`, `VPERM2F128`, and the VEX scalar forms `VADDSD`, `VADDSS`,
+  `VMOVSS`, `VMOVSD`, `VSQRTSD`.
+- `[ ]` **AVX2:** `VPMOVSX*`/`VPMOVZX*`, `VPHADDW`, `VPMADDWD`, `VMPSADBW`.
+- `[ ]` **x87:** `FCMOVcc` — promised by `CPUID.1:EDX.CMOV` together with `FPU`, both of which
+  are set. The bit stays set because `CMOVcc` itself works and is x86-64 baseline; clearing it
+  to hide `FCMOV` would suppress a working feature. Recorded here instead.
+- `[ ]` **`FXRSTOR64`** — `FXSAVE`/`FXSAVE64`/`FXRSTOR` share an arm and the 64-bit restore was
+  never added beside it. It is what 64-bit code actually emits.
+- `[ ]` **`PREFETCH`** — undispatched, and advertised ambiguously: Intel reads
+  `CPUID.80000001:ECX.PREFETCHW` as `PREFETCHW` alone (which does dispatch), AMD as both. A
+  *hint* that halts the run is worse than the ambiguity, so the correct implementation is a
+  no-op with the SDM's reasoning cited.
+- `[ ]` **Max-leaf overclaim.** Leaf 0 reports a maximum standard leaf of `0x16` while leaves
+  3-6 and 8-0x16 answer zeros; `0x80000000` reports `0x80000008` while `0x80000005`-`8` answer
+  zeros. Not feature bits, so outside the no-false-advertising rule as written, but the same
+  species — and leaf `0x0D` becomes load-bearing the moment `XSAVE` is re-advertised.
+
+*(gate for every line above: the differential oracle, which is what makes "implemented" mean
+something here. The CPUID honesty test then requires the bit and the arm to move together.)*
+
 ### 3B — The performance work itself
 
 - `[ ]` **Decode cache keyed by RIP** — cache the decoded `iced_x86::Instruction` (+ length,

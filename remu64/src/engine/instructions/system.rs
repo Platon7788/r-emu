@@ -41,18 +41,50 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // never dispatches. The concrete failure mode: MSVC's CRT
                 // startup (`__isa_available_init`) checks OSXSAVE+AVX here
                 // and then unconditionally executes XGETBV, which used to
-                // have nowhere to dispatch to. ECX/EDX below are pruned to
-                // what `engine.rs`'s instruction dispatch actually backs —
-                // see that match's mnemonic list as the source of truth.
-                // XGETBV itself is now implemented (`execute_xgetbv`), so
-                // OSXSAVE/AVX/XSAVE stay set rather than being hidden.
+                // have nowhere to dispatch to.
+                //
+                // The rule these words follow: a bit that promises an
+                // *instruction* stays clear until `engine.rs`'s `Mnemonic`
+                // match dispatches it, because detection-based code that
+                // believes the bit then dies on an unsupported instruction.
+                // Bits that promise only a *capability* no user-mode
+                // instruction can observe (PAE, MTRR, PGE, APIC, ...) are
+                // left alone — nothing executes them. `engine.rs`'s match is
+                // the source of truth, and `tests/cpuid_honesty_test.rs`
+                // enforces the rule in both directions: every set bit needs a
+                // row in its table, every instruction a set bit promises has
+                // to survive being executed, and every bit cleared here has
+                // to *stay* unimplemented until someone turns it back on.
+                //
+                // ECX — cleared relative to a real CPU's word:
+                //   bit 26 XSAVE — XSAVE/XRSTOR have no dispatch arm. Only
+                //     XGETBV (which OSXSAVE, bit 27, is what actually
+                //     promises), XSAVEC64 and XRSTOR64 do, and leaf 0x0D —
+                //     which is how software sizes the save area — answers
+                //     zeros, so a believer would XSAVE into a 0-byte buffer.
+                //     Turn it back on with XSAVE/XRSTOR *and* leaf 0x0D.
+                // Left set: SSSE3, CMPXCHG16B, SSE4.1, SSE4.2, POPCNT,
+                // OSXSAVE and AVX.
+                //
+                // EDX — cleared relative to a real CPU's word:
+                //   bit 5 MSR — RDMSR/WRMSR have no dispatch arm. Both are
+                //     CPL0-only, so a user-mode believer #GPs on real
+                //     hardware too; the bit is cleared because it is false,
+                //     not because it is dangerous. Turn it back on with
+                //     RDMSR/WRMSR (which need an MSR model).
+                //   bit 11 SEP — SYSENTER/SYSEXIT have no dispatch arm, and
+                //     this is the one that bites: on 32-bit Windows SYSENTER
+                //     *is* the system-call gateway, so code that sees the bit
+                //     takes the fast path and dies on it. Cleared, the
+                //     fallback is `int 2Eh`, which does dispatch. Turn it
+                //     back on with SYSENTER/SYSEXIT.
+                //   bit 23 MMX — no MM registers/MMX dispatch anywhere (see
+                //     tests/differential/main.rs's own note).
                 (
-                    0x000906EA, // Version info
-                    0x00040800, // Brand/Cache info
-                    0x1C982200, // ECX: SSSE3, SSE4.1, SSE4.2, CMPXCHG16B, POPCNT, XSAVE, OSXSAVE, AVX
-                    0xBF6BFBFFu32, // EDX: unchanged except MMX cleared (no MM
-                                // registers/MMX dispatch anywhere — see
-                                // tests/differential/main.rs's own note)
+                    0x000906EA,    // Version info
+                    0x00040800,    // Brand/Cache info
+                    0x18982200,    // ECX
+                    0xBF6BF3DFu32, // EDX
                 )
             }
             // Cache and TLB Information
@@ -70,6 +102,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // is implemented (see engine/instructions/avx2_integer.rs).
                 // Still dropped, as none are dispatched: FSGSBASE, HLE/RTM,
                 // INVPCID, MPX, RDSEED and ADX.
+                //
+                // Of the bits that stay set, the instruction-promising ones are
+                // BMI1, BMI2, AVX2, ERMS (REP MOVSB/STOSB) and CLFLUSHOPT, all
+                // dispatched. TSC_ADJUST (bit 1), SMEP (7), "deprecates FPU
+                // CS/DS" (13), SMAP (20) and Processor Trace (25) promise no
+                // instruction at all. TSC_ADJUST and Processor Trace are
+                // reached only through MSRs, which CPUID.1:EDX.MSR no longer
+                // advertises and `engine.rs` cannot execute — they are inert
+                // rather than false, so they are left set; a user-mode believer
+                // goes looking for an MSR interface, not for an opcode.
                 (
                     0,          // Max sub-leaves
                     0x029023AA, // Extended features EBX
@@ -84,7 +126,20 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
             // Extended Processor Info and Feature Bits
             0x80000001 => {
-                // Extended feature flags
+                // Extended feature flags.
+                //
+                // ECX: LAHF/SAHF in 64-bit mode (bit 0), LZCNT/ABM (5) and
+                // PREFETCHW (8) — LAHF, SAHF, LZCNT, POPCNT and PREFETCHW all
+                // dispatch. (AMD's reading of bit 8 also covers plain PREFETCH,
+                // which does not dispatch; Intel's, which this follows, is
+                // PREFETCHW alone. PREFETCH is a hint, so a believer loses
+                // nothing but the hint — but see cpuid_honesty_test.rs.)
+                //
+                // EDX: SYSCALL/SYSRET (bit 11), XD/NX (20), 1-GByte pages (26),
+                // RDTSCP (27) and Long Mode (29). SYSCALL and RDTSCP dispatch;
+                // SYSRET is CPL0-only and cannot appear in a user-mode trace.
+                // NX, 1-GByte pages and Long Mode are paging/mode capabilities,
+                // not instructions.
                 (
                     0,          // Reserved
                     0,          // Reserved
