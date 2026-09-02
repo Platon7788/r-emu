@@ -121,7 +121,7 @@ impl VMContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fastcall::{ArgumentType, CallingConvention};
+    use crate::fastcall::{ArgumentType, CallingConvention, ReturnKind};
     use remu64::memory::OwnedMemory;
 
     // Mock process for testing
@@ -191,6 +191,7 @@ mod tests {
             &mut ctx,
             vec![ArgumentType::Integer(1), ArgumentType::Integer(2)],
             RETURN_ADDRESS,
+            ReturnKind::InRegister,
         )
         .unwrap();
 
@@ -216,7 +217,13 @@ mod tests {
                 .map(|i| ArgumentType::Integer(i as u64))
                 .collect::<Vec<_>>();
 
-            CallingConvention::setup_fastcall(&mut ctx, args, RETURN_ADDRESS).unwrap();
+            CallingConvention::setup_fastcall(
+                &mut ctx,
+                args,
+                RETURN_ADDRESS,
+                ReturnKind::InRegister,
+            )
+            .unwrap();
 
             let entry_rsp = ctx.engine.reg_read(Register::RSP);
             assert_eq!(
@@ -245,6 +252,7 @@ mod tests {
                 ArgumentType::Integer(6),
             ],
             RETURN_ADDRESS,
+            ReturnKind::InRegister,
         )
         .unwrap();
 
@@ -348,6 +356,7 @@ mod tests {
             &mut ctx,
             vec![ArgumentType::Pointer(blob_pointer)],
             RETURN_ADDRESS,
+            ReturnKind::InRegister,
         )
         .unwrap();
 

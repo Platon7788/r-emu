@@ -1,5 +1,5 @@
 use crate::execution_controller::{ExecutionController, ExecutionHooks};
-use crate::fastcall::{ArgumentType, CallingConvention, FString};
+use crate::fastcall::{ArgumentType, CallingConvention, FString, ReturnKind};
 use crate::process_trait::ProcessTrait;
 use crate::symbolizer::Symbolizer;
 use crate::tracer::InstructionTracer;
@@ -8,6 +8,7 @@ use crate::winapi::WindowsEnvironment;
 use crate::zero_fill::ZeroPageFiller;
 use anyhow::{Context, Result, anyhow};
 use remu64::Register;
+use remu64::memory::MemoryTrait as _;
 
 pub struct FunctionExecutor<'a> {
     pub vm_context: VMContext,
@@ -25,6 +26,11 @@ pub struct FunctionExecutor<'a> {
     /// Disabled until [`enable_zero_fill`](Self::enable_zero_fill) turns it on,
     /// and [`disable_zero_fill`](Self::disable_zero_fill) turns it back off.
     pub zero_fill: ZeroPageFiller,
+    /// Where the last call's returned aggregate was left, and how big it is —
+    /// `None` unless that call was made with
+    /// [`ReturnKind::ViaHiddenPointer`]. Read it back with
+    /// [`read_return_struct`](Self::read_return_struct).
+    return_slot: Option<(u64, usize)>,
 }
 
 impl<'a> FunctionExecutor<'a> {
@@ -42,6 +48,7 @@ impl<'a> FunctionExecutor<'a> {
             symbolizer: None,
             environment: None,
             zero_fill: ZeroPageFiller::new(),
+            return_slot: None,
         };
 
         executor.setup_stack()?;
@@ -215,17 +222,47 @@ impl<'a> FunctionExecutor<'a> {
             .reg_write(Register::RSP, call_site_rsp);
     }
 
+    /// Call `function_address` with `args`, for a callee that returns its value
+    /// in a register.
+    ///
+    /// A callee returning an aggregate wider than a register needs
+    /// [`execute_function_with_return`](Self::execute_function_with_return):
+    /// Win64 gives such a call a hidden pointer argument, and calling it this
+    /// way puts every declared argument one register too far left.
     pub fn execute_function(
         &mut self,
         function_address: u64,
         args: Vec<ArgumentType>,
     ) -> Result<()> {
+        self.execute_function_with_return(function_address, args, ReturnKind::InRegister)
+    }
+
+    /// Call `function_address` with `args`, stating how the callee returns.
+    ///
+    /// For [`ReturnKind::ViaHiddenPointer`] this allocates the return block in
+    /// guest memory, passes its address as the hidden first argument, and
+    /// leaves it addressable through
+    /// [`read_return_struct`](Self::read_return_struct) once the call is over.
+    pub fn execute_function_with_return(
+        &mut self,
+        function_address: u64,
+        args: Vec<ArgumentType>,
+        return_kind: ReturnKind,
+    ) -> Result<()> {
         let return_address = 0xFFFF800000000000u64;
 
-        let (_struct_addresses, fstring_addresses) =
-            CallingConvention::setup_fastcall(&mut self.vm_context, args, return_address)?;
+        let marshalled = CallingConvention::setup_fastcall(
+            &mut self.vm_context,
+            args,
+            return_address,
+            return_kind,
+        )?;
 
-        self.fstring_addresses = fstring_addresses;
+        self.fstring_addresses = marshalled.fstring_addresses;
+        self.return_slot = match (marshalled.return_slot, return_kind) {
+            (Some(address), ReturnKind::ViaHiddenPointer { size }) => Some((address, size)),
+            _ => None,
+        };
         self.vm_context
             .engine
             .reg_write(Register::RIP, function_address);
@@ -259,6 +296,40 @@ impl<'a> FunctionExecutor<'a> {
 
     pub fn get_return_value(&self) -> u64 {
         self.vm_context.engine.reg_read(Register::RAX)
+    }
+
+    /// Guest address of the block the last call returned its aggregate into, or
+    /// `None` if that call returned in a register.
+    ///
+    /// Win64 also requires the callee to hand this same address back in RAX, so
+    /// a caller that wants to check the callee honoured the contract can
+    /// compare this against [`get_return_value`](Self::get_return_value).
+    pub fn return_slot(&self) -> Option<u64> {
+        self.return_slot.map(|(address, _)| address)
+    }
+
+    /// Read back the aggregate the last call returned through its hidden
+    /// pointer.
+    ///
+    /// Errors when the last call returned in a register — there is no block to
+    /// read, and answering with an empty vector would let a caller that got the
+    /// [`ReturnKind`] wrong carry on believing it read a return value.
+    pub fn read_return_struct(&self) -> Result<Vec<u8>> {
+        let (address, size) = self.return_slot.ok_or_else(|| {
+            anyhow!(
+                "the last call returned in a register, so there is no return block to read; \
+                 pass ReturnKind::ViaHiddenPointer to execute_function_with_return for a \
+                 callee that returns an aggregate"
+            )
+        })?;
+
+        let mut bytes = vec![0u8; size];
+        self.vm_context
+            .engine
+            .memory
+            .read(address, &mut bytes)
+            .with_context(|| format!("reading the {size}-byte return block at {address:#x}"))?;
+        Ok(bytes)
     }
 
     pub fn enable_tracing(&mut self, enabled: bool) {

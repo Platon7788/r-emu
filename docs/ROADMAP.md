@@ -274,17 +274,27 @@ things Stage 2 measured first, because Stage 3 rewrites the very code Stage 2 le
 Each of these was found by review, mutation testing or a property test during Stage 2, recorded
 rather than rushed. They are small, and they are in the code the decode cache will disturb.
 
-- `[ ]` **Eleven surviving mutants.** Mutation testing over the Stage 2 surface found 648
-  mutants, 136 survivors, 108 of them real coverage holes; 96 are killed. The largest one left
-  is `CowMemory::write_code`'s multi-region walk (8 mutants). Ranked list in the H3 report.
+- `[~]` **Ten surviving mutants** (was eleven). Mutation testing over the Stage 2 surface
+  found 648 mutants, 136 survivors, 108 of them real coverage holes; 96 were killed in Stage 2
+  and `fastcall.rs`'s frame-size mutant fell to the struct-return work above —
+  `five_stack_arguments_do_not_overwrite_the_fname_marshalled_above_the_frame` reaches the
+  nine-slot shape the mutant needs, and hand-applying the exact `*` → `+` mutation fails it.
+  The largest group left is `CowMemory::write_code`'s multi-region walk (8 mutants), plus
+  `raw_context_arch_name` (2). Ranked list in the H3 report.
   *(gate: re-run `cargo mutants` over the same scope and show the count drop.)*
-- `[ ]` **`rdex` cannot return a struct by value.** Win64 returns anything wider than 8 bytes
-  through a hidden pointer in RCX, which shifts every declared argument one position right.
-  `setup_fastcall` takes a value list with no return-type information and has no such concept,
-  so any dumped function returning an `FString`/`FVector`-shaped type is called wrongly. A
-  reviewer ranked this **the likely next bug** — the crate's own worked example calls exactly
-  such functions. *(gate: extend the Win64 ABI oracle, which is where this will show up
-  honestly.)*
+- `[x]` **`rdex` can return a struct by value.** Win64 returns an aggregate that is not
+  exactly 1, 2, 4 or 8 bytes through a hidden pointer in RCX, which shifts every declared
+  argument one position right; `setup_fastcall` had no such concept, so any dumped function
+  returning an `FString`/`FVector`-shaped type was called with all its arguments in the wrong
+  registers. A reviewer ranked this **the likely next bug**. `ReturnKind` is now an input to
+  the call — `for_aggregate` classifies by size, and `ViaHiddenPointer` allocates the block,
+  makes its address argument zero and lets the shift fall out of the slot list being one
+  longer — with `FunctionExecutor::execute_function_with_return` and `read_return_struct` on
+  top. `setup_fastcall`'s signature changed deliberately (as `FaultOutcome`'s did in Stage 2):
+  a shim that guessed the return kind would reintroduce the bug silently. *(gate met: three
+  new oracle cases — a 16-byte return shifting three arguments, a 24-byte return pushing the
+  fifth onto the stack, and a 4-byte return that must shift nothing. Verified by reverting the
+  shift: the two indirect cases fail and the in-register one does not.)*
 - `[x]` **`rdex` can pass an `f32`.** `ArgumentType::Float(f64)` was the only float carrier,
   so a callee taking `float` — which reads the low 32 bits of the XMM register with `movss` —
   got the bottom of an `f64` mantissa. `ArgumentType::Float32(f32)` now carries its own
