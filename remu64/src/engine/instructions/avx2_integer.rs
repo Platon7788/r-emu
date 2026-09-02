@@ -1571,7 +1571,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// Read a full 256-bit source: a YMM register or an m256 operand. Used by
     /// the cross-lane handlers, which — unlike the per-half family — need the
     /// whole `[u128; 2]` at once.
-    fn read_ymm_source(
+    pub(super) fn read_ymm_source(
         &mut self,
         inst: &Instruction,
         operand_idx: u32,
@@ -1644,7 +1644,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     // -- Insert / extract 128-bit lane ---------------------------------------
 
     /// Read a 128-bit operand: an XMM register or an m128 operand.
-    fn read_xmm_source(
+    pub(super) fn read_xmm_source(
         &mut self,
         inst: &Instruction,
         operand_idx: u32,
@@ -1789,6 +1789,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
     pub(crate) fn execute_vbroadcasti128(&mut self, inst: &Instruction) -> Result<()> {
         self.execute_vbroadcast(inst, "VBROADCASTI128", 128)
+    }
+
+    /// `VBROADCASTF128 ymm1, m128` (AVX) — the float-domain spelling of
+    /// `VBROADCASTI128` (AVX2), and bit for bit the same operation: the
+    /// 128-bit memory operand fills both lanes. They differ by the
+    /// float/integer domain tag that decides a bypass-forwarding penalty on
+    /// real silicon, which is a timing property of a pipeline this emulator
+    /// does not simulate.
+    pub(crate) fn execute_vbroadcastf128(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vbroadcast(inst, "VBROADCASTF128", 128)
     }
 
     // -- Variable byte blend -------------------------------------------------

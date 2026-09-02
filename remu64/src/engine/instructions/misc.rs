@@ -312,6 +312,26 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
+    /// `VZEROALL` — zero **all 256 bits** of every vector register, which is
+    /// what makes it a different instruction from `VZEROUPPER` rather than a
+    /// louder spelling of it.
+    ///
+    /// `VZEROUPPER` clears bits 255:128 and leaves each XMM half exactly as it
+    /// was; `VZEROALL` clears the XMM halves too. An implementation that shared
+    /// a handler between them is right about the upper half of every register
+    /// and wrong about the lower half of every register, and a test whose
+    /// registers happened to hold zero below bit 128 cannot tell them apart.
+    ///
+    /// In 64-bit mode all sixteen registers are zeroed. (Outside it only the
+    /// low eight exist, and the SDM leaves the rest untouched; remu64 decodes
+    /// the encoding only in 64-bit mode, where the distinction cannot arise.)
+    pub(crate) fn execute_vzeroall(&mut self, _inst: &Instruction) -> Result<()> {
+        for reg in &mut self.engine.cpu.ymm_regs[0..16] {
+            *reg = [0, 0];
+        }
+        Ok(())
+    }
+
     pub(crate) fn execute_nop(&mut self, _inst: &Instruction) -> Result<()> {
         // NOP: No Operation - do nothing
         Ok(())
@@ -617,208 +637,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_std(&mut self, _inst: &Instruction) -> Result<()> {
         // STD: Set Direction Flag
         self.engine.cpu.rflags.insert(Flags::DF);
-        Ok(())
-    }
-
-    pub(crate) fn execute_vcmpps(&mut self, inst: &Instruction) -> Result<()> {
-        // VCMPPS - Compare Packed Single-Precision Floating-Point Values
-        // VEX.256: VCMPPS ymm1, ymm2, ymm3/m256, imm8
-        // VEX.128: VCMPPS xmm1, xmm2, xmm3/m128, imm8
-
-        let is_256bit = inst.op_register(0).is_ymm();
-
-        if inst.op_count() != 4 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "VCMPPS requires exactly 4 operands".to_string(),
-            ));
-        }
-
-        let imm = inst.immediate(3) as u8;
-
-        if is_256bit {
-            // 256-bit YMM operation - compare 8 floats
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_ymm(src2_reg)?
-                }
-                OpKind::Memory => self.read_ymm_memory(inst, 2)?,
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VCMPPS source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            let mut result = [0u128; 2];
-
-            // Process lower 128 bits (4 floats)
-            for i in 0..4 {
-                let offset = i * 32;
-                let a = f32::from_bits(((src1_data[0] >> offset) & 0xFFFFFFFF) as u32);
-                let b = f32::from_bits(((src2_data[0] >> offset) & 0xFFFFFFFF) as u32);
-
-                if self.compare_floats_avx(a, b, imm) {
-                    result[0] |= 0xFFFFFFFFu128 << offset;
-                }
-            }
-
-            // Process upper 128 bits (4 floats)
-            for i in 0..4 {
-                let offset = i * 32;
-                let a = f32::from_bits(((src1_data[1] >> offset) & 0xFFFFFFFF) as u32);
-                let b = f32::from_bits(((src2_data[1] >> offset) & 0xFFFFFFFF) as u32);
-
-                if self.compare_floats_avx(a, b, imm) {
-                    result[1] |= 0xFFFFFFFFu128 << offset;
-                }
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_ymm(dst_reg, result)?;
-        } else {
-            // 128-bit XMM operation - compare 4 floats
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_xmm(src2_reg)?
-                }
-                OpKind::Memory => {
-                    let addr = self.calculate_memory_address(inst, 2)?;
-                    self.read_memory_128(addr)?
-                }
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VCMPPS source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            let mut result = 0u128;
-
-            for i in 0..4 {
-                let offset = i * 32;
-                let a = f32::from_bits(((src1_data >> offset) & 0xFFFFFFFF) as u32);
-                let b = f32::from_bits(((src2_data >> offset) & 0xFFFFFFFF) as u32);
-
-                if self.compare_floats_avx(a, b, imm) {
-                    result |= 0xFFFFFFFFu128 << offset;
-                }
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_xmm(dst_reg, result)?;
-        }
-
-        Ok(())
-    }
-
-    pub(crate) fn execute_vcmppd(&mut self, inst: &Instruction) -> Result<()> {
-        // VCMPPD - Compare Packed Double-Precision Floating-Point Values
-        // VEX.256: VCMPPD ymm1, ymm2, ymm3/m256, imm8
-        // VEX.128: VCMPPD xmm1, xmm2, xmm3/m128, imm8
-
-        let is_256bit = inst.op_register(0).is_ymm();
-
-        if inst.op_count() != 4 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "VCMPPD requires exactly 4 operands".to_string(),
-            ));
-        }
-
-        let imm = inst.immediate(3) as u8;
-
-        if is_256bit {
-            // 256-bit YMM operation - compare 4 doubles
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_ymm(src2_reg)?
-                }
-                OpKind::Memory => self.read_ymm_memory(inst, 2)?,
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VCMPPD source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            let mut result = [0u128; 2];
-
-            // Process lower 128 bits (2 doubles)
-            for i in 0..2 {
-                let offset = i * 64;
-                let a = f64::from_bits((src1_data[0] >> offset) as u64);
-                let b = f64::from_bits((src2_data[0] >> offset) as u64);
-
-                if self.compare_doubles_avx(a, b, imm) {
-                    result[0] |= 0xFFFFFFFFFFFFFFFFu128 << offset;
-                }
-            }
-
-            // Process upper 128 bits (2 doubles)
-            for i in 0..2 {
-                let offset = i * 64;
-                let a = f64::from_bits((src1_data[1] >> offset) as u64);
-                let b = f64::from_bits((src2_data[1] >> offset) as u64);
-
-                if self.compare_doubles_avx(a, b, imm) {
-                    result[1] |= 0xFFFFFFFFFFFFFFFFu128 << offset;
-                }
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_ymm(dst_reg, result)?;
-        } else {
-            // 128-bit XMM operation - compare 2 doubles
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_xmm(src2_reg)?
-                }
-                OpKind::Memory => {
-                    let addr = self.calculate_memory_address(inst, 2)?;
-                    self.read_memory_128(addr)?
-                }
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VCMPPD source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            let mut result = 0u128;
-
-            for i in 0..2 {
-                let offset = i * 64;
-                let a = f64::from_bits((src1_data >> offset) as u64);
-                let b = f64::from_bits((src2_data >> offset) as u64);
-
-                if self.compare_doubles_avx(a, b, imm) {
-                    result |= 0xFFFFFFFFFFFFFFFFu128 << offset;
-                }
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_xmm(dst_reg, result)?;
-        }
-
         Ok(())
     }
 

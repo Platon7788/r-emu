@@ -40,6 +40,28 @@ pub(super) fn map_lanes<T: SseFloat>(src: u128, op: impl Fn(T) -> T) -> u128 {
     result
 }
 
+/// `CMPPS`/`CMPPD`/`VCMPPS`/`VCMPPD`: each lane becomes all-ones when `pred`
+/// holds for that lane's pair and all-zero when it does not.
+///
+/// [`map_packed`]'s shape with a boolean instead of a value, and here rather
+/// than in `comparison.rs` because the lane walk is the same one — the compare
+/// families differ from the arithmetic ones only in what a lane produces.
+pub(super) fn map_compare<T: SseFloat>(
+    src1: u128,
+    src2: u128,
+    pred: impl Fn(T, T) -> bool,
+) -> u128 {
+    let ones = (1u128 << T::LANE_BITS) - 1;
+    let mut result = 0u128;
+    for lane in 0..(128 / T::LANE_BITS) {
+        let shift = lane * T::LANE_BITS;
+        if pred(T::from_lane(src1 >> shift), T::from_lane(src2 >> shift)) {
+            result |= ones << shift;
+        }
+    }
+    result
+}
+
 /// The SSE3 horizontal family — `HADDPS`, `HADDPD`, `HSUBPS`, `HSUBPD` — whose
 /// lanes are combined with their *neighbour inside the same operand* rather
 /// than with the lane opposite them.
@@ -71,7 +93,7 @@ pub(super) fn map_lanes<T: SseFloat>(src: u128, op: impl Fn(T) -> T) -> u128 {
 ///
 /// This is the float sibling of `packed_integer.rs`'s `packed_horizontal`,
 /// which states the same pairing rule for PHADDW and its relatives.
-fn map_horizontal<T: SseFloat>(dst: u128, src: u128, op: impl Fn(T, T) -> T) -> u128 {
+pub(super) fn map_horizontal<T: SseFloat>(dst: u128, src: u128, op: impl Fn(T, T) -> T) -> u128 {
     let pairs = 128 / T::LANE_BITS / 2;
     let pair = |operand: u128, k: u32| {
         let even = T::from_lane(operand >> (2 * k * T::LANE_BITS));
@@ -94,7 +116,7 @@ fn map_horizontal<T: SseFloat>(dst: u128, src: u128, op: impl Fn(T, T) -> T) -> 
 /// upward. Inverting that parity is the characteristic bug and produces a
 /// result that is elementwise plausible everywhere, which is why the direction
 /// is checked against silicon rather than reasoned about here.
-fn map_addsub<T>(dst: u128, src: u128) -> u128
+pub(super) fn map_addsub<T>(dst: u128, src: u128) -> u128
 where
     T: SseFloat + std::ops::Add<Output = T> + std::ops::Sub<Output = T>,
 {

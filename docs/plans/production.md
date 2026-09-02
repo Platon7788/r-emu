@@ -105,11 +105,20 @@ ABI is hardware-verified. They are not the same claim.**
 
 ## Phase 5 — the things that make it a product rather than a program
 
-- [ ] **P5.1 CI.** Deliberately deferred to date, and the reason is real: the oracle needs an
-  x86-64 AVX host and the repository is private without Actions billing. **But a gate that runs
-  on exactly one laptop is not a production process.** Two ways out, and this one is the user's
-  call: make the repository public (Actions is free for public repositories), or enable billing.
-  The recipe already exists at the bottom of `docs/ROADMAP.md`.
+- [~] **P5.1 CI — decided against, and this is now settled rather than deferred.** The
+  repository is private and stays private; the build is local. That is the user's call and it
+  closes the question rather than parking it.
+  What follows is not "no gate" but "the gate is `cargo xtask gate`, run before every push by
+  the `pre-push` hook". That arrangement is stronger here than most CI would be, and the reason
+  is specific: this host **is** the oracle's reference CPU, so a local run is the real check
+  rather than a proxy for one — and the gate already *refuses to start* on a machine that
+  cannot execute the oracle, which is the failure mode CI would otherwise hide.
+  The obligations that fall out of that, and which replace the CI line item:
+  every clone must run `git config core.hooksPath .githooks` once (it is in README.md, because
+  CLAUDE.md is gitignored here); `--no-verify` stays a deliberate escape hatch and never a
+  habit; and every new oracle gets a strict-mode variable in the gate's test step plus a
+  `preflight` term, so a green run can never mean a skipped oracle.
+  The CI recipe stays at the bottom of `docs/ROADMAP.md` for whoever revisits this.
 - [ ] **P5.2 `#![warn(missing_docs)]` and crate-level `//!` overviews on all four crates.** A
   library nobody can read the API of is not a library.
 - [ ] **P5.3 `rustfmt.toml` / `clippy.toml`**, once CI enforces them.

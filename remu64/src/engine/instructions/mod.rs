@@ -636,6 +636,50 @@ pub(crate) fn sse_rsqrt(x: f32) -> f32 {
     }
 }
 
+/// The predicate a `CMP*`/`VCMP*` immediate selects, for either precision.
+///
+/// One table for all six mnemonics and both widths. `CMPPS`/`CMPPD`/`CMPSS`/
+/// `CMPSD` encode three bits and reach only rows 0-7; the VEX forms encode five
+/// and reach all of them — but only *four* bits decide anything, because
+/// `imm8[4]` selects signalling versus quiet and nothing else. The SDM's table
+/// pairs every predicate with a twin sixteen values up — `EQ_OQ`/`EQ_OS`,
+/// `NEQ_UQ`/`NEQ_US`, `UNORD_Q`/`UNORD_S` — differing only in which class of
+/// NaN raises the invalid-operation exception, which remu64 does not model, so
+/// the caller masks `imm8` to five bits and this masks it to four.
+///
+/// **This replaced three tables, and one of them was wrong.** The AVX rows were
+/// written out thirty-two at a time, once for `f32` and once for `f64`, and
+/// **`EQ_US` (`imm8 = 0x18`) answered `a == b` in both** — false on an unordered
+/// pair, where the SDM's table gives *True*. `EQ_US` is `EQ_UQ`'s signalling
+/// twin and the `_US` suffix is exactly the claim that an unordered pair
+/// compares equal. Nothing caught it because nothing reached it: the compare
+/// roster enumerated `imm8[2:0]`, so the sixteen values above 15 were never
+/// assembled. They are now, all of them, against the hardware.
+///
+/// "Unordered" is `partial_cmp` returning nothing, which is what IEEE-754 means
+/// by it and what two `is_nan` calls were spelling out longhand.
+pub(crate) fn compare_predicate<T: PartialOrd>(a: T, b: T, imm: u8) -> bool {
+    let unordered = a.partial_cmp(&b).is_none();
+    match imm & 0x0F {
+        0x0 => a == b,                  // EQ_OQ    — false when unordered
+        0x1 => a < b,                   // LT_OS
+        0x2 => a <= b,                  // LE_OS
+        0x3 => unordered,               // UNORD_Q
+        0x4 => !(a == b),               // NEQ_UQ   — true when unordered
+        0x5 => !(a < b),                // NLT_US
+        0x6 => !(a <= b),               // NLE_US
+        0x7 => !unordered,              // ORD_Q
+        0x8 => a == b || unordered,     // EQ_UQ    — true when unordered
+        0x9 => !(a >= b),               // NGE_US
+        0xA => !(a > b),                // NGT_US
+        0xB => false,                   // FALSE_OQ
+        0xC => !(a == b) && !unordered, // NEQ_OQ   — false when unordered
+        0xD => a >= b,                  // GE_OS
+        0xE => a > b,                   // GT_OS
+        _ => true,                      // TRUE_UQ
+    }
+}
+
 /// Bytes a PUSH/POP-family instruction moves the stack pointer by.
 ///
 /// Read off the decoded instruction rather than a hand-maintained opcode list,
@@ -685,16 +729,41 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
-    /// The low 64 bits of the second operand of a scalar double-precision form.
-    pub(crate) fn sse_source_64(&mut self, inst: &Instruction, what: &str) -> Result<u64> {
-        match inst.op_kind(1) {
+    /// The low `bits` bits (32 or 64) of operand `op`: an XMM register's lane 0,
+    /// or a load of exactly that width.
+    ///
+    /// **The load width is the lane width and not sixteen bytes**, which
+    /// matters: `CVTSS2SD xmm1, m32` reads four bytes, and an implementation
+    /// that read a whole `m128` would answer identically on every draw and
+    /// fault on an operand sitting in the last twelve bytes of a page.
+    ///
+    /// The operand index is a parameter because the VEX forms moved it: the
+    /// source of `ADDSD xmm1, xmm2/m64` is operand 1 and of `VADDSD xmm1, xmm2,
+    /// xmm3/m64` operand 2.
+    pub(crate) fn sse_scalar_source(
+        &mut self,
+        inst: &Instruction,
+        op: u32,
+        bits: u32,
+        what: &str,
+    ) -> Result<u128> {
+        match inst.op_kind(op) {
             OpKind::Register => {
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                Ok(self.engine.cpu.try_read_xmm(src_reg)? as u64)
+                let src_reg = self.convert_register(inst.op_register(op))?;
+                let value = self.engine.cpu.try_read_xmm(src_reg)?;
+                Ok(if bits == 32 {
+                    value & u128::from(u32::MAX)
+                } else {
+                    value & u128::from(u64::MAX)
+                })
             }
             OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                self.read_memory_64(addr)
+                let addr = self.calculate_memory_address(inst, op)?;
+                if bits == 32 {
+                    Ok(u128::from(self.read_memory_32(addr)?))
+                } else {
+                    Ok(u128::from(self.read_memory_64(addr)?))
+                }
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
                 "Invalid {what} source"
@@ -702,20 +771,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
+    /// The low 64 bits of the second operand of a scalar double-precision form.
+    pub(crate) fn sse_source_64(&mut self, inst: &Instruction, what: &str) -> Result<u64> {
+        Ok(self.sse_scalar_source(inst, 1, 64, what)? as u64)
+    }
+
     /// The low 32 bits of the second operand of a scalar single-precision form.
     pub(crate) fn sse_source_32(&mut self, inst: &Instruction, what: &str) -> Result<u32> {
-        match inst.op_kind(1) {
-            OpKind::Register => {
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                Ok(self.engine.cpu.try_read_xmm(src_reg)? as u32)
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                self.read_memory_32(addr)
-            }
-            _ => Err(EmulatorError::UnsupportedInstruction(format!(
-                "Invalid {what} source"
-            ))),
-        }
+        Ok(self.sse_scalar_source(inst, 1, 32, what)? as u32)
     }
 }

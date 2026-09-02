@@ -492,6 +492,10 @@ pub enum Approx {
     /// Only lane 0; the rest are the destination's own bits, copied, and must
     /// match exactly. The scalar forms, where copying too much is the
     /// characteristic bug.
+    ///
+    /// The scalar approximations are all VEX.LIG or SSE, so no case combines
+    /// this with `.wide()`; if one ever did, the upper half would correctly be
+    /// held to bit equality throughout, since it contains no lane 0.
     LowLaneOnly,
 }
 
@@ -2313,13 +2317,36 @@ fn compare(
         // The upper half exists only for a case that declared itself 256 bits
         // wide; for every other case it is zero on both sides by construction,
         // and comparing it would assert something neither engine was asked.
-        if case.wide && native.ymm_hi[i] != emulated.ymm_hi[i] {
-            lines.push(format!(
-                "  ymm{i}.hi: hardware={:#034x}  remu64={:#034x}\n            lanes: {}",
-                native.ymm_hi[i],
-                emulated.ymm_hi[i],
-                lane_diff(case.lanes, native.ymm_hi[i], emulated.ymm_hi[i])
-            ));
+        //
+        // The destination's upper half of an approximation case is held to the
+        // same error bound as its lower half, and for the same reason: a
+        // 256-bit `VRCPPS` approximates all eight lanes, not the low four. The
+        // bound applies to the *destination* register, not to the low 128 bits
+        // of it. Every other register's upper half, including the sources',
+        // still has to match bit for bit.
+        if case.wide {
+            match case.approx {
+                Some(approx) if i == DEST_XMM => {
+                    let bad = approx_lane_diff(approx, native.ymm_hi[i], emulated.ymm_hi[i]);
+                    if !bad.is_empty() {
+                        lines.push(format!(
+                            "  ymm{i}.hi: hardware={:#034x}  remu64={:#034x}\n            {}",
+                            native.ymm_hi[i],
+                            emulated.ymm_hi[i],
+                            bad.join("\n            ")
+                        ));
+                    }
+                }
+                _ if native.ymm_hi[i] != emulated.ymm_hi[i] => {
+                    lines.push(format!(
+                        "  ymm{i}.hi: hardware={:#034x}  remu64={:#034x}\n            lanes: {}",
+                        native.ymm_hi[i],
+                        emulated.ymm_hi[i],
+                        lane_diff(case.lanes, native.ymm_hi[i], emulated.ymm_hi[i])
+                    ));
+                }
+                _ => {}
+            }
         }
     }
 

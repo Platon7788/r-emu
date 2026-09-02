@@ -1943,33 +1943,62 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
+    /// `PTEST`/`VPTEST` (SSE4.1 / AVX): a bitwise test over the **whole**
+    /// operand that sets flags and writes no register.
+    ///
+    /// Both operands are sources — operand 0 is the read-only destination
+    /// `dst`, operand 1 the source `src`. Per Intel SDM:
+    ///
+    /// ```text
+    ///   ZF = ((dst AND src) == 0)
+    ///   CF = ((NOT dst AND src) == 0)   -- src has no bits outside dst
+    ///   OF = AF = PF = SF = 0
+    /// ```
+    ///
+    /// "Whole operand" is what the 256-bit form adds: `VPTEST ymm1, ymm2` tests
+    /// all 256 bits, so both halves have to enter each test. An implementation
+    /// that looked only at the low half reports `ZF = 1` for a pair whose only
+    /// common bits are above bit 127 — and since ZF is what the surrounding
+    /// branch reads, that is a wrong branch rather than a wrong number.
     pub(crate) fn execute_ptest(&mut self, inst: &Instruction) -> Result<()> {
-        // PTEST (SSE4.1): a bitwise test over the whole 128-bit operand that sets
-        // flags and writes NO register. Both operands are sources — op0 is the
-        // read-only destination `dst`, op1 the source `src`. Per Intel SDM:
-        //   ZF = ((dst AND src) == 0)
-        //   CF = ((NOT dst AND src) == 0)   -- src has no bits outside dst
-        //   OF = AF = PF = SF = 0
+        let is_256 = inst.op_register(0).is_ymm();
         let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src_value = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.try_read_xmm(src_reg)?
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                self.read_memory_128(addr)?
-            }
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(
-                    "Invalid PTEST source".to_string(),
-                ));
-            }
-        };
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
 
-        let zf = (dst_value & src_value) == 0;
-        let cf = ((!dst_value) & src_value) == 0;
+        let (dst, src) = if is_256 {
+            let src = match inst.op_kind(1) {
+                OpKind::Register => {
+                    let src_reg = self.convert_register(inst.op_register(1))?;
+                    self.engine.cpu.try_read_ymm(src_reg)?
+                }
+                OpKind::Memory => self.read_ymm_memory(inst, 1)?,
+                _ => {
+                    return Err(EmulatorError::UnsupportedInstruction(
+                        "Invalid PTEST source".to_string(),
+                    ));
+                }
+            };
+            (self.engine.cpu.try_read_ymm(dst_reg)?, src)
+        } else {
+            let src = match inst.op_kind(1) {
+                OpKind::Register => {
+                    let src_reg = self.convert_register(inst.op_register(1))?;
+                    self.engine.cpu.try_read_xmm(src_reg)?
+                }
+                OpKind::Memory => {
+                    let addr = self.calculate_memory_address(inst, 1)?;
+                    self.read_memory_128(addr)?
+                }
+                _ => {
+                    return Err(EmulatorError::UnsupportedInstruction(
+                        "Invalid PTEST source".to_string(),
+                    ));
+                }
+            };
+            ([self.engine.cpu.try_read_xmm(dst_reg)?, 0], [src, 0])
+        };
+
+        let zf = (dst[0] & src[0]) == 0 && (dst[1] & src[1]) == 0;
+        let cf = ((!dst[0]) & src[0]) == 0 && ((!dst[1]) & src[1]) == 0;
 
         // OF/AF/PF/SF are cleared unconditionally; ZF and CF take the test result.
         self.engine

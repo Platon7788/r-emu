@@ -24,16 +24,18 @@
 //! prefix, so a second copy of the NaN rules here would only be a second place
 //! for them to be wrong.
 
-use super::sse_arithmetic::{map_lanes, map_packed};
-use super::{RoundingMode, SseFloat, sse_binary, sse_max, sse_min, sse_unary};
+use super::sse_arithmetic::{map_addsub, map_horizontal, map_lanes, map_packed};
+use super::{
+    RoundingMode, SseFloat, sse_binary, sse_max, sse_min, sse_reciprocal, sse_rsqrt, sse_unary,
+};
 use crate::HookManager;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
 use iced_x86::{Instruction, OpKind};
 
-/// The bits a scalar form leaves as source 1's: everything above lane 0.
-fn keep_above(lane_bits: u32) -> u128 {
+/// The bits a scalar form leaves as the merge source's: everything above lane 0.
+pub(super) fn keep_above(lane_bits: u32) -> u128 {
     !((1u128 << lane_bits) - 1)
 }
 
@@ -85,16 +87,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// this merge with `op = |_, src2| src2`, so "which bits does a VEX scalar
     /// form keep" is answered in one place for the whole family rather than
     /// once per mnemonic.
-    fn execute_vex_scalar(
+    pub(super) fn execute_vex_scalar(
         &mut self,
         inst: &Instruction,
         mnemonic: &str,
         lane_bits: u32,
         op: impl FnOnce(u128, u128) -> u128,
     ) -> Result<()> {
-        if inst.op_count() != 3 {
+        // Three operands, or four when the form carries an imm8 -- VCMPSS,
+        // VCMPSD, VROUNDSS and VROUNDSD. The immediate is always last and the
+        // three that matter here keep their positions, so the merge is the same
+        // either way; the caller has already read the immediate off `inst`.
+        let imm_form = inst.op_count() == 4 && inst.op_kind(3) == OpKind::Immediate8;
+        if !(inst.op_count() == 3 || imm_form) {
             return Err(EmulatorError::UnsupportedInstruction(format!(
-                "{mnemonic} requires exactly 3 operands"
+                "{mnemonic} requires 3 operands, or 3 operands and an immediate"
             )));
         }
 
@@ -338,5 +345,146 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     pub(crate) fn execute_vmovsd(&mut self, inst: &Instruction) -> Result<()> {
         self.execute_vex_move_scalar(inst, "VMOVSD", 64)
+    }
+    /// `VMAXSS`/`VMINSS`/`VMAXSD`/`VMINSD` -- the scalar members of a family
+    /// whose packed forms were already here, and which the probe found missing
+    /// while every packed sibling dispatched.
+    ///
+    /// [`sse_max`]/[`sse_min`] carry the rule that makes them not `f64::max`: a
+    /// NaN in either operand returns **source 2**, unquieted, and so do two
+    /// zeros of opposite sign. Nothing about that changes under a VEX prefix.
+    /// What changes is where `DEST[127:32]` comes from, and that is
+    /// `execute_vex_scalar_float`'s answer rather than a second one.
+    pub(crate) fn execute_vmaxss(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_scalar_float(inst, "VMAXSS", sse_max::<f32>)
+    }
+
+    pub(crate) fn execute_vminss(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_scalar_float(inst, "VMINSS", sse_min::<f32>)
+    }
+
+    pub(crate) fn execute_vmaxsd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_scalar_float(inst, "VMAXSD", sse_max::<f64>)
+    }
+
+    pub(crate) fn execute_vminsd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_scalar_float(inst, "VMINSD", sse_min::<f64>)
+    }
+
+    // -----------------------------------------------------------------------
+    // The reciprocal approximations. Single precision only -- there is no
+    // VRCPPD. What remu64 returns, and why it is not bit-comparable to any
+    // particular CPU, is set out on `sse_reciprocal`; the oracle compares the
+    // pinned rows of the SDM's result table exactly and the rest under the
+    // architectural error bound.
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn execute_vrcpps(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_unop(inst, "VRCPPS", |src| map_lanes(src, sse_reciprocal))
+    }
+
+    pub(crate) fn execute_vrsqrtps(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_unop(inst, "VRSQRTPS", |src| map_lanes(src, sse_rsqrt))
+    }
+
+    /// `VRCPSS xmm1, xmm2, xmm3/m32` -- the approximation is taken of **source
+    /// 2**; source 1 contributes only the bits above lane 0, exactly as for
+    /// `VSQRTSS`.
+    pub(crate) fn execute_vrcpss(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_scalar_float(inst, "VRCPSS", |_src1: f32, src2| sse_reciprocal(src2))
+    }
+
+    pub(crate) fn execute_vrsqrtss(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_scalar_float(inst, "VRSQRTSS", |_src1: f32, src2| sse_rsqrt(src2))
+    }
+
+    // -----------------------------------------------------------------------
+    // SSE3's float family under a VEX prefix. Every one of these is defined
+    // **per 128-bit lane** at 256 bits -- `VHADDPS ymm0, ymm1, ymm2` pairs
+    // neighbours inside each lane and interleaves source 1's sums with source
+    // 2's within that lane, rather than treating the register as eight lanes --
+    // so `execute_vex_binop`'s per-half application is the architecture and not
+    // an approximation of it.
+    //
+    // The pairing, the direction and the parity all live on `map_horizontal`
+    // and `map_addsub`, measured against silicon for the SSE forms and reused
+    // here unchanged: a value does not change because it was computed under a
+    // different prefix, and a second copy of those rules would only be a second
+    // place for them to be wrong.
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn execute_vhaddps(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VHADDPS", |a, b| {
+            map_horizontal(a, b, |even: f32, odd| sse_binary(even, odd, |x, y| x + y))
+        })
+    }
+
+    pub(crate) fn execute_vhaddpd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VHADDPD", |a, b| {
+            map_horizontal(a, b, |even: f64, odd| sse_binary(even, odd, |x, y| x + y))
+        })
+    }
+
+    pub(crate) fn execute_vhsubps(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VHSUBPS", |a, b| {
+            map_horizontal(a, b, |even: f32, odd| sse_binary(even, odd, |x, y| x - y))
+        })
+    }
+
+    pub(crate) fn execute_vhsubpd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VHSUBPD", |a, b| {
+            map_horizontal(a, b, |even: f64, odd| sse_binary(even, odd, |x, y| x - y))
+        })
+    }
+
+    pub(crate) fn execute_vaddsubps(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VADDSUBPS", map_addsub::<f32>)
+    }
+
+    pub(crate) fn execute_vaddsubpd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VADDSUBPD", map_addsub::<f64>)
+    }
+
+    /// The merge half of every scalar form whose result lane is a *different*
+    /// width from the operand it read, in **either** encoding: `CVTSS2SD` (32
+    /// bits in, 64 out), `CVTSD2SS` (64 in, 32 out), `CVTSI2SS`/`CVTSI2SD`
+    /// (whose source is a GPR or a memory operand and not a lane at all), and
+    /// `ROUNDSS`/`ROUNDSD`, whose extra `imm8` puts source 1 in a different
+    /// place from the arithmetic forms'.
+    ///
+    /// The rule is [`execute_vex_scalar`](Self::execute_vex_scalar)'s and is
+    /// argued there, with `vex` choosing between its two halves:
+    ///
+    /// * **legacy SSE** keeps the bits above the destination's lane from the
+    ///   **destination**, and leaves `DEST[255:128]` alone;
+    /// * **VEX** keeps them from **source 1** — operand 1, which the SSE
+    ///   encoding does not have — and zeroes `DEST[255:128]`.
+    ///
+    /// Taking them from the destination under a VEX prefix is the
+    /// characteristic bug, and it is invisible to any case whose destination
+    /// and source 1 are the same register.
+    ///
+    /// `value` is the already-computed low lane, because reading a GPR, reading
+    /// an XMM lane and rounding one have nothing in common to share.
+    pub(super) fn write_scalar_lane(
+        &mut self,
+        inst: &Instruction,
+        dst_bits: u32,
+        value: u128,
+        vex: bool,
+    ) -> Result<()> {
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let merge_from = if vex {
+            self.convert_register(inst.op_register(1))?
+        } else {
+            dst_reg
+        };
+        let kept = self.engine.cpu.try_read_xmm(merge_from)? & keep_above(dst_bits);
+        let result = kept | (value & !keep_above(dst_bits));
+        if vex {
+            self.engine.cpu.try_write_xmm(dst_reg, result)
+        } else {
+            self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
+        }
     }
 }

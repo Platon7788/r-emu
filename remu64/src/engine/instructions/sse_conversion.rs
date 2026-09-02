@@ -1,5 +1,25 @@
-#![allow(clippy::needless_range_loop)]
+//! The SSE/AVX conversions, the `ROUND*` family and the dot products.
+//!
+//! Every instruction here exists in two encodings — a legacy SSE one and a VEX
+//! one — and they differ in exactly two ways, neither of which is arithmetic:
+//!
+//! * **A VEX.128 write zeroes bits 255:128 of the destination** (SDM Vol. 1
+//!   §3.4.1.1); a legacy write leaves them alone. That lives in
+//!   `try_write_xmm` versus `try_write_xmm_legacy`, and every handler below
+//!   reaches one of the two through a shared writer rather than choosing for
+//!   itself.
+//! * **A VEX scalar form merges from source 1, not from the destination.**
+//!   `VCVTSI2SD xmm1, xmm2, rcx` writes lane 0 and takes `DEST[127:64]` from
+//!   **xmm2**; `CVTSI2SD xmm1, rcx` takes them from xmm1. That lives in
+//!   [`write_scalar_lane`](ExecutionContext::write_scalar_lane).
+//!
+//! So each family is one function taking a `vex` flag, and the value it
+//! computes is written once for both encodings. A second handler per encoding
+//! would be a second place for the rounding, the out-of-range answer and the
+//! NaN quieting to be wrong — and, since the two would be tested by different
+//! cases, a second place for them to be *differently* wrong.
 
+use super::sse_arithmetic::map_lanes;
 use super::{RoundingMode, SseFloat, float_to_int};
 use crate::HookManager;
 use crate::engine::ExecutionContext;
@@ -44,288 +64,386 @@ fn round_f64(value: f64, mode: RoundingMode) -> f64 {
     }
 }
 
+/// Element `index` of a 256-bit value split into `bits`-wide elements.
+///
+/// Elements are naturally aligned and `bits` is 32 or 64, so no element
+/// straddles the boundary between the two halves and the word is a division.
+fn get_element(value: &[u128; 2], index: u32, bits: u32) -> u64 {
+    let pos = index * bits;
+    let raw = (value[(pos / 128) as usize] >> (pos % 128)) as u64;
+    if bits >= 64 {
+        raw
+    } else {
+        raw & ((1u64 << bits) - 1)
+    }
+}
+
+/// [`get_element`]'s inverse: write `value` into element `index`.
+fn put_element(dest: &mut [u128; 2], index: u32, bits: u32, value: u64) {
+    let pos = index * bits;
+    let mask = if bits >= 64 {
+        u128::from(u64::MAX)
+    } else {
+        (1u128 << bits) - 1
+    };
+    dest[(pos / 128) as usize] |= (u128::from(value) & mask) << (pos % 128);
+}
+
+/// `DPPS`/`DPPD` over one 128-bit lane, and their VEX forms over each lane.
+///
+/// The SDM fixes both the set of products that enter the sum (`imm8[7:4]`) and
+/// the exact add tree, so the arithmetic is done in native precision in
+/// precisely that order rather than as a fold:
+///
+/// ```text
+///   T[i]   = (imm8 bit 4+i) ? src1[i] * src2[i] : +0.0
+///   T4     = (T[0] + T[1]) + (T[2] + T[3])   -- this pairing, for DPPS
+///   res[i] = (imm8 bit i) ? T4 : +0.0
+/// ```
+///
+/// On a NaN operand the result is **implementation-defined** — real silicon
+/// diverges from the SDM's own pseudocode — so the differential oracle feeds
+/// these finite inputs rather than comparing NaN results bit for bit; see the
+/// `DPPS` cases in `tests/differential/`, and `tests/dpps_test.rs`.
+fn dot_product<T>(src1: u128, src2: u128, imm8: u8) -> u128
+where
+    T: SseFloat + Default + std::ops::Add<Output = T> + std::ops::Mul<Output = T>,
+{
+    let lanes = 128 / T::LANE_BITS;
+    let mut t = [T::default(); 4];
+    for i in 0..lanes {
+        if imm8 & (1 << (4 + i)) != 0 {
+            let shift = i * T::LANE_BITS;
+            t[i as usize] = T::from_lane(src1 >> shift) * T::from_lane(src2 >> shift);
+        }
+    }
+    // Two lanes stop at T[0] + T[1]; the unused entries are +0.0 and the four-
+    // lane tree therefore collapses to the same sum for DPPD.
+    let total = (t[0] + t[1]) + (t[2] + t[3]);
+
+    let mut result = 0u128;
+    for i in 0..lanes {
+        let lane = if imm8 & (1 << i) != 0 {
+            total
+        } else {
+            T::default()
+        };
+        result |= lane.to_lane() << (i * T::LANE_BITS);
+    }
+    result
+}
+
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
-    pub(crate) fn execute_cvtps2pd(&mut self, inst: &Instruction) -> Result<()> {
-        // Convert Packed Single-Precision FP to Packed Double-Precision FP
-        // Converts 2 single-precision floats from source to 2 double-precision floats in destination
-        let (dst_reg, src_value) = match (inst.op_kind(0), inst.op_kind(1)) {
-            (OpKind::Register, OpKind::Register) => {
-                let dst = self.convert_register(inst.op_register(0))?;
-                let src = self.convert_register(inst.op_register(1))?;
-                (dst, self.engine.cpu.try_read_xmm(src)?)
-            }
-            (OpKind::Register, OpKind::Memory) => {
-                let dst = self.convert_register(inst.op_register(0))?;
-                let addr = self.calculate_memory_address(inst, 1)?;
-                // Only read 64 bits (2 floats) from memory
-                let value = self.read_memory_64(addr)?;
-                (dst, value as u128)
-            }
-            _ => return Err(EmulatorError::UnsupportedOperandType),
-        };
+    // -----------------------------------------------------------------------
+    // Packed conversions.
+    // -----------------------------------------------------------------------
 
-        // Extract two single-precision floats
-        let float1 = f32::from_bits(src_value as u32);
-        let float2 = f32::from_bits((src_value >> 32) as u32);
-
-        // Convert to double-precision
-        let double1 = float1 as f64;
-        let double2 = float2 as f64;
-
-        // Pack the two doubles into the XMM register
-        let result = double1.to_bits() as u128 | ((double2.to_bits() as u128) << 64);
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
-    }
-
-    pub(crate) fn execute_cvtpd2ps(&mut self, inst: &Instruction) -> Result<()> {
-        // Convert Packed Double-Precision FP to Packed Single-Precision FP
-        // Converts 2 double-precision floats from source to 2 single-precision floats in destination (lower 64 bits)
-        let (dst_reg, src_value) = match (inst.op_kind(0), inst.op_kind(1)) {
-            (OpKind::Register, OpKind::Register) => {
-                let dst = self.convert_register(inst.op_register(0))?;
-                let src = self.convert_register(inst.op_register(1))?;
-                (dst, self.engine.cpu.try_read_xmm(src)?)
-            }
-            (OpKind::Register, OpKind::Memory) => {
-                let dst = self.convert_register(inst.op_register(0))?;
-                let addr = self.calculate_memory_address(inst, 1)?;
-                let value = self.read_memory_128(addr)?;
-                (dst, value)
-            }
-            _ => return Err(EmulatorError::UnsupportedOperandType),
-        };
-
-        // Extract two double-precision floats
-        let double1 = f64::from_bits(src_value as u64);
-        let double2 = f64::from_bits((src_value >> 64) as u64);
-
-        // Narrow to single-precision under the current MXCSR rounding mode.
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let float1 = mode.narrow_f64_to_f32(double1);
-        let float2 = mode.narrow_f64_to_f32(double2);
-
-        // Pack the two floats into the lower 64 bits, upper 64 bits are zeroed
-        let result = float1.to_bits() as u128 | ((float2.to_bits() as u128) << 32);
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
-    }
-
-    pub(crate) fn execute_cvtss2sd(&mut self, inst: &Instruction) -> Result<()> {
-        // Convert Scalar Single-Precision FP to Scalar Double-Precision FP
-        // Converts the lower single-precision float to double-precision, preserves upper bits
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src_value = match inst.op_kind(1) {
+    /// The source of a packed conversion: `bytes` bytes (8, 16 or 32) from
+    /// operand 1, register or memory.
+    ///
+    /// The load width is the operand's and not the register's, which is the
+    /// half of `CVTDQ2PD`/`CVTPS2PD` an implementation forgets: those name a
+    /// **quadword** source (`xmm2/m64`), so the memory form reads eight bytes
+    /// and the register form uses only the low half of the register.
+    fn conversion_source(
+        &mut self,
+        inst: &Instruction,
+        bytes: usize,
+        what: &str,
+    ) -> Result<[u128; 2]> {
+        match inst.op_kind(1) {
             OpKind::Register => {
-                let src = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.try_read_xmm(src)?
+                let reg = self.convert_register(inst.op_register(1))?;
+                if inst.op_register(1).is_ymm() {
+                    self.engine.cpu.try_read_ymm(reg)
+                } else {
+                    Ok([self.engine.cpu.try_read_xmm(reg)?, 0])
+                }
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;
-                self.read_memory_32(addr)? as u128
+                match bytes {
+                    8 => Ok([u128::from(self.read_memory_64(addr)?), 0]),
+                    16 => Ok([self.read_memory_128(addr)?, 0]),
+                    _ => self.read_ymm_memory(inst, 1),
+                }
             }
-            _ => return Err(EmulatorError::UnsupportedOperandType),
-        };
-
-        // Extract the single-precision float
-        let float = f32::from_bits(src_value as u32);
-
-        // Convert to double-precision
-        let double = float as f64;
-
-        // Get current destination value to preserve upper bits
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-
-        // Replace lower 64 bits with the converted double, preserve upper 64 bits
-        let result = double.to_bits() as u128 | (dst_value & 0xFFFFFFFFFFFFFFFF0000000000000000);
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+            kind => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Unsupported {what} source operand type: {kind:?}"
+            ))),
+        }
     }
 
-    pub(crate) fn execute_cvtsd2ss(&mut self, inst: &Instruction) -> Result<()> {
-        // Convert Scalar Double-Precision FP to Scalar Single-Precision FP
-        // Converts the lower double-precision float to single-precision, preserves upper bits
+    /// Write a packed vector result, choosing the destination width from the
+    /// destination register and the upper-128 rule from the encoding.
+    fn write_packed_result(
+        &mut self,
+        inst: &Instruction,
+        value: [u128; 2],
+        vex: bool,
+    ) -> Result<()> {
         let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src_value = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.try_read_xmm(src)?
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                self.read_memory_64(addr)? as u128
-            }
-            _ => return Err(EmulatorError::UnsupportedOperandType),
-        };
-
-        // Extract the double-precision float
-        let double = f64::from_bits(src_value as u64);
-
-        // Narrow to single-precision under the current MXCSR rounding mode.
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let float = mode.narrow_f64_to_f32(double);
-
-        // Get current destination value to preserve upper bits
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-
-        // Replace lower 32 bits with the converted float, preserve upper 96 bits
-        let result = float.to_bits() as u128 | (dst_value & 0xFFFFFFFFFFFFFFFFFFFFFFFF00000000);
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+        if inst.op_register(0).is_ymm() {
+            self.engine.cpu.try_write_ymm(dst_reg, value)
+        } else if vex {
+            self.engine.cpu.try_write_xmm(dst_reg, value[0])
+        } else {
+            self.engine.cpu.try_write_xmm_legacy(dst_reg, value[0])
+        }
     }
 
-    /// `CVTPS2DQ`/`CVTTPS2DQ`: four single-precision lanes to four signed
-    /// doublewords, under `mode`.
+    /// Every packed conversion in the ISA, in both encodings and at both vector
+    /// lengths: `CVTPS2PD`, `CVTPD2PS`, `CVTDQ2PD`, `CVTDQ2PS`, `CVTPS2DQ`,
+    /// `CVTTPS2DQ`, `CVTPD2DQ`, `CVTTPD2DQ` and their eight `V` forms.
+    ///
+    /// **They all have one shape.** `count` elements are read from operand 1
+    /// and `count` written to operand 0, where
+    ///
+    /// ```text
+    ///   count = vector length / max(src_bits, dst_bits)
+    /// ```
+    ///
+    /// and the vector length is 256 when either operand is 256 bits wide and
+    /// 128 otherwise. That one line reproduces every operand table in the
+    /// family: `CVTPS2PD xmm, xmm/m64` converts two, `VCVTPS2PD ymm, xmm/m128`
+    /// four, `VCVTPS2DQ ymm, ymm/m256` eight, `VCVTPD2DQ xmm, ymm/m256` four.
+    /// The source operand is therefore `count * src_bits / 8` bytes and the
+    /// destination `count * dst_bits / 8`, **with everything above it zero**.
+    ///
+    /// Both halves of that have a characteristic bug and the same shape hides
+    /// both. Reading the whole 128 bits of a widening conversion's source and
+    /// converting four lanes is invisible in lane 0; leaving the destination's
+    /// own bits above a narrowing conversion's result is invisible unless they
+    /// were non-zero, which is why the SDM spells out `DEST[127:64] := 0` for
+    /// `CVTPD2DQ` rather than leaving it to be inferred.
+    fn convert_packed(
+        &mut self,
+        inst: &Instruction,
+        what: &str,
+        src_bits: u32,
+        dst_bits: u32,
+        vex: bool,
+        elem: impl Fn(u64) -> u64,
+    ) -> Result<()> {
+        let src_is_256 = match inst.op_kind(1) {
+            OpKind::Register => inst.op_register(1).is_ymm(),
+            OpKind::Memory => inst.memory_size().size() == 32,
+            _ => false,
+        };
+        let vector_bits = if inst.op_register(0).is_ymm() || src_is_256 {
+            256
+        } else {
+            128
+        };
+        let count = vector_bits / src_bits.max(dst_bits);
+
+        let src = self.conversion_source(inst, (count * src_bits / 8) as usize, what)?;
+        let mut result = [0u128; 2];
+        for i in 0..count {
+            put_element(
+                &mut result,
+                i,
+                dst_bits,
+                elem(get_element(&src, i, src_bits)),
+            );
+        }
+        self.write_packed_result(inst, result, vex)
+    }
+
+    /// `CVTPS2PD`: single-precision lanes widened to double.
+    ///
+    /// No rounding mode appears here and none is missing — every `f32` is
+    /// exactly an `f64`, so all four MXCSR modes agree.
+    fn cvtps2pd(&mut self, inst: &Instruction, vex: bool) -> Result<()> {
+        self.convert_packed(inst, "CVTPS2PD", 32, 64, vex, |v| {
+            f64::from(f32::from_bits(v as u32)).to_bits()
+        })
+    }
+
+    /// `CVTPD2PS`: double-precision lanes narrowed to single, under MXCSR.RC —
+    /// which `x as f32` (round-to-nearest only) cannot give. See
+    /// [`RoundingMode::narrow_f64_to_f32`].
+    fn cvtpd2ps(&mut self, inst: &Instruction, vex: bool) -> Result<()> {
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        self.convert_packed(inst, "CVTPD2PS", 64, 32, vex, move |v| {
+            u64::from(mode.narrow_f64_to_f32(f64::from_bits(v)).to_bits())
+        })
+    }
+
+    /// `CVTDQ2PD`: signed doublewords to doubles.
+    ///
+    /// No rounding mode, and again none is missing: every `i32` is exactly
+    /// representable as an `f64` — 32 significand bits into 53 — so the
+    /// conversion cannot round. Its `ps` sibling genuinely can, which is why
+    /// that one takes a mode and this one does not.
+    fn cvtdq2pd(&mut self, inst: &Instruction, vex: bool) -> Result<()> {
+        self.convert_packed(inst, "CVTDQ2PD", 32, 64, vex, |v| {
+            f64::from(v as u32 as i32).to_bits()
+        })
+    }
+
+    /// `CVTDQ2PS`: signed doublewords to singles. Unlike `CVTDQ2PD` this really
+    /// can round — an `i32` above 2^24 does not fit an `f32`'s significand — so
+    /// it honours MXCSR.RC, through the exact bracketing `round_i64_to_f32`
+    /// does rather than through the host's mode.
+    fn cvtdq2ps(&mut self, inst: &Instruction, vex: bool) -> Result<()> {
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        self.convert_packed(inst, "CVTDQ2PS", 32, 32, vex, move |v| {
+            u64::from(mode.round_i64_to_f32(i64::from(v as u32 as i32)).to_bits())
+        })
+    }
+
+    /// `CVTPS2DQ`/`CVTTPS2DQ`: single-precision lanes to signed doublewords.
     ///
     /// The two mnemonics differ only in where the rounding comes from — the
     /// truncating form ignores MXCSR.RC and always rounds toward zero — so they
     /// share everything else rather than being two copies that could disagree
-    /// about the out-of-range answer.
-    fn packed_f32_to_i32(
-        &mut self,
-        inst: &Instruction,
-        mode: RoundingMode,
-        what: &str,
-    ) -> Result<()> {
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src = self.sse_source_128(inst, what)?;
-
-        let mut result = 0u128;
-        for lane in 0..4 {
-            let value = f32::from_bits((src >> (lane * 32)) as u32);
-            let int = float_to_int(value as f64, 32, mode);
-            result |= (int as u32 as u128) << (lane * 32);
-        }
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
+    /// about the out-of-range answer, which is [`float_to_int`]'s integer
+    /// indefinite and not a saturated `i32::MAX`.
+    fn cvtps2dq(&mut self, inst: &Instruction, mode: RoundingMode, vex: bool) -> Result<()> {
+        self.convert_packed(inst, "CVTPS2DQ", 32, 32, vex, move |v| {
+            float_to_int(f64::from(f32::from_bits(v as u32)), 32, mode) as u32 as u64
+        })
     }
 
-    /// `CVTPD2DQ`/`CVTTPD2DQ`: **two** double-precision lanes to two signed
-    /// doublewords in the destination's low half, and the high half **zeroed**.
-    ///
-    /// That zeroing is the half of this the packed-single form has no analogue
-    /// for and the one an implementation forgets: the source is 128 bits and the
-    /// result is only 64, so the SDM spells out `DEST[127:64] := 0` rather than
-    /// leaving the destination's own bits there. An implementation that
-    /// preserved them produces a plausible value in the lanes anyone looks at.
-    fn packed_f64_to_i32(
-        &mut self,
-        inst: &Instruction,
-        mode: RoundingMode,
-        what: &str,
-    ) -> Result<()> {
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src = self.sse_source_128(inst, what)?;
-
-        let mut result = 0u128;
-        for lane in 0..2 {
-            let value = f64::from_bits((src >> (lane * 64)) as u64);
-            let int = float_to_int(value, 32, mode);
-            result |= (int as u32 as u128) << (lane * 32);
-        }
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
+    /// `CVTPD2DQ`/`CVTTPD2DQ`: double-precision lanes to signed doublewords,
+    /// with the same rounding split as [`cvtps2dq`](Self::cvtps2dq).
+    fn cvtpd2dq(&mut self, inst: &Instruction, mode: RoundingMode, vex: bool) -> Result<()> {
+        self.convert_packed(inst, "CVTPD2DQ", 64, 32, vex, move |v| {
+            float_to_int(f64::from_bits(v), 32, mode) as u32 as u64
+        })
     }
 
-    pub(crate) fn execute_cvtps2dq(&mut self, inst: &Instruction) -> Result<()> {
-        // CVTPS2DQ xmm1, xmm2/m128 — rounds under MXCSR.RC.
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        self.packed_f32_to_i32(inst, mode, "CVTPS2DQ")
+    pub(crate) fn execute_cvtps2pd(&mut self, inst: &Instruction) -> Result<()> {
+        self.cvtps2pd(inst, false)
     }
 
-    pub(crate) fn execute_cvttps2dq(&mut self, inst: &Instruction) -> Result<()> {
-        // CVTTPS2DQ xmm1, xmm2/m128 — truncates, whatever MXCSR.RC says.
-        self.packed_f32_to_i32(inst, RoundingMode::Zero, "CVTTPS2DQ")
+    pub(crate) fn execute_vcvtps2pd(&mut self, inst: &Instruction) -> Result<()> {
+        self.cvtps2pd(inst, true)
     }
 
-    /// `CVTPD2DQ xmm1, xmm2/m128` — rounds each of the two doubles under
-    /// MXCSR.RC, which is the difference between it and `CVTTPD2DQ` and the
-    /// only reason both exist.
-    ///
-    /// A source that is a NaN, an infinity, or a number no `i32` can hold gives
-    /// the integer indefinite `0x8000_0000` — not a saturated `i32::MAX`, which
-    /// is what a Rust `as` cast would produce and what would hide the overflow
-    /// from code that checks for it. That rule lives in
-    /// [`float_to_int`](super::float_to_int), shared with every other
-    /// conversion in the engine including x87's.
-    pub(crate) fn execute_cvtpd2dq(&mut self, inst: &Instruction) -> Result<()> {
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        self.packed_f64_to_i32(inst, mode, "CVTPD2DQ")
+    pub(crate) fn execute_cvtpd2ps(&mut self, inst: &Instruction) -> Result<()> {
+        self.cvtpd2ps(inst, false)
     }
 
-    /// `CVTTPD2DQ xmm1, xmm2/m128` — the same conversion rounding toward zero
-    /// unconditionally. The `T` is not a hint that MXCSR happens to say
-    /// truncate; the instruction ignores MXCSR.RC entirely, which is why this
-    /// passes the mode rather than reading it.
-    pub(crate) fn execute_cvttpd2dq(&mut self, inst: &Instruction) -> Result<()> {
-        self.packed_f64_to_i32(inst, RoundingMode::Zero, "CVTTPD2DQ")
+    pub(crate) fn execute_vcvtpd2ps(&mut self, inst: &Instruction) -> Result<()> {
+        self.cvtpd2ps(inst, true)
     }
 
-    /// `CVTDQ2PD xmm1, xmm2/m64` — two signed doublewords out of the source's
-    /// **low 64 bits** into two doubles filling all 128 of the destination.
-    ///
-    /// Reading the whole 128-bit source and converting four lanes is the
-    /// characteristic mistake, and it is invisible in lane 0. The source is a
-    /// quadword: `xmm2/m64`, so the memory form loads eight bytes and the
-    /// register form uses only the low half of the register.
-    ///
-    /// No rounding mode appears here and none is missing. Every `i32` is exactly
-    /// representable as an `f64` — 32 significand bits into 53 — so all four
-    /// MXCSR modes give the same answer and the conversion cannot round. Its
-    /// `ps` sibling `CVTDQ2PS` genuinely can, which is why that one takes a
-    /// mode and this one does not.
     pub(crate) fn execute_cvtdq2pd(&mut self, inst: &Instruction) -> Result<()> {
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src = self.sse_source_64(inst, "CVTDQ2PD")?;
+        self.cvtdq2pd(inst, false)
+    }
 
-        let low = f64::from(src as u32 as i32);
-        let high = f64::from((src >> 32) as u32 as i32);
-        let result = (low.to_bits() as u128) | ((high.to_bits() as u128) << 64);
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
+    pub(crate) fn execute_vcvtdq2pd(&mut self, inst: &Instruction) -> Result<()> {
+        self.cvtdq2pd(inst, true)
     }
 
     pub(crate) fn execute_cvtdq2ps(&mut self, inst: &Instruction) -> Result<()> {
-        // CVTDQ2PS xmm1, xmm2/m128: four signed doublewords to four
-        // single-precision floats. Unlike CVTDQ2PD this really can round — an
-        // i32 above 2^24 does not fit an f32's significand — so it honours
-        // MXCSR.RC, through the exact bracketing `round_i64_to_f32` does rather
-        // than through the host's mode.
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src = self.sse_source_128(inst, "CVTDQ2PS")?;
-
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let mut result = 0u128;
-        for lane in 0..4 {
-            let int = (src >> (lane * 32)) as u32 as i32;
-            let float = mode.round_i64_to_f32(int as i64);
-            result |= (float.to_bits() as u128) << (lane * 32);
-        }
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
+        self.cvtdq2ps(inst, false)
     }
 
-    /// Operand 1 of `CVTSI2SS`/`CVTSI2SD`, read at the width the encoding
-    /// selects and sign extended from it.
+    pub(crate) fn execute_vcvtdq2ps(&mut self, inst: &Instruction) -> Result<()> {
+        self.cvtdq2ps(inst, true)
+    }
+
+    pub(crate) fn execute_cvtps2dq(&mut self, inst: &Instruction) -> Result<()> {
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        self.cvtps2dq(inst, mode, false)
+    }
+
+    pub(crate) fn execute_vcvtps2dq(&mut self, inst: &Instruction) -> Result<()> {
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        self.cvtps2dq(inst, mode, true)
+    }
+
+    /// The `T` is not a hint that MXCSR happens to say truncate: the
+    /// instruction ignores MXCSR.RC entirely, which is why this passes the mode
+    /// rather than reading it.
+    pub(crate) fn execute_cvttps2dq(&mut self, inst: &Instruction) -> Result<()> {
+        self.cvtps2dq(inst, RoundingMode::Zero, false)
+    }
+
+    pub(crate) fn execute_vcvttps2dq(&mut self, inst: &Instruction) -> Result<()> {
+        self.cvtps2dq(inst, RoundingMode::Zero, true)
+    }
+
+    pub(crate) fn execute_cvtpd2dq(&mut self, inst: &Instruction) -> Result<()> {
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        self.cvtpd2dq(inst, mode, false)
+    }
+
+    pub(crate) fn execute_vcvtpd2dq(&mut self, inst: &Instruction) -> Result<()> {
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        self.cvtpd2dq(inst, mode, true)
+    }
+
+    pub(crate) fn execute_cvttpd2dq(&mut self, inst: &Instruction) -> Result<()> {
+        self.cvtpd2dq(inst, RoundingMode::Zero, false)
+    }
+
+    pub(crate) fn execute_vcvttpd2dq(&mut self, inst: &Instruction) -> Result<()> {
+        self.cvtpd2dq(inst, RoundingMode::Zero, true)
+    }
+
+    // -----------------------------------------------------------------------
+    // Scalar conversions between the two float precisions, and from integers.
+    //
+    // Each is one function serving both encodings: the VEX form has three
+    // operands, its source is the last of them and its merge comes from source
+    // 1, and `write_scalar_lane` is where that is decided. The rest — the
+    // rounding, the width the integer source is read at — is identical, and a
+    // second handler per encoding would be a second place for it to be wrong.
+    // -----------------------------------------------------------------------
+
+    /// Which operand carries the source: the last one, whichever encoding this
+    /// is. `imm`-carrying forms put the immediate after it, so those pass the
+    /// index explicitly rather than using this.
+    fn scalar_source_index(inst: &Instruction) -> u32 {
+        inst.op_count() - 1
+    }
+
+    /// `CVTSS2SD`/`VCVTSS2SD`: one single-precision value widened to double.
+    fn cvtss2sd(&mut self, inst: &Instruction, vex: bool) -> Result<()> {
+        let op = Self::scalar_source_index(inst);
+        let src = self.sse_scalar_source(inst, op, 32, "CVTSS2SD")?;
+        let value = f64::from(f32::from_bits(src as u32));
+        self.write_scalar_lane(inst, 64, u128::from(value.to_bits()), vex)
+    }
+
+    /// `CVTSD2SS`/`VCVTSD2SS`: one double narrowed to single under MXCSR.RC.
+    fn cvtsd2ss(&mut self, inst: &Instruction, vex: bool) -> Result<()> {
+        let op = Self::scalar_source_index(inst);
+        let src = self.sse_scalar_source(inst, op, 64, "CVTSD2SS")?;
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let value = mode.narrow_f64_to_f32(f64::from_bits(src as u64));
+        self.write_scalar_lane(inst, 32, u128::from(value.to_bits()), vex)
+    }
+
+    /// The integer source of `CVTSI2SS`/`CVTSI2SD`, read at the width the
+    /// encoding selects and sign extended from it.
     ///
-    /// The width matters and the sign matters. `cvtsi2ss xmm0, eax` converts
-    /// EAX as a *signed doubleword*: reading the whole of RAX instead gives a
-    /// different number whenever the upper half is nonzero, and reading the low
+    /// **The width matters and the sign matters.** `cvtsi2ss xmm0, eax`
+    /// converts EAX as a *signed doubleword*: reading the whole of RAX gives a
+    /// different number whenever the upper half is non-zero, and reading the low
     /// 32 bits without extending gives a positive result for every negative
-    /// input. The memory form already got this right; the register form read
-    /// the full 64-bit register regardless.
-    fn read_signed_integer_source(&mut self, inst: &Instruction) -> Result<i64> {
-        match inst.op_kind(1) {
+    /// input. The memory form always got this right; the register form read the
+    /// full 64-bit register regardless.
+    fn read_signed_integer_source(&mut self, inst: &Instruction, op: u32) -> Result<i64> {
+        match inst.op_kind(op) {
             OpKind::Register => {
-                let narrow = inst.op_register(1).size() == 4;
-                let src = self.convert_register(inst.op_register(1))?;
+                let narrow = inst.op_register(op).size() == 4;
+                let src = self.convert_register(inst.op_register(op))?;
                 let raw = self.engine.cpu.try_read_reg(src)?;
                 Ok(if narrow {
-                    raw as u32 as i32 as i64
+                    i64::from(raw as u32 as i32)
                 } else {
                     raw as i64
                 })
             }
             OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
+                let addr = self.calculate_memory_address(inst, op)?;
                 if inst.memory_size().size() == 4 {
-                    Ok(self.read_memory_32(addr)? as i32 as i64)
+                    Ok(i64::from(self.read_memory_32(addr)? as i32))
                 } else {
                     Ok(self.read_memory_64(addr)? as i64)
                 }
@@ -334,366 +452,237 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
-    pub(crate) fn execute_cvtsi2ss(&mut self, inst: &Instruction) -> Result<()> {
-        // Convert Signed Integer to Scalar Single-Precision FP
-        // Converts a 32/64-bit signed integer to single-precision float in lower 32 bits
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-
-        let int_value = self.read_signed_integer_source(inst)?;
-
-        // Convert to single-precision float under the current MXCSR rounding
-        // mode (a 32-bit source above 2^24, or any 64-bit source, can round).
+    /// `CVTSI2SS`/`VCVTSI2SS`: a 32- or 64-bit signed integer to single
+    /// precision, under MXCSR.RC — a 32-bit source above 2^24, or any 64-bit
+    /// source, can round.
+    fn cvtsi2ss(&mut self, inst: &Instruction, vex: bool) -> Result<()> {
+        let op = Self::scalar_source_index(inst);
+        let int = self.read_signed_integer_source(inst, op)?;
         let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let float_val = mode.round_i64_to_f32(int_value);
+        let value = mode.round_i64_to_f32(int);
+        self.write_scalar_lane(inst, 32, u128::from(value.to_bits()), vex)
+    }
 
-        // Get current destination value to preserve upper bits
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+    /// `CVTSI2SD`/`VCVTSI2SD`. The 32-bit source form is exact; only a 64-bit
+    /// source above 2^53 can round.
+    fn cvtsi2sd(&mut self, inst: &Instruction, vex: bool) -> Result<()> {
+        let op = Self::scalar_source_index(inst);
+        let int = self.read_signed_integer_source(inst, op)?;
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let value = mode.round_i64_to_f64(int);
+        self.write_scalar_lane(inst, 64, u128::from(value.to_bits()), vex)
+    }
 
-        // Replace lower 32 bits with the converted float, preserve upper 96 bits
-        let result = float_val.to_bits() as u128 | (dst_value & 0xFFFFFFFFFFFFFFFFFFFFFFFF00000000);
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+    pub(crate) fn execute_cvtss2sd(&mut self, inst: &Instruction) -> Result<()> {
+        self.cvtss2sd(inst, false)
+    }
+
+    pub(crate) fn execute_vcvtss2sd(&mut self, inst: &Instruction) -> Result<()> {
+        self.cvtss2sd(inst, true)
+    }
+
+    pub(crate) fn execute_cvtsd2ss(&mut self, inst: &Instruction) -> Result<()> {
+        self.cvtsd2ss(inst, false)
+    }
+
+    pub(crate) fn execute_vcvtsd2ss(&mut self, inst: &Instruction) -> Result<()> {
+        self.cvtsd2ss(inst, true)
+    }
+
+    pub(crate) fn execute_cvtsi2ss(&mut self, inst: &Instruction) -> Result<()> {
+        self.cvtsi2ss(inst, false)
+    }
+
+    pub(crate) fn execute_vcvtsi2ss(&mut self, inst: &Instruction) -> Result<()> {
+        self.cvtsi2ss(inst, true)
     }
 
     pub(crate) fn execute_cvtsi2sd(&mut self, inst: &Instruction) -> Result<()> {
-        // Convert Signed Integer to Scalar Double-Precision FP
-        // Converts a 32/64-bit signed integer to double-precision float in lower 64 bits
+        self.cvtsi2sd(inst, false)
+    }
+
+    pub(crate) fn execute_vcvtsi2sd(&mut self, inst: &Instruction) -> Result<()> {
+        self.cvtsi2sd(inst, true)
+    }
+
+    // -----------------------------------------------------------------------
+    // Float to signed integer, into a general-purpose register.
+    //
+    // These are the one family here whose VEX forms need no handler of their
+    // own at all: the destination is a GPR, so there is no upper 128 bits to
+    // zero and no merge to take from a source 1 the encoding does not have.
+    // `VCVTSS2SI r32, xmm2/m32` is `CVTSS2SI` with a different prefix and the
+    // same two operands, and the dispatch table says so by naming this
+    // function twice.
+    // -----------------------------------------------------------------------
+
+    /// `CVT[T]SS2SI`/`CVT[T]SD2SI` and their VEX forms: the low lane of the
+    /// source, rounded under `mode`, into a 32- or 64-bit GPR.
+    ///
+    /// Out of range is not saturation — a NaN, an infinity or a number the
+    /// destination cannot hold gives [`float_to_int`]'s integer indefinite.
+    /// The truncating forms ignore MXCSR.RC entirely, which is why the caller
+    /// passes the mode rather than this reading it.
+    fn convert_to_integer(
+        &mut self,
+        inst: &Instruction,
+        src_bits: u32,
+        mode: RoundingMode,
+        what: &str,
+    ) -> Result<()> {
         let dst_reg = self.convert_register(inst.op_register(0))?;
-
-        let int_value = self.read_signed_integer_source(inst)?;
-
-        // Convert to double-precision float under the current MXCSR rounding
-        // mode. The 32-bit source form is exact; only a 64-bit source above
-        // 2^53 can round.
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let double_val = mode.round_i64_to_f64(int_value);
-
-        // Get current destination value to preserve upper bits
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-
-        // Replace lower 64 bits with the converted double, preserve upper 64 bits
-        let result =
-            double_val.to_bits() as u128 | (dst_value & 0xFFFFFFFFFFFFFFFF0000000000000000);
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+        let src = self.sse_scalar_source(inst, 1, src_bits, what)?;
+        let value = if src_bits == 32 {
+            f64::from(f32::from_bits(src as u32))
+        } else {
+            f64::from_bits(src as u64)
+        };
+        let dst_bits = if self.is_64bit_register(dst_reg) {
+            64
+        } else {
+            32
+        };
+        let int = float_to_int(value, dst_bits, mode);
+        self.engine.cpu.try_write_reg(dst_reg, int as u64)
     }
 
     pub(crate) fn execute_cvtss2si(&mut self, inst: &Instruction) -> Result<()> {
-        // Convert Scalar Single-Precision FP to Signed Integer
-        // Converts the lower single-precision float to a 32/64-bit signed integer with rounding
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-
-        let float_value = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src = self.convert_register(inst.op_register(1))?;
-                let value = self.engine.cpu.try_read_xmm(src)?;
-                f32::from_bits(value as u32)
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                let value = self.read_memory_32(addr)?;
-                f32::from_bits(value)
-            }
-            _ => return Err(EmulatorError::UnsupportedOperandType),
-        };
-
-        // Convert to signed integer under the current MXCSR rounding mode.
-        let dst_bits = if self.is_64bit_register(dst_reg) {
-            64
-        } else {
-            32
-        };
         let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let int_val = float_to_int(float_value as f64, dst_bits, mode);
-
-        self.engine.cpu.try_write_reg(dst_reg, int_val as u64)?;
-        Ok(())
+        self.convert_to_integer(inst, 32, mode, "CVTSS2SI")
     }
 
     pub(crate) fn execute_cvtsd2si(&mut self, inst: &Instruction) -> Result<()> {
-        // Convert Scalar Double-Precision FP to Signed Integer
-        // Converts the lower double-precision float to a 32/64-bit signed integer with rounding
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-
-        let double_value = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src = self.convert_register(inst.op_register(1))?;
-                let value = self.engine.cpu.try_read_xmm(src)?;
-                f64::from_bits(value as u64)
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                let value = self.read_memory_64(addr)?;
-                f64::from_bits(value)
-            }
-            _ => return Err(EmulatorError::UnsupportedOperandType),
-        };
-
-        // Convert to signed integer under the current MXCSR rounding mode.
-        let dst_bits = if self.is_64bit_register(dst_reg) {
-            64
-        } else {
-            32
-        };
         let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let int_val = float_to_int(double_value, dst_bits, mode);
-
-        self.engine.cpu.try_write_reg(dst_reg, int_val as u64)?;
-        Ok(())
+        self.convert_to_integer(inst, 64, mode, "CVTSD2SI")
     }
 
     pub(crate) fn execute_cvttss2si(&mut self, inst: &Instruction) -> Result<()> {
-        // Convert Scalar Single-Precision FP to Signed Integer with Truncation
-        // Converts the lower single-precision float to a 32/64-bit signed integer with truncation
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-
-        let float_value = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src = self.convert_register(inst.op_register(1))?;
-                let value = self.engine.cpu.try_read_xmm(src)?;
-                f32::from_bits(value as u32)
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                let value = self.read_memory_32(addr)?;
-                f32::from_bits(value)
-            }
-            _ => return Err(EmulatorError::UnsupportedOperandType),
-        };
-
-        // Convert to signed integer with truncation
-        let dst_bits = if self.is_64bit_register(dst_reg) {
-            64
-        } else {
-            32
-        };
-        let int_val = float_to_int(float_value as f64, dst_bits, RoundingMode::Zero);
-
-        self.engine.cpu.try_write_reg(dst_reg, int_val as u64)?;
-        Ok(())
+        self.convert_to_integer(inst, 32, RoundingMode::Zero, "CVTTSS2SI")
     }
 
     pub(crate) fn execute_cvttsd2si(&mut self, inst: &Instruction) -> Result<()> {
-        // Convert Scalar Double-Precision FP to Signed Integer with Truncation
-        // Converts the lower double-precision float to a 32/64-bit signed integer with truncation
+        self.convert_to_integer(inst, 64, RoundingMode::Zero, "CVTTSD2SI")
+    }
+
+    // -----------------------------------------------------------------------
+    // ROUND (SSE4.1) and its VEX forms.
+    //
+    // `imm8[2]` is the part to get wrong: set, the mode comes from MXCSR.RC and
+    // `imm8[1:0]` is ignored; clear, `imm8[1:0]` names the mode and MXCSR is
+    // ignored. An implementation that read only one of the two sources agrees
+    // with the hardware on every input where they happen to coincide — which,
+    // with MXCSR left at its default, is every `imm8` whose low bits are 00.
+    // See `round_mode`.
+    // -----------------------------------------------------------------------
+
+    /// `ROUNDPS`/`ROUNDPD` and `VROUNDPS`/`VROUNDPD` at both vector lengths.
+    fn round_packed<T: SseFloat>(
+        &mut self,
+        inst: &Instruction,
+        what: &str,
+        vex: bool,
+        round: impl Fn(T, RoundingMode) -> T + Copy,
+    ) -> Result<()> {
+        let mode = round_mode(inst.immediate8(), self.engine.cpu.mxcsr);
+        if vex {
+            return self.execute_vex_unop_imm(inst, what, move |src, _| {
+                map_lanes(src, |lane: T| round(lane, mode))
+            });
+        }
         let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src = self.sse_source_128(inst, what)?;
+        let result = map_lanes(src, |lane: T| round(lane, mode));
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
+    }
 
-        let double_value = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src = self.convert_register(inst.op_register(1))?;
-                let value = self.engine.cpu.try_read_xmm(src)?;
-                f64::from_bits(value as u64)
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                let value = self.read_memory_64(addr)?;
-                f64::from_bits(value)
-            }
-            _ => return Err(EmulatorError::UnsupportedOperandType),
-        };
-
-        // Convert to signed integer with truncation
-        let dst_bits = if self.is_64bit_register(dst_reg) {
-            64
-        } else {
-            32
-        };
-        let int_val = float_to_int(double_value, dst_bits, RoundingMode::Zero);
-
-        self.engine.cpu.try_write_reg(dst_reg, int_val as u64)?;
-        Ok(())
+    /// `ROUNDSS`/`ROUNDSD` and `VROUNDSS`/`VROUNDSD`: only lane 0 of the source
+    /// is rounded, and the bits above it are the merge `write_scalar_lane`
+    /// describes — the destination's for the SSE form, source 1's for the VEX
+    /// form.
+    fn round_scalar<T: SseFloat>(
+        &mut self,
+        inst: &Instruction,
+        what: &str,
+        vex: bool,
+        round: impl Fn(T, RoundingMode) -> T,
+    ) -> Result<()> {
+        let mode = round_mode(inst.immediate8(), self.engine.cpu.mxcsr);
+        // The immediate is the last operand, so the source is the one before it.
+        let op = inst.op_count() - 2;
+        let src = self.sse_scalar_source(inst, op, T::LANE_BITS, what)?;
+        let value = round(T::from_lane(src), mode).to_lane();
+        self.write_scalar_lane(inst, T::LANE_BITS, value, vex)
     }
 
     pub(crate) fn execute_roundps(&mut self, inst: &Instruction) -> Result<()> {
-        // ROUNDPS (SSE4.1): round all four packed single-precision lanes to an
-        // integral value, under the mode the imm8 selects.
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src_value = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.try_read_xmm(src)?
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                self.read_memory_128(addr)?
-            }
-            _ => return Err(EmulatorError::UnsupportedOperandType),
-        };
+        self.round_packed::<f32>(inst, "ROUNDPS", false, round_f32)
+    }
 
-        let mode = round_mode(inst.immediate8(), self.engine.cpu.mxcsr);
-        let mut result = 0u128;
-        for i in 0..4 {
-            let lane = f32::from_bits((src_value >> (i * 32)) as u32);
-            let rounded = round_f32(lane, mode);
-            result |= (rounded.to_bits() as u128) << (i * 32);
-        }
-
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+    pub(crate) fn execute_vroundps(&mut self, inst: &Instruction) -> Result<()> {
+        self.round_packed::<f32>(inst, "VROUNDPS", true, round_f32)
     }
 
     pub(crate) fn execute_roundpd(&mut self, inst: &Instruction) -> Result<()> {
-        // ROUNDPD (SSE4.1): round both packed double-precision lanes.
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src_value = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.try_read_xmm(src)?
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                self.read_memory_128(addr)?
-            }
-            _ => return Err(EmulatorError::UnsupportedOperandType),
-        };
+        self.round_packed::<f64>(inst, "ROUNDPD", false, round_f64)
+    }
 
-        let mode = round_mode(inst.immediate8(), self.engine.cpu.mxcsr);
-        let mut result = 0u128;
-        for i in 0..2 {
-            let lane = f64::from_bits((src_value >> (i * 64)) as u64);
-            let rounded = round_f64(lane, mode);
-            result |= (rounded.to_bits() as u128) << (i * 64);
-        }
-
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+    pub(crate) fn execute_vroundpd(&mut self, inst: &Instruction) -> Result<()> {
+        self.round_packed::<f64>(inst, "VROUNDPD", true, round_f64)
     }
 
     pub(crate) fn execute_roundss(&mut self, inst: &Instruction) -> Result<()> {
-        // ROUNDSS (SSE4.1): round only the low single-precision lane of the
-        // source; bits [127:32] are copied unchanged from the destination.
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src_value = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.try_read_xmm(src)?
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                self.read_memory_32(addr)? as u128
-            }
-            _ => return Err(EmulatorError::UnsupportedOperandType),
-        };
+        self.round_scalar::<f32>(inst, "ROUNDSS", false, round_f32)
+    }
 
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mode = round_mode(inst.immediate8(), self.engine.cpu.mxcsr);
-        let rounded = round_f32(f32::from_bits(src_value as u32), mode);
-
-        // Low 32 bits are the rounded lane; the upper 96 come from the destination.
-        let result = (rounded.to_bits() as u128) | (dst_value & !0xFFFF_FFFFu128);
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+    pub(crate) fn execute_vroundss(&mut self, inst: &Instruction) -> Result<()> {
+        self.round_scalar::<f32>(inst, "VROUNDSS", true, round_f32)
     }
 
     pub(crate) fn execute_roundsd(&mut self, inst: &Instruction) -> Result<()> {
-        // ROUNDSD (SSE4.1): round only the low double-precision lane of the
-        // source; bits [127:64] are copied unchanged from the destination.
+        self.round_scalar::<f64>(inst, "ROUNDSD", false, round_f64)
+    }
+
+    pub(crate) fn execute_vroundsd(&mut self, inst: &Instruction) -> Result<()> {
+        self.round_scalar::<f64>(inst, "VROUNDSD", true, round_f64)
+    }
+
+    // -----------------------------------------------------------------------
+    // The dot products. `VDPPS ymm` applies the same imm8 to each 128-bit lane
+    // independently — it is not an eight-element dot product — which is
+    // `execute_vex_binop_imm`'s per-half application. `VDPPD` has no 256-bit
+    // form at all.
+    // -----------------------------------------------------------------------
+
+    /// `DPPS`/`DPPD` and `VDPPS`/`VDPPD`. See [`dot_product`].
+    fn dot<T>(&mut self, inst: &Instruction, what: &str, vex: bool) -> Result<()>
+    where
+        T: SseFloat + Default + std::ops::Add<Output = T> + std::ops::Mul<Output = T>,
+    {
+        let imm8 = inst.immediate8();
+        if vex {
+            return self
+                .execute_vex_binop_imm(inst, what, move |a, b, _, _| dot_product::<T>(a, b, imm8));
+        }
         let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src_value = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.try_read_xmm(src)?
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                self.read_memory_64(addr)? as u128
-            }
-            _ => return Err(EmulatorError::UnsupportedOperandType),
-        };
-
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let mode = round_mode(inst.immediate8(), self.engine.cpu.mxcsr);
-        let rounded = round_f64(f64::from_bits(src_value as u64), mode);
-
-        // Low 64 bits are the rounded lane; the upper 64 come from the destination.
-        let result = (rounded.to_bits() as u128) | (dst_value & !0xFFFF_FFFF_FFFF_FFFFu128);
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+        let src = self.sse_source_128(inst, what)?;
+        let dst = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let result = dot_product::<T>(dst, src, imm8);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
     }
 
     pub(crate) fn execute_dpps(&mut self, inst: &Instruction) -> Result<()> {
-        // DPPS (SSE4.1): dot product of packed single-precision floats. The SDM
-        // fixes both the set of products that enter the sum (imm8[7:4]) and the
-        // exact add tree, so the arithmetic is done in native f32 in precisely
-        // that order rather than as a fold. (On a NaN operand the result is
-        // implementation-defined — real silicon diverges from its own pseudocode
-        // — so DPPS is validated on finite inputs by tests/dpps_test.rs rather
-        // than by the bit-for-bit differential oracle.)
-        //   T[i]  = (imm8 bit 4+i) ? dst[i] * src[i] : +0.0   for i in 0..4
-        //   T4    = (T[0] + T[1]) + (T[2] + T[3])             (this pairing)
-        //   res[i]= (imm8 bit i) ? T4 : +0.0                  for i in 0..4
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src_value = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.try_read_xmm(src)?
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                self.read_memory_128(addr)?
-            }
-            _ => return Err(EmulatorError::UnsupportedOperandType),
-        };
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let imm8 = inst.immediate8();
+        self.dot::<f32>(inst, "DPPS", false)
+    }
 
-        let mut t = [0.0f32; 4];
-        for i in 0..4 {
-            if imm8 & (1 << (4 + i)) != 0 {
-                let d = f32::from_bits((dst_value >> (i * 32)) as u32);
-                let s = f32::from_bits((src_value >> (i * 32)) as u32);
-                t[i] = d * s;
-            }
-        }
-        let t4 = (t[0] + t[1]) + (t[2] + t[3]);
-
-        let mut result = 0u128;
-        for i in 0..4 {
-            let lane = if imm8 & (1 << i) != 0 { t4 } else { 0.0f32 };
-            result |= (lane.to_bits() as u128) << (i * 32);
-        }
-
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+    pub(crate) fn execute_vdpps(&mut self, inst: &Instruction) -> Result<()> {
+        self.dot::<f32>(inst, "VDPPS", true)
     }
 
     pub(crate) fn execute_dppd(&mut self, inst: &Instruction) -> Result<()> {
-        // DPPD (SSE4.1): dot product of packed double-precision floats.
-        //   T[i]  = (imm8 bit 4+i) ? dst[i] * src[i] : +0.0   for i in 0..2
-        //   T4    = T[0] + T[1]
-        //   res[i]= (imm8 bit i) ? T4 : +0.0                  for i in 0..2
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src_value = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.try_read_xmm(src)?
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                self.read_memory_128(addr)?
-            }
-            _ => return Err(EmulatorError::UnsupportedOperandType),
-        };
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let imm8 = inst.immediate8();
+        self.dot::<f64>(inst, "DPPD", false)
+    }
 
-        let mut t = [0.0f64; 2];
-        for i in 0..2 {
-            if imm8 & (1 << (4 + i)) != 0 {
-                let d = f64::from_bits((dst_value >> (i * 64)) as u64);
-                let s = f64::from_bits((src_value >> (i * 64)) as u64);
-                t[i] = d * s;
-            }
-        }
-        let t4 = t[0] + t[1];
-
-        let mut result = 0u128;
-        for i in 0..2 {
-            let lane = if imm8 & (1 << i) != 0 { t4 } else { 0.0f64 };
-            result |= (lane.to_bits() as u128) << (i * 64);
-        }
-
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+    pub(crate) fn execute_vdppd(&mut self, inst: &Instruction) -> Result<()> {
+        self.dot::<f64>(inst, "VDPPD", true)
     }
 }

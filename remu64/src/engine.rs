@@ -1506,6 +1506,118 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Vgatherqpd => self.execute_vgatherqpd(inst),
             Mnemonic::Vcmpps => self.execute_vcmpps(inst),
             Mnemonic::Vcmppd => self.execute_vcmppd(inst),
+            // The scalar compares, whose imm8 carries the same predicate table
+            // as the packed ones — see `compare_predicate`, which is now the
+            // single copy of it for both precisions and all thirty-two values.
+            Mnemonic::Vcmpss => self.execute_vcmpss(inst),
+            Mnemonic::Vcmpsd => self.execute_vcmpsd(inst),
+
+            // ---------------------------------------------------------------
+            // The VEX conversions. Each names the same handler its legacy twin
+            // does wherever the two encodings genuinely are one instruction —
+            // the float-to-GPR forms, where there is no upper 128 bits to zero
+            // and no source 1 to merge from — and a `V`-prefixed sibling
+            // otherwise, which differs from the legacy one only in the two
+            // rules `sse_conversion.rs`'s module comment states.
+            // ---------------------------------------------------------------
+            Mnemonic::Vcvtps2pd => self.execute_vcvtps2pd(inst),
+            Mnemonic::Vcvtpd2ps => self.execute_vcvtpd2ps(inst),
+            Mnemonic::Vcvtdq2pd => self.execute_vcvtdq2pd(inst),
+            Mnemonic::Vcvtdq2ps => self.execute_vcvtdq2ps(inst),
+            Mnemonic::Vcvtps2dq => self.execute_vcvtps2dq(inst),
+            Mnemonic::Vcvttps2dq => self.execute_vcvttps2dq(inst),
+            Mnemonic::Vcvtpd2dq => self.execute_vcvtpd2dq(inst),
+            Mnemonic::Vcvttpd2dq => self.execute_vcvttpd2dq(inst),
+            Mnemonic::Vcvtss2sd => self.execute_vcvtss2sd(inst),
+            Mnemonic::Vcvtsd2ss => self.execute_vcvtsd2ss(inst),
+            Mnemonic::Vcvtsi2ss => self.execute_vcvtsi2ss(inst),
+            Mnemonic::Vcvtsi2sd => self.execute_vcvtsi2sd(inst),
+            // Destination is a GPR: identical to the legacy form in every way
+            // this engine models, so it dispatches to the same function rather
+            // than to a copy that could drift.
+            Mnemonic::Vcvtss2si => self.execute_cvtss2si(inst),
+            Mnemonic::Vcvtsd2si => self.execute_cvtsd2si(inst),
+            Mnemonic::Vcvttss2si => self.execute_cvttss2si(inst),
+            Mnemonic::Vcvttsd2si => self.execute_cvttsd2si(inst),
+
+            // MOVMSK writes a GPR, so — like the conversions above — the VEX
+            // forms are the legacy handler. What they add is a second vector
+            // length: `VMOVMSKPS r32, ymm` collects eight sign bits, and
+            // `movmsk` reads the count off the source register.
+            Mnemonic::Vmovmskps => self.execute_movmskps(inst),
+            Mnemonic::Vmovmskpd => self.execute_movmskpd(inst),
+            Mnemonic::Vpmovmskb => self.execute_pmovmskb(inst),
+
+            // The half-moves and the register-source mirrors, in the VEX
+            // three-operand shape that merges from source 1.
+            Mnemonic::Vmovhps => self.execute_movhps(inst),
+            Mnemonic::Vmovlps => self.execute_movlps(inst),
+            Mnemonic::Vmovhpd => self.execute_movhpd(inst),
+            Mnemonic::Vmovlpd => self.execute_movlpd(inst),
+            Mnemonic::Vmovhlps => self.execute_movhlps(inst),
+            Mnemonic::Vmovlhps => self.execute_movlhps(inst),
+
+            // Blends. VBLENDVPS/VBLENDVPD take their mask in an explicit fourth
+            // register operand and select on its sign bit — not on the implicit
+            // XMM0 of the SSE forms, and not on the whole lane being non-zero.
+            Mnemonic::Vblendps => self.execute_vblendps(inst),
+            Mnemonic::Vblendpd => self.execute_vblendpd(inst),
+            Mnemonic::Vblendvps => self.execute_vblendvps(inst),
+            Mnemonic::Vblendvpd => self.execute_vblendvpd(inst),
+
+            // ROUND, whose imm8 bit 2 chooses between MXCSR.RC and imm8[1:0].
+            Mnemonic::Vroundps => self.execute_vroundps(inst),
+            Mnemonic::Vroundpd => self.execute_vroundpd(inst),
+            Mnemonic::Vroundss => self.execute_vroundss(inst),
+            Mnemonic::Vroundsd => self.execute_vroundsd(inst),
+
+            // PTEST writes only flags; the 256-bit form tests all 256 bits.
+            Mnemonic::Vptest => self.execute_ptest(inst),
+            Mnemonic::Vdpps => self.execute_vdpps(inst),
+            Mnemonic::Vdppd => self.execute_vdppd(inst),
+
+            // The VEX moves that were missing: LDDQU and the four non-temporal
+            // forms, all of them `vex_move` for the reasons stated there.
+            Mnemonic::Vlddqu => self.execute_vlddqu(inst),
+            Mnemonic::Vmovntps => self.execute_vmovntps(inst),
+            Mnemonic::Vmovntpd => self.execute_vmovntpd(inst),
+            Mnemonic::Vmovntdq => self.execute_vmovntdq(inst),
+            Mnemonic::Vmovntdqa => self.execute_vmovntdqa(inst),
+
+            // EXTRACTPS writes a GPR or memory, so its VEX form is the legacy
+            // handler; INSERTPS writes a vector and so takes the VEX merge.
+            Mnemonic::Vextractps => self.execute_extractps(inst),
+            Mnemonic::Vinsertps => self.execute_vinsertps(inst),
+            // Bit for bit VBROADCASTI128 — see `execute_vbroadcastf128`.
+            Mnemonic::Vbroadcastf128 => self.execute_vbroadcastf128(inst),
+            // VZEROALL is NOT VZEROUPPER: it clears the XMM halves too.
+            Mnemonic::Vzeroall => self.execute_vzeroall(inst),
+
+            // SSE3's float family under a VEX prefix, per 128-bit lane.
+            Mnemonic::Vhaddps => self.execute_vhaddps(inst),
+            Mnemonic::Vhaddpd => self.execute_vhaddpd(inst),
+            Mnemonic::Vhsubps => self.execute_vhsubps(inst),
+            Mnemonic::Vhsubpd => self.execute_vhsubpd(inst),
+            Mnemonic::Vaddsubps => self.execute_vaddsubps(inst),
+            Mnemonic::Vaddsubpd => self.execute_vaddsubpd(inst),
+            Mnemonic::Vmovddup => self.execute_vmovddup(inst),
+            Mnemonic::Vmovshdup => self.execute_vmovshdup(inst),
+            Mnemonic::Vmovsldup => self.execute_vmovsldup(inst),
+
+            // Found missing by the probe rather than by any list: the scalar
+            // MIN/MAX, the reciprocal approximations, and the float unpacks.
+            Mnemonic::Vmaxss => self.execute_vmaxss(inst),
+            Mnemonic::Vminss => self.execute_vminss(inst),
+            Mnemonic::Vmaxsd => self.execute_vmaxsd(inst),
+            Mnemonic::Vminsd => self.execute_vminsd(inst),
+            Mnemonic::Vrcpps => self.execute_vrcpps(inst),
+            Mnemonic::Vrcpss => self.execute_vrcpss(inst),
+            Mnemonic::Vrsqrtps => self.execute_vrsqrtps(inst),
+            Mnemonic::Vrsqrtss => self.execute_vrsqrtss(inst),
+            Mnemonic::Vunpcklps => self.execute_vunpcklps(inst),
+            Mnemonic::Vunpckhps => self.execute_vunpckhps(inst),
+            Mnemonic::Vunpcklpd => self.execute_vunpcklpd(inst),
+            Mnemonic::Vunpckhpd => self.execute_vunpckhpd(inst),
             Mnemonic::Vshufps => self.execute_vshufps(inst),
             Mnemonic::Vshufpd => self.execute_vshufpd(inst),
             Mnemonic::Imul => self.execute_imul(inst),
@@ -1571,7 +1683,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Pextrw => self.execute_pextrw(inst),
             Mnemonic::Pinsrw => self.execute_pinsrw(inst),
             Mnemonic::Pmovmskb => self.execute_pmovmskb(inst),
-            Mnemonic::Vpmovmskb => self.execute_vpmovmskb(inst),
             Mnemonic::Pavgb => self.execute_pavgb(inst),
             Mnemonic::Pavgw => self.execute_pavgw(inst),
             Mnemonic::Pmaxub => self.execute_pmaxub(inst),
@@ -1952,26 +2063,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 "{:?}",
                 inst.mnemonic()
             ))),
-        }
-    }
-
-    /// The predicate a CMPPS/CMPSS/CMPSD immediate selects.
-    ///
-    /// Generic over the precision so the single and double forms cannot drift
-    /// apart. "Unordered" is `partial_cmp` returning nothing, which is exactly
-    /// what IEEE-754 means by it and what `is_nan` on either operand was
-    /// spelling out longhand.
-    fn compare_floats<T: PartialOrd>(&self, a: T, b: T, imm: u8) -> bool {
-        let unordered = a.partial_cmp(&b).is_none();
-        match imm & 7 {
-            0 => a == b,     // Equal
-            1 => a < b,      // Less than
-            2 => a <= b,     // Less than or equal
-            3 => unordered,  // Unordered (NaN)
-            4 => a != b,     // Not equal — true when unordered
-            5 => !(a < b),   // Not less than
-            6 => !(a <= b),  // Not less than or equal
-            _ => !unordered, // Ordered (not NaN)
         }
     }
 
@@ -2689,84 +2780,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 "Unsupported memory size: {}",
                 size
             ))),
-        }
-    }
-
-    fn compare_floats_avx(&self, a: f32, b: f32, imm: u8) -> bool {
-        // AVX comparison predicates (0-31)
-        match imm & 0x1F {
-            0 => a == b,                                   // EQ_OQ (Equal, Ordered, Quiet)
-            1 => a < b,                                    // LT_OS (Less Than, Ordered, Signaling)
-            2 => a <= b, // LE_OS (Less Than or Equal, Ordered, Signaling)
-            3 => a.is_nan() || b.is_nan(), // UNORD_Q (Unordered, Quiet)
-            4 => !(a == b), // NEQ_UQ (Not Equal, Unordered, Quiet)
-            5 => !(a < b), // NLT_US (Not Less Than, Unordered, Signaling)
-            6 => !(a <= b), // NLE_US (Not Less Than or Equal, Unordered, Signaling)
-            7 => !(a.is_nan() || b.is_nan()), // ORD_Q (Ordered, Quiet)
-            8 => a == b || (a.is_nan() || b.is_nan()), // EQ_UQ (Equal, Unordered, Quiet)
-            9 => !(a >= b), // NGE_US (Not Greater Than or Equal, Unordered, Signaling)
-            10 => !(a > b), // NGT_US (Not Greater Than, Unordered, Signaling)
-            11 => false, // FALSE_OQ (Always False, Ordered, Quiet)
-            12 => !((a == b) || a.is_nan() || b.is_nan()), // NEQ_OQ (Not Equal, Ordered, Quiet)
-            13 => a >= b, // GE_OS (Greater Than or Equal, Ordered, Signaling)
-            14 => a > b, // GT_OS (Greater Than, Ordered, Signaling)
-            15 => true,  // TRUE_UQ (Always True, Unordered, Quiet)
-            16 => a == b && !(a.is_nan() || b.is_nan()), // EQ_OS (Equal, Ordered, Signaling)
-            17 => a < b && !(a.is_nan() || b.is_nan()), // LT_OQ (Less Than, Ordered, Quiet)
-            18 => a <= b && !(a.is_nan() || b.is_nan()), // LE_OQ (Less Than or Equal, Ordered, Quiet)
-            19 => a.is_nan() || b.is_nan(),              // UNORD_S (Unordered, Signaling)
-            20 => a != b || (a.is_nan() || b.is_nan()),  // NEQ_US (Not Equal, Unordered, Signaling)
-            21 => !(a < b) || (a.is_nan() || b.is_nan()), // NLT_UQ (Not Less Than, Unordered, Quiet)
-            22 => !(a <= b) || (a.is_nan() || b.is_nan()), // NLE_UQ (Not Less Than or Equal, Unordered, Quiet)
-            23 => !(a.is_nan() || b.is_nan()),             // ORD_S (Ordered, Signaling)
-            24 => a == b,                                  // EQ_US (Equal, Unordered, Signaling)
-            25 => !(a >= b) || (a.is_nan() || b.is_nan()), // NGE_UQ (Not Greater Than or Equal, Unordered, Quiet)
-            26 => !(a > b) || (a.is_nan() || b.is_nan()), // NGT_UQ (Not Greater Than, Unordered, Quiet)
-            27 => false, // FALSE_OS (Always False, Ordered, Signaling)
-            28 => a != b && !(a.is_nan() || b.is_nan()), // NEQ_OS (Not Equal, Ordered, Signaling)
-            29 => a >= b && !(a.is_nan() || b.is_nan()), // GE_OQ (Greater Than or Equal, Ordered, Quiet)
-            30 => a > b && !(a.is_nan() || b.is_nan()),  // GT_OQ (Greater Than, Ordered, Quiet)
-            31 => true, // TRUE_US (Always True, Unordered, Signaling)
-            _ => false,
-        }
-    }
-
-    fn compare_doubles_avx(&self, a: f64, b: f64, imm: u8) -> bool {
-        // AVX comparison predicates (0-31) - same logic as floats but with f64
-        match imm & 0x1F {
-            0 => a == b,                                   // EQ_OQ
-            1 => a < b,                                    // LT_OS
-            2 => a <= b,                                   // LE_OS
-            3 => a.is_nan() || b.is_nan(),                 // UNORD_Q
-            4 => !(a == b),                                // NEQ_UQ
-            5 => !(a < b),                                 // NLT_US
-            6 => !(a <= b),                                // NLE_US
-            7 => !(a.is_nan() || b.is_nan()),              // ORD_Q
-            8 => a == b || (a.is_nan() || b.is_nan()),     // EQ_UQ
-            9 => !(a >= b),                                // NGE_US
-            10 => !(a > b),                                // NGT_US
-            11 => false,                                   // FALSE_OQ
-            12 => !((a == b) || a.is_nan() || b.is_nan()), // NEQ_OQ
-            13 => a >= b,                                  // GE_OS
-            14 => a > b,                                   // GT_OS
-            15 => true,                                    // TRUE_UQ
-            16 => a == b && !(a.is_nan() || b.is_nan()),   // EQ_OS
-            17 => a < b && !(a.is_nan() || b.is_nan()),    // LT_OQ
-            18 => a <= b && !(a.is_nan() || b.is_nan()),   // LE_OQ
-            19 => a.is_nan() || b.is_nan(),                // UNORD_S
-            20 => a != b || (a.is_nan() || b.is_nan()),    // NEQ_US
-            21 => !(a < b) || (a.is_nan() || b.is_nan()),  // NLT_UQ
-            22 => !(a <= b) || (a.is_nan() || b.is_nan()), // NLE_UQ
-            23 => !(a.is_nan() || b.is_nan()),             // ORD_S
-            24 => a == b,                                  // EQ_US
-            25 => !(a >= b) || (a.is_nan() || b.is_nan()), // NGE_UQ
-            26 => !(a > b) || (a.is_nan() || b.is_nan()),  // NGT_UQ
-            27 => false,                                   // FALSE_OS
-            28 => a != b && !(a.is_nan() || b.is_nan()),   // NEQ_OS
-            29 => a >= b && !(a.is_nan() || b.is_nan()),   // GE_OQ
-            30 => a > b && !(a.is_nan() || b.is_nan()),    // GT_OQ
-            31 => true,                                    // TRUE_US
-            _ => false,
         }
     }
 }

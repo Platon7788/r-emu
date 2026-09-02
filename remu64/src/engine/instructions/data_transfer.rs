@@ -219,73 +219,110 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    pub(crate) fn execute_vmovdqu(&mut self, inst: &Instruction) -> Result<()> {
-        // VMOVDQU: Vector Move Unaligned Packed Integer Values (256-bit)
-        // Can move from YMM to memory, memory to YMM, or YMM to YMM
+    /// The whole of the VEX register/memory move family, at either vector
+    /// length and in all three directions.
+    ///
+    /// `VMOVUPS`, `VMOVAPS`, `VMOVUPD`, `VMOVAPD`, `VMOVDQU`, `VMOVDQA`,
+    /// `VLDDQU`, `VMOVNTPS`, `VMOVNTPD`, `VMOVNTDQ` and `VMOVNTDQA` were, or
+    /// would have been, eleven copies of this function. They differ on real
+    /// hardware in the ways [`sse_move_128`](Self::sse_move_128) sets out for
+    /// their legacy twins — an alignment check this engine does not model, a
+    /// float/integer domain tag that decides a bypass penalty, and a
+    /// non-temporal hint that has nothing to change in one flat memory with no
+    /// cache and no second observer — and in nothing else. `LDDQU` is
+    /// architecturally `MOVDQU` outright.
+    ///
+    /// What is **not** shared with the legacy twins is the one thing that
+    /// actually differs: a VEX.128 register write zeroes bits 255:128
+    /// (`try_write_xmm`) where a legacy write preserves them
+    /// (`try_write_xmm_legacy`). Routing a VEX encoding through
+    /// `sse_move_128` would be right about all 128 bits it names and wrong
+    /// about the 128 it does not.
+    fn vex_move(&mut self, inst: &Instruction, what: &str) -> Result<()> {
+        // The vector length comes from whichever operand is a register; a
+        // memory operand's size agrees with it, but only one of the two is
+        // always present.
+        let is_256 = match (inst.op_kind(0), inst.op_kind(1)) {
+            (OpKind::Register, _) => inst.op_register(0).is_ymm(),
+            (_, OpKind::Register) => inst.op_register(1).is_ymm(),
+            _ => false,
+        };
 
         match (inst.op_kind(0), inst.op_kind(1)) {
-            (OpKind::Register, OpKind::Memory) => {
-                // ymm, [mem] - load from memory to YMM register
-                let src_data = self.read_ymm_memory(inst, 1)?;
+            (OpKind::Register, OpKind::Register) => {
                 let dst_reg = self.convert_register(inst.op_register(0))?;
-                self.engine.cpu.try_write_ymm(dst_reg, src_data)?;
-                Ok(())
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                if is_256 {
+                    let value = self.engine.cpu.try_read_ymm(src_reg)?;
+                    self.engine.cpu.try_write_ymm(dst_reg, value)
+                } else {
+                    let value = self.engine.cpu.try_read_xmm(src_reg)?;
+                    self.engine.cpu.try_write_xmm(dst_reg, value)
+                }
+            }
+            (OpKind::Register, OpKind::Memory) => {
+                let dst_reg = self.convert_register(inst.op_register(0))?;
+                if is_256 {
+                    let value = self.read_ymm_memory(inst, 1)?;
+                    self.engine.cpu.try_write_ymm(dst_reg, value)
+                } else {
+                    let addr = self.calculate_memory_address(inst, 1)?;
+                    let value = self.read_memory_128(addr)?;
+                    self.engine.cpu.try_write_xmm(dst_reg, value)
+                }
             }
             (OpKind::Memory, OpKind::Register) => {
-                // [mem], ymm - store from YMM register to memory
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                let src_data = self.engine.cpu.try_read_ymm(src_reg)?;
-                self.write_ymm_memory(inst, 0, src_data)?;
-                Ok(())
+                if is_256 {
+                    let value = self.engine.cpu.try_read_ymm(src_reg)?;
+                    self.write_ymm_memory(inst, 0, value)
+                } else {
+                    let addr = self.calculate_memory_address(inst, 0)?;
+                    let value = self.engine.cpu.try_read_xmm(src_reg)?;
+                    self.write_memory_128(addr, value)
+                }
             }
-            (OpKind::Register, OpKind::Register) => {
-                // ymm, ymm - move YMM register to YMM register
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                let dst_reg = self.convert_register(inst.op_register(0))?;
-                let src_data = self.engine.cpu.try_read_ymm(src_reg)?;
-                self.engine.cpu.try_write_ymm(dst_reg, src_data)?;
-                Ok(())
-            }
-            _ => Err(EmulatorError::UnsupportedInstruction(format!(
-                "Unsupported VMOVDQU operand types: {:?}, {:?}",
-                inst.op_kind(0),
-                inst.op_kind(1)
+            (a, b) => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Unsupported {what} operand types: {a:?}, {b:?}"
             ))),
         }
     }
 
+    pub(crate) fn execute_vmovdqu(&mut self, inst: &Instruction) -> Result<()> {
+        self.vex_move(inst, "VMOVDQU")
+    }
+
     pub(crate) fn execute_vmovdqa(&mut self, inst: &Instruction) -> Result<()> {
-        // VMOVDQA: Vector Move Aligned Packed Integer Values (256-bit)
-        // Same as VMOVDQU but requires 32-byte alignment (we'll ignore alignment for now)
-        match (inst.op_kind(0), inst.op_kind(1)) {
-            (OpKind::Register, OpKind::Memory) => {
-                // ymm, [mem] - load from memory to YMM register
-                let src_data = self.read_ymm_memory(inst, 1)?;
-                let dst_reg = self.convert_register(inst.op_register(0))?;
-                self.engine.cpu.try_write_ymm(dst_reg, src_data)?;
-                Ok(())
-            }
-            (OpKind::Memory, OpKind::Register) => {
-                // [mem], ymm - store from YMM register to memory
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                let src_data = self.engine.cpu.try_read_ymm(src_reg)?;
-                self.write_ymm_memory(inst, 0, src_data)?;
-                Ok(())
-            }
-            (OpKind::Register, OpKind::Register) => {
-                // ymm, ymm - move YMM register to YMM register
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                let dst_reg = self.convert_register(inst.op_register(0))?;
-                let src_data = self.engine.cpu.try_read_ymm(src_reg)?;
-                self.engine.cpu.try_write_ymm(dst_reg, src_data)?;
-                Ok(())
-            }
-            _ => Err(EmulatorError::UnsupportedInstruction(format!(
-                "Unsupported VMOVDQA operand types: {:?}, {:?}",
-                inst.op_kind(0),
-                inst.op_kind(1)
-            ))),
-        }
+        self.vex_move(inst, "VMOVDQA")
+    }
+
+    pub(crate) fn execute_vmovups(&mut self, inst: &Instruction) -> Result<()> {
+        self.vex_move(inst, "VMOVUPS")
+    }
+
+    pub(crate) fn execute_vmovaps(&mut self, inst: &Instruction) -> Result<()> {
+        self.vex_move(inst, "VMOVAPS")
+    }
+
+    /// `VLDDQU xmm1, m128` / `VLDDQU ymm1, m256` — architecturally `VMOVDQU`.
+    pub(crate) fn execute_vlddqu(&mut self, inst: &Instruction) -> Result<()> {
+        self.vex_move(inst, "VLDDQU")
+    }
+
+    pub(crate) fn execute_vmovntps(&mut self, inst: &Instruction) -> Result<()> {
+        self.vex_move(inst, "VMOVNTPS")
+    }
+
+    pub(crate) fn execute_vmovntpd(&mut self, inst: &Instruction) -> Result<()> {
+        self.vex_move(inst, "VMOVNTPD")
+    }
+
+    pub(crate) fn execute_vmovntdq(&mut self, inst: &Instruction) -> Result<()> {
+        self.vex_move(inst, "VMOVNTDQ")
+    }
+
+    pub(crate) fn execute_vmovntdqa(&mut self, inst: &Instruction) -> Result<()> {
+        self.vex_move(inst, "VMOVNTDQA")
     }
 
     /// The whole of the 128-bit SSE register/memory move family: load, store,
@@ -639,19 +676,32 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// settled against the hardware in `tests/differential/floats.rs` rather
     /// than against this comment.
     fn move_xmm_half(&mut self, inst: &Instruction, half: XmmHalf, what: &str) -> Result<()> {
-        match (inst.op_kind(0), inst.op_kind(1)) {
+        // The VEX load form has three operands — `VMOVHPS xmm1, xmm2, m64` —
+        // and takes the half it does *not* load from source 1 rather than from
+        // the destination, then zeroes bits 255:128. The store form has two in
+        // both encodings and writes no register at all, so there is nothing for
+        // the VEX rule to apply to.
+        let vex = inst.op_count() == 3;
+        let base_op = if vex { 1 } else { 0 };
+        let src_op = inst.op_count() - 1;
+
+        match (inst.op_kind(0), inst.op_kind(src_op)) {
             // `MOVHPS xmm1, m64` / `MOVLPS xmm1, m64`: load the named half and
             // leave the other one exactly as it was. "Leave alone" is the part
             // an implementation that writes the whole register still gets right
             // whenever the other half happened to hold zero.
             (OpKind::Register, OpKind::Memory) => {
                 let dst_reg = self.convert_register(inst.op_register(0))?;
-                let addr = self.calculate_memory_address(inst, 1)?;
+                let base_reg = self.convert_register(inst.op_register(base_op))?;
+                let addr = self.calculate_memory_address(inst, src_op)?;
                 let value = self.read_memory_64(addr)?;
-                let dst = self.engine.cpu.try_read_xmm(dst_reg)?;
-                self.engine
-                    .cpu
-                    .try_write_xmm_legacy(dst_reg, half.replace(dst, value))
+                let base = self.engine.cpu.try_read_xmm(base_reg)?;
+                let result = half.replace(base, value);
+                if vex {
+                    self.engine.cpu.try_write_xmm(dst_reg, result)
+                } else {
+                    self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
+                }
             }
             // `MOVHPS m64, xmm1` / `MOVLPS m64, xmm1`: the store direction,
             // which is a different instruction sharing a mnemonic — eight bytes
@@ -666,13 +716,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
                 "Unsupported {what} operand types: {:?}, {:?}",
                 inst.op_kind(0),
-                inst.op_kind(1)
+                inst.op_kind(src_op)
             ))),
         }
     }
 
-    /// `MOVHLPS`/`MOVLHPS`: `DEST[dst_half] := SRC[src_half]`, with the other
-    /// half of the destination untouched.
+    /// `MOVHLPS`/`MOVLHPS` and their VEX forms:
+    /// `DEST[dst_half] := SRC2[src_half]`, with the other half of the
+    /// destination taken from the merge source.
     ///
     /// These are the register-source forms of the very opcodes `MOVLPS` and
     /// `MOVHPS` use with a memory operand, and they are *not* the same
@@ -680,6 +731,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// reg/reg encoding of that same opcode is `MOVHLPS`, which fills the low
     /// half from the source's **high** one. Both halves are named explicitly so
     /// the mirror pair reads as each other's reverse.
+    ///
+    /// The VEX form takes the untouched half from source 1 and zeroes bits
+    /// 255:128; the SSE form leaves the destination's own untouched half and
+    /// its upper 128 alone.
     fn move_xmm_half_reg(
         &mut self,
         inst: &Instruction,
@@ -687,31 +742,38 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         src_half: XmmHalf,
         what: &str,
     ) -> Result<()> {
-        match (inst.op_kind(0), inst.op_kind(1)) {
-            (OpKind::Register, OpKind::Register) => {
-                let dst_reg = self.convert_register(inst.op_register(0))?;
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                let src = self.engine.cpu.try_read_xmm(src_reg)?;
-                let dst = self.engine.cpu.try_read_xmm(dst_reg)?;
-                self.engine
-                    .cpu
-                    .try_write_xmm_legacy(dst_reg, dst_half.replace(dst, src_half.get(src)))
-            }
-            _ => Err(EmulatorError::UnsupportedInstruction(format!(
-                "{what} takes two XMM registers, got {:?}, {:?}",
+        let vex = inst.op_count() == 3;
+        let base_op = if vex { 1 } else { 0 };
+        let src_op = inst.op_count() - 1;
+
+        if inst.op_kind(0) != OpKind::Register || inst.op_kind(src_op) != OpKind::Register {
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{what} takes vector registers, got {:?}, {:?}",
                 inst.op_kind(0),
-                inst.op_kind(1)
-            ))),
+                inst.op_kind(src_op)
+            )));
+        }
+
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let base_reg = self.convert_register(inst.op_register(base_op))?;
+        let src_reg = self.convert_register(inst.op_register(src_op))?;
+        let src = self.engine.cpu.try_read_xmm(src_reg)?;
+        let base = self.engine.cpu.try_read_xmm(base_reg)?;
+        let result = dst_half.replace(base, src_half.get(src));
+        if vex {
+            self.engine.cpu.try_write_xmm(dst_reg, result)
+        } else {
+            self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
         }
     }
 
     pub(crate) fn execute_movhps(&mut self, inst: &Instruction) -> Result<()> {
-        // MOVHPS xmm1, m64 / MOVHPS m64, xmm1 — the *high* quadword.
+        // MOVHPS/VMOVHPS — the *high* quadword, loaded or stored.
         self.move_xmm_half(inst, XmmHalf::High, "MOVHPS")
     }
 
     pub(crate) fn execute_movlps(&mut self, inst: &Instruction) -> Result<()> {
-        // MOVLPS xmm1, m64 / MOVLPS m64, xmm1 — the *low* quadword.
+        // MOVLPS/VMOVLPS — the *low* quadword.
         self.move_xmm_half(inst, XmmHalf::Low, "MOVLPS")
     }
 
@@ -738,61 +800,117 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.move_xmm_half_reg(inst, XmmHalf::High, XmmHalf::Low, "MOVLHPS")
     }
 
-    /// `MOVSLDUP` and `MOVSHDUP` (SSE3): each 64-bit half of the source
-    /// contributes *one* of its two doublewords to both of the destination's,
-    /// and `odd` says which.
+    /// `MOVSLDUP` and `MOVSHDUP` (SSE3), and their VEX forms: each 64-bit half
+    /// of the source contributes *one* of its two doublewords to both of the
+    /// destination's, and `odd` says which.
     ///
     /// `MOVSLDUP` takes the **even** (low) element of each pair — the source
     /// `[s0, s1, s2, s3]` becomes `[s0, s0, s2, s2]` — and `MOVSHDUP` the
     /// **odd** (high) one, `[s1, s1, s3, s3]`. The mnemonics differ by one
     /// letter, both results are well-formed, and half of every random draw has
-    /// them agreeing, so which is which is settled against the hardware in
-    /// `tests/differential/floats.rs` on draws whose lanes the roster requires
-    /// to have been pairwise distinct.
+    /// them agreeing, so which is which is settled against the hardware on
+    /// draws whose lanes the roster requires to have been pairwise distinct.
     ///
     /// The whole destination is written, unlike the `MOVH*`/`MOVL*` family
     /// above: nothing of the old value survives.
-    fn duplicate_dwords(&mut self, inst: &Instruction, odd: bool, what: &str) -> Result<()> {
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src_value = self.sse_source_128(inst, what)?;
-        let mut result = 0u128;
-        for lane in 0..4u32 {
-            // Lane 0 and 1 both take pair 0's chosen element, 2 and 3 pair 1's.
-            let from = (lane & !1) | u32::from(odd);
-            let element = (src_value >> (from * 32)) & 0xFFFF_FFFF;
-            result |= element << (lane * 32);
+    fn duplicate_dwords(
+        &mut self,
+        inst: &Instruction,
+        odd: bool,
+        what: &str,
+        vex: bool,
+    ) -> Result<()> {
+        let dup = move |src: u128| {
+            let mut result = 0u128;
+            for lane in 0..4u32 {
+                // Lane 0 and 1 both take pair 0's chosen element, 2 and 3 pair 1's.
+                let from = (lane & !1) | u32::from(odd);
+                result |= ((src >> (from * 32)) & 0xFFFF_FFFF) << (lane * 32);
+            }
+            result
+        };
+        if vex {
+            return self.execute_vex_unop(inst, what, dup);
         }
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src = self.sse_source_128(inst, what)?;
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, dup(src))
     }
 
     pub(crate) fn execute_movsldup(&mut self, inst: &Instruction) -> Result<()> {
         // MOVSLDUP xmm1, xmm2/m128: [s0, s0, s2, s2].
-        self.duplicate_dwords(inst, false, "MOVSLDUP")
+        self.duplicate_dwords(inst, false, "MOVSLDUP", false)
+    }
+
+    pub(crate) fn execute_vmovsldup(&mut self, inst: &Instruction) -> Result<()> {
+        self.duplicate_dwords(inst, false, "VMOVSLDUP", true)
     }
 
     pub(crate) fn execute_movshdup(&mut self, inst: &Instruction) -> Result<()> {
         // MOVSHDUP xmm1, xmm2/m128: [s1, s1, s3, s3].
-        self.duplicate_dwords(inst, true, "MOVSHDUP")
+        self.duplicate_dwords(inst, true, "MOVSHDUP", false)
     }
 
-    /// `MOVDDUP xmm1, xmm2/m64` (SSE3): the source's low quadword, written to
-    /// both quadwords of the destination.
+    pub(crate) fn execute_vmovshdup(&mut self, inst: &Instruction) -> Result<()> {
+        self.duplicate_dwords(inst, true, "VMOVSHDUP", true)
+    }
+
+    /// `MOVDDUP xmm1, xmm2/m64` (SSE3) and `VMOVDDUP` at both vector lengths:
+    /// each 128-bit lane's **low** quadword, written to both of that lane's
+    /// quadwords.
     ///
-    /// The memory form reads **eight** bytes, not sixteen — it is the one
-    /// member of this wave whose operand is narrower than the register — which
-    /// is what `sse_source_64` gives it, and which also means it has no
-    /// 16-byte alignment requirement to observe. The register form takes the
-    /// low half of the source register and ignores its high half, so a draw
-    /// whose two halves differ is what separates this from a broadcast of the
-    /// wrong one.
+    /// **The 128-bit memory form reads eight bytes, not sixteen** — it is the
+    /// one member of this family whose operand is narrower than the register,
+    /// which also means it has no 16-byte alignment requirement to observe. The
+    /// 256-bit form does read a full `m256` and duplicates within each lane, so
+    /// the two cannot share a fixed load width; that is the whole reason this
+    /// does not go through `execute_vex_unop`, whose 128-bit path loads an
+    /// `m128`.
+    ///
+    /// The register form takes the low half of each lane and ignores its high
+    /// half, so a draw whose two halves differ is what separates this from a
+    /// broadcast of the wrong one.
     pub(crate) fn execute_movddup(&mut self, inst: &Instruction) -> Result<()> {
+        self.move_and_duplicate(inst, "MOVDDUP", false)
+    }
+
+    pub(crate) fn execute_vmovddup(&mut self, inst: &Instruction) -> Result<()> {
+        self.move_and_duplicate(inst, "VMOVDDUP", true)
+    }
+
+    fn move_and_duplicate(&mut self, inst: &Instruction, what: &str, vex: bool) -> Result<()> {
+        let dup = |lane: u128| {
+            let low = lane & u128::from(u64::MAX);
+            low | (low << 64)
+        };
         let dst_reg = self.convert_register(inst.op_register(0))?;
-        let low = self.sse_source_64(inst, "MOVDDUP")? as u128;
-        self.engine
-            .cpu
-            .try_write_xmm_legacy(dst_reg, low | (low << 64))?;
-        Ok(())
+
+        if inst.op_register(0).is_ymm() {
+            let src = match inst.op_kind(1) {
+                OpKind::Register => {
+                    let reg = self.convert_register(inst.op_register(1))?;
+                    self.engine.cpu.try_read_ymm(reg)?
+                }
+                OpKind::Memory => self.read_ymm_memory(inst, 1)?,
+                kind => {
+                    return Err(EmulatorError::UnsupportedInstruction(format!(
+                        "Unsupported {what} source operand type: {kind:?}"
+                    )));
+                }
+            };
+            return self
+                .engine
+                .cpu
+                .try_write_ymm(dst_reg, [dup(src[0]), dup(src[1])]);
+        }
+
+        let low = u128::from(self.sse_source_64(inst, what)?);
+        let result = dup(low);
+        if vex {
+            self.engine.cpu.try_write_xmm(dst_reg, result)
+        } else {
+            self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
+        }
     }
 
     /// `MASKMOVDQU xmm1, xmm2` — store the bytes of `xmm1` to `DS:(E)DI`, one
@@ -833,130 +951,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         }
         Ok(())
-    }
-
-    pub(crate) fn execute_vmovups(&mut self, inst: &Instruction) -> Result<()> {
-        // VMOVUPS: Vector Move Unaligned Packed Single-Precision Floating-Point Values
-        // Can move from YMM/XMM to memory, memory to YMM/XMM, or YMM/XMM to YMM/XMM
-        let is_256bit = match inst.op_kind(0) {
-            OpKind::Register => self.convert_register(inst.op_register(0))?.is_ymm(),
-            _ => match inst.op_kind(1) {
-                OpKind::Register => self.convert_register(inst.op_register(1))?.is_ymm(),
-                _ => false, // Default to 128-bit if we can't determine from registers
-            },
-        };
-
-        match (inst.op_kind(0), inst.op_kind(1)) {
-            (OpKind::Register, OpKind::Memory) => {
-                // ymm/xmm, [mem] - load from memory to YMM/XMM register
-                let dst_reg = self.convert_register(inst.op_register(0))?;
-
-                if is_256bit {
-                    let src_data = self.read_ymm_memory(inst, 1)?;
-                    self.engine.cpu.try_write_ymm(dst_reg, src_data)?;
-                } else {
-                    let addr = self.calculate_memory_address(inst, 1)?;
-                    let src_data = self.read_memory_128(addr)?;
-                    self.engine.cpu.try_write_xmm(dst_reg, src_data)?;
-                }
-                Ok(())
-            }
-            (OpKind::Memory, OpKind::Register) => {
-                // [mem], ymm/xmm - store from YMM/XMM register to memory
-                let src_reg = self.convert_register(inst.op_register(1))?;
-
-                if is_256bit {
-                    let src_data = self.engine.cpu.try_read_ymm(src_reg)?;
-                    self.write_ymm_memory(inst, 0, src_data)?;
-                } else {
-                    let addr = self.calculate_memory_address(inst, 0)?;
-                    let src_data = self.engine.cpu.try_read_xmm(src_reg)?;
-                    self.write_memory_128(addr, src_data)?;
-                }
-                Ok(())
-            }
-            (OpKind::Register, OpKind::Register) => {
-                // ymm/xmm, ymm/xmm - move YMM/XMM register to YMM/XMM register
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                let dst_reg = self.convert_register(inst.op_register(0))?;
-
-                if is_256bit {
-                    let src_data = self.engine.cpu.try_read_ymm(src_reg)?;
-                    self.engine.cpu.try_write_ymm(dst_reg, src_data)?;
-                } else {
-                    let src_data = self.engine.cpu.try_read_xmm(src_reg)?;
-                    self.engine.cpu.try_write_xmm(dst_reg, src_data)?;
-                }
-                Ok(())
-            }
-            _ => Err(EmulatorError::UnsupportedInstruction(format!(
-                "Unsupported VMOVUPS operand types: {:?}, {:?}",
-                inst.op_kind(0),
-                inst.op_kind(1)
-            ))),
-        }
-    }
-
-    pub(crate) fn execute_vmovaps(&mut self, inst: &Instruction) -> Result<()> {
-        // VMOVAPS: Vector Move Aligned Packed Single-Precision Floating-Point Values
-        // Same as VMOVUPS but requires alignment (we ignore alignment for emulation)
-        let is_256bit = match inst.op_kind(0) {
-            OpKind::Register => self.convert_register(inst.op_register(0))?.is_ymm(),
-            _ => match inst.op_kind(1) {
-                OpKind::Register => self.convert_register(inst.op_register(1))?.is_ymm(),
-                _ => false, // Default to 128-bit if we can't determine from registers
-            },
-        };
-
-        match (inst.op_kind(0), inst.op_kind(1)) {
-            (OpKind::Register, OpKind::Memory) => {
-                // ymm/xmm, [mem] - load from memory to YMM/XMM register
-                let dst_reg = self.convert_register(inst.op_register(0))?;
-
-                if is_256bit {
-                    let src_data = self.read_ymm_memory(inst, 1)?;
-                    self.engine.cpu.try_write_ymm(dst_reg, src_data)?;
-                } else {
-                    let addr = self.calculate_memory_address(inst, 1)?;
-                    let src_data = self.read_memory_128(addr)?;
-                    self.engine.cpu.try_write_xmm(dst_reg, src_data)?;
-                }
-                Ok(())
-            }
-            (OpKind::Memory, OpKind::Register) => {
-                // [mem], ymm/xmm - store from YMM/XMM register to memory
-                let src_reg = self.convert_register(inst.op_register(1))?;
-
-                if is_256bit {
-                    let src_data = self.engine.cpu.try_read_ymm(src_reg)?;
-                    self.write_ymm_memory(inst, 0, src_data)?;
-                } else {
-                    let addr = self.calculate_memory_address(inst, 0)?;
-                    let src_data = self.engine.cpu.try_read_xmm(src_reg)?;
-                    self.write_memory_128(addr, src_data)?;
-                }
-                Ok(())
-            }
-            (OpKind::Register, OpKind::Register) => {
-                // ymm/xmm, ymm/xmm - move YMM/XMM register to YMM/XMM register
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                let dst_reg = self.convert_register(inst.op_register(0))?;
-
-                if is_256bit {
-                    let src_data = self.engine.cpu.try_read_ymm(src_reg)?;
-                    self.engine.cpu.try_write_ymm(dst_reg, src_data)?;
-                } else {
-                    let src_data = self.engine.cpu.try_read_xmm(src_reg)?;
-                    self.engine.cpu.try_write_xmm(dst_reg, src_data)?;
-                }
-                Ok(())
-            }
-            _ => Err(EmulatorError::UnsupportedInstruction(format!(
-                "Unsupported VMOVAPS operand types: {:?}, {:?}",
-                inst.op_kind(0),
-                inst.op_kind(1)
-            ))),
-        }
     }
 
     pub(crate) fn execute_pushfq(&mut self, inst: &Instruction) -> Result<()> {

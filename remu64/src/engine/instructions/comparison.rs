@@ -1,3 +1,5 @@
+use super::sse_arithmetic::map_compare;
+use super::{SseFloat, compare_predicate};
 use crate::HookManager;
 use crate::engine::ExecutionContext;
 use crate::error::Result;
@@ -25,75 +27,104 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    pub(crate) fn execute_cmpps(&mut self, inst: &Instruction) -> Result<()> {
-        // CMPPS: Compare Packed Single-Precision Floating-Point Values
-        // Compares four 32-bit floats simultaneously
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src_value = self.sse_source_128(inst, "CMPPS")?;
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let imm = inst.immediate(2) as u8;
-
-        let mut result = 0u128;
-        for lane in 0..4 {
-            let shift = lane * 32;
-            let a = f32::from_bits((dst_value >> shift) as u32);
-            let b = f32::from_bits((src_value >> shift) as u32);
-            if self.compare_floats(a, b, imm) {
-                result |= (u32::MAX as u128) << shift;
-            }
+    /// `CMPPS`/`CMPPD`, and the VEX `VCMPPS`/`VCMPPD` at both widths.
+    ///
+    /// One handler for four mnemonics and two encodings. The SSE form is
+    /// two-operand-plus-imm8 with the destination as source 1; the VEX form is
+    /// three-plus-imm8 with source 1 named separately and the upper 128 bits
+    /// zeroed (or the whole 256 written). Everything else — the lane width, the
+    /// predicate, the all-ones-or-all-zero result — is [`map_compare`] and
+    /// [`compare_predicate`], shared with the scalar forms below and with the
+    /// legacy encodings, so no precision and no encoding can drift from another.
+    fn execute_compare_packed<T: SseFloat + PartialOrd>(
+        &mut self,
+        inst: &Instruction,
+        what: &str,
+    ) -> Result<()> {
+        if inst.op_count() == 4 {
+            let imm = inst.immediate8();
+            return self.execute_vex_binop_imm(inst, what, |a, b, _, _| {
+                map_compare(a, b, |x: T, y| compare_predicate(x, y, imm))
+            });
         }
-
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = self.sse_source_128(inst, what)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        // The legacy encoding carries three predicate bits, not five.
+        let imm = inst.immediate(2) as u8 & 7;
+        let result = map_compare(dst_value, src_value, |x: T, y| compare_predicate(x, y, imm));
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
     }
 
-    /// `CMPPD xmm1, xmm2/m128, imm8` — Compare Packed Double-Precision
-    /// Floating-Point Values.
-    ///
-    /// CMPPS with two 64-bit lanes instead of four 32-bit ones, and the same
-    /// eight predicates in `imm8[2:0]`. Sharing `compare_floats` rather than
-    /// writing a second predicate table is the point: four of the eight —
-    /// UNORD, ORD, NLT, NLE — are defined entirely by what they answer on a
-    /// NaN, and NLT/NLE are *not* the negations of LT/LE there, so a second
-    /// table would be a second chance to get that wrong at one precision and
-    /// not the other.
-    pub(crate) fn execute_cmppd(&mut self, inst: &Instruction) -> Result<()> {
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src_value = self.sse_source_128(inst, "CMPPD")?;
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let imm = inst.immediate(2) as u8;
+    pub(crate) fn execute_cmpps(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_compare_packed::<f32>(inst, "CMPPS")
+    }
 
-        let mut result = 0u128;
-        for lane in 0..2 {
-            let shift = lane * 64;
-            let a = f64::from_bits((dst_value >> shift) as u64);
-            let b = f64::from_bits((src_value >> shift) as u64);
-            if self.compare_floats(a, b, imm) {
-                result |= (u64::MAX as u128) << shift;
-            }
+    /// `CMPPD xmm1, xmm2/m128, imm8` — CMPPS with two 64-bit lanes instead of
+    /// four 32-bit ones, and the same predicates. Sharing one table rather than
+    /// writing a second is the point: four of the eight — UNORD, ORD, NLT, NLE —
+    /// are defined entirely by what they answer on a NaN, and NLT/NLE are *not*
+    /// the negations of LT/LE there, so a second table would be a second chance
+    /// to get that wrong at one precision and not the other.
+    pub(crate) fn execute_cmppd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_compare_packed::<f64>(inst, "CMPPD")
+    }
+
+    pub(crate) fn execute_vcmpps(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_compare_packed::<f32>(inst, "VCMPPS")
+    }
+
+    pub(crate) fn execute_vcmppd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_compare_packed::<f64>(inst, "VCMPPD")
+    }
+
+    /// `CMPSS`/`CMPSD` and the VEX `VCMPSS`/`VCMPSD`: lane 0 becomes all-ones or
+    /// all-zero and the bits above it are copied.
+    ///
+    /// *Copied from where* is the whole difference between the two encodings,
+    /// and it is [`execute_vex_scalar`](Self::execute_vex_scalar)'s rule rather
+    /// than a second statement of it: the SSE form keeps them from the
+    /// destination, the VEX form from source 1 — and then zeroes bits 255:128.
+    fn execute_compare_scalar<T: SseFloat + PartialOrd>(
+        &mut self,
+        inst: &Instruction,
+        what: &str,
+    ) -> Result<()> {
+        let lane_mask = (1u128 << T::LANE_BITS) - 1;
+        if inst.op_count() == 4 {
+            let imm = inst.immediate8();
+            return self.execute_vex_scalar(inst, what, T::LANE_BITS, move |a, b| {
+                if compare_predicate(T::from_lane(a), T::from_lane(b), imm) {
+                    lane_mask
+                } else {
+                    0
+                }
+            });
         }
 
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = if T::LANE_BITS == 32 {
+            self.sse_source_32(inst, what)? as u128
+        } else {
+            self.sse_source_64(inst, what)? as u128
+        };
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let matched = compare_predicate(
+            T::from_lane(dst_value),
+            T::from_lane(src_value),
+            inst.immediate(2) as u8 & 7,
+        );
+        let result = (dst_value & !lane_mask) | if matched { lane_mask } else { 0 };
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
     }
 
     pub(crate) fn execute_cmpss(&mut self, inst: &Instruction) -> Result<()> {
-        // CMPSS: Compare Scalar Single-Precision Floating-Point Values
-        // Compares only the lowest 32-bit float, preserves upper bits
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src_value = self.sse_source_32(inst, "CMPSS")?;
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let imm = inst.immediate(2) as u8;
+        self.execute_compare_scalar::<f32>(inst, "CMPSS")
+    }
 
-        let matched = self.compare_floats(
-            f32::from_bits(dst_value as u32),
-            f32::from_bits(src_value),
-            imm,
-        );
-        let result_low = if matched { u32::MAX } else { 0 };
-
-        // Preserve upper 96 bits, replace lower 32 bits
-        let result = (dst_value & !0xFFFFFFFF) | result_low as u128;
-
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
+    /// `VCMPSS xmm1, xmm2, xmm3/m32, imm8` — the merge comes from source 1.
+    pub(crate) fn execute_vcmpss(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_compare_scalar::<f32>(inst, "VCMPSS")
     }
 
     /// `CMPSD` names two unrelated instructions — the SSE2 scalar-double
@@ -105,28 +136,17 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// discriminated the identical way.
     pub(crate) fn execute_cmpsd(&mut self, inst: &Instruction) -> Result<()> {
         if inst.op_kind(0) == OpKind::Register && inst.op_register(0).is_xmm() {
-            self.execute_cmpsd_sse(inst)
+            self.execute_compare_scalar::<f64>(inst, "CMPSD")
         } else {
             self.execute_cmpsd_string(inst)
         }
     }
 
-    /// `CMPSD xmm1, xmm2/m64, imm8` — the SSE2 scalar-double compare.
-    fn execute_cmpsd_sse(&mut self, inst: &Instruction) -> Result<()> {
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src_value = self.sse_source_64(inst, "CMPSD")?;
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let matched = self.compare_floats(
-            f64::from_bits(dst_value as u64),
-            f64::from_bits(src_value),
-            inst.immediate(2) as u8,
-        );
-
-        // The upper 64 bits of the destination are untouched.
-        let result =
-            (dst_value & !0xFFFF_FFFF_FFFF_FFFFu128) | if matched { u64::MAX as u128 } else { 0 };
-
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
+    /// `VCMPSD xmm1, xmm2, xmm3/m64, imm8`. Unlike `CMPSD` the VEX mnemonic is
+    /// unambiguous — there is no VEX string compare — so it needs no
+    /// discrimination.
+    pub(crate) fn execute_vcmpsd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_compare_scalar::<f64>(inst, "VCMPSD")
     }
 
     pub(crate) fn execute_comiss(&mut self, inst: &Instruction) -> Result<()> {

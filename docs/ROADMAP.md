@@ -58,7 +58,9 @@ limitation is noted).
 - `[x]` **0.7 Document timeout wall-clock nondeterminism** on `emu_start`; steer
   reproducible runs to the instruction-`count` limit.
   *(gate: doc-only; `cargo doc` clean.)*
-- `[~]` **0.8 CI — deferred by choice.** Development is local-first on a Windows
+- `[~]` **0.8 CI — decided against (2026-09-02), not merely deferred.** The repository stays
+  private and the build stays local; `cargo xtask gate` behind the `pre-push` hook is the gate.
+  Original reasoning, still the argument for it: Development is local-first on a Windows
   x86-64 + AVX machine, and the GitHub repo is private without Actions billing, so the
   gates run **locally** rather than in CI (the host here is itself the oracle's reference
   CPU, so local runs are the real gate, not a proxy). Re-enable later by making the repo

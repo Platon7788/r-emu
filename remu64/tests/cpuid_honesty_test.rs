@@ -34,13 +34,14 @@
 //!
 //! What this cannot catch: a bit whose promised instruction set is only
 //! *partially* dispatched. SSE, SSE2, SSE4.1, AVX and AVX2 each promise dozens
-//! of instructions and each still has real gaps (VCVTPS2PD, VCVTSI2SD and the
-//! rest of the VEX conversions, VHADDPS, VMOVDDUP, VMOVMSKPS, VCMPSS/VCMPSD,
-//! VBLENDPS, VROUNDPS, VPTEST, ... have no dispatch arm); the probes below are
-//! the defining members of each set, not its closure. The examples named here
-//! used to be SQRTPS, ADDPD and MOVNTDQA, and then VEXTRACTF128, VPERM2F128,
-//! VPMADDWD and the VPMOVSX/VPMOVZX family — every one of which the SSE/SSE2
-//! and AVX waves have since closed. **A list of gaps goes stale twice over**:
+//! of instructions and each still has real gaps (VMOVD/VMOVQ, VPEXTRB/VPINSRB,
+//! VPERMILPS, VTESTPS, VPCMPISTRI and the FMA family have no dispatch arm); the
+//! probes below are the defining members of each set, not its closure. The
+//! examples named here used to be SQRTPS, ADDPD and MOVNTDQA, then
+//! VEXTRACTF128, VPERM2F128, VPMADDWD and the VPMOVSX/VPMOVZX family, and then
+//! VCVTPS2PD, VHADDPS, VMOVMSKPS, VCMPSS, VBLENDPS, VROUNDPS and VPTEST — every
+//! one of which the SSE/SSE2 and AVX waves have since closed. **A list of gaps
+//! goes stale twice over**:
 //! once when the gaps are filled, and once when it is read as the list. The
 //! gaps are found by probing and not by reading this paragraph. Clearing those
 //! bits is not an option — they are the x86-64 baseline — so the gaps are
