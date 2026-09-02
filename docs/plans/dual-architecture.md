@@ -74,6 +74,15 @@ These were checked directly, not taken from a report. Each is the reason a task 
 10. **`i686-pc-windows-msvc` is available but not installed** — `rustup target list --installed`
     returns only `x86_64-pc-windows-msvc`. Adding it mutates the toolchain and is the one
     decision in this plan that is the user's, not mine.
+11. **`object 0.40.0` costs exactly one crate.** Resolved and built against the pinned 1.98.0
+    toolchain with `--no-default-features --features read_core,pe,std`; `cargo tree` shows
+    `object → memchr 2.8.3` and nothing else, and `memchr 2.8.3` is **already in the
+    workspace lock at that exact version**. Its `rust-version` is `1.85`, comfortably under
+    the pin. So the dependency question for Stage 5 is settled by measurement: one crate, no
+    new transitive graph, no MSRV pressure.
+12. **`iced-x86`'s `code_asm` is already a `remu64` dev-dependency** (`remu64/Cargo.toml`),
+    and its `CodeAssembler::new` accepts bitness 16/32/64 — so **Stage 4A needs no new
+    dependency and no toolchain change at all**.
 
 ## Global Constraints
 
