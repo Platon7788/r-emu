@@ -35,10 +35,10 @@
 //! One representative from each family of `execute_*` functions that was
 //! switched to `try_write_xmm_legacy`, wrapped in `.wide()`: `ADDPS`/`MULPS`
 //! (arithmetic), `PXOR`/`ANDPS` (logical), `MOVAPS`/`MOVDQA` (data transfer),
-//! `PADDB` (packed integer), `PCMPEQB` (comparison), and `ADDSS` (scalar — the
-//! case that also proves the fix holds when only part of the *low* 128 bits
-//! changes: the upper 96 bits of the low lane merge with the untouched
-//! destination, and the upper 128 bits must be untouched regardless).
+//! `PADDB` and `PSLLDQ` (packed integer), `PCMPEQB` (comparison), and `ADDSS`
+//! (scalar — the case that also proves the fix holds when only part of the
+//! *low* 128 bits changes: the upper 96 bits of the low lane merge with the
+//! untouched destination, and the upper 128 bits must be untouched regardless).
 //!
 //! This is not every one of the ~135 switched call sites — it is one per
 //! family, chosen the same way `avx.rs` samples the VEX side: enough to have
@@ -114,11 +114,16 @@ fn wide_legacy_data_transfer() {
 
 #[test]
 fn wide_legacy_packed_integer() {
-    run(vec![wide_packed(
-        "paddb xmm (legacy)",
-        8,
-        asm(|a| a.paddb(xmm0, xmm1)),
-    )]);
+    run(vec![
+        wide_packed("paddb xmm (legacy)", 8, asm(|a| a.paddb(xmm0, xmm1))),
+        // PSLLDQ, added in P1.7a beside the PSRLDQ it mirrors. Its own family's
+        // representative rather than a second copy of PADDB's: the two write
+        // paths are one identifier apart at the bottom of a handler this task
+        // wrote from scratch, and `packed.rs`'s three PSLLDQ cases compare only
+        // the low 128 bits, so `try_write_xmm` in place of
+        // `try_write_xmm_legacy` there would pass everything. Here it does not.
+        wide_packed("pslldq 3 (legacy)", 8, asm(|a| a.pslldq(xmm0, 3))),
+    ]);
 }
 
 #[test]

@@ -79,10 +79,10 @@
 //!   looked for the dispatch table's single fall-through arm the way
 //!   `cpuid_honesty_test.rs` does. Over the VEX surface remu64 claims — AVX,
 //!   AVX2, F16C, FMA, and the VEX forms of AES and PCLMULQDQ — **669 encodings
-//!   were probed, 518 dispatch and 151 do not** (`BMI1`/`BMI2` are VEX too, but
+//!   were probed, 524 dispatch and 145 do not** (`BMI1`/`BMI2` are VEX too, but
 //!   they are general-purpose and are counted with them in `main.rs`; both are
 //!   complete). AVX2 is complete as well: 172 of 172.
-//!   The 151, by family and by name:
+//!   The 145, by family and by name:
 //!
 //!   * **FMA — the whole family, 96 encodings, 60 mnemonics.** `VFMADD`,
 //!     `VFMSUB`, `VFNMADD`, `VFNMSUB`, `VFMADDSUB` and `VFMSUBADD`, each in its
@@ -90,10 +90,10 @@
 //!     Nothing here dispatches at all. This is the single largest gap in the
 //!     tree and the one a modern compiler is likeliest to hit: `-march=haswell`
 //!     contracts every `a*b+c` in a float loop into one of these.
-//!   * **AVX, 44 encodings, 24 mnemonics.** `VANDNPS`/`VANDNPD` — with
+//!   * **AVX, 38 encodings, 22 mnemonics.** `VANDNPS`/`VANDNPD` — with
 //!     `VANDPS`, `VORPS`, `VXORPS` and legacy `ANDNPS` all dispatching beside
-//!     them; the GPR/XMM moves `VMOVD` and `VMOVQ`; the insert/extract lanes
-//!     `VPEXTRB`/`VPEXTRD`/`VPEXTRQ`/`VPEXTRW` and
+//!     them; the insert/extract lanes `VPEXTRB`/`VPEXTRD`/`VPEXTRQ`/`VPEXTRW`
+//!     and
 //!     `VPINSRB`/`VPINSRD`/`VPINSRQ`/`VPINSRW`; `VPERMILPS`/`VPERMILPD` (both
 //!     the variable and the imm8 forms, both widths); `VTESTPS`/`VTESTPD`;
 //!     `VPHMINPOSUW`; `VMASKMOVDQU`; and the whole VEX string-compare set
@@ -1378,6 +1378,88 @@ fn vex_scalar_moves() {
             64,
             asm(|a| a.vmovsd(qword_ptr(rsp + X87_DST), xmm0)),
         )
+        .wide(),
+    ]);
+}
+
+/// `VMOVD`/`VMOVQ` — the scalar-vector boundary.
+///
+/// Nine cases over the six `Code` variants `code_asm` can build: both operand
+/// shapes of `VEX_Vmovd_xmm_rm32`, `VEX_Vmovd_rm32_xmm` and
+/// `VEX_Vmovq_xmm_xmmm64`, plus `VEX_Vmovq_xmm_rm64`, `VEX_Vmovq_rm64_xmm` and
+/// `VEX_Vmovq_xmmm64_xmm`. The seventh variant, `VEX_Vmovq_xmmm64_xmm` with a
+/// **register** destination — `66.0F.D6` at `mod=11` — has no case here because
+/// `code_asm` assembles `vmovq xmm0, xmm1` as `VEX_Vmovq_xmm_xmmm64` instead,
+/// and it reaches the same handler branch as that one does. `isa_surface` is
+/// what pins it, since its encodings come from iced's operand tables rather
+/// than from an assembler's choice.
+///
+/// These are **not** `MOVD`/`MOVQ` with a `V`. The legacy pair are SSE
+/// encodings and leave YMM bits 255:128 alone; the VEX pair zero everything
+/// above the datum — `DEST[255:32] := 0` for `VMOVD xmm1, r32`,
+/// `DEST[255:64] := 0` for `VMOVQ xmm1, r64` and `VMOVQ xmm1, xmm2/m64`. An
+/// implementation that reached for the existing `execute_movd` would be right
+/// about the 32 or 64 bits it moved and wrong about the other 128, which is a
+/// wrong answer rather than a halt and so exactly the defect this harness is
+/// for.
+///
+/// **Every case here is `.wide()`, and that is what makes them able to fail.**
+/// `gen_state` then draws a non-zero upper half into every YMM register before
+/// the instruction runs, so `vmovd xmm, r32` and `vmovq xmm, r64` start with
+/// XMM0's bits 255:128 holding a random value that the architecture requires be
+/// gone afterwards. Without the seeding both behaviours leave zero there and
+/// the comparison decides nothing — the same argument [`vex128_int`] carries,
+/// and the reason `wide_zeroupper`'s first version passed by doing nothing.
+///
+/// The four store directions are `.wide()` for the mirror-image claim: a VEX
+/// instruction whose destination is a GPR or memory writes **no** vector state,
+/// so all 256 bits of every YMM register must come out exactly as they went in.
+///
+/// The `r32` store additionally pins x86-64's own rule that a 32-bit register
+/// destination zero-extends to 64 — the harness compares whole 64-bit GPRs, so
+/// a handler that merged into the low half instead would diverge on the first
+/// draw whose RAX had anything in its upper half, which is almost all of them.
+#[test]
+fn vex_gpr_moves() {
+    run(vec![
+        vex128_int("vmovd xmm, r32", 32, asm(|a| a.vmovd(xmm0, eax))),
+        vex128_int("vmovq xmm, r64", 64, asm(|a| a.vmovq(xmm0, rax))),
+        vex128_int("vmovq xmm, xmm", 64, asm(|a| a.vmovq(xmm0, xmm1))),
+        vex128_int(
+            "vmovd xmm, m32",
+            32,
+            asm(|a| a.vmovd(xmm0, dword_ptr(rsp + X87_SRC_A))),
+        )
+        .from_memory(),
+        vex128_int(
+            "vmovq xmm, m64",
+            64,
+            asm(|a| a.vmovq(xmm0, qword_ptr(rsp + X87_SRC_A))),
+        )
+        .from_memory(),
+        // The store directions write a GPR or memory and no vector register, so
+        // they are held by the whole-state comparison every case gets rather
+        // than by the packed result checks, which read XMM0. See
+        // `Case::float_to_gpr` and `Case::float_to_memory`.
+        Case::float_to_gpr("vmovd r32, xmm", 32, asm(|a| a.vmovd(eax, xmm0)))
+            .integer_sources()
+            .wide(),
+        Case::float_to_gpr("vmovq r64, xmm", 64, asm(|a| a.vmovq(rax, xmm0)))
+            .integer_sources()
+            .wide(),
+        Case::float_to_memory(
+            "vmovd m32, xmm",
+            32,
+            asm(|a| a.vmovd(dword_ptr(rsp + X87_DST), xmm0)),
+        )
+        .integer_sources()
+        .wide(),
+        Case::float_to_memory(
+            "vmovq m64, xmm",
+            64,
+            asm(|a| a.vmovq(qword_ptr(rsp + X87_DST), xmm0)),
+        )
+        .integer_sources()
         .wide(),
     ]);
 }

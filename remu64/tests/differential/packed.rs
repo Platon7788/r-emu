@@ -32,8 +32,8 @@
 //!   compare against. Measured by the P1.5 probe, which builds every `Code`
 //!   variant `iced_x86` has from its own operand kinds and executes it: over
 //!   SSE/SSE2/SSE3/SSSE3/SSE4.1/SSE4.2 plus AES and PCLMULQDQ, **365 legacy
-//!   encodings were probed, 336 dispatch and 29 do not.** SSE3, SSSE3 and
-//!   SSE4.1 have no missing arm at all. The 29, by name:
+//!   encodings were probed, 337 dispatch and 28 do not.** SSE3, SSSE3 and
+//!   SSE4.1 have no missing arm at all. The 28, by name:
 //!
 //!   * **Saturating add and subtract, XMM forms (8).** `PADDSB`/`PADDSW`/
 //!     `PADDUSB`/`PADDUSW` and `PSUBSB`/`PSUBSW`/`PSUBUSB`/`PSUBUSW`. Their
@@ -42,9 +42,6 @@
 //!     next case to add the day they land, and the generator is already biased
 //!     to the values that would test them, since the saturation boundary is the
 //!     signed lane boundary `lane_edge` draws from.
-//!   * **`PSLLDQ` (1).** The byte-shift-left of a whole XMM register — and
-//!     `PSRLDQ`, its mirror image, *is* implemented and is dispatched two lines
-//!     away in `engine.rs`. `_mm_slli_si128` is ordinary compiler output.
 //!   * **The REX.W string compares (2).** `PCMPESTRI64` and `PCMPESTRM64`.
 //!     The 32-bit-operand `PCMPESTRI`/`PCMPESTRM` dispatch; only the `W=1`
 //!     forms, which read RAX/RDX as 64-bit lengths, do not.
@@ -251,6 +248,15 @@ fn packed_lane_movement() {
         // and the off-by-one neighbour of the `>= 16` boundary.
         Case::packed("psrldq 16", 8, asm(|a| a.psrldq(xmm0, 16))).shaped(LaneShape::Pinned),
         Case::packed("psrldq 15", 8, asm(|a| a.psrldq(xmm0, 15))),
+        // PSLLDQ, PSRLDQ's mirror image, and the encoding 13 of 59 shipped
+        // binaries emit — 785 times between them — while the line above
+        // dispatched all along. Same three counts, for the same reasons: an
+        // ordinary shift, the saturating `>= 16` case whose answer is
+        // architecturally zero, and its off-by-one neighbour, which is what
+        // separates "saturates at 16" from "masks the count".
+        Case::packed("pslldq 3", 8, asm(|a| a.pslldq(xmm0, 3))),
+        Case::packed("pslldq 16", 8, asm(|a| a.pslldq(xmm0, 16))).shaped(LaneShape::Pinned),
+        Case::packed("pslldq 15", 8, asm(|a| a.pslldq(xmm0, 15))),
     ];
     let mut h = Harness::new();
     h.run_all(cases);

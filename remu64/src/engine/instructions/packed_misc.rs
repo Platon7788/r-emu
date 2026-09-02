@@ -5,6 +5,13 @@ use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
 use iced_x86::{Instruction, OpKind};
 
+/// Which way [`ExecutionContext::execute_byte_shift_dq`] moves the bytes.
+#[derive(Clone, Copy)]
+enum ByteShift {
+    Left,
+    Right,
+}
+
 /// Per-lane blend of `dst` and `src` at `lane_bits`-wide lanes (8, 16, 32, or
 /// 64). For lane `i`, `select_src(i)` decides whether the result lane comes from
 /// `src` (true) or `dst` (false). Both the immediate blends (bit `i` of the
@@ -1079,45 +1086,76 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    pub(crate) fn execute_psrldq(&mut self, inst: &Instruction) -> Result<()> {
-        // PSRLDQ: Packed shift right logical double quadword
-        // Shifts the entire 128-bit register right by the specified number of bytes,
-        // filling the shifted-in bytes with zeros
-
+    /// The legacy byte-granular shift of the whole 128-bit register,
+    /// `PSRLDQ`/`PSLLDQ`. One body told which way it goes, because the two are
+    /// each other's mirror image down to the operand checks, and a second copy
+    /// of those checks would only be a second place for them to be wrong.
+    ///
+    /// Two things here are the architecture rather than an implementation
+    /// choice, and both are what the oracle's `16`/`15` pair of cases pins:
+    ///
+    /// * the count is **saturated, not masked** — an imm8 of 16..=255 produces
+    ///   zero, where a `<<` by `count * 8` on a `u128` would panic in debug and
+    ///   wrap to a nonsense result in release; and
+    /// * the write **preserves** YMM bits 255:128, because these are legacy SSE
+    ///   encodings. Their VEX siblings `VPSLLDQ`/`VPSRLDQ` zero that half and
+    ///   are a different handler; see `execute_vpslldq` in `avx2_integer.rs`.
+    fn execute_byte_shift_dq(
+        &mut self,
+        inst: &Instruction,
+        name: &str,
+        direction: ByteShift,
+    ) -> Result<()> {
         if inst.op_count() != 2 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "PSRLDQ requires exactly 2 operands".to_string(),
-            ));
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{name} requires exactly 2 operands"
+            )));
         }
 
         let dst_reg = self.convert_register(inst.op_register(0))?;
 
         if !dst_reg.is_xmm() {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "PSRLDQ requires XMM register as destination".to_string(),
-            ));
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{name} requires XMM register as destination"
+            )));
         }
 
         let shift_bytes = match inst.op_kind(1) {
             OpKind::Immediate8 => inst.immediate8(),
             _ => {
-                return Err(EmulatorError::UnsupportedInstruction(
-                    "PSRLDQ requires immediate byte operand".to_string(),
-                ));
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "{name} requires immediate byte operand"
+                )));
             }
         };
 
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let result = if shift_bytes >= 16 {
-            // If shifting by 16 or more bytes, result is zero
+            // Shifting the register out entirely: the whole result is zero.
             0u128
         } else {
-            // Shift right by the specified number of bytes (8 bits per byte)
-            dst_value >> (shift_bytes as u32 * 8)
+            let bits = shift_bytes as u32 * 8;
+            match direction {
+                ByteShift::Right => dst_value >> bits,
+                ByteShift::Left => dst_value << bits,
+            }
         };
 
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
+    }
+
+    /// `PSRLDQ xmm1, imm8` — shift the register right by whole bytes, zero
+    /// filling. See [`execute_byte_shift_dq`](Self::execute_byte_shift_dq).
+    pub(crate) fn execute_psrldq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_byte_shift_dq(inst, "PSRLDQ", ByteShift::Right)
+    }
+
+    /// `PSLLDQ xmm1, imm8` — the same shift leftwards, and the single broadest
+    /// gap the 59-binary measurement found: 13 of those files emit it, 785
+    /// times between them, while `PSRLDQ` above dispatched all along.
+    pub(crate) fn execute_pslldq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_byte_shift_dq(inst, "PSLLDQ", ByteShift::Left)
     }
 
     fn execute_pinsr(

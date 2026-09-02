@@ -1294,6 +1294,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Movdqa => self.execute_movdqa(inst),
             Mnemonic::Movd => self.execute_movd(inst),
             Mnemonic::Movq => self.execute_movq(inst),
+            // `VMOVD`/`VMOVQ` are not the pair above under a VEX prefix: they
+            // zero the upper lane the legacy forms preserve. See
+            // `execute_vex_move_gpr`.
+            Mnemonic::Vmovd => self.execute_vmovd(inst),
+            Mnemonic::Vmovq => self.execute_vmovq(inst),
             Mnemonic::Movss => self.execute_movss(inst),
             // The half-moves. `MOVLHPS` dispatched and its five relatives did
             // not, including its own mirror `MOVHLPS` — which is how a compiler
@@ -2064,6 +2069,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Psraw => self.execute_psraw(inst),
             Mnemonic::Psrad => self.execute_psrad(inst),
             Mnemonic::Psrldq => self.execute_psrldq(inst),
+            Mnemonic::Pslldq => self.execute_pslldq(inst),
             Mnemonic::Packsswb => self.execute_packsswb(inst),
             Mnemonic::Packuswb => self.execute_packuswb(inst),
             Mnemonic::Packssdw => self.execute_packssdw(inst),

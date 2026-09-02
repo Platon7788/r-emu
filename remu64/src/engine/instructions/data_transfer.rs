@@ -586,6 +586,118 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
+    /// `VMOVD`/`VMOVQ` — the scalar-vector boundary, and **not**
+    /// `MOVD`/`MOVQ` with a `V` in front.
+    ///
+    /// The whole difference is what happens to the bits the instruction does
+    /// not write. `MOVD xmm1, r32` is a legacy SSE encoding: it zeroes
+    /// `DEST[127:32]` but leaves `DEST[255:128]` — bits of the aliased YMM
+    /// register — exactly as it found them. The VEX forms zero everything above
+    /// the datum instead: `VMOVD xmm1, r32` gives `DEST[255:32] := 0`, and
+    /// `VMOVQ xmm1, r64` and `VMOVQ xmm1, xmm2/m64` give `DEST[255:64] := 0`.
+    /// So routing these into [`execute_movd`](Self::execute_movd) would be
+    /// right about the datum and wrong about 128 bits, silently — which is why
+    /// the upper-lane rule is the one thing this handler does *not* share with
+    /// the legacy pair: [`try_write_xmm`](crate::CpuState::try_write_xmm) here
+    /// against `try_write_xmm_legacy` there. Only a draw whose destination
+    /// already holds a non-zero upper lane can tell those two apart, which is
+    /// why every case in `avx.rs`'s `vex_gpr_moves` is `.wide()`.
+    ///
+    /// The store directions write the low 32 or 64 bits and no vector state at
+    /// all: to a GPR through
+    /// [`try_write_reg`](crate::CpuState::try_write_reg), which applies
+    /// x86-64's own zero-extension rule for a 32-bit destination, or to memory
+    /// as exactly 4 or 8 bytes.
+    ///
+    /// Unmasked EVEX.128 forms reach this too, deliberately: their only
+    /// architectural difference is zeroing 511:128 rather than 255:128, and
+    /// remu64 has no ZMM register file for those bits to live in. The masked,
+    /// broadcast and ZMM forms never arrive — `engine/evex.rs` refuses them
+    /// before dispatch.
+    fn execute_vex_move_gpr(&mut self, inst: &Instruction, name: &str, width: u32) -> Result<()> {
+        // `width` is this handler's own contract, so the datum is narrowed here
+        // rather than left to the accessors. They happen to narrow it too — a
+        // read of `Register::EAX` returns 32 bits, a 4-byte memory read returns
+        // 4 bytes — but that makes VMOVD's width depend on `convert_register`
+        // having mapped operand 1 to the 32-bit register name, which is a fact
+        // about the decoder rather than about this instruction.
+        let mask: u64 = if width == 64 {
+            u64::MAX
+        } else {
+            u32::MAX as u64
+        };
+        let bytes = (width / 8) as usize;
+
+        match (inst.op_kind(0), inst.op_kind(1)) {
+            (OpKind::Register, OpKind::Register) => {
+                let dst_reg = self.convert_register(inst.op_register(0))?;
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                if dst_reg.is_xmm() {
+                    // xmm <- r32/r64, or xmm <- xmm for VMOVQ's F3.0F.7E and
+                    // 66.0F.D6 register forms. Both zero everything above the
+                    // datum, so both go through the VEX write path.
+                    let source = if src_reg.is_xmm() {
+                        self.engine.cpu.try_read_xmm(src_reg)? as u64
+                    } else {
+                        self.engine.cpu.try_read_reg(src_reg)?
+                    };
+                    self.engine
+                        .cpu
+                        .try_write_xmm(dst_reg, (source & mask) as u128)
+                } else if src_reg.is_xmm() {
+                    let source = self.engine.cpu.try_read_xmm(src_reg)? as u64;
+                    self.engine.cpu.try_write_reg(dst_reg, source & mask)
+                } else {
+                    Err(EmulatorError::UnsupportedInstruction(format!(
+                        "{name} requires at least one XMM register"
+                    )))
+                }
+            }
+            (OpKind::Register, OpKind::Memory) => {
+                let dst_reg = self.convert_register(inst.op_register(0))?;
+                if !dst_reg.is_xmm() {
+                    return Err(EmulatorError::UnsupportedInstruction(format!(
+                        "{name} requires an XMM destination for a memory source"
+                    )));
+                }
+                let addr = self.calculate_memory_address(inst, 1)?;
+                let source = self.read_memory_sized(addr, bytes)?;
+                self.engine
+                    .cpu
+                    .try_write_xmm(dst_reg, (source & mask) as u128)
+            }
+            (OpKind::Memory, OpKind::Register) => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                if !src_reg.is_xmm() {
+                    return Err(EmulatorError::UnsupportedInstruction(format!(
+                        "{name} requires an XMM source for a memory destination"
+                    )));
+                }
+                let source = self.engine.cpu.try_read_xmm(src_reg)? as u64;
+                let addr = self.calculate_memory_address(inst, 0)?;
+                self.write_memory_sized(addr, source & mask, bytes)
+            }
+            (a, b) => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Unsupported {name} operand types: {a:?}, {b:?}"
+            ))),
+        }
+    }
+
+    /// `VMOVD xmm1, r/m32` and `VMOVD r/m32, xmm1`. See
+    /// [`execute_vex_move_gpr`](Self::execute_vex_move_gpr) for the upper-lane
+    /// rule that makes this a different instruction from `MOVD`.
+    pub(crate) fn execute_vmovd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_move_gpr(inst, "VMOVD", 32)
+    }
+
+    /// `VMOVQ` in all four of its encodings — `xmm1, r/m64`, `r/m64, xmm1`,
+    /// `xmm1, xmm2/m64` and `xmm2/m64, xmm1`. iced hands them all to this one
+    /// mnemonic, and the architecture gives them all one rule: move the low 64
+    /// bits, and zero everything above them in a register destination.
+    pub(crate) fn execute_vmovq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_move_gpr(inst, "VMOVQ", 64)
+    }
+
     pub(crate) fn execute_xchg(&mut self, inst: &Instruction) -> Result<()> {
         // XCHG: Exchange values between two operands
         let operand1_value = self.read_operand(inst, 0)?;
