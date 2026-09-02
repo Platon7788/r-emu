@@ -39,6 +39,7 @@ use remu64::{
 const PAGE_NOACCESS: u32 = 0x01;
 const PAGE_READONLY: u32 = 0x02;
 const PAGE_READWRITE: u32 = 0x04;
+const PAGE_EXECUTE: u32 = 0x10;
 const PAGE_EXECUTE_READ: u32 = 0x20;
 
 // ---------------------------------------------------------------------------
@@ -1064,6 +1065,41 @@ fn callable_spec(callee: &[u8]) -> DumpSpec {
         protection: PAGE_READWRITE,
     });
     spec
+}
+
+/// A `PAGE_EXECUTE` region is a region a dumped function can be called out of.
+///
+/// x86-64 has no execute-only paging without EPT/MBEC, so a Windows
+/// `PAGE_EXECUTE` page *is* readable on the hardware the dump came from.
+/// Translating it to `EXEC` alone made such a region unfetchable here:
+/// `check_executable` passes, because EXEC is exactly what it asks for, and
+/// then the fetch that follows needs READ and is denied. `ExecutionHooks`
+/// implements no `on_prot_fault`, so there was no repair path in tree either —
+/// the region was simply uncallable, which described this emulator's
+/// translation rather than the dumped process's memory.
+#[test]
+fn a_function_in_a_page_execute_region_runs() {
+    let body = assemble_callee(|a| {
+        a.mov(rax, rcx)?;
+        a.add(rax, rdx)?;
+        a.ret()
+    });
+
+    let mut spec = callable_spec(&body);
+    spec.regions[0].protection = PAGE_EXECUTE;
+
+    let file = DumpFile::new("page-execute", &build_minidump(&spec));
+    let loader = MinidumpLoader::load(file.path()).unwrap();
+    let mut executor = FunctionExecutor::new(&loader).unwrap();
+
+    executor
+        .execute_function(
+            CALLEE,
+            vec![ArgumentType::Integer(40), ArgumentType::Integer(2)],
+        )
+        .expect("a PAGE_EXECUTE region is readable on x86-64, so its bytes can be fetched");
+
+    assert_eq!(executor.get_return_value(), 42);
 }
 
 #[test]

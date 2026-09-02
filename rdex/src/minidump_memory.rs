@@ -22,7 +22,7 @@ use std::sync::Arc;
 /// | `PAGE_NOACCESS` | *(none)* |
 /// | `PAGE_READONLY` | `READ` |
 /// | `PAGE_READWRITE`, `PAGE_WRITECOPY` | `READ \| WRITE` |
-/// | `PAGE_EXECUTE` | `EXEC` |
+/// | `PAGE_EXECUTE` | `READ \| EXEC` |
 /// | `PAGE_EXECUTE_READ` | `READ \| EXEC` |
 /// | `PAGE_EXECUTE_READWRITE`, `PAGE_EXECUTE_WRITECOPY` | `READ \| WRITE \| EXEC` |
 ///
@@ -31,6 +31,10 @@ use std::sync::Arc;
 /// - `PAGE_NOCACHE` (0x200) and `PAGE_WRITECOMBINE` (0x400) are *cache*
 ///   modifiers, not access bits. They are masked off before the match; a
 ///   `PAGE_READONLY | PAGE_NOCACHE` region is still `READ`.
+/// - `PAGE_EXECUTE` grants `READ` as well. x86-64 paging has no execute-only
+///   bit without EPT/MBEC, so such a page really is readable on the hardware
+///   the dump came from; `EXEC` alone would make the region unfetchable here,
+///   which is a fact about this emulator rather than about the process.
 /// - `PAGE_GUARD` (0x100) is a one-shot trap, not a permission. A guard page
 ///   faults on the first touch, so the honest emulation of it is no access at
 ///   all — it clears everything, whatever the access bits say. remu64 has no
@@ -82,7 +86,17 @@ fn translate_protection(protection: u32) -> Option<Permission> {
     {
         Some(Permission::READ | Permission::WRITE)
     } else if access == MemoryProtection::PAGE_EXECUTE.bits() {
-        Some(Permission::EXEC)
+        // READ as well as EXEC, and not as a convenience. x86-64 paging has no
+        // execute-only bit without EPT/MBEC, so a Windows PAGE_EXECUTE page is
+        // readable on the hardware the dump was taken from — the name records
+        // the caller's intent, not a permission the CPU enforces.
+        //
+        // Translating it to EXEC alone made such a region unfetchable here:
+        // `check_executable` passes, because EXEC is exactly what it asks, and
+        // then the fetch needs READ and is denied. `ExecutionHooks` implements
+        // no `on_prot_fault`, so nothing in tree could repair it either. That
+        // described this translation's limitation, not the dumped memory.
+        Some(Permission::READ | Permission::EXEC)
     } else if access == MemoryProtection::PAGE_EXECUTE_READ.bits() {
         Some(Permission::READ | Permission::EXEC)
     } else if access == MemoryProtection::PAGE_EXECUTE_READWRITE.bits()
@@ -524,7 +538,7 @@ mod tests {
         assert_perm(PAGE_READONLY, Permission::READ);
         assert_perm(PAGE_READWRITE, Permission::READ | Permission::WRITE);
         assert_perm(PAGE_WRITECOPY, Permission::READ | Permission::WRITE);
-        assert_perm(PAGE_EXECUTE, Permission::EXEC);
+        assert_perm(PAGE_EXECUTE, Permission::READ | Permission::EXEC);
         assert_perm(PAGE_EXECUTE_READ, Permission::READ | Permission::EXEC);
         assert_perm(
             PAGE_EXECUTE_READWRITE,

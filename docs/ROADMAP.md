@@ -320,10 +320,15 @@ rather than rushed. They are small, and they are in the code the decode cache wi
 - `[ ]` **`check_executable` runs twice per instruction** (from `step` and again from the
   decode loop), so a hook that *counts* faults sees up to three offers for one instruction. The
   redundant first call is probably removable; at minimum the doubling must be documented.
-- `[ ]` **`PAGE_EXECUTE` translates to `EXEC` without `READ`**, which makes such a dump region
-  unfetchable — `check_executable` passes, then `fetch_with_hooks` faults, and `ExecutionHooks`
-  implements no `on_prot_fault`. On x86-64 without execute-only support a Windows
-  `PAGE_EXECUTE` page *is* readable, so `READ|EXEC` is the more faithful translation.
+- `[x]` **`PAGE_EXECUTE` translates to `READ | EXEC`.** As `EXEC` alone it made such a dump
+  region unfetchable — `check_executable` passes, because EXEC is exactly what it asks, then
+  `fetch_with_hooks` needs READ and is denied, and `ExecutionHooks` implements no
+  `on_prot_fault` so nothing in tree could repair it. x86-64 paging has no execute-only bit
+  without EPT/MBEC, so such a page really is readable on the hardware the dump came from; the
+  old translation described this emulator, not the process. *(gate met:
+  `a_function_in_a_page_execute_region_runs` calls a function out of a synthetic dump's
+  `PAGE_EXECUTE` region. Before the fix it failed with `Permission denied for 16-byte fetch at
+  address: 0x10100` — the symptom was reproduced before the gate was written around it.)*
 - `[ ]` **`CowMemory` has no tombstones**, so a genuine unmap of a base-backed page is
   impossible; Stage 2 made that case fail loudly instead. If a caller ever needs a real hole
   over the base, this is the feature.
