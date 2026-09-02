@@ -21,3 +21,6 @@ StringEncryptionFun_x64.dmp
 /.mcp.json
 /.xflow/
 /CLAUDE.md
+
+# SDD workspace for in-repo plan execution (scratch, not part of the project)
+/.superpowers/
