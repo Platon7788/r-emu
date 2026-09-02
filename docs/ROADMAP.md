@@ -332,14 +332,25 @@ rather than rushed. They are small, and they are in the code the decode cache wi
   `a_function_in_a_page_execute_region_runs` calls a function out of a synthetic dump's
   `PAGE_EXECUTE` region. Before the fix it failed with `Permission denied for 16-byte fetch at
   address: 0x10100` — the symptom was reproduced before the gate was written around it.)*
-- `[ ]` **`CowMemory` has no tombstones**, so a genuine unmap of a base-backed page is
-  impossible; Stage 2 made that case fail loudly instead. If a caller ever needs a real hole
-  over the base, this is the feature.
-- `[ ]` **The exit-criterion example still needs a dump nobody may vendor.**
-  `string_encryption_fun` now runs on the stage's own machinery but requires
-  `StringEncryptionFun_x64.dmp`, a real sample from a public exercise. Either ship a synthesized
-  fixture (the minidump builder in `rdex/tests/minidump_context_test.rs` already knows how) or
-  keep the honest refusal.
+- `[~]` **`CowMemory` tombstones — decided against, not skipped.** A genuine unmap of a
+  base-backed page is impossible, and Stage 2 made that case fail loudly and point at
+  `reset_to_base()`. It stays that way. Nothing in the workspace calls `unmap` on a
+  `CowMemory`, and no fault-routing path assumes it succeeds — the repair paths recommend
+  `protect`. A tombstone is a *new state in the memory model*, and every fault-routing path the
+  Stage 2 proptest covers would have to learn it: is a tombstoned page unmapped or denied, does
+  it restate a fault at the access or at the page, does `protect` over it resurrect the base.
+  That is a real feature's worth of consequence, added for no caller. **The trigger that would
+  revive it:** a caller that genuinely needs a hole over the base — at which point it is
+  designed with its fault semantics first, not bolted onto `unmap`.
+- `[~]` **The exit-criterion example's dump — the honest refusal stands.**
+  `string_encryption_fun` runs on the stage's own machinery but requires
+  `StringEncryptionFun_x64.dmp`, a real sample from a public exercise that may not be vendored,
+  and it says so rather than pretending. The *capability* is not what is missing: four tests now
+  call a function out of a synthetic dump through `FunctionExecutor`, including one out of a
+  `PAGE_EXECUTE` region. Synthesizing a dump that reproduced *that sample's* function would be a
+  fixture wearing a sample's name — it would prove what the four tests already prove, while
+  implying it had reproduced someone else's exercise. Anyone wanting a runnable fixture has the
+  supported path: the minidump builder in `rdex/tests/minidump_context_test.rs`.
 
 ### 3B — The performance work itself
 
