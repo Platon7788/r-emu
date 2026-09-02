@@ -998,6 +998,140 @@ fn conversions_from_integer() {
     h.finish();
 }
 
+/// The narrowing and int-to-float conversions under each of MXCSR's three
+/// *directed* rounding modes, and the exact conversions under the same three
+/// for the opposite reason.
+///
+/// These belong in the same company as the square roots, and for the same
+/// reason `Case::rounding` sets out: remu64 does not get the directed answer
+/// from the host's mode — `narrow_f64_to_f32` and `round_i64_to_f32`/`f64`
+/// take the round-to-nearest result Rust's `as` cast gives, establish which of
+/// the destination format's two neighbours the exact value lies between, and
+/// *choose*. That choice is the whole of the code, and round-to-nearest
+/// exercises none of it: at RC = 00 all three functions return on their first
+/// branch. Without the twelve rounding cases below, everything after that
+/// branch — the two-neighbour bracket, the overflow edge where the nearest
+/// answer is an infinity but a directed one must be the finite `f32::MAX`, and
+/// the sign asymmetry that separates round-toward-zero from round-toward-`-inf`
+/// — would be gated by nothing but its author's reading of the SDM.
+///
+/// **Round-toward-zero is not redundant with round-down here**, which is what
+/// makes this roster different from the square roots'. A square root is never
+/// negative, so the two modes coincide for it; these conversions take negative
+/// inputs freely, and toward-zero is round-*up* for every one of them. A
+/// bracket that implemented `Zero` as `Down` — the obvious shortcut, and the
+/// one that passes every non-negative test — is wrong on exactly half the
+/// draws, and only the negative half of the generator's output can say so.
+///
+/// The exact conversions run under the same modes to make the other half of
+/// the claim: `CVTPS2PD`, `CVTSS2SD` and `CVTDQ2PD` widen, and 32-bit
+/// `CVTSI2SD` converts 32 significant bits into 53, so none of them can round
+/// and all four modes must agree. A case that only ever ran at RC = 00 could
+/// not tell "cannot round" from "happens to agree with round-to-nearest", and
+/// consulting MXCSR where the architecture does not is a bug in the same family
+/// as ignoring it where the architecture does.
+#[test]
+fn conversions_under_directed_rounding() {
+    let mut cases = Vec::new();
+    for (name, rc) in [("down", 1u32), ("up", 2), ("zero", 3)] {
+        // Narrowing double to single: the only float-to-float direction that
+        // can round at all.
+        cases.push(
+            Case::float(
+                format!("cvtpd2ps rc={name}"),
+                64,
+                asm(|a| a.cvtpd2ps(xmm0, xmm1)),
+            )
+            .rounding(rc),
+        );
+        cases.push(
+            Case::float(
+                format!("cvtsd2ss rc={name}"),
+                64,
+                asm(|a| a.cvtsd2ss(xmm0, xmm1)),
+            )
+            .rounding(rc),
+        );
+        // Integer to float, where the source has more significant bits than the
+        // destination's significand: every i32 above 2^24 for the single forms,
+        // every i64 above 2^53 for the double one.
+        cases.push(
+            Case::float(
+                format!("cvtdq2ps rc={name}"),
+                32,
+                asm(|a| a.cvtdq2ps(xmm0, xmm1)),
+            )
+            .integer_sources()
+            .rounding(rc),
+        );
+        cases.push(
+            Case::float(
+                format!("cvtsi2ss r64 rc={name}"),
+                32,
+                asm(|a| a.cvtsi2ss(xmm0, rax)),
+            )
+            .integer_sources()
+            .rounding(rc),
+        );
+        cases.push(
+            Case::float(
+                format!("cvtsi2ss r32 rc={name}"),
+                32,
+                asm(|a| a.cvtsi2ss(xmm0, eax)),
+            )
+            .integer_sources()
+            .rounding(rc),
+        );
+        cases.push(
+            Case::float(
+                format!("cvtsi2sd r64 rc={name}"),
+                64,
+                asm(|a| a.cvtsi2sd(xmm0, rax)),
+            )
+            .integer_sources()
+            .rounding(rc),
+        );
+        // The exact ones: the mode must change nothing.
+        cases.push(
+            Case::float(
+                format!("cvtsi2sd r32 rc={name}"),
+                64,
+                asm(|a| a.cvtsi2sd(xmm0, eax)),
+            )
+            .integer_sources()
+            .rounding(rc),
+        );
+        cases.push(
+            Case::float(
+                format!("cvtps2pd rc={name}"),
+                32,
+                asm(|a| a.cvtps2pd(xmm0, xmm1)),
+            )
+            .rounding(rc),
+        );
+        cases.push(
+            Case::float(
+                format!("cvtss2sd rc={name}"),
+                32,
+                asm(|a| a.cvtss2sd(xmm0, xmm1)),
+            )
+            .rounding(rc),
+        );
+        cases.push(
+            Case::float(
+                format!("cvtdq2pd rc={name}"),
+                32,
+                asm(|a| a.cvtdq2pd(xmm0, xmm1)),
+            )
+            .integer_sources()
+            .rounding(rc),
+        );
+    }
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
 /// ROUND* — round each float lane to an *integral float* under the mode the
 /// imm8 names. The result is exactly representable, so the interesting rules are
 /// the ones a naive round drops: which way a halfway value goes (round-nearest

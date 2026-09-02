@@ -65,11 +65,14 @@ is gated by the differential oracle; that is what makes "implemented" mean anyth
   remain**, each named in `differential/x87.rs`: `FLDENV`, `FNSAVE`/`FRSTOR`, `FTST`/`FXAM`/
   `FXTRACT`, the `FI*` integer-arithmetic family, `FISTTP`, `FBLD`/`FBSTP`, and the 287
   no-ops. None blocks Stage 6.5, which needed the return path and now has it.
-- [ ] **P1.4 Stage 1A.3 — rounding for the narrowing and int-to-float conversions.**
-  `CVTSD2SS`, `CVTPD2PS`, `CVTDQ2PS`, 64-bit `CVTSI2SS/SD`. Needs a rounding-mode-aware
-  narrowing, since Rust's `as f32` is round-to-nearest only; wave 3C.1's directed-rounding
-  square roots are the precedent and the cautionary tale (its bug was in exactly this kind of
-  arithmetic).
+- [x] **P1.4 rounding for the narrowing and int-to-float conversions — done, and the entry was
+  already stale.** `RoundingMode::narrow_f64_to_f32` and `round_i64_to_f32`/`_f64` were already
+  in the tree and already wired: `CVTPD2PS` and friends read MXCSR before this task started —
+  P1.1's rewrite onto one shared conversion routine carried them along. What was missing was the
+  **gate**, which is the part that makes it true rather than plausible. Two oracle cases now run
+  the conversions under all four MXCSR modes, and both catch a hardcoded
+  `RoundingMode::Nearest`. Green at `REMU64_DIFF_ITERS=100000` — the count matters here, because
+  wave 3C.1's one-ulp square-root bug surfaced only at iteration 3869.
 - [ ] **P1.5 Re-probe and close.** Re-run the systematic probe over the full SSE/SSE2/SSE3/
   SSSE3/SSE4/AVX/AVX2 surface and record the count. **The list is never the authority** — every
   wave so far found instructions missing that no list named.

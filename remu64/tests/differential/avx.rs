@@ -1806,6 +1806,140 @@ fn vex_conversions_scalar() {
     ]);
 }
 
+/// The VEX narrowing and int-to-float conversions under the three *directed*
+/// rounding modes.
+///
+/// `floats.rs`'s `conversions_under_directed_rounding` states the argument;
+/// this is the same roster over the encodings that reach it through
+/// `write_scalar_lane` and `write_packed_result` rather than through the legacy
+/// writers. Two things are asked here that the legacy cases cannot ask.
+///
+/// **The 256-bit forms round every lane.** `VCVTPD2PS xmm, ymm` narrows four
+/// doubles and `VCVTDQ2PS ymm, ymm` converts eight doublewords, all under the
+/// one MXCSR. An implementation that read the mode once and applied it to the
+/// low half — or that let a per-lane closure capture a stale mode — is right in
+/// lane 0 and wrong above it, and only a case whose upper half is *seeded* and
+/// compared can see that.
+///
+/// **A VEX scalar conversion merges from source 1.** Every scalar case is
+/// `op xmm0, xmm1, ...`, so the rounded lane 0 and the merged bits 127:32 come
+/// from different registers: rounding into the wrong lane, or letting the
+/// directed result overwrite the merge, shows up as a whole-register
+/// divergence rather than as a value one ulp out.
+///
+/// The exact VEX conversions run under the same modes for the mirror claim —
+/// widening cannot round, so all four modes must agree.
+#[test]
+fn vex_conversions_under_directed_float_rounding() {
+    let mut cases = Vec::new();
+    for (name, rc) in [("down", 1u32), ("up", 2), ("zero", 3)] {
+        // Narrowing double to single, at both vector lengths.
+        cases.push(
+            vex128_float(
+                format!("vcvtpd2ps xmm rc={name}"),
+                64,
+                asm(|a| a.vcvtpd2ps(xmm0, xmm1)),
+            )
+            .rounding(rc),
+        );
+        cases.push(
+            wide_float(
+                format!("vcvtpd2ps xmm, ymm rc={name}"),
+                64,
+                asm(|a| a.vcvtpd2ps(xmm0, ymm1)),
+            )
+            .rounding(rc),
+        );
+        cases.push(
+            vex_scalar(
+                format!("vcvtsd2ss rc={name}"),
+                64,
+                asm(|a| a.vcvtsd2ss(xmm0, xmm1, xmm0)),
+            )
+            .rounding(rc),
+        );
+        // Integer to single, at both vector lengths, plus the scalars.
+        cases.push(
+            vex128_int_src(
+                format!("vcvtdq2ps xmm rc={name}"),
+                32,
+                asm(|a| a.vcvtdq2ps(xmm0, xmm1)),
+            )
+            .rounding(rc),
+        );
+        cases.push(
+            wide_int(
+                format!("vcvtdq2ps ymm rc={name}"),
+                32,
+                asm(|a| a.vcvtdq2ps(ymm0, ymm1)),
+            )
+            .rounding(rc),
+        );
+        cases.push(
+            vex_scalar(
+                format!("vcvtsi2ss r32 rc={name}"),
+                32,
+                asm(|a| a.vcvtsi2ss(xmm0, xmm1, eax)),
+            )
+            .integer_sources()
+            .rounding(rc),
+        );
+        cases.push(
+            vex_scalar(
+                format!("vcvtsi2ss r64 rc={name}"),
+                32,
+                asm(|a| a.vcvtsi2ss(xmm0, xmm1, rax)),
+            )
+            .integer_sources()
+            .rounding(rc),
+        );
+        cases.push(
+            vex_scalar(
+                format!("vcvtsi2sd r64 rc={name}"),
+                64,
+                asm(|a| a.vcvtsi2sd(xmm0, xmm1, rax)),
+            )
+            .integer_sources()
+            .rounding(rc),
+        );
+        // The exact ones: the mode must change nothing.
+        cases.push(
+            vex_scalar(
+                format!("vcvtsi2sd r32 rc={name}"),
+                64,
+                asm(|a| a.vcvtsi2sd(xmm0, xmm1, eax)),
+            )
+            .integer_sources()
+            .rounding(rc),
+        );
+        cases.push(
+            wide_float(
+                format!("vcvtps2pd ymm rc={name}"),
+                32,
+                asm(|a| a.vcvtps2pd(ymm0, xmm1)),
+            )
+            .rounding(rc),
+        );
+        cases.push(
+            vex_scalar(
+                format!("vcvtss2sd rc={name}"),
+                32,
+                asm(|a| a.vcvtss2sd(xmm0, xmm1, xmm0)),
+            )
+            .rounding(rc),
+        );
+        cases.push(
+            wide_int(
+                format!("vcvtdq2pd ymm rc={name}"),
+                32,
+                asm(|a| a.vcvtdq2pd(ymm0, xmm1)),
+            )
+            .rounding(rc),
+        );
+    }
+    run(cases);
+}
+
 /// The conversions whose destination is a general-purpose register, and the
 /// two sign-mask instructions, which are the same shape.
 ///
