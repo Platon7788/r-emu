@@ -239,18 +239,24 @@ fn table() -> Vec<Row> {
             feature: "MCA",
             promise: Capability(MSR_ONLY),
         },
-        // Gap: CMOV combined with FPU=1 also promises FCMOVcc, which has no
-        // dispatch arm. CMOVcc itself — the bit's dominant and, on x86-64,
-        // baseline meaning — does dispatch, so the bit stays set.
+        // This bit promises two families, not one: CMOVcc, and — because FPU
+        // is also set — the whole of FCMOVcc. The FCMOV half is probed
+        // explicitly, and it is the reason this row is worth more than its
+        // integer half suggests. FCMOVcc had no dispatch arm for a long time
+        // and this test could not see it, because CMOVcc itself dispatches and
+        // the row asked only about CMOVcc: a row that probes the dominant
+        // reading of a bit and stops cannot report the other reading's absence.
         Row {
             leaf: 1,
             subleaf: 0,
             reg: Reg::Edx,
             bit: 15,
-            feature: "CMOV",
+            feature: "CMOV (with FPU: FCMOVcc too)",
             promise: Instructions(&[
                 ("cmove eax, ecx", |a| a.cmove(eax, ecx)),
                 ("cmovb eax, ecx", |a| a.cmovb(eax, ecx)),
+                ("fcmove st(0), st(1)", |a| a.fcmove(st0, st1)),
+                ("fcmovnu st(0), st(1)", |a| a.fcmovnu(st0, st1)),
             ]),
         },
         Row {
@@ -701,16 +707,21 @@ fn table() -> Vec<Row> {
                 ("popcnt eax, ecx", |a| a.popcnt(eax, ecx)),
             ]),
         },
-        // Gap on AMD's reading of this bit (3DNowPrefetch = PREFETCH *and*
-        // PREFETCHW): plain PREFETCH has no dispatch arm. Intel's definition,
-        // which this follows, is PREFETCHW alone, and PREFETCH is a hint.
+        // The two vendors read this bit differently — Intel as PREFETCHW
+        // alone, AMD as 3DNowPrefetch, meaning PREFETCH *and* PREFETCHW — and
+        // this engine's vendor string is neither, so both readings are probed
+        // and both are backed. See `execute_prefetch` for why the ambiguity is
+        // resolved towards dispatching.
         Row {
             leaf: 0x8000_0001,
             subleaf: 0,
             reg: Reg::Ecx,
             bit: 8,
-            feature: "PREFETCHW",
-            promise: Instructions(&[("prefetchw [rax]", |a| a.prefetchw(byte_ptr(rax)))]),
+            feature: "PREFETCHW (AMD: PREFETCH too)",
+            promise: Instructions(&[
+                ("prefetchw [rax]", |a| a.prefetchw(byte_ptr(rax))),
+                ("prefetch [rax]", |a| a.prefetch(byte_ptr(rax))),
+            ]),
         },
         // ---------------------------------------------------------------
         // Leaf 0x80000001, EDX

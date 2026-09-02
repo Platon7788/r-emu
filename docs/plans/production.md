@@ -55,12 +55,16 @@ is gated by the differential oracle; that is what makes "implemented" mean anyth
   `VEXTRACTPS`/`VINSERTPS`, `VBROADCASTF128`, `VZEROALL`, and the SSE3 float VEX forms.
   **Highest priority in the whole plan:** a modern compiler emits VEX encodings of everything,
   so these are hit before the legacy forms are.
-- [ ] **P1.2 Stage 3C.7 — the stragglers.** `FCMOVcc`, `FXRSTOR64`, `PREFETCH`. See
+- [x] **P1.2 the stragglers — done.** `FCMOVcc`, `FXRSTOR64`, `PREFETCH`. See
   `docs/ROADMAP.md`.
-- [ ] **P1.3 Stage 1B — x87.** `FNINIT` `FSQRT` `FABS` `FCHS` `FXCH` `FRNDINT` `FPREM`/`FPREM1`,
-  the constants, and the transcendentals. **This is a 32-bit blocker, not only a completeness
-  one:** the 32-bit Windows ABI returns `float` and `double` **on the x87 stack**, so Stage 6.5
-  cannot be finished without it.
+- [~] **P1.3 x87 — the roadmap's whole 1B list was already implemented**, which a probe by
+  execution established and no reading would have. What was actually missing was different and
+  worse: `WAIT`/`FWAIT` had no dispatch arm, so every `FN`-form instruction halted on its own
+  first byte; and `FXRSTOR` silently dropped the entire x87 state. Both closed, along with the
+  eight transcendentals' gating and eight real disagreements with silicon. **33 x87 encodings
+  remain**, each named in `differential/x87.rs`: `FLDENV`, `FNSAVE`/`FRSTOR`, `FTST`/`FXAM`/
+  `FXTRACT`, the `FI*` integer-arithmetic family, `FISTTP`, `FBLD`/`FBSTP`, and the 287
+  no-ops. None blocks Stage 6.5, which needed the return path and now has it.
 - [ ] **P1.4 Stage 1A.3 — rounding for the narrowing and int-to-float conversions.**
   `CVTSD2SS`, `CVTPD2PS`, `CVTDQ2PS`, 64-bit `CVTSI2SS/SD`. Needs a rounding-mode-aware
   narrowing, since Rust's `as f32` is round-to-nearest only; wave 3C.1's directed-rounding

@@ -979,45 +979,46 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    pub(crate) fn execute_prefetchw(&mut self, inst: &Instruction) -> Result<()> {
-        // PREFETCHW: Prefetch Data for Write
-        // This instruction provides a hint to the processor that the cache line
-        // containing the specified memory location should be moved to the cache
-        // in anticipation of a write operation.
-        //
-        // In emulation, this is essentially a no-op since we don't have
-        // actual cache management, but we still need to validate the memory address.
-
-        // Calculate the memory address to prefetch
-        let _addr = self.calculate_memory_address(inst, 0)?;
-
-        // In a real processor, this would initiate a cache line prefetch
-        // for write access. In emulation, we don't need to do anything
-        // special since we don't model cache hierarchies.
-
-        // The instruction doesn't affect any registers or flags
-        Ok(())
-    }
-
-    pub(crate) fn execute_prefetcht0(&mut self, inst: &Instruction) -> Result<()> {
-        // PREFETCHT0: Prefetch Data into All Cache Levels (Temporal Data)
-        // This instruction provides a hint to the processor that the cache line
-        // containing the specified memory location should be moved to all levels
-        // of the cache hierarchy (L1, L2, L3) in anticipation of future reads.
-        // The T0 hint indicates temporal data that will be used soon and should
-        // be kept in cache.
-        //
-        // In emulation, this is essentially a no-op since we don't have
-        // actual cache management, but we still need to validate the memory address.
-
-        // Calculate the memory address to prefetch
-        let _addr = self.calculate_memory_address(inst, 0)?;
-
-        // In a real processor, this would initiate a cache line prefetch
-        // into all cache levels with temporal locality hint. In emulation,
-        // we don't need to do anything special since we don't model cache hierarchies.
-
-        // The instruction doesn't affect any registers or flags
+    /// The whole `PREFETCH` family: `PREFETCH`, `PREFETCHW`, `PREFETCHWT1`,
+    /// `PREFETCHT0`, `PREFETCHT1`, `PREFETCHT2` and `PREFETCHNTA`.
+    ///
+    /// Every one of them is a *hint*. The SDM is explicit that they do not
+    /// change the architectural state, do not affect flags, and — the part that
+    /// decides this implementation — "the operation is a no-op" whenever the
+    /// hint cannot be honoured, with an address that is invalid, unmapped or
+    /// unreadable simply ignored rather than faulting. An emulator with no
+    /// cache hierarchy is the limiting case of "cannot be honoured", so
+    /// modelling these as no-ops is the architecture's own answer and not an
+    /// approximation of it. That is why `calculate_memory_address` is called
+    /// and its result *discarded*, error included: the effective address is
+    /// computed because computing it is the only part with a defined effect,
+    /// and a bad one must not stop a run that the hardware would not stop.
+    ///
+    /// # Why `PREFETCH` is dispatched despite an ambiguous CPUID bit
+    ///
+    /// `PREFETCH` and `PREFETCHW` share the `0F 0D` opcode, and the feature bit
+    /// behind them — `CPUID.80000001H:ECX` bit 8 — is read differently by the
+    /// two vendors: Intel documents it as `PREFETCHW` alone, AMD as
+    /// `PREFETCH` *and* `PREFETCHW` (it is AMD's 3DNow! prefetch, which
+    /// outlived the rest of 3DNow!). This engine's vendor string is neither, so
+    /// there is no reading of the bit that settles what `PREFETCH` should do
+    /// here.
+    ///
+    /// The ambiguity is resolved in favour of dispatching, because the two
+    /// failure modes are not symmetric. Executing a hint that a stricter
+    /// reading says is unavailable costs nothing: the instruction has no
+    /// architectural effect, so a program that would have taken #UD instead
+    /// observes a state identical to one where the prefetch was simply not
+    /// useful. Refusing it halts the emulation of a program that runs fine on
+    /// real silicon. A hint that stops the run is a worse answer than the
+    /// CPUID ambiguity behind it.
+    ///
+    /// The temporal-locality hints (`T0`/`T1`/`T2`/`NTA`) carry no such
+    /// ambiguity — they are SSE, advertised by `CPUID.1:EDX.SSE`, which this
+    /// engine sets and backs. `PREFETCHWT1` is likewise gated by its own leaf-7
+    /// bit. All of them reduce to the same no-op regardless.
+    pub(crate) fn execute_prefetch(&mut self, inst: &Instruction) -> Result<()> {
+        let _ = self.calculate_memory_address(inst, 0);
         Ok(())
     }
 

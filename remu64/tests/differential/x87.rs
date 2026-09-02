@@ -43,6 +43,21 @@
 //! `FRNDINT`, `FSCALE`, `FXCH` — and the five constant loads (`FLDPI`,
 //! `FLDL2E`, `FLDL2T`, `FLDLG2`, `FLDLN2`).
 //!
+//! And all eight `FCMOVcc`, each paired with the `Jcc` on the same condition so
+//! the harness can refuse a case whose condition never varied — see
+//! `conditional_moves`. And `FPREM`/`FPREM1`, driven to completion through the
+//! SDM's own `fprem; fnstsw ax; sahf; jp` loop, which is what makes them
+//! comparable at all; `partial_remainders` sets that out, and it is also where
+//! C2 is argued for.
+//!
+//! And the transcendentals — `F2XM1`, `FYL2X`, `FYL2XP1`, `FPATAN`, `FSIN`,
+//! `FCOS`, `FSINCOS`, `FPTAN` — under the split `TRANSCENDENTAL_BOUND`
+//! documents: every NaN, infinity and zero bit for bit, the finite values of
+//! the four non-trigonometric ones under a declared relative bound, and the
+//! trigonometric ones' finite values not at all, because x87's 66-bit-pi
+//! argument reduction makes the host no reference for those. The roster's own
+//! header carries the whole argument.
+//!
 //! Not covered, and why:
 //!
 //! - **`FLD m80fp` and `FSTP m80fp`.** remu64 holds the FPU stack as `f64`
@@ -75,26 +90,50 @@
 //!   one the *operand size* selects rather than the mode, so the 28-byte image
 //!   is the one this process's code actually gets; `x87_test.rs` covers the
 //!   other hand-written.
-//! - **`FPREM`/`FPREM1`.** The quotient's C0/C1/C3 bits and the "did this
-//!   fully reduce" C2 bit are not comparable against the hardware here for the
-//!   same reason the arithmetic status flags are not: remu64's single `f64`
-//!   division always reduces in one step, so C2 never has a reason to be 1,
-//!   while the hardware's 80-bit stack sometimes needs several. The remainder
-//!   value itself is exact algebra and could be added later.
-//! - **`FNINIT`, `FNCLEX`, `FDECSTP`, `FINCSTP`, `FFREE`, `FXSAVE`.** These
+//! - **`FPREM`/`FPREM1`'s condition codes.** The remainder *value* is covered
+//!   now — it is exact — but the quotient's C0/C1/C3 bits and the "did this
+//!   fully reduce" C2 bit are not, for the same reason the arithmetic status
+//!   flags are not: remu64's `fmod` always reduces in one step, so C2 never has
+//!   a reason to be 1, while the hardware's 80-bit stack sometimes needs
+//!   several. `partial_remainders` explains what that does and does not claim.
+//!   One further note on those cases: the `FPREM1` tie — where the discarded
+//!   fraction is exactly half and the quotient's parity decides — is a rare
+//!   draw. It is reached, but not reliably inside the default iteration count;
+//!   a mutation of the parity test survives `cargo test` and dies at
+//!   `REMU64_DIFF_ITERS=60000`, which is worth knowing before trusting a green
+//!   default run about that one branch.
+//! - **The transcendentals' finite values, for `FSIN`/`FCOS`/`FSINCOS`/
+//!   `FPTAN`.** Their special-value rows *are* compared, exactly; their values
+//!   are not, because the host is not a reference for them. See
+//!   `TRANSCENDENTAL_BOUND` and the roster header.
+//! - **`FNINIT`, `FNCLEX`, `FDECSTP`, `FINCSTP`, `FFREE`, `FXSAVE`,
+//!   `FXRSTOR`.** These
 //!   touch control, status or tag state rather than producing a comparable
 //!   `ST` value — `FNINIT`/`FNCLEX` reset or clear status bits with nothing to
 //!   diff against a single hardware run, `FDECSTP`/`FINCSTP`/`FFREE` move or
 //!   retag the stack without changing any value in it, and `FXSAVE`'s
-//!   512-byte image is the same "no FPU state crosses the oracle boundary"
-//!   problem the module preamble already explains. `x87_state_test.rs` covers
-//!   all six hand-written, directly against `FpuState`.
+//!   512-byte image — and `FXRSTOR`'s reading of it — is the same "no FPU
+//!   state crosses the oracle boundary" problem the module preamble already
+//!   explains. `x87_state_test.rs` covers all seven hand-written, directly
+//!   against `FpuState`.
+//! - **The x87 instructions that do not dispatch yet.** An execution probe over
+//!   the whole `D8`-`DF` opcode space plus `FXSAVE`/`FXRSTOR`/`PREFETCH` finds
+//!   `FLDENV`, `FNSAVE`/`FRSTOR`, `FTST`, `FXAM`, `FXTRACT`, the
+//!   integer-operand arithmetic (`FIADD`, `FIMUL`, `FISUB`, `FISUBR`, `FIDIV`,
+//!   `FICOM`, `FICOMP` — only `FIDIVR` exists), `FISTTP`, `FBLD`/`FBSTP`,
+//!   `FFREEP`, `FSTPNCE` and the obsolete 287 no-ops `FNENI`/`FNDISI`/
+//!   `FNSETPM`. Nothing here can cover an instruction that does not run; they
+//!   are listed so the next probe's count has something to be measured
+//!   against.
 
 #![cfg(test)]
 
 use iced_x86::code_asm::*;
 
-use crate::{Case, Harness, X87_DST, X87_ENV, X87_SRC_A, X87_SRC_B, asm};
+use crate::{
+    BRANCH_NOT_TAKEN, BRANCH_TAKEN, CF, Case, Harness, OF, PF, SF, X87_DST, X87_ENV, X87_SRC_A,
+    X87_SRC_B, ZF, asm,
+};
 
 /// A second destination slot, for the sequences that store twice.
 const X87_DST2: i32 = X87_DST + 0x10;
@@ -599,6 +638,407 @@ fn fscale_and_fxch() {
     h.finish();
 }
 
+// ---------------------------------------------------------------------------
+// The transcendentals — F2XM1, FYL2X, FSIN, FCOS, FSINCOS, FPTAN, FPATAN.
+//
+// # What is compared, and on whose authority
+//
+// Not bit for bit, and not everything. The hardware computes these in the
+// 80-bit extended format and rounds once; this engine's stack is an `f64` and
+// there is no 80-bit intermediate here to round from, so the last bits of a
+// finite result are two different numbers by construction. The split is the one
+// [`Approx`] makes for `RCP*`/`RSQRT*` — pin what the architecture pins, and
+// say plainly where it declines to — applied to the scratch page instead of to
+// a vector register:
+//
+// * every result that is a **NaN, an infinity or a zero** is compared **bit for
+//   bit, sign and payload included**. These are the rows of each instruction's
+//   special-value table, they are exactly specified, and they are precisely
+//   where a handler built on a host math library goes wrong. Every one of the
+//   divergences this roster found on its first run was one of these;
+// * a **finite non-zero** result is compared under [`TRANSCENDENTAL_BOUND`] for
+//   the four functions where the hardware is a usable reference, and **not
+//   compared at all** for the four where it is not. Which is which, and why, is
+//   the next section.
+//
+// # Why the host is not a reference for FSIN, FCOS, FSINCOS and FPTAN's values
+//
+// x87's trigonometric argument reduction uses a 66-bit approximation to pi. The
+// error it introduces into the reduced argument grows in proportion to the
+// operand: around 2^62 it is a sizeable fraction of a radian, and the answer is
+// wrong in its first digit — not because the silicon is faulty but because that
+// is what the instruction was specified to do, and Intel documents the accuracy
+// loss. Rust's `sin` reduces at full precision and does not lose it. The
+// generator draws operands across the whole IEEE range, so a value comparison
+// against the host here would be measuring the *host's* documented inaccuracy
+// and calling remu64 wrong for not reproducing it. Measured on the first run:
+// `FSIN(-2^31)` differs by 6.8e-13 relative, and it gets worse from there
+// without bound.
+//
+// So these four are gated on their specified rows only, and `unpinned_slot`
+// says so at each case. Their values keep the hand tests in
+// `x87_transcendental_test.rs`, which check against the mathematically-correct
+// answer — a real reference, unlike the host — on chosen arguments.
+//
+// `FYL2X`, `FYL2XP1`, `FPATAN` and `F2XM1` have no argument reduction and no
+// such problem, so their values *are* compared, under the bound.
+//
+// # Staying inside the defined domain
+//
+// Two of these have one, and outside it the SDM says the result is *undefined*
+// — so a case that fed an arbitrary draw to them would be comparing two
+// implementations' arbitrary choices. Measured, they differ: `F2XM1(2^63)`
+// leaves the operand untouched on this hardware, where the plain `exp2`
+// overflows to infinity. Neither is wrong.
+//
+// Both cases therefore reduce their operand into the domain first, with an
+// `FPREM` against a constant the two engines hold *identically* — which is why
+// the divisor is built from `FLD1` and exact doublings rather than loaded with
+// `FLDPI`: `1.0`, `4.0` and their quotient are the same number in `f64` and in
+// the 80-bit format, where pi is not. `FPREM` itself is exact and separately
+// gated (see `partial_remainders`), so the reduced argument is bit-identical in
+// both engines and the transcendental is the only thing under test.
+//
+// * `F2XM1` is defined on [-1, +1]: reduced by `FPREM` against 1.0.
+// * `FYL2XP1` is defined on [-(1 - sqrt(2)/2), sqrt(2) - 1], about ±0.29 to
+//   ±0.41: reduced against 0.25, comfortably inside.
+//
+// `FYL2X` needs no reduction — its domain is the whole of [0, +inf) and a
+// negative operand is a *defined* invalid operation, not an undefined result.
+// `FPATAN` has no domain restriction at all.
+//
+// # The stack shape, and why every slot is stored
+//
+// Four of these move the stack, and moving it wrongly is the characteristic
+// bug: the SDM's wording for `FYL2X` ("ST(1) := ST(1) * log2(ST(0)); pop") is
+// easy to implement as a write to ST(0) followed by a pop, which loses the
+// answer entirely. So each case stores every slot the instruction should have
+// left behind, and `FSINCOS`/`FPTAN` push a sentinel `FLDZ` underneath first.
+//
+// That sentinel is load-bearing rather than tidy. On an out-of-range draw those
+// two leave the stack *untouched*, so the sequence's second `FSTP` would pop a
+// register that was never written — a stack underflow, whose masked result
+// remu64 does not model and whose value therefore diverges for a reason that
+// has nothing to do with the instruction under test. With the sentinel both
+// paths pop two real registers. (Stack underflow stays on this file's
+// "not covered" list, where it already was.)
+// ---------------------------------------------------------------------------
+
+type Trans = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+
+/// Reduce ST(0) by ST(1), driving `FPREM` to completion the way the SDM
+/// prescribes — see `partial_remainders` for why a single `FPREM` is not
+/// comparable across the two engines and this loop is.
+fn reduce(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    let mut again = a.create_label();
+    a.set_label(&mut again)?;
+    a.fprem()?;
+    a.fnstsw(ax)?;
+    a.sahf()?;
+    a.jp(again)
+}
+
+/// Push the exact constant 0.25, built out of `FLD1` and doublings so that both
+/// engines hold bit-identical values throughout. See the section above on why
+/// `FLDPI` would not do.
+fn push_quarter(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    a.fld1()?; // 1
+    a.fld1()?; // 1, 1
+    a.faddp(st1, st0)?; // 2
+    a.fld(st0)?; // 2, 2
+    a.faddp(st1, st0)?; // 4
+    a.fld1()?; // 1, 4
+    a.fdivrp(st1, st0) // ST(1) := ST(0)/ST(1) = 1/4, then pop
+}
+
+/// `fld A; <op>; fstp` — one operand in, one value out.
+fn transcendental_1(name: &'static str, op: Trans) -> Case {
+    Case::x87(
+        name,
+        64,
+        seq(|a| {
+            a.fld(qword_ptr(rsp + X87_SRC_A))?;
+            op(a)?;
+            a.fstp(qword_ptr(rsp + X87_DST))
+        }),
+    )
+}
+
+/// `fld B; fld A; <op>; fstp` — ST(0) = A and ST(1) = B going in, one value out.
+fn transcendental_2(name: &'static str, op: Trans) -> Case {
+    Case::x87(
+        name,
+        64,
+        seq(|a| {
+            a.fld(qword_ptr(rsp + X87_SRC_B))?;
+            a.fld(qword_ptr(rsp + X87_SRC_A))?;
+            op(a)?;
+            a.fstp(qword_ptr(rsp + X87_DST))
+        }),
+    )
+    .approximate_slot(X87_DST)
+}
+
+/// A transcendental that pushes, over a sentinel zero: two slots come back on
+/// both the computed and the out-of-range path, and both are stored.
+fn transcendental_pair(name: &'static str, op: Trans, exact_top: bool) -> Case {
+    let case = Case::x87(
+        name,
+        64,
+        seq(|a| {
+            a.fldz()?;
+            a.fld(qword_ptr(rsp + X87_SRC_A))?;
+            op(a)?;
+            a.fstp(qword_ptr(rsp + X87_DST))?;
+            a.fstp(qword_ptr(rsp + X87_DST2))
+        }),
+    )
+    .unpinned_slot(X87_DST2);
+    // FPTAN pushes the exact constant 1.0 — or, out of range, leaves the
+    // operand — so its ST(0) is held to the byte. FSINCOS pushes a cosine.
+    if exact_top {
+        case
+    } else {
+        case.unpinned_slot(X87_DST)
+    }
+}
+
+#[test]
+fn transcendentals() {
+    let cases = vec![
+        // Reduced into [-1, +1] by FPREM against 1.0; the divisor is stored
+        // afterwards too, where it must still be exactly 1.0.
+        Case::x87(
+            "f2xm1 (argument reduced into [-1, 1])",
+            64,
+            seq(|a| {
+                a.fld1()?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                reduce(a)?;
+                a.f2xm1()?;
+                a.fstp(qword_ptr(rsp + X87_DST))?;
+                a.fstp(qword_ptr(rsp + X87_DST2))?;
+                a.xor(eax, eax)
+            }),
+        )
+        .approximate_slot(X87_DST)
+        .defined(CF | PF | ZF | SF | OF),
+        transcendental_2("fyl2x", |a| a.fyl2x()),
+        // Reduced into ±0.25 by FPREM, inside FYL2XP1's defined domain.
+        Case::x87(
+            "fyl2xp1 (argument reduced into ±0.25)",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_B))?; // the multiplier, ends as ST(1)
+                push_quarter(a)?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                reduce(a)?;
+                a.fstp(st1)?; // drop the divisor, keep the remainder
+                a.fyl2xp1()?;
+                a.fstp(qword_ptr(rsp + X87_DST))?;
+                a.xor(eax, eax)
+            }),
+        )
+        .approximate_slot(X87_DST)
+        .defined(CF | PF | ZF | SF | OF),
+        transcendental_2("fpatan", |a| a.fpatan()),
+        transcendental_1("fsin", |a| a.fsin()).unpinned_slot(X87_DST),
+        transcendental_1("fcos", |a| a.fcos()).unpinned_slot(X87_DST),
+        transcendental_pair("fsincos", |a| a.fsincos(), false),
+        transcendental_pair("fptan", |a| a.fptan(), true),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// FPREM / FPREM1 — the partial remainder, driven to completion.
+//
+// # Why a loop, and what that settles about C2
+//
+// A single `FPREM` is *not* comparable against hardware, and the reason is the
+// instruction's defining feature rather than any limitation of this harness.
+// The architectural `FPREM` reduces at most 63 bits of exponent difference per
+// execution; when more remains it leaves a **partial** remainder in ST(0) and
+// reports "not finished" in C2, and the caller is required to loop until C2 is
+// clear. remu64 reduces fully in one step — its stack is an `f64` and its
+// remainder is a single `fmod`, so there is no wider exponent range for the
+// gap to hide in — and therefore always reports C2 = 0.
+//
+// So on a draw whose operands differ by 64 or more binary exponents, one
+// `FPREM` leaves two different values in ST(0): the hardware's intermediate and
+// remu64's final answer. Both are correct; they are answers to different
+// questions.
+//
+// The loop below asks the *same* question of both. It is the idiom the SDM
+// itself prescribes — `fprem; fnstsw ax; sahf; jp` — because `SAHF` lands C2 on
+// PF, and it terminates at the fully-reduced remainder on either engine: after
+// however many iterations the hardware needs, and after exactly one on remu64.
+// Comparing there compares the thing both engines agree is the answer.
+//
+// That is also the whole of what remu64's C2 = 0 is claimed to be. It is not an
+// approximation of the hardware's C2 — it is the correct report for a reduction
+// that genuinely did complete, and it is correct precisely *because* the
+// reduction completed. What it does not reproduce is the hardware's
+// intermediate state, and a program that reads ST(0) without testing C2 would
+// see the difference. Such a program is wrong by the SDM's own instruction
+// description, so nothing here pretends to match it; `x87_state_test.rs` pins
+// C2 = 0 directly, and this says what that buys.
+//
+// The second `FSTP` is not decoration: `FPREM` must leave ST(1) alone, and a
+// handler that wrote the divisor instead of the dividend produces a plausible
+// ST(0) on many draws.
+//
+// `XOR EAX, EAX` closes each sequence so both engines finish on identical
+// flags whatever the loop did with them, and AF drops out of the comparison
+// because XOR leaves it undefined. Without it the comparison would be reading
+// `SAHF`'s image of a status word whose precision and underflow bits this
+// engine does not model.
+// ---------------------------------------------------------------------------
+
+fn prem_case(name: &'static str, op: fn(&mut CodeAssembler) -> Result<(), IcedError>) -> Case {
+    Case::x87(
+        name,
+        64,
+        seq(|a| {
+            let mut again = a.create_label();
+            a.fld(qword_ptr(rsp + X87_SRC_B))?;
+            a.fld(qword_ptr(rsp + X87_SRC_A))?;
+            a.set_label(&mut again)?;
+            op(a)?;
+            a.fnstsw(ax)?;
+            a.sahf()?;
+            a.jp(again)?;
+            a.fstp(qword_ptr(rsp + X87_DST))?;
+            a.fstp(qword_ptr(rsp + X87_DST2))?;
+            a.xor(eax, eax)
+        }),
+    )
+    .defined(CF | PF | ZF | SF | OF)
+}
+
+#[test]
+fn partial_remainders() {
+    let cases = vec![
+        prem_case("fprem (looped to completion)", |a| a.fprem()),
+        prem_case("fprem1 (looped to completion)", |a| a.fprem1()),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// FCMOVcc — the whole family, eight conditions.
+//
+// These read *EFLAGS*, not the FPU status word, which is the reason the family
+// exists: `FCOMI` leaves its answer in CF/ZF/PF and an `FCMOVcc` acts on it
+// with no `FNSTSW AX; SAHF` round trip. The oracle transfers RFLAGS as an
+// input, so each draw hands both engines the same incoming condition and the
+// sequence needs no comparison of its own to set one up.
+//
+// # Why each case ends in the matching Jcc
+//
+// Two reasons, and neither is decoration.
+//
+// The first is coverage. A conditional move whose condition happened to be
+// false on every draw agrees with the hardware no matter what remu64 does with
+// it — the same failure `branches.rs` exists to rule out. Appending the
+// branch-witness tail makes these `Case::branch` cases, so `Harness::finish`
+// refuses any of them that did not go both ways. The condition is *proved*
+// exercised rather than assumed to be.
+//
+// The second is that it pins the two condition evaluations against each other.
+// `FCMOVB` and `JB` are separate pieces of code in this engine reading the same
+// flag, and the sequence stores the moved value *and* the branch witness, so a
+// case where they disagree fails even though each alone might not.
+//
+// Both `FSTP` stores are kept: a wrong-direction move — writing `ST(i)` from
+// `ST(0)` instead of the other way round — leaves the correct value in `ST(0)`
+// and the wrong one underneath it, and only the second store can see that.
+// ---------------------------------------------------------------------------
+
+type Fcmov = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+type Jcc = fn(&mut CodeAssembler, CodeLabel) -> Result<(), IcedError>;
+
+/// `fld B; fld A; fcmovcc st(0), st(1); fstp; fstp;` then the branch-witness
+/// tail from `branches.rs`, under the *same* condition.
+fn fcmov_case(name: &'static str, mov: Fcmov, jcc: Jcc) -> Case {
+    Case::x87(
+        name,
+        64,
+        seq(|a| {
+            let mut taken = a.create_label();
+            let mut end = a.create_label();
+
+            a.fld(qword_ptr(rsp + X87_SRC_B))?;
+            a.fld(qword_ptr(rsp + X87_SRC_A))?;
+            mov(a)?;
+            a.fstp(qword_ptr(rsp + X87_DST))?;
+            a.fstp(qword_ptr(rsp + X87_DST2))?;
+
+            jcc(a, taken)?;
+            a.mov(r15, BRANCH_NOT_TAKEN)?;
+            a.jmp(end)?;
+            a.set_label(&mut taken)?;
+            a.mov(r15, BRANCH_TAKEN)?;
+            a.set_label(&mut end)?;
+            a.zero_bytes()
+        }),
+    )
+    .branch()
+}
+
+#[test]
+fn conditional_moves() {
+    let cases = vec![
+        fcmov_case(
+            "fcmovb st(0), st(1)",
+            |a| a.fcmovb(st0, st1),
+            |a, l| a.jb(l),
+        ),
+        fcmov_case(
+            "fcmove st(0), st(1)",
+            |a| a.fcmove(st0, st1),
+            |a, l| a.je(l),
+        ),
+        fcmov_case(
+            "fcmovbe st(0), st(1)",
+            |a| a.fcmovbe(st0, st1),
+            |a, l| a.jbe(l),
+        ),
+        fcmov_case(
+            "fcmovu st(0), st(1)",
+            |a| a.fcmovu(st0, st1),
+            |a, l| a.jp(l),
+        ),
+        fcmov_case(
+            "fcmovnb st(0), st(1)",
+            |a| a.fcmovnb(st0, st1),
+            |a, l| a.jae(l),
+        ),
+        fcmov_case(
+            "fcmovne st(0), st(1)",
+            |a| a.fcmovne(st0, st1),
+            |a, l| a.jne(l),
+        ),
+        fcmov_case(
+            "fcmovnbe st(0), st(1)",
+            |a| a.fcmovnbe(st0, st1),
+            |a, l| a.ja(l),
+        ),
+        fcmov_case(
+            "fcmovnu st(0), st(1)",
+            |a| a.fcmovnu(st0, st1),
+            |a, l| a.jnp(l),
+        ),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
 /// The constants. Each is pushed and immediately stored, so this pins the
 /// bit pattern `std::f64::consts` produces against the hardware's, not
 /// anything about the stack.
@@ -954,8 +1394,45 @@ fn store_environment_reports_the_state_and_the_instruction_pointer() {
         // its flags rather than anything x87 computed, so there is nothing to
         // compare.
         .defined(0),
+        // Which instructions update FIP at all. The engine keeps a list
+        // (`updates_fpu_instruction_pointer` in `engine.rs`) and every entry on
+        // it is a claim about the hardware, so the two additions that came with
+        // `FCMOVcc` and `FNOP` are checked rather than asserted — as is `WAIT`'s
+        // *absence*, which is the same kind of claim in the other direction.
+        //
+        // The shape is the GetEIP idiom again, with a second x87 instruction
+        // between the `FLDZ` and the `FNSTENV`. R14 comes out zero when FIP
+        // still names the `FLDZ`, and non-zero when the middle instruction
+        // claimed it — so each case pins which of the two the hardware chose,
+        // whichever that is, and a wrong list entry moves the number.
+        fip_case("fnop updates FIP", |a| a.fnop()),
+        fip_case("fcmovnu updates FIP", |a| a.fcmovnu(st0, st0)),
+        fip_case("fwait leaves FIP alone", |a| a.wait()),
     ];
     let mut h = Harness::new();
     h.run_all(cases);
     h.finish();
+}
+
+/// `fldz; <op>; fnstenv`, reporting the FIP as an offset from the sequence's
+/// own start so the two engines' different load addresses cancel. See the
+/// GetEIP case above for the mechanism.
+fn fip_case(name: &'static str, op: fn(&mut CodeAssembler) -> Result<(), IcedError>) -> Case {
+    Case::x87(
+        name,
+        64,
+        seq(|a| {
+            let mut here = a.create_label();
+            a.set_label(&mut here)?;
+            a.fldz()?;
+            op(a)?;
+            a.fnstenv(ptr(rsp + X87_ENV))?;
+            a.mov(r14d, dword_ptr(rsp + X87_ENV + 12))?;
+            a.lea(r13, qword_ptr(here))?;
+            a.sub(r14d, r13d)?;
+            a.mov(r13, 0i64)?;
+            erase_incomparable_env_fields(a)
+        }),
+    )
+    .defined(0)
 }

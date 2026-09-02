@@ -319,6 +319,15 @@ fn updates_fpu_instruction_pointer(mnemonic: Mnemonic) -> bool {
             | Mnemonic::Fdecstp
             | Mnemonic::Fincstp
             | Mnemonic::Ffree
+            | Mnemonic::Fcmovb
+            | Mnemonic::Fcmove
+            | Mnemonic::Fcmovbe
+            | Mnemonic::Fcmovu
+            | Mnemonic::Fcmovnb
+            | Mnemonic::Fcmovne
+            | Mnemonic::Fcmovnbe
+            | Mnemonic::Fcmovnu
+            | Mnemonic::Fnop
     )
 }
 
@@ -1942,7 +1951,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Fidivr => self.execute_fidivr(inst),
             Mnemonic::Ldmxcsr | Mnemonic::Vldmxcsr => self.execute_ldmxcsr(inst),
             Mnemonic::Stmxcsr | Mnemonic::Vstmxcsr => self.execute_stmxcsr(inst),
-            Mnemonic::Fxrstor => self.execute_fxrstor(inst),
+            Mnemonic::Fxrstor | Mnemonic::Fxrstor64 => self.execute_fxrstor(inst),
             Mnemonic::Fxsave | Mnemonic::Fxsave64 => self.execute_fxsave(inst),
             Mnemonic::Fsqrt => self.execute_fsqrt(inst),
             Mnemonic::Fabs => self.execute_fabs(inst),
@@ -1964,6 +1973,19 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Fldlg2 => self.execute_fld_const(std::f64::consts::LOG10_2),
             Mnemonic::Fldln2 => self.execute_fld_const(std::f64::consts::LN_2),
             Mnemonic::Fxch => self.execute_fxch(inst),
+            Mnemonic::Fcmovb
+            | Mnemonic::Fcmove
+            | Mnemonic::Fcmovbe
+            | Mnemonic::Fcmovu
+            | Mnemonic::Fcmovnb
+            | Mnemonic::Fcmovne
+            | Mnemonic::Fcmovnbe
+            | Mnemonic::Fcmovnu => self.execute_fcmovcc(inst),
+            Mnemonic::Fnop => self.execute_fnop(),
+            // WAIT/FWAIT is not an x87 instruction the assembler shows you:
+            // it is the `9B` byte in front of every waiting FN-form, and the
+            // decoder hands it over separately. See `execute_fwait`.
+            Mnemonic::Wait => self.execute_fwait(),
             Mnemonic::Fninit => self.execute_fninit(),
             Mnemonic::Fnclex => self.execute_fnclex(),
             Mnemonic::Fdecstp => self.execute_fdecstp(),
@@ -2052,8 +2074,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Pmovzxwd => self.execute_pmovzxwd(inst),
             Mnemonic::Pmovzxwq => self.execute_pmovzxwq(inst),
             Mnemonic::Pmovzxdq => self.execute_pmovzxdq(inst),
-            Mnemonic::Prefetchw => self.execute_prefetchw(inst),
-            Mnemonic::Prefetcht0 => self.execute_prefetcht0(inst),
+            Mnemonic::Prefetch
+            | Mnemonic::Prefetchw
+            | Mnemonic::Prefetchwt1
+            | Mnemonic::Prefetcht0
+            | Mnemonic::Prefetcht1
+            | Mnemonic::Prefetcht2
+            | Mnemonic::Prefetchnta => self.execute_prefetch(inst),
             Mnemonic::Cmpxchg16b => self.execute_cmpxchg16b(inst),
             Mnemonic::Endbr64 => self.execute_endbr64(inst),
             Mnemonic::Kmovd => self.execute_kmovd(inst),

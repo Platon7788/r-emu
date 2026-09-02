@@ -84,9 +84,15 @@
 //! `floats.rs` and `avx.rs`.
 //!
 //! And: x87 — the loads, stores, constants, stack movement, status and control
-//! words and FNSTENV, including the `fldz; fnstenv; pop` GetEIP idiom. No FPU
-//! state is transferred; those cases build the stack they need from the scratch
-//! page and both engines start from the FNINIT state. See `x87.rs`.
+//! words and FNSTENV, including the `fldz; fnstenv; pop` GetEIP idiom; the
+//! algebraic unary operations; all eight `FCMOVcc`, each against the `Jcc` that
+//! reads the same flag; `FPREM`/`FPREM1` driven to completion through the SDM's
+//! own C2 loop; and the transcendentals, whose specified rows are pinned exactly
+//! and whose finite values are held to [`TRANSCENDENTAL_BOUND`] — or, for the
+//! trigonometric four, to nothing, because x87's 66-bit-pi argument reduction
+//! makes the host no reference for those. No FPU state is transferred; those
+//! cases build the stack they need from the scratch page and both engines start
+//! from the FNINIT state. See `x87.rs`.
 //!
 //! Every generated state also carries DF now, and every case compares it,
 //! whatever else that case defines: DF goes in as an input and no instruction in
@@ -507,6 +513,106 @@ pub enum Approx {
 /// magnitude below the bound and cannot decide a case either way.
 const APPROX_RELATIVE_ERROR: f64 = 1.5 * (1.0 / 4096.0);
 
+/// The x87 transcendentals' relative-error bound, and the honest account of
+/// what a case gated by it does and does not prove.
+///
+/// # Why these cannot be compared bit for bit
+///
+/// The hardware computes `FSIN`, `FCOS`, `F2XM1`, `FYL2X` and the rest in the
+/// 80-bit extended format and rounds once at the end. remu64 holds its FPU
+/// stack as `f64` (`FpuState::st_regs`) and computes through Rust's `std` math,
+/// so there is no 80-bit intermediate here to round from. The two results are
+/// not the same number and no amount of care will make them one; that is a
+/// property of the stack's width, not of any handler.
+///
+/// # What is therefore compared, and on what authority
+///
+/// The same split [`Approx`] makes for `RCP*`/`RSQRT*`, for the same reason —
+/// the architecture pins part of the answer exactly and declines to pin the
+/// rest:
+///
+/// - a result that is a **NaN, an infinity or a zero** must match **bit for
+///   bit**, sign included. Those are the rows of the SDM's special-value table
+///   for each of these instructions, they are exactly specified, and they are
+///   where an implementation built on a host math library goes wrong — a
+///   library NaN is not the x87 QNaN indefinite, and `-0.0` survives `sin` but
+///   not a subtraction;
+/// - a **finite non-zero** result must agree to within [`TRANSCENDENTAL_BOUND`]
+///   relative.
+///
+/// # What the bound is, and what it does not prove
+///
+/// It is **not** an SDM figure and it is not derived from one. The SDM's own
+/// accuracy claim is about the hardware alone ("accurate to within 1 ulp" of
+/// the extended-precision result) and has no counterpart on remu64's side:
+/// Rust's `std` documents the precision of `sin`, `exp2`, `log2` and `atan2`
+/// as platform-specific and guarantees nothing. Neither operand of this
+/// comparison has a contract, so the bound cannot be a proof of one.
+///
+/// What it is, precisely: a *regression fence*, fixed at roughly a hundred
+/// times the double-precision epsilon — wide enough that two correct
+/// implementations at different widths pass, narrow enough that a wrong
+/// formula, a wrong operand order, a missing `ln 2` divisor or a swapped
+/// `ST(0)`/`ST(1)` does not. It says "remu64 is computing the same function the
+/// silicon is, over the fuzzer's whole input population". It does **not** say
+/// remu64's last bits are right, and no case may be read as saying so. The
+/// exactly-specified half above is the part that is proved.
+///
+/// # Where it is not applied at all
+///
+/// The bound governs `F2XM1`, `FYL2X`, `FYL2XP1` and `FPATAN` only. The
+/// trigonometric reductions — `FSIN`, `FCOS`, `FSINCOS`, `FPTAN` — are gated on
+/// their specified rows and nothing else, because for their *values* the host
+/// is not a reference: x87 reduces the argument against a 66-bit approximation
+/// to pi, so its error grows in proportion to the operand and reaches the
+/// leading digit around 2^62. Holding remu64 to that would be requiring it to
+/// reproduce a documented inaccuracy. See [`Case::unpinned_slot`] and the
+/// roster's own header.
+const TRANSCENDENTAL_BOUND: f64 = 128.0 * f64::EPSILON;
+
+/// The absolute floor underneath [`TRANSCENDENTAL_BOUND`]: four times the
+/// smallest positive subnormal.
+///
+/// A relative bound says nothing useful at the very bottom of the exponent
+/// range, where the spacing between representable numbers stops shrinking and
+/// the only two answers available are "the smallest subnormal" and "zero".
+/// Measured, both engines land on both: `FYL2XP1(-2^-1074, -0.5)` is
+/// `0.72` smallest-subnormals exactly, which the hardware rounds up to one and
+/// remu64 rounds down to zero — because the hardware rounds *once*, out of an
+/// 80-bit intermediate, and remu64 rounds at every step of an `f64`
+/// computation. `FPATAN` does the same thing the other way round.
+///
+/// That is the `f64`-versus-80-bit limitation this whole file is built around,
+/// arriving at the one place where it can turn a finite result into a zero. It
+/// is not a special value and treating it as one would report the stack's width
+/// as a bug in a handler, so a disagreement this small between two *finite*
+/// results is not a finding.
+///
+/// The exception is a genuine signed zero: `+0.0` against `-0.0` differs by
+/// nothing at all and would pass any floor, and the sign of a zero result *is*
+/// specified — `FSIN(-0.0)` is `-0.0`, and an implementation that returns
+/// `+0.0` is wrong. [`transcendental_diff`] holds that case out.
+const TRANSCENDENTAL_FLOOR: f64 = 4.0 * f64::from_bits(1);
+
+/// One scratch slot holding an x87 transcendental's `m64fp` result, taken out
+/// of the byte-for-byte comparison and given [`transcendental_diff`]'s instead.
+/// See [`Case::approximate_slot`] and [`Case::unpinned_slot`].
+#[derive(Clone, Copy)]
+pub struct ApproxSlot {
+    /// Offset from the entry RSP, as [`X87_DST`] and friends are given.
+    pub offset: i32,
+    /// Whether a *finite non-zero* result here is compared at all.
+    ///
+    /// True for the functions where the host is a reference. False for the
+    /// trigonometric ones, where it is not: x87 reduces the argument against a
+    /// 66-bit pi and its error grows with the operand without bound, so a value
+    /// comparison there measures the host's documented inaccuracy rather than
+    /// remu64's correctness. The specified rows — NaN, infinity, zero — are
+    /// compared bit for bit either way, because those the host *is* an
+    /// authority on.
+    pub compare_value: bool,
+}
+
 /// What a packed case has to be shown to have *reached*, over and above
 /// producing a result.
 ///
@@ -616,6 +722,10 @@ pub struct Case {
     /// not pin, so its destination is compared under the SDM's error bound
     /// rather than bit for bit. See [`Approx`].
     pub approx: Option<Approx>,
+    /// Scratch slots this case stores a transcendental's `m64fp` result into,
+    /// compared under [`TRANSCENDENTAL_BOUND`] rather than byte for byte.
+    /// Every other byte of the page stays exact. See [`Case::approximate_slot`].
+    pub approx_slots: Vec<ApproxSlot>,
     /// The `CMP*` predicate this case selects, if it is one of that family.
     /// `finish` requires every family that appears in a run to have appeared
     /// with all eight. See [`predicate_cases`].
@@ -649,6 +759,7 @@ impl Case {
             bcd: None,
             reach: None,
             approx: None,
+            approx_slots: Vec::new(),
             predicate: None,
             mxcsr: MXCSR_DEFAULT,
         }
@@ -684,6 +795,36 @@ impl Case {
     /// architecture bounds rather than specifies. See [`Approx`].
     pub fn approximate(mut self, approx: Approx) -> Self {
         self.approx = Some(approx);
+        self
+    }
+
+    /// Declare that this case stores a transcendental's result as an `m64fp` at
+    /// `offset` from the entry RSP: its specified rows (NaN, infinity, zero)
+    /// are compared bit for bit and its finite value under
+    /// [`TRANSCENDENTAL_BOUND`], instead of the eight bytes being compared
+    /// byte for byte.
+    ///
+    /// Only those eight. The rest of the scratch page — every other slot the
+    /// sequence stores, and every byte it should not have touched — stays under
+    /// the exact byte-for-byte comparison, so a case that declares one
+    /// approximate slot has *not* declared itself approximate.
+    pub fn approximate_slot(mut self, offset: i32) -> Self {
+        self.approx_slots.push(ApproxSlot {
+            offset,
+            compare_value: true,
+        });
+        self
+    }
+
+    /// As [`Self::approximate_slot`], but the *finite* value is not compared at
+    /// all — only the rows the architecture specifies. For the trigonometric
+    /// reductions, whose values the host is not a reference for; see
+    /// [`ApproxSlot::compare_value`].
+    pub fn unpinned_slot(mut self, offset: i32) -> Self {
+        self.approx_slots.push(ApproxSlot {
+            offset,
+            compare_value: false,
+        });
         self
     }
 
@@ -2178,6 +2319,53 @@ fn approx_lane_diff(approx: Approx, native: u128, emulated: u128) -> Vec<String>
         .collect()
 }
 
+/// Whether an x87 transcendental's stored `m64fp` disagrees with the hardware
+/// by more than the architecture leaves open, and how. `None` means the two are
+/// both legal answers to the same question. See [`TRANSCENDENTAL_BOUND`] for
+/// what that claim is worth.
+fn transcendental_diff(hardware: f64, remu: f64, compare_value: bool) -> Option<String> {
+    if hardware.to_bits() == remu.to_bits() {
+        return None;
+    }
+    // Two zeros that differ differ in their *sign*, which is specified. This
+    // has to be settled before the floor below, which any pair of zeros would
+    // otherwise slip through.
+    let signed_zero = hardware == 0.0 && remu == 0.0;
+
+    // The subnormal noise floor — see [`TRANSCENDENTAL_FLOOR`] for why a
+    // finite pair this close is the stack's width showing through rather than a
+    // finding.
+    if !signed_zero
+        && hardware.is_finite()
+        && remu.is_finite()
+        && (hardware - remu).abs() <= TRANSCENDENTAL_FLOOR
+    {
+        return None;
+    }
+
+    // The specified rows. A NaN, an infinity or a zero on *either* side is a
+    // row the SDM pins exactly, so a disagreement there is a disagreement
+    // whatever the magnitudes involved — and `-0.0` against `+0.0` is one of
+    // them, which is why this compares bits rather than values.
+    if !hardware.is_finite() || !remu.is_finite() || hardware == 0.0 || remu == 0.0 {
+        return Some(format!(
+            "hw={hardware:e} ({:016x}) remu={remu:e} ({:016x}): a NaN, an infinity or a              zero, every one of which the SDM's special-value table for this              instruction pins exactly",
+            hardware.to_bits(),
+            remu.to_bits()
+        ));
+    }
+    if !compare_value {
+        return None;
+    }
+    let relative = ((hardware - remu) / remu).abs();
+    if relative <= TRANSCENDENTAL_BOUND {
+        return None;
+    }
+    Some(format!(
+        "hw={hardware:e} remu={remu:e}: relative difference {relative:.3e} exceeds the          declared bound of {TRANSCENDENTAL_BOUND:.3e}"
+    ))
+}
+
 /// Name a witness value, so a branch disagreement reads as one.
 fn branch_side(value: u64) -> String {
     match value {
@@ -2378,12 +2566,30 @@ fn compare(
         ));
     }
 
+    // A transcendental's slot is compared as a number under the bound, and its
+    // bytes are then held out of the exact comparison below — only its bytes.
+    let mut approximated = vec![false; native_stack.len()];
+    for slot in &case.approx_slots {
+        let at = (STACK_OFF as i32 + slot.offset) as usize - STACK_LO;
+        let read = |bytes: &[u8]| {
+            f64::from_bits(u64::from_le_bytes(
+                bytes[at..at + 8].try_into().expect("eight bytes"),
+            ))
+        };
+        if let Some(complaint) =
+            transcendental_diff(read(native_stack), read(emulated_stack), slot.compare_value)
+        {
+            lines.push(format!("  st  : [{:#x}] {complaint}", STACK_LO + at));
+        }
+        approximated[at..at + 8].fill(true);
+    }
+
     // Whatever the instruction wrote to the scratch page must match byte for
     // byte. For a non-writing case this asserts that neither engine scribbles
     // where it should not; for a string case it is the check that actually
     // catches a miscounted copy, whose registers can look entirely plausible.
     let bad: Vec<usize> = (0..native_stack.len())
-        .filter(|&i| native_stack[i] != emulated_stack[i])
+        .filter(|&i| !approximated[i] && native_stack[i] != emulated_stack[i])
         .collect();
     if let (Some(first), Some(last)) = (bad.first(), bad.last()) {
         lines.push(format!(
