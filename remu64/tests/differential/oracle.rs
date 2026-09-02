@@ -589,6 +589,10 @@ impl Mode32Oracle {
         }
     }
 
+    pub fn data_base(&self) -> u64 {
+        self.data as u64
+    }
+
     pub fn stack_pointer(&self) -> u64 {
         self.data as u64 + STACK_OFF as u64
     }

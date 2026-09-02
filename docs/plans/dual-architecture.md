@@ -158,7 +158,7 @@ cheap — 53 ns per excursion, no new dependency, no new toolchain, no second pr
   rather than asserted — assembling the body at bitness 64 makes all three fail at assembly
   time, `iced` refusing with "The instruction can only be used in 16/32-bit mode".)*
 
-- [ ] **4A.4 The BCD roster — the first real cases.** AAA/AAS/DAA/DAS/AAM/AAD
+- [x] **4A.4 The BCD roster — the first real cases.** AAA/AAS/DAA/DAS/AAM/AAD
   (`legacy.rs:70,91,109,140,166,181`). Chosen because they are exactly what `main.rs:93-99`
   names as unreachable, because a real bug lived there, because they are checked today only by
   a suite the implementer wrote, and because they are register-only — no memory operand, no
@@ -171,7 +171,7 @@ cheap — 53 ns per excursion, no new dependency, no new toolchain, no second pr
   case must be shown to have seen a low nibble ≤ 9 and > 9, AF clear and set, and for DAA/DAS
   an AL above and below `0x99`.)*
 
-- [ ] **4A.5 Two comparison rules this oracle needs and the 64-bit one does not.** R8-R15 and
+- [x] **4A.5 Two comparison rules this oracle needs and the 64-bit one does not.** R8-R15 and
   XMM8-15 do not exist in Mode32, so the compat stub cannot read them — the oracle transfers
   and compares 8 and 8, and *separately* asserts remu64 left the upper registers equal to
   their inputs. That second check has **no hardware counterpart** and the source must say so.
@@ -468,7 +468,8 @@ checks something unmodelled will fail loudly and name it, which is the useful ou
 
 | after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
 | --- | --- | --- | --- | --- | --- | --- |
-| today | hardware | author's own tests | hardware | — | yes | no |
+| before Stage 4 | hardware | author's own tests | hardware | — | yes | no |
+| **now (4A.1-4A.5)** | hardware | **hardware, for the BCD family** | hardware | — | yes | no |
 | Stage 4 | hardware | **hardware** | hardware | — | yes | no |
 | Stage 5 | hardware | hardware | hardware | — | yes | **yes, x64, hardware-checked** |
 | Stage 6.6 | hardware | hardware | hardware | hand-written | yes | yes, both widths |
