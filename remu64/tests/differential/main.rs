@@ -88,15 +88,60 @@
 //! whatever else that case defines: DF goes in as an input and no instruction in
 //! the roster writes it, so one that changed it has changed it wrongly.
 //!
+//! And: **32-bit mode**, which this file used to list as unreachable and no
+//! longer can. The oracle runs in a 64-bit process, so instructions valid only
+//! outside long mode — AAA, AAS, DAA, DAS, AAM, AAD, the legacy PUSHA/POPA/BOUND
+//! forms — cannot be encoded into a 64-bit stub at all, and the AAA/AAS
+//! 16-bit-vs-8-bit adjustment bug fixed in `29c78cd` lived precisely there.
+//!
+//! The note here used to say closing that gap meant an out-of-process i686
+//! helper or wiring Unicorn in as a second backend. **Both were wrong**, and
+//! measuring is what showed it: a 64-bit user-mode thread on Windows can
+//! far-jump into selector `0x23` — a `DPL=3, L=0, D/B=1` code segment the OS
+//! already keeps for 32-bit user code — run 32-bit instructions there, and
+//! return through a `retf`. So the host CPU is the reference for
+//! `EngineMode::Mode32` too, in this process, with no second binary, no
+//! cross-compilation and no second software emulator whose flag bugs would be
+//! the authority. [`mode32`] carries the host check, `oracle::Mode32Oracle` the
+//! stub it gates, and `bcd.rs` the first roster to run through it: the six BCD
+//! adjusts, register-only and thus the thinnest thing that could go first. Two
+//! comparison rules are particular to this mode and set out where they are
+//! implemented — everything is compared 32 bits wide (`Case::gpr_mask_for`),
+//! and R8-R15 and XMM8-XMM15 are not compared against hardware at all, because
+//! they do not exist in it (`compare`, which says plainly how much weaker the
+//! check that replaces them is).
+//!
+//! And: **the decode divergences** — the bytes that are one instruction in
+//! 32-bit mode and a different one in 64-bit. `40-4F` as INC/DEC rather than the
+//! sixteen REX prefixes, `63` as ARPL rather than MOVSXD, `mod=00 rm=101` as an
+//! absolute `disp32` rather than RIP-relative, and `D6` as SALC rather than #UD.
+//! These are the cases a 64-bit oracle is not merely missing but structurally
+//! incapable of expressing, and they carry a guard the BCD roster did not need:
+//! `40` assembled at the wrong bitness is `FF C0`, which decodes as the same
+//! mnemonic over the same register, so nothing but an assertion on the opcode
+//! byte separates the case from a silently different program both engines would
+//! agree about. See `decode.rs`.
+//!
+//! And with them: the string operations at the address size **32-bit mode makes
+//! the default**, which `strings.rs` used to record as out of reach. The `0x67`
+//! cases reach the same masking, but a bare `A5` is address size 64 in this
+//! process and address size 32 in the excursion, and there is no prefix that
+//! makes a 64-bit stub run the instruction those cases run — `67 A5` in 32-bit
+//! mode is address size *16*.
+//!
 //! Not covered, and why:
 //!
-//! - **32-bit and 16-bit mode.** The oracle runs in this process, which is a
-//!   64-bit process. Instructions valid only outside long mode — AAA, AAS,
-//!   DAA, DAS, AAM, AAD, the legacy PUSHA/POPA/BOUND forms — cannot be reached
-//!   at all, which is a real gap given that the AAA/AAS 16-bit-vs-8-bit
-//!   adjustment bug fixed in `29c78cd` lives precisely there. Closing it means
-//!   an out-of-process i686 helper, or wiring Unicorn in as a second `Oracle`
-//!   backend for the 32-bit cases only.
+//! - **The rest of the mode-dependent surface.** PUSHA/POPA and the 4-byte
+//!   stack width, and `C4/C5` as LES/LDS rather than VEX. The first is
+//!   reachable and simply not done; the second is not, because remu64 does not
+//!   implement LDS/LES/LFS/LGS/LSS or BOUND at all — they decode cleanly at
+//!   bitness 32 and fall to the unsupported arm, so a case for one would report
+//!   the same "refused to execute" on every draw. They are Stage 4B work, and
+//!   the point of building this oracle first is that it will gate them when
+//!   they land.
+//!
+//!   `Mode16` stays out of reach by this route, and that was measured: a scan
+//!   of every RPL=3 GDT selector found no user-reachable 16-bit code segment.
 //! - **Faulting instructions.** DIV/IDIV can raise #DE, which inside the JIT
 //!   stub would kill the test process rather than produce a comparison. The
 //!   same excludes the whole family remu64 reports as `FaultsInUserMode` —
@@ -114,11 +159,13 @@
 //!   set out each in full.
 //! - **Memory operands beyond the scratch stack**, and RIP-relative
 //!   addressing, which cannot name the same byte in both engines.
-//! - **`EngineMode::Mode32` and `Mode16` string operations.** The `0x67` cases
-//!   reach the 32-bit *address size*, which is the masking that matters, but not
-//!   the engine-mode fallback that selects it when there is no prefix to read.
-//!   Same root cause as the entry above: the stub runs in this 64-bit process,
-//!   and the same bytes do not mean the same instruction decoded as 32-bit code.
+//! - **`Mode16` string operations**, and the 16-bit address size generally.
+//!   `Mode32`'s are covered above; 16 is out of reach for the same reason
+//!   `Mode16` is, and additionally because SI/DI cannot name a data page the
+//!   allocator puts above 64 KiB. The **64-bit element widths** are absent from
+//!   the Mode32 roster for a narrower reason: they are `REX.W` plus the opcode,
+//!   and `0x48` is `DEC EAX` in 32-bit mode — which is itself a case, in
+//!   `decode.rs`.
 //! - **Overlapping source and destination for MOVS.** Fast-string operation
 //!   (SDM Vol. 1, §7.3.9.3) reorders the individual accesses, so an overlapping
 //!   copy is one where the hardware is entitled to disagree with a correct
@@ -158,6 +205,23 @@
 //! run in both directions, and — if it is a REPE or REPNE — must have been seen
 //! both stopping early and running its count out, since a conditional repeat
 //! whose data never matches is indistinguishable from an unconditional one.
+//!
+//! And the BCD adjusts, over their *inputs*. Each of the six is a correction
+//! that runs only when a condition on AL and AF holds and does nothing at all
+//! when it does not, so a run whose draws all landed on one side of that
+//! condition agrees with the hardware however wrong the other side is. Each
+//! must be shown to have seen a low nibble of AL on both sides of 9 and AF both
+//! set and clear, and DAA and DAS additionally AL on both sides of `0x99`,
+//! which is the second and independent condition they test.
+//!
+//! And the decode divergences, each over the one input condition that separates
+//! it: ARPL must be shown to have been fed a destination RPL both below and not
+//! below the source's, since on the second it does nothing at all; SALC must
+//! have arrived with CF both set and clear, since CF is the only thing it reads;
+//! INC and DEC must have been made to cross the 32-bit boundary, which is the
+//! draw where routing them through the ADD helper would show up as a CF the SDM
+//! says they leave alone; and an absolute-`disp32` case must be shown that the
+//! bytes at the address it names actually varied. See [`Mode32Reach`].
 
 // The oracle allocates its RWX stub page through VirtualAlloc and executes it
 // in-process, so it is x86-64 Windows only. Elsewhere this target compiles to
@@ -165,10 +229,13 @@
 #![cfg(all(windows, target_arch = "x86_64"))]
 
 mod avx;
+mod bcd;
 mod branches;
 mod cases;
+mod decode;
 mod floats;
 mod legacy_sse_wide;
+mod mode32;
 mod oracle;
 mod packed;
 mod remu;
@@ -182,7 +249,7 @@ use std::collections::HashSet;
 use iced_x86::code_asm::{CodeAssembler, IcedError};
 use iced_x86::{Decoder, DecoderOptions, Formatter, NasmFormatter};
 
-use oracle::{NativeOracle, STACK_HI, STACK_LO, STACK_OFF};
+use oracle::{Mode32Oracle, NativeOracle, STACK_HI, STACK_LO, STACK_OFF, narrow_to_mode32};
 use state::{
     ARITH_FLAGS, DEFAULT_LANES, DF, GPR_NAMES, LaneKind, MXCSR_MODE, Rng, X86State, gen_state,
     lane_is_denormal, lane_is_inf, lane_is_nan, lane_of,
@@ -247,6 +314,74 @@ pub enum LaneShape {
     Uniform,
     /// The result is architecturally the same value on every input.
     Pinned,
+}
+
+/// What a BCD case has to be shown to have been fed, over and above having run.
+///
+/// Four of the six — AAA, AAS, DAA, DAS — branch on
+/// `(AL AND 0FH) > 9 OR AF = 1`, and on the side that is not taken they do
+/// nothing at all. A case fed only inputs that take one side agrees with the
+/// hardware whatever the emulator does with the other: exactly the empty
+/// agreement `finish` already refuses for a conditional branch that only ever
+/// went one way. DAA and DAS then test a *second*, independent condition —
+/// `old_AL > 99H` — which is where the correction that makes them decimal
+/// rather than merely nibble-wise lives, so they need draws on both sides of
+/// that too.
+///
+/// AAM and AAD read neither the low nibble nor AF, and are held to the same
+/// requirement anyway. It is the cheapest available statement that AL spanned
+/// the decimal-digit boundary their division and multiplication are defined
+/// around — and a roster in which one case is exempt from the coverage rule is
+/// a roster where the exemption is the first thing to spread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BcdReach {
+    /// Both sides of `(AL AND 0FH) > 9`, and both settings of AF.
+    LowNibble,
+    /// Those, and both sides of `old_AL > 99H`.
+    LowAndHighNibble,
+}
+
+/// What a decode-divergence case has to be shown to have been fed.
+///
+/// [`BcdReach`]'s argument, one roster along. The cases in `decode.rs` are
+/// there because the same bytes name a different instruction in the two modes,
+/// and `decode::verify32` is what pins that — statically, before a single draw
+/// runs. What it cannot pin is whether the *inputs* could separate a right
+/// implementation from a wrong one, and for three of the four families they
+/// easily could not: ARPL does nothing at all unless the destination's RPL is
+/// below the source's, SALC's whole content is the flag it reads, and an
+/// absolute-`disp32` case addressing a window that never changed would agree
+/// with a wrong address that also never changed.
+///
+/// Every variant reduces to the same two-sided question, and `finish` checks
+/// both sides were reached — including, for [`Mode32Reach::Wrap`], the claim
+/// that one side is unreachable by construction, which is verified in the
+/// opposite direction the way [`Case::constant`] is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode32Reach {
+    /// ARPL with a register destination: draws must have reached both
+    /// `DEST[RPL] < SRC[RPL]`, where the adjustment runs and ZF is set, and
+    /// `DEST[RPL] >= SRC[RPL]`, where nothing but ZF moves.
+    ArplReg { dest: usize, src: usize },
+    /// The same, for the form whose destination is an absolute `disp32`: the
+    /// destination RPL comes out of the shared scratch window at `offset`.
+    ArplMem { offset: usize, src: usize },
+    /// INC/DEC `reg`: some draw must carry (`up`) or borrow out of 32 bits.
+    ///
+    /// That is the draw an INC routed through the ADD helper gets wrong — it
+    /// writes a CF the SDM says INC leaves alone — so it is the one input that
+    /// separates INC from `add reg, 1`. `pinned` declares a register whose
+    /// input the harness fixes and which therefore *cannot* reach it; that
+    /// claim is checked in both directions.
+    Wrap { reg: usize, up: bool, pinned: bool },
+    /// SALC: both settings of CF on entry. The instruction reads nothing else,
+    /// so a run that only ever saw one of them tested nothing.
+    Carry,
+    /// An absolute-`disp32` operand naming `offset` in the shared scratch
+    /// window: the dword there must have taken more than one value, or an
+    /// implementation that computed the wrong address would have read the same
+    /// bytes as the right one.
+    Data { offset: usize },
 }
 
 /// What a packed case has to be shown to have *reached*, over and above
@@ -320,6 +455,16 @@ pub struct Case {
     /// This case's result is 256 bits, so the oracle must transfer and compare
     /// the upper half of every vector register. See `avx.rs`.
     pub wide: bool,
+    /// This case runs in `EngineMode::Mode32` on remu64 and through the
+    /// compatibility-mode excursion on the hardware. Eight GPRs, eight XMMs and
+    /// EFLAGS, compared 32 bits wide. See `bcd.rs` and `oracle::Mode32Oracle`.
+    pub mode32: bool,
+    /// This case is one of the BCD adjusts, and is subject to the coverage
+    /// checks that say which of its two branches its inputs actually reached.
+    pub bcd: Option<BcdReach>,
+    /// This case is one of the decode-divergence cases, and declares the input
+    /// condition its draws have to have reached. See `decode.rs`.
+    pub reach: Option<Mode32Reach>,
 }
 
 impl Case {
@@ -341,6 +486,49 @@ impl Case {
             ieee_inputs: false,
             memory_operands: false,
             wide: false,
+            mode32: false,
+            bcd: None,
+            reach: None,
+        }
+    }
+
+    /// A case that runs in 32-bit mode on both engines: `EngineMode::Mode32` on
+    /// remu64, a compatibility-mode excursion on the hardware.
+    ///
+    /// `insn` must have been assembled — and verified — at bitness 32; see
+    /// [`asm32`] and `bcd::verify32`. Assembling it at 64 would hand both
+    /// engines bytes that decode as something other than the case's name, and
+    /// they would agree about it.
+    pub fn mode32(name: impl Into<String>, insn: Vec<u8>) -> Self {
+        Self {
+            mode32: true,
+            ..Self::new(name, insn)
+        }
+    }
+
+    /// Declare which of the BCD coverage conditions apply to this case.
+    pub fn bcd(mut self, reach: BcdReach) -> Self {
+        self.bcd = Some(reach);
+        self
+    }
+
+    /// Declare the input condition a decode-divergence case's draws must reach.
+    pub fn reaching(mut self, reach: Mode32Reach) -> Self {
+        self.reach = Some(reach);
+        self
+    }
+
+    /// A string case that runs in 32-bit mode on both engines.
+    ///
+    /// The plan's `mode32` flag is what makes this different from
+    /// [`Case::string`] at address size 32: there, a `0x67` prefix selects the
+    /// address size against a 64-bit default; here the bytes carry no prefix at
+    /// all and the *mode* is what makes them address-size 32. Those are
+    /// different code paths in remu64 and different instructions on the wire.
+    pub fn string_mode32(name: impl Into<String>, insn: Vec<u8>, plan: StringPlan) -> Self {
+        Self {
+            string: Some(plan),
+            ..Self::mode32(name, insn)
         }
     }
 
@@ -493,8 +681,19 @@ impl Case {
     /// halves of RCX, RSI and RDI drop out of the comparison, and only for it:
     /// once the count is nonzero the registers really are written and the
     /// zero-extension really is required, which is where the check has teeth.
+    ///
+    /// And the other exception, which applies to a whole mode rather than to
+    /// one input: a Mode32 case is compared 32 bits wide, because nothing above
+    /// bit 31 is architecturally defined in 32-bit mode. The hardware side
+    /// cannot even report those bits — the excursion captures `mov moffs32,
+    /// eax` and its seven siblings — so a wider comparison would be checking
+    /// remu64 against a zero the oracle never measured.
     fn gpr_mask_for(&self, input: &X86State) -> [u64; 16] {
-        let mut mask = [u64::MAX; 16];
+        let mut mask = if self.mode32 {
+            [u32::MAX as u64; 16]
+        } else {
+            [u64::MAX; 16]
+        };
         if let Some(plan) = &self.string
             && plan.addr_bits < 64
             && plan.count_of(input) == 0
@@ -531,12 +730,33 @@ pub fn asm(f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<u
     a.assemble(0).expect("assemble instruction under test")
 }
 
+/// Assemble a single instruction at address 0 **as 32-bit code**.
+///
+/// Separate from [`asm`] rather than a parameter on it, because the choice is
+/// not a detail: the same mnemonic can encode differently at the two bitnesses
+/// and the same bytes can decode as different instructions, so a Mode32 case
+/// built with the 64-bit assembler is the one way this design fails silently.
+/// Every caller pairs this with `bcd::verify32`, which decodes the result back
+/// at bitness 32 and checks it is what the case says it is.
+pub fn asm32(f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<u8> {
+    let mut a = CodeAssembler::new(32).expect("32-bit assembler init");
+    f(&mut a).expect("encode 32-bit instruction under test");
+    a.assemble(0)
+        .expect("assemble 32-bit instruction under test")
+}
+
 /// Disassemble the whole blob, not just its first instruction — a branch case is
 /// several instructions and the failing one is rarely the first. Long padding
 /// runs are elided so the report stays readable.
-fn disasm(bytes: &[u8]) -> String {
+fn disasm(case: &Case) -> String {
     const SHOWN: usize = 6;
-    let mut decoder = Decoder::with_ip(64, bytes, 0, DecoderOptions::NONE);
+    let bytes = &case.insn;
+    // At the wrong bitness these bytes are a different instruction, or none at
+    // all: `27` is DAA in 32-bit code and #UD in 64-bit. A divergence report
+    // that named the wrong instruction would send the reader after the wrong
+    // bug.
+    let bitness = if case.mode32 { 32 } else { 64 };
+    let mut decoder = Decoder::with_ip(bitness, bytes, 0, DecoderOptions::NONE);
     let mut formatter = NasmFormatter::new();
     let mut parts: Vec<String> = Vec::new();
     let mut elided = 0usize;
@@ -586,6 +806,11 @@ fn env_num(key: &str, default: u64) -> u64 {
 
 pub struct Harness {
     oracle: NativeOracle,
+    /// The 32-bit-mode oracle, built on first use. It allocates two more pages
+    /// below 4 GiB and its far jump is only safe on a host that
+    /// `mode32::host_supports_mode32` has vouched for, so a harness that runs no
+    /// Mode32 case never builds one.
+    mode32: Option<Mode32Oracle>,
     seed: u64,
     iters: usize,
     failures: Vec<String>,
@@ -603,6 +828,12 @@ pub struct Harness {
     string_reach: Vec<StringTally>,
     /// And for floating-point cases, where it is a set of operand *classes*.
     float_reach: Vec<FloatTally>,
+    /// And for the BCD adjusts, where it is a set of *input* conditions: which
+    /// side of each of the instruction's own branches its draws reached.
+    bcd_reach: Vec<BcdTally>,
+    /// And for the decode-divergence cases, where it is one two-sided input
+    /// condition per case. See [`Mode32Reach`].
+    mode32_reach: Vec<Mode32Tally>,
 }
 
 struct BranchTally {
@@ -672,6 +903,141 @@ struct FloatTally {
     all_finite: bool,
 }
 
+/// Which side of each of a BCD adjust's own conditions its draws landed on.
+///
+/// Unlike every other tally in this file this one reads the *input*, not the
+/// hardware's answer. The conditions are conditions on the input by definition —
+/// `(AL AND 0FH) > 9`, `AF = 1`, `old_AL > 99H` — so there is nothing to
+/// observe downstream of them, and reading the input is the whole check.
+struct BcdTally {
+    name: String,
+    reach: BcdReach,
+    /// A draw with `(AL AND 0FH) <= 9`: the branch where the adjust does not run.
+    low_nibble_valid: bool,
+    /// And one with `(AL AND 0FH) > 9`: the branch where it does.
+    low_nibble_invalid: bool,
+    af_clear: bool,
+    af_set: bool,
+    /// A draw with `old_AL <= 99H`, and one above it — the second condition,
+    /// which only DAA and DAS read.
+    al_at_most_99: bool,
+    al_above_99: bool,
+}
+
+/// Which side of a decode-divergence case's one condition its draws landed on.
+///
+/// Like [`BcdTally`] and unlike every other tally here, this reads the *input*:
+/// the conditions are conditions on the input by definition, so there is
+/// nothing downstream of them to observe.
+struct Mode32Tally {
+    name: String,
+    reach: Mode32Reach,
+    /// The condition held on some draw, and did not hold on some draw. For
+    /// [`Mode32Reach::Data`] neither is used; `values` carries the answer.
+    held: bool,
+    failed: bool,
+    /// Distinct values seen at the absolute address, capped — two is all the
+    /// check needs.
+    values: HashSet<u32>,
+}
+
+impl Mode32Tally {
+    /// Read the dword an absolute-`disp32` case names out of the shared scratch
+    /// window. `offset` is a data-page offset, and the window starts at
+    /// [`STACK_LO`].
+    fn dword_at(stack: &[u8], offset: usize) -> u32 {
+        let at = offset - STACK_LO;
+        u32::from_le_bytes(stack[at..at + 4].try_into().expect("four bytes"))
+    }
+
+    fn observe(&mut self, input: &X86State, stack: &[u8]) {
+        let condition = match self.reach {
+            Mode32Reach::ArplReg { dest, src } => input.gpr[dest] & 3 < input.gpr[src] & 3,
+            Mode32Reach::ArplMem { offset, src } => {
+                u64::from(Self::dword_at(stack, offset)) & 3 < input.gpr[src] & 3
+            }
+            Mode32Reach::Wrap { reg, up, .. } => {
+                let value = input.gpr[reg] as u32;
+                if up { value == u32::MAX } else { value == 0 }
+            }
+            Mode32Reach::Carry => input.rflags & CF != 0,
+            Mode32Reach::Data { offset } => {
+                if self.values.len() < 2 {
+                    self.values.insert(Self::dword_at(stack, offset));
+                }
+                return;
+            }
+        };
+        self.held |= condition;
+        self.failed |= !condition;
+    }
+
+    /// What this case failed to reach, if anything.
+    fn unmet(&self) -> Option<String> {
+        let complaint = match self.reach {
+            Mode32Reach::ArplReg { .. } | Mode32Reach::ArplMem { .. } => {
+                match (self.held, self.failed) {
+                    (false, _) => Some(
+                        "no draw had the destination's RPL below the source's, so the \
+                     adjustment itself never ran and an ARPL that only ever \
+                     cleared ZF would have passed"
+                            .to_string(),
+                    ),
+                    (_, false) => Some(
+                        "every draw had the destination's RPL below the source's, so \
+                     nothing distinguished this from an unconditional write-back"
+                            .to_string(),
+                    ),
+                    _ => None,
+                }
+            }
+            Mode32Reach::Wrap { up, pinned, .. } => {
+                let (event, equivalent) = if up {
+                    ("carry", "add reg, 1")
+                } else {
+                    ("borrow", "sub reg, 1")
+                };
+                match (self.held, pinned) {
+                    (false, false) => Some(format!(
+                        "no draw made the destination {event} out of 32 bits, so \
+                         nothing separated this from `{equivalent}`, which writes \
+                         a CF the SDM says INC and DEC leave alone"
+                    )),
+                    (true, true) => Some(format!(
+                        "declared unable to {event} out of 32 bits because the \
+                         harness pins this register, but some draw did"
+                    )),
+                    _ => None,
+                }
+            }
+            Mode32Reach::Carry => match (self.held, self.failed) {
+                (false, _) => Some("no draw arrived with CF set".to_string()),
+                (_, false) => Some("no draw arrived with CF clear".to_string()),
+                _ => None,
+            },
+            Mode32Reach::Data { .. } => (self.values.len() < 2).then(|| {
+                "the dword at the absolute address this case names never changed, \
+                 so an implementation that computed a different address would have \
+                 read the same bytes"
+                    .to_string()
+            }),
+        };
+        complaint.map(|what| format!("  {}: {what}", self.name))
+    }
+}
+
+impl BcdTally {
+    fn observe(&mut self, input: &X86State) {
+        let al = (input.gpr[state::RAX_INDEX] & 0xFF) as u8;
+        self.low_nibble_valid |= al & 0x0F <= 9;
+        self.low_nibble_invalid |= al & 0x0F > 9;
+        self.af_clear |= input.rflags & AF == 0;
+        self.af_set |= input.rflags & AF != 0;
+        self.al_at_most_99 |= al <= 0x99;
+        self.al_above_99 |= al > 0x99;
+    }
+}
+
 impl FloatTally {
     /// Fold one draw's source operands in. XMM0 and XMM1 are the pair every
     /// packed case names.
@@ -717,6 +1083,7 @@ impl Harness {
     pub fn new() -> Self {
         Self {
             oracle: NativeOracle::new(),
+            mode32: None,
             seed: env_num("REMU64_DIFF_SEED", DEFAULT_SEED),
             iters: env_num("REMU64_DIFF_ITERS", DEFAULT_ITERS as u64) as usize,
             failures: Vec::new(),
@@ -725,12 +1092,193 @@ impl Harness {
             packed_reach: Vec::new(),
             string_reach: Vec::new(),
             float_reach: Vec::new(),
+            bcd_reach: Vec::new(),
+            mode32_reach: Vec::new(),
         }
+    }
+
+    /// The base of the data page the Mode32 oracle and remu64 share, for the
+    /// one kind of case that has to know it before its bytes exist: an absolute
+    /// `disp32` operand names an address, and the address has to be one both
+    /// engines map.
+    ///
+    /// Building the oracle is what produces the answer, so this builds it —
+    /// which means **the caller must have established
+    /// `mode32::host_supports_mode32` first**, exactly as
+    /// [`Harness::run_mode32_case`] requires.
+    pub fn mode32_data_base(&mut self) -> u64 {
+        self.mode32
+            .get_or_insert_with(Mode32Oracle::new)
+            .data_base()
     }
 
     pub fn run_all(&mut self, cases: Vec<Case>) {
         for case in cases {
-            self.run_case(&case);
+            if case.mode32 {
+                self.run_mode32_case(&case);
+            } else {
+                self.run_case(&case);
+            }
+        }
+    }
+
+    /// The 32-bit-mode path. Deliberately its own loop rather than a branch
+    /// inside [`Harness::run_case`]: of that function's five generated shapes —
+    /// branch sequences, packed lanes, string buffers, planted x87 memory
+    /// operands, 256-bit halves — only the string buffers can be reached from a
+    /// Mode32 case, and threading a mode flag through all five would put four
+    /// unreachable arms in the middle of the loop that does the comparing. What
+    /// *is* shared is the part that matters: the same generator, the same seed
+    /// derivation, the same `strings::prepare`, the same `compare`, the same
+    /// failure list.
+    ///
+    /// **The caller must have established `mode32::host_supports_mode32`
+    /// first** — the excursion's far jump faults on a host that offers no
+    /// 32-bit code segment, and a fault inside the stub takes the process down
+    /// rather than failing a test.
+    fn run_mode32_case(&mut self, case: &Case) {
+        let oracle = self.mode32.get_or_insert_with(Mode32Oracle::new);
+        oracle
+            .compile(&case.insn)
+            .unwrap_or_else(|e| panic!("failed to JIT 32-bit stub for {}: {e}", case.name));
+        let (data_base, rsp) = (oracle.data_base(), oracle.stack_pointer());
+
+        let mut rng = Rng::new(seed_for(self.seed, &case.name));
+        let mut reported = false;
+        let mut bcd = case.bcd.map(|reach| BcdTally {
+            name: case.name.clone(),
+            reach,
+            low_nibble_valid: false,
+            low_nibble_invalid: false,
+            af_clear: false,
+            af_set: false,
+            al_at_most_99: false,
+            al_above_99: false,
+        });
+        let mut reach = case.reach.map(|reach| Mode32Tally {
+            name: case.name.clone(),
+            reach,
+            held: false,
+            failed: false,
+            values: HashSet::new(),
+        });
+        let mut strings = case.string.map(|plan| StringTally {
+            name: case.name.clone(),
+            plan,
+            zero_count: false,
+            long_count: false,
+            forward: false,
+            backward: false,
+            early_exit: false,
+            ran_to_end: false,
+            touched: false,
+        });
+
+        for iter in 0..self.iters {
+            // Narrowed once, here, and then handed to both engines — so the
+            // thing remu64 is given is byte for byte the thing the hardware was
+            // given, which is the property the whole comparison rests on.
+            let mut input = narrow_to_mode32(&gen_state(
+                &mut rng, rsp, case.lanes, case.kind, /* wide */ false,
+            ));
+            if let Some(t) = &mut bcd {
+                t.observe(&input);
+            }
+
+            let mut stack = vec![0u8; STACK_HI - STACK_LO];
+            for chunk in stack.chunks_mut(8) {
+                chunk.copy_from_slice(&rng.next_u64().to_le_bytes()[..chunk.len()]);
+            }
+
+            // A string case's pointers, count and buffer contents are part of
+            // its input, exactly as at address size 64 — and the same
+            // `prepare`, because nothing about aiming a pointer into the shared
+            // page changes with the mode. What does change is that it must not
+            // put noise in the upper half of ECX/ESI/EDI: there is no upper
+            // half here, and `assert_mode32_expressible` refuses a state that
+            // claims one. `StringPlan::mode32` is what tells it so.
+            if let Some(plan) = &case.string {
+                strings::prepare(
+                    plan,
+                    &mut rng,
+                    data_base,
+                    STACK_LO as u64,
+                    &mut input,
+                    &mut stack,
+                );
+            }
+            if let Some(t) = &mut reach {
+                t.observe(&input, &stack);
+            }
+
+            let (native, native_stack) = self
+                .mode32
+                .as_mut()
+                .expect("the Mode32 oracle was built above")
+                .run(&input, &stack);
+            if let Some(t) = &mut strings {
+                let count = t.plan.count_of(&input);
+                let walked = count > 0;
+                t.zero_count |= count == 0;
+                t.long_count |= count > 1;
+                t.forward |= walked && input.rflags & DF == 0;
+                t.backward |= walked && input.rflags & DF != 0;
+                let left = native.gpr[1] & t.plan.addr_mask();
+                if walked && t.plan.repeat != Repeat::Once {
+                    t.early_exit |= left != 0;
+                    t.ran_to_end |= left == 0;
+                }
+                t.touched |= native_stack != stack;
+            }
+
+            let (emulated, emulated_stack, end_rip) =
+                match remu::run_mode32(&case.insn, &input, data_base, &stack) {
+                    Ok(result) => result,
+                    Err(e) => {
+                        if !reported {
+                            reported = true;
+                            self.failures.push(format!(
+                                "{} ({}): remu64 refused to execute at iter {iter}: {e:?}\n{}",
+                                case.name,
+                                disasm(case),
+                                describe_input(case, &input)
+                            ));
+                        }
+                        continue;
+                    }
+                };
+            self.comparisons += 1;
+
+            if let Some(diff) = compare(
+                case,
+                &input,
+                &native,
+                &emulated,
+                &native_stack,
+                &emulated_stack,
+                end_rip,
+            ) && !reported
+            {
+                reported = true;
+                self.failures.push(format!(
+                    "{} ({}) diverged at iter {iter} [seed {:#x}]\n{}{}",
+                    case.name,
+                    disasm(case),
+                    self.seed,
+                    describe_input(case, &input),
+                    diff
+                ));
+            }
+        }
+
+        if let Some(t) = bcd {
+            self.bcd_reach.push(t);
+        }
+        if let Some(t) = reach {
+            self.mode32_reach.push(t);
+        }
+        if let Some(t) = strings {
+            self.string_reach.push(t);
         }
     }
 
@@ -862,7 +1410,7 @@ impl Harness {
                             self.failures.push(format!(
                                 "{} ({}): remu64 refused to execute at iter {iter}: {e:?}\n{}",
                                 case.name,
-                                disasm(&case.insn),
+                                disasm(case),
                                 describe_input(case, &input)
                             ));
                         }
@@ -889,7 +1437,7 @@ impl Harness {
                 self.failures.push(format!(
                     "{} ({}) diverged at iter {iter} [seed {:#x}]\n{}{}",
                     case.name,
-                    disasm(&case.insn),
+                    disasm(case),
                     self.seed,
                     describe_input(case, &input),
                     diff
@@ -1127,13 +1675,87 @@ impl Harness {
             unmet.len(),
             unmet.join("\n")
         );
+
+        // And the BCD equivalent, over the *input* conditions each adjust
+        // branches on. These six instructions are the ones in this file that
+        // most easily pass without testing anything: each is a conditional
+        // correction that does nothing at all when its condition is false, so a
+        // run whose draws all fell on one side agrees with the hardware however
+        // wrong the other side is. `29c78cd` is the concrete version of that —
+        // a wrong AAA/AAS adjustment that only shows when `AL + 6` carries out
+        // of the byte, which needs a low nibble above 9 in the first place.
+        let mut unreached = Vec::new();
+        for t in &self.bcd_reach {
+            let mut want = |ok: bool, what: &str| {
+                if !ok {
+                    unreached.push(format!("  {}: {what}", t.name));
+                }
+            };
+            want(
+                t.low_nibble_valid,
+                "no draw had a low nibble of AL at or below 9, so the branch that \
+                 leaves AL alone was never taken",
+            );
+            want(
+                t.low_nibble_invalid,
+                "no draw had a low nibble of AL above 9, so the adjustment itself \
+                 never ran on account of the nibble",
+            );
+            want(
+                t.af_clear,
+                "no draw arrived with AF clear, so nothing distinguished the \
+                 condition from one that ignores AF",
+            );
+            want(
+                t.af_set,
+                "no draw arrived with AF set, so the incoming-AF half of the \
+                 condition went untested",
+            );
+            if t.reach == BcdReach::LowAndHighNibble {
+                want(
+                    t.al_at_most_99,
+                    "no draw had AL at or below 0x99, so nothing distinguished the \
+                     high-nibble correction from an unconditional one",
+                );
+                want(
+                    t.al_above_99,
+                    "no draw had AL above 0x99, so the high-nibble correction — the \
+                     part that makes this a decimal adjust — never ran",
+                );
+            }
+        }
+        assert!(
+            unreached.is_empty(),
+            "\n{} BCD case(s) never reached the inputs their conditions turn \
+             on:\n{}\n",
+            unreached.len(),
+            unreached.join("\n")
+        );
+
+        // And the decode-divergence equivalent. `decode::verify32` has already
+        // pinned that each of those cases really is the instruction it names
+        // when read as 32-bit code — that is the static half, and it is the half
+        // that catches the failure mode the whole Mode32 design has. This is the
+        // dynamic half: whether the draws could have separated a right
+        // implementation from a wrong one at all. See [`Mode32Reach`].
+        let thin: Vec<String> = self.mode32_reach.iter().filter_map(|t| t.unmet()).collect();
+        assert!(
+            thin.is_empty(),
+            "\n{} decode-divergence case(s) ran on inputs too weak to test \
+             them:\n{}\n",
+            thin.len(),
+            thin.join("\n")
+        );
     }
 }
 
 fn describe_input(case: &Case, input: &X86State) -> String {
     let mut s = String::from("  in : flags=");
     s.push_str(&input.flag_names());
-    for (i, name) in GPR_NAMES.iter().enumerate() {
+    // A Mode32 case's upper eight are zero by construction, so printing them
+    // would be eight columns of noise in front of the one that matters.
+    let files = if case.mode32 { 8 } else { 16 };
+    for (i, name) in GPR_NAMES.iter().enumerate().take(files) {
         if i == state::RSP_INDEX {
             continue;
         }
@@ -1210,7 +1832,13 @@ fn compare(
         ));
     }
 
-    for i in 0..16 {
+    // How many of each register file the oracle actually measured. In 32-bit
+    // mode R8-R15 and XMM8-XMM15 do not exist, so the excursion neither loads
+    // nor captures them and there is no hardware answer to compare with; what
+    // remu64 did with them is checked separately, and much more weakly, below.
+    let files = if case.mode32 { 8 } else { 16 };
+
+    for i in 0..files {
         if native.gpr[i] & gpr_mask[i] != emulated.gpr[i] & gpr_mask[i] {
             if case.branch && i == WITNESS_REG {
                 lines.push(format!(
@@ -1241,7 +1869,43 @@ fn compare(
         ));
     }
 
-    for i in 0..16 {
+    // NOT AN ORACLE COMPARISON. Everything else in this function pits remu64
+    // against the silicon; these two loops pit remu64 against its own input,
+    // because in 32-bit mode there is no silicon to ask. R8-R15 and XMM8-XMM15
+    // are not merely unmeasured here, they are architecturally absent: no
+    // 32-bit encoding can name them, the excursion cannot load or capture them,
+    // and `assert_mode32_expressible` requires the shared input to hold zero in
+    // them precisely so that neither engine is handed something the other was
+    // not.
+    //
+    // So this catches exactly one thing — a remu64 Mode32 path that writes a
+    // register the mode does not have — and it is weaker than every other check
+    // in this file in two ways worth stating plainly: the value it compares
+    // against is zero rather than a drawn one, and nothing independent
+    // corroborates it. A green run here is not evidence that remu64 agrees with
+    // hardware about the upper registers. Nothing can be, by this route.
+    if case.mode32 {
+        // `i` indexes gpr, xmm and GPR_NAMES together — not a single-slice loop.
+        #[allow(clippy::needless_range_loop)]
+        for i in files..16 {
+            if emulated.gpr[i] != input.gpr[i] {
+                lines.push(format!(
+                    "  {:>3}: remu64 wrote {:#018x} to a register 32-bit mode does not \
+                     have (input {:#018x}); no hardware counterpart",
+                    GPR_NAMES[i], emulated.gpr[i], input.gpr[i]
+                ));
+            }
+            if emulated.xmm[i] != input.xmm[i] {
+                lines.push(format!(
+                    "  xmm{i}: remu64 wrote {:#034x} to a register 32-bit mode does not \
+                     have (input {:#034x}); no hardware counterpart",
+                    emulated.xmm[i], input.xmm[i]
+                ));
+            }
+        }
+    }
+
+    for i in 0..files {
         if native.xmm[i] != emulated.xmm[i] {
             lines.push(format!(
                 "  xmm{i}: hardware={:#034x}  remu64={:#034x}\n        lanes: {}",
@@ -1393,4 +2057,168 @@ fn oracle_stub_observes_an_effect() {
         CF,
         "stc must set CF on the hardware oracle"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The same three arguments for the Mode32 stub, which is newer and more
+// delicate: it leaves long mode, runs the instruction in a segment the OS keeps
+// for 32-bit user code, and comes back. Nothing may be built on it until it has
+// been shown to carry state across that boundary, to observe a result rather
+// than echo its input, and to have genuinely been in 32-bit mode.
+// ---------------------------------------------------------------------------
+
+/// The round trip. NOP touches nothing, so every one of the eight GPRs, the
+/// eight XMMs and the flags must survive the excursion exactly — which is a
+/// stronger claim here than it is for the 64-bit stub, because between the load
+/// and the capture the processor changes mode twice and the stack is swapped
+/// out and back underneath the state.
+///
+/// A stub that captured its own *inputs* rather than the run's outputs would
+/// pass this and every comparison built on it; `stc` and `daa` below are what
+/// rule that out.
+#[test]
+fn mode32_stub_round_trips_state_through_a_nop() {
+    if !mode32::host_supports_mode32() {
+        return;
+    }
+    let mut oracle = Mode32Oracle::new();
+    oracle.compile(&[0x90]).unwrap();
+
+    let rsp = oracle.stack_pointer();
+    let mut rng = Rng::new(0xA5A5_1234);
+    let stack = vec![0u8; STACK_HI - STACK_LO];
+
+    for _ in 0..64 {
+        let input = narrow_to_mode32(&gen_state(
+            &mut rng,
+            rsp,
+            DEFAULT_LANES,
+            LaneKind::Int,
+            false,
+        ));
+        let (out, out_stack) = oracle.run(&input, &stack);
+        // `i` indexes gpr, xmm and GPR_NAMES together — not a single-slice loop.
+        #[allow(clippy::needless_range_loop)]
+        for i in 0..8 {
+            assert_eq!(
+                out.gpr[i], input.gpr[i],
+                "nop must not change {}",
+                GPR_NAMES[i]
+            );
+            assert_eq!(out.xmm[i], input.xmm[i], "nop must not change xmm{i}");
+        }
+        assert_eq!(
+            out.rflags & state::STATE_FLAGS,
+            input.rflags & state::STATE_FLAGS,
+            "nop must not change flags"
+        );
+        // Compared whole rather than through `MXCSR_MODE`: the mode bits of the
+        // default MXCSR are all zero, so a masked comparison would be satisfied
+        // by an output slot the stub never wrote. NOP raises no SSE exception,
+        // so the entire word must come back as it went in.
+        assert_eq!(
+            out.mxcsr, input.mxcsr,
+            "nop must not change MXCSR, and the excursion must carry it both ways"
+        );
+        // The excursion's own control flow — the far-return frame and the
+        // PUSHFD that captures the result — must land outside the window both
+        // engines compare, or every case would report a memory divergence the
+        // instruction did not cause.
+        assert_eq!(
+            out_stack, stack,
+            "the excursion must not write into the compared stack window"
+        );
+    }
+}
+
+/// The other half of the scaffolding argument: the stub must *observe* a
+/// result, not hand back what it was given. `stc` sets CF and nothing else, so
+/// it separates "the excursion moved my flags through" from "the excursion
+/// watched an instruction run".
+#[test]
+fn mode32_stub_observes_an_effect() {
+    if !mode32::host_supports_mode32() {
+        return;
+    }
+    let mut oracle = Mode32Oracle::new();
+    oracle.compile(&[0xF9]).unwrap(); // stc
+
+    let mut input = X86State::zeroed();
+    input.gpr[state::RSP_INDEX] = oracle.stack_pointer();
+    assert_eq!(
+        input.rflags & CF,
+        0,
+        "the input must not already have CF set"
+    );
+
+    let (out, _) = oracle.run(&input, &vec![0u8; STACK_HI - STACK_LO]);
+
+    assert_eq!(
+        out.rflags & CF,
+        CF,
+        "stc must set CF on the compatibility-mode oracle"
+    );
+}
+
+/// The one that cannot pass by accident.
+///
+/// `DAA` is opcode `0x27`, and in 64-bit mode `0x27` is not an instruction at
+/// all — it is the `ES` segment prefix's old encoding, and the processor raises
+/// #UD for it. So there is no arrangement of a *64-bit* stub, however wrong,
+/// that produces the SDM's answer here: it either faults and takes the process
+/// with it, or the excursion really did put the CPU in 32-bit mode.
+///
+/// The two vectors are the two halves of the SDM's definition, which is why
+/// there are two. Both start from AF=0 and CF=0:
+///
+/// - `AL=0x0A` exercises only the first correction — the low nibble exceeds 9,
+///   so 6 is added and AF is set — and leaves CF clear, because `old_AL` is
+///   below `0x99`.
+/// - `AL=0x9A` exercises both — after the first correction `old_AL > 0x99`, so
+///   `0x60` is added as well, the result wraps to zero and CF is set.
+///
+/// EAX carries a marker in its upper three bytes that DAA is defined not to
+/// touch, so the case also pins that the excursion transfers a *register* and
+/// not just the byte the instruction reads.
+#[test]
+fn mode32_stub_runs_an_instruction_that_only_exists_in_32bit_mode() {
+    if !mode32::host_supports_mode32() {
+        return;
+    }
+    let mut oracle = Mode32Oracle::new();
+    oracle.compile(&[0x27]).unwrap(); // daa
+
+    const MARKER: u64 = 0x00BA_DC00;
+    let stack = vec![0u8; STACK_HI - STACK_LO];
+
+    for (al_in, al_out, cf_out) in [(0x0Au64, 0x10u64, 0u64), (0x9A, 0x00, CF)] {
+        let mut input = X86State::zeroed();
+        input.gpr[state::RSP_INDEX] = oracle.stack_pointer();
+        input.gpr[state::RAX_INDEX] = MARKER | al_in;
+        assert_eq!(
+            input.rflags & (CF | AF),
+            0,
+            "both vectors are defined from AF=0 and CF=0"
+        );
+
+        let (out, _) = oracle.run(&input, &stack);
+
+        assert_eq!(
+            out.gpr[state::RAX_INDEX],
+            MARKER | al_out,
+            "daa on AL={al_in:#04x} must give AL={al_out:#04x} and leave the \
+             rest of EAX alone"
+        );
+        assert_eq!(
+            out.rflags & CF,
+            cf_out,
+            "daa on AL={al_in:#04x} must leave CF={}",
+            cf_out != 0
+        );
+        assert_eq!(
+            out.rflags & AF,
+            AF,
+            "daa on AL={al_in:#04x} adjusts the low nibble, so it must set AF"
+        );
+    }
 }

@@ -87,3 +87,62 @@ pub fn run(
 
     Ok((out, stack_out, engine.reg_read(Register::RIP)))
 }
+
+/// The same run one mode down: `EngineMode::Mode32`, so the identical bytes are
+/// decoded as 32-bit code — which for the BCD adjusts is the difference between
+/// an instruction and a #UD.
+///
+/// Only the eight architectural GPRs, the eight low XMMs and EFLAGS are written,
+/// because those are all a compatibility-mode excursion can carry; see
+/// `oracle::assert_mode32_expressible`. Everything above them is left at the
+/// fresh engine's zero, which is what the input state holds for them too, so the
+/// harness can afterwards check remu64 did not write a register that does not
+/// exist in this mode.
+///
+/// All sixteen of each file are read *back*, for exactly that check.
+pub fn run_mode32(
+    insn: &[u8],
+    state: &X86State,
+    data_base: u64,
+    stack: &[u8],
+) -> remu64::Result<(X86State, Vec<u8>, u64)> {
+    assert!(
+        !(CODE_BASE..CODE_BASE + 0x1000).contains(&data_base),
+        "oracle data page collided with the emulated code page"
+    );
+
+    let mut engine: Engine<OwnedMemory> = Engine::new(EngineMode::Mode32);
+    engine.memory.map(CODE_BASE, 0x1000, Permission::ALL)?;
+    engine
+        .memory
+        .map(data_base, 0x1000, Permission::READ | Permission::WRITE)?;
+    engine.memory.write(CODE_BASE, insn)?;
+    engine.memory.write(data_base + STACK_LO as u64, stack)?;
+
+    for (i, reg) in GPR_REGS.iter().take(8).enumerate() {
+        engine.reg_write(*reg, state.gpr[i]);
+    }
+    for (i, reg) in XMM_REGS.iter().take(8).enumerate() {
+        engine.xmm_write(*reg, state.xmm[i]);
+    }
+    engine.reg_write(Register::RFLAGS, state.rflags);
+
+    let end = CODE_BASE + insn.len() as u64;
+    engine.emu_start(CODE_BASE, end, 0, MAX_STEPS)?;
+
+    let mut out = X86State::zeroed();
+    for (i, reg) in GPR_REGS.iter().enumerate() {
+        out.gpr[i] = engine.reg_read(*reg);
+    }
+    for (i, reg) in XMM_REGS.iter().enumerate() {
+        out.xmm[i] = engine.xmm_read(*reg);
+    }
+    out.rflags = engine.flags_read().bits();
+
+    let mut stack_out = vec![0u8; STACK_HI - STACK_LO];
+    engine
+        .memory
+        .read(data_base + STACK_LO as u64, &mut stack_out)?;
+
+    Ok((out, stack_out, engine.reg_read(Register::RIP)))
+}

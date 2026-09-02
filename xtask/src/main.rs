@@ -54,7 +54,8 @@ struct Step {
 /// `fmt` must be `--check` (a gate reports, it does not quietly rewrite the
 /// tree under a push), clippy must be `-D warnings` across every target, and
 /// the test step must carry the strict-mode variable of **every** oracle in the
-/// workspace — today `REMU64_REQUIRE_AVX=1` and `RDEX_REQUIRE_WIN64_ORACLE=1`.
+/// workspace — today `REMU64_REQUIRE_AVX=1`, `RDEX_REQUIRE_WIN64_ORACLE=1` and
+/// `REMU64_REQUIRE_MODE32=1`.
 ///
 /// The second one is registered here rather than left to the pre-flight on
 /// purpose. `preflight` already demands x86-64, which happens to make the
@@ -86,11 +87,12 @@ const GATE: &[Step] = &[
     },
     Step {
         name: "test",
-        proves: "the suite passes and both differential oracles actually ran",
+        proves: "the suite passes and every differential oracle actually ran",
         args: &["test", "--workspace"],
         env: &[
             ("REMU64_REQUIRE_AVX", "1"),
             ("RDEX_REQUIRE_WIN64_ORACLE", "1"),
+            ("REMU64_REQUIRE_MODE32", "1"),
         ],
     },
 ];
@@ -106,6 +108,21 @@ struct HostFacts {
     /// The 256-bit cases need it, and `REMU64_REQUIRE_AVX=1` turns its absence
     /// from a skip into a panic.
     avx: bool,
+    /// The Mode32 oracle leaves long mode through a far jump into a 32-bit code
+    /// segment and returns through a `retf`; without such a descriptor its
+    /// cases skip, and `REMU64_REQUIRE_MODE32=1` turns that skip into a panic.
+    ///
+    /// Unlike `avx`, this one is **not measured here, and the difference
+    /// matters**. Asking the question means executing `LAR` on the excursion's
+    /// selector, and this binary is `#![forbid(unsafe_code)]` with no
+    /// dependencies — neither of which is worth trading for an earlier error
+    /// message. So what `detect` records is the *necessary* condition it can
+    /// establish, and the sufficient one is enforced where the machine is
+    /// actually in hand: `REMU64_REQUIRE_MODE32=1` on the test step, which
+    /// fails the gate loudly on a host whose descriptor turns out to be
+    /// missing. Read this term as "the excursion is not impossible by
+    /// construction here", not as "this host has the segment".
+    mode32: bool,
 }
 
 impl HostFacts {
@@ -114,6 +131,11 @@ impl HostFacts {
             windows: cfg!(windows),
             x86_64: cfg!(target_arch = "x86_64"),
             avx: host_has_avx(),
+            // Compatibility mode is an x86-64 processor mode, and the selector
+            // the excursion uses is the one Windows keeps for 32-bit user code.
+            // See the field's doc for why this is a necessary condition rather
+            // than a measurement.
+            mode32: cfg!(windows) && cfg!(target_arch = "x86_64"),
         }
     }
 }
@@ -162,6 +184,14 @@ fn preflight(facts: HostFacts) -> Result<(), String> {
     if !facts.avx {
         missing.push(
             "  - no AVX: the 256-bit cases would skip, and REMU64_REQUIRE_AVX=1 \
+             turns that skip into a panic rather than a quiet `ok`",
+        );
+    }
+    if !facts.mode32 {
+        missing.push(
+            "  - no compatibility mode: the Mode32 oracle far-jumps into a 32-bit \
+             code segment to run the instructions that do not exist in 64-bit \
+             mode at all, so here it would skip, and REMU64_REQUIRE_MODE32=1 \
              turns that skip into a panic rather than a quiet `ok`",
         );
     }
@@ -328,6 +358,7 @@ mod tests {
         windows: true,
         x86_64: true,
         avx: true,
+        mode32: true,
     };
 
     #[test]
@@ -351,6 +382,20 @@ mod tests {
             err.contains("--no-verify"),
             "the refusal must name the deliberate bypass: {err}"
         );
+    }
+
+    /// The same failure one stage further out: a host where the excursion has
+    /// nowhere to jump. It cannot be produced by `detect` on this machine, which
+    /// is exactly why `preflight` takes its facts as an argument.
+    #[test]
+    fn a_host_without_compatibility_mode_is_refused_and_told_why() {
+        let err = preflight(HostFacts {
+            mode32: false,
+            ..CAPABLE
+        })
+        .expect_err("no 32-bit code segment must not pass the gate's pre-flight");
+        assert!(err.contains("no compatibility mode"), "{err}");
+        assert!(err.contains("REMU64_REQUIRE_MODE32=1"), "{err}");
     }
 
     #[test]
@@ -382,11 +427,13 @@ mod tests {
             windows: false,
             x86_64: false,
             avx: false,
+            mode32: false,
         })
         .expect_err("nothing about this host can run the oracle");
         assert!(err.contains("not Windows"), "{err}");
         assert!(err.contains("not x86-64"), "{err}");
         assert!(err.contains("no AVX"), "{err}");
+        assert!(err.contains("no compatibility mode"), "{err}");
     }
 
     /// The gate's shape is the requirement, not an implementation detail, so it
@@ -425,6 +472,7 @@ mod tests {
             &[
                 ("REMU64_REQUIRE_AVX", "1"),
                 ("RDEX_REQUIRE_WIN64_ORACLE", "1"),
+                ("REMU64_REQUIRE_MODE32", "1"),
             ]
         );
         assert!(test.args.contains(&"--workspace"), "{:?}", test.args);
@@ -434,7 +482,8 @@ mod tests {
     fn describe_renders_a_pasteable_command_line() {
         assert_eq!(
             describe(&GATE[2]),
-            "REMU64_REQUIRE_AVX=1 RDEX_REQUIRE_WIN64_ORACLE=1 cargo test --workspace"
+            "REMU64_REQUIRE_AVX=1 RDEX_REQUIRE_WIN64_ORACLE=1 REMU64_REQUIRE_MODE32=1 \
+             cargo test --workspace"
         );
         assert_eq!(describe(&GATE[0]), "cargo fmt --all --check");
     }

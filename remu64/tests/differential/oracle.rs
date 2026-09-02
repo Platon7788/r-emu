@@ -50,10 +50,51 @@
 //! - x87 state: not transferred either, but reachable all the same. The stub
 //!   issues FNINIT, so both engines start from the same empty FPU, and the x87
 //!   cases build the stack they need from the scratch page. See `x87.rs`.
+//!
+//! ## The 32-bit oracle
+//!
+//! [`Mode32Oracle`] is the same machine one mode down. It exists because the
+//! list above says "anything legal only outside 64-bit mode" is out of reach,
+//! and that is only true of a stub that never leaves 64-bit mode. This process
+//! can far-jump into the operating system's 32-bit user code segment, run
+//! genuine 32-bit instructions there, and `retf` back — see [`super::mode32`]
+//! for the host check that has to pass first.
+//!
+//! Structurally it is `NativeOracle` with a compatibility-mode excursion
+//! wrapped around the middle of it, and it deliberately reads the same way.
+//! Three things differ, and only these:
+//!
+//! 1. The instruction-bearing body is assembled with `CodeAssembler::new(32)`.
+//! 2. Only 8 GPRs, 8 XMMs, EFLAGS and MXCSR are transferred. R8-R15 and
+//!    XMM8-XMM15 do not exist in 32-bit mode, so the stub cannot read them and
+//!    the state it is handed must not claim to carry them.
+//! 3. The body is wrapped in a fixed 64-bit prologue, the far jump, and a
+//!    `push 0x33; push imm32; retf` epilogue into a 64-bit trampoline.
+//!
+//! Two facts about the excursion decide the shape of that wrapper, and both
+//! were measured rather than assumed:
+//!
+//! - **Compatibility mode leaves only ESP.** The host's RSP is far above
+//!   4 GiB, and the first push in 32-bit mode would write to its truncated low
+//!   half — an address that is not the stack and is usually not mapped at all.
+//!   Omitting the switch to a low stack is an access violation, not a wrong
+//!   answer, so the prologue switches and the trampoline restores.
+//! - **A 32-bit write zero-extends, so the body destroys the upper half of
+//!   every GPR it loads** — which is all eight of them. The *excursion itself*
+//!   preserves what it does not write (a register the body never touches comes
+//!   back with all 64 bits intact), but that is no help here: the discipline
+//!   `NativeOracle` already follows — save the host context **to memory**, never
+//!   to a register — is what makes the difference irrelevant, and it is followed
+//!   here for the same reason.
+//!
+//! The fault contract is unchanged: a #GP or a #UD inside the excursion takes
+//! the process down rather than failing a test, which is why the far jump is
+//! only ever attempted on a host whose descriptor has already been read.
 
 use iced_x86::code_asm::*;
 use std::ffi::c_void;
 
+use super::mode32::COMPAT32_CS;
 use super::state::{RFLAGS_BASE, STATE_FLAGS, X86State};
 
 #[link(name = "kernel32")]
@@ -82,13 +123,21 @@ const PAGE_SIZE: usize = 0x1000;
 /// stack window inside it, exactly as it was.
 const DATA_SIZE: usize = 2 * PAGE_SIZE;
 
-/// Where the search for a data page below 4 GiB starts, and how far it runs.
+/// Where the search for a page below 4 GiB starts, and how far it runs.
 ///
-/// Left to itself VirtualAlloc places this page above 4 GiB in a 64-bit
-/// process, and an address-size-32 string case names its buffers through
+/// Both of the oracle's pages are placed through it, for two independent
+/// reasons that happen to want the same thing.
+///
+/// The **data** page: left to itself VirtualAlloc places it above 4 GiB in a
+/// 64-bit process, and an address-size-32 string case names its buffers through
 /// ESI/EDI, which zero-extend into the full address — a buffer above 4 GiB
 /// cannot be named by one at all. Pinning the page low is what makes those cases
 /// expressible.
+///
+/// The **code** page: a stub that leaves 64-bit mode comes back through a
+/// compatibility-mode `retf`, which pops a **32-bit** offset. A return
+/// trampoline above 4 GiB has no address such a `retf` can name, so the page
+/// the stub is assembled into has to be low as well.
 ///
 /// The search walks upward in allocation-granularity steps and takes the first
 /// base that is free. Every test function builds its own `Harness`, and the
@@ -131,6 +180,23 @@ const OFF_YMM_OUT: i32 = 0x1600;
 /// YMM6-YMM15 covers the requirement without needing to distinguish.
 const OFF_HOST_YMM: i32 = 0x1800;
 
+/// The private stack a compatibility-mode excursion runs its *own* control flow
+/// on, and the one thing `Mode32Oracle` needs from the data page that
+/// `NativeOracle` does not.
+///
+/// The excursion returns with `push 0x33; push imm32; retf`, and those pushes
+/// have to land somewhere. The obvious somewhere — the ESP the instruction
+/// under test left behind — is inside the compared window, so eight bytes of
+/// return address would show up as a memory divergence in every single case.
+/// The obvious other somewhere — the host's RSP — does not exist in 32-bit
+/// mode, which is the whole problem. So the body restores ESP to here, *after*
+/// recording the ESP the instruction produced and before pushing anything.
+///
+/// It sits in the second page, which remu64 never maps and nothing compares,
+/// above every transfer area defined there — pinned by a compile-time
+/// assertion at the bottom of this file.
+const OFF_COMPAT_STACK: i32 = 0x1F00;
+
 /// Window of the data page that both engines treat as the scratch stack and
 /// that gets compared after every run.
 pub const STACK_LO: usize = 0x400;
@@ -158,42 +224,51 @@ pub struct NativeOracle {
     wide: bool,
 }
 
+/// Reserve and commit `size` bytes at the first free allocation-granularity
+/// base in the low window, or panic saying which page could not be placed and
+/// what its being low buys.
+///
+/// Every caller needs the address to fit in 32 bits, so the fit is asserted
+/// here rather than at each call site: `LOW_SEARCH_END` already guarantees it,
+/// and the assertion is what keeps that true if the window is ever widened.
+fn alloc_low(size: usize, protect: u32, what: &str, why: &str) -> *mut u8 {
+    let p = (LOW_SEARCH_START..LOW_SEARCH_END)
+        .step_by(ALLOC_GRANULARITY)
+        .map(|base| unsafe {
+            VirtualAlloc(base as *mut c_void, size, MEM_COMMIT_RESERVE, protect) as *mut u8
+        })
+        .find(|p| !p.is_null())
+        .unwrap_or_else(|| {
+            panic!(
+                "no free {what} below 4 GiB in [{LOW_SEARCH_START:#x}, \
+                 {LOW_SEARCH_END:#x}); {why}"
+            )
+        });
+    assert!(
+        (p as u64) + size as u64 <= u32::MAX as u64,
+        "{what} at {:#x} does not fit below 4 GiB",
+        p as u64
+    );
+    p
+}
+
 impl NativeOracle {
     pub fn new() -> Self {
-        let data = (LOW_SEARCH_START..LOW_SEARCH_END)
-            .step_by(ALLOC_GRANULARITY)
-            .map(|base| unsafe {
-                VirtualAlloc(
-                    base as *mut c_void,
-                    DATA_SIZE,
-                    MEM_COMMIT_RESERVE,
-                    PAGE_READWRITE,
-                ) as *mut u8
-            })
-            .find(|p| !p.is_null())
-            .unwrap_or_else(|| {
-                panic!(
-                    "no free data page below 4 GiB in [{LOW_SEARCH_START:#x}, \
-                     {LOW_SEARCH_END:#x}); the address-size-32 string cases cannot \
-                     address a buffer above it"
-                )
-            });
-        assert!(
-            (data as u64) + DATA_SIZE as u64 <= u32::MAX as u64,
-            "data page at {:#x} does not fit below 4 GiB",
-            data as u64
+        let data = alloc_low(
+            DATA_SIZE,
+            PAGE_READWRITE,
+            "data page",
+            "the address-size-32 string cases cannot address a buffer above it",
         );
 
         // One page of code is far more than any single-instruction stub needs.
-        let code = unsafe {
-            VirtualAlloc(
-                std::ptr::null_mut(),
-                PAGE_SIZE,
-                MEM_COMMIT_RESERVE,
-                PAGE_EXECUTE_READWRITE,
-            )
-        } as *mut u8;
-        assert!(!code.is_null(), "VirtualAlloc failed for the code page");
+        let code = alloc_low(
+            PAGE_SIZE,
+            PAGE_EXECUTE_READWRITE,
+            "code page",
+            "a stub that returns from compatibility mode does so through a `retf` \
+             that pops a 32-bit offset, which cannot name a trampoline above it",
+        );
 
         Self {
             data,
@@ -458,3 +533,456 @@ impl NativeOracle {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// The 32-bit oracle
+// ---------------------------------------------------------------------------
+
+/// Layout of the Mode32 stub's code region.
+///
+/// `NativeOracle` assembles one blob and copies it to the top of its page.
+/// This one cannot: it is three blobs — two at bitness 64, one at bitness 32 —
+/// and the prologue has to know where the body starts *before* the body is
+/// assembled, so they cannot be laid out by concatenation either. Fixed slots
+/// with a size assertion each is the simplest arrangement that gives every
+/// blob an address up front. The slots are far larger than the blobs (the
+/// biggest is under 300 bytes), because the only cost of that is address space
+/// and the cost of being wrong is a stub that overwrites its own body.
+const MODE32_CODE_SIZE: usize = 2 * PAGE_SIZE;
+/// The `m16:32` far pointer the outbound `jmp far` reads: the body's 32-bit
+/// offset followed by [`COMPAT32_CS`].
+const OFF_FAR_PTR: usize = 0x0000;
+const OFF_ENTRY: usize = 0x0010;
+const OFF_BODY32: usize = 0x0400;
+const OFF_TRAMPOLINE: usize = 0x1000;
+
+/// `NativeOracle` one mode down: the same save/load/execute/capture stub, with
+/// a compatibility-mode excursion wrapped around the middle of it. See this
+/// file's header for what differs and why.
+pub struct Mode32Oracle {
+    data: *mut u8,
+    code: *mut u8,
+    compiled: bool,
+}
+
+impl Mode32Oracle {
+    pub fn new() -> Self {
+        let data = alloc_low(
+            DATA_SIZE,
+            PAGE_READWRITE,
+            "data page",
+            "a 32-bit body can only name an address that fits in 32 bits — its \
+             inputs, its outputs and the stack it runs on alike",
+        );
+        let code = alloc_low(
+            MODE32_CODE_SIZE,
+            PAGE_EXECUTE_READWRITE,
+            "code region",
+            "the excursion returns through a `retf` that pops a 32-bit offset, \
+             which cannot name a trampoline above it",
+        );
+
+        Self {
+            data,
+            code,
+            compiled: false,
+        }
+    }
+
+    pub fn data_base(&self) -> u64 {
+        self.data as u64
+    }
+
+    pub fn stack_pointer(&self) -> u64 {
+        self.data as u64 + STACK_OFF as u64
+    }
+
+    /// Top of the excursion's private stack. See [`OFF_COMPAT_STACK`].
+    fn compat_stack(&self) -> u32 {
+        (self.data as usize + OFF_COMPAT_STACK as usize) as u32
+    }
+
+    /// JIT the whole excursion around `insn` and leave it ready to run. One
+    /// compile serves every input state for that instruction, exactly as
+    /// [`NativeOracle::compile`] does.
+    ///
+    /// **The caller must have established
+    /// [`super::mode32::host_supports_mode32`] first.** A far jump through a
+    /// selector that is absent, or that describes a 64-bit or a data segment,
+    /// faults inside the stub — and a fault here takes the process down rather
+    /// than failing a test, which is the same contract the 64-bit oracle has
+    /// about DIV-by-zero and #UD.
+    pub fn compile(&mut self, insn: &[u8]) -> Result<(), IcedError> {
+        let code = self.code as u64;
+        let body32 = code + OFF_BODY32 as u64;
+        let trampoline = code + OFF_TRAMPOLINE as u64;
+
+        let mut far_ptr = Vec::with_capacity(6);
+        far_ptr.extend_from_slice(&(body32 as u32).to_le_bytes());
+        far_ptr.extend_from_slice(&COMPAT32_CS.to_le_bytes());
+
+        let entry = self.entry_stub(code + OFF_ENTRY as u64, code + OFF_FAR_PTR as u64)?;
+        let body = self.body32_stub(insn, body32, trampoline)?;
+        let back = self.trampoline_stub(trampoline)?;
+
+        for (off, end, bytes, what) in [
+            (OFF_FAR_PTR, OFF_ENTRY, &far_ptr, "far pointer"),
+            (OFF_ENTRY, OFF_BODY32, &entry, "64-bit prologue"),
+            (OFF_BODY32, OFF_TRAMPOLINE, &body, "32-bit body"),
+            (OFF_TRAMPOLINE, MODE32_CODE_SIZE, &back, "64-bit trampoline"),
+        ] {
+            assert!(
+                bytes.len() <= end - off,
+                "the {what} is {} bytes and its slot is {}",
+                bytes.len(),
+                end - off
+            );
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.code.add(off), bytes.len());
+            }
+        }
+        unsafe {
+            FlushInstructionCache(
+                GetCurrentProcess(),
+                self.code as *const c_void,
+                MODE32_CODE_SIZE,
+            );
+        }
+        self.compiled = true;
+        Ok(())
+    }
+
+    /// The 64-bit prologue: put the host's context somewhere no 32-bit write
+    /// can reach, move to a stack a 32-bit ESP can name, and leave long mode.
+    ///
+    /// Everything here is what `NativeOracle::compile`'s prologue does, for the
+    /// same reasons, plus the stack switch. The MXCSR *save* is here rather
+    /// than in the body because this is the last point at which a 64-bit
+    /// register is available to address it; the MXCSR *load* is in the body,
+    /// next to the rest of the state transfer.
+    fn entry_stub(&self, at: u64, far_ptr: u64) -> Result<Vec<u8>, IcedError> {
+        let base = self.data as u64;
+        let mut a = CodeAssembler::new(64)?;
+        let xmms: [AsmRegisterXmm; 16] = [
+            xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13,
+            xmm14, xmm15,
+        ];
+
+        a.mov(rax, base + OFF_HOST as u64)?;
+        a.mov(qword_ptr(rax + HOST_RBX), rbx)?;
+        a.mov(qword_ptr(rax + HOST_RBP), rbp)?;
+        a.mov(qword_ptr(rax + HOST_RSI), rsi)?;
+        a.mov(qword_ptr(rax + HOST_RDI), rdi)?;
+        a.mov(qword_ptr(rax + HOST_RSP), rsp)?;
+        a.mov(qword_ptr(rax + HOST_R12), r12)?;
+        a.mov(qword_ptr(rax + HOST_R13), r13)?;
+        a.mov(qword_ptr(rax + HOST_R14), r14)?;
+        a.mov(qword_ptr(rax + HOST_R15), r15)?;
+
+        a.mov(rax, base + OFF_HOST_XMM as u64)?;
+        for (slot, x) in xmms[HOST_XMM_FIRST..].iter().enumerate() {
+            a.movaps(xmmword_ptr(rax + (slot as i32) * 16), *x)?;
+        }
+
+        // As in the 64-bit stub: both engines start from the state FNINIT
+        // establishes, which is the one `FpuState::default()` describes.
+        a.fninit()?;
+
+        a.mov(rax, base + OFF_HOST_MXCSR as u64)?;
+        a.stmxcsr(dword_ptr(rax))?;
+
+        // The stack switch. In compatibility mode only ESP is consulted, so the
+        // host's RSP — far above 4 GiB — becomes its own truncated low half,
+        // which is not the stack and is usually not mapped. Omitting this line
+        // is an access violation on the excursion's first push; that was
+        // measured, not reasoned about.
+        a.mov(rsp, self.compat_stack() as u64)?;
+
+        let mut bytes = a.assemble(at)?;
+
+        // `jmp far ptr [rip+disp32]` — `FF /5` through the `m16:32` pointer at
+        // `far_ptr`. `code_asm` has no far-jump mnemonic, and these are the
+        // bytes the measured excursion used.
+        bytes.extend_from_slice(&[0xFF, 0x2D]);
+        let next_insn = at + bytes.len() as u64 + 4;
+        bytes.extend_from_slice(&((far_ptr as i64 - next_insn as i64) as i32).to_le_bytes());
+        Ok(bytes)
+    }
+
+    /// The instruction-bearing body, assembled at bitness 32 and executed in
+    /// compatibility mode. Step for step the middle of `NativeOracle::compile`,
+    /// over eight registers instead of sixteen.
+    fn body32_stub(&self, insn: &[u8], at: u64, trampoline: u64) -> Result<Vec<u8>, IcedError> {
+        // Every address the body names has to fit in 32 bits; `alloc_low`
+        // asserted that for the whole data page.
+        let base = self.data as usize as u32;
+        let mut a = CodeAssembler::new(32)?;
+        let regs: [AsmRegister32; 8] = [eax, ecx, edx, ebx, esp, ebp, esi, edi];
+        let xmms: [AsmRegisterXmm; 8] = [xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7];
+
+        // --- MXCSR: install the run's. The host's went aside in the prologue.
+        a.mov(eax, base + OFF_MXCSR_IN as u32)?;
+        a.ldmxcsr(dword_ptr(eax))?;
+
+        // --- the vector state, before the flags: MOVAPS writes no flag and no
+        // GPR but EAX, which the flag load overwrites anyway.
+        a.mov(eax, base + OFF_XMM_IN as u32)?;
+        for (i, x) in xmms.iter().enumerate() {
+            a.movaps(*x, xmmword_ptr(eax + (i as i32) * 16))?;
+        }
+
+        // --- the test state. Flags first, while ESP is still the excursion's
+        // own stack; then the GPRs, none of which disturb flags. ESP is loaded
+        // among them, and that is what puts the instruction under test on the
+        // scratch-stack window both engines compare.
+        a.mov(eax, base + OFF_IN as u32)?;
+        a.push(dword_ptr(eax + OFF_RFLAGS))?;
+        a.popfd()?;
+        // `i` indexes `regs` and drives the OFF_IN byte offset in lockstep.
+        #[allow(clippy::needless_range_loop)]
+        for i in 1..8 {
+            a.mov(regs[i], dword_ptr(eax + OFF_IN + (i as i32) * 8))?;
+        }
+        a.mov(eax, dword_ptr(eax))?;
+
+        // --- the instruction under test, exactly as remu64 will see it
+        a.db(insn)?;
+
+        // --- capture. `mov moffs32, eax` is the 32-bit form of the same trick,
+        // and it matters more here: there are eight registers rather than
+        // sixteen, and the stack a spill would otherwise use is inside the
+        // window this run compares.
+        a.mov(dword_ptr(base + OFF_SCRATCH as u32), eax)?;
+
+        a.mov(eax, base + OFF_OUT as u32)?;
+        // `i` indexes `regs` and drives the OFF_OUT byte offset in lockstep.
+        // The slots stay eight bytes apart, as in the 64-bit block, so that one
+        // layout describes both oracles; the body writes the low half of each
+        // and `run` clears the block beforehand.
+        #[allow(clippy::needless_range_loop)]
+        for i in 1..8 {
+            a.mov(dword_ptr(eax + (i as i32) * 8), regs[i])?;
+        }
+
+        // EBX is recorded now, so it can carry the vector-capture pointer.
+        a.mov(ebx, base + OFF_XMM_OUT as u32)?;
+        for (i, x) in xmms.iter().enumerate() {
+            a.movaps(xmmword_ptr(ebx + (i as i32) * 16), *x)?;
+        }
+        a.mov(ebx, base + OFF_MXCSR_OUT as u32)?;
+        a.stmxcsr(dword_ptr(ebx))?;
+
+        // ESP has been recorded, so the excursion's own stack can come back —
+        // and it has to, before anything is pushed: PUSHFD at the instruction's
+        // ESP would write four bytes into the compared window, and the
+        // far-return frame below would write eight more.
+        a.mov(esp, self.compat_stack())?;
+        a.pushfd()?;
+        a.pop(ecx)?;
+        a.mov(dword_ptr(eax + OFF_RFLAGS), ecx)?;
+
+        a.mov(ecx, dword_ptr(base + OFF_SCRATCH as u32))?;
+        a.mov(dword_ptr(eax), ecx)?;
+
+        // --- back to long mode: push the 64-bit code selector and the
+        // trampoline's 32-bit offset, and far-return through them. Byte for
+        // byte the sequence the measured excursion used.
+        let mut tail = vec![0x6A, 0x33, 0x68];
+        tail.extend_from_slice(&(trampoline as u32).to_le_bytes());
+        tail.push(0xCB);
+        a.db(&tail)?;
+
+        a.assemble(at)
+    }
+
+    /// Where the `retf` lands. Its whole job is to undo the prologue.
+    ///
+    /// RSP arrives as the excursion's ESP, zero-extended — a real address, but
+    /// not the host's stack — so nothing here may touch the stack until it has
+    /// been put back, and nothing does.
+    fn trampoline_stub(&self, at: u64) -> Result<Vec<u8>, IcedError> {
+        let base = self.data as u64;
+        let mut a = CodeAssembler::new(64)?;
+        let xmms: [AsmRegisterXmm; 16] = [
+            xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13,
+            xmm14, xmm15,
+        ];
+
+        a.mov(rax, base + OFF_HOST as u64)?;
+        a.mov(rsp, qword_ptr(rax + HOST_RSP))?;
+
+        // The test state may have left DF set; Rust's ABI assumes it is clear.
+        // DF survives the mode switch, so clearing it here covers the excursion
+        // as well as the instruction.
+        a.cld()?;
+
+        a.mov(rbx, qword_ptr(rax + HOST_RBX))?;
+        a.mov(rbp, qword_ptr(rax + HOST_RBP))?;
+        a.mov(rsi, qword_ptr(rax + HOST_RSI))?;
+        a.mov(rdi, qword_ptr(rax + HOST_RDI))?;
+        a.mov(r12, qword_ptr(rax + HOST_R12))?;
+        a.mov(r13, qword_ptr(rax + HOST_R13))?;
+        a.mov(r14, qword_ptr(rax + HOST_R14))?;
+        a.mov(r15, qword_ptr(rax + HOST_R15))?;
+
+        a.mov(rcx, base + OFF_HOST_MXCSR as u64)?;
+        a.ldmxcsr(dword_ptr(rcx))?;
+        a.mov(rcx, base + OFF_HOST_XMM as u64)?;
+        for (slot, x) in xmms[HOST_XMM_FIRST..].iter().enumerate() {
+            a.movaps(*x, xmmword_ptr(rcx + (slot as i32) * 16))?;
+        }
+        a.ret()?;
+        a.assemble(at)
+    }
+
+    /// Run the compiled excursion against `state` over `stack` and report what
+    /// the hardware produced.
+    pub fn run(&mut self, state: &X86State, stack: &[u8]) -> (X86State, Vec<u8>) {
+        assert!(self.compiled, "run() before compile()");
+        assert_eq!(stack.len(), STACK_HI - STACK_LO);
+        assert_mode32_expressible(state);
+
+        unsafe {
+            let in_ptr = self.data.offset(OFF_IN as isize) as *mut u64;
+            for i in 0..8 {
+                in_ptr.add(i).write(state.gpr[i]);
+            }
+            // Belt and braces, as in the 64-bit stub: never let a stray TF or
+            // IOPL bit reach POPFD.
+            in_ptr
+                .add(OFF_RFLAGS as usize / 8)
+                .write(RFLAGS_BASE | (state.rflags & STATE_FLAGS));
+
+            let xmm_in = self.data.offset(OFF_XMM_IN as isize) as *mut u128;
+            for i in 0..8 {
+                xmm_in.add(i).write(state.xmm[i]);
+            }
+
+            (self.data.offset(OFF_MXCSR_IN as isize) as *mut u32).write(state.mxcsr);
+
+            // Clear every output slot before the run. Nothing downstream needs
+            // it — the body writes all of them — which is exactly why it is
+            // here: a body that stopped writing one would otherwise hand back
+            // the *previous* run's value for it, and a round-trip test would
+            // still pass.
+            std::ptr::write_bytes(self.data.offset(OFF_OUT as isize), 0, 0x100);
+            std::ptr::write_bytes(self.data.offset(OFF_XMM_OUT as isize), 0, 8 * 16);
+            std::ptr::write_bytes(self.data.offset(OFF_MXCSR_OUT as isize), 0, 4);
+
+            std::ptr::copy_nonoverlapping(
+                stack.as_ptr(),
+                self.data.add(STACK_LO),
+                STACK_HI - STACK_LO,
+            );
+
+            let stub: extern "C" fn() = std::mem::transmute(self.code.add(OFF_ENTRY));
+            stub();
+
+            let out_base = self.data.offset(OFF_OUT as isize);
+            let mut out = X86State::zeroed();
+            for i in 0..8 {
+                out.gpr[i] = (out_base.add(i * 8) as *const u32).read() as u64;
+            }
+            out.rflags = (out_base.add(OFF_RFLAGS as usize) as *const u32).read() as u64;
+
+            let xmm_out = self.data.offset(OFF_XMM_OUT as isize) as *const u128;
+            for i in 0..8 {
+                out.xmm[i] = xmm_out.add(i).read();
+            }
+            out.mxcsr = (self.data.offset(OFF_MXCSR_OUT as isize) as *const u32).read();
+
+            let mut stack_out = vec![0u8; STACK_HI - STACK_LO];
+            std::ptr::copy_nonoverlapping(
+                self.data.add(STACK_LO),
+                stack_out.as_mut_ptr(),
+                STACK_HI - STACK_LO,
+            );
+
+            (out, stack_out)
+        }
+    }
+}
+
+/// The contract [`Mode32Oracle::run`] enforces on the state it is handed.
+///
+/// A 32-bit excursion cannot carry the upper half of a GPR, and it cannot carry
+/// R8-R15 or XMM8-XMM15 at all — they do not exist in the mode the body runs
+/// in. Refusing such a state is the point: truncating it quietly would hand the
+/// hardware a *different* input than the one the case gave remu64, and the two
+/// would then agree about something nobody asked.
+fn assert_mode32_expressible(state: &X86State) {
+    for i in 0..8 {
+        assert!(
+            state.gpr[i] <= u32::MAX as u64,
+            "{} is {:#x}: a 32-bit excursion carries 32 bits of it, so a state \
+             holding more is one the two engines would not share",
+            super::state::GPR_NAMES[i],
+            state.gpr[i]
+        );
+    }
+    for i in 8..16 {
+        assert_eq!(
+            state.gpr[i],
+            0,
+            "{} does not exist in 32-bit mode and must be zero here",
+            super::state::GPR_NAMES[i]
+        );
+        assert_eq!(
+            state.xmm[i], 0,
+            "xmm{i} does not exist in 32-bit mode and must be zero here"
+        );
+    }
+    assert!(
+        state.ymm_hi.iter().all(|&hi| hi == 0),
+        "the Mode32 oracle transfers no YMM upper half"
+    );
+}
+
+/// Narrow a generated state into the subset a 32-bit excursion can carry: the
+/// low 32 bits of the eight architectural GPRs, the low eight XMMs, the flags
+/// and MXCSR.
+///
+/// Everything the excursion cannot transfer is zeroed here, deliberately and in
+/// one place, so that [`assert_mode32_expressible`] accepts the result and both
+/// engines are afterwards given the identical thing.
+pub fn narrow_to_mode32(state: &X86State) -> X86State {
+    let mut out = X86State::zeroed();
+    for i in 0..8 {
+        out.gpr[i] = state.gpr[i] & u32::MAX as u64;
+    }
+    out.xmm[..8].copy_from_slice(&state.xmm[..8]);
+    out.rflags = RFLAGS_BASE | (state.rflags & STATE_FLAGS);
+    out.mxcsr = state.mxcsr;
+    out
+}
+
+/// The excursion's private stack must be in the second page — the one remu64
+/// never maps and nothing compares — and it must not grow down into any
+/// transfer area defined there.
+///
+/// It is a compile-time check rather than a test because it is a claim about
+/// constants and because the failure it guards against is silent: a new
+/// transfer area placed above `OFF_HOST_YMM`, or the stack moved down to make
+/// room for one, would let the far-return frame overwrite saved host state on
+/// every run, and the symptom would be a corrupted host register rather than a
+/// failed comparison. Whoever writes that line should not be able to build.
+const _: () = {
+    // The highest byte any transfer area occupies: the 256-bit host-save block,
+    // ten registers of thirty-two bytes.
+    const HIGHEST_TRANSFER_BYTE: i32 = OFF_HOST_YMM + 10 * 32;
+
+    assert!(
+        OFF_COMPAT_STACK as usize >= PAGE_SIZE,
+        "the excursion's private stack must be in the second data page, which \
+         remu64 never maps and nothing compares"
+    );
+    assert!(
+        OFF_COMPAT_STACK as usize <= DATA_SIZE,
+        "the excursion's private stack must be inside the data allocation"
+    );
+    assert!(
+        OFF_COMPAT_STACK - HIGHEST_TRANSFER_BYTE >= 256,
+        "the excursion's private stack grows down out of its headroom and into \
+         a transfer area"
+    );
+};
