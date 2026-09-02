@@ -242,7 +242,9 @@ holes in the Win64 ABI oracle's coverage — the oracle checks what `setup_fastc
 and these are things it cannot express at all, so no test can be added without an API change
 first. The review ranked them as the likely next bugs.
 
-- `[ ]` **Hidden-pointer struct returns are not modelled.** Win64 returns anything wider than
+- `[x]` **Hidden-pointer struct returns — closed in Stage 3A** (`ReturnKind`, and
+  `execute_function_with_return`/`read_return_struct`). The description below is kept as the
+  statement of what was wrong, because it is the clearest one written. Win64 returns anything wider than
   8 bytes (and anything not 1/2/4/8 bytes) through a caller-allocated buffer whose address is a
   *hidden first argument* in RCX, shifting every declared argument one position right and
   returning that same pointer in RAX. `setup_fastcall` receives a flat value list with no
@@ -250,7 +252,8 @@ first. The review ranked them as the likely next bugs.
   today places every argument one register early and leaves the callee writing its result
   through whatever happened to be in RCX. For a crate whose worked example calls Unreal
   functions returning `FString`/`FVector`, this is not hypothetical.
-- `[ ]` **`f32` cannot be passed.** `ArgumentType::Float(f64)` is the only float carrier, and a
+- `[x]` **`f32` — closed in Stage 3A** (`ArgumentType::Float32`). Kept below for the same
+  reason. `ArgumentType::Float(f64)` is the only float carrier, and a
   callee declaring `float` reads the *low 32 bits* of its XMM register. Passing
   `Float(x as f64)` therefore delivers the low half of a double's bit pattern — garbage, not
   `x`. There is no correct way to call a function taking a `float` today; it needs its own

@@ -103,14 +103,14 @@ These were checked directly, not taken from a report. Each is the reason a task 
 Four tasks remain from `docs/plans/stage3a-debt.md`; they are unchanged and come first because
 they are nearly done and they touch code the later stages rewrite.
 
-- [ ] **3B.1** `check_executable` runs twice per instruction — measure, then decide and
+- [x] **3B.1** `check_executable` runs twice per instruction — measure, then decide and
   document (Task 5 of the 3A plan).
-- [ ] **3B.2** `raw_context_arch_name`'s two ranked mutants — attempt, or record as accepted
+- [x] **3B.2** `raw_context_arch_name`'s two ranked mutants — attempt, or record as accepted
   (Task 7). **Note:** Stage 6 makes a 32-bit `MinidumpRawContext` a real fixture rather than a
   contrivance, so this may be cheaper to close there. Decide when 3B.2 is reached.
-- [ ] **3B.3** The two decisions: `CowMemory` tombstones (do not implement) and the
+- [x] **3B.3** The two decisions: `CowMemory` tombstones (do not implement) and the
   exit-criterion dump (keep the honest refusal) — Task 8.
-- [ ] **3B.4** Close the stage: prune the nine stale `worktree-agent-*` branches, run the full
+- [x] **3B.4** Close the stage: prune the nine stale `worktree-agent-*` branches, run the full
   gate, update the ROADMAP, merge (Task 9).
 
 ---
@@ -194,7 +194,7 @@ at ~2000× the cost.
 
 ## 4B — The semantics, each gated by 4A where 4A can reach it
 
-- [ ] **4B.1 CPUID honesty — do this first and alone.** Clear the SEP bit until 4B.5 lands.
+- [x] **4B.1 CPUID honesty — do this first and alone.** Clear the SEP bit until 4B.5 lands.
   Advertising `SYSENTER` while it returns `UnsupportedInstruction` is the project's own
   recorded policy being broken, and detection-based 32-bit code dies on it.
 - [ ] **4B.2 An address-size attribute helper.** `address_size_bits(inst)` derived from the
