@@ -373,48 +373,53 @@ rather than rushed. They are small, and they are in the code the decode cache wi
   implying it had reproduced someone else's exercise. Anyone wanting a runnable fixture has the
   supported path: the minidump builder in `rdex/tests/minidump_context_test.rs`.
 
-### 3C — Base SSE/SSE2 holes, found by the CPUID honesty audit (2026-09-02)
+### 3C — The SSE/SSE2 holes, measured (2026-09-02) — **the production blocker**
 
 **This is the most consequential thing found since Stage 2 closed, and it contradicts a claim
-this file makes.** Stage 1 records SSE4.1 and SSE4.2 as *complete* and advertises their CPUID
-bits. Base **SSE and SSE2** do not have the same coverage: a large set of instructions has **no
-arm in `engine.rs`'s dispatch at all** and returns `UnsupportedInstruction`. Verified by grep
-over the single dispatch site and spot-checked by execution — `addpd`, `sqrtps`, `maxps`,
-`movmskps`, `comisd` and `xorpd` all fail, while the single-precision controls `addps` and
-`xorps` dispatch fine.
+this file makes.** Stage 1 records SSE4.1 and SSE4.2 as *complete* and CPUID advertises SSE and
+SSE2. A systematic probe — 86 instructions assembled, executed in the engine, and checked for
+`UnsupportedInstruction` — found **69 of them missing**. Not inferred from a grep: each was run.
 
-The pattern is that packed-**double** forms and several packed-single ones were never written
-while their `ps` siblings were. These are not exotic: any double-precision arithmetic uses
-`ADDPD`/`MULPD`/`SUBPD`/`DIVPD`, every comparison of doubles uses `COMISD`/`UCOMISD`, and
-`MOVMSKPS` appears in essentially every vectorised loop. A dumped function doing floating-point
-work will hit one within a few hundred instructions, so this bears directly on Stage 2's
-"can run real code" claim.
+The pattern is that packed-**double** forms and a large slice of packed-single were never
+written while their `ps` siblings were. `addps` and `xorps` dispatch; `addpd` and `xorpd` do
+not. These are not exotic instructions. Any double-precision arithmetic uses
+`ADDPD`/`MULPD`/`SUBPD`/`DIVPD`; every comparison of doubles uses `COMISD`/`UCOMISD`; every
+clamp uses `MAXPD`/`MINSD`; `MOVMSKPS` appears in essentially every vectorised loop; and
+`MOVHLPS`/`MOVLPS` are how compilers spill and reload halves of a vector. A dumped function
+doing floating-point work hits one within a few hundred instructions — so this lands directly
+on Stage 2's "can run real code" claim, and on the VM-handler workload in
+`docs/plans/dual-architecture.md` Stage 7, where obfuscators hide behind SSE.
 
-- `[ ]` **SSE:** `SQRTPS`, `SQRTSS`, `MAXPS`, `MINPS`, `MAXSS`, `MINSS`, `ANDNPS`, `RCPPS`,
-  `RSQRTPS`, `MOVMSKPS`, `MOVNTPS`.
-- `[ ]` **SSE2:** `ADDPD`, `MULPD`, `SUBPD`, `DIVPD`, `SQRTPD`, `SQRTSD`, `COMISD`, `UCOMISD`,
-  `ANDPD`, `XORPD`, `MOVHPS`, `MOVLPS`, `MOVHPD`, `MOVLPD`, `MOVHLPS`, `CVTPD2DQ`,
-  `CVTTPD2DQ`, `CVTDQ2PD`.
-- `[ ]` **SSE4.1:** `MOVNTDQA` — the one gap under a bit this file calls complete.
-- `[ ]` **AVX:** `VEXTRACTF128`, `VPERM2F128`, and the VEX scalar forms `VADDSD`, `VADDSS`,
-  `VMOVSS`, `VMOVSD`, `VSQRTSD`.
-- `[ ]` **AVX2:** `VPMOVSX*`/`VPMOVZX*`, `VPHADDW`, `VPMADDWD`, `VMPSADBW`.
-- `[ ]` **x87:** `FCMOVcc` — promised by `CPUID.1:EDX.CMOV` together with `FPU`, both of which
-  are set. The bit stays set because `CMOVcc` itself works and is x86-64 baseline; clearing it
-  to hide `FCMOV` would suppress a working feature. Recorded here instead.
-- `[ ]` **`FXRSTOR64`** — `FXSAVE`/`FXSAVE64`/`FXRSTOR` share an arm and the 64-bit restore was
-  never added beside it. It is what 64-bit code actually emits.
-- `[ ]` **`PREFETCH`** — undispatched, and advertised ambiguously: Intel reads
-  `CPUID.80000001:ECX.PREFETCHW` as `PREFETCHW` alone (which does dispatch), AMD as both. A
-  *hint* that halts the run is worse than the ambiguity, so the correct implementation is a
-  no-op with the SDM's reasoning cited.
-- `[ ]` **Max-leaf overclaim.** Leaf 0 reports a maximum standard leaf of `0x16` while leaves
-  3-6 and 8-0x16 answer zeros; `0x80000000` reports `0x80000008` while `0x80000005`-`8` answer
-  zeros. Not feature bits, so outside the no-false-advertising rule as written, but the same
-  species — and leaf `0x0D` becomes load-bearing the moment `XSAVE` is re-advertised.
+The CPUID honesty test does not catch this and says so in its own module doc: it asks whether a
+family's *defining* members dispatch, not whether the family is closed. Both are needed.
 
-*(gate for every line above: the differential oracle, which is what makes "implemented" mean
-something here. The CPUID honesty test then requires the bit and the arm to move together.)*
+Waves, each gated by the differential oracle — which is what makes "implemented" mean something
+here — and each re-probed afterwards so the count is measured, not asserted:
+
+- `[ ]` **3C.1 arithmetic:** `ADDPD` `SUBPD` `MULPD` `DIVPD` `SQRTPD` `SQRTSD` `SQRTPS`
+  `SQRTSS` `MAXPD` `MINPD` `MAXSD` `MINSD` `MAXPS` `MINPS` `MAXSS` `MINSS` `RCPPS` `RCPSS`
+  `RSQRTPS` `RSQRTSS`. MIN/MAX carry the SDM's asymmetric NaN and signed-zero rules, which is
+  exactly the kind of detail a hand-written test gets wrong and the oracle does not.
+- `[ ]` **3C.2 logic, compares, masks:** `ANDPD` `ANDNPD` `ORPD` `XORPD` `ANDNPS` `CMPPD`
+  `COMISD` `UCOMISD` `MOVMSKPS` `MOVMSKPD`.
+- `[ ]` **3C.3 moves and conversions:** `MOVHPS` `MOVLPS` `MOVHPD` `MOVLPD` `MOVHLPS`
+  `MOVNTPS` `MOVNTDQ` `MOVNTDQA` `MASKMOVDQU` `LDDQU` `CVTPD2DQ` `CVTTPD2DQ` `CVTDQ2PD`.
+- `[ ]` **3C.4 SSE3:** `MOVDDUP` `MOVSHDUP` `MOVSLDUP` `HADDPD` `HADDPS` `HSUBPD` `HSUBPS`
+  `ADDSUBPD` `ADDSUBPS` — and only then set `CPUID.1:ECX.SSE3`, which is currently and
+  correctly clear.
+- `[ ]` **3C.5 AVX scalar and lane:** `VADDSD` `VADDSS` `VSUBSD` `VMULSD` `VDIVSD` `VSQRTSD`
+  `VMOVSS` `VMOVSD` `VUCOMISD` `VEXTRACTF128` `VPERM2F128`.
+- `[ ]` **3C.6 AVX2 leftovers:** `VPMOVSX*` `VPMOVZX*` `VPHADDW` `VPMADDWD` `VMPSADBW`.
+- `[ ]` **3C.7 the stragglers:** the `FCMOVcc` family (promised by `CPUID.1:EDX.CMOV` with
+  `FPU`, both set — the bit stays because `CMOVcc` works and is baseline, so this is recorded
+  rather than hidden); `FXRSTOR64`, which shares nothing with `FXRSTOR`'s arm and is what
+  64-bit code emits; and `PREFETCH`, whose correct emulation is a no-op — a *hint* that halts
+  the run is worse than the CPUID ambiguity behind it (Intel reads the bit as `PREFETCHW`
+  alone, AMD as both, and our vendor string is neither).
+- `[ ]` **3C.8 max-leaf overclaim.** Leaf 0 reports a maximum standard leaf of `0x16` while
+  leaves 3-6 and 8-0x16 answer zeros; `0x80000000` reports `0x80000008` while `0x80000005`-`8`
+  do the same. Not feature bits, so outside the no-false-advertising rule as written, but the
+  same species — and leaf `0x0D` becomes load-bearing the moment `XSAVE` is re-advertised.
 
 ### 3B — The performance work itself
 
