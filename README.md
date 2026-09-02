@@ -16,9 +16,9 @@
 ---
 
 remu64 decodes and executes 64-bit x86 machine code entirely in Rust — no QEMU, no C
-toolchain, no linking headaches. It implements the modern **AVX / AVX-512** instructions
-that Unicorn's older QEMU core is missing (the ones you hit the moment a real Windows
-binary calls `memcpy`), and it does so behind a small, hackable, trait-based API.
+toolchain, no linking headaches. It implements the modern **AVX / AVX2** instructions that
+Unicorn's older QEMU core is missing (the ones you hit the moment a real Windows binary
+calls `memcpy`), and it does so behind a small, hackable, trait-based API.
 
 > **Origin.** remu64 was originally hacked together over a weekend by
 > [@trumank](https://github.com/trumank). This is a continued fork: the upstream project
@@ -28,13 +28,25 @@ binary calls `memcpy`), and it does so behind a small, hackable, trait-based API
 ## Highlights
 
 - **Pure Rust.** Decoding via [`iced-x86`](https://crates.io/crates/iced-x86); zero native dependencies.
-- **Modern vector ISA.** SSE/SSE2/SSE4, AVX/AVX2 (256-bit) and AVX-512F (EVEX opmasks, embedded broadcast).
+- **Modern vector ISA.** SSE, SSE2, SSE3, SSSE3, SSE4.1/4.2, AVX and AVX2 (256-bit).
+  Measured against 59 shipped Windows and Rust binaries: **99.81% of 66.8M real instructions
+  execute**, and 15 of the 59 contain nothing remu64 refuses.
+- **AVX-512 is refused, on purpose, and that is the feature.** An EVEX encoding decodes to the
+  same mnemonic as its VEX sibling, so a naive dispatcher runs it on the VEX handler and ignores
+  the opmask — a wrong vector, silently. remu64 checks what an encoding *carries* against what
+  the handler *models* and refuses the difference by name. Only `VPXORQ` models an opmask today;
+  everything else halts rather than guessing.
 - **Pluggable memory.** `Engine` is generic over a `MemoryTrait`, so you can back it with
   fully-owned pages (`OwnedMemory`, Unicorn-style) or a read-only base with a
   copy-on-write overlay (`CowMemory`, used by the minidump loader). Page size is a `const` generic.
 - **Ergonomic hooks.** Instrumentation is a Rust trait (`HookManager`), not a C callback.
-- **Verified against hardware.** A differential-fuzzing oracle runs the *same* encoded
-  instruction on remu64 and on the host CPU and compares registers, flags and memory.
+- **Verified against hardware, in both modes.** A differential-fuzzing oracle runs the *same*
+  encoded instruction on remu64 and on the host CPU and compares registers, flags and memory —
+  and for 32-bit mode it does so by far-jumping the host into a compatibility-mode code segment,
+  so `EngineMode::Mode32` is checked against silicon rather than against hand-written expectations.
+- **Coverage is a checked fact, not a claim.** `remu64/tests/isa_surface.expected` records how the
+  engine answers **every** encoding in the claimed instruction set, in both modes. Implement
+  something and the file must change in the same commit; regress and it fails the same way.
 - **Batteries included.** A minidump loader + function caller (`rdex`) and a trace/inspection
   **TUI** (`remu64-tui`, built on ratatui).
 
@@ -170,7 +182,8 @@ git config core.hooksPath .githooks
 ```
 
 The hook runs `cargo xtask gate` — `fmt --check`, then `clippy -D warnings`, then the suite
-with `REMU64_REQUIRE_AVX=1` and `RDEX_REQUIRE_WIN64_ORACLE=1` — stopping at the first failure
+with `REMU64_REQUIRE_AVX=1`, `REMU64_REQUIRE_MODE32=1` and `RDEX_REQUIRE_WIN64_ORACLE=1` —
+stopping at the first failure
 and naming it. It refuses to start on a host that cannot execute the differential oracle,
 because a green run that quietly skipped the oracle is exactly what this project must not
 believe. `git push --no-verify` bypasses it on
@@ -185,6 +198,7 @@ purpose; skipping it *by accident* is what it exists to prevent.
 | `REMU64_DIFF_ITERS`, `REMU64_DIFF_SEED` | Fuzz harder / reproduce a failure (deterministic, seeded SplitMix64). |
 | `REMU64_REQUIRE_AVX=1` | Turn an AVX host-capability *skip* into a hard failure (use in CI on capable hardware). |
 | `REMU64_REQUIRE_AVX512F=1` | Same, for the AVX-512F comparisons. |
+| `REMU64_REQUIRE_MODE32=1` | Turn the 32-bit oracle's *skip* into a hard failure. It skips only where the host offers no 32-bit user code segment. |
 | `RDEX_REQUIRE_WIN64_ORACLE=1` | Turn the Win64 ABI oracle's non-x86-64 *skip* into a hard failure (`rdex/tests/win64_abi_oracle.rs`). |
 
 ```bash
@@ -209,15 +223,41 @@ flowchart LR
     CMP -->|diverge| FAIL["fail + exact repro seed"]
 ```
 
-Coverage spans the 64-bit integer core, the full shift/rotate family, conditional
-branches for all 16 condition codes, near control flow (CALL/RET/indirect), REP string
-ops, packed-integer SSE2, scalar/packed floating point, x87, and 256-bit AVX. See
+Coverage spans the 64-bit integer core, the full shift/rotate family, conditional branches for
+all 16 condition codes, near control flow (CALL/RET/indirect), REP string ops, packed-integer
+SSE2, scalar/packed floating point, x87, and 256-bit AVX. See
 [`remu64/tests/differential`](remu64/tests/differential).
+
+**32-bit mode is held to the same standard.** The obvious reading is that it cannot be — the
+oracle runs inside a 64-bit process, so the same bytes do not mean the same instruction. The way
+through is a **compatibility-mode excursion**: the stub far-jumps into selector `0x23`, the
+32-bit user code segment Windows already keeps, runs the instruction there, and returns through a
+`retf`. It was measured before anything was built on it — 200,000 round trips at 53 ns each,
+executing `DAA`, an opcode that *cannot* execute in 64-bit mode at all, which is what proves the
+processor really changed mode.
+
+That reaches instructions no 64-bit oracle can express, rather than merely ones it was missing:
+the BCD adjusts, `INC`/`DEC` where 64-bit mode reads a REX prefix, `ARPL` where it reads
+`MOVSXD`, and an absolute `disp32` where it reads RIP-relative. Three bugs found this way were
+caught by nothing else in the suite, because the instructions carrying them cannot run in 64-bit
+mode.
+
+`EngineMode::Mode16` is **not** covered and cannot be by this route — an exhaustive scan of every
+user-reachable descriptor on this host found no 16-bit code segment.
 
 ## Roadmap
 
-Where remu64 is headed — staged, correctness-first, with a **test gate on every task** —
-is tracked in [docs/ROADMAP.md](docs/ROADMAP.md).
+Correctness-first, staged, with a **test gate on every task**.
+
+- [docs/plans/production.md](docs/plans/production.md) — **start here.** The ordering, and what
+  "done" means per crate. It also carries the six rules that actually find the bugs here, each
+  earned by a specific finding: a list is never the authority, ask by execution; the reference
+  must sit outside the implementation; a green test is not evidence until it has been broken.
+- [docs/ROADMAP.md](docs/ROADMAP.md) — ISA and performance detail.
+- [docs/plans/dual-architecture.md](docs/plans/dual-architecture.md) — 32-bit, PE loading, and
+  the devirtualization workbench.
+- [docs/research/2026-09-02-real-binary-coverage.md](docs/research/2026-09-02-real-binary-coverage.md)
+  — the coverage measurement the numbers above come from, and how to retake it.
 
 ## Credits
 
