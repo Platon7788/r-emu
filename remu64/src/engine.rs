@@ -1,5 +1,6 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
+mod evex;
 mod instructions;
 
 use core::cmp::Ordering;
@@ -1137,6 +1138,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     fn execute_instruction(&mut self, inst: &Instruction) -> Result<()> {
+        // The single funnel every executed instruction passes through, and the
+        // only caller of this function is `step_inner`, so there is no second
+        // way into the dispatch table below.
+        //
+        // It runs *first*, ahead of even the x87 instruction-pointer update,
+        // because an instruction remu64 is about to refuse must not leave a
+        // trace of having half-happened. See `engine/evex.rs` for why the
+        // refusal is per-feature rather than per-encoding, and for why placing
+        // it here — rather than in each arm — is what stops a future handler
+        // from silently widening the AVX-512 exposure.
+        evex::guard(inst)?;
+
         if updates_fpu_instruction_pointer(inst.mnemonic()) {
             self.engine.cpu.fpu.last_instruction_pointer = inst.ip();
         }

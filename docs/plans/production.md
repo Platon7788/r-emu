@@ -83,18 +83,33 @@ is gated by the differential oracle; that is what makes "implemented" mean anyth
   close them, replacing four stale lists — the x87 one is the first in this project ever to
   survive a re-probe unchanged.
 
-- [ ] **P1.6 EVEX is executed as VEX — a silent wrong answer, and the most urgent thing in this
-  plan.** Found by P1.5 and verified by hand: `vaddps xmm0{k1}, xmm1, xmm2` in its EVEX.128
-  encoding decodes to `Mnemonic::Vaddps`, lands on the 128-bit VEX handler, and **runs to
-  completion with `k1` ignored** — every lane written where merge-masking with `k1 = 0` must
-  leave the destination untouched. 561 of 1,733 EVEX encodings reach a handler this way.
-  ZMM operands are refused by the register-class check, so the exposure is EVEX.128/256, which
-  is exactly what a compiler emits under `-mavx512vl`.
-  This is the confidently-wrong-answer shape the whole project exists to remove, and it
-  outranks every missing instruction below: a halt is honest, a wrong vector is not.
-  *(gate: the refusal must be per-feature, not blanket — remu64 genuinely models some opmask
-  behaviour, `VPXORQ` among it, so a handler that models the mask must keep working while one
-  that does not must refuse.)*
+- [x] **P1.6 EVEX no longer executes as VEX — done.** `evex::guard` is the **first statement**
+  of `execute_instruction`, which has exactly one caller, so it is one funnel rather than a
+  check copied into each arm. It reads what the encoding *carries* (opmask, zeroing, broadcast,
+  embedded rounding, SAE, ZMM operands including a VSIB index, and a mask-register **operand**)
+  against what the handler *models*, and refuses on the difference — naming the feature rather
+  than the mnemonic, since `UnsupportedInstruction("Vaddps")` would be a lie about what is
+  unsupported.
+  **Default-deny, and verified as such:** the opt-in table is a separate match from the dispatch
+  table with an empty catch-all, so a new handler gains its author the VEX form and nothing
+  else. Checked by adding a `Vfmadd231ps` arm — P1.7's next mnemonic — and confirming its masked
+  EVEX form is still refused.
+  **Measured, with the denominator reproduced to the unit:** of 1,496 encodable masked forms,
+  306 previously *ran to completion with the opmask silently ignored*; **2 now do**, and those
+  two are the `VPXORQ` codes that genuinely model it. Zero capability lost — the list of
+  canonical encodings that run to completion is byte-identical before and after.
+  **Unmasked EVEX.128/256 is deliberately allowed.** Its only architectural difference from the
+  VEX form is that it zeroes 511:128 rather than 255:128, and remu64 has no ZMM register file,
+  so those bits are not state this engine can hold or report. Refusing would halt a run remu64
+  answers *correctly*, and this project prefers a halt to a wrong answer — not to a right one. A
+  test runs both encodings side by side and asserts equality, which is where the decision fails
+  if it is wrong; the source says adding a ZMM file requires re-arguing it.
+  **The brief was wrong about the feature list**, and the correction is the sharpest argument
+  for per-feature granularity: `vpcmpeqb k2, xmm1, xmm2` also ran silently, because under EVEX
+  the same mnemonic writes a *mask register* where VEX writes a vector — and the handler
+  **deliberately models that**, while ignoring a write-mask *on* it. So it opts into
+  `MASK_OPERAND` and not `OPMASK`: the plain form runs, the write-masked form refuses. Neither
+  a per-handler nor a per-encoding-form allowlist could express that.
 
 - [ ] **P1.7 FMA — the whole family, 96 encodings, nothing dispatches.** `VFMADD`/`VFMSUB`/
   `VFNMADD`/`VFNMSUB`/`VFMADDSUB`/`VFMSUBADD` × `132`/`213`/`231` × `ps`/`pd`/`ss`/`sd`.
