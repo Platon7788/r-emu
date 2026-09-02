@@ -1,0 +1,330 @@
+# Both architectures, both input formats
+
+> **For agentic workers:** REQUIRED SUB-SKILL: `superpowers:executing-plans` (inline) or
+> `superpowers:subagent-driven-development`. Steps use `- [ ]` for tracking.
+
+**Goal:** remu64/rdex runs x86-32 and x86-64 code, out of **minidumps and out of PE images**,
+to the same standard of proof in every combination — which for this project means the host CPU
+is the reference, not a second opinion.
+
+**Architecture:** four stages in dependency order. Stage 3B finishes the x64 debt already in
+flight. **Stage 4 builds the 32-bit hardware oracle first**, before any 32-bit semantics are
+written, because this project's whole discipline is that an unproven instruction is not done —
+and the audit found the engine's 32-bit path is currently checked only by tests its own author
+wrote. Stage 5 adds PE loading on the proven x64 path. Stage 6 makes the process layer
+architecture-aware and adds the 32-bit ABI.
+
+**Tech Stack:** Rust 2024, toolchain 1.98.0; `iced-x86` (incl. `code_asm`, which accepts
+bitness 16/32/64); `proptest`; `cargo-mutants`; proposed new dependency `object`.
+
+**Spec:** this file. Grounded in four audits run 2026-09-02, every load-bearing claim of which
+was re-verified independently before being written down here — see **Verified facts**.
+
+---
+
+## Verified facts
+
+These were checked directly, not taken from a report. Each is the reason a task below exists.
+
+1. **`EngineMode` is consulted in exactly three places** in all of `remu64/src`: `stack_width()`
+   (`engine.rs:198-202`), the decoder bitness (`engine.rs:586-590`), and a `CodeSize::Unknown`
+   fallback (`engine.rs:1921-1925`). Everything else that differs in 32-bit mode differs
+   because *iced-x86's decoder bitness* changed the `Code` variant. That design is why Mode32
+   works as well as it does, and it is also why everything mode-dependent that is **not**
+   encoded in the opcode is missing.
+2. **The address-size mask reads `inst.code_size()`** (`engine.rs:1918-1929`), which is the
+   *decoder bitness* — iced's own docs call it "informational". It does not move with a `0x67`
+   prefix. The doc comment directly above it (`engine.rs:1877-1879`) claims it handles exactly
+   that: "*32 bits in Mode32 by default, 16 bits under a 0x67 prefix*". **The comment is wrong
+   about its own code.** There is no path on which a 16-bit mask is applied, and in Mode64 a
+   `67`-prefixed 32-bit address is never wrapped.
+3. **`SYSENTER`/`SYSEXIT` have no dispatch arm** — the only `0F 3x` fast-call arm is
+   `Mnemonic::Syscall` (`engine.rs:1565`). Meanwhile CPUID leaf 1 returns EDX `0xBF6BFBFF`
+   (`system.rs:53`), whose **bit 11 (SEP) is set**. This is the project's own recorded policy
+   being violated: *do not advertise an instruction-set bit via CPUID until it is implemented,
+   or detection-based code will crash on the missing instruction.* On 32-bit Windows
+   `SYSENTER` **is** the system-call gateway (`ntdll!KiFastSystemCall`).
+4. **`ProcessTrait::get_architecture()` has zero callers** anywhere in the workspace. Every
+   implementation returns `X64`, `ProcessArchitecture::X86` is dead, and `VMContext::new`
+   hardcodes `EngineMode::Mode64` + `set_gs_base` without ever asking.
+5. **`Engine::set_fs_base` has zero callers and zero tests** — the API the 32-bit TEB needs
+   exists and has never been exercised.
+6. **The compatibility-mode excursion works, and I ran it myself.** Selector `0x23` on this
+   host: `present=true, access_rights=0x00cffb00 → S=1, code=1, DPL=3, L=0, D/B=1` — a real
+   user-mode 32-bit code segment. A hand-encoded 64-bit → `jmp far 0x23:stub` → 32-bit stub →
+   `push 0x33; push imm32; retf` → 64-bit round trip executed **`DAA` (opcode `0x27`, which
+   cannot execute in 64-bit mode at all)** and produced the SDM's answer `0x10` from `AL=0x0A`.
+   **200,000 round trips, 53 ns each, zero mismatches.** The stack pointer must be switched to
+   a below-4-GiB stack across the excursion — entering compat mode truncates RSP to ESP, and
+   omitting that is a crash, not a wrong answer.
+7. **`pe_symbolizer` is PE32+ only and rejects PE32 loudly** (`pe_symbolizer.rs:237-240`,
+   magic must be `0x20b`), and reads the data directory at `opt_header + 0x70` — the PE32+
+   offset; PE32's is `+0x60`. **There is no PE *loader* anywhere in the workspace** — nothing
+   maps sections, applies relocations or binds imports. `pe_symbolizer` reads symbols out of
+   memory something else already mapped.
+8. **Every `rdex` address-space constant is above 4 GiB** and unrepresentable in a 32-bit
+   guest: `stack_base = 0x7fff_f000_0000` (`executor.rs:39`), `DEFAULT_HEAP_BASE =
+   0x0000_7FFC_0000_0000` (`heap.rs:34`), `DEFAULT_TRAMPOLINE_BASE = 0x0000_7FFE_0000_0000`
+   (`trampoline.rs:62`).
+9. **The TEB offsets in `rdex` are the x64 layout**: `TEB_LAST_ERROR_OFFSET = 0x68`
+   (`last_error.rs:16`; 32-bit is `0x34`) and `TEB_TLS_SLOTS_OFFSET = 0x1480` with an 8-byte
+   stride (`tls.rs:20`, `:87`; 32-bit is `0xE10` with a 4-byte stride). Guest code reads these
+   *through the segment register*, so a wrong offset is caught by no handler — it silently
+   reads a different, live field of the TEB.
+10. **`i686-pc-windows-msvc` is available but not installed** — `rustup target list --installed`
+    returns only `x86_64-pc-windows-msvc`. Adding it mutates the toolchain and is the one
+    decision in this plan that is the user's, not mine.
+
+## Global Constraints
+
+- One commit per task; every commit fmt-clean, `clippy --workspace --all-targets -D warnings`
+  at zero, `REMU64_REQUIRE_AVX=1 cargo test --workspace` green; `cargo xtask gate` before push.
+- `unsafe` stays denied in `src/`. `tests/` are exempt and that exemption is what makes the
+  oracles possible — it is not a loophole to widen into `src/`.
+- **A new host-capability oracle gets a strict-mode variable and an `xtask preflight` term**,
+  in the shape `REMU64_REQUIRE_AVX` already has. A gate that goes green having skipped an
+  oracle is the thing this project most needs not to believe.
+- **Nothing is advertised through CPUID until it is implemented.**
+- `docs/ROADMAP.md` is updated in the commit that closes an item, never in a trailing pass.
+
+---
+
+# Stage 3B — finish the x64 debt already in flight
+
+Four tasks remain from `docs/plans/stage3a-debt.md`; they are unchanged and come first because
+they are nearly done and they touch code the later stages rewrite.
+
+- [ ] **3B.1** `check_executable` runs twice per instruction — measure, then decide and
+  document (Task 5 of the 3A plan).
+- [ ] **3B.2** `raw_context_arch_name`'s two ranked mutants — attempt, or record as accepted
+  (Task 7). **Note:** Stage 6 makes a 32-bit `MinidumpRawContext` a real fixture rather than a
+  contrivance, so this may be cheaper to close there. Decide when 3B.2 is reached.
+- [ ] **3B.3** The two decisions: `CowMemory` tombstones (do not implement) and the
+  exit-criterion dump (keep the honest refusal) — Task 8.
+- [ ] **3B.4** Close the stage: prune the nine stale `worktree-agent-*` branches, run the full
+  gate, update the ROADMAP, merge (Task 9).
+
+---
+
+# Stage 4 — a hardware oracle for 32-bit mode, and the semantics it then proves
+
+**The ordering here is the plan's central decision, and it is deliberate.** The audit proposed
+building the 32-bit oracle last. I am putting it first. The reason is this project's own
+history: the ADC carry-out bug survived a fully green hand-written suite because the
+implementer and the test author shared a misreading, and the differential oracle exists to
+break exactly that. Writing eight 32-bit semantic fixes and *then* building the oracle would
+manufacture eight more chances for the same failure. The oracle is also, as verified above,
+cheap — 53 ns per excursion, no new dependency, no new toolchain, no second process.
+
+## 4A — The Mode32 oracle
+
+- [ ] **4A.1 Move the oracle's code page into the low search.** `oracle.rs:186-196` allocates
+  it at a NULL base; the compat-mode `retf` pops a 32-bit offset, so the 64-bit return
+  trampoline must be addressable in 32 bits. Reuse the existing below-4-GiB walk that
+  `oracle.rs:85-99` already applies to the data page.
+  *(gate: the entire existing 64-bit differential suite stays byte-identically green — this
+  step must change no comparison at all.)*
+
+- [ ] **4A.2 `host_supports_mode32()`, in the exact shape of `avx.rs:95-129`.** `LAR` on
+  selector `0x23`, require present + `S=1` + code + `L=0` + `D/B=1`. Countable skip by default;
+  `REMU64_REQUIRE_MODE32=1` turns the skip into a panic naming the test. Add the term to
+  `xtask preflight` (`xtask/src/main.rs:141-175`) and the variable to the gate's test step
+  (`:66-96`).
+  *(gate: the unit tests feed the decision both answers, as `oracle_check` already does.)*
+
+- [ ] **4A.3 `Mode32Oracle` beside `NativeOracle`.** Mirrors `oracle.rs:216-386` with three
+  differences: the instruction-bearing body is assembled with `CodeAssembler::new(32)`; only
+  8 GPRs / 8 XMMs / EFLAGS / MXCSR are transferred; and it is wrapped in a fixed 64-bit
+  prologue (save the full host context **to memory** — the excursion zeroes the upper halves
+  of every GPR, which I verified), the far jump, and a `retf` epilogue into a low 64-bit
+  trampoline that restores RSP.
+  *(gate: three scaffolding self-tests, mirroring `main.rs:1324/1360/1383` — a `nop` excursion
+  round-trips 8 GPRs, 8 XMMs and EFLAGS exactly; `stc` shows a flag effect, proving the stub
+  observes a result rather than echoing its input; and **a `daa` excursion produces the SDM
+  answer**, which cannot pass by accident because `0x27` does not execute in 64-bit mode.)*
+
+- [ ] **4A.4 The BCD roster — the first real cases.** AAA/AAS/DAA/DAS/AAM/AAD
+  (`legacy.rs:70,91,109,140,166,181`). Chosen because they are exactly what `main.rs:93-99`
+  names as unreachable, because a real bug lived there, because they are checked today only by
+  a suite the implementer wrote, and because they are register-only — no memory operand, no
+  stack, no address size. The thinnest possible stub, which is the right way to introduce
+  delicate machinery.
+  *(gate: each case carries a **decode-back assertion** at bitness 32 in the shape of
+  `strings.rs:244-252` — assembling a Mode32 case with `CodeAssembler::new(64)` would make both
+  engines agree while testing a different instruction than the case's name claims, and that is
+  the one silent failure mode of this design. Plus coverage assertions in `finish`: every BCD
+  case must be shown to have seen a low nibble ≤ 9 and > 9, AF clear and set, and for DAA/DAS
+  an AL above and below `0x99`.)*
+
+- [ ] **4A.5 Two comparison rules this oracle needs and the 64-bit one does not.** R8-R15 and
+  XMM8-15 do not exist in Mode32, so the compat stub cannot read them — the oracle transfers
+  and compares 8 and 8, and *separately* asserts remu64 left the upper registers equal to
+  their inputs. That second check has **no hardware counterpart** and the source must say so.
+  Comparisons are masked to 32 bits via `gpr_mask_for` (`main.rs:496-507`), because nothing
+  above bit 31 is architecturally defined in Mode32.
+
+- [ ] **4A.6 Extend the roster to the rest of the mode-dependent surface**, once 4A.4 has
+  proven the machinery: PUSHA/POPA, the 4-byte stack width, `0x40-0x47` as INC/DEC rather than
+  REX, `0xC4/0xC5` as LES/LDS rather than VEX, `0x63` as ARPL rather than MOVSXD, `mod=00
+  rm=101` as absolute-disp32 rather than RIP-relative, and the address-size fallback that
+  `strings.rs:578-587` records as out of reach.
+
+**What 4A will not cover, recorded honestly:** `EngineMode::Mode16` — an exhaustive scan of all
+512 RPL=3 GDT selectors found **zero** user-reachable 16-bit code segments, so this route cannot
+reach it. Faulting instructions (same exclusion as today). Segment descriptors and limits —
+Windows offers three user selectors, and remu64 deliberately records a CS selector without
+loading a descriptor (`control_flow.rs:131-141`). The documented fallback if Microsoft ever
+removes the `0x23` descriptor is WOW64 debug-context stepping, which uses only supported APIs
+at ~2000× the cost.
+
+## 4B — The semantics, each gated by 4A where 4A can reach it
+
+- [ ] **4B.1 CPUID honesty — do this first and alone.** Clear the SEP bit until 4B.5 lands.
+  Advertising `SYSENTER` while it returns `UnsupportedInstruction` is the project's own
+  recorded policy being broken, and detection-based 32-bit code dies on it.
+- [ ] **4B.2 An address-size attribute helper.** `address_size_bits(inst)` derived from the
+  register class of `memory_base()`/`memory_index()`, with `code_size()` only as the fallback;
+  wire it into `engine.rs:1918-1929` and **fix the doc comment that describes behaviour the
+  code does not have**. Closes the `67`-prefix bug in Mode32 *and* in Mode64.
+  *(gate: 4A + a Mode64 case — `mov rax, 0xFFFFFFF8; 67 8B 40 10` must wrap to `[0x8]`, where
+  today it computes `0x1_0000_0008` and faults.)*
+- [ ] **4B.3 `XLAT` through `effective_address`** — it currently discards the instruction and
+  reads `RBX` unmasked (`misc.rs:397-425`, with its own `TODO`). Depends on 4B.2.
+- [ ] **4B.4 EIP masking.** An `ip_width()` beside `stack_width()`, applied at the three
+  sequential advances (`engine.rs:609,641,672`) and the RIP write. Also makes those
+  `wrapping_add`, which they are not today.
+- [ ] **4B.5 Reject `SYSCALL` in Mode32, and implement `SYSENTER`/`SYSEXIT`.** Today `0F 05`
+  in Mode32 executes and writes RCX and R11 — registers that do not exist in that mode — and
+  returns `Ok`. `SYSENTER` needs a decision the codebase has not made: it reads
+  `IA32_SYSENTER_CS/ESP/EIP` and there is no MSR model. Recommendation: route it to
+  `on_interrupt` as `execute_int` does, document that the MSRs are not modelled, and restore
+  the CPUID bit only then.
+- [ ] **4B.6 `BOUND`, `LDS`, `LES`, `LFS`, `LGS`, `LSS`** — all six decode cleanly at bitness
+  32 and all six fall to the unsupported arm. `LSS` in particular is how any stack switch is
+  written. Depends on 4B.2.
+- [ ] **4B.7 Mode16 stack SP preservation** — the stack handlers zero `ESP[31:16]` where the
+  architecture preserves it, because they write `Register::RSP` masked; `write_frame_reg`
+  (`control_flow.rs:462-471`) already does it correctly and is the model.
+- [ ] **4B.8 Decide Mode16's status, in writing.** Segment bases are never added except under
+  an explicit prefix (`engine.rs:1931-1934`), and `mov ds, ax` sets a selector without a base
+  (`cpu.rs:852-857`), so every real-mode address is off by `selector << 4`. Mode16 also has
+  **zero tests anywhere** and, per 4A, no hardware oracle is reachable for it. Either commit to
+  a segmentation model (3-5 days, and it is really "make Mode16 work"), or **document Mode16 as
+  a flat-model-only mode on `EngineMode` and stop implying otherwise** (one hour).
+  Recommendation: document. Nothing in the workspace uses Mode16, and a half-supported mode
+  that looks supported is the failure this project keeps removing.
+
+---
+
+# Stage 5 — PE images, on the proven x64 path
+
+Deliverable: `rdex` executes functions out of a **PE file** as well as out of a dump, x64
+first, with a hardware oracle behind the loader. No 32-bit work is needed for any of it.
+
+- [ ] **5.1 Grow the trampoline region.** `TRAMPOLINE_REGION_SIZE / TRAMPOLINE_STRIDE` is
+  **256 slots** today; a real EXE importing kernel32 + user32 + msvcrt exceeds that routinely.
+  Make it a parameter defaulting to ~4096 slots. This gates everything after it.
+- [ ] **5.2 PE parsing, section mapping, `characteristics_to_permission`.** Add `object`
+  (`default-features = false, features = ["read_core", "pe", "std"]`) — verified to need no new
+  transitive crates beyond `memchr`, which the lock already carries. `IMAGE_SCN_MEM_EXECUTE`
+  without `MEM_READ` maps to **`READ | EXEC`**: it is the same trap `PAGE_EXECUTE` was, and the
+  Windows loader itself maps such a section `PAGE_EXECUTE_READ`, so this is not a concession.
+  `.bss` zero-fill where `VirtualSize > SizeOfRawData`.
+- [ ] **5.3 Base relocations.** Preferred base by default (an analyst's disassembler shows
+  preferred-base addresses). `ABSOLUTE`/`HIGHLOW`/`DIR64`; **any other type is an error naming
+  it**, never a skip — a skipped relocation is a wrong pointer that surfaces thousands of
+  instructions later with nothing connecting the two.
+- [ ] **5.4 `PeProcess`, a second `ProcessTrait`.** Owned `OwnedMemory` image with relocations
+  applied *before* the memory is handed out — **not** in the CoW overlay, because
+  `reset_for_reuse` resets the overlay to the base and would silently return an unrelocated
+  image. Requires **no second `unsafe` block**: unlike the dump path, a PE image's bytes are
+  ours to own. Synthetic TEB, recorded as synthetic. `captured_ranges` overridden, because the
+  empty default means "nothing is protected" to the zero-filler.
+- [ ] **5.5 Import binding to the INT3 trampolines.** `bind_pe_imports()` after
+  `install_windows_environment` — the environment does not exist at load time, so this cannot
+  happen in `PeProcess::open`. Every import gets a trampoline, including unimplemented ones
+  (via `declare`), so the load succeeds and the failure happens at the **call site** naming the
+  API. A null IAT slot would make the guest take an error path and produce a confidently wrong
+  answer whose cause appears nowhere — the same argument `loader.rs:19-25` already makes.
+- [ ] **5.6 The PE-load oracle.** `LoadLibraryExW` the same fixture and compare the OS's mapped
+  image against `PeProcess` — bytes, and page permissions via `VirtualQuery`. Windows-gated
+  skip + `RDEX_REQUIRE_PE_ORACLE=1`.
+  *(what it does **not** prove: it compares the loaded image, not the run. The IAT is the one
+  region that must be excluded from the byte comparison — the OS bound it to real kernel32
+  addresses, we bound it to trampolines — and it is the region most likely to be wrong, so
+  import binding needs its own separate gate. And the oracle must assert the OS **accepted**
+  the fixture; a `LoadLibraryExW` that fails and is treated as a skip proves nothing while
+  looking green.)*
+
+**Non-goals, stated plainly and up front:** no dependent DLLs are loaded; no CRT init, no
+`DllMain`, no TLS callbacks run automatically (they are parsed and exposed, so a caller may run
+one deliberately); no PEB; no SEH/VEH dispatch or unwinding; no delay-load; no .NET/CLI images
+(a non-zero COM descriptor is refused naming it); and this is not a sandbox.
+
+---
+
+# Stage 6 — the 32-bit process layer
+
+- [ ] **6.1 Make architecture a fact the crate reads.** `get_architecture()` becomes an honest
+  read of the dump's system-info stream / the PE's optional-header magic × `FileHeader.Machine`
+  (disagreement is an error, not a preference), and becomes the value everything branches on.
+  Nothing else in this stage can be done first, because there is currently no correct answer to
+  branch on.
+- [ ] **6.2 Architecture-aware `VMContext` + an `AddressSpaceLayout`.** `Mode32` + `set_fs_base`
+  for X86 — **the first caller and first test `set_fs_base` has ever had** — versus `Mode64` +
+  `set_gs_base` for X64. Every address-space constant (stack, heap, trampoline) becomes part of
+  a layout chosen by architecture; the 32-bit band sits below `SharedUserData` at `0x7FFE0000`
+  and above a typical `0x00400000` image base.
+- [ ] **6.3 TEB layout by architecture.** `TEB_LAST_ERROR_OFFSET` `0x68 → 0x34`,
+  `TEB_TLS_SLOTS_OFFSET` `0x1480 → 0xE10`, stride `8 → 4`, slots `u64 → u32`, and the
+  `PVOID*`/`PSIZE_T` in-out parameters in `winapi/memory.rs`. **This is where the crate's
+  silent wrongness is concentrated:** every one of these runs to completion and returns a
+  plausible number — a `GetLastError` reading `TEB+0x68` on a 32-bit TEB returns a live field,
+  just not that one.
+- [ ] **6.4 32-bit thread contexts** — 8 GPRs, 8 XMMs, the FXSAVE image from
+  `CONTEXT.ExtendedRegisters` rather than `float_save`. Closes 3B.2's mutants as a side effect.
+- [ ] **6.5 Outbound marshalling: `Abi::{Cdecl32, Stdcall32, Thiscall32, Fastcall32}`.** A
+  sibling of `setup_fastcall`, not a generalization of it — the Win64 path is the only one with
+  a hardware oracle behind it, and rewriting it to be "generic" for the sake of an unproven
+  path puts proven code at risk. The details that are each a live bug otherwise: 4-byte slots
+  and no shadow space; a **double is always on the stack** (there is no SSE argument register in
+  32-bit MSVC); the register bank is a **cursor**, not an index, because ECX/EDX are consumed
+  only by eligible arguments; `ReturnKind` gains `InRegisterPair` (EDX:EAX) and `OnFpuStack`
+  (ST(0)), which Win64 must **reject** rather than silently mishandle; aggregates are passed
+  **by value, copied inline**, so `FName`/`FString` are the wrong marshalling and must be
+  refused rather than auto-converted; and the hidden return pointer sits in a different place
+  in each of the four conventions.
+  *(a free independent check: under a callee-pop convention the callee's own `ret imm16`
+  encodes **its** view of the argument-area size. Assert `esp_after == entry_esp + 4 +
+  expected_callee_pop` and a caller/callee disagreement is caught by the machine rather than by
+  a hand-written expectation. Win64 cannot provide this.)*
+- [ ] **6.6 Inbound: the 32-bit trampoline.** `service_trampoline` reads a 4-byte return
+  address, adds 4 — **and pops the callee's arguments**, because a Win32 API is stdcall and the
+  trampoline table has no idea how many arguments an API takes. Registration must carry it.
+  A trampoline that pops nothing leaves the guest's ESP wrong by `4 * argc`, and the corruption
+  surfaces far from its cause.
+  *(gate: the ESP check, not the return value — a wrong pop is invisible in the return value.)*
+- [ ] **6.7 The 32-bit ABI oracle.** The Win64 oracle's method cannot transfer: a 64-bit test
+  binary contains no 32-bit compiler-emitted code to lift, and `extern "stdcall"` on x86-64 is
+  an alias for the C ABI. **The design proposed here is better than a child process and IPC:**
+  cross-compile a small `i686-pc-windows-msvc` fixture crate once, then **lift its callee bytes
+  out of that PE using Stage 5's own loader**, run them under remu64 in `Mode32`, and produce
+  the native reference by running the same bytes through **Stage 4A's compatibility-mode
+  excursion**. No child process, no IPC, no state-transfer protocol duplicated into a second
+  binary — and it joins the two halves of this plan rather than adding a third mechanism.
+  *(**This is the one step that needs the user's decision**: it requires
+  `rustup target add i686-pc-windows-msvc`, which mutates the toolchain. Until it lands, the
+  tree must state that the 32-bit ABI is hand-verified while the Win64 ABI is hardware-verified,
+  and that these are not the same claim.)*
+
+---
+
+## The claim this plan is allowed to make at each point
+
+| after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
+| --- | --- | --- | --- | --- | --- | --- |
+| today | hardware | author's own tests | hardware | — | yes | no |
+| Stage 4 | hardware | **hardware** | hardware | — | yes | no |
+| Stage 5 | hardware | hardware | hardware | — | yes | **yes, x64, hardware-checked** |
+| Stage 6.6 | hardware | hardware | hardware | hand-written | yes | yes, both widths |
+| Stage 6.7 | hardware | hardware | hardware | **hardware** | yes | yes |
