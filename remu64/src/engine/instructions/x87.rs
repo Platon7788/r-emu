@@ -27,6 +27,26 @@ const FPU_SW_C1: u16 = 1 << 9;
 const FPU_SW_C2: u16 = 1 << 10;
 const FPU_SW_C3: u16 = 1 << 14;
 
+/// The sixteen XMM registers in the order `FXSAVE`/`FXRSTOR` lay them out.
+const XMM_REGISTERS: [Register; 16] = [
+    Register::XMM0,
+    Register::XMM1,
+    Register::XMM2,
+    Register::XMM3,
+    Register::XMM4,
+    Register::XMM5,
+    Register::XMM6,
+    Register::XMM7,
+    Register::XMM8,
+    Register::XMM9,
+    Register::XMM10,
+    Register::XMM11,
+    Register::XMM12,
+    Register::XMM13,
+    Register::XMM14,
+    Register::XMM15,
+];
+
 /// The C3/C2/C0 encoding `FCOM` writes for `a` against `b` (Intel SDM Vol. 2,
 /// FCOM): greater is all clear, less is C0, equal is C3, and unordered is all
 /// three — which is what makes `sahf` after `fnstsw ax` land the result on
@@ -74,6 +94,22 @@ enum FpuOp {
     Sub,
     Mul,
     Div,
+}
+
+/// What the trigonometric reductions found in ST(0). See
+/// `ExecutionContext::trig_operand`, which argues the three cases out from the
+/// hardware rather than from the SDM's pseudocode, because the two disagree.
+enum TrigOperand {
+    /// A finite magnitude below 2^63: compute on this value.
+    InRange(f64),
+    /// A NaN, or an infinity — which is an invalid operand and becomes the
+    /// QNaN indefinite. The instruction still writes, and where it pushes it
+    /// pushes **this value** rather than the sine or the constant 1.0 it would
+    /// otherwise have pushed.
+    Special(f64),
+    /// Finite, and at or above 2^63. Nothing is written, nothing is pushed, and
+    /// C2 is set.
+    OutOfRange,
 }
 
 /// One x87 arithmetic result, under the x87 NaN rules.
@@ -130,6 +166,57 @@ fn x87_binary(first: f64, second: f64, op: impl FnOnce(f64, f64) -> f64) -> f64 
                 result
             }
         }
+    }
+}
+
+/// The IEEE-754 remainder of `a` by `b`: `a - b * n`, where `n` is `a / b`
+/// rounded to the *nearest* integer with ties to even. This is what `FPREM1`
+/// computes, and it is what `FPREM` does not — `FPREM`'s `n` truncates toward
+/// zero, which is plain `fmod`.
+///
+/// Built on `fmod` rather than on `a - b * (a / b).round_ties_even()` for the
+/// reasons `execute_fprem` sets out: `fmod` is exact, and the subtraction form
+/// is not. `fmod` already discards every multiple of `b` but the last, so all
+/// that remains is to decide whether that last one should have been taken too,
+/// and both engines agree on the answer only if the tie is decided the way the
+/// standard says: toward the even quotient.
+///
+/// # The two comparisons, and why they are exact
+///
+/// "Is `|r|` more than half of `|b|`" is asked as `|r| > |b| - |r|` rather than
+/// as `2|r| > |b|`, because doubling can overflow for a divisor near
+/// `f64::MAX` while the subtraction cannot. It is exact where it has to be: by
+/// Sterbenz's lemma `|b| - |r|` is exact whenever `|r| >= |b| / 2`, which is
+/// precisely the region the comparison decides. Below that region the true
+/// difference exceeds `|r|` by more than any rounding could close, so the
+/// answer is right there too.
+///
+/// The tie needs the quotient's parity, and gets it from `|a| / |b|`, which in
+/// a tie is an exact half-integer: a tie means `a = (n ± ½)·|b|`, and for that
+/// to be representable at all `|n|` must stay under 2^52, so the quotient is
+/// small enough to be exact and `- 0.5` lands on the integer `n` with no
+/// rounding.
+fn ieee_remainder(a: f64, b: f64) -> f64 {
+    let magnitude = b.abs();
+    let remainder = a % magnitude;
+    let size = remainder.abs();
+    let complement = magnitude - size;
+
+    let take_one_more = match size.partial_cmp(&complement) {
+        Some(std::cmp::Ordering::Greater) => true,
+        Some(std::cmp::Ordering::Equal) => {
+            let half_integer = (a / magnitude).abs();
+            ((half_integer - 0.5) as u64) & 1 != 0
+        }
+        // Less, or an unordered comparison against a NaN or an infinity, both
+        // of which `%` has already answered for.
+        _ => false,
+    };
+
+    if take_one_more {
+        remainder - magnitude.copysign(remainder)
+    } else {
+        remainder
     }
 }
 
@@ -781,33 +868,67 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    /// FPREM / FPREM1: partial remainder of ST(0) by ST(1), replacing ST(0).
-    /// FPREM's quotient truncates toward zero (the legacy, non-IEEE form);
-    /// FPREM1's rounds to nearest with ties to even, which makes it the
+    /// FPREM / FPREM1: the remainder of ST(0) divided by ST(1), replacing
+    /// ST(0). FPREM's quotient truncates toward zero (the legacy, non-IEEE
+    /// form); FPREM1's rounds to nearest with ties to even, which makes it the
     /// IEEE-754 remainder operation.
     ///
-    /// The real instruction may need several partial reductions when the
-    /// operands' exponents differ by 64 or more, and reports that with C2=1,
-    /// leaving the job unfinished for a follow-up FPREM. A single `f64`
-    /// division always reduces fully in one step here — there is no wider
-    /// exponent range for the gap to hide in — so C2 is always 0; this is the
-    /// "at minimum C2" documented as acceptable in lieu of a genuine
-    /// multi-step reduction. The three low-order quotient bits (Intel SDM
-    /// Vol. 1 8.3.4) are still tracked into C0/C1/C3.
+    /// # The value
+    ///
+    /// Both are computed from `fmod` — Rust's `%` on `f64` — rather than from
+    /// `a - b * (a / b).trunc()`, and the difference is not stylistic. The
+    /// subtraction form is wrong in two ways the hardware is not: `a / b`
+    /// rounds, so a quotient just under an integer can round *up* across it and
+    /// produce a remainder of the wrong sign; and a remainder of zero comes out
+    /// of the cancellation as `+0.0` whatever the dividend's sign was, where
+    /// the architecture (and IEEE-754) require the sign of the dividend. The
+    /// oracle found the second one on the eleventh draw of `FPREM(-x, -x)`,
+    /// where the hardware answers `-0.0` and the subtraction answered `+0.0`.
+    ///
+    /// `fmod` has neither problem: it is exact, its result carries the sign of
+    /// the dividend including for zero, and `|r| < |b|` holds by construction.
+    /// `FPREM1` is then the IEEE remainder, which is `fmod` with one further
+    /// reduction when the discarded fraction is more than half — see
+    /// [`ieee_remainder`].
+    ///
+    /// # C2, and why it is always 0 here
+    ///
+    /// The architectural instruction reduces at most 63 binary exponents of
+    /// difference per execution. When more remains it leaves a **partial**
+    /// remainder in ST(0) and sets C2 to say so, and the caller loops —
+    /// `fprem; fnstsw ax; sahf; jp` — until C2 is clear. This engine's stack is
+    /// an `f64` and its reduction is a single exact `fmod`, so it always
+    /// completes, and C2 = 0 is the *correct* report for that rather than an
+    /// approximation of the hardware's. What it does not reproduce is the
+    /// hardware's intermediate value on a draw that needed several passes; a
+    /// program that reads ST(0) without testing C2 would see the difference,
+    /// and such a program is wrong by the SDM's own description. The
+    /// differential suite compares the two engines at the end of that loop,
+    /// where they answer the same question — see `partial_remainders` in
+    /// `tests/differential/x87.rs`.
+    ///
+    /// # C0, C1, C3
+    ///
+    /// The three low-order quotient bits (Intel SDM Vol. 1, 8.3.4) are still
+    /// tracked, out of the quotient the reduction implies. They are meaningful
+    /// while `|ST(0) / ST(1)|` stays under 2^53, which is where an `f64`
+    /// quotient is an exact integer — and, not by coincidence, comfortably
+    /// inside the range where the hardware also finishes in one pass. Past
+    /// that the quotient is not exactly representable here and these three bits
+    /// are not claimed to match; they are excluded from the oracle for the same
+    /// reason the unmodelled precision and underflow flags are.
     pub(crate) fn execute_fprem(&mut self, inst: &Instruction) -> Result<()> {
         let ieee = matches!(inst.code(), Code::Fprem1);
         let st0 = self.engine.cpu.fpu.read_st(0);
         let st1 = self.engine.cpu.fpu.read_st(1);
 
-        let quotient = |a: f64, b: f64| {
-            if ieee {
-                (a / b).round_ties_even()
-            } else {
-                (a / b).trunc()
-            }
-        };
-
-        let result = x87_binary(st0, st1, |a, b| a - b * quotient(a, b));
+        let result = x87_binary(
+            st0,
+            st1,
+            |a, b| {
+                if ieee { ieee_remainder(a, b) } else { a % b }
+            },
+        );
         let invalid = is_signalling(st0) || is_signalling(st1);
 
         let fpu = &mut self.engine.cpu.fpu;
@@ -816,9 +937,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             fpu.status_word |= FPU_SW_INVALID;
         }
         if !st0.is_nan() && !st1.is_nan() {
-            let q = quotient(st0, st1);
-            if q.is_finite() {
-                let bits = q.abs() as u64;
+            let quotient = if ieee {
+                (st0 / st1).round_ties_even()
+            } else {
+                (st0 / st1).trunc()
+            };
+            if quotient.is_finite() {
+                let bits = quotient.abs() as u64;
                 if bits & 1 != 0 {
                     fpu.status_word |= FPU_SW_C1; // Q0
                 }
@@ -880,120 +1005,335 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    /// F2XM1: ST(0) := 2^ST(0) − 1 (Intel SDM Vol. 2, F2XM1). Architecturally
-    /// defined for ST(0) ∈ [−1, 1]; the value is simply computed here.
+    /// Note the *invalid-operation* flag for a binary transcendental, under the
+    /// same rule `execute_fpu_arith` uses: a quiet NaN operand propagates
+    /// silently and does not signal, a signalling one does, and a NaN appearing
+    /// out of operands that were not NaNs can only be an invalid operation.
+    fn note_transcendental_invalid(&mut self, first: f64, second: f64, result: f64) {
+        if is_signalling(first)
+            || is_signalling(second)
+            || (!first.is_nan() && !second.is_nan() && result.is_nan())
+        {
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
+        }
+    }
+
+    /// F2XM1: ST(0) := 2^ST(0) − 1 (Intel SDM Vol. 2, F2XM1).
     ///
     /// # Precision (shared by every transcendental below)
     ///
     /// remu64 holds the FPU stack as `f64`, not the architectural 80-bit
-    /// extended format, so a transcendental *cannot* be bit-for-bit identical
-    /// to a host x87 — the hardware computes in 80 bits and then rounds, and
-    /// there is no 80-bit intermediate here to round from. These handlers are
-    /// therefore correct `f64` approximations via Rust's `std` math, and are
-    /// deliberately **not** part of the bit-for-bit differential oracle. They
-    /// are validated by hand against the mathematically-correct `f64` value
-    /// plus the flag/stack effects — the same accommodation, and for the same
-    /// reason, that the `FPREM` C2 case and the `DPPS`/`DPPD` NaN case are
-    /// documented under.
+    /// extended format, so a transcendental's *value* cannot be bit-for-bit
+    /// identical to a host x87's — the hardware computes in 80 bits and then
+    /// rounds, and there is no 80-bit intermediate here to round from. These
+    /// handlers are correct `f64` approximations via Rust's `std` math.
+    ///
+    /// The **special-value rows** are a different matter, and are not
+    /// approximate at all: every case where the architecture names the result --
+    /// a NaN, an infinity, a signed zero, the QNaN indefinite for an invalid
+    /// operand — is specified exactly, is what a host math library gets wrong
+    /// (a library NaN is not the x87 indefinite; `-0.0` survives `sin` but not
+    /// the `- 1.0` in `exp2(x) - 1`), and is compared bit for bit against the
+    /// hardware by `tests/differential/x87.rs`. That is the same split
+    /// `Approx` makes for `RCP*`/`RSQRT*` and the same one the `DPPS` NaN note
+    /// records: pin what the architecture pins, and say plainly where it
+    /// declines to.
+    ///
+    /// `F2XM1` is architecturally defined for ST(0) in [-1, +1] and its result
+    /// outside that range is *undefined*, so nothing here is claimed about it;
+    /// the differential case reduces its operand into the domain with an
+    /// `FPREM` against 1.0 rather than pretend otherwise.
     pub(crate) fn execute_f2xm1(&mut self, _inst: &Instruction) -> Result<()> {
         let st0 = self.engine.cpu.fpu.read_st(0);
-        self.engine.cpu.fpu.write_st(0, st0.exp2() - 1.0);
+        let result = if st0.is_nan() {
+            self.quiet_nan_operand(st0)
+        } else {
+            // `2^x - 1`, computed as `expm1(x ln 2)` and *not* as
+            // `exp2(x) - 1.0`. Subtracting one is exactly the cancellation this
+            // instruction exists to avoid: for any `|x|` below about 2^-53,
+            // `exp2(x)` is already 1.0 and the subtraction returns a flat zero,
+            // throwing away every significant digit of an answer that is
+            // approximately `x ln 2`. Measured against the hardware, which
+            // answers `-1.43e-308` for an operand near `-1e-304` where the
+            // subtraction answered `+0.0`.
+            //
+            // `expm1` also carries the signed zero through — `exp2(-0.0) - 1.0`
+            // is `+0.0`, and the architecture wants `-0.0` — so this needs no
+            // separate zero case.
+            (st0 * std::f64::consts::LN_2).exp_m1()
+        };
+        self.engine.cpu.fpu.write_st(0, result);
         Ok(())
     }
 
     /// FYL2X: compute ST(1) * log2(ST(0)), then pop — so the result ends up in
-    /// the new ST(0). See `execute_f2xm1` for the f64-vs-80-bit precision note.
+    /// the new ST(0). See `execute_f2xm1` for the precision note.
+    ///
+    /// Routed through [`x87_binary`] rather than computed directly, because
+    /// every rule that function encodes applies here unchanged and getting them
+    /// wrong is invisible on ordinary operands: two NaN operands must resolve
+    /// by *significand* and not by whichever one Rust's multiplication happens
+    /// to return (measured — the hardware returns ST(0)'s NaN for a pair whose
+    /// payloads differ by one, where the plain multiply returned ST(1)'s), and
+    /// a NaN produced from non-NaN operands — `log2` of a negative, or zero
+    /// times infinity when ST(0) is 1 and ST(1) infinite — is the QNaN
+    /// indefinite rather than whatever the host's library produced.
     pub(crate) fn execute_fyl2x(&mut self, _inst: &Instruction) -> Result<()> {
         let st0 = self.engine.cpu.fpu.read_st(0);
         let st1 = self.engine.cpu.fpu.read_st(1);
+        let result = x87_binary(st0, st1, |x, y| y * x.log2());
+        self.note_transcendental_invalid(st0, st1, result);
         // Write into ST(1) — the slot that becomes ST(0) once the pop discards
         // the old top — then pop.
-        self.engine.cpu.fpu.write_st(1, st1 * st0.log2());
+        self.engine.cpu.fpu.write_st(1, result);
         self.engine.cpu.fpu.pop();
         Ok(())
     }
 
     /// FYL2XP1: compute ST(1) * log2(ST(0) + 1), then pop. `ln_1p` keeps the
     /// accuracy near ST(0) = 0 that `(st0 + 1.0).log2()` would throw away, then
-    /// the divide by `ln 2` converts to base 2. See `execute_f2xm1`.
+    /// the divide by `ln 2` converts to base 2. See `execute_f2xm1`, and
+    /// `execute_fyl2x` on why this goes through [`x87_binary`].
     pub(crate) fn execute_fyl2xp1(&mut self, _inst: &Instruction) -> Result<()> {
         let st0 = self.engine.cpu.fpu.read_st(0);
         let st1 = self.engine.cpu.fpu.read_st(1);
-        self.engine
-            .cpu
-            .fpu
-            .write_st(1, st1 * st0.ln_1p() / std::f64::consts::LN_2);
+        let result = x87_binary(st0, st1, |x, y| y * x.ln_1p() / std::f64::consts::LN_2);
+        self.note_transcendental_invalid(st0, st1, result);
+        self.engine.cpu.fpu.write_st(1, result);
         self.engine.cpu.fpu.pop();
         Ok(())
     }
 
-    /// FPATAN: compute atan2(ST(1), ST(0)), then pop — result in the new ST(0).
-    /// See `execute_f2xm1` for the precision note.
+    /// FPATAN: compute atan2(ST(1), ST(0)), then pop — result in the new
+    /// ST(0). See `execute_f2xm1` for the precision note and `execute_fyl2x`
+    /// for the NaN rule. `FPATAN` has no restricted domain: every pair of
+    /// operands has a defined answer, both infinities included, which is why
+    /// `atan2` is the right primitive and `(y / x).atan()` is not.
     pub(crate) fn execute_fpatan(&mut self, _inst: &Instruction) -> Result<()> {
         let st0 = self.engine.cpu.fpu.read_st(0);
         let st1 = self.engine.cpu.fpu.read_st(1);
-        self.engine.cpu.fpu.write_st(1, st1.atan2(st0));
+        let result = x87_binary(st0, st1, |x, y| y.atan2(x));
+        self.note_transcendental_invalid(st0, st1, result);
+        self.engine.cpu.fpu.write_st(1, result);
         self.engine.cpu.fpu.pop();
         Ok(())
+    }
+
+    /// What `FSIN`, `FCOS`, `FSINCOS` and `FPTAN` do with the operand they were
+    /// handed, before any of them computes anything.
+    ///
+    /// The SDM's pseudocode for these reads `IF ST(0) < 2^63 THEN C2 := 0; ...
+    /// ELSE C2 := 1`, which taken literally sends an infinite operand down the
+    /// out-of-range path and leaves it sitting in ST(0). The same page's
+    /// exception table says `#IA` for an infinite source, whose masked response
+    /// is the QNaN indefinite — and the two cannot both be right.
+    ///
+    /// **The hardware settles it in favour of the exception table, and it
+    /// draws the line in a third place for NaNs.** Both halves are measured
+    /// rather than reasoned, because the two documents disagree:
+    ///
+    /// * an **infinity** takes the computing path and meets `#IA` there.
+    ///   `FCOS` of negative infinity returns `0xFFF8_0000_0000_0000`, the QNaN
+    ///   indefinite, not the operand it was given;
+    /// * a **NaN** propagates, and the pushing forms push *it* rather than what
+    ///   they would normally push. `FPTAN` of a quiet NaN leaves that NaN in
+    ///   ST(0) **and** in ST(1) — the oracle caught remu64 pushing the constant
+    ///   1.0 on top of it, which is what the computing path does and what the
+    ///   instruction's own description would lead you to write;
+    /// * only a **finite** magnitude at or above 2^63 is the "source out of
+    ///   range" case, which sets C2, leaves the stack alone and pushes nothing.
+    fn trig_operand(&mut self, value: f64) -> TrigOperand {
+        if value.is_nan() {
+            return TrigOperand::Special(self.quiet_nan_operand(value));
+        }
+        if value.is_infinite() {
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
+            return TrigOperand::Special(f64::from_bits(0xFFF8_0000_0000_0000));
+        }
+        if value.abs() < 2f64.powi(63) {
+            TrigOperand::InRange(value)
+        } else {
+            TrigOperand::OutOfRange
+        }
+    }
+
+    /// Clear or set C2, the "source operand out of range" report the
+    /// trigonometric reductions share.
+    fn set_trig_c2(&mut self, out_of_range: bool) {
+        if out_of_range {
+            self.engine.cpu.fpu.status_word |= FPU_SW_C2;
+        } else {
+            self.engine.cpu.fpu.status_word &= !FPU_SW_C2;
+        }
     }
 
     /// FSIN: ST(0) := sin(ST(0)) when the operand is in range, clearing C2;
     /// otherwise the argument reduction cannot run, so ST(0) is left unchanged
-    /// and C2 is set to report "source out of range" (Intel SDM Vol. 2, FSIN).
-    /// The range is `|ST(0)| < 2^63`. See `execute_f2xm1` for the precision note.
+    /// and C2 is set. See [`Self::trig_operand`] for what "in range" means and
+    /// `execute_f2xm1` for the precision note.
     pub(crate) fn execute_fsin(&mut self, _inst: &Instruction) -> Result<()> {
         let st0 = self.engine.cpu.fpu.read_st(0);
-        if st0.abs() < 2f64.powi(63) {
-            self.engine.cpu.fpu.write_st(0, st0.sin());
-            self.engine.cpu.fpu.status_word &= !FPU_SW_C2;
-        } else {
-            self.engine.cpu.fpu.status_word |= FPU_SW_C2;
+        match self.trig_operand(st0) {
+            TrigOperand::InRange(value) => self.engine.cpu.fpu.write_st(0, value.sin()),
+            TrigOperand::Special(value) => self.engine.cpu.fpu.write_st(0, value),
+            TrigOperand::OutOfRange => {
+                self.set_trig_c2(true);
+                return Ok(());
+            }
         }
+        self.set_trig_c2(false);
         Ok(())
     }
 
-    /// FCOS: ST(0) := cos(ST(0)), under the same `|ST(0)| < 2^63` range rule and
-    /// C2 handling as FSIN. See `execute_f2xm1` for the precision note.
+    /// FCOS: ST(0) := cos(ST(0)), under the same range rule and C2 handling as
+    /// FSIN.
     pub(crate) fn execute_fcos(&mut self, _inst: &Instruction) -> Result<()> {
         let st0 = self.engine.cpu.fpu.read_st(0);
-        if st0.abs() < 2f64.powi(63) {
-            self.engine.cpu.fpu.write_st(0, st0.cos());
-            self.engine.cpu.fpu.status_word &= !FPU_SW_C2;
-        } else {
-            self.engine.cpu.fpu.status_word |= FPU_SW_C2;
+        match self.trig_operand(st0) {
+            TrigOperand::InRange(value) => self.engine.cpu.fpu.write_st(0, value.cos()),
+            TrigOperand::Special(value) => self.engine.cpu.fpu.write_st(0, value),
+            TrigOperand::OutOfRange => {
+                self.set_trig_c2(true);
+                return Ok(());
+            }
         }
+        self.set_trig_c2(false);
         Ok(())
     }
 
-    /// FSINCOS: when in range, ST(0) := sin(ST(0)) then push cos(original
-    /// ST(0)), leaving ST(0) = cos and ST(1) = sin, and clear C2; when out of
-    /// range leave the stack untouched and set C2. Range is `|ST(0)| < 2^63`.
-    /// See `execute_f2xm1` for the precision note.
+    /// FSINCOS: ST(0) := sin(ST(0)), then push cos of the original, leaving
+    /// ST(0) = cos and ST(1) = sin, and clear C2; out of range leaves the stack
+    /// untouched and sets C2. A NaN or infinite operand still pushes — it takes
+    /// the ordinary path with the special value standing in for both results.
     pub(crate) fn execute_fsincos(&mut self, _inst: &Instruction) -> Result<()> {
         let st0 = self.engine.cpu.fpu.read_st(0);
-        if st0.abs() < 2f64.powi(63) {
-            self.engine.cpu.fpu.write_st(0, st0.sin());
-            self.engine.cpu.fpu.push(st0.cos());
-            self.engine.cpu.fpu.status_word &= !FPU_SW_C2;
-        } else {
-            self.engine.cpu.fpu.status_word |= FPU_SW_C2;
+        match self.trig_operand(st0) {
+            TrigOperand::InRange(value) => {
+                self.engine.cpu.fpu.write_st(0, value.sin());
+                self.engine.cpu.fpu.push(value.cos());
+            }
+            TrigOperand::Special(value) => {
+                self.engine.cpu.fpu.write_st(0, value);
+                self.engine.cpu.fpu.push(value);
+            }
+            TrigOperand::OutOfRange => {
+                self.set_trig_c2(true);
+                return Ok(());
+            }
+        }
+        self.set_trig_c2(false);
+        Ok(())
+    }
+
+    /// FPTAN: ST(0) := tan(ST(0)), then push the constant 1.0, leaving
+    /// ST(0) = 1.0 and ST(1) = tan, and clear C2; out of range leaves the stack
+    /// untouched and sets C2.
+    ///
+    /// The special-value path pushes the NaN — or the indefinite — rather than
+    /// the 1.0, so both slots come back carrying it. That is measured, not
+    /// deduced; see [`Self::trig_operand`].
+    pub(crate) fn execute_fptan(&mut self, _inst: &Instruction) -> Result<()> {
+        let st0 = self.engine.cpu.fpu.read_st(0);
+        match self.trig_operand(st0) {
+            TrigOperand::InRange(value) => {
+                self.engine.cpu.fpu.write_st(0, value.tan());
+                self.engine.cpu.fpu.push(1.0);
+            }
+            TrigOperand::Special(value) => {
+                self.engine.cpu.fpu.write_st(0, value);
+                self.engine.cpu.fpu.push(value);
+            }
+            TrigOperand::OutOfRange => {
+                self.set_trig_c2(true);
+                return Ok(());
+            }
+        }
+        self.set_trig_c2(false);
+        Ok(())
+    }
+
+    /// FCMOVcc: move `ST(i)` into `ST(0)` when the *integer* condition holds,
+    /// and do nothing at all when it does not (Intel SDM Vol. 2, FCMOVcc).
+    ///
+    /// The conditions are read out of EFLAGS, not out of the FPU status word,
+    /// which is the whole point of the family: `FCOMI` leaves its answer in
+    /// CF/ZF/PF and an `FCMOVcc` then acts on it without a round trip through
+    /// `FNSTSW AX` and `SAHF`. Only CF, ZF and PF are consulted — there is no
+    /// signed member of this family, because the values being selected between
+    /// were compared as floats and `FCOMI`'s three-bit answer has no SF or OF
+    /// in it.
+    ///
+    /// The SDM leaves C0, C2 and C3 **undefined** after an `FCMOVcc` and
+    /// defines C1 only for the stack-underflow case this engine does not
+    /// model, so the status word is left exactly as it was. That is also why
+    /// the differential cases for this family read the moved value back and
+    /// never read `FNSTSW`: an undefined bit compared against hardware is
+    /// noise, not a finding.
+    pub(crate) fn execute_fcmovcc(&mut self, inst: &Instruction) -> Result<()> {
+        use crate::cpu::Flags;
+        let flags = self.engine.cpu.rflags;
+        let (cf, zf, pf) = (
+            flags.contains(Flags::CF),
+            flags.contains(Flags::ZF),
+            flags.contains(Flags::PF),
+        );
+        let condition = match inst.code() {
+            Code::Fcmovb_st0_sti => cf,
+            Code::Fcmove_st0_sti => zf,
+            Code::Fcmovbe_st0_sti => cf || zf,
+            Code::Fcmovu_st0_sti => pf,
+            Code::Fcmovnb_st0_sti => !cf,
+            Code::Fcmovne_st0_sti => !zf,
+            Code::Fcmovnbe_st0_sti => !cf && !zf,
+            Code::Fcmovnu_st0_sti => !pf,
+            code => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported FCMOVcc encoding: {:?}",
+                    code
+                )));
+            }
+        };
+
+        if condition {
+            // Operand 0 is the fixed ST(0) destination; operand 1 names the
+            // source, the same way FXCH's does.
+            let value = self
+                .engine
+                .cpu
+                .fpu
+                .read_st(inst.op_register(1).number() as u8);
+            self.engine.cpu.fpu.write_st(0, value);
         }
         Ok(())
     }
 
-    /// FPTAN: when in range, ST(0) := tan(ST(0)) then push the constant 1.0,
-    /// leaving ST(0) = 1.0 and ST(1) = tan, and clear C2; when out of range
-    /// leave the stack untouched and set C2. Range is `|ST(0)| < 2^63`. See
-    /// `execute_f2xm1` for the precision note.
-    pub(crate) fn execute_fptan(&mut self, _inst: &Instruction) -> Result<()> {
-        let st0 = self.engine.cpu.fpu.read_st(0);
-        if st0.abs() < 2f64.powi(63) {
-            self.engine.cpu.fpu.write_st(0, st0.tan());
-            self.engine.cpu.fpu.push(1.0);
-            self.engine.cpu.fpu.status_word &= !FPU_SW_C2;
-        } else {
-            self.engine.cpu.fpu.status_word |= FPU_SW_C2;
-        }
+    /// FNOP: architecturally a no-op. It still updates FIP, which is why it is
+    /// in `updates_fpu_instruction_pointer` rather than being dispatched to
+    /// `Ok(())` inline — the `fnstenv` GetEIP idiom can see the difference.
+    pub(crate) fn execute_fnop(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// WAIT / FWAIT: check for pending *unmasked* floating-point exceptions and
+    /// take them here rather than at the next x87 instruction.
+    ///
+    /// This engine masks all six exceptions at `FNINIT` and models no mechanism
+    /// for delivering an unmasked one — `tests/differential/x87.rs` records
+    /// that as a deliberate exclusion, since an unmasked invalid operation
+    /// inside the oracle's stub would take the test process down. With nothing
+    /// to deliver, the architectural behaviour here *is* to do nothing.
+    ///
+    /// It is not a decorative arm. `9B` is a prefix-shaped byte that the
+    /// assembler emits ahead of the FN-forms to make `FSTENV`, `FSTCW`,
+    /// `FSTSW`, `FCLEX`, `FINIT` and `FSAVE` out of `FNSTENV`, `FNSTCW` and
+    /// friends, and the decoder hands it over as its own instruction. Without
+    /// this arm every one of those waiting forms halts the run on its first
+    /// byte, having executed nothing — which is how the probe found it, since
+    /// no list of "missing x87 instructions" names `WAIT`.
+    ///
+    /// FIP is deliberately *not* updated: WAIT is one of the control
+    /// instructions the SDM excludes from that (Vol. 1, 8.1.8).
+    pub(crate) fn execute_fwait(&mut self) -> Result<()> {
         Ok(())
     }
 
@@ -1053,8 +1393,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     /// FXSAVE / FXSAVE64: store x87 FPU, MMX, XMM and MXCSR state to a
-    /// 512-byte memory image — the inverse of `execute_fxrstor` in
-    /// `system.rs`, at the offsets that handler reads. FXSAVE64 differs from
+    /// 512-byte memory image — the inverse of [`Self::execute_fxrstor`]
+    /// below, at the offsets that handler reads. FXSAVE64 differs from
     /// FXSAVE only in the width of the FIP/FDP fields, which this engine
     /// leaves zero either way (it tracks neither an opcode nor a data
     /// pointer), so one body serves both.
@@ -1102,31 +1442,97 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // Bytes 10-15 of each slot are the MMX alias's unused padding.
         }
 
-        const XMM: [Register; 16] = [
-            Register::XMM0,
-            Register::XMM1,
-            Register::XMM2,
-            Register::XMM3,
-            Register::XMM4,
-            Register::XMM5,
-            Register::XMM6,
-            Register::XMM7,
-            Register::XMM8,
-            Register::XMM9,
-            Register::XMM10,
-            Register::XMM11,
-            Register::XMM12,
-            Register::XMM13,
-            Register::XMM14,
-            Register::XMM15,
-        ];
-        for (i, reg) in XMM.into_iter().enumerate() {
+        for (i, reg) in XMM_REGISTERS.into_iter().enumerate() {
             let value = self.engine.cpu.try_read_xmm(reg)?;
             let off = 160 + i * 16;
             image[off..off + 16].copy_from_slice(&value.to_le_bytes());
         }
 
         self.mem_write_with_hooks(addr, &image)
+    }
+
+    /// FXRSTOR / FXRSTOR64: reload x87 FPU, XMM and MXCSR state from the
+    /// 512-byte image [`Self::execute_fxsave`] writes, at exactly the offsets
+    /// that handler fills. FXRSTOR64 differs from FXRSTOR only in the width of
+    /// the FIP/FDP fields, which this engine neither writes nor reads, so one
+    /// body serves both — and the 64-bit form is the one 64-bit code actually
+    /// emits, which is why its absence beside a working `FXRSTOR` mattered.
+    ///
+    /// # The x87 half, which this used to drop
+    ///
+    /// The previous implementation restored MXCSR and the XMM registers and
+    /// skipped the FPU entirely, so `FXSAVE` followed by `FXRSTOR` silently
+    /// lost the whole register stack — a save/restore pair that does not
+    /// restore is worse than one that is missing, because the code around it
+    /// looks correct. The three pieces the SDM puts in the image are all
+    /// restored now:
+    ///
+    /// * **FCW at +0 and FSW at +2.** TOP lives in FSW bits 11-13, so it is
+    ///   split back out into `FpuState::top` and masked out of the stored
+    ///   status word, mirroring `status_word_with_top` on the save side.
+    /// * **The eight ST slots at +32**, 16-byte stride, each an 80-bit
+    ///   extended value in its low ten bytes, in `ST(i)` order — the same
+    ///   order `FXSAVE` writes them in, which is only well-defined *after*
+    ///   TOP has been restored, hence the ordering here.
+    /// * **The abridged tag byte at +4.** It carries one bit per *physical*
+    ///   register and says only empty or not-empty; the full two-bit tag is
+    ///   recovered from the value, which is what the hardware does too.
+    ///   `write_st` already derives a tag that way, so the loop below only has
+    ///   to go back and mark the empty ones — and it must, or a restored image
+    ///   would claim eight live registers whatever it was saved from.
+    ///
+    /// Reading the image as one 512-byte block, rather than as a dozen
+    /// separate sized reads, is what makes it the exact inverse of `FXSAVE`'s
+    /// single block write: the same bytes, the same hooks, the same one
+    /// permission check.
+    ///
+    /// FXRSTOR touches only the legacy image, which has no room for YMM_Hi128
+    /// — per the SDM it does not affect the upper 128 bits of the YMM
+    /// registers — so this uses the legacy (preserving) XMM write, the same as
+    /// a legacy-SSE instruction but for a different reason: there is no
+    /// encoding here to have been VEX.128 in the first place.
+    pub(crate) fn execute_fxrstor(&mut self, inst: &Instruction) -> Result<()> {
+        if inst.op_count() != 1 || inst.op_kind(0) != iced_x86::OpKind::Memory {
+            return Err(EmulatorError::UnsupportedInstruction(
+                "FXRSTOR requires a single memory operand".to_string(),
+            ));
+        }
+
+        let addr = self.calculate_memory_address(inst, 0)?;
+        let mut image = [0u8; 512];
+        self.mem_read_with_hooks(addr, &mut image)?;
+
+        let status_word = u16::from_le_bytes([image[2], image[3]]);
+        let abridged_tag = image[4];
+
+        let fpu = &mut self.engine.cpu.fpu;
+        fpu.control_word = u16::from_le_bytes([image[0], image[1]]);
+        fpu.top = ((status_word >> 11) & 7) as u8;
+        fpu.status_word = status_word & !0x3800;
+        for i in 0..8u8 {
+            let off = 32 + i as usize * 16;
+            let bytes: [u8; 10] = image[off..off + 10].try_into().expect("ten bytes");
+            fpu.write_st(i, f80_to_f64(bytes));
+        }
+        for physical in 0..8u16 {
+            if (abridged_tag >> physical) & 1 == 0 {
+                fpu.tag_word |= 0b11 << (physical * 2);
+            }
+        }
+
+        // Only the sixteen defined bits; the rest of the field is reserved and
+        // an image carrying garbage there must not be able to set them.
+        self.engine.cpu.mxcsr =
+            u32::from_le_bytes(image[24..28].try_into().expect("four bytes")) & 0x0000_FFFF;
+
+        for (i, reg) in XMM_REGISTERS.into_iter().enumerate() {
+            let off = 160 + i * 16;
+            let value =
+                u128::from_le_bytes(image[off..off + 16].try_into().expect("sixteen bytes"));
+            self.engine.cpu.try_write_xmm_legacy(reg, value)?;
+        }
+
+        Ok(())
     }
 }
 

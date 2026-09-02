@@ -10,8 +10,17 @@
 //! lanes. Integer-valued operands keep every product and sum exact, so the
 //! expected values below are equally the hardware's answer.
 //!
-//! Encodings: `dpps xmm0, xmm1, imm8` = 66 0F 3A 40 C1 ib;
-//!            `dppd xmm0, xmm1, imm8` = 66 0F 3A 41 C1 ib.
+//! The VEX forms are here for the same reason and are checked for the two
+//! things that make them different instructions rather than a prefix:
+//! `VDPPS ymm` applies the **same imm8 to each 128-bit lane independently** —
+//! it is not an eight-element dot product — and `VDPPS xmm` **zeroes bits
+//! 255:128** of the destination where `DPPS` leaves them alone.
+//!
+//! Encodings: `dpps  xmm0, xmm1, imm8`       = 66 0F 3A 40 C1 ib;
+//!            `dppd  xmm0, xmm1, imm8`       = 66 0F 3A 41 C1 ib;
+//!            `vdpps xmm0, xmm1, xmm2, imm8` = C4 E3 71 40 C2 ib;
+//!            `vdpps ymm0, ymm1, ymm2, imm8` = C4 E3 75 40 C2 ib;
+//!            `vdppd xmm0, xmm1, xmm2, imm8` = C4 E3 71 41 C2 ib.
 
 use remu64::{Engine, EngineMode, Permission, Register, memory::MemoryTrait as _};
 
@@ -107,4 +116,109 @@ fn dppd_masks() {
     assert_eq!(run_dppd([2.0, 3.0], [5.0, 7.0], 0x31), [31.0, 0.0]);
     // Only product 0 in (10), broadcast to both lanes.
     assert_eq!(run_dppd([2.0, 3.0], [5.0, 7.0], 0x13), [10.0, 10.0]);
+}
+
+// ---------------------------------------------------------------------------
+// The VEX forms.
+// ---------------------------------------------------------------------------
+
+fn run_vdpps(src1: [f32; 4], src2: [f32; 4], imm: u8) -> ([f32; 4], u128) {
+    let mut e = engine();
+    e.xmm_write(Register::XMM1, pack_ps(src1));
+    e.xmm_write(Register::XMM2, pack_ps(src2));
+    // Seed the destination's upper half so "zeroed" is distinguishable from
+    // "left alone" — the whole reason this returns it.
+    e.ymm_write(
+        Register::YMM0,
+        [0, 0xDEAD_BEEF_DEAD_BEEF_DEAD_BEEF_DEAD_BEEF],
+    );
+    let code = [0xC4, 0xE3, 0x71, 0x40, 0xC2, imm];
+    e.memory.write(CODE, &code).unwrap();
+    e.emu_start(CODE, 0, 0, 1).unwrap();
+    let ymm = e.ymm_read(Register::YMM0);
+    (unpack_ps(ymm[0]), ymm[1])
+}
+
+fn run_vdpps_ymm(src1: [f32; 8], src2: [f32; 8], imm: u8) -> [f32; 8] {
+    let mut e = engine();
+    let pack = |v: [f32; 8]| {
+        [
+            pack_ps([v[0], v[1], v[2], v[3]]),
+            pack_ps([v[4], v[5], v[6], v[7]]),
+        ]
+    };
+    e.ymm_write(Register::YMM1, pack(src1));
+    e.ymm_write(Register::YMM2, pack(src2));
+    let code = [0xC4, 0xE3, 0x75, 0x40, 0xC2, imm];
+    e.memory.write(CODE, &code).unwrap();
+    e.emu_start(CODE, 0, 0, 1).unwrap();
+    let ymm = e.ymm_read(Register::YMM0);
+    let lo = unpack_ps(ymm[0]);
+    let hi = unpack_ps(ymm[1]);
+    [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
+}
+
+fn run_vdppd(src1: [f64; 2], src2: [f64; 2], imm: u8) -> [f64; 2] {
+    let mut e = engine();
+    e.xmm_write(Register::XMM1, pack_pd(src1));
+    e.xmm_write(Register::XMM2, pack_pd(src2));
+    let code = [0xC4, 0xE3, 0x71, 0x41, 0xC2, imm];
+    e.memory.write(CODE, &code).unwrap();
+    e.emu_start(CODE, 0, 0, 1).unwrap();
+    unpack_pd(e.xmm_read(Register::XMM0))
+}
+
+/// The VEX.128 form computes what `DPPS` computes — but out of source 1 and
+/// source 2 rather than out of the destination, and it zeroes bits 255:128.
+///
+/// The destination is seeded non-zero before the run, so an implementation that
+/// wrote through the legacy path would leave `0xDEAD_BEEF…` standing there.
+#[test]
+fn vdpps_computes_the_same_product_and_zeroes_the_upper_half() {
+    let (lanes, upper) = run_vdpps([1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], 0xFF);
+    assert_eq!(lanes, [70.0, 70.0, 70.0, 70.0]);
+    assert_eq!(
+        upper, 0,
+        "VEX.128 must zero bits 255:128 of the destination"
+    );
+
+    let (lanes, _) = run_vdpps([1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], 0x31);
+    assert_eq!(lanes, [17.0, 0.0, 0.0, 0.0]);
+}
+
+/// **`VDPPS ymm` is two independent 128-bit dot products, not one over eight
+/// elements.** Each lane's sum is formed from that lane's four products only,
+/// and the same imm8 selects in both.
+///
+/// The two halves are given different operands precisely so the two readings
+/// disagree: an eight-element dot product would answer 70 + 30 = 100 in every
+/// selected lane, and the per-lane one answers 70 below and 30 above.
+#[test]
+fn vdpps_ymm_is_per_lane_not_a_single_eight_element_product() {
+    assert_eq!(
+        run_vdpps_ymm(
+            [1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0],
+            [5.0, 6.0, 7.0, 8.0, 1.0, 2.0, 3.0, 4.0],
+            0xFF,
+        ),
+        // products below: [5, 12, 21, 32] -> 70; above: [1, 4, 9, 16] -> 30.
+        [70.0, 70.0, 70.0, 70.0, 30.0, 30.0, 30.0, 30.0]
+    );
+    // The output mask applies within each lane too.
+    assert_eq!(
+        run_vdpps_ymm(
+            [1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0],
+            [5.0, 6.0, 7.0, 8.0, 1.0, 2.0, 3.0, 4.0],
+            0xF5,
+        ),
+        [70.0, 0.0, 70.0, 0.0, 30.0, 0.0, 30.0, 0.0]
+    );
+}
+
+/// `VDPPD` has no 256-bit form; the 128-bit one is `DPPD` out of two named
+/// sources.
+#[test]
+fn vdppd_computes_the_same_product() {
+    assert_eq!(run_vdppd([2.0, 3.0], [5.0, 7.0], 0x33), [31.0, 31.0]);
+    assert_eq!(run_vdppd([2.0, 3.0], [5.0, 7.0], 0x13), [10.0, 10.0]);
 }

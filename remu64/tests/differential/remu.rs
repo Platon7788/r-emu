@@ -62,6 +62,11 @@ pub fn run(
         }
     }
     engine.reg_write(Register::RFLAGS, state.rflags);
+    // The rounding mode the hardware side is about to be given. For every case
+    // but the square roots this is the architectural default and installing it
+    // changes nothing; for those it is the whole point of the case. See
+    // `Case::rounding`.
+    engine.cpu.mxcsr = state.mxcsr;
 
     let end = CODE_BASE + insn.len() as u64;
     engine.emu_start(CODE_BASE, end, 0, MAX_STEPS)?;
@@ -126,6 +131,11 @@ pub fn run_mode32(
         engine.xmm_write(*reg, state.xmm[i]);
     }
     engine.reg_write(Register::RFLAGS, state.rflags);
+    // The rounding mode the hardware side is about to be given. For every case
+    // but the square roots this is the architectural default and installing it
+    // changes nothing; for those it is the whole point of the case. See
+    // `Case::rounding`.
+    engine.cpu.mxcsr = state.mxcsr;
 
     let end = CODE_BASE + insn.len() as u64;
     engine.emu_start(CODE_BASE, end, 0, MAX_STEPS)?;

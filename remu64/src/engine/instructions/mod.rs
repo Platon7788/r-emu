@@ -22,8 +22,11 @@ mod string_ops;
 mod system;
 mod x87;
 
+use crate::HookManager;
+use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
-use iced_x86::Instruction;
+use crate::memory::MemoryTrait;
+use iced_x86::{Instruction, OpKind};
 
 /// Mask covering the low `width` bytes (width is 2, 4, or 8).
 ///
@@ -278,6 +281,121 @@ impl RoundingMode {
             }
         }
     }
+
+    /// Pick between the two `f32` values bracketing a **positive** exact
+    /// result, given whether `candidate` fell below it. Round-toward-zero is
+    /// therefore round-down; the only callers are the square roots, whose
+    /// result is never negative.
+    fn bracket_positive_f32(self, candidate: f32, below: bool) -> f32 {
+        let (lo, hi) = if below {
+            (candidate, candidate.next_up())
+        } else {
+            (candidate.next_down(), candidate)
+        };
+        match self {
+            RoundingMode::Nearest => candidate,
+            RoundingMode::Down | RoundingMode::Zero => lo,
+            RoundingMode::Up => hi,
+        }
+    }
+
+    /// The same for `f64`.
+    fn bracket_positive_f64(self, candidate: f64, below: bool) -> f64 {
+        let (lo, hi) = if below {
+            (candidate, candidate.next_up())
+        } else {
+            (candidate.next_down(), candidate)
+        };
+        match self {
+            RoundingMode::Nearest => candidate,
+            RoundingMode::Down | RoundingMode::Zero => lo,
+            RoundingMode::Up => hi,
+        }
+    }
+
+    /// Square root of an `f32` under this rounding mode — what `SQRTPS` and
+    /// `SQRTSS` compute, which the SDM says obeys MXCSR.RC like any other SSE
+    /// result.
+    ///
+    /// `f32::sqrt` is the round-to-nearest answer and nothing else, so the
+    /// directed modes need to know which side of the exact root it fell on.
+    /// That question is answerable *exactly* here: `c` has a 24-bit
+    /// significand, so `c²` needs at most 48 bits and an `f64` holds it with
+    /// room to spare, while `x` widens to `f64` losslessly. So `c²` compared
+    /// against `x` in `f64` is the exact comparison, not an approximation of
+    /// one, and the bracket it selects is the true one.
+    ///
+    /// Everything that is not a positive finite value returns `c` unchanged: a
+    /// NaN, a negative (whose root is a NaN the caller turns into the
+    /// indefinite), an infinity, and either zero — where every mode agrees,
+    /// `SQRT(-0)` being `-0`.
+    pub(crate) fn sqrt_f32(self, x: f32) -> f32 {
+        let c = x.sqrt();
+        if self == RoundingMode::Nearest || !c.is_finite() || c == 0.0 {
+            return c;
+        }
+        let (wide, exact) = (f64::from(c), f64::from(x));
+        let square = wide * wide; // exact: 24 + 24 significand bits fit in 53
+        if square == exact {
+            return c; // the root is representable, so every mode agrees
+        }
+        self.bracket_positive_f32(c, square < exact)
+    }
+
+    /// Square root of an `f64` under this rounding mode — `SQRTPD`/`SQRTSD`.
+    ///
+    /// The `f32` form's trick does not survive the widening: `c²` needs 106
+    /// significand bits and no primitive holds them. What does hold them is a
+    /// fused multiply-add, which rounds once: `p = c * c` is the rounded square
+    /// and `e = fma(c, c, -p)` is *exactly* the part `p` dropped, so
+    /// `c² = p + e` with no error at all. `c` is within an ulp of the root, so
+    /// `p` is within a factor of two of `x` and Sterbenz makes `p - x` exact
+    /// too; `(p - x) + e` is then a sum of two `f64`s whose exact value is
+    /// `c² - x`, and rounding that sum to nearest can only produce zero if it
+    /// *is* zero. So its sign is the exact sign of `c² - x`.
+    ///
+    /// The one place that argument breaks is the bottom of the exponent range.
+    /// `e` is around 53 binades below `p`, so once `p` falls near `2^-1021` the
+    /// bits `e` has to carry fall off the end of the format and it underflows
+    /// to zero — which reads as "the root was exact" and returns the wrong
+    /// neighbour. **This was measured, not foreseen**: `SQRTPD` under
+    /// round-toward-`+∞` on `0x002748BA5BB714E6`, a perfectly normal `2^-1020`,
+    /// came back an ulp low against the hardware after 3869 draws of the
+    /// differential oracle. The first version of this guard tested `x` for
+    /// being *subnormal*, which that input is not.
+    ///
+    /// So anything below `2^-500` — hundreds of binades of margin, rather than
+    /// the handful the failure needed — is scaled up by `2^600` first, its root
+    /// taken there, and the answer scaled back down by `2^300`. Every step is
+    /// exact: the scale factors are powers of two, the scaled operand stays far
+    /// inside the normal range, and the root of any `f64` down to the smallest
+    /// subnormal is at least `2^-537` and so normal both before and after the
+    /// scaling down. The `f64` grid is scale-invariant across normals, so the
+    /// mode picks the same neighbour either way.
+    pub(crate) fn sqrt_f64(self, x: f64) -> f64 {
+        /// `2^-500`, `2^600` and `2^300`, built from the exponent field because
+        /// `powi` is not a `const fn`.
+        const SMALL: f64 = f64::from_bits((1023 - 500) << 52);
+        const UP: f64 = f64::from_bits((1023 + 600) << 52);
+        const DOWN: f64 = f64::from_bits((1023 + 300) << 52);
+
+        let c = x.sqrt();
+        if self == RoundingMode::Nearest || !c.is_finite() || c == 0.0 {
+            return c;
+        }
+        if x < SMALL {
+            // The scaled operand lands at or above 2^-474, so this recurses
+            // exactly once.
+            return self.sqrt_f64(x * UP) / DOWN;
+        }
+        let p = c * c;
+        let e = c.mul_add(c, -p); // exact residual: c * c == p + e
+        let diff = (p - x) + e; // exact sign of c² - x
+        if diff == 0.0 {
+            return c; // the root is representable, so every mode agrees
+        }
+        self.bracket_positive_f64(c, diff < 0.0)
+    }
 }
 
 /// The IEEE-754 interchange formats SSE and AVX arithmetic work in.
@@ -286,14 +404,33 @@ pub(crate) trait SseFloat: Copy {
     /// operands that are not themselves NaNs produces. Sign bit set,
     /// significand MSB set, everything else clear.
     const INDEFINITE: Self;
+    /// How wide one lane of this type is, in bits: a 128-bit packed operand
+    /// holds `128 / LANE_BITS` of them.
+    ///
+    /// This and the two conversions below are what let one packed helper serve
+    /// both precisions. Without them every packed operation needs a
+    /// single-precision copy and a double-precision copy that differ only in
+    /// the number `32` — which is how `map_packed_single`/`map_packed_double`
+    /// and `map_single`/`map_double` came to exist as four functions with one
+    /// body, and how the SSE3 horizontal and add/subtract families would have
+    /// come to be six more.
+    const LANE_BITS: u32;
     fn is_nan(self) -> bool;
     /// This value with the significand MSB set: quieting a signalling NaN, and
     /// leaving a quiet one alone.
     fn quieted(self) -> Self;
+    /// The value encoded in the low [`LANE_BITS`](Self::LANE_BITS) bits of
+    /// `bits`; anything above them is ignored, so a caller may shift a lane
+    /// down without masking it.
+    fn from_lane(bits: u128) -> Self;
+    /// This value's bit pattern, in the low [`LANE_BITS`](Self::LANE_BITS) bits
+    /// and zero above them, ready to be shifted into place.
+    fn to_lane(self) -> u128;
 }
 
 impl SseFloat for f32 {
     const INDEFINITE: f32 = f32::from_bits(0xFFC0_0000);
+    const LANE_BITS: u32 = 32;
 
     fn is_nan(self) -> bool {
         f32::is_nan(self)
@@ -302,10 +439,19 @@ impl SseFloat for f32 {
     fn quieted(self) -> f32 {
         f32::from_bits(self.to_bits() | 0x0040_0000)
     }
+
+    fn from_lane(bits: u128) -> f32 {
+        f32::from_bits(bits as u32)
+    }
+
+    fn to_lane(self) -> u128 {
+        self.to_bits() as u128
+    }
 }
 
 impl SseFloat for f64 {
     const INDEFINITE: f64 = f64::from_bits(0xFFF8_0000_0000_0000);
+    const LANE_BITS: u32 = 64;
 
     fn is_nan(self) -> bool {
         f64::is_nan(self)
@@ -313,6 +459,14 @@ impl SseFloat for f64 {
 
     fn quieted(self) -> f64 {
         f64::from_bits(self.to_bits() | 0x0008_0000_0000_0000)
+    }
+
+    fn from_lane(bits: u128) -> f64 {
+        f64::from_bits(bits as u64)
+    }
+
+    fn to_lane(self) -> u128 {
+        self.to_bits() as u128
     }
 }
 
@@ -352,6 +506,180 @@ pub(crate) fn sse_binary<T: SseFloat>(src1: T, src2: T, op: impl FnOnce(T, T) ->
     }
 }
 
+/// One lane of a *single*-source SSE/AVX floating-point operation — the square
+/// roots and the reciprocal approximations — with the architecture's NaN rules
+/// applied rather than the host's.
+///
+/// [`sse_binary`]'s rule with one operand instead of two: a NaN source comes
+/// back quieted, and an invalid operation on a source that is *not* a NaN —
+/// `SQRT` of a negative number is the one that matters here — produces the QNaN
+/// indefinite rather than whatever the host's own NaN happens to be. Rust's
+/// `f64::sqrt(-1.0)` is a NaN, but nothing in the language pins which one.
+pub(crate) fn sse_unary<T: SseFloat>(src: T, op: impl FnOnce(T) -> T) -> T {
+    if src.is_nan() {
+        src.quieted()
+    } else {
+        let result = op(src);
+        if result.is_nan() {
+            T::INDEFINITE
+        } else {
+            result
+        }
+    }
+}
+
+/// One lane of `MAXPS`/`MAXPD`/`MAXSS`/`MAXSD`, and of their VEX forms.
+///
+/// **This is not `f64::max`, and the difference is the whole point.** The SDM's
+/// pseudocode (MAXPD, and identically for the other three) is:
+///
+/// ```text
+/// IF ((SRC1 = 0.0) and (SRC2 = 0.0)) THEN DEST := SRC2;
+/// ELSE IF (SRC1 = NaN) THEN DEST := SRC2;
+/// ELSE IF (SRC2 = NaN) THEN DEST := SRC2;
+/// ELSE IF (SRC1 > SRC2) THEN DEST := SRC1;
+/// ELSE DEST := SRC2; FI;
+/// ```
+///
+/// Every branch of that collapses into `if src1 > src2 { src1 } else { src2 }`,
+/// because an IEEE `>` is false when either operand is a NaN and false when the
+/// operands are `+0.0` and `-0.0` in either order. So the asymmetry the SDM
+/// spells out — *the second source operand is returned* — falls out of writing
+/// the comparison rather than calling a library maximum:
+///
+/// - either operand a NaN, quiet or signalling, returns `src2` **unquieted**.
+///   The SDM says so explicitly ("If only one value is a NaN (SNaN or QNaN) for
+///   this instruction, the second operand ... is written to the result"), which
+///   is why this does not go through [`sse_unary`]-style quieting.
+/// - `MAX(+0.0, -0.0)` is `-0.0` and `MAX(-0.0, +0.0)` is `+0.0`.
+///
+/// `f64::max` gets both wrong: it propagates the *non*-NaN operand, and its own
+/// documentation says that for inputs that compare equal — precisely the two
+/// zeros — "either input may be returned non-deterministically".
+pub(crate) fn sse_max<T: SseFloat + PartialOrd>(src1: T, src2: T) -> T {
+    if src1 > src2 { src1 } else { src2 }
+}
+
+/// One lane of `MINPS`/`MINPD`/`MINSS`/`MINSD`. [`sse_max`]'s argument with the
+/// comparison reversed: `MIN(-0.0, +0.0)` is `+0.0`, and a NaN in either source
+/// returns the second operand as it stands.
+pub(crate) fn sse_min<T: SseFloat + PartialOrd>(src1: T, src2: T) -> T {
+    if src1 < src2 { src1 } else { src2 }
+}
+
+/// One lane of `RCPPS`/`RCPSS`.
+///
+/// **The value is not architecturally specified.** The SDM promises only a
+/// bound — "the relative error for this approximation is |Relative Error| ≤ 1.5
+/// ∗ 2^−12" — and different parts, and different vendors, land on different
+/// numbers inside it. So there is no bit pattern to match, and matching *this*
+/// host's would bake one CPU's lookup table into the emulator and be wrong on
+/// the next one.
+///
+/// What remu64 returns instead is the correctly-rounded reciprocal, whose
+/// relative error is at most 2^−24 and therefore comfortably inside the
+/// architectural bound. That choice is deterministic, host-independent, and the
+/// most accurate answer the specification permits. Code that then refines it
+/// with a Newton step — which is what compilers emit `RCPPS` for — converges to
+/// the same place.
+///
+/// The *edges*, unlike the value, are pinned by the SDM's result table and are
+/// compared bit for bit by the oracle: `±0` and any denormal (`|x| < 2^−126`,
+/// treated as a zero of the same sign) give `±∞`, `±∞` gives `±0`, and a NaN
+/// comes back quieted.
+///
+/// **The last edge was measured rather than assumed, and the first attempt got
+/// it wrong.** The table's underflow row runs in both directions: a source
+/// below `2^−126` gives an infinity, and a *result* below `2^−126` gives a zero
+/// of the source's sign — the reciprocal never lands in the subnormal range at
+/// all. Returning the mathematically correct subnormal, which is what
+/// `1.0 / f32::MAX` produces, is the shape of this the differential oracle
+/// caught: the hardware answered `0x00000000` where remu64 answered
+/// `0x00200000`. Which is the point of gating an approximation against silicon
+/// even though its value cannot be compared — the *classes* still can.
+pub(crate) fn sse_reciprocal(x: f32) -> f32 {
+    if x.is_nan() {
+        SseFloat::quieted(x)
+    } else if x.abs() < f32::MIN_POSITIVE {
+        f32::INFINITY.copysign(x)
+    } else if x.is_infinite() {
+        0.0f32.copysign(x)
+    } else {
+        let r = 1.0 / x;
+        if r.abs() < f32::MIN_POSITIVE {
+            0.0f32.copysign(x)
+        } else {
+            r
+        }
+    }
+}
+
+/// One lane of `RSQRTPS`/`RSQRTSS` — [`sse_reciprocal`]'s argument, with the
+/// same error bound and the same reasoning about why an exact value is the
+/// honest thing to return.
+///
+/// Its result table differs where the sign does: a negative source is an
+/// invalid operation and gives the QNaN indefinite (`−∞` included), while `−0`
+/// still gives `−∞`, because a zero is a zero rather than a negative number.
+/// Denormals are again treated as the zero they are nearest to.
+pub(crate) fn sse_rsqrt(x: f32) -> f32 {
+    if x.is_nan() {
+        SseFloat::quieted(x)
+    } else if x.abs() < f32::MIN_POSITIVE {
+        f32::INFINITY.copysign(x)
+    } else if x < 0.0 {
+        f32::INDEFINITE
+    } else if x.is_infinite() {
+        0.0
+    } else {
+        1.0 / x.sqrt()
+    }
+}
+
+/// The predicate a `CMP*`/`VCMP*` immediate selects, for either precision.
+///
+/// One table for all six mnemonics and both widths. `CMPPS`/`CMPPD`/`CMPSS`/
+/// `CMPSD` encode three bits and reach only rows 0-7; the VEX forms encode five
+/// and reach all of them — but only *four* bits decide anything, because
+/// `imm8[4]` selects signalling versus quiet and nothing else. The SDM's table
+/// pairs every predicate with a twin sixteen values up — `EQ_OQ`/`EQ_OS`,
+/// `NEQ_UQ`/`NEQ_US`, `UNORD_Q`/`UNORD_S` — differing only in which class of
+/// NaN raises the invalid-operation exception, which remu64 does not model, so
+/// the caller masks `imm8` to five bits and this masks it to four.
+///
+/// **This replaced three tables, and one of them was wrong.** The AVX rows were
+/// written out thirty-two at a time, once for `f32` and once for `f64`, and
+/// **`EQ_US` (`imm8 = 0x18`) answered `a == b` in both** — false on an unordered
+/// pair, where the SDM's table gives *True*. `EQ_US` is `EQ_UQ`'s signalling
+/// twin and the `_US` suffix is exactly the claim that an unordered pair
+/// compares equal. Nothing caught it because nothing reached it: the compare
+/// roster enumerated `imm8[2:0]`, so the sixteen values above 15 were never
+/// assembled. They are now, all of them, against the hardware.
+///
+/// "Unordered" is `partial_cmp` returning nothing, which is what IEEE-754 means
+/// by it and what two `is_nan` calls were spelling out longhand.
+pub(crate) fn compare_predicate<T: PartialOrd>(a: T, b: T, imm: u8) -> bool {
+    let unordered = a.partial_cmp(&b).is_none();
+    match imm & 0x0F {
+        0x0 => a == b,                  // EQ_OQ    — false when unordered
+        0x1 => a < b,                   // LT_OS
+        0x2 => a <= b,                  // LE_OS
+        0x3 => unordered,               // UNORD_Q
+        0x4 => !(a == b),               // NEQ_UQ   — true when unordered
+        0x5 => !(a < b),                // NLT_US
+        0x6 => !(a <= b),               // NLE_US
+        0x7 => !unordered,              // ORD_Q
+        0x8 => a == b || unordered,     // EQ_UQ    — true when unordered
+        0x9 => !(a >= b),               // NGE_US
+        0xA => !(a > b),                // NGT_US
+        0xB => false,                   // FALSE_OQ
+        0xC => !(a == b) && !unordered, // NEQ_OQ   — false when unordered
+        0xD => a >= b,                  // GE_OS
+        0xE => a > b,                   // GT_OS
+        _ => true,                      // TRUE_UQ
+    }
+}
+
 /// Bytes a PUSH/POP-family instruction moves the stack pointer by.
 ///
 /// Read off the decoded instruction rather than a hand-maintained opcode list,
@@ -365,5 +693,91 @@ pub(crate) fn stack_operand_size(inst: &Instruction) -> Result<usize> {
             inst.code()
         ))),
         n => Ok(n.unsigned_abs() as usize),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operand readers, shared by every two-operand SSE handler in this directory.
+//
+// Each takes its second operand from a register or from memory and nothing
+// else, and reports the same `UnsupportedInstruction` for anything else,
+// exactly as the ADDPS-era handlers do. `convert_register` and the `try_*`
+// accessors are used throughout because the register names come from decoded
+// input: a wrong register class has to be an error, never a panic.
+//
+// They live here rather than beside their first caller because three families
+// now share them — the arithmetic of wave 3C.1, and the logic and compares of
+// 3C.2 — and a reader in `sse_arithmetic.rs` that `sse_logical.rs` reaches into
+// invites the next family to write a fourth copy of the same match instead.
+// ---------------------------------------------------------------------------
+
+impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
+    /// The 128-bit second operand of a packed SSE instruction.
+    pub(crate) fn sse_source_128(&mut self, inst: &Instruction, what: &str) -> Result<u128> {
+        match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)
+            }
+            _ => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Invalid {what} source"
+            ))),
+        }
+    }
+
+    /// The low `bits` bits (32 or 64) of operand `op`: an XMM register's lane 0,
+    /// or a load of exactly that width.
+    ///
+    /// **The load width is the lane width and not sixteen bytes**, which
+    /// matters: `CVTSS2SD xmm1, m32` reads four bytes, and an implementation
+    /// that read a whole `m128` would answer identically on every draw and
+    /// fault on an operand sitting in the last twelve bytes of a page.
+    ///
+    /// The operand index is a parameter because the VEX forms moved it: the
+    /// source of `ADDSD xmm1, xmm2/m64` is operand 1 and of `VADDSD xmm1, xmm2,
+    /// xmm3/m64` operand 2.
+    pub(crate) fn sse_scalar_source(
+        &mut self,
+        inst: &Instruction,
+        op: u32,
+        bits: u32,
+        what: &str,
+    ) -> Result<u128> {
+        match inst.op_kind(op) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(op))?;
+                let value = self.engine.cpu.try_read_xmm(src_reg)?;
+                Ok(if bits == 32 {
+                    value & u128::from(u32::MAX)
+                } else {
+                    value & u128::from(u64::MAX)
+                })
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, op)?;
+                if bits == 32 {
+                    Ok(u128::from(self.read_memory_32(addr)?))
+                } else {
+                    Ok(u128::from(self.read_memory_64(addr)?))
+                }
+            }
+            _ => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Invalid {what} source"
+            ))),
+        }
+    }
+
+    /// The low 64 bits of the second operand of a scalar double-precision form.
+    pub(crate) fn sse_source_64(&mut self, inst: &Instruction, what: &str) -> Result<u64> {
+        Ok(self.sse_scalar_source(inst, 1, 64, what)? as u64)
+    }
+
+    /// The low 32 bits of the second operand of a scalar single-precision form.
+    pub(crate) fn sse_source_32(&mut self, inst: &Instruction, what: &str) -> Result<u32> {
+        Ok(self.sse_scalar_source(inst, 1, 32, what)? as u32)
     }
 }

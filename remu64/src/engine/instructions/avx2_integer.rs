@@ -50,7 +50,10 @@
 //! `packed_conversion.rs`, `packed_misc.rs`'s `blend_lanes`), extracted or
 //! generalised over lane width just like this file's arithmetic closures.
 
-use super::packed_integer::{packed_abs, packed_minmax, packed_sign};
+use super::packed_conversion::packed_madd_wd;
+use super::packed_integer::{
+    mpsadbw_lane, packed_abs, packed_horizontal, packed_madd_ubsw, packed_minmax, packed_sign,
+};
 use crate::HookManager;
 use crate::cpu::Register;
 use crate::engine::ExecutionContext;
@@ -917,20 +920,27 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     /// The VEX 3-operand-plus-imm8 plumbing for VPSHUFB's imm8-carrying
-    /// siblings (VPALIGNR, VPBLENDW): `dst = op0`, `src1 = op1`, `src2 =
-    /// op2/m128/m256`, `imm8 = op3` — the immediate is always the LAST
-    /// operand. Same per-half application and width-correct write as
-    /// [`execute_vex_binop`], with `imm8` threaded into `op` unchanged for
-    /// both halves (every instruction that uses this applies the *same*
-    /// imm8 to each 128-bit lane — VPBLENDD, whose imm8 instead spans the
-    /// whole 256-bit result, is handled by its own
-    /// [`execute_vpblendd`](Self::execute_vpblendd) rather than through
-    /// this helper).
+    /// siblings (VPALIGNR, VPBLENDW, VPBLENDD, VMPSADBW): `dst = op0`,
+    /// `src1 = op1`, `src2 = op2/m128/m256`, `imm8 = op3` — the immediate is
+    /// always the LAST operand. Same per-half application and width-correct
+    /// write as [`execute_vex_binop`].
+    ///
+    /// `op` receives `(src1_half, src2_half, imm8, lane)`, where `lane` is 0
+    /// for the low 128 bits and 1 for the high. **That fourth argument is not
+    /// decoration.** Most of this family repeats the same imm8 in each 128-bit
+    /// lane and ignores it, but two instructions split the immediate across
+    /// the lanes instead: VPBLENDD's bits `[3:0]` select the low half's dwords
+    /// and `[7:4]` the high half's, and VMPSADBW's bits `[2:0]` select the low
+    /// lane's blocks and `[5:3]` the high lane's. Handing both halves the
+    /// whole imm8 is right for VPALIGNR and silently wrong for those two, so
+    /// the distinction is a parameter rather than a second copy of this
+    /// plumbing. At VEX.128 only lane 0 exists, so only the low bits are ever
+    /// consulted — which is what the SDM's VEX.128 forms say.
     pub(crate) fn execute_vex_binop_imm(
         &mut self,
         inst: &Instruction,
         mnemonic: &str,
-        op: impl Fn(u128, u128, u8) -> u128,
+        op: impl Fn(u128, u128, u8, u32) -> u128,
     ) -> Result<()> {
         if inst.op_count() != 4 {
             return Err(EmulatorError::UnsupportedInstruction(format!(
@@ -958,7 +968,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 }
             };
 
-            let result = [op(src1[0], src2[0], imm8), op(src1[1], src2[1], imm8)];
+            let result = [op(src1[0], src2[0], imm8, 0), op(src1[1], src2[1], imm8, 1)];
             self.engine.cpu.try_write_ymm(dst_reg, result)?;
         } else {
             let src1 = self.engine.cpu.try_read_xmm(src1_reg)?;
@@ -978,7 +988,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 }
             };
 
-            let result = op(src1, src2, imm8);
+            let result = op(src1, src2, imm8, 0);
             self.engine.cpu.try_write_xmm(dst_reg, result)?;
         }
 
@@ -1463,81 +1473,97 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.execute_vex_binop(inst, "VPACKUSDW", |a, b| pack_saturate(a, b, 32, false))
     }
 
+    // -- Horizontal add/subtract, and the multiply-adds --------------------------
+    //
+    // The horizontals pair each lane with its *neighbour inside one operand*
+    // rather than with the lane opposite it, and at 256 bits **that pairing does
+    // not cross the 128-bit lane boundary**: `VPHADDW ymm0, ymm1, ymm2` gives
+    // `[y1.lo pairs, y2.lo pairs, y1.hi pairs, y2.hi pairs]`, not the eight
+    // low-half sums followed by the eight high-half ones. That is the classic
+    // AVX2 horizontal surprise, and it is exactly what `execute_vex_binop`'s
+    // per-half application produces — so these are one line each, and the fact
+    // that they are is the statement. `packed_horizontal` carries the pairing,
+    // direction and saturation rules, measured against the hardware for the SSE
+    // forms in wave 3C.4 and reused here rather than re-derived.
+
+    pub(crate) fn execute_vphaddw(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPHADDW", |a, b| {
+            packed_horizontal(a, b, 16, true, false)
+        })
+    }
+    pub(crate) fn execute_vphaddd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPHADDD", |a, b| {
+            packed_horizontal(a, b, 32, true, false)
+        })
+    }
+    /// Only the *word* forms saturate; the dword forms have no saturating
+    /// sibling at all, which is why `packed_horizontal`'s `saturate` is only
+    /// ever true at 16-bit lanes.
+    pub(crate) fn execute_vphaddsw(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPHADDSW", |a, b| {
+            packed_horizontal(a, b, 16, true, true)
+        })
+    }
+    pub(crate) fn execute_vphsubw(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPHSUBW", |a, b| {
+            packed_horizontal(a, b, 16, false, false)
+        })
+    }
+    pub(crate) fn execute_vphsubd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPHSUBD", |a, b| {
+            packed_horizontal(a, b, 32, false, false)
+        })
+    }
+    pub(crate) fn execute_vphsubsw(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPHSUBSW", |a, b| {
+            packed_horizontal(a, b, 16, false, true)
+        })
+    }
+
+    pub(crate) fn execute_vpmaddwd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPMADDWD", packed_madd_wd)
+    }
+    /// VPMADDUBSW takes its *unsigned* bytes from source 1 and its signed ones
+    /// from source 2 — which under VEX is op1 and op2 respectively, not the
+    /// destination and its operand.
+    pub(crate) fn execute_vpmaddubsw(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VPMADDUBSW", packed_madd_ubsw)
+    }
+
     // -- Align / blend ----------------------------------------------------------
 
+    // VPALIGNR and VPBLENDW repeat the whole imm8 in each 128-bit lane, so they
+    // ignore the lane index; VPBLENDD and VMPSADBW below are the two that do not.
     pub(crate) fn execute_vpalignr(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_binop_imm(inst, "VPALIGNR", align_lanes)
+        self.execute_vex_binop_imm(inst, "VPALIGNR", |a, b, imm8, _lane| {
+            align_lanes(a, b, imm8)
+        })
     }
     pub(crate) fn execute_vpblendw(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_binop_imm(inst, "VPBLENDW", blend_words)
+        self.execute_vex_binop_imm(inst, "VPBLENDW", |a, b, imm8, _lane| {
+            blend_words(a, b, imm8)
+        })
     }
 
-    /// VPBLENDD: unlike every other instruction in this file, its imm8 is
-    /// NOT applied identically to both 128-bit halves at VEX.256 — the SDM
-    /// defines it as a single `FOR j = 0 to 7` loop over the whole
-    /// destination, so bits `[3:0]` select the low half's four dwords and
-    /// bits `[7:4]` select the high half's. That is a different byte of the
-    /// same imm8 per half rather than a repeated 4-bit mask, so this cannot
-    /// go through [`execute_vex_binop_imm`] (which always hands the *same*
-    /// `imm8` to both halves) — it repeats that helper's VEX-operand
-    /// plumbing directly instead. At VEX.128 there is only the one half, so
-    /// only bits `[3:0]` are ever consulted, matching the SDM's VEX.128 form.
+    /// VPBLENDD: its imm8 is **not** applied identically to both 128-bit
+    /// halves at VEX.256 — the SDM defines it as a single `FOR j = 0 to 7`
+    /// loop over the whole destination, so bits `[3:0]` select the low half's
+    /// four dwords and bits `[7:4]` select the high half's. That is what the
+    /// lane index [`execute_vex_binop_imm`] hands the closure exists for.
     pub(crate) fn execute_vpblendd(&mut self, inst: &Instruction) -> Result<()> {
-        let mnemonic = "VPBLENDD";
-        if inst.op_count() != 4 {
-            return Err(EmulatorError::UnsupportedInstruction(format!(
-                "{mnemonic} requires exactly 4 operands"
-            )));
-        }
+        self.execute_vex_binop_imm(inst, "VPBLENDD", |a, b, imm8, lane| {
+            blend_dwords(a, b, (imm8 >> (4 * lane)) & 0x0F)
+        })
+    }
 
-        let is_256bit = inst.op_register(0).is_ymm();
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src1_reg = self.convert_register(inst.op_register(1))?;
-        let imm8 = inst.immediate8();
-
-        if is_256bit {
-            let src1 = self.engine.cpu.try_read_ymm(src1_reg)?;
-            let src2 = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_ymm(src2_reg)?
-                }
-                OpKind::Memory => self.read_ymm_memory(inst, 2)?,
-                kind => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported {mnemonic} source operand type: {kind:?}"
-                    )));
-                }
-            };
-
-            let result = [
-                blend_dwords(src1[0], src2[0], imm8 & 0x0F),
-                blend_dwords(src1[1], src2[1], (imm8 >> 4) & 0x0F),
-            ];
-            self.engine.cpu.try_write_ymm(dst_reg, result)?;
-        } else {
-            let src1 = self.engine.cpu.try_read_xmm(src1_reg)?;
-            let src2 = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_xmm(src2_reg)?
-                }
-                OpKind::Memory => {
-                    let addr = self.calculate_memory_address(inst, 2)?;
-                    self.read_memory_128(addr)?
-                }
-                kind => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported {mnemonic} source operand type: {kind:?}"
-                    )));
-                }
-            };
-
-            let result = blend_dwords(src1, src2, imm8 & 0x0F);
-            self.engine.cpu.try_write_xmm(dst_reg, result)?;
-        }
-
-        Ok(())
+    /// VMPSADBW: the same split, three bits per lane instead of four —
+    /// `imm8[2:0]` selects the low lane's blocks and `imm8[5:3]` the high
+    /// lane's. See [`mpsadbw_lane`], which takes the already-shifted selector
+    /// so that the shift is written here, once, rather than inside the math.
+    pub(crate) fn execute_vmpsadbw(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop_imm(inst, "VMPSADBW", |a, b, imm8, lane| {
+            mpsadbw_lane(a, b, imm8 >> (3 * lane))
+        })
     }
 
     // -- Cross-lane permutes (256-bit only) ----------------------------------
@@ -1545,7 +1571,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// Read a full 256-bit source: a YMM register or an m256 operand. Used by
     /// the cross-lane handlers, which — unlike the per-half family — need the
     /// whole `[u128; 2]` at once.
-    fn read_ymm_source(
+    pub(super) fn read_ymm_source(
         &mut self,
         inst: &Instruction,
         operand_idx: u32,
@@ -1618,7 +1644,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     // -- Insert / extract 128-bit lane ---------------------------------------
 
     /// Read a 128-bit operand: an XMM register or an m128 operand.
-    fn read_xmm_source(
+    pub(super) fn read_xmm_source(
         &mut self,
         inst: &Instruction,
         operand_idx: u32,
@@ -1763,6 +1789,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
     pub(crate) fn execute_vbroadcasti128(&mut self, inst: &Instruction) -> Result<()> {
         self.execute_vbroadcast(inst, "VBROADCASTI128", 128)
+    }
+
+    /// `VBROADCASTF128 ymm1, m128` (AVX) — the float-domain spelling of
+    /// `VBROADCASTI128` (AVX2), and bit for bit the same operation: the
+    /// 128-bit memory operand fills both lanes. They differ by the
+    /// float/integer domain tag that decides a bypass-forwarding penalty on
+    /// real silicon, which is a timing property of a pipeline this emulator
+    /// does not simulate.
+    pub(crate) fn execute_vbroadcastf128(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vbroadcast(inst, "VBROADCASTF128", 128)
     }
 
     // -- Variable byte blend -------------------------------------------------

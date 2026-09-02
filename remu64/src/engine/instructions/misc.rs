@@ -312,6 +312,26 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
+    /// `VZEROALL` — zero **all 256 bits** of every vector register, which is
+    /// what makes it a different instruction from `VZEROUPPER` rather than a
+    /// louder spelling of it.
+    ///
+    /// `VZEROUPPER` clears bits 255:128 and leaves each XMM half exactly as it
+    /// was; `VZEROALL` clears the XMM halves too. An implementation that shared
+    /// a handler between them is right about the upper half of every register
+    /// and wrong about the lower half of every register, and a test whose
+    /// registers happened to hold zero below bit 128 cannot tell them apart.
+    ///
+    /// In 64-bit mode all sixteen registers are zeroed. (Outside it only the
+    /// low eight exist, and the SDM leaves the rest untouched; remu64 decodes
+    /// the encoding only in 64-bit mode, where the distinction cannot arise.)
+    pub(crate) fn execute_vzeroall(&mut self, _inst: &Instruction) -> Result<()> {
+        for reg in &mut self.engine.cpu.ymm_regs[0..16] {
+            *reg = [0, 0];
+        }
+        Ok(())
+    }
+
     pub(crate) fn execute_nop(&mut self, _inst: &Instruction) -> Result<()> {
         // NOP: No Operation - do nothing
         Ok(())
@@ -617,208 +637,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_std(&mut self, _inst: &Instruction) -> Result<()> {
         // STD: Set Direction Flag
         self.engine.cpu.rflags.insert(Flags::DF);
-        Ok(())
-    }
-
-    pub(crate) fn execute_vcmpps(&mut self, inst: &Instruction) -> Result<()> {
-        // VCMPPS - Compare Packed Single-Precision Floating-Point Values
-        // VEX.256: VCMPPS ymm1, ymm2, ymm3/m256, imm8
-        // VEX.128: VCMPPS xmm1, xmm2, xmm3/m128, imm8
-
-        let is_256bit = inst.op_register(0).is_ymm();
-
-        if inst.op_count() != 4 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "VCMPPS requires exactly 4 operands".to_string(),
-            ));
-        }
-
-        let imm = inst.immediate(3) as u8;
-
-        if is_256bit {
-            // 256-bit YMM operation - compare 8 floats
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_ymm(src2_reg)?
-                }
-                OpKind::Memory => self.read_ymm_memory(inst, 2)?,
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VCMPPS source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            let mut result = [0u128; 2];
-
-            // Process lower 128 bits (4 floats)
-            for i in 0..4 {
-                let offset = i * 32;
-                let a = f32::from_bits(((src1_data[0] >> offset) & 0xFFFFFFFF) as u32);
-                let b = f32::from_bits(((src2_data[0] >> offset) & 0xFFFFFFFF) as u32);
-
-                if self.compare_floats_avx(a, b, imm) {
-                    result[0] |= 0xFFFFFFFFu128 << offset;
-                }
-            }
-
-            // Process upper 128 bits (4 floats)
-            for i in 0..4 {
-                let offset = i * 32;
-                let a = f32::from_bits(((src1_data[1] >> offset) & 0xFFFFFFFF) as u32);
-                let b = f32::from_bits(((src2_data[1] >> offset) & 0xFFFFFFFF) as u32);
-
-                if self.compare_floats_avx(a, b, imm) {
-                    result[1] |= 0xFFFFFFFFu128 << offset;
-                }
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_ymm(dst_reg, result)?;
-        } else {
-            // 128-bit XMM operation - compare 4 floats
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_xmm(src2_reg)?
-                }
-                OpKind::Memory => {
-                    let addr = self.calculate_memory_address(inst, 2)?;
-                    self.read_memory_128(addr)?
-                }
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VCMPPS source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            let mut result = 0u128;
-
-            for i in 0..4 {
-                let offset = i * 32;
-                let a = f32::from_bits(((src1_data >> offset) & 0xFFFFFFFF) as u32);
-                let b = f32::from_bits(((src2_data >> offset) & 0xFFFFFFFF) as u32);
-
-                if self.compare_floats_avx(a, b, imm) {
-                    result |= 0xFFFFFFFFu128 << offset;
-                }
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_xmm(dst_reg, result)?;
-        }
-
-        Ok(())
-    }
-
-    pub(crate) fn execute_vcmppd(&mut self, inst: &Instruction) -> Result<()> {
-        // VCMPPD - Compare Packed Double-Precision Floating-Point Values
-        // VEX.256: VCMPPD ymm1, ymm2, ymm3/m256, imm8
-        // VEX.128: VCMPPD xmm1, xmm2, xmm3/m128, imm8
-
-        let is_256bit = inst.op_register(0).is_ymm();
-
-        if inst.op_count() != 4 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "VCMPPD requires exactly 4 operands".to_string(),
-            ));
-        }
-
-        let imm = inst.immediate(3) as u8;
-
-        if is_256bit {
-            // 256-bit YMM operation - compare 4 doubles
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_ymm(src2_reg)?
-                }
-                OpKind::Memory => self.read_ymm_memory(inst, 2)?,
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VCMPPD source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            let mut result = [0u128; 2];
-
-            // Process lower 128 bits (2 doubles)
-            for i in 0..2 {
-                let offset = i * 64;
-                let a = f64::from_bits((src1_data[0] >> offset) as u64);
-                let b = f64::from_bits((src2_data[0] >> offset) as u64);
-
-                if self.compare_doubles_avx(a, b, imm) {
-                    result[0] |= 0xFFFFFFFFFFFFFFFFu128 << offset;
-                }
-            }
-
-            // Process upper 128 bits (2 doubles)
-            for i in 0..2 {
-                let offset = i * 64;
-                let a = f64::from_bits((src1_data[1] >> offset) as u64);
-                let b = f64::from_bits((src2_data[1] >> offset) as u64);
-
-                if self.compare_doubles_avx(a, b, imm) {
-                    result[1] |= 0xFFFFFFFFFFFFFFFFu128 << offset;
-                }
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_ymm(dst_reg, result)?;
-        } else {
-            // 128-bit XMM operation - compare 2 doubles
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_xmm(src2_reg)?
-                }
-                OpKind::Memory => {
-                    let addr = self.calculate_memory_address(inst, 2)?;
-                    self.read_memory_128(addr)?
-                }
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VCMPPD source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            let mut result = 0u128;
-
-            for i in 0..2 {
-                let offset = i * 64;
-                let a = f64::from_bits((src1_data >> offset) as u64);
-                let b = f64::from_bits((src2_data >> offset) as u64);
-
-                if self.compare_doubles_avx(a, b, imm) {
-                    result |= 0xFFFFFFFFFFFFFFFFu128 << offset;
-                }
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_xmm(dst_reg, result)?;
-        }
-
         Ok(())
     }
 
@@ -1161,45 +979,46 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    pub(crate) fn execute_prefetchw(&mut self, inst: &Instruction) -> Result<()> {
-        // PREFETCHW: Prefetch Data for Write
-        // This instruction provides a hint to the processor that the cache line
-        // containing the specified memory location should be moved to the cache
-        // in anticipation of a write operation.
-        //
-        // In emulation, this is essentially a no-op since we don't have
-        // actual cache management, but we still need to validate the memory address.
-
-        // Calculate the memory address to prefetch
-        let _addr = self.calculate_memory_address(inst, 0)?;
-
-        // In a real processor, this would initiate a cache line prefetch
-        // for write access. In emulation, we don't need to do anything
-        // special since we don't model cache hierarchies.
-
-        // The instruction doesn't affect any registers or flags
-        Ok(())
-    }
-
-    pub(crate) fn execute_prefetcht0(&mut self, inst: &Instruction) -> Result<()> {
-        // PREFETCHT0: Prefetch Data into All Cache Levels (Temporal Data)
-        // This instruction provides a hint to the processor that the cache line
-        // containing the specified memory location should be moved to all levels
-        // of the cache hierarchy (L1, L2, L3) in anticipation of future reads.
-        // The T0 hint indicates temporal data that will be used soon and should
-        // be kept in cache.
-        //
-        // In emulation, this is essentially a no-op since we don't have
-        // actual cache management, but we still need to validate the memory address.
-
-        // Calculate the memory address to prefetch
-        let _addr = self.calculate_memory_address(inst, 0)?;
-
-        // In a real processor, this would initiate a cache line prefetch
-        // into all cache levels with temporal locality hint. In emulation,
-        // we don't need to do anything special since we don't model cache hierarchies.
-
-        // The instruction doesn't affect any registers or flags
+    /// The whole `PREFETCH` family: `PREFETCH`, `PREFETCHW`, `PREFETCHWT1`,
+    /// `PREFETCHT0`, `PREFETCHT1`, `PREFETCHT2` and `PREFETCHNTA`.
+    ///
+    /// Every one of them is a *hint*. The SDM is explicit that they do not
+    /// change the architectural state, do not affect flags, and — the part that
+    /// decides this implementation — "the operation is a no-op" whenever the
+    /// hint cannot be honoured, with an address that is invalid, unmapped or
+    /// unreadable simply ignored rather than faulting. An emulator with no
+    /// cache hierarchy is the limiting case of "cannot be honoured", so
+    /// modelling these as no-ops is the architecture's own answer and not an
+    /// approximation of it. That is why `calculate_memory_address` is called
+    /// and its result *discarded*, error included: the effective address is
+    /// computed because computing it is the only part with a defined effect,
+    /// and a bad one must not stop a run that the hardware would not stop.
+    ///
+    /// # Why `PREFETCH` is dispatched despite an ambiguous CPUID bit
+    ///
+    /// `PREFETCH` and `PREFETCHW` share the `0F 0D` opcode, and the feature bit
+    /// behind them — `CPUID.80000001H:ECX` bit 8 — is read differently by the
+    /// two vendors: Intel documents it as `PREFETCHW` alone, AMD as
+    /// `PREFETCH` *and* `PREFETCHW` (it is AMD's 3DNow! prefetch, which
+    /// outlived the rest of 3DNow!). This engine's vendor string is neither, so
+    /// there is no reading of the bit that settles what `PREFETCH` should do
+    /// here.
+    ///
+    /// The ambiguity is resolved in favour of dispatching, because the two
+    /// failure modes are not symmetric. Executing a hint that a stricter
+    /// reading says is unavailable costs nothing: the instruction has no
+    /// architectural effect, so a program that would have taken #UD instead
+    /// observes a state identical to one where the prefetch was simply not
+    /// useful. Refusing it halts the emulation of a program that runs fine on
+    /// real silicon. A hint that stops the run is a worse answer than the
+    /// CPUID ambiguity behind it.
+    ///
+    /// The temporal-locality hints (`T0`/`T1`/`T2`/`NTA`) carry no such
+    /// ambiguity — they are SSE, advertised by `CPUID.1:EDX.SSE`, which this
+    /// engine sets and backs. `PREFETCHWT1` is likewise gated by its own leaf-7
+    /// bit. All of them reduce to the same no-op regardless.
+    pub(crate) fn execute_prefetch(&mut self, inst: &Instruction) -> Result<()> {
+        let _ = self.calculate_memory_address(inst, 0);
         Ok(())
     }
 

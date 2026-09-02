@@ -251,3 +251,131 @@ fn fxsave_fxrstor_round_trips_mxcsr_and_xmm() {
         0xFEDC_BA98_7654_3210_0123_4567_89AB_CDEF
     );
 }
+
+/// The x87 half of the round trip, which `FXRSTOR` used to drop on the floor:
+/// it restored MXCSR and the XMM registers and left the FPU exactly as it
+/// found it, so `FXSAVE` followed by `FXRSTOR` silently lost the whole
+/// register stack.
+///
+/// Everything is clobbered to a *different* value before the restore, so a
+/// handler that skips a field fails rather than finding the right answer
+/// already in place. TOP is set to a third value again, because it travels
+/// inside the status word rather than in a field of its own and is the piece
+/// most easily lost.
+#[test]
+fn fxsave_fxrstor_round_trips_the_x87_stack_control_and_tag_words() {
+    let mut engine = engine();
+    engine.reg_write(Register::RAX, DATA);
+    engine.reg_write(Register::RBX, DATA + 0x200);
+
+    // Three pushes: TOP lands on 5, physical registers 5, 6 and 7 hold
+    // ST(0), ST(1) and ST(2), and the other five stay empty.
+    for (i, value) in [1.5f64, -0.0, f64::INFINITY].iter().enumerate() {
+        engine
+            .memory
+            .write(DATA + i as u64 * 8, &value.to_le_bytes())
+            .unwrap();
+    }
+    let code = assemble(|a| {
+        a.fld(qword_ptr(rax + 16i32))?; // -> ST(2) after the next two
+        a.fld(qword_ptr(rax + 8i32))?;
+        a.fld(qword_ptr(rax))?;
+        a.fxsave(ptr(rbx))
+    });
+    run(&mut engine, &code, 4);
+
+    let saved_tag = engine.cpu.fpu.tag_word;
+    assert_eq!(engine.cpu.fpu.top, 5, "three pushes must leave TOP at 5");
+
+    // Clobber every field the image carries, each to something the restore
+    // cannot arrive at by accident.
+    engine.cpu.fpu.st_regs = [f64::from_bits(0xDEAD_BEEF_DEAD_BEEF); 8];
+    engine.cpu.fpu.top = 2;
+    engine.cpu.fpu.control_word = 0x0000;
+    engine.cpu.fpu.status_word = 0x00FF;
+    engine.cpu.fpu.tag_word = 0x0000;
+
+    run(&mut engine, &assemble(|a| a.fxrstor(ptr(rbx))), 1);
+
+    assert_eq!(
+        engine.cpu.fpu.top, 5,
+        "TOP must come back out of FSW[13:11]"
+    );
+    assert_eq!(engine.cpu.fpu.control_word, 0x037F, "FCW is at offset 0");
+    assert_eq!(
+        engine.cpu.fpu.status_word & 0x3800,
+        0,
+        "TOP must be split out of the stored status word, not left in it"
+    );
+    assert_eq!(engine.cpu.fpu.read_st(0), 1.5);
+    assert!(
+        engine.cpu.fpu.read_st(1) == 0.0 && engine.cpu.fpu.read_st(1).is_sign_negative(),
+        "ST(1) must come back as -0.0, sign and all"
+    );
+    assert_eq!(engine.cpu.fpu.read_st(2), f64::INFINITY);
+    assert_eq!(
+        engine.cpu.fpu.tag_word, saved_tag,
+        "the abridged byte says only empty/not-empty; the two-bit tags are          rebuilt from the values, which must reproduce the saved word"
+    );
+}
+
+/// FXRSTOR64 is the encoding 64-bit code actually emits, and it was the one
+/// with no dispatch arm while plain FXRSTOR had one. It differs only in the
+/// width of the FIP/FDP fields this engine models neither of, so it must
+/// restore exactly what FXRSTOR restores from the same image.
+#[test]
+fn fxrstor64_restores_the_same_image_as_fxrstor() {
+    let mut engine = engine();
+    engine.cpu.mxcsr = 0x1F80;
+    engine.reg_write(Register::RAX, DATA);
+    engine.reg_write(Register::RBX, DATA + 0x200);
+    engine.memory.write(DATA, &2.5f64.to_le_bytes()).unwrap();
+    engine.xmm_write(Register::XMM3, 0x0F0E_0D0C_0B0A_0908_0706_0504_0302_0100);
+
+    let code = assemble(|a| {
+        a.fld(qword_ptr(rax))?;
+        a.fxsave64(ptr(rbx))
+    });
+    run(&mut engine, &code, 2);
+
+    engine.cpu.fpu = Default::default();
+    engine.cpu.mxcsr = 0;
+    engine.xmm_write(Register::XMM3, 0);
+
+    run(&mut engine, &assemble(|a| a.fxrstor64(ptr(rbx))), 1);
+
+    assert_eq!(engine.cpu.fpu.top, 7);
+    assert_eq!(engine.cpu.fpu.read_st(0), 2.5);
+    assert_eq!(engine.cpu.mxcsr, 0x1F80);
+    assert_eq!(
+        engine.xmm_read(Register::XMM3),
+        0x0F0E_0D0C_0B0A_0908_0706_0504_0302_0100
+    );
+}
+
+/// An image whose abridged tag byte says a register is empty must leave that
+/// register tagged empty, whatever value sits in its slot. Without this the
+/// restore would report eight live registers for every image, since
+/// `write_st` derives a tag from the value it stores and no value is
+/// "empty".
+#[test]
+fn fxrstor_marks_registers_the_abridged_tag_calls_empty() {
+    let mut engine = engine();
+    engine.reg_write(Register::RBX, DATA + 0x200);
+
+    // A hand-built image: default FCW, TOP = 0, and an abridged tag byte
+    // claiming only physical register 0 is live. Every ST slot is left zero,
+    // which `tag_for` would otherwise call "zero" (01) rather than empty.
+    let mut image = [0u8; 512];
+    image[0..2].copy_from_slice(&0x037Fu16.to_le_bytes());
+    image[2..4].copy_from_slice(&0u16.to_le_bytes());
+    image[4] = 0b0000_0001;
+    engine.memory.write(DATA + 0x200, &image).unwrap();
+
+    run(&mut engine, &assemble(|a| a.fxrstor(ptr(rbx))), 1);
+
+    assert_eq!(
+        engine.cpu.fpu.tag_word, 0xFFFD,
+        "register 0 tags 01 (zero) from its value; 1-7 must tag 11 (empty)"
+    );
+}

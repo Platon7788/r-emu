@@ -1,0 +1,1191 @@
+//! The `Code`-keyed expectation file: what remu64 does with every encoding it
+//! claims, measured by execution and compared against a checked-in file **in
+//! both directions**.
+//!
+//! # Why this exists
+//!
+//! Nine waves of instruction work each began by *probing*, because a
+//! hand-written list of what was missing was wrong five times out of five —
+//! qualitatively, not marginally ("56 missing" against a measured 130; "the
+//! whole x87 1B list is missing" when all of it was present and what was
+//! actually absent was `WAIT`, which killed twelve instructions and which no
+//! list named). And every wave's gap list decayed the moment the next wave
+//! landed, because it lived in a comment that nothing checked.
+//!
+//! This file turns "what is missing" into a checked fact. Implement something
+//! and `isa_surface.expected` must change in the same commit; stop dispatching
+//! something and it must change too. Neither direction can happen silently,
+//! which is the property the comments never had.
+//!
+//! # How an encoding is classified
+//!
+//! Never by reading `engine.rs`. Each `Code` is built **generically from its
+//! own [`OpCodeInfo::op_kinds`]**, encoded with iced, decoded back to confirm a
+//! one-instruction round trip, written into emulator memory and *executed*.
+//! Four outcomes:
+//!
+//! * [`Class::Executes`] — the instruction ran to completion, or the handler it
+//!   reached returned an error of its own (a bad operand, an unmapped address,
+//!   a divide by zero). **A handler ran; that is all this file claims.** It is
+//!   deliberately not a correctness claim — correctness is the differential
+//!   oracle's job, and P1.12 keeps the two separate on purpose.
+//! * [`Class::RefusedByGuard`] — `engine/evex.rs`'s `guard` refused it, naming
+//!   the EVEX feature the handler does not model. The reason it produces *is*
+//!   the expectation, which is why this design needs no allowlist.
+//! * [`Class::NoArm`] — dispatch reached the single fall-through arm of
+//!   `execute_instruction`'s `Mnemonic` match. That arm's payload is exactly
+//!   `format!("{mnemonic:?}")` and no handler formats that string, so an
+//!   `UnsupportedInstruction` carrying exactly the mnemonic's debug name
+//!   identifies the fall-through and nothing else. `cpuid_honesty_test.rs`
+//!   documents the argument at length; this file relies on the same fact.
+//! * [`Class::DecoderRejects`] — the encoding could not be built, encoded, or
+//!   round-tripped. Nothing about remu64 is claimed for those; the line records
+//!   *why* so that a change in iced's tables shows up as a diff rather than as
+//!   a silently shrinking denominator.
+//!
+//! # The claimed set
+//!
+//! The whole `Code` space is ~4,800 variants and most of it — XOP, 3DNow!,
+//! AMX, SVM, VMX, SGX, Padlock, Cyrix, KNC — is something remu64 has never
+//! claimed. A file listing all of it is noise nobody maintains, so this one
+//! lists the *claimed set* of `docs/plans/production.md` P1.12: legal in the
+//! mode, legal at CPL 3, and in a family remu64 advertises or in the baseline.
+//!
+//! **Every term is computed from iced's own metadata plus remu64's own live
+//! CPUID.** There is no hand-written family list:
+//!
+//! 1. `op_code().is_instruction()` — drops `INVALID`, `db`/`dw`/`dd`/`dq` and
+//!    the other pseudo-entries.
+//! 2. `op_code().mode64()` / `mode32()` — legal in the mode being swept.
+//! 3. `!code.is_privileged()` — legal at CPL 3. iced's flag covers both the
+//!    CPL-0 instructions (`HLT`, `LGDT`, `WRMSR`, `SWAPGS`, `VMXON`, …) and the
+//!    IOPL ones (`IN`, `OUT`, `CLI`, `STI`), which is exactly P1.12's rule.
+//! 4. `code.encoding()` is `Legacy`, `VEX` or `EVEX`. This one predicate drops
+//!    XOP, 3DNow! and KNC/MVEX wholesale — the three families remu64's decode
+//!    path has never had a reason to consider — without naming a single
+//!    mnemonic.
+//! 5. Every one of `code.cpuid_features()` is claimed, where a feature is
+//!    claimed if it is architecturally unconditional in the mode (`Baseline`)
+//!    or if **remu64's own CPUID, executed in the engine, sets the bit that
+//!    advertises it**. That last part is what makes the set *grow by itself*:
+//!    the day P1.8 lands AES-NI and sets CPUID.(01H):ECX bit 25, ~30 `Code`
+//!    lines appear in this file with no edit to this source. `FEATURE` lines in
+//!    the expected file record that computation so it is reviewable rather than
+//!    buried here.
+//!
+//! ## The two exceptions, named and argued
+//!
+//! Rule 5 would exclude two families that remu64 *does* have a deliberate
+//! answer for, and P1.12 names both. They are the only written-down inclusions
+//! in this file:
+//!
+//! * **MMX.** CPUID.(01H):EDX bit 23 is deliberately clear — there are no MM
+//!   registers — but "refuse honestly" is a finished answer, not an absent one,
+//!   and P1.13 is an open decision about whether to implement or to document.
+//!   Recording all of MMX here is what makes that decision visible and what
+//!   stops the 51-of-60 figure in `docs/plans/production.md` going stale.
+//! * **Every `EVEX` encoding.** remu64 does not advertise AVX-512, but P1.6
+//!   made EVEX a *design decision* rather than an omission: an EVEX encoding
+//!   carrying nothing a VEX handler cannot model is executed on purpose, and
+//!   one carrying an opmask, a broadcast, embedded rounding, SAE, a mask
+//!   operand or a ZMM register is refused on purpose, naming the feature. Both
+//!   halves are decisions that must not drift, so both are recorded. The rule
+//!   is structural — `encoding() == EncodingKind::EVEX` — not a list of the
+//!   fourteen `AVX512_*` feature names, which would rot the moment iced added a
+//!   fifteenth.
+//!
+//! ## The canonical form, and what it does not probe
+//!
+//! Each `Code` is built once, in its plainest form: registers rather than
+//! memory wherever the operand kind allows either, no opmask, no broadcast, no
+//! embedded rounding, immediates of zero. That is deliberate — this file
+//! measures **which encodings reach a handler**, one line per `Code`, and the
+//! plain form is the one a compiler emits most. It is not a substitute for the
+//! differential oracle (which checks the *answers*) nor for
+//! `evex_guard_test.rs` (which checks the guard across the feature dimension a
+//! single canonical build cannot reach).
+//!
+//! Building from `Code` also sidesteps the trap `docs/plans/production.md`
+//! records against `CodeAssembler`: the assembler silently drops an opmask and
+//! emits the VEX form unless `set_prefer_vex(false)` is called, so an EVEX
+//! roster built that way is a VEX roster wearing an EVEX name. `Encoder` driven
+//! from an explicit `Code` cannot do that — the `Code` *is* the encoding — and
+//! the round-trip check below would catch it if it did.
+//!
+//! ## Why `Mode32` is in the same file
+//!
+//! Both modes are swept, tagged `CODE64` and `CODE32`, into one file rather
+//! than two. Three reasons, and the first is the one that decides it:
+//!
+//! * **A 64-bit-only sweep is blind to a third of the 32-bit surface.**
+//!   `AAA`, `AAS`, `DAA`, `DAS`, `AAM`, `AAD`, `PUSHAD`/`POPAD`, `BOUND`,
+//!   `INTO` and `ARPL` have no 64-bit encoding at all, so nothing in a
+//!   `CODE64` list can ever record them. `docs/research/2026-09-02-real-binary-coverage.md`
+//!   found the 32-bit gaps concentrated in x87 and MMX — families whose 32-bit
+//!   and 64-bit encodings are *different* `Code`s — and 43 `SysWOW64` binaries
+//!   are the corpus that motivates Phase 3.
+//! * The claimed set is computed per mode from `mode32()`/`mode64()`, so the
+//!   second sweep costs one predicate and one more pass, not a second design.
+//! * One file means one regeneration and one diff. A 32-bit change that also
+//!   moves a 64-bit line shows both in the same place, which is what a reviewer
+//!   needs to see.
+//!
+//! The engine is `EngineMode::Mode32` for that sweep, and the round-trip check
+//! decodes at 32-bit — the same guard `differential/mode32.rs` exists for. A
+//! 32-bit probe assembled or decoded at 64-bit would be a 64-bit test wearing a
+//! 32-bit name, which is the shape this project keeps removing.
+//!
+//! # Regenerating
+//!
+//! ```text
+//! REMU64_ISA_SURFACE_BLESS=1 cargo test -p remu64 --test isa_surface
+//! ```
+//!
+//! Review the diff. Every line in it should be a line the commit meant to move.
+
+use iced_x86::{
+    Code, CpuidFeature, Decoder, DecoderError, DecoderOptions, Encoder, EncodingKind, Instruction,
+    OpCodeOperandKind, OpKind, Register as IcedReg,
+};
+use remu64::memory::MemoryTrait;
+use remu64::{EmulatorError, Engine, EngineMode, Permission, Register};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+
+/// Where the probe's single instruction is written and executed from.
+const CODE_BASE: u64 = 0x1_0000;
+/// A mapped, readable/writable/executable playground every memory operand
+/// points into, so a page fault can never be mistaken for a dispatch failure.
+const SCRATCH: u64 = 0x2_0000;
+const SCRATCH_LEN: usize = 0x1_0000;
+/// The value every general-purpose register is seeded with: the middle of
+/// `SCRATCH`, so `[reg]`, `[reg+disp]` and `[reg-disp]` all land inside it.
+const SCRATCH_MID: u64 = SCRATCH + 0x8000;
+
+// ---------------------------------------------------------------------------
+// CPUID: which feature families does remu64 advertise, right now?
+// ---------------------------------------------------------------------------
+
+/// Which CPUID output register a feature bit lives in.
+///
+/// No `Eax`: every feature word remu64's `execute_cpuid` answers is an EBX, ECX
+/// or EDX one. A family advertised in an EAX word — CPUID.(07H,1):EAX carries
+/// `AVX_VNNI`, for instance — needs the variant added here along with the leaf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Word {
+    Ebx,
+    Ecx,
+    Edx,
+}
+
+impl Word {
+    fn name(self) -> &'static str {
+        match self {
+            Word::Ebx => "EBX",
+            Word::Ecx => "ECX",
+            Word::Edx => "EDX",
+        }
+    }
+}
+
+/// Where a feature is claimed from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// Architecturally unconditional: the 8086/186/286/386/486 integer core and
+    /// long mode itself. No CPUID bit gates these — `CPUID` cannot report the
+    /// absence of `MOV` — so they are claimed without asking.
+    Baseline,
+    /// Gated by a CPUID feature bit. Claimed iff remu64's own CPUID sets it.
+    Bit {
+        leaf: u32,
+        subleaf: u32,
+        word: Word,
+        bit: u32,
+    },
+    /// A feature this file has no CPUID mapping for. Not claimed.
+    ///
+    /// This is the *default*, and it is what keeps the claimed set from
+    /// swallowing SSE4a, AMX, Padlock, Cyrix, SGX, KL and the rest without
+    /// naming any of them. The cost is the one direction this file cannot check
+    /// by itself: if remu64 ever advertises a family whose feature is not
+    /// mapped below, the claimed set will not grow. The `FEATURE` section of
+    /// the expected file exists to make that visible — a family sitting at
+    /// `unclaimed [unmapped]` while its CPUID bit is being turned on is a line
+    /// the reviewer of that commit sees.
+    Unmapped,
+}
+
+/// The CPUID bit that advertises each feature, per the SDM and AMD's APM.
+///
+/// **This is a table of architectural facts, not a statement about remu64.**
+/// It says where `AVX2` is advertised, not whether remu64 advertises it; the
+/// answer to the second question is read out of the engine by [`Advertised`].
+/// That separation is the whole point — the same table produces a different
+/// claimed set the moment `execute_cpuid` changes, with no edit here.
+///
+/// Only the words remu64 answers are worth mapping: leaves 1, 7 and
+/// 0x80000001. A feature outside them falls to [`Source::Unmapped`] and is not
+/// claimed, which is the intended answer for every family remu64 has never had.
+fn source_of(feature: CpuidFeature) -> Source {
+    use CpuidFeature as F;
+    let bit = |leaf: u32, word: Word, bit: u32| Source::Bit {
+        leaf,
+        subleaf: 0,
+        word,
+        bit,
+    };
+    match feature {
+        // The unconditional core. `INTEL8086` through `INTEL486` are iced's
+        // names for the integer instructions every x86 has had since that part;
+        // `X64` is long mode's own additions (`MOVSXD`, the REX forms);
+        // `MULTIBYTENOP` is `0F 1F`, architectural since the P6; `PAUSE` is
+        // `F3 90`, which executes as `NOP` on a part that predates it and so
+        // never needed a bit. None of these can be absent on a CPU that is
+        // running 64-bit code at all.
+        F::INTEL8086 | F::INTEL186 | F::INTEL286 | F::INTEL386 | F::INTEL486 => Source::Baseline,
+        F::X64 | F::MULTIBYTENOP | F::PAUSE => Source::Baseline,
+        // `CPUID` itself, and `RDPMC`, whose availability at CPL 3 is a CR4 bit
+        // (`CR4.PCE`) rather than a CPUID one.
+        F::CPUID | F::RDPMC => Source::Baseline,
+
+        // CPUID.(01H):EDX
+        F::FPU | F::FPU287 | F::FPU387 => bit(1, Word::Edx, 0),
+        F::TSC => bit(1, Word::Edx, 4),
+        F::MSR => bit(1, Word::Edx, 5),
+        F::CX8 => bit(1, Word::Edx, 8),
+        F::SEP => bit(1, Word::Edx, 11),
+        F::CMOV => bit(1, Word::Edx, 15),
+        F::CLFSH => bit(1, Word::Edx, 19),
+        F::MMX => bit(1, Word::Edx, 23),
+        F::FXSR => bit(1, Word::Edx, 24),
+        F::SSE => bit(1, Word::Edx, 25),
+        F::SSE2 => bit(1, Word::Edx, 26),
+
+        // CPUID.(01H):ECX
+        F::SSE3 => bit(1, Word::Ecx, 0),
+        F::PCLMULQDQ => bit(1, Word::Ecx, 1),
+        F::MONITOR => bit(1, Word::Ecx, 3),
+        F::SSSE3 => bit(1, Word::Ecx, 9),
+        F::FMA => bit(1, Word::Ecx, 12),
+        F::CMPXCHG16B => bit(1, Word::Ecx, 13),
+        F::SSE4_1 => bit(1, Word::Ecx, 19),
+        F::SSE4_2 => bit(1, Word::Ecx, 20),
+        F::MOVBE => bit(1, Word::Ecx, 22),
+        F::POPCNT => bit(1, Word::Ecx, 23),
+        F::AES => bit(1, Word::Ecx, 25),
+        F::XSAVE => bit(1, Word::Ecx, 26),
+        F::AVX => bit(1, Word::Ecx, 28),
+        F::F16C => bit(1, Word::Ecx, 29),
+        F::RDRAND => bit(1, Word::Ecx, 30),
+
+        // CPUID.(07H,0):EBX
+        F::FSGSBASE => bit(7, Word::Ebx, 0),
+        F::BMI1 => bit(7, Word::Ebx, 3),
+        F::HLE => bit(7, Word::Ebx, 4),
+        F::AVX2 => bit(7, Word::Ebx, 5),
+        F::BMI2 => bit(7, Word::Ebx, 8),
+        F::INVPCID => bit(7, Word::Ebx, 10),
+        F::RTM => bit(7, Word::Ebx, 11),
+        F::MPX => bit(7, Word::Ebx, 14),
+        F::RDSEED => bit(7, Word::Ebx, 18),
+        F::ADX => bit(7, Word::Ebx, 19),
+        F::CLFLUSHOPT => bit(7, Word::Ebx, 23),
+        F::CLWB => bit(7, Word::Ebx, 24),
+        F::SHA => bit(7, Word::Ebx, 29),
+
+        // CPUID.(07H,0):ECX
+        F::PREFETCHWT1 => bit(7, Word::Ecx, 0),
+        F::GFNI => bit(7, Word::Ecx, 8),
+        F::VAES => bit(7, Word::Ecx, 9),
+        F::VPCLMULQDQ => bit(7, Word::Ecx, 10),
+        F::WAITPKG => bit(7, Word::Ecx, 5),
+        F::RDPID => bit(7, Word::Ecx, 22),
+        F::CLDEMOTE => bit(7, Word::Ecx, 25),
+        F::MOVDIRI => bit(7, Word::Ecx, 27),
+        F::MOVDIR64B => bit(7, Word::Ecx, 28),
+        F::ENQCMD => bit(7, Word::Ecx, 29),
+
+        // CPUID.(07H,0):EDX
+        F::SERIALIZE => bit(7, Word::Edx, 14),
+        F::TSXLDTRK => bit(7, Word::Edx, 16),
+        F::CET_IBT => bit(7, Word::Edx, 20),
+
+        // CPUID.(80000001H):ECX / EDX
+        F::LZCNT => bit(0x8000_0001, Word::Ecx, 5),
+        F::PREFETCHW => bit(0x8000_0001, Word::Ecx, 8),
+        F::SYSCALL => bit(0x8000_0001, Word::Edx, 11),
+        F::RDTSCP => bit(0x8000_0001, Word::Edx, 27),
+
+        _ => Source::Unmapped,
+    }
+}
+
+/// remu64's own CPUID words, read by executing `CPUID` in the engine.
+///
+/// Read rather than copied on purpose: a second copy of the constants in
+/// `execute_cpuid` is a copy that drifts, and drift is what this whole file
+/// exists to remove.
+struct Advertised {
+    words: BTreeMap<(u32, u32), (u32, u32, u32, u32)>,
+}
+
+impl Advertised {
+    fn measure() -> Self {
+        let mut words = BTreeMap::new();
+        for (leaf, subleaf) in [(1u32, 0u32), (7, 0), (0x8000_0001, 0)] {
+            words.insert((leaf, subleaf), cpuid(leaf, subleaf));
+        }
+        Advertised { words }
+    }
+
+    fn has(&self, leaf: u32, subleaf: u32, word: Word, bit: u32) -> bool {
+        let Some(&(_, b, c, d)) = self.words.get(&(leaf, subleaf)) else {
+            panic!("CPUID leaf {leaf:#x} subleaf {subleaf} was never measured");
+        };
+        let value = match word {
+            Word::Ebx => b,
+            Word::Ecx => c,
+            Word::Edx => d,
+        };
+        value & (1u32 << bit) != 0
+    }
+
+    /// Is this feature in a family remu64 advertises, or in the baseline?
+    fn claims(&self, feature: CpuidFeature) -> bool {
+        match source_of(feature) {
+            Source::Baseline => true,
+            Source::Bit {
+                leaf,
+                subleaf,
+                word,
+                bit,
+            } => self.has(leaf, subleaf, word, bit),
+            Source::Unmapped => false,
+        }
+    }
+
+    /// The `FEATURE` line for the expected file: the derivation, written down.
+    fn describe(&self, feature: CpuidFeature) -> String {
+        match source_of(feature) {
+            Source::Baseline => "claimed [baseline]".to_string(),
+            Source::Bit {
+                leaf,
+                subleaf,
+                word,
+                bit,
+            } => {
+                let set = self.has(leaf, subleaf, word, bit);
+                let where_ = if subleaf == 0 && leaf != 7 {
+                    format!("CPUID.({leaf:08X}H):{} bit {bit}", word.name())
+                } else {
+                    format!("CPUID.({leaf:08X}H,{subleaf}):{} bit {bit}", word.name())
+                };
+                if set {
+                    format!("claimed [{where_} set]")
+                } else {
+                    format!("unclaimed [{where_} clear]")
+                }
+            }
+            Source::Unmapped => "unclaimed [unmapped]".to_string(),
+        }
+    }
+}
+
+fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
+    let mut engine = Engine::new(EngineMode::Mode64);
+    engine
+        .memory
+        .map(CODE_BASE, 0x1000, Permission::ALL)
+        .unwrap();
+    engine.memory.write(CODE_BASE, &[0x0F, 0xA2]).unwrap(); // cpuid
+    engine.reg_write(Register::RAX, leaf as u64);
+    engine.reg_write(Register::RCX, subleaf as u64);
+    engine.emu_start(CODE_BASE, 0, 0, 1).unwrap();
+    (
+        engine.reg_read(Register::RAX) as u32,
+        engine.reg_read(Register::RBX) as u32,
+        engine.reg_read(Register::RCX) as u32,
+        engine.reg_read(Register::RDX) as u32,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// The claimed set
+// ---------------------------------------------------------------------------
+
+/// The mode being swept. Also the `CODE64` / `CODE32` tag on each line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Sweep {
+    Bits64,
+    Bits32,
+}
+
+impl Sweep {
+    fn tag(self) -> &'static str {
+        match self {
+            Sweep::Bits64 => "CODE64",
+            Sweep::Bits32 => "CODE32",
+        }
+    }
+    fn bitness(self) -> u32 {
+        match self {
+            Sweep::Bits64 => 64,
+            Sweep::Bits32 => 32,
+        }
+    }
+    fn engine_mode(self) -> EngineMode {
+        match self {
+            Sweep::Bits64 => EngineMode::Mode64,
+            Sweep::Bits32 => EngineMode::Mode32,
+        }
+    }
+}
+
+/// Rules 1-4 of the claimed set: everything that does not depend on CPUID.
+///
+/// Kept separate from rule 5 because the `FEATURE` roster is taken over exactly
+/// this population — the features that *could* matter — rather than over all of
+/// `CpuidFeature`, most of which names a family no encoding in scope mentions.
+fn in_universe(code: Code, sweep: Sweep) -> bool {
+    let op = code.op_code();
+    if !op.is_instruction() {
+        return false;
+    }
+    let legal_here = match sweep {
+        Sweep::Bits64 => op.mode64(),
+        Sweep::Bits32 => op.mode32(),
+    };
+    if !legal_here {
+        return false;
+    }
+    if code.is_privileged() {
+        return false;
+    }
+    matches!(
+        code.encoding(),
+        EncodingKind::Legacy | EncodingKind::VEX | EncodingKind::EVEX
+    )
+}
+
+/// Rule 5 plus the two named exceptions. See the module docs for the argument.
+fn is_claimed(code: Code, sweep: Sweep, advertised: &Advertised) -> bool {
+    if !in_universe(code, sweep) {
+        return false;
+    }
+    // Named exception 2: every EVEX encoding, because P1.6 made both halves of
+    // remu64's answer to EVEX — run the plain form, refuse the featured one —
+    // a decision rather than an omission, and a decision must not drift.
+    if code.encoding() == EncodingKind::EVEX {
+        return true;
+    }
+    code.cpuid_features().iter().all(|&f| {
+        // Named exception 1: MMX, whose CPUID bit is deliberately clear and
+        // whose disposition is P1.13's open decision.
+        f == CpuidFeature::MMX || advertised.claims(f)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Building one canonical encoding of a Code from its own OpCodeInfo
+// ---------------------------------------------------------------------------
+
+/// Build the plainest legal instance of `code` from `op_kinds()`.
+///
+/// Returns `None` when this file has no way to express an operand kind — which,
+/// for anything in the claimed set, should never happen, and
+/// `every_claimed_code_is_buildable` fails if it does. The `Option` exists so a
+/// future iced adding an operand kind produces a named failure rather than a
+/// wrong classification.
+fn build(code: Code, sweep: Sweep) -> Option<Instruction> {
+    use OpCodeOperandKind as K;
+
+    let op = code.op_code();
+    let mut inst = Instruction::default();
+    inst.set_code(code);
+
+    let bits64 = sweep == Sweep::Bits64;
+    // The base register for every ordinary memory operand. Its width has to
+    // match the address size the encoder will pick for the mode, or the encoder
+    // emits an address-size prefix that changes the encoding under test.
+    let mem_base = if bits64 { IcedReg::RAX } else { IcedReg::EAX };
+
+    let set_mem = |inst: &mut Instruction, i: u32, index: IcedReg| {
+        inst.set_op_kind(i, OpKind::Memory);
+        inst.set_memory_base(mem_base);
+        inst.set_memory_index(index);
+        inst.set_memory_index_scale(1);
+        inst.set_memory_displ_size(0);
+        inst.set_memory_displacement64(0);
+    };
+
+    // A second `imm8` operand is a different `OpKind` in iced (`ENTER
+    // imm16, imm8`), so the builder has to know whether an immediate has
+    // already been placed.
+    let mut immediates = 0u32;
+
+    for (index, &kind) in op.op_kinds().iter().enumerate() {
+        let i = index as u32;
+        let mut reg = |r: IcedReg| {
+            inst.set_op_kind(i, OpKind::Register);
+            inst.set_op_register(i, r);
+        };
+        match kind {
+            K::None => {}
+
+            // ---- registers, by class and by modrm slot ----
+            //
+            // Every slot gets a *different* register number: `reg` takes 0,
+            // `rm`/`or_mem` takes 1, `vvvv` takes 2, `is4`/`is5` takes 3. That
+            // is not cosmetic. `OpCodeInfo::requires_unique_dest_reg_num` is
+            // true for the AVX-512 FP16 complex-multiply family and the
+            // gathers, whose destination may not appear in any other operand —
+            // give two slots the same XMM and iced's *decoder* answers
+            // `InvalidInstruction`, and the encoding silently becomes a
+            // `DecoderRejects` line rather than the measurement it should be.
+            // Sixteen encodings were misrecorded that way before this rule.
+            K::r8_reg => reg(IcedReg::AL),
+            K::r8_or_mem => reg(IcedReg::CL),
+            K::r8_opcode => reg(IcedReg::CL),
+            K::r16_reg | K::r16_reg_mem => reg(IcedReg::AX),
+            K::r16_or_mem => reg(IcedReg::CX),
+            K::r16_rm => reg(IcedReg::CX),
+            K::r16_opcode => reg(IcedReg::DX),
+            K::r32_reg | K::r32_reg_mem => reg(IcedReg::EAX),
+            K::r32_or_mem | K::r32_or_mem_mpx => reg(IcedReg::ECX),
+            K::r32_rm => reg(IcedReg::ECX),
+            K::r32_opcode => reg(IcedReg::EDX),
+            K::r32_vvvv => reg(IcedReg::EBX),
+            K::r64_reg | K::r64_reg_mem => reg(IcedReg::RAX),
+            K::r64_or_mem | K::r64_or_mem_mpx => reg(IcedReg::RCX),
+            K::r64_rm => reg(IcedReg::RCX),
+            K::r64_opcode => reg(IcedReg::RDX),
+            K::r64_vvvv => reg(IcedReg::RBX),
+            K::mm_reg => reg(IcedReg::MM0),
+            K::mm_rm | K::mm_or_mem => reg(IcedReg::MM1),
+            K::xmm_reg => reg(IcedReg::XMM0),
+            K::xmm_rm | K::xmm_or_mem => reg(IcedReg::XMM1),
+            // `xmmp3_vvvv` / `zmmp3_vvvv` name the *first* of the four
+            // consecutive source registers AVX512_4FMAPS reads, so the one
+            // written here stands for the block `n`..`n+3`.
+            K::xmm_vvvv | K::xmmp3_vvvv => reg(IcedReg::XMM2),
+            K::xmm_is4 | K::xmm_is5 => reg(IcedReg::XMM3),
+            K::ymm_reg => reg(IcedReg::YMM0),
+            K::ymm_rm | K::ymm_or_mem => reg(IcedReg::YMM1),
+            K::ymm_vvvv => reg(IcedReg::YMM2),
+            K::ymm_is4 | K::ymm_is5 => reg(IcedReg::YMM3),
+            K::zmm_reg => reg(IcedReg::ZMM0),
+            K::zmm_rm | K::zmm_or_mem => reg(IcedReg::ZMM1),
+            K::zmm_vvvv | K::zmmp3_vvvv => reg(IcedReg::ZMM2),
+            K::tmm_reg => reg(IcedReg::TMM0),
+            K::tmm_rm => reg(IcedReg::TMM1),
+            K::tmm_vvvv => reg(IcedReg::TMM2),
+            K::bnd_reg | K::bnd_or_mem_mpx => reg(IcedReg::BND0),
+            K::cr_reg => reg(IcedReg::CR0),
+            K::dr_reg => reg(IcedReg::DR0),
+            K::tr_reg => reg(IcedReg::TR3),
+            // `kp1_reg` is a mask-register *pair* and must be even-numbered.
+            K::k_reg | K::kp1_reg => reg(IcedReg::K2),
+            K::k_rm | K::k_or_mem => reg(IcedReg::K3),
+            K::k_vvvv => reg(IcedReg::K4),
+            // `MOV Sreg, r/m16` on CS is illegal; DS is always safe.
+            K::seg_reg => reg(IcedReg::DS),
+            K::es => reg(IcedReg::ES),
+            K::cs => reg(IcedReg::CS),
+            K::ss => reg(IcedReg::SS),
+            K::ds => reg(IcedReg::DS),
+            K::fs => reg(IcedReg::FS),
+            K::gs => reg(IcedReg::GS),
+            K::al => reg(IcedReg::AL),
+            K::cl => reg(IcedReg::CL),
+            K::ax => reg(IcedReg::AX),
+            K::dx => reg(IcedReg::DX),
+            K::eax => reg(IcedReg::EAX),
+            K::rax => reg(IcedReg::RAX),
+            K::st0 => reg(IcedReg::ST0),
+            K::sti_opcode => reg(IcedReg::ST1),
+
+            // ---- memory ----
+            K::mem | K::mem_mpx | K::mem_mib | K::sibmem => set_mem(&mut inst, i, IcedReg::None),
+            K::mem_vsib32x | K::mem_vsib64x => set_mem(&mut inst, i, IcedReg::XMM1),
+            K::mem_vsib32y | K::mem_vsib64y => set_mem(&mut inst, i, IcedReg::YMM1),
+            K::mem_vsib32z | K::mem_vsib64z => set_mem(&mut inst, i, IcedReg::ZMM1),
+            // `moffs`: an absolute address with no base and no index.
+            K::mem_offs => {
+                inst.set_op_kind(i, OpKind::Memory);
+                inst.set_memory_base(IcedReg::None);
+                inst.set_memory_index(IcedReg::None);
+                inst.set_memory_index_scale(1);
+                inst.set_memory_displ_size(if bits64 { 8 } else { 4 });
+                inst.set_memory_displacement64(SCRATCH_MID);
+            }
+            K::seg_rSI => inst.set_op_kind(
+                i,
+                if bits64 {
+                    OpKind::MemorySegRSI
+                } else {
+                    OpKind::MemorySegESI
+                },
+            ),
+            K::seg_rDI => inst.set_op_kind(
+                i,
+                if bits64 {
+                    OpKind::MemorySegRDI
+                } else {
+                    OpKind::MemorySegEDI
+                },
+            ),
+            K::es_rDI => inst.set_op_kind(
+                i,
+                if bits64 {
+                    OpKind::MemoryESRDI
+                } else {
+                    OpKind::MemoryESEDI
+                },
+            ),
+            // XLAT, whose operand the encoder insists is exactly `[rbx+al]`.
+            K::seg_rBX_al => {
+                inst.set_op_kind(i, OpKind::Memory);
+                inst.set_memory_base(if bits64 { IcedReg::RBX } else { IcedReg::EBX });
+                inst.set_memory_index(IcedReg::AL);
+                inst.set_memory_index_scale(1);
+                inst.set_memory_displ_size(0);
+                inst.set_memory_displacement64(0);
+            }
+
+            // ---- immediates ----
+            K::imm8 | K::imm4_m2z if immediates > 0 => {
+                inst.set_op_kind(i, OpKind::Immediate8_2nd);
+                inst.set_immediate8_2nd(0);
+            }
+            K::imm8 | K::imm4_m2z => {
+                inst.set_op_kind(i, OpKind::Immediate8);
+                inst.set_immediate8(0);
+            }
+            K::imm8_const_1 => {
+                inst.set_op_kind(i, OpKind::Immediate8);
+                inst.set_immediate8(1);
+            }
+            K::imm8sex16 => {
+                inst.set_op_kind(i, OpKind::Immediate8to16);
+                inst.set_immediate8to16(0);
+            }
+            K::imm8sex32 => {
+                inst.set_op_kind(i, OpKind::Immediate8to32);
+                inst.set_immediate8to32(0);
+            }
+            K::imm8sex64 => {
+                inst.set_op_kind(i, OpKind::Immediate8to64);
+                inst.set_immediate8to64(0);
+            }
+            K::imm16 => {
+                inst.set_op_kind(i, OpKind::Immediate16);
+                inst.set_immediate16(0);
+            }
+            K::imm32 => {
+                inst.set_op_kind(i, OpKind::Immediate32);
+                inst.set_immediate32(0);
+            }
+            K::imm32sex64 => {
+                inst.set_op_kind(i, OpKind::Immediate32to64);
+                inst.set_immediate32to64(0);
+            }
+            K::imm64 => {
+                inst.set_op_kind(i, OpKind::Immediate64);
+                inst.set_immediate64(0);
+            }
+
+            // ---- branches ----
+            // Every branch targets `CODE_BASE` — mapped and executable, so a
+            // taken branch cannot fault. Where it lands does not matter: the
+            // sweep executes exactly one instruction and then stops.
+            K::br16_1 | K::br16_2 | K::xbegin_2 | K::brdisp_2 => {
+                inst.set_op_kind(i, OpKind::NearBranch16);
+                inst.set_near_branch16(CODE_BASE as u16);
+            }
+            K::br32_1 | K::br32_4 | K::xbegin_4 | K::brdisp_4 => {
+                inst.set_op_kind(i, OpKind::NearBranch32);
+                inst.set_near_branch32(CODE_BASE as u32);
+            }
+            K::br64_1 | K::br64_4 => {
+                inst.set_op_kind(i, OpKind::NearBranch64);
+                inst.set_near_branch64(CODE_BASE);
+            }
+            K::farbr2_2 => {
+                inst.set_op_kind(i, OpKind::FarBranch16);
+                inst.set_far_branch16(CODE_BASE as u16);
+                inst.set_far_branch_selector(0x33);
+            }
+            K::farbr4_2 => {
+                inst.set_op_kind(i, OpKind::FarBranch32);
+                inst.set_far_branch32(CODE_BASE as u32);
+                inst.set_far_branch_selector(0x33);
+            }
+
+            // A kind this file cannot express. Never reached for the claimed
+            // set today; `every_claimed_code_is_buildable` is what says so.
+            _ => return None,
+        }
+        if matches!(
+            kind,
+            K::imm8
+                | K::imm4_m2z
+                | K::imm8_const_1
+                | K::imm8sex16
+                | K::imm8sex32
+                | K::imm8sex64
+                | K::imm16
+                | K::imm32
+                | K::imm32sex64
+                | K::imm64
+        ) {
+            immediates += 1;
+        }
+    }
+
+    // A handful of EVEX encodings — the gathers, the scatters and the gather
+    // prefetches — cannot be encoded with `k0` at all, because the opmask says
+    // which elements to touch and `k0` would mean "none". `OpCodeInfo` says
+    // which those are, so this stays derived rather than becoming a list of
+    // gather mnemonics. They are the one place the canonical form is not the
+    // plainest one; it is the plainest one that *exists*.
+    if op.require_op_mask_register() {
+        inst.set_op_mask(IcedReg::K1);
+    }
+
+    Some(inst)
+}
+
+// ---------------------------------------------------------------------------
+// Classification
+// ---------------------------------------------------------------------------
+
+/// The marker that identifies `engine/evex.rs`'s refusal, and the two
+/// delimiters that bracket the part of its message this file keys on.
+///
+/// # How much of the message is the expectation
+///
+/// The guard's error reads
+///
+/// ```text
+/// Vaddps: this EVEX encoding carries an EVEX opmask register (k1-k7), which
+/// remu64's handler for Vaddps does not model; refusing rather than executing
+/// it as if the field were absent
+/// ```
+///
+/// Keying on the whole sentence would make this file fail on a typo fix, which
+/// is churn with no signal. Keying on nothing — recording a bare
+/// `RefusedByGuard` — would let the guard's reason drift silently, and the
+/// reason is the entire reason there is no allowlist here: `EvexFeature`'s
+/// per-feature granularity is the design (`VPCMPEQB` models the mask
+/// *destination* and not a write-mask *on* it, so one form runs and the other
+/// refuses), and a bare marker cannot tell those two apart.
+///
+/// So the key is exactly the **feature list the guard names** — the text
+/// between "carries " and ", which remu64" — and nothing else. Rewording the
+/// frame is free; renaming a feature, adding one to a refusal, or dropping one
+/// fails this file and names the encodings it moved.
+///
+/// If the frame ever changes so that the feature list cannot be found, that is
+/// a single named failure (`guard_message_shape`), not six hundred mismatched
+/// lines.
+const GUARD_MARK: &str = "this EVEX encoding carries ";
+const GUARD_TAIL: &str = ", which remu64";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Class {
+    Executes,
+    RefusedByGuard(String),
+    NoArm,
+    DecoderRejects(&'static str),
+}
+
+impl fmt::Display for Class {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Class::Executes => write!(f, "Executes"),
+            Class::RefusedByGuard(why) => write!(f, "RefusedByGuard [{why}]"),
+            Class::NoArm => write!(f, "NoArm"),
+            Class::DecoderRejects(why) => write!(f, "DecoderRejects [{why}]"),
+        }
+    }
+}
+
+/// The reusable half of the probe: one engine, rewound between encodings.
+///
+/// A fresh `Engine` per `Code` would be tidier but the sweep is ~5,000
+/// encodings and this keeps it in the seconds. Nothing survives a rewind that
+/// could change a *classification*: the code page is rewritten, the scratch
+/// page is not read for anything the classification depends on, and every
+/// register is reseeded.
+struct Probe {
+    engine: Engine<remu64::OwnedMemory<0x1000>, 0x1000>,
+}
+
+impl Probe {
+    fn new(sweep: Sweep) -> Self {
+        let mut engine = Engine::new(sweep.engine_mode());
+        engine
+            .memory
+            .map(CODE_BASE, 0x1000, Permission::ALL)
+            .unwrap();
+        engine
+            .memory
+            .map(SCRATCH, SCRATCH_LEN, Permission::ALL)
+            .unwrap();
+        Probe { engine }
+    }
+
+    fn run(&mut self, bytes: &[u8], mnemonic: iced_x86::Mnemonic) -> Class {
+        // Wipe the code page so a shorter encoding cannot execute the tail of a
+        // longer one if the engine ever ran past the instruction under test.
+        self.engine
+            .memory
+            .write(CODE_BASE, &[0x90u8; 0x40])
+            .unwrap();
+        self.engine.memory.write(CODE_BASE, bytes).unwrap();
+        for reg in [
+            Register::RAX,
+            Register::RBX,
+            Register::RCX,
+            Register::RDX,
+            Register::RSI,
+            Register::RDI,
+            Register::RBP,
+            Register::R8,
+            Register::R9,
+            Register::R10,
+            Register::R11,
+            Register::R12,
+            Register::R13,
+            Register::R14,
+            Register::R15,
+        ] {
+            self.engine.reg_write(reg, SCRATCH_MID);
+        }
+        self.engine
+            .reg_write(Register::RSP, SCRATCH + SCRATCH_LEN as u64 - 0x100);
+
+        match self.engine.emu_start(CODE_BASE, 0, 0, 1) {
+            Err(EmulatorError::UnsupportedInstruction(what)) => {
+                if what == format!("{mnemonic:?}") {
+                    // The single fall-through arm of the dispatch match, whose
+                    // payload is exactly `format!("{mnemonic:?}")`. No handler
+                    // formats that string.
+                    Class::NoArm
+                } else if let Some(why) = guard_reason(&what) {
+                    Class::RefusedByGuard(why)
+                } else {
+                    // A handler's own "I do not model this operand" refusal —
+                    // an MM register, say. A handler ran, which is all this
+                    // file claims for `Executes`.
+                    Class::Executes
+                }
+            }
+            _ => Class::Executes,
+        }
+    }
+}
+
+/// The feature list out of a guard refusal, or `None` if this is not one.
+fn guard_reason(message: &str) -> Option<String> {
+    let start = message.find(GUARD_MARK)? + GUARD_MARK.len();
+    let rest = &message[start..];
+    let end = rest.find(GUARD_TAIL)?;
+    Some(rest[..end].to_string())
+}
+
+/// Build, encode, round-trip and execute one `Code`.
+fn classify(code: Code, sweep: Sweep, probe: &mut Probe) -> Class {
+    let op = code.op_code();
+    let Some(inst) = build(code, sweep) else {
+        return Class::DecoderRejects("unbuildable operand kind");
+    };
+
+    let mut encoder = Encoder::new(sweep.bitness());
+    if encoder.encode(&inst, CODE_BASE).is_err() {
+        return Class::DecoderRejects("encode");
+    }
+    let bytes = encoder.take_buffer();
+    if bytes.is_empty() || bytes.len() > 0x20 {
+        return Class::DecoderRejects("encode");
+    }
+
+    // The round trip. Without it a mis-built operand silently probes a
+    // different instruction than the line claims — the exact silent-wrong-test
+    // shape rule 4 of Phase 0 exists to catch. The decoder is configured
+    // exactly as `engine.rs`'s is (`DecoderOptions::NONE`), so
+    // `DecoderRejects` means precisely "the engine's own decoder does not
+    // produce this `Code` from these bytes" — `Jmp_rel16`, for instance, whose
+    // `66` prefix Intel's decoder ignores on a near branch in 64-bit mode.
+    let mut decoder = Decoder::with_ip(sweep.bitness(), &bytes, CODE_BASE, DecoderOptions::NONE);
+    let mut decoded = Vec::new();
+    let mut consumed = 0usize;
+    while consumed < bytes.len() {
+        let inst = decoder.decode();
+        if decoder.last_error() != DecoderError::None {
+            return Class::DecoderRejects("decode");
+        }
+        consumed += inst.len();
+        decoded.push(inst);
+        if decoded.len() > 2 {
+            break;
+        }
+    }
+    // `FSTENV`, `FSAVE`, `FSTSW`, `FCLEX` and the other waiting x87 forms are
+    // one `Code` to iced's *encoder*, which folds the leading `9B` in, and two
+    // instructions to its *decoder*, which always splits `WAIT` off. remu64
+    // decodes with that same decoder, so it never sees these `Code`s at all: it
+    // sees `Fwait` and then the `FN` sibling, each of which has its own line in
+    // this file. Recorded under its own reason rather than as a bare round-trip
+    // failure, because the fact is about iced's tables and not about remu64 —
+    // and because `WAIT` having no arm is exactly the bug P1.3 found.
+    if op.fwait() && decoded.len() == 2 && decoded[0].mnemonic() == iced_x86::Mnemonic::Wait {
+        return Class::DecoderRejects("FWAIT prefix, decoded as two instructions");
+    }
+    if decoded.len() != 1 || consumed != bytes.len() {
+        return Class::DecoderRejects("multiple instructions");
+    }
+    if decoded.last().unwrap().code() != code {
+        return Class::DecoderRejects("round trip");
+    }
+
+    probe.run(&bytes, decoded[0].mnemonic())
+}
+
+// ---------------------------------------------------------------------------
+// The file
+// ---------------------------------------------------------------------------
+
+fn expected_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("isa_surface.expected")
+}
+
+const HEADER: &str = "\
+# remu64's ISA surface, measured by execution. Generated -- do not hand-edit.
+#
+#   REMU64_ISA_SURFACE_BLESS=1 cargo test -p remu64 --test isa_surface
+#
+# FEATURE <name> <claimed|unclaimed> [where the claim comes from]
+#     How the claimed set was computed. A family is claimed when remu64's own
+#     CPUID -- executed in the engine, not copied from engine/instructions/
+#     system.rs -- sets the bit that advertises it, or when it is
+#     architecturally unconditional. `unmapped` means this file knows no CPUID
+#     bit for the family, which is the default and is why XOP, SSE4a, AMX,
+#     Padlock and the rest are absent below without being named anywhere.
+#
+#     Two things are claimed by a written-down rule instead of by CPUID, both
+#     argued in tests/isa_surface.rs and both named by P1.12:
+#       * MMX -- CPUID.(01H):EDX bit 23 is deliberately clear, and P1.13 is the
+#         open decision about whether to implement or to document.
+#       * every EVEX encoding -- *regardless* of the AVX512_* lines below, which
+#         are unmapped because remu64 answers no AVX-512 CPUID bit at all. P1.6
+#         made running the plain form and refusing the featured one a decision,
+#         and a decision must not drift.
+#
+# CODE64/CODE32 <Code> <Classification> [reason]
+#     Executes           -- a handler ran, to completion or to its own error.
+#     RefusedByGuard [f] -- engine/evex.rs refused it, naming feature list f.
+#     NoArm              -- the dispatch match's single fall-through arm.
+#     DecoderRejects [w] -- could not be built, encoded or round-tripped.
+#
+# Adding a dispatch arm, removing one, or changing a guard's reason all move
+# lines here, and the test fails until this file moves with them in the same
+# commit. That is the whole point of it.
+";
+
+/// The measured surface, as the lines that belong in the file.
+fn measure() -> Vec<String> {
+    let advertised = Advertised::measure();
+    let mut lines = Vec::new();
+
+    // The FEATURE roster, over every feature any in-universe encoding mentions.
+    let mut features: BTreeMap<String, CpuidFeature> = BTreeMap::new();
+    for code in Code::values() {
+        if !in_universe(code, Sweep::Bits64) && !in_universe(code, Sweep::Bits32) {
+            continue;
+        }
+        for &f in code.cpuid_features() {
+            features.insert(format!("{f:?}"), f);
+        }
+    }
+    for (name, &f) in &features {
+        lines.push(format!("FEATURE {name} {}", advertised.describe(f)));
+    }
+
+    for sweep in [Sweep::Bits64, Sweep::Bits32] {
+        let mut probe = Probe::new(sweep);
+        for code in Code::values() {
+            if !is_claimed(code, sweep, &advertised) {
+                continue;
+            }
+            let class = classify(code, sweep, &mut probe);
+            lines.push(format!("{} {code:?} {class}", sweep.tag()));
+        }
+    }
+
+    lines
+}
+
+fn parse(text: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim_end();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.splitn(3, ' ');
+        let (Some(tag), Some(key)) = (it.next(), it.next()) else {
+            panic!("malformed line in isa_surface.expected: {line}");
+        };
+        let value = it.next().unwrap_or("").to_string();
+        out.insert(format!("{tag} {key}"), value);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// Everything in the claimed set has to be expressible, or the file's
+/// denominator is quietly wrong.
+#[test]
+fn every_claimed_code_is_buildable() {
+    let advertised = Advertised::measure();
+    let mut bad = Vec::new();
+    for sweep in [Sweep::Bits64, Sweep::Bits32] {
+        for code in Code::values() {
+            if is_claimed(code, sweep, &advertised) && build(code, sweep).is_none() {
+                bad.push(format!("{} {code:?}", sweep.tag()));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "isa_surface.rs cannot build an operand kind used by {} claimed encoding(s); \
+         add the kind to `build` rather than letting them classify as DecoderRejects:\n  {}",
+        bad.len(),
+        bad.join("\n  ")
+    );
+}
+
+/// The guard's message still has the shape `guard_reason` reads.
+///
+/// Checked against a live refusal rather than against a literal, so this fails
+/// when `engine/evex.rs` is reworded in a way that breaks the key — one named
+/// failure instead of hundreds of mismatched lines.
+#[test]
+fn guard_message_shape() {
+    // EVEX.512 vaddps zmm0, zmm1, zmm2 -- a ZMM operand, which no handler models.
+    let mut probe = Probe::new(Sweep::Bits64);
+    let inst = build(Code::EVEX_Vaddps_zmm_k1z_zmm_zmmm512b32_er, Sweep::Bits64)
+        .expect("the canonical EVEX.512 VADDPS must be buildable");
+    let mut encoder = Encoder::new(64);
+    encoder.encode(&inst, CODE_BASE).unwrap();
+    let bytes = encoder.take_buffer();
+    let class = probe.run(&bytes, iced_x86::Mnemonic::Vaddps);
+    match class {
+        // Only that a feature list came back at all. *Which* features the guard
+        // names is the expected file's business, not this test's — keeping the
+        // two apart is what lets a wording change fail in exactly one place,
+        // with a diff that says which encodings it moved.
+        Class::RefusedByGuard(why) => assert!(
+            !why.is_empty(),
+            "the guard refused, but the feature list between {GUARD_MARK:?} and \
+             {GUARD_TAIL:?} is empty"
+        ),
+        other => panic!(
+            "EVEX.512 VADDPS classified as {other}, not a guard refusal. Either the guard \
+             changed, or `guard_reason`'s markers ({GUARD_MARK:?} / {GUARD_TAIL:?}) no longer \
+             appear in engine/evex.rs's message and every refusal is being misread."
+        ),
+    }
+}
+
+/// The file, in both directions.
+#[test]
+fn isa_surface_matches_the_expectation_file() {
+    let path = expected_path();
+    let lines = measure();
+
+    if std::env::var_os("REMU64_ISA_SURFACE_BLESS").is_some() {
+        let mut out = String::from(HEADER);
+        for line in &lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        std::fs::write(&path, out).expect("could not write isa_surface.expected");
+        eprintln!("blessed {} lines into {}", lines.len(), path.display());
+        return;
+    }
+
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "cannot read {}: {e}\nGenerate it with \
+             REMU64_ISA_SURFACE_BLESS=1 cargo test -p remu64 --test isa_surface",
+            path.display()
+        )
+    });
+    let expected = parse(&text);
+    let actual = parse(&lines.join("\n"));
+
+    let mut appeared = Vec::new();
+    let mut vanished = Vec::new();
+    let mut changed = Vec::new();
+    for (key, value) in &actual {
+        match expected.get(key) {
+            None => appeared.push(format!("{key} {value}")),
+            Some(old) if old != value => changed.push(format!("{key}: {old}  ->  {value}")),
+            Some(_) => {}
+        }
+    }
+    for key in expected.keys() {
+        if !actual.contains_key(key) {
+            vanished.push(format!("{key} {}", expected[key]));
+        }
+    }
+
+    if appeared.is_empty() && vanished.is_empty() && changed.is_empty() {
+        return;
+    }
+
+    let mut msg = String::new();
+    msg.push_str(
+        "\nremu64's measured ISA surface no longer matches tests/isa_surface.expected.\n\n\
+         This is not a bug in this test. The file records, per encoding, what the engine \n\
+         actually does -- and something changed what it does. If the change was intended, \n\
+         regenerate the file and commit it *in the same commit as the change*:\n\n    \
+         REMU64_ISA_SURFACE_BLESS=1 cargo test -p remu64 --test isa_surface\n\n\
+         then read the diff: every line in it should be a line you meant to move.\n",
+    );
+    let mut section = |title: &str, rows: &[String]| {
+        if rows.is_empty() {
+            return;
+        }
+        msg.push_str(&format!("\n{title} ({}):\n", rows.len()));
+        for row in rows.iter().take(40) {
+            msg.push_str("    ");
+            msg.push_str(row);
+            msg.push('\n');
+        }
+        if rows.len() > 40 {
+            msg.push_str(&format!("    ... and {} more\n", rows.len() - 40));
+        }
+    };
+    section(
+        "CLASSIFICATION CHANGED -- the engine now answers these differently",
+        &changed,
+    );
+    section(
+        "IN THE ENGINE, NOT IN THE FILE -- newly in the claimed set",
+        &appeared,
+    );
+    section(
+        "IN THE FILE, NOT IN THE ENGINE -- dropped out of the claimed set",
+        &vanished,
+    );
+    panic!("{msg}");
+}

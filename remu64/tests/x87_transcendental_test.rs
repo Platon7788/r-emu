@@ -1,19 +1,27 @@
 //! Hand tests for the x87 transcendental instructions: `F2XM1`, `FYL2X`,
 //! `FYL2XP1`, `FSIN`, `FCOS`, `FSINCOS`, `FPTAN` and `FPATAN`.
 //!
-//! # Why these are hand tests and not part of the differential oracle
+//! # What these add over the differential oracle, which also covers them now
 //!
 //! remu64 holds the FPU stack as `f64`, not the architectural 80-bit extended
 //! format (see `FpuState::st_regs` in `cpu.rs`). A host x87 computes a
-//! transcendental in 80 bits and then rounds, so its result cannot be
+//! transcendental in 80 bits and then rounds, so its *value* cannot be
 //! reproduced bit-for-bit from an `f64` — there is no 80-bit intermediate here
-//! to round from. These handlers are therefore correct `f64` approximations
-//! computed through Rust's `std` math, and are deliberately excluded from the
-//! bit-for-bit differential suite. They are validated here against the
-//! mathematically-correct `f64` value (to a small relative tolerance) plus the
-//! stack-pointer and condition-code effects. This is the same accommodation the
-//! `FPREM` C2 case and the `DPPS`/`DPPD` NaN case document, and it is spelled
-//! out in the handler doc comments in `engine/instructions/x87.rs`.
+//! to round from. `tests/differential/x87.rs` therefore compares these against
+//! the hardware under a split: every NaN, infinity and zero exactly, because
+//! the SDM pins those; finite values under a declared relative bound for
+//! `F2XM1`, `FYL2X`, `FYL2XP1` and `FPATAN`; and **not at all** for `FSIN`,
+//! `FCOS`, `FSINCOS` and `FPTAN`, because x87 reduces their argument against a
+//! 66-bit approximation to pi and its error grows with the operand without
+//! bound — the host is not a reference for those numbers.
+//!
+//! Which is what these hand tests are for, and why they stay. They check the
+//! values against the *mathematically correct* answer on chosen arguments,
+//! which is a real reference where the host is not, and they read back the
+//! stack pointer and the condition codes directly rather than through a store.
+//! The oracle covers the input population; these cover the arithmetic. This is
+//! the same division of labour the `DPPS`/`DPPD` NaN case documents, and it is
+//! spelled out in the handler doc comments in `engine/instructions/x87.rs`.
 //!
 //! Reference semantics (Intel SDM Vol. 2, per instruction):
 //!

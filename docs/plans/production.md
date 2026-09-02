@@ -1,0 +1,332 @@
+# The road to production
+
+> **For agentic workers:** REQUIRED SUB-SKILL: `superpowers:executing-plans` (inline) or
+> `superpowers:subagent-driven-development`. Steps use `- [ ]` for tracking.
+
+**Goal:** both crates fully working and honestly documented, for both architectures, from both
+input formats.
+
+**This file is the ordering and the completion criteria, not a third copy of the work.** The
+detail lives in `docs/ROADMAP.md` (ISA and performance) and `docs/plans/dual-architecture.md`
+(32-bit, PE, the devirtualization workbench). Where an item exists there, this file points at
+it rather than restating it. Where an item existed in neither, it is written out here.
+
+## What "production" means here, per component
+
+Say it plainly, because the two crates are different products with different bars.
+
+| component | done when |
+| --- | --- |
+| **`remu64`** — the emulator | every instruction a modern compiler emits dispatches, and each is proven against the host CPU; both `Mode64` and `Mode32` hardware-gated; no CPUID bit advertises what does not dispatch; public API documented under `#![warn(missing_docs)]` |
+| **`rdex`** — the analysis tool | loads **both** minidumps and PE images, for **both** widths; calls a function correctly under all five calling conventions; the emulated Windows layer answers with the right TEB layout for the width |
+| **`remu64-tui`** | breakpoints, editable state, a memory panel; no busy-poll |
+| **the gate** | `cargo xtask gate` green behind the `pre-push` hook, with a strict-mode variable and a `preflight` term for **every** oracle, so a green run cannot mean a skipped one |
+
+## Build targets — settled, and verified
+
+`rustup target add i686-pc-windows-msvc` is **installed for the pinned 1.98.0 toolchain**, and
+the arrangement was verified end to end before this plan relied on it: `cargo +1.98.0 build
+--target i686-pc-windows-msvc` produces a linked, running executable whose PE machine field is
+`0x14c`, containing a real `extern "stdcall"` callee. So:
+
+- **32-bit fixtures are built as 32-bit.** The Stage 6.7 ABI oracle cross-compiles its callees
+  to `i686-pc-windows-msvc`, lifts their bytes out of that PE **with Stage 5's own loader**, and
+  runs them natively through Stage 4A's compatibility-mode excursion. No child process, no IPC,
+  no second copy of the stub JIT — and it joins the two halves of this plan instead of adding a
+  third mechanism.
+- **64-bit stays 64-bit.** The workspace's own build, the differential oracle and the Win64 ABI
+  oracle are unchanged.
+- `xtask` grows the cross-build step, so a stale or absent fixture fails the gate rather than
+  silently skipping the oracle — the rule every oracle here already follows.
+
+---
+
+# The order, and why it is this order
+
+## Phase 1 — finish the ISA (blocks "runs real code")
+
+Nothing downstream is worth building on an engine that stops on a common instruction. Each item
+is gated by the differential oracle; that is what makes "implemented" mean anything here.
+
+- [x] **P1.1 The VEX gaps — done. 130 of 164 encodings were missing, not 56; 113 now dispatch, 17 remain and are named.** Recorded in `remu64/tests/differential/avx.rs`'s own
+  "not covered" section, where the next reader sees them: the whole VEX conversion family,
+  `VMOVMSKPS`/`VMOVMSKPD`, `VCMPSS`/`VCMPSD`, `VMOVHLPS`/`VMOVLHPS` and the VEX half-moves,
+  `VBLENDPS`/`VBLENDVPS`, `VROUNDPS`, `VPTEST`, `VDPPS`, `VLDDQU`, the `VMOVNT*` stores,
+  `VEXTRACTPS`/`VINSERTPS`, `VBROADCASTF128`, `VZEROALL`, and the SSE3 float VEX forms.
+  **Highest priority in the whole plan:** a modern compiler emits VEX encodings of everything,
+  so these are hit before the legacy forms are.
+- [x] **P1.2 the stragglers — done.** `FCMOVcc`, `FXRSTOR64`, `PREFETCH`. See
+  `docs/ROADMAP.md`.
+- [~] **P1.3 x87 — the roadmap's whole 1B list was already implemented**, which a probe by
+  execution established and no reading would have. What was actually missing was different and
+  worse: `WAIT`/`FWAIT` had no dispatch arm, so every `FN`-form instruction halted on its own
+  first byte; and `FXRSTOR` silently dropped the entire x87 state. Both closed, along with the
+  eight transcendentals' gating and eight real disagreements with silicon. **33 x87 encodings
+  remain**, each named in `differential/x87.rs`: `FLDENV`, `FNSAVE`/`FRSTOR`, `FTST`/`FXAM`/
+  `FXTRACT`, the `FI*` integer-arithmetic family, `FISTTP`, `FBLD`/`FBSTP`, and the 287
+  no-ops. None blocks Stage 6.5, which needed the return path and now has it.
+- [x] **P1.4 rounding for the narrowing and int-to-float conversions — done, and the entry was
+  already stale.** `RoundingMode::narrow_f64_to_f32` and `round_i64_to_f32`/`_f64` were already
+  in the tree and already wired: `CVTPD2PS` and friends read MXCSR before this task started —
+  P1.1's rewrite onto one shared conversion routine carried them along. What was missing was the
+  **gate**, which is the part that makes it true rather than plausible. Two oracle cases now run
+  the conversions under all four MXCSR modes, and both catch a hardcoded
+  `RoundingMode::Nearest`. Green at `REMU64_DIFF_ITERS=100000` — the count matters here, because
+  wave 3C.1's one-ulp square-root bug surfaced only at iteration 3869.
+- [x] **P1.5 the closing measurement — done, and Phase 1's goal is *not* met.** A probe built
+  from `iced_x86`'s own tables — every `Code` variant, built generically from its `OpCodeInfo`,
+  encoded, decoded back for a round-trip check, and executed — covered the whole 64-bit
+  Legacy+VEX surface: **2,536 encodings, 1,754 dispatch**. Restricted to the families remu64
+  claims: **2,085 probed, 1,748 dispatch, 337 do not.** Zero panics across 2,700 executions.
+  Complete with zero gaps: **SSE3, SSSE3, SSE4.1, AVX2, BMI1, BMI2, CMOV**.
+  The by-name gap lists now live in `remu64/tests/differential/` beside the cases that would
+  close them, replacing four stale lists — the x87 one is the first in this project ever to
+  survive a re-probe unchanged.
+
+- [x] **P1.6 EVEX no longer executes as VEX — done.** `evex::guard` is the **first statement**
+  of `execute_instruction`, which has exactly one caller, so it is one funnel rather than a
+  check copied into each arm. It reads what the encoding *carries* (opmask, zeroing, broadcast,
+  embedded rounding, SAE, ZMM operands including a VSIB index, and a mask-register **operand**)
+  against what the handler *models*, and refuses on the difference — naming the feature rather
+  than the mnemonic, since `UnsupportedInstruction("Vaddps")` would be a lie about what is
+  unsupported.
+  **Default-deny, and verified as such:** the opt-in table is a separate match from the dispatch
+  table with an empty catch-all, so a new handler gains its author the VEX form and nothing
+  else. Checked by adding a `Vfmadd231ps` arm — P1.7's next mnemonic — and confirming its masked
+  EVEX form is still refused.
+  **Measured, with the denominator reproduced to the unit:** of 1,496 encodable masked forms,
+  306 previously *ran to completion with the opmask silently ignored*; **2 now do**, and those
+  two are the `VPXORQ` codes that genuinely model it. Zero capability lost — the list of
+  canonical encodings that run to completion is byte-identical before and after.
+  **Unmasked EVEX.128/256 is deliberately allowed.** Its only architectural difference from the
+  VEX form is that it zeroes 511:128 rather than 255:128, and remu64 has no ZMM register file,
+  so those bits are not state this engine can hold or report. Refusing would halt a run remu64
+  answers *correctly*, and this project prefers a halt to a wrong answer — not to a right one. A
+  test runs both encodings side by side and asserts equality, which is where the decision fails
+  if it is wrong; the source says adding a ZMM file requires re-arguing it.
+  **The brief was wrong about the feature list**, and the correction is the sharpest argument
+  for per-feature granularity: `vpcmpeqb k2, xmm1, xmm2` also ran silently, because under EVEX
+  the same mnemonic writes a *mask register* where VEX writes a vector — and the handler
+  **deliberately models that**, while ignoring a write-mask *on* it. So it opts into
+  `MASK_OPERAND` and not `OPMASK`: the plain form runs, the write-masked form refuses. Neither
+  a per-handler nor a per-encoding-form allowlist could express that.
+
+### The goal, measured (2026-09-02) - `docs/research/2026-09-02-real-binary-coverage.md`
+
+"Every instruction a modern compiler emits" was a slogan. It is now a number, taken against 59
+real shipped binaries - `System32`, the Rust toolchain, and this repo's own `rdex.exe` -
+disassembled **function-scoped through `.pdata`** rather than by a linear sweep, and cross-checked
+by *executing* each distinct encoding in the engine:
+
+- **66.8M instructions in 830,824 functions. 99.9516% reach a dispatch arm; 99.8083% execute.**
+- **0.110% of functions** (910 of 830,824) contain something remu64 refuses. **15 of the 59
+  binaries are at 0.000%.** Zero panics, zero hangs across 2,655 real encodings.
+- By *distinct encoding*, 78.9% - which is the number that matters for finishing. The gap between
+  the two is the long tail: 199 of 313 missing encodings occur fewer than 100 times, 117 fewer
+  than ten.
+
+**Rank by breadth, not by count.** Raw counts are dominated by two crypto/ML kernels; how many
+binaries contain a thing is what predicts halting. The old order was wrong on three points.
+
+**EVEX: the exposure P1.6 closed was real, and is now measurably zero.** 41 System32 files carry
+EVEX, including a 47-instruction routine inside `ntdll.dll`'s own `.pdata`. Of 115,591 EVEX
+instructions in the deep sample, exactly 6,444 execute - **every one of them `VPXORQ`**, the one
+op remu64 models with opmask support. `SysWOW64` ships none at all.
+
+## Phase 0 - the machinery, built before the remaining content
+
+The method that has found every real bug in this stage is six rules, and each was earned by a
+specific finding rather than reasoned into existence:
+
+1. **A list is never the authority - ask by execution.** Five lists out of five were wrong, and
+   qualitatively so: "56" against a measured 130; "the whole x87 1B list is missing" when all of
+   it was present and what was actually absent was `WAIT`, which killed twelve instructions and
+   which no list named.
+2. **The reference must sit outside the implementation** - silicon, the OS loader, a compiler.
+   Never a second reading of the specification by the person who wrote the code. The SDM's own
+   pseudocode for `HADD` is **observably wrong** about NaN order; careful reading was the source
+   of that bug, not the defence against it.
+3. **A green test is not evidence. Break it and watch it go red.** Every claim in this stage was
+   verified by injection.
+4. **The dangerous defect is a test that cannot fail** - not an absent test, a present and blind
+   one. `MPSADBW`'s roster ran exactly the two `imm8` values on which the bug was invisible; an
+   assertion of `contains("x86")` was satisfied by the message's own trailing "x86-64 only"; and
+   sixteen predicate values above 15 were assembled by nothing at all.
+5. **Refuse rather than guess.** EVEX ran as VEX and produced a wrong vector silently. A halt is
+   honest; a wrong answer is not.
+6. **Measure against reality, not against the specification's surface** - 59 shipped binaries,
+   not an argument about what compilers emit.
+
+**All six are currently applied by hand, in every wave.** That is the gap this phase closes. The
+three pieces below turn the method into machinery, and they come **before** the remaining content
+work because they make every later wave self-checking rather than checked by whoever is driving.
+
+- [x] **M1 The `Code`-keyed expectation file — done.** `remu64/tests/isa_surface.{rs,expected}`,
+  7,259 lines, one per encoding, compared **in both directions**, sweeping in 0.07s.
+  The claimed set is **computed rather than listed**: four pure-`iced` predicates
+  (`is_instruction`, mode legality, `!is_privileged` — whose flag covers ring-0 *and* IOPL, which
+  is exactly P1.12's rule — and `encoding() in {Legacy, VEX, EVEX}`, which drops XOP/3DNow!/KNC
+  without naming a mnemonic), plus one that makes the set **grow by itself**: a family is claimed
+  when remu64's own CPUID, *executed in the engine*, sets its advertising bit. So AES, SHA,
+  PCLMUL, FMA and F16C are absent today **because their bits are clear**, and P1.8 setting bit 25
+  makes them appear with no edit to the test.
+  Two exceptions, argued in the file: MMX (bit deliberately clear while P1.13 is open) and EVEX
+  (keyed structurally on `encoding()`, not on fourteen `AVX512_*` names that would rot when iced
+  adds a fifteenth — P1.6 made remu64's EVEX answer a *decision*, and a decision must not drift).
+  The guard reason is keyed on the **feature list only**, because `VPCMPEQB` models the mask
+  destination but not a write-mask on it, so one form runs and the other refuses — a bare
+  `RefusedByGuard` marker could not tell them apart.
+  *(Verified all three ways, each reverted: adding a `Pslldq` arm reports `NoArm -> Executes` for
+  both modes; deleting `Psrldq`'s reports the reverse; renaming one word inside a guard reason
+  moves 1,083 lines. Every failure opens with what to do, not with a diff.)*
+  **Totals now recorded:** CODE64 2,064 `Executes` / 859 `NoArm` / 668 `RefusedByGuard` / 63
+  `DecoderRejects`; CODE32 1,943 / 811 / 667 / 15.
+
+- [ ] **M2 Mutation testing as a recurring gate, not a one-off.** Rule 4 has no mechanical
+  enforcement today. A surviving mutant *is* the definition of "a test that cannot fail", and
+  `cargo-mutants` already found 136 of them over the Stage 2 surface - 21% of it breakable
+  without a test noticing. Re-run it over the oracle-gated surface with a **recorded count**, so
+  the number moving is visible. It is too slow for every push (~50 minutes for one file), so it
+  is a periodic step with its scope and its last count written down, not a silent tradition.
+- [ ] **M3 Real-binary coverage as an `xtask` command.** The measurement behind this plan's own
+  numbers lives in a scratchpad and will die with it. As `cargo xtask coverage` - taking a
+  directory of binaries and printing the four-way classification - the 99.81% becomes a figure
+  anyone can re-take next month and see move. Without it, the next person has only this file's
+  assertion that it was ever true.
+
+## Phase 1 - the remaining work, ordered by measurement
+
+- [ ] **P1.7 The singletons - first, not last.** They were bottom of the old list; they are the
+  **broadest** real gaps in shipped x64 code, and each is a handler that already exists in a
+  sibling form.
+  `PSLLDQ` - **13 of 59 binaries, 785 sites** - while `PSRLDQ` dispatches two lines away.
+  `VMOVD`/`VMOVQ` - **9-12 binaries, 1,665 sites** - the scalar-vector boundary.
+  Then `VANDNPS`/`VANDNPD`, the legacy saturating `PADDS*`/`PSUBUS*` family, `PCMPESTRI64`/
+  `PCMPESTRM64`, and `XSAVE`/`XRSTOR`/`XSETBV`.
+- [ ] **P1.8 Crypto - AES-NI, PCLMULQDQ, SHA-NI. In no ordered list before, and 33% of the x64
+  misses.** `bcryptprimitives.dll` is the worst binary in the whole sample - **3.0% of its
+  functions halt** - and it is *entirely* this. CPUID having the bits clear is honest, but honesty
+  does not help a program that calls `BCryptEncrypt`. This host has `vaes` and `sha`, so every one
+  is oracle-gateable.
+- [ ] **P1.9 `ADCX`/`ADOX`** - two instructions, and they unblock the bignum path of every RSA and
+  ECC routine (3 binaries, 2,823 sites).
+- [ ] **P1.10 FMA - and only the ~16 encodings that exist.** The old plan called this "the single
+  largest thing"; measured, it is **2.4% of the gap and fifth by count** - but **top-tier by
+  breadth** (8 binaries including `ucrtbase` and every Rust binary). `VFMADDSUB`/`VFMSUBADD` occur
+  **zero times in 345M instructions**, so implementing all 96 encodings would be work aimed at
+  nothing.
+  **The `mul_add` finding is a trap, not a convenience.** `f64::mul_add` *is* fused here - it
+  matches `_mm_fmadd_sd` bit-for-bit over 2M finite triples - but it is a call into the UCRT that
+  **follows the host's MXCSR**, and remu64's float arithmetic already inherits the host's rounding
+  mode rather than the guest's. So `a.mul_add(b, c)` is correct **only** for round-to-nearest. The
+  other three modes need the exact residual (`e = a.mul_add(b, -p)`, exact *because* it is fused),
+  a two-sum with `c`, and a round under the guest's mode. **Gate all four MXCSR modes from day
+  one** - the naive version passes the default case perfectly, which is precisely P1.4's trap.
+- **P1.11 - merged into M1**, which is the same artefact placed where it belongs: before the
+  content work rather than after it. The design lesson stays here because this is where someone
+  looks for it: "every mnemonic dispatches in all its `Code` forms" **cannot work** - `Pcmpestri`
+  and `Pcmpestri64` are different `iced` mnemonics, as are `Xrstor`/`Xrstor64`, so the rule is
+  blind to exactly the two cases that motivated it. Keying on `Code` is not a refinement of that
+  idea; it is the only version of it that works.
+- [ ] **P1.12 Write down what "complete" means**, so it can be checked rather than felt:
+  > every `Code` in the **claimed set** classifies as `Executes`, `RefusedByGuard(reason)`,
+  > `NoArm` or `DecoderRejects`, matching the checked-in file; and every `Executes` is
+  > oracle-covered or carries a named in-tree exemption.
+
+  Claimed set = legal in 64-bit mode, legal at CPL 3, in an advertised CPUID family or the
+  baseline. **Excludes** ring-0, non-64-bit encodings, XOP/3DNow!/SSE4a, AMX and `UD*` - and counts
+  MMX and unmodelled EVEX as *passing* `RefusedByGuard`, which is what makes "refuse honestly" a
+  finishable answer instead of a permanent TODO.
+- [ ] **P1.13 MMX - decide in writing**, the way Mode16 must be. 6,373 sites in 32-bit media DLLs.
+  It is currently coherent - CPUID clears the bit, 51 of 60 encodings reach an arm and every one
+  refuses the MM operand - so the decision is whether to implement or to document.
+
+**Moved:** P1.3's 33 remaining x87 encodings are **no longer Phase 1**; they belong immediately
+before Phase 3. They appear in **28-38 of 43 `SysWOW64` binaries** (the integer family,
+`FLDENV`/`FNSAVE`/`FRSTOR`, `FBLD`/`FBSTP`), so P1.3's note that "none blocks Stage 6.5" was true
+when written and is false for Phase 3.
+
+**A correction to what this file used to say about the oracle.** "EVEX cannot be assembled by the
+current oracle" is wrong twice over. This host executes AVX-512 - `avx512f/vl/bw/dq`, `vaes` and
+`sha` all measured true - and `code_asm` can build masked EVEX. The real blocker is much narrower:
+the stub transfers XMM/YMM/GPR/EFLAGS/MXCSR but not `k0-k7`; eight `KMOVQ` pairs would make every
+EVEX.128/256 masked case oracle-able with no ZMM state at all.
+**But there is a trap, measured here:** `CodeAssembler` *silently drops the opmask* and emits the
+VEX form by default - `vaddps xmm0.k1(), xmm1, xmm2` assembles to `c5 f0 58 c2`, no mask.
+`set_prefer_vex(false)` produces the genuine `62 f1 74 09 58 c2`. An EVEX roster built without that
+call would be a VEX roster wearing an EVEX name - the same silent-wrong-test shape the Mode32
+decode-back guard exists to catch, and it needs the same guard.
+
+## Phase 2 — PE images (new capability, x64 only, no 32-bit work needed)
+
+`docs/plans/dual-architecture.md` **Stage 5**, six tasks, unchanged: grow the trampoline
+region; PE parsing and section mapping with `object` (verified: one crate, `memchr`, already in
+the lock, MSRV 1.85); base relocations; `PeProcess` as a second `ProcessTrait`; import binding
+to the INT3 trampolines; and the `LoadLibraryExW` oracle.
+
+Deliverable at the end of Phase 2: **`rdex` runs a function out of a 64-bit PE file**, with the
+loader checked against the OS loader.
+
+## Phase 3 — the 32-bit process layer
+
+`docs/plans/dual-architecture.md` **Stage 6**, seven tasks. 6.1 first (architecture becomes a
+fact the crate reads — it has *zero* callers today), then 6.2/6.3 together (nothing runs until
+the address space and the TEB layout are both right), then the ABI.
+
+6.7 is where the i686 fixture lands, and it is what makes the 32-bit ABI claim as strong as the
+64-bit one. **Until it does, the tree must say the 32-bit ABI is hand-verified while the Win64
+ABI is hardware-verified. They are not the same claim.**
+
+## Phase 4 — performance, and the workload that needs it
+
+- [ ] **P4.1 The decode cache** (`docs/ROADMAP.md` 3B). Its gate **must** include a
+  self-modifying-code case: an obfuscator rewrites its own bytecode, so invalidation is what
+  makes that workload correct rather than merely fast. Recorded here so the cache's author
+  inherits the requirement rather than discovering it.
+- [ ] **P4.2 `convert_register` → lookup table**, and the criterion benches that let either
+  change be judged.
+- [ ] **P4.3 Stage 7** (`docs/plans/dual-architecture.md`): the CPUID/RDTSC hooks, the synthetic
+  PEB, the machine-readable state-delta record, and `RemoteMemory` over the existing protocol —
+  which is the bridge to an external analysis tool, pointing the way the tool needs rather than
+  the way it already points.
+
+## Phase 5 — the things that make it a product rather than a program
+
+- [~] **P5.1 CI — decided against, and this is now settled rather than deferred.** The
+  repository is private and stays private; the build is local. That is the user's call and it
+  closes the question rather than parking it.
+  What follows is not "no gate" but "the gate is `cargo xtask gate`, run before every push by
+  the `pre-push` hook". That arrangement is stronger here than most CI would be, and the reason
+  is specific: this host **is** the oracle's reference CPU, so a local run is the real check
+  rather than a proxy for one — and the gate already *refuses to start* on a machine that
+  cannot execute the oracle, which is the failure mode CI would otherwise hide.
+  The obligations that fall out of that, and which replace the CI line item:
+  every clone must run `git config core.hooksPath .githooks` once (it is in README.md, because
+  CLAUDE.md is gitignored here); `--no-verify` stays a deliberate escape hatch and never a
+  habit; and every new oracle gets a strict-mode variable in the gate's test step plus a
+  `preflight` term, so a green run can never mean a skipped oracle.
+  The CI recipe stays at the bottom of `docs/ROADMAP.md` for whoever revisits this.
+- [ ] **P5.2 `#![warn(missing_docs)]` and crate-level `//!` overviews on all four crates.** A
+  library nobody can read the API of is not a library.
+- [ ] **P5.3 `rustfmt.toml` / `clippy.toml`**, once CI enforces them.
+- [ ] **P5.4 The TUI's open items** (`docs/ROADMAP.md` Tier 4): breakpoints, editable state, a
+  memory panel, and the `Duration::ZERO` busy-poll that currently spins a core.
+- [ ] **P5.5 Mode16 — decide in writing.** It has **zero tests**, no segment-base model, and no
+  reachable hardware oracle (measured: no RPL=3 selector on this host names a 16-bit code
+  segment). Either build the segmentation model (3-5 days — it is really "make Mode16 work"), or
+  **document `EngineMode::Mode16` as flat-model-only and stop implying otherwise** (an hour).
+  Recommendation: document. Nothing in the workspace uses it, and a half-supported mode that
+  looks supported is the failure this project keeps removing.
+
+---
+
+## The claim the tree is allowed to make, at each phase
+
+| after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
+| --- | --- | --- | --- | --- | --- | --- |
+| today (P1.1 done) | hardware, float surface complete | hardware | hardware | — | yes | no |
+| Phase 1 | hardware, **complete** | hardware | hardware | — | yes | no |
+| Phase 2 | complete | hardware | hardware | — | yes | **x64, hardware-checked** |
+| Phase 3 | complete | hardware | hardware | **hardware** (6.7) | yes | both widths |
+
+The gate is local and stays local, by decision — see P5.1.

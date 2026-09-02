@@ -1,0 +1,1008 @@
+//! Every CPUID feature bit remu64 advertises must have somewhere to dispatch to.
+//!
+//! The standing rule: do not advertise an instruction-set bit via CPUID until
+//! the instructions it promises are implemented, because detection-based code
+//! believes CPUID and then executes the instruction unconditionally. The
+//! concrete failure this rule exists for: leaf 1 EDX bit 11 (SEP) used to be
+//! set while neither SYSENTER nor SYSEXIT had a dispatch arm, and on 32-bit
+//! Windows SYSENTER *is* the system-call gateway.
+//!
+//! # How "is this mnemonic dispatched?" is decided
+//!
+//! Not by reading a second copy of the list — a copy drifts, and a copy is what
+//! made the old "pruned to what has somewhere to dispatch to" comment false.
+//! Each probe here is a real encoding, assembled with the same crate the engine
+//! decodes with, written into emulator memory and **executed**. `engine.rs`'s
+//! `Mnemonic` match has exactly one fall-through arm, and it produces
+//! `EmulatorError::UnsupportedInstruction` whose payload is the bare
+//! `{mnemonic:?}` — no handler formats that string, so it identifies the
+//! fall-through and nothing else. Any other outcome (Ok, a fault, a bad-operand
+//! error) means dispatch reached a handler, which is the only claim CPUID makes.
+//!
+//! The check runs in both directions:
+//!
+//! * [`advertised_bits_dispatch_what_they_promise`] — the advertised words come
+//!   from *running* CPUID in the engine, so the table is checked against live
+//!   behaviour, not against a copy of the constants. Every set bit must have a
+//!   row (a newly-set bit with no row fails), and every instruction a set row
+//!   promises must dispatch.
+//! * [`deliberately_cleared_bits_stay_cleared_until_their_instructions_land`] —
+//!   the rows for bits that were cleared *because* of this rule assert the
+//!   instructions are still missing. Implementing SYSENTER without setting SEP
+//!   fails this, which is how "turn the bit back on in the same commit" is
+//!   enforced rather than merely requested.
+//!
+//! What this cannot catch: a bit whose promised instruction set is only
+//! *partially* dispatched. SSE, SSE2 and AVX each promise dozens of
+//! instructions and each still has real gaps — PADDSB and the rest of the
+//! saturating family, PSLLDQ, VMOVD/VMOVQ, VPEXTRB/VPINSRB, VPERMILPS,
+//! VTESTPS, VPCMPISTRI and the whole of FMA have no dispatch arm. (SSE3,
+//! SSSE3, SSE4.1, AVX2, BMI1 and BMI2 have none left; the P1.5 probe measured
+//! that.) The probes below are the defining members of each set, not its
+//! closure, and `tests/differential/{packed,avx,x87,main}.rs` carry the
+//! measured gap lists in full. The
+//! examples named here used to be SQRTPS, ADDPD and MOVNTDQA, then
+//! VEXTRACTF128, VPERM2F128, VPMADDWD and the VPMOVSX/VPMOVZX family, and then
+//! VCVTPS2PD, VHADDPS, VMOVMSKPS, VCMPSS, VBLENDPS, VROUNDPS and VPTEST — every
+//! one of which the SSE/SSE2 and AVX waves have since closed. **A list of gaps
+//! goes stale twice over**:
+//! once when the gaps are filled, and once when it is read as the list. The
+//! gaps are found by probing and not by reading this paragraph. Clearing those
+//! bits is not an option — they are the x86-64 baseline — so the gaps are
+//! follow-up work, and the table's job for them is to notice if the *bit* ever
+//! outruns the family entirely. Known single-instruction gaps under a set bit
+//! are noted inline.
+
+use iced_x86::code_asm::*;
+use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+use remu64::{EmulatorError, Engine, EngineMode, Permission, Register, memory::MemoryTrait as _};
+
+/// Which of CPUID's four output registers a bit lives in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Reg {
+    Ebx,
+    Ecx,
+    Edx,
+}
+
+/// Assembles one probe instruction. A plain `fn` pointer rather than a closure
+/// so the table stays a `const`-shaped array of data.
+type Probe = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+
+/// What a set bit promises the emulated program.
+enum Promise {
+    /// Instructions that must dispatch while the bit is set. Not necessarily
+    /// the whole feature — see the module note on partially-covered families.
+    Instructions(&'static [(&'static str, Probe)]),
+    /// The bit promises a processor *capability*, not an opcode: paging, MSRs,
+    /// interrupt routing, thermal management. No user-mode instruction can
+    /// execute it, so the "detection code dies on a missing instruction"
+    /// failure mode does not exist for it. The string says why.
+    Capability(&'static str),
+}
+
+struct Row {
+    leaf: u32,
+    subleaf: u32,
+    reg: Reg,
+    bit: u32,
+    feature: &'static str,
+    promise: Promise,
+}
+
+/// Rows deliberately cleared under this rule: `(leaf, reg, bit)`.
+///
+/// Their probes must keep failing to dispatch. When one starts working, this
+/// test fails and tells you to set the bit and delete the entry — in the same
+/// commit, which is the whole point.
+const DELIBERATELY_CLEARED: &[(u32, Reg, u32)] = &[
+    (0x1, Reg::Edx, 5),  // MSR: RDMSR/WRMSR
+    (0x1, Reg::Edx, 11), // SEP: SYSENTER/SYSEXIT
+    (0x1, Reg::Ecx, 26), // XSAVE: XSAVE/XRSTOR
+    (0x1, Reg::Edx, 23), // MMX
+    (0x7, Reg::Ebx, 0),  // FSGSBASE
+    (0x7, Reg::Ebx, 18), // RDSEED
+    (0x7, Reg::Ebx, 19), // ADX
+];
+
+/// A scratch address held in RAX for every memory-operand probe: mapped,
+/// writable and 64-byte aligned, so FXSAVE/XSAVE's alignment rules are met and
+/// an alignment fault cannot be mistaken for a dispatch failure.
+const SCRATCH: u64 = 0x3000;
+const CODE: u64 = 0x2000;
+
+fn table() -> Vec<Row> {
+    use Promise::{Capability, Instructions};
+
+    // Capability wordings shared by several bits.
+    const PAGING: &str = "paging/TLB capability; no instruction to execute";
+    const PLATFORM: &str = "platform/uarch capability; no instruction to execute";
+    const MSR_ONLY: &str = "reachable only through MSRs, which CPUID.1:EDX.MSR no longer advertises; no instruction to execute";
+
+    vec![
+        // ---------------------------------------------------------------
+        // Leaf 1, EDX
+        // ---------------------------------------------------------------
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 0,
+            feature: "FPU (x87 on chip)",
+            promise: Instructions(&[
+                ("fld1", |a| a.fld1()),
+                ("fabs", |a| a.fabs()),
+                ("fstp st1", |a| a.fstp(st1)),
+            ]),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 1,
+            feature: "VME",
+            promise: Capability(PLATFORM),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 2,
+            feature: "DE (debugging extensions)",
+            promise: Capability(PLATFORM),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 3,
+            feature: "PSE",
+            promise: Capability(PAGING),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 4,
+            feature: "TSC",
+            promise: Instructions(&[("rdtsc", |a| a.rdtsc())]),
+        },
+        // Cleared. RDMSR/WRMSR have no dispatch arm. Privileged, so a user-mode
+        // believer would #GP on real hardware too — the bit is false, which is
+        // reason enough.
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 5,
+            feature: "MSR (RDMSR/WRMSR)",
+            promise: Instructions(&[("rdmsr", |a| a.rdmsr()), ("wrmsr", |a| a.wrmsr())]),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 6,
+            feature: "PAE",
+            promise: Capability(PAGING),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 7,
+            feature: "MCE",
+            promise: Capability(PLATFORM),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 8,
+            feature: "CX8 (CMPXCHG8B)",
+            promise: Instructions(&[("cmpxchg8b [rax]", |a| a.cmpxchg8b(qword_ptr(rax)))]),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 9,
+            feature: "APIC",
+            promise: Capability(PLATFORM),
+        },
+        // Cleared. The confirmed counter-example this test exists for.
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 11,
+            feature: "SEP (SYSENTER/SYSEXIT)",
+            promise: Instructions(&[("sysenter", |a| a.sysenter()), ("sysexit", |a| a.sysexit())]),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 12,
+            feature: "MTRR",
+            promise: Capability(MSR_ONLY),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 13,
+            feature: "PGE",
+            promise: Capability(PAGING),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 14,
+            feature: "MCA",
+            promise: Capability(MSR_ONLY),
+        },
+        // This bit promises two families, not one: CMOVcc, and — because FPU
+        // is also set — the whole of FCMOVcc. The FCMOV half is probed
+        // explicitly, and it is the reason this row is worth more than its
+        // integer half suggests. FCMOVcc had no dispatch arm for a long time
+        // and this test could not see it, because CMOVcc itself dispatches and
+        // the row asked only about CMOVcc: a row that probes the dominant
+        // reading of a bit and stops cannot report the other reading's absence.
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 15,
+            feature: "CMOV (with FPU: FCMOVcc too)",
+            promise: Instructions(&[
+                ("cmove eax, ecx", |a| a.cmove(eax, ecx)),
+                ("cmovb eax, ecx", |a| a.cmovb(eax, ecx)),
+                ("fcmove st(0), st(1)", |a| a.fcmove(st0, st1)),
+                ("fcmovnu st(0), st(1)", |a| a.fcmovnu(st0, st1)),
+            ]),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 16,
+            feature: "PAT",
+            promise: Capability(PAGING),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 17,
+            feature: "PSE-36",
+            promise: Capability(PAGING),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 19,
+            feature: "CLFSH (CLFLUSH)",
+            promise: Instructions(&[("clflush [rax]", |a| a.clflush(byte_ptr(rax)))]),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 21,
+            feature: "DS (debug store)",
+            promise: Capability(MSR_ONLY),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 22,
+            feature: "ACPI (thermal/clock control)",
+            promise: Capability(MSR_ONLY),
+        },
+        // Cleared: no MM registers and no MMX dispatch anywhere.
+        //
+        // The probes have to be MMX-*exclusive* mnemonics. `paddb mm0, mm1`
+        // would look dispatched: `Mnemonic::Paddb` is shared with the SSE2
+        // form, so the arm exists and the handler rejects the operand with
+        // "Unsupported register: MM0" instead of falling through. That is the
+        // methodological edge of this file — it answers "does this mnemonic
+        // have an arm", which is the question CPUID's promise turns on, so a
+        // feature whose mnemonics are shared needs a mnemonic only it uses.
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 23,
+            feature: "MMX",
+            promise: Instructions(&[
+                ("emms", |a| a.emms()),
+                ("pshufw mm0, mm1, 0", |a| a.pshufw(mm0, mm1, 0)),
+                ("movntq [rax], mm0", |a| a.movntq(ptr(rax), mm0)),
+            ]),
+        },
+        // Gap: FXRSTOR64 (the REX.W form) has no dispatch arm, though FXSAVE,
+        // FXSAVE64 and FXRSTOR do. A variant hole, not a feature hole.
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 24,
+            feature: "FXSR (FXSAVE/FXRSTOR)",
+            promise: Instructions(&[
+                ("fxsave [rax]", |a| a.fxsave(ptr(rax))),
+                ("fxrstor [rax]", |a| a.fxrstor(ptr(rax))),
+            ]),
+        },
+        // Partial family — see the module note. Missing: SQRTPS/SQRTSS,
+        // MAXPS/MINPS, ANDNPS, RCPPS, RSQRTPS, MOVMSKPS, MOVNTPS.
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 25,
+            feature: "SSE",
+            promise: Instructions(&[
+                ("movaps xmm0, xmm1", |a| a.movaps(xmm0, xmm1)),
+                ("addps xmm0, xmm1", |a| a.addps(xmm0, xmm1)),
+                ("shufps xmm0, xmm1, 0", |a| a.shufps(xmm0, xmm1, 0)),
+                ("ldmxcsr [rax]", |a| a.ldmxcsr(dword_ptr(rax))),
+            ]),
+        },
+        // Partial family — missing ADDPD/MULPD/SUBPD/DIVPD, SQRTPD,
+        // COMISD/UCOMISD, ANDPD/XORPD, MOVHPD/MOVLPD, CVTPD2DQ.
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 26,
+            feature: "SSE2",
+            promise: Instructions(&[
+                ("movdqa xmm0, xmm1", |a| a.movdqa(xmm0, xmm1)),
+                ("paddb xmm0, xmm1", |a| a.paddb(xmm0, xmm1)),
+                ("pshufd xmm0, xmm1, 0", |a| a.pshufd(xmm0, xmm1, 0)),
+                ("cvtsi2sd xmm0, ecx", |a| a.cvtsi2sd(xmm0, ecx)),
+            ]),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 27,
+            feature: "SS (self snoop)",
+            promise: Capability(PLATFORM),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 28,
+            feature: "HTT (max APIC IDs valid)",
+            promise: Capability(PLATFORM),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 29,
+            feature: "TM (thermal monitor)",
+            promise: Capability(MSR_ONLY),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 31,
+            feature: "PBE (pending break enable)",
+            promise: Capability(PLATFORM),
+        },
+        // ---------------------------------------------------------------
+        // Leaf 1, ECX
+        // ---------------------------------------------------------------
+        // Set by wave 3C.4, and not before: SSE3 was cleared under this rule
+        // while none of its nine instructions had a dispatch arm, and the bit
+        // and the arms moved in the same change. All nine are named here rather
+        // than a representative few, because the family is small enough for the
+        // whole of it to be the promise — and because the two `*DUP` mnemonics
+        // differ by one letter, so a row naming only one of them would let the
+        // other go missing.
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Ecx,
+            bit: 0,
+            feature: "SSE3",
+            promise: Instructions(&[
+                ("haddps xmm0, xmm1", |a| a.haddps(xmm0, xmm1)),
+                ("haddpd xmm0, xmm1", |a| a.haddpd(xmm0, xmm1)),
+                ("hsubps xmm0, xmm1", |a| a.hsubps(xmm0, xmm1)),
+                ("hsubpd xmm0, xmm1", |a| a.hsubpd(xmm0, xmm1)),
+                ("addsubps xmm0, xmm1", |a| a.addsubps(xmm0, xmm1)),
+                ("addsubpd xmm0, xmm1", |a| a.addsubpd(xmm0, xmm1)),
+                ("movddup xmm0, xmm1", |a| a.movddup(xmm0, xmm1)),
+                ("movshdup xmm0, xmm1", |a| a.movshdup(xmm0, xmm1)),
+                ("movsldup xmm0, xmm1", |a| a.movsldup(xmm0, xmm1)),
+                // LDDQU is SSE3's tenth instruction and already dispatched
+                // before this wave; it is named so the row is the family
+                // rather than the part of it that happened to be new.
+                ("lddqu xmm0, [rax]", |a| a.lddqu(xmm0, xmmword_ptr(rax))),
+            ]),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Ecx,
+            bit: 9,
+            feature: "SSSE3",
+            promise: Instructions(&[
+                ("pshufb xmm0, xmm1", |a| a.pshufb(xmm0, xmm1)),
+                ("palignr xmm0, xmm1, 1", |a| a.palignr(xmm0, xmm1, 1)),
+                ("phaddw xmm0, xmm1", |a| a.phaddw(xmm0, xmm1)),
+                ("psignb xmm0, xmm1", |a| a.psignb(xmm0, xmm1)),
+                ("pmaddubsw xmm0, xmm1", |a| a.pmaddubsw(xmm0, xmm1)),
+                ("pabsb xmm0, xmm1", |a| a.pabsb(xmm0, xmm1)),
+                ("pmulhrsw xmm0, xmm1", |a| a.pmulhrsw(xmm0, xmm1)),
+            ]),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Ecx,
+            bit: 13,
+            feature: "CMPXCHG16B",
+            promise: Instructions(&[("cmpxchg16b [rax]", |a| a.cmpxchg16b(xmmword_ptr(rax)))]),
+        },
+        // Partial family — MOVNTDQA has no dispatch arm; everything else in
+        // SSE4.1 does.
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Ecx,
+            bit: 19,
+            feature: "SSE4.1",
+            promise: Instructions(&[
+                ("pmulld xmm0, xmm1", |a| a.pmulld(xmm0, xmm1)),
+                ("ptest xmm0, xmm1", |a| a.ptest(xmm0, xmm1)),
+                ("roundps xmm0, xmm1, 0", |a| a.roundps(xmm0, xmm1, 0)),
+                ("blendps xmm0, xmm1, 0", |a| a.blendps(xmm0, xmm1, 0)),
+                ("pmovsxbw xmm0, xmm1", |a| a.pmovsxbw(xmm0, xmm1)),
+                ("insertps xmm0, xmm1, 0", |a| a.insertps(xmm0, xmm1, 0)),
+                ("phminposuw xmm0, xmm1", |a| a.phminposuw(xmm0, xmm1)),
+                ("mpsadbw xmm0, xmm1, 0", |a| a.mpsadbw(xmm0, xmm1, 0)),
+            ]),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Ecx,
+            bit: 20,
+            feature: "SSE4.2",
+            promise: Instructions(&[
+                ("pcmpistri xmm0, xmm1, 0", |a| a.pcmpistri(xmm0, xmm1, 0)),
+                ("pcmpistrm xmm0, xmm1, 0", |a| a.pcmpistrm(xmm0, xmm1, 0)),
+                ("pcmpestri xmm0, xmm1, 0", |a| a.pcmpestri(xmm0, xmm1, 0)),
+                ("pcmpestrm xmm0, xmm1, 0", |a| a.pcmpestrm(xmm0, xmm1, 0)),
+                ("pcmpgtq xmm0, xmm1", |a| a.pcmpgtq(xmm0, xmm1)),
+                ("crc32 eax, ecx", |a| a.crc32(eax, ecx)),
+            ]),
+        },
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Ecx,
+            bit: 23,
+            feature: "POPCNT",
+            promise: Instructions(&[("popcnt eax, ecx", |a| a.popcnt(eax, ecx))]),
+        },
+        // Cleared. XSAVE/XRSTOR have no dispatch arm (only XGETBV, XSAVEC64 and
+        // XRSTOR64 do), and leaf 0x0D — how software sizes the save area —
+        // answers zeros, so a believer would XSAVE into a 0-byte buffer.
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Ecx,
+            bit: 26,
+            feature: "XSAVE",
+            promise: Instructions(&[
+                ("xsave [rax]", |a| a.xsave(ptr(rax))),
+                ("xrstor [rax]", |a| a.xrstor(ptr(rax))),
+            ]),
+        },
+        // OSXSAVE's user-mode promise is XGETBV. XSETBV is CPL0-only and
+        // cannot appear in a user-mode trace, which is why it is not probed.
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Ecx,
+            bit: 27,
+            feature: "OSXSAVE (XGETBV)",
+            promise: Instructions(&[("xgetbv", |a| a.xgetbv())]),
+        },
+        // Partial family — missing VEXTRACTF128, VPERM2F128, the VEX scalar
+        // forms (VADDSD/VADDSS/VMOVSS/VMOVSD), VROUND*, VBLEND*, VCVT*.
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Ecx,
+            bit: 28,
+            feature: "AVX",
+            promise: Instructions(&[
+                ("vaddps ymm0, ymm1, ymm2", |a| a.vaddps(ymm0, ymm1, ymm2)),
+                ("vmovaps ymm0, ymm1", |a| a.vmovaps(ymm0, ymm1)),
+                ("vxorps ymm0, ymm1, ymm2", |a| a.vxorps(ymm0, ymm1, ymm2)),
+                ("vcmpps ymm0, ymm1, ymm2, 0", |a| {
+                    a.vcmpps(ymm0, ymm1, ymm2, 0)
+                }),
+                ("vinsertf128 ymm0, ymm1, xmm2, 0", |a| {
+                    a.vinsertf128(ymm0, ymm1, xmm2, 0)
+                }),
+                ("vzeroupper", |a| a.vzeroupper()),
+            ]),
+        },
+        // ---------------------------------------------------------------
+        // Leaf 7 subleaf 0, EBX
+        // ---------------------------------------------------------------
+        // Cleared: RDFSBASE/WRFSBASE/RDGSBASE/WRGSBASE have no dispatch arm.
+        Row {
+            leaf: 7,
+            subleaf: 0,
+            reg: Reg::Ebx,
+            bit: 0,
+            feature: "FSGSBASE",
+            promise: Instructions(&[("rdfsbase eax", |a| a.rdfsbase(eax))]),
+        },
+        Row {
+            leaf: 7,
+            subleaf: 0,
+            reg: Reg::Ebx,
+            bit: 1,
+            feature: "IA32_TSC_ADJUST MSR",
+            promise: Capability(MSR_ONLY),
+        },
+        Row {
+            leaf: 7,
+            subleaf: 0,
+            reg: Reg::Ebx,
+            bit: 3,
+            feature: "BMI1",
+            promise: Instructions(&[
+                ("andn eax, ecx, edx", |a| a.andn(eax, ecx, edx)),
+                ("bextr eax, ecx, edx", |a| a.bextr(eax, ecx, edx)),
+                ("blsi eax, ecx", |a| a.blsi(eax, ecx)),
+                ("blsmsk eax, ecx", |a| a.blsmsk(eax, ecx)),
+                ("blsr eax, ecx", |a| a.blsr(eax, ecx)),
+                ("tzcnt eax, ecx", |a| a.tzcnt(eax, ecx)),
+            ]),
+        },
+        // Partial family — missing the VEX.256 forms of PMOVSX/PMOVZX, PHADD,
+        // PMADDWD/VPMADDUBSW and MPSADBW.
+        Row {
+            leaf: 7,
+            subleaf: 0,
+            reg: Reg::Ebx,
+            bit: 5,
+            feature: "AVX2",
+            promise: Instructions(&[
+                ("vpaddb ymm0, ymm1, ymm2", |a| a.vpaddb(ymm0, ymm1, ymm2)),
+                ("vpermd ymm0, ymm1, ymm2", |a| a.vpermd(ymm0, ymm1, ymm2)),
+                ("vpbroadcastb ymm0, xmm1", |a| a.vpbroadcastb(ymm0, xmm1)),
+                ("vpsllvd ymm0, ymm1, ymm2", |a| a.vpsllvd(ymm0, ymm1, ymm2)),
+                ("vperm2i128 ymm0, ymm1, ymm2, 0", |a| {
+                    a.vperm2i128(ymm0, ymm1, ymm2, 0)
+                }),
+                ("vextracti128 xmm0, ymm1, 0", |a| {
+                    a.vextracti128(xmm0, ymm1, 0)
+                }),
+                ("vpblendd ymm0, ymm1, ymm2, 0", |a| {
+                    a.vpblendd(ymm0, ymm1, ymm2, 0)
+                }),
+            ]),
+        },
+        Row {
+            leaf: 7,
+            subleaf: 0,
+            reg: Reg::Ebx,
+            bit: 7,
+            feature: "SMEP",
+            promise: Capability(PAGING),
+        },
+        Row {
+            leaf: 7,
+            subleaf: 0,
+            reg: Reg::Ebx,
+            bit: 8,
+            feature: "BMI2",
+            promise: Instructions(&[
+                ("bzhi eax, ecx, edx", |a| a.bzhi(eax, ecx, edx)),
+                ("mulx eax, ecx, edx", |a| a.mulx(eax, ecx, edx)),
+                ("pdep eax, ecx, edx", |a| a.pdep(eax, ecx, edx)),
+                ("pext eax, ecx, edx", |a| a.pext(eax, ecx, edx)),
+                ("rorx eax, ecx, 1", |a| a.rorx(eax, ecx, 1)),
+                ("sarx eax, ecx, edx", |a| a.sarx(eax, ecx, edx)),
+                ("shlx eax, ecx, edx", |a| a.shlx(eax, ecx, edx)),
+                ("shrx eax, ecx, edx", |a| a.shrx(eax, ecx, edx)),
+            ]),
+        },
+        // ERMS is a performance promise about instructions that must already
+        // exist; it is listed as an instruction row because those must dispatch.
+        Row {
+            leaf: 7,
+            subleaf: 0,
+            reg: Reg::Ebx,
+            bit: 9,
+            feature: "ERMS (fast REP MOVSB/STOSB)",
+            promise: Instructions(&[("movsb", |a| a.movsb()), ("stosb", |a| a.stosb())]),
+        },
+        Row {
+            leaf: 7,
+            subleaf: 0,
+            reg: Reg::Ebx,
+            bit: 13,
+            feature: "deprecates FPU CS/DS",
+            promise: Capability("a statement about what FNSTENV stores, not an opcode"),
+        },
+        // Cleared: RDSEED has no dispatch arm.
+        Row {
+            leaf: 7,
+            subleaf: 0,
+            reg: Reg::Ebx,
+            bit: 18,
+            feature: "RDSEED",
+            promise: Instructions(&[("rdseed eax", |a| a.rdseed(eax))]),
+        },
+        // Cleared: ADCX/ADOX have no dispatch arm.
+        Row {
+            leaf: 7,
+            subleaf: 0,
+            reg: Reg::Ebx,
+            bit: 19,
+            feature: "ADX (ADCX/ADOX)",
+            promise: Instructions(&[
+                ("adcx eax, ecx", |a| a.adcx(eax, ecx)),
+                ("adox eax, ecx", |a| a.adox(eax, ecx)),
+            ]),
+        },
+        Row {
+            leaf: 7,
+            subleaf: 0,
+            reg: Reg::Ebx,
+            bit: 20,
+            feature: "SMAP",
+            promise: Capability(PAGING),
+        },
+        Row {
+            leaf: 7,
+            subleaf: 0,
+            reg: Reg::Ebx,
+            bit: 23,
+            feature: "CLFLUSHOPT",
+            promise: Instructions(&[("clflushopt [rax]", |a| a.clflushopt(byte_ptr(rax)))]),
+        },
+        Row {
+            leaf: 7,
+            subleaf: 0,
+            reg: Reg::Ebx,
+            bit: 25,
+            feature: "Intel Processor Trace",
+            promise: Capability(MSR_ONLY),
+        },
+        // ---------------------------------------------------------------
+        // Leaf 0x80000001, ECX
+        // ---------------------------------------------------------------
+        Row {
+            leaf: 0x8000_0001,
+            subleaf: 0,
+            reg: Reg::Ecx,
+            bit: 0,
+            feature: "LAHF/SAHF in 64-bit mode",
+            promise: Instructions(&[("lahf", |a| a.lahf()), ("sahf", |a| a.sahf())]),
+        },
+        Row {
+            leaf: 0x8000_0001,
+            subleaf: 0,
+            reg: Reg::Ecx,
+            bit: 5,
+            feature: "LZCNT / ABM",
+            promise: Instructions(&[
+                ("lzcnt eax, ecx", |a| a.lzcnt(eax, ecx)),
+                ("popcnt eax, ecx", |a| a.popcnt(eax, ecx)),
+            ]),
+        },
+        // The two vendors read this bit differently — Intel as PREFETCHW
+        // alone, AMD as 3DNowPrefetch, meaning PREFETCH *and* PREFETCHW — and
+        // this engine's vendor string is neither, so both readings are probed
+        // and both are backed. See `execute_prefetch` for why the ambiguity is
+        // resolved towards dispatching.
+        Row {
+            leaf: 0x8000_0001,
+            subleaf: 0,
+            reg: Reg::Ecx,
+            bit: 8,
+            feature: "PREFETCHW (AMD: PREFETCH too)",
+            promise: Instructions(&[
+                ("prefetchw [rax]", |a| a.prefetchw(byte_ptr(rax))),
+                ("prefetch [rax]", |a| a.prefetch(byte_ptr(rax))),
+            ]),
+        },
+        // ---------------------------------------------------------------
+        // Leaf 0x80000001, EDX
+        // ---------------------------------------------------------------
+        // SYSRET is CPL0-only and cannot appear in a user-mode trace, so only
+        // the user-mode half is probed.
+        Row {
+            leaf: 0x8000_0001,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 11,
+            feature: "SYSCALL/SYSRET",
+            promise: Instructions(&[("syscall", |a| a.syscall())]),
+        },
+        Row {
+            leaf: 0x8000_0001,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 20,
+            feature: "XD/NX bit",
+            promise: Capability(PAGING),
+        },
+        Row {
+            leaf: 0x8000_0001,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 26,
+            feature: "1-GByte pages",
+            promise: Capability(PAGING),
+        },
+        Row {
+            leaf: 0x8000_0001,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 27,
+            feature: "RDTSCP",
+            promise: Instructions(&[("rdtscp", |a| a.rdtscp())]),
+        },
+        Row {
+            leaf: 0x8000_0001,
+            subleaf: 0,
+            reg: Reg::Edx,
+            bit: 29,
+            feature: "Long Mode (Intel 64)",
+            promise: Capability("an operating-mode capability; the engine is in 64-bit mode"),
+        },
+    ]
+}
+
+/// Run CPUID in the engine and return `(eax, ebx, ecx, edx)` — the live
+/// advertised words, not a copy of the constants in `system.rs`.
+fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
+    let mut engine = Engine::new(EngineMode::Mode64);
+    engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    engine.memory.write(CODE, &[0x0F, 0xA2]).unwrap(); // cpuid
+    engine.reg_write(Register::RAX, leaf as u64);
+    engine.reg_write(Register::RCX, subleaf as u64);
+    engine.emu_start(CODE, 0, 0, 1).unwrap();
+    (
+        engine.reg_read(Register::RAX) as u32,
+        engine.reg_read(Register::RBX) as u32,
+        engine.reg_read(Register::RCX) as u32,
+        engine.reg_read(Register::RDX) as u32,
+    )
+}
+
+fn word(leaf: u32, subleaf: u32, reg: Reg) -> u32 {
+    let (_, b, c, d) = cpuid(leaf, subleaf);
+    match reg {
+        Reg::Ebx => b,
+        Reg::Ecx => c,
+        Reg::Edx => d,
+    }
+}
+
+fn assemble(probe: Probe, label: &str) -> Vec<u8> {
+    let mut a = CodeAssembler::new(64).unwrap();
+    probe(&mut a).unwrap_or_else(|e| panic!("probe `{label}` failed to assemble: {e}"));
+    a.assemble(CODE)
+        .unwrap_or_else(|e| panic!("probe `{label}` failed to encode: {e}"))
+}
+
+/// Decode the probe's bytes back with the same decoder the engine uses, so a
+/// mistyped encoding is caught here rather than silently probing the wrong
+/// instruction.
+fn decode(bytes: &[u8], label: &str) -> Mnemonic {
+    let mut decoder = Decoder::with_ip(64, bytes, CODE, DecoderOptions::NONE);
+    let inst = decoder.decode();
+    assert_ne!(
+        inst.mnemonic(),
+        Mnemonic::INVALID,
+        "probe `{label}` does not decode as a valid 64-bit instruction"
+    );
+    assert_eq!(
+        inst.len(),
+        bytes.len(),
+        "probe `{label}` assembled to more than one instruction"
+    );
+    inst.mnemonic()
+}
+
+/// Does `engine.rs`'s `Mnemonic` match have an arm for this instruction?
+///
+/// The one fall-through arm formats the bare `{mnemonic:?}` and no handler
+/// formats that exact string, so an `UnsupportedInstruction` carrying exactly
+/// the mnemonic's debug name means the match fell through and nothing else.
+/// Every other outcome — success, a memory fault, a bad-operand error — means
+/// a handler ran, which is all CPUID claims.
+fn dispatches(probe: Probe, label: &str) -> bool {
+    let bytes = assemble(probe, label);
+    let mnemonic = decode(&bytes, label);
+
+    let mut engine = Engine::new(EngineMode::Mode64);
+    engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    engine.memory.map(SCRATCH, 0x1000, Permission::ALL).unwrap();
+    engine.memory.write(CODE, &bytes).unwrap();
+    // Every memory-operand probe addresses [rax]; keep it mapped and aligned so
+    // an alignment or page fault can never be read as a dispatch failure.
+    engine.reg_write(Register::RAX, SCRATCH);
+    engine.reg_write(Register::RSP, SCRATCH + 0x800);
+
+    match engine.emu_start(CODE, 0, 0, 1) {
+        Err(EmulatorError::UnsupportedInstruction(what)) => what != format!("{mnemonic:?}"),
+        _ => true,
+    }
+}
+
+/// The forward direction: nothing is advertised that has nowhere to dispatch to.
+///
+/// Fails on: setting a feature bit whose instructions have no dispatch arm, and
+/// on setting *any* new bit without classifying it in the table above.
+#[test]
+fn advertised_bits_dispatch_what_they_promise() {
+    let rows = table();
+    let mut classified = 0usize;
+    let mut summary = Vec::new();
+
+    for row in &rows {
+        if word(row.leaf, row.subleaf, row.reg) & (1u32 << row.bit) == 0 {
+            continue;
+        }
+        classified += 1;
+        match &row.promise {
+            Promise::Capability(why) => summary.push(format!(
+                "leaf {:#x} {:?} bit {} {} — capability: {why}",
+                row.leaf, row.reg, row.bit, row.feature
+            )),
+            Promise::Instructions(probes) => {
+                summary.push(format!(
+                    "leaf {:#x} {:?} bit {} {} — {} instruction probe(s)",
+                    row.leaf,
+                    row.reg,
+                    row.bit,
+                    row.feature,
+                    probes.len()
+                ));
+                for (label, probe) in *probes {
+                    assert!(
+                        dispatches(*probe, label),
+                        "CPUID leaf {:#x} {:?} bit {} advertises {} but `{label}` has no \
+                         dispatch arm in engine.rs. Either implement it or clear the bit — \
+                         detection-based code believes CPUID.",
+                        row.leaf,
+                        row.reg,
+                        row.bit,
+                        row.feature
+                    );
+                }
+            }
+        }
+    }
+
+    // The other half: every set bit must be accounted for. Without this, adding
+    // a bit and no row would pass silently.
+    let mut unclassified = Vec::new();
+    let mut set_bits = 0usize;
+    // Only the words that are feature *bitmaps*. Leaf 1's EBX is brand index /
+    // CLFLUSH line size / topology — bit-scanning it would be nonsense; it is
+    // pinned separately by `leaf1_ebx_is_topology_not_features`.
+    let words: &[(u32, u32, &[Reg])] = &[
+        (1, 0, &[Reg::Ecx, Reg::Edx]),
+        (7, 0, &[Reg::Ebx, Reg::Ecx, Reg::Edx]),
+        (0x8000_0001, 0, &[Reg::Ecx, Reg::Edx]),
+    ];
+    for (leaf, subleaf, regs) in words.iter().copied() {
+        for reg in regs.iter().copied() {
+            let w = word(leaf, subleaf, reg);
+            for bit in 0..32u32 {
+                if w & (1 << bit) == 0 {
+                    continue;
+                }
+                set_bits += 1;
+                if !rows
+                    .iter()
+                    .any(|r| r.leaf == leaf && r.subleaf == subleaf && r.reg == reg && r.bit == bit)
+                {
+                    unclassified.push(format!("leaf {leaf:#x} {reg:?} bit {bit}"));
+                }
+            }
+        }
+    }
+    assert!(
+        unclassified.is_empty(),
+        "CPUID advertises bits with no row in this test's table: {}.\nAdd a row naming the \
+         feature, the instructions it promises, and whether they dispatch.\nClassified so \
+         far:\n  {}",
+        unclassified.join(", "),
+        summary.join("\n  ")
+    );
+    assert_eq!(
+        classified, set_bits,
+        "every advertised bit must be classified exactly once"
+    );
+}
+
+/// Leaf 1 EBX carries no feature bits, only brand index / CLFLUSH line size /
+/// max logical IDs / initial APIC ID. Pinned so a future edit that starts
+/// treating it as a feature word has to notice this test.
+#[test]
+fn leaf1_ebx_is_topology_not_features() {
+    let (_, leaf1_ebx, _, _) = cpuid(1, 0);
+    assert_eq!(
+        leaf1_ebx, 0x0004_0800,
+        "leaf 1 EBX is brand/CLFLUSH-size/APIC topology, not feature flags; \
+         if this changed, check nothing feature-shaped moved into it"
+    );
+}
+
+/// The reverse direction, and the reason this file is worth more than a
+/// re-assertion of today's constants: the bits cleared *because* the rule bit
+/// must stay cleared only as long as the reason holds.
+///
+/// Fails on: implementing SYSENTER (or RDMSR, or XSAVE, ...) and leaving the
+/// CPUID bit off. The failure message is the instruction to turn it back on,
+/// which is how "in the same commit" gets enforced.
+#[test]
+fn deliberately_cleared_bits_stay_cleared_until_their_instructions_land() {
+    for row in &table() {
+        if !DELIBERATELY_CLEARED
+            .iter()
+            .any(|(leaf, reg, bit)| *leaf == row.leaf && *reg == row.reg && *bit == row.bit)
+        {
+            continue;
+        }
+
+        assert_eq!(
+            word(row.leaf, row.subleaf, row.reg) & (1u32 << row.bit),
+            0,
+            "leaf {:#x} {:?} bit {} ({}) is listed as deliberately cleared but CPUID sets it",
+            row.leaf,
+            row.reg,
+            row.bit,
+            row.feature
+        );
+
+        let Promise::Instructions(probes) = &row.promise else {
+            panic!(
+                "a deliberately cleared bit must name the instructions that keep it cleared: {}",
+                row.feature
+            );
+        };
+
+        let landed: Vec<&str> = probes
+            .iter()
+            .filter(|(label, probe)| dispatches(*probe, label))
+            .map(|(label, _)| *label)
+            .collect();
+        assert!(
+            landed.is_empty(),
+            "leaf {:#x} {:?} bit {} ({}) is cleared because its instructions had no dispatch \
+             arm, but {:?} now dispatch(es). Set the bit in system.rs and drop this row from \
+             DELIBERATELY_CLEARED — in the same commit, so CPUID never lags the engine.",
+            row.leaf,
+            row.reg,
+            row.bit,
+            row.feature,
+            landed
+        );
+    }
+}

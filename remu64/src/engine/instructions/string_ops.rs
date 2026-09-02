@@ -11,16 +11,40 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///
     /// Derived from the operand kinds iced assigns so an explicit address-size
     /// prefix beats the CPU mode's default; the mode is only the fallback.
+    ///
+    /// The `MemorySeg*` forms of the *destination* pointer are here for
+    /// `MASKMOVDQU`, which is not a string instruction but names DI/EDI/RDI the
+    /// same implicit way and has to answer the same question about how wide the
+    /// register is. See [`implicit_di_pointer`](Self::implicit_di_pointer).
     fn string_addr_width(&self, inst: &Instruction) -> usize {
         for i in 0..inst.op_count() {
             match inst.op_kind(i) {
-                OpKind::MemorySegSI | OpKind::MemoryESDI => return 2,
-                OpKind::MemorySegESI | OpKind::MemoryESEDI => return 4,
-                OpKind::MemorySegRSI | OpKind::MemoryESRDI => return 8,
+                OpKind::MemorySegSI | OpKind::MemoryESDI | OpKind::MemorySegDI => return 2,
+                OpKind::MemorySegESI | OpKind::MemoryESEDI | OpKind::MemorySegEDI => return 4,
+                OpKind::MemorySegRSI | OpKind::MemoryESRDI | OpKind::MemorySegRDI => return 8,
                 _ => {}
             }
         }
         self.engine.stack_width()
+    }
+
+    /// The linear address an instruction with an implicit `DS:(E)DI`
+    /// destination writes to — `MASKMOVDQU`'s, and nothing else's today.
+    ///
+    /// It lives beside the string helpers because it is the same question they
+    /// answer: DI, EDI or RDI depending on the address size the encoding
+    /// selects, masked to that width so the pointer wraps in-mode rather than
+    /// borrowing bits from a register half the mode does not have. The one
+    /// thing added on top is the segment base, because unlike the `ES:(E)DI`
+    /// string destination this one names DS and can be overridden — and in
+    /// 64-bit mode an FS or GS override is the only way a segment base is ever
+    /// nonzero.
+    pub(crate) fn implicit_di_pointer(&mut self, inst: &Instruction) -> Result<u64> {
+        let mut addr = self.string_ptr(inst, Register::RDI);
+        if inst.has_segment_prefix() {
+            addr = addr.wrapping_add(self.get_segment_base(inst.segment_prefix())?);
+        }
+        Ok(addr)
     }
 
     /// Repeat counter (CX/ECX/RCX) for this instruction's address size.

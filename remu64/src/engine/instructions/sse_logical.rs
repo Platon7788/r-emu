@@ -20,106 +20,87 @@ fn qword_lane_mask_128(k: u64, lane_offset: u32) -> u128 {
 }
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
+    /// The whole of the legacy SSE bitwise family: `op` applied to all 128 bits
+    /// of `DEST` and `SRC`, the result written back to `DEST`.
+    ///
+    /// There is nothing floating-point about these instructions except the
+    /// registers they live in — no lanes, no rounding, no NaN rule, and so no
+    /// difference at all between the `ps` and `pd` mnemonics beyond the
+    /// float-domain tag real hardware uses to avoid a forwarding penalty, which
+    /// remu64 does not model. That is why eight instructions share one function
+    /// instead of eight copies of the same twenty lines; `what` is only there so
+    /// a rejected operand names the mnemonic the program actually contained.
+    ///
+    /// A non-XMM register operand is rejected by the `try_*` accessors, which is
+    /// where that check belongs: the register comes from decoded input, so it
+    /// has to produce an error and never a panic.
+    fn sse_bitwise(
+        &mut self,
+        inst: &Instruction,
+        what: &str,
+        op: impl Fn(u128, u128) -> u128,
+    ) -> Result<()> {
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = self.sse_source_128(inst, what)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        self.engine
+            .cpu
+            .try_write_xmm_legacy(dst_reg, op(dst_value, src_value))
+    }
+
     pub(crate) fn execute_xorps(&mut self, inst: &Instruction) -> Result<()> {
         // XORPS: Bitwise XOR of Packed Single-Precision Floating-Point Values
-        // Performs bitwise XOR between two 128-bit XMM registers
+        self.sse_bitwise(inst, "XORPS", |dst, src| dst ^ src)
+    }
 
-        match (inst.op_kind(0), inst.op_kind(1)) {
-            (OpKind::Register, OpKind::Register) => {
-                let dst_reg = self.convert_register(inst.op_register(0))?;
-                let src_reg = self.convert_register(inst.op_register(1))?;
-
-                // Check if both operands are XMM registers
-                if !dst_reg.is_xmm() || !src_reg.is_xmm() {
-                    return Err(EmulatorError::UnsupportedInstruction(
-                        "XORPS requires XMM registers".to_string(),
-                    ));
-                }
-
-                let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-                let src_value = self.engine.cpu.try_read_xmm(src_reg)?;
-
-                // Perform bitwise XOR
-                let result = dst_value ^ src_value;
-
-                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-                Ok(())
-            }
-            (OpKind::Register, OpKind::Memory) => {
-                let dst_reg = self.convert_register(inst.op_register(0))?;
-
-                if !dst_reg.is_xmm() {
-                    return Err(EmulatorError::UnsupportedInstruction(
-                        "XORPS requires XMM register as destination".to_string(),
-                    ));
-                }
-
-                let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-                let addr = self.calculate_memory_address(inst, 1)?;
-                let src_value = self.read_memory_128(addr)?;
-
-                // Perform bitwise XOR
-                let result = dst_value ^ src_value;
-
-                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-                Ok(())
-            }
-            _ => Err(EmulatorError::UnsupportedInstruction(format!(
-                "Unsupported XORPS operand types: {:?}, {:?}",
-                inst.op_kind(0),
-                inst.op_kind(1)
-            ))),
-        }
+    pub(crate) fn execute_xorpd(&mut self, inst: &Instruction) -> Result<()> {
+        // XORPD: Bitwise XOR of Packed Double-Precision Floating-Point Values
+        self.sse_bitwise(inst, "XORPD", |dst, src| dst ^ src)
     }
 
     pub(crate) fn execute_andps(&mut self, inst: &Instruction) -> Result<()> {
-        // ANDPS: Bitwise AND Packed Single-Precision Floating-Point Values
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src_value = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.try_read_xmm(src_reg)?
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                self.read_memory_128(addr)?
-            }
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(
-                    "Invalid ANDPS source".to_string(),
-                ));
-            }
-        };
+        // ANDPS: Bitwise AND of Packed Single-Precision Floating-Point Values
+        self.sse_bitwise(inst, "ANDPS", |dst, src| dst & src)
+    }
 
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let result = dst_value & src_value;
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+    pub(crate) fn execute_andpd(&mut self, inst: &Instruction) -> Result<()> {
+        // ANDPD: Bitwise AND of Packed Double-Precision Floating-Point Values
+        self.sse_bitwise(inst, "ANDPD", |dst, src| dst & src)
+    }
+
+    /// `ANDNPS xmm1, xmm2/m128` — **`(NOT DEST) AND SRC`**, in that order.
+    ///
+    /// The SDM's pseudocode is `DEST[127:0] := (NOT(DEST[127:0])) AND
+    /// SRC[127:0]`: it is the *destination* that is inverted, not the source.
+    /// Written the other way round the instruction still computes something
+    /// entirely plausible — an AND of two masks — and still passes any
+    /// hand-written test whose author made the same mistake, which is exactly
+    /// why this pair is gated against the hardware rather than against a table
+    /// of expectations produced by the same reading.
+    ///
+    /// The asymmetry is what the instruction is *for*: `andnps` is how a
+    /// compiler clears the bits a mask selects, so an implementation with the
+    /// operands the wrong way round keeps precisely the bits it was asked to
+    /// drop.
+    pub(crate) fn execute_andnps(&mut self, inst: &Instruction) -> Result<()> {
+        self.sse_bitwise(inst, "ANDNPS", |dst, src| !dst & src)
+    }
+
+    /// `ANDNPD xmm1, xmm2/m128` — the same operation over the same 128 bits; see
+    /// [`execute_andnps`](Self::execute_andnps) for the operand order, which is
+    /// the one thing about this family worth stating twice.
+    pub(crate) fn execute_andnpd(&mut self, inst: &Instruction) -> Result<()> {
+        self.sse_bitwise(inst, "ANDNPD", |dst, src| !dst & src)
     }
 
     pub(crate) fn execute_orps(&mut self, inst: &Instruction) -> Result<()> {
-        // ORPS: Bitwise OR Packed Single-Precision Floating-Point Values
-        let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src_value = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.try_read_xmm(src_reg)?
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                self.read_memory_128(addr)?
-            }
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(
-                    "Invalid ORPS source".to_string(),
-                ));
-            }
-        };
+        // ORPS: Bitwise OR of Packed Single-Precision Floating-Point Values
+        self.sse_bitwise(inst, "ORPS", |dst, src| dst | src)
+    }
 
-        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let result = dst_value | src_value;
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+    pub(crate) fn execute_orpd(&mut self, inst: &Instruction) -> Result<()> {
+        // ORPD: Bitwise OR of Packed Double-Precision Floating-Point Values
+        self.sse_bitwise(inst, "ORPD", |dst, src| dst | src)
     }
 
     pub(crate) fn execute_vandps(&mut self, inst: &Instruction) -> Result<()> {

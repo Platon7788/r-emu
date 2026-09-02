@@ -58,7 +58,9 @@ limitation is noted).
 - `[x]` **0.7 Document timeout wall-clock nondeterminism** on `emu_start`; steer
   reproducible runs to the instruction-`count` limit.
   *(gate: doc-only; `cargo doc` clean.)*
-- `[~]` **0.8 CI — deferred by choice.** Development is local-first on a Windows
+- `[~]` **0.8 CI — decided against (2026-09-02), not merely deferred.** The repository stays
+  private and the build stays local; `cargo xtask gate` behind the `pre-push` hook is the gate.
+  Original reasoning, still the argument for it: Development is local-first on a Windows
   x86-64 + AVX machine, and the GitHub repo is private without Actions billing, so the
   gates run **locally** rather than in CI (the host here is itself the oracle's reference
   CPU, so local runs are the real gate, not a proxy). Re-enable later by making the repo
@@ -242,7 +244,9 @@ holes in the Win64 ABI oracle's coverage — the oracle checks what `setup_fastc
 and these are things it cannot express at all, so no test can be added without an API change
 first. The review ranked them as the likely next bugs.
 
-- `[ ]` **Hidden-pointer struct returns are not modelled.** Win64 returns anything wider than
+- `[x]` **Hidden-pointer struct returns — closed in Stage 3A** (`ReturnKind`, and
+  `execute_function_with_return`/`read_return_struct`). The description below is kept as the
+  statement of what was wrong, because it is the clearest one written. Win64 returns anything wider than
   8 bytes (and anything not 1/2/4/8 bytes) through a caller-allocated buffer whose address is a
   *hidden first argument* in RCX, shifting every declared argument one position right and
   returning that same pointer in RAX. `setup_fastcall` receives a flat value list with no
@@ -250,7 +254,8 @@ first. The review ranked them as the likely next bugs.
   today places every argument one register early and leaves the callee writing its result
   through whatever happened to be in RCX. For a crate whose worked example calls Unreal
   functions returning `FString`/`FVector`, this is not hypothetical.
-- `[ ]` **`f32` cannot be passed.** `ArgumentType::Float(f64)` is the only float carrier, and a
+- `[x]` **`f32` — closed in Stage 3A** (`ArgumentType::Float32`). Kept below for the same
+  reason. `ArgumentType::Float(f64)` is the only float carrier, and a
   callee declaring `float` reads the *low 32 bits* of its XMM register. Passing
   `Float(x as f64)` therefore delivers the low half of a double's bit pattern — garbage, not
   `x`. There is no correct way to call a function taking a `float` today; it needs its own
@@ -372,6 +377,149 @@ rather than rushed. They are small, and they are in the code the decode cache wi
   fixture wearing a sample's name — it would prove what the four tests already prove, while
   implying it had reproduced someone else's exercise. Anyone wanting a runnable fixture has the
   supported path: the minidump builder in `rdex/tests/minidump_context_test.rs`.
+
+### 3C — The SSE/SSE2 holes, measured (2026-09-02) — **the production blocker**
+
+**This is the most consequential thing found since Stage 2 closed, and it contradicts a claim
+this file makes.** Stage 1 records SSE4.1 and SSE4.2 as *complete* and CPUID advertises SSE and
+SSE2. A systematic probe — 86 instructions assembled, executed in the engine, and checked for
+`UnsupportedInstruction` — found **69 of them missing**. Not inferred from a grep: each was run.
+
+The pattern is that packed-**double** forms and a large slice of packed-single were never
+written while their `ps` siblings were. `addps` and `xorps` dispatch; `addpd` and `xorpd` do
+not. These are not exotic instructions. Any double-precision arithmetic uses
+`ADDPD`/`MULPD`/`SUBPD`/`DIVPD`; every comparison of doubles uses `COMISD`/`UCOMISD`; every
+clamp uses `MAXPD`/`MINSD`; `MOVMSKPS` appears in essentially every vectorised loop; and
+`MOVHLPS`/`MOVLPS` are how compilers spill and reload halves of a vector. A dumped function
+doing floating-point work hits one within a few hundred instructions — so this lands directly
+on Stage 2's "can run real code" claim, and on the VM-handler workload in
+`docs/plans/dual-architecture.md` Stage 7, where obfuscators hide behind SSE.
+
+The CPUID honesty test does not catch this and says so in its own module doc: it asks whether a
+family's *defining* members dispatch, not whether the family is closed. Both are needed.
+
+Waves, each gated by the differential oracle — which is what makes "implemented" mean something
+here — and each re-probed afterwards so the count is measured, not asserted:
+
+- `[x]` **3C.1 arithmetic — done. 0 of 20 still missing** (re-probed by execution). `ADDPD`
+  `SUBPD` `MULPD` `DIVPD` `SQRTPD` `SQRTSD` `SQRTPS` `SQRTSS` `MAXPD` `MINPD` `MAXSD` `MINSD`
+  `MAXPS` `MINPS` `MAXSS` `MINSS` `RCPPS` `RCPSS` `RSQRTPS` `RSQRTSS`.
+  MIN/MAX are `if src1 > src2 { src1 } else { src2 }` and nothing more: IEEE `>` is false on a
+  NaN and false for `±0` in either order, so the SDM's "the second source operand is returned"
+  falls out of writing the comparison instead of calling `f64::max`, which gets **both** wrong.
+  The eight pre-existing `VMAXPS`/`VMINPD`-family sites were routed through the same helper —
+  they were correct on NaN but leaned on `f64::max`'s explicitly non-deterministic choice
+  between `+0.0` and `-0.0`.
+  **The oracle found two real bugs**: `RCPPS` returned a mathematically correct subnormal where
+  the hardware flushes a subnormal *result* to a signed zero; and `SQRTPD` under
+  round-toward-`+∞` was one ulp low at iteration 3869, because the exactness probe's `fma`
+  residual underflowed for a *normal* `2^-1020` input that the first guard, which tested the
+  input for subnormality, did not catch.
+  The four approximations are oracle cases under `Case::approximate`, which relaxes **only**
+  XMM0, **only** for finite non-zero lanes, within the SDM's `1.5 * 2^-12`; NaN, infinity and
+  zero results and a scalar form's untouched high lanes stay bit-exact. Calibrated from both
+  sides: an error just outside the bound fails, one well inside does not, so it is a tolerance
+  and not a rubber stamp — and the cases are not pinned to this CPU's lookup table.
+  `Case::rounding(rc)` was added so the square roots are gated under all four MXCSR modes.
+- `[x]` **3C.2 logic, compares, masks — done. 0 of 10 still missing**, and 0 of their
+  memory-operand and r64 forms, which take a different path. `ANDPD` `ANDNPD` `ORPD` `XORPD`
+  `ANDNPS` `CMPPD` `COMISD` `UCOMISD` `MOVMSKPS` `MOVMSKPD`.
+  Mostly a deletion: `ANDPS`/`ORPS`/`XORPS` were three copies of the same twenty lines (four,
+  counting one nested in a `match`) and now share one helper with their `pd` siblings, because
+  the family has no lane, rounding or NaN rule to differ over. `CMPPD` reuses the existing
+  generic predicate table rather than growing a second one, and `COMISD`/`UCOMISD` reuse
+  `set_comparison_flags`, rewritten around `partial_cmp` — "unordered" is exactly `None`.
+  `ANDNPD` is `~DEST & SRC`; the order was **confirmed against silicon by reversing it**, which
+  diverges on the first draw, rather than by re-reading the SDM that produced it.
+  **A coverage hole closed that was bigger than this wave:** a compare roster could run one
+  predicate and nothing would notice, because no number of iterations reveals that seven cases
+  were never assembled. `predicate_cases` now attaches the declaration, and `finish` fails any
+  family that reached only part of the set — enforced across all eight compare families
+  (`cmpps` `cmppd` `cmpss` `cmpsd` `vcmpps` `vcmppd` and both ymm forms).
+- `[x]` **3C.3 moves and conversions — done. 0 of 45 probed forms still missing**, counting
+  both directions of every `MOVH*`/`MOVL*`, both register mirrors, base-only and
+  `base+index*scale+disp` addressing, both `MASKMOVDQU` address sizes, and a 32-bit-mode pass.
+  `MOVHPS` `MOVLPS` `MOVHPD` `MOVLPD` `MOVHLPS` `MOVNTPS` `MOVNTPD` `MOVNTDQ` `MOVNTDQA`
+  `MOVNTI` `MASKMOVDQU` `LDDQU` `CVTPD2DQ` `CVTTPD2DQ` `CVTDQ2PD`.
+  Three of those were not on this list: **`MOVLHPS` existed while its mirror `MOVHLPS` did
+  not**, and `MOVNTPD`/`MOVNTI` were missing too — found by probing rather than by reading the
+  list, which is why the list is not the authority.
+  Another wave that is mostly deletion: `MOVAPS`/`MOVUPS`/`MOVDQA`/`MOVDQU` were four
+  byte-for-byte copies of one 3-arm match and now share a helper with the five `MOVNT`/`LDDQU`
+  forms — nine mnemonics, one function. `LDDQU` is architecturally `MOVDQU` and a non-temporal
+  store is an ordinary store; both are argued in the source instead of duplicated. All four
+  half-moves are one call each to a shared `move_xmm_half(half)`, so which half moves is
+  written once.
+  Each half was **verified by reversing it**: `MOVHPS` as low fails at iteration 0 in both
+  directions, `MOVHLPS` with its halves swapped fails at iteration 0. The untouched half is not
+  zero by construction, so "left alone" is distinguishable from "overwritten with zero".
+  `MASKMOVDQU`'s masked-off bytes are a positive assertion — the scratch page is refilled with
+  noise each iteration, and cases pin both extremes with `pxor`/`pcmpeqb`-built masks. Ignoring
+  the mask, never writing, testing the wrong bit and swapping the data and mask registers all
+  fail at iteration 0. One limit is stated in the source rather than implied: an implementation
+  that read-modify-wrote a masked-off byte back with its own value would be invisible to a
+  memory comparison.
+- `[x]` **3C.4 SSE3 — done. 0 of 26 probed forms missing**, and `CPUID.1:ECX.SSE3` is now set,
+  in that order. `MOVDDUP` `MOVSHDUP` `MOVSLDUP` `HADDPD` `HADDPS` `HSUBPD` `HSUBPS`
+  `ADDSUBPD` `ADDSUBPS`.
+  **The oracle contradicted the SDM's own pseudocode, which is the finding of this wave.**
+  `HADDPS`'s listed order is `DEST[31:0] := SRC1[63:32] + SRC1[31:0]` — odd lane first — and
+  that ordering is observable when both lanes are NaNs, because the result takes the first
+  operand's. Silicon returns the **even** lane's NaN, quieted, and does so whichever kind sits
+  where, so it is positional rather than "SNaN wins". Implementing the pseudocode literally
+  diverged at iteration 1; `HSUB` had already passed with even-first, so the family is now
+  uniform and the reasoning on `map_horizontal` records it as measured.
+  Pairing, direction and parity were each established by breaking them: the destination's pairs
+  into the high half fails all eight cases (six at iteration 0), `HSUB` reversed fails at
+  iterations 2 and 7, and `ADDSUB` with its parity inverted fails all four at iteration 0.
+  **A coverage check the standing packed ones could not give.** `HADDPS` on `[a,a,a,a]` gives
+  `[2a,2a,...]` whichever neighbour it paired — that varies and has unequal lanes, so both
+  existing checks pass. Worse, `MOVSHDUP` and `MOVSLDUP` are *literally the same instruction*
+  on a source whose lanes come in equal pairs. `Case::pairs_lanes()` now requires some draw to
+  have had pairwise-distinct lanes in both operands, and it fires by name at
+  `REMU64_DIFF_ITERS=1` on three seeds.
+  The CPUID transition was made explicit rather than silent, as designed: setting the bit
+  without a row in the honesty test fails with *"advertises bits with no row"* — verified by
+  removing the row again afterwards.
+- `[x]` **3C.5 + 3C.6 AVX scalar, lane ops and AVX2 — done. 0 of 74 probed forms missing.**
+  The probe found far more than the list: **100 of 108 VEX encodings had no dispatch arm**,
+  only eight did. 44 mnemonics now dispatch that did not, including eleven that were on no
+  list — the remaining `VPMOVSX*`/`VPMOVZX*` widths, `VPHADDSW`, `VPHSUB*`, `VPMADDUBSW` —
+  because they fall out of the same helper.
+  **Two real bugs, one of them a shipped panic.** `MPSADBW` had its two `imm8` fields
+  addressing the wrong operands, and the standing roster ran `imm8 = 0` and `imm8 = 5` —
+  *precisely the two values on which the swap is invisible*, since 0 makes both offsets zero
+  and 5 makes both four. Under the swap, `imm8` of 2, 3 or 6 indexes past the end of a
+  sixteen-byte value: a `u128` shift of 176, which is a **debug-build panic that shipped**. The
+  roster now runs those values. And `MOVSD xmm1, xmm2` *zeroed* the destination's high half
+  where the register form must **merge** — only the load form zeroes; neither `MOVSS` nor
+  `MOVSD` had an oracle case in any form, and adding one failed at iteration 0.
+  Verified by injection: skipping the VEX upper-128 zeroing fails four test functions at
+  iteration 0 **with a draw whose upper half is non-zero**, so the cases distinguish zeroing
+  from leaving alone; taking a scalar's merged bits from the destination instead of source 1
+  fails at iteration 0; flipping `VPMOVSXWD` to zero-extend fails at iteration 0 on a source
+  whose word lane is `0x8001`; and `VPHADDW` pairing across the 256-bit lane boundary fails at
+  iteration 0.
+  **Net −645 lines while adding 44 instructions.** `avx_arithmetic.rs` went from 1420 lines of
+  hand-unrolled per-half loops to 300 by routing through the existing VEX helpers and wave
+  3C.1's `map_packed`/`map_lanes`, so the NaN, signed-zero and rounding rules now exist once.
+  The twelve `PMOVSX*`/`PMOVZX*` handlers collapsed into one helper shared with their twelve
+  VEX forms.
+- `[ ]` **The 56 VEX gaps this wave measured and did not close**, now recorded in `avx.rs`'s
+  own "not covered" section rather than in prose here: the whole VEX conversion family,
+  `VMOVMSKPS`/`VMOVMSKPD`, `VCMPSS`/`VCMPSD`, `VMOVHLPS`/`VMOVLHPS` and the VEX half-moves,
+  `VBLENDPS`/`VBLENDVPS`, `VROUNDPS`, `VPTEST`, `VDPPS`, `VLDDQU`, the `VMOVNT*` stores,
+  `VEXTRACTPS`/`VINSERTPS`, `VBROADCASTF128`, `VZEROALL`, and the SSE3 float VEX forms.
+- `[ ]` **3C.7 the stragglers:** the `FCMOVcc` family (promised by `CPUID.1:EDX.CMOV` with
+  `FPU`, both set — the bit stays because `CMOVcc` works and is baseline, so this is recorded
+  rather than hidden); `FXRSTOR64`, which shares nothing with `FXRSTOR`'s arm and is what
+  64-bit code emits; and `PREFETCH`, whose correct emulation is a no-op — a *hint* that halts
+  the run is worse than the CPUID ambiguity behind it (Intel reads the bit as `PREFETCHW`
+  alone, AMD as both, and our vendor string is neither).
+- `[ ]` **3C.8 max-leaf overclaim.** Leaf 0 reports a maximum standard leaf of `0x16` while
+  leaves 3-6 and 8-0x16 answer zeros; `0x80000000` reports `0x80000008` while `0x80000005`-`8`
+  do the same. Not feature bits, so outside the no-false-advertising rule as written, but the
+  same species — and leaf `0x0D` becomes load-bearing the moment `XSAVE` is re-advertised.
 
 ### 3B — The performance work itself
 

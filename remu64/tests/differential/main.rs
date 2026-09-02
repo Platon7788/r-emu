@@ -75,14 +75,24 @@
 //! And: packed and scalar floating point — the SSE arithmetic, logic, compare
 //! and lane-movement families, the scalar single and double forms, COMISS and
 //! UCOMISS, the conversions in both directions and between the two float
-//! widths, and the VEX forms at 128 *and* 256 bits. MXCSR is transferred and
-//! pinned; NaN payloads are compared bit for bit, because the SDM specifies
-//! them. See `floats.rs` and `avx.rs`.
+//! widths, and the VEX forms at 128 *and* 256 bits. MXCSR is transferred, and
+//! pinned for everything but the square roots; NaN payloads are compared bit
+//! for bit, because the SDM specifies them. The only result anywhere in this
+//! harness that is *not* compared bit for bit is
+//! `RCPPS`/`RCPSS`/`RSQRTPS`/`RSQRTSS`, whose value the architecture bounds
+//! instead of naming — [`Approx`] argues that out rather than assuming it. See
+//! `floats.rs` and `avx.rs`.
 //!
 //! And: x87 — the loads, stores, constants, stack movement, status and control
-//! words and FNSTENV, including the `fldz; fnstenv; pop` GetEIP idiom. No FPU
-//! state is transferred; those cases build the stack they need from the scratch
-//! page and both engines start from the FNINIT state. See `x87.rs`.
+//! words and FNSTENV, including the `fldz; fnstenv; pop` GetEIP idiom; the
+//! algebraic unary operations; all eight `FCMOVcc`, each against the `Jcc` that
+//! reads the same flag; `FPREM`/`FPREM1` driven to completion through the SDM's
+//! own C2 loop; and the transcendentals, whose specified rows are pinned exactly
+//! and whose finite values are held to [`TRANSCENDENTAL_BOUND`] — or, for the
+//! trigonometric four, to nothing, because x87's 66-bit-pi argument reduction
+//! makes the host no reference for those. No FPU state is transferred; those
+//! cases build the stack they need from the scratch page and both engines start
+//! from the FNINIT state. See `x87.rs`.
 //!
 //! Every generated state also carries DF now, and every case compares it,
 //! whatever else that case defines: DF goes in as an input and no instruction in
@@ -147,16 +157,34 @@
 //!   same excludes the whole family remu64 reports as `FaultsInUserMode` —
 //!   port I/O, IRET, INTO with OF set — which is why those are covered by
 //!   `user_mode_fault_test.rs` hand-written instead.
-//! - **MMX.** Not a scoping decision: remu64 has no MM registers and no MMX
-//!   mnemonic in its dispatch, so there is nothing to compare against.
-//! - **AVX-512 and ZMM**, for the same reason — no EVEX support to compare.
-//! - **AVX2 packed integer at 256 bits.** remu64's VEX integer roster is four
-//!   mnemonics deep and 128-bit only; the gap is in the emulator. See `avx.rs`.
-//! - **A varied MXCSR rounding mode**, and **the x87 80-bit memory formats**.
-//!   Both are cases where remu64 holds less state than the hardware — it has no
-//!   MXCSR at all, and its FPU stack is `f64` — so the divergence would be
-//!   constant and uninformative rather than a finding. `floats.rs` and `x87.rs`
-//!   set out each in full.
+//! - **MMX.** Not a scoping decision: remu64 has no MM registers, so there is
+//!   nothing to compare against. (The *dispatch table* is not empty of MMX
+//!   mnemonics — iced names `PADDB mm, mm/m64` and `PADDB xmm, xmm/m128` alike
+//!   — but the handler behind the arm refuses an MM operand, and CPUID clears
+//!   the bit to match. `packed.rs` has the measured breakdown.)
+//! - **AVX-512 and ZMM** — no EVEX support to compare against. What does exist
+//!   is a hazard rather than a feature, and it is recorded here because it is
+//!   invisible from the dispatch table: EVEX-encoded instructions **decode**
+//!   (remu64 hands iced no `DecoderOptions` that would refuse them) and then
+//!   dispatch on `Mnemonic`, which for `EVEX_Vaddps_zmm_k1z_zmm_zmmm512b32_er`
+//!   is plain `Mnemonic::Vaddps` — the VEX handler. So `vaddps zmm0{k1}, zmm1,
+//!   zmm2` reaches a 128/256-bit handler that knows nothing of the mask
+//!   register, the broadcast, or the upper 256 bits. The P1.5 probe measured
+//!   561 of 1733 EVEX encodings landing on some handler this way. None of them
+//!   should. That is a correctness question for whoever adds EVEX, not a gap in
+//!   this file.
+//! - **The AVX/AVX2/FMA encodings with no dispatch arm**, which `avx.rs` names
+//!   in full. AVX2 is complete (172 of 172); AVX has 44 encodings missing and
+//!   FMA has all 96.
+//! - **A varied MXCSR rounding mode, for everything but the square roots**, and
+//!   **the x87 80-bit memory formats**. Both are cases where remu64 holds less
+//!   state than the hardware — its ordinary floating point is Rust arithmetic
+//!   that inherits the *host process's* rounding mode rather than the emulated
+//!   MXCSR, and its FPU stack is `f64` — so the divergence would be constant
+//!   and uninformative rather than a finding. The square roots are the one
+//!   family that derives its directed result from the nearest one instead of
+//!   asking the host, so they *are* run under all four modes; `Case::rounding`,
+//!   `floats.rs` and `x87.rs` set out each in full.
 //! - **Memory operands beyond the scratch stack**, and RIP-relative
 //!   addressing, which cannot name the same byte in both engines.
 //! - **`Mode16` string operations**, and the 16-bit address size generally.
@@ -179,6 +207,39 @@
 //!   be silenced by whoever hit it next. Do not add one. If the TSC ever needs
 //!   testing, it needs a state-machine test (does it advance monotonically by
 //!   the documented step?), not a hardware comparison.
+//! - **The general-purpose and system encodings with no dispatch arm.** The
+//!   P1.5 probe enumerated every `Code` variant `iced_x86` has, built each from
+//!   its own `OpCodeInfo` operand kinds, executed it in the engine and looked
+//!   for the dispatch table's one fall-through arm. Over the general-purpose
+//!   integer, `CMOV`, string, `BMI1`/`BMI2`, `POPCNT`/`LZCNT`, cache, `XSAVE`
+//!   and system families in 64-bit mode: **843 encodings probed, 728 dispatch,
+//!   115 do not.** By name, and split by whether user-mode code can reach them:
+//!
+//!   * **User-mode, and a compiler or a packer emits these.** `MOVBE` (6
+//!     encodings — GCC/Clang emit it for byte swaps at `-march=haswell`);
+//!     `ADCX`/`ADOX` (4 — bignum and crypto code); `RDRAND`/`RDSEED` (6);
+//!     `CLWB` (1); `UD0`/`UD1` (6 — `UD2` dispatches, its two siblings do not);
+//!     `XSAVE`/`XSAVE64`/`XRSTOR`/`XSAVEC`/`XSAVEOPT`/`XSAVEOPT64`/`XSAVES`/
+//!     `XSAVES64`/`XRSTORS`/`XRSTORS64`/`XSETBV` (11 — note the asymmetry:
+//!     `XSAVEC64`, `XRSTOR64` and `XGETBV` *do* dispatch); and `RESERVEDNOP`
+//!     (27 — the `0F 0D` and `0F 18`–`0F 1F` multi-byte-NOP encodings other
+//!     than the canonical `0F 1F /0`, which does dispatch as `Mnemonic::Nop`.
+//!     No compiler emits these; obfuscators do).
+//!   * **Segment and descriptor-table access.** `LAR`, `LSL`, `VERR`, `VERW`,
+//!     `STR`, `LLDT`, `LTR`, `LGDT`, `LIDT`, `LMSW`, `CLTS`, `SWAPGS`, and the
+//!     far-pointer loads `LFS`/`LGS`/`LSS`. The **read** half of this family
+//!     dispatches — `SGDT`, `SIDT`, `SMSW` all have arms — and only the write
+//!     half and the segment-limit queries do not.
+//!   * **Privileged and mode-transfer.** `HLT`, `INVD`, `INVLPG`, `WBINVD`,
+//!     `RSM`, `INT1`, `RDMSR`/`WRMSR`, `RDPMC`, `MONITOR`/`MWAIT`,
+//!     `SYSENTER`/`SYSEXIT`/`SYSEXITQ`, `SYSRET`/`SYSRETQ`. `cpuid_honesty_test.rs`
+//!     asserts the last two groups stay missing while their CPUID bits stay
+//!     clear, so implementing one without setting its bit fails there.
+//!
+//!   In **32-bit mode**, the same probe over the 183 encodings reachable only
+//!   there finds 133 dispatching and 50 not; the in-scope ones are `BOUND`,
+//!   `LDS`/`LES`, the 32-bit `LGDT`/`LIDT` and `LOADALL`. That confirms the
+//!   mode-dependent bullet at the top of this list rather than adding to it.
 //!
 //! None of the above can leak into the covered cases by accident. A comparison
 //! executes only the bytes its case names — one instruction for `cases.rs` and
@@ -222,6 +283,14 @@
 //! draw where routing them through the ADD helper would show up as a CF the SDM
 //! says they leave alone; and an absolute-`disp32` case must be shown that the
 //! bytes at the address it names actually varied. See [`Mode32Reach`].
+//!
+//! And the `CMP*` families, over their *roster* rather than their draws. Eight
+//! predicates live in the imm8, four of them defined entirely by what they
+//! answer on a NaN and two — NLT, NLE — being the ones an implementation gets
+//! wrong by negating LT and LE. No number of iterations of the EQ case reveals
+//! that the other seven were never assembled, so `finish` requires every family
+//! that appears in a run to have appeared with all eight. See
+//! [`predicate_cases`].
 
 // The oracle allocates its RWX stub page through VirtualAlloc and executes it
 // in-process, so it is x86-64 Windows only. Elsewhere this target compiles to
@@ -244,15 +313,15 @@ mod strings;
 mod transfers;
 mod x87;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use iced_x86::code_asm::{CodeAssembler, IcedError};
 use iced_x86::{Decoder, DecoderOptions, Formatter, NasmFormatter};
 
 use oracle::{Mode32Oracle, NativeOracle, STACK_HI, STACK_LO, STACK_OFF, narrow_to_mode32};
 use state::{
-    ARITH_FLAGS, DEFAULT_LANES, DF, GPR_NAMES, LaneKind, MXCSR_MODE, Rng, X86State, gen_state,
-    lane_is_denormal, lane_is_inf, lane_is_nan, lane_of,
+    ARITH_FLAGS, DEFAULT_LANES, DF, GPR_NAMES, LaneKind, MXCSR_DEFAULT, MXCSR_MODE, Rng, X86State,
+    gen_state, lane_is_denormal, lane_is_inf, lane_is_nan, lane_of,
 };
 use strings::{Repeat, StringPlan};
 
@@ -294,6 +363,60 @@ pub const X87_SRC_B: i32 = -0x6E0;
 pub const X87_DST: i32 = -0x6C0;
 /// And the 28-byte window `FNSTENV` fills.
 pub const X87_ENV: i32 = -0x680;
+
+/// The eight predicates a `CMP*` imm8 encodes, with the names the SDM gives
+/// them.
+///
+/// Four of the eight are about NaN and nothing else: UNORD and ORD ask only
+/// whether an operand is one, and NLT/NLE are *not* the negations of LT/LE on
+/// unordered inputs — they answer true where LT and LE answer false, which is
+/// the point of having them at all. An implementation that built them by
+/// negating is wrong exactly on the draws the float generator is built to
+/// produce.
+///
+/// One table, here, rather than one per roster: `floats.rs` and `avx.rs` both
+/// enumerate these, and [`Harness::finish`] reports a missing predicate by
+/// name, so a second copy is a second thing to keep in step.
+pub const PREDICATES: [(&str, u32); 8] = [
+    ("eq", 0),
+    ("lt", 1),
+    ("le", 2),
+    ("unord", 3),
+    ("neq", 4),
+    ("nlt", 5),
+    ("nle", 6),
+    ("ord", 7),
+];
+
+/// Build one case per predicate, each declaring the predicate it selects.
+///
+/// The declaration is the point. A compare roster is eight nearly identical
+/// cases, and the failure mode is not that one of them is wrong but that one of
+/// them is *absent* — a family tested on EQ alone passes while saying nothing
+/// whatever about the seven predicates that are only reachable through the
+/// imm8. Going through this constructor means a roster cannot both use the
+/// harness and forget to say which predicates it covered, and `finish` then
+/// checks the answer is all eight.
+pub fn predicate_cases(
+    family: &'static str,
+    mut build: impl FnMut(&str, u32) -> Case,
+) -> Vec<Case> {
+    PREDICATES
+        .iter()
+        .map(|(name, imm)| build(name, *imm).predicate(family, *imm))
+        .collect()
+}
+
+/// One case's declaration that it exercises `imm` of the `family` compare.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PredicateUse {
+    /// The instruction the predicates belong to — `"cmppd"`, `"vcmpps ymm"`.
+    /// Coverage is required per family, so two families in one harness are
+    /// checked independently.
+    pub family: &'static str,
+    /// The `imm8[2:0]` value, an index into [`PREDICATES`].
+    pub imm: u32,
+}
 
 /// What the architecture allows a packed case's result to look like.
 ///
@@ -384,6 +507,159 @@ pub enum Mode32Reach {
     Data { offset: usize },
 }
 
+/// How much of a case's result is an *approximation* rather than a value the
+/// architecture pins.
+///
+/// `RCPPS`, `RCPSS`, `RSQRTPS` and `RSQRTSS` are the four instructions in this
+/// suite whose result is not a number the SDM names. It promises a bound and
+/// nothing more — "|Relative Error| ≤ 1.5 ∗ 2^−12" — and leaves the value to the
+/// implementation, which is why two CPUs that both obey the specification
+/// disagree bit for bit and why a Newton step is what compilers wrap them in.
+///
+/// So a bit-for-bit comparison here would not be a correctness test at all: it
+/// would pin remu64 to *this* CPU's lookup table, pass on this machine, and
+/// fail on the next one for a reason that is not a bug. Dropping the four out
+/// of the oracle instead would be worse — the operand routing, the lane order,
+/// the special-value table and the scalar forms' untouched high lanes are all
+/// exactly specified, and all of them are things an implementation gets wrong.
+///
+/// What is compared is therefore what the architecture actually guarantees:
+///
+/// - every result that is a NaN, an infinity or a zero must match **bit for
+///   bit**. Those are the rows of the SDM's result table for these
+///   instructions, and they are pinned exactly like any other result;
+/// - every finite non-zero result must agree with remu64's to within the SDM's
+///   relative-error bound. remu64 returns the correctly-rounded exact value —
+///   see `sse_reciprocal` — so this reads as "the hardware's approximation is
+///   as accurate as the specification requires", which is the whole of what the
+///   specification says.
+///
+/// A wrong lane, a wrong operand, a missed special value, or a scalar form that
+/// clobbered its destination's high lanes all still fail. Only the low bits of
+/// an approximation are let through, and only where the architecture itself
+/// declines to name them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Approx {
+    /// Every lane of the result is an approximation — the packed forms.
+    AllLanes,
+    /// Only lane 0; the rest are the destination's own bits, copied, and must
+    /// match exactly. The scalar forms, where copying too much is the
+    /// characteristic bug.
+    ///
+    /// The scalar approximations are all VEX.LIG or SSE, so no case combines
+    /// this with `.wide()`; if one ever did, the upper half would correctly be
+    /// held to bit equality throughout, since it contains no lane 0.
+    LowLaneOnly,
+}
+
+/// The SDM's bound on `RCP*`/`RSQRT*`: `|Relative Error| ≤ 1.5 ∗ 2^−12`.
+///
+/// Applied against remu64's result rather than against the unrepresentable
+/// exact one. remu64's is the correctly-rounded value, within `2^-24` relative
+/// of exact, so the difference between the two denominators is twenty orders of
+/// magnitude below the bound and cannot decide a case either way.
+const APPROX_RELATIVE_ERROR: f64 = 1.5 * (1.0 / 4096.0);
+
+/// The x87 transcendentals' relative-error bound, and the honest account of
+/// what a case gated by it does and does not prove.
+///
+/// # Why these cannot be compared bit for bit
+///
+/// The hardware computes `FSIN`, `FCOS`, `F2XM1`, `FYL2X` and the rest in the
+/// 80-bit extended format and rounds once at the end. remu64 holds its FPU
+/// stack as `f64` (`FpuState::st_regs`) and computes through Rust's `std` math,
+/// so there is no 80-bit intermediate here to round from. The two results are
+/// not the same number and no amount of care will make them one; that is a
+/// property of the stack's width, not of any handler.
+///
+/// # What is therefore compared, and on what authority
+///
+/// The same split [`Approx`] makes for `RCP*`/`RSQRT*`, for the same reason —
+/// the architecture pins part of the answer exactly and declines to pin the
+/// rest:
+///
+/// - a result that is a **NaN, an infinity or a zero** must match **bit for
+///   bit**, sign included. Those are the rows of the SDM's special-value table
+///   for each of these instructions, they are exactly specified, and they are
+///   where an implementation built on a host math library goes wrong — a
+///   library NaN is not the x87 QNaN indefinite, and `-0.0` survives `sin` but
+///   not a subtraction;
+/// - a **finite non-zero** result must agree to within [`TRANSCENDENTAL_BOUND`]
+///   relative.
+///
+/// # What the bound is, and what it does not prove
+///
+/// It is **not** an SDM figure and it is not derived from one. The SDM's own
+/// accuracy claim is about the hardware alone ("accurate to within 1 ulp" of
+/// the extended-precision result) and has no counterpart on remu64's side:
+/// Rust's `std` documents the precision of `sin`, `exp2`, `log2` and `atan2`
+/// as platform-specific and guarantees nothing. Neither operand of this
+/// comparison has a contract, so the bound cannot be a proof of one.
+///
+/// What it is, precisely: a *regression fence*, fixed at roughly a hundred
+/// times the double-precision epsilon — wide enough that two correct
+/// implementations at different widths pass, narrow enough that a wrong
+/// formula, a wrong operand order, a missing `ln 2` divisor or a swapped
+/// `ST(0)`/`ST(1)` does not. It says "remu64 is computing the same function the
+/// silicon is, over the fuzzer's whole input population". It does **not** say
+/// remu64's last bits are right, and no case may be read as saying so. The
+/// exactly-specified half above is the part that is proved.
+///
+/// # Where it is not applied at all
+///
+/// The bound governs `F2XM1`, `FYL2X`, `FYL2XP1` and `FPATAN` only. The
+/// trigonometric reductions — `FSIN`, `FCOS`, `FSINCOS`, `FPTAN` — are gated on
+/// their specified rows and nothing else, because for their *values* the host
+/// is not a reference: x87 reduces the argument against a 66-bit approximation
+/// to pi, so its error grows in proportion to the operand and reaches the
+/// leading digit around 2^62. Holding remu64 to that would be requiring it to
+/// reproduce a documented inaccuracy. See [`Case::unpinned_slot`] and the
+/// roster's own header.
+const TRANSCENDENTAL_BOUND: f64 = 128.0 * f64::EPSILON;
+
+/// The absolute floor underneath [`TRANSCENDENTAL_BOUND`]: four times the
+/// smallest positive subnormal.
+///
+/// A relative bound says nothing useful at the very bottom of the exponent
+/// range, where the spacing between representable numbers stops shrinking and
+/// the only two answers available are "the smallest subnormal" and "zero".
+/// Measured, both engines land on both: `FYL2XP1(-2^-1074, -0.5)` is
+/// `0.72` smallest-subnormals exactly, which the hardware rounds up to one and
+/// remu64 rounds down to zero — because the hardware rounds *once*, out of an
+/// 80-bit intermediate, and remu64 rounds at every step of an `f64`
+/// computation. `FPATAN` does the same thing the other way round.
+///
+/// That is the `f64`-versus-80-bit limitation this whole file is built around,
+/// arriving at the one place where it can turn a finite result into a zero. It
+/// is not a special value and treating it as one would report the stack's width
+/// as a bug in a handler, so a disagreement this small between two *finite*
+/// results is not a finding.
+///
+/// The exception is a genuine signed zero: `+0.0` against `-0.0` differs by
+/// nothing at all and would pass any floor, and the sign of a zero result *is*
+/// specified — `FSIN(-0.0)` is `-0.0`, and an implementation that returns
+/// `+0.0` is wrong. [`transcendental_diff`] holds that case out.
+const TRANSCENDENTAL_FLOOR: f64 = 4.0 * f64::from_bits(1);
+
+/// One scratch slot holding an x87 transcendental's `m64fp` result, taken out
+/// of the byte-for-byte comparison and given [`transcendental_diff`]'s instead.
+/// See [`Case::approximate_slot`] and [`Case::unpinned_slot`].
+#[derive(Clone, Copy)]
+pub struct ApproxSlot {
+    /// Offset from the entry RSP, as [`X87_DST`] and friends are given.
+    pub offset: i32,
+    /// Whether a *finite non-zero* result here is compared at all.
+    ///
+    /// True for the functions where the host is a reference. False for the
+    /// trigonometric ones, where it is not: x87 reduces the argument against a
+    /// 66-bit pi and its error grows with the operand without bound, so a value
+    /// comparison there measures the host's documented inaccuracy rather than
+    /// remu64's correctness. The specified rows — NaN, infinity, zero — are
+    /// compared bit for bit either way, because those the host *is* an
+    /// authority on.
+    pub compare_value: bool,
+}
+
 /// What a packed case has to be shown to have *reached*, over and above
 /// producing a result.
 ///
@@ -434,6 +710,11 @@ pub struct Case {
     pub packed: bool,
     /// The lane-boundary event this case must be shown to have reached.
     pub cross: LaneCross,
+    /// This case combines, or selects between, lanes that are **neighbours
+    /// inside one operand**, so a draw whose neighbouring lanes happen to be
+    /// equal cannot tell a right pairing from a wrong one. See
+    /// [`Case::pairs_lanes`].
+    pub pairs_lanes: bool,
     /// What the architecture pins about this case's result.
     pub shape: LaneShape,
     /// This case is a string operation: its input needs pointers, a count and a
@@ -448,10 +729,29 @@ pub struct Case {
     ///
     /// Off for a conversion *from* integers, which has no NaN to be fed.
     pub ieee_inputs: bool,
-    /// This case reads its floating-point operands from the scratch page rather
-    /// than from a register, so the generated XMM pair has to be planted there.
-    /// See `x87.rs`.
+    /// This case reads its vector operands from the scratch page rather than
+    /// from a register, so the generated XMM pair has to be planted there —
+    /// XMM0's value at [`X87_SRC_A`] and XMM1's at [`X87_SRC_B`].
+    ///
+    /// x87 needs it because it has no other way to be handed a value at all
+    /// (see `x87.rs`). The SSE memory-operand forms need it for a different
+    /// reason: `movhps xmm0, [rsp-0x6E0]` and `movhps xmm0, xmm1` are not the
+    /// same instruction — the register-source encoding of that opcode is
+    /// `MOVHLPS` — so the memory form has to be reached through memory or it is
+    /// not reached at all, and the bytes there have to be *drawn* operands
+    /// rather than the harness's stack noise for the load to be worth
+    /// comparing.
     pub memory_operands: bool,
+    /// A register this case addresses memory through **implicitly**, and the
+    /// offset from the entry RSP it must be pointed at.
+    ///
+    /// One instruction in the suite needs this: `MASKMOVDQU`, whose destination
+    /// is `DS:(E)DI` and appears in no operand. A drawn RDI would name an
+    /// address in neither engine's mapped memory, and on the hardware side that
+    /// is not a failed comparison but an access violation inside the stub,
+    /// which takes the test process down. So the pointer is part of the input,
+    /// fixed here and handed to both engines like every other part of it.
+    pub implicit_pointer: Option<(usize, i32)>,
     /// This case's result is 256 bits, so the oracle must transfer and compare
     /// the upper half of every vector register. See `avx.rs`.
     pub wide: bool,
@@ -465,6 +765,20 @@ pub struct Case {
     /// This case is one of the decode-divergence cases, and declares the input
     /// condition its draws have to have reached. See `decode.rs`.
     pub reach: Option<Mode32Reach>,
+    /// This case computes an *approximation* whose value the architecture does
+    /// not pin, so its destination is compared under the SDM's error bound
+    /// rather than bit for bit. See [`Approx`].
+    pub approx: Option<Approx>,
+    /// Scratch slots this case stores a transcendental's `m64fp` result into,
+    /// compared under [`TRANSCENDENTAL_BOUND`] rather than byte for byte.
+    /// Every other byte of the page stays exact. See [`Case::approximate_slot`].
+    pub approx_slots: Vec<ApproxSlot>,
+    /// The `CMP*` predicate this case selects, if it is one of that family.
+    /// `finish` requires every family that appears in a run to have appeared
+    /// with all eight. See [`predicate_cases`].
+    pub predicate: Option<PredicateUse>,
+    /// The MXCSR both engines run this case under. See [`Case::rounding`].
+    pub mxcsr: u32,
 }
 
 impl Case {
@@ -480,15 +794,21 @@ impl Case {
             lanes: DEFAULT_LANES,
             packed: false,
             cross: LaneCross::None,
+            pairs_lanes: false,
             shape: LaneShape::Free,
             string: None,
             kind: LaneKind::Int,
             ieee_inputs: false,
             memory_operands: false,
+            implicit_pointer: None,
             wide: false,
             mode32: false,
             bcd: None,
             reach: None,
+            approx: None,
+            approx_slots: Vec::new(),
+            predicate: None,
+            mxcsr: MXCSR_DEFAULT,
         }
     }
 
@@ -515,6 +835,74 @@ impl Case {
     /// Declare the input condition a decode-divergence case's draws must reach.
     pub fn reaching(mut self, reach: Mode32Reach) -> Self {
         self.reach = Some(reach);
+        self
+    }
+
+    /// Declare that this case's destination holds an approximation the
+    /// architecture bounds rather than specifies. See [`Approx`].
+    pub fn approximate(mut self, approx: Approx) -> Self {
+        self.approx = Some(approx);
+        self
+    }
+
+    /// Declare that this case stores a transcendental's result as an `m64fp` at
+    /// `offset` from the entry RSP: its specified rows (NaN, infinity, zero)
+    /// are compared bit for bit and its finite value under
+    /// [`TRANSCENDENTAL_BOUND`], instead of the eight bytes being compared
+    /// byte for byte.
+    ///
+    /// Only those eight. The rest of the scratch page — every other slot the
+    /// sequence stores, and every byte it should not have touched — stays under
+    /// the exact byte-for-byte comparison, so a case that declares one
+    /// approximate slot has *not* declared itself approximate.
+    pub fn approximate_slot(mut self, offset: i32) -> Self {
+        self.approx_slots.push(ApproxSlot {
+            offset,
+            compare_value: true,
+        });
+        self
+    }
+
+    /// As [`Self::approximate_slot`], but the *finite* value is not compared at
+    /// all — only the rows the architecture specifies. For the trigonometric
+    /// reductions, whose values the host is not a reference for; see
+    /// [`ApproxSlot::compare_value`].
+    pub fn unpinned_slot(mut self, offset: i32) -> Self {
+        self.approx_slots.push(ApproxSlot {
+            offset,
+            compare_value: false,
+        });
+        self
+    }
+
+    /// Declare which predicate of which compare family this case selects.
+    /// Normally reached through [`predicate_cases`] rather than called
+    /// directly.
+    pub fn predicate(mut self, family: &'static str, imm: u32) -> Self {
+        self.predicate = Some(PredicateUse { family, imm });
+        self
+    }
+
+    /// Run this case with MXCSR's rounding-control field set to `rc`.
+    ///
+    /// **Almost nothing may use this, and the reason is a real limitation
+    /// rather than a harness one.** remu64's ordinary floating-point arithmetic
+    /// is Rust `f32`/`f64` operations, which on this target compile to the very
+    /// SSE instructions under test and so inherit the *host process's* rounding
+    /// mode — not the emulated MXCSR. Pointing a case at a directed mode would
+    /// therefore report a divergence on every draw for ADDPS and its relatives,
+    /// which is why the module header says MXCSR is pinned and why it stays
+    /// pinned for every case that does not name this.
+    ///
+    /// The square roots are the exception: `RoundingMode::sqrt_f32` and
+    /// `sqrt_f64` take the nearest result the host computed and *derive* the
+    /// directed one from it, exactly, without depending on the host's mode at
+    /// all. So for those four instructions the emulated MXCSR is genuinely
+    /// honoured, and pinning the harness to round-to-nearest would leave three
+    /// quarters of that code — the fma residual, the subnormal rescaling, the
+    /// choice of neighbour — gated by nothing but its author's own reading.
+    pub fn rounding(mut self, rc: u32) -> Self {
+        self.mxcsr = (MXCSR_DEFAULT & !0x6000) | (rc << 13);
         self
     }
 
@@ -581,6 +969,20 @@ impl Case {
         }
     }
 
+    /// IEEE-754 sources of `lanes` bits whose result is **memory**: the store
+    /// direction of the half-moves, and the non-temporal stores.
+    ///
+    /// [`Case::float_to_gpr`]'s shape, for the same reason — the packed result
+    /// checks read XMM0, and a store never writes it. Declaring them would
+    /// assert something about a register the instruction leaves alone, and pass
+    /// for a reason unconnected to the store. What checks these is the
+    /// byte-for-byte scratch-page comparison every case already gets, against a
+    /// page refilled with fresh noise each iteration: a store of the wrong
+    /// width, to the wrong address, or of the wrong half all land there.
+    pub fn float_to_memory(name: impl Into<String>, lanes: u32, insn: Vec<u8>) -> Self {
+        Self::float_to_gpr(name, lanes, insn)
+    }
+
     /// An x87 sequence: IEEE-754 operands of `lanes` bits, planted in the
     /// scratch page at [`X87_SRC_A`] and [`X87_SRC_B`] because x87 reads its
     /// operands from memory rather than from a register.
@@ -592,6 +994,22 @@ impl Case {
             lanes,
             ..Self::new(name, insn)
         }
+    }
+
+    /// Declare that this case reads a vector operand out of the scratch page,
+    /// so the drawn XMM pair is planted at [`X87_SRC_A`] and [`X87_SRC_B`].
+    /// See [`Case::memory_operands`].
+    pub fn from_memory(mut self) -> Self {
+        self.memory_operands = true;
+        self
+    }
+
+    /// Point `reg` at `offset` bytes from the entry RSP for every draw, for an
+    /// instruction that addresses memory through a register no operand names.
+    /// See [`Case::implicit_pointer`].
+    pub fn pointing(mut self, reg: usize, offset: i32) -> Self {
+        self.implicit_pointer = Some((reg, offset));
+        self
     }
 
     /// Declare that this case's result occupies all 256 bits of a YMM register,
@@ -613,6 +1031,29 @@ impl Case {
     /// Declare the lane-boundary event this case exists to probe.
     pub fn crossing(mut self, cross: LaneCross) -> Self {
         self.cross = cross;
+        self
+    }
+
+    /// Declare that this case pairs each lane with its *neighbour inside the
+    /// same operand* — the SSE3 horizontal adds and subtracts, and the
+    /// duplicating moves, which is the whole of what this exists for.
+    ///
+    /// The two standing packed checks do not reach this. They ask whether the
+    /// *result* varied and whether its lanes differed from each other, and a
+    /// wrong pairing satisfies both: `HADDPS` on `[a,a,a,a]` and `[b,b,b,b]`
+    /// gives `[2a,2a,2b,2b]` whichever neighbour it added, and that result both
+    /// varies across draws and has unequal lanes. `MOVSHDUP` and `MOVSLDUP` are
+    /// worse — on a source whose lanes come in equal pairs they are the same
+    /// instruction, and the mnemonics differ by one letter.
+    ///
+    /// So this asks the stronger question the family needs: was there a draw in
+    /// which every lane of XMM0 differed from every other, every lane of XMM1
+    /// likewise, and the two registers differed? On such a draw a swapped pair,
+    /// a swapped half — the destination's sums written high instead of low —
+    /// and a duplication of the wrong element each move a result lane, and the
+    /// bit-for-bit comparison against the hardware then decides it.
+    pub fn pairs_lanes(mut self) -> Self {
+        self.pairs_lanes = true;
         self
     }
 
@@ -834,6 +1275,13 @@ pub struct Harness {
     /// And for the decode-divergence cases, where it is one two-sided input
     /// condition per case. See [`Mode32Reach`].
     mode32_reach: Vec<Mode32Tally>,
+    /// And for the `CMP*` families, where what has to be reached is not a draw
+    /// at all but a *roster*: every one of the eight predicates. Unlike every
+    /// other tally here this is a property of the cases handed to the harness
+    /// rather than of the values they saw, which is exactly why it needs
+    /// checking — nothing about running one predicate 20,000 times reveals that
+    /// the other seven were never assembled.
+    predicate_reach: Vec<PredicateUse>,
 }
 
 struct BranchTally {
@@ -855,6 +1303,12 @@ struct PackedTally {
     mixed_lanes: bool,
     /// Some draw reached the lane-boundary event the case declared.
     crossed: bool,
+    /// The case declared that it pairs neighbouring lanes. See
+    /// [`Case::pairs_lanes`].
+    pairs_lanes: bool,
+    /// Some draw had pairwise-distinct lanes in both operands, and two operands
+    /// that differed — the input on which a mis-paired neighbour shows.
+    distinct_lanes: bool,
 }
 
 /// What a string case was actually seen doing, as opposed to what its name says
@@ -1061,6 +1515,19 @@ impl FloatTally {
     }
 }
 
+/// Are all `128 / lanes` lanes of `v` different from one another?
+///
+/// Compared as bit patterns, which is what the pairing question is about: two
+/// NaNs with different payloads are different lanes here, and correctly so,
+/// because the instructions this gates propagate the payload.
+fn lanes_all_distinct(v: u128, lanes: u32) -> bool {
+    let values: Vec<u64> = (0..128 / lanes).map(|i| lane_of(v, lanes, i)).collect();
+    values
+        .iter()
+        .enumerate()
+        .all(|(i, x)| values[i + 1..].iter().all(|y| x != y))
+}
+
 /// Did any lane of `a` op `b` carry or borrow out of its lane?
 fn crosses_lane(cross: LaneCross, lanes: u32, a: u128, b: u128) -> bool {
     (0..128 / lanes).any(|lane| {
@@ -1094,6 +1561,7 @@ impl Harness {
             float_reach: Vec::new(),
             bcd_reach: Vec::new(),
             mode32_reach: Vec::new(),
+            predicate_reach: Vec::new(),
         }
     }
 
@@ -1300,6 +1768,8 @@ impl Harness {
             results: HashSet::new(),
             mixed_lanes: false,
             crossed: false,
+            pairs_lanes: case.pairs_lanes,
+            distinct_lanes: false,
         };
         let mut floats = case.ieee_inputs.then(|| FloatTally {
             name: case.name.clone(),
@@ -1323,6 +1793,12 @@ impl Harness {
 
         for iter in 0..self.iters {
             let mut input = gen_state(&mut rng, rsp, case.lanes, case.kind, case.wide);
+            input.mxcsr = case.mxcsr;
+            // An implicitly-addressed destination has to land inside the shared
+            // scratch window in both engines. See `Case::implicit_pointer`.
+            if let Some((reg, offset)) = case.implicit_pointer {
+                input.gpr[reg] = rsp.wrapping_add_signed(offset as i64);
+            }
             if let Some(t) = &mut floats {
                 t.observe(&input);
             }
@@ -1400,6 +1876,11 @@ impl Harness {
                 packed.mixed_lanes |=
                     (1..128 / lanes).any(|lane| lane_of(result, lanes, lane) != first);
                 packed.crossed |= crosses_lane(case.cross, lanes, input.xmm[0], input.xmm[1]);
+                packed.distinct_lanes |= case.pairs_lanes
+                    && input.xmm[0] != input.xmm[1]
+                    && [input.xmm[0], input.xmm[1]]
+                        .iter()
+                        .all(|&v| lanes_all_distinct(v, lanes));
             }
             let (emulated, emulated_stack, end_rip) =
                 match remu::run(&case.insn, &input, data_base, &stack, case.wide) {
@@ -1461,6 +1942,9 @@ impl Harness {
         }
         if let Some(t) = floats {
             self.float_reach.push(t);
+        }
+        if let Some(p) = case.predicate {
+            self.predicate_reach.push(p);
         }
     }
 
@@ -1539,6 +2023,15 @@ impl Harness {
                     t.name, t.lanes
                 )),
                 _ => {}
+            }
+            if t.pairs_lanes && !t.distinct_lanes {
+                thin.push(format!(
+                    "  {}: no draw had pairwise-distinct {}-bit lanes in both operands \
+                     with the two operands differing, so an implementation that paired \
+                     the wrong neighbours — or wrote the destination's pairs into \
+                     the wrong half — would have produced the same answer",
+                    t.name, t.lanes
+                ));
             }
             if t.cross != LaneCross::None && !t.crossed {
                 let event = match t.cross {
@@ -1746,6 +2239,44 @@ impl Harness {
             thin.len(),
             thin.join("\n")
         );
+
+        // And the compare families, over their *rosters*. Every check above
+        // asks whether the draws could have separated a right implementation
+        // from a wrong one; this one asks whether the cases could. A `CMPPD`
+        // roster that runs EQ and stops proves almost nothing about the seven
+        // predicates only the imm8 reaches — four of which are defined entirely
+        // by their answer on a NaN, and two of which, NLT and NLE, are the ones
+        // an implementation gets wrong by negating LT and LE. No number of
+        // iterations reveals that the other seven were never assembled, so the
+        // roster itself has to be the thing asserted on.
+        let mut seen: BTreeMap<&'static str, u32> = BTreeMap::new();
+        for p in &self.predicate_reach {
+            *seen.entry(p.family).or_default() |= 1 << (p.imm & 7);
+        }
+        let partial: Vec<String> = seen
+            .iter()
+            .filter_map(|(family, mask)| {
+                let missing: Vec<&str> = PREDICATES
+                    .iter()
+                    .filter(|(_, imm)| mask & (1 << imm) == 0)
+                    .map(|(name, _)| *name)
+                    .collect();
+                (!missing.is_empty()).then(|| {
+                    format!(
+                        "  {family}: never run with predicate(s) {} — the imm8 is the \
+                         only way to reach them, so nothing in this run tested them",
+                        missing.join(", ")
+                    )
+                })
+            })
+            .collect();
+        assert!(
+            partial.is_empty(),
+            "\n{} compare famil(y/ies) covered only part of the predicate \
+             set:\n{}\n",
+            partial.len(),
+            partial.join("\n")
+        );
     }
 }
 
@@ -1794,6 +2325,92 @@ fn lane_diff(lanes: u32, native: u128, emulated: u128) -> String {
     } else {
         bad.join(" ")
     }
+}
+
+/// Which lanes of an approximated 128-bit result disagree by more than the
+/// architecture allows, and by how much. Empty means the two results are both
+/// legal answers to the same question. See [`Approx`].
+///
+/// Single-precision lanes throughout, because `RCP*` and `RSQRT*` have no
+/// double-precision form: SSE never gained `RCPPD`, and code that wants an
+/// approximate double reciprocal computes one from the single-precision seed.
+fn approx_lane_diff(approx: Approx, native: u128, emulated: u128) -> Vec<String> {
+    (0..4u32)
+        .filter_map(|lane| {
+            let hw = lane_of(native, 32, lane) as u32;
+            let remu = lane_of(emulated, 32, lane) as u32;
+            if hw == remu {
+                return None;
+            }
+            let complaint = if approx == Approx::LowLaneOnly && lane != 0 {
+                "this scalar form must copy the destination's bits here unchanged".to_string()
+            } else {
+                let (h, r) = (f32::from_bits(hw), f32::from_bits(remu));
+                if !h.is_finite() || !r.is_finite() || h == 0.0 || r == 0.0 {
+                    "a NaN, an infinity or a zero, every one of which the SDM's \
+                     result table for this instruction pins exactly"
+                        .to_string()
+                } else {
+                    let rel = ((f64::from(h) - f64::from(r)) / f64::from(r)).abs();
+                    if rel <= APPROX_RELATIVE_ERROR {
+                        return None;
+                    }
+                    format!(
+                        "relative error {rel:.3e} exceeds the SDM's bound of \
+                         {APPROX_RELATIVE_ERROR:.3e}"
+                    )
+                }
+            };
+            Some(format!("[{lane}] hw={hw:08x} remu={remu:08x}: {complaint}"))
+        })
+        .collect()
+}
+
+/// Whether an x87 transcendental's stored `m64fp` disagrees with the hardware
+/// by more than the architecture leaves open, and how. `None` means the two are
+/// both legal answers to the same question. See [`TRANSCENDENTAL_BOUND`] for
+/// what that claim is worth.
+fn transcendental_diff(hardware: f64, remu: f64, compare_value: bool) -> Option<String> {
+    if hardware.to_bits() == remu.to_bits() {
+        return None;
+    }
+    // Two zeros that differ differ in their *sign*, which is specified. This
+    // has to be settled before the floor below, which any pair of zeros would
+    // otherwise slip through.
+    let signed_zero = hardware == 0.0 && remu == 0.0;
+
+    // The subnormal noise floor — see [`TRANSCENDENTAL_FLOOR`] for why a
+    // finite pair this close is the stack's width showing through rather than a
+    // finding.
+    if !signed_zero
+        && hardware.is_finite()
+        && remu.is_finite()
+        && (hardware - remu).abs() <= TRANSCENDENTAL_FLOOR
+    {
+        return None;
+    }
+
+    // The specified rows. A NaN, an infinity or a zero on *either* side is a
+    // row the SDM pins exactly, so a disagreement there is a disagreement
+    // whatever the magnitudes involved — and `-0.0` against `+0.0` is one of
+    // them, which is why this compares bits rather than values.
+    if !hardware.is_finite() || !remu.is_finite() || hardware == 0.0 || remu == 0.0 {
+        return Some(format!(
+            "hw={hardware:e} ({:016x}) remu={remu:e} ({:016x}): a NaN, an infinity or a              zero, every one of which the SDM's special-value table for this              instruction pins exactly",
+            hardware.to_bits(),
+            remu.to_bits()
+        ));
+    }
+    if !compare_value {
+        return None;
+    }
+    let relative = ((hardware - remu) / remu).abs();
+    if relative <= TRANSCENDENTAL_BOUND {
+        return None;
+    }
+    Some(format!(
+        "hw={hardware:e} remu={remu:e}: relative difference {relative:.3e} exceeds the          declared bound of {TRANSCENDENTAL_BOUND:.3e}"
+    ))
 }
 
 /// Name a witness value, so a branch disagreement reads as one.
@@ -1906,24 +2523,65 @@ fn compare(
     }
 
     for i in 0..files {
-        if native.xmm[i] != emulated.xmm[i] {
-            lines.push(format!(
-                "  xmm{i}: hardware={:#034x}  remu64={:#034x}\n        lanes: {}",
-                native.xmm[i],
-                emulated.xmm[i],
-                lane_diff(case.lanes, native.xmm[i], emulated.xmm[i])
-            ));
+        // The destination of an approximation case is held to the SDM's error
+        // bound instead of to equality — and only that one register, and only
+        // for a case that declared itself. Every other register, including the
+        // sources, still has to match bit for bit.
+        match case.approx {
+            Some(approx) if i == DEST_XMM => {
+                let bad = approx_lane_diff(approx, native.xmm[i], emulated.xmm[i]);
+                if !bad.is_empty() {
+                    lines.push(format!(
+                        "  xmm{i}: hardware={:#034x}  remu64={:#034x}\n        {}",
+                        native.xmm[i],
+                        emulated.xmm[i],
+                        bad.join("\n        ")
+                    ));
+                }
+            }
+            _ if native.xmm[i] != emulated.xmm[i] => {
+                lines.push(format!(
+                    "  xmm{i}: hardware={:#034x}  remu64={:#034x}\n        lanes: {}",
+                    native.xmm[i],
+                    emulated.xmm[i],
+                    lane_diff(case.lanes, native.xmm[i], emulated.xmm[i])
+                ));
+            }
+            _ => {}
         }
         // The upper half exists only for a case that declared itself 256 bits
         // wide; for every other case it is zero on both sides by construction,
         // and comparing it would assert something neither engine was asked.
-        if case.wide && native.ymm_hi[i] != emulated.ymm_hi[i] {
-            lines.push(format!(
-                "  ymm{i}.hi: hardware={:#034x}  remu64={:#034x}\n            lanes: {}",
-                native.ymm_hi[i],
-                emulated.ymm_hi[i],
-                lane_diff(case.lanes, native.ymm_hi[i], emulated.ymm_hi[i])
-            ));
+        //
+        // The destination's upper half of an approximation case is held to the
+        // same error bound as its lower half, and for the same reason: a
+        // 256-bit `VRCPPS` approximates all eight lanes, not the low four. The
+        // bound applies to the *destination* register, not to the low 128 bits
+        // of it. Every other register's upper half, including the sources',
+        // still has to match bit for bit.
+        if case.wide {
+            match case.approx {
+                Some(approx) if i == DEST_XMM => {
+                    let bad = approx_lane_diff(approx, native.ymm_hi[i], emulated.ymm_hi[i]);
+                    if !bad.is_empty() {
+                        lines.push(format!(
+                            "  ymm{i}.hi: hardware={:#034x}  remu64={:#034x}\n            {}",
+                            native.ymm_hi[i],
+                            emulated.ymm_hi[i],
+                            bad.join("\n            ")
+                        ));
+                    }
+                }
+                _ if native.ymm_hi[i] != emulated.ymm_hi[i] => {
+                    lines.push(format!(
+                        "  ymm{i}.hi: hardware={:#034x}  remu64={:#034x}\n            lanes: {}",
+                        native.ymm_hi[i],
+                        emulated.ymm_hi[i],
+                        lane_diff(case.lanes, native.ymm_hi[i], emulated.ymm_hi[i])
+                    ));
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1955,12 +2613,30 @@ fn compare(
         ));
     }
 
+    // A transcendental's slot is compared as a number under the bound, and its
+    // bytes are then held out of the exact comparison below — only its bytes.
+    let mut approximated = vec![false; native_stack.len()];
+    for slot in &case.approx_slots {
+        let at = (STACK_OFF as i32 + slot.offset) as usize - STACK_LO;
+        let read = |bytes: &[u8]| {
+            f64::from_bits(u64::from_le_bytes(
+                bytes[at..at + 8].try_into().expect("eight bytes"),
+            ))
+        };
+        if let Some(complaint) =
+            transcendental_diff(read(native_stack), read(emulated_stack), slot.compare_value)
+        {
+            lines.push(format!("  st  : [{:#x}] {complaint}", STACK_LO + at));
+        }
+        approximated[at..at + 8].fill(true);
+    }
+
     // Whatever the instruction wrote to the scratch page must match byte for
     // byte. For a non-writing case this asserts that neither engine scribbles
     // where it should not; for a string case it is the check that actually
     // catches a miscounted copy, whose registers can look entirely plausible.
     let bad: Vec<usize> = (0..native_stack.len())
-        .filter(|&i| native_stack[i] != emulated_stack[i])
+        .filter(|&i| !approximated[i] && native_stack[i] != emulated_stack[i])
         .collect();
     if let (Some(first), Some(last)) = (bad.first(), bad.last()) {
         lines.push(format!(

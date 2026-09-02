@@ -1,6 +1,9 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
+mod evex;
 mod instructions;
+
+use core::cmp::Ordering;
 
 use crate::DEFAULT_PAGE_SIZE;
 use crate::OwnedMemory;
@@ -317,6 +320,15 @@ fn updates_fpu_instruction_pointer(mnemonic: Mnemonic) -> bool {
             | Mnemonic::Fdecstp
             | Mnemonic::Fincstp
             | Mnemonic::Ffree
+            | Mnemonic::Fcmovb
+            | Mnemonic::Fcmove
+            | Mnemonic::Fcmovbe
+            | Mnemonic::Fcmovu
+            | Mnemonic::Fcmovnb
+            | Mnemonic::Fcmovne
+            | Mnemonic::Fcmovnbe
+            | Mnemonic::Fcmovnu
+            | Mnemonic::Fnop
     )
 }
 
@@ -1126,6 +1138,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     fn execute_instruction(&mut self, inst: &Instruction) -> Result<()> {
+        // The single funnel every executed instruction passes through, and the
+        // only caller of this function is `step_inner`, so there is no second
+        // way into the dispatch table below.
+        //
+        // It runs *first*, ahead of even the x87 instruction-pointer update,
+        // because an instruction remu64 is about to refuse must not leave a
+        // trace of having half-happened. See `engine/evex.rs` for why the
+        // refusal is per-feature rather than per-encoding, and for why placing
+        // it here — rather than in each arm — is what stops a future handler
+        // from silently widening the AVX-512 exposure.
+        evex::guard(inst)?;
+
         if updates_fpu_instruction_pointer(inst.mnemonic()) {
             self.engine.cpu.fpu.last_instruction_pointer = inst.ip();
         }
@@ -1271,7 +1295,35 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Movd => self.execute_movd(inst),
             Mnemonic::Movq => self.execute_movq(inst),
             Mnemonic::Movss => self.execute_movss(inst),
+            // The half-moves. `MOVLHPS` dispatched and its five relatives did
+            // not, including its own mirror `MOVHLPS` — which is how a compiler
+            // spills and reloads half a vector, and shares an opcode with
+            // `MOVLPS` so that a decoder-level confusion between them is a live
+            // possibility rather than a hypothetical one. Each pair is one
+            // handler told which half it moves; see `XmmHalf`.
+            Mnemonic::Movhps => self.execute_movhps(inst),
+            Mnemonic::Movlps => self.execute_movlps(inst),
+            Mnemonic::Movhpd => self.execute_movhpd(inst),
+            Mnemonic::Movlpd => self.execute_movlpd(inst),
+            Mnemonic::Movhlps => self.execute_movhlps(inst),
             Mnemonic::Movlhps => self.execute_movlhps(inst),
+            // The non-temporal stores and the streaming load. Every one of them
+            // is its ordinary sibling plus a cache hint remu64 has no cache to
+            // apply it to, so they route to the same 128-bit move — see
+            // `sse_move_128`, which sets out why that is exact rather than an
+            // approximation. LDDQU is not even a hint: it is MOVDQU with a
+            // permission about how the bus may be used.
+            Mnemonic::Movntps => self.execute_movntps(inst),
+            Mnemonic::Movntpd => self.execute_movntpd(inst),
+            Mnemonic::Movntdq => self.execute_movntdq(inst),
+            Mnemonic::Movntdqa => self.execute_movntdqa(inst),
+            Mnemonic::Movnti => self.execute_movnti(inst),
+            Mnemonic::Lddqu => self.execute_lddqu(inst),
+            // The one vector store with an implicit address and a per-byte
+            // mask. A masked-off byte must not be written at all, which is
+            // observable through the write hooks even where the value would
+            // have been the same.
+            Mnemonic::Maskmovdqu => self.execute_maskmovdqu(inst),
             Mnemonic::Vzeroupper => self.execute_vzeroupper(inst),
             Mnemonic::Vaddps => self.execute_vaddps(inst),
             Mnemonic::Vsubps => self.execute_vsubps(inst),
@@ -1287,6 +1339,30 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Vmaxpd => self.execute_vmaxpd(inst),
             Mnemonic::Vminps => self.execute_vminps(inst),
             Mnemonic::Vminpd => self.execute_vminpd(inst),
+            // The AVX *scalar* forms. Three operands, not two: the bits above
+            // lane 0 come from source 1 rather than from the destination, and
+            // bits 255:128 are zeroed. See engine/instructions/avx_arithmetic.rs.
+            Mnemonic::Vaddss => self.execute_vaddss(inst),
+            Mnemonic::Vsubss => self.execute_vsubss(inst),
+            Mnemonic::Vmulss => self.execute_vmulss(inst),
+            Mnemonic::Vdivss => self.execute_vdivss(inst),
+            Mnemonic::Vsqrtss => self.execute_vsqrtss(inst),
+            Mnemonic::Vaddsd => self.execute_vaddsd(inst),
+            Mnemonic::Vsubsd => self.execute_vsubsd(inst),
+            Mnemonic::Vmulsd => self.execute_vmulsd(inst),
+            Mnemonic::Vdivsd => self.execute_vdivsd(inst),
+            Mnemonic::Vsqrtsd => self.execute_vsqrtsd(inst),
+            Mnemonic::Vmovss => self.execute_vmovss(inst),
+            Mnemonic::Vmovsd => self.execute_vmovsd(inst),
+            // VCOMISS/VUCOMISS/VCOMISD/VUCOMISD have the same two operands as
+            // their SSE originals and write nothing but EFLAGS, so there is no
+            // destination for the VEX zero-upper rule to apply to and no
+            // behaviour left for a separate handler to hold. They dispatch to
+            // the SSE handlers rather than to copies of them.
+            Mnemonic::Vcomiss => self.execute_comiss(inst),
+            Mnemonic::Vucomiss => self.execute_ucomiss(inst),
+            Mnemonic::Vcomisd => self.execute_comisd(inst),
+            Mnemonic::Vucomisd => self.execute_ucomisd(inst),
             Mnemonic::Vandps => self.execute_vandps(inst),
             Mnemonic::Vandpd => self.execute_vandpd(inst),
             Mnemonic::Vorps => self.execute_vorps(inst),
@@ -1393,9 +1469,40 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // (see engine/instructions/avx2_integer.rs).
             Mnemonic::Vpermd | Mnemonic::Vpermps => self.execute_vpermd(inst),
             Mnemonic::Vpermq | Mnemonic::Vpermpd => self.execute_vpermq(inst),
-            Mnemonic::Vperm2i128 => self.execute_vperm2i128(inst),
+            // VPERM2F128 and VEXTRACTF128 move 128-bit lanes and do not look at
+            // what is in them, so they are their integer twins bit for bit —
+            // the float/integer domain tag the two mnemonics differ by is a
+            // bypass-latency hint the hardware acts on and the architecture's
+            // result does not. Same argument as VMOVAPS/VMOVAPD.
+            Mnemonic::Vperm2i128 | Mnemonic::Vperm2f128 => self.execute_vperm2i128(inst),
             Mnemonic::Vinserti128 => self.execute_vinserti128(inst),
-            Mnemonic::Vextracti128 => self.execute_vextracti128(inst),
+            Mnemonic::Vextracti128 | Mnemonic::Vextractf128 => self.execute_vextracti128(inst),
+            // The VEX widening moves. Not per-128-bit-half: at VEX.256 they read
+            // only the *low* half of the source, so they cannot go through
+            // `execute_vex_unop`. See engine/instructions/packed_conversion.rs.
+            Mnemonic::Vpmovsxbw => self.execute_vpmovsxbw(inst),
+            Mnemonic::Vpmovsxbd => self.execute_vpmovsxbd(inst),
+            Mnemonic::Vpmovsxbq => self.execute_vpmovsxbq(inst),
+            Mnemonic::Vpmovsxwd => self.execute_vpmovsxwd(inst),
+            Mnemonic::Vpmovsxwq => self.execute_vpmovsxwq(inst),
+            Mnemonic::Vpmovsxdq => self.execute_vpmovsxdq(inst),
+            Mnemonic::Vpmovzxbw => self.execute_vpmovzxbw(inst),
+            Mnemonic::Vpmovzxbd => self.execute_vpmovzxbd(inst),
+            Mnemonic::Vpmovzxbq => self.execute_vpmovzxbq(inst),
+            Mnemonic::Vpmovzxwd => self.execute_vpmovzxwd(inst),
+            Mnemonic::Vpmovzxwq => self.execute_vpmovzxwq(inst),
+            Mnemonic::Vpmovzxdq => self.execute_vpmovzxdq(inst),
+            // The VEX horizontals and multiply-adds — per 128-bit lane, which
+            // for the horizontals is the whole surprise.
+            Mnemonic::Vphaddw => self.execute_vphaddw(inst),
+            Mnemonic::Vphaddd => self.execute_vphaddd(inst),
+            Mnemonic::Vphaddsw => self.execute_vphaddsw(inst),
+            Mnemonic::Vphsubw => self.execute_vphsubw(inst),
+            Mnemonic::Vphsubd => self.execute_vphsubd(inst),
+            Mnemonic::Vphsubsw => self.execute_vphsubsw(inst),
+            Mnemonic::Vpmaddwd => self.execute_vpmaddwd(inst),
+            Mnemonic::Vpmaddubsw => self.execute_vpmaddubsw(inst),
+            Mnemonic::Vmpsadbw => self.execute_vmpsadbw(inst),
             Mnemonic::Vpbroadcastb => self.execute_vpbroadcastb(inst),
             Mnemonic::Vpbroadcastw => self.execute_vpbroadcastw(inst),
             Mnemonic::Vpbroadcastd => self.execute_vpbroadcastd(inst),
@@ -1421,6 +1528,118 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Vgatherqpd => self.execute_vgatherqpd(inst),
             Mnemonic::Vcmpps => self.execute_vcmpps(inst),
             Mnemonic::Vcmppd => self.execute_vcmppd(inst),
+            // The scalar compares, whose imm8 carries the same predicate table
+            // as the packed ones — see `compare_predicate`, which is now the
+            // single copy of it for both precisions and all thirty-two values.
+            Mnemonic::Vcmpss => self.execute_vcmpss(inst),
+            Mnemonic::Vcmpsd => self.execute_vcmpsd(inst),
+
+            // ---------------------------------------------------------------
+            // The VEX conversions. Each names the same handler its legacy twin
+            // does wherever the two encodings genuinely are one instruction —
+            // the float-to-GPR forms, where there is no upper 128 bits to zero
+            // and no source 1 to merge from — and a `V`-prefixed sibling
+            // otherwise, which differs from the legacy one only in the two
+            // rules `sse_conversion.rs`'s module comment states.
+            // ---------------------------------------------------------------
+            Mnemonic::Vcvtps2pd => self.execute_vcvtps2pd(inst),
+            Mnemonic::Vcvtpd2ps => self.execute_vcvtpd2ps(inst),
+            Mnemonic::Vcvtdq2pd => self.execute_vcvtdq2pd(inst),
+            Mnemonic::Vcvtdq2ps => self.execute_vcvtdq2ps(inst),
+            Mnemonic::Vcvtps2dq => self.execute_vcvtps2dq(inst),
+            Mnemonic::Vcvttps2dq => self.execute_vcvttps2dq(inst),
+            Mnemonic::Vcvtpd2dq => self.execute_vcvtpd2dq(inst),
+            Mnemonic::Vcvttpd2dq => self.execute_vcvttpd2dq(inst),
+            Mnemonic::Vcvtss2sd => self.execute_vcvtss2sd(inst),
+            Mnemonic::Vcvtsd2ss => self.execute_vcvtsd2ss(inst),
+            Mnemonic::Vcvtsi2ss => self.execute_vcvtsi2ss(inst),
+            Mnemonic::Vcvtsi2sd => self.execute_vcvtsi2sd(inst),
+            // Destination is a GPR: identical to the legacy form in every way
+            // this engine models, so it dispatches to the same function rather
+            // than to a copy that could drift.
+            Mnemonic::Vcvtss2si => self.execute_cvtss2si(inst),
+            Mnemonic::Vcvtsd2si => self.execute_cvtsd2si(inst),
+            Mnemonic::Vcvttss2si => self.execute_cvttss2si(inst),
+            Mnemonic::Vcvttsd2si => self.execute_cvttsd2si(inst),
+
+            // MOVMSK writes a GPR, so — like the conversions above — the VEX
+            // forms are the legacy handler. What they add is a second vector
+            // length: `VMOVMSKPS r32, ymm` collects eight sign bits, and
+            // `movmsk` reads the count off the source register.
+            Mnemonic::Vmovmskps => self.execute_movmskps(inst),
+            Mnemonic::Vmovmskpd => self.execute_movmskpd(inst),
+            Mnemonic::Vpmovmskb => self.execute_pmovmskb(inst),
+
+            // The half-moves and the register-source mirrors, in the VEX
+            // three-operand shape that merges from source 1.
+            Mnemonic::Vmovhps => self.execute_movhps(inst),
+            Mnemonic::Vmovlps => self.execute_movlps(inst),
+            Mnemonic::Vmovhpd => self.execute_movhpd(inst),
+            Mnemonic::Vmovlpd => self.execute_movlpd(inst),
+            Mnemonic::Vmovhlps => self.execute_movhlps(inst),
+            Mnemonic::Vmovlhps => self.execute_movlhps(inst),
+
+            // Blends. VBLENDVPS/VBLENDVPD take their mask in an explicit fourth
+            // register operand and select on its sign bit — not on the implicit
+            // XMM0 of the SSE forms, and not on the whole lane being non-zero.
+            Mnemonic::Vblendps => self.execute_vblendps(inst),
+            Mnemonic::Vblendpd => self.execute_vblendpd(inst),
+            Mnemonic::Vblendvps => self.execute_vblendvps(inst),
+            Mnemonic::Vblendvpd => self.execute_vblendvpd(inst),
+
+            // ROUND, whose imm8 bit 2 chooses between MXCSR.RC and imm8[1:0].
+            Mnemonic::Vroundps => self.execute_vroundps(inst),
+            Mnemonic::Vroundpd => self.execute_vroundpd(inst),
+            Mnemonic::Vroundss => self.execute_vroundss(inst),
+            Mnemonic::Vroundsd => self.execute_vroundsd(inst),
+
+            // PTEST writes only flags; the 256-bit form tests all 256 bits.
+            Mnemonic::Vptest => self.execute_ptest(inst),
+            Mnemonic::Vdpps => self.execute_vdpps(inst),
+            Mnemonic::Vdppd => self.execute_vdppd(inst),
+
+            // The VEX moves that were missing: LDDQU and the four non-temporal
+            // forms, all of them `vex_move` for the reasons stated there.
+            Mnemonic::Vlddqu => self.execute_vlddqu(inst),
+            Mnemonic::Vmovntps => self.execute_vmovntps(inst),
+            Mnemonic::Vmovntpd => self.execute_vmovntpd(inst),
+            Mnemonic::Vmovntdq => self.execute_vmovntdq(inst),
+            Mnemonic::Vmovntdqa => self.execute_vmovntdqa(inst),
+
+            // EXTRACTPS writes a GPR or memory, so its VEX form is the legacy
+            // handler; INSERTPS writes a vector and so takes the VEX merge.
+            Mnemonic::Vextractps => self.execute_extractps(inst),
+            Mnemonic::Vinsertps => self.execute_vinsertps(inst),
+            // Bit for bit VBROADCASTI128 — see `execute_vbroadcastf128`.
+            Mnemonic::Vbroadcastf128 => self.execute_vbroadcastf128(inst),
+            // VZEROALL is NOT VZEROUPPER: it clears the XMM halves too.
+            Mnemonic::Vzeroall => self.execute_vzeroall(inst),
+
+            // SSE3's float family under a VEX prefix, per 128-bit lane.
+            Mnemonic::Vhaddps => self.execute_vhaddps(inst),
+            Mnemonic::Vhaddpd => self.execute_vhaddpd(inst),
+            Mnemonic::Vhsubps => self.execute_vhsubps(inst),
+            Mnemonic::Vhsubpd => self.execute_vhsubpd(inst),
+            Mnemonic::Vaddsubps => self.execute_vaddsubps(inst),
+            Mnemonic::Vaddsubpd => self.execute_vaddsubpd(inst),
+            Mnemonic::Vmovddup => self.execute_vmovddup(inst),
+            Mnemonic::Vmovshdup => self.execute_vmovshdup(inst),
+            Mnemonic::Vmovsldup => self.execute_vmovsldup(inst),
+
+            // Found missing by the probe rather than by any list: the scalar
+            // MIN/MAX, the reciprocal approximations, and the float unpacks.
+            Mnemonic::Vmaxss => self.execute_vmaxss(inst),
+            Mnemonic::Vminss => self.execute_vminss(inst),
+            Mnemonic::Vmaxsd => self.execute_vmaxsd(inst),
+            Mnemonic::Vminsd => self.execute_vminsd(inst),
+            Mnemonic::Vrcpps => self.execute_vrcpps(inst),
+            Mnemonic::Vrcpss => self.execute_vrcpss(inst),
+            Mnemonic::Vrsqrtps => self.execute_vrsqrtps(inst),
+            Mnemonic::Vrsqrtss => self.execute_vrsqrtss(inst),
+            Mnemonic::Vunpcklps => self.execute_vunpcklps(inst),
+            Mnemonic::Vunpckhps => self.execute_vunpckhps(inst),
+            Mnemonic::Vunpcklpd => self.execute_vunpcklpd(inst),
+            Mnemonic::Vunpckhpd => self.execute_vunpckhpd(inst),
             Mnemonic::Vshufps => self.execute_vshufps(inst),
             Mnemonic::Vshufpd => self.execute_vshufpd(inst),
             Mnemonic::Imul => self.execute_imul(inst),
@@ -1486,7 +1705,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Pextrw => self.execute_pextrw(inst),
             Mnemonic::Pinsrw => self.execute_pinsrw(inst),
             Mnemonic::Pmovmskb => self.execute_pmovmskb(inst),
-            Mnemonic::Vpmovmskb => self.execute_vpmovmskb(inst),
             Mnemonic::Pavgb => self.execute_pavgb(inst),
             Mnemonic::Pavgw => self.execute_pavgw(inst),
             Mnemonic::Pmaxub => self.execute_pmaxub(inst),
@@ -1535,6 +1753,17 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Cmpss => self.execute_cmpss(inst),
             Mnemonic::Comiss => self.execute_comiss(inst),
             Mnemonic::Ucomiss => self.execute_ucomiss(inst),
+            // The double-precision compares, and the packed-double predicate
+            // form. Like the packed-double arithmetic below, these were the
+            // missing half of a family CPUID has advertised all along: every
+            // comparison of two doubles a compiler emits is one of these three.
+            Mnemonic::Cmppd => self.execute_cmppd(inst),
+            Mnemonic::Comisd => self.execute_comisd(inst),
+            Mnemonic::Ucomisd => self.execute_ucomisd(inst),
+            // The sign-bit masks, which appear in essentially every vectorised
+            // loop: they are how branchy code asks "did any lane match".
+            Mnemonic::Movmskps => self.execute_movmskps(inst),
+            Mnemonic::Movmskpd => self.execute_movmskpd(inst),
             Mnemonic::Movaps => self.execute_movaps(inst),
             // MOVAPD is bit-for-bit identical to MOVAPS: a 128-bit register/memory move with no
             // numeric interpretation of the bits it copies. The only real architectural
@@ -1549,8 +1778,57 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Subps => self.execute_subps(inst),
             Mnemonic::Mulps => self.execute_mulps(inst),
             Mnemonic::Divps => self.execute_divps(inst),
+            // The packed-double siblings. CPUID has advertised SSE2 all along
+            // while these fell to the unsupported arm, so every one of them is
+            // an advertised instruction the engine refused to run.
+            Mnemonic::Addpd => self.execute_addpd(inst),
+            Mnemonic::Subpd => self.execute_subpd(inst),
+            Mnemonic::Mulpd => self.execute_mulpd(inst),
+            Mnemonic::Divpd => self.execute_divpd(inst),
+            // MIN/MAX at both widths and both shapes. Their NaN and signed-zero
+            // rules are the SDM's, not the language's — see `sse_max`.
+            Mnemonic::Maxps => self.execute_maxps(inst),
+            Mnemonic::Minps => self.execute_minps(inst),
+            Mnemonic::Maxpd => self.execute_maxpd(inst),
+            Mnemonic::Minpd => self.execute_minpd(inst),
+            Mnemonic::Maxss => self.execute_maxss(inst),
+            Mnemonic::Minss => self.execute_minss(inst),
+            Mnemonic::Maxsd => self.execute_maxsd(inst),
+            Mnemonic::Minsd => self.execute_minsd(inst),
+            Mnemonic::Sqrtps => self.execute_sqrtps(inst),
+            Mnemonic::Sqrtpd => self.execute_sqrtpd(inst),
+            Mnemonic::Sqrtss => self.execute_sqrtss(inst),
+            Mnemonic::Sqrtsd => self.execute_sqrtsd(inst),
+            Mnemonic::Rcpps => self.execute_rcpps(inst),
+            Mnemonic::Rcpss => self.execute_rcpss(inst),
+            Mnemonic::Rsqrtps => self.execute_rsqrtps(inst),
+            Mnemonic::Rsqrtss => self.execute_rsqrtss(inst),
+            // SSE3. The nine of them land together with CPUID.1:ECX.SSE3,
+            // which was correctly clear until this arm existed: the horizontal
+            // adds are what a compiler emits to reduce a vector to a scalar,
+            // ADDSUB is the complex-multiply idiom, and the three duplicating
+            // moves are how a scalar is splatted before one.
+            Mnemonic::Haddps => self.execute_haddps(inst),
+            Mnemonic::Haddpd => self.execute_haddpd(inst),
+            Mnemonic::Hsubps => self.execute_hsubps(inst),
+            Mnemonic::Hsubpd => self.execute_hsubpd(inst),
+            Mnemonic::Addsubps => self.execute_addsubps(inst),
+            Mnemonic::Addsubpd => self.execute_addsubpd(inst),
+            Mnemonic::Movddup => self.execute_movddup(inst),
+            Mnemonic::Movshdup => self.execute_movshdup(inst),
+            Mnemonic::Movsldup => self.execute_movsldup(inst),
             Mnemonic::Andps => self.execute_andps(inst),
             Mnemonic::Orps => self.execute_orps(inst),
+            // The bitwise family, closed. `ANDPS`/`ORPS`/`XORPS` dispatched and
+            // their `pd` siblings did not, and neither `ANDNPS` nor `ANDNPD`
+            // existed at all — which matters more than the symmetry: ANDN is
+            // how a compiler *clears* the bits a mask selects, and it is the one
+            // member of the family whose operands are not interchangeable.
+            Mnemonic::Andpd => self.execute_andpd(inst),
+            Mnemonic::Xorpd => self.execute_xorpd(inst),
+            Mnemonic::Orpd => self.execute_orpd(inst),
+            Mnemonic::Andnps => self.execute_andnps(inst),
+            Mnemonic::Andnpd => self.execute_andnpd(inst),
             Mnemonic::Cvtps2pd => self.execute_cvtps2pd(inst),
             Mnemonic::Cvtpd2ps => self.execute_cvtpd2ps(inst),
             Mnemonic::Cvtss2sd => self.execute_cvtss2sd(inst),
@@ -1568,6 +1846,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Divss => self.execute_divss(inst),
             Mnemonic::Cvttps2dq => self.execute_cvttps2dq(inst),
             Mnemonic::Cvtdq2ps => self.execute_cvtdq2ps(inst),
+            // The packed-double conversions, the missing half of the family
+            // above. CVTPD2DQ rounds under MXCSR.RC and CVTTPD2DQ ignores it;
+            // both narrow two doubles into the low half and zero the high one,
+            // which is the rule with no packed-single analogue. CVTDQ2PD is the
+            // way back, and reads only the source's low 64 bits.
+            Mnemonic::Cvtpd2dq => self.execute_cvtpd2dq(inst),
+            Mnemonic::Cvttpd2dq => self.execute_cvttpd2dq(inst),
+            Mnemonic::Cvtdq2pd => self.execute_cvtdq2pd(inst),
             Mnemonic::Cvtsi2ss => self.execute_cvtsi2ss(inst),
             Mnemonic::Cvtsi2sd => self.execute_cvtsi2sd(inst),
             Mnemonic::Cvtss2si => self.execute_cvtss2si(inst),
@@ -1678,7 +1964,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Fidivr => self.execute_fidivr(inst),
             Mnemonic::Ldmxcsr | Mnemonic::Vldmxcsr => self.execute_ldmxcsr(inst),
             Mnemonic::Stmxcsr | Mnemonic::Vstmxcsr => self.execute_stmxcsr(inst),
-            Mnemonic::Fxrstor => self.execute_fxrstor(inst),
+            Mnemonic::Fxrstor | Mnemonic::Fxrstor64 => self.execute_fxrstor(inst),
             Mnemonic::Fxsave | Mnemonic::Fxsave64 => self.execute_fxsave(inst),
             Mnemonic::Fsqrt => self.execute_fsqrt(inst),
             Mnemonic::Fabs => self.execute_fabs(inst),
@@ -1700,6 +1986,19 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Fldlg2 => self.execute_fld_const(std::f64::consts::LOG10_2),
             Mnemonic::Fldln2 => self.execute_fld_const(std::f64::consts::LN_2),
             Mnemonic::Fxch => self.execute_fxch(inst),
+            Mnemonic::Fcmovb
+            | Mnemonic::Fcmove
+            | Mnemonic::Fcmovbe
+            | Mnemonic::Fcmovu
+            | Mnemonic::Fcmovnb
+            | Mnemonic::Fcmovne
+            | Mnemonic::Fcmovnbe
+            | Mnemonic::Fcmovnu => self.execute_fcmovcc(inst),
+            Mnemonic::Fnop => self.execute_fnop(),
+            // WAIT/FWAIT is not an x87 instruction the assembler shows you:
+            // it is the `9B` byte in front of every waiting FN-form, and the
+            // decoder hands it over separately. See `execute_fwait`.
+            Mnemonic::Wait => self.execute_fwait(),
             Mnemonic::Fninit => self.execute_fninit(),
             Mnemonic::Fnclex => self.execute_fnclex(),
             Mnemonic::Fdecstp => self.execute_fdecstp(),
@@ -1788,8 +2087,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Pmovzxwd => self.execute_pmovzxwd(inst),
             Mnemonic::Pmovzxwq => self.execute_pmovzxwq(inst),
             Mnemonic::Pmovzxdq => self.execute_pmovzxdq(inst),
-            Mnemonic::Prefetchw => self.execute_prefetchw(inst),
-            Mnemonic::Prefetcht0 => self.execute_prefetcht0(inst),
+            Mnemonic::Prefetch
+            | Mnemonic::Prefetchw
+            | Mnemonic::Prefetchwt1
+            | Mnemonic::Prefetcht0
+            | Mnemonic::Prefetcht1
+            | Mnemonic::Prefetcht2
+            | Mnemonic::Prefetchnta => self.execute_prefetch(inst),
             Mnemonic::Cmpxchg16b => self.execute_cmpxchg16b(inst),
             Mnemonic::Endbr64 => self.execute_endbr64(inst),
             Mnemonic::Kmovd => self.execute_kmovd(inst),
@@ -1799,26 +2103,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 "{:?}",
                 inst.mnemonic()
             ))),
-        }
-    }
-
-    /// The predicate a CMPPS/CMPSS/CMPSD immediate selects.
-    ///
-    /// Generic over the precision so the single and double forms cannot drift
-    /// apart. "Unordered" is `partial_cmp` returning nothing, which is exactly
-    /// what IEEE-754 means by it and what `is_nan` on either operand was
-    /// spelling out longhand.
-    fn compare_floats<T: PartialOrd>(&self, a: T, b: T, imm: u8) -> bool {
-        let unordered = a.partial_cmp(&b).is_none();
-        match imm & 7 {
-            0 => a == b,     // Equal
-            1 => a < b,      // Less than
-            2 => a <= b,     // Less than or equal
-            3 => unordered,  // Unordered (NaN)
-            4 => a != b,     // Not equal — true when unordered
-            5 => !(a < b),   // Not less than
-            6 => !(a <= b),  // Not less than or equal
-            _ => !unordered, // Ordered (not NaN)
         }
     }
 
@@ -1835,23 +2119,30 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// not at all in the flags, so `unordered_on_nan` selects nothing here.
     /// It stays in the signature because the exception is the distinction, and
     /// modelling it is where the parameter becomes load-bearing.
-    fn set_comparison_flags(&mut self, a: f32, b: f32, _unordered_on_nan: bool) {
+    ///
+    /// Generic over the precision, like [`compare_floats`](Self::compare_floats)
+    /// and for the same reason: `COMISD`/`UCOMISD` write this identical table
+    /// over 64-bit operands, and a second copy is a second place for the
+    /// clearing of OF, SF and AF to be forgotten. "Unordered" is `partial_cmp`
+    /// returning nothing, which is exactly what IEEE-754 means by it and what
+    /// two `is_nan` calls were spelling out longhand.
+    fn set_comparison_flags<T: PartialOrd>(&mut self, a: T, b: T, _unordered_on_nan: bool) {
         self.engine
             .cpu
             .rflags
             .remove(Flags::ZF | Flags::CF | Flags::PF | Flags::OF | Flags::SF | Flags::AF);
 
-        if a.is_nan() || b.is_nan() {
-            self.engine
+        match a.partial_cmp(&b) {
+            None => self
+                .engine
                 .cpu
                 .rflags
-                .insert(Flags::ZF | Flags::CF | Flags::PF);
-        } else if a == b {
-            self.engine.cpu.rflags.insert(Flags::ZF);
-        } else if a < b {
-            self.engine.cpu.rflags.insert(Flags::CF);
+                .insert(Flags::ZF | Flags::CF | Flags::PF),
+            Some(Ordering::Equal) => self.engine.cpu.rflags.insert(Flags::ZF),
+            Some(Ordering::Less) => self.engine.cpu.rflags.insert(Flags::CF),
+            // Greater than: no flags set (all clear)
+            Some(Ordering::Greater) => {}
         }
-        // Greater than: no flags set (all clear)
     }
 
     fn packed_float_operation<F>(&self, dst: u128, src: u128, op: F) -> u128
@@ -1934,6 +2225,20 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     fn write_memory_128(&mut self, addr: u64, value: u128) -> Result<()> {
         let bytes = value.to_le_bytes();
         self.mem_write_with_hooks(addr, &bytes)
+    }
+
+    /// The half-width store `MOVHPS`/`MOVLPS`/`MOVHPD`/`MOVLPD` need: eight
+    /// bytes and no more, so the eight the instruction does not name stay as
+    /// they were.
+    fn write_memory_64(&mut self, addr: u64, value: u64) -> Result<()> {
+        let bytes = value.to_le_bytes();
+        self.mem_write_with_hooks(addr, &bytes)
+    }
+
+    /// One byte, for `MASKMOVDQU`, whose whole point is that the bytes its mask
+    /// clears are not written at all.
+    fn write_memory_8(&mut self, addr: u64, value: u8) -> Result<()> {
+        self.mem_write_with_hooks(addr, &[value])
     }
 
     /// Compute the effective linear address for a memory operand.
@@ -2515,84 +2820,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 "Unsupported memory size: {}",
                 size
             ))),
-        }
-    }
-
-    fn compare_floats_avx(&self, a: f32, b: f32, imm: u8) -> bool {
-        // AVX comparison predicates (0-31)
-        match imm & 0x1F {
-            0 => a == b,                                   // EQ_OQ (Equal, Ordered, Quiet)
-            1 => a < b,                                    // LT_OS (Less Than, Ordered, Signaling)
-            2 => a <= b, // LE_OS (Less Than or Equal, Ordered, Signaling)
-            3 => a.is_nan() || b.is_nan(), // UNORD_Q (Unordered, Quiet)
-            4 => !(a == b), // NEQ_UQ (Not Equal, Unordered, Quiet)
-            5 => !(a < b), // NLT_US (Not Less Than, Unordered, Signaling)
-            6 => !(a <= b), // NLE_US (Not Less Than or Equal, Unordered, Signaling)
-            7 => !(a.is_nan() || b.is_nan()), // ORD_Q (Ordered, Quiet)
-            8 => a == b || (a.is_nan() || b.is_nan()), // EQ_UQ (Equal, Unordered, Quiet)
-            9 => !(a >= b), // NGE_US (Not Greater Than or Equal, Unordered, Signaling)
-            10 => !(a > b), // NGT_US (Not Greater Than, Unordered, Signaling)
-            11 => false, // FALSE_OQ (Always False, Ordered, Quiet)
-            12 => !((a == b) || a.is_nan() || b.is_nan()), // NEQ_OQ (Not Equal, Ordered, Quiet)
-            13 => a >= b, // GE_OS (Greater Than or Equal, Ordered, Signaling)
-            14 => a > b, // GT_OS (Greater Than, Ordered, Signaling)
-            15 => true,  // TRUE_UQ (Always True, Unordered, Quiet)
-            16 => a == b && !(a.is_nan() || b.is_nan()), // EQ_OS (Equal, Ordered, Signaling)
-            17 => a < b && !(a.is_nan() || b.is_nan()), // LT_OQ (Less Than, Ordered, Quiet)
-            18 => a <= b && !(a.is_nan() || b.is_nan()), // LE_OQ (Less Than or Equal, Ordered, Quiet)
-            19 => a.is_nan() || b.is_nan(),              // UNORD_S (Unordered, Signaling)
-            20 => a != b || (a.is_nan() || b.is_nan()),  // NEQ_US (Not Equal, Unordered, Signaling)
-            21 => !(a < b) || (a.is_nan() || b.is_nan()), // NLT_UQ (Not Less Than, Unordered, Quiet)
-            22 => !(a <= b) || (a.is_nan() || b.is_nan()), // NLE_UQ (Not Less Than or Equal, Unordered, Quiet)
-            23 => !(a.is_nan() || b.is_nan()),             // ORD_S (Ordered, Signaling)
-            24 => a == b,                                  // EQ_US (Equal, Unordered, Signaling)
-            25 => !(a >= b) || (a.is_nan() || b.is_nan()), // NGE_UQ (Not Greater Than or Equal, Unordered, Quiet)
-            26 => !(a > b) || (a.is_nan() || b.is_nan()), // NGT_UQ (Not Greater Than, Unordered, Quiet)
-            27 => false, // FALSE_OS (Always False, Ordered, Signaling)
-            28 => a != b && !(a.is_nan() || b.is_nan()), // NEQ_OS (Not Equal, Ordered, Signaling)
-            29 => a >= b && !(a.is_nan() || b.is_nan()), // GE_OQ (Greater Than or Equal, Ordered, Quiet)
-            30 => a > b && !(a.is_nan() || b.is_nan()),  // GT_OQ (Greater Than, Ordered, Quiet)
-            31 => true, // TRUE_US (Always True, Unordered, Signaling)
-            _ => false,
-        }
-    }
-
-    fn compare_doubles_avx(&self, a: f64, b: f64, imm: u8) -> bool {
-        // AVX comparison predicates (0-31) - same logic as floats but with f64
-        match imm & 0x1F {
-            0 => a == b,                                   // EQ_OQ
-            1 => a < b,                                    // LT_OS
-            2 => a <= b,                                   // LE_OS
-            3 => a.is_nan() || b.is_nan(),                 // UNORD_Q
-            4 => !(a == b),                                // NEQ_UQ
-            5 => !(a < b),                                 // NLT_US
-            6 => !(a <= b),                                // NLE_US
-            7 => !(a.is_nan() || b.is_nan()),              // ORD_Q
-            8 => a == b || (a.is_nan() || b.is_nan()),     // EQ_UQ
-            9 => !(a >= b),                                // NGE_US
-            10 => !(a > b),                                // NGT_US
-            11 => false,                                   // FALSE_OQ
-            12 => !((a == b) || a.is_nan() || b.is_nan()), // NEQ_OQ
-            13 => a >= b,                                  // GE_OS
-            14 => a > b,                                   // GT_OS
-            15 => true,                                    // TRUE_UQ
-            16 => a == b && !(a.is_nan() || b.is_nan()),   // EQ_OS
-            17 => a < b && !(a.is_nan() || b.is_nan()),    // LT_OQ
-            18 => a <= b && !(a.is_nan() || b.is_nan()),   // LE_OQ
-            19 => a.is_nan() || b.is_nan(),                // UNORD_S
-            20 => a != b || (a.is_nan() || b.is_nan()),    // NEQ_US
-            21 => !(a < b) || (a.is_nan() || b.is_nan()),  // NLT_UQ
-            22 => !(a <= b) || (a.is_nan() || b.is_nan()), // NLE_UQ
-            23 => !(a.is_nan() || b.is_nan()),             // ORD_S
-            24 => a == b,                                  // EQ_US
-            25 => !(a >= b) || (a.is_nan() || b.is_nan()), // NGE_UQ
-            26 => !(a > b) || (a.is_nan() || b.is_nan()),  // NGT_UQ
-            27 => false,                                   // FALSE_OS
-            28 => a != b && !(a.is_nan() || b.is_nan()),   // NEQ_OS
-            29 => a >= b && !(a.is_nan() || b.is_nan()),   // GE_OQ
-            30 => a > b && !(a.is_nan() || b.is_nan()),    // GT_OQ
-            31 => true,                                    // TRUE_US
-            _ => false,
         }
     }
 }

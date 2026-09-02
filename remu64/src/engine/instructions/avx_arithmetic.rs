@@ -1,1454 +1,490 @@
-#![allow(clippy::needless_range_loop)]
+//! The AVX floating-point arithmetic, packed and scalar.
+//!
+//! Everything here goes through the same VEX plumbing the AVX2 integer
+//! handlers use — [`execute_vex_binop`](ExecutionContext::execute_vex_binop)
+//! and [`execute_vex_unop`](ExecutionContext::execute_vex_unop) for the packed
+//! forms, [`execute_vex_scalar`](ExecutionContext::execute_vex_scalar) for the
+//! scalar ones — so the two rules that make a VEX form different from its SSE
+//! original are each written once:
+//!
+//! * **VEX.128 zeroes bits 255:128 of the destination** (SDM Vol. 1 §3.4.1.1).
+//!   That lives in `try_write_xmm`, which every 128-bit path below reaches.
+//! * **A VEX scalar form merges from source 1, not from the destination.**
+//!   `VADDSD xmm1, xmm2, xmm3` computes lane 0 from xmm2 and xmm3 and takes
+//!   `DEST[127:64]` from **xmm2** — the destination's own upper lanes are not
+//!   read at all, which is exactly the opposite of `ADDSD xmm1, xmm2`. Taking
+//!   them from the destination is the characteristic bug, and it is invisible
+//!   to any test whose destination and first source are the same register, so
+//!   the oracle cases in `tests/differential/avx.rs` deliberately use three
+//!   distinct registers.
+//!
+//! The lane arithmetic itself is `sse_arithmetic.rs`'s: `map_packed`,
+//! `map_lanes`, `sse_binary`, `sse_max`, `sse_min` and the rounding-aware
+//! square roots. Nothing about a value changes when it is computed under a VEX
+//! prefix, so a second copy of the NaN rules here would only be a second place
+//! for them to be wrong.
 
-use super::sse_binary;
+use super::sse_arithmetic::{map_addsub, map_horizontal, map_lanes, map_packed};
+use super::{
+    RoundingMode, SseFloat, sse_binary, sse_max, sse_min, sse_reciprocal, sse_rsqrt, sse_unary,
+};
 use crate::HookManager;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
 use iced_x86::{Instruction, OpKind};
 
+/// The bits a scalar form leaves as the merge source's: everything above lane 0.
+pub(super) fn keep_above(lane_bits: u32) -> u128 {
+    !((1u128 << lane_bits) - 1)
+}
+
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
+    // -----------------------------------------------------------------------
+    // The scalar plumbing. Three operands, one lane computed, the rest of the
+    // 128 bits taken from source 1, and bits 255:128 zeroed.
+    // -----------------------------------------------------------------------
+
+    /// The low `lane_bits` bits of a VEX scalar form's third operand — an XMM
+    /// register's lane 0, or a 4- or 8-byte load.
+    ///
+    /// The load width is the *lane* width and not 16 bytes, which matters:
+    /// `VADDSD xmm1, xmm2, m64` reads eight bytes, and an implementation that
+    /// read sixteen would fault on an operand sitting in the last eight bytes
+    /// of a page.
+    fn vex_scalar_source(
+        &mut self,
+        inst: &Instruction,
+        mnemonic: &str,
+        lane_bits: u32,
+    ) -> Result<u128> {
+        match inst.op_kind(2) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(2))?;
+                Ok(self.engine.cpu.try_read_xmm(src_reg)? & !keep_above(lane_bits))
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 2)?;
+                if lane_bits == 32 {
+                    Ok(self.read_memory_32(addr)? as u128)
+                } else {
+                    Ok(self.read_memory_64(addr)? as u128)
+                }
+            }
+            kind => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Unsupported {mnemonic} source operand type: {kind:?}"
+            ))),
+        }
+    }
+
+    /// `dst = op0`, `src1 = op1`, `src2 = op2/m32/m64`: lane 0 of the result is
+    /// `op(src1_low, src2_low)`, bits 127:`lane_bits` come from **src1**, and
+    /// bits 255:128 are zeroed.
+    ///
+    /// `op` receives the two low lanes already masked to `lane_bits` and
+    /// returns the new low lane. The raw-bits signature is what lets the moves
+    /// share this with the arithmetic: `VMOVSS`'s three-operand form is exactly
+    /// this merge with `op = |_, src2| src2`, so "which bits does a VEX scalar
+    /// form keep" is answered in one place for the whole family rather than
+    /// once per mnemonic.
+    pub(super) fn execute_vex_scalar(
+        &mut self,
+        inst: &Instruction,
+        mnemonic: &str,
+        lane_bits: u32,
+        op: impl FnOnce(u128, u128) -> u128,
+    ) -> Result<()> {
+        // Three operands, or four when the form carries an imm8 -- VCMPSS,
+        // VCMPSD, VROUNDSS and VROUNDSD. The immediate is always last and the
+        // three that matter here keep their positions, so the merge is the same
+        // either way; the caller has already read the immediate off `inst`.
+        let imm_form = inst.op_count() == 4 && inst.op_kind(3) == OpKind::Immediate8;
+        if !(inst.op_count() == 3 || imm_form) {
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{mnemonic} requires 3 operands, or 3 operands and an immediate"
+            )));
+        }
+
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src1_reg = self.convert_register(inst.op_register(1))?;
+        let src1 = self.engine.cpu.try_read_xmm(src1_reg)?;
+        let src2 = self.vex_scalar_source(inst, mnemonic, lane_bits)?;
+
+        let low = op(src1 & !keep_above(lane_bits), src2) & !keep_above(lane_bits);
+        let result = (src1 & keep_above(lane_bits)) | low;
+        self.engine.cpu.try_write_xmm(dst_reg, result)
+    }
+
+    /// [`execute_vex_scalar`](Self::execute_vex_scalar) with the two lanes read
+    /// as IEEE-754 values of the closure's own type, which is where the lane
+    /// width comes from.
+    fn execute_vex_scalar_float<T: SseFloat>(
+        &mut self,
+        inst: &Instruction,
+        mnemonic: &str,
+        op: impl FnOnce(T, T) -> T,
+    ) -> Result<()> {
+        self.execute_vex_scalar(inst, mnemonic, T::LANE_BITS, |a, b| {
+            op(T::from_lane(a), T::from_lane(b)).to_lane()
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Packed arithmetic. The destination is a third operand rather than one of
+    // the sources, so — unlike the SSE forms — source 1 is op1 and it is op1's
+    // NaN that survives a pair of them. `execute_vex_binop` passes them to
+    // `map_packed` in that order.
+    // -----------------------------------------------------------------------
+
     pub(crate) fn execute_vaddps(&mut self, inst: &Instruction) -> Result<()> {
-        // VADDPS - Vector Add Packed Single-Precision Floating-Point Values
-        // VEX.256: VADDPS ymm1, ymm2, ymm3/m256
-        // VEX.128: VADDPS xmm1, xmm2, xmm3/m128
-
-        // Check if this is 256-bit (YMM) or 128-bit (XMM) operation
-        let is_256bit = inst.op_register(0).is_ymm();
-
-        if inst.op_count() != 3 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "VADDPS requires exactly 3 operands".to_string(),
-            ));
-        }
-
-        if is_256bit {
-            // 256-bit YMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_ymm(src2_reg)?
-                }
-                OpKind::Memory => self.read_ymm_memory(inst, 2)?,
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VADDPS source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            // Perform packed single-precision addition
-            // Each YMM register contains 8 32-bit floats (4 per 128-bit half)
-            let mut result = [0u128; 2];
-
-            for half in 0..2 {
-                let mut float_results = [0u32; 4];
-                for i in 0..4 {
-                    let offset = i * 32;
-                    let a_bits = ((src1_data[half] >> offset) & 0xFFFFFFFF) as u32;
-                    let b_bits = ((src2_data[half] >> offset) & 0xFFFFFFFF) as u32;
-
-                    // Convert bits to f32, add, convert back to bits
-                    let a = f32::from_bits(a_bits);
-                    let b = f32::from_bits(b_bits);
-                    let sum = sse_binary(a, b, |x, y| x + y);
-                    float_results[i] = sum.to_bits();
-                }
-
-                // Pack the results back into u128
-                result[half] = (float_results[0] as u128)
-                    | ((float_results[1] as u128) << 32)
-                    | ((float_results[2] as u128) << 64)
-                    | ((float_results[3] as u128) << 96);
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_ymm(dst_reg, result)?;
-        } else {
-            // 128-bit XMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_xmm(src2_reg)?
-                }
-                OpKind::Memory => {
-                    let addr = self.calculate_memory_address(inst, 2)?;
-                    self.read_memory_128(addr)?
-                }
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VADDPS source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            // Perform packed single-precision addition for XMM (4 floats)
-            let mut float_results = [0u32; 4];
-            for i in 0..4 {
-                let offset = i * 32;
-                let a_bits = ((src1_data >> offset) & 0xFFFFFFFF) as u32;
-                let b_bits = ((src2_data >> offset) & 0xFFFFFFFF) as u32;
-
-                let a = f32::from_bits(a_bits);
-                let b = f32::from_bits(b_bits);
-                let sum = sse_binary(a, b, |x, y| x + y);
-                float_results[i] = sum.to_bits();
-            }
-
-            let result = (float_results[0] as u128)
-                | ((float_results[1] as u128) << 32)
-                | ((float_results[2] as u128) << 64)
-                | ((float_results[3] as u128) << 96);
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_xmm(dst_reg, result)?;
-        }
-
-        Ok(())
+        self.execute_vex_binop(inst, "VADDPS", |a, b| {
+            map_packed(a, b, |x: f32, y| sse_binary(x, y, |p, q| p + q))
+        })
     }
 
     pub(crate) fn execute_vsubps(&mut self, inst: &Instruction) -> Result<()> {
-        // VSUBPS - Vector Subtract Packed Single-Precision Floating-Point Values
-        // VEX.256: VSUBPS ymm1, ymm2, ymm3/m256
-        // VEX.128: VSUBPS xmm1, xmm2, xmm3/m128
-
-        // Check if this is 256-bit (YMM) or 128-bit (XMM) operation
-        let is_256bit = inst.op_register(0).is_ymm();
-
-        if inst.op_count() != 3 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "VSUBPS requires exactly 3 operands".to_string(),
-            ));
-        }
-
-        if is_256bit {
-            // 256-bit YMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_ymm(src2_reg)?
-                }
-                OpKind::Memory => self.read_ymm_memory(inst, 2)?,
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VSUBPS source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            // Perform packed single-precision subtraction
-            // Each YMM register contains 8 32-bit floats (4 per 128-bit half)
-            let mut result = [0u128; 2];
-
-            for half in 0..2 {
-                let mut float_results = [0u32; 4];
-                for i in 0..4 {
-                    let offset = i * 32;
-                    let a_bits = ((src1_data[half] >> offset) & 0xFFFFFFFF) as u32;
-                    let b_bits = ((src2_data[half] >> offset) & 0xFFFFFFFF) as u32;
-
-                    // Convert bits to f32, subtract, convert back to bits
-                    let a = f32::from_bits(a_bits);
-                    let b = f32::from_bits(b_bits);
-                    let diff = sse_binary(a, b, |x, y| x - y);
-                    float_results[i] = diff.to_bits();
-                }
-
-                // Pack the results back into u128
-                result[half] = (float_results[0] as u128)
-                    | ((float_results[1] as u128) << 32)
-                    | ((float_results[2] as u128) << 64)
-                    | ((float_results[3] as u128) << 96);
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_ymm(dst_reg, result)?;
-        } else {
-            // 128-bit XMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_xmm(src2_reg)?
-                }
-                OpKind::Memory => {
-                    let addr = self.calculate_memory_address(inst, 2)?;
-                    self.read_memory_128(addr)?
-                }
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VSUBPS source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            // Perform packed single-precision subtraction for XMM (4 floats)
-            let mut float_results = [0u32; 4];
-            for i in 0..4 {
-                let offset = i * 32;
-                let a_bits = ((src1_data >> offset) & 0xFFFFFFFF) as u32;
-                let b_bits = ((src2_data >> offset) & 0xFFFFFFFF) as u32;
-
-                let a = f32::from_bits(a_bits);
-                let b = f32::from_bits(b_bits);
-                let diff = sse_binary(a, b, |x, y| x - y);
-                float_results[i] = diff.to_bits();
-            }
-
-            let result = (float_results[0] as u128)
-                | ((float_results[1] as u128) << 32)
-                | ((float_results[2] as u128) << 64)
-                | ((float_results[3] as u128) << 96);
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_xmm(dst_reg, result)?;
-        }
-
-        Ok(())
+        self.execute_vex_binop(inst, "VSUBPS", |a, b| {
+            map_packed(a, b, |x: f32, y| sse_binary(x, y, |p, q| p - q))
+        })
     }
 
     pub(crate) fn execute_vmulps(&mut self, inst: &Instruction) -> Result<()> {
-        // VMULPS - Vector Multiply Packed Single-Precision Floating-Point Values
-        // VEX.256: VMULPS ymm1, ymm2, ymm3/m256
-        // VEX.128: VMULPS xmm1, xmm2, xmm3/m128
-
-        // Check if this is 256-bit (YMM) or 128-bit (XMM) operation
-        let is_256bit = inst.op_register(0).is_ymm();
-
-        if inst.op_count() != 3 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "VMULPS requires exactly 3 operands".to_string(),
-            ));
-        }
-
-        if is_256bit {
-            // 256-bit YMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_ymm(src2_reg)?
-                }
-                OpKind::Memory => self.read_ymm_memory(inst, 2)?,
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VMULPS source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            // Perform packed single-precision multiplication
-            // Each YMM register contains 8 32-bit floats (4 per 128-bit half)
-            let mut result = [0u128; 2];
-
-            for half in 0..2 {
-                let mut float_results = [0u32; 4];
-                for i in 0..4 {
-                    let offset = i * 32;
-                    let a_bits = ((src1_data[half] >> offset) & 0xFFFFFFFF) as u32;
-                    let b_bits = ((src2_data[half] >> offset) & 0xFFFFFFFF) as u32;
-
-                    // Convert bits to f32, multiply, convert back to bits
-                    let a = f32::from_bits(a_bits);
-                    let b = f32::from_bits(b_bits);
-                    let prod = sse_binary(a, b, |x, y| x * y);
-                    float_results[i] = prod.to_bits();
-                }
-
-                // Pack the results back into u128
-                result[half] = (float_results[0] as u128)
-                    | ((float_results[1] as u128) << 32)
-                    | ((float_results[2] as u128) << 64)
-                    | ((float_results[3] as u128) << 96);
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_ymm(dst_reg, result)?;
-        } else {
-            // 128-bit XMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_xmm(src2_reg)?
-                }
-                OpKind::Memory => {
-                    let addr = self.calculate_memory_address(inst, 2)?;
-                    self.read_memory_128(addr)?
-                }
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VMULPS source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            // Perform packed single-precision multiplication for XMM (4 floats)
-            let mut float_results = [0u32; 4];
-            for i in 0..4 {
-                let offset = i * 32;
-                let a_bits = ((src1_data >> offset) & 0xFFFFFFFF) as u32;
-                let b_bits = ((src2_data >> offset) & 0xFFFFFFFF) as u32;
-
-                let a = f32::from_bits(a_bits);
-                let b = f32::from_bits(b_bits);
-                let prod = sse_binary(a, b, |x, y| x * y);
-                float_results[i] = prod.to_bits();
-            }
-
-            let result = (float_results[0] as u128)
-                | ((float_results[1] as u128) << 32)
-                | ((float_results[2] as u128) << 64)
-                | ((float_results[3] as u128) << 96);
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_xmm(dst_reg, result)?;
-        }
-
-        Ok(())
+        self.execute_vex_binop(inst, "VMULPS", |a, b| {
+            map_packed(a, b, |x: f32, y| sse_binary(x, y, |p, q| p * q))
+        })
     }
 
     pub(crate) fn execute_vdivps(&mut self, inst: &Instruction) -> Result<()> {
-        // VDIVPS - Vector Divide Packed Single-Precision Floating-Point Values
-        // VEX.256: VDIVPS ymm1, ymm2, ymm3/m256
-        // VEX.128: VDIVPS xmm1, xmm2, xmm3/m128
-
-        // Check if this is 256-bit (YMM) or 128-bit (XMM) operation
-        let is_256bit = inst.op_register(0).is_ymm();
-
-        if inst.op_count() != 3 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "VDIVPS requires exactly 3 operands".to_string(),
-            ));
-        }
-
-        if is_256bit {
-            // 256-bit YMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_ymm(src2_reg)?
-                }
-                OpKind::Memory => self.read_ymm_memory(inst, 2)?,
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VDIVPS source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            // Perform packed single-precision division
-            // Each YMM register contains 8 32-bit floats (4 per 128-bit half)
-            let mut result = [0u128; 2];
-
-            for half in 0..2 {
-                let mut float_results = [0u32; 4];
-                for i in 0..4 {
-                    let offset = i * 32;
-                    let a_bits = ((src1_data[half] >> offset) & 0xFFFFFFFF) as u32;
-                    let b_bits = ((src2_data[half] >> offset) & 0xFFFFFFFF) as u32;
-
-                    // Convert bits to f32, divide, convert back to bits
-                    let a = f32::from_bits(a_bits);
-                    let b = f32::from_bits(b_bits);
-                    let quotient = sse_binary(a, b, |x, y| x / y);
-                    float_results[i] = quotient.to_bits();
-                }
-
-                // Pack the results back into u128
-                result[half] = (float_results[0] as u128)
-                    | ((float_results[1] as u128) << 32)
-                    | ((float_results[2] as u128) << 64)
-                    | ((float_results[3] as u128) << 96);
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_ymm(dst_reg, result)?;
-        } else {
-            // 128-bit XMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_xmm(src2_reg)?
-                }
-                OpKind::Memory => {
-                    let addr = self.calculate_memory_address(inst, 2)?;
-                    self.read_memory_128(addr)?
-                }
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VDIVPS source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            // Perform packed single-precision division for XMM (4 floats)
-            let mut float_results = [0u32; 4];
-            for i in 0..4 {
-                let offset = i * 32;
-                let a_bits = ((src1_data >> offset) & 0xFFFFFFFF) as u32;
-                let b_bits = ((src2_data >> offset) & 0xFFFFFFFF) as u32;
-
-                let a = f32::from_bits(a_bits);
-                let b = f32::from_bits(b_bits);
-                let quotient = sse_binary(a, b, |x, y| x / y);
-                float_results[i] = quotient.to_bits();
-            }
-
-            let result = (float_results[0] as u128)
-                | ((float_results[1] as u128) << 32)
-                | ((float_results[2] as u128) << 64)
-                | ((float_results[3] as u128) << 96);
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_xmm(dst_reg, result)?;
-        }
-
-        Ok(())
+        self.execute_vex_binop(inst, "VDIVPS", |a, b| {
+            map_packed(a, b, |x: f32, y| sse_binary(x, y, |p, q| p / q))
+        })
     }
 
     pub(crate) fn execute_vaddpd(&mut self, inst: &Instruction) -> Result<()> {
-        // VADDPD - Vector Add Packed Double-Precision Floating-Point Values
-        // VEX.256: VADDPD ymm1, ymm2, ymm3/m256
-        // VEX.128: VADDPD xmm1, xmm2, xmm3/m128
-
-        // Check if this is 256-bit (YMM) or 128-bit (XMM) operation
-        let is_256bit = inst.op_register(0).is_ymm();
-
-        if inst.op_count() != 3 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "VADDPD requires exactly 3 operands".to_string(),
-            ));
-        }
-
-        if is_256bit {
-            // 256-bit YMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_ymm(src2_reg)?
-                }
-                OpKind::Memory => self.read_ymm_memory(inst, 2)?,
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VADDPD source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            // Perform packed double-precision addition
-            // Each YMM register contains 4 64-bit doubles (2 per 128-bit half)
-            let mut result = [0u128; 2];
-
-            for half in 0..2 {
-                let mut double_results = [0u64; 2];
-                for i in 0..2 {
-                    let offset = i * 64;
-                    let a_bits = ((src1_data[half] >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-                    let b_bits = ((src2_data[half] >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-
-                    // Convert bits to f64, add, convert back to bits
-                    let a = f64::from_bits(a_bits);
-                    let b = f64::from_bits(b_bits);
-                    let sum = sse_binary(a, b, |x, y| x + y);
-                    double_results[i] = sum.to_bits();
-                }
-
-                // Pack the results back into u128
-                result[half] = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_ymm(dst_reg, result)?;
-        } else {
-            // 128-bit XMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_xmm(src2_reg)?
-                }
-                OpKind::Memory => {
-                    let addr = self.calculate_memory_address(inst, 2)?;
-                    self.read_memory_128(addr)?
-                }
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VADDPD source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            // Perform packed double-precision addition for XMM (2 doubles)
-            let mut double_results = [0u64; 2];
-            for i in 0..2 {
-                let offset = i * 64;
-                let a_bits = ((src1_data >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-                let b_bits = ((src2_data >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-
-                let a = f64::from_bits(a_bits);
-                let b = f64::from_bits(b_bits);
-                let sum = sse_binary(a, b, |x, y| x + y);
-                double_results[i] = sum.to_bits();
-            }
-
-            let result = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_xmm(dst_reg, result)?;
-        }
-
-        Ok(())
+        self.execute_vex_binop(inst, "VADDPD", |a, b| {
+            map_packed(a, b, |x: f64, y| sse_binary(x, y, |p, q| p + q))
+        })
     }
 
     pub(crate) fn execute_vsubpd(&mut self, inst: &Instruction) -> Result<()> {
-        // VSUBPD - Vector Subtract Packed Double-Precision Floating-Point Values
-        // VEX.256: VSUBPD ymm1, ymm2, ymm3/m256
-        // VEX.128: VSUBPD xmm1, xmm2, xmm3/m128
-
-        // Check if this is 256-bit (YMM) or 128-bit (XMM) operation
-        let is_256bit = inst.op_register(0).is_ymm();
-
-        if inst.op_count() != 3 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "VSUBPD requires exactly 3 operands".to_string(),
-            ));
-        }
-
-        if is_256bit {
-            // 256-bit YMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_ymm(src2_reg)?
-                }
-                OpKind::Memory => self.read_ymm_memory(inst, 2)?,
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VSUBPD source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            // Perform packed double-precision subtraction
-            // Each YMM register contains 4 64-bit doubles (2 per 128-bit half)
-            let mut result = [0u128; 2];
-
-            for half in 0..2 {
-                let mut double_results = [0u64; 2];
-                for i in 0..2 {
-                    let offset = i * 64;
-                    let a_bits = ((src1_data[half] >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-                    let b_bits = ((src2_data[half] >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-
-                    // Convert bits to f64, subtract, convert back to bits
-                    let a = f64::from_bits(a_bits);
-                    let b = f64::from_bits(b_bits);
-                    let diff = sse_binary(a, b, |x, y| x - y);
-                    double_results[i] = diff.to_bits();
-                }
-
-                // Pack the results back into u128
-                result[half] = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_ymm(dst_reg, result)?;
-        } else {
-            // 128-bit XMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_xmm(src2_reg)?
-                }
-                OpKind::Memory => {
-                    let addr = self.calculate_memory_address(inst, 2)?;
-                    self.read_memory_128(addr)?
-                }
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VSUBPD source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            // Perform packed double-precision subtraction for XMM (2 doubles)
-            let mut double_results = [0u64; 2];
-            for i in 0..2 {
-                let offset = i * 64;
-                let a_bits = ((src1_data >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-                let b_bits = ((src2_data >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-
-                let a = f64::from_bits(a_bits);
-                let b = f64::from_bits(b_bits);
-                let diff = sse_binary(a, b, |x, y| x - y);
-                double_results[i] = diff.to_bits();
-            }
-
-            let result = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_xmm(dst_reg, result)?;
-        }
-
-        Ok(())
+        self.execute_vex_binop(inst, "VSUBPD", |a, b| {
+            map_packed(a, b, |x: f64, y| sse_binary(x, y, |p, q| p - q))
+        })
     }
 
     pub(crate) fn execute_vmulpd(&mut self, inst: &Instruction) -> Result<()> {
-        // VMULPD - Vector Multiply Packed Double-Precision Floating-Point Values
-        // VEX.256: VMULPD ymm1, ymm2, ymm3/m256
-        // VEX.128: VMULPD xmm1, xmm2, xmm3/m128
-
-        // Check if this is 256-bit (YMM) or 128-bit (XMM) operation
-        let is_256bit = inst.op_register(0).is_ymm();
-
-        if inst.op_count() != 3 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "VMULPD requires exactly 3 operands".to_string(),
-            ));
-        }
-
-        if is_256bit {
-            // 256-bit YMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_ymm(src2_reg)?
-                }
-                OpKind::Memory => self.read_ymm_memory(inst, 2)?,
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VMULPD source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            // Perform packed double-precision multiplication
-            // Each YMM register contains 4 64-bit doubles (2 per 128-bit half)
-            let mut result = [0u128; 2];
-
-            for half in 0..2 {
-                let mut double_results = [0u64; 2];
-                for i in 0..2 {
-                    let offset = i * 64;
-                    let a_bits = ((src1_data[half] >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-                    let b_bits = ((src2_data[half] >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-
-                    // Convert bits to f64, multiply, convert back to bits
-                    let a = f64::from_bits(a_bits);
-                    let b = f64::from_bits(b_bits);
-                    let prod = sse_binary(a, b, |x, y| x * y);
-                    double_results[i] = prod.to_bits();
-                }
-
-                result[half] = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_ymm(dst_reg, result)?;
-        } else {
-            // 128-bit XMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_xmm(src2_reg)?
-                }
-                OpKind::Memory => {
-                    let addr = self.calculate_memory_address(inst, 2)?;
-                    self.read_memory_128(addr)?
-                }
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VMULPD source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            // Perform packed double-precision multiplication for XMM (2 doubles)
-            let mut double_results = [0u64; 2];
-            for i in 0..2 {
-                let offset = i * 64;
-                let a_bits = ((src1_data >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-                let b_bits = ((src2_data >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-
-                let a = f64::from_bits(a_bits);
-                let b = f64::from_bits(b_bits);
-                let prod = sse_binary(a, b, |x, y| x * y);
-                double_results[i] = prod.to_bits();
-            }
-
-            let result = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_xmm(dst_reg, result)?;
-        }
-
-        Ok(())
+        self.execute_vex_binop(inst, "VMULPD", |a, b| {
+            map_packed(a, b, |x: f64, y| sse_binary(x, y, |p, q| p * q))
+        })
     }
 
     pub(crate) fn execute_vdivpd(&mut self, inst: &Instruction) -> Result<()> {
-        // VDIVPD - Vector Divide Packed Double-Precision Floating-Point Values
-        // VEX.256: VDIVPD ymm1, ymm2, ymm3/m256
-        // VEX.128: VDIVPD xmm1, xmm2, xmm3/m128
-
-        // Check if this is 256-bit (YMM) or 128-bit (XMM) operation
-        let is_256bit = inst.op_register(0).is_ymm();
-
-        if inst.op_count() != 3 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "VDIVPD requires exactly 3 operands".to_string(),
-            ));
-        }
-
-        if is_256bit {
-            // 256-bit YMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_ymm(src2_reg)?
-                }
-                OpKind::Memory => self.read_ymm_memory(inst, 2)?,
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VDIVPD source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            // Perform packed double-precision division
-            // Each YMM register contains 4 64-bit doubles (2 per 128-bit half)
-            let mut result = [0u128; 2];
-
-            for half in 0..2 {
-                let mut double_results = [0u64; 2];
-                for i in 0..2 {
-                    let offset = i * 64;
-                    let a_bits = ((src1_data[half] >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-                    let b_bits = ((src2_data[half] >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-
-                    // Convert bits to f64, divide, convert back to bits
-                    let a = f64::from_bits(a_bits);
-                    let b = f64::from_bits(b_bits);
-                    let quotient = sse_binary(a, b, |x, y| x / y);
-                    double_results[i] = quotient.to_bits();
-                }
-
-                result[half] = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_ymm(dst_reg, result)?;
-        } else {
-            // 128-bit XMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_xmm(src2_reg)?
-                }
-                OpKind::Memory => {
-                    let addr = self.calculate_memory_address(inst, 2)?;
-                    self.read_memory_128(addr)?
-                }
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VDIVPD source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            // Perform packed double-precision division for XMM (2 doubles)
-            let mut double_results = [0u64; 2];
-            for i in 0..2 {
-                let offset = i * 64;
-                let a_bits = ((src1_data >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-                let b_bits = ((src2_data >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-
-                let a = f64::from_bits(a_bits);
-                let b = f64::from_bits(b_bits);
-                let quotient = sse_binary(a, b, |x, y| x / y);
-                double_results[i] = quotient.to_bits();
-            }
-
-            let result = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_xmm(dst_reg, result)?;
-        }
-
-        Ok(())
+        self.execute_vex_binop(inst, "VDIVPD", |a, b| {
+            map_packed(a, b, |x: f64, y| sse_binary(x, y, |p, q| p / q))
+        })
     }
 
-    pub(crate) fn execute_vsqrtps(&mut self, inst: &Instruction) -> Result<()> {
-        // VSQRTPS - Vector Square Root Packed Single-Precision Floating-Point Values
-        // VEX.256: VSQRTPS ymm1, ymm2/m256
-        // VEX.128: VSQRTPS xmm1, xmm2/m128
-
-        // Check if this is 256-bit (YMM) or 128-bit (XMM) operation
-        let is_256bit = inst.op_register(0).is_ymm();
-
-        if inst.op_count() != 2 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "VSQRTPS requires exactly 2 operands".to_string(),
-            ));
-        }
-
-        if is_256bit {
-            // 256-bit YMM operation
-            let src_data = match inst.op_kind(1) {
-                OpKind::Register => {
-                    let src_reg = self.convert_register(inst.op_register(1))?;
-                    self.engine.cpu.try_read_ymm(src_reg)?
-                }
-                OpKind::Memory => self.read_ymm_memory(inst, 1)?,
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VSQRTPS source operand type: {:?}",
-                        inst.op_kind(1)
-                    )));
-                }
-            };
-
-            // Perform packed single-precision square root
-            // Each YMM register contains 8 32-bit floats (4 per 128-bit half)
-            let mut result = [0u128; 2];
-
-            for half in 0..2 {
-                let mut float_results = [0u32; 4];
-                for i in 0..4 {
-                    let offset = i * 32;
-                    let val_bits = ((src_data[half] >> offset) & 0xFFFFFFFF) as u32;
-
-                    // Convert bits to f32, take square root, convert back to bits
-                    let val = f32::from_bits(val_bits);
-                    let sqrt_val = val.sqrt();
-                    float_results[i] = sqrt_val.to_bits();
-                }
-
-                result[half] = (float_results[0] as u128)
-                    | ((float_results[1] as u128) << 32)
-                    | ((float_results[2] as u128) << 64)
-                    | ((float_results[3] as u128) << 96);
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_ymm(dst_reg, result)?;
-        } else {
-            // 128-bit XMM operation
-            let src_data = match inst.op_kind(1) {
-                OpKind::Register => {
-                    let src_reg = self.convert_register(inst.op_register(1))?;
-                    self.engine.cpu.try_read_xmm(src_reg)?
-                }
-                OpKind::Memory => {
-                    let addr = self.calculate_memory_address(inst, 1)?;
-                    self.read_memory_128(addr)?
-                }
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VSQRTPS source operand type: {:?}",
-                        inst.op_kind(1)
-                    )));
-                }
-            };
-
-            // Perform packed single-precision square root for XMM (4 floats)
-            let mut float_results = [0u32; 4];
-            for i in 0..4 {
-                let offset = i * 32;
-                let val_bits = ((src_data >> offset) & 0xFFFFFFFF) as u32;
-
-                let val = f32::from_bits(val_bits);
-                let sqrt_val = val.sqrt();
-                float_results[i] = sqrt_val.to_bits();
-            }
-
-            let result = (float_results[0] as u128)
-                | ((float_results[1] as u128) << 32)
-                | ((float_results[2] as u128) << 64)
-                | ((float_results[3] as u128) << 96);
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_xmm(dst_reg, result)?;
-        }
-
-        Ok(())
-    }
-
-    pub(crate) fn execute_vsqrtpd(&mut self, inst: &Instruction) -> Result<()> {
-        // VSQRTPD - Vector Square Root Packed Double-Precision Floating-Point Values
-        // VEX.256: VSQRTPD ymm1, ymm2/m256
-        // VEX.128: VSQRTPD xmm1, xmm2/m128
-
-        // Check if this is 256-bit (YMM) or 128-bit (XMM) operation
-        let is_256bit = inst.op_register(0).is_ymm();
-
-        if inst.op_count() != 2 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "VSQRTPD requires exactly 2 operands".to_string(),
-            ));
-        }
-
-        if is_256bit {
-            // 256-bit YMM operation
-            let src_data = match inst.op_kind(1) {
-                OpKind::Register => {
-                    let src_reg = self.convert_register(inst.op_register(1))?;
-                    self.engine.cpu.try_read_ymm(src_reg)?
-                }
-                OpKind::Memory => self.read_ymm_memory(inst, 1)?,
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VSQRTPD source operand type: {:?}",
-                        inst.op_kind(1)
-                    )));
-                }
-            };
-
-            // Perform packed double-precision square root
-            // Each YMM register contains 4 64-bit doubles (2 per 128-bit half)
-            let mut result = [0u128; 2];
-
-            for half in 0..2 {
-                let mut double_results = [0u64; 2];
-                for i in 0..2 {
-                    let offset = i * 64;
-                    let val_bits = ((src_data[half] >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-
-                    // Convert bits to f64, take square root, convert back to bits
-                    let val = f64::from_bits(val_bits);
-                    let sqrt_val = val.sqrt();
-                    double_results[i] = sqrt_val.to_bits();
-                }
-
-                result[half] = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_ymm(dst_reg, result)?;
-        } else {
-            // 128-bit XMM operation
-            let src_data = match inst.op_kind(1) {
-                OpKind::Register => {
-                    let src_reg = self.convert_register(inst.op_register(1))?;
-                    self.engine.cpu.try_read_xmm(src_reg)?
-                }
-                OpKind::Memory => {
-                    let addr = self.calculate_memory_address(inst, 1)?;
-                    self.read_memory_128(addr)?
-                }
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VSQRTPD source operand type: {:?}",
-                        inst.op_kind(1)
-                    )));
-                }
-            };
-
-            // Perform packed double-precision square root for XMM (2 doubles)
-            let mut double_results = [0u64; 2];
-            for i in 0..2 {
-                let offset = i * 64;
-                let val_bits = ((src_data >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-
-                let val = f64::from_bits(val_bits);
-                let sqrt_val = val.sqrt();
-                double_results[i] = sqrt_val.to_bits();
-            }
-
-            let result = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_xmm(dst_reg, result)?;
-        }
-
-        Ok(())
-    }
+    // MIN and MAX return *source 2* whenever either operand is a NaN or the two
+    // are zeros of opposite sign — see `sse_max`, which is where that rule lives
+    // and why `f64::max` cannot implement it.
 
     pub(crate) fn execute_vmaxps(&mut self, inst: &Instruction) -> Result<()> {
-        // VMAXPS - Maximum of Packed Single-Precision Floating-Point Values
-        // VEX.256: VMAXPS ymm1, ymm2, ymm3/m256
-        // VEX.128: VMAXPS xmm1, xmm2, xmm3/m128
-
-        let is_256bit = inst.op_register(0).is_ymm();
-
-        if inst.op_count() != 3 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "VMAXPS requires exactly 3 operands".to_string(),
-            ));
-        }
-
-        if is_256bit {
-            // 256-bit YMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_ymm(src2_reg)?
-                }
-                OpKind::Memory => self.read_ymm_memory(inst, 2)?,
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VMAXPS source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            // Perform element-wise maximum
-            let mut result = [0u128; 2];
-
-            for half in 0..2 {
-                let mut float_results = [0u32; 4];
-                for i in 0..4 {
-                    let offset = i * 32;
-                    let a_bits = ((src1_data[half] >> offset) & 0xFFFFFFFF) as u32;
-                    let b_bits = ((src2_data[half] >> offset) & 0xFFFFFFFF) as u32;
-
-                    let a = f32::from_bits(a_bits);
-                    let b = f32::from_bits(b_bits);
-                    // Handle NaN propagation: if either is NaN, result is second operand
-                    let max_val = if a.is_nan() || b.is_nan() {
-                        b
-                    } else {
-                        a.max(b)
-                    };
-                    float_results[i] = max_val.to_bits();
-                }
-
-                result[half] = (float_results[0] as u128)
-                    | ((float_results[1] as u128) << 32)
-                    | ((float_results[2] as u128) << 64)
-                    | ((float_results[3] as u128) << 96);
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_ymm(dst_reg, result)?;
-        } else {
-            // 128-bit XMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_xmm(src2_reg)?
-                }
-                OpKind::Memory => {
-                    let addr = self.calculate_memory_address(inst, 2)?;
-                    self.read_memory_128(addr)?
-                }
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VMAXPS source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            let mut float_results = [0u32; 4];
-            for i in 0..4 {
-                let offset = i * 32;
-                let a_bits = ((src1_data >> offset) & 0xFFFFFFFF) as u32;
-                let b_bits = ((src2_data >> offset) & 0xFFFFFFFF) as u32;
-
-                let a = f32::from_bits(a_bits);
-                let b = f32::from_bits(b_bits);
-                let max_val = if a.is_nan() || b.is_nan() {
-                    b
-                } else {
-                    a.max(b)
-                };
-                float_results[i] = max_val.to_bits();
-            }
-
-            let result = (float_results[0] as u128)
-                | ((float_results[1] as u128) << 32)
-                | ((float_results[2] as u128) << 64)
-                | ((float_results[3] as u128) << 96);
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_xmm(dst_reg, result)?;
-        }
-
-        Ok(())
-    }
-
-    pub(crate) fn execute_vmaxpd(&mut self, inst: &Instruction) -> Result<()> {
-        // VMAXPD - Maximum of Packed Double-Precision Floating-Point Values
-        // VEX.256: VMAXPD ymm1, ymm2, ymm3/m256
-        // VEX.128: VMAXPD xmm1, xmm2, xmm3/m128
-
-        let is_256bit = inst.op_register(0).is_ymm();
-
-        if inst.op_count() != 3 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "VMAXPD requires exactly 3 operands".to_string(),
-            ));
-        }
-
-        if is_256bit {
-            // 256-bit YMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_ymm(src2_reg)?
-                }
-                OpKind::Memory => self.read_ymm_memory(inst, 2)?,
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VMAXPD source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            let mut result = [0u128; 2];
-
-            for half in 0..2 {
-                let mut double_results = [0u64; 2];
-                for i in 0..2 {
-                    let offset = i * 64;
-                    let a_bits = ((src1_data[half] >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-                    let b_bits = ((src2_data[half] >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-
-                    let a = f64::from_bits(a_bits);
-                    let b = f64::from_bits(b_bits);
-                    let max_val = if a.is_nan() || b.is_nan() {
-                        b
-                    } else {
-                        a.max(b)
-                    };
-                    double_results[i] = max_val.to_bits();
-                }
-
-                result[half] = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_ymm(dst_reg, result)?;
-        } else {
-            // 128-bit XMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_xmm(src2_reg)?
-                }
-                OpKind::Memory => {
-                    let addr = self.calculate_memory_address(inst, 2)?;
-                    self.read_memory_128(addr)?
-                }
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VMAXPD source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            let mut double_results = [0u64; 2];
-            for i in 0..2 {
-                let offset = i * 64;
-                let a_bits = ((src1_data >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-                let b_bits = ((src2_data >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-
-                let a = f64::from_bits(a_bits);
-                let b = f64::from_bits(b_bits);
-                let max_val = if a.is_nan() || b.is_nan() {
-                    b
-                } else {
-                    a.max(b)
-                };
-                double_results[i] = max_val.to_bits();
-            }
-
-            let result = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_xmm(dst_reg, result)?;
-        }
-
-        Ok(())
+        self.execute_vex_binop(inst, "VMAXPS", |a, b| map_packed(a, b, sse_max::<f32>))
     }
 
     pub(crate) fn execute_vminps(&mut self, inst: &Instruction) -> Result<()> {
-        // VMINPS - Minimum of Packed Single-Precision Floating-Point Values
-        // VEX.256: VMINPS ymm1, ymm2, ymm3/m256
-        // VEX.128: VMINPS xmm1, xmm2, xmm3/m128
+        self.execute_vex_binop(inst, "VMINPS", |a, b| map_packed(a, b, sse_min::<f32>))
+    }
 
-        let is_256bit = inst.op_register(0).is_ymm();
-
-        if inst.op_count() != 3 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "VMINPS requires exactly 3 operands".to_string(),
-            ));
-        }
-
-        if is_256bit {
-            // 256-bit YMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_ymm(src2_reg)?
-                }
-                OpKind::Memory => self.read_ymm_memory(inst, 2)?,
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VMINPS source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            // Perform element-wise minimum
-            let mut result = [0u128; 2];
-
-            for half in 0..2 {
-                let mut float_results = [0u32; 4];
-                for i in 0..4 {
-                    let offset = i * 32;
-                    let a_bits = ((src1_data[half] >> offset) & 0xFFFFFFFF) as u32;
-                    let b_bits = ((src2_data[half] >> offset) & 0xFFFFFFFF) as u32;
-
-                    let a = f32::from_bits(a_bits);
-                    let b = f32::from_bits(b_bits);
-                    // Handle NaN propagation: if either is NaN, result is second operand
-                    let min_val = if a.is_nan() || b.is_nan() {
-                        b
-                    } else {
-                        a.min(b)
-                    };
-                    float_results[i] = min_val.to_bits();
-                }
-
-                result[half] = (float_results[0] as u128)
-                    | ((float_results[1] as u128) << 32)
-                    | ((float_results[2] as u128) << 64)
-                    | ((float_results[3] as u128) << 96);
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_ymm(dst_reg, result)?;
-        } else {
-            // 128-bit XMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_xmm(src2_reg)?
-                }
-                OpKind::Memory => {
-                    let addr = self.calculate_memory_address(inst, 2)?;
-                    self.read_memory_128(addr)?
-                }
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VMINPS source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            let mut float_results = [0u32; 4];
-            for i in 0..4 {
-                let offset = i * 32;
-                let a_bits = ((src1_data >> offset) & 0xFFFFFFFF) as u32;
-                let b_bits = ((src2_data >> offset) & 0xFFFFFFFF) as u32;
-
-                let a = f32::from_bits(a_bits);
-                let b = f32::from_bits(b_bits);
-                let min_val = if a.is_nan() || b.is_nan() {
-                    b
-                } else {
-                    a.min(b)
-                };
-                float_results[i] = min_val.to_bits();
-            }
-
-            let result = (float_results[0] as u128)
-                | ((float_results[1] as u128) << 32)
-                | ((float_results[2] as u128) << 64)
-                | ((float_results[3] as u128) << 96);
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_xmm(dst_reg, result)?;
-        }
-
-        Ok(())
+    pub(crate) fn execute_vmaxpd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VMAXPD", |a, b| map_packed(a, b, sse_max::<f64>))
     }
 
     pub(crate) fn execute_vminpd(&mut self, inst: &Instruction) -> Result<()> {
-        // VMINPD - Minimum of Packed Double-Precision Floating-Point Values
-        // VEX.256: VMINPD ymm1, ymm2, ymm3/m256
-        // VEX.128: VMINPD xmm1, xmm2, xmm3/m128
+        self.execute_vex_binop(inst, "VMINPD", |a, b| map_packed(a, b, sse_min::<f64>))
+    }
 
-        let is_256bit = inst.op_register(0).is_ymm();
+    // The square roots are two-operand — the whole destination comes from the
+    // source — and are the one family here that MXCSR's rounding control
+    // actually reaches; see `RoundingMode::sqrt_f64`.
 
-        if inst.op_count() != 3 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "VMINPD requires exactly 3 operands".to_string(),
-            ));
+    pub(crate) fn execute_vsqrtps(&mut self, inst: &Instruction) -> Result<()> {
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        self.execute_vex_unop(inst, "VSQRTPS", move |src| {
+            map_lanes(src, |a: f32| sse_unary(a, |x| mode.sqrt_f32(x)))
+        })
+    }
+
+    pub(crate) fn execute_vsqrtpd(&mut self, inst: &Instruction) -> Result<()> {
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        self.execute_vex_unop(inst, "VSQRTPD", move |src| {
+            map_lanes(src, |a: f64| sse_unary(a, |x| mode.sqrt_f64(x)))
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Scalar arithmetic. VEX.LIG, so there is no 256-bit form to branch on:
+    // one lane is computed and the other 96 or 64 bits of the low half are
+    // source 1's.
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn execute_vaddss(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_scalar_float(inst, "VADDSS", |a: f32, b| sse_binary(a, b, |x, y| x + y))
+    }
+
+    pub(crate) fn execute_vsubss(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_scalar_float(inst, "VSUBSS", |a: f32, b| sse_binary(a, b, |x, y| x - y))
+    }
+
+    pub(crate) fn execute_vmulss(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_scalar_float(inst, "VMULSS", |a: f32, b| sse_binary(a, b, |x, y| x * y))
+    }
+
+    pub(crate) fn execute_vdivss(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_scalar_float(inst, "VDIVSS", |a: f32, b| sse_binary(a, b, |x, y| x / y))
+    }
+
+    pub(crate) fn execute_vaddsd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_scalar_float(inst, "VADDSD", |a: f64, b| sse_binary(a, b, |x, y| x + y))
+    }
+
+    pub(crate) fn execute_vsubsd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_scalar_float(inst, "VSUBSD", |a: f64, b| sse_binary(a, b, |x, y| x - y))
+    }
+
+    pub(crate) fn execute_vmulsd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_scalar_float(inst, "VMULSD", |a: f64, b| sse_binary(a, b, |x, y| x * y))
+    }
+
+    pub(crate) fn execute_vdivsd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_scalar_float(inst, "VDIVSD", |a: f64, b| sse_binary(a, b, |x, y| x / y))
+    }
+
+    /// `VSQRTSS xmm1, xmm2, xmm3/m32`. The square root has one input, and it is
+    /// **source 2**; source 1 contributes only the bits above lane 0. So this is
+    /// still a three-operand merge and the first argument of the closure is
+    /// deliberately unused — the SSE `SQRTSS` reads the same shape with the
+    /// destination playing source 1, which is precisely the difference the
+    /// three-register oracle cases pin.
+    pub(crate) fn execute_vsqrtss(&mut self, inst: &Instruction) -> Result<()> {
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        self.execute_vex_scalar_float(inst, "VSQRTSS", move |_src1: f32, src2| {
+            sse_unary(src2, |x| mode.sqrt_f32(x))
+        })
+    }
+
+    /// `VSQRTSD xmm1, xmm2, xmm3/m64` — [`execute_vsqrtss`](Self::execute_vsqrtss)
+    /// at double precision.
+    pub(crate) fn execute_vsqrtsd(&mut self, inst: &Instruction) -> Result<()> {
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        self.execute_vex_scalar_float(inst, "VSQRTSD", move |_src1: f64, src2| {
+            sse_unary(src2, |x| mode.sqrt_f64(x))
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // VMOVSS and VMOVSD. They live beside the scalar arithmetic rather than in
+    // `data_transfer.rs` because the thing they get wrong is the arithmetic
+    // family's merge rule, not anything about moving data — and because they
+    // are the one place in the ISA where the *same mnemonic* both merges and
+    // zeroes depending on the operand form.
+    // -----------------------------------------------------------------------
+
+    /// `VMOVSS`/`VMOVSD`, whose two encodings do opposite things to the bits the
+    /// instruction does not compute:
+    ///
+    /// * **three operands** (`VMOVSD xmm1, xmm2, xmm3`) is the register-source
+    ///   merge — `DEST[63:0] := SRC2[63:0]`, `DEST[127:64] := SRC1[127:64]`,
+    ///   `DEST[255:128] := 0`. Identical in shape to `VADDSD`, which is why it
+    ///   goes through the same helper with the arithmetic replaced by "take
+    ///   source 2".
+    /// * **two operands** is a load or a store. The load
+    ///   (`VMOVSD xmm1, m64`) **zeroes the entire rest of the register** —
+    ///   `DEST[255:64] := 0`, not just the upper 128 — and the store writes the
+    ///   lane and touches no register at all.
+    ///
+    /// An implementation that treated the load as a merge is right about lane 0
+    /// and wrong about 192 bits, and only a draw whose destination had non-zero
+    /// bits above lane 0 can tell the two apart.
+    fn execute_vex_move_scalar(
+        &mut self,
+        inst: &Instruction,
+        mnemonic: &str,
+        lane_bits: u32,
+    ) -> Result<()> {
+        if inst.op_count() == 3 {
+            return self.execute_vex_scalar(inst, mnemonic, lane_bits, |_src1, src2| src2);
         }
 
-        if is_256bit {
-            // 256-bit YMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_ymm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_ymm(src2_reg)?
-                }
-                OpKind::Memory => self.read_ymm_memory(inst, 2)?,
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VMINPD source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            let mut result = [0u128; 2];
-
-            for half in 0..2 {
-                let mut double_results = [0u64; 2];
-                for i in 0..2 {
-                    let offset = i * 64;
-                    let a_bits = ((src1_data[half] >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-                    let b_bits = ((src2_data[half] >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-
-                    let a = f64::from_bits(a_bits);
-                    let b = f64::from_bits(b_bits);
-                    let min_val = if a.is_nan() || b.is_nan() {
-                        b
-                    } else {
-                        a.min(b)
-                    };
-                    double_results[i] = min_val.to_bits();
-                }
-
-                result[half] = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
-            }
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_ymm(dst_reg, result)?;
-        } else {
-            // 128-bit XMM operation
-            let src1_reg = self.convert_register(inst.op_register(1))?;
-            let src1_data = self.engine.cpu.try_read_xmm(src1_reg)?;
-
-            let src2_data = match inst.op_kind(2) {
-                OpKind::Register => {
-                    let src2_reg = self.convert_register(inst.op_register(2))?;
-                    self.engine.cpu.try_read_xmm(src2_reg)?
-                }
-                OpKind::Memory => {
-                    let addr = self.calculate_memory_address(inst, 2)?;
-                    self.read_memory_128(addr)?
-                }
-                _ => {
-                    return Err(EmulatorError::UnsupportedInstruction(format!(
-                        "Unsupported VMINPD source operand type: {:?}",
-                        inst.op_kind(2)
-                    )));
-                }
-            };
-
-            let mut double_results = [0u64; 2];
-            for i in 0..2 {
-                let offset = i * 64;
-                let a_bits = ((src1_data >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-                let b_bits = ((src2_data >> offset) & 0xFFFFFFFFFFFFFFFF) as u64;
-
-                let a = f64::from_bits(a_bits);
-                let b = f64::from_bits(b_bits);
-                let min_val = if a.is_nan() || b.is_nan() {
-                    b
+        match (inst.op_kind(0), inst.op_kind(1)) {
+            (OpKind::Register, OpKind::Memory) => {
+                let dst_reg = self.convert_register(inst.op_register(0))?;
+                let addr = self.calculate_memory_address(inst, 1)?;
+                let value = if lane_bits == 32 {
+                    self.read_memory_32(addr)? as u128
                 } else {
-                    a.min(b)
+                    self.read_memory_64(addr)? as u128
                 };
-                double_results[i] = min_val.to_bits();
+                self.engine.cpu.try_write_xmm(dst_reg, value)
             }
-
-            let result = (double_results[0] as u128) | ((double_results[1] as u128) << 64);
-
-            let dst_reg = self.convert_register(inst.op_register(0))?;
-            self.engine.cpu.try_write_xmm(dst_reg, result)?;
+            (OpKind::Memory, OpKind::Register) => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                let value = self.engine.cpu.try_read_xmm(src_reg)? as u64;
+                let addr = self.calculate_memory_address(inst, 0)?;
+                self.write_memory_sized(addr, value, (lane_bits / 8) as usize)
+            }
+            (a, b) => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Unsupported {mnemonic} operand types: {a:?}, {b:?}"
+            ))),
         }
+    }
 
-        Ok(())
+    pub(crate) fn execute_vmovss(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_move_scalar(inst, "VMOVSS", 32)
+    }
+
+    pub(crate) fn execute_vmovsd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_move_scalar(inst, "VMOVSD", 64)
+    }
+    /// `VMAXSS`/`VMINSS`/`VMAXSD`/`VMINSD` -- the scalar members of a family
+    /// whose packed forms were already here, and which the probe found missing
+    /// while every packed sibling dispatched.
+    ///
+    /// [`sse_max`]/[`sse_min`] carry the rule that makes them not `f64::max`: a
+    /// NaN in either operand returns **source 2**, unquieted, and so do two
+    /// zeros of opposite sign. Nothing about that changes under a VEX prefix.
+    /// What changes is where `DEST[127:32]` comes from, and that is
+    /// `execute_vex_scalar_float`'s answer rather than a second one.
+    pub(crate) fn execute_vmaxss(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_scalar_float(inst, "VMAXSS", sse_max::<f32>)
+    }
+
+    pub(crate) fn execute_vminss(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_scalar_float(inst, "VMINSS", sse_min::<f32>)
+    }
+
+    pub(crate) fn execute_vmaxsd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_scalar_float(inst, "VMAXSD", sse_max::<f64>)
+    }
+
+    pub(crate) fn execute_vminsd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_scalar_float(inst, "VMINSD", sse_min::<f64>)
+    }
+
+    // -----------------------------------------------------------------------
+    // The reciprocal approximations. Single precision only -- there is no
+    // VRCPPD. What remu64 returns, and why it is not bit-comparable to any
+    // particular CPU, is set out on `sse_reciprocal`; the oracle compares the
+    // pinned rows of the SDM's result table exactly and the rest under the
+    // architectural error bound.
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn execute_vrcpps(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_unop(inst, "VRCPPS", |src| map_lanes(src, sse_reciprocal))
+    }
+
+    pub(crate) fn execute_vrsqrtps(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_unop(inst, "VRSQRTPS", |src| map_lanes(src, sse_rsqrt))
+    }
+
+    /// `VRCPSS xmm1, xmm2, xmm3/m32` -- the approximation is taken of **source
+    /// 2**; source 1 contributes only the bits above lane 0, exactly as for
+    /// `VSQRTSS`.
+    pub(crate) fn execute_vrcpss(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_scalar_float(inst, "VRCPSS", |_src1: f32, src2| sse_reciprocal(src2))
+    }
+
+    pub(crate) fn execute_vrsqrtss(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_scalar_float(inst, "VRSQRTSS", |_src1: f32, src2| sse_rsqrt(src2))
+    }
+
+    // -----------------------------------------------------------------------
+    // SSE3's float family under a VEX prefix. Every one of these is defined
+    // **per 128-bit lane** at 256 bits -- `VHADDPS ymm0, ymm1, ymm2` pairs
+    // neighbours inside each lane and interleaves source 1's sums with source
+    // 2's within that lane, rather than treating the register as eight lanes --
+    // so `execute_vex_binop`'s per-half application is the architecture and not
+    // an approximation of it.
+    //
+    // The pairing, the direction and the parity all live on `map_horizontal`
+    // and `map_addsub`, measured against silicon for the SSE forms and reused
+    // here unchanged: a value does not change because it was computed under a
+    // different prefix, and a second copy of those rules would only be a second
+    // place for them to be wrong.
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn execute_vhaddps(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VHADDPS", |a, b| {
+            map_horizontal(a, b, |even: f32, odd| sse_binary(even, odd, |x, y| x + y))
+        })
+    }
+
+    pub(crate) fn execute_vhaddpd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VHADDPD", |a, b| {
+            map_horizontal(a, b, |even: f64, odd| sse_binary(even, odd, |x, y| x + y))
+        })
+    }
+
+    pub(crate) fn execute_vhsubps(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VHSUBPS", |a, b| {
+            map_horizontal(a, b, |even: f32, odd| sse_binary(even, odd, |x, y| x - y))
+        })
+    }
+
+    pub(crate) fn execute_vhsubpd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VHSUBPD", |a, b| {
+            map_horizontal(a, b, |even: f64, odd| sse_binary(even, odd, |x, y| x - y))
+        })
+    }
+
+    pub(crate) fn execute_vaddsubps(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VADDSUBPS", map_addsub::<f32>)
+    }
+
+    pub(crate) fn execute_vaddsubpd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VADDSUBPD", map_addsub::<f64>)
+    }
+
+    /// The merge half of every scalar form whose result lane is a *different*
+    /// width from the operand it read, in **either** encoding: `CVTSS2SD` (32
+    /// bits in, 64 out), `CVTSD2SS` (64 in, 32 out), `CVTSI2SS`/`CVTSI2SD`
+    /// (whose source is a GPR or a memory operand and not a lane at all), and
+    /// `ROUNDSS`/`ROUNDSD`, whose extra `imm8` puts source 1 in a different
+    /// place from the arithmetic forms'.
+    ///
+    /// The rule is [`execute_vex_scalar`](Self::execute_vex_scalar)'s and is
+    /// argued there, with `vex` choosing between its two halves:
+    ///
+    /// * **legacy SSE** keeps the bits above the destination's lane from the
+    ///   **destination**, and leaves `DEST[255:128]` alone;
+    /// * **VEX** keeps them from **source 1** — operand 1, which the SSE
+    ///   encoding does not have — and zeroes `DEST[255:128]`.
+    ///
+    /// Taking them from the destination under a VEX prefix is the
+    /// characteristic bug, and it is invisible to any case whose destination
+    /// and source 1 are the same register.
+    ///
+    /// `value` is the already-computed low lane, because reading a GPR, reading
+    /// an XMM lane and rounding one have nothing in common to share.
+    pub(super) fn write_scalar_lane(
+        &mut self,
+        inst: &Instruction,
+        dst_bits: u32,
+        value: u128,
+        vex: bool,
+    ) -> Result<()> {
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let merge_from = if vex {
+            self.convert_register(inst.op_register(1))?
+        } else {
+            dst_reg
+        };
+        let kept = self.engine.cpu.try_read_xmm(merge_from)? & keep_above(dst_bits);
+        let result = kept | (value & !keep_above(dst_bits));
+        if vex {
+            self.engine.cpu.try_write_xmm(dst_reg, result)
+        } else {
+            self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
+        }
     }
 }
