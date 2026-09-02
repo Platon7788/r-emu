@@ -111,28 +111,91 @@ is gated by the differential oracle; that is what makes "implemented" mean anyth
   `MASK_OPERAND` and not `OPMASK`: the plain form runs, the write-masked form refuses. Neither
   a per-handler nor a per-encoding-form allowlist could express that.
 
-- [ ] **P1.7 FMA — the whole family, 96 encodings, nothing dispatches.** `VFMADD`/`VFMSUB`/
-  `VFNMADD`/`VFNMSUB`/`VFMADDSUB`/`VFMSUBADD` × `132`/`213`/`231` × `ps`/`pd`/`ss`/`sd`.
-  `-march=haswell` or `-ffp-contract=fast` turns every `a*b+c` in a float loop into
-  `VFMADD231PS`, so any AVX2-era numeric binary halts on its first one. **This is the single
-  largest thing between here and Phase 1's goal.** Rust's `f32::mul_add`/`f64::mul_add` are the
-  fused primitive; the trap is that a non-fused `a*b+c` differs in the last bit and the oracle
-  will say so.
+### The goal, measured (2026-09-02) - `docs/research/2026-09-02-real-binary-coverage.md`
 
-- [ ] **P1.8 The singletons a list could never have found.** Each is present in one encoding and
-  missing in its sibling, which is why they survived nine waves:
-  `PSLLDQ` missing while `PSRLDQ` dispatches two lines away; the eight saturating
-  `PADDS*`/`PADDUS*`/`PSUBS*`/`PSUBUS*` missing in their **legacy** XMM form while every `VPADDS*`
-  dispatches; `VANDNPS`/`VANDNPD` missing while `VANDPS`/`VORPS`/`VXORPS` and legacy `ANDNPS` all
-  dispatch; `VMOVD`/`VMOVQ` — the scalar↔vector boundary; `PCMPESTRI`/`PCMPESTRM` dispatching
-  while their REX.W forms do not; `XSAVE`/`XRSTOR`/`XSETBV` missing while `XSAVEC64`/`XRSTOR64`/
-  `XGETBV` dispatch. Then `MOVBE`, `ADCX`/`ADOX`, `VPEXTR*`/`VPINSR*`, `VPERMILPS`/`VPERMILPD`,
-  F16C, and AES/PCLMUL (whose CPUID bits are correctly clear, so it is honest rather than
-  broken).
-  *(worth building alongside: the inverse test P1.5 recommends — **every mnemonic with a
-  dispatch arm must dispatch in all of its `Code` forms**. That catches exactly the half-present
-  shape above, which no reader and no mnemonic-level list can see, and it only fails when
-  something is genuinely half-done.)*
+"Every instruction a modern compiler emits" was a slogan. It is now a number, taken against 59
+real shipped binaries - `System32`, the Rust toolchain, and this repo's own `rdex.exe` -
+disassembled **function-scoped through `.pdata`** rather than by a linear sweep, and cross-checked
+by *executing* each distinct encoding in the engine:
+
+- **66.8M instructions in 830,824 functions. 99.9516% reach a dispatch arm; 99.8083% execute.**
+- **0.110% of functions** (910 of 830,824) contain something remu64 refuses. **15 of the 59
+  binaries are at 0.000%.** Zero panics, zero hangs across 2,655 real encodings.
+- By *distinct encoding*, 78.9% - which is the number that matters for finishing. The gap between
+  the two is the long tail: 199 of 313 missing encodings occur fewer than 100 times, 117 fewer
+  than ten.
+
+**Rank by breadth, not by count.** Raw counts are dominated by two crypto/ML kernels; how many
+binaries contain a thing is what predicts halting. The old order was wrong on three points.
+
+**EVEX: the exposure P1.6 closed was real, and is now measurably zero.** 41 System32 files carry
+EVEX, including a 47-instruction routine inside `ntdll.dll`'s own `.pdata`. Of 115,591 EVEX
+instructions in the deep sample, exactly 6,444 execute - **every one of them `VPXORQ`**, the one
+op remu64 models with opmask support. `SysWOW64` ships none at all.
+
+## Phase 1 - the remaining work, ordered by measurement
+
+- [ ] **P1.7 The singletons - first, not last.** They were bottom of the old list; they are the
+  **broadest** real gaps in shipped x64 code, and each is a handler that already exists in a
+  sibling form.
+  `PSLLDQ` - **13 of 59 binaries, 785 sites** - while `PSRLDQ` dispatches two lines away.
+  `VMOVD`/`VMOVQ` - **9-12 binaries, 1,665 sites** - the scalar-vector boundary.
+  Then `VANDNPS`/`VANDNPD`, the legacy saturating `PADDS*`/`PSUBUS*` family, `PCMPESTRI64`/
+  `PCMPESTRM64`, and `XSAVE`/`XRSTOR`/`XSETBV`.
+- [ ] **P1.8 Crypto - AES-NI, PCLMULQDQ, SHA-NI. In no ordered list before, and 33% of the x64
+  misses.** `bcryptprimitives.dll` is the worst binary in the whole sample - **3.0% of its
+  functions halt** - and it is *entirely* this. CPUID having the bits clear is honest, but honesty
+  does not help a program that calls `BCryptEncrypt`. This host has `vaes` and `sha`, so every one
+  is oracle-gateable.
+- [ ] **P1.9 `ADCX`/`ADOX`** - two instructions, and they unblock the bignum path of every RSA and
+  ECC routine (3 binaries, 2,823 sites).
+- [ ] **P1.10 FMA - and only the ~16 encodings that exist.** The old plan called this "the single
+  largest thing"; measured, it is **2.4% of the gap and fifth by count** - but **top-tier by
+  breadth** (8 binaries including `ucrtbase` and every Rust binary). `VFMADDSUB`/`VFMSUBADD` occur
+  **zero times in 345M instructions**, so implementing all 96 encodings would be work aimed at
+  nothing.
+  **The `mul_add` finding is a trap, not a convenience.** `f64::mul_add` *is* fused here - it
+  matches `_mm_fmadd_sd` bit-for-bit over 2M finite triples - but it is a call into the UCRT that
+  **follows the host's MXCSR**, and remu64's float arithmetic already inherits the host's rounding
+  mode rather than the guest's. So `a.mul_add(b, c)` is correct **only** for round-to-nearest. The
+  other three modes need the exact residual (`e = a.mul_add(b, -p)`, exact *because* it is fused),
+  a two-sum with `c`, and a round under the guest's mode. **Gate all four MXCSR modes from day
+  one** - the naive version passes the default case perfectly, which is precisely P1.4's trap.
+- [ ] **P1.11 The durable check - a `Code`-keyed expectation file, not a mnemonic rule.** The
+  design floated earlier cannot work, and it was verified why: `Pcmpestri` and `Pcmpestri64` are
+  **different `iced` mnemonics**, as are `Xrstor`/`Xrstor64` - so "every mnemonic dispatches in all
+  its `Code` forms" is blind to exactly the two cases that motivated it.
+  Instead: one line per encoding - `Code Classification [reason]` - compared against measured
+  behaviour **in both directions**. No allowlist, because a guard's own reason *is* the
+  expectation. The 2,655-encoding sweep runs in under 30 seconds.
+- [ ] **P1.12 Write down what "complete" means**, so it can be checked rather than felt:
+  > every `Code` in the **claimed set** classifies as `Executes`, `RefusedByGuard(reason)`,
+  > `NoArm` or `DecoderRejects`, matching the checked-in file; and every `Executes` is
+  > oracle-covered or carries a named in-tree exemption.
+
+  Claimed set = legal in 64-bit mode, legal at CPL 3, in an advertised CPUID family or the
+  baseline. **Excludes** ring-0, non-64-bit encodings, XOP/3DNow!/SSE4a, AMX and `UD*` - and counts
+  MMX and unmodelled EVEX as *passing* `RefusedByGuard`, which is what makes "refuse honestly" a
+  finishable answer instead of a permanent TODO.
+- [ ] **P1.13 MMX - decide in writing**, the way Mode16 must be. 6,373 sites in 32-bit media DLLs.
+  It is currently coherent - CPUID clears the bit, 51 of 60 encodings reach an arm and every one
+  refuses the MM operand - so the decision is whether to implement or to document.
+
+**Moved:** P1.3's 33 remaining x87 encodings are **no longer Phase 1**; they belong immediately
+before Phase 3. They appear in **28-38 of 43 `SysWOW64` binaries** (the integer family,
+`FLDENV`/`FNSAVE`/`FRSTOR`, `FBLD`/`FBSTP`), so P1.3's note that "none blocks Stage 6.5" was true
+when written and is false for Phase 3.
+
+**A correction to what this file used to say about the oracle.** "EVEX cannot be assembled by the
+current oracle" is wrong twice over. This host executes AVX-512 - `avx512f/vl/bw/dq`, `vaes` and
+`sha` all measured true - and `code_asm` can build masked EVEX. The real blocker is much narrower:
+the stub transfers XMM/YMM/GPR/EFLAGS/MXCSR but not `k0-k7`; eight `KMOVQ` pairs would make every
+EVEX.128/256 masked case oracle-able with no ZMM state at all.
+**But there is a trap, measured here:** `CodeAssembler` *silently drops the opmask* and emits the
+VEX form by default - `vaddps xmm0.k1(), xmm1, xmm2` assembles to `c5 f0 58 c2`, no mask.
+`set_prefer_vex(false)` produces the genuine `62 f1 74 09 58 c2`. An EVEX roster built without that
+call would be a VEX roster wearing an EVEX name - the same silent-wrong-test shape the Mode32
+decode-back guard exists to catch, and it needs the same guard.
 
 ## Phase 2 — PE images (new capability, x64 only, no 32-bit work needed)
 
