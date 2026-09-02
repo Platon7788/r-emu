@@ -582,9 +582,11 @@ fn string_repne() {
 // gap: it executes its stub inside this 64-bit process, and the same bytes
 // decoded as 32-bit code would not mean the same instruction — a bare `A5` is
 // address-size 32 in Mode32 but address-size 64 here, and `67 A5` is
-// address-size 16 there. Comparing Mode32 against hardware needs an
-// out-of-process i686 helper, which is the same gap `main.rs` already records
-// for AAA/DAA.
+// address-size 16 there. Comparing Mode32 against hardware therefore needs the
+// stub to *be* 32-bit code — which the compatibility-mode excursion described
+// in `main.rs`'s "Not covered" entry makes possible in this same process. The
+// claim this comment used to make, that it needs an out-of-process i686
+// helper, was disproved by measurement.
 // ---------------------------------------------------------------------------
 
 #[test]

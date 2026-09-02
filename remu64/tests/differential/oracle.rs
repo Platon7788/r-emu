@@ -82,13 +82,21 @@ const PAGE_SIZE: usize = 0x1000;
 /// stack window inside it, exactly as it was.
 const DATA_SIZE: usize = 2 * PAGE_SIZE;
 
-/// Where the search for a data page below 4 GiB starts, and how far it runs.
+/// Where the search for a page below 4 GiB starts, and how far it runs.
 ///
-/// Left to itself VirtualAlloc places this page above 4 GiB in a 64-bit
-/// process, and an address-size-32 string case names its buffers through
+/// Both of the oracle's pages are placed through it, for two independent
+/// reasons that happen to want the same thing.
+///
+/// The **data** page: left to itself VirtualAlloc places it above 4 GiB in a
+/// 64-bit process, and an address-size-32 string case names its buffers through
 /// ESI/EDI, which zero-extend into the full address — a buffer above 4 GiB
 /// cannot be named by one at all. Pinning the page low is what makes those cases
 /// expressible.
+///
+/// The **code** page: a stub that leaves 64-bit mode comes back through a
+/// compatibility-mode `retf`, which pops a **32-bit** offset. A return
+/// trampoline above 4 GiB has no address such a `retf` can name, so the page
+/// the stub is assembled into has to be low as well.
 ///
 /// The search walks upward in allocation-granularity steps and takes the first
 /// base that is free. Every test function builds its own `Harness`, and the
@@ -158,42 +166,51 @@ pub struct NativeOracle {
     wide: bool,
 }
 
+/// Reserve and commit `size` bytes at the first free allocation-granularity
+/// base in the low window, or panic saying which page could not be placed and
+/// what its being low buys.
+///
+/// Every caller needs the address to fit in 32 bits, so the fit is asserted
+/// here rather than at each call site: `LOW_SEARCH_END` already guarantees it,
+/// and the assertion is what keeps that true if the window is ever widened.
+fn alloc_low(size: usize, protect: u32, what: &str, why: &str) -> *mut u8 {
+    let p = (LOW_SEARCH_START..LOW_SEARCH_END)
+        .step_by(ALLOC_GRANULARITY)
+        .map(|base| unsafe {
+            VirtualAlloc(base as *mut c_void, size, MEM_COMMIT_RESERVE, protect) as *mut u8
+        })
+        .find(|p| !p.is_null())
+        .unwrap_or_else(|| {
+            panic!(
+                "no free {what} below 4 GiB in [{LOW_SEARCH_START:#x}, \
+                 {LOW_SEARCH_END:#x}); {why}"
+            )
+        });
+    assert!(
+        (p as u64) + size as u64 <= u32::MAX as u64,
+        "{what} at {:#x} does not fit below 4 GiB",
+        p as u64
+    );
+    p
+}
+
 impl NativeOracle {
     pub fn new() -> Self {
-        let data = (LOW_SEARCH_START..LOW_SEARCH_END)
-            .step_by(ALLOC_GRANULARITY)
-            .map(|base| unsafe {
-                VirtualAlloc(
-                    base as *mut c_void,
-                    DATA_SIZE,
-                    MEM_COMMIT_RESERVE,
-                    PAGE_READWRITE,
-                ) as *mut u8
-            })
-            .find(|p| !p.is_null())
-            .unwrap_or_else(|| {
-                panic!(
-                    "no free data page below 4 GiB in [{LOW_SEARCH_START:#x}, \
-                     {LOW_SEARCH_END:#x}); the address-size-32 string cases cannot \
-                     address a buffer above it"
-                )
-            });
-        assert!(
-            (data as u64) + DATA_SIZE as u64 <= u32::MAX as u64,
-            "data page at {:#x} does not fit below 4 GiB",
-            data as u64
+        let data = alloc_low(
+            DATA_SIZE,
+            PAGE_READWRITE,
+            "data page",
+            "the address-size-32 string cases cannot address a buffer above it",
         );
 
         // One page of code is far more than any single-instruction stub needs.
-        let code = unsafe {
-            VirtualAlloc(
-                std::ptr::null_mut(),
-                PAGE_SIZE,
-                MEM_COMMIT_RESERVE,
-                PAGE_EXECUTE_READWRITE,
-            )
-        } as *mut u8;
-        assert!(!code.is_null(), "VirtualAlloc failed for the code page");
+        let code = alloc_low(
+            PAGE_SIZE,
+            PAGE_EXECUTE_READWRITE,
+            "code page",
+            "a stub that returns from compatibility mode does so through a `retf` \
+             that pops a 32-bit offset, which cannot name a trampoline above it",
+        );
 
         Self {
             data,

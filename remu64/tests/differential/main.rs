@@ -90,13 +90,29 @@
 //!
 //! Not covered, and why:
 //!
-//! - **32-bit and 16-bit mode.** The oracle runs in this process, which is a
-//!   64-bit process. Instructions valid only outside long mode — AAA, AAS,
-//!   DAA, DAS, AAM, AAD, the legacy PUSHA/POPA/BOUND forms — cannot be reached
-//!   at all, which is a real gap given that the AAA/AAS 16-bit-vs-8-bit
-//!   adjustment bug fixed in `29c78cd` lives precisely there. Closing it means
-//!   an out-of-process i686 helper, or wiring Unicorn in as a second `Oracle`
-//!   backend for the 32-bit cases only.
+//! - **32-bit mode — being closed, and not by either route this once named.**
+//!   The oracle runs in this process, which is a 64-bit process, so
+//!   instructions valid only outside long mode — AAA, AAS, DAA, DAS, AAM, AAD,
+//!   the legacy PUSHA/POPA/BOUND forms — cannot be reached by the 64-bit stub
+//!   at all. That is a real gap, given that the AAA/AAS 16-bit-vs-8-bit
+//!   adjustment bug fixed in `29c78cd` lives precisely there.
+//!
+//!   This entry used to say closing it meant an out-of-process i686 helper or
+//!   wiring Unicorn in as a second backend. **Both were wrong**, and measuring
+//!   is what showed it: a 64-bit user-mode thread on Windows can far-jump into
+//!   selector `0x23` — a `DPL=3, L=0, D/B=1` code segment the OS already keeps
+//!   for 32-bit user code — run 32-bit instructions there, and return through a
+//!   `retf`. A hand-encoded round trip executed `DAA`, an opcode that cannot
+//!   execute in 64-bit mode at all, and produced the SDM's answer; 200,000 of
+//!   them took 53 ns each with no mismatch. So the host CPU **can** be the
+//!   reference for `EngineMode::Mode32`, in this process, with no second
+//!   binary, no cross-compilation and no second software emulator whose flag
+//!   bugs would be the authority. [`mode32`] carries the host check; the stub
+//!   and its case roster land next.
+//!
+//!   `Mode16` stays out of reach by this route, and that was measured too: a
+//!   scan of every RPL=3 GDT selector found no user-reachable 16-bit code
+//!   segment.
 //! - **Faulting instructions.** DIV/IDIV can raise #DE, which inside the JIT
 //!   stub would kill the test process rather than produce a comparison. The
 //!   same excludes the whole family remu64 reports as `FaultsInUserMode` —
@@ -169,6 +185,7 @@ mod branches;
 mod cases;
 mod floats;
 mod legacy_sse_wide;
+mod mode32;
 mod oracle;
 mod packed;
 mod remu;
