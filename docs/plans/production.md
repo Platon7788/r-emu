@@ -1,0 +1,135 @@
+# The road to production
+
+> **For agentic workers:** REQUIRED SUB-SKILL: `superpowers:executing-plans` (inline) or
+> `superpowers:subagent-driven-development`. Steps use `- [ ]` for tracking.
+
+**Goal:** both crates fully working and honestly documented, for both architectures, from both
+input formats.
+
+**This file is the ordering and the completion criteria, not a third copy of the work.** The
+detail lives in `docs/ROADMAP.md` (ISA and performance) and `docs/plans/dual-architecture.md`
+(32-bit, PE, the devirtualization workbench). Where an item exists there, this file points at
+it rather than restating it. Where an item existed in neither, it is written out here.
+
+## What "production" means here, per component
+
+Say it plainly, because the two crates are different products with different bars.
+
+| component | done when |
+| --- | --- |
+| **`remu64`** — the emulator | every instruction a modern compiler emits dispatches, and each is proven against the host CPU; both `Mode64` and `Mode32` hardware-gated; no CPUID bit advertises what does not dispatch; public API documented under `#![warn(missing_docs)]` |
+| **`rdex`** — the analysis tool | loads **both** minidumps and PE images, for **both** widths; calls a function correctly under all five calling conventions; the emulated Windows layer answers with the right TEB layout for the width |
+| **`remu64-tui`** | breakpoints, editable state, a memory panel; no busy-poll |
+| **the gate** | runs somewhere other than one laptop |
+
+## Build targets — settled, and verified
+
+`rustup target add i686-pc-windows-msvc` is **installed for the pinned 1.98.0 toolchain**, and
+the arrangement was verified end to end before this plan relied on it: `cargo +1.98.0 build
+--target i686-pc-windows-msvc` produces a linked, running executable whose PE machine field is
+`0x14c`, containing a real `extern "stdcall"` callee. So:
+
+- **32-bit fixtures are built as 32-bit.** The Stage 6.7 ABI oracle cross-compiles its callees
+  to `i686-pc-windows-msvc`, lifts their bytes out of that PE **with Stage 5's own loader**, and
+  runs them natively through Stage 4A's compatibility-mode excursion. No child process, no IPC,
+  no second copy of the stub JIT — and it joins the two halves of this plan instead of adding a
+  third mechanism.
+- **64-bit stays 64-bit.** The workspace's own build, the differential oracle and the Win64 ABI
+  oracle are unchanged.
+- `xtask` grows the cross-build step, so a stale or absent fixture fails the gate rather than
+  silently skipping the oracle — the rule every oracle here already follows.
+
+---
+
+# The order, and why it is this order
+
+## Phase 1 — finish the ISA (blocks "runs real code")
+
+Nothing downstream is worth building on an engine that stops on a common instruction. Each item
+is gated by the differential oracle; that is what makes "implemented" mean anything here.
+
+- [ ] **P1.1 The 56 measured VEX gaps.** Recorded in `remu64/tests/differential/avx.rs`'s own
+  "not covered" section, where the next reader sees them: the whole VEX conversion family,
+  `VMOVMSKPS`/`VMOVMSKPD`, `VCMPSS`/`VCMPSD`, `VMOVHLPS`/`VMOVLHPS` and the VEX half-moves,
+  `VBLENDPS`/`VBLENDVPS`, `VROUNDPS`, `VPTEST`, `VDPPS`, `VLDDQU`, the `VMOVNT*` stores,
+  `VEXTRACTPS`/`VINSERTPS`, `VBROADCASTF128`, `VZEROALL`, and the SSE3 float VEX forms.
+  **Highest priority in the whole plan:** a modern compiler emits VEX encodings of everything,
+  so these are hit before the legacy forms are.
+- [ ] **P1.2 Stage 3C.7 — the stragglers.** `FCMOVcc`, `FXRSTOR64`, `PREFETCH`. See
+  `docs/ROADMAP.md`.
+- [ ] **P1.3 Stage 1B — x87.** `FNINIT` `FSQRT` `FABS` `FCHS` `FXCH` `FRNDINT` `FPREM`/`FPREM1`,
+  the constants, and the transcendentals. **This is a 32-bit blocker, not only a completeness
+  one:** the 32-bit Windows ABI returns `float` and `double` **on the x87 stack**, so Stage 6.5
+  cannot be finished without it.
+- [ ] **P1.4 Stage 1A.3 — rounding for the narrowing and int-to-float conversions.**
+  `CVTSD2SS`, `CVTPD2PS`, `CVTDQ2PS`, 64-bit `CVTSI2SS/SD`. Needs a rounding-mode-aware
+  narrowing, since Rust's `as f32` is round-to-nearest only; wave 3C.1's directed-rounding
+  square roots are the precedent and the cautionary tale (its bug was in exactly this kind of
+  arithmetic).
+- [ ] **P1.5 Re-probe and close.** Re-run the systematic probe over the full SSE/SSE2/SSE3/
+  SSSE3/SSE4/AVX/AVX2 surface and record the count. **The list is never the authority** — every
+  wave so far found instructions missing that no list named.
+
+## Phase 2 — PE images (new capability, x64 only, no 32-bit work needed)
+
+`docs/plans/dual-architecture.md` **Stage 5**, six tasks, unchanged: grow the trampoline
+region; PE parsing and section mapping with `object` (verified: one crate, `memchr`, already in
+the lock, MSRV 1.85); base relocations; `PeProcess` as a second `ProcessTrait`; import binding
+to the INT3 trampolines; and the `LoadLibraryExW` oracle.
+
+Deliverable at the end of Phase 2: **`rdex` runs a function out of a 64-bit PE file**, with the
+loader checked against the OS loader.
+
+## Phase 3 — the 32-bit process layer
+
+`docs/plans/dual-architecture.md` **Stage 6**, seven tasks. 6.1 first (architecture becomes a
+fact the crate reads — it has *zero* callers today), then 6.2/6.3 together (nothing runs until
+the address space and the TEB layout are both right), then the ABI.
+
+6.7 is where the i686 fixture lands, and it is what makes the 32-bit ABI claim as strong as the
+64-bit one. **Until it does, the tree must say the 32-bit ABI is hand-verified while the Win64
+ABI is hardware-verified. They are not the same claim.**
+
+## Phase 4 — performance, and the workload that needs it
+
+- [ ] **P4.1 The decode cache** (`docs/ROADMAP.md` 3B). Its gate **must** include a
+  self-modifying-code case: an obfuscator rewrites its own bytecode, so invalidation is what
+  makes that workload correct rather than merely fast. Recorded here so the cache's author
+  inherits the requirement rather than discovering it.
+- [ ] **P4.2 `convert_register` → lookup table**, and the criterion benches that let either
+  change be judged.
+- [ ] **P4.3 Stage 7** (`docs/plans/dual-architecture.md`): the CPUID/RDTSC hooks, the synthetic
+  PEB, the machine-readable state-delta record, and `RemoteMemory` over the existing protocol —
+  which is the bridge to an external analysis tool, pointing the way the tool needs rather than
+  the way it already points.
+
+## Phase 5 — the things that make it a product rather than a program
+
+- [ ] **P5.1 CI.** Deliberately deferred to date, and the reason is real: the oracle needs an
+  x86-64 AVX host and the repository is private without Actions billing. **But a gate that runs
+  on exactly one laptop is not a production process.** Two ways out, and this one is the user's
+  call: make the repository public (Actions is free for public repositories), or enable billing.
+  The recipe already exists at the bottom of `docs/ROADMAP.md`.
+- [ ] **P5.2 `#![warn(missing_docs)]` and crate-level `//!` overviews on all four crates.** A
+  library nobody can read the API of is not a library.
+- [ ] **P5.3 `rustfmt.toml` / `clippy.toml`**, once CI enforces them.
+- [ ] **P5.4 The TUI's open items** (`docs/ROADMAP.md` Tier 4): breakpoints, editable state, a
+  memory panel, and the `Duration::ZERO` busy-poll that currently spins a core.
+- [ ] **P5.5 Mode16 — decide in writing.** It has **zero tests**, no segment-base model, and no
+  reachable hardware oracle (measured: no RPL=3 selector on this host names a 16-bit code
+  segment). Either build the segmentation model (3-5 days — it is really "make Mode16 work"), or
+  **document `EngineMode::Mode16` as flat-model-only and stop implying otherwise** (an hour).
+  Recommendation: document. Nothing in the workspace uses it, and a half-supported mode that
+  looks supported is the failure this project keeps removing.
+
+---
+
+## The claim the tree is allowed to make, at each phase
+
+| after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE | gate runs |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| today | hardware | hardware | hardware | — | yes | no | one laptop |
+| Phase 1 | hardware, **complete** | hardware | hardware | — | yes | no | one laptop |
+| Phase 2 | complete | hardware | hardware | — | yes | **x64, hardware-checked** | one laptop |
+| Phase 3 | complete | hardware | hardware | **hardware** (6.7) | yes | both widths | one laptop |
+| Phase 5 | complete | hardware | hardware | hardware | yes | both | **CI** |
