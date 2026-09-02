@@ -127,30 +127,36 @@ cheap — 53 ns per excursion, no new dependency, no new toolchain, no second pr
 
 ## 4A — The Mode32 oracle
 
-- [ ] **4A.1 Move the oracle's code page into the low search.** `oracle.rs:186-196` allocates
+- [x] **4A.1 Move the oracle's code page into the low search.** `oracle.rs:186-196` allocates
   it at a NULL base; the compat-mode `retf` pops a 32-bit offset, so the 64-bit return
   trampoline must be addressable in 32 bits. Reuse the existing below-4-GiB walk that
   `oracle.rs:85-99` already applies to the data page.
   *(gate: the entire existing 64-bit differential suite stays byte-identically green — this
   step must change no comparison at all.)*
 
-- [ ] **4A.2 `host_supports_mode32()`, in the exact shape of `avx.rs:95-129`.** `LAR` on
+- [x] **4A.2 `host_supports_mode32()`, in the exact shape of `avx.rs:95-129`.** `LAR` on
   selector `0x23`, require present + `S=1` + code + `L=0` + `D/B=1`. Countable skip by default;
   `REMU64_REQUIRE_MODE32=1` turns the skip into a panic naming the test. Add the term to
   `xtask preflight` (`xtask/src/main.rs:141-175`) and the variable to the gate's test step
   (`:66-96`).
   *(gate: the unit tests feed the decision both answers, as `oracle_check` already does.)*
 
-- [ ] **4A.3 `Mode32Oracle` beside `NativeOracle`.** Mirrors `oracle.rs:216-386` with three
+- [x] **4A.3 `Mode32Oracle` beside `NativeOracle`.** Mirrors `oracle.rs:216-386` with three
   differences: the instruction-bearing body is assembled with `CodeAssembler::new(32)`; only
   8 GPRs / 8 XMMs / EFLAGS / MXCSR are transferred; and it is wrapped in a fixed 64-bit
-  prologue (save the full host context **to memory** — the excursion zeroes the upper halves
-  of every GPR, which I verified), the far jump, and a `retf` epilogue into a low 64-bit
-  trampoline that restores RSP.
-  *(gate: three scaffolding self-tests, mirroring `main.rs:1324/1360/1383` — a `nop` excursion
-  round-trips 8 GPRs, 8 XMMs and EFLAGS exactly; `stc` shows a flag effect, proving the stub
-  observes a result rather than echoing its input; and **a `daa` excursion produces the SDM
-  answer**, which cannot pass by accident because `0x27` does not execute in 64-bit mode.)*
+  prologue (save the full host context **to memory**, never to registers), the far jump, and a
+  `retf` epilogue into a low 64-bit trampoline that restores RSP.
+  *(An earlier draft of this line said the excursion "zeroes the upper halves of every GPR".
+  That was over-broad and is corrected: a stub that writes **no** GPR returns them all with
+  their full 64 bits intact — measured, `RAX` in as `0xAAAABBBBCCCCDDDD`, out unchanged. What
+  destroys an upper half is the ordinary rule that a 32-bit write zero-extends, and the original
+  measurement's stub did `mov ebx, imm32`, so it observed the write and not the switch. The
+  save-to-memory discipline is required either way, because this oracle's body loads all eight
+  GPRs — but the reason matters, and a wrong reason in a comment is a trap for whoever reads it
+  next.)*
+  *(gate met: three scaffolding self-tests. The "cannot pass by accident" property was checked
+  rather than asserted — assembling the body at bitness 64 makes all three fail at assembly
+  time, `iced` refusing with "The instruction can only be used in 16/32-bit mode".)*
 
 - [ ] **4A.4 The BCD roster — the first real cases.** AAA/AAS/DAA/DAS/AAM/AAD
   (`legacy.rs:70,91,109,140,166,181`). Chosen because they are exactly what `main.rs:93-99`

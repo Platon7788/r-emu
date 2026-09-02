@@ -107,8 +107,12 @@
 //!   them took 53 ns each with no mismatch. So the host CPU **can** be the
 //!   reference for `EngineMode::Mode32`, in this process, with no second
 //!   binary, no cross-compilation and no second software emulator whose flag
-//!   bugs would be the authority. [`mode32`] carries the host check; the stub
-//!   and its case roster land next.
+//!   bugs would be the authority. [`mode32`] carries the host check and
+//!   `oracle::Mode32Oracle` the stub that check gates — proved by three
+//!   scaffolding self-tests below, the last of which runs `DAA` and so cannot
+//!   pass unless the CPU really was in 32-bit mode. The case roster lands next;
+//!   until it does, this entry stays under "not covered", because machinery
+//!   that has run no comparison has covered nothing.
 //!
 //!   `Mode16` stays out of reach by this route, and that was measured too: a
 //!   scan of every RPL=3 GDT selector found no user-reachable 16-bit code
@@ -199,7 +203,7 @@ use std::collections::HashSet;
 use iced_x86::code_asm::{CodeAssembler, IcedError};
 use iced_x86::{Decoder, DecoderOptions, Formatter, NasmFormatter};
 
-use oracle::{NativeOracle, STACK_HI, STACK_LO, STACK_OFF};
+use oracle::{Mode32Oracle, NativeOracle, STACK_HI, STACK_LO, STACK_OFF, narrow_to_mode32};
 use state::{
     ARITH_FLAGS, DEFAULT_LANES, DF, GPR_NAMES, LaneKind, MXCSR_MODE, Rng, X86State, gen_state,
     lane_is_denormal, lane_is_inf, lane_is_nan, lane_of,
@@ -1410,4 +1414,168 @@ fn oracle_stub_observes_an_effect() {
         CF,
         "stc must set CF on the hardware oracle"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The same three arguments for the Mode32 stub, which is newer and more
+// delicate: it leaves long mode, runs the instruction in a segment the OS keeps
+// for 32-bit user code, and comes back. Nothing may be built on it until it has
+// been shown to carry state across that boundary, to observe a result rather
+// than echo its input, and to have genuinely been in 32-bit mode.
+// ---------------------------------------------------------------------------
+
+/// The round trip. NOP touches nothing, so every one of the eight GPRs, the
+/// eight XMMs and the flags must survive the excursion exactly — which is a
+/// stronger claim here than it is for the 64-bit stub, because between the load
+/// and the capture the processor changes mode twice and the stack is swapped
+/// out and back underneath the state.
+///
+/// A stub that captured its own *inputs* rather than the run's outputs would
+/// pass this and every comparison built on it; `stc` and `daa` below are what
+/// rule that out.
+#[test]
+fn mode32_stub_round_trips_state_through_a_nop() {
+    if !mode32::host_supports_mode32() {
+        return;
+    }
+    let mut oracle = Mode32Oracle::new();
+    oracle.compile(&[0x90]).unwrap();
+
+    let rsp = oracle.stack_pointer();
+    let mut rng = Rng::new(0xA5A5_1234);
+    let stack = vec![0u8; STACK_HI - STACK_LO];
+
+    for _ in 0..64 {
+        let input = narrow_to_mode32(&gen_state(
+            &mut rng,
+            rsp,
+            DEFAULT_LANES,
+            LaneKind::Int,
+            false,
+        ));
+        let (out, out_stack) = oracle.run(&input, &stack);
+        // `i` indexes gpr, xmm and GPR_NAMES together — not a single-slice loop.
+        #[allow(clippy::needless_range_loop)]
+        for i in 0..8 {
+            assert_eq!(
+                out.gpr[i], input.gpr[i],
+                "nop must not change {}",
+                GPR_NAMES[i]
+            );
+            assert_eq!(out.xmm[i], input.xmm[i], "nop must not change xmm{i}");
+        }
+        assert_eq!(
+            out.rflags & state::STATE_FLAGS,
+            input.rflags & state::STATE_FLAGS,
+            "nop must not change flags"
+        );
+        // Compared whole rather than through `MXCSR_MODE`: the mode bits of the
+        // default MXCSR are all zero, so a masked comparison would be satisfied
+        // by an output slot the stub never wrote. NOP raises no SSE exception,
+        // so the entire word must come back as it went in.
+        assert_eq!(
+            out.mxcsr, input.mxcsr,
+            "nop must not change MXCSR, and the excursion must carry it both ways"
+        );
+        // The excursion's own control flow — the far-return frame and the
+        // PUSHFD that captures the result — must land outside the window both
+        // engines compare, or every case would report a memory divergence the
+        // instruction did not cause.
+        assert_eq!(
+            out_stack, stack,
+            "the excursion must not write into the compared stack window"
+        );
+    }
+}
+
+/// The other half of the scaffolding argument: the stub must *observe* a
+/// result, not hand back what it was given. `stc` sets CF and nothing else, so
+/// it separates "the excursion moved my flags through" from "the excursion
+/// watched an instruction run".
+#[test]
+fn mode32_stub_observes_an_effect() {
+    if !mode32::host_supports_mode32() {
+        return;
+    }
+    let mut oracle = Mode32Oracle::new();
+    oracle.compile(&[0xF9]).unwrap(); // stc
+
+    let mut input = X86State::zeroed();
+    input.gpr[state::RSP_INDEX] = oracle.stack_pointer();
+    assert_eq!(
+        input.rflags & CF,
+        0,
+        "the input must not already have CF set"
+    );
+
+    let (out, _) = oracle.run(&input, &vec![0u8; STACK_HI - STACK_LO]);
+
+    assert_eq!(
+        out.rflags & CF,
+        CF,
+        "stc must set CF on the compatibility-mode oracle"
+    );
+}
+
+/// The one that cannot pass by accident.
+///
+/// `DAA` is opcode `0x27`, and in 64-bit mode `0x27` is not an instruction at
+/// all — it is the `ES` segment prefix's old encoding, and the processor raises
+/// #UD for it. So there is no arrangement of a *64-bit* stub, however wrong,
+/// that produces the SDM's answer here: it either faults and takes the process
+/// with it, or the excursion really did put the CPU in 32-bit mode.
+///
+/// The two vectors are the two halves of the SDM's definition, which is why
+/// there are two. Both start from AF=0 and CF=0:
+///
+/// - `AL=0x0A` exercises only the first correction — the low nibble exceeds 9,
+///   so 6 is added and AF is set — and leaves CF clear, because `old_AL` is
+///   below `0x99`.
+/// - `AL=0x9A` exercises both — after the first correction `old_AL > 0x99`, so
+///   `0x60` is added as well, the result wraps to zero and CF is set.
+///
+/// EAX carries a marker in its upper three bytes that DAA is defined not to
+/// touch, so the case also pins that the excursion transfers a *register* and
+/// not just the byte the instruction reads.
+#[test]
+fn mode32_stub_runs_an_instruction_that_only_exists_in_32bit_mode() {
+    if !mode32::host_supports_mode32() {
+        return;
+    }
+    let mut oracle = Mode32Oracle::new();
+    oracle.compile(&[0x27]).unwrap(); // daa
+
+    const MARKER: u64 = 0x00BA_DC00;
+    let stack = vec![0u8; STACK_HI - STACK_LO];
+
+    for (al_in, al_out, cf_out) in [(0x0Au64, 0x10u64, 0u64), (0x9A, 0x00, CF)] {
+        let mut input = X86State::zeroed();
+        input.gpr[state::RSP_INDEX] = oracle.stack_pointer();
+        input.gpr[state::RAX_INDEX] = MARKER | al_in;
+        assert_eq!(
+            input.rflags & (CF | AF),
+            0,
+            "both vectors are defined from AF=0 and CF=0"
+        );
+
+        let (out, _) = oracle.run(&input, &stack);
+
+        assert_eq!(
+            out.gpr[state::RAX_INDEX],
+            MARKER | al_out,
+            "daa on AL={al_in:#04x} must give AL={al_out:#04x} and leave the \
+             rest of EAX alone"
+        );
+        assert_eq!(
+            out.rflags & CF,
+            cf_out,
+            "daa on AL={al_in:#04x} must leave CF={}",
+            cf_out != 0
+        );
+        assert_eq!(
+            out.rflags & AF,
+            AF,
+            "daa on AL={al_in:#04x} adjusts the low nibble, so it must set AF"
+        );
+    }
 }

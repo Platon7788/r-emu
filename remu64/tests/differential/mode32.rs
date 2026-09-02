@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 ///
 /// Measured on the development host as access rights `0x00cffb00` — `S=1`,
 /// code, DPL=3, `L=0`, `D/B=1`.
-const COMPAT32_CS: u16 = 0x23;
+pub(crate) const COMPAT32_CS: u16 = 0x23;
 
 /// How many of this binary's tests have skipped for want of a 32-bit code
 /// segment. Nothing downstream reads it at runtime — it exists so a skip is
