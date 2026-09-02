@@ -161,15 +161,27 @@ specific finding rather than reasoned into existence:
 three pieces below turn the method into machinery, and they come **before** the remaining content
 work because they make every later wave self-checking rather than checked by whoever is driving.
 
-- [ ] **M1 The `Code`-keyed expectation file.** One line per encoding - `Code Classification
-  [reason]` - compared against measured behaviour **in both directions**, so an encoding that
-  starts dispatching fails the file just as one that stops does. This turns "what is missing"
-  from knowledge held in comments and in someone's head into a **checked fact that cannot
-  drift**: implement something and the file must change in the same commit.
-  No allowlist, because a guard's own refusal reason *is* the expectation - which is what makes
-  it maintainable where a mnemonic-level rule was not (see P1.11 for why that design fails).
-  *(gate: the sweep runs in under 30 seconds, so it belongs in the ordinary suite; adding a
-  handler without updating the file must fail, and so must removing one.)*
+- [x] **M1 The `Code`-keyed expectation file — done.** `remu64/tests/isa_surface.{rs,expected}`,
+  7,259 lines, one per encoding, compared **in both directions**, sweeping in 0.07s.
+  The claimed set is **computed rather than listed**: four pure-`iced` predicates
+  (`is_instruction`, mode legality, `!is_privileged` — whose flag covers ring-0 *and* IOPL, which
+  is exactly P1.12's rule — and `encoding() in {Legacy, VEX, EVEX}`, which drops XOP/3DNow!/KNC
+  without naming a mnemonic), plus one that makes the set **grow by itself**: a family is claimed
+  when remu64's own CPUID, *executed in the engine*, sets its advertising bit. So AES, SHA,
+  PCLMUL, FMA and F16C are absent today **because their bits are clear**, and P1.8 setting bit 25
+  makes them appear with no edit to the test.
+  Two exceptions, argued in the file: MMX (bit deliberately clear while P1.13 is open) and EVEX
+  (keyed structurally on `encoding()`, not on fourteen `AVX512_*` names that would rot when iced
+  adds a fifteenth — P1.6 made remu64's EVEX answer a *decision*, and a decision must not drift).
+  The guard reason is keyed on the **feature list only**, because `VPCMPEQB` models the mask
+  destination but not a write-mask on it, so one form runs and the other refuses — a bare
+  `RefusedByGuard` marker could not tell them apart.
+  *(Verified all three ways, each reverted: adding a `Pslldq` arm reports `NoArm -> Executes` for
+  both modes; deleting `Psrldq`'s reports the reverse; renaming one word inside a guard reason
+  moves 1,083 lines. Every failure opens with what to do, not with a diff.)*
+  **Totals now recorded:** CODE64 2,064 `Executes` / 859 `NoArm` / 668 `RefusedByGuard` / 63
+  `DecoderRejects`; CODE32 1,943 / 811 / 667 / 15.
+
 - [ ] **M2 Mutation testing as a recurring gate, not a one-off.** Rule 4 has no mechanical
   enforcement today. A surviving mutant *is* the definition of "a test that cannot fail", and
   `cargo-mutants` already found 136 of them over the Stage 2 surface - 21% of it breakable
