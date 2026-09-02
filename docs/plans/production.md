@@ -20,7 +20,7 @@ Say it plainly, because the two crates are different products with different bar
 | **`remu64`** — the emulator | every instruction a modern compiler emits dispatches, and each is proven against the host CPU; both `Mode64` and `Mode32` hardware-gated; no CPUID bit advertises what does not dispatch; public API documented under `#![warn(missing_docs)]` |
 | **`rdex`** — the analysis tool | loads **both** minidumps and PE images, for **both** widths; calls a function correctly under all five calling conventions; the emulated Windows layer answers with the right TEB layout for the width |
 | **`remu64-tui`** | breakpoints, editable state, a memory panel; no busy-poll |
-| **the gate** | runs somewhere other than one laptop |
+| **the gate** | `cargo xtask gate` green behind the `pre-push` hook, with a strict-mode variable and a `preflight` term for **every** oracle, so a green run cannot mean a skipped one |
 
 ## Build targets — settled, and verified
 
@@ -48,7 +48,7 @@ the arrangement was verified end to end before this plan relied on it: `cargo +1
 Nothing downstream is worth building on an engine that stops on a common instruction. Each item
 is gated by the differential oracle; that is what makes "implemented" mean anything here.
 
-- [ ] **P1.1 The 56 measured VEX gaps.** Recorded in `remu64/tests/differential/avx.rs`'s own
+- [x] **P1.1 The VEX gaps — done. 130 of 164 encodings were missing, not 56; 113 now dispatch, 17 remain and are named.** Recorded in `remu64/tests/differential/avx.rs`'s own
   "not covered" section, where the next reader sees them: the whole VEX conversion family,
   `VMOVMSKPS`/`VMOVMSKPD`, `VCMPSS`/`VCMPSD`, `VMOVHLPS`/`VMOVLHPS` and the VEX half-moves,
   `VBLENDPS`/`VBLENDVPS`, `VROUNDPS`, `VPTEST`, `VDPPS`, `VLDDQU`, the `VMOVNT*` stores,
@@ -135,10 +135,11 @@ ABI is hardware-verified. They are not the same claim.**
 
 ## The claim the tree is allowed to make, at each phase
 
-| after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE | gate runs |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| today | hardware | hardware | hardware | — | yes | no | one laptop |
-| Phase 1 | hardware, **complete** | hardware | hardware | — | yes | no | one laptop |
-| Phase 2 | complete | hardware | hardware | — | yes | **x64, hardware-checked** | one laptop |
-| Phase 3 | complete | hardware | hardware | **hardware** (6.7) | yes | both widths | one laptop |
-| Phase 5 | complete | hardware | hardware | hardware | yes | both | **CI** |
+| after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
+| --- | --- | --- | --- | --- | --- | --- |
+| today (P1.1 done) | hardware, float surface complete | hardware | hardware | — | yes | no |
+| Phase 1 | hardware, **complete** | hardware | hardware | — | yes | no |
+| Phase 2 | complete | hardware | hardware | — | yes | **x64, hardware-checked** |
+| Phase 3 | complete | hardware | hardware | **hardware** (6.7) | yes | both widths |
+
+The gate is local and stays local, by decision — see P5.1.
