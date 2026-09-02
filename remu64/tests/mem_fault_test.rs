@@ -1367,6 +1367,12 @@ type Cow = CowMemory<OwnedMemory>;
 /// zeroed overlay is distinguishable from the real one.
 const BASE_MARKER: u8 = 0xA5;
 
+/// A second recognisable byte, for the *tail* region of a base whose page holds
+/// two of them. Distinct from [`BASE_MARKER`] so a copy that stopped at the
+/// boundary between the two regions is visible as the wrong byte rather than as
+/// a coincidentally right one.
+const TAIL_MARKER: u8 = 0x5A;
+
 /// A `CowMemory` whose base holds [`CODE`] and [`DATA`] normally, and
 /// [`WRITE_ONLY`] mapped `WRITE` without `READ` — present, but not readable.
 fn cow_engine() -> Engine<Cow> {
@@ -1805,6 +1811,17 @@ struct SplitPermBase {
 
 impl SplitPermBase {
     fn new() -> Self {
+        Self::with_tail(Permission::WRITE, DATA + 0x1000)
+    }
+
+    /// The same two-regions-in-one-page shape, with the second region's
+    /// permissions and end chosen by the caller.
+    ///
+    /// An `end` short of the page is what reaches `copy_page`'s measurement at
+    /// all: a page the base holds in full is copied by the single whole-page
+    /// read on the fast path, whatever its regions look like, so a seam alone
+    /// is not enough to exercise the slow arm.
+    fn with_tail(tail: Permission, end: u64) -> Self {
         let mut readable = MemoryRegion::new(
             DATA,
             (SPLIT_MID - DATA) as usize,
@@ -1813,11 +1830,9 @@ impl SplitPermBase {
         let len = readable.data.len();
         readable.data[len - 4..].copy_from_slice(&[BASE_MARKER; 4]);
 
-        let unreadable = MemoryRegion::new(
-            SPLIT_MID,
-            (DATA + 0x1000 - SPLIT_MID) as usize,
-            Permission::WRITE,
-        );
+        let mut unreadable = MemoryRegion::new(SPLIT_MID, (end - SPLIT_MID) as usize, tail);
+        let len = unreadable.data.len();
+        unreadable.data[len - 4..].copy_from_slice(&[TAIL_MARKER; 4]);
 
         Self {
             readable,
@@ -1868,6 +1883,67 @@ impl MemoryTrait for SplitPermBase {
     fn protect(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
         Err(EmulatorError::InvalidArgument("read-only base".into()))
     }
+}
+
+/// Two adjacent readable regions inside one page are one continuous mapping,
+/// and the measurement has to walk straight through the seam between them.
+///
+/// This is the case that separates *how far does the base's mapping run* from
+/// *how far does the region under the first byte run*. The two are the same
+/// number for [`RaggedBase`] and for every page-granular base; here they differ
+/// by a quarter page, because the base holds `[DATA, SPLIT_MID)` and
+/// `[SPLIT_MID, DATA + 0xC00)` as two regions and nothing above.
+///
+/// Getting there needs both halves of that shape. The page must be **short**,
+/// or the whole-page read on the fast path succeeds and the measurement never
+/// runs; and the second region must be **readable**, or the copy is refused
+/// (the test below this one) and the measurement's answer never matters.
+///
+/// The consequence of stopping at the seam is not a bad read — an address the
+/// overlay does not cover falls through to the base, which has those bytes and
+/// hands back the right ones. It is a **write that fails on memory the base
+/// has**: `find_region_mut` searches the overlay only, so a truncated copy
+/// makes `[SPLIT_MID, DATA + 0xC00)` unwritable through this view and reports
+/// it as unmapped.
+#[test]
+fn a_cow_page_copy_walks_through_the_seam_between_two_adjacent_base_regions() {
+    /// One quarter-page short of the page end, so the fast path cannot take it.
+    const SHORT_END: u64 = DATA + 0xC00;
+
+    let mut mem: CowMemory<SplitPermBase> = CowMemory::new(SplitPermBase::with_tail(
+        Permission::READ | Permission::WRITE,
+        SHORT_END,
+    ));
+
+    // Fault the page in by writing to the front of it.
+    mem.write(DATA, &[1u8; 4]).unwrap();
+
+    let mut got = [0u8; 4];
+    mem.read(SPLIT_MID - 4, &mut got).unwrap();
+    assert_eq!(
+        got, [BASE_MARKER; 4],
+        "the first region's own bytes must survive the copy"
+    );
+
+    let overwrite = [!TAIL_MARKER; 4];
+    mem.write(SHORT_END - 4, &overwrite).expect(
+        "the second region is mapped, readable and adjacent to the first, so the page copy \
+         must have carried it into the overlay; a measurement that stopped at the seam leaves \
+         these bytes outside the overlay and this write fails as unmapped",
+    );
+
+    let mut got = [0u8; 4];
+    mem.read(SHORT_END - 4, &mut got).unwrap();
+    assert_eq!(got, overwrite, "the write must be visible through the view");
+
+    // And it was a copy-on-write, not a write through to the base.
+    mem.reset_to_base();
+    let mut got = [0u8; 4];
+    mem.read(SHORT_END - 4, &mut got).unwrap();
+    assert_eq!(
+        got, [TAIL_MARKER; 4],
+        "throwing the overlay away must take the modification with it"
+    );
 }
 
 /// A page whose tail the base holds but will not read cannot be copied, and the

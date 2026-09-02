@@ -303,10 +303,20 @@ rather than rushed. They are small, and they are in the code the decode cache wi
   oracle — four floats in registers, two more in stack slots, and `(float, double, float,
   double)` at adjacent positions. Verified by reverting the fix to the old widening: all three
   fail.)*
-- `[ ]` **`copy_page`'s fallback extent measurement is a per-byte loop** — up to 4096
-  `permissions()` calls, each a `BTreeMap` lookup, per partially-backed page. Partially-backed
-  pages are the *normal* case at minidump region edges, so this is on the hot path for the
-  crate's main use. A `region_end`-style query or a binary search over the page fixes it.
+- `[x]` **`copy_page`'s fallback extent measurement walks regions, not bytes.** It was up to
+  4096 `permissions()` calls, each a `BTreeMap` lookup, per partially-backed page — and
+  partially-backed pages are the *normal* case at minidump region edges, so it sat on the hot
+  path for the crate's main use. Presence is still decided by `is_mapped`, one probe per
+  *region*: after a probe answers yes, `find_region` says how far that region runs and the
+  next probe starts at its end. A base whose `find_region` declines to answer falls back to
+  advancing one byte, so the answer is identical for every base — the skip is an optimisation
+  over the probe, never a substitute for it. *(gate met:
+  `a_cow_page_copy_walks_through_the_seam_between_two_adjacent_base_regions` — two adjacent
+  readable regions inside one short page, which is the only shape where "how far the mapping
+  runs" and "how far the first region runs" differ. Reading cannot detect a truncated copy (an
+  uncovered address falls through to the base and reads correctly); a **write** can, because
+  `find_region_mut` searches the overlay only. Verified by mutation: stopping the walk after
+  one region fails it.)*
 - `[ ]` **`check_executable` runs twice per instruction** (from `step` and again from the
   decode loop), so a hook that *counts* faults sees up to three offers for one instruction. The
   redundant first call is probably removable; at minimum the doubling must be documented.
