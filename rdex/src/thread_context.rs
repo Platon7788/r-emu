@@ -342,13 +342,40 @@ mod tests {
         assert_eq!(tc.mxcsr, 0x9f80);
     }
 
+    /// A non-AMD64 context is an error, and the error **names the architecture
+    /// it actually got**.
+    ///
+    /// The whole message is asserted, not a substring of it, because a
+    /// substring assertion here cannot fail. This test used to say
+    /// `text.contains("x86")` — which the message satisfies through its own
+    /// trailing "rdex emulates x86-64 only", whatever `raw_context_arch_name`
+    /// returned. Emptying the `X86` arm to `""` left it green. It was a test
+    /// that could not fail on the function it was written to check, which is
+    /// why two mutants lived in that function through a whole mutation run.
     #[test]
-    fn a_non_amd64_context_is_an_error_not_a_zeroed_context() {
+    fn a_non_amd64_context_is_an_error_naming_the_architecture_it_got() {
         let ctx = MinidumpContext::from_raw(MinidumpRawContext::X86(Default::default()));
         let err = ThreadContext::from_minidump_context(3, 0, &ctx).unwrap_err();
-        let text = err.to_string();
-        assert!(text.contains("x86"), "unexpected message: {text}");
-        assert!(text.contains("x86-64 only"), "unexpected message: {text}");
+        assert_eq!(
+            err.to_string(),
+            "minidump thread 3 has a x86 CPU context; rdex emulates x86-64 only"
+        );
+    }
+
+    /// And a *different* architecture is named differently.
+    ///
+    /// One architecture on its own cannot distinguish "reports what it got"
+    /// from "reports a constant", and a constant is exactly what a mutant makes
+    /// of this function. ARM64 is chosen because its name shares no substring
+    /// with the rest of the message.
+    #[test]
+    fn a_second_architecture_is_named_differently_from_the_first() {
+        let ctx = MinidumpContext::from_raw(MinidumpRawContext::Arm64(Default::default()));
+        let err = ThreadContext::from_minidump_context(7, 0, &ctx).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "minidump thread 7 has a ARM64 CPU context; rdex emulates x86-64 only"
+        );
     }
 
     #[test]

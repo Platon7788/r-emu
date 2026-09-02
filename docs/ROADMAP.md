@@ -269,44 +269,109 @@ function" is two public calls in that order.
 *Goal: make the hot path fast without sacrificing the interpreter's clarity — but pay down the
 things Stage 2 measured first, because Stage 3 rewrites the very code Stage 2 learned to check.*
 
-### 3A — Carried over from Stage 2, do these before touching the hot path
+### 3A — Carried over from Stage 2 — **COMPLETE**
+
+Closed 2026-09-02: **111 test binaries, 1199 tests, 0 failures**, `cargo xtask gate` green
+(up from 110 / 1180 at the start). Two `rdex` ABI bugs that made a whole class of dumped
+function uncallable, one hot-path algorithm, one protection translation that made a dump region
+unfetchable, one measured-and-kept duplicate check, and the last of the eleven ranked mutants —
+which turned out to be a test that could not fail. Two items were closed by deciding, in
+writing, rather than by implementing.
+
+Next: **`docs/plans/dual-architecture.md`**, whose Stage 4 builds a hardware oracle for
+`EngineMode::Mode32` before any 32-bit semantics are written.
 
 Each of these was found by review, mutation testing or a property test during Stage 2, recorded
 rather than rushed. They are small, and they are in the code the decode cache will disturb.
 
-- `[ ]` **Eleven surviving mutants.** Mutation testing over the Stage 2 surface found 648
-  mutants, 136 survivors, 108 of them real coverage holes; 96 are killed. The largest one left
-  is `CowMemory::write_code`'s multi-region walk (8 mutants). Ranked list in the H3 report.
-  *(gate: re-run `cargo mutants` over the same scope and show the count drop.)*
-- `[ ]` **`rdex` cannot return a struct by value.** Win64 returns anything wider than 8 bytes
-  through a hidden pointer in RCX, which shifts every declared argument one position right.
-  `setup_fastcall` takes a value list with no return-type information and has no such concept,
-  so any dumped function returning an `FString`/`FVector`-shaped type is called wrongly. A
-  reviewer ranked this **the likely next bug** — the crate's own worked example calls exactly
-  such functions. *(gate: extend the Win64 ABI oracle, which is where this will show up
-  honestly.)*
-- `[ ]` **`rdex` cannot pass an `f32`.** `ArgumentType::Float(f64)` is the only float carrier;
-  a callee taking `float` reads the low 32 bits of the XMM register, so `Float(x as f64)`
-  delivers garbage. There is no correct way to call such a function today.
-- `[ ]` **`copy_page`'s fallback extent measurement is a per-byte loop** — up to 4096
-  `permissions()` calls, each a `BTreeMap` lookup, per partially-backed page. Partially-backed
-  pages are the *normal* case at minidump region edges, so this is on the hot path for the
-  crate's main use. A `region_end`-style query or a binary search over the page fixes it.
-- `[ ]` **`check_executable` runs twice per instruction** (from `step` and again from the
-  decode loop), so a hook that *counts* faults sees up to three offers for one instruction. The
-  redundant first call is probably removable; at minimum the doubling must be documented.
-- `[ ]` **`PAGE_EXECUTE` translates to `EXEC` without `READ`**, which makes such a dump region
-  unfetchable — `check_executable` passes, then `fetch_with_hooks` faults, and `ExecutionHooks`
-  implements no `on_prot_fault`. On x86-64 without execute-only support a Windows
-  `PAGE_EXECUTE` page *is* readable, so `READ|EXEC` is the more faithful translation.
-- `[ ]` **`CowMemory` has no tombstones**, so a genuine unmap of a base-backed page is
-  impossible; Stage 2 made that case fail loudly instead. If a caller ever needs a real hole
-  over the base, this is the feature.
-- `[ ]` **The exit-criterion example still needs a dump nobody may vendor.**
-  `string_encryption_fun` now runs on the stage's own machinery but requires
-  `StringEncryptionFun_x64.dmp`, a real sample from a public exercise. Either ship a synthesized
-  fixture (the minidump builder in `rdex/tests/minidump_context_test.rs` already knows how) or
-  keep the honest refusal.
+- `[x]` **No surviving mutants left on the Stage 2 surface** (was eleven). Mutation testing
+  found 648 mutants, 136 survivors, 108 of them real coverage holes; 96 were killed in Stage 2.
+  Since then `fastcall.rs`'s frame-size mutant fell to the struct-return work, and
+  `CowMemory::write_code`'s multi-region walk — the largest group, a loop whose second iteration
+  no test had ever taken — is covered by `remu64/tests/cow_write_code_test.rs`, with two further
+  mutations shown **equivalent** and the proof written down rather than a fixture contorted
+  until they die.
+  The last two, in `rdex`'s `raw_context_arch_name`, turned out not to be a coverage gap at all
+  but a **vacuous test**: it asserted `text.contains("x86")` on a message that ends "rdex
+  emulates x86-64 only", so the substring was satisfied by the boilerplate whatever the function
+  returned — emptying the `X86` arm to `""` left it green. It now asserts the whole message, for
+  two architectures, and kills five hand-applied mutations including "replace the whole function
+  with a constant". *(gate: `cargo test -p rdex --lib`, and the five mutations re-applied.)*
+- `[x]` **`rdex` can return a struct by value.** Win64 returns an aggregate that is not
+  exactly 1, 2, 4 or 8 bytes through a hidden pointer in RCX, which shifts every declared
+  argument one position right; `setup_fastcall` had no such concept, so any dumped function
+  returning an `FString`/`FVector`-shaped type was called with all its arguments in the wrong
+  registers. A reviewer ranked this **the likely next bug**. `ReturnKind` is now an input to
+  the call — `for_aggregate` classifies by size, and `ViaHiddenPointer` allocates the block,
+  makes its address argument zero and lets the shift fall out of the slot list being one
+  longer — with `FunctionExecutor::execute_function_with_return` and `read_return_struct` on
+  top. `setup_fastcall`'s signature changed deliberately (as `FaultOutcome`'s did in Stage 2):
+  a shim that guessed the return kind would reintroduce the bug silently. *(gate met: three
+  new oracle cases — a 16-byte return shifting three arguments, a 24-byte return pushing the
+  fifth onto the stack, and a 4-byte return that must shift nothing. Verified by reverting the
+  shift: the two indirect cases fail and the in-register one does not.)*
+- `[x]` **`rdex` can pass an `f32`.** `ArgumentType::Float(f64)` was the only float carrier,
+  so a callee taking `float` — which reads the low 32 bits of the XMM register with `movss` —
+  got the bottom of an `f64` mantissa. `ArgumentType::Float32(f32)` now carries its own
+  4-byte pattern into the register and into the 8-byte stack slot (zero-extended, since the
+  upper half is the caller's to define). *(gate met: three new cases in the Win64 differential
+  oracle — four floats in registers, two more in stack slots, and `(float, double, float,
+  double)` at adjacent positions. Verified by reverting the fix to the old widening: all three
+  fail.)*
+- `[x]` **`copy_page`'s fallback extent measurement walks regions, not bytes.** It was up to
+  4096 `permissions()` calls, each a `BTreeMap` lookup, per partially-backed page — and
+  partially-backed pages are the *normal* case at minidump region edges, so it sat on the hot
+  path for the crate's main use. Presence is still decided by `is_mapped`, one probe per
+  *region*: after a probe answers yes, `find_region` says how far that region runs and the
+  next probe starts at its end. A base whose `find_region` declines to answer falls back to
+  advancing one byte, so the answer is identical for every base — the skip is an optimisation
+  over the probe, never a substitute for it. *(gate met:
+  `a_cow_page_copy_walks_through_the_seam_between_two_adjacent_base_regions` — two adjacent
+  readable regions inside one short page, which is the only shape where "how far the mapping
+  runs" and "how far the first region runs" differ. Reading cannot detect a truncated copy (an
+  uncovered address falls through to the base and reads correctly); a **write** can, because
+  `find_region_mut` searches the overlay only. Verified by mutation: stopping the walk after
+  one region fails it.)*
+- `[x]` **`check_executable` runs twice per instruction — measured, and the call stays.** The
+  guess in this entry was that the first call was "probably removable". It is not, and the
+  measurement says something the guess did not anticipate: deleting it does **not** change how
+  many faults an instruction offers. It changes the *description*. Without it the first thing to
+  touch the page is the decoder's 16-byte lookahead read, so an unmapped fetch reports
+  `size: 16` where it reported the one byte it wanted — three `mem_fault_test` cases fail on
+  exactly that — and `on_fetch` starts firing for an address the engine has not yet agreed to
+  execute. A `WRITE`-only page additionally goes from one protection fault to two, though an
+  `EXEC`-without-`READ` page does not; both were measured, because "mapped without READ" covers
+  both and they behave differently. *(gate met: `fetch_hook_test.rs` pins the offer counts for
+  three shapes and, separately, the **ordering** — which is the load-bearing half, since the
+  counts are identical either way and a count-only test cannot see the regression.)*
+- `[x]` **`PAGE_EXECUTE` translates to `READ | EXEC`.** As `EXEC` alone it made such a dump
+  region unfetchable — `check_executable` passes, because EXEC is exactly what it asks, then
+  `fetch_with_hooks` needs READ and is denied, and `ExecutionHooks` implements no
+  `on_prot_fault` so nothing in tree could repair it. x86-64 paging has no execute-only bit
+  without EPT/MBEC, so such a page really is readable on the hardware the dump came from; the
+  old translation described this emulator, not the process. *(gate met:
+  `a_function_in_a_page_execute_region_runs` calls a function out of a synthetic dump's
+  `PAGE_EXECUTE` region. Before the fix it failed with `Permission denied for 16-byte fetch at
+  address: 0x10100` — the symptom was reproduced before the gate was written around it.)*
+- `[~]` **`CowMemory` tombstones — decided against, not skipped.** A genuine unmap of a
+  base-backed page is impossible, and Stage 2 made that case fail loudly and point at
+  `reset_to_base()`. It stays that way. Nothing in the workspace calls `unmap` on a
+  `CowMemory`, and no fault-routing path assumes it succeeds — the repair paths recommend
+  `protect`. A tombstone is a *new state in the memory model*, and every fault-routing path the
+  Stage 2 proptest covers would have to learn it: is a tombstoned page unmapped or denied, does
+  it restate a fault at the access or at the page, does `protect` over it resurrect the base.
+  That is a real feature's worth of consequence, added for no caller. **The trigger that would
+  revive it:** a caller that genuinely needs a hole over the base — at which point it is
+  designed with its fault semantics first, not bolted onto `unmap`.
+- `[~]` **The exit-criterion example's dump — the honest refusal stands.**
+  `string_encryption_fun` runs on the stage's own machinery but requires
+  `StringEncryptionFun_x64.dmp`, a real sample from a public exercise that may not be vendored,
+  and it says so rather than pretending. The *capability* is not what is missing: four tests now
+  call a function out of a synthetic dump through `FunctionExecutor`, including one out of a
+  `PAGE_EXECUTE` region. Synthesizing a dump that reproduced *that sample's* function would be a
+  fixture wearing a sample's name — it would prove what the four tests already prove, while
+  implying it had reproduced someone else's exercise. Anyone wanting a runnable fixture has the
+  supported path: the minidump builder in `rdex/tests/minidump_context_test.rs`.
 
 ### 3B — The performance work itself
 

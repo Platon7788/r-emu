@@ -28,7 +28,7 @@ pub mod zero_fill;
 
 pub use execution_controller::{ExecutionController, ExecutionHooks};
 pub use executor::FunctionExecutor;
-pub use fastcall::{ArgumentType, CallingConvention, FName, FString};
+pub use fastcall::{ArgumentType, CallingConvention, FName, FString, MarshalledCall, ReturnKind};
 pub use minidump_loader::MinidumpLoader;
 pub use minidump_memory::{MinidumpMemory, protection_to_permission};
 pub use process_trait::{MemoryRegion, ModuleInfo, ProcessArchitecture, ProcessTrait};

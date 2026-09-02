@@ -553,6 +553,55 @@ fn a_callee_that_uses_its_home_space_does_not_destroy_its_own_fname_argument() {
     );
 }
 
+/// A frame with five stack arguments still leaves the by-reference data above
+/// it alone.
+///
+/// The sibling test above kills the `+` → `*` mutation of
+/// `FIRST_STACK_ARG_OFFSET + 8 * stack_arg_count`, where four or fewer
+/// arguments make the frame zero bytes. The `*` → `+` mutation survived it, and
+/// survived the whole Stage 2 mutation run: `48 + n` and `40 + 8n` agree
+/// closely enough at small `n` that nothing lands on anything, and they only
+/// diverge enough to matter once there are several stack arguments *and*
+/// something marshalled directly above the frame to be landed on.
+///
+/// Nine slots — an `FName` plus eight integers — is that shape. The correct
+/// frame is 80 bytes and the stack arguments end just below the marshalled
+/// `FName`; the mutant's frame is 53, which slides the same five slots 27 bytes
+/// up and writes argument six straight through the `FName`'s two `int32`s. So
+/// the assertion is simply that the callee, reading through RCX, still sees the
+/// value the caller marshalled.
+#[test]
+fn five_stack_arguments_do_not_overwrite_the_fname_marshalled_above_the_frame() {
+    // rax = (u32)[rcx] << 32 | (u32)[rcx+4] — the FName, read back through the
+    // pointer the ABI put in RCX.
+    let body = assemble(|a| {
+        a.mov(eax, dword_ptr(rcx))?;
+        a.shl(rax, 32)?;
+        a.mov(edx, dword_ptr(rcx + 4))?;
+        a.or(rax, rdx)?;
+        a.ret()
+    });
+
+    let mut args = vec![ArgumentType::FName(FName {
+        comparison_index: 0x1234_5678,
+        value: -2,
+    })];
+    // Eight more, so the frame carries five stack slots. The values are
+    // recognisable on sight: if one of them lands on the FName, the failure
+    // message shows which.
+    args.extend((1..=8u64).map(|i| ArgumentType::Integer(0x1111_1111_1111_1111 * i)));
+
+    let executor = call_with(&body, args);
+
+    assert_eq!(
+        executor.get_return_value(),
+        0x1234_5678_ffff_fffe,
+        "with five stack arguments the frame must reach far enough below the marshalled data \
+         that the last slot still ends beneath it; a frame computed as 48 + n rather than \
+         40 + 8n is 27 bytes short and writes an argument through the FName"
+    );
+}
+
 /// An `FString` with no characters comes back as no characters.
 ///
 /// `read_fstring_output` reads the buffer only `if data_ptr != 0 && num > 0`.

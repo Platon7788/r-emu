@@ -729,9 +729,34 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
             // mid-page — again by presence, so that a byte which is mapped but
             // unreadable is not mistaken for the end of the region and
             // silently dropped from the copy.
-            let mut size = 1usize; // `page_addr` itself: checked just above.
-            while (size as u64) < PS && self.base.is_mapped(page_addr + size as u64) {
-                size += 1;
+            //
+            // Presence is still `is_mapped`, one probe per *region* rather than
+            // one per byte: after a probe answers yes, the base is asked how
+            // far the region under it runs and the next probe starts there.
+            // Partially-backed pages are the ordinary case at minidump region
+            // edges, so the byte-at-a-time version this replaced spent up to
+            // 4096 `BTreeMap` lookups on a page the loader hits constantly.
+            //
+            // The skip is an optimisation over the probe, never a substitute
+            // for it: a base whose `find_region` declines to answer (it may
+            // legitimately have no region map at all) falls back to advancing
+            // one byte, which is exactly the old loop. The answer is therefore
+            // the same for every base, including one whose page holds two
+            // adjacent regions — the seam is walked through, not stopped at,
+            // because the probe past it says the base still has these bytes.
+            let mut size = 0usize;
+            while (size as u64) < PS {
+                let probe = page_addr + size as u64;
+                if !self.base.is_mapped(probe) {
+                    break;
+                }
+                let reach = self
+                    .base
+                    .find_region(probe)
+                    .map(|region| (region.end() - probe) as usize)
+                    .unwrap_or(0)
+                    .max(1);
+                size = (size + reach).min(PS as usize);
             }
 
             // The base has these bytes. Insist on them: if it refuses, its

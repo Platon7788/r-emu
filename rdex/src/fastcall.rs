@@ -19,9 +19,76 @@ pub struct FString {
 pub enum ArgumentType {
     Integer(u64),
     Float(f64),
+    /// A 32-bit `float`, which is a different argument from a `double` and not
+    /// a convenience wrapper around one.
+    ///
+    /// Win64 hands a `float` to the callee as its own 4-byte IEEE-754 pattern
+    /// in the low half of the SSE register, and the callee reads it with
+    /// `movss`. Widening the value and passing it as [`Float`](Self::Float)
+    /// therefore does not deliver a slightly-less-precise number: it puts the
+    /// low half of an `f64` mantissa where the number should be, which is
+    /// garbage. Before this variant existed there was no correct way to call
+    /// such a function.
+    Float32(f32),
     Pointer(u64),
     FName(FName),
     FString(FString),
+}
+
+/// How the callee hands its return value back — which Win64 makes a property of
+/// the **call**, not just of the read-back afterwards.
+///
+/// An aggregate too wide for a register is returned through memory the *caller*
+/// allocates: its address travels as a hidden first argument in RCX, and every
+/// declared argument therefore moves one position to the right. A marshaller
+/// that does not know the return type cannot know whether to make room for that
+/// pointer, which is why this is an input to
+/// [`setup_fastcall`](CallingConvention::setup_fastcall) rather than something
+/// the caller sorts out on the way out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReturnKind {
+    /// The value comes back in RAX (or XMM0 for a `float`/`double`). Every
+    /// declared argument keeps its own position.
+    InRegister,
+    /// The value is returned through a caller-allocated block of `size` bytes
+    /// whose address is passed in RCX ahead of every declared argument. The
+    /// callee returns that same address in RAX.
+    ViaHiddenPointer { size: usize },
+}
+
+impl ReturnKind {
+    /// Classify a plain aggregate return by size, the way Win64 does.
+    ///
+    /// The rule is size alone: exactly 1, 2, 4 or 8 bytes comes back in RAX,
+    /// and **every other size** — 3, 5, 6, 7, and anything above 8 — through
+    /// the hidden pointer. The odd sizes are not an afterthought; a 3-byte
+    /// struct really is returned indirectly.
+    ///
+    /// Two shapes this does not decide, because they are type questions rather
+    /// than size ones, and a value list carries no types: a struct holding a
+    /// single `float` or `double` comes back in XMM0, and a `__m128` comes back
+    /// in XMM0 as well. A caller with such a return type passes
+    /// [`InRegister`](Self::InRegister) itself and reads XMM0.
+    pub fn for_aggregate(size: usize) -> Self {
+        match size {
+            1 | 2 | 4 | 8 => Self::InRegister,
+            other => Self::ViaHiddenPointer { size: other },
+        }
+    }
+}
+
+/// What [`setup_fastcall`](CallingConvention::setup_fastcall) marshalled into
+/// guest memory, so the caller can read the results back out again.
+#[derive(Debug, Clone, Default)]
+pub struct MarshalledCall {
+    /// Addresses of the by-reference [`FName`] arguments, in argument order.
+    pub struct_addresses: Vec<u64>,
+    /// Addresses of the by-reference [`FString`] arguments, in argument order.
+    pub fstring_addresses: Vec<u64>,
+    /// The caller-allocated return block, for
+    /// [`ReturnKind::ViaHiddenPointer`] only — `None` for a call that returns
+    /// in a register.
+    pub return_slot: Option<u64>,
 }
 
 /// An argument reduced to the only two things the ABI cares about: which
@@ -31,15 +98,22 @@ pub enum ArgumentType {
 enum ArgumentSlot {
     Int(u64),
     Float(f64),
+    Float32(f32),
 }
 
 impl ArgumentSlot {
     /// The 8 bytes this argument occupies in a stack slot — Win64 spills a
     /// floating-point stack argument as its raw bit pattern.
+    ///
+    /// A `float` fills only the low 4 of those 8 bytes. The upper 4 are the
+    /// caller's to define and the callee never reads them, so they are zeroed
+    /// rather than left as whatever the stack happened to hold: a slot with a
+    /// deterministic value is one a test can compare.
     fn to_bits(self) -> u64 {
         match self {
             ArgumentSlot::Int(value) => value,
             ArgumentSlot::Float(value) => value.to_bits(),
+            ArgumentSlot::Float32(value) => value.to_bits() as u64,
         }
     }
 }
@@ -102,7 +176,17 @@ impl CallingConvention {
     ///
     /// By-reference arguments (`FName`, `FString`) are marshalled into the
     /// stack data area first and passed as pointers; their addresses come back
-    /// in the two returned vectors so the caller can read results out again.
+    /// in the returned [`MarshalledCall`] so the caller can read results out
+    /// again.
+    ///
+    /// `return_kind` is not bookkeeping for afterwards — it changes the frame.
+    /// A [`ReturnKind::ViaHiddenPointer`] return allocates its block in the
+    /// same data area and makes its address **argument zero**, so every
+    /// declared argument moves one position right: the first goes to RDX
+    /// rather than RCX, the fourth is pushed onto the stack, and the frame
+    /// gains a slot. That is why a value list alone is not enough to build a
+    /// correct call, and why omitting the return type used to mean calling
+    /// every struct-returning function wrongly.
     ///
     /// The frame that follows is, from the callee's entry RSP upwards:
     ///
@@ -122,6 +206,13 @@ impl CallingConvention {
     /// and the register of the other class at that index is left alone. So
     /// `(int, double, int, double)` uses RCX, XMM1, R8, XMM3.
     ///
+    /// Width is the argument's own, not the bank's:
+    /// [`Float`](ArgumentType::Float) delivers eight bytes and
+    /// [`Float32`](ArgumentType::Float32) four, in a register or in a stack
+    /// slot alike. Passing a `float` as a widened `Float` is not a rounding
+    /// compromise — it writes the low half of an `f64` mantissa where the
+    /// callee's `movss` reads.
+    ///
     /// **Varargs limitation.** When the callee is variadic the ABI also
     /// requires each floating-point argument to be duplicated into the integer
     /// register at the same position, because the callee cannot know the caller
@@ -134,17 +225,36 @@ impl CallingConvention {
         vm_context: &mut VMContext,
         args: Vec<ArgumentType>,
         return_address: u64,
-    ) -> Result<(Vec<u64>, Vec<u64>)> {
+        return_kind: ReturnKind,
+    ) -> Result<MarshalledCall> {
         let mut struct_addresses = Vec::new();
         let mut fstring_addresses = Vec::new();
 
         // Marshal the by-reference arguments into the data area first, while
         // RSP is still above the frame we are about to carve out.
-        let mut slots = Vec::with_capacity(args.len());
+        let mut slots = Vec::with_capacity(args.len() + 1);
+
+        // A return block, when there is one, is allocated in that same data
+        // area and becomes argument zero. Prepending it here rather than
+        // special-casing RCX below is what keeps the rest of this function
+        // honest: the register/stack split, the frame size and every offset
+        // are computed from `slots`, so the shift the ABI requires falls out
+        // of the list being one longer instead of being applied by hand in
+        // three places.
+        let return_slot = match return_kind {
+            ReturnKind::InRegister => None,
+            ReturnKind::ViaHiddenPointer { size } => {
+                let addr = vm_context.push_bytes_to_stack(&vec![0u8; size])?;
+                slots.push(ArgumentSlot::Int(addr));
+                Some(addr)
+            }
+        };
+
         for arg in args.into_iter() {
             slots.push(match arg {
                 ArgumentType::Integer(val) | ArgumentType::Pointer(val) => ArgumentSlot::Int(val),
                 ArgumentType::Float(val) => ArgumentSlot::Float(val),
+                ArgumentType::Float32(val) => ArgumentSlot::Float32(val),
                 ArgumentType::FName(fname) => {
                     let addr = Self::push_fname_to_stack(vm_context, &fname)?;
                     struct_addresses.push(addr);
@@ -182,6 +292,14 @@ impl CallingConvention {
                     ArgumentSlot::Float(value) => vm_context
                         .engine
                         .xmm_write(Self::SSE_REGISTERS[index], value.to_bits() as u128),
+                    // A `float` defines only the low 4 bytes of the register.
+                    // The rest is written as zero rather than left alone: the
+                    // ABI leaves it undefined, so no callee may read it, and a
+                    // deterministic register is one a differential oracle can
+                    // compare.
+                    ArgumentSlot::Float32(value) => vm_context
+                        .engine
+                        .xmm_write(Self::SSE_REGISTERS[index], value.to_bits() as u128),
                 },
                 // Stack argument: 8 bytes at [RSP + 0x28 + 8*(i-4)].
                 None => {
@@ -192,7 +310,11 @@ impl CallingConvention {
             }
         }
 
-        Ok((struct_addresses, fstring_addresses))
+        Ok(MarshalledCall {
+            struct_addresses,
+            fstring_addresses,
+            return_slot,
+        })
     }
 
     pub fn read_fstring_output<M: MemoryTrait>(

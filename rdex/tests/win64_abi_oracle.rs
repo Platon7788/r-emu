@@ -211,7 +211,7 @@ mod oracle {
     use rdex::process_trait::VmMemory;
     use rdex::{
         ArgumentType, FName, FString, FunctionExecutor, ModuleInfo, ProcessArchitecture,
-        ProcessTrait,
+        ProcessTrait, ReturnKind,
     };
     use remu64::Register;
     use remu64::memory::{MemoryTrait as _, OwnedMemory, Permission};
@@ -414,6 +414,34 @@ mod oracle {
         executor
     }
 
+    /// As [`run_under_emulator`], but for a callee whose return value the ABI
+    /// moves through a caller-allocated slot rather than through a register.
+    fn run_under_emulator_returning(
+        entry: usize,
+        args: Vec<ArgumentType>,
+        return_kind: ReturnKind,
+    ) -> FunctionExecutor<'static> {
+        let code = callee_code(entry);
+        assert!(
+            code.len() as u64 <= PAGE,
+            "the lifted callee is {} bytes, which does not fit the page mapped for it",
+            code.len()
+        );
+
+        let mut executor = FunctionExecutor::new(&PROCESS).unwrap();
+        let memory = &mut executor.vm_context.engine.memory;
+        memory.map(CODE, PAGE as usize, Permission::ALL).unwrap();
+        memory.write(CODE, &code).unwrap();
+        memory
+            .map(DATA, PAGE as usize, Permission::READ | Permission::WRITE)
+            .unwrap();
+
+        executor
+            .execute_function_with_return(CODE, args, return_kind)
+            .unwrap();
+        executor
+    }
+
     /// The integer return value of the emulated run.
     fn guest_rax(executor: &FunctionExecutor<'_>) -> u64 {
         executor.get_return_value()
@@ -440,8 +468,15 @@ mod oracle {
         }};
         (@native int $value:expr) => { black_box($value) };
         (@native flt $value:expr) => { black_box($value) };
+        (@native flt32 $value:expr) => { black_box($value) };
+        // A 32-bit integer argument. Win64 puts it in the low half of the
+        // register and leaves the upper half undefined, so the caller picks;
+        // this one zero-extends, which is what rustc's caller does too.
+        (@native int32 $value:expr) => { black_box($value) };
+        (@guest  int32 $value:expr) => { ArgumentType::Integer($value as u64) };
         (@guest  int $value:expr) => { ArgumentType::Integer($value) };
         (@guest  flt $value:expr) => { ArgumentType::Float($value) };
+        (@guest  flt32 $value:expr) => { ArgumentType::Float32($value) };
     }
 
     // -----------------------------------------------------------------------
@@ -462,6 +497,26 @@ mod oracle {
         // SAFETY: f64 and u64 have the same size and every bit pattern of a u64
         // is a valid u64.
         unsafe { core::mem::transmute::<f64, u64>(x) }
+    }
+
+    /// A `float`'s bit pattern, zero-extended. Same reasoning as [`bits`]:
+    /// `f32::to_bits` is `#[inline]`, not `#[inline(always)]`, so the debug
+    /// profile makes it a call, and this file's callees must contain none.
+    ///
+    /// The zero extension is what makes a `float` case *sharp*: the fold sees
+    /// only the 32 bits the ABI actually delivers, so a marshaller that widened
+    /// the argument to a `double` and wrote 64 bits of it into the register
+    /// produces a different answer here rather than an accidentally equal one.
+    #[allow(
+        unnecessary_transmutes,
+        reason = "f32::to_bits is exactly this transmute, but as an out-of-line \
+                  call in the debug profile, which callee_code must reject"
+    )]
+    #[inline(always)]
+    fn bits32(x: f32) -> u64 {
+        // SAFETY: f32 and u32 have the same size and every bit pattern of a u32
+        // is a valid u32.
+        unsafe { core::mem::transmute::<f32, u32>(x) as u64 }
     }
 
     // Odd multipliers, one per argument *position*. Each callee folds argument
@@ -533,6 +588,48 @@ mod oracle {
         a - b * c + d / e - f
     }
 
+    /// Four `float`s, one per SSE argument register. Each is folded through the
+    /// mixer for its own *position*, so two floats that land in each other's
+    /// registers give a different answer.
+    ///
+    /// The fold reads the 32 bits the callee actually receives. A `float`
+    /// argument delivered as a widened `double` — which is the only thing a
+    /// marshaller with no 32-bit carrier can do — puts the low half of an
+    /// `f64` mantissa where the number should be, and this disagrees.
+    #[inline(never)]
+    extern "win64" fn four_floats(a: f32, b: f32, c: f32, d: f32) -> u64 {
+        bits32(a).wrapping_mul(MIX_0)
+            ^ bits32(b).wrapping_mul(MIX_1)
+            ^ bits32(c).wrapping_mul(MIX_2)
+            ^ bits32(d).wrapping_mul(MIX_3)
+    }
+
+    /// Six `float`s: four in XMM0-3 and two in stack slots. A `float` spilled
+    /// to the stack occupies an ordinary 8-byte slot holding its 4-byte
+    /// pattern, so this is the half of the rule the registers cannot test.
+    #[inline(never)]
+    extern "win64" fn six_floats(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> u64 {
+        bits32(a).wrapping_mul(MIX_0)
+            ^ bits32(b).wrapping_mul(MIX_1)
+            ^ bits32(c).wrapping_mul(MIX_2)
+            ^ bits32(d).wrapping_mul(MIX_3)
+            ^ bits32(e).wrapping_mul(MIX_4)
+            ^ bits32(f).wrapping_mul(MIX_5)
+    }
+
+    /// `(float, double, float, double)` — adjacent positions in the same
+    /// register bank at different widths. Neither may be converted to the
+    /// other's width on the way in: XMM1 must hold eight meaningful bytes and
+    /// XMM0 four, and a marshaller that treats "float" as one thing gets one
+    /// of the two wrong.
+    #[inline(never)]
+    extern "win64" fn float_double_float_double(a: f32, x: f64, b: f32, y: f64) -> u64 {
+        bits32(a).wrapping_mul(MIX_0)
+            ^ bits(x).wrapping_mul(MIX_1)
+            ^ bits32(b).wrapping_mul(MIX_2)
+            ^ bits(y).wrapping_mul(MIX_3)
+    }
+
     /// `(int, double, int, double)` — the positional case. The ABI gives this
     /// RCX, XMM1, R8, XMM3; an implementation walking a separate per-bank
     /// counter would use RCX, XMM0, RDX, XMM1 and get a different answer here.
@@ -599,6 +696,62 @@ mod oracle {
             ^ c.wrapping_mul(MIX_5)
             ^ bits(z).wrapping_mul(MIX_6)
             ^ d.wrapping_mul(MIX_7)
+    }
+
+    /// Sixteen bytes, so Win64 returns it through a hidden pointer the caller
+    /// allocates and passes in RCX — which shifts every declared argument one
+    /// register right.
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    struct Wide16 {
+        lo: u64,
+        hi: u64,
+    }
+
+    /// Twenty-four bytes, and used with five declared arguments so the shift
+    /// pushes the fifth off the registers and into the first stack slot. The
+    /// hidden pointer and the stack area have to agree about where the frame
+    /// starts for this to come out right.
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    struct Wide24 {
+        a: u64,
+        b: u64,
+        c: u64,
+    }
+
+    /// Four bytes, so it comes back **in RAX** and nothing shifts. The half of
+    /// the rule a size-only implementation gets wrong in the safe-looking
+    /// direction: passing a hidden pointer for this would move both arguments
+    /// one register right and quietly produce a wrong answer.
+    #[repr(C)]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    struct Narrow4 {
+        v: u32,
+    }
+
+    #[inline(never)]
+    extern "win64" fn wide16_of_three(a: u64, b: u64, c: u64) -> Wide16 {
+        Wide16 {
+            lo: a.wrapping_mul(MIX_0) ^ b.wrapping_mul(MIX_1),
+            hi: c.wrapping_mul(MIX_2) ^ a.wrapping_mul(MIX_3),
+        }
+    }
+
+    #[inline(never)]
+    extern "win64" fn wide24_of_five(a: u64, b: u64, c: u64, d: u64, e: u64) -> Wide24 {
+        Wide24 {
+            a: a.wrapping_mul(MIX_0) ^ b.wrapping_mul(MIX_1),
+            b: c.wrapping_mul(MIX_2) ^ d.wrapping_mul(MIX_3),
+            c: e.wrapping_mul(MIX_4) ^ a.wrapping_mul(MIX_5),
+        }
+    }
+
+    #[inline(never)]
+    extern "win64" fn narrow4_of_two(a: u32, b: u32) -> Narrow4 {
+        Narrow4 {
+            v: a.wrapping_mul(MIX_0 as u32) ^ b.wrapping_mul(MIX_1 as u32),
+        }
     }
 
     /// Unreal Engine's `FName`, laid out by `rustc` rather than by
@@ -715,6 +868,162 @@ mod oracle {
             "a `double` past the fourth argument occupies an ordinary 8-byte stack slot holding \
              its IEEE-754 bit pattern; a slot written from the wrong end, or holding the value \
              converted to an integer, diverges here"
+        );
+    }
+
+    #[test]
+    fn four_floats_travel_as_four_byte_patterns_in_the_sse_registers() {
+        // Exactly representable, and each distinct, so a swap between two
+        // positions is visible; the mixer is positional, so it would be.
+        let (native, args) = both_ways!(four_floats(
+            flt32 1.5, flt32 0.25, flt32 -3.0, flt32 7.5,
+        ));
+
+        let executor = run_under_emulator(four_floats as *const () as usize, args);
+        assert_eq!(
+            guest_rax(&executor),
+            native,
+            "four `float` arguments: rustc puts each one's 4-byte pattern in the low half of \
+             XMM0-3, and a marshaller that widens them to `double` writes the wrong 32 bits \
+             where the callee reads"
+        );
+    }
+
+    #[test]
+    fn a_float_past_the_fourth_argument_occupies_an_ordinary_stack_slot() {
+        // A quiet NaN with a payload and a negative zero, both in *stack*
+        // slots: nothing on either path may convert them, and a path that
+        // widened them to `double` and back would change these bits.
+        let (native, args) = both_ways!(six_floats(
+            flt32 1.5,
+            flt32 0.25,
+            flt32 -3.0,
+            flt32 7.5,
+            flt32 f32::from_bits(0x7fc0_dead),
+            flt32 -0.0,
+        ));
+
+        let executor = run_under_emulator(six_floats as *const () as usize, args);
+        assert_eq!(
+            guest_rax(&executor),
+            native,
+            "a `float` past the fourth argument gets an 8-byte stack slot holding its 4-byte \
+             IEEE-754 pattern; a slot written from the wrong end, or holding the value widened \
+             to a `double`, diverges here"
+        );
+    }
+
+    #[test]
+    fn floats_and_doubles_keep_their_own_widths_at_adjacent_positions() {
+        let (native, args) = both_ways!(float_double_float_double(
+            flt32 f32::from_bits(0x7fc0_dead),
+            flt f64::from_bits(0x7ff8_0000_dead_beef),
+            flt32 -0.0,
+            flt -0.0,
+        ));
+
+        let executor = run_under_emulator(float_double_float_double as *const () as usize, args);
+        assert_eq!(
+            guest_rax(&executor),
+            native,
+            "(float, double, float, double): the width is the argument's own, not the bank's — \
+             XMM0 and XMM2 carry four meaningful bytes each and XMM1 and XMM3 carry eight"
+        );
+    }
+
+    #[test]
+    fn a_sixteen_byte_return_shifts_every_argument_one_register_right() {
+        let (native, args) = both_ways!(wide16_of_three(
+            int 0x0123_4567_89ab_cdef,
+            int 0xfedc_ba98_7654_3210,
+            int 0x8000_0000_0000_0001,
+        ));
+
+        let executor = run_under_emulator_returning(
+            wide16_of_three as *const () as usize,
+            args,
+            ReturnKind::for_aggregate(size_of::<Wide16>()),
+        );
+
+        let slot = executor
+            .return_slot()
+            .expect("a hidden-pointer call must have allocated a return slot");
+        let bytes = executor.read_return_struct().unwrap();
+
+        assert_eq!(
+            (
+                u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+                u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            ),
+            (native.lo, native.hi),
+            "a 16-byte return travels through a caller-allocated slot whose address is a \
+             hidden first argument in RCX; every declared argument moves one register right, \
+             and a marshaller that skips the shift hands the callee its own arguments in the \
+             wrong places"
+        );
+        assert_eq!(
+            guest_rax(&executor),
+            slot,
+            "Win64 requires the callee to return the hidden pointer it was given in RAX"
+        );
+    }
+
+    #[test]
+    fn a_hidden_pointer_pushes_the_fifth_argument_into_the_first_stack_slot() {
+        let (native, args) = both_ways!(wide24_of_five(
+            int 0x1111_1111_1111_1111,
+            int 0x2222_2222_2222_2222,
+            int 0x4444_4444_4444_4444,
+            int 0x8888_8888_8888_8888,
+            int 0x0f0f_0f0f_0f0f_0f0f,
+        ));
+
+        let executor = run_under_emulator_returning(
+            wide24_of_five as *const () as usize,
+            args,
+            ReturnKind::for_aggregate(size_of::<Wide24>()),
+        );
+
+        let bytes = executor.read_return_struct().unwrap();
+        assert_eq!(
+            (
+                u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+                u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+                u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            ),
+            (native.a, native.b, native.c),
+            "five declared arguments plus a hidden pointer is six: the fifth declared one is \
+             pushed off the registers into [RSP+0x28], so the frame has to be one slot larger \
+             than the argument count alone suggests"
+        );
+    }
+
+    #[test]
+    fn a_four_byte_return_comes_back_in_rax_and_shifts_nothing() {
+        assert_eq!(
+            ReturnKind::for_aggregate(size_of::<Narrow4>()),
+            ReturnKind::InRegister,
+            "Win64 returns an aggregate of exactly 1, 2, 4 or 8 bytes in RAX; classifying this \
+             one as indirect would shift the arguments for no reason and corrupt the call"
+        );
+
+        let (native, args) = both_ways!(narrow4_of_two(int32 0x0123_4567u32, int32 0x89ab_cdefu32));
+
+        let executor = run_under_emulator_returning(
+            narrow4_of_two as *const () as usize,
+            args,
+            ReturnKind::for_aggregate(size_of::<Narrow4>()),
+        );
+
+        assert_eq!(
+            guest_rax(&executor) as u32,
+            native.v,
+            "a 4-byte aggregate is an RAX return, so the two arguments belong in RCX and RDX \
+             with no hidden pointer in front of them"
+        );
+        assert!(
+            executor.return_slot().is_none(),
+            "an in-register return must not allocate a slot"
         );
     }
 
