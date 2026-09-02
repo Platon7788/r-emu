@@ -178,7 +178,7 @@ cheap — 53 ns per excursion, no new dependency, no new toolchain, no second pr
   Comparisons are masked to 32 bits via `gpr_mask_for` (`main.rs:496-507`), because nothing
   above bit 31 is architecturally defined in Mode32.
 
-- [ ] **4A.6 Extend the roster to the rest of the mode-dependent surface**, once 4A.4 has
+- [x] **4A.6 Extend the roster to the rest of the mode-dependent surface**, once 4A.4 has
   proven the machinery: PUSHA/POPA, the 4-byte stack width, `0x40-0x47` as INC/DEC rather than
   REX, `0xC4/0xC5` as LES/LDS rather than VEX, `0x63` as ARPL rather than MOVSXD, `mod=00
   rm=101` as absolute-disp32 rather than RIP-relative, and the address-size fallback that
@@ -469,7 +469,7 @@ checks something unmodelled will fail loudly and name it, which is the useful ou
 | after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
 | --- | --- | --- | --- | --- | --- | --- |
 | before Stage 4 | hardware | author's own tests | hardware | — | yes | no |
-| **now (4A.1-4A.5)** | hardware | **hardware, for the BCD family** | hardware | — | yes | no |
+| **now (Stage 4A complete)** | hardware | **hardware** — the BCD adjusts, INC/DEC-vs-REX, ARPL-vs-MOVSXD, absolute-disp32-vs-RIP-relative, SALC, and the string address-size fallback | hardware | — | yes | no |
 | Stage 4 | hardware | **hardware** | hardware | — | yes | no |
 | Stage 5 | hardware | hardware | hardware | — | yes | **yes, x64, hardware-checked** |
 | Stage 6.6 | hardware | hardware | hardware | hand-written | yes | yes, both widths |

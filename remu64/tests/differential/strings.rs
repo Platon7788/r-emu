@@ -58,6 +58,7 @@
 //! `main.rs` checks each of those was reached rather than assuming it.
 
 use super::state::{DF, Rng, X86State};
+use crate::mode32::host_supports_mode32;
 use crate::{Case, Harness, asm};
 use iced_x86::code_asm::*;
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
@@ -156,6 +157,17 @@ pub struct StringPlan {
     /// Address-size attribute in bits: 64, or 32 under a `0x67` prefix. This is
     /// which slice of RCX counts and which slice of RSI/RDI addresses.
     pub addr_bits: u32,
+    /// This case runs in 32-bit mode on both engines, where address size 32 is
+    /// the *default* and there is no prefix to read.
+    ///
+    /// It changes three things and each one is load-bearing. The encoding
+    /// carries no `0x67` — under one, 32-bit mode would give address size *16*,
+    /// which is a different case entirely and one whose pointers cannot reach
+    /// the data page. There is no 64-bit element width, because the `REX.W` that
+    /// selects it is `DEC EAX` here. And the generator must not put noise in the
+    /// upper half of ECX/ESI/EDI: there is no upper half, and
+    /// `oracle::assert_mode32_expressible` refuses a state that claims one.
+    pub mode32: bool,
 }
 
 impl StringPlan {
@@ -188,18 +200,25 @@ impl StringPlan {
 /// Encode one string instruction. Prefixes go `rep`, address size, operand
 /// size, REX — REX must be the byte immediately before the opcode, the rest are
 /// order-independent.
-fn encode(op: u8, elem: u64, plan_repeat: Repeat, addr_bits: u32) -> Vec<u8> {
+///
+/// The address-size prefix is emitted only for a case that runs in a 64-bit
+/// process: there, `0x67` is what turns the default 64 into 32. In 32-bit mode
+/// 32 is already the default and the same prefix would select 16 — so the
+/// Mode32 roster's *absence* of a prefix is the thing under test, and adding one
+/// would test the opposite of what the case is named for.
+fn encode(op: u8, elem: u64, plan_repeat: Repeat, addr_bits: u32, mode32: bool) -> Vec<u8> {
     let mut bytes = Vec::new();
     if let Some(p) = plan_repeat.prefix() {
         bytes.push(p);
     }
-    if addr_bits == 32 {
+    if addr_bits == 32 && !mode32 {
         bytes.push(0x67);
     }
     if elem == 2 {
         bytes.push(0x66);
     }
     if elem == 8 {
+        assert!(!mode32, "there is no REX.W in 32-bit mode: 0x48 is DEC EAX");
         bytes.push(0x48);
     }
     bytes.push(op);
@@ -214,8 +233,15 @@ fn encode(op: u8, elem: u64, plan_repeat: Repeat, addr_bits: u32) -> Vec<u8> {
 /// something else and agrees with the hardware while doing it. Decoding the
 /// bytes back and checking the four things that distinguish the case costs
 /// nothing and removes that whole class of silent miscoverage.
+///
+/// The bitness the bytes are read back at is the one they will run at, and for
+/// the Mode32 roster that is not a detail: a bare `A5` is address size 64 read
+/// as 64-bit code and address size 32 read as 32-bit code, so decoding a Mode32
+/// case at bitness 64 would report the wrong answer for the one attribute the
+/// roster exists to pin.
 fn verify(bytes: &[u8], name: &str, mnemonic: Mnemonic, plan: &StringPlan) {
-    let mut decoder = Decoder::with_ip(64, bytes, 0, DecoderOptions::NONE);
+    let bitness = if plan.mode32 { 32 } else { 64 };
+    let mut decoder = Decoder::with_ip(bitness, bytes, 0, DecoderOptions::NONE);
     let insn = decoder.decode();
     assert_eq!(
         insn.len(),
@@ -331,7 +357,7 @@ const WIDTHS: [(u64, &str, usize); 4] = [(1, "b", 0), (2, "w", 1), (4, "d", 2), 
 
 /// Build every (family, width) pair for one repeat prefix and address size,
 /// keeping only the families for which that prefix is meaningful.
-pub fn roster(repeat: Repeat, addr_bits: u32) -> Vec<(String, Vec<u8>, StringPlan)> {
+pub fn roster(repeat: Repeat, addr_bits: u32, mode32: bool) -> Vec<(String, Vec<u8>, StringPlan)> {
     let mut out = Vec::new();
     for family in &FAMILIES {
         let conditional_family = matches!(family.ports, Ports::Scan | Ports::Compare);
@@ -348,6 +374,12 @@ pub fn roster(repeat: Repeat, addr_bits: u32) -> Vec<(String, Vec<u8>, StringPla
             continue;
         }
         for (elem, suffix, index) in WIDTHS {
+            // The 64-bit element width is `REX.W` plus the opcode, and there is
+            // no REX in 32-bit mode — `0x48` is `DEC EAX` there. So the Mode32
+            // roster runs three widths, not four.
+            if mode32 && elem == 8 {
+                continue;
+            }
             let op = if elem == 1 {
                 family.op_byte
             } else {
@@ -358,15 +390,20 @@ pub fn roster(repeat: Repeat, addr_bits: u32) -> Vec<(String, Vec<u8>, StringPla
                 ports: family.ports,
                 repeat,
                 addr_bits,
+                mode32,
             };
-            let bytes = encode(op, elem, repeat, addr_bits);
+            let bytes = encode(op, elem, repeat, addr_bits, mode32);
             let prefix = match repeat {
                 Repeat::Once => "",
                 Repeat::Always => "rep ",
                 Repeat::WhileEqual => "repe ",
                 Repeat::WhileNotEqual => "repne ",
             };
-            let addr = if addr_bits == 32 { " a32" } else { "" };
+            let addr = match (mode32, addr_bits) {
+                (true, _) => " m32",
+                (false, 32) => " a32",
+                _ => "",
+            };
             let name = format!("{prefix}{}{suffix}{addr}", family.stem);
             verify(&bytes, &name, family.mnemonics[index], &plan);
             out.push((name, bytes, plan));
@@ -431,8 +468,13 @@ pub fn prepare(
     // writes the full 64-bit register diverges here and nowhere else. The
     // pointers still resolve inside the window because the data page is pinned
     // below 4 GiB.
+    //
+    // Not in Mode32, where the same three registers are 32 bits wide and there
+    // is no upper half to put anything in. The excursion would refuse such a
+    // state outright (`oracle::assert_mode32_expressible`), and it is right to:
+    // a state the hardware cannot be handed is not a shared input.
     let noise = |rng: &mut Rng| {
-        if plan.addr_bits == 32 {
+        if plan.addr_bits == 32 && !plan.mode32 {
             rng.next_u64() << 32
         } else {
             0
@@ -524,11 +566,24 @@ pub fn prepare(
 }
 
 fn run(repeat: Repeat, addr_bits: u32) {
-    let cases: Vec<Case> = roster(repeat, addr_bits)
+    let cases: Vec<Case> = roster(repeat, addr_bits, false)
         .into_iter()
         .map(|(name, bytes, plan)| Case::string(name, bytes, plan))
         .collect();
     assert!(!cases.is_empty(), "empty string roster");
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// The same roster in 32-bit mode, where the address size comes from the mode
+/// rather than from a prefix. See the Mode32 section below.
+fn run_mode32(repeat: Repeat) {
+    let cases: Vec<Case> = roster(repeat, 32, true)
+        .into_iter()
+        .map(|(name, bytes, plan)| Case::string_mode32(name, bytes, plan))
+        .collect();
+    assert!(!cases.is_empty(), "empty Mode32 string roster");
     let mut h = Harness::new();
     h.run_all(cases);
     h.finish();
@@ -578,15 +633,10 @@ fn string_repne() {
 // What this does *not* reach is `EngineMode::Mode32` itself. remu64 derives the
 // address size from the decoded operand kinds first and falls back to the engine
 // mode only when there is no prefix to read, so these cases exercise the
-// masking but not the fallback that selects it. The oracle cannot close that
-// gap: it executes its stub inside this 64-bit process, and the same bytes
-// decoded as 32-bit code would not mean the same instruction — a bare `A5` is
-// address-size 32 in Mode32 but address-size 64 here, and `67 A5` is
-// address-size 16 there. Comparing Mode32 against hardware therefore needs the
-// stub to *be* 32-bit code — which the compatibility-mode excursion described
-// in `main.rs`'s "Not covered" entry makes possible in this same process. The
-// claim this comment used to make, that it needs an out-of-process i686
-// helper, was disproved by measurement.
+// masking but not the mode that selects it. That gap is closed by the roster
+// below, not by these cases; the note this comment used to carry — that closing
+// it needed an out-of-process i686 helper — was disproved by measurement, and
+// then by `oracle::Mode32Oracle`.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -607,6 +657,124 @@ fn string_repe_addr32() {
 #[test]
 fn string_repne_addr32() {
     run(Repeat::WhileNotEqual, 32);
+}
+
+// ---------------------------------------------------------------------------
+// Address size 32, reached the other way: `EngineMode::Mode32`, where it is the
+// default and there is no prefix at all.
+//
+// This is the same *masking* the `0x67` roster above tests, arrived at through
+// a different decision, and the difference is the point. The bytes are
+// identical to the address-size-64 roster's — a bare `A4`, `A5`, `AA` — and
+// they mean address size 64 there and address size 32 here. No 64-bit stub can
+// express that: `67 A5` in this process is address size 32, and `67 A5` in
+// 32-bit mode is address size *16*, so there is no prefix that makes a 64-bit
+// process run the instruction these cases run. The compatibility-mode excursion
+// is what makes it reachable, and `Case::string_mode32` what carries it.
+//
+// The coverage requirements are the string ones, unchanged, and `main.rs`
+// enforces them here exactly as it does above: a zero count and a long one,
+// both directions, and for REPE/REPNE both an early exit and a run to the end.
+// Nothing about the mode weakens what a string case has to be shown to have
+// done.
+//
+// Three element widths rather than four: the qword forms are `REX.W` plus the
+// opcode and there is no REX here — `0x48` is `DEC EAX`, which is a case in
+// `decode.rs` rather than a prefix.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn string_single_mode32() {
+    if !host_supports_mode32() {
+        return;
+    }
+    run_mode32(Repeat::Once);
+}
+
+#[test]
+fn string_rep_mode32() {
+    if !host_supports_mode32() {
+        return;
+    }
+    run_mode32(Repeat::Always);
+}
+
+#[test]
+fn string_repe_mode32() {
+    if !host_supports_mode32() {
+        return;
+    }
+    run_mode32(Repeat::WhileEqual);
+}
+
+#[test]
+fn string_repne_mode32() {
+    if !host_supports_mode32() {
+        return;
+    }
+    run_mode32(Repeat::WhileNotEqual);
+}
+
+/// The encoding guard for the roster above, pointed at the mistake it exists to
+/// catch — and at the one that would make it vacuous.
+///
+/// A Mode32 string case's whole claim is that its bytes carry no address-size
+/// prefix and are read as 32-bit code. Two ways that goes wrong silently:
+///
+/// - **A `0x67` slips in.** Then the case is address size *16* — pointers out of
+///   SI/DI, which cannot name the data page — and it would fault inside the
+///   excursion rather than fail. `verify` catches it as a wrong address size.
+/// - **The bytes are read back at bitness 64.** Then the same bare `A5` reports
+///   address size 64 and a case that is genuinely 32 looks wrong, or worse, a
+///   `67`-prefixed one looks right. This pins that the roster's bytes really do
+///   mean one thing at 32 and another at 64, which is the reason the roster
+///   exists.
+#[test]
+fn the_mode32_string_roster_carries_no_address_size_prefix() {
+    for (name, bytes, plan) in roster(Repeat::Always, 32, true) {
+        assert!(
+            !bytes.contains(&0x67),
+            "{name}: {bytes:02x?} carries a 0x67, which in 32-bit mode selects \
+             address size 16, not 32"
+        );
+        assert!(plan.mode32 && plan.addr_bits == 32);
+
+        // The divergence itself: the same bytes, read as 64-bit code, are the
+        // address-size-64 instruction — which is what makes these cases
+        // unreachable from a 64-bit stub.
+        let mut at64 = Decoder::with_ip(64, &bytes, 0, DecoderOptions::NONE);
+        let insn = at64.decode();
+        let addr64 = (0..insn.op_count()).find_map(|i| match insn.op_kind(i) {
+            OpKind::MemorySegESI | OpKind::MemoryESEDI => Some(32),
+            OpKind::MemorySegRSI | OpKind::MemoryESRDI => Some(64),
+            _ => None,
+        });
+        assert_eq!(
+            addr64,
+            Some(64),
+            "{name}: {bytes:02x?} is supposed to be address size 32 only because \
+             of the mode; at bitness 64 it must be address size 64"
+        );
+    }
+
+    // And the guard's own teeth: a plan that claims Mode32 over bytes assembled
+    // for a 64-bit process is rejected, rather than quietly compared.
+    let prefixed = encode(0xA5, 4, Repeat::Always, 32, /* mode32 */ false);
+    let plan = StringPlan {
+        elem: 4,
+        ports: Ports::Copy,
+        repeat: Repeat::Always,
+        addr_bits: 32,
+        mode32: true,
+    };
+    let wrong = std::panic::catch_unwind(|| {
+        verify(&prefixed, "rep movsd with a 0x67", Mnemonic::Movsd, &plan)
+    });
+    assert!(
+        wrong.is_err(),
+        "verify accepted {prefixed:02x?} as a Mode32 case, but in 32-bit mode \
+         that 0x67 selects address size 16"
+    );
 }
 
 // ---------------------------------------------------------------------------

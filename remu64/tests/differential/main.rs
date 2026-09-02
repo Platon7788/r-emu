@@ -111,15 +111,34 @@
 //! they do not exist in it (`compare`, which says plainly how much weaker the
 //! check that replaces them is).
 //!
+//! And: **the decode divergences** — the bytes that are one instruction in
+//! 32-bit mode and a different one in 64-bit. `40-4F` as INC/DEC rather than the
+//! sixteen REX prefixes, `63` as ARPL rather than MOVSXD, `mod=00 rm=101` as an
+//! absolute `disp32` rather than RIP-relative, and `D6` as SALC rather than #UD.
+//! These are the cases a 64-bit oracle is not merely missing but structurally
+//! incapable of expressing, and they carry a guard the BCD roster did not need:
+//! `40` assembled at the wrong bitness is `FF C0`, which decodes as the same
+//! mnemonic over the same register, so nothing but an assertion on the opcode
+//! byte separates the case from a silently different program both engines would
+//! agree about. See `decode.rs`.
+//!
+//! And with them: the string operations at the address size **32-bit mode makes
+//! the default**, which `strings.rs` used to record as out of reach. The `0x67`
+//! cases reach the same masking, but a bare `A5` is address size 64 in this
+//! process and address size 32 in the excursion, and there is no prefix that
+//! makes a 64-bit stub run the instruction those cases run — `67 A5` in 32-bit
+//! mode is address size *16*.
+//!
 //! Not covered, and why:
 //!
-//! - **The rest of the mode-dependent surface.** `bcd.rs` is one roster, chosen
-//!   for touching no memory, no stack and no address size. PUSHA/POPA and the
-//!   4-byte stack width, `40-47` as INC/DEC rather than REX, `C4/C5` as LES/LDS
-//!   rather than VEX, `63` as ARPL rather than MOVSXD, `mod=00 rm=101` as
-//!   absolute-disp32 rather than RIP-relative, and the address-size fallback
-//!   `strings.rs` records as out of reach — all of those are now reachable by
-//!   this route and none of them have been reached yet.
+//! - **The rest of the mode-dependent surface.** PUSHA/POPA and the 4-byte
+//!   stack width, and `C4/C5` as LES/LDS rather than VEX. The first is
+//!   reachable and simply not done; the second is not, because remu64 does not
+//!   implement LDS/LES/LFS/LGS/LSS or BOUND at all — they decode cleanly at
+//!   bitness 32 and fall to the unsupported arm, so a case for one would report
+//!   the same "refused to execute" on every draw. They are Stage 4B work, and
+//!   the point of building this oracle first is that it will gate them when
+//!   they land.
 //!
 //!   `Mode16` stays out of reach by this route, and that was measured: a scan
 //!   of every RPL=3 GDT selector found no user-reachable 16-bit code segment.
@@ -140,13 +159,13 @@
 //!   set out each in full.
 //! - **Memory operands beyond the scratch stack**, and RIP-relative
 //!   addressing, which cannot name the same byte in both engines.
-//! - **`EngineMode::Mode32` and `Mode16` string operations.** The `0x67` cases
-//!   reach the 32-bit *address size*, which is the masking that matters, but not
-//!   the engine-mode fallback that selects it when there is no prefix to read.
-//!   For `Mode32` that is no longer a root cause, only work not done: the
-//!   excursion could run those cases, but a string case needs its pointers,
-//!   its count and its buffer transferred through it, and `Mode32Oracle` has so
-//!   far only ever been asked to carry registers and flags.
+//! - **`Mode16` string operations**, and the 16-bit address size generally.
+//!   `Mode32`'s are covered above; 16 is out of reach for the same reason
+//!   `Mode16` is, and additionally because SI/DI cannot name a data page the
+//!   allocator puts above 64 KiB. The **64-bit element widths** are absent from
+//!   the Mode32 roster for a narrower reason: they are `REX.W` plus the opcode,
+//!   and `0x48` is `DEC EAX` in 32-bit mode — which is itself a case, in
+//!   `decode.rs`.
 //! - **Overlapping source and destination for MOVS.** Fast-string operation
 //!   (SDM Vol. 1, §7.3.9.3) reorders the individual accesses, so an overlapping
 //!   copy is one where the hardware is entitled to disagree with a correct
@@ -194,6 +213,15 @@
 //! must be shown to have seen a low nibble of AL on both sides of 9 and AF both
 //! set and clear, and DAA and DAS additionally AL on both sides of `0x99`,
 //! which is the second and independent condition they test.
+//!
+//! And the decode divergences, each over the one input condition that separates
+//! it: ARPL must be shown to have been fed a destination RPL both below and not
+//! below the source's, since on the second it does nothing at all; SALC must
+//! have arrived with CF both set and clear, since CF is the only thing it reads;
+//! INC and DEC must have been made to cross the 32-bit boundary, which is the
+//! draw where routing them through the ADD helper would show up as a CF the SDM
+//! says they leave alone; and an absolute-`disp32` case must be shown that the
+//! bytes at the address it names actually varied. See [`Mode32Reach`].
 
 // The oracle allocates its RWX stub page through VirtualAlloc and executes it
 // in-process, so it is x86-64 Windows only. Elsewhere this target compiles to
@@ -204,6 +232,7 @@ mod avx;
 mod bcd;
 mod branches;
 mod cases;
+mod decode;
 mod floats;
 mod legacy_sse_wide;
 mod mode32;
@@ -312,6 +341,49 @@ pub enum BcdReach {
     LowAndHighNibble,
 }
 
+/// What a decode-divergence case has to be shown to have been fed.
+///
+/// [`BcdReach`]'s argument, one roster along. The cases in `decode.rs` are
+/// there because the same bytes name a different instruction in the two modes,
+/// and `decode::verify32` is what pins that — statically, before a single draw
+/// runs. What it cannot pin is whether the *inputs* could separate a right
+/// implementation from a wrong one, and for three of the four families they
+/// easily could not: ARPL does nothing at all unless the destination's RPL is
+/// below the source's, SALC's whole content is the flag it reads, and an
+/// absolute-`disp32` case addressing a window that never changed would agree
+/// with a wrong address that also never changed.
+///
+/// Every variant reduces to the same two-sided question, and `finish` checks
+/// both sides were reached — including, for [`Mode32Reach::Wrap`], the claim
+/// that one side is unreachable by construction, which is verified in the
+/// opposite direction the way [`Case::constant`] is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode32Reach {
+    /// ARPL with a register destination: draws must have reached both
+    /// `DEST[RPL] < SRC[RPL]`, where the adjustment runs and ZF is set, and
+    /// `DEST[RPL] >= SRC[RPL]`, where nothing but ZF moves.
+    ArplReg { dest: usize, src: usize },
+    /// The same, for the form whose destination is an absolute `disp32`: the
+    /// destination RPL comes out of the shared scratch window at `offset`.
+    ArplMem { offset: usize, src: usize },
+    /// INC/DEC `reg`: some draw must carry (`up`) or borrow out of 32 bits.
+    ///
+    /// That is the draw an INC routed through the ADD helper gets wrong — it
+    /// writes a CF the SDM says INC leaves alone — so it is the one input that
+    /// separates INC from `add reg, 1`. `pinned` declares a register whose
+    /// input the harness fixes and which therefore *cannot* reach it; that
+    /// claim is checked in both directions.
+    Wrap { reg: usize, up: bool, pinned: bool },
+    /// SALC: both settings of CF on entry. The instruction reads nothing else,
+    /// so a run that only ever saw one of them tested nothing.
+    Carry,
+    /// An absolute-`disp32` operand naming `offset` in the shared scratch
+    /// window: the dword there must have taken more than one value, or an
+    /// implementation that computed the wrong address would have read the same
+    /// bytes as the right one.
+    Data { offset: usize },
+}
+
 /// What a packed case has to be shown to have *reached*, over and above
 /// producing a result.
 ///
@@ -390,6 +462,9 @@ pub struct Case {
     /// This case is one of the BCD adjusts, and is subject to the coverage
     /// checks that say which of its two branches its inputs actually reached.
     pub bcd: Option<BcdReach>,
+    /// This case is one of the decode-divergence cases, and declares the input
+    /// condition its draws have to have reached. See `decode.rs`.
+    pub reach: Option<Mode32Reach>,
 }
 
 impl Case {
@@ -413,6 +488,7 @@ impl Case {
             wide: false,
             mode32: false,
             bcd: None,
+            reach: None,
         }
     }
 
@@ -434,6 +510,26 @@ impl Case {
     pub fn bcd(mut self, reach: BcdReach) -> Self {
         self.bcd = Some(reach);
         self
+    }
+
+    /// Declare the input condition a decode-divergence case's draws must reach.
+    pub fn reaching(mut self, reach: Mode32Reach) -> Self {
+        self.reach = Some(reach);
+        self
+    }
+
+    /// A string case that runs in 32-bit mode on both engines.
+    ///
+    /// The plan's `mode32` flag is what makes this different from
+    /// [`Case::string`] at address size 32: there, a `0x67` prefix selects the
+    /// address size against a 64-bit default; here the bytes carry no prefix at
+    /// all and the *mode* is what makes them address-size 32. Those are
+    /// different code paths in remu64 and different instructions on the wire.
+    pub fn string_mode32(name: impl Into<String>, insn: Vec<u8>, plan: StringPlan) -> Self {
+        Self {
+            string: Some(plan),
+            ..Self::mode32(name, insn)
+        }
     }
 
     /// A string case: the instruction walks memory a number of times its input
@@ -735,6 +831,9 @@ pub struct Harness {
     /// And for the BCD adjusts, where it is a set of *input* conditions: which
     /// side of each of the instruction's own branches its draws reached.
     bcd_reach: Vec<BcdTally>,
+    /// And for the decode-divergence cases, where it is one two-sided input
+    /// condition per case. See [`Mode32Reach`].
+    mode32_reach: Vec<Mode32Tally>,
 }
 
 struct BranchTally {
@@ -825,6 +924,108 @@ struct BcdTally {
     al_above_99: bool,
 }
 
+/// Which side of a decode-divergence case's one condition its draws landed on.
+///
+/// Like [`BcdTally`] and unlike every other tally here, this reads the *input*:
+/// the conditions are conditions on the input by definition, so there is
+/// nothing downstream of them to observe.
+struct Mode32Tally {
+    name: String,
+    reach: Mode32Reach,
+    /// The condition held on some draw, and did not hold on some draw. For
+    /// [`Mode32Reach::Data`] neither is used; `values` carries the answer.
+    held: bool,
+    failed: bool,
+    /// Distinct values seen at the absolute address, capped — two is all the
+    /// check needs.
+    values: HashSet<u32>,
+}
+
+impl Mode32Tally {
+    /// Read the dword an absolute-`disp32` case names out of the shared scratch
+    /// window. `offset` is a data-page offset, and the window starts at
+    /// [`STACK_LO`].
+    fn dword_at(stack: &[u8], offset: usize) -> u32 {
+        let at = offset - STACK_LO;
+        u32::from_le_bytes(stack[at..at + 4].try_into().expect("four bytes"))
+    }
+
+    fn observe(&mut self, input: &X86State, stack: &[u8]) {
+        let condition = match self.reach {
+            Mode32Reach::ArplReg { dest, src } => input.gpr[dest] & 3 < input.gpr[src] & 3,
+            Mode32Reach::ArplMem { offset, src } => {
+                u64::from(Self::dword_at(stack, offset)) & 3 < input.gpr[src] & 3
+            }
+            Mode32Reach::Wrap { reg, up, .. } => {
+                let value = input.gpr[reg] as u32;
+                if up { value == u32::MAX } else { value == 0 }
+            }
+            Mode32Reach::Carry => input.rflags & CF != 0,
+            Mode32Reach::Data { offset } => {
+                if self.values.len() < 2 {
+                    self.values.insert(Self::dword_at(stack, offset));
+                }
+                return;
+            }
+        };
+        self.held |= condition;
+        self.failed |= !condition;
+    }
+
+    /// What this case failed to reach, if anything.
+    fn unmet(&self) -> Option<String> {
+        let complaint = match self.reach {
+            Mode32Reach::ArplReg { .. } | Mode32Reach::ArplMem { .. } => {
+                match (self.held, self.failed) {
+                    (false, _) => Some(
+                        "no draw had the destination's RPL below the source's, so the \
+                     adjustment itself never ran and an ARPL that only ever \
+                     cleared ZF would have passed"
+                            .to_string(),
+                    ),
+                    (_, false) => Some(
+                        "every draw had the destination's RPL below the source's, so \
+                     nothing distinguished this from an unconditional write-back"
+                            .to_string(),
+                    ),
+                    _ => None,
+                }
+            }
+            Mode32Reach::Wrap { up, pinned, .. } => {
+                let (event, equivalent) = if up {
+                    ("carry", "add reg, 1")
+                } else {
+                    ("borrow", "sub reg, 1")
+                };
+                match (self.held, pinned) {
+                    (false, false) => Some(format!(
+                        "no draw made the destination {event} out of 32 bits, so \
+                         nothing separated this from `{equivalent}`, which writes \
+                         a CF the SDM says INC and DEC leave alone"
+                    )),
+                    (true, true) => Some(format!(
+                        "declared unable to {event} out of 32 bits because the \
+                         harness pins this register, but some draw did"
+                    )),
+                    _ => None,
+                }
+            }
+            Mode32Reach::Carry => match (self.held, self.failed) {
+                (false, _) => Some("no draw arrived with CF set".to_string()),
+                (_, false) => Some("no draw arrived with CF clear".to_string()),
+                _ => None,
+            },
+            Mode32Reach::Data { .. } => (self.values.len() < 2).then(|| {
+                "the dword at the absolute address this case names never changed, \
+                 so an implementation that computed a different address would have \
+                 read the same bytes"
+                    .to_string()
+            }),
+        };
+        complaint.map(|what| format!("  {}: {what}", self.name))
+    }
+}
+
 impl BcdTally {
     fn observe(&mut self, input: &X86State) {
         let al = (input.gpr[state::RAX_INDEX] & 0xFF) as u8;
@@ -892,7 +1093,23 @@ impl Harness {
             string_reach: Vec::new(),
             float_reach: Vec::new(),
             bcd_reach: Vec::new(),
+            mode32_reach: Vec::new(),
         }
+    }
+
+    /// The base of the data page the Mode32 oracle and remu64 share, for the
+    /// one kind of case that has to know it before its bytes exist: an absolute
+    /// `disp32` operand names an address, and the address has to be one both
+    /// engines map.
+    ///
+    /// Building the oracle is what produces the answer, so this builds it —
+    /// which means **the caller must have established
+    /// `mode32::host_supports_mode32` first**, exactly as
+    /// [`Harness::run_mode32_case`] requires.
+    pub fn mode32_data_base(&mut self) -> u64 {
+        self.mode32
+            .get_or_insert_with(Mode32Oracle::new)
+            .data_base()
     }
 
     pub fn run_all(&mut self, cases: Vec<Case>) {
@@ -906,13 +1123,14 @@ impl Harness {
     }
 
     /// The 32-bit-mode path. Deliberately its own loop rather than a branch
-    /// inside [`Harness::run_case`]: none of that function's five generated
-    /// shapes — branch sequences, packed lanes, string buffers, planted x87
-    /// memory operands, 256-bit halves — can be reached from a Mode32 case
-    /// today, and threading a mode flag through all of them would put five
+    /// inside [`Harness::run_case`]: of that function's five generated shapes —
+    /// branch sequences, packed lanes, string buffers, planted x87 memory
+    /// operands, 256-bit halves — only the string buffers can be reached from a
+    /// Mode32 case, and threading a mode flag through all five would put four
     /// unreachable arms in the middle of the loop that does the comparing. What
     /// *is* shared is the part that matters: the same generator, the same seed
-    /// derivation, the same `compare`, the same failure list.
+    /// derivation, the same `strings::prepare`, the same `compare`, the same
+    /// failure list.
     ///
     /// **The caller must have established `mode32::host_supports_mode32`
     /// first** — the excursion's far jump faults on a host that offers no
@@ -937,12 +1155,30 @@ impl Harness {
             al_at_most_99: false,
             al_above_99: false,
         });
+        let mut reach = case.reach.map(|reach| Mode32Tally {
+            name: case.name.clone(),
+            reach,
+            held: false,
+            failed: false,
+            values: HashSet::new(),
+        });
+        let mut strings = case.string.map(|plan| StringTally {
+            name: case.name.clone(),
+            plan,
+            zero_count: false,
+            long_count: false,
+            forward: false,
+            backward: false,
+            early_exit: false,
+            ran_to_end: false,
+            touched: false,
+        });
 
         for iter in 0..self.iters {
             // Narrowed once, here, and then handed to both engines — so the
             // thing remu64 is given is byte for byte the thing the hardware was
             // given, which is the property the whole comparison rests on.
-            let input = narrow_to_mode32(&gen_state(
+            let mut input = narrow_to_mode32(&gen_state(
                 &mut rng, rsp, case.lanes, case.kind, /* wide */ false,
             ));
             if let Some(t) = &mut bcd {
@@ -954,11 +1190,46 @@ impl Harness {
                 chunk.copy_from_slice(&rng.next_u64().to_le_bytes()[..chunk.len()]);
             }
 
+            // A string case's pointers, count and buffer contents are part of
+            // its input, exactly as at address size 64 — and the same
+            // `prepare`, because nothing about aiming a pointer into the shared
+            // page changes with the mode. What does change is that it must not
+            // put noise in the upper half of ECX/ESI/EDI: there is no upper
+            // half here, and `assert_mode32_expressible` refuses a state that
+            // claims one. `StringPlan::mode32` is what tells it so.
+            if let Some(plan) = &case.string {
+                strings::prepare(
+                    plan,
+                    &mut rng,
+                    data_base,
+                    STACK_LO as u64,
+                    &mut input,
+                    &mut stack,
+                );
+            }
+            if let Some(t) = &mut reach {
+                t.observe(&input, &stack);
+            }
+
             let (native, native_stack) = self
                 .mode32
                 .as_mut()
                 .expect("the Mode32 oracle was built above")
                 .run(&input, &stack);
+            if let Some(t) = &mut strings {
+                let count = t.plan.count_of(&input);
+                let walked = count > 0;
+                t.zero_count |= count == 0;
+                t.long_count |= count > 1;
+                t.forward |= walked && input.rflags & DF == 0;
+                t.backward |= walked && input.rflags & DF != 0;
+                let left = native.gpr[1] & t.plan.addr_mask();
+                if walked && t.plan.repeat != Repeat::Once {
+                    t.early_exit |= left != 0;
+                    t.ran_to_end |= left == 0;
+                }
+                t.touched |= native_stack != stack;
+            }
 
             let (emulated, emulated_stack, end_rip) =
                 match remu::run_mode32(&case.insn, &input, data_base, &stack) {
@@ -1002,6 +1273,12 @@ impl Harness {
 
         if let Some(t) = bcd {
             self.bcd_reach.push(t);
+        }
+        if let Some(t) = reach {
+            self.mode32_reach.push(t);
+        }
+        if let Some(t) = strings {
+            self.string_reach.push(t);
         }
     }
 
@@ -1453,6 +1730,21 @@ impl Harness {
              on:\n{}\n",
             unreached.len(),
             unreached.join("\n")
+        );
+
+        // And the decode-divergence equivalent. `decode::verify32` has already
+        // pinned that each of those cases really is the instruction it names
+        // when read as 32-bit code — that is the static half, and it is the half
+        // that catches the failure mode the whole Mode32 design has. This is the
+        // dynamic half: whether the draws could have separated a right
+        // implementation from a wrong one at all. See [`Mode32Reach`].
+        let thin: Vec<String> = self.mode32_reach.iter().filter_map(|t| t.unmet()).collect();
+        assert!(
+            thin.is_empty(),
+            "\n{} decode-divergence case(s) ran on inputs too weak to test \
+             them:\n{}\n",
+            thin.len(),
+            thin.join("\n")
         );
     }
 }

@@ -62,7 +62,7 @@ use crate::{AF, BcdReach, CF, Case, Harness, PF, SF, ZF, asm32};
 ///   base from `imm8` rather than from a hard-coded ten, and a case that meant
 ///   to test base 7 and encoded base 10 would agree with the hardware while
 ///   testing the case above it.
-fn verify32(bytes: &[u8], name: &str, mnemonic: Mnemonic, imm: Option<u8>) {
+pub(crate) fn verify32(bytes: &[u8], name: &str, mnemonic: Mnemonic, imm: Option<u8>) {
     let mut decoder = Decoder::with_ip(32, bytes, 0, DecoderOptions::NONE);
     let insn = decoder.decode();
     assert_eq!(
@@ -204,11 +204,12 @@ fn bcd_adjusts() {
 /// Five of the six mnemonics above cannot be assembled at bitness 64 at all —
 /// `iced` refuses with "The instruction can only be used in 16/32-bit mode" —
 /// so for *this* roster the wrong-bitness slip is caught by the assembler
-/// before [`verify32`] ever sees it. That is luck, and it runs out at 4A.6: the
-/// next batch is PUSHA/POPA, `40-47` as INC rather than REX, `C4/C5` as LES/LDS
-/// rather than VEX and `63` as ARPL rather than MOVSXD — every one of them an
-/// encoding that assembles happily at bitness 64 and means something else
-/// there.
+/// before [`verify32`] ever sees it. That is luck, and `decode.rs` is where it
+/// runs out: `40-4F` as INC/DEC rather than REX, `63` as ARPL rather than
+/// MOVSXD, `mod=00 rm=101` as absolute-disp32 rather than RIP-relative — every
+/// one of them an encoding that assembles happily at bitness 64 and means
+/// something else there. That file carries the operand and opcode assertions
+/// this one does not need.
 ///
 /// `movsxd rax, ebx` is that mistake in miniature, and it is exact: assembled
 /// at 64 it is `48 63 C3`, and those three bytes read as 32-bit code are `dec
