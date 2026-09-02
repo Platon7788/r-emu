@@ -1,0 +1,17 @@
+[package]
+name = "remu64-coverage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Measure remu64's instruction coverage against real shipped binaries"
+license.workspace = true
+publish = false
+
+[dependencies]
+# The engine under measurement, and the decoder it decodes with. Pinned to the
+# same `iced-x86` version `remu64` itself depends on, deliberately: if this tool
+# decoded with a different version, a disagreement about what an encoding *is*
+# could be reported as a disagreement about whether remu64 implements it.
+remu64 = { version = "0.1.0", path = "../remu64" }
+iced-x86 = "1.21.0"

@@ -97,6 +97,26 @@ const GATE: &[Step] = &[
     },
 ];
 
+/// How `coverage` invokes the measurement binary.
+///
+/// Pure data for the same reason `GATE` is: what this task actually does is
+/// decided here and asserted on below, rather than assembled inline where the
+/// only way to check it is to run a multi-minute sweep and read the banner.
+///
+/// `--release` is not an optimisation preference. The default sample decodes
+/// ~100M instructions; optimised that is seconds, unoptimised it is long enough
+/// that people stop re-taking the number — which is the scratchpad situation
+/// this command was written to end.
+const COVERAGE: &[&str] = &["run", "--release", "-p", "remu64-coverage", "--"];
+
+/// The full `cargo` argument list for `coverage`, with the caller's arguments
+/// forwarded verbatim after `--`.
+fn coverage_args(forwarded: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = COVERAGE.iter().map(|s| s.to_string()).collect();
+    args.extend(forwarded.iter().cloned());
+    args
+}
+
 /// What the host can offer the differential oracle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HostFacts {
@@ -243,12 +263,20 @@ fn exit_code_byte(code: i32) -> u8 {
 
 fn usage() {
     eprintln!(
-        "usage: cargo xtask <task>\n\
+        "usage: cargo xtask <task> [args...]\n\
          \n\
          tasks:\n\
-         \x20 gate    fmt --check, clippy -D warnings, then the suite with \
+         \x20 gate      fmt --check, clippy -D warnings, then the suite with \
          REMU64_REQUIRE_AVX=1;\n\
-         \x20         stops at the first failure and exits non-zero\n\
+         \x20           stops at the first failure and exits non-zero\n\
+         \x20 coverage  measure instruction coverage against real shipped binaries.\n\
+         \x20           With no arguments, runs the checked-in reference sample in\n\
+         \x20           remu64-coverage/samples/; further arguments are forwarded:\n\
+         \x20             cargo xtask coverage C:/Windows/System32/ntdll.dll\n\
+         \x20             cargo xtask coverage @some/other.list\n\
+         \x20           Deliberately NOT part of `gate`: it reads ~100 files from\n\
+         \x20           outside the repository that exist only on a Windows host,\n\
+         \x20           so it is a command someone runs, not a cost every push pays.\n\
          \n\
          The pre-push hook in .githooks/ runs `cargo xtask gate`. Enable it with:\n\
          \x20 git config core.hooksPath .githooks"
@@ -263,6 +291,44 @@ fn fail(step: &str, detail: &str, code: u8) -> ExitCode {
     ExitCode::from(code)
 }
 
+/// The `cargo` to shell out to.
+///
+/// `CARGO` is set by cargo itself when it launches this binary through the
+/// alias, and points at the exact toolchain's cargo. Using it keeps the inner
+/// commands on the same toolchain as the outer one even if `cargo` on PATH
+/// resolves elsewhere.
+fn cargo_bin() -> String {
+    std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string())
+}
+
+/// `cargo xtask coverage [args...]` — shell out to `remu64-coverage`.
+///
+/// This task is a launcher and nothing more. The measurement itself lives in
+/// its own workspace member, where it can have `iced-x86` as a dependency and
+/// unit tests of its own; `xtask` stays dependency-free, which is the property
+/// its module documentation argues for at the top of this file.
+///
+/// The child's exit code is passed through rather than collapsed, because a
+/// non-zero coverage run means something specific — a sample path that is not
+/// on this host, or an encoding whose probe did not come back — and a caller
+/// scripting this needs to see it.
+fn run_coverage(forwarded: &[String]) -> ExitCode {
+    let cargo = cargo_bin();
+    let args = coverage_args(forwarded);
+    eprintln!("$ cargo {}", args.join(" "));
+    let status = match Command::new(&cargo).args(&args).status() {
+        Ok(status) => status,
+        Err(err) => {
+            eprintln!("xtask: could not launch `{cargo}`: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    if status.success() {
+        return ExitCode::SUCCESS;
+    }
+    ExitCode::from(exit_code_byte(status.code().unwrap_or(1)))
+}
+
 fn run_gate() -> ExitCode {
     let started = Instant::now();
     let total = GATE.len() + 1;
@@ -273,11 +339,7 @@ fn run_gate() -> ExitCode {
     }
     eprintln!("host: x86-64 Windows with AVX — the differential oracle will really run");
 
-    // `CARGO` is set by cargo itself when it launches this binary through the
-    // alias, and points at the exact toolchain's cargo. Using it keeps the
-    // inner commands on the same toolchain as the outer one even if `cargo` on
-    // PATH resolves elsewhere.
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let cargo = cargo_bin();
 
     for (index, step) in GATE.iter().enumerate() {
         let line = describe(step);
@@ -333,6 +395,9 @@ fn main() -> ExitCode {
             eprintln!("xtask: `gate` takes no arguments, got {:?}", &args[1..]);
             ExitCode::from(2)
         }
+        // Unlike `gate`, this one forwards whatever follows: a path, a `@list`,
+        // or nothing at all for the checked-in reference sample.
+        Some("coverage") => run_coverage(&args[1..]),
         Some("help" | "-h" | "--help") => {
             usage();
             ExitCode::SUCCESS
@@ -486,6 +551,47 @@ mod tests {
              cargo test --workspace"
         );
         assert_eq!(describe(&GATE[0]), "cargo fmt --all --check");
+    }
+
+    /// `coverage` is a launcher, and what it launches is the requirement.
+    #[test]
+    fn coverage_runs_the_measurement_crate_in_release() {
+        let args = coverage_args(&[]);
+        assert_eq!(
+            args,
+            vec!["run", "--release", "-p", "remu64-coverage", "--"],
+            "the coverage task must run the measurement crate, optimised"
+        );
+    }
+
+    /// With no arguments the measurement crate runs the checked-in sample, so
+    /// `cargo xtask coverage` must forward *nothing* rather than inventing a
+    /// default path here — two places deciding what the default sample is would
+    /// be two places to change it.
+    #[test]
+    fn coverage_with_no_arguments_forwards_no_arguments() {
+        assert_eq!(coverage_args(&[]).len(), COVERAGE.len());
+    }
+
+    #[test]
+    fn coverage_forwards_its_arguments_after_the_separator_in_order() {
+        let forwarded = vec!["@a.list".to_string(), "C:/b.dll".to_string()];
+        let args = coverage_args(&forwarded);
+        let separator = args.iter().position(|a| a == "--").expect("`--` is needed");
+        assert_eq!(&args[separator + 1..], &["@a.list", "C:/b.dll"]);
+    }
+
+    /// The measurement reads ~100 files from outside the repository, which
+    /// exist only on a Windows host with those exact system binaries installed.
+    /// A gate step that fails on a colleague's machine for a reason that has
+    /// nothing to do with their change is the fastest way to get the hook turned
+    /// off, which costs the gate everything and buys nothing.
+    #[test]
+    fn coverage_is_not_a_gate_step() {
+        assert!(
+            !GATE.iter().any(|step| step.name == "coverage"),
+            "coverage must stay a command someone runs, not a step every push pays for"
+        );
     }
 
     #[test]

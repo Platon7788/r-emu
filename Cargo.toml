@@ -5,7 +5,14 @@ resolver = "2"
 # other four crates should not be the one thing nothing checks. It is a
 # `publish = false` binary with no dependencies, so it adds one small test
 # binary to the run and nothing else; `cargo build --workspace` picks it up too.
-members = ["remu64", "rdex", "remu64-tui", "remu64-protocol", "xtask"]
+members = [
+    "remu64",
+    "rdex",
+    "remu64-tui",
+    "remu64-protocol",
+    "remu64-coverage",
+    "xtask",
+]
 
 [profile.release]
 debug = true

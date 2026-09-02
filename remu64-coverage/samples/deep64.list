@@ -1,0 +1,77 @@
+# The x64 reference sample: the 59 shipped binaries the coverage figure in
+# docs/plans/production.md was taken over. Keep this list stable — editing it
+# changes the denominator behind a published number, so a change here means the
+# number has to be re-taken and the plan updated in the same commit.
+#
+# Syntax
+#   #            a comment; blank lines are ignored too
+#   <path>       absolute, or relative to the repository root
+#   ?<path>      absence is expected on some hosts: reported as skipped by name
+#                rather than failing the run. Everything else must be present —
+#                a coverage percentage taken over fewer binaries than its
+#                heading claims is the thing this tool exists to prevent.
+#
+# The paths are absolute Windows system paths on purpose. This is a *reference
+# sample*, not a portable fixture: it names the exact corpus the project's
+# published numbers describe, on the kind of host this emulator is used on.
+
+C:/Windows/System32/ntdll.dll
+C:/Windows/System32/kernel32.dll
+C:/Windows/System32/kernelbase.dll
+C:/Windows/System32/ucrtbase.dll
+C:/Windows/System32/msvcrt.dll
+C:/Windows/System32/user32.dll
+C:/Windows/System32/advapi32.dll
+C:/Windows/System32/crypt32.dll
+C:/Windows/System32/gdi32.dll
+C:/Windows/System32/gdi32full.dll
+C:/Windows/System32/combase.dll
+C:/Windows/System32/ole32.dll
+C:/Windows/System32/oleaut32.dll
+C:/Windows/System32/rpcrt4.dll
+C:/Windows/System32/ws2_32.dll
+C:/Windows/System32/bcrypt.dll
+C:/Windows/System32/bcryptprimitives.dll
+C:/Windows/System32/ncrypt.dll
+C:/Windows/System32/d3d11.dll
+C:/Windows/System32/d3d12.dll
+C:/Windows/System32/dxgi.dll
+C:/Windows/System32/D3DCompiler_47.dll
+C:/Windows/System32/opengl32.dll
+C:/Windows/System32/mfplat.dll
+C:/Windows/System32/windowscodecs.dll
+C:/Windows/System32/dwrite.dll
+C:/Windows/System32/shell32.dll
+C:/Windows/System32/shcore.dll
+C:/Windows/System32/setupapi.dll
+C:/Windows/System32/urlmon.dll
+C:/Windows/System32/wintrust.dll
+C:/Windows/System32/msvcp_win.dll
+C:/Windows/System32/win32u.dll
+C:/Windows/System32/sechost.dll
+C:/Windows/System32/DirectML.dll
+C:/Windows/System32/onnxruntime.dll
+C:/Windows/System32/Windows.AI.MachineLearning.dll
+C:/Windows/System32/OpenCL.dll
+C:/Windows/System32/vcruntime140.dll
+C:/Windows/System32/msvcp140.dll
+C:/Windows/System32/mshtml.dll
+C:/Windows/System32/jscript9.dll
+C:/Windows/System32/chakra.dll
+C:/Windows/System32/edgehtml.dll
+C:/Windows/System32/clbcatq.dll
+C:/Windows/System32/cmd.exe
+C:/Windows/System32/notepad.exe
+C:/Users/Platon/.rustup/toolchains/1.98.0-x86_64-pc-windows-msvc/bin/rustc.exe
+C:/Users/Platon/.rustup/toolchains/1.98.0-x86_64-pc-windows-msvc/bin/rustc_driver-7a414a5d7a84f668.dll
+C:/Users/Platon/.rustup/toolchains/1.98.0-x86_64-pc-windows-msvc/bin/std-f01d16aa207effe6.dll
+C:/Users/Platon/.rustup/toolchains/1.98.0-x86_64-pc-windows-msvc/bin/cargo.exe
+C:/Users/Platon/.rustup/toolchains/1.98.0-x86_64-pc-windows-msvc/bin/rust-analyzer.exe
+C:/Windows/System32/smartscreen.dll
+C:/Windows/System32/ThreatAssessment.dll
+C:/Windows/System32/WinCsFlags.exe
+C:/Windows/System32/conhost.exe
+C:/Windows/System32/ttdrecordcpu.dll
+C:/Windows/System32/HrtfDspCpu.dll
+# Built by this repository, so it exists only after `cargo build --release -p rdex`.
+?target/release/rdex.exe

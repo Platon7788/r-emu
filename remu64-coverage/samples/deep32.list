@@ -1,0 +1,51 @@
+# The SysWOW64 reference sample: 43 32-bit binaries. These images have no
+# `.pdata`, so they are swept linearly and their numbers carry the data-in-code
+# noise a function-scoped sweep removes; they are reported separately for that
+# reason and never pooled with the x64 figures.
+#
+# Same syntax as deep64.list: `#` comments, `?` marks an entry whose absence is
+# expected on some hosts, everything else must be present.
+
+C:/Windows/SysWOW64/Chakra.dll
+C:/Windows/SysWOW64/D3D12.dll
+C:/Windows/SysWOW64/D3DCompiler_47.dll
+C:/Windows/SysWOW64/DWrite.dll
+C:/Windows/SysWOW64/KernelBase.dll
+C:/Windows/SysWOW64/SHCore.dll
+C:/Windows/SysWOW64/WindowsCodecs.dll
+C:/Windows/SysWOW64/advapi32.dll
+C:/Windows/SysWOW64/bcrypt.dll
+C:/Windows/SysWOW64/bcryptprimitives.dll
+C:/Windows/SysWOW64/clbcatq.dll
+C:/Windows/SysWOW64/cmd.exe
+C:/Windows/SysWOW64/combase.dll
+C:/Windows/SysWOW64/crypt32.dll
+C:/Windows/SysWOW64/d3d11.dll
+C:/Windows/SysWOW64/dxgi.dll
+C:/Windows/SysWOW64/edgehtml.dll
+C:/Windows/SysWOW64/gdi32.dll
+C:/Windows/SysWOW64/gdi32full.dll
+C:/Windows/SysWOW64/jscript9.dll
+C:/Windows/SysWOW64/kernel32.dll
+C:/Windows/SysWOW64/mfplat.dll
+C:/Windows/SysWOW64/mshtml.dll
+C:/Windows/SysWOW64/msvcp140.dll
+C:/Windows/SysWOW64/msvcp_win.dll
+C:/Windows/SysWOW64/msvcrt.dll
+C:/Windows/SysWOW64/ncrypt.dll
+C:/Windows/SysWOW64/notepad.exe
+C:/Windows/SysWOW64/ntdll.dll
+C:/Windows/SysWOW64/ole32.dll
+C:/Windows/SysWOW64/oleaut32.dll
+C:/Windows/SysWOW64/opengl32.dll
+C:/Windows/SysWOW64/rpcrt4.dll
+C:/Windows/SysWOW64/sechost.dll
+C:/Windows/SysWOW64/setupapi.dll
+C:/Windows/SysWOW64/shell32.dll
+C:/Windows/SysWOW64/ucrtbase.dll
+C:/Windows/SysWOW64/urlmon.dll
+C:/Windows/SysWOW64/user32.dll
+C:/Windows/SysWOW64/vcruntime140.dll
+C:/Windows/SysWOW64/win32u.dll
+C:/Windows/SysWOW64/wintrust.dll
+C:/Windows/SysWOW64/ws2_32.dll
