@@ -567,10 +567,29 @@ pub struct Case {
     ///
     /// Off for a conversion *from* integers, which has no NaN to be fed.
     pub ieee_inputs: bool,
-    /// This case reads its floating-point operands from the scratch page rather
-    /// than from a register, so the generated XMM pair has to be planted there.
-    /// See `x87.rs`.
+    /// This case reads its vector operands from the scratch page rather than
+    /// from a register, so the generated XMM pair has to be planted there —
+    /// XMM0's value at [`X87_SRC_A`] and XMM1's at [`X87_SRC_B`].
+    ///
+    /// x87 needs it because it has no other way to be handed a value at all
+    /// (see `x87.rs`). The SSE memory-operand forms need it for a different
+    /// reason: `movhps xmm0, [rsp-0x6E0]` and `movhps xmm0, xmm1` are not the
+    /// same instruction — the register-source encoding of that opcode is
+    /// `MOVHLPS` — so the memory form has to be reached through memory or it is
+    /// not reached at all, and the bytes there have to be *drawn* operands
+    /// rather than the harness's stack noise for the load to be worth
+    /// comparing.
     pub memory_operands: bool,
+    /// A register this case addresses memory through **implicitly**, and the
+    /// offset from the entry RSP it must be pointed at.
+    ///
+    /// One instruction in the suite needs this: `MASKMOVDQU`, whose destination
+    /// is `DS:(E)DI` and appears in no operand. A drawn RDI would name an
+    /// address in neither engine's mapped memory, and on the hardware side that
+    /// is not a failed comparison but an access violation inside the stub,
+    /// which takes the test process down. So the pointer is part of the input,
+    /// fixed here and handed to both engines like every other part of it.
+    pub implicit_pointer: Option<(usize, i32)>,
     /// This case's result is 256 bits, so the oracle must transfer and compare
     /// the upper half of every vector register. See `avx.rs`.
     pub wide: bool,
@@ -614,6 +633,7 @@ impl Case {
             kind: LaneKind::Int,
             ieee_inputs: false,
             memory_operands: false,
+            implicit_pointer: None,
             wide: false,
             mode32: false,
             bcd: None,
@@ -751,6 +771,20 @@ impl Case {
         }
     }
 
+    /// IEEE-754 sources of `lanes` bits whose result is **memory**: the store
+    /// direction of the half-moves, and the non-temporal stores.
+    ///
+    /// [`Case::float_to_gpr`]'s shape, for the same reason — the packed result
+    /// checks read XMM0, and a store never writes it. Declaring them would
+    /// assert something about a register the instruction leaves alone, and pass
+    /// for a reason unconnected to the store. What checks these is the
+    /// byte-for-byte scratch-page comparison every case already gets, against a
+    /// page refilled with fresh noise each iteration: a store of the wrong
+    /// width, to the wrong address, or of the wrong half all land there.
+    pub fn float_to_memory(name: impl Into<String>, lanes: u32, insn: Vec<u8>) -> Self {
+        Self::float_to_gpr(name, lanes, insn)
+    }
+
     /// An x87 sequence: IEEE-754 operands of `lanes` bits, planted in the
     /// scratch page at [`X87_SRC_A`] and [`X87_SRC_B`] because x87 reads its
     /// operands from memory rather than from a register.
@@ -762,6 +796,22 @@ impl Case {
             lanes,
             ..Self::new(name, insn)
         }
+    }
+
+    /// Declare that this case reads a vector operand out of the scratch page,
+    /// so the drawn XMM pair is planted at [`X87_SRC_A`] and [`X87_SRC_B`].
+    /// See [`Case::memory_operands`].
+    pub fn from_memory(mut self) -> Self {
+        self.memory_operands = true;
+        self
+    }
+
+    /// Point `reg` at `offset` bytes from the entry RSP for every draw, for an
+    /// instruction that addresses memory through a register no operand names.
+    /// See [`Case::implicit_pointer`].
+    pub fn pointing(mut self, reg: usize, offset: i32) -> Self {
+        self.implicit_pointer = Some((reg, offset));
+        self
     }
 
     /// Declare that this case's result occupies all 256 bits of a YMM register,
@@ -1502,6 +1552,11 @@ impl Harness {
         for iter in 0..self.iters {
             let mut input = gen_state(&mut rng, rsp, case.lanes, case.kind, case.wide);
             input.mxcsr = case.mxcsr;
+            // An implicitly-addressed destination has to land inside the shared
+            // scratch window in both engines. See `Case::implicit_pointer`.
+            if let Some((reg, offset)) = case.implicit_pointer {
+                input.gpr[reg] = rsp.wrapping_add_signed(offset as i64);
+            }
             if let Some(t) = &mut floats {
                 t.observe(&input);
             }

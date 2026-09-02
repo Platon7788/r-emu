@@ -174,118 +174,131 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    pub(crate) fn execute_cvtps2dq(&mut self, inst: &Instruction) -> Result<()> {
-        // Convert Packed Single-Precision FP to Packed Signed Doubleword Integers
-        // Converts 4 single-precision floats to 4 signed 32-bit integers with rounding
-        let (dst_reg, src_value) = match (inst.op_kind(0), inst.op_kind(1)) {
-            (OpKind::Register, OpKind::Register) => {
-                let dst = self.convert_register(inst.op_register(0))?;
-                let src = self.convert_register(inst.op_register(1))?;
-                (dst, self.engine.cpu.try_read_xmm(src)?)
-            }
-            (OpKind::Register, OpKind::Memory) => {
-                let dst = self.convert_register(inst.op_register(0))?;
-                let addr = self.calculate_memory_address(inst, 1)?;
-                let value = self.read_memory_128(addr)?;
-                (dst, value)
-            }
-            _ => return Err(EmulatorError::UnsupportedOperandType),
-        };
+    /// `CVTPS2DQ`/`CVTTPS2DQ`: four single-precision lanes to four signed
+    /// doublewords, under `mode`.
+    ///
+    /// The two mnemonics differ only in where the rounding comes from — the
+    /// truncating form ignores MXCSR.RC and always rounds toward zero — so they
+    /// share everything else rather than being two copies that could disagree
+    /// about the out-of-range answer.
+    fn packed_f32_to_i32(
+        &mut self,
+        inst: &Instruction,
+        mode: RoundingMode,
+        what: &str,
+    ) -> Result<()> {
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src = self.sse_source_128(inst, what)?;
 
-        // Extract four single-precision floats
-        let floats = [
-            f32::from_bits(src_value as u32),
-            f32::from_bits((src_value >> 32) as u32),
-            f32::from_bits((src_value >> 64) as u32),
-            f32::from_bits((src_value >> 96) as u32),
-        ];
-
-        // Convert to signed integers under the current MXCSR rounding mode.
-        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
         let mut result = 0u128;
-        for i in 0..4 {
-            let int_val = float_to_int(floats[i] as f64, 32, mode);
-            result |= (int_val as u32 as u128) << (i * 32);
+        for lane in 0..4 {
+            let value = f32::from_bits((src >> (lane * 32)) as u32);
+            let int = float_to_int(value as f64, 32, mode);
+            result |= (int as u32 as u128) << (lane * 32);
         }
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
+    }
 
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+    /// `CVTPD2DQ`/`CVTTPD2DQ`: **two** double-precision lanes to two signed
+    /// doublewords in the destination's low half, and the high half **zeroed**.
+    ///
+    /// That zeroing is the half of this the packed-single form has no analogue
+    /// for and the one an implementation forgets: the source is 128 bits and the
+    /// result is only 64, so the SDM spells out `DEST[127:64] := 0` rather than
+    /// leaving the destination's own bits there. An implementation that
+    /// preserved them produces a plausible value in the lanes anyone looks at.
+    fn packed_f64_to_i32(
+        &mut self,
+        inst: &Instruction,
+        mode: RoundingMode,
+        what: &str,
+    ) -> Result<()> {
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src = self.sse_source_128(inst, what)?;
+
+        let mut result = 0u128;
+        for lane in 0..2 {
+            let value = f64::from_bits((src >> (lane * 64)) as u64);
+            let int = float_to_int(value, 32, mode);
+            result |= (int as u32 as u128) << (lane * 32);
+        }
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
+    }
+
+    pub(crate) fn execute_cvtps2dq(&mut self, inst: &Instruction) -> Result<()> {
+        // CVTPS2DQ xmm1, xmm2/m128 — rounds under MXCSR.RC.
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        self.packed_f32_to_i32(inst, mode, "CVTPS2DQ")
     }
 
     pub(crate) fn execute_cvttps2dq(&mut self, inst: &Instruction) -> Result<()> {
-        // Convert Packed Single-Precision FP to Packed Signed Doubleword Integers with Truncation
-        // Converts 4 single-precision floats to 4 signed 32-bit integers with truncation
-        let (dst_reg, src_value) = match (inst.op_kind(0), inst.op_kind(1)) {
-            (OpKind::Register, OpKind::Register) => {
-                let dst = self.convert_register(inst.op_register(0))?;
-                let src = self.convert_register(inst.op_register(1))?;
-                (dst, self.engine.cpu.try_read_xmm(src)?)
-            }
-            (OpKind::Register, OpKind::Memory) => {
-                let dst = self.convert_register(inst.op_register(0))?;
-                let addr = self.calculate_memory_address(inst, 1)?;
-                let value = self.read_memory_128(addr)?;
-                (dst, value)
-            }
-            _ => return Err(EmulatorError::UnsupportedOperandType),
-        };
+        // CVTTPS2DQ xmm1, xmm2/m128 — truncates, whatever MXCSR.RC says.
+        self.packed_f32_to_i32(inst, RoundingMode::Zero, "CVTTPS2DQ")
+    }
 
-        // Extract four single-precision floats
-        let floats = [
-            f32::from_bits(src_value as u32),
-            f32::from_bits((src_value >> 32) as u32),
-            f32::from_bits((src_value >> 64) as u32),
-            f32::from_bits((src_value >> 96) as u32),
-        ];
+    /// `CVTPD2DQ xmm1, xmm2/m128` — rounds each of the two doubles under
+    /// MXCSR.RC, which is the difference between it and `CVTTPD2DQ` and the
+    /// only reason both exist.
+    ///
+    /// A source that is a NaN, an infinity, or a number no `i32` can hold gives
+    /// the integer indefinite `0x8000_0000` — not a saturated `i32::MAX`, which
+    /// is what a Rust `as` cast would produce and what would hide the overflow
+    /// from code that checks for it. That rule lives in
+    /// [`float_to_int`](super::float_to_int), shared with every other
+    /// conversion in the engine including x87's.
+    pub(crate) fn execute_cvtpd2dq(&mut self, inst: &Instruction) -> Result<()> {
+        let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        self.packed_f64_to_i32(inst, mode, "CVTPD2DQ")
+    }
 
-        // Truncation (round-toward-zero) regardless of MXCSR.RC.
-        let mut result = 0u128;
-        for i in 0..4 {
-            let int_val = float_to_int(floats[i] as f64, 32, RoundingMode::Zero);
-            result |= (int_val as u32 as u128) << (i * 32);
-        }
+    /// `CVTTPD2DQ xmm1, xmm2/m128` — the same conversion rounding toward zero
+    /// unconditionally. The `T` is not a hint that MXCSR happens to say
+    /// truncate; the instruction ignores MXCSR.RC entirely, which is why this
+    /// passes the mode rather than reading it.
+    pub(crate) fn execute_cvttpd2dq(&mut self, inst: &Instruction) -> Result<()> {
+        self.packed_f64_to_i32(inst, RoundingMode::Zero, "CVTTPD2DQ")
+    }
 
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+    /// `CVTDQ2PD xmm1, xmm2/m64` — two signed doublewords out of the source's
+    /// **low 64 bits** into two doubles filling all 128 of the destination.
+    ///
+    /// Reading the whole 128-bit source and converting four lanes is the
+    /// characteristic mistake, and it is invisible in lane 0. The source is a
+    /// quadword: `xmm2/m64`, so the memory form loads eight bytes and the
+    /// register form uses only the low half of the register.
+    ///
+    /// No rounding mode appears here and none is missing. Every `i32` is exactly
+    /// representable as an `f64` — 32 significand bits into 53 — so all four
+    /// MXCSR modes give the same answer and the conversion cannot round. Its
+    /// `ps` sibling `CVTDQ2PS` genuinely can, which is why that one takes a
+    /// mode and this one does not.
+    pub(crate) fn execute_cvtdq2pd(&mut self, inst: &Instruction) -> Result<()> {
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src = self.sse_source_64(inst, "CVTDQ2PD")?;
+
+        let low = f64::from(src as u32 as i32);
+        let high = f64::from((src >> 32) as u32 as i32);
+        let result = (low.to_bits() as u128) | ((high.to_bits() as u128) << 64);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
     }
 
     pub(crate) fn execute_cvtdq2ps(&mut self, inst: &Instruction) -> Result<()> {
-        // Convert Packed Signed Doubleword Integers to Packed Single-Precision FP
-        // Converts 4 signed 32-bit integers to 4 single-precision floats
-        let (dst_reg, src_value) = match (inst.op_kind(0), inst.op_kind(1)) {
-            (OpKind::Register, OpKind::Register) => {
-                let dst = self.convert_register(inst.op_register(0))?;
-                let src = self.convert_register(inst.op_register(1))?;
-                (dst, self.engine.cpu.try_read_xmm(src)?)
-            }
-            (OpKind::Register, OpKind::Memory) => {
-                let dst = self.convert_register(inst.op_register(0))?;
-                let addr = self.calculate_memory_address(inst, 1)?;
-                let value = self.read_memory_128(addr)?;
-                (dst, value)
-            }
-            _ => return Err(EmulatorError::UnsupportedOperandType),
-        };
+        // CVTDQ2PS xmm1, xmm2/m128: four signed doublewords to four
+        // single-precision floats. Unlike CVTDQ2PD this really can round — an
+        // i32 above 2^24 does not fit an f32's significand — so it honours
+        // MXCSR.RC, through the exact bracketing `round_i64_to_f32` does rather
+        // than through the host's mode.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src = self.sse_source_128(inst, "CVTDQ2PS")?;
 
-        // Extract four signed 32-bit integers
-        let ints = [
-            src_value as u32 as i32,
-            (src_value >> 32) as u32 as i32,
-            (src_value >> 64) as u32 as i32,
-            (src_value >> 96) as u32 as i32,
-        ];
-
-        // Convert to single-precision floats under the current MXCSR rounding
-        // mode (an i32 whose magnitude exceeds 2^24 can round).
         let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
         let mut result = 0u128;
-        for i in 0..4 {
-            let float_val = mode.round_i64_to_f32(ints[i] as i64);
-            result |= (float_val.to_bits() as u128) << (i * 32);
+        for lane in 0..4 {
+            let int = (src >> (lane * 32)) as u32 as i32;
+            let float = mode.round_i64_to_f32(int as i64);
+            result |= (float.to_bits() as u128) << (lane * 32);
         }
-
-        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-        Ok(())
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
     }
 
     /// Operand 1 of `CVTSI2SS`/`CVTSI2SD`, read at the width the encoding

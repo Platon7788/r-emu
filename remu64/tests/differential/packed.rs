@@ -44,7 +44,8 @@
 
 use iced_x86::code_asm::*;
 
-use crate::{Case, Harness, LaneCross, LaneShape, asm};
+use crate::state::RDI_INDEX;
+use crate::{Case, Harness, LaneCross, LaneShape, X87_DST, X87_SRC_B, asm};
 
 // ---------------------------------------------------------------------------
 // Add and subtract, at all four lane widths. The lane-crossing declarations are
@@ -407,6 +408,117 @@ fn packed_widen() {
 #[test]
 fn packed_sad() {
     let cases = vec![Case::packed("psadbw", 64, asm(|a| a.psadbw(xmm0, xmm1)))];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// The integer-domain moves: the non-temporal stores, the streaming load, LDDQU
+// and MASKMOVDQU.
+//
+// Four of the five are ordinary moves wearing a cache hint. That is exactly why
+// they are here rather than trusted: "it is the same as MOVDQA" is a claim
+// about an instruction nobody has run, and the way it goes wrong is a wrong
+// direction or a wrong width, not a wrong cache policy. The scratch page is
+// refilled with fresh noise every iteration, so a store that wrote the wrong
+// number of bytes, or to the wrong address, differs from the hardware's page
+// and the comparison names the first byte.
+//
+// MASKMOVDQU is the one that is genuinely its own instruction, and it gets its
+// own section below.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn nontemporal_and_streaming_moves() {
+    let cases = vec![
+        // Loads: the destination is XMM0, so the packed checks apply and the
+        // source is the drawn XMM1 planted in the scratch page.
+        Case::packed(
+            "movntdqa xmm, m128",
+            8,
+            asm(|a| a.movntdqa(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory(),
+        Case::packed(
+            "lddqu xmm, m128",
+            8,
+            asm(|a| a.lddqu(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory(),
+        // Stores: the result is the page, not a register, so none of the packed
+        // result checks would be saying anything about them — see
+        // `Case::float_to_memory` in main.rs for the same argument on the float
+        // side.
+        Case::new(
+            "movntdq m128, xmm",
+            asm(|a| a.movntdq(xmmword_ptr(rsp + X87_DST), xmm0)),
+        ),
+        // MOVNTI is the general-purpose member of the family: the same
+        // non-temporal store with a GPR source, at both widths, because the
+        // width is the only thing about it that can be wrong.
+        Case::new(
+            "movnti m32, r32",
+            asm(|a| a.movnti(dword_ptr(rsp + X87_DST), eax)),
+        ),
+        Case::new(
+            "movnti m64, r64",
+            asm(|a| a.movnti(qword_ptr(rsp + X87_DST), rax)),
+        ),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// `MASKMOVDQU xmm1, xmm2` — sixteen byte-wide stores to `DS:(E)DI`, each one
+/// conditional on bit 7 of the corresponding mask byte.
+///
+/// Two things separate a right implementation from a wrong one, and neither is
+/// the arithmetic, because there is none.
+///
+/// **The address is implicit.** It is in RDI and appears in no operand, so a
+/// drawn RDI would name unmapped memory — which on the hardware side is not a
+/// failed comparison but an access violation inside the stub. `Case::pointing`
+/// puts it in the scratch window as part of the input both engines are handed.
+///
+/// **A masked-off byte must not be written.** The random case below reaches
+/// both answers on every draw: `gen_xmm` at byte lanes draws the all-zero and
+/// all-ones operands one time in eight each, and mixed masks the rest of the
+/// time, so roughly half the sixteen bytes are masked off in a typical draw and
+/// every byte position is masked off many times across a run. The two pinned
+/// cases then make the extremes something the roster states rather than
+/// something the generator happens to supply: with the mask cleared the sixteen
+/// bytes at RDI must still hold the harness's noise, byte for byte, and with it
+/// set they must all have been replaced. An implementation that wrote all
+/// sixteen unconditionally fails the first; one that wrote none fails the
+/// second.
+///
+/// The mask register is built inside the case rather than drawn, because
+/// nothing in the harness can pin one register's value while leaving the other
+/// free — and both engines run the same two instructions, so `PXOR`/`PCMPEQB`
+/// are part of the comparison rather than a hole in it.
+#[test]
+fn maskmovdqu_stores_only_the_selected_bytes() {
+    let cases = vec![
+        Case::new("maskmovdqu", asm(|a| a.maskmovdqu(xmm0, xmm1))).pointing(RDI_INDEX, X87_DST),
+        Case::new(
+            "maskmovdqu (mask all clear)",
+            asm(|a| {
+                a.pxor(xmm1, xmm1)?;
+                a.maskmovdqu(xmm0, xmm1)
+            }),
+        )
+        .pointing(RDI_INDEX, X87_DST),
+        Case::new(
+            "maskmovdqu (mask all set)",
+            asm(|a| {
+                a.pcmpeqb(xmm1, xmm1)?;
+                a.maskmovdqu(xmm0, xmm1)
+            }),
+        )
+        .pointing(RDI_INDEX, X87_DST),
+    ];
     let mut h = Harness::new();
     h.run_all(cases);
     h.finish();

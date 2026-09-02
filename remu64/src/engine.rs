@@ -1273,7 +1273,35 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Movd => self.execute_movd(inst),
             Mnemonic::Movq => self.execute_movq(inst),
             Mnemonic::Movss => self.execute_movss(inst),
+            // The half-moves. `MOVLHPS` dispatched and its five relatives did
+            // not, including its own mirror `MOVHLPS` — which is how a compiler
+            // spills and reloads half a vector, and shares an opcode with
+            // `MOVLPS` so that a decoder-level confusion between them is a live
+            // possibility rather than a hypothetical one. Each pair is one
+            // handler told which half it moves; see `XmmHalf`.
+            Mnemonic::Movhps => self.execute_movhps(inst),
+            Mnemonic::Movlps => self.execute_movlps(inst),
+            Mnemonic::Movhpd => self.execute_movhpd(inst),
+            Mnemonic::Movlpd => self.execute_movlpd(inst),
+            Mnemonic::Movhlps => self.execute_movhlps(inst),
             Mnemonic::Movlhps => self.execute_movlhps(inst),
+            // The non-temporal stores and the streaming load. Every one of them
+            // is its ordinary sibling plus a cache hint remu64 has no cache to
+            // apply it to, so they route to the same 128-bit move — see
+            // `sse_move_128`, which sets out why that is exact rather than an
+            // approximation. LDDQU is not even a hint: it is MOVDQU with a
+            // permission about how the bus may be used.
+            Mnemonic::Movntps => self.execute_movntps(inst),
+            Mnemonic::Movntpd => self.execute_movntpd(inst),
+            Mnemonic::Movntdq => self.execute_movntdq(inst),
+            Mnemonic::Movntdqa => self.execute_movntdqa(inst),
+            Mnemonic::Movnti => self.execute_movnti(inst),
+            Mnemonic::Lddqu => self.execute_lddqu(inst),
+            // The one vector store with an implicit address and a per-byte
+            // mask. A masked-off byte must not be written at all, which is
+            // observable through the write hooks even where the value would
+            // have been the same.
+            Mnemonic::Maskmovdqu => self.execute_maskmovdqu(inst),
             Mnemonic::Vzeroupper => self.execute_vzeroupper(inst),
             Mnemonic::Vaddps => self.execute_vaddps(inst),
             Mnemonic::Vsubps => self.execute_vsubps(inst),
@@ -1616,6 +1644,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Divss => self.execute_divss(inst),
             Mnemonic::Cvttps2dq => self.execute_cvttps2dq(inst),
             Mnemonic::Cvtdq2ps => self.execute_cvtdq2ps(inst),
+            // The packed-double conversions, the missing half of the family
+            // above. CVTPD2DQ rounds under MXCSR.RC and CVTTPD2DQ ignores it;
+            // both narrow two doubles into the low half and zero the high one,
+            // which is the rule with no packed-single analogue. CVTDQ2PD is the
+            // way back, and reads only the source's low 64 bits.
+            Mnemonic::Cvtpd2dq => self.execute_cvtpd2dq(inst),
+            Mnemonic::Cvttpd2dq => self.execute_cvttpd2dq(inst),
+            Mnemonic::Cvtdq2pd => self.execute_cvtdq2pd(inst),
             Mnemonic::Cvtsi2ss => self.execute_cvtsi2ss(inst),
             Mnemonic::Cvtsi2sd => self.execute_cvtsi2sd(inst),
             Mnemonic::Cvtss2si => self.execute_cvtss2si(inst),
@@ -1989,6 +2025,20 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     fn write_memory_128(&mut self, addr: u64, value: u128) -> Result<()> {
         let bytes = value.to_le_bytes();
         self.mem_write_with_hooks(addr, &bytes)
+    }
+
+    /// The half-width store `MOVHPS`/`MOVLPS`/`MOVHPD`/`MOVLPD` need: eight
+    /// bytes and no more, so the eight the instruction does not name stay as
+    /// they were.
+    fn write_memory_64(&mut self, addr: u64, value: u64) -> Result<()> {
+        let bytes = value.to_le_bytes();
+        self.mem_write_with_hooks(addr, &bytes)
+    }
+
+    /// One byte, for `MASKMOVDQU`, whose whole point is that the bytes its mask
+    /// clears are not written at all.
+    fn write_memory_8(&mut self, addr: u64, value: u8) -> Result<()> {
+        self.mem_write_with_hooks(addr, &[value])
     }
 
     /// Compute the effective linear address for a memory operand.

@@ -431,8 +431,29 @@ here — and each re-probed afterwards so the count is measured, not asserted:
   were never assembled. `predicate_cases` now attaches the declaration, and `finish` fails any
   family that reached only part of the set — enforced across all eight compare families
   (`cmpps` `cmppd` `cmpss` `cmpsd` `vcmpps` `vcmppd` and both ymm forms).
-- `[ ]` **3C.3 moves and conversions:** `MOVHPS` `MOVLPS` `MOVHPD` `MOVLPD` `MOVHLPS`
-  `MOVNTPS` `MOVNTDQ` `MOVNTDQA` `MASKMOVDQU` `LDDQU` `CVTPD2DQ` `CVTTPD2DQ` `CVTDQ2PD`.
+- `[x]` **3C.3 moves and conversions — done. 0 of 45 probed forms still missing**, counting
+  both directions of every `MOVH*`/`MOVL*`, both register mirrors, base-only and
+  `base+index*scale+disp` addressing, both `MASKMOVDQU` address sizes, and a 32-bit-mode pass.
+  `MOVHPS` `MOVLPS` `MOVHPD` `MOVLPD` `MOVHLPS` `MOVNTPS` `MOVNTPD` `MOVNTDQ` `MOVNTDQA`
+  `MOVNTI` `MASKMOVDQU` `LDDQU` `CVTPD2DQ` `CVTTPD2DQ` `CVTDQ2PD`.
+  Three of those were not on this list: **`MOVLHPS` existed while its mirror `MOVHLPS` did
+  not**, and `MOVNTPD`/`MOVNTI` were missing too — found by probing rather than by reading the
+  list, which is why the list is not the authority.
+  Another wave that is mostly deletion: `MOVAPS`/`MOVUPS`/`MOVDQA`/`MOVDQU` were four
+  byte-for-byte copies of one 3-arm match and now share a helper with the five `MOVNT`/`LDDQU`
+  forms — nine mnemonics, one function. `LDDQU` is architecturally `MOVDQU` and a non-temporal
+  store is an ordinary store; both are argued in the source instead of duplicated. All four
+  half-moves are one call each to a shared `move_xmm_half(half)`, so which half moves is
+  written once.
+  Each half was **verified by reversing it**: `MOVHPS` as low fails at iteration 0 in both
+  directions, `MOVHLPS` with its halves swapped fails at iteration 0. The untouched half is not
+  zero by construction, so "left alone" is distinguishable from "overwritten with zero".
+  `MASKMOVDQU`'s masked-off bytes are a positive assertion — the scratch page is refilled with
+  noise each iteration, and cases pin both extremes with `pxor`/`pcmpeqb`-built masks. Ignoring
+  the mask, never writing, testing the wrong bit and swapping the data and mask registers all
+  fail at iteration 0. One limit is stated in the source rather than implied: an implementation
+  that read-modify-wrote a masked-off byte back with its own value would be invisible to a
+  memory comparison.
 - `[ ]` **3C.4 SSE3:** `MOVDDUP` `MOVSHDUP` `MOVSLDUP` `HADDPD` `HADDPS` `HSUBPD` `HSUBPS`
   `ADDSUBPD` `ADDSUBPS` — and only then set `CPUID.1:ECX.SSE3`, which is currently and
   correctly clear.

@@ -78,7 +78,7 @@
 
 use iced_x86::code_asm::*;
 
-use crate::{Approx, Case, Harness, LaneShape, asm, predicate_cases};
+use crate::{Approx, Case, Harness, LaneShape, X87_DST, X87_SRC_B, asm, predicate_cases};
 
 // ---------------------------------------------------------------------------
 // The four arithmetic operations, packed single. Each is a place where an
@@ -425,6 +425,122 @@ fn packed_single_lane_movement() {
 }
 
 // ---------------------------------------------------------------------------
+// The half-moves: MOVHPS, MOVLPS, MOVHPD, MOVLPD, MOVHLPS, MOVLHPS.
+//
+// This family is *about* which half, and it has two properties that make a
+// hand-written test nearly worthless for it.
+//
+// The first is that a swapped half produces a perfectly ordinary 128-bit value.
+// Nothing about the result looks wrong; only a comparison against something
+// that knows the right answer independently can tell, and an expectation table
+// written by the same person who wrote the shift is not independent.
+//
+// The second is that "the other half is left alone" is only observable when the
+// other half holds something. A case whose destination starts as zeros cannot
+// distinguish "untouched" from "overwritten with zero" — so the destination
+// here is the drawn XMM0, whose halves are the generator's float lanes, and the
+// packed coverage check requires those to have differed from each other on some
+// draw.
+//
+// The memory forms have to be reached through memory, because at these opcodes
+// a register second operand is a *different instruction*: `0F 12 /r` is MOVLPS
+// with a memory operand and MOVHLPS with a register one. So the loads read the
+// drawn XMM1 out of the scratch page (`from_memory`), and the stores write into
+// it, where the byte-for-byte page comparison covers both what was written and
+// what was not.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn half_moves_load() {
+    let cases = vec![
+        Case::float(
+            "movhps xmm, m64",
+            32,
+            asm(|a| a.movhps(xmm0, qword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory(),
+        Case::float(
+            "movlps xmm, m64",
+            32,
+            asm(|a| a.movlps(xmm0, qword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory(),
+        // MOVHPD/MOVLPD move the same eight bytes to the same half; run at
+        // 64-bit lanes so the generator's double-precision draws are what
+        // crosses them, which is the shape they appear with in compiled code.
+        Case::float(
+            "movhpd xmm, m64",
+            64,
+            asm(|a| a.movhpd(xmm0, qword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory(),
+        Case::float(
+            "movlpd xmm, m64",
+            64,
+            asm(|a| a.movlpd(xmm0, qword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory(),
+        // The register-source forms of those same two opcodes, which are the
+        // mirror pair rather than the load: MOVHLPS takes the source's high
+        // half into the destination's low one, MOVLHPS the reverse.
+        Case::float("movhlps", 32, asm(|a| a.movhlps(xmm0, xmm1))),
+        Case::float("movlhps (mirror)", 32, asm(|a| a.movlhps(xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// The store direction. Eight bytes out of the named half go to memory and the
+/// other eight bytes of the destination window must be **left as they were** —
+/// which the harness's fresh random fill of the scratch page each iteration is
+/// what makes visible: a store that wrote sixteen bytes overwrites noise the
+/// hardware left in place, and the page comparison names the first byte that
+/// differs.
+#[test]
+fn half_moves_store() {
+    let cases = vec![
+        Case::float_to_memory(
+            "movhps m64, xmm",
+            32,
+            asm(|a| a.movhps(qword_ptr(rsp + X87_DST), xmm0)),
+        ),
+        Case::float_to_memory(
+            "movlps m64, xmm",
+            32,
+            asm(|a| a.movlps(qword_ptr(rsp + X87_DST), xmm0)),
+        ),
+        Case::float_to_memory(
+            "movhpd m64, xmm",
+            64,
+            asm(|a| a.movhpd(qword_ptr(rsp + X87_DST), xmm0)),
+        ),
+        Case::float_to_memory(
+            "movlpd m64, xmm",
+            64,
+            asm(|a| a.movlpd(qword_ptr(rsp + X87_DST), xmm0)),
+        ),
+        // The full-width non-temporal stores, whose only difference from
+        // MOVAPS/MOVAPD is a cache hint this emulator has no cache to apply.
+        // Here to establish that they store the sixteen bytes they name and
+        // nothing beyond them.
+        Case::float_to_memory(
+            "movntps m128, xmm",
+            32,
+            asm(|a| a.movntps(xmmword_ptr(rsp + X87_DST), xmm0)),
+        ),
+        Case::float_to_memory(
+            "movntpd m128, xmm",
+            64,
+            asm(|a| a.movntpd(xmmword_ptr(rsp + X87_DST), xmm0)),
+        ),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
 // Scalar arithmetic. The whole question is the three lanes the instruction must
 // *not* touch: a scalar operation implemented as its packed sibling gives the
 // right answer in lane 0 and silently overwrites the rest, which is invisible
@@ -729,6 +845,82 @@ fn ptest_sets_flags() {
         32,
         asm(|a| a.ptest(xmm0, xmm1)),
     )];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// The packed-double conversions, both directions.
+///
+/// `CVTPD2DQ` and `CVTTPD2DQ` narrow **two** doubles into two doublewords in
+/// the destination's low half and **zero the high half** — a rule with no
+/// packed-single analogue, and the one an implementation forgets, because
+/// leaving the destination's own bits there produces a plausible value in the
+/// lanes anyone looks at. `CVTDQ2PD` is the way back, and reads only the low 64
+/// bits of its source; an implementation that converted all four doublewords is
+/// right in lane 0 and wrong above it.
+///
+/// The pair differ in exactly one thing and this roster is built around it:
+/// `CVTPD2DQ` rounds under MXCSR.RC and `CVTTPD2DQ` ignores MXCSR entirely. So
+/// `CVTPD2DQ` runs under all four modes — `Case::rounding` is honest for it for
+/// the same reason it is for the square roots, since the rounding here is a
+/// choice `float_to_int` makes arithmetically rather than one the host's mode
+/// makes for it — and `CVTTPD2DQ` runs under two *directed* modes as well,
+/// where its whole claim is that the mode changed nothing.
+///
+/// The out-of-range answer is the other half of this. Every draw that produces
+/// a NaN, an infinity or a double past `i32`'s range must come back as the
+/// integer indefinite `0x80000000`, which is not what a Rust `as` cast gives —
+/// it saturates — and the float generator supplies all three classes by
+/// construction.
+#[test]
+fn conversions_packed_double_and_integer() {
+    let mut cases = vec![
+        Case::float("cvtpd2dq", 64, asm(|a| a.cvtpd2dq(xmm0, xmm1))),
+        Case::float("cvttpd2dq", 64, asm(|a| a.cvttpd2dq(xmm0, xmm1))),
+        Case::float("cvtdq2pd", 32, asm(|a| a.cvtdq2pd(xmm0, xmm1))).integer_sources(),
+        // The memory forms, which reach the destination through a different
+        // operand reader — 128 bits for the narrowing pair, 64 for CVTDQ2PD,
+        // whose source is a quadword and not a full register.
+        Case::float(
+            "cvtpd2dq xmm, m128",
+            64,
+            asm(|a| a.cvtpd2dq(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory(),
+        Case::float(
+            "cvtdq2pd xmm, m64",
+            32,
+            asm(|a| a.cvtdq2pd(xmm0, qword_ptr(rsp + X87_SRC_B))),
+        )
+        .integer_sources()
+        .from_memory(),
+    ];
+    for (name, rc) in [("down", 1u32), ("up", 2), ("zero", 3)] {
+        cases.push(
+            Case::float(
+                format!("cvtpd2dq rc={name}"),
+                64,
+                asm(|a| a.cvtpd2dq(xmm0, xmm1)),
+            )
+            .rounding(rc),
+        );
+    }
+    // CVTTPD2DQ under a directed mode: the answer must be the same one
+    // round-to-nearest gave, because the truncating conversions do not read
+    // MXCSR.RC at all. Both directions, since honouring RC by mistake shows up
+    // as a ceiling under `up` and a floor under `down` and a case that ran only
+    // one of them would miss half of that.
+    for (name, rc) in [("down", 1u32), ("up", 2)] {
+        cases.push(
+            Case::float(
+                format!("cvttpd2dq rc={name}"),
+                64,
+                asm(|a| a.cvttpd2dq(xmm0, xmm1)),
+            )
+            .rounding(rc),
+        );
+    }
     let mut h = Harness::new();
     h.run_all(cases);
     h.finish();
