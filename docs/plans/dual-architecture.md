@@ -328,6 +328,136 @@ one deliberately); no PEB; no SEH/VEH dispatch or unwinding; no delay-load; no .
 
 ---
 
+---
+
+# Stage 7 — the devirtualization workbench
+
+**Why this is in the plan and not a side quest.** Devirtualizing a VM-obfuscated binary
+(VMProtect and its relatives) is *the* use for which a correct emulator beats a fast one: you
+run one VM handler with known inputs, take the state delta, and infer what that handler means.
+If the delta is wrong in one flag, the lifted IR is wrong everywhere that handler appears. The
+project already has the expensive half of this — semantics proven against silicon — and the
+32-bit work in Stage 4 is directly on the critical path, because 32-bit VMP samples outnumber
+64-bit ones. What is missing is the cheap half: the surfaces such a sample probes, and a record
+of the delta a consumer can actually read.
+
+Every claim below was checked against the code before it was written down.
+
+## What already exists, and is better than expected
+
+- **`Engine::context_save()` / `context_restore()`** (`engine.rs:172-176`) over a `Clone`
+  `CpuState` — snapshot and rollback are already there. With `CowMemory::reset_to_base()` the
+  "run this block a hundred times with different inputs" loop needs no new primitive.
+- **The TSC is already deterministic and already anti-debug-aware.** `CpuState::tsc`
+  (`cpu.rs:353`) advances a fixed `TSC_TICKS_PER_READ` per read and is settable directly; the
+  doc comment records that it *used* to return the host clock and why that was wrong — a trace
+  branching on the TSC took a different path run to run, and the deltas looked exactly like
+  single-stepping. This is the design an anti-debug check should meet, not a gap.
+- **A structured trace type exists** — `TraceEntry { address, size, cpu_state, was_skipped }`
+  and `TraceResult` (`remu64-tui/src/tracer.rs:143-162`). Two problems: it lives in the **TUI
+  crate**, so nothing else can use it, and it records **no memory accesses** — which for handler
+  inference is half the delta.
+- **A memory protocol server already runs.** `remu64-tui --tcp-port N` binds
+  `127.0.0.1:N` and answers `ProtocolMessage::{ReadRequest, WriteRequest}` against emulated
+  memory (`remu64-tui/src/protocol_server.rs:54-60`). The bridge is not missing; it points the
+  other way.
+- Twelve hook points including `on_mem_post_read` (`hooks.rs:306`), which hands back the value
+  a read produced — exactly what a delta recorder needs.
+
+## The actual gaps
+
+- **`CPUID` is a fixed table with no override** (`system.rs:8`), and leaf 0 returns the vendor
+  string **`"RemuEmulator"`** — an immediate anti-VM tell. There is no `on_cpuid` hook.
+- **`RDTSC`/`RDTSCP` have no hook** either. The counter is settable, but the *increment* is a
+  crate constant, so a consumer cannot model a particular timing profile or make one specific
+  pair of reads show one specific delta.
+- **`RDRAND`, `RDSEED`, `RDMSR`, `WRMSR`, `RDPMC` are unimplemented** — verified, no dispatch
+  arm for any of them.
+- **There is no PEB.** `winapi/` models a TEB and nothing else, so `PEB->BeingDebugged`,
+  `NtGlobalFlag` and the heap flags — the classic packer checks — read synthesized zeroes or
+  fault.
+- **No `MemoryTrait` implementation speaks the protocol**, so the emulator cannot run *against*
+  an external memory view; and the protocol has no way to ask for permissions or to distinguish
+  unmapped from denied (`ProtocolMessage`'s error channel is a bare `String`).
+
+## 7A — Make the anti-analysis surfaces answerable
+
+- [ ] **7A.1 `on_cpuid` and `on_rdtsc` hooks**, returning `Option<...>` where `None` means
+  "use the built-in behaviour", so every existing `HookManager` keeps working unchanged.
+  **The default stays honest.** `"RemuEmulator"` is not a bug to fix — the emulator *is* an
+  emulator, and this project does not advertise what it has not implemented. Presenting
+  `GenuineIntel` becomes the **consumer's explicit act**, through a hook, the same way
+  `ZeroPageFiller` makes invented zeroes an opt-in that records what it invented. A default
+  that lied would be this project's own rule broken for convenience.
+  *(gate: a guest executing `CPUID` leaf 0 and `RDTSC` under a hook that answers gets the
+  hook's answer; under no hook gets today's answer byte-for-byte — the existing `cpuid_test`
+  must pass unchanged.)*
+- [ ] **7A.2 `RDRAND`/`RDSEED`** through the same shape — a hook, defaulting to a deterministic
+  sequence rather than host entropy, for the same reproducibility reason the TSC already
+  documents. CF must be set on success as the SDM requires, and the CPUID bits stay *off* until
+  this lands.
+- [ ] **7A.3 A synthetic PEB** with `BeingDebugged`, `NtGlobalFlag` and the heap flags,
+  reachable from the TEB at the architecture's offset, values chosen by the consumer and
+  recorded as synthetic. Depends on Stage 6.3, which makes the TEB layout architecture-aware.
+
+## 7B — A state-delta record, in `remu64`, checked against the engine
+
+- [ ] **7B.1 Move the structured trace out of the TUI and give it memory accesses.** A recorder
+  built on the existing hooks: `on_code` for the instruction, `on_mem_post_read` for reads with
+  their values, `on_mem_write` for writes. Per instruction it records RIP, the encoded bytes,
+  the **register and flag writes as a diff** against the previous state, and every memory access
+  as `(address, size, value)`.
+  **A diff, not a snapshot, and that is a decision:** a `CpuState` is ~700 bytes and a VMP
+  handler trace is millions of instructions, so snapshots-per-instruction is the wrong shape for
+  the one consumer this is for. `remu64-tui` keeps its snapshot machinery, which it needs for
+  time-travel; this is a different artefact for a different job.
+  *(gate, and it is oracle-shaped rather than hand-written: take `context_save()` before the
+  run, replay the recorded deltas onto it, and require **bit-equality** with `context_save()`
+  after. A recorder that drops a write, records the wrong width, or misses a flag fails. Run it
+  over the differential oracle's own case roster so the inputs are the ones already known to
+  separate right from wrong.)*
+- [ ] **7B.2 A stable serialized form** for that record, so a Ghidra script or a lifter consumes
+  it without linking Rust. Recommendation: newline-delimited JSON — greppable, streamable, and
+  it costs no dependency in `remu64` if the serializer lives in the consumer crate.
+
+## 7C — The handler experiment loop, as primitives and one example
+
+- [ ] **7C.1** `context_save`/`restore` + `reset_to_base` + 7B already compose into "run
+  `[start, end)` N times with varied inputs and collect the deltas". Ship **the primitives and
+  one worked example**, not a devirtualization framework. Inferring a handler's semantics from
+  its deltas is the consumer's problem and a research one; pretending otherwise would put a
+  half-built lifter in a crate whose job is to be right about x86.
+
+## 7D — The bridge that points the other way
+
+- [ ] **7D.1 `RemoteMemory`, a `MemoryTrait` over the protocol.** Then
+  `CowMemory<RemoteMemory>` means *emulate against the analysis tool's own view of memory, and
+  never write back to it* — reads go out over TCP, every write lands in the overlay. This reuses
+  the entire existing stack and adds one adapter.
+- [ ] **7D.2 The protocol needs two things first.** A permissions query, because
+  `MemoryTrait::permissions` is required and `RemoteMemory` cannot answer it today; and an
+  error channel that distinguishes **unmapped from denied**, because `ProtocolMessage`'s bare
+  `String` collapses exactly the distinction Stage 2 spent a task separating (`CowMemory`
+  conflating the two shadowed a live region). A remote memory that answers "denied" as
+  "unmapped" would reintroduce that bug across a socket.
+
+## 7E — Self-modifying code
+
+- [ ] **7E.1** VMP rewrites its own bytecode, so when the Stage 3B decode cache lands its
+  invalidation is not a nicety — it is what makes this workload correct at all. The cache's gate
+  must include a **VMP-shaped** case: execute a block, rewrite it through `write_code`, execute
+  it again, and require the new semantics. This is recorded here so the cache's author inherits
+  the requirement rather than discovering it.
+
+## What Stage 7 deliberately does not do
+
+No SEH/VEH dispatch, no unwinding, no dependent DLLs, no CRT init — the Stage 5 non-goals apply
+unchanged. No symbolic execution and no lifter. And no claim that a hostile program cannot tell
+it is being emulated: the goal is a **right answer**, not an undetectable one. A sample that
+checks something unmodelled will fail loudly and name it, which is the useful outcome.
+
+---
+
 ## The claim this plan is allowed to make at each point
 
 | after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
