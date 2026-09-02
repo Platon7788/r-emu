@@ -1,4 +1,6 @@
-use super::{RoundingMode, sse_binary, sse_max, sse_min, sse_reciprocal, sse_rsqrt, sse_unary};
+use super::{
+    RoundingMode, SseFloat, sse_binary, sse_max, sse_min, sse_reciprocal, sse_rsqrt, sse_unary,
+};
 use crate::HookManager;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
@@ -10,48 +12,103 @@ const KEEP_ABOVE_32: u128 = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_0000_0000;
 /// The bits a scalar double-precision form leaves alone: `DEST[127:64]`.
 const KEEP_ABOVE_64: u128 = 0xFFFF_FFFF_FFFF_FFFF_0000_0000_0000_0000;
 
-/// Apply `op` to each of the four single-precision lanes of an operand pair.
-fn map_packed_single(src1: u128, src2: u128, op: impl Fn(f32, f32) -> f32) -> u128 {
+/// Apply `op` to matching lanes of an operand pair, at whichever precision the
+/// closure's argument type names.
+///
+/// One function for `ps` and `pd` both: the packed families differ in the
+/// number of lanes and in nothing else, and [`SseFloat::LANE_BITS`] is where
+/// that number comes from.
+fn map_packed<T: SseFloat>(src1: u128, src2: u128, op: impl Fn(T, T) -> T) -> u128 {
     let mut result = 0u128;
-    for lane in 0..4 {
-        let shift = lane * 32;
-        let a = f32::from_bits((src1 >> shift) as u32);
-        let b = f32::from_bits((src2 >> shift) as u32);
-        result |= (op(a, b).to_bits() as u128) << shift;
+    for lane in 0..(128 / T::LANE_BITS) {
+        let shift = lane * T::LANE_BITS;
+        let a = T::from_lane(src1 >> shift);
+        let b = T::from_lane(src2 >> shift);
+        result |= op(a, b).to_lane() << shift;
     }
     result
 }
 
-/// Apply `op` to each of the two double-precision lanes of an operand pair.
-fn map_packed_double(src1: u128, src2: u128, op: impl Fn(f64, f64) -> f64) -> u128 {
+/// [`map_packed`] with one source: the square roots and the reciprocal
+/// approximations.
+fn map_lanes<T: SseFloat>(src: u128, op: impl Fn(T) -> T) -> u128 {
     let mut result = 0u128;
-    for lane in 0..2 {
-        let shift = lane * 64;
-        let a = f64::from_bits((src1 >> shift) as u64);
-        let b = f64::from_bits((src2 >> shift) as u64);
-        result |= (op(a, b).to_bits() as u128) << shift;
+    for lane in 0..(128 / T::LANE_BITS) {
+        let shift = lane * T::LANE_BITS;
+        result |= op(T::from_lane(src >> shift)).to_lane() << shift;
     }
     result
 }
 
-/// Apply `op` to each of the four single-precision lanes of one operand.
-fn map_single(src: u128, op: impl Fn(f32) -> f32) -> u128 {
+/// The SSE3 horizontal family — `HADDPS`, `HADDPD`, `HSUBPS`, `HSUBPD` — whose
+/// lanes are combined with their *neighbour inside the same operand* rather
+/// than with the lane opposite them.
+///
+/// **Which pair goes where is the bug this family has.** `dst` supplies the low
+/// half of the result and `src` the high half; they are not interleaved. For
+/// `HADDPS` on lanes `x0..x3` (the destination) and `y0..y3` (the source) the
+/// answer is `[x0+x1, x2+x3, y0+y1, y2+y3]`, and every other assignment of
+/// those four sums to those four lanes is a perfectly well-formed 128-bit
+/// value that a hand-written expectation produced by the same misreading
+/// agrees with. So it is settled against the hardware in
+/// `tests/differential/floats.rs`, on draws the roster requires to have had
+/// pairwise-distinct lanes, rather than against this comment.
+///
+/// `op` receives each pair as `(even, odd)` — the lower-addressed lane first —
+/// and the caller decides what to do with them, because the subtraction has a
+/// direction: `HSUB*` is `even - odd`, `x0-x1` and never `x1-x0`.
+///
+/// **Which lane is source 1 was measured, not read off the pseudocode.** The
+/// SDM writes the addition as `DEST[31:0] := SRC1[63:32] + SRC1[31:0]` — odd
+/// first — and that ordering is visible, because [`sse_binary`] returns its
+/// first argument's NaN when both arguments are NaNs. Written that way remu64
+/// diverged from the hardware at iteration 1: given a signalling NaN in the
+/// even lane and a quiet one in the odd, the silicon returned the *even*
+/// lane's, quieted, and given the two swapped it returned the even lane's
+/// again. So the pseudocode's expression order is not an operand order, and
+/// both the add and the subtract take the even lane as source 1 — which makes
+/// the family uniform rather than split, and is the rule these callers pass.
+///
+/// This is the float sibling of `packed_integer.rs`'s `packed_horizontal`,
+/// which states the same pairing rule for PHADDW and its relatives.
+fn map_horizontal<T: SseFloat>(dst: u128, src: u128, op: impl Fn(T, T) -> T) -> u128 {
+    let pairs = 128 / T::LANE_BITS / 2;
+    let pair = |operand: u128, k: u32| {
+        let even = T::from_lane(operand >> (2 * k * T::LANE_BITS));
+        let odd = T::from_lane(operand >> ((2 * k + 1) * T::LANE_BITS));
+        op(even, odd)
+    };
+
     let mut result = 0u128;
-    for lane in 0..4 {
-        let shift = lane * 32;
-        let a = f32::from_bits((src >> shift) as u32);
-        result |= (op(a).to_bits() as u128) << shift;
+    for k in 0..pairs {
+        result |= pair(dst, k).to_lane() << (k * T::LANE_BITS);
+        result |= pair(src, k).to_lane() << ((pairs + k) * T::LANE_BITS);
     }
     result
 }
 
-/// Apply `op` to each of the two double-precision lanes of one operand.
-fn map_double(src: u128, op: impl Fn(f64) -> f64) -> u128 {
+/// `ADDSUBPS` and `ADDSUBPD`: **the even lanes subtract and the odd lanes
+/// add**, lane 0 being even.
+///
+/// `DEST[0] := DEST[0] - SRC[0]` and `DEST[1] := DEST[1] + SRC[1]`, repeating
+/// upward. Inverting that parity is the characteristic bug and produces a
+/// result that is elementwise plausible everywhere, which is why the direction
+/// is checked against silicon rather than reasoned about here.
+fn map_addsub<T>(dst: u128, src: u128) -> u128
+where
+    T: SseFloat + std::ops::Add<Output = T> + std::ops::Sub<Output = T>,
+{
     let mut result = 0u128;
-    for lane in 0..2 {
-        let shift = lane * 64;
-        let a = f64::from_bits((src >> shift) as u64);
-        result |= (op(a).to_bits() as u128) << shift;
+    for lane in 0..(128 / T::LANE_BITS) {
+        let shift = lane * T::LANE_BITS;
+        let a = T::from_lane(dst >> shift);
+        let b = T::from_lane(src >> shift);
+        let value = if lane % 2 == 0 {
+            sse_binary(a, b, |x, y| x - y)
+        } else {
+            sse_binary(a, b, |x, y| x + y)
+        };
+        result |= value.to_lane() << shift;
     }
     result
 }
@@ -411,7 +468,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "ADDPD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let result = map_packed_double(dst_value, src_value, |a, b| sse_binary(a, b, |x, y| x + y));
+        let result = map_packed(dst_value, src_value, |a: f64, b| {
+            sse_binary(a, b, |x, y| x + y)
+        });
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -421,7 +480,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "SUBPD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let result = map_packed_double(dst_value, src_value, |a, b| sse_binary(a, b, |x, y| x - y));
+        let result = map_packed(dst_value, src_value, |a: f64, b| {
+            sse_binary(a, b, |x, y| x - y)
+        });
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -431,7 +492,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "MULPD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let result = map_packed_double(dst_value, src_value, |a, b| sse_binary(a, b, |x, y| x * y));
+        let result = map_packed(dst_value, src_value, |a: f64, b| {
+            sse_binary(a, b, |x, y| x * y)
+        });
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -441,7 +504,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "DIVPD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let result = map_packed_double(dst_value, src_value, |a, b| sse_binary(a, b, |x, y| x / y));
+        let result = map_packed(dst_value, src_value, |a: f64, b| {
+            sse_binary(a, b, |x, y| x / y)
+        });
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -458,7 +523,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "MAXPS")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let result = map_packed_single(dst_value, src_value, sse_max);
+        let result = map_packed(dst_value, src_value, sse_max::<f32>);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -468,7 +533,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "MINPS")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let result = map_packed_single(dst_value, src_value, sse_min);
+        let result = map_packed(dst_value, src_value, sse_min::<f32>);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -478,7 +543,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "MAXPD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let result = map_packed_double(dst_value, src_value, sse_max);
+        let result = map_packed(dst_value, src_value, sse_max::<f64>);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -488,7 +553,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "MINPD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let result = map_packed_double(dst_value, src_value, sse_min);
+        let result = map_packed(dst_value, src_value, sse_min::<f64>);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -549,7 +614,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "SQRTPS")?;
         let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let result = map_single(src_value, |a| sse_unary(a, |x| mode.sqrt_f32(x)));
+        let result = map_lanes(src_value, |a: f32| sse_unary(a, |x| mode.sqrt_f32(x)));
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -559,7 +624,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "SQRTPD")?;
         let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let result = map_double(src_value, |a| sse_unary(a, |x| mode.sqrt_f64(x)));
+        let result = map_lanes(src_value, |a: f64| sse_unary(a, |x| mode.sqrt_f64(x)));
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -598,7 +663,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // RCPPS: Reciprocals of Packed Single-Precision Floating-Point Values
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "RCPPS")?;
-        let result = map_single(src_value, sse_reciprocal);
+        let result = map_lanes(src_value, sse_reciprocal);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -618,7 +683,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // RSQRTPS: Reciprocals of Square Roots of Packed Single-Precision Values
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "RSQRTPS")?;
-        let result = map_single(src_value, sse_rsqrt);
+        let result = map_lanes(src_value, sse_rsqrt);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -630,6 +695,86 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         let low = sse_rsqrt(f32::from_bits(src_value));
         let result = (low.to_bits() as u128) | (dst_value & KEEP_ABOVE_32);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // SSE3. Six instructions that combine lanes the rest of the SSE arithmetic
+    // never does: the horizontal forms pair a lane with its neighbour *inside*
+    // one operand, and ADDSUB gives adjacent lanes different operations. Both
+    // rules are stated once, on `map_horizontal` and `map_addsub`, and neither
+    // is trusted — they are gated by `tests/differential/floats.rs`, which
+    // requires the draws that could tell a right pairing from a wrong one.
+    //
+    // The destination is source 1 throughout, so it is the operand whose NaN
+    // survives a pair of them — see `sse_binary`.
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn execute_haddps(&mut self, inst: &Instruction) -> Result<()> {
+        // HADDPS: [x0+x1, x2+x3, y0+y1, y2+y3] — the SDM adds odd to even.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = self.sse_source_128(inst, "HADDPS")?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let result = map_horizontal(dst_value, src_value, |even: f32, odd| {
+            sse_binary(even, odd, |x, y| x + y)
+        });
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_haddpd(&mut self, inst: &Instruction) -> Result<()> {
+        // HADDPD: [x0+x1, y0+y1].
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = self.sse_source_128(inst, "HADDPD")?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let result = map_horizontal(dst_value, src_value, |even: f64, odd| {
+            sse_binary(even, odd, |x, y| x + y)
+        });
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_hsubps(&mut self, inst: &Instruction) -> Result<()> {
+        // HSUBPS: [x0-x1, x2-x3, y0-y1, y2-y3] — even minus odd, one direction.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = self.sse_source_128(inst, "HSUBPS")?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let result = map_horizontal(dst_value, src_value, |even: f32, odd| {
+            sse_binary(even, odd, |x, y| x - y)
+        });
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_hsubpd(&mut self, inst: &Instruction) -> Result<()> {
+        // HSUBPD: [x0-x1, y0-y1].
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = self.sse_source_128(inst, "HSUBPD")?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let result = map_horizontal(dst_value, src_value, |even: f64, odd| {
+            sse_binary(even, odd, |x, y| x - y)
+        });
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_addsubps(&mut self, inst: &Instruction) -> Result<()> {
+        // ADDSUBPS: subtract in lanes 0 and 2, add in lanes 1 and 3.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = self.sse_source_128(inst, "ADDSUBPS")?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let result = map_addsub::<f32>(dst_value, src_value);
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_addsubpd(&mut self, inst: &Instruction) -> Result<()> {
+        // ADDSUBPD: subtract in lane 0, add in lane 1.
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = self.sse_source_128(inst, "ADDSUBPD")?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let result = map_addsub::<f64>(dst_value, src_value);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }

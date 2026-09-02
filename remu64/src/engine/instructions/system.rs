@@ -63,8 +63,15 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 //     which is how software sizes the save area — answers
                 //     zeros, so a believer would XSAVE into a 0-byte buffer.
                 //     Turn it back on with XSAVE/XRSTOR *and* leaf 0x0D.
-                // Left set: SSSE3, CMPXCHG16B, SSE4.1, SSE4.2, POPCNT,
+                // Left set: SSE3, SSSE3, CMPXCHG16B, SSE4.1, SSE4.2, POPCNT,
                 // OSXSAVE and AVX.
+                //
+                //   bit 0 SSE3 — set here for the first time, and only after
+                //     all nine of its instructions had a dispatch arm:
+                //     HADDPS/HADDPD/HSUBPS/HSUBPD, ADDSUBPS/ADDSUBPD and
+                //     MOVDDUP/MOVSHDUP/MOVSLDUP. It was correctly clear before
+                //     that, and the SSE3 row in tests/cpuid_honesty_test.rs is
+                //     what keeps the two moving together from here.
                 //
                 // EDX — cleared relative to a real CPU's word:
                 //   bit 5 MSR — RDMSR/WRMSR have no dispatch arm. Both are
@@ -83,7 +90,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 (
                     0x000906EA,    // Version info
                     0x00040800,    // Brand/Cache info
-                    0x18982200,    // ECX
+                    0x18982201,    // ECX
                     0xBF6BF3DFu32, // EDX
                 )
             }

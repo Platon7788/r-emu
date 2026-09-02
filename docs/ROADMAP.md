@@ -454,9 +454,28 @@ here — and each re-probed afterwards so the count is measured, not asserted:
   fail at iteration 0. One limit is stated in the source rather than implied: an implementation
   that read-modify-wrote a masked-off byte back with its own value would be invisible to a
   memory comparison.
-- `[ ]` **3C.4 SSE3:** `MOVDDUP` `MOVSHDUP` `MOVSLDUP` `HADDPD` `HADDPS` `HSUBPD` `HSUBPS`
-  `ADDSUBPD` `ADDSUBPS` — and only then set `CPUID.1:ECX.SSE3`, which is currently and
-  correctly clear.
+- `[x]` **3C.4 SSE3 — done. 0 of 26 probed forms missing**, and `CPUID.1:ECX.SSE3` is now set,
+  in that order. `MOVDDUP` `MOVSHDUP` `MOVSLDUP` `HADDPD` `HADDPS` `HSUBPD` `HSUBPS`
+  `ADDSUBPD` `ADDSUBPS`.
+  **The oracle contradicted the SDM's own pseudocode, which is the finding of this wave.**
+  `HADDPS`'s listed order is `DEST[31:0] := SRC1[63:32] + SRC1[31:0]` — odd lane first — and
+  that ordering is observable when both lanes are NaNs, because the result takes the first
+  operand's. Silicon returns the **even** lane's NaN, quieted, and does so whichever kind sits
+  where, so it is positional rather than "SNaN wins". Implementing the pseudocode literally
+  diverged at iteration 1; `HSUB` had already passed with even-first, so the family is now
+  uniform and the reasoning on `map_horizontal` records it as measured.
+  Pairing, direction and parity were each established by breaking them: the destination's pairs
+  into the high half fails all eight cases (six at iteration 0), `HSUB` reversed fails at
+  iterations 2 and 7, and `ADDSUB` with its parity inverted fails all four at iteration 0.
+  **A coverage check the standing packed ones could not give.** `HADDPS` on `[a,a,a,a]` gives
+  `[2a,2a,...]` whichever neighbour it paired — that varies and has unequal lanes, so both
+  existing checks pass. Worse, `MOVSHDUP` and `MOVSLDUP` are *literally the same instruction*
+  on a source whose lanes come in equal pairs. `Case::pairs_lanes()` now requires some draw to
+  have had pairwise-distinct lanes in both operands, and it fires by name at
+  `REMU64_DIFF_ITERS=1` on three seeds.
+  The CPUID transition was made explicit rather than silent, as designed: setting the bit
+  without a row in the honesty test fails with *"advertises bits with no row"* — verified by
+  removing the row again afterwards.
 - `[ ]` **3C.5 AVX scalar and lane:** `VADDSD` `VADDSS` `VSUBSD` `VMULSD` `VDIVSD` `VSQRTSD`
   `VMOVSS` `VMOVSD` `VUCOMISD` `VEXTRACTF128` `VPERM2F128`.
 - `[ ]` **3C.6 AVX2 leftovers:** `VPMOVSX*` `VPMOVZX*` `VPHADDW` `VPMADDWD` `VMPSADBW`.

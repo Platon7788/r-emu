@@ -1615,6 +1615,20 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Rcpss => self.execute_rcpss(inst),
             Mnemonic::Rsqrtps => self.execute_rsqrtps(inst),
             Mnemonic::Rsqrtss => self.execute_rsqrtss(inst),
+            // SSE3. The nine of them land together with CPUID.1:ECX.SSE3,
+            // which was correctly clear until this arm existed: the horizontal
+            // adds are what a compiler emits to reduce a vector to a scalar,
+            // ADDSUB is the complex-multiply idiom, and the three duplicating
+            // moves are how a scalar is splatted before one.
+            Mnemonic::Haddps => self.execute_haddps(inst),
+            Mnemonic::Haddpd => self.execute_haddpd(inst),
+            Mnemonic::Hsubps => self.execute_hsubps(inst),
+            Mnemonic::Hsubpd => self.execute_hsubpd(inst),
+            Mnemonic::Addsubps => self.execute_addsubps(inst),
+            Mnemonic::Addsubpd => self.execute_addsubpd(inst),
+            Mnemonic::Movddup => self.execute_movddup(inst),
+            Mnemonic::Movshdup => self.execute_movshdup(inst),
+            Mnemonic::Movsldup => self.execute_movsldup(inst),
             Mnemonic::Andps => self.execute_andps(inst),
             Mnemonic::Orps => self.execute_orps(inst),
             // The bitwise family, closed. `ANDPS`/`ORPS`/`XORPS` dispatched and

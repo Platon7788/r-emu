@@ -553,6 +553,11 @@ pub struct Case {
     pub packed: bool,
     /// The lane-boundary event this case must be shown to have reached.
     pub cross: LaneCross,
+    /// This case combines, or selects between, lanes that are **neighbours
+    /// inside one operand**, so a draw whose neighbouring lanes happen to be
+    /// equal cannot tell a right pairing from a wrong one. See
+    /// [`Case::pairs_lanes`].
+    pub pairs_lanes: bool,
     /// What the architecture pins about this case's result.
     pub shape: LaneShape,
     /// This case is a string operation: its input needs pointers, a count and a
@@ -628,6 +633,7 @@ impl Case {
             lanes: DEFAULT_LANES,
             packed: false,
             cross: LaneCross::None,
+            pairs_lanes: false,
             shape: LaneShape::Free,
             string: None,
             kind: LaneKind::Int,
@@ -833,6 +839,29 @@ impl Case {
     /// Declare the lane-boundary event this case exists to probe.
     pub fn crossing(mut self, cross: LaneCross) -> Self {
         self.cross = cross;
+        self
+    }
+
+    /// Declare that this case pairs each lane with its *neighbour inside the
+    /// same operand* — the SSE3 horizontal adds and subtracts, and the
+    /// duplicating moves, which is the whole of what this exists for.
+    ///
+    /// The two standing packed checks do not reach this. They ask whether the
+    /// *result* varied and whether its lanes differed from each other, and a
+    /// wrong pairing satisfies both: `HADDPS` on `[a,a,a,a]` and `[b,b,b,b]`
+    /// gives `[2a,2a,2b,2b]` whichever neighbour it added, and that result both
+    /// varies across draws and has unequal lanes. `MOVSHDUP` and `MOVSLDUP` are
+    /// worse — on a source whose lanes come in equal pairs they are the same
+    /// instruction, and the mnemonics differ by one letter.
+    ///
+    /// So this asks the stronger question the family needs: was there a draw in
+    /// which every lane of XMM0 differed from every other, every lane of XMM1
+    /// likewise, and the two registers differed? On such a draw a swapped pair,
+    /// a swapped half — the destination's sums written high instead of low —
+    /// and a duplication of the wrong element each move a result lane, and the
+    /// bit-for-bit comparison against the hardware then decides it.
+    pub fn pairs_lanes(mut self) -> Self {
+        self.pairs_lanes = true;
         self
     }
 
@@ -1082,6 +1111,12 @@ struct PackedTally {
     mixed_lanes: bool,
     /// Some draw reached the lane-boundary event the case declared.
     crossed: bool,
+    /// The case declared that it pairs neighbouring lanes. See
+    /// [`Case::pairs_lanes`].
+    pairs_lanes: bool,
+    /// Some draw had pairwise-distinct lanes in both operands, and two operands
+    /// that differed — the input on which a mis-paired neighbour shows.
+    distinct_lanes: bool,
 }
 
 /// What a string case was actually seen doing, as opposed to what its name says
@@ -1286,6 +1321,19 @@ impl FloatTally {
         }
         self.all_finite |= finite;
     }
+}
+
+/// Are all `128 / lanes` lanes of `v` different from one another?
+///
+/// Compared as bit patterns, which is what the pairing question is about: two
+/// NaNs with different payloads are different lanes here, and correctly so,
+/// because the instructions this gates propagate the payload.
+fn lanes_all_distinct(v: u128, lanes: u32) -> bool {
+    let values: Vec<u64> = (0..128 / lanes).map(|i| lane_of(v, lanes, i)).collect();
+    values
+        .iter()
+        .enumerate()
+        .all(|(i, x)| values[i + 1..].iter().all(|y| x != y))
 }
 
 /// Did any lane of `a` op `b` carry or borrow out of its lane?
@@ -1528,6 +1576,8 @@ impl Harness {
             results: HashSet::new(),
             mixed_lanes: false,
             crossed: false,
+            pairs_lanes: case.pairs_lanes,
+            distinct_lanes: false,
         };
         let mut floats = case.ieee_inputs.then(|| FloatTally {
             name: case.name.clone(),
@@ -1634,6 +1684,11 @@ impl Harness {
                 packed.mixed_lanes |=
                     (1..128 / lanes).any(|lane| lane_of(result, lanes, lane) != first);
                 packed.crossed |= crosses_lane(case.cross, lanes, input.xmm[0], input.xmm[1]);
+                packed.distinct_lanes |= case.pairs_lanes
+                    && input.xmm[0] != input.xmm[1]
+                    && [input.xmm[0], input.xmm[1]]
+                        .iter()
+                        .all(|&v| lanes_all_distinct(v, lanes));
             }
             let (emulated, emulated_stack, end_rip) =
                 match remu::run(&case.insn, &input, data_base, &stack, case.wide) {
@@ -1776,6 +1831,15 @@ impl Harness {
                     t.name, t.lanes
                 )),
                 _ => {}
+            }
+            if t.pairs_lanes && !t.distinct_lanes {
+                thin.push(format!(
+                    "  {}: no draw had pairwise-distinct {}-bit lanes in both operands \
+                     with the two operands differing, so an implementation that paired \
+                     the wrong neighbours — or wrote the destination's pairs into \
+                     the wrong half — would have produced the same answer",
+                    t.name, t.lanes
+                ));
             }
             if t.cross != LaneCross::None && !t.crossed {
                 let event = match t.cross {

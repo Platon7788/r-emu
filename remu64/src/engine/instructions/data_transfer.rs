@@ -738,6 +738,63 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.move_xmm_half_reg(inst, XmmHalf::High, XmmHalf::Low, "MOVLHPS")
     }
 
+    /// `MOVSLDUP` and `MOVSHDUP` (SSE3): each 64-bit half of the source
+    /// contributes *one* of its two doublewords to both of the destination's,
+    /// and `odd` says which.
+    ///
+    /// `MOVSLDUP` takes the **even** (low) element of each pair — the source
+    /// `[s0, s1, s2, s3]` becomes `[s0, s0, s2, s2]` — and `MOVSHDUP` the
+    /// **odd** (high) one, `[s1, s1, s3, s3]`. The mnemonics differ by one
+    /// letter, both results are well-formed, and half of every random draw has
+    /// them agreeing, so which is which is settled against the hardware in
+    /// `tests/differential/floats.rs` on draws whose lanes the roster requires
+    /// to have been pairwise distinct.
+    ///
+    /// The whole destination is written, unlike the `MOVH*`/`MOVL*` family
+    /// above: nothing of the old value survives.
+    fn duplicate_dwords(&mut self, inst: &Instruction, odd: bool, what: &str) -> Result<()> {
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = self.sse_source_128(inst, what)?;
+        let mut result = 0u128;
+        for lane in 0..4u32 {
+            // Lane 0 and 1 both take pair 0's chosen element, 2 and 3 pair 1's.
+            let from = (lane & !1) | u32::from(odd);
+            let element = (src_value >> (from * 32)) & 0xFFFF_FFFF;
+            result |= element << (lane * 32);
+        }
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_movsldup(&mut self, inst: &Instruction) -> Result<()> {
+        // MOVSLDUP xmm1, xmm2/m128: [s0, s0, s2, s2].
+        self.duplicate_dwords(inst, false, "MOVSLDUP")
+    }
+
+    pub(crate) fn execute_movshdup(&mut self, inst: &Instruction) -> Result<()> {
+        // MOVSHDUP xmm1, xmm2/m128: [s1, s1, s3, s3].
+        self.duplicate_dwords(inst, true, "MOVSHDUP")
+    }
+
+    /// `MOVDDUP xmm1, xmm2/m64` (SSE3): the source's low quadword, written to
+    /// both quadwords of the destination.
+    ///
+    /// The memory form reads **eight** bytes, not sixteen — it is the one
+    /// member of this wave whose operand is narrower than the register — which
+    /// is what `sse_source_64` gives it, and which also means it has no
+    /// 16-byte alignment requirement to observe. The register form takes the
+    /// low half of the source register and ignores its high half, so a draw
+    /// whose two halves differ is what separates this from a broadcast of the
+    /// wrong one.
+    pub(crate) fn execute_movddup(&mut self, inst: &Instruction) -> Result<()> {
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let low = self.sse_source_64(inst, "MOVDDUP")? as u128;
+        self.engine
+            .cpu
+            .try_write_xmm_legacy(dst_reg, low | (low << 64))?;
+        Ok(())
+    }
+
     /// `MASKMOVDQU xmm1, xmm2` — store the bytes of `xmm1` to `DS:(E)DI`, one
     /// byte per lane, but **only** where the corresponding byte of the mask
     /// `xmm2` has its most significant bit set.

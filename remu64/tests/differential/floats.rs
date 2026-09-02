@@ -50,7 +50,10 @@
 //! `MOVAPS`/`MOVUPS`/`MOVAPD`/`MOVUPD`/`MOVLHPS`; the scalar `ADDSS`/`SUBSS`/`MULSS`/`DIVSS` and
 //! their double forms, `CMPSS`/`CMPSD`; `COMISS`/`UCOMISS`/`COMISD`/`UCOMISD` and
 //! `MOVMSKPS`/`MOVMSKPD`, whose result is the flags and a GPR rather than a vector;
-//! all eight `MAX`/`MIN` forms; the four square roots, under every one of
+//! all eight `MAX`/`MIN` forms; the whole of SSE3's floating point —
+//! `HADDPS`/`HADDPD`/`HSUBPS`/`HSUBPD`, `ADDSUBPS`/`ADDSUBPD` and
+//! `MOVDDUP`/`MOVSHDUP`/`MOVSLDUP`, each in both its register and its
+//! memory-operand form; the four square roots, under every one of
 //! MXCSR's rounding modes; the four `RCP`/`RSQRT` approximations, under the
 //! comparison `Approx` describes; and the conversions `CVTPS2PD`, `CVTPD2PS`,
 //! `CVTSS2SD`, `CVTSD2SS`,
@@ -534,6 +537,169 @@ fn half_moves_store() {
             64,
             asm(|a| a.movntpd(xmmword_ptr(rsp + X87_DST), xmm0)),
         ),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// SSE3, the horizontal half: HADDPS, HADDPD, HSUBPS, HSUBPD, ADDSUBPS,
+// ADDSUBPD.
+//
+// These are the first instructions in this file that combine a lane with its
+// *neighbour inside the same operand*, and that is where their bugs live. Three
+// of them, each of which produces a completely well-formed 128-bit result:
+//
+// - **the halves.** `HADDPS xmm0, xmm1` is `[x0+x1, x2+x3, y0+y1, y2+y3]` — the
+//   destination's two sums in the low half and the source's in the high half,
+//   not interleaved. Writing them the other way round is the single most likely
+//   misreading of the SDM's four assignment lines.
+// - **the direction.** `HSUB*` is even minus odd — `x0-x1`, never `x1-x0`. A
+//   subtraction reversed is not a rounding difference, it is a sign, and it
+//   still passes any test whose expectations came from the same reading.
+// - **the parity.** `ADDSUB*` subtracts in the even lanes and adds in the odd
+//   ones. Inverted, every lane still holds a plausible number.
+//
+// The standing packed checks — the result varied, and its lanes differed from
+// each other — do not reach the first two. `HADDPS` on two operands whose lanes
+// are equal within each operand gives `[2a,2a,2b,2b]`, which varies and has
+// unequal lanes whichever neighbour it paired. So the horizontal cases declare
+// `pairs_lanes`, which requires a draw with pairwise-distinct lanes in both
+// operands and the two operands differing; on such a draw every wrong pairing
+// moves a result lane and the bit-for-bit comparison decides it.
+//
+// ADDSUB does not need that declaration and does not carry it: its parity shows
+// on any draw whose source lanes are not all zero, since inverting it turns
+// `d-s` into `d+s`, and the existing "the result varied" check already fails a
+// run that only ever saw zero sources.
+//
+// The memory forms are separate encodings taking a separate path through
+// remu64 — `sse_source_128` reads the operand rather than a register — so each
+// of the six is run once more against the drawn XMM1 planted in the scratch
+// page. Their 128-bit operands are 16-byte aligned there, which these
+// instructions require and the harness's `X87_SRC_B` slot provides.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sse3_horizontal_and_addsub() {
+    let cases = vec![
+        Case::float("haddps", 32, asm(|a| a.haddps(xmm0, xmm1))).pairs_lanes(),
+        Case::float("haddpd", 64, asm(|a| a.haddpd(xmm0, xmm1))).pairs_lanes(),
+        Case::float("hsubps", 32, asm(|a| a.hsubps(xmm0, xmm1))).pairs_lanes(),
+        Case::float("hsubpd", 64, asm(|a| a.hsubpd(xmm0, xmm1))).pairs_lanes(),
+        Case::float("addsubps", 32, asm(|a| a.addsubps(xmm0, xmm1))),
+        Case::float("addsubpd", 64, asm(|a| a.addsubpd(xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+#[test]
+fn sse3_horizontal_and_addsub_from_memory() {
+    let cases = vec![
+        Case::float(
+            "haddps xmm, m128",
+            32,
+            asm(|a| a.haddps(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory()
+        .pairs_lanes(),
+        Case::float(
+            "haddpd xmm, m128",
+            64,
+            asm(|a| a.haddpd(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory()
+        .pairs_lanes(),
+        Case::float(
+            "hsubps xmm, m128",
+            32,
+            asm(|a| a.hsubps(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory()
+        .pairs_lanes(),
+        Case::float(
+            "hsubpd xmm, m128",
+            64,
+            asm(|a| a.hsubpd(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory()
+        .pairs_lanes(),
+        Case::float(
+            "addsubps xmm, m128",
+            32,
+            asm(|a| a.addsubps(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory(),
+        Case::float(
+            "addsubpd xmm, m128",
+            64,
+            asm(|a| a.addsubpd(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory(),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// SSE3, the duplicating half: MOVSLDUP, MOVSHDUP, MOVDDUP.
+//
+// `MOVSLDUP` takes the **even** element of each doubleword pair and `MOVSHDUP`
+// the **odd** one; `MOVDDUP` broadcasts the low quadword into both halves. The
+// two `S*DUP` mnemonics differ by one letter, and on a source whose lanes come
+// in equal pairs they are the same instruction — which is exactly the draw the
+// `pairs_lanes` declaration rules out having been the only kind. `MOVDDUP`
+// carries it for the same reason in the other direction: a broadcast of the
+// *high* quadword is only distinguishable when the two halves differ.
+//
+// `MOVDDUP`'s result is architecturally two identical quadwords, so it declares
+// `LaneShape::Uniform` — and that declaration is checked in both directions, so
+// an implementation that left the halves different would fail it rather than
+// slip past a weakened check.
+//
+// The memory forms differ from each other in width, which is the thing about
+// them that can be wrong: `MOVSLDUP`/`MOVSHDUP` read sixteen bytes and
+// `MOVDDUP` reads **eight**. A `MOVDDUP` implemented as a 128-bit load would
+// agree with the hardware on every draw here — the extra eight bytes are
+// discarded — but it would fault differently at a page edge, which is why the
+// width is stated in the source and read out of `sse_source_64` rather than
+// masked off a wider load.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sse3_duplicating_moves() {
+    let cases = vec![
+        Case::float("movsldup", 32, asm(|a| a.movsldup(xmm0, xmm1))).pairs_lanes(),
+        Case::float("movshdup", 32, asm(|a| a.movshdup(xmm0, xmm1))).pairs_lanes(),
+        Case::float("movddup", 64, asm(|a| a.movddup(xmm0, xmm1)))
+            .shaped(LaneShape::Uniform)
+            .pairs_lanes(),
+        Case::float(
+            "movsldup xmm, m128",
+            32,
+            asm(|a| a.movsldup(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory()
+        .pairs_lanes(),
+        Case::float(
+            "movshdup xmm, m128",
+            32,
+            asm(|a| a.movshdup(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory()
+        .pairs_lanes(),
+        Case::float(
+            "movddup xmm, m64",
+            64,
+            asm(|a| a.movddup(xmm0, qword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory()
+        .shaped(LaneShape::Uniform)
+        .pairs_lanes(),
     ];
     let mut h = Harness::new();
     h.run_all(cases);

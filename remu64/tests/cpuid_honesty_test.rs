@@ -34,9 +34,12 @@
 //!
 //! What this cannot catch: a bit whose promised instruction set is only
 //! *partially* dispatched. SSE, SSE2, SSE4.1, AVX and AVX2 each promise dozens
-//! of instructions and each has real gaps (SQRTPS, ADDPD, MOVNTDQA,
-//! VEXTRACTF128, VPMADDWD, ... have no dispatch arm); the probes below are the
-//! defining members of each set, not its closure. Clearing those bits is not an
+//! of instructions and each has real gaps (VEXTRACTF128, VPERM2F128, VPMADDWD,
+//! the VPMOVSX/VPMOVZX family, ... have no dispatch arm); the probes below are
+//! the defining members of each set, not its closure. The examples named here
+//! used to be SQRTPS, ADDPD and MOVNTDQA, which the SSE/SSE2 waves have since
+//! closed — a list of gaps is itself something that goes stale, which is why
+//! the gaps are found by probing and not by reading this paragraph. Clearing those bits is not an
 //! option — they are the x86-64 baseline — so the gaps are follow-up work, and
 //! the table's job for them is to notice if the *bit* ever outruns the family
 //! entirely. Known single-instruction gaps under a set bit are noted inline.
@@ -384,6 +387,35 @@ fn table() -> Vec<Row> {
         // ---------------------------------------------------------------
         // Leaf 1, ECX
         // ---------------------------------------------------------------
+        // Set by wave 3C.4, and not before: SSE3 was cleared under this rule
+        // while none of its nine instructions had a dispatch arm, and the bit
+        // and the arms moved in the same change. All nine are named here rather
+        // than a representative few, because the family is small enough for the
+        // whole of it to be the promise — and because the two `*DUP` mnemonics
+        // differ by one letter, so a row naming only one of them would let the
+        // other go missing.
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Ecx,
+            bit: 0,
+            feature: "SSE3",
+            promise: Instructions(&[
+                ("haddps xmm0, xmm1", |a| a.haddps(xmm0, xmm1)),
+                ("haddpd xmm0, xmm1", |a| a.haddpd(xmm0, xmm1)),
+                ("hsubps xmm0, xmm1", |a| a.hsubps(xmm0, xmm1)),
+                ("hsubpd xmm0, xmm1", |a| a.hsubpd(xmm0, xmm1)),
+                ("addsubps xmm0, xmm1", |a| a.addsubps(xmm0, xmm1)),
+                ("addsubpd xmm0, xmm1", |a| a.addsubpd(xmm0, xmm1)),
+                ("movddup xmm0, xmm1", |a| a.movddup(xmm0, xmm1)),
+                ("movshdup xmm0, xmm1", |a| a.movshdup(xmm0, xmm1)),
+                ("movsldup xmm0, xmm1", |a| a.movsldup(xmm0, xmm1)),
+                // LDDQU is SSE3's tenth instruction and already dispatched
+                // before this wave; it is named so the row is the family
+                // rather than the part of it that happened to be new.
+                ("lddqu xmm0, [rax]", |a| a.lddqu(xmm0, xmmword_ptr(rax))),
+            ]),
+        },
         Row {
             leaf: 1,
             subleaf: 0,

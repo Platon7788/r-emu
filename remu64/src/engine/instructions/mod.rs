@@ -404,14 +404,33 @@ pub(crate) trait SseFloat: Copy {
     /// operands that are not themselves NaNs produces. Sign bit set,
     /// significand MSB set, everything else clear.
     const INDEFINITE: Self;
+    /// How wide one lane of this type is, in bits: a 128-bit packed operand
+    /// holds `128 / LANE_BITS` of them.
+    ///
+    /// This and the two conversions below are what let one packed helper serve
+    /// both precisions. Without them every packed operation needs a
+    /// single-precision copy and a double-precision copy that differ only in
+    /// the number `32` — which is how `map_packed_single`/`map_packed_double`
+    /// and `map_single`/`map_double` came to exist as four functions with one
+    /// body, and how the SSE3 horizontal and add/subtract families would have
+    /// come to be six more.
+    const LANE_BITS: u32;
     fn is_nan(self) -> bool;
     /// This value with the significand MSB set: quieting a signalling NaN, and
     /// leaving a quiet one alone.
     fn quieted(self) -> Self;
+    /// The value encoded in the low [`LANE_BITS`](Self::LANE_BITS) bits of
+    /// `bits`; anything above them is ignored, so a caller may shift a lane
+    /// down without masking it.
+    fn from_lane(bits: u128) -> Self;
+    /// This value's bit pattern, in the low [`LANE_BITS`](Self::LANE_BITS) bits
+    /// and zero above them, ready to be shifted into place.
+    fn to_lane(self) -> u128;
 }
 
 impl SseFloat for f32 {
     const INDEFINITE: f32 = f32::from_bits(0xFFC0_0000);
+    const LANE_BITS: u32 = 32;
 
     fn is_nan(self) -> bool {
         f32::is_nan(self)
@@ -420,10 +439,19 @@ impl SseFloat for f32 {
     fn quieted(self) -> f32 {
         f32::from_bits(self.to_bits() | 0x0040_0000)
     }
+
+    fn from_lane(bits: u128) -> f32 {
+        f32::from_bits(bits as u32)
+    }
+
+    fn to_lane(self) -> u128 {
+        self.to_bits() as u128
+    }
 }
 
 impl SseFloat for f64 {
     const INDEFINITE: f64 = f64::from_bits(0xFFF8_0000_0000_0000);
+    const LANE_BITS: u32 = 64;
 
     fn is_nan(self) -> bool {
         f64::is_nan(self)
@@ -431,6 +459,14 @@ impl SseFloat for f64 {
 
     fn quieted(self) -> f64 {
         f64::from_bits(self.to_bits() | 0x0008_0000_0000_0000)
+    }
+
+    fn from_lane(bits: u128) -> f64 {
+        f64::from_bits(bits as u64)
+    }
+
+    fn to_lane(self) -> u128 {
+        self.to_bits() as u128
     }
 }
 
