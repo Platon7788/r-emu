@@ -3,6 +3,11 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: `superpowers:executing-plans` (inline) or
 > `superpowers:subagent-driven-development`. Steps use `- [ ]` for tracking.
 
+> **STATUS: COMPLETE and merged to `main` (2026-09-02).** Every task in this plan landed; see
+> `docs/ROADMAP.md` section 3A for what each one closed and how it was gated. The per-*step*
+> checkboxes below were never ticked because execution ticks tasks rather than steps - they are
+> a record of how the work was planned, not a list of anything outstanding.
+
 **Goal:** pay down the eight items of measured debt Stage 2 recorded, before the Stage 3B
 decode cache rewrites the very code Stage 2 learned to check.
 

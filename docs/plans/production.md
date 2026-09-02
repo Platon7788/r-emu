@@ -210,13 +210,12 @@ work because they make every later wave self-checking rather than checked by who
   other three modes need the exact residual (`e = a.mul_add(b, -p)`, exact *because* it is fused),
   a two-sum with `c`, and a round under the guest's mode. **Gate all four MXCSR modes from day
   one** - the naive version passes the default case perfectly, which is precisely P1.4's trap.
-- [ ] **P1.11 The durable check - a `Code`-keyed expectation file, not a mnemonic rule.** The
-  design floated earlier cannot work, and it was verified why: `Pcmpestri` and `Pcmpestri64` are
-  **different `iced` mnemonics**, as are `Xrstor`/`Xrstor64` - so "every mnemonic dispatches in all
-  its `Code` forms" is blind to exactly the two cases that motivated it.
-  Instead: one line per encoding - `Code Classification [reason]` - compared against measured
-  behaviour **in both directions**. No allowlist, because a guard's own reason *is* the
-  expectation. The 2,655-encoding sweep runs in under 30 seconds.
+- **P1.11 - merged into M1**, which is the same artefact placed where it belongs: before the
+  content work rather than after it. The design lesson stays here because this is where someone
+  looks for it: "every mnemonic dispatches in all its `Code` forms" **cannot work** - `Pcmpestri`
+  and `Pcmpestri64` are different `iced` mnemonics, as are `Xrstor`/`Xrstor64`, so the rule is
+  blind to exactly the two cases that motivated it. Keying on `Code` is not a refinement of that
+  idea; it is the only version of it that works.
 - [ ] **P1.12 Write down what "complete" means**, so it can be checked rather than felt:
   > every `Code` in the **claimed set** classifies as `Executes`, `RefusedByGuard(reason)`,
   > `NoArm` or `DecoderRejects`, matching the checked-in file; and every `Executes` is
