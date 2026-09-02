@@ -133,6 +133,55 @@ EVEX, including a 47-instruction routine inside `ntdll.dll`'s own `.pdata`. Of 1
 instructions in the deep sample, exactly 6,444 execute - **every one of them `VPXORQ`**, the one
 op remu64 models with opmask support. `SysWOW64` ships none at all.
 
+## Phase 0 - the machinery, built before the remaining content
+
+The method that has found every real bug in this stage is six rules, and each was earned by a
+specific finding rather than reasoned into existence:
+
+1. **A list is never the authority - ask by execution.** Five lists out of five were wrong, and
+   qualitatively so: "56" against a measured 130; "the whole x87 1B list is missing" when all of
+   it was present and what was actually absent was `WAIT`, which killed twelve instructions and
+   which no list named.
+2. **The reference must sit outside the implementation** - silicon, the OS loader, a compiler.
+   Never a second reading of the specification by the person who wrote the code. The SDM's own
+   pseudocode for `HADD` is **observably wrong** about NaN order; careful reading was the source
+   of that bug, not the defence against it.
+3. **A green test is not evidence. Break it and watch it go red.** Every claim in this stage was
+   verified by injection.
+4. **The dangerous defect is a test that cannot fail** - not an absent test, a present and blind
+   one. `MPSADBW`'s roster ran exactly the two `imm8` values on which the bug was invisible; an
+   assertion of `contains("x86")` was satisfied by the message's own trailing "x86-64 only"; and
+   sixteen predicate values above 15 were assembled by nothing at all.
+5. **Refuse rather than guess.** EVEX ran as VEX and produced a wrong vector silently. A halt is
+   honest; a wrong answer is not.
+6. **Measure against reality, not against the specification's surface** - 59 shipped binaries,
+   not an argument about what compilers emit.
+
+**All six are currently applied by hand, in every wave.** That is the gap this phase closes. The
+three pieces below turn the method into machinery, and they come **before** the remaining content
+work because they make every later wave self-checking rather than checked by whoever is driving.
+
+- [ ] **M1 The `Code`-keyed expectation file.** One line per encoding - `Code Classification
+  [reason]` - compared against measured behaviour **in both directions**, so an encoding that
+  starts dispatching fails the file just as one that stops does. This turns "what is missing"
+  from knowledge held in comments and in someone's head into a **checked fact that cannot
+  drift**: implement something and the file must change in the same commit.
+  No allowlist, because a guard's own refusal reason *is* the expectation - which is what makes
+  it maintainable where a mnemonic-level rule was not (see P1.11 for why that design fails).
+  *(gate: the sweep runs in under 30 seconds, so it belongs in the ordinary suite; adding a
+  handler without updating the file must fail, and so must removing one.)*
+- [ ] **M2 Mutation testing as a recurring gate, not a one-off.** Rule 4 has no mechanical
+  enforcement today. A surviving mutant *is* the definition of "a test that cannot fail", and
+  `cargo-mutants` already found 136 of them over the Stage 2 surface - 21% of it breakable
+  without a test noticing. Re-run it over the oracle-gated surface with a **recorded count**, so
+  the number moving is visible. It is too slow for every push (~50 minutes for one file), so it
+  is a periodic step with its scope and its last count written down, not a silent tradition.
+- [ ] **M3 Real-binary coverage as an `xtask` command.** The measurement behind this plan's own
+  numbers lives in a scratchpad and will die with it. As `cargo xtask coverage` - taking a
+  directory of binaries and printing the four-way classification - the 99.81% becomes a figure
+  anyone can re-take next month and see move. Without it, the next person has only this file's
+  assertion that it was ever true.
+
 ## Phase 1 - the remaining work, ordered by measurement
 
 - [ ] **P1.7 The singletons - first, not last.** They were bottom of the old list; they are the
