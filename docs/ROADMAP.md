@@ -285,9 +285,14 @@ rather than rushed. They are small, and they are in the code the decode cache wi
   reviewer ranked this **the likely next bug** — the crate's own worked example calls exactly
   such functions. *(gate: extend the Win64 ABI oracle, which is where this will show up
   honestly.)*
-- `[ ]` **`rdex` cannot pass an `f32`.** `ArgumentType::Float(f64)` is the only float carrier;
-  a callee taking `float` reads the low 32 bits of the XMM register, so `Float(x as f64)`
-  delivers garbage. There is no correct way to call such a function today.
+- `[x]` **`rdex` can pass an `f32`.** `ArgumentType::Float(f64)` was the only float carrier,
+  so a callee taking `float` — which reads the low 32 bits of the XMM register with `movss` —
+  got the bottom of an `f64` mantissa. `ArgumentType::Float32(f32)` now carries its own
+  4-byte pattern into the register and into the 8-byte stack slot (zero-extended, since the
+  upper half is the caller's to define). *(gate met: three new cases in the Win64 differential
+  oracle — four floats in registers, two more in stack slots, and `(float, double, float,
+  double)` at adjacent positions. Verified by reverting the fix to the old widening: all three
+  fail.)*
 - `[ ]` **`copy_page`'s fallback extent measurement is a per-byte loop** — up to 4096
   `permissions()` calls, each a `BTreeMap` lookup, per partially-backed page. Partially-backed
   pages are the *normal* case at minidump region edges, so this is on the hot path for the

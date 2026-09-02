@@ -440,8 +440,10 @@ mod oracle {
         }};
         (@native int $value:expr) => { black_box($value) };
         (@native flt $value:expr) => { black_box($value) };
+        (@native flt32 $value:expr) => { black_box($value) };
         (@guest  int $value:expr) => { ArgumentType::Integer($value) };
         (@guest  flt $value:expr) => { ArgumentType::Float($value) };
+        (@guest  flt32 $value:expr) => { ArgumentType::Float32($value) };
     }
 
     // -----------------------------------------------------------------------
@@ -462,6 +464,26 @@ mod oracle {
         // SAFETY: f64 and u64 have the same size and every bit pattern of a u64
         // is a valid u64.
         unsafe { core::mem::transmute::<f64, u64>(x) }
+    }
+
+    /// A `float`'s bit pattern, zero-extended. Same reasoning as [`bits`]:
+    /// `f32::to_bits` is `#[inline]`, not `#[inline(always)]`, so the debug
+    /// profile makes it a call, and this file's callees must contain none.
+    ///
+    /// The zero extension is what makes a `float` case *sharp*: the fold sees
+    /// only the 32 bits the ABI actually delivers, so a marshaller that widened
+    /// the argument to a `double` and wrote 64 bits of it into the register
+    /// produces a different answer here rather than an accidentally equal one.
+    #[allow(
+        unnecessary_transmutes,
+        reason = "f32::to_bits is exactly this transmute, but as an out-of-line \
+                  call in the debug profile, which callee_code must reject"
+    )]
+    #[inline(always)]
+    fn bits32(x: f32) -> u64 {
+        // SAFETY: f32 and u32 have the same size and every bit pattern of a u32
+        // is a valid u32.
+        unsafe { core::mem::transmute::<f32, u32>(x) as u64 }
     }
 
     // Odd multipliers, one per argument *position*. Each callee folds argument
@@ -531,6 +553,48 @@ mod oracle {
     #[inline(never)]
     extern "win64" fn six_doubles(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> f64 {
         a - b * c + d / e - f
+    }
+
+    /// Four `float`s, one per SSE argument register. Each is folded through the
+    /// mixer for its own *position*, so two floats that land in each other's
+    /// registers give a different answer.
+    ///
+    /// The fold reads the 32 bits the callee actually receives. A `float`
+    /// argument delivered as a widened `double` — which is the only thing a
+    /// marshaller with no 32-bit carrier can do — puts the low half of an
+    /// `f64` mantissa where the number should be, and this disagrees.
+    #[inline(never)]
+    extern "win64" fn four_floats(a: f32, b: f32, c: f32, d: f32) -> u64 {
+        bits32(a).wrapping_mul(MIX_0)
+            ^ bits32(b).wrapping_mul(MIX_1)
+            ^ bits32(c).wrapping_mul(MIX_2)
+            ^ bits32(d).wrapping_mul(MIX_3)
+    }
+
+    /// Six `float`s: four in XMM0-3 and two in stack slots. A `float` spilled
+    /// to the stack occupies an ordinary 8-byte slot holding its 4-byte
+    /// pattern, so this is the half of the rule the registers cannot test.
+    #[inline(never)]
+    extern "win64" fn six_floats(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> u64 {
+        bits32(a).wrapping_mul(MIX_0)
+            ^ bits32(b).wrapping_mul(MIX_1)
+            ^ bits32(c).wrapping_mul(MIX_2)
+            ^ bits32(d).wrapping_mul(MIX_3)
+            ^ bits32(e).wrapping_mul(MIX_4)
+            ^ bits32(f).wrapping_mul(MIX_5)
+    }
+
+    /// `(float, double, float, double)` — adjacent positions in the same
+    /// register bank at different widths. Neither may be converted to the
+    /// other's width on the way in: XMM1 must hold eight meaningful bytes and
+    /// XMM0 four, and a marshaller that treats "float" as one thing gets one
+    /// of the two wrong.
+    #[inline(never)]
+    extern "win64" fn float_double_float_double(a: f32, x: f64, b: f32, y: f64) -> u64 {
+        bits32(a).wrapping_mul(MIX_0)
+            ^ bits(x).wrapping_mul(MIX_1)
+            ^ bits32(b).wrapping_mul(MIX_2)
+            ^ bits(y).wrapping_mul(MIX_3)
     }
 
     /// `(int, double, int, double)` — the positional case. The ABI gives this
@@ -715,6 +779,66 @@ mod oracle {
             "a `double` past the fourth argument occupies an ordinary 8-byte stack slot holding \
              its IEEE-754 bit pattern; a slot written from the wrong end, or holding the value \
              converted to an integer, diverges here"
+        );
+    }
+
+    #[test]
+    fn four_floats_travel_as_four_byte_patterns_in_the_sse_registers() {
+        // Exactly representable, and each distinct, so a swap between two
+        // positions is visible; the mixer is positional, so it would be.
+        let (native, args) = both_ways!(four_floats(
+            flt32 1.5, flt32 0.25, flt32 -3.0, flt32 7.5,
+        ));
+
+        let executor = run_under_emulator(four_floats as *const () as usize, args);
+        assert_eq!(
+            guest_rax(&executor),
+            native,
+            "four `float` arguments: rustc puts each one's 4-byte pattern in the low half of \
+             XMM0-3, and a marshaller that widens them to `double` writes the wrong 32 bits \
+             where the callee reads"
+        );
+    }
+
+    #[test]
+    fn a_float_past_the_fourth_argument_occupies_an_ordinary_stack_slot() {
+        // A quiet NaN with a payload and a negative zero, both in *stack*
+        // slots: nothing on either path may convert them, and a path that
+        // widened them to `double` and back would change these bits.
+        let (native, args) = both_ways!(six_floats(
+            flt32 1.5,
+            flt32 0.25,
+            flt32 -3.0,
+            flt32 7.5,
+            flt32 f32::from_bits(0x7fc0_dead),
+            flt32 -0.0,
+        ));
+
+        let executor = run_under_emulator(six_floats as *const () as usize, args);
+        assert_eq!(
+            guest_rax(&executor),
+            native,
+            "a `float` past the fourth argument gets an 8-byte stack slot holding its 4-byte \
+             IEEE-754 pattern; a slot written from the wrong end, or holding the value widened \
+             to a `double`, diverges here"
+        );
+    }
+
+    #[test]
+    fn floats_and_doubles_keep_their_own_widths_at_adjacent_positions() {
+        let (native, args) = both_ways!(float_double_float_double(
+            flt32 f32::from_bits(0x7fc0_dead),
+            flt f64::from_bits(0x7ff8_0000_dead_beef),
+            flt32 -0.0,
+            flt -0.0,
+        ));
+
+        let executor = run_under_emulator(float_double_float_double as *const () as usize, args);
+        assert_eq!(
+            guest_rax(&executor),
+            native,
+            "(float, double, float, double): the width is the argument's own, not the bank's — \
+             XMM0 and XMM2 carry four meaningful bytes each and XMM1 and XMM3 carry eight"
         );
     }
 

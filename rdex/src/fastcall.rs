@@ -19,6 +19,17 @@ pub struct FString {
 pub enum ArgumentType {
     Integer(u64),
     Float(f64),
+    /// A 32-bit `float`, which is a different argument from a `double` and not
+    /// a convenience wrapper around one.
+    ///
+    /// Win64 hands a `float` to the callee as its own 4-byte IEEE-754 pattern
+    /// in the low half of the SSE register, and the callee reads it with
+    /// `movss`. Widening the value and passing it as [`Float`](Self::Float)
+    /// therefore does not deliver a slightly-less-precise number: it puts the
+    /// low half of an `f64` mantissa where the number should be, which is
+    /// garbage. Before this variant existed there was no correct way to call
+    /// such a function.
+    Float32(f32),
     Pointer(u64),
     FName(FName),
     FString(FString),
@@ -31,15 +42,22 @@ pub enum ArgumentType {
 enum ArgumentSlot {
     Int(u64),
     Float(f64),
+    Float32(f32),
 }
 
 impl ArgumentSlot {
     /// The 8 bytes this argument occupies in a stack slot — Win64 spills a
     /// floating-point stack argument as its raw bit pattern.
+    ///
+    /// A `float` fills only the low 4 of those 8 bytes. The upper 4 are the
+    /// caller's to define and the callee never reads them, so they are zeroed
+    /// rather than left as whatever the stack happened to hold: a slot with a
+    /// deterministic value is one a test can compare.
     fn to_bits(self) -> u64 {
         match self {
             ArgumentSlot::Int(value) => value,
             ArgumentSlot::Float(value) => value.to_bits(),
+            ArgumentSlot::Float32(value) => value.to_bits() as u64,
         }
     }
 }
@@ -122,6 +140,13 @@ impl CallingConvention {
     /// and the register of the other class at that index is left alone. So
     /// `(int, double, int, double)` uses RCX, XMM1, R8, XMM3.
     ///
+    /// Width is the argument's own, not the bank's:
+    /// [`Float`](ArgumentType::Float) delivers eight bytes and
+    /// [`Float32`](ArgumentType::Float32) four, in a register or in a stack
+    /// slot alike. Passing a `float` as a widened `Float` is not a rounding
+    /// compromise — it writes the low half of an `f64` mantissa where the
+    /// callee's `movss` reads.
+    ///
     /// **Varargs limitation.** When the callee is variadic the ABI also
     /// requires each floating-point argument to be duplicated into the integer
     /// register at the same position, because the callee cannot know the caller
@@ -145,6 +170,7 @@ impl CallingConvention {
             slots.push(match arg {
                 ArgumentType::Integer(val) | ArgumentType::Pointer(val) => ArgumentSlot::Int(val),
                 ArgumentType::Float(val) => ArgumentSlot::Float(val),
+                ArgumentType::Float32(val) => ArgumentSlot::Float32(val),
                 ArgumentType::FName(fname) => {
                     let addr = Self::push_fname_to_stack(vm_context, &fname)?;
                     struct_addresses.push(addr);
@@ -180,6 +206,14 @@ impl CallingConvention {
                         vm_context.engine.reg_write(integer_register, value)
                     }
                     ArgumentSlot::Float(value) => vm_context
+                        .engine
+                        .xmm_write(Self::SSE_REGISTERS[index], value.to_bits() as u128),
+                    // A `float` defines only the low 4 bytes of the register.
+                    // The rest is written as zero rather than left alone: the
+                    // ABI leaves it undefined, so no callee may read it, and a
+                    // deterministic register is one a differential oracle can
+                    // compare.
+                    ArgumentSlot::Float32(value) => vm_context
                         .engine
                         .xmm_write(Self::SSE_REGISTERS[index], value.to_bits() as u128),
                 },
