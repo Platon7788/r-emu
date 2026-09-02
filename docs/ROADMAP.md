@@ -274,13 +274,16 @@ things Stage 2 measured first, because Stage 3 rewrites the very code Stage 2 le
 Each of these was found by review, mutation testing or a property test during Stage 2, recorded
 rather than rushed. They are small, and they are in the code the decode cache will disturb.
 
-- `[~]` **Ten surviving mutants** (was eleven). Mutation testing over the Stage 2 surface
-  found 648 mutants, 136 survivors, 108 of them real coverage holes; 96 were killed in Stage 2
-  and `fastcall.rs`'s frame-size mutant fell to the struct-return work above —
-  `five_stack_arguments_do_not_overwrite_the_fname_marshalled_above_the_frame` reaches the
-  nine-slot shape the mutant needs, and hand-applying the exact `*` → `+` mutation fails it.
-  The largest group left is `CowMemory::write_code`'s multi-region walk (8 mutants), plus
-  `raw_context_arch_name` (2). Ranked list in the H3 report.
+- `[~]` **Two surviving mutants** (was eleven), both in `raw_context_arch_name`. Mutation
+  testing over the Stage 2 surface found 648 mutants, 136 survivors, 108 of them real coverage
+  holes; 96 were killed in Stage 2. Since then: `fastcall.rs`'s frame-size mutant fell to the
+  struct-return work above, and `CowMemory::write_code`'s multi-region walk — the largest group
+  left, and a loop whose second iteration no test had ever taken — is covered by
+  `remu64/tests/cow_write_code_test.rs`. Eleven mutations of that walk were hand-applied and
+  fail; **two more turned out to be equivalent**, and the file carries the proof rather than a
+  fixture contorted until they die: mutating the page mask can only move `page_addr` one page
+  *down*, and every overlay region starts page-aligned, so the wrong page can never fall
+  outside the region covering the right one.
   *(gate: re-run `cargo mutants` over the same scope and show the count drop.)*
 - `[x]` **`rdex` can return a struct by value.** Win64 returns an aggregate that is not
   exactly 1, 2, 4 or 8 bytes through a hidden pointer in RCX, which shifts every declared
