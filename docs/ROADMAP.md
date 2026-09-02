@@ -269,7 +269,17 @@ function" is two public calls in that order.
 *Goal: make the hot path fast without sacrificing the interpreter's clarity — but pay down the
 things Stage 2 measured first, because Stage 3 rewrites the very code Stage 2 learned to check.*
 
-### 3A — Carried over from Stage 2, do these before touching the hot path
+### 3A — Carried over from Stage 2 — **COMPLETE**
+
+Closed 2026-09-02: **111 test binaries, 1199 tests, 0 failures**, `cargo xtask gate` green
+(up from 110 / 1180 at the start). Two `rdex` ABI bugs that made a whole class of dumped
+function uncallable, one hot-path algorithm, one protection translation that made a dump region
+unfetchable, one measured-and-kept duplicate check, and the last of the eleven ranked mutants —
+which turned out to be a test that could not fail. Two items were closed by deciding, in
+writing, rather than by implementing.
+
+Next: **`docs/plans/dual-architecture.md`**, whose Stage 4 builds a hardware oracle for
+`EngineMode::Mode32` before any 32-bit semantics are written.
 
 Each of these was found by review, mutation testing or a property test during Stage 2, recorded
 rather than rushed. They are small, and they are in the code the decode cache will disturb.
