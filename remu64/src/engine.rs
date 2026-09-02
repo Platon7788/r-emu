@@ -2,6 +2,8 @@
 
 mod instructions;
 
+use core::cmp::Ordering;
+
 use crate::DEFAULT_PAGE_SIZE;
 use crate::OwnedMemory;
 use crate::cpu::{CpuState, Flags, Register};
@@ -1535,6 +1537,17 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Cmpss => self.execute_cmpss(inst),
             Mnemonic::Comiss => self.execute_comiss(inst),
             Mnemonic::Ucomiss => self.execute_ucomiss(inst),
+            // The double-precision compares, and the packed-double predicate
+            // form. Like the packed-double arithmetic below, these were the
+            // missing half of a family CPUID has advertised all along: every
+            // comparison of two doubles a compiler emits is one of these three.
+            Mnemonic::Cmppd => self.execute_cmppd(inst),
+            Mnemonic::Comisd => self.execute_comisd(inst),
+            Mnemonic::Ucomisd => self.execute_ucomisd(inst),
+            // The sign-bit masks, which appear in essentially every vectorised
+            // loop: they are how branchy code asks "did any lane match".
+            Mnemonic::Movmskps => self.execute_movmskps(inst),
+            Mnemonic::Movmskpd => self.execute_movmskpd(inst),
             Mnemonic::Movaps => self.execute_movaps(inst),
             // MOVAPD is bit-for-bit identical to MOVAPS: a 128-bit register/memory move with no
             // numeric interpretation of the bits it copies. The only real architectural
@@ -1576,6 +1589,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Rsqrtss => self.execute_rsqrtss(inst),
             Mnemonic::Andps => self.execute_andps(inst),
             Mnemonic::Orps => self.execute_orps(inst),
+            // The bitwise family, closed. `ANDPS`/`ORPS`/`XORPS` dispatched and
+            // their `pd` siblings did not, and neither `ANDNPS` nor `ANDNPD`
+            // existed at all — which matters more than the symmetry: ANDN is
+            // how a compiler *clears* the bits a mask selects, and it is the one
+            // member of the family whose operands are not interchangeable.
+            Mnemonic::Andpd => self.execute_andpd(inst),
+            Mnemonic::Xorpd => self.execute_xorpd(inst),
+            Mnemonic::Orpd => self.execute_orpd(inst),
+            Mnemonic::Andnps => self.execute_andnps(inst),
+            Mnemonic::Andnpd => self.execute_andnpd(inst),
             Mnemonic::Cvtps2pd => self.execute_cvtps2pd(inst),
             Mnemonic::Cvtpd2ps => self.execute_cvtpd2ps(inst),
             Mnemonic::Cvtss2sd => self.execute_cvtss2sd(inst),
@@ -1860,23 +1883,30 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// not at all in the flags, so `unordered_on_nan` selects nothing here.
     /// It stays in the signature because the exception is the distinction, and
     /// modelling it is where the parameter becomes load-bearing.
-    fn set_comparison_flags(&mut self, a: f32, b: f32, _unordered_on_nan: bool) {
+    ///
+    /// Generic over the precision, like [`compare_floats`](Self::compare_floats)
+    /// and for the same reason: `COMISD`/`UCOMISD` write this identical table
+    /// over 64-bit operands, and a second copy is a second place for the
+    /// clearing of OF, SF and AF to be forgotten. "Unordered" is `partial_cmp`
+    /// returning nothing, which is exactly what IEEE-754 means by it and what
+    /// two `is_nan` calls were spelling out longhand.
+    fn set_comparison_flags<T: PartialOrd>(&mut self, a: T, b: T, _unordered_on_nan: bool) {
         self.engine
             .cpu
             .rflags
             .remove(Flags::ZF | Flags::CF | Flags::PF | Flags::OF | Flags::SF | Flags::AF);
 
-        if a.is_nan() || b.is_nan() {
-            self.engine
+        match a.partial_cmp(&b) {
+            None => self
+                .engine
                 .cpu
                 .rflags
-                .insert(Flags::ZF | Flags::CF | Flags::PF);
-        } else if a == b {
-            self.engine.cpu.rflags.insert(Flags::ZF);
-        } else if a < b {
-            self.engine.cpu.rflags.insert(Flags::CF);
+                .insert(Flags::ZF | Flags::CF | Flags::PF),
+            Some(Ordering::Equal) => self.engine.cpu.rflags.insert(Flags::ZF),
+            Some(Ordering::Less) => self.engine.cpu.rflags.insert(Flags::CF),
+            // Greater than: no flags set (all clear)
+            Some(Ordering::Greater) => {}
         }
-        // Greater than: no flags set (all clear)
     }
 
     fn packed_float_operation<F>(&self, dst: u128, src: u128, op: F) -> u128

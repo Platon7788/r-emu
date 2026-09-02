@@ -166,49 +166,69 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    pub(crate) fn execute_pmovmskb(&mut self, inst: &Instruction) -> Result<()> {
-        // PMOVMSKB: Move Byte Mask
-        // Creates a 16-bit mask from the most significant bits of each byte in an XMM register
-        // Each bit in the result corresponds to the sign bit of each byte
-
+    /// The sign-bit mask family: one bit per lane of the source XMM, taken from
+    /// that lane's most significant bit and written to a general-purpose
+    /// register.
+    ///
+    /// `PMOVMSKB` (16 byte lanes), `MOVMSKPS` (4 dword lanes) and `MOVMSKPD`
+    /// (2 qword lanes) are one operation at three lane widths: for the two float
+    /// forms the bit collected is the IEEE sign bit, which is the same
+    /// most-significant bit, so nothing about them is floating-point beyond the
+    /// name.
+    ///
+    /// **The destination is a GPR, and that is where this family goes wrong.**
+    /// In 64-bit mode a write to a 32-bit register zero-extends into the full
+    /// 64, and the mask is at most 16 bits wide, so every bit above the lane
+    /// count has to come back zero rather than whatever the destination held
+    /// before. Handing the decoded register to `try_write_reg` is what gets
+    /// that right — it knows EAX from RAX — where merging the mask into the low
+    /// half by hand would silently preserve the old upper half and pass any
+    /// test that only looked at the mask.
+    fn movmsk(&mut self, inst: &Instruction, lane_bits: u32, what: &str) -> Result<()> {
         if inst.op_count() != 2 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "PMOVMSKB requires exactly 2 operands".to_string(),
-            ));
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{what} requires exactly 2 operands"
+            )));
         }
-
-        match (inst.op_kind(0), inst.op_kind(1)) {
-            (OpKind::Register, OpKind::Register) => {
-                let dst_reg = self.convert_register(inst.op_register(0))?;
-                let src_reg = self.convert_register(inst.op_register(1))?;
-
-                // Check if source is XMM register
-                if !src_reg.is_xmm() {
-                    return Err(EmulatorError::UnsupportedInstruction(
-                        "PMOVMSKB requires XMM register as source".to_string(),
-                    ));
-                }
-
-                let src_value = self.engine.cpu.try_read_xmm(src_reg)?;
-
-                // Extract sign bit from each of 16 bytes
-                let mut mask = 0u64;
-                for i in 0..16 {
-                    let byte_shift = i * 8 + 7; // Position of sign bit for byte i
-                    let sign_bit = ((src_value >> byte_shift) & 1) as u64;
-                    mask |= sign_bit << i;
-                }
-
-                // Zero-extend and write to general-purpose register
-                self.engine.cpu.try_write_reg(dst_reg, mask)?;
-                Ok(())
-            }
-            _ => Err(EmulatorError::UnsupportedInstruction(format!(
-                "Unsupported PMOVMSKB operand types: {:?}, {:?}",
+        if inst.op_kind(0) != OpKind::Register || inst.op_kind(1) != OpKind::Register {
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "Unsupported {what} operand types: {:?}, {:?}",
                 inst.op_kind(0),
                 inst.op_kind(1)
-            ))),
+            )));
         }
+
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_reg = self.convert_register(inst.op_register(1))?;
+        if !src_reg.is_xmm() {
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{what} requires an XMM register as source"
+            )));
+        }
+
+        let src_value = self.engine.cpu.try_read_xmm(src_reg)?;
+        let mut mask = 0u64;
+        for lane in 0..128 / lane_bits {
+            let sign = ((src_value >> (lane * lane_bits + lane_bits - 1)) & 1) as u64;
+            mask |= sign << lane;
+        }
+
+        self.engine.cpu.try_write_reg(dst_reg, mask)
+    }
+
+    pub(crate) fn execute_pmovmskb(&mut self, inst: &Instruction) -> Result<()> {
+        // PMOVMSKB r32/r64, xmm: one bit per byte lane, sixteen in all.
+        self.movmsk(inst, 8, "PMOVMSKB")
+    }
+
+    pub(crate) fn execute_movmskps(&mut self, inst: &Instruction) -> Result<()> {
+        // MOVMSKPS r32/r64, xmm: the four single-precision sign bits.
+        self.movmsk(inst, 32, "MOVMSKPS")
+    }
+
+    pub(crate) fn execute_movmskpd(&mut self, inst: &Instruction) -> Result<()> {
+        // MOVMSKPD r32/r64, xmm: the two double-precision sign bits.
+        self.movmsk(inst, 64, "MOVMSKPD")
     }
 
     pub(crate) fn execute_pavgb(&mut self, inst: &Instruction) -> Result<()> {

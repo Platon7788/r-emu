@@ -77,7 +77,7 @@ use iced_x86::code_asm::*;
 
 use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
 use crate::state::{LaneKind, Rng, gen_state};
-use crate::{Case, Harness, LaneCross, LaneShape, X87_SRC_A, asm};
+use crate::{Case, Harness, LaneCross, LaneShape, X87_SRC_A, asm, predicate_cases};
 
 /// How many of this binary's tests have skipped for lack of AVX. Nothing
 /// downstream reads this at runtime — it exists so a skip is countable rather
@@ -200,18 +200,6 @@ fn wide_int(name: impl Into<String>, lanes: u32, insn: Vec<u8>) -> Case {
     Case::packed(name, lanes, insn).wide()
 }
 
-/// The eight predicates, as `floats.rs` enumerates them.
-const PREDICATES: [(&str, u32); 8] = [
-    ("eq", 0),
-    ("lt", 1),
-    ("le", 2),
-    ("unord", 3),
-    ("neq", 4),
-    ("nlt", 5),
-    ("nle", 6),
-    ("ord", 7),
-];
-
 // ---------------------------------------------------------------------------
 // Arithmetic. remu64 implements the 256-bit forms as an explicit loop over the
 // two 128-bit halves, which is the shape that gets the halves the wrong way
@@ -265,21 +253,18 @@ fn wide_sqrt_and_logic() {
 
 #[test]
 fn wide_compare() {
-    let mut cases: Vec<Case> = PREDICATES
-        .iter()
-        .map(|(name, imm)| {
-            wide_float(
-                format!("vcmpps ymm {name}"),
-                32,
-                asm(|a| a.vcmpps(ymm0, ymm0, ymm1, *imm)),
-            )
-        })
-        .collect();
-    cases.extend(PREDICATES.iter().map(|(name, imm)| {
+    let mut cases = predicate_cases("vcmpps ymm", |name, imm| {
+        wide_float(
+            format!("vcmpps ymm {name}"),
+            32,
+            asm(|a| a.vcmpps(ymm0, ymm0, ymm1, imm)),
+        )
+    });
+    cases.extend(predicate_cases("vcmppd ymm", |name, imm| {
         wide_float(
             format!("vcmppd ymm {name}"),
             64,
-            asm(|a| a.vcmppd(ymm0, ymm0, ymm1, *imm)),
+            asm(|a| a.vcmppd(ymm0, ymm0, ymm1, imm)),
         )
     }));
     run(cases);

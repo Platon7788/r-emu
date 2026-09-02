@@ -22,8 +22,11 @@ mod string_ops;
 mod system;
 mod x87;
 
+use crate::HookManager;
+use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
-use iced_x86::Instruction;
+use crate::memory::MemoryTrait;
+use iced_x86::{Instruction, OpKind};
 
 /// Mask covering the low `width` bytes (width is 2, 4, or 8).
 ///
@@ -610,5 +613,73 @@ pub(crate) fn stack_operand_size(inst: &Instruction) -> Result<usize> {
             inst.code()
         ))),
         n => Ok(n.unsigned_abs() as usize),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operand readers, shared by every two-operand SSE handler in this directory.
+//
+// Each takes its second operand from a register or from memory and nothing
+// else, and reports the same `UnsupportedInstruction` for anything else,
+// exactly as the ADDPS-era handlers do. `convert_register` and the `try_*`
+// accessors are used throughout because the register names come from decoded
+// input: a wrong register class has to be an error, never a panic.
+//
+// They live here rather than beside their first caller because three families
+// now share them — the arithmetic of wave 3C.1, and the logic and compares of
+// 3C.2 — and a reader in `sse_arithmetic.rs` that `sse_logical.rs` reaches into
+// invites the next family to write a fourth copy of the same match instead.
+// ---------------------------------------------------------------------------
+
+impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
+    /// The 128-bit second operand of a packed SSE instruction.
+    pub(crate) fn sse_source_128(&mut self, inst: &Instruction, what: &str) -> Result<u128> {
+        match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                self.engine.cpu.try_read_xmm(src_reg)
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_128(addr)
+            }
+            _ => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Invalid {what} source"
+            ))),
+        }
+    }
+
+    /// The low 64 bits of the second operand of a scalar double-precision form.
+    pub(crate) fn sse_source_64(&mut self, inst: &Instruction, what: &str) -> Result<u64> {
+        match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                Ok(self.engine.cpu.try_read_xmm(src_reg)? as u64)
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_64(addr)
+            }
+            _ => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Invalid {what} source"
+            ))),
+        }
+    }
+
+    /// The low 32 bits of the second operand of a scalar single-precision form.
+    pub(crate) fn sse_source_32(&mut self, inst: &Instruction, what: &str) -> Result<u32> {
+        match inst.op_kind(1) {
+            OpKind::Register => {
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                Ok(self.engine.cpu.try_read_xmm(src_reg)? as u32)
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 1)?;
+                self.read_memory_32(addr)
+            }
+            _ => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Invalid {what} source"
+            ))),
+        }
     }
 }

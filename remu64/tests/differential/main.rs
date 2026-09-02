@@ -230,6 +230,14 @@
 //! draw where routing them through the ADD helper would show up as a CF the SDM
 //! says they leave alone; and an absolute-`disp32` case must be shown that the
 //! bytes at the address it names actually varied. See [`Mode32Reach`].
+//!
+//! And the `CMP*` families, over their *roster* rather than their draws. Eight
+//! predicates live in the imm8, four of them defined entirely by what they
+//! answer on a NaN and two — NLT, NLE — being the ones an implementation gets
+//! wrong by negating LT and LE. No number of iterations of the EQ case reveals
+//! that the other seven were never assembled, so `finish` requires every family
+//! that appears in a run to have appeared with all eight. See
+//! [`predicate_cases`].
 
 // The oracle allocates its RWX stub page through VirtualAlloc and executes it
 // in-process, so it is x86-64 Windows only. Elsewhere this target compiles to
@@ -252,7 +260,7 @@ mod strings;
 mod transfers;
 mod x87;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use iced_x86::code_asm::{CodeAssembler, IcedError};
 use iced_x86::{Decoder, DecoderOptions, Formatter, NasmFormatter};
@@ -302,6 +310,60 @@ pub const X87_SRC_B: i32 = -0x6E0;
 pub const X87_DST: i32 = -0x6C0;
 /// And the 28-byte window `FNSTENV` fills.
 pub const X87_ENV: i32 = -0x680;
+
+/// The eight predicates a `CMP*` imm8 encodes, with the names the SDM gives
+/// them.
+///
+/// Four of the eight are about NaN and nothing else: UNORD and ORD ask only
+/// whether an operand is one, and NLT/NLE are *not* the negations of LT/LE on
+/// unordered inputs — they answer true where LT and LE answer false, which is
+/// the point of having them at all. An implementation that built them by
+/// negating is wrong exactly on the draws the float generator is built to
+/// produce.
+///
+/// One table, here, rather than one per roster: `floats.rs` and `avx.rs` both
+/// enumerate these, and [`Harness::finish`] reports a missing predicate by
+/// name, so a second copy is a second thing to keep in step.
+pub const PREDICATES: [(&str, u32); 8] = [
+    ("eq", 0),
+    ("lt", 1),
+    ("le", 2),
+    ("unord", 3),
+    ("neq", 4),
+    ("nlt", 5),
+    ("nle", 6),
+    ("ord", 7),
+];
+
+/// Build one case per predicate, each declaring the predicate it selects.
+///
+/// The declaration is the point. A compare roster is eight nearly identical
+/// cases, and the failure mode is not that one of them is wrong but that one of
+/// them is *absent* — a family tested on EQ alone passes while saying nothing
+/// whatever about the seven predicates that are only reachable through the
+/// imm8. Going through this constructor means a roster cannot both use the
+/// harness and forget to say which predicates it covered, and `finish` then
+/// checks the answer is all eight.
+pub fn predicate_cases(
+    family: &'static str,
+    mut build: impl FnMut(&str, u32) -> Case,
+) -> Vec<Case> {
+    PREDICATES
+        .iter()
+        .map(|(name, imm)| build(name, *imm).predicate(family, *imm))
+        .collect()
+}
+
+/// One case's declaration that it exercises `imm` of the `family` compare.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PredicateUse {
+    /// The instruction the predicates belong to — `"cmppd"`, `"vcmpps ymm"`.
+    /// Coverage is required per family, so two families in one harness are
+    /// checked independently.
+    pub family: &'static str,
+    /// The `imm8[2:0]` value, an index into [`PREDICATES`].
+    pub imm: u32,
+}
 
 /// What the architecture allows a packed case's result to look like.
 ///
@@ -526,6 +588,10 @@ pub struct Case {
     /// not pin, so its destination is compared under the SDM's error bound
     /// rather than bit for bit. See [`Approx`].
     pub approx: Option<Approx>,
+    /// The `CMP*` predicate this case selects, if it is one of that family.
+    /// `finish` requires every family that appears in a run to have appeared
+    /// with all eight. See [`predicate_cases`].
+    pub predicate: Option<PredicateUse>,
     /// The MXCSR both engines run this case under. See [`Case::rounding`].
     pub mxcsr: u32,
 }
@@ -553,6 +619,7 @@ impl Case {
             bcd: None,
             reach: None,
             approx: None,
+            predicate: None,
             mxcsr: MXCSR_DEFAULT,
         }
     }
@@ -587,6 +654,14 @@ impl Case {
     /// architecture bounds rather than specifies. See [`Approx`].
     pub fn approximate(mut self, approx: Approx) -> Self {
         self.approx = Some(approx);
+        self
+    }
+
+    /// Declare which predicate of which compare family this case selects.
+    /// Normally reached through [`predicate_cases`] rather than called
+    /// directly.
+    pub fn predicate(mut self, family: &'static str, imm: u32) -> Self {
+        self.predicate = Some(PredicateUse { family, imm });
         self
     }
 
@@ -929,6 +1004,13 @@ pub struct Harness {
     /// And for the decode-divergence cases, where it is one two-sided input
     /// condition per case. See [`Mode32Reach`].
     mode32_reach: Vec<Mode32Tally>,
+    /// And for the `CMP*` families, where what has to be reached is not a draw
+    /// at all but a *roster*: every one of the eight predicates. Unlike every
+    /// other tally here this is a property of the cases handed to the harness
+    /// rather than of the values they saw, which is exactly why it needs
+    /// checking — nothing about running one predicate 20,000 times reveals that
+    /// the other seven were never assembled.
+    predicate_reach: Vec<PredicateUse>,
 }
 
 struct BranchTally {
@@ -1189,6 +1271,7 @@ impl Harness {
             float_reach: Vec::new(),
             bcd_reach: Vec::new(),
             mode32_reach: Vec::new(),
+            predicate_reach: Vec::new(),
         }
     }
 
@@ -1558,6 +1641,9 @@ impl Harness {
         if let Some(t) = floats {
             self.float_reach.push(t);
         }
+        if let Some(p) = case.predicate {
+            self.predicate_reach.push(p);
+        }
     }
 
     pub fn finish(self) {
@@ -1841,6 +1927,44 @@ impl Harness {
              them:\n{}\n",
             thin.len(),
             thin.join("\n")
+        );
+
+        // And the compare families, over their *rosters*. Every check above
+        // asks whether the draws could have separated a right implementation
+        // from a wrong one; this one asks whether the cases could. A `CMPPD`
+        // roster that runs EQ and stops proves almost nothing about the seven
+        // predicates only the imm8 reaches — four of which are defined entirely
+        // by their answer on a NaN, and two of which, NLT and NLE, are the ones
+        // an implementation gets wrong by negating LT and LE. No number of
+        // iterations reveals that the other seven were never assembled, so the
+        // roster itself has to be the thing asserted on.
+        let mut seen: BTreeMap<&'static str, u32> = BTreeMap::new();
+        for p in &self.predicate_reach {
+            *seen.entry(p.family).or_default() |= 1 << (p.imm & 7);
+        }
+        let partial: Vec<String> = seen
+            .iter()
+            .filter_map(|(family, mask)| {
+                let missing: Vec<&str> = PREDICATES
+                    .iter()
+                    .filter(|(_, imm)| mask & (1 << imm) == 0)
+                    .map(|(name, _)| *name)
+                    .collect();
+                (!missing.is_empty()).then(|| {
+                    format!(
+                        "  {family}: never run with predicate(s) {} — the imm8 is the \
+                         only way to reach them, so nothing in this run tested them",
+                        missing.join(", ")
+                    )
+                })
+            })
+            .collect();
+        assert!(
+            partial.is_empty(),
+            "\n{} compare famil(y/ies) covered only part of the predicate \
+             set:\n{}\n",
+            partial.len(),
+            partial.join("\n")
         );
     }
 }

@@ -416,8 +416,21 @@ here — and each re-probed afterwards so the count is measured, not asserted:
   sides: an error just outside the bound fails, one well inside does not, so it is a tolerance
   and not a rubber stamp — and the cases are not pinned to this CPU's lookup table.
   `Case::rounding(rc)` was added so the square roots are gated under all four MXCSR modes.
-- `[ ]` **3C.2 logic, compares, masks:** `ANDPD` `ANDNPD` `ORPD` `XORPD` `ANDNPS` `CMPPD`
-  `COMISD` `UCOMISD` `MOVMSKPS` `MOVMSKPD`.
+- `[x]` **3C.2 logic, compares, masks — done. 0 of 10 still missing**, and 0 of their
+  memory-operand and r64 forms, which take a different path. `ANDPD` `ANDNPD` `ORPD` `XORPD`
+  `ANDNPS` `CMPPD` `COMISD` `UCOMISD` `MOVMSKPS` `MOVMSKPD`.
+  Mostly a deletion: `ANDPS`/`ORPS`/`XORPS` were three copies of the same twenty lines (four,
+  counting one nested in a `match`) and now share one helper with their `pd` siblings, because
+  the family has no lane, rounding or NaN rule to differ over. `CMPPD` reuses the existing
+  generic predicate table rather than growing a second one, and `COMISD`/`UCOMISD` reuse
+  `set_comparison_flags`, rewritten around `partial_cmp` — "unordered" is exactly `None`.
+  `ANDNPD` is `~DEST & SRC`; the order was **confirmed against silicon by reversing it**, which
+  diverges on the first draw, rather than by re-reading the SDM that produced it.
+  **A coverage hole closed that was bigger than this wave:** a compare roster could run one
+  predicate and nothing would notice, because no number of iterations reveals that seven cases
+  were never assembled. `predicate_cases` now attaches the declaration, and `finish` fails any
+  family that reached only part of the set — enforced across all eight compare families
+  (`cmpps` `cmppd` `cmpss` `cmpsd` `vcmpps` `vcmppd` and both ymm forms).
 - `[ ]` **3C.3 moves and conversions:** `MOVHPS` `MOVLPS` `MOVHPD` `MOVLPD` `MOVHLPS`
   `MOVNTPS` `MOVNTDQ` `MOVNTDQA` `MASKMOVDQU` `LDDQU` `CVTPD2DQ` `CVTTPD2DQ` `CVTDQ2PD`.
 - `[ ]` **3C.4 SSE3:** `MOVDDUP` `MOVSHDUP` `MOVSLDUP` `HADDPD` `HADDPS` `HSUBPD` `HSUBPS`

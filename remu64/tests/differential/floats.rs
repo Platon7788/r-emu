@@ -44,10 +44,12 @@
 //! # Coverage, precisely
 //!
 //! Covered at 128 bits: `ADDPS`/`SUBPS`/`MULPS`/`DIVPS` and the packed-double
-//! `ADDPD`/`SUBPD`/`MULPD`/`DIVPD`; `ANDPS`/`ORPS`/`XORPS`;
-//! `CMPPS` at all eight predicates; `SHUFPS`/`SHUFPD`, the four `UNPCK` forms,
+//! `ADDPD`/`SUBPD`/`MULPD`/`DIVPD`; the whole bitwise family at both widths —
+//! `ANDPS`/`ORPS`/`XORPS`/`ANDNPS` and `ANDPD`/`ORPD`/`XORPD`/`ANDNPD`;
+//! `CMPPS` *and* `CMPPD` at all eight predicates; `SHUFPS`/`SHUFPD`, the four `UNPCK` forms,
 //! `MOVAPS`/`MOVUPS`/`MOVAPD`/`MOVUPD`/`MOVLHPS`; the scalar `ADDSS`/`SUBSS`/`MULSS`/`DIVSS` and
-//! their double forms, `CMPSS`/`CMPSD`; `COMISS`/`UCOMISS`, whose result is the flags;
+//! their double forms, `CMPSS`/`CMPSD`; `COMISS`/`UCOMISS`/`COMISD`/`UCOMISD` and
+//! `MOVMSKPS`/`MOVMSKPD`, whose result is the flags and a GPR rather than a vector;
 //! all eight `MAX`/`MIN` forms; the four square roots, under every one of
 //! MXCSR's rounding modes; the four `RCP`/`RSQRT` approximations, under the
 //! comparison `Approx` describes; and the conversions `CVTPS2PD`, `CVTPD2PS`,
@@ -59,11 +61,12 @@
 //!
 //! Not here, and why:
 //!
-//! - **`ANDNPS`, `COMISD`/`UCOMISD`.** Not a scoping decision: remu64 does not
-//!   implement them. That list used to be much longer — it named the whole
-//!   packed-double arithmetic family, MIN/MAX and the square roots, all of
-//!   which the VEX forms implemented and the SSE forms did not. Closing that
-//!   asymmetry is what the cases below are.
+//! - Nothing in the SSE/SSE2 logic, compare and mask families any more. That
+//!   list used to name `ANDNPS`, `COMISD` and `UCOMISD`, and before them the
+//!   whole packed-double arithmetic family, MIN/MAX and the square roots — all
+//!   instructions the VEX forms implemented and the SSE forms did not, and none
+//!   of which were a scoping decision. Closing that asymmetry is what the cases
+//!   below are.
 //! - **YMM widths.** The stub transfers 128 bits per vector register; the
 //!   VEX.128 cases below are comparable because their result *is* 128 bits.
 //!   See `avx.rs`.
@@ -75,25 +78,7 @@
 
 use iced_x86::code_asm::*;
 
-use crate::{Approx, Case, Harness, LaneShape, asm};
-
-/// The eight predicates the two-operand `CMPPS`/`CMPSS` immediate encodes.
-///
-/// Four of the eight are about NaN and nothing else: UNORD and ORD ask only
-/// whether an operand is one, and NLT/NLE are *not* the negations of LT/LE on
-/// unordered inputs — they answer true where LT and LE answer false, which is
-/// the point of having them. An implementation that built them by negating is
-/// wrong exactly on the draws this generator is built to produce.
-const PREDICATES: [(&str, u32); 8] = [
-    ("eq", 0),
-    ("lt", 1),
-    ("le", 2),
-    ("unord", 3),
-    ("neq", 4),
-    ("nlt", 5),
-    ("nle", 6),
-    ("ord", 7),
-];
+use crate::{Approx, Case, Harness, LaneShape, asm, predicate_cases};
 
 // ---------------------------------------------------------------------------
 // The four arithmetic operations, packed single. Each is a place where an
@@ -298,6 +283,47 @@ fn packed_single_logic() {
     h.finish();
 }
 
+/// The packed-double half of the same family, and the two `ANDN` forms that had
+/// no sibling at either width.
+///
+/// **`ANDNPS`/`ANDNPD` are `(NOT DEST) AND SRC`.** The destination is the
+/// operand that gets inverted, and an implementation with that backwards is not
+/// obviously broken — it computes an AND of two masks, produces plausible
+/// floats, and keeps exactly the bits the instruction exists to clear. It also
+/// passes any hand-written test whose author read the pseudocode the same wrong
+/// way, which is the shared blind spot this whole harness exists to remove: the
+/// hardware is asked instead, and it does not share the reading.
+///
+/// The generator earns its keep here for a specific reason. Independent draws
+/// make `NOT a AND b` and `a AND NOT b` differ on almost every bit, so a
+/// reversed implementation fails on the first draw — but `relate_float_operands`
+/// also produces the pairs where the two orders *agree*: equal operands, where
+/// both are zero, and either operand zero, where one order is zero and the other
+/// is the whole of the non-zero side. A roster that only ever saw those would
+/// prove nothing, and the `finish` checks on varied and mixed lanes are what
+/// stop that from passing quietly.
+#[test]
+fn packed_double_and_andnot_logic() {
+    let cases = vec![
+        Case::float("andpd", 64, asm(|a| a.andpd(xmm0, xmm1))),
+        Case::float("orpd", 64, asm(|a| a.orpd(xmm0, xmm1))),
+        Case::float("xorpd", 64, asm(|a| a.xorpd(xmm0, xmm1))),
+        Case::float("xorpd self", 64, asm(|a| a.xorpd(xmm0, xmm0))).shaped(LaneShape::Pinned),
+        Case::float("andnps", 32, asm(|a| a.andnps(xmm0, xmm1))),
+        Case::float("andnpd", 64, asm(|a| a.andnpd(xmm0, xmm1))),
+        // `andnps xmm0, xmm0` is architecturally zero — `NOT a AND a` — and is
+        // here as the one case that pins the operand order from the other side:
+        // it is zero whichever way round the operands are read, so it says
+        // nothing on its own, and declaring it `Pinned` is checked against the
+        // hardware in both directions. A result that varied would mean the
+        // instruction is not the identity it is claimed to be.
+        Case::float("andnps self", 32, asm(|a| a.andnps(xmm0, xmm0))).shaped(LaneShape::Pinned),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
 // ---------------------------------------------------------------------------
 // Compares. The result is a per-lane all-ones or all-zero mask, so the
 // mixed-lane coverage check bites here as it does for the integer compares —
@@ -307,16 +333,41 @@ fn packed_single_logic() {
 
 #[test]
 fn packed_single_compare() {
-    let cases: Vec<Case> = PREDICATES
-        .iter()
-        .map(|(name, imm)| {
-            Case::float(
-                format!("cmpps {name}"),
-                32,
-                asm(|a| a.cmpps(xmm0, xmm1, *imm)),
-            )
-        })
-        .collect();
+    let cases = predicate_cases("cmpps", |name, imm| {
+        Case::float(
+            format!("cmpps {name}"),
+            32,
+            asm(|a| a.cmpps(xmm0, xmm1, imm)),
+        )
+    });
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// `CMPPD` — the same eight predicates over two 64-bit lanes.
+///
+/// All eight, and `finish` is what says so: [`predicate_cases`] attaches the
+/// predicate each case selects and the harness refuses a family that reached
+/// only some of them. A roster running EQ alone would pass every comparison it
+/// made while leaving the seven predicates the imm8 exists to select entirely
+/// unexercised — and four of those seven are defined by what they answer on a
+/// NaN, while NLT and NLE are the two an implementation gets wrong by negating
+/// LT and LE.
+///
+/// The mixed-lane check in `finish` is doing real work here too: with two lanes
+/// and an all-ones-or-all-zeros result per lane, it demands a draw where the
+/// predicate answered differently in the two lanes, which is precisely the input
+/// that separates a per-lane compare from one that compares the whole register.
+#[test]
+fn packed_double_compare() {
+    let cases = predicate_cases("cmppd", |name, imm| {
+        Case::float(
+            format!("cmppd {name}"),
+            64,
+            asm(|a| a.cmppd(xmm0, xmm1, imm)),
+        )
+    });
     let mut h = Harness::new();
     h.run_all(cases);
     h.finish();
@@ -324,16 +375,13 @@ fn packed_single_compare() {
 
 #[test]
 fn scalar_single_compare() {
-    let cases: Vec<Case> = PREDICATES
-        .iter()
-        .map(|(name, imm)| {
-            Case::float(
-                format!("cmpss {name}"),
-                32,
-                asm(|a| a.cmpss(xmm0, xmm1, *imm)),
-            )
-        })
-        .collect();
+    let cases = predicate_cases("cmpss", |name, imm| {
+        Case::float(
+            format!("cmpss {name}"),
+            32,
+            asm(|a| a.cmpss(xmm0, xmm1, imm)),
+        )
+    });
     let mut h = Harness::new();
     h.run_all(cases);
     h.finish();
@@ -408,6 +456,12 @@ fn scalar_arithmetic() {
 // mask. COMISS raises invalid on a quiet NaN and UCOMISS does not, but both are
 // masked here, so what separates them is not observable in the flags; both are
 // run because they are separate code paths.
+//
+// All four are compared over the full arithmetic flag set, which is the half of
+// this a hand-written test tends to miss: the SDM has these *clear* OF, SF and
+// AF rather than preserve them, so an implementation that writes only ZF, PF and
+// CF leaves whatever the last arithmetic instruction put in the other three, and
+// the next JS or JO reads it.
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
@@ -507,18 +561,18 @@ fn vex128_sqrt_logic_and_compare() {
             asm(|a| a.vshufpd(xmm0, xmm0, xmm1, 0x01u32)),
         ),
     ];
-    cases.extend(PREDICATES.iter().map(|(name, imm)| {
+    cases.extend(predicate_cases("vcmpps", |name, imm| {
         Case::float(
             format!("vcmpps {name}"),
             32,
-            asm(|a| a.vcmpps(xmm0, xmm0, xmm1, *imm)),
+            asm(|a| a.vcmpps(xmm0, xmm0, xmm1, imm)),
         )
     }));
-    cases.extend(PREDICATES.iter().map(|(name, imm)| {
+    cases.extend(predicate_cases("vcmppd", |name, imm| {
         Case::float(
             format!("vcmppd {name}"),
             64,
-            asm(|a| a.vcmppd(xmm0, xmm0, xmm1, *imm)),
+            asm(|a| a.vcmppd(xmm0, xmm0, xmm1, imm)),
         )
     }));
     let mut h = Harness::new();
@@ -531,6 +585,44 @@ fn scalar_compare_to_flags() {
     let cases = vec![
         Case::float_to_gpr("comiss", 32, asm(|a| a.comiss(xmm0, xmm1))),
         Case::float_to_gpr("ucomiss", 32, asm(|a| a.ucomiss(xmm0, xmm1))),
+        Case::float_to_gpr("comisd", 64, asm(|a| a.comisd(xmm0, xmm1))),
+        Case::float_to_gpr("ucomisd", 64, asm(|a| a.ucomisd(xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// `MOVMSKPS`/`MOVMSKPD` — the sign bit of every lane, gathered into a GPR.
+///
+/// These appear in essentially every vectorised loop, because they are how
+/// branchy code asks whether any lane matched, and they are the only
+/// instructions in this file whose destination is a general-purpose register.
+/// That is where the bug lives: in 64-bit mode a write to a 32-bit register
+/// zero-extends into the whole 64, and the mask is at most four bits wide, so an
+/// implementation that merged the mask into the low half would leave the drawn
+/// noise sitting above it. The harness compares the entire register, so the r32
+/// forms below are the check on that, and the r64 forms are the check that the
+/// wide encoding writes the same small number rather than sign-extending it.
+///
+/// The float generator earns its keep here for one reason, and it is not the
+/// arithmetic: it draws both zeros, so `-0.0` — whose sign bit is set while its
+/// value is zero — reaches the mask. An implementation that asked whether a lane
+/// was negative rather than reading its top bit is wrong on exactly that input.
+#[test]
+fn sign_bit_masks_to_gpr() {
+    let cases = vec![
+        Case::float_to_gpr("movmskps r32", 32, asm(|a| a.movmskps(eax, xmm1))),
+        Case::float_to_gpr("movmskpd r32", 64, asm(|a| a.movmskpd(eax, xmm1))),
+        Case::float_to_gpr("movmskps r64", 32, asm(|a| a.movmskps(rax, xmm1))),
+        Case::float_to_gpr("movmskpd r64", 64, asm(|a| a.movmskpd(rax, xmm1))),
+        // PMOVMSKB is the integer member of the same family and shares the
+        // implementation, so it is gated here rather than left to the
+        // hand-written test that masks the result to 16 bits and therefore
+        // cannot see the zero-extension at all. Integer lanes: it reads the top
+        // bit of a byte, which is nothing to do with IEEE-754.
+        Case::float_to_gpr("pmovmskb r32", 8, asm(|a| a.pmovmskb(eax, xmm1))).integer_sources(),
+        Case::float_to_gpr("pmovmskb r64", 8, asm(|a| a.pmovmskb(rax, xmm1))).integer_sources(),
     ];
     let mut h = Harness::new();
     h.run_all(cases);
@@ -543,16 +635,13 @@ fn scalar_compare_to_flags() {
 /// runs one as the other.
 #[test]
 fn scalar_double_compare() {
-    let cases: Vec<Case> = PREDICATES
-        .iter()
-        .map(|(name, imm)| {
-            Case::float(
-                format!("cmpsd {name}"),
-                64,
-                asm(|a| a.cmpsd_3(xmm0, xmm1, *imm)),
-            )
-        })
-        .collect();
+    let cases = predicate_cases("cmpsd", |name, imm| {
+        Case::float(
+            format!("cmpsd {name}"),
+            64,
+            asm(|a| a.cmpsd_3(xmm0, xmm1, imm)),
+        )
+    });
     let mut h = Harness::new();
     h.run_all(cases);
     h.finish();
