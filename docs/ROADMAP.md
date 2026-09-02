@@ -320,9 +320,18 @@ rather than rushed. They are small, and they are in the code the decode cache wi
   uncovered address falls through to the base and reads correctly); a **write** can, because
   `find_region_mut` searches the overlay only. Verified by mutation: stopping the walk after
   one region fails it.)*
-- `[ ]` **`check_executable` runs twice per instruction** (from `step` and again from the
-  decode loop), so a hook that *counts* faults sees up to three offers for one instruction. The
-  redundant first call is probably removable; at minimum the doubling must be documented.
+- `[x]` **`check_executable` runs twice per instruction — measured, and the call stays.** The
+  guess in this entry was that the first call was "probably removable". It is not, and the
+  measurement says something the guess did not anticipate: deleting it does **not** change how
+  many faults an instruction offers. It changes the *description*. Without it the first thing to
+  touch the page is the decoder's 16-byte lookahead read, so an unmapped fetch reports
+  `size: 16` where it reported the one byte it wanted — three `mem_fault_test` cases fail on
+  exactly that — and `on_fetch` starts firing for an address the engine has not yet agreed to
+  execute. A `WRITE`-only page additionally goes from one protection fault to two, though an
+  `EXEC`-without-`READ` page does not; both were measured, because "mapped without READ" covers
+  both and they behave differently. *(gate met: `fetch_hook_test.rs` pins the offer counts for
+  three shapes and, separately, the **ordering** — which is the load-bearing half, since the
+  counts are identical either way and a count-only test cannot see the regression.)*
 - `[x]` **`PAGE_EXECUTE` translates to `READ | EXEC`.** As `EXEC` alone it made such a dump
   region unfetchable — `check_executable` passes, because EXEC is exactly what it asks, then
   `fetch_with_hooks` needs READ and is denied, and `ExecutionHooks` implements no

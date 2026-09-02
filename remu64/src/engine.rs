@@ -578,7 +578,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
 
         // Check that we can execute at this address, giving the fault hooks a
-        // chance to map the page or to make it executable.
+        // chance to map the page or to make it executable. This runs *before*
+        // any instruction byte is read, which is the point of it: a page that
+        // may not be executed is refused without the engine reading it, and the
+        // fault it raises describes executability rather than the decoder's
+        // 16-byte lookahead. The decode loop checks again, per fetched chunk,
+        // for the continuation page of a straddling instruction; see
+        // `check_executable`'s doc comment for why both calls stay.
         // TODO refactor the decoder to do memory reads instead of operate on a slice of data
         self.check_executable(rip)?;
 
@@ -917,6 +923,69 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// The retry here re-reads nothing - it only asks for the permissions
     /// again - so a hook that grants `EXEC` has done enough. That is *not* true
     /// of [`Self::fetch_with_hooks`], which really does re-read.
+    ///
+    /// # How often this runs, and how many faults one instruction can offer
+    ///
+    /// There are two callers, and both are deliberate:
+    ///
+    /// 1. [`Self::step_inner`], once per instruction, **before any byte is
+    ///    fetched**. This is what makes a page that may not be executed fault
+    ///    without the engine ever reading it, the way hardware refuses.
+    /// 2. [`Self::decode_instruction_with_page_boundaries`], once per fetched
+    ///    chunk. An instruction that straddles a page boundary needs its
+    ///    *continuation* page checked too, and only this caller sees that page.
+    ///
+    /// So a single-page instruction calls this **twice** and a straddling one
+    /// three times or more. The duplicate call is nearly free in *faults*,
+    /// though, which is what a consumer counting fault offers cares about: a
+    /// repair persists, so the second call finds the page already executable
+    /// and offers nothing. The counts a `HookManager` actually sees are:
+    ///
+    /// | shape | offers |
+    /// |---|---|
+    /// | non-executable page, hook declines | 1 (`on_prot_fault`, size 1) |
+    /// | non-executable page, hook repairs | 1 - the repair persists |
+    /// | unmapped page, hook maps it non-executable | 2 - `on_mem_fault` then `on_prot_fault`, the fall-through above |
+    /// | instruction straddling two non-executable pages | 1 per page |
+    ///
+    /// Deleting caller 1 was measured in Stage 3A and rejected, and the
+    /// measurement is worth recording because it does *not* say what one might
+    /// expect. It does not change how many faults an instruction offers. It
+    /// changes two other things, both for the worse:
+    ///
+    /// - **Fault size stops being honest.** With caller 1 gone, the first thing
+    ///   to touch the page is `fetch_with_hooks`' 16-byte lookahead read, so an
+    ///   unmapped fetch reports `size: 16` where it reported the single byte it
+    ///   actually wanted. Three `mem_fault_test` cases fail on exactly that,
+    ///   all three reading `(Fetch, 0x90000, 16)` against `(Fetch, 0x90000, 1)`.
+    ///   A consumer that maps `[address, address + size)` would be told to map
+    ///   sixteen times what the access needed, which is the confidently-wrong
+    ///   shape this crate's fault contract exists to prevent.
+    /// - **`on_fetch` starts firing for an address not yet cleared to execute.**
+    ///   Measured on a non-executable page: with caller 1 the offers arrive as
+    ///   `prot(addr, 1)`, `fetch(addr, 16)`; without it, `fetch(addr, 16)`,
+    ///   `prot(addr, 1)`. The count is identical; the order inverts, and a hook
+    ///   observing the fetch of a page the engine has not yet agreed to execute
+    ///   is a worse contract than one that cannot.
+    ///
+    /// - **One shape really does get an extra offer**, and it is worth naming
+    ///   precisely, because the neighbouring shape does not and the two are
+    ///   easy to conflate. A page mapped **`WRITE` only** — no `READ`, no
+    ///   `EXEC` — offers `prot(addr, 1)` once with caller 1. Without it, and
+    ///   with a hook that repairs exactly what it was told about, it offers
+    ///   `fetch(addr, 16)`, `prot(addr, 16)`, `prot(addr, 1)`: the read denial
+    ///   first, then the executability denial, because the minimal repair for
+    ///   the first says nothing about the second. So deleting a call to halve
+    ///   the *calls* would have doubled the *offers* here.
+    ///
+    ///   A page mapped **`EXEC` without `READ`** does **not** behave that way,
+    ///   though the phrase "mapped without READ" covers both: it offers exactly
+    ///   one fault with the call and without it, because `check_executable`
+    ///   demands only `EXEC`, finds it, and passes the page straight through to
+    ///   the fetch that denies the read. Both were measured.
+    ///
+    /// The regression pins are `remu64/tests/fetch_hook_test.rs` for the counts
+    /// and the ordering, and `mem_fault_test.rs` for the sizes.
     fn check_executable(&mut self, address: u64) -> Result<()> {
         /// A permission check knows only that *some* instruction byte is wanted.
         const PROBE_SIZE: usize = 1;

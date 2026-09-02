@@ -261,3 +261,224 @@ fn hook_action_skip_and_stop_still_work_with_the_fetch_hook() {
         .unwrap();
     assert_eq!(engine.reg_read(Register::RAX), 1);
 }
+
+// ---------------------------------------------------------------------------
+// How many fetch-fault offers one instruction generates
+//
+// `check_executable` is called twice per instruction — once from `step`, before
+// anything is fetched, and once per fetched chunk from the decode loop — so a
+// consumer that *counts* fault offers rather than just handling them needs to
+// know what to expect. The tests below pin those counts.
+//
+// These numbers are the **current contract**, not a desired one: they record
+// what the engine does today so that a change to the fetch path has to be
+// deliberate. They are not an argument that this is the right number.
+//
+// Stage 3A did measure whether the `step`-level call could go, by deleting it
+// and running the suite. It could not, and notably *not* because the counts
+// here move — they do not. Three `mem_fault_test` cases fail because every
+// fetch fault's reported size grows from the honest single-byte probe to the
+// decoder's 16-byte lookahead; `on_fetch` starts firing for addresses not yet
+// cleared to execute (pinned below); and a page mapped `WRITE`-only starts
+// offering two protection faults where it offered one. That last one is
+// specifically the `WRITE`-only shape — an `EXEC`-without-`READ` page offers
+// one either way, and `check_executable`'s doc comment carries both
+// measurements so the two are not conflated again.
+// ---------------------------------------------------------------------------
+
+/// Two adjacent pages, mapped `READ | WRITE` — readable, so a fetch of their
+/// bytes succeeds, but not executable, so the executability check is the only
+/// thing that can fault on them.
+const NO_EXEC: u64 = 0x2000;
+const NO_EXEC_TAIL: u64 = 0x3000;
+
+/// `mov rax, 7` — seven bytes, so placing it at `NO_EXEC_TAIL - 2` puts two
+/// bytes on one page and five on the next.
+const MOV_RAX_7: [u8; 7] = [0x48, 0xC7, 0xC0, 0x07, 0x00, 0x00, 0x00];
+
+/// Counts every fetch fault offered, and optionally repairs it.
+///
+/// Repairing means granting the whole page `Permission::ALL`, which is what a
+/// real consumer's repair looks like: it persists, so a second check of the
+/// same page cannot fault again. That is exactly what makes the counts below
+/// measure *distinct* offers rather than retries.
+/// What happened, in the order it happened, so an assertion can be about
+/// sequence rather than only about counts.
+#[derive(Debug, PartialEq, Eq)]
+enum Event {
+    Fetch(u64),
+    ProtFault(u64),
+}
+
+#[derive(Default)]
+struct FetchFaultCounter {
+    mem_faults: Vec<(u64, usize)>,
+    prot_faults: Vec<(u64, usize)>,
+    fetches: Vec<(u64, usize)>,
+    order: Vec<Event>,
+    repair: bool,
+}
+
+impl FetchFaultCounter {
+    fn repairing() -> Self {
+        Self {
+            repair: true,
+            ..Self::default()
+        }
+    }
+
+    fn outcome(&self, engine: &mut Engine<OwnedMemory>, addr: u64) -> FaultOutcome {
+        if !self.repair {
+            return FaultOutcome::Declined;
+        }
+        let page = addr & !0xFFF;
+        if engine.memory.is_mapped(page) {
+            engine
+                .memory
+                .protect(page, 0x1000, Permission::ALL)
+                .unwrap();
+        } else {
+            engine.memory.map(page, 0x1000, Permission::ALL).unwrap();
+        }
+        FaultOutcome::Handled
+    }
+}
+
+impl HookManager<OwnedMemory> for FetchFaultCounter {
+    /// Recorded in the same list as the faults, so the *order* of the two is
+    /// what the assertion sees. That order is the whole reason the duplicated
+    /// `check_executable` call is kept, and nothing else pins it.
+    fn on_fetch(&mut self, _e: &mut Engine<OwnedMemory>, a: u64, s: usize) -> remu64::Result<()> {
+        self.fetches.push((a, s));
+        self.order.push(Event::Fetch(a));
+        Ok(())
+    }
+
+    fn on_mem_fault(
+        &mut self,
+        e: &mut Engine<OwnedMemory>,
+        k: AccessKind,
+        a: u64,
+        s: usize,
+    ) -> remu64::Result<FaultOutcome> {
+        if k != AccessKind::Fetch {
+            return Ok(FaultOutcome::Declined);
+        }
+        self.mem_faults.push((a, s));
+        Ok(self.outcome(e, a))
+    }
+
+    fn on_prot_fault(
+        &mut self,
+        e: &mut Engine<OwnedMemory>,
+        k: AccessKind,
+        a: u64,
+        s: usize,
+    ) -> remu64::Result<FaultOutcome> {
+        if k != AccessKind::Fetch {
+            return Ok(FaultOutcome::Declined);
+        }
+        self.prot_faults.push((a, s));
+        self.order.push(Event::ProtFault(a));
+        Ok(self.outcome(e, a))
+    }
+}
+
+fn counting_engine() -> Engine<OwnedMemory> {
+    let mut engine = Engine::new(EngineMode::Mode64);
+    engine
+        .memory
+        .map(NO_EXEC, 0x2000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    engine
+}
+
+/// Shape 1: a single non-executable page, with a hook that declines.
+///
+/// Current contract: **one** offer, `on_prot_fault`, size 1, at the
+/// instruction's own address. The run ends there, so the decode loop's own
+/// check never runs.
+#[test]
+fn a_non_exec_page_offers_exactly_one_fetch_fault() {
+    let mut engine = counting_engine();
+    engine.memory.write(NO_EXEC, &MOV_RAX_7).unwrap();
+
+    let mut hooks = FetchFaultCounter::default();
+    let result = engine.emu_start_with_hooks(NO_EXEC, 0, 0, 1, &mut hooks);
+
+    assert!(result.is_err(), "a declined fetch fault must end the run");
+    assert_eq!(hooks.prot_faults, vec![(NO_EXEC, 1)]);
+    assert!(hooks.mem_faults.is_empty(), "the page is mapped");
+}
+
+/// Shape 2: one instruction straddling two non-executable pages, with a hook
+/// that repairs every offer.
+///
+/// Current contract: **two** offers, one per page — the second is the decode
+/// loop's re-check of the continuation page, and it is load-bearing. Both are
+/// `on_prot_fault` with size 1, and the instruction then runs.
+#[test]
+fn a_straddling_instruction_offers_one_fetch_fault_per_non_exec_page() {
+    let straddle = NO_EXEC_TAIL - 2;
+    let mut engine = counting_engine();
+    engine.memory.write(straddle, &MOV_RAX_7).unwrap();
+
+    let mut hooks = FetchFaultCounter::repairing();
+    engine
+        .emu_start_with_hooks(straddle, 0, 0, 1, &mut hooks)
+        .expect("both repairs should let the instruction run");
+
+    assert_eq!(hooks.prot_faults, vec![(straddle, 1), (NO_EXEC_TAIL, 1)]);
+    assert!(hooks.mem_faults.is_empty());
+    assert_eq!(engine.reg_read(Register::RAX), 7, "the instruction ran");
+}
+
+/// Shape 3: a hook that repairs on the first offer, on a single page.
+///
+/// Current contract: a *successful* repair still costs exactly **one** offer.
+/// The duplicated `check_executable` does not double the count, because the
+/// repair persists and the second call finds the page already executable —
+/// which is why the doubling is a cost in calls, not in offers.
+#[test]
+fn a_repair_on_the_first_offer_costs_only_that_one_offer() {
+    let mut engine = counting_engine();
+    engine.memory.write(NO_EXEC, &MOV_RAX_7).unwrap();
+
+    let mut hooks = FetchFaultCounter::repairing();
+    engine
+        .emu_start_with_hooks(NO_EXEC, 0, 0, 1, &mut hooks)
+        .expect("the repaired page should be executable");
+
+    assert_eq!(hooks.prot_faults, vec![(NO_EXEC, 1)]);
+    assert!(hooks.mem_faults.is_empty());
+    assert_eq!(engine.reg_read(Register::RAX), 7);
+}
+
+/// A page's executability is decided **before** any of its bytes are fetched.
+///
+/// This is the ordering the `step`-level `check_executable` call exists to
+/// produce, and it is the load-bearing half of why that call was kept when
+/// Stage 3A measured deleting it. Without the call the same events arrive in
+/// the opposite order — `on_fetch` first, for an address the engine has not yet
+/// agreed to execute — while the *counts* stay identical, so a count-only test
+/// cannot see the difference. Hence an assertion about sequence.
+#[test]
+fn executability_is_decided_before_the_first_byte_is_fetched() {
+    let mut engine = counting_engine();
+    engine.memory.write(NO_EXEC, &MOV_RAX_7).unwrap();
+
+    let mut hooks = FetchFaultCounter::repairing();
+    engine
+        .emu_start_with_hooks(NO_EXEC, 0, 0, 1, &mut hooks)
+        .expect("the repaired page should be executable");
+
+    assert_eq!(
+        hooks.order.first(),
+        Some(&Event::ProtFault(NO_EXEC)),
+        "the executability fault must come before any fetch of the page: a hook must not be          shown bytes from a page the engine has not yet agreed to execute"
+    );
+    assert!(
+        hooks.order.iter().any(|e| matches!(e, Event::Fetch(_))),
+        "the instruction did run, so its bytes were fetched -- an ordering assertion whose          second event never happens would pass vacuously"
+    );
+}
