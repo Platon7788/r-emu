@@ -18,7 +18,7 @@ const KEEP_ABOVE_64: u128 = 0xFFFF_FFFF_FFFF_FFFF_0000_0000_0000_0000;
 /// One function for `ps` and `pd` both: the packed families differ in the
 /// number of lanes and in nothing else, and [`SseFloat::LANE_BITS`] is where
 /// that number comes from.
-fn map_packed<T: SseFloat>(src1: u128, src2: u128, op: impl Fn(T, T) -> T) -> u128 {
+pub(super) fn map_packed<T: SseFloat>(src1: u128, src2: u128, op: impl Fn(T, T) -> T) -> u128 {
     let mut result = 0u128;
     for lane in 0..(128 / T::LANE_BITS) {
         let shift = lane * T::LANE_BITS;
@@ -31,7 +31,7 @@ fn map_packed<T: SseFloat>(src1: u128, src2: u128, op: impl Fn(T, T) -> T) -> u1
 
 /// [`map_packed`] with one source: the square roots and the reciprocal
 /// approximations.
-fn map_lanes<T: SseFloat>(src: u128, op: impl Fn(T) -> T) -> u128 {
+pub(super) fn map_lanes<T: SseFloat>(src: u128, op: impl Fn(T) -> T) -> u128 {
     let mut result = 0u128;
     for lane in 0..(128 / T::LANE_BITS) {
         let shift = lane * T::LANE_BITS;

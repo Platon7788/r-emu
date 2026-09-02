@@ -70,7 +70,13 @@ pub(super) fn packed_sign(dst: u128, src: u128, lane_bits: u32) -> u128 {
 /// subtract forms compute first-minus-second. Only the word forms (16-bit
 /// lanes) saturate; the dword forms always wrap, so `saturate` is expected
 /// `false` whenever `lane_bits == 32`.
-fn packed_horizontal(dst: u128, src: u128, lane_bits: u32, is_add: bool, saturate: bool) -> u128 {
+pub(super) fn packed_horizontal(
+    dst: u128,
+    src: u128,
+    lane_bits: u32,
+    is_add: bool,
+    saturate: bool,
+) -> u128 {
     let lane_mask = (1u128 << lane_bits) - 1;
     let lanes_per_operand = 128 / lane_bits;
     let half = lanes_per_operand / 2;
@@ -105,6 +111,85 @@ fn packed_horizontal(dst: u128, src: u128, lane_bits: u32, is_add: bool, saturat
             (value as u128) & lane_mask
         };
         result |= lane << ((half + k) * lane_bits);
+    }
+    result
+}
+
+/// One 128-bit lane of MPSADBW (SSE4.1) and VMPSADBW (AVX2): eight sums of
+/// absolute differences of unsigned bytes.
+///
+/// `sel` is the three-bit block selector, and **which of its fields addresses
+/// which operand is the whole of what this instruction gets wrong**:
+///
+/// ```text
+///   a_off = ((sel >> 2) & 1) * 4        // the SLIDING window, in src1
+///   b_off = (sel & 3) * 4               // the FIXED 4-byte block, in src2
+///   out.word[j] = sum over k in 0..4 of |a.byte[a_off + j + k] - b.byte[b_off + k]|
+/// ```
+///
+/// `a` (source 1, and the destination for the SSE form) supplies an
+/// eleven-byte window that slides across the eight outputs, and its offset is
+/// the *one-bit* field `sel[2]`; `b` supplies a fixed four bytes at the
+/// *two-bit* offset `sel[1:0]`. The widths are what make the assignment
+/// checkable without silicon: `a_off + 7 + 3` must stay inside sixteen bytes,
+/// which it does for `a_off` in {0, 4} and does not for `a_off = 12`.
+///
+/// **remu64 had these two swapped, and the differential oracle did not
+/// catch it**, because the roster ran `imm8 = 0` and `imm8 = 5` — the two
+/// values for which the swap is invisible, since 0 makes both offsets zero and
+/// 5 makes both four. `imm8 = 3` under the wrong assignment indexes byte 22 of
+/// a sixteen-byte value, which is a `u128` shift of 176 and a panic in a debug
+/// build; `imm8` of 1, 2 and 6 answer plausible wrong numbers instead. Cases
+/// for all of them are now in `tests/differential/avx.rs`.
+///
+/// The differences are of two *unsigned* bytes taken as signed, and the sum of
+/// four of them fits a `u16` without saturating.
+///
+/// It takes a bare `sel` rather than the whole imm8 because **VMPSADBW's imm8
+/// is not repeated per lane**: bits `[2:0]` select for the low 128-bit lane and
+/// bits `[5:3]` for the high one, so the caller shifts. The SSE form has one
+/// lane and passes the imm8 through, where the masks below ignore everything
+/// above bit 2 exactly as the SDM does.
+pub(super) fn mpsadbw_lane(a: u128, b: u128, sel: u8) -> u128 {
+    let a_off = (((sel >> 2) & 1) * 4) as u32;
+    let b_off = ((sel & 3) * 4) as u32;
+
+    let a_byte = |i: u32| ((a >> (i * 8)) & 0xFF) as i32;
+    let b_byte = |i: u32| ((b >> (i * 8)) & 0xFF) as i32;
+
+    let mut result = 0u128;
+    for j in 0..8u32 {
+        let mut sum = 0i32;
+        for k in 0..4u32 {
+            sum += (a_byte(a_off + j + k) - b_byte(b_off + k)).abs();
+        }
+        result |= (sum as u16 as u128) << (j * 16);
+    }
+    result
+}
+
+/// One 128-bit lane of PMADDUBSW/VPMADDUBSW (SSSE3): eight output word lanes,
+/// each the saturated sum of two byte products.
+///
+/// **The asymmetry is the instruction.** `a` (source 1, the destination for the
+/// SSE form) supplies *unsigned* bytes and `b` (source 2) supplies *signed*
+/// ones, and the 16-bit sum saturates signed:
+///
+/// ```text
+///   out.word[j] = saturate_i16(a.u8[2j] * b.i8[2j] + a.u8[2j+1] * b.i8[2j+1])
+/// ```
+pub(super) fn packed_madd_ubsw(a: u128, b: u128) -> u128 {
+    let mut result = 0u128;
+    for j in 0..8 {
+        let lo = 2 * j;
+        let hi = 2 * j + 1;
+        let a_lo = ((a >> (lo * 8)) & 0xFF) as u8 as i32;
+        let a_hi = ((a >> (hi * 8)) & 0xFF) as u8 as i32;
+        let b_lo = ((b >> (lo * 8)) & 0xFF) as u8 as i8 as i32;
+        let b_hi = ((b >> (hi * 8)) & 0xFF) as u8 as i8 as i32;
+        let sum = a_lo * b_lo + a_hi * b_hi;
+        let saturated = sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        result |= (saturated as u16 as u128) << (j * 16);
     }
     result
 }
@@ -879,50 +964,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_mpsadbw(&mut self, inst: &Instruction) -> Result<()> {
-        // MPSADBW (SSE4.1): eight sums of absolute differences of unsigned
-        // bytes. imm8 selects a 4-byte block from the source and a 4-byte
-        // starting offset in the destination:
-        //   src_off = ((imm8 >> 2) & 1) * 4
-        //   dst_off = (imm8 & 3) * 4
-        // For output word j (0..8):
-        //   result.word[j] = sum over k in 0..4 of
-        //       |dst.bytes[dst_off + j + k] - src.bytes[src_off + k]|
-        // computed as signed differences of two unsigned bytes; the sum fits a
-        // u16.
         let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src_value = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.try_read_xmm(src_reg)?
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                self.read_memory_128(addr)?
-            }
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(
-                    "Invalid MPSADBW source".to_string(),
-                ));
-            }
-        };
+        let src_value = self.sse_source_128(inst, "MPSADBW")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let imm8 = inst.immediate8();
-
-        let src_off = (((imm8 >> 2) & 1) * 4) as u32;
-        let dst_off = ((imm8 & 3) * 4) as u32;
-
-        let dst_byte = |i: u32| ((dst_value >> (i * 8)) & 0xFF) as i32;
-        let src_byte = |i: u32| ((src_value >> (i * 8)) & 0xFF) as i32;
-
-        let mut result = 0u128;
-        for j in 0..8u32 {
-            let mut sum = 0i32;
-            for k in 0..4u32 {
-                sum += (dst_byte(dst_off + j + k) - src_byte(src_off + k)).abs();
-            }
-            result |= (sum as u16 as u128) << (j * 16);
-        }
-
+        let result = mpsadbw_lane(dst_value, src_value, inst.immediate8());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -1327,44 +1372,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_pmaddubsw(&mut self, inst: &Instruction) -> Result<()> {
-        // PMADDUBSW: Multiply and add packed unsigned/signed bytes (SSSE3).
-        // Eight output word lanes. For output word j (0..8) the two DESTINATION
-        // bytes are treated as UNSIGNED u8, the two SOURCE bytes as SIGNED i8:
-        //   out[j] = saturate_i16( dst[2j]*src[2j] + dst[2j+1]*src[2j+1] )
-        // Note the asymmetry — dst unsigned, src signed — and the signed
-        // saturation of the 16-bit sum to [-32768, 32767].
+        // PMADDUBSW (SSSE3). The destination is source 1 and so supplies the
+        // *unsigned* bytes — see `packed_madd_ubsw`, where that asymmetry lives.
         let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src_value = match inst.op_kind(1) {
-            OpKind::Register => {
-                let src_reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.try_read_xmm(src_reg)?
-            }
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 1)?;
-                self.read_memory_128(addr)?
-            }
-            _ => {
-                return Err(EmulatorError::UnsupportedInstruction(
-                    "Invalid PMADDUBSW source".to_string(),
-                ));
-            }
-        };
+        let src_value = self.sse_source_128(inst, "PMADDUBSW")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-
-        let mut result = 0u128;
-        for j in 0..8 {
-            let lo = 2 * j;
-            let hi = 2 * j + 1;
-            // Destination bytes are UNSIGNED, source bytes are SIGNED.
-            let dst_lo = ((dst_value >> (lo * 8)) & 0xFF) as u8 as i32;
-            let dst_hi = ((dst_value >> (hi * 8)) & 0xFF) as u8 as i32;
-            let src_lo = ((src_value >> (lo * 8)) & 0xFF) as u8 as i8 as i32;
-            let src_hi = ((src_value >> (hi * 8)) & 0xFF) as u8 as i8 as i32;
-            let sum = dst_lo * src_lo + dst_hi * src_hi;
-            let saturated = sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            result |= (saturated as u16 as u128) << (j * 16);
-        }
-
+        let result = packed_madd_ubsw(dst_value, src_value);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }

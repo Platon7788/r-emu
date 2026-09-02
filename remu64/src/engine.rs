@@ -1317,6 +1317,30 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Vmaxpd => self.execute_vmaxpd(inst),
             Mnemonic::Vminps => self.execute_vminps(inst),
             Mnemonic::Vminpd => self.execute_vminpd(inst),
+            // The AVX *scalar* forms. Three operands, not two: the bits above
+            // lane 0 come from source 1 rather than from the destination, and
+            // bits 255:128 are zeroed. See engine/instructions/avx_arithmetic.rs.
+            Mnemonic::Vaddss => self.execute_vaddss(inst),
+            Mnemonic::Vsubss => self.execute_vsubss(inst),
+            Mnemonic::Vmulss => self.execute_vmulss(inst),
+            Mnemonic::Vdivss => self.execute_vdivss(inst),
+            Mnemonic::Vsqrtss => self.execute_vsqrtss(inst),
+            Mnemonic::Vaddsd => self.execute_vaddsd(inst),
+            Mnemonic::Vsubsd => self.execute_vsubsd(inst),
+            Mnemonic::Vmulsd => self.execute_vmulsd(inst),
+            Mnemonic::Vdivsd => self.execute_vdivsd(inst),
+            Mnemonic::Vsqrtsd => self.execute_vsqrtsd(inst),
+            Mnemonic::Vmovss => self.execute_vmovss(inst),
+            Mnemonic::Vmovsd => self.execute_vmovsd(inst),
+            // VCOMISS/VUCOMISS/VCOMISD/VUCOMISD have the same two operands as
+            // their SSE originals and write nothing but EFLAGS, so there is no
+            // destination for the VEX zero-upper rule to apply to and no
+            // behaviour left for a separate handler to hold. They dispatch to
+            // the SSE handlers rather than to copies of them.
+            Mnemonic::Vcomiss => self.execute_comiss(inst),
+            Mnemonic::Vucomiss => self.execute_ucomiss(inst),
+            Mnemonic::Vcomisd => self.execute_comisd(inst),
+            Mnemonic::Vucomisd => self.execute_ucomisd(inst),
             Mnemonic::Vandps => self.execute_vandps(inst),
             Mnemonic::Vandpd => self.execute_vandpd(inst),
             Mnemonic::Vorps => self.execute_vorps(inst),
@@ -1423,9 +1447,40 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // (see engine/instructions/avx2_integer.rs).
             Mnemonic::Vpermd | Mnemonic::Vpermps => self.execute_vpermd(inst),
             Mnemonic::Vpermq | Mnemonic::Vpermpd => self.execute_vpermq(inst),
-            Mnemonic::Vperm2i128 => self.execute_vperm2i128(inst),
+            // VPERM2F128 and VEXTRACTF128 move 128-bit lanes and do not look at
+            // what is in them, so they are their integer twins bit for bit —
+            // the float/integer domain tag the two mnemonics differ by is a
+            // bypass-latency hint the hardware acts on and the architecture's
+            // result does not. Same argument as VMOVAPS/VMOVAPD.
+            Mnemonic::Vperm2i128 | Mnemonic::Vperm2f128 => self.execute_vperm2i128(inst),
             Mnemonic::Vinserti128 => self.execute_vinserti128(inst),
-            Mnemonic::Vextracti128 => self.execute_vextracti128(inst),
+            Mnemonic::Vextracti128 | Mnemonic::Vextractf128 => self.execute_vextracti128(inst),
+            // The VEX widening moves. Not per-128-bit-half: at VEX.256 they read
+            // only the *low* half of the source, so they cannot go through
+            // `execute_vex_unop`. See engine/instructions/packed_conversion.rs.
+            Mnemonic::Vpmovsxbw => self.execute_vpmovsxbw(inst),
+            Mnemonic::Vpmovsxbd => self.execute_vpmovsxbd(inst),
+            Mnemonic::Vpmovsxbq => self.execute_vpmovsxbq(inst),
+            Mnemonic::Vpmovsxwd => self.execute_vpmovsxwd(inst),
+            Mnemonic::Vpmovsxwq => self.execute_vpmovsxwq(inst),
+            Mnemonic::Vpmovsxdq => self.execute_vpmovsxdq(inst),
+            Mnemonic::Vpmovzxbw => self.execute_vpmovzxbw(inst),
+            Mnemonic::Vpmovzxbd => self.execute_vpmovzxbd(inst),
+            Mnemonic::Vpmovzxbq => self.execute_vpmovzxbq(inst),
+            Mnemonic::Vpmovzxwd => self.execute_vpmovzxwd(inst),
+            Mnemonic::Vpmovzxwq => self.execute_vpmovzxwq(inst),
+            Mnemonic::Vpmovzxdq => self.execute_vpmovzxdq(inst),
+            // The VEX horizontals and multiply-adds — per 128-bit lane, which
+            // for the horizontals is the whole surprise.
+            Mnemonic::Vphaddw => self.execute_vphaddw(inst),
+            Mnemonic::Vphaddd => self.execute_vphaddd(inst),
+            Mnemonic::Vphaddsw => self.execute_vphaddsw(inst),
+            Mnemonic::Vphsubw => self.execute_vphsubw(inst),
+            Mnemonic::Vphsubd => self.execute_vphsubd(inst),
+            Mnemonic::Vphsubsw => self.execute_vphsubsw(inst),
+            Mnemonic::Vpmaddwd => self.execute_vpmaddwd(inst),
+            Mnemonic::Vpmaddubsw => self.execute_vpmaddubsw(inst),
+            Mnemonic::Vmpsadbw => self.execute_vmpsadbw(inst),
             Mnemonic::Vpbroadcastb => self.execute_vpbroadcastb(inst),
             Mnemonic::Vpbroadcastw => self.execute_vpbroadcastw(inst),
             Mnemonic::Vpbroadcastd => self.execute_vpbroadcastd(inst),

@@ -1040,69 +1040,67 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    pub(crate) fn execute_movss(&mut self, inst: &Instruction) -> Result<()> {
-        // MOVSS: Move Scalar Single-Precision Floating-Point Value
-        // Moves a 32-bit single-precision floating-point value between memory and XMM register
-        // When loading from memory to XMM, zeroes the upper 96 bits of the XMM register
-        // When moving between XMM registers, preserves the upper 96 bits of the destination
-
+    /// `MOVSS`/`MOVSD` — the legacy SSE scalar moves, whose three forms do
+    /// **three different things** to the bits the move does not write.
+    ///
+    /// * `MOVSD xmm1, xmm2` (register to register) *merges*:
+    ///   `DEST[63:0] := SRC[63:0]` and `DEST[127:64]` is **unmodified**.
+    /// * `MOVSD xmm1, m64` (load) zeroes: `DEST[127:64] := 0`.
+    /// * `MOVSD m64, xmm1` (store) writes the lane and no register at all.
+    ///
+    /// **The first two are the pair that gets confused, and remu64 had it
+    /// wrong**: `execute_movsd_sse` zeroed `DEST[127:64]` on the register form
+    /// as well, which is the load's rule. The oracle found it at iteration 0
+    /// once `floats.rs` grew a case — before this wave neither mnemonic had one
+    /// in any form, which is how a bug this plain survived. MOVSS, written
+    /// separately, happened to have the merge right; sharing one body is what
+    /// stops the two from disagreeing again.
+    ///
+    /// The VEX forms have the same split and a third operand besides; see
+    /// `avx_arithmetic.rs`'s `execute_vex_move_scalar`.
+    fn execute_move_scalar(
+        &mut self,
+        inst: &Instruction,
+        mnemonic: &str,
+        lane_bits: u32,
+    ) -> Result<()> {
+        let lane_mask = (1u128 << lane_bits) - 1;
         match (inst.op_kind(0), inst.op_kind(1)) {
-            (OpKind::Register, OpKind::Memory) => {
-                // xmm, [mem] - load 32-bit float from memory to XMM register, zero upper bits
+            (OpKind::Register, OpKind::Register) => {
                 let dst_reg = self.convert_register(inst.op_register(0))?;
-                if !dst_reg.is_xmm() {
-                    return Err(EmulatorError::UnsupportedInstruction(
-                        "MOVSS destination must be XMM register".to_string(),
-                    ));
-                }
-
+                let src_reg = self.convert_register(inst.op_register(1))?;
+                let dst = self.engine.cpu.try_read_xmm(dst_reg)?;
+                let src = self.engine.cpu.try_read_xmm(src_reg)?;
+                let result = (dst & !lane_mask) | (src & lane_mask);
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
+            }
+            (OpKind::Register, OpKind::Memory) => {
+                let dst_reg = self.convert_register(inst.op_register(0))?;
                 let addr = self.calculate_memory_address(inst, 1)?;
-                let src_value = self.read_memory_sized(addr, 4)? as u32; // Read 32-bit float
-
-                // Zero entire XMM register and set lower 32 bits
-                self.engine
-                    .cpu
-                    .try_write_xmm_legacy(dst_reg, src_value as u128)?;
-                Ok(())
+                let value = self.read_memory_sized(addr, (lane_bits / 8) as usize)?;
+                self.engine.cpu.try_write_xmm_legacy(dst_reg, value as u128)
             }
             (OpKind::Memory, OpKind::Register) => {
-                // [mem], xmm - store lower 32 bits of XMM register to memory
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                if !src_reg.is_xmm() {
-                    return Err(EmulatorError::UnsupportedInstruction(
-                        "MOVSS source must be XMM register".to_string(),
-                    ));
-                }
-
+                let value = self.engine.cpu.try_read_xmm(src_reg)? as u64;
                 let addr = self.calculate_memory_address(inst, 0)?;
-                let src_value = self.engine.cpu.try_read_xmm(src_reg)? as u32; // Get lower 32 bits
-                self.write_memory_sized(addr, src_value as u64, 4)?;
-                Ok(())
+                self.write_memory_sized(addr, value & (lane_mask as u64), (lane_bits / 8) as usize)
             }
-            (OpKind::Register, OpKind::Register) => {
-                // xmm1, xmm2 - move lower 32 bits from xmm2 to xmm1, preserve upper bits of xmm1
-                let dst_reg = self.convert_register(inst.op_register(0))?;
-                let src_reg = self.convert_register(inst.op_register(1))?;
-
-                if !dst_reg.is_xmm() || !src_reg.is_xmm() {
-                    return Err(EmulatorError::UnsupportedInstruction(
-                        "MOVSS requires XMM registers".to_string(),
-                    ));
-                }
-
-                let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-                let src_value = self.engine.cpu.try_read_xmm(src_reg)?;
-
-                // Preserve upper 96 bits of destination, replace lower 32 bits with source
-                let result = (dst_value & !0xFFFFFFFF_u128) | (src_value & 0xFFFFFFFF);
-                self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
-                Ok(())
-            }
-            _ => Err(EmulatorError::UnsupportedInstruction(format!(
-                "Unsupported MOVSS operand types: {:?}, {:?}",
-                inst.op_kind(0),
-                inst.op_kind(1)
+            (a, b) => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Unsupported {mnemonic} operand types: {a:?}, {b:?}"
             ))),
         }
+    }
+
+    pub(crate) fn execute_movss(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_move_scalar(inst, "MOVSS", 32)
+    }
+
+    /// The SSE2 scalar-double move. Separate from
+    /// [`execute_movss`](Self::execute_movss) only because `MOVSD` also names
+    /// the string instruction and the dispatch has to pick between them — see
+    /// `engine.rs` — not because the two do anything different.
+    pub(crate) fn execute_movsd_sse(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_move_scalar(inst, "MOVSD", 64)
     }
 }

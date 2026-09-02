@@ -81,7 +81,9 @@
 
 use iced_x86::code_asm::*;
 
-use crate::{Approx, Case, Harness, LaneShape, X87_DST, X87_SRC_B, asm, predicate_cases};
+use crate::{
+    Approx, Case, Harness, LaneShape, X87_DST, X87_SRC_A, X87_SRC_B, asm, predicate_cases,
+};
 
 // ---------------------------------------------------------------------------
 // The four arithmetic operations, packed single. Each is a place where an
@@ -724,6 +726,54 @@ fn scalar_arithmetic() {
         Case::float("subsd", 64, asm(|a| a.subsd(xmm0, xmm1))),
         Case::float("mulsd", 64, asm(|a| a.mulsd(xmm0, xmm1))),
         Case::float("divsd", 64, asm(|a| a.divsd(xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// `MOVSS` and `MOVSD`, the legacy SSE scalar moves, whose **register-to-
+/// register form merges and whose load form zeroes** — the same split
+/// `VMOVSS`/`VMOVSD` have, one prefix away.
+///
+/// `MOVSD xmm1, xmm2` is `DEST[63:0] := SRC[63:0]` with `DEST[127:64]`
+/// *unmodified*; `MOVSD xmm1, m64` is the same low move with
+/// `DEST[127:64] := 0`. An implementation that used the load's rule for both is
+/// right about lane 0 and wrong about the other half, and nothing in this suite
+/// asked before this wave: neither mnemonic had a case at all, in either form,
+/// which is why the register forms are the first two below.
+///
+/// The load's result is `[value, 0]`, so its lanes still differ and it stays
+/// `LaneShape::Free`. The store direction writes memory and no register, so it
+/// goes through `Case::float_to_memory` and is checked by the scratch-page
+/// comparison.
+#[test]
+fn scalar_moves() {
+    let cases = vec![
+        Case::float("movss xmm, xmm", 32, asm(|a| a.movss(xmm0, xmm1))),
+        Case::float("movsd xmm, xmm", 64, asm(|a| a.movsd_2(xmm0, xmm1))),
+        Case::float(
+            "movss xmm, m32",
+            32,
+            asm(|a| a.movss(xmm0, dword_ptr(rsp + X87_SRC_A))),
+        )
+        .from_memory(),
+        Case::float(
+            "movsd xmm, m64",
+            64,
+            asm(|a| a.movsd_2(xmm0, qword_ptr(rsp + X87_SRC_A))),
+        )
+        .from_memory(),
+        Case::float_to_memory(
+            "movss m32, xmm",
+            32,
+            asm(|a| a.movss(dword_ptr(rsp + X87_DST), xmm0)),
+        ),
+        Case::float_to_memory(
+            "movsd m64, xmm",
+            64,
+            asm(|a| a.movsd_2(qword_ptr(rsp + X87_DST), xmm0)),
+        ),
     ];
     let mut h = Harness::new();
     h.run_all(cases);

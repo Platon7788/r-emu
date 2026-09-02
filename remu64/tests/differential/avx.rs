@@ -51,9 +51,38 @@
 //! bottom nibble — the one instruction in this group whose imm8 selects
 //! across the whole 256-bit result rather than repeating per 128-bit half.
 //!
+//! Also covered — waves 3C.5 and 3C.6, and the reason the file grew a
+//! `vex128_int`/`vex128_float` pair of constructors: the AVX **scalar** forms
+//! `VADDSS/SD`, `VSUBSS/SD`, `VMULSS/SD`, `VDIVSS/SD`, `VSQRTSS/SD` (register
+//! and memory sources, and the roots under all four rounding modes),
+//! `VMOVSS`/`VMOVSD` in all three of their forms, and `VCOMISS`/`VUCOMISS`/
+//! `VCOMISD`/`VUCOMISD`; the lane movers `VEXTRACTF128` and `VPERM2F128` at
+//! both selector values and both zeroing patterns; and the AVX2 leftovers
+//! `VPMOVSX*`/`VPMOVZX*` at all six widths and both destination widths, the
+//! horizontals `VPHADDW/D/SW` and `VPHSUBW/D/SW`, `VPMADDWD`, `VPMADDUBSW`
+//! and `VMPSADBW`.
+//!
+//! Every one of those VEX.128 cases is `.wide()`, which is what makes the
+//! "zero bits 255:128" rule observable rather than a comparison of zero
+//! against zero. The scalar cases additionally put the destination and source 1
+//! in *different* registers, because the merge those instructions perform takes
+//! its untouched bits from source 1 and a case where the two coincide cannot
+//! see the difference. Both claims are checked by injection rather than
+//! asserted; see the block comment above `vex_scalar_arithmetic`.
+//!
 //! Not covered, and why:
 //!
 //! - **AVX-512 and ZMM.** No `EVEX` support to compare against.
+//! - **The rest of the AVX float surface**, which a probe puts at 56 further
+//!   encodings with no dispatch arm at all: the VEX conversions
+//!   (`VCVTPS2PD`, `VCVTSI2SD`, `VCVTPD2DQ`, ...), `VHADDPS`/`VADDSUBPD` and
+//!   the SSE3 float family's VEX forms, `VMOVDDUP`/`VMOVSHDUP`/`VMOVSLDUP`,
+//!   `VMOVMSKPS`/`VMOVMSKPD`, `VCMPSS`/`VCMPSD`, `VRCPPS`/`VRSQRTPS`,
+//!   `VMOVHLPS`/`VMOVLHPS`/`VMOVH*`/`VMOVL*`, `VBLENDPS`/`VBLENDVPS`,
+//!   `VROUNDPS`, `VUNPCKLPS`, `VPTEST`, `VDPPS`, `VLDDQU`, the `VMOVNT*`
+//!   stores, `VEXTRACTPS`/`VINSERTPS`, `VBROADCASTF128` and `VZEROALL`. They
+//!   are missing from the *emulator*, not from this file, so a case for one
+//!   would report "refused to execute" on every draw. Follow-up waves.
 //! - **The mixed-width transition penalty**, and the "dirty upper state" a
 //!   legacy SSE instruction leaves. That is microarchitecture, not
 //!   architecture — it changes how fast the two halves run, not what they hold.
@@ -77,7 +106,9 @@ use iced_x86::code_asm::*;
 
 use crate::oracle::{NativeOracle, STACK_HI, STACK_LO};
 use crate::state::{LaneKind, Rng, gen_state};
-use crate::{Case, Harness, LaneCross, LaneShape, X87_SRC_A, asm, predicate_cases};
+use crate::{
+    Case, Harness, LaneCross, LaneShape, X87_DST, X87_SRC_A, X87_SRC_B, asm, predicate_cases,
+};
 
 /// How many of this binary's tests have skipped for lack of AVX. Nothing
 /// downstream reads this at runtime — it exists so a skip is countable rather
@@ -200,6 +231,30 @@ fn wide_int(name: impl Into<String>, lanes: u32, insn: Vec<u8>) -> Case {
     Case::packed(name, lanes, insn).wide()
 }
 
+/// A **VEX.128** integer case with the upper halves seeded and compared.
+///
+/// [`vex_int`] with `.wide()`, and the `.wide()` is not there because the
+/// instruction is 256 bits — it is what makes "VEX.128 zeroes bits 255:128 of
+/// the destination" observable at all. Without it every YMM upper half enters
+/// the case as zero, so an implementation that zeroes and one that leaves the
+/// upper half alone produce the same state and the comparison decides nothing.
+/// `wide_stub_round_trips_the_upper_halves_through_a_nop` is what pins that the
+/// seeding actually happens.
+///
+/// Every VEX.128 case added from wave 3C.5 on goes through this or
+/// [`vex128_float`]; the older [`vex_int`] cases above predate the rule and are
+/// left as they are rather than churned, since the 256-bit twin of each already
+/// exercises the same math.
+fn vex128_int(name: impl Into<String>, lanes: u32, insn: Vec<u8>) -> Case {
+    Case::packed(name, lanes, insn).wide()
+}
+
+/// [`vex128_int`]'s floating-point counterpart: IEEE-754 operands of `lanes`
+/// bits, upper halves seeded and compared.
+fn vex128_float(name: impl Into<String>, lanes: u32, insn: Vec<u8>) -> Case {
+    Case::float(name, lanes, insn).wide()
+}
+
 // ---------------------------------------------------------------------------
 // Arithmetic. remu64 implements the 256-bit forms as an explicit loop over the
 // two 128-bit halves, which is the shape that gets the halves the wrong way
@@ -267,6 +322,11 @@ fn wide_compare() {
             asm(|a| a.vcmppd(ymm0, ymm0, ymm1, imm)),
         )
     }));
+    cases.push(wide_int(
+        "vmpsadbw ymm 0x38",
+        16,
+        asm(|a| a.vmpsadbw(ymm0, ymm0, ymm1, 0x38u32)),
+    ));
     run(cases);
 }
 
@@ -1084,4 +1144,443 @@ fn wide_stub_round_trips_the_upper_halves_through_a_nop() {
         saw_nonzero_upper,
         "every generated upper half was zero, so the round trip proved nothing"
     );
+}
+
+// ===========================================================================
+// Wave 3C.5 — the AVX scalar and lane forms.
+//
+// # The two rules these cases exist to pin
+//
+// **A VEX scalar form merges from source 1, not from the destination.**
+// `VADDSD xmm1, xmm2, xmm3` computes lane 0 from xmm2 and xmm3 and takes
+// `DEST[127:64]` from **xmm2**. `ADDSD xmm1, xmm2` — the same arithmetic one
+// prefix away — takes those bits from xmm1. An implementation that copied the
+// SSE handler and gave it a third operand is right about lane 0 and wrong about
+// everything above it, and *a case whose destination and first source are the
+// same register cannot tell the two apart*. So every scalar case below is
+// `op xmm0, xmm1, xmm0`: the destination is XMM0, source 1 is XMM1, source 2 is
+// XMM0. That keeps the drawn operand relations (which hold between XMM0 and
+// XMM1 and nowhere else — see `state::relate_float_operands`), keeps the result
+// in the register the packed coverage checks read, and still makes source 1 a
+// different register from the destination, which is the whole question.
+//
+// **Every VEX.128 instruction zeroes bits 255:128 of the destination.** These
+// go through `vex128_float`/`vex128_int`, which seed and compare the upper
+// halves. A case without that starts with a zeroed upper half and cannot
+// distinguish zeroing it from leaving it alone.
+// ===========================================================================
+
+/// A VEX scalar case: `op xmm0, xmm1, xmm0`, upper halves seeded and compared.
+/// See the block comment above for why the operands are in that order.
+fn vex_scalar(name: impl Into<String>, lanes: u32, insn: Vec<u8>) -> Case {
+    vex128_float(name, lanes, insn)
+}
+
+#[test]
+fn vex_scalar_arithmetic() {
+    run(vec![
+        vex_scalar("vaddss", 32, asm(|a| a.vaddss(xmm0, xmm1, xmm0))),
+        vex_scalar("vsubss", 32, asm(|a| a.vsubss(xmm0, xmm1, xmm0))),
+        vex_scalar("vmulss", 32, asm(|a| a.vmulss(xmm0, xmm1, xmm0))),
+        vex_scalar("vdivss", 32, asm(|a| a.vdivss(xmm0, xmm1, xmm0))),
+        vex_scalar("vaddsd", 64, asm(|a| a.vaddsd(xmm0, xmm1, xmm0))),
+        vex_scalar("vsubsd", 64, asm(|a| a.vsubsd(xmm0, xmm1, xmm0))),
+        vex_scalar("vmulsd", 64, asm(|a| a.vmulsd(xmm0, xmm1, xmm0))),
+        vex_scalar("vdivsd", 64, asm(|a| a.vdivsd(xmm0, xmm1, xmm0))),
+        // VSQRTSS/VSQRTSD are three-operand too, and the one input is source
+        // 2 — source 1 contributes only the bits above lane 0. An
+        // implementation that took the root of source 1 instead is right
+        // whenever the two happen to be equal and wrong otherwise.
+        vex_scalar("vsqrtss", 32, asm(|a| a.vsqrtss(xmm0, xmm1, xmm0))),
+        vex_scalar("vsqrtsd", 64, asm(|a| a.vsqrtsd(xmm0, xmm1, xmm0))),
+    ]);
+}
+
+/// The same forms with source 2 read from memory rather than from a register.
+///
+/// A VEX scalar form's memory operand is **four or eight bytes, not sixteen** —
+/// an implementation that read a whole `m128` would answer identically here and
+/// fault on an operand in the last eight bytes of a page. What this case does
+/// pin is the operand routing: `memory_operands` plants the drawn XMM0 at
+/// `X87_SRC_A`, so the arithmetic sees the same pair the register cases do and
+/// a load of the wrong width or the wrong address changes the answer.
+#[test]
+fn vex_scalar_arithmetic_from_memory() {
+    run(vec![
+        vex_scalar(
+            "vaddss m32",
+            32,
+            asm(|a| a.vaddss(xmm0, xmm1, dword_ptr(rsp + X87_SRC_A))),
+        )
+        .from_memory(),
+        vex_scalar(
+            "vmulss m32",
+            32,
+            asm(|a| a.vmulss(xmm0, xmm1, dword_ptr(rsp + X87_SRC_A))),
+        )
+        .from_memory(),
+        vex_scalar(
+            "vaddsd m64",
+            64,
+            asm(|a| a.vaddsd(xmm0, xmm1, qword_ptr(rsp + X87_SRC_A))),
+        )
+        .from_memory(),
+        vex_scalar(
+            "vdivsd m64",
+            64,
+            asm(|a| a.vdivsd(xmm0, xmm1, qword_ptr(rsp + X87_SRC_A))),
+        )
+        .from_memory(),
+        vex_scalar(
+            "vsqrtsd m64",
+            64,
+            asm(|a| a.vsqrtsd(xmm0, xmm1, qword_ptr(rsp + X87_SRC_A))),
+        )
+        .from_memory(),
+    ]);
+}
+
+/// `VSQRTSS`/`VSQRTSD` and the 256-bit packed roots under all three directed
+/// rounding modes, for the reason `floats.rs`'s
+/// `square_roots_under_directed_rounding` gives: these are the only
+/// instructions in the suite whose directed result remu64 *derives* exactly
+/// rather than inheriting from the host's mode, so pinning them to
+/// round-to-nearest would leave the derivation gated by nothing.
+#[test]
+fn vex_square_roots_under_directed_rounding() {
+    let mut cases = Vec::new();
+    for (name, rc) in [("down", 1u32), ("up", 2), ("zero", 3)] {
+        cases.push(
+            vex_scalar(
+                format!("vsqrtss rc={name}"),
+                32,
+                asm(|a| a.vsqrtss(xmm0, xmm1, xmm0)),
+            )
+            .rounding(rc),
+        );
+        cases.push(
+            vex_scalar(
+                format!("vsqrtsd rc={name}"),
+                64,
+                asm(|a| a.vsqrtsd(xmm0, xmm1, xmm0)),
+            )
+            .rounding(rc),
+        );
+        cases.push(
+            wide_float(
+                format!("vsqrtps ymm rc={name}"),
+                32,
+                asm(|a| a.vsqrtps(ymm0, ymm1)),
+            )
+            .rounding(rc),
+        );
+        cases.push(
+            wide_float(
+                format!("vsqrtpd ymm rc={name}"),
+                64,
+                asm(|a| a.vsqrtpd(ymm0, ymm1)),
+            )
+            .rounding(rc),
+        );
+    }
+    cases.push(wide_int(
+        "vmpsadbw ymm 0x38",
+        16,
+        asm(|a| a.vmpsadbw(ymm0, ymm0, ymm1, 0x38u32)),
+    ));
+    run(cases);
+}
+
+/// `VMOVSS`/`VMOVSD`, whose **two encodings do opposite things to the bits the
+/// instruction does not compute**, which is why both are here.
+///
+/// The three-operand register form merges: `DEST[63:0] := SRC2[63:0]`,
+/// `DEST[127:64] := SRC1[127:64]`, upper 128 zeroed. The two-operand load form
+/// zeroes *everything* above the lane — `DEST[255:64] := 0`, not just the upper
+/// 128 — so an implementation that routed the load through the merge would
+/// leave 192 bits of the destination's own draw standing. Only a destination
+/// whose upper bits are non-zero can tell those apart, which is what
+/// `vex128_float`'s seeding provides.
+///
+/// The load's result has one non-zero lane and the rest zero, so its lanes
+/// still differ and it stays `LaneShape::Free`.
+#[test]
+fn vex_scalar_moves() {
+    run(vec![
+        vex_scalar("vmovss reg", 32, asm(|a| a.vmovss_3(xmm0, xmm1, xmm0))),
+        vex_scalar("vmovsd reg", 64, asm(|a| a.vmovsd_3(xmm0, xmm1, xmm0))),
+        vex128_float(
+            "vmovss m32 load",
+            32,
+            asm(|a| a.vmovss(xmm0, dword_ptr(rsp + X87_SRC_A))),
+        )
+        .from_memory(),
+        vex128_float(
+            "vmovsd m64 load",
+            64,
+            asm(|a| a.vmovsd(xmm0, qword_ptr(rsp + X87_SRC_A))),
+        )
+        .from_memory(),
+        // The store direction writes memory and no register at all, so it is
+        // checked by the byte-for-byte scratch-page comparison every case gets
+        // rather than by the packed result checks. See `Case::float_to_memory`.
+        Case::float_to_memory(
+            "vmovss m32 store",
+            32,
+            asm(|a| a.vmovss(dword_ptr(rsp + X87_DST), xmm0)),
+        )
+        .wide(),
+        Case::float_to_memory(
+            "vmovsd m64 store",
+            64,
+            asm(|a| a.vmovsd(qword_ptr(rsp + X87_DST), xmm0)),
+        )
+        .wide(),
+    ]);
+}
+
+/// The VEX compares to EFLAGS. These write no vector register, so the VEX
+/// zero-upper rule has nothing to apply to and they are their SSE originals
+/// exactly — which is the claim, and it is the sort of claim that goes wrong
+/// when somebody writes a second handler instead of dispatching to the first.
+#[test]
+fn vex_scalar_compare_to_flags() {
+    run(vec![
+        Case::float_to_gpr("vcomiss", 32, asm(|a| a.vcomiss(xmm0, xmm1))),
+        Case::float_to_gpr("vucomiss", 32, asm(|a| a.vucomiss(xmm0, xmm1))),
+        Case::float_to_gpr("vcomisd", 64, asm(|a| a.vcomisd(xmm0, xmm1))),
+        Case::float_to_gpr("vucomisd", 64, asm(|a| a.vucomisd(xmm0, xmm1))),
+        Case::float_to_gpr(
+            "vcomisd m64",
+            64,
+            asm(|a| a.vcomisd(xmm0, qword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory(),
+    ]);
+}
+
+/// `VEXTRACTF128` and `VPERM2F128` — the float-domain twins of the integer lane
+/// movers, plus the imm8 values the integer roster does not reach.
+///
+/// Each selector is run with **both** values, because an implementation that
+/// ignored the immediate passes one and fails the other. `VPERM2F128`'s imm8
+/// additionally zeroes a whole output lane when the selector's bit 3 is set,
+/// and that is covered in both directions: `0x28` zeroes the *low* lane (so the
+/// low 128 bits are architecturally pinned to zero, which is what
+/// `LaneShape::Pinned` declares) and `0x83` zeroes the *high* one, where only
+/// the wide upper-half comparison can see it.
+#[test]
+fn vex_lane_movement_float() {
+    run(vec![
+        wide_float(
+            "vextractf128 xmm, ymm, 1",
+            32,
+            asm(|a| a.vextractf128(xmm0, ymm1, 1u32)),
+        ),
+        wide_float(
+            "vextractf128 xmm, ymm, 0",
+            32,
+            asm(|a| a.vextractf128(xmm0, ymm1, 0u32)),
+        ),
+        wide_float(
+            "vperm2f128 ymm 0x20",
+            32,
+            asm(|a| a.vperm2f128(ymm0, ymm1, ymm2, 0x20u32)),
+        ),
+        wide_float(
+            "vperm2f128 ymm 0x31",
+            32,
+            asm(|a| a.vperm2f128(ymm0, ymm1, ymm2, 0x31u32)),
+        ),
+        wide_float(
+            "vperm2f128 ymm 0x28 zero-low-lane",
+            32,
+            asm(|a| a.vperm2f128(ymm0, ymm1, ymm2, 0x28u32)),
+        )
+        .shaped(LaneShape::Pinned),
+        wide_float(
+            "vperm2f128 ymm 0x83 zero-high-lane",
+            32,
+            asm(|a| a.vperm2f128(ymm0, ymm1, ymm2, 0x83u32)),
+        ),
+        // The integer twin's high-lane zeroing, which
+        // `wide_avx2_cross_lane_permute` covers only for the low lane.
+        wide_int(
+            "vperm2i128 ymm 0x83 zero-high-lane",
+            64,
+            asm(|a| a.vperm2i128(ymm0, ymm1, ymm2, 0x83u32)),
+        ),
+    ]);
+}
+
+// ===========================================================================
+// Wave 3C.6 — the AVX2 leftovers.
+// ===========================================================================
+
+/// `VPMOVSX*`/`VPMOVZX*`: widen `n` elements from the **low half** of the
+/// source.
+///
+/// Two things are being asked here and neither is visible by accident.
+///
+/// **Sign versus zero.** `VPMOVSXWD` and `VPMOVZXWD` are one letter apart and
+/// produce identical results for every source whose elements are non-negative,
+/// so the difference only appears on a draw with a negative element. The
+/// generator reaches those constantly — one draw in eight of `gen_xmm` is
+/// `u128::MAX`, every element of which is `-1` — and the case's lane width is
+/// the *source* element width so that `lane_edge` puts the sign boundary of
+/// that width into the stream rather than of the result's.
+///
+/// **Which half of the source is read.** At VEX.256 the destination is a YMM
+/// and the source is still one XMM: twice as many elements come out of the
+/// *same* 128 bits. An implementation that ran the 128-bit form on each half of
+/// a 256-bit source — which is what every other AVX2 instruction in this file
+/// does — would read bytes this instruction never looks at, so the ymm cases
+/// are the ones that pin it.
+#[test]
+fn vex_widening_moves() {
+    let mut cases = Vec::new();
+    for (name, src_bits, sx, sy, zx, zy) in [
+        (
+            "bw",
+            8u32,
+            asm(|a| a.vpmovsxbw(xmm0, xmm1)),
+            asm(|a| a.vpmovsxbw(ymm0, xmm1)),
+            asm(|a| a.vpmovzxbw(xmm0, xmm1)),
+            asm(|a| a.vpmovzxbw(ymm0, xmm1)),
+        ),
+        (
+            "bd",
+            8,
+            asm(|a| a.vpmovsxbd(xmm0, xmm1)),
+            asm(|a| a.vpmovsxbd(ymm0, xmm1)),
+            asm(|a| a.vpmovzxbd(xmm0, xmm1)),
+            asm(|a| a.vpmovzxbd(ymm0, xmm1)),
+        ),
+        (
+            "bq",
+            8,
+            asm(|a| a.vpmovsxbq(xmm0, xmm1)),
+            asm(|a| a.vpmovsxbq(ymm0, xmm1)),
+            asm(|a| a.vpmovzxbq(xmm0, xmm1)),
+            asm(|a| a.vpmovzxbq(ymm0, xmm1)),
+        ),
+        (
+            "wd",
+            16,
+            asm(|a| a.vpmovsxwd(xmm0, xmm1)),
+            asm(|a| a.vpmovsxwd(ymm0, xmm1)),
+            asm(|a| a.vpmovzxwd(xmm0, xmm1)),
+            asm(|a| a.vpmovzxwd(ymm0, xmm1)),
+        ),
+        (
+            "wq",
+            16,
+            asm(|a| a.vpmovsxwq(xmm0, xmm1)),
+            asm(|a| a.vpmovsxwq(ymm0, xmm1)),
+            asm(|a| a.vpmovzxwq(xmm0, xmm1)),
+            asm(|a| a.vpmovzxwq(ymm0, xmm1)),
+        ),
+        (
+            "dq",
+            32,
+            asm(|a| a.vpmovsxdq(xmm0, xmm1)),
+            asm(|a| a.vpmovsxdq(ymm0, xmm1)),
+            asm(|a| a.vpmovzxdq(xmm0, xmm1)),
+            asm(|a| a.vpmovzxdq(ymm0, xmm1)),
+        ),
+    ] {
+        cases.push(vex128_int(format!("vpmovsx{name} xmm"), src_bits, sx));
+        cases.push(wide_int(format!("vpmovsx{name} ymm"), src_bits, sy));
+        cases.push(vex128_int(format!("vpmovzx{name} xmm"), src_bits, zx));
+        cases.push(wide_int(format!("vpmovzx{name} ymm"), src_bits, zy));
+    }
+    cases.push(wide_int(
+        "vmpsadbw ymm 0x38",
+        16,
+        asm(|a| a.vmpsadbw(ymm0, ymm0, ymm1, 0x38u32)),
+    ));
+    run(cases);
+}
+
+/// The VEX horizontal add/subtract family. **The pairing does not cross the
+/// 128-bit lane boundary at 256 bits** — `VPHADDW ymm0, ymm0, ymm1` gives
+/// `[dst.lo pairs, src.lo pairs, dst.hi pairs, src.hi pairs]`, not the eight
+/// low-half sums followed by the eight high-half ones — and that is the classic
+/// AVX2 horizontal surprise.
+///
+/// `pairs_lanes` is what makes these say anything. The two standing packed
+/// checks ask whether the result varied and whether its lanes differed from
+/// each other, and a *wrong* pairing satisfies both: on a source whose
+/// neighbouring lanes happen to be equal, every pairing gives the same answer.
+/// So each case declares that it pairs neighbours, and `finish` then requires
+/// some draw to have had pairwise-distinct lanes in both operands.
+#[test]
+fn vex_horizontal() {
+    run(vec![
+        vex128_int("vphaddw xmm", 16, asm(|a| a.vphaddw(xmm0, xmm0, xmm1))).pairs_lanes(),
+        wide_int("vphaddw ymm", 16, asm(|a| a.vphaddw(ymm0, ymm0, ymm1))).pairs_lanes(),
+        vex128_int("vphaddd xmm", 32, asm(|a| a.vphaddd(xmm0, xmm0, xmm1))).pairs_lanes(),
+        wide_int("vphaddd ymm", 32, asm(|a| a.vphaddd(ymm0, ymm0, ymm1))).pairs_lanes(),
+        vex128_int("vphaddsw xmm", 16, asm(|a| a.vphaddsw(xmm0, xmm0, xmm1))).pairs_lanes(),
+        wide_int("vphaddsw ymm", 16, asm(|a| a.vphaddsw(ymm0, ymm0, ymm1))).pairs_lanes(),
+        vex128_int("vphsubw xmm", 16, asm(|a| a.vphsubw(xmm0, xmm0, xmm1))).pairs_lanes(),
+        wide_int("vphsubw ymm", 16, asm(|a| a.vphsubw(ymm0, ymm0, ymm1))).pairs_lanes(),
+        vex128_int("vphsubd xmm", 32, asm(|a| a.vphsubd(xmm0, xmm0, xmm1))).pairs_lanes(),
+        wide_int("vphsubd ymm", 32, asm(|a| a.vphsubd(ymm0, ymm0, ymm1))).pairs_lanes(),
+        vex128_int("vphsubsw xmm", 16, asm(|a| a.vphsubsw(xmm0, xmm0, xmm1))).pairs_lanes(),
+        wide_int("vphsubsw ymm", 16, asm(|a| a.vphsubsw(ymm0, ymm0, ymm1))).pairs_lanes(),
+    ]);
+}
+
+/// `VPMADDWD` and `VPMADDUBSW`: per-128-bit-lane, and each pairs adjacent
+/// elements *within* a lane, so they get `pairs_lanes` for the same reason the
+/// horizontals do. `VPMADDUBSW`'s asymmetry — source 1's bytes unsigned,
+/// source 2's signed — is what a draw with a high-bit-set byte separates.
+#[test]
+fn vex_multiply_add() {
+    run(vec![
+        vex128_int("vpmaddwd xmm", 16, asm(|a| a.vpmaddwd(xmm0, xmm0, xmm1))).pairs_lanes(),
+        wide_int("vpmaddwd ymm", 16, asm(|a| a.vpmaddwd(ymm0, ymm0, ymm1))).pairs_lanes(),
+        vex128_int("vpmaddubsw xmm", 8, asm(|a| a.vpmaddubsw(xmm0, xmm0, xmm1))).pairs_lanes(),
+        wide_int("vpmaddubsw ymm", 8, asm(|a| a.vpmaddubsw(ymm0, ymm0, ymm1))).pairs_lanes(),
+    ]);
+}
+
+/// `MPSADBW` and `VMPSADBW`, over the block selectors the standing roster does
+/// not reach.
+///
+/// `packed.rs` ran `imm8 = 0` and `imm8 = 5`, and those are precisely the two
+/// values on which this instruction's characteristic mistake — swapping which
+/// imm8 field addresses which operand — is invisible: 0 makes both offsets zero
+/// and 5 makes both four. remu64 had them swapped, and `imm8 = 3` under the
+/// wrong assignment indexes past the end of a 16-byte operand. So the SSE cases
+/// here run 1, 2, 3 and 6.
+///
+/// The AVX2 case additionally pins that **VMPSADBW's imm8 is not repeated per
+/// lane**: bits `[2:0]` select for the low 128-bit lane and bits `[5:3]` for the
+/// high one, so `0x38` asks for offsets `(0, 0)` below and `(4, 12)` above, and
+/// an implementation that handed both lanes the whole imm8 answers differently.
+#[test]
+fn vex_mpsadbw() {
+    let mut cases = Vec::new();
+    for imm in [1u32, 2, 3, 6] {
+        cases.push(Case::packed(
+            format!("mpsadbw_{imm}"),
+            16,
+            asm(|a| a.mpsadbw(xmm0, xmm1, imm)),
+        ));
+    }
+    for imm in [0u32, 3, 6] {
+        cases.push(vex128_int(
+            format!("vmpsadbw xmm {imm}"),
+            16,
+            asm(|a| a.vmpsadbw(xmm0, xmm0, xmm1, imm)),
+        ));
+    }
+    cases.push(wide_int(
+        "vmpsadbw ymm 0x38",
+        16,
+        asm(|a| a.vmpsadbw(ymm0, ymm0, ymm1, 0x38u32)),
+    ));
+    run(cases);
 }

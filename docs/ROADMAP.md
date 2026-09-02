@@ -476,9 +476,35 @@ here — and each re-probed afterwards so the count is measured, not asserted:
   The CPUID transition was made explicit rather than silent, as designed: setting the bit
   without a row in the honesty test fails with *"advertises bits with no row"* — verified by
   removing the row again afterwards.
-- `[ ]` **3C.5 AVX scalar and lane:** `VADDSD` `VADDSS` `VSUBSD` `VMULSD` `VDIVSD` `VSQRTSD`
-  `VMOVSS` `VMOVSD` `VUCOMISD` `VEXTRACTF128` `VPERM2F128`.
-- `[ ]` **3C.6 AVX2 leftovers:** `VPMOVSX*` `VPMOVZX*` `VPHADDW` `VPMADDWD` `VMPSADBW`.
+- `[x]` **3C.5 + 3C.6 AVX scalar, lane ops and AVX2 — done. 0 of 74 probed forms missing.**
+  The probe found far more than the list: **100 of 108 VEX encodings had no dispatch arm**,
+  only eight did. 44 mnemonics now dispatch that did not, including eleven that were on no
+  list — the remaining `VPMOVSX*`/`VPMOVZX*` widths, `VPHADDSW`, `VPHSUB*`, `VPMADDUBSW` —
+  because they fall out of the same helper.
+  **Two real bugs, one of them a shipped panic.** `MPSADBW` had its two `imm8` fields
+  addressing the wrong operands, and the standing roster ran `imm8 = 0` and `imm8 = 5` —
+  *precisely the two values on which the swap is invisible*, since 0 makes both offsets zero
+  and 5 makes both four. Under the swap, `imm8` of 2, 3 or 6 indexes past the end of a
+  sixteen-byte value: a `u128` shift of 176, which is a **debug-build panic that shipped**. The
+  roster now runs those values. And `MOVSD xmm1, xmm2` *zeroed* the destination's high half
+  where the register form must **merge** — only the load form zeroes; neither `MOVSS` nor
+  `MOVSD` had an oracle case in any form, and adding one failed at iteration 0.
+  Verified by injection: skipping the VEX upper-128 zeroing fails four test functions at
+  iteration 0 **with a draw whose upper half is non-zero**, so the cases distinguish zeroing
+  from leaving alone; taking a scalar's merged bits from the destination instead of source 1
+  fails at iteration 0; flipping `VPMOVSXWD` to zero-extend fails at iteration 0 on a source
+  whose word lane is `0x8001`; and `VPHADDW` pairing across the 256-bit lane boundary fails at
+  iteration 0.
+  **Net −645 lines while adding 44 instructions.** `avx_arithmetic.rs` went from 1420 lines of
+  hand-unrolled per-half loops to 300 by routing through the existing VEX helpers and wave
+  3C.1's `map_packed`/`map_lanes`, so the NaN, signed-zero and rounding rules now exist once.
+  The twelve `PMOVSX*`/`PMOVZX*` handlers collapsed into one helper shared with their twelve
+  VEX forms.
+- `[ ]` **The 56 VEX gaps this wave measured and did not close**, now recorded in `avx.rs`'s
+  own "not covered" section rather than in prose here: the whole VEX conversion family,
+  `VMOVMSKPS`/`VMOVMSKPD`, `VCMPSS`/`VCMPSD`, `VMOVHLPS`/`VMOVLHPS` and the VEX half-moves,
+  `VBLENDPS`/`VBLENDVPS`, `VROUNDPS`, `VPTEST`, `VDPPS`, `VLDDQU`, the `VMOVNT*` stores,
+  `VEXTRACTPS`/`VINSERTPS`, `VBROADCASTF128`, `VZEROALL`, and the SSE3 float VEX forms.
 - `[ ]` **3C.7 the stragglers:** the `FCMOVcc` family (promised by `CPUID.1:EDX.CMOV` with
   `FPU`, both set — the bit stays because `CMOVcc` works and is baseline, so this is recorded
   rather than hidden); `FXRSTOR64`, which shares nothing with `FXRSTOR`'s arm and is what
