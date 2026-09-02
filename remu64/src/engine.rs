@@ -1549,6 +1549,31 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Subps => self.execute_subps(inst),
             Mnemonic::Mulps => self.execute_mulps(inst),
             Mnemonic::Divps => self.execute_divps(inst),
+            // The packed-double siblings. CPUID has advertised SSE2 all along
+            // while these fell to the unsupported arm, so every one of them is
+            // an advertised instruction the engine refused to run.
+            Mnemonic::Addpd => self.execute_addpd(inst),
+            Mnemonic::Subpd => self.execute_subpd(inst),
+            Mnemonic::Mulpd => self.execute_mulpd(inst),
+            Mnemonic::Divpd => self.execute_divpd(inst),
+            // MIN/MAX at both widths and both shapes. Their NaN and signed-zero
+            // rules are the SDM's, not the language's — see `sse_max`.
+            Mnemonic::Maxps => self.execute_maxps(inst),
+            Mnemonic::Minps => self.execute_minps(inst),
+            Mnemonic::Maxpd => self.execute_maxpd(inst),
+            Mnemonic::Minpd => self.execute_minpd(inst),
+            Mnemonic::Maxss => self.execute_maxss(inst),
+            Mnemonic::Minss => self.execute_minss(inst),
+            Mnemonic::Maxsd => self.execute_maxsd(inst),
+            Mnemonic::Minsd => self.execute_minsd(inst),
+            Mnemonic::Sqrtps => self.execute_sqrtps(inst),
+            Mnemonic::Sqrtpd => self.execute_sqrtpd(inst),
+            Mnemonic::Sqrtss => self.execute_sqrtss(inst),
+            Mnemonic::Sqrtsd => self.execute_sqrtsd(inst),
+            Mnemonic::Rcpps => self.execute_rcpps(inst),
+            Mnemonic::Rcpss => self.execute_rcpss(inst),
+            Mnemonic::Rsqrtps => self.execute_rsqrtps(inst),
+            Mnemonic::Rsqrtss => self.execute_rsqrtss(inst),
             Mnemonic::Andps => self.execute_andps(inst),
             Mnemonic::Orps => self.execute_orps(inst),
             Mnemonic::Cvtps2pd => self.execute_cvtps2pd(inst),

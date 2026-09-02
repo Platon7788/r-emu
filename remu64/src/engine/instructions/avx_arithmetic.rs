@@ -1,6 +1,6 @@
 #![allow(clippy::needless_range_loop)]
 
-use super::sse_binary;
+use super::{sse_binary, sse_max, sse_min};
 use crate::HookManager;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
@@ -1068,12 +1068,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                     let a = f32::from_bits(a_bits);
                     let b = f32::from_bits(b_bits);
-                    // Handle NaN propagation: if either is NaN, result is second operand
-                    let max_val = if a.is_nan() || b.is_nan() {
-                        b
-                    } else {
-                        a.max(b)
-                    };
+                    let max_val = sse_max(a, b);
                     float_results[i] = max_val.to_bits();
                 }
 
@@ -1115,11 +1110,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let a = f32::from_bits(a_bits);
                 let b = f32::from_bits(b_bits);
-                let max_val = if a.is_nan() || b.is_nan() {
-                    b
-                } else {
-                    a.max(b)
-                };
+                let max_val = sse_max(a, b);
                 float_results[i] = max_val.to_bits();
             }
 
@@ -1178,11 +1169,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                     let a = f64::from_bits(a_bits);
                     let b = f64::from_bits(b_bits);
-                    let max_val = if a.is_nan() || b.is_nan() {
-                        b
-                    } else {
-                        a.max(b)
-                    };
+                    let max_val = sse_max(a, b);
                     double_results[i] = max_val.to_bits();
                 }
 
@@ -1221,11 +1208,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let a = f64::from_bits(a_bits);
                 let b = f64::from_bits(b_bits);
-                let max_val = if a.is_nan() || b.is_nan() {
-                    b
-                } else {
-                    a.max(b)
-                };
+                let max_val = sse_max(a, b);
                 double_results[i] = max_val.to_bits();
             }
 
@@ -1282,12 +1265,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                     let a = f32::from_bits(a_bits);
                     let b = f32::from_bits(b_bits);
-                    // Handle NaN propagation: if either is NaN, result is second operand
-                    let min_val = if a.is_nan() || b.is_nan() {
-                        b
-                    } else {
-                        a.min(b)
-                    };
+                    let min_val = sse_min(a, b);
                     float_results[i] = min_val.to_bits();
                 }
 
@@ -1329,11 +1307,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let a = f32::from_bits(a_bits);
                 let b = f32::from_bits(b_bits);
-                let min_val = if a.is_nan() || b.is_nan() {
-                    b
-                } else {
-                    a.min(b)
-                };
+                let min_val = sse_min(a, b);
                 float_results[i] = min_val.to_bits();
             }
 
@@ -1392,11 +1366,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                     let a = f64::from_bits(a_bits);
                     let b = f64::from_bits(b_bits);
-                    let min_val = if a.is_nan() || b.is_nan() {
-                        b
-                    } else {
-                        a.min(b)
-                    };
+                    let min_val = sse_min(a, b);
                     double_results[i] = min_val.to_bits();
                 }
 
@@ -1435,11 +1405,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                 let a = f64::from_bits(a_bits);
                 let b = f64::from_bits(b_bits);
-                let min_val = if a.is_nan() || b.is_nan() {
-                    b
-                } else {
-                    a.min(b)
-                };
+                let min_val = sse_min(a, b);
                 double_results[i] = min_val.to_bits();
             }
 

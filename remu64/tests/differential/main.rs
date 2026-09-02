@@ -75,9 +75,13 @@
 //! And: packed and scalar floating point — the SSE arithmetic, logic, compare
 //! and lane-movement families, the scalar single and double forms, COMISS and
 //! UCOMISS, the conversions in both directions and between the two float
-//! widths, and the VEX forms at 128 *and* 256 bits. MXCSR is transferred and
-//! pinned; NaN payloads are compared bit for bit, because the SDM specifies
-//! them. See `floats.rs` and `avx.rs`.
+//! widths, and the VEX forms at 128 *and* 256 bits. MXCSR is transferred, and
+//! pinned for everything but the square roots; NaN payloads are compared bit
+//! for bit, because the SDM specifies them. The only result anywhere in this
+//! harness that is *not* compared bit for bit is
+//! `RCPPS`/`RCPSS`/`RSQRTPS`/`RSQRTSS`, whose value the architecture bounds
+//! instead of naming — [`Approx`] argues that out rather than assuming it. See
+//! `floats.rs` and `avx.rs`.
 //!
 //! And: x87 — the loads, stores, constants, stack movement, status and control
 //! words and FNSTENV, including the `fldz; fnstenv; pop` GetEIP idiom. No FPU
@@ -152,11 +156,15 @@
 //! - **AVX-512 and ZMM**, for the same reason — no EVEX support to compare.
 //! - **AVX2 packed integer at 256 bits.** remu64's VEX integer roster is four
 //!   mnemonics deep and 128-bit only; the gap is in the emulator. See `avx.rs`.
-//! - **A varied MXCSR rounding mode**, and **the x87 80-bit memory formats**.
-//!   Both are cases where remu64 holds less state than the hardware — it has no
-//!   MXCSR at all, and its FPU stack is `f64` — so the divergence would be
-//!   constant and uninformative rather than a finding. `floats.rs` and `x87.rs`
-//!   set out each in full.
+//! - **A varied MXCSR rounding mode, for everything but the square roots**, and
+//!   **the x87 80-bit memory formats**. Both are cases where remu64 holds less
+//!   state than the hardware — its ordinary floating point is Rust arithmetic
+//!   that inherits the *host process's* rounding mode rather than the emulated
+//!   MXCSR, and its FPU stack is `f64` — so the divergence would be constant
+//!   and uninformative rather than a finding. The square roots are the one
+//!   family that derives its directed result from the nearest one instead of
+//!   asking the host, so they *are* run under all four modes; `Case::rounding`,
+//!   `floats.rs` and `x87.rs` set out each in full.
 //! - **Memory operands beyond the scratch stack**, and RIP-relative
 //!   addressing, which cannot name the same byte in both engines.
 //! - **`Mode16` string operations**, and the 16-bit address size generally.
@@ -251,8 +259,8 @@ use iced_x86::{Decoder, DecoderOptions, Formatter, NasmFormatter};
 
 use oracle::{Mode32Oracle, NativeOracle, STACK_HI, STACK_LO, STACK_OFF, narrow_to_mode32};
 use state::{
-    ARITH_FLAGS, DEFAULT_LANES, DF, GPR_NAMES, LaneKind, MXCSR_MODE, Rng, X86State, gen_state,
-    lane_is_denormal, lane_is_inf, lane_is_nan, lane_of,
+    ARITH_FLAGS, DEFAULT_LANES, DF, GPR_NAMES, LaneKind, MXCSR_DEFAULT, MXCSR_MODE, Rng, X86State,
+    gen_state, lane_is_denormal, lane_is_inf, lane_is_nan, lane_of,
 };
 use strings::{Repeat, StringPlan};
 
@@ -384,6 +392,55 @@ pub enum Mode32Reach {
     Data { offset: usize },
 }
 
+/// How much of a case's result is an *approximation* rather than a value the
+/// architecture pins.
+///
+/// `RCPPS`, `RCPSS`, `RSQRTPS` and `RSQRTSS` are the four instructions in this
+/// suite whose result is not a number the SDM names. It promises a bound and
+/// nothing more — "|Relative Error| ≤ 1.5 ∗ 2^−12" — and leaves the value to the
+/// implementation, which is why two CPUs that both obey the specification
+/// disagree bit for bit and why a Newton step is what compilers wrap them in.
+///
+/// So a bit-for-bit comparison here would not be a correctness test at all: it
+/// would pin remu64 to *this* CPU's lookup table, pass on this machine, and
+/// fail on the next one for a reason that is not a bug. Dropping the four out
+/// of the oracle instead would be worse — the operand routing, the lane order,
+/// the special-value table and the scalar forms' untouched high lanes are all
+/// exactly specified, and all of them are things an implementation gets wrong.
+///
+/// What is compared is therefore what the architecture actually guarantees:
+///
+/// - every result that is a NaN, an infinity or a zero must match **bit for
+///   bit**. Those are the rows of the SDM's result table for these
+///   instructions, and they are pinned exactly like any other result;
+/// - every finite non-zero result must agree with remu64's to within the SDM's
+///   relative-error bound. remu64 returns the correctly-rounded exact value —
+///   see `sse_reciprocal` — so this reads as "the hardware's approximation is
+///   as accurate as the specification requires", which is the whole of what the
+///   specification says.
+///
+/// A wrong lane, a wrong operand, a missed special value, or a scalar form that
+/// clobbered its destination's high lanes all still fail. Only the low bits of
+/// an approximation are let through, and only where the architecture itself
+/// declines to name them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Approx {
+    /// Every lane of the result is an approximation — the packed forms.
+    AllLanes,
+    /// Only lane 0; the rest are the destination's own bits, copied, and must
+    /// match exactly. The scalar forms, where copying too much is the
+    /// characteristic bug.
+    LowLaneOnly,
+}
+
+/// The SDM's bound on `RCP*`/`RSQRT*`: `|Relative Error| ≤ 1.5 ∗ 2^−12`.
+///
+/// Applied against remu64's result rather than against the unrepresentable
+/// exact one. remu64's is the correctly-rounded value, within `2^-24` relative
+/// of exact, so the difference between the two denominators is twenty orders of
+/// magnitude below the bound and cannot decide a case either way.
+const APPROX_RELATIVE_ERROR: f64 = 1.5 * (1.0 / 4096.0);
+
 /// What a packed case has to be shown to have *reached*, over and above
 /// producing a result.
 ///
@@ -465,6 +522,12 @@ pub struct Case {
     /// This case is one of the decode-divergence cases, and declares the input
     /// condition its draws have to have reached. See `decode.rs`.
     pub reach: Option<Mode32Reach>,
+    /// This case computes an *approximation* whose value the architecture does
+    /// not pin, so its destination is compared under the SDM's error bound
+    /// rather than bit for bit. See [`Approx`].
+    pub approx: Option<Approx>,
+    /// The MXCSR both engines run this case under. See [`Case::rounding`].
+    pub mxcsr: u32,
 }
 
 impl Case {
@@ -489,6 +552,8 @@ impl Case {
             mode32: false,
             bcd: None,
             reach: None,
+            approx: None,
+            mxcsr: MXCSR_DEFAULT,
         }
     }
 
@@ -515,6 +580,36 @@ impl Case {
     /// Declare the input condition a decode-divergence case's draws must reach.
     pub fn reaching(mut self, reach: Mode32Reach) -> Self {
         self.reach = Some(reach);
+        self
+    }
+
+    /// Declare that this case's destination holds an approximation the
+    /// architecture bounds rather than specifies. See [`Approx`].
+    pub fn approximate(mut self, approx: Approx) -> Self {
+        self.approx = Some(approx);
+        self
+    }
+
+    /// Run this case with MXCSR's rounding-control field set to `rc`.
+    ///
+    /// **Almost nothing may use this, and the reason is a real limitation
+    /// rather than a harness one.** remu64's ordinary floating-point arithmetic
+    /// is Rust `f32`/`f64` operations, which on this target compile to the very
+    /// SSE instructions under test and so inherit the *host process's* rounding
+    /// mode — not the emulated MXCSR. Pointing a case at a directed mode would
+    /// therefore report a divergence on every draw for ADDPS and its relatives,
+    /// which is why the module header says MXCSR is pinned and why it stays
+    /// pinned for every case that does not name this.
+    ///
+    /// The square roots are the exception: `RoundingMode::sqrt_f32` and
+    /// `sqrt_f64` take the nearest result the host computed and *derive* the
+    /// directed one from it, exactly, without depending on the host's mode at
+    /// all. So for those four instructions the emulated MXCSR is genuinely
+    /// honoured, and pinning the harness to round-to-nearest would leave three
+    /// quarters of that code — the fma residual, the subnormal rescaling, the
+    /// choice of neighbour — gated by nothing but its author's own reading.
+    pub fn rounding(mut self, rc: u32) -> Self {
+        self.mxcsr = (MXCSR_DEFAULT & !0x6000) | (rc << 13);
         self
     }
 
@@ -1323,6 +1418,7 @@ impl Harness {
 
         for iter in 0..self.iters {
             let mut input = gen_state(&mut rng, rsp, case.lanes, case.kind, case.wide);
+            input.mxcsr = case.mxcsr;
             if let Some(t) = &mut floats {
                 t.observe(&input);
             }
@@ -1796,6 +1892,45 @@ fn lane_diff(lanes: u32, native: u128, emulated: u128) -> String {
     }
 }
 
+/// Which lanes of an approximated 128-bit result disagree by more than the
+/// architecture allows, and by how much. Empty means the two results are both
+/// legal answers to the same question. See [`Approx`].
+///
+/// Single-precision lanes throughout, because `RCP*` and `RSQRT*` have no
+/// double-precision form: SSE never gained `RCPPD`, and code that wants an
+/// approximate double reciprocal computes one from the single-precision seed.
+fn approx_lane_diff(approx: Approx, native: u128, emulated: u128) -> Vec<String> {
+    (0..4u32)
+        .filter_map(|lane| {
+            let hw = lane_of(native, 32, lane) as u32;
+            let remu = lane_of(emulated, 32, lane) as u32;
+            if hw == remu {
+                return None;
+            }
+            let complaint = if approx == Approx::LowLaneOnly && lane != 0 {
+                "this scalar form must copy the destination's bits here unchanged".to_string()
+            } else {
+                let (h, r) = (f32::from_bits(hw), f32::from_bits(remu));
+                if !h.is_finite() || !r.is_finite() || h == 0.0 || r == 0.0 {
+                    "a NaN, an infinity or a zero, every one of which the SDM's \
+                     result table for this instruction pins exactly"
+                        .to_string()
+                } else {
+                    let rel = ((f64::from(h) - f64::from(r)) / f64::from(r)).abs();
+                    if rel <= APPROX_RELATIVE_ERROR {
+                        return None;
+                    }
+                    format!(
+                        "relative error {rel:.3e} exceeds the SDM's bound of \
+                         {APPROX_RELATIVE_ERROR:.3e}"
+                    )
+                }
+            };
+            Some(format!("[{lane}] hw={hw:08x} remu={remu:08x}: {complaint}"))
+        })
+        .collect()
+}
+
 /// Name a witness value, so a branch disagreement reads as one.
 fn branch_side(value: u64) -> String {
     match value {
@@ -1906,13 +2041,31 @@ fn compare(
     }
 
     for i in 0..files {
-        if native.xmm[i] != emulated.xmm[i] {
-            lines.push(format!(
-                "  xmm{i}: hardware={:#034x}  remu64={:#034x}\n        lanes: {}",
-                native.xmm[i],
-                emulated.xmm[i],
-                lane_diff(case.lanes, native.xmm[i], emulated.xmm[i])
-            ));
+        // The destination of an approximation case is held to the SDM's error
+        // bound instead of to equality — and only that one register, and only
+        // for a case that declared itself. Every other register, including the
+        // sources, still has to match bit for bit.
+        match case.approx {
+            Some(approx) if i == DEST_XMM => {
+                let bad = approx_lane_diff(approx, native.xmm[i], emulated.xmm[i]);
+                if !bad.is_empty() {
+                    lines.push(format!(
+                        "  xmm{i}: hardware={:#034x}  remu64={:#034x}\n        {}",
+                        native.xmm[i],
+                        emulated.xmm[i],
+                        bad.join("\n        ")
+                    ));
+                }
+            }
+            _ if native.xmm[i] != emulated.xmm[i] => {
+                lines.push(format!(
+                    "  xmm{i}: hardware={:#034x}  remu64={:#034x}\n        lanes: {}",
+                    native.xmm[i],
+                    emulated.xmm[i],
+                    lane_diff(case.lanes, native.xmm[i], emulated.xmm[i])
+                ));
+            }
+            _ => {}
         }
         // The upper half exists only for a case that declared itself 256 bits
         // wide; for every other case it is zero on both sides by construction,

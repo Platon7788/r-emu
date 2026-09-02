@@ -7,14 +7,21 @@
 //! pinned. The first is now solved and the second was wrong.
 //!
 //! **MXCSR** is transferred — see `MXCSR_DEFAULT` in `state.rs` — and pinned to
-//! round-to-nearest-even with denormals intact. Pinned rather than varied,
-//! because remu64 holds no MXCSR at all: its floating point is Rust `f32`/`f64`
-//! arithmetic, which on this target compiles to the very SSE instructions under
-//! test and therefore inherits whatever mode the host is in. Varying the mode
+//! round-to-nearest-even with denormals intact for every case but one family.
+//! Pinned rather than varied because remu64's ordinary floating point is Rust
+//! `f32`/`f64` arithmetic, which on this target compiles to the very SSE
+//! instructions under test and therefore inherits whatever mode the *host
+//! process* is in rather than the emulated MXCSR. Varying the mode for those
 //! would report a divergence on every draw and teach the reader to ignore this
 //! file. What transferring it buys is the opposite of exotic: it stops the
 //! results depending on whatever else in the process last touched MXCSR, and
 //! `compare` checks per run that the mode came back as installed.
+//!
+//! The exception is the square roots, which derive their directed result from
+//! the nearest one arithmetically and so genuinely honour the emulated MXCSR.
+//! Those run under all four rounding modes; see `square_roots_under_directed_
+//! rounding` and `Case::rounding`, which sets out why the exception is a
+//! property of those four instructions rather than a hole in the rule.
 //!
 //! **NaN payloads are pinned**, and precisely. SDM Vol. 1 §4.8.3.5 gives the
 //! rules for SSE, and they are not "some NaN":
@@ -36,11 +43,15 @@
 //!
 //! # Coverage, precisely
 //!
-//! Covered at 128 bits: `ADDPS`/`SUBPS`/`MULPS`/`DIVPS`; `ANDPS`/`ORPS`/`XORPS`;
+//! Covered at 128 bits: `ADDPS`/`SUBPS`/`MULPS`/`DIVPS` and the packed-double
+//! `ADDPD`/`SUBPD`/`MULPD`/`DIVPD`; `ANDPS`/`ORPS`/`XORPS`;
 //! `CMPPS` at all eight predicates; `SHUFPS`/`SHUFPD`, the four `UNPCK` forms,
 //! `MOVAPS`/`MOVUPS`/`MOVAPD`/`MOVUPD`/`MOVLHPS`; the scalar `ADDSS`/`SUBSS`/`MULSS`/`DIVSS` and
 //! their double forms, `CMPSS`/`CMPSD`; `COMISS`/`UCOMISS`, whose result is the flags;
-//! and the conversions `CVTPS2PD`, `CVTPD2PS`, `CVTSS2SD`, `CVTSD2SS`,
+//! all eight `MAX`/`MIN` forms; the four square roots, under every one of
+//! MXCSR's rounding modes; the four `RCP`/`RSQRT` approximations, under the
+//! comparison `Approx` describes; and the conversions `CVTPS2PD`, `CVTPD2PS`,
+//! `CVTSS2SD`, `CVTSD2SS`,
 //! `CVTDQ2PS`, `CVTSI2SS`, `CVTSI2SD`, `CVTPS2DQ`, `CVTTPS2DQ` and the
 //! float-to-GPR `CVTSS2SI`, `CVTTSS2SI`, `CVTSD2SI`, `CVTTSD2SI`. And the
 //! VEX.128 arithmetic, min/max, square root, logic and compare forms, which are
@@ -48,11 +59,11 @@
 //!
 //! Not here, and why:
 //!
-//! - **`ADDPD`/`SUBPD`/`MULPD`/`DIVPD`, `MAXPS`/`MINPS`, `SQRTPS`/`SQRTSS`,
-//!   `ANDNPS`, `RCPPS`/`RSQRTPS`, `COMISD`/`UCOMISD`.** Not a scoping decision:
-//!   remu64 does not implement them. The VEX forms of the first three *are*
-//!   implemented and are covered, which is the asymmetry that made the gap
-//!   visible.
+//! - **`ANDNPS`, `COMISD`/`UCOMISD`.** Not a scoping decision: remu64 does not
+//!   implement them. That list used to be much longer — it named the whole
+//!   packed-double arithmetic family, MIN/MAX and the square roots, all of
+//!   which the VEX forms implemented and the SSE forms did not. Closing that
+//!   asymmetry is what the cases below are.
 //! - **YMM widths.** The stub transfers 128 bits per vector register; the
 //!   VEX.128 cases below are comparable because their result *is* 128 bits.
 //!   See `avx.rs`.
@@ -64,7 +75,7 @@
 
 use iced_x86::code_asm::*;
 
-use crate::{Case, Harness, LaneShape, asm};
+use crate::{Approx, Case, Harness, LaneShape, asm};
 
 /// The eight predicates the two-operand `CMPPS`/`CMPSS` immediate encodes.
 ///
@@ -98,6 +109,169 @@ fn packed_single_arithmetic() {
         Case::float("subps", 32, asm(|a| a.subps(xmm0, xmm1))),
         Case::float("mulps", 32, asm(|a| a.mulps(xmm0, xmm1))),
         Case::float("divps", 32, asm(|a| a.divps(xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// The same four, packed double. These are the instructions the SSE/SSE2 probe
+// found missing while their `ps` siblings dispatched, and CPUID advertised SSE2
+// throughout — so what this roster does is not add coverage for a new feature,
+// it retires a claim the engine was already making and could not keep.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_double_arithmetic() {
+    let cases = vec![
+        Case::float("addpd", 64, asm(|a| a.addpd(xmm0, xmm1))),
+        Case::float("subpd", 64, asm(|a| a.subpd(xmm0, xmm1))),
+        Case::float("mulpd", 64, asm(|a| a.mulpd(xmm0, xmm1))),
+        Case::float("divpd", 64, asm(|a| a.divpd(xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// MIN and MAX, in all eight forms. The SDM defines these *asymmetrically* and
+// the asymmetry is the entire content of the test: `MAXPD(a, b)` returns the
+// second operand whenever either operand is a NaN — of either kind, and
+// unquieted — and whenever the two are zeros of opposite sign. Neither is what
+// `f64::max` does. Rust's documentation for it says it propagates the non-NaN
+// operand and that for inputs which compare equal, which is exactly the two
+// zeros, "either input may be returned non-deterministically".
+//
+// The generator reaches both conditions on purpose rather than by luck:
+// `float_lane` draws quiet and signalling NaNs and both zeros, and
+// `relate_float_operands`'s sign-inverting relation is what turns a drawn `+0`
+// in one operand into a `-0` in the other at the same lane.
+//
+// The scalar forms are here for the second bug this family has: a scalar
+// operation implemented as its packed sibling is right in lane 0 and wrong
+// everywhere else, which nothing that reads only the low lane can see.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_and_scalar_min_max() {
+    let cases = vec![
+        Case::float("maxps", 32, asm(|a| a.maxps(xmm0, xmm1))),
+        Case::float("minps", 32, asm(|a| a.minps(xmm0, xmm1))),
+        Case::float("maxpd", 64, asm(|a| a.maxpd(xmm0, xmm1))),
+        Case::float("minpd", 64, asm(|a| a.minpd(xmm0, xmm1))),
+        Case::float("maxss", 32, asm(|a| a.maxss(xmm0, xmm1))),
+        Case::float("minss", 32, asm(|a| a.minss(xmm0, xmm1))),
+        Case::float("maxsd", 64, asm(|a| a.maxsd(xmm0, xmm1))),
+        Case::float("minsd", 64, asm(|a| a.minsd(xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// The square roots. Three rules here a plain `sqrt` call does not carry: a
+// negative source is an invalid operation and gives the QNaN indefinite rather
+// than whichever NaN the host's own square root happens to produce, `SQRT(-0)`
+// is `-0` rather than a NaN or `+0`, and a NaN source comes back quieted with
+// its payload intact.
+//
+// And a fourth that is not about special values at all: these are the only
+// instructions in this file whose *ordinary* result the emulated MXCSR reaches,
+// so they are the only ones that can be run under a rounding mode other than
+// the one the module header pins. `Case::rounding` says why that is a property
+// of these four rather than a gap in the harness.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn square_roots() {
+    let cases = vec![
+        Case::float("sqrtps", 32, asm(|a| a.sqrtps(xmm0, xmm1))),
+        Case::float("sqrtpd", 64, asm(|a| a.sqrtpd(xmm0, xmm1))),
+        Case::float("sqrtss", 32, asm(|a| a.sqrtss(xmm0, xmm1))),
+        Case::float("sqrtsd", 64, asm(|a| a.sqrtsd(xmm0, xmm1))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// The same four under each of MXCSR's three *directed* rounding modes — down,
+/// up, and toward zero — which the round-to-nearest cases above cannot reach.
+///
+/// This is where the interesting half of `RoundingMode::sqrt_f64` is: deciding
+/// which side of the exact root the nearest answer fell on, which needs the
+/// exact sign of `c² - x` and cannot be had from a comparison in the working
+/// precision. Round-to-nearest exercises none of it — it returns the host's
+/// `sqrt` unchanged — so without these twelve cases the fused-multiply-add
+/// residual, the subnormal rescaling and the choice between the two bracketing
+/// neighbours would be gated by nothing but their author's reading of them.
+///
+/// Round-to-zero is not redundant with round-down: the two agree here only
+/// because a square root is never negative, and that is an argument about the
+/// instruction rather than about the modes, so it is worth having the hardware
+/// confirm it rather than assuming it.
+#[test]
+fn square_roots_under_directed_rounding() {
+    let mut cases = Vec::new();
+    for (name, rc) in [("down", 1u32), ("up", 2), ("zero", 3)] {
+        cases.push(
+            Case::float(
+                format!("sqrtps rc={name}"),
+                32,
+                asm(|a| a.sqrtps(xmm0, xmm1)),
+            )
+            .rounding(rc),
+        );
+        cases.push(
+            Case::float(
+                format!("sqrtpd rc={name}"),
+                64,
+                asm(|a| a.sqrtpd(xmm0, xmm1)),
+            )
+            .rounding(rc),
+        );
+        cases.push(
+            Case::float(
+                format!("sqrtss rc={name}"),
+                32,
+                asm(|a| a.sqrtss(xmm0, xmm1)),
+            )
+            .rounding(rc),
+        );
+        cases.push(
+            Case::float(
+                format!("sqrtsd rc={name}"),
+                64,
+                asm(|a| a.sqrtsd(xmm0, xmm1)),
+            )
+            .rounding(rc),
+        );
+    }
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// The four reciprocal approximations. These are the only cases in this file
+/// whose destination is *not* compared bit for bit, because they are the only
+/// instructions here whose result the architecture declines to name: it gives a
+/// relative-error bound and leaves the value to the implementation.
+///
+/// [`Approx`] sets out in full what is compared instead and why that is the
+/// honest gate rather than a weakened one. In short: the special values are
+/// pinned by the SDM's result table and are still compared exactly, the finite
+/// results have to agree to within the SDM's bound, and the scalar forms' upper
+/// lanes have to be the destination's own bits untouched.
+#[test]
+fn reciprocal_approximations() {
+    let cases = vec![
+        Case::float("rcpps", 32, asm(|a| a.rcpps(xmm0, xmm1))).approximate(Approx::AllLanes),
+        Case::float("rsqrtps", 32, asm(|a| a.rsqrtps(xmm0, xmm1))).approximate(Approx::AllLanes),
+        Case::float("rcpss", 32, asm(|a| a.rcpss(xmm0, xmm1))).approximate(Approx::LowLaneOnly),
+        Case::float("rsqrtss", 32, asm(|a| a.rsqrtss(xmm0, xmm1))).approximate(Approx::LowLaneOnly),
     ];
     let mut h = Harness::new();
     h.run_all(cases);

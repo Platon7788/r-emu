@@ -278,6 +278,121 @@ impl RoundingMode {
             }
         }
     }
+
+    /// Pick between the two `f32` values bracketing a **positive** exact
+    /// result, given whether `candidate` fell below it. Round-toward-zero is
+    /// therefore round-down; the only callers are the square roots, whose
+    /// result is never negative.
+    fn bracket_positive_f32(self, candidate: f32, below: bool) -> f32 {
+        let (lo, hi) = if below {
+            (candidate, candidate.next_up())
+        } else {
+            (candidate.next_down(), candidate)
+        };
+        match self {
+            RoundingMode::Nearest => candidate,
+            RoundingMode::Down | RoundingMode::Zero => lo,
+            RoundingMode::Up => hi,
+        }
+    }
+
+    /// The same for `f64`.
+    fn bracket_positive_f64(self, candidate: f64, below: bool) -> f64 {
+        let (lo, hi) = if below {
+            (candidate, candidate.next_up())
+        } else {
+            (candidate.next_down(), candidate)
+        };
+        match self {
+            RoundingMode::Nearest => candidate,
+            RoundingMode::Down | RoundingMode::Zero => lo,
+            RoundingMode::Up => hi,
+        }
+    }
+
+    /// Square root of an `f32` under this rounding mode — what `SQRTPS` and
+    /// `SQRTSS` compute, which the SDM says obeys MXCSR.RC like any other SSE
+    /// result.
+    ///
+    /// `f32::sqrt` is the round-to-nearest answer and nothing else, so the
+    /// directed modes need to know which side of the exact root it fell on.
+    /// That question is answerable *exactly* here: `c` has a 24-bit
+    /// significand, so `c²` needs at most 48 bits and an `f64` holds it with
+    /// room to spare, while `x` widens to `f64` losslessly. So `c²` compared
+    /// against `x` in `f64` is the exact comparison, not an approximation of
+    /// one, and the bracket it selects is the true one.
+    ///
+    /// Everything that is not a positive finite value returns `c` unchanged: a
+    /// NaN, a negative (whose root is a NaN the caller turns into the
+    /// indefinite), an infinity, and either zero — where every mode agrees,
+    /// `SQRT(-0)` being `-0`.
+    pub(crate) fn sqrt_f32(self, x: f32) -> f32 {
+        let c = x.sqrt();
+        if self == RoundingMode::Nearest || !c.is_finite() || c == 0.0 {
+            return c;
+        }
+        let (wide, exact) = (f64::from(c), f64::from(x));
+        let square = wide * wide; // exact: 24 + 24 significand bits fit in 53
+        if square == exact {
+            return c; // the root is representable, so every mode agrees
+        }
+        self.bracket_positive_f32(c, square < exact)
+    }
+
+    /// Square root of an `f64` under this rounding mode — `SQRTPD`/`SQRTSD`.
+    ///
+    /// The `f32` form's trick does not survive the widening: `c²` needs 106
+    /// significand bits and no primitive holds them. What does hold them is a
+    /// fused multiply-add, which rounds once: `p = c * c` is the rounded square
+    /// and `e = fma(c, c, -p)` is *exactly* the part `p` dropped, so
+    /// `c² = p + e` with no error at all. `c` is within an ulp of the root, so
+    /// `p` is within a factor of two of `x` and Sterbenz makes `p - x` exact
+    /// too; `(p - x) + e` is then a sum of two `f64`s whose exact value is
+    /// `c² - x`, and rounding that sum to nearest can only produce zero if it
+    /// *is* zero. So its sign is the exact sign of `c² - x`.
+    ///
+    /// The one place that argument breaks is the bottom of the exponent range.
+    /// `e` is around 53 binades below `p`, so once `p` falls near `2^-1021` the
+    /// bits `e` has to carry fall off the end of the format and it underflows
+    /// to zero — which reads as "the root was exact" and returns the wrong
+    /// neighbour. **This was measured, not foreseen**: `SQRTPD` under
+    /// round-toward-`+∞` on `0x002748BA5BB714E6`, a perfectly normal `2^-1020`,
+    /// came back an ulp low against the hardware after 3869 draws of the
+    /// differential oracle. The first version of this guard tested `x` for
+    /// being *subnormal*, which that input is not.
+    ///
+    /// So anything below `2^-500` — hundreds of binades of margin, rather than
+    /// the handful the failure needed — is scaled up by `2^600` first, its root
+    /// taken there, and the answer scaled back down by `2^300`. Every step is
+    /// exact: the scale factors are powers of two, the scaled operand stays far
+    /// inside the normal range, and the root of any `f64` down to the smallest
+    /// subnormal is at least `2^-537` and so normal both before and after the
+    /// scaling down. The `f64` grid is scale-invariant across normals, so the
+    /// mode picks the same neighbour either way.
+    pub(crate) fn sqrt_f64(self, x: f64) -> f64 {
+        /// `2^-500`, `2^600` and `2^300`, built from the exponent field because
+        /// `powi` is not a `const fn`.
+        const SMALL: f64 = f64::from_bits((1023 - 500) << 52);
+        const UP: f64 = f64::from_bits((1023 + 600) << 52);
+        const DOWN: f64 = f64::from_bits((1023 + 300) << 52);
+
+        let c = x.sqrt();
+        if self == RoundingMode::Nearest || !c.is_finite() || c == 0.0 {
+            return c;
+        }
+        if x < SMALL {
+            // The scaled operand lands at or above 2^-474, so this recurses
+            // exactly once.
+            return self.sqrt_f64(x * UP) / DOWN;
+        }
+        let p = c * c;
+        let e = c.mul_add(c, -p); // exact residual: c * c == p + e
+        let diff = (p - x) + e; // exact sign of c² - x
+        if diff == 0.0 {
+            return c; // the root is representable, so every mode agrees
+        }
+        self.bracket_positive_f64(c, diff < 0.0)
+    }
 }
 
 /// The IEEE-754 interchange formats SSE and AVX arithmetic work in.
@@ -349,6 +464,136 @@ pub(crate) fn sse_binary<T: SseFloat>(src1: T, src2: T, op: impl FnOnce(T, T) ->
         } else {
             result
         }
+    }
+}
+
+/// One lane of a *single*-source SSE/AVX floating-point operation — the square
+/// roots and the reciprocal approximations — with the architecture's NaN rules
+/// applied rather than the host's.
+///
+/// [`sse_binary`]'s rule with one operand instead of two: a NaN source comes
+/// back quieted, and an invalid operation on a source that is *not* a NaN —
+/// `SQRT` of a negative number is the one that matters here — produces the QNaN
+/// indefinite rather than whatever the host's own NaN happens to be. Rust's
+/// `f64::sqrt(-1.0)` is a NaN, but nothing in the language pins which one.
+pub(crate) fn sse_unary<T: SseFloat>(src: T, op: impl FnOnce(T) -> T) -> T {
+    if src.is_nan() {
+        src.quieted()
+    } else {
+        let result = op(src);
+        if result.is_nan() {
+            T::INDEFINITE
+        } else {
+            result
+        }
+    }
+}
+
+/// One lane of `MAXPS`/`MAXPD`/`MAXSS`/`MAXSD`, and of their VEX forms.
+///
+/// **This is not `f64::max`, and the difference is the whole point.** The SDM's
+/// pseudocode (MAXPD, and identically for the other three) is:
+///
+/// ```text
+/// IF ((SRC1 = 0.0) and (SRC2 = 0.0)) THEN DEST := SRC2;
+/// ELSE IF (SRC1 = NaN) THEN DEST := SRC2;
+/// ELSE IF (SRC2 = NaN) THEN DEST := SRC2;
+/// ELSE IF (SRC1 > SRC2) THEN DEST := SRC1;
+/// ELSE DEST := SRC2; FI;
+/// ```
+///
+/// Every branch of that collapses into `if src1 > src2 { src1 } else { src2 }`,
+/// because an IEEE `>` is false when either operand is a NaN and false when the
+/// operands are `+0.0` and `-0.0` in either order. So the asymmetry the SDM
+/// spells out — *the second source operand is returned* — falls out of writing
+/// the comparison rather than calling a library maximum:
+///
+/// - either operand a NaN, quiet or signalling, returns `src2` **unquieted**.
+///   The SDM says so explicitly ("If only one value is a NaN (SNaN or QNaN) for
+///   this instruction, the second operand ... is written to the result"), which
+///   is why this does not go through [`sse_unary`]-style quieting.
+/// - `MAX(+0.0, -0.0)` is `-0.0` and `MAX(-0.0, +0.0)` is `+0.0`.
+///
+/// `f64::max` gets both wrong: it propagates the *non*-NaN operand, and its own
+/// documentation says that for inputs that compare equal — precisely the two
+/// zeros — "either input may be returned non-deterministically".
+pub(crate) fn sse_max<T: SseFloat + PartialOrd>(src1: T, src2: T) -> T {
+    if src1 > src2 { src1 } else { src2 }
+}
+
+/// One lane of `MINPS`/`MINPD`/`MINSS`/`MINSD`. [`sse_max`]'s argument with the
+/// comparison reversed: `MIN(-0.0, +0.0)` is `+0.0`, and a NaN in either source
+/// returns the second operand as it stands.
+pub(crate) fn sse_min<T: SseFloat + PartialOrd>(src1: T, src2: T) -> T {
+    if src1 < src2 { src1 } else { src2 }
+}
+
+/// One lane of `RCPPS`/`RCPSS`.
+///
+/// **The value is not architecturally specified.** The SDM promises only a
+/// bound — "the relative error for this approximation is |Relative Error| ≤ 1.5
+/// ∗ 2^−12" — and different parts, and different vendors, land on different
+/// numbers inside it. So there is no bit pattern to match, and matching *this*
+/// host's would bake one CPU's lookup table into the emulator and be wrong on
+/// the next one.
+///
+/// What remu64 returns instead is the correctly-rounded reciprocal, whose
+/// relative error is at most 2^−24 and therefore comfortably inside the
+/// architectural bound. That choice is deterministic, host-independent, and the
+/// most accurate answer the specification permits. Code that then refines it
+/// with a Newton step — which is what compilers emit `RCPPS` for — converges to
+/// the same place.
+///
+/// The *edges*, unlike the value, are pinned by the SDM's result table and are
+/// compared bit for bit by the oracle: `±0` and any denormal (`|x| < 2^−126`,
+/// treated as a zero of the same sign) give `±∞`, `±∞` gives `±0`, and a NaN
+/// comes back quieted.
+///
+/// **The last edge was measured rather than assumed, and the first attempt got
+/// it wrong.** The table's underflow row runs in both directions: a source
+/// below `2^−126` gives an infinity, and a *result* below `2^−126` gives a zero
+/// of the source's sign — the reciprocal never lands in the subnormal range at
+/// all. Returning the mathematically correct subnormal, which is what
+/// `1.0 / f32::MAX` produces, is the shape of this the differential oracle
+/// caught: the hardware answered `0x00000000` where remu64 answered
+/// `0x00200000`. Which is the point of gating an approximation against silicon
+/// even though its value cannot be compared — the *classes* still can.
+pub(crate) fn sse_reciprocal(x: f32) -> f32 {
+    if x.is_nan() {
+        SseFloat::quieted(x)
+    } else if x.abs() < f32::MIN_POSITIVE {
+        f32::INFINITY.copysign(x)
+    } else if x.is_infinite() {
+        0.0f32.copysign(x)
+    } else {
+        let r = 1.0 / x;
+        if r.abs() < f32::MIN_POSITIVE {
+            0.0f32.copysign(x)
+        } else {
+            r
+        }
+    }
+}
+
+/// One lane of `RSQRTPS`/`RSQRTSS` — [`sse_reciprocal`]'s argument, with the
+/// same error bound and the same reasoning about why an exact value is the
+/// honest thing to return.
+///
+/// Its result table differs where the sign does: a negative source is an
+/// invalid operation and gives the QNaN indefinite (`−∞` included), while `−0`
+/// still gives `−∞`, because a zero is a zero rather than a negative number.
+/// Denormals are again treated as the zero they are nearest to.
+pub(crate) fn sse_rsqrt(x: f32) -> f32 {
+    if x.is_nan() {
+        SseFloat::quieted(x)
+    } else if x.abs() < f32::MIN_POSITIVE {
+        f32::INFINITY.copysign(x)
+    } else if x < 0.0 {
+        f32::INDEFINITE
+    } else if x.is_infinite() {
+        0.0
+    } else {
+        1.0 / x.sqrt()
     }
 }
 

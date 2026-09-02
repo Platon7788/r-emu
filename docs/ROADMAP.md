@@ -396,10 +396,26 @@ family's *defining* members dispatch, not whether the family is closed. Both are
 Waves, each gated by the differential oracle — which is what makes "implemented" mean something
 here — and each re-probed afterwards so the count is measured, not asserted:
 
-- `[ ]` **3C.1 arithmetic:** `ADDPD` `SUBPD` `MULPD` `DIVPD` `SQRTPD` `SQRTSD` `SQRTPS`
-  `SQRTSS` `MAXPD` `MINPD` `MAXSD` `MINSD` `MAXPS` `MINPS` `MAXSS` `MINSS` `RCPPS` `RCPSS`
-  `RSQRTPS` `RSQRTSS`. MIN/MAX carry the SDM's asymmetric NaN and signed-zero rules, which is
-  exactly the kind of detail a hand-written test gets wrong and the oracle does not.
+- `[x]` **3C.1 arithmetic — done. 0 of 20 still missing** (re-probed by execution). `ADDPD`
+  `SUBPD` `MULPD` `DIVPD` `SQRTPD` `SQRTSD` `SQRTPS` `SQRTSS` `MAXPD` `MINPD` `MAXSD` `MINSD`
+  `MAXPS` `MINPS` `MAXSS` `MINSS` `RCPPS` `RCPSS` `RSQRTPS` `RSQRTSS`.
+  MIN/MAX are `if src1 > src2 { src1 } else { src2 }` and nothing more: IEEE `>` is false on a
+  NaN and false for `±0` in either order, so the SDM's "the second source operand is returned"
+  falls out of writing the comparison instead of calling `f64::max`, which gets **both** wrong.
+  The eight pre-existing `VMAXPS`/`VMINPD`-family sites were routed through the same helper —
+  they were correct on NaN but leaned on `f64::max`'s explicitly non-deterministic choice
+  between `+0.0` and `-0.0`.
+  **The oracle found two real bugs**: `RCPPS` returned a mathematically correct subnormal where
+  the hardware flushes a subnormal *result* to a signed zero; and `SQRTPD` under
+  round-toward-`+∞` was one ulp low at iteration 3869, because the exactness probe's `fma`
+  residual underflowed for a *normal* `2^-1020` input that the first guard, which tested the
+  input for subnormality, did not catch.
+  The four approximations are oracle cases under `Case::approximate`, which relaxes **only**
+  XMM0, **only** for finite non-zero lanes, within the SDM's `1.5 * 2^-12`; NaN, infinity and
+  zero results and a scalar form's untouched high lanes stay bit-exact. Calibrated from both
+  sides: an error just outside the bound fails, one well inside does not, so it is a tolerance
+  and not a rubber stamp — and the cases are not pinned to this CPU's lookup table.
+  `Case::rounding(rc)` was added so the square roots are gated under all four MXCSR modes.
 - `[ ]` **3C.2 logic, compares, masks:** `ANDPD` `ANDNPD` `ORPD` `XORPD` `ANDNPS` `CMPPD`
   `COMISD` `UCOMISD` `MOVMSKPS` `MOVMSKPD`.
 - `[ ]` **3C.3 moves and conversions:** `MOVHPS` `MOVLPS` `MOVHPD` `MOVLPD` `MOVHLPS`
