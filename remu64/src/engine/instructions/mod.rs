@@ -8,6 +8,7 @@ mod conditional_mov;
 mod conditional_set;
 mod control_flow;
 mod data_transfer;
+mod fma;
 mod legacy;
 mod misc;
 mod packed_conversion;

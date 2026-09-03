@@ -67,6 +67,11 @@
 //! `imm8` indices both below and above the lane count — in
 //! `vex_lane_insert_extract` below.
 //!
+//! Covered in a file of its own, `fma.rs`, because its cases need a third
+//! source register and a rounding-mode roster this one has no other use for:
+//! the whole **FMA** family, all 96 encodings, under all four MXCSR rounding
+//! modes.
+//!
 //! Every one of those VEX.128 cases is `.wide()`, which is what makes the
 //! "zero bits 255:128" rule observable rather than a comparison of zero
 //! against zero. The scalar cases additionally put the destination and source 1
@@ -84,17 +89,17 @@
 //!   looked for the dispatch table's single fall-through arm the way
 //!   `cpuid_honesty_test.rs` does. Over the VEX surface remu64 claims — AVX,
 //!   AVX2, F16C, FMA, and the VEX forms of AES and PCLMULQDQ — **669 encodings
-//!   were probed, 548 dispatch and 121 do not** (`BMI1`/`BMI2` are VEX too, but
-//!   they are general-purpose and are counted with them in `main.rs`; both are
-//!   complete). AVX2 is complete as well: 172 of 172.
-//!   The 121, by family and by name:
+//!   were probed, 548 dispatched and 121 did not** (`BMI1`/`BMI2` are VEX too,
+//!   but they are general-purpose and are counted with them in `main.rs`; both
+//!   are complete). AVX2 is complete as well: 172 of 172.
 //!
-//!   * **FMA — the whole family, 96 encodings, 60 mnemonics.** `VFMADD`,
-//!     `VFMSUB`, `VFNMADD`, `VFNMSUB`, `VFMADDSUB` and `VFMSUBADD`, each in its
-//!     `132`/`213`/`231` operand orders and its `ps`/`pd`/`ss`/`sd` widths.
-//!     Nothing here dispatches at all. This is the single largest gap in the
-//!     tree and the one a modern compiler is likeliest to hit: `-march=haswell`
-//!     contracts every `a*b+c` in a float loop into one of these.
+//!   **P1.10 closed 96 of the 121** — the whole FMA family, which used to head
+//!   this list as "the single largest gap in the tree and the one a modern
+//!   compiler is likeliest to hit", `-march=haswell` contracting every `a*b+c`
+//!   in a float loop into one of them. It is covered in `fma.rs`, and the
+//!   authority for that is `tests/isa_surface.expected`, not this paragraph:
+//!   644 of the 669 now dispatch. The remaining 25, by family and by name:
+//!
 //!   * **AVX, 14 encodings, 6 mnemonics.** `VPERMILPS`/`VPERMILPD` (both the
 //!     variable and the imm8 forms, both widths); `VTESTPS`/`VTESTPD`;
 //!     `VPHMINPOSUW`; and `VMASKMOVDQU`. The insert/extract lanes

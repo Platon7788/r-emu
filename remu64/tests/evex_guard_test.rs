@@ -269,6 +269,41 @@ fn unmasked_evex_256_matches_its_vex_sibling() {
     assert_eq!(out_evex, out_vex);
 }
 
+/// The same equivalence for a **three-source** family, which is a claim the
+/// two-source cases above do not make.
+///
+/// `VFMADD213PS` reads its destination as well as writing it, so "the EVEX
+/// encoding carries nothing the VEX handler cannot model" has one more operand
+/// to be true of here than it does for `VADDPS`. It is worth a case of its own
+/// because `isa_surface.expected` records 96 EVEX FMA encodings as `Executes`
+/// and that classification counts a handler's *own error* as having run — so
+/// an EVEX form that reached `execute_fma` and was turned away for having the
+/// wrong operand count would look identical there to one that computed the
+/// right answer.
+///
+/// `1.0 * POISON + 2.0` would be a value the destination could have held by
+/// accident, so the destination carries the multiplicand: `2.0 * 1.0 + 2.0` in
+/// the `213` order is `4.0`, which neither source holds.
+#[test]
+fn unmasked_evex_fma_matches_its_vex_sibling() {
+    /// Four `4.0f32` lanes — `SRC2 * DEST + SRC3` with DEST = 2.0, SRC2 = 1.0
+    /// and SRC3 = 2.0.
+    const FOURS: u128 = 0x4080_0000_4080_0000_4080_0000_4080_0000;
+
+    // EVEX.128 vfmadd213ps xmm0, xmm1, xmm2
+    let evex = [0x62, 0xF2, 0x75, 0x08, 0xA8, 0xC2];
+    // VEX.128  vfmadd213ps xmm0, xmm1, xmm2
+    let vex = [0xC4, 0xE2, 0x71, 0xA8, 0xC2];
+
+    let (r_evex, out_evex) = run_xmm(&evex, TWOS, 0);
+    r_evex.expect("a plain EVEX.128 three-source encoding must run");
+    let (r_vex, out_vex) = run_xmm(&vex, TWOS, 0);
+    r_vex.expect("the VEX sibling must still run");
+
+    assert_eq!(out_evex, FOURS, "EVEX.128 vfmadd213ps must compute 4.0f x4");
+    assert_eq!(out_evex, out_vex, "the two encodings must not diverge");
+}
+
 // ---------------------------------------------------------------------------
 // Default-deny, end to end.
 // ---------------------------------------------------------------------------

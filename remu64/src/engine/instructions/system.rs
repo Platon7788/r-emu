@@ -63,8 +63,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 //     which is how software sizes the save area — answers
                 //     zeros, so a believer would XSAVE into a 0-byte buffer.
                 //     Turn it back on with XSAVE/XRSTOR *and* leaf 0x0D.
-                // Left set: SSE3, SSSE3, CMPXCHG16B, SSE4.1, SSE4.2, POPCNT,
-                // OSXSAVE and AVX.
+                // Left set: SSE3, SSSE3, FMA, CMPXCHG16B, SSE4.1, SSE4.2,
+                // POPCNT, OSXSAVE and AVX.
+                //
+                //   bit 12 FMA — set by P1.10, and, like SSE3 below, not
+                //     before every instruction it promises dispatched. That
+                //     is what decided the scope of the work rather than the
+                //     other way round: FMA appears in shipped binaries as
+                //     about sixteen encodings, but the bit promises all
+                //     ninety-six, so implementing the sixteen and setting the
+                //     bit would have been the exact dishonesty these words
+                //     exist to prevent — and leaving the bit clear would have
+                //     kept the whole family outside `isa_surface.expected`'s
+                //     claimed set, where nothing measures it. The family is
+                //     uniform enough for the other eighty to cost a table row
+                //     each; see engine/instructions/fma.rs.
                 //
                 //   bit 0 SSE3 — set here for the first time, and only after
                 //     all nine of its instructions had a dispatch arm:
@@ -90,7 +103,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 (
                     0x000906EA,    // Version info
                     0x00040800,    // Brand/Cache info
-                    0x18982201,    // ECX
+                    0x18983201,    // ECX
                     0xBF6BF3DFu32, // EDX
                 )
             }

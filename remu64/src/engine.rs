@@ -1668,6 +1668,74 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Vunpckhpd => self.execute_vunpckhpd(inst),
             Mnemonic::Vshufps => self.execute_vshufps(inst),
             Mnemonic::Vshufpd => self.execute_vshufpd(inst),
+
+            // The FMA family -- 60 mnemonics over one arithmetic core, split
+            // apart by the table in engine/instructions/fma.rs rather than by
+            // 60 arms here. Four sign variants times three operand orders
+            // times four widths, all differing only in which operand
+            // multiplies, which is added, and two sign flips; the arithmetic,
+            // and the exact residual that makes the three directed rounding
+            // modes right, are written once.
+            Mnemonic::Vfmadd132ps
+            | Mnemonic::Vfmadd132pd
+            | Mnemonic::Vfmadd132ss
+            | Mnemonic::Vfmadd132sd
+            | Mnemonic::Vfmadd213ps
+            | Mnemonic::Vfmadd213pd
+            | Mnemonic::Vfmadd213ss
+            | Mnemonic::Vfmadd213sd
+            | Mnemonic::Vfmadd231ps
+            | Mnemonic::Vfmadd231pd
+            | Mnemonic::Vfmadd231ss
+            | Mnemonic::Vfmadd231sd
+            | Mnemonic::Vfmsub132ps
+            | Mnemonic::Vfmsub132pd
+            | Mnemonic::Vfmsub132ss
+            | Mnemonic::Vfmsub132sd
+            | Mnemonic::Vfmsub213ps
+            | Mnemonic::Vfmsub213pd
+            | Mnemonic::Vfmsub213ss
+            | Mnemonic::Vfmsub213sd
+            | Mnemonic::Vfmsub231ps
+            | Mnemonic::Vfmsub231pd
+            | Mnemonic::Vfmsub231ss
+            | Mnemonic::Vfmsub231sd
+            | Mnemonic::Vfnmadd132ps
+            | Mnemonic::Vfnmadd132pd
+            | Mnemonic::Vfnmadd132ss
+            | Mnemonic::Vfnmadd132sd
+            | Mnemonic::Vfnmadd213ps
+            | Mnemonic::Vfnmadd213pd
+            | Mnemonic::Vfnmadd213ss
+            | Mnemonic::Vfnmadd213sd
+            | Mnemonic::Vfnmadd231ps
+            | Mnemonic::Vfnmadd231pd
+            | Mnemonic::Vfnmadd231ss
+            | Mnemonic::Vfnmadd231sd
+            | Mnemonic::Vfnmsub132ps
+            | Mnemonic::Vfnmsub132pd
+            | Mnemonic::Vfnmsub132ss
+            | Mnemonic::Vfnmsub132sd
+            | Mnemonic::Vfnmsub213ps
+            | Mnemonic::Vfnmsub213pd
+            | Mnemonic::Vfnmsub213ss
+            | Mnemonic::Vfnmsub213sd
+            | Mnemonic::Vfnmsub231ps
+            | Mnemonic::Vfnmsub231pd
+            | Mnemonic::Vfnmsub231ss
+            | Mnemonic::Vfnmsub231sd
+            | Mnemonic::Vfmaddsub132ps
+            | Mnemonic::Vfmaddsub132pd
+            | Mnemonic::Vfmaddsub213ps
+            | Mnemonic::Vfmaddsub213pd
+            | Mnemonic::Vfmaddsub231ps
+            | Mnemonic::Vfmaddsub231pd
+            | Mnemonic::Vfmsubadd132ps
+            | Mnemonic::Vfmsubadd132pd
+            | Mnemonic::Vfmsubadd213ps
+            | Mnemonic::Vfmsubadd213pd
+            | Mnemonic::Vfmsubadd231ps
+            | Mnemonic::Vfmsubadd231pd => self.execute_fma(inst),
             Mnemonic::Imul => self.execute_imul(inst),
             Mnemonic::Mul => self.execute_mul(inst),
             Mnemonic::Div => self.execute_div(inst),

@@ -37,9 +37,10 @@
 //! instructions and each still has real gaps — the MMX-register interop
 //! (CVTPI2PS/CVTPS2PI/CVTTPS2PI, CVTPI2PD/CVTPD2PI/CVTTPD2PI, MOVDQ2Q/MOVQ2DQ,
 //! MASKMOVQ, MOVNTQ, PSHUFW), VPERMILPS/VPERMILPD, VTESTPS/VTESTPD,
-//! VPHMINPOSUW, VMASKMOVDQU and the whole of FMA have no dispatch arm. (SSE3,
-//! SSSE3, SSE4.1, AVX2, BMI1 and BMI2 have none left; the P1.5 probe measured
-//! that.) Those names are carried here rather than replaced by a pointer,
+//! VPHMINPOSUW and VMASKMOVDQU have no dispatch arm. (SSE3, SSSE3, SSE4.1,
+//! AVX2, BMI1, BMI2 and — as of P1.10, and unlike every earlier revision of
+//! this paragraph, which named the whole of it as missing — FMA have none
+//! left; the P1.5 probe measured that.) Those names are carried here rather than replaced by a pointer,
 //! deliberately: this file's whole subject is a *set bit* promising an
 //! instruction that is not there, and that argument is abstract until a name
 //! makes it concrete. But they are not a source — every one was re-derived
@@ -454,6 +455,209 @@ fn table() -> Vec<Row> {
                 ("pmaddubsw xmm0, xmm1", |a| a.pmaddubsw(xmm0, xmm1)),
                 ("pabsb xmm0, xmm1", |a| a.pabsb(xmm0, xmm1)),
                 ("pmulhrsw xmm0, xmm1", |a| a.pmulhrsw(xmm0, xmm1)),
+            ]),
+        },
+        // Set by P1.10, and not before. The bit was clear while none of the
+        // family's 96 encodings had a dispatch arm — the module note above
+        // used to name "the whole of FMA" as the largest such gap — and the
+        // bit and the arms moved in the same change.
+        //
+        // **All sixty mnemonics are named**, not a representative few, and
+        // that is the point rather than thoroughness for its own sake. What a
+        // partial family would look like here is a row listing `vfmadd213sd`
+        // and passing while `vfnmsub231ps` fell through — and `xtask
+        // coverage` says the scalar double forms are precisely the ones
+        // shipped code uses, so a short row would have named exactly the
+        // encodings that were going to work anyway and none of the ones a
+        // gap would hide in. Sixty rows is what "the bit promises the family"
+        // costs.
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Ecx,
+            bit: 12,
+            feature: "FMA",
+            promise: Instructions(&[
+                ("vfmadd132ps xmm0, xmm1, xmm2", |a| {
+                    a.vfmadd132ps(xmm0, xmm1, xmm2)
+                }),
+                ("vfmadd132pd xmm0, xmm1, xmm2", |a| {
+                    a.vfmadd132pd(xmm0, xmm1, xmm2)
+                }),
+                ("vfmadd132ss xmm0, xmm1, xmm2", |a| {
+                    a.vfmadd132ss(xmm0, xmm1, xmm2)
+                }),
+                ("vfmadd132sd xmm0, xmm1, xmm2", |a| {
+                    a.vfmadd132sd(xmm0, xmm1, xmm2)
+                }),
+                ("vfmadd213ps xmm0, xmm1, xmm2", |a| {
+                    a.vfmadd213ps(xmm0, xmm1, xmm2)
+                }),
+                ("vfmadd213pd xmm0, xmm1, xmm2", |a| {
+                    a.vfmadd213pd(xmm0, xmm1, xmm2)
+                }),
+                ("vfmadd213ss xmm0, xmm1, xmm2", |a| {
+                    a.vfmadd213ss(xmm0, xmm1, xmm2)
+                }),
+                ("vfmadd213sd xmm0, xmm1, xmm2", |a| {
+                    a.vfmadd213sd(xmm0, xmm1, xmm2)
+                }),
+                ("vfmadd231ps xmm0, xmm1, xmm2", |a| {
+                    a.vfmadd231ps(xmm0, xmm1, xmm2)
+                }),
+                ("vfmadd231pd xmm0, xmm1, xmm2", |a| {
+                    a.vfmadd231pd(xmm0, xmm1, xmm2)
+                }),
+                ("vfmadd231ss xmm0, xmm1, xmm2", |a| {
+                    a.vfmadd231ss(xmm0, xmm1, xmm2)
+                }),
+                ("vfmadd231sd xmm0, xmm1, xmm2", |a| {
+                    a.vfmadd231sd(xmm0, xmm1, xmm2)
+                }),
+                ("vfmsub132ps xmm0, xmm1, xmm2", |a| {
+                    a.vfmsub132ps(xmm0, xmm1, xmm2)
+                }),
+                ("vfmsub132pd xmm0, xmm1, xmm2", |a| {
+                    a.vfmsub132pd(xmm0, xmm1, xmm2)
+                }),
+                ("vfmsub132ss xmm0, xmm1, xmm2", |a| {
+                    a.vfmsub132ss(xmm0, xmm1, xmm2)
+                }),
+                ("vfmsub132sd xmm0, xmm1, xmm2", |a| {
+                    a.vfmsub132sd(xmm0, xmm1, xmm2)
+                }),
+                ("vfmsub213ps xmm0, xmm1, xmm2", |a| {
+                    a.vfmsub213ps(xmm0, xmm1, xmm2)
+                }),
+                ("vfmsub213pd xmm0, xmm1, xmm2", |a| {
+                    a.vfmsub213pd(xmm0, xmm1, xmm2)
+                }),
+                ("vfmsub213ss xmm0, xmm1, xmm2", |a| {
+                    a.vfmsub213ss(xmm0, xmm1, xmm2)
+                }),
+                ("vfmsub213sd xmm0, xmm1, xmm2", |a| {
+                    a.vfmsub213sd(xmm0, xmm1, xmm2)
+                }),
+                ("vfmsub231ps xmm0, xmm1, xmm2", |a| {
+                    a.vfmsub231ps(xmm0, xmm1, xmm2)
+                }),
+                ("vfmsub231pd xmm0, xmm1, xmm2", |a| {
+                    a.vfmsub231pd(xmm0, xmm1, xmm2)
+                }),
+                ("vfmsub231ss xmm0, xmm1, xmm2", |a| {
+                    a.vfmsub231ss(xmm0, xmm1, xmm2)
+                }),
+                ("vfmsub231sd xmm0, xmm1, xmm2", |a| {
+                    a.vfmsub231sd(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmadd132ps xmm0, xmm1, xmm2", |a| {
+                    a.vfnmadd132ps(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmadd132pd xmm0, xmm1, xmm2", |a| {
+                    a.vfnmadd132pd(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmadd132ss xmm0, xmm1, xmm2", |a| {
+                    a.vfnmadd132ss(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmadd132sd xmm0, xmm1, xmm2", |a| {
+                    a.vfnmadd132sd(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmadd213ps xmm0, xmm1, xmm2", |a| {
+                    a.vfnmadd213ps(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmadd213pd xmm0, xmm1, xmm2", |a| {
+                    a.vfnmadd213pd(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmadd213ss xmm0, xmm1, xmm2", |a| {
+                    a.vfnmadd213ss(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmadd213sd xmm0, xmm1, xmm2", |a| {
+                    a.vfnmadd213sd(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmadd231ps xmm0, xmm1, xmm2", |a| {
+                    a.vfnmadd231ps(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmadd231pd xmm0, xmm1, xmm2", |a| {
+                    a.vfnmadd231pd(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmadd231ss xmm0, xmm1, xmm2", |a| {
+                    a.vfnmadd231ss(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmadd231sd xmm0, xmm1, xmm2", |a| {
+                    a.vfnmadd231sd(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmsub132ps xmm0, xmm1, xmm2", |a| {
+                    a.vfnmsub132ps(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmsub132pd xmm0, xmm1, xmm2", |a| {
+                    a.vfnmsub132pd(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmsub132ss xmm0, xmm1, xmm2", |a| {
+                    a.vfnmsub132ss(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmsub132sd xmm0, xmm1, xmm2", |a| {
+                    a.vfnmsub132sd(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmsub213ps xmm0, xmm1, xmm2", |a| {
+                    a.vfnmsub213ps(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmsub213pd xmm0, xmm1, xmm2", |a| {
+                    a.vfnmsub213pd(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmsub213ss xmm0, xmm1, xmm2", |a| {
+                    a.vfnmsub213ss(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmsub213sd xmm0, xmm1, xmm2", |a| {
+                    a.vfnmsub213sd(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmsub231ps xmm0, xmm1, xmm2", |a| {
+                    a.vfnmsub231ps(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmsub231pd xmm0, xmm1, xmm2", |a| {
+                    a.vfnmsub231pd(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmsub231ss xmm0, xmm1, xmm2", |a| {
+                    a.vfnmsub231ss(xmm0, xmm1, xmm2)
+                }),
+                ("vfnmsub231sd xmm0, xmm1, xmm2", |a| {
+                    a.vfnmsub231sd(xmm0, xmm1, xmm2)
+                }),
+                ("vfmaddsub132ps xmm0, xmm1, xmm2", |a| {
+                    a.vfmaddsub132ps(xmm0, xmm1, xmm2)
+                }),
+                ("vfmaddsub132pd xmm0, xmm1, xmm2", |a| {
+                    a.vfmaddsub132pd(xmm0, xmm1, xmm2)
+                }),
+                ("vfmaddsub213ps xmm0, xmm1, xmm2", |a| {
+                    a.vfmaddsub213ps(xmm0, xmm1, xmm2)
+                }),
+                ("vfmaddsub213pd xmm0, xmm1, xmm2", |a| {
+                    a.vfmaddsub213pd(xmm0, xmm1, xmm2)
+                }),
+                ("vfmaddsub231ps xmm0, xmm1, xmm2", |a| {
+                    a.vfmaddsub231ps(xmm0, xmm1, xmm2)
+                }),
+                ("vfmaddsub231pd xmm0, xmm1, xmm2", |a| {
+                    a.vfmaddsub231pd(xmm0, xmm1, xmm2)
+                }),
+                ("vfmsubadd132ps xmm0, xmm1, xmm2", |a| {
+                    a.vfmsubadd132ps(xmm0, xmm1, xmm2)
+                }),
+                ("vfmsubadd132pd xmm0, xmm1, xmm2", |a| {
+                    a.vfmsubadd132pd(xmm0, xmm1, xmm2)
+                }),
+                ("vfmsubadd213ps xmm0, xmm1, xmm2", |a| {
+                    a.vfmsubadd213ps(xmm0, xmm1, xmm2)
+                }),
+                ("vfmsubadd213pd xmm0, xmm1, xmm2", |a| {
+                    a.vfmsubadd213pd(xmm0, xmm1, xmm2)
+                }),
+                ("vfmsubadd231ps xmm0, xmm1, xmm2", |a| {
+                    a.vfmsubadd231ps(xmm0, xmm1, xmm2)
+                }),
+                ("vfmsubadd231pd xmm0, xmm1, xmm2", |a| {
+                    a.vfmsubadd231pd(xmm0, xmm1, xmm2)
+                }),
             ]),
         },
         Row {

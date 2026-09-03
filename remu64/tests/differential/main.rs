@@ -303,6 +303,7 @@ mod branches;
 mod cases;
 mod decode;
 mod floats;
+mod fma;
 mod legacy_sse_wide;
 mod mode32;
 mod oracle;
@@ -321,7 +322,7 @@ use iced_x86::{Decoder, DecoderOptions, Formatter, NasmFormatter};
 use oracle::{Mode32Oracle, NativeOracle, STACK_HI, STACK_LO, STACK_OFF, narrow_to_mode32};
 use state::{
     ARITH_FLAGS, DEFAULT_LANES, DF, GPR_NAMES, LaneKind, MXCSR_DEFAULT, MXCSR_MODE, Rng, X86State,
-    gen_state, lane_is_denormal, lane_is_inf, lane_is_nan, lane_of,
+    gen_state, lane_is_denormal, lane_is_inf, lane_is_nan, lane_mask, lane_of,
 };
 use strings::{Repeat, StringPlan};
 
@@ -783,6 +784,9 @@ pub struct Case {
     pub predicate: Option<PredicateUse>,
     /// The MXCSR both engines run this case under. See [`Case::rounding`].
     pub mxcsr: u32,
+    /// This case is one of the FMA forms, and declares the operand roles the
+    /// harness cannot read off the encoding. See [`FmaReach`].
+    pub fma: Option<FmaReach>,
 }
 
 impl Case {
@@ -814,6 +818,7 @@ impl Case {
             double_rounded_slots: Vec::new(),
             predicate: None,
             mxcsr: MXCSR_DEFAULT,
+            fma: None,
         }
     }
 
@@ -902,6 +907,13 @@ impl Case {
     /// directly.
     pub fn predicate(mut self, family: &'static str, imm: u32) -> Self {
         self.predicate = Some(PredicateUse { family, imm });
+        self
+    }
+
+    /// Declare the operand roles of an FMA form, and with them the four input
+    /// conditions its draws have to have reached. See [`FmaReach`].
+    pub fn fma(mut self, reach: FmaReach) -> Self {
+        self.fma = Some(reach);
         self
     }
 
@@ -1304,6 +1316,10 @@ pub struct Harness {
     /// checking — nothing about running one predicate 20,000 times reveals that
     /// the other seven were never assembled.
     predicate_reach: Vec<PredicateUse>,
+    /// And for the FMA forms, where what has to be reached is a set of operand
+    /// *relations* — three values that differ, a negative addend, a dirty
+    /// destination, two unequal addend lanes. See [`FmaTally`].
+    fma_reach: Vec<FmaTally>,
 }
 
 struct BranchTally {
@@ -1377,6 +1393,137 @@ struct FloatTally {
     /// Some draw where every source lane was an ordinary finite number, so the
     /// case was not *only* exercised on specials.
     all_finite: bool,
+}
+
+/// The operand roles of an FMA form, and with them the four ways such a case
+/// can pass without having tested anything.
+///
+/// The harness cannot read these off the encoding: `132`, `213` and `231`
+/// differ only in which of the three registers is the addend and which two
+/// multiply, and nothing in the assembled bytes tells this file which is which.
+/// So the case declares it, and the declaration is then *used* — every
+/// condition below is a condition on the addend or on the destination, and
+/// naming the wrong register makes the tally check the wrong thing rather than
+/// silently checking nothing.
+///
+/// Like [`PackedTally`] and [`FloatTally`], this reads the drawn registers by
+/// index and so assumes the case names `xmm0`, `xmm1` and `xmm2` — which every
+/// case in `fma.rs` does, and which is the operand shape that whole file exists
+/// to use. It also assumes the case is `.wide()`, since the upper-half
+/// conditions cannot be met otherwise.
+#[derive(Clone, Copy)]
+pub struct FmaReach {
+    /// Which XMM register holds the addend: 1 for source 2 (the `132` forms),
+    /// 2 for source 3 (`213`), 0 for the destination (`231`).
+    pub addend: usize,
+    /// A scalar form, whose bits above lane 0 come from the destination.
+    pub scalar: bool,
+    /// `VFMADDSUB`/`VFMSUBADD`, whose even and odd lanes do opposite things.
+    pub alternating: bool,
+}
+
+/// Which of [`FmaReach`]'s conditions an FMA case's draws actually reached.
+///
+/// Four claims, each of which is a way this family passes for free:
+///
+/// * **Three distinct sources.** The three operand orders are the same
+///   instruction whenever two of the three operands hold the same value, so a
+///   run in which they never differ agrees with the hardware whichever order
+///   remu64 computed.
+/// * **A negative addend.** `+(a·b) − c` and `−(a·b) − c` differ only in the
+///   product's sign, and `madd` and `msub` only in the addend's; a roster of
+///   positive inputs cannot separate `nmsub` — which is `−(a·b) − c` — from
+///   `−((a·b) − c)`, which is a different function.
+/// * **A dirty upper lane before a scalar write.** The scalar forms take
+///   `DEST[127:64]` from the destination and zero `DEST[255:128]`. A
+///   destination whose upper bits are already what the answer should be cannot
+///   distinguish writing them from leaving them alone.
+/// * **Addends that differ between the even and odd lane.** `VFMADDSUB` and
+///   `VFMSUBADD` are each other, and both are `VFMADD`, on any draw where the
+///   addend's two lanes hold the same value or where it is zero.
+struct FmaTally {
+    name: String,
+    lanes: u32,
+    reach: FmaReach,
+    three_distinct: bool,
+    negative_addend: bool,
+    dirty_upper: bool,
+    alternating_lanes: bool,
+}
+
+impl FmaTally {
+    /// An ordinary negative number: not a zero, not an infinity, not a NaN.
+    /// Only those separate `msub` from `madd` by their sign — a NaN
+    /// propagates whatever the operation is, and `-0` added is `+0`'s answer
+    /// under every mode but one.
+    fn negative_finite(v: u64, lanes: u32) -> bool {
+        v >> (lanes - 1) == 1
+            && !lane_is_nan(v, lanes)
+            && !lane_is_inf(v, lanes)
+            && v & (lane_mask(lanes) >> 1) != 0
+    }
+
+    fn ordinary(v: u64, lanes: u32) -> bool {
+        !lane_is_nan(v, lanes) && !lane_is_inf(v, lanes) && v & (lane_mask(lanes) >> 1) != 0
+    }
+
+    fn observe(&mut self, input: &X86State) {
+        let lane = |reg: usize, i: u32| lane_of(input.xmm[reg], self.lanes, i);
+        let (a, b, c) = (lane(0, 0), lane(1, 0), lane(2, 0));
+        self.three_distinct |= a != b && b != c && a != c;
+
+        let addend = lane(self.reach.addend, 0);
+        self.negative_addend |= Self::negative_finite(addend, self.lanes);
+
+        // The destination's bits above lane 0, which a scalar form must carry
+        // through unchanged, *and* its upper 128, which it must zero. Both in
+        // the same draw, because the two halves of that rule are one claim: a
+        // scalar form that wrote the merged bits correctly and left bits
+        // 255:128 alone is as wrong as one that did neither.
+        self.dirty_upper |= input.xmm[0] >> self.lanes != 0 && input.ymm_hi[0] != 0;
+
+        let (even, odd) = (lane(self.reach.addend, 0), lane(self.reach.addend, 1));
+        self.alternating_lanes |=
+            even != odd && Self::ordinary(even, self.lanes) && Self::ordinary(odd, self.lanes);
+    }
+
+    fn unmet(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut want = |ok: bool, what: &str| {
+            if !ok {
+                out.push(format!("  {}: {what}", self.name));
+            }
+        };
+        want(
+            self.three_distinct,
+            "no draw gave the three source operands three different values, so \
+             an implementation that used the wrong operand order would have \
+             produced the same answer",
+        );
+        want(
+            self.negative_addend,
+            "no draw supplied an ordinary negative addend, so nothing \
+             separated adding the addend from subtracting it",
+        );
+        if self.reach.scalar {
+            want(
+                self.dirty_upper,
+                "no draw had non-zero bits both above lane 0 and above bit 127 \
+                 in the destination, so an implementation that zeroed the \
+                 merged bits — or left the destination's upper 128 alone — \
+                 would have passed",
+            );
+        }
+        if self.reach.alternating {
+            want(
+                self.alternating_lanes,
+                "no draw gave the addend two different ordinary values in its \
+                 low two lanes, so nothing separated ADDSUB from SUBADD, or \
+                 either of them from a plain multiply-add",
+            );
+        }
+        out
+    }
 }
 
 /// Which side of each of a BCD adjust's own conditions its draws landed on.
@@ -1584,6 +1731,7 @@ impl Harness {
             bcd_reach: Vec::new(),
             mode32_reach: Vec::new(),
             predicate_reach: Vec::new(),
+            fma_reach: Vec::new(),
         }
     }
 
@@ -1812,6 +1960,15 @@ impl Harness {
             ran_to_end: false,
             touched: false,
         });
+        let mut fma = case.fma.map(|reach| FmaTally {
+            name: case.name.clone(),
+            lanes: case.lanes,
+            reach,
+            three_distinct: false,
+            negative_addend: false,
+            dirty_upper: false,
+            alternating_lanes: false,
+        });
 
         for iter in 0..self.iters {
             let mut input = gen_state(&mut rng, rsp, case.lanes, case.kind, case.wide);
@@ -1822,6 +1979,9 @@ impl Harness {
                 input.gpr[reg] = rsp.wrapping_add_signed(offset as i64);
             }
             if let Some(t) = &mut floats {
+                t.observe(&input);
+            }
+            if let Some(t) = &mut fma {
                 t.observe(&input);
             }
             if let Some(max) = case.cl_limit {
@@ -1967,6 +2127,9 @@ impl Harness {
         }
         if let Some(p) = case.predicate {
             self.predicate_reach.push(p);
+        }
+        if let Some(t) = fma {
+            self.fma_reach.push(t);
         }
     }
 
@@ -2189,6 +2352,21 @@ impl Harness {
              separate them:\n{}\n",
             unmet.len(),
             unmet.join("\n")
+        );
+
+        // And the FMA equivalent, over operand *relations* rather than
+        // operand classes. Every one of these is a relation under which two
+        // different implementations of this family agree — the same operand
+        // twice, an addend that is positive, a destination whose upper lanes
+        // are already zero — so a run that never left them has compared two
+        // implementations on exactly the inputs that cannot tell them apart.
+        let weak: Vec<String> = self.fma_reach.iter().flat_map(FmaTally::unmet).collect();
+        assert!(
+            weak.is_empty(),
+            "\n{} FMA case(s) ran on operand relations too weak to test \
+             them:\n{}\n",
+            weak.len(),
+            weak.join("\n")
         );
 
         // And the BCD equivalent, over the *input* conditions each adjust
