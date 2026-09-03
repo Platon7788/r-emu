@@ -35,7 +35,7 @@
 //! What this cannot catch: a bit whose promised instruction set is only
 //! *partially* dispatched. SSE, SSE2 and AVX each promise dozens of
 //! instructions and each still has real gaps — PADDSB and the rest of the
-//! saturating family, PSLLDQ, VMOVD/VMOVQ, VPEXTRB/VPINSRB, VPERMILPS,
+//! saturating family, PSLLDQ, VMOVD/VMOVQ, VPERMILPS,
 //! VTESTPS, VPCMPISTRI and the whole of FMA have no dispatch arm. (SSE3,
 //! SSSE3, SSE4.1, AVX2, BMI1 and BMI2 have none left; the P1.5 probe measured
 //! that.) The probes below are the defining members of each set, not its

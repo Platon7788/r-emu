@@ -1289,4 +1289,150 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_extractps(&mut self, inst: &Instruction) -> Result<()> {
         self.execute_pextr(inst, "EXTRACTPS", 32, 0x03, 4)
     }
+
+    /// Shared core for `VPINSRB`/`VPINSRW`/`VPINSRD`/`VPINSRQ`, and
+    /// deliberately **not** [`execute_pinsr`](Self::execute_pinsr) with a `V`
+    /// in front. Two things separate them, and only one of them is visible in
+    /// the operand list:
+    ///
+    /// * **Three sources, not two.** `PINSRD xmm1, r/m32, imm8` merges into the
+    ///   destination it reads; `VPINSRD xmm1, xmm2, r/m32, imm8` reads `xmm2`
+    ///   and writes `xmm1`, so a handler that read operand 0 would be right
+    ///   only on the draws where the two registers hold the same value.
+    /// * **`DEST[MAXVL-1:128] := 0`.** The legacy form leaves the aliased YMM's
+    ///   upper lane exactly as it found it; the VEX form clears it. That is the
+    ///   one line this shares with nothing:
+    ///   [`try_write_xmm`](crate::CpuState::try_write_xmm) here against
+    ///   `try_write_xmm_legacy` in the sibling above. Getting it wrong is right
+    ///   about the datum and wrong about 128 bits, silently — and only a draw
+    ///   whose destination already holds a non-zero upper lane can tell the two
+    ///   apart, which is why every case in `avx.rs`'s `vex_lane_insert_extract`
+    ///   is `.wide()`.
+    ///
+    /// The lane index is `imm8 & index_mask` — `[3:0]` for bytes, `[2:0]` for
+    /// words, `[1:0]` for dwords, `[0]` for quadwords — and the bits above the
+    /// mask are ignored rather than faulted on. A roster that only ever passes
+    /// an index below the lane count cannot tell that mask from its absence, so
+    /// the cases feed indices above it.
+    ///
+    /// Unmasked EVEX.128 forms arrive here too, deliberately: their only
+    /// architectural difference is zeroing 511:128 rather than 255:128, and
+    /// remu64 has no ZMM register file for those bits. The masked, broadcast
+    /// and ZMM forms never arrive — `engine/evex.rs` refuses them before
+    /// dispatch.
+    fn execute_vpinsr(
+        &mut self,
+        inst: &Instruction,
+        name: &str,
+        lane_bits: u32,
+        index_mask: u8,
+        mem_size: usize,
+    ) -> Result<()> {
+        if inst.op_count() != 4 {
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{name} requires exactly 4 operands"
+            )));
+        }
+
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src1_reg = self.convert_register(inst.op_register(1))?;
+        if !dst_reg.is_xmm() || !src1_reg.is_xmm() {
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{name} requires XMM destination and first source"
+            )));
+        }
+
+        let imm8 = inst.immediate8();
+        let lane = (imm8 & index_mask) as u32;
+        let lane_mask: u128 = if lane_bits >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << lane_bits) - 1
+        };
+
+        let value = match inst.op_kind(2) {
+            OpKind::Register => {
+                let src2_reg = self.convert_register(inst.op_register(2))?;
+                self.engine.cpu.try_read_reg(src2_reg)? as u128 & lane_mask
+            }
+            OpKind::Memory => {
+                let addr = self.calculate_memory_address(inst, 2)?;
+                self.read_memory_sized(addr, mem_size)? as u128 & lane_mask
+            }
+            kind => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported {name} source operand type: {kind:?}"
+                )));
+            }
+        };
+
+        // The merge starts from source 1, not from the destination.
+        let mut result = self.engine.cpu.try_read_xmm(src1_reg)?;
+        let shift = lane * lane_bits;
+        result &= !(lane_mask << shift);
+        result |= value << shift;
+        self.engine.cpu.try_write_xmm(dst_reg, result)
+    }
+
+    /// `VPINSRB xmm1, xmm2, r32/m8, imm8`: byte lane `imm8[3:0]`.
+    pub(crate) fn execute_vpinsrb(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vpinsr(inst, "VPINSRB", 8, 0x0F, 1)
+    }
+
+    /// `VPINSRW xmm1, xmm2, r32/m16, imm8`: word lane `imm8[2:0]`.
+    pub(crate) fn execute_vpinsrw(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vpinsr(inst, "VPINSRW", 16, 0x07, 2)
+    }
+
+    /// `VPINSRD xmm1, xmm2, r/m32, imm8`: dword lane `imm8[1:0]`. The broadest
+    /// of the eight in shipped code — 6 of 59 x64 binaries at 421 sites, and 12
+    /// of 43 in the 32-bit sample.
+    pub(crate) fn execute_vpinsrd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vpinsr(inst, "VPINSRD", 32, 0x03, 4)
+    }
+
+    /// `VPINSRQ xmm1, xmm2, r/m64, imm8`: quadword lane `imm8[0]`.
+    pub(crate) fn execute_vpinsrq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vpinsr(inst, "VPINSRQ", 64, 0x01, 8)
+    }
+
+    // The extract half of the family. Unlike the inserts above, these are
+    // genuinely their legacy siblings' computation: the destination is a GPR or
+    // memory, so there is no upper 128 bits to zero, and there is no source 1 to
+    // merge from — the VEX encodings carry the same three operands. So they
+    // share `execute_pextr`, exactly as `VEXTRACTPS` shares it, and differ only
+    // in the name a bad operand is reported under.
+    //
+    // Two rules the shared core already carries and the cases must still reach:
+    // a 32-bit GPR destination zero-extends to 64 (`try_write_reg`'s own rule),
+    // and a memory destination writes exactly `mem_size` bytes and no more.
+
+    /// `VPEXTRB r32/m8, xmm2, imm8`: byte lane `imm8[3:0]`.
+    pub(crate) fn execute_vpextrb(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_pextr(inst, "VPEXTRB", 8, 0x0F, 1)
+    }
+
+    /// `VPEXTRW` in **both** of its encodings — `r32, xmm2, imm8` (VEX.0F.C5,
+    /// register destination only) and `r32/m16, xmm2, imm8` (VEX.0F3A.15).
+    /// They are different encodings of one mnemonic with different destination
+    /// widths, and closing one is not closing the other; this handler takes
+    /// both because [`execute_pextr`](Self::execute_pextr) already distinguishes
+    /// a register destination from a memory one.
+    ///
+    /// Note this is *not* [`execute_pextrw`](Self::execute_pextrw), the legacy
+    /// handler: that one also takes the MMX source form and accepts only a
+    /// register destination.
+    pub(crate) fn execute_vpextrw(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_pextr(inst, "VPEXTRW", 16, 0x07, 2)
+    }
+
+    /// `VPEXTRD r/m32, xmm2, imm8`: dword lane `imm8[1:0]`.
+    pub(crate) fn execute_vpextrd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_pextr(inst, "VPEXTRD", 32, 0x03, 4)
+    }
+
+    /// `VPEXTRQ r/m64, xmm2, imm8`: quadword lane `imm8[0]`.
+    pub(crate) fn execute_vpextrq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_pextr(inst, "VPEXTRQ", 64, 0x01, 8)
+    }
 }

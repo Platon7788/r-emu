@@ -62,6 +62,11 @@
 //! horizontals `VPHADDW/D/SW` and `VPHSUBW/D/SW`, `VPMADDWD`, `VPMADDUBSW`
 //! and `VMPSADBW`.
 //!
+//! Also covered: the VEX **lane insert/extract** family — `VPINSRB/W/D/Q` and
+//! `VPEXTRB/W/D/Q`, in their register, 64-bit-register and memory forms, and at
+//! `imm8` indices both below and above the lane count — in
+//! `vex_lane_insert_extract` below.
+//!
 //! Every one of those VEX.128 cases is `.wide()`, which is what makes the
 //! "zero bits 255:128" rule observable rather than a comparison of zero
 //! against zero. The scalar cases additionally put the destination and source 1
@@ -79,10 +84,10 @@
 //!   looked for the dispatch table's single fall-through arm the way
 //!   `cpuid_honesty_test.rs` does. Over the VEX surface remu64 claims — AVX,
 //!   AVX2, F16C, FMA, and the VEX forms of AES and PCLMULQDQ — **669 encodings
-//!   were probed, 534 dispatch and 135 do not** (`BMI1`/`BMI2` are VEX too, but
+//!   were probed, 548 dispatch and 121 do not** (`BMI1`/`BMI2` are VEX too, but
 //!   they are general-purpose and are counted with them in `main.rs`; both are
 //!   complete). AVX2 is complete as well: 172 of 172.
-//!   The 135, by family and by name:
+//!   The 121, by family and by name:
 //!
 //!   * **FMA — the whole family, 96 encodings, 60 mnemonics.** `VFMADD`,
 //!     `VFMSUB`, `VFNMADD`, `VFNMSUB`, `VFMADDSUB` and `VFMSUBADD`, each in its
@@ -90,11 +95,12 @@
 //!     Nothing here dispatches at all. This is the single largest gap in the
 //!     tree and the one a modern compiler is likeliest to hit: `-march=haswell`
 //!     contracts every `a*b+c` in a float loop into one of these.
-//!   * **AVX, 28 encodings, 14 mnemonics.** The insert/extract lanes
+//!   * **AVX, 14 encodings, 6 mnemonics.** `VPERMILPS`/`VPERMILPD` (both the
+//!     variable and the imm8 forms, both widths); `VTESTPS`/`VTESTPD`;
+//!     `VPHMINPOSUW`; and `VMASKMOVDQU`. The insert/extract lanes
 //!     `VPEXTRB`/`VPEXTRD`/`VPEXTRQ`/`VPEXTRW` and
-//!     `VPINSRB`/`VPINSRD`/`VPINSRQ`/`VPINSRW`; `VPERMILPS`/`VPERMILPD` (both
-//!     the variable and the imm8 forms, both widths); `VTESTPS`/`VTESTPD`;
-//!     `VPHMINPOSUW`; and `VMASKMOVDQU`.
+//!     `VPINSRB`/`VPINSRD`/`VPINSRQ`/`VPINSRW` were the other 14 of this
+//!     family's 28 and are closed — see `vex_lane_insert_extract` below.
 //!   * **F16C, 4 encodings.** `VCVTPH2PS` and `VCVTPS2PH`, both widths.
 //!   * **The VEX crypto forms, 7 encodings.** `VAESENC`, `VAESENCLAST`,
 //!     `VAESDEC`, `VAESDECLAST`, `VAESIMC`, `VAESKEYGENASSIST` and
@@ -1481,6 +1487,223 @@ fn vex_gpr_moves() {
             "vmovq m64, xmm",
             64,
             asm(|a| a.vmovq(qword_ptr(rsp + X87_DST), xmm0)),
+        )
+        .integer_sources()
+        .wide(),
+    ]);
+}
+
+/// The VEX lane insert/extract family: `VPINSRB/W/D/Q` and `VPEXTRB/W/D/Q`.
+///
+/// The same scalar-vector boundary as [`vex_gpr_moves`], and the same trap.
+/// Three claims have to be separable here, and each is separable only because
+/// of a specific choice in the roster below:
+///
+/// 1. **`VPINSR*` zeroes `DEST[255:128]`; `PINSR*` leaves it alone.** Every
+///    insert case is `vex128_int`, which is `.wide()`, so `gen_state` draws a
+///    non-zero upper half into XMM0 before the instruction runs. Route one of
+///    these into `execute_pinsr` and the datum is right and 128 bits are wrong;
+///    without the seeding both behaviours leave zero up there and the
+///    comparison decides nothing.
+/// 2. **`VPINSR*` merges from a separate source 1.** The destination is XMM0
+///    and source 1 is XMM1, which `gen_state` relates to XMM0 rather than
+///    copying it — equal on one draw in eight, and differing on the rest. A
+///    handler that merged into the destination it writes, the way the legacy
+///    three-operand form does, is right only on that one draw in eight.
+/// 3. **The `imm8` index is masked to the lane count**, `[3:0]`/`[2:0]`/
+///    `[1:0]`/`[0]`, with the bits above it ignored. Half the cases pass an
+///    index **above** the lane count for exactly that reason: `MPSADBW`'s
+///    roster ran precisely the two `imm8` values on which its bug was
+///    invisible, and the other values panicked in debug builds and shipped.
+///
+/// The extract half writes a GPR or memory and so has no upper lane to zero —
+/// it is its legacy sibling's computation, which is the claim, and the sort of
+/// claim that goes wrong when somebody writes a second handler instead of
+/// reusing the first. Two other rules take its place:
+///
+/// * a **32-bit GPR destination zero-extends to 64**, which the harness's
+///   whole-64-bit GPR comparison decides on the first draw whose RAX had
+///   anything in its upper half — so the `r32` and `r64` forms are both here;
+/// * a **memory destination writes exactly 1, 2, 4 or 8 bytes and no more**,
+///   which the byte-for-byte scratch-page comparison decides against a page
+///   refilled with fresh noise every iteration.
+///
+/// `VPEXTRW` appears in three shapes because it is three encodings: `r32`
+/// (VEX.0F.C5, register only), `r64` of the same, and `r32/m16`
+/// (VEX.0F3A.15). Closing one is not closing the others.
+#[test]
+fn vex_lane_insert_extract() {
+    run(vec![
+        // --- The inserts. XMM0 destination, XMM1 source 1, GPR or memory
+        // source 2, and every case `.wide()` so the upper lane it must zero
+        // starts out holding something.
+        vex128_int(
+            "vpinsrb xmm,xmm,r32 idx 5",
+            8,
+            asm(|a| a.vpinsrb(xmm0, xmm1, eax, 5u32)),
+        ),
+        vex128_int(
+            "vpinsrb xmm,xmm,r64 idx 12",
+            8,
+            asm(|a| a.vpinsrb(xmm0, xmm1, rax, 12u32)),
+        ),
+        // imm8 = 0x1F, five bits, of which only the low four select the lane.
+        vex128_int(
+            "vpinsrb xmm,xmm,r32 idx 0x1F",
+            8,
+            asm(|a| a.vpinsrb(xmm0, xmm1, eax, 0x1Fu32)),
+        ),
+        vex128_int(
+            "vpinsrb xmm,xmm,m8 idx 9",
+            8,
+            asm(|a| a.vpinsrb(xmm0, xmm1, byte_ptr(rsp + X87_SRC_A), 9u32)),
+        )
+        .from_memory(),
+        vex128_int(
+            "vpinsrw xmm,xmm,r32 idx 3",
+            16,
+            asm(|a| a.vpinsrw(xmm0, xmm1, eax, 3u32)),
+        ),
+        vex128_int(
+            "vpinsrw xmm,xmm,r64 idx 6",
+            16,
+            asm(|a| a.vpinsrw(xmm0, xmm1, rax, 6u32)),
+        ),
+        // 0x0F & 7 = 7: the top lane, reached through a bit the mask drops.
+        vex128_int(
+            "vpinsrw xmm,xmm,r32 idx 0x0F",
+            16,
+            asm(|a| a.vpinsrw(xmm0, xmm1, eax, 0x0Fu32)),
+        ),
+        vex128_int(
+            "vpinsrw xmm,xmm,m16 idx 7",
+            16,
+            asm(|a| a.vpinsrw(xmm0, xmm1, word_ptr(rsp + X87_SRC_A), 7u32)),
+        )
+        .from_memory(),
+        vex128_int(
+            "vpinsrd xmm,xmm,r32 idx 1",
+            32,
+            asm(|a| a.vpinsrd(xmm0, xmm1, eax, 1u32)),
+        ),
+        // 0xFE & 3 = 2.
+        vex128_int(
+            "vpinsrd xmm,xmm,r32 idx 0xFE",
+            32,
+            asm(|a| a.vpinsrd(xmm0, xmm1, eax, 0xFEu32)),
+        ),
+        vex128_int(
+            "vpinsrd xmm,xmm,m32 idx 3",
+            32,
+            asm(|a| a.vpinsrd(xmm0, xmm1, dword_ptr(rsp + X87_SRC_A), 3u32)),
+        )
+        .from_memory(),
+        vex128_int(
+            "vpinsrq xmm,xmm,r64 idx 0",
+            64,
+            asm(|a| a.vpinsrq(xmm0, xmm1, rax, 0u32)),
+        ),
+        // 0x07 & 1 = 1.
+        vex128_int(
+            "vpinsrq xmm,xmm,r64 idx 0x07",
+            64,
+            asm(|a| a.vpinsrq(xmm0, xmm1, rax, 0x07u32)),
+        ),
+        vex128_int(
+            "vpinsrq xmm,xmm,m64 idx 1",
+            64,
+            asm(|a| a.vpinsrq(xmm0, xmm1, qword_ptr(rsp + X87_SRC_A), 1u32)),
+        )
+        .from_memory(),
+        // --- The extracts. A GPR or memory destination and no vector write at
+        // all, so these are `.wide()` for the mirror claim: all 256 bits of
+        // every YMM register must come out exactly as they went in, and the
+        // source's own upper lane must not be where the datum came from.
+        Case::float_to_gpr("vpextrb r32 idx 3", 8, asm(|a| a.vpextrb(eax, xmm1, 3u32)))
+            .integer_sources()
+            .wide(),
+        Case::float_to_gpr("vpextrb r64 idx 7", 8, asm(|a| a.vpextrb(rax, xmm1, 7u32)))
+            .integer_sources()
+            .wide(),
+        // 0x1D & 0x0F = 13.
+        Case::float_to_gpr(
+            "vpextrb r32 idx 0x1D",
+            8,
+            asm(|a| a.vpextrb(eax, xmm1, 0x1Du32)),
+        )
+        .integer_sources()
+        .wide(),
+        Case::float_to_memory(
+            "vpextrb m8 idx 11",
+            8,
+            asm(|a| a.vpextrb(byte_ptr(rsp + X87_DST), xmm1, 11u32)),
+        )
+        .integer_sources()
+        .wide(),
+        Case::float_to_gpr("vpextrw r32 idx 5", 16, asm(|a| a.vpextrw(eax, xmm1, 5u32)))
+            .integer_sources()
+            .wide(),
+        Case::float_to_gpr("vpextrw r64 idx 2", 16, asm(|a| a.vpextrw(rax, xmm1, 2u32)))
+            .integer_sources()
+            .wide(),
+        // 0x3D & 7 = 5, through the C5 register-only encoding.
+        Case::float_to_gpr(
+            "vpextrw r32 idx 0x3D",
+            16,
+            asm(|a| a.vpextrw(eax, xmm1, 0x3Du32)),
+        )
+        .integer_sources()
+        .wide(),
+        // And the 3A.15 encoding, which is a different instruction with the
+        // same mnemonic — two bytes of memory and not four.
+        Case::float_to_memory(
+            "vpextrw m16 idx 6",
+            16,
+            asm(|a| a.vpextrw(word_ptr(rsp + X87_DST), xmm1, 6u32)),
+        )
+        .integer_sources()
+        .wide(),
+        // 0xAF & 7 = 7.
+        Case::float_to_memory(
+            "vpextrw m16 idx 0xAF",
+            16,
+            asm(|a| a.vpextrw(word_ptr(rsp + X87_DST), xmm1, 0xAFu32)),
+        )
+        .integer_sources()
+        .wide(),
+        Case::float_to_gpr("vpextrd r32 idx 2", 32, asm(|a| a.vpextrd(eax, xmm1, 2u32)))
+            .integer_sources()
+            .wide(),
+        // 0xF7 & 3 = 3.
+        Case::float_to_gpr(
+            "vpextrd r32 idx 0xF7",
+            32,
+            asm(|a| a.vpextrd(eax, xmm1, 0xF7u32)),
+        )
+        .integer_sources()
+        .wide(),
+        Case::float_to_memory(
+            "vpextrd m32 idx 3",
+            32,
+            asm(|a| a.vpextrd(dword_ptr(rsp + X87_DST), xmm1, 3u32)),
+        )
+        .integer_sources()
+        .wide(),
+        Case::float_to_gpr("vpextrq r64 idx 1", 64, asm(|a| a.vpextrq(rax, xmm1, 1u32)))
+            .integer_sources()
+            .wide(),
+        // 0xFE & 1 = 0.
+        Case::float_to_gpr(
+            "vpextrq r64 idx 0xFE",
+            64,
+            asm(|a| a.vpextrq(rax, xmm1, 0xFEu32)),
+        )
+        .integer_sources()
+        .wide(),
+        Case::float_to_memory(
+            "vpextrq m64 idx 0",
+            64,
+            asm(|a| a.vpextrq(qword_ptr(rsp + X87_DST), xmm1, 0u32)),
         )
         .integer_sources()
         .wide(),

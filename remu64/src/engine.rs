@@ -1622,6 +1622,20 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // handler; INSERTPS writes a vector and so takes the VEX merge.
             Mnemonic::Vextractps => self.execute_extractps(inst),
             Mnemonic::Vinsertps => self.execute_vinsertps(inst),
+
+            // The lane insert/extract family. The extracts write a GPR or
+            // memory and are their legacy siblings' computation exactly, the
+            // way VEXTRACTPS above is; the inserts are not — they take a
+            // separate source 1 and zero the upper lane the legacy forms
+            // preserve. See `execute_vpinsr`.
+            Mnemonic::Vpinsrb => self.execute_vpinsrb(inst),
+            Mnemonic::Vpinsrw => self.execute_vpinsrw(inst),
+            Mnemonic::Vpinsrd => self.execute_vpinsrd(inst),
+            Mnemonic::Vpinsrq => self.execute_vpinsrq(inst),
+            Mnemonic::Vpextrb => self.execute_vpextrb(inst),
+            Mnemonic::Vpextrw => self.execute_vpextrw(inst),
+            Mnemonic::Vpextrd => self.execute_vpextrd(inst),
+            Mnemonic::Vpextrq => self.execute_vpextrq(inst),
             // Bit for bit VBROADCASTI128 — see `execute_vbroadcastf128`.
             Mnemonic::Vbroadcastf128 => self.execute_vbroadcastf128(inst),
             // VZEROALL is NOT VZEROUPPER: it clears the XMM halves too.
