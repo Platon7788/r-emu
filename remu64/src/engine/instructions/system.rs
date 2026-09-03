@@ -1,3 +1,4 @@
+use super::x87::{X87_LEGACY_CONTROL_AREA, X87_LEGACY_REGISTER_AREA, XMM_REGISTERS};
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
@@ -676,11 +677,39 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
+    /// XSAVEC64: save the state components EDX:EAX asks for, in the compacted
+    /// format. Components 0 (x87) and 1 (SSE) live in the **legacy region**,
+    /// the first 512 bytes, which is laid out identically in the standard and
+    /// the compacted forms — compaction only rearranges the extended region
+    /// from offset 576 on, which this engine writes nothing into. So the
+    /// offsets below are `FXSAVE`'s, and are right for `XSAVEC` too.
+    ///
+    /// # Why the differential oracle does not cover this
+    ///
+    /// The oracle runs the same encoding on the host and compares registers,
+    /// flags and the scratch-stack window, and a 576-byte area does fit in
+    /// that window — but four fields of the image cannot agree, by
+    /// construction rather than by accident:
+    ///
+    /// * **XSTATE_BV and XCOMP_BV** are computed on the host from XCR0 and
+    ///   XINUSE. This engine models neither: it reports every component it was
+    ///   asked for as present, where the host reports `RFBM & XINUSE` and
+    ///   masks RFBM by XCR0 first.
+    /// * **FIP/FDP/FOP** are the host's real x87 instruction and data
+    ///   pointers, inside the oracle's own JIT stub. This engine tracks none
+    ///   of the three and writes zeros.
+    /// * **MXCSR_MASK** is whatever the host part reports; this engine writes
+    ///   a fixed value.
+    /// * **The ST slots** are 80-bit on the host and `f64` here — exact for a
+    ///   value loaded by `FLD m64fp`, not for one the FPU computed (see
+    ///   `FpuState::st_regs`).
+    ///
+    /// Masking all four out would leave an oracle case that agrees precisely
+    /// where this engine already fabricates. `tests/xsave_state_test.rs`
+    /// covers both directions hand-written instead, against `FpuState` and the
+    /// bytes `FXSAVE` writes. Real coverage here needs an XCR0/XINUSE model —
+    /// P1.14 — not another test.
     pub(crate) fn execute_xsavec64(&mut self, inst: &Instruction) -> Result<()> {
-        // XSAVEC64: Save Processor Extended States with Compaction (64-bit)
-        // Saves the state components specified by EDX:EAX to memory in compacted format
-        // Format: XSAVEC64 mem
-
         match inst.op_kind(0) {
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 0)?;
@@ -713,29 +742,31 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // Track which components we actually save
                 let mut xstate_bv: u64 = 0;
 
-                // Component 0: x87 FPU state (bits 0-159)
+                // Component 0: x87 FPU state — FCW/FSW/FTW/FOP/FIP/FDP at
+                // 0-23 and the eight ST slots at 32-159.
+                //
+                // These are the bytes FXSAVE writes there, produced by the
+                // same code (`store_x87_legacy_state`), because they are one
+                // layout and two implementations of one layout drift: this
+                // handler used to hold the second one, and wrote a constant
+                // 0x037F control word, a zero status word, a tag byte saying
+                // "all empty" whatever the stack held, and no ST registers at
+                // all.
                 if requested_features & 1 != 0 {
-                    // Save x87 FPU control word at offset 0
-                    let fpu_control_word: u16 = 0x037F; // Default value
-                    self.write_memory_sized(addr, fpu_control_word as u64, 2)?;
+                    let mut image = [0u8; 512];
+                    self.store_x87_legacy_state(&mut image);
 
-                    // Save FPU status word at offset 2
-                    self.write_memory_sized(addr + 2, 0, 2)?;
-
-                    // Save FPU tag word (abridged) at offset 4
-                    self.write_memory_sized(addr + 4, 0xFF, 1)?; // All registers empty
-
-                    // FOP at offset 6
-                    self.write_memory_sized(addr + 6, 0, 2)?;
-
-                    // FPU IP at offset 8 (8 bytes)
-                    self.write_memory_sized(addr + 8, 0, 8)?;
-
-                    // FPU DP at offset 16 (8 bytes)
-                    self.write_memory_sized(addr + 16, 0, 8)?;
-
-                    // Note: ST0-ST7 at offset 32-159 are left at their current memory values
-                    // In a full implementation, we would save the x87 register stack here
+                    // Two writes rather than one: the eight bytes between the
+                    // ranges are MXCSR and MXCSR_MASK, which belong to
+                    // component 1. A request for component 0 alone must not
+                    // touch them — that is the whole point of a component
+                    // mask, and it is what a naive "just call FXSAVE" would
+                    // get wrong.
+                    self.mem_write_with_hooks(addr, &image[X87_LEGACY_CONTROL_AREA])?;
+                    self.mem_write_with_hooks(
+                        addr + X87_LEGACY_REGISTER_AREA.start as u64,
+                        &image[X87_LEGACY_REGISTER_AREA],
+                    )?;
 
                     xstate_bv |= 1;
                 }
@@ -750,26 +781,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     self.write_memory_sized(addr + 28, 0xFFFF, 4)?;
 
                     // Save XMM0-XMM15 at offsets 160-415 (16 bytes each)
-                    let xmm_registers = [
-                        Register::XMM0,
-                        Register::XMM1,
-                        Register::XMM2,
-                        Register::XMM3,
-                        Register::XMM4,
-                        Register::XMM5,
-                        Register::XMM6,
-                        Register::XMM7,
-                        Register::XMM8,
-                        Register::XMM9,
-                        Register::XMM10,
-                        Register::XMM11,
-                        Register::XMM12,
-                        Register::XMM13,
-                        Register::XMM14,
-                        Register::XMM15,
-                    ];
-
-                    for (i, &xmm_reg) in xmm_registers.iter().enumerate() {
+                    for (i, xmm_reg) in XMM_REGISTERS.into_iter().enumerate() {
                         let xmm_value = self.engine.cpu.try_read_xmm(xmm_reg)?;
                         let xmm_addr = addr + 160 + (i as u64 * 16);
                         self.write_memory_128(xmm_addr, xmm_value)?;
@@ -777,6 +789,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
                     xstate_bv |= 2;
                 }
+
+                // Component 2 (YMM_Hi128) and above are neither saved nor
+                // refused: a request for one is dropped, and the header then
+                // says that component was in its initial state. That is a
+                // claim this engine cannot back — the upper halves of the YMM
+                // registers are real state here — and it is left standing
+                // only because fixing it means modelling XCR0 and the
+                // compacted extended region (P1.14), not because it is right.
 
                 // Write XSAVE header (bytes 512-575)
                 // XSTATE_BV at offset 512 (8 bytes) - indicates which components are present
@@ -818,11 +838,35 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // Read XSTATE_BV from header to see which components are actually present
                 let xstate_bv = self.read_memory_64(addr + 512)?;
 
-                // Component 0: x87 FPU state
-                if requested_features & 1 != 0 && xstate_bv & 1 != 0 {
-                    // x87 state is present and requested - restore it
-                    // For emulation, we don't track full x87 state, so this is mostly a no-op
-                    // A full implementation would restore FCW, FSW, FTW, FOP, FIP, FDP, ST0-ST7
+                // Component 0: x87 FPU state.
+                //
+                // This used to be an empty block whose comment said the engine
+                // "doesn't track full x87 state". It does — `CpuState::fpu` —
+                // so the block silently threw away everything XSAVEC64 had
+                // saved, and a guest that saved and restored around a call
+                // lost its whole FPU stack with no error to show for it.
+                if requested_features & 1 != 0 {
+                    if xstate_bv & 1 != 0 {
+                        // Only the two ranges component 0 owns: the eight
+                        // bytes skipped between them are MXCSR and
+                        // MXCSR_MASK, which an x87-only restore must not read
+                        // and must not apply.
+                        let mut image = [0u8; 512];
+                        self.mem_read_with_hooks(addr, &mut image[X87_LEGACY_CONTROL_AREA])?;
+                        self.mem_read_with_hooks(
+                            addr + X87_LEGACY_REGISTER_AREA.start as u64,
+                            &mut image[X87_LEGACY_REGISTER_AREA],
+                        )?;
+                        self.load_x87_legacy_state(&image);
+                    } else {
+                        // Requested, but the header says the component is not
+                        // in the image: per the SDM the component is loaded
+                        // with its initial configuration, not left alone.
+                        // Real images take this path — XSAVEC clears the
+                        // XSTATE_BV bit of any component that was already in
+                        // its initial state.
+                        self.initialize_x87_state();
+                    }
                 }
 
                 // Component 1: SSE state (MXCSR and XMM registers)
@@ -832,37 +876,32 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // the SDM, XRSTOR leaves YMM_Hi128 unmodified when component 2
                 // isn't part of the restore, so component 1 alone must use
                 // the preserving (legacy) XMM write, exactly like FXRSTOR.
-                if requested_features & 2 != 0 && xstate_bv & 2 != 0 {
-                    // Restore MXCSR from offset 24 (defined bits only).
-                    let mxcsr = self.read_memory_32(addr + 24)?;
-                    self.engine.cpu.mxcsr = mxcsr & 0x0000_FFFF;
+                if requested_features & 2 != 0 {
+                    if xstate_bv & 2 != 0 {
+                        // Restore MXCSR from offset 24 (defined bits only).
+                        let mxcsr = self.read_memory_32(addr + 24)?;
+                        self.engine.cpu.mxcsr = mxcsr & 0x0000_FFFF;
 
-                    // Restore XMM0-XMM15 from offsets 160-415 (16 bytes each)
-                    let xmm_registers = [
-                        Register::XMM0,
-                        Register::XMM1,
-                        Register::XMM2,
-                        Register::XMM3,
-                        Register::XMM4,
-                        Register::XMM5,
-                        Register::XMM6,
-                        Register::XMM7,
-                        Register::XMM8,
-                        Register::XMM9,
-                        Register::XMM10,
-                        Register::XMM11,
-                        Register::XMM12,
-                        Register::XMM13,
-                        Register::XMM14,
-                        Register::XMM15,
-                    ];
-
-                    for (i, &xmm_reg) in xmm_registers.iter().enumerate() {
-                        let xmm_addr = addr + 160 + (i as u64 * 16);
-                        let xmm_value = self.read_memory_128(xmm_addr)?;
-                        self.engine.cpu.try_write_xmm_legacy(xmm_reg, xmm_value)?;
+                        // Restore XMM0-XMM15 from offsets 160-415 (16 bytes each)
+                        for (i, xmm_reg) in XMM_REGISTERS.into_iter().enumerate() {
+                            let xmm_addr = addr + 160 + (i as u64 * 16);
+                            let xmm_value = self.read_memory_128(xmm_addr)?;
+                            self.engine.cpu.try_write_xmm_legacy(xmm_reg, xmm_value)?;
+                        }
+                    } else {
+                        // The same initial-configuration rule as component 0:
+                        // MXCSR back to 0x1F80 and every XMM register zeroed,
+                        // through the legacy write so YMM_Hi128 is untouched.
+                        self.engine.cpu.mxcsr = 0x1F80;
+                        for xmm_reg in XMM_REGISTERS {
+                            self.engine.cpu.try_write_xmm_legacy(xmm_reg, 0)?;
+                        }
                     }
                 }
+
+                // Component 2 and above: a request for one is dropped rather
+                // than refused, the mirror of the same gap in XSAVEC64. See
+                // the note there.
 
                 Ok(())
             }

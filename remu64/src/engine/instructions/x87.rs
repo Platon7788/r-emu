@@ -27,8 +27,24 @@ const FPU_SW_C1: u16 = 1 << 9;
 const FPU_SW_C2: u16 = 1 << 10;
 const FPU_SW_C3: u16 = 1 << 14;
 
-/// The sixteen XMM registers in the order `FXSAVE`/`FXRSTOR` lay them out.
-const XMM_REGISTERS: [Register; 16] = [
+/// The bytes of the 512-byte legacy save image that hold the **x87 state
+/// component** — component 0 of an XSAVE area: FCW, FSW, the abridged tag
+/// byte, the reserved byte and FOP/FIP/FDP at 0-23, then the eight ST slots at
+/// 32-159.
+///
+/// The gap between the two (24-31, MXCSR and MXCSR_MASK) and everything from
+/// 160 (the XMM slots) belong to the **SSE state component**, component 1.
+/// `FXSAVE` writes the whole image and so never has to name the split;
+/// `XSAVEC64`/`XRSTOR64` take a component mask in EDX:EAX and must, which is
+/// why these are constants rather than literals inside one handler.
+pub(crate) const X87_LEGACY_CONTROL_AREA: std::ops::Range<usize> = 0..24;
+/// The eight ST slots — see [`X87_LEGACY_CONTROL_AREA`].
+pub(crate) const X87_LEGACY_REGISTER_AREA: std::ops::Range<usize> = 32..160;
+
+/// The sixteen XMM registers in the order `FXSAVE`/`FXRSTOR` lay them out —
+/// the same order, and the same 16-byte stride from offset 160, that the SSE
+/// component of an XSAVE area uses.
+pub(crate) const XMM_REGISTERS: [Register; 16] = [
     Register::XMM0,
     Register::XMM1,
     Register::XMM2,
@@ -1392,6 +1408,92 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
+    /// Fill the x87 half of a 512-byte legacy save image — the bytes
+    /// [`X87_LEGACY_CONTROL_AREA`] and [`X87_LEGACY_REGISTER_AREA`] name, and
+    /// only those. MXCSR at 24-31 and the XMM slots from 160 are the *SSE*
+    /// state component's, and are left exactly as the caller had them, which
+    /// is what lets `XSAVEC64` honour a request for one component without the
+    /// other.
+    ///
+    /// The eight ST slots go out in `ST(i)` order — the stack's logical order,
+    /// the one FSAVE and FSTENV use — while the abridged tag byte at +4 is per
+    /// *physical* register, matching `FpuState::tag_word` with no reindexing.
+    /// Every byte in the two ranges is written, padding and reserved bytes
+    /// included, so the result does not depend on what the buffer held first.
+    pub(crate) fn store_x87_legacy_state(&self, image: &mut [u8; 512]) {
+        let fpu = &self.engine.cpu.fpu;
+
+        // The abridged FTW packs one bit per physical register: clear when
+        // that register's two-bit tag is 11 (empty), set otherwise — the
+        // "zero" and "special" tags both count as "not empty" here.
+        let mut abridged_tag = 0u8;
+        for i in 0..8u16 {
+            if (fpu.tag_word >> (i * 2)) & 0b11 != 0b11 {
+                abridged_tag |= 1 << i;
+            }
+        }
+
+        image[0..2].copy_from_slice(&fpu.control_word.to_le_bytes());
+        image[2..4].copy_from_slice(&fpu.status_word_with_top().to_le_bytes());
+        image[4] = abridged_tag;
+        // Byte 5 is reserved, and 6-23 are FOP/FIP/FDP: this engine tracks
+        // neither an opcode nor either pointer, so they go out as zero.
+        image[5..24].fill(0);
+
+        for i in 0..8usize {
+            let off = 32 + i * 16;
+            image[off..off + 10].copy_from_slice(&f64_to_f80(fpu.read_st(i as u8)));
+            // Bytes 10-15 of each slot are the MMX alias's unused padding.
+            image[off + 10..off + 16].fill(0);
+        }
+    }
+
+    /// Load the x87 half of a 512-byte legacy save image: the exact inverse of
+    /// [`Self::store_x87_legacy_state`], reading only the bytes that function
+    /// writes and touching no SSE state.
+    ///
+    /// TOP travels inside FSW bits 11-13, so it is split back out into
+    /// `FpuState::top` and masked out of the stored status word — and that has
+    /// to happen *before* the ST slots are loaded, since "ST(i)" is only
+    /// defined relative to TOP. The abridged tag byte says no more than
+    /// empty-or-not; the two-bit tags are rebuilt from the values by
+    /// `write_st`, and the empty ones are put back afterwards, or a restored
+    /// image would claim eight live registers whatever it was saved from.
+    pub(crate) fn load_x87_legacy_state(&mut self, image: &[u8; 512]) {
+        let status_word = u16::from_le_bytes([image[2], image[3]]);
+        let abridged_tag = image[4];
+
+        let fpu = &mut self.engine.cpu.fpu;
+        fpu.control_word = u16::from_le_bytes([image[0], image[1]]);
+        fpu.top = ((status_word >> 11) & 7) as u8;
+        fpu.status_word = status_word & !0x3800;
+        for i in 0..8u8 {
+            let off = 32 + i as usize * 16;
+            let bytes: [u8; 10] = image[off..off + 10].try_into().expect("ten bytes");
+            fpu.write_st(i, f80_to_f64(bytes));
+        }
+        for physical in 0..8u16 {
+            if (abridged_tag >> physical) & 1 == 0 {
+                fpu.tag_word |= 0b11 << (physical * 2);
+            }
+        }
+    }
+
+    /// The x87 state component's *initial configuration*, which `XRSTOR` loads
+    /// for a component whose XSTATE_BV bit is clear (Intel SDM Vol. 1 Table
+    /// 13-1): control word `0x037F`, status and tag words as `FNINIT` leaves
+    /// them — and, unlike `FNINIT`, the eight data registers zeroed. `FNINIT`
+    /// only retags them; the initial *configuration* has them empty **and**
+    /// zero, which is why this is not `execute_fninit`.
+    pub(crate) fn initialize_x87_state(&mut self) {
+        let fpu = &mut self.engine.cpu.fpu;
+        fpu.control_word = 0x037F;
+        fpu.status_word = 0;
+        fpu.tag_word = 0xFFFF;
+        fpu.top = 0;
+        fpu.st_regs = [0.0; 8];
+    }
+
     /// FXSAVE / FXSAVE64: store x87 FPU, MMX, XMM and MXCSR state to a
     /// 512-byte memory image — the inverse of [`Self::execute_fxrstor`]
     /// below, at the offsets that handler reads. FXSAVE64 differs from
@@ -1404,43 +1506,19 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// eight ST/MMX slots at 32 (16-byte stride, each an 80-bit extended
     /// value in its low 10 bytes), and XMM0-XMM15 at 160 (16-byte stride).
     ///
-    /// The ST/MMX slots are stored in `ST(i)` order — the register stack's
-    /// logical order, the same one FSAVE and FLDENV/FSTENV use — while the
-    /// abridged tag byte is per *physical* register, matching `FpuState`'s
-    /// own `tag_word` and letting it be copied across with no reindexing.
+    /// The x87 half of that image is built by
+    /// [`Self::store_x87_legacy_state`], which `XSAVEC64` calls too: it is one
+    /// layout, and two implementations of one layout drift apart — `XSAVEC64`
+    /// used to have the second one, writing a constant control word and no ST
+    /// registers at all.
     pub(crate) fn execute_fxsave(&mut self, inst: &Instruction) -> Result<()> {
         let addr = self.calculate_memory_address(inst, 0)?;
 
-        let fpu = &self.engine.cpu.fpu;
-        let control_word = fpu.control_word;
-        let status_word = fpu.status_word_with_top();
-        let tag_word = fpu.tag_word;
-        let st_values: [f64; 8] = std::array::from_fn(|i| fpu.read_st(i as u8));
-
-        // The abridged FTW packs one bit per physical register: clear when
-        // that register's two-bit tag is 11 (empty), set otherwise — the
-        // "zero" and "special" tags both count as "not empty" here.
-        let mut abridged_tag = 0u8;
-        for i in 0..8u16 {
-            if (tag_word >> (i * 2)) & 0b11 != 0b11 {
-                abridged_tag |= 1 << i;
-            }
-        }
-
         let mut image = [0u8; 512];
-        image[0..2].copy_from_slice(&control_word.to_le_bytes());
-        image[2..4].copy_from_slice(&status_word.to_le_bytes());
-        image[4] = abridged_tag;
-        // Byte 5 reserved; bytes 6-7 (FOP) and 8-23 (FIP/FDP) stay zero.
+        self.store_x87_legacy_state(&mut image);
 
         image[24..28].copy_from_slice(&self.engine.cpu.mxcsr.to_le_bytes());
         image[28..32].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // MXCSR_MASK
-
-        for (i, value) in st_values.into_iter().enumerate() {
-            let off = 32 + i * 16;
-            image[off..off + 10].copy_from_slice(&f64_to_f80(value));
-            // Bytes 10-15 of each slot are the MMX alias's unused padding.
-        }
 
         for (i, reg) in XMM_REGISTERS.into_iter().enumerate() {
             let value = self.engine.cpu.try_read_xmm(reg)?;
@@ -1464,22 +1542,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// skipped the FPU entirely, so `FXSAVE` followed by `FXRSTOR` silently
     /// lost the whole register stack — a save/restore pair that does not
     /// restore is worse than one that is missing, because the code around it
-    /// looks correct. The three pieces the SDM puts in the image are all
-    /// restored now:
+    /// looks correct. Every piece the SDM puts in the image is restored now:
     ///
-    /// * **FCW at +0 and FSW at +2.** TOP lives in FSW bits 11-13, so it is
-    ///   split back out into `FpuState::top` and masked out of the stored
-    ///   status word, mirroring `status_word_with_top` on the save side.
-    /// * **The eight ST slots at +32**, 16-byte stride, each an 80-bit
-    ///   extended value in its low ten bytes, in `ST(i)` order — the same
-    ///   order `FXSAVE` writes them in, which is only well-defined *after*
-    ///   TOP has been restored, hence the ordering here.
-    /// * **The abridged tag byte at +4.** It carries one bit per *physical*
-    ///   register and says only empty or not-empty; the full two-bit tag is
-    ///   recovered from the value, which is what the hardware does too.
-    ///   `write_st` already derives a tag that way, so the loop below only has
-    ///   to go back and mark the empty ones — and it must, or a restored image
-    ///   would claim eight live registers whatever it was saved from.
+    /// FCW at +0, FSW at +2 with TOP inside it, the abridged tag byte at +4
+    /// and the eight ST slots at +32 all come back through
+    /// [`Self::load_x87_legacy_state`], which `XRSTOR64` calls too — and which
+    /// documents how each of them is put back.
     ///
     /// Reading the image as one 512-byte block, rather than as a dozen
     /// separate sized reads, is what makes it the exact inverse of `FXSAVE`'s
@@ -1502,23 +1570,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let mut image = [0u8; 512];
         self.mem_read_with_hooks(addr, &mut image)?;
 
-        let status_word = u16::from_le_bytes([image[2], image[3]]);
-        let abridged_tag = image[4];
-
-        let fpu = &mut self.engine.cpu.fpu;
-        fpu.control_word = u16::from_le_bytes([image[0], image[1]]);
-        fpu.top = ((status_word >> 11) & 7) as u8;
-        fpu.status_word = status_word & !0x3800;
-        for i in 0..8u8 {
-            let off = 32 + i as usize * 16;
-            let bytes: [u8; 10] = image[off..off + 10].try_into().expect("ten bytes");
-            fpu.write_st(i, f80_to_f64(bytes));
-        }
-        for physical in 0..8u16 {
-            if (abridged_tag >> physical) & 1 == 0 {
-                fpu.tag_word |= 0b11 << (physical * 2);
-            }
-        }
+        self.load_x87_legacy_state(&image);
 
         // Only the sixteen defined bits; the rest of the field is reserved and
         // an image carrying garbage there must not be able to set them.
