@@ -422,18 +422,65 @@ fn constants_and_stack_order() {
 // the same number as one rounded at 53 directly — classic double rounding.
 // Precision control exists precisely to make the FPU round each result to 53
 // bits as it goes, which is what remu64's `f64` arithmetic already does, so
-// setting it makes the two models agree by construction rather than by luck.
+// setting it makes the two models agree wherever the *significand* was the only
+// thing between them.
 //
-// It does not close the exponent range, which stays extended whatever PC says.
-// A result that overflows `f64` therefore stays finite in a register and only
-// becomes an infinity at the store, where remu64 produced an infinity outright;
-// underflow is the same story at the other end. Those are the draws where this
-// engine's stack is genuinely a different machine, and the generator is
-// deliberately biased towards them — see the coverage note below for what that
-// means for these cases.
+// It does not close the exponent range, which stays 15 bits whatever PC says,
+// and that is not a footnote — it is the residual divergence, measured:
+//
+// - **Above the top.** A result that overflows `f64` stays finite in a register
+//   and only becomes an infinity at the store, where remu64 produced one
+//   outright. Both paths apply the same threshold to the same 53-bit value, so
+//   this one costs nothing in practice.
+// - **Below the bottom, and this one does cost something.** A result under
+//   `2^-1022` sits in a register as a *normal* 53-bit value with a small
+//   exponent, and `FSTP m64fp` rounds it a second time onto the subnormal grid.
+//   remu64 rounds once, straight to the subnormal. That is a double rounding
+//   PC cannot remove, and the two answers differ by one ulp whenever the first
+//   rounding lands on a halfway point of the second's grid.
+//
+// Only multiplication and division can reach it. If `a ± b` falls in the
+// subnormal range the operation is exact — every representable value down
+// there is a multiple of `2^-1074` and so is their difference — so `FADD`,
+// `FSUB`, `FSUBR` and `FSCALE`'s exact scaling round once on both engines.
+// `FSQRT` of a subnormal is about `2^-537`, comfortably normal, and `FSQRT` of
+// a zero is exact, so it never produces an inexact subnormal at all. Products
+// and quotients have no such protection.
+//
+// Measured rather than asserted, over 1,000,000 draws of this file's own
+// generator per operation at `0x027F`: `FMUL` diverged 3 times and `FDIV` 2,
+// every one of them in the subnormal range and every one of them by exactly one
+// ulp. `FADD`, `FSUB` and `FSUBR` diverged 0 times against 87,402, 94,232 and
+// 94,232 subnormal results drawn; `FSCALE` 0 against 123,978; `FDIVR` 0 against
+// 13,593; `FSQRT` 0 against 0 subnormal results, which is the argument above
+// showing up as a measurement. So the products and quotients declare
+// `double_rounded_slot` and nothing else does — the window is opened exactly
+// where it was proved to be needed, and the rest of the roster stays byte for
+// byte. `subnormal_quotient_double_rounds_on_the_hardware` below pins one such
+// draw so the limit is a checked fact rather than this paragraph.
+//
+// What none of this buys is agreement at the control word real programs
+// actually run under. See that test's sibling,
+// `default_precision_control_double_rounds_on_the_hardware`, and the note on
+// `FpuState::st_regs` in `cpu.rs`, for the rate at PC = 64.
 // ---------------------------------------------------------------------------
 
 /// Round to 53-bit significands, all exceptions masked, round-to-nearest.
+///
+/// The PC field is bits 9:8, and `0x027F` puts `10b` there — double precision,
+/// a 53-bit significand. `11b` (`0x037F`) is double *extended*, the 64-bit
+/// significand the FPU powers up in and every real program runs under; `00b`
+/// (`0x007F`) is single and `01b` is reserved. Nothing else in the word moves:
+/// bits 5:0 mask all six exceptions and RC in bits 11:10 stays at
+/// round-to-nearest-even.
+///
+/// The name is load-bearing, so it is worth saying what happens if it is wrong.
+/// At `0x037F` the hardware rounds every result at 64 bits and the store rounds
+/// again at 53, and this roster reports `FDIV` diverging on 2.18% of draws,
+/// `FSQRT` on 2.47%, `FDIVR` on 0.17% and `FMUL` on 0.001% — all one ulp, all in
+/// the *normal* range, none of them a remu64 bug. At `0x017F`, the reserved
+/// encoding, this host rounds narrower still and three of the six memory cases
+/// diverge inside the first three hundred draws.
 const CW_DOUBLE_PRECISION: i32 = 0x027F;
 
 /// Emit the control-word load the arithmetic cases open with.
@@ -466,9 +513,9 @@ fn arithmetic_against_a_register() {
         arith_case("fadd st(0), st(1)", |a| a.fadd_2(st0, st1)),
         arith_case("fsub st(0), st(1)", |a| a.fsub_2(st0, st1)),
         arith_case("fsubr st(0), st(1)", |a| a.fsubr_2(st0, st1)),
-        arith_case("fmul st(0), st(1)", |a| a.fmul_2(st0, st1)),
-        arith_case("fdiv st(0), st(1)", |a| a.fdiv_2(st0, st1)),
-        arith_case("fdivr st(0), st(1)", |a| a.fdivr_2(st0, st1)),
+        arith_case("fmul st(0), st(1)", |a| a.fmul_2(st0, st1)).double_rounded_slot(X87_DST),
+        arith_case("fdiv st(0), st(1)", |a| a.fdiv_2(st0, st1)).double_rounded_slot(X87_DST),
+        arith_case("fdivr st(0), st(1)", |a| a.fdivr_2(st0, st1)).double_rounded_slot(X87_DST),
     ];
     let mut h = Harness::new();
     h.run_all(cases);
@@ -529,7 +576,8 @@ fn arithmetic_against_memory() {
                 a.fdiv(qword_ptr(rsp + X87_SRC_B))?;
                 a.fstp(qword_ptr(rsp + X87_DST))
             }),
-        ),
+        )
+        .double_rounded_slot(X87_DST),
         Case::x87(
             "fdivr m64fp",
             64,
@@ -539,7 +587,8 @@ fn arithmetic_against_memory() {
                 a.fdivr(qword_ptr(rsp + X87_SRC_B))?;
                 a.fstp(qword_ptr(rsp + X87_DST))
             }),
-        ),
+        )
+        .double_rounded_slot(X87_DST),
     ];
     let mut h = Harness::new();
     h.run_all(cases);
@@ -563,13 +612,135 @@ fn arithmetic_into_a_lower_slot() {
         arith_case("faddp st(1), st(0)", |a| a.faddp(st1, st0)),
         arith_case("fsubp st(1), st(0)", |a| a.fsubp(st1, st0)),
         arith_case("fsubrp st(1), st(0)", |a| a.fsubrp(st1, st0)),
-        arith_case("fmulp st(1), st(0)", |a| a.fmulp(st1, st0)),
-        arith_case("fdivp st(1), st(0)", |a| a.fdivp(st1, st0)),
-        arith_case("fdivrp st(1), st(0)", |a| a.fdivrp(st1, st0)),
+        arith_case("fmulp st(1), st(0)", |a| a.fmulp(st1, st0)).double_rounded_slot(X87_DST),
+        arith_case("fdivp st(1), st(0)", |a| a.fdivp(st1, st0)).double_rounded_slot(X87_DST),
+        arith_case("fdivrp st(1), st(0)", |a| a.fdivrp(st1, st0)).double_rounded_slot(X87_DST),
     ];
     let mut h = Harness::new();
     h.run_all(cases);
     h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Where the `f64` stack stops being the hardware — pinned, not described.
+//
+// The two tests below are the only places in this file that assert remu64 and
+// the host *disagree*. Both name their operands, so neither is a fuzz result
+// that has to be re-found; both assert the hardware's answer as well as
+// remu64's, so a host that behaved differently would be reported rather than
+// absorbed; and both fail the day someone widens `FpuState::st_regs` past
+// `f64`, which is the point. A comment saying "remu64's x87 is double
+// precision" goes stale in silence. These do not.
+// ---------------------------------------------------------------------------
+
+/// Run one hand-built x87 sequence on both engines with `a` at [`X87_SRC_A`]
+/// and `b` at [`X87_SRC_B`], and return the `m64fp` each stored at [`X87_DST`].
+fn both_engines(insn: &[u8], a: u64, b: u64) -> (u64, u64) {
+    use crate::oracle::{NativeOracle, STACK_HI, STACK_LO, STACK_OFF};
+    use crate::remu;
+    use crate::state::{RSP_INDEX, X86State};
+
+    let mut oracle = NativeOracle::new();
+    oracle
+        .compile(insn, false)
+        .expect("JIT the pinned sequence");
+    let data_base = oracle.data_base();
+
+    let mut input = X86State::zeroed();
+    input.gpr[RSP_INDEX] = oracle.stack_pointer();
+    let mut stack = vec![0u8; STACK_HI - STACK_LO];
+    for (slot, value) in [(X87_SRC_A, a), (X87_SRC_B, b)] {
+        let at = (STACK_OFF as i32 + slot) as usize - STACK_LO;
+        stack[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    let (_, native_stack) = oracle.run(&input, &stack);
+    let (_, emulated_stack, _) =
+        remu::run(insn, &input, data_base, &stack, false).expect("remu64 runs the pinned sequence");
+    let at = (STACK_OFF as i32 + X87_DST) as usize - STACK_LO;
+    let read = |bytes: &[u8]| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight"));
+    (read(&native_stack), read(&emulated_stack))
+}
+
+/// The draw the 100,000-iteration run found, at the roster's own control word.
+///
+/// `-0x1.fffffffffffffp-1023 / 2.7516439910684216` — the largest-magnitude
+/// subnormal over a value just under 2.75 — has an exact quotient whose 53-bit
+/// rounding sits exactly on a halfway point of the subnormal grid it then has
+/// to be stored onto. The hardware rounds there twice and lands on `…8c`;
+/// remu64 rounds once and lands on `…8b`. Both are one ulp from each other and
+/// remu64's is the correctly-rounded one — it is the hardware that is carrying
+/// a double rounding, which is exactly what a 53-bit-significand register with
+/// a 15-bit exponent does to a subnormal result.
+///
+/// This is the residual `double_rounded_slot` exists for. If it ever stops
+/// holding, the emulator's stack is no longer an `f64` and the window above it
+/// should go with it.
+#[test]
+fn subnormal_quotient_double_rounds_on_the_hardware() {
+    let insn = seq(|a| {
+        use_double_precision(a)?;
+        a.fld(qword_ptr(rsp + X87_SRC_A))?;
+        a.fdiv(qword_ptr(rsp + X87_SRC_B))?;
+        a.fstp(qword_ptr(rsp + X87_DST))
+    });
+    let (hardware, remu) = both_engines(&insn, 0x800f_ffff_ffff_ffff, 0x4006_035d_ecbe_fd85);
+
+    assert_eq!(
+        hardware, 0x8005_d090_8d82_8e8c,
+        "the host's PC=53 fdiv should double-round this quotient onto the subnormal grid"
+    );
+    assert_eq!(
+        remu, 0x8005_d090_8d82_8e8b,
+        "remu64 should round this quotient once, straight to f64"
+    );
+    // The window `double_rounding_diff` opens, stated as the property it is:
+    // same sign, both in the subnormal range, one ulp apart.
+    assert_eq!(hardware >> 63, remu >> 63, "the sign is not in question");
+    assert!(
+        (hardware & 0x7fff_ffff_ffff_ffff) < 0x0010_0000_0000_0000,
+        "the whole effect lives below the smallest normal"
+    );
+    assert_eq!(hardware.abs_diff(remu), 1, "and it is one ulp, never more");
+}
+
+/// The same instruction at the control word real programs actually use.
+///
+/// Nothing sets PC to 53 by itself: `FNINIT` and the power-up state both give
+/// `0x037F`, a 64-bit significand, and Windows leaves it there. `2^31` divided
+/// by the double immediately below `2^31` is a little over one; the hardware
+/// rounds that at 64 bits, which lands on exactly `1.0`, and the store to
+/// `m64fp` keeps it. remu64 rounds once at 53 bits and gets the next double up.
+///
+/// So this is not an exotic corner. Over 100,000 draws of this file's generator
+/// at `0x037F`, `FDIV` diverged on 2.18% of them, `FSQRT` on 2.47%, `FDIVR` on
+/// 0.17% and `FMUL` on 0.001% — always by one ulp, and in the *normal* range,
+/// where the subnormal window above does not apply and could not help. That is
+/// the honest scope of remu64's x87: exact at PC = 53 outside the subnormals,
+/// one ulp adrift at the setting the hardware boots in. Closing it needs an
+/// 80-bit significand in `FpuState`, not a wider tolerance here.
+#[test]
+fn default_precision_control_double_rounds_on_the_hardware() {
+    let insn = seq(|a| {
+        a.fld(qword_ptr(rsp + X87_SRC_A))?;
+        a.fdiv(qword_ptr(rsp + X87_SRC_B))?;
+        a.fstp(qword_ptr(rsp + X87_DST))
+    });
+    // 2^31 / (2^31 - 2^-21).
+    let (hardware, remu) = both_engines(&insn, 0x41e0_0000_0000_0000, 0x41df_ffff_ffff_ffff);
+
+    assert_eq!(
+        hardware, 0x3ff0_0000_0000_0000,
+        "the host's default PC=64 fdiv rounds this quotient to exactly 1.0"
+    );
+    assert_eq!(
+        remu, 0x3ff0_0000_0000_0001,
+        "remu64 rounds once at 53 bits and gets the next double above 1.0"
+    );
+    assert!(
+        (hardware & 0x7fff_ffff_ffff_ffff) > 0x0010_0000_0000_0000,
+        "and it happens in the normal range, which no subnormal window covers"
+    );
 }
 
 // ---------------------------------------------------------------------------

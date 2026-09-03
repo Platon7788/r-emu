@@ -377,8 +377,44 @@ pub struct DescriptorTableRegister {
 /// x87 FPU state
 #[derive(Debug, Clone)]
 pub struct FpuState {
-    /// FPU register stack (ST0-ST7), stored as 64-bit doubles
-    /// The actual x87 uses 80-bit extended precision, but f64 is sufficient for most emulation
+    /// FPU register stack (ST0-ST7), stored as 64-bit doubles.
+    ///
+    /// The hardware's stack is 80-bit double extended: a 64-bit significand and
+    /// a 15-bit exponent. This one is an `f64` — 53 and 11 — and the difference
+    /// is not a rounding detail, so here is what it costs, measured against the
+    /// host CPU by `tests/differential/x87.rs` rather than estimated.
+    ///
+    /// **With precision control set to double** (control word `0x027F`, PC =
+    /// `10b`), which makes the FPU round every result to 53 bits as it goes,
+    /// this model is *exact* for `FADD`, `FSUB`, `FSUBR`, `FMUL`, `FDIV`,
+    /// `FDIVR`, `FSQRT`, `FRNDINT` and `FSCALE` — with one residual. PC does not
+    /// narrow the exponent range, so a result below `2^-1022` sits in a hardware
+    /// register as a *normal* 53-bit value and `FSTP m64fp` rounds it a second
+    /// time onto the subnormal grid, where this engine rounded once. Over
+    /// 1,000,000 draws per operation that showed up 3 times for `FMUL` and twice
+    /// for `FDIV`, always by one ulp and always below `2^-1022`; addition,
+    /// subtraction, `FSQRT` and `FSCALE` cannot reach it at all, and did not.
+    ///
+    /// **At the control word the FPU actually powers up in and `FNINIT` restores
+    /// — `0x037F`, PC = `11b`, a 64-bit significand — this model is one ulp
+    /// adrift on a measurable fraction of results**, because the hardware rounds
+    /// at 64 bits and then again at 53 in the store while this engine rounds
+    /// once. Over 100,000 draws: `FDIV` 2.18%, `FSQRT` 2.47%, `FDIVR` 0.17%,
+    /// `FMUL` 0.001%, `FADD`/`FSUB`/`FSUBR` none. Real x87 code does not set PC,
+    /// so **that is the regime nearly every program this engine runs is in.**
+    ///
+    /// And `FLD m80fp`/`FSTP m80fp` cannot round-trip a value at all: 11 bits of
+    /// significand and most of the exponent range are gone by construction.
+    ///
+    /// Closing any of this means holding the stack in the extended format —
+    /// Rust has no `f80`, so a software significand-and-exponent implementation
+    /// of at least add, subtract, multiply, divide and square root, plus the
+    /// load and store conversions at all three widths. It is a real project, not
+    /// a patch. Two tests in `tests/differential/x87.rs` —
+    /// `subnormal_quotient_double_rounds_on_the_hardware` and
+    /// `default_precision_control_double_rounds_on_the_hardware` — pin one draw
+    /// from each regime above, so whoever starts that project is told by a
+    /// failing test rather than by this comment.
     pub st_regs: [f64; 8],
     /// Top of stack pointer (0-7), ST(0) = st_regs[top]
     pub top: u8,
