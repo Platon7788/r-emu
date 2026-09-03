@@ -295,7 +295,18 @@ fn updates_fpu_instruction_pointer(mnemonic: Mnemonic) -> bool {
             | Mnemonic::Fucomip
             | Mnemonic::Fist
             | Mnemonic::Fistp
+            | Mnemonic::Fisttp
+            | Mnemonic::Fiadd
+            | Mnemonic::Fimul
+            | Mnemonic::Fisub
+            | Mnemonic::Fisubr
+            | Mnemonic::Fidiv
             | Mnemonic::Fidivr
+            | Mnemonic::Ficom
+            | Mnemonic::Ficomp
+            | Mnemonic::Ftst
+            | Mnemonic::Fxam
+            | Mnemonic::Fxtract
             | Mnemonic::Fsqrt
             | Mnemonic::Fabs
             | Mnemonic::Fchs
@@ -2070,11 +2081,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 self.execute_fcomi(inst)
             }
             Mnemonic::Fist | Mnemonic::Fistp => self.execute_fist(inst),
+            Mnemonic::Fisttp => self.execute_fisttp(inst),
+            Mnemonic::Fiadd
+            | Mnemonic::Fimul
+            | Mnemonic::Fisub
+            | Mnemonic::Fisubr
+            | Mnemonic::Fidiv
+            | Mnemonic::Fidivr => self.execute_fpu_int_arith(inst),
+            Mnemonic::Ficom | Mnemonic::Ficomp => self.execute_ficom(inst),
+            Mnemonic::Ftst => self.execute_ftst(),
+            Mnemonic::Fxam => self.execute_fxam(),
+            Mnemonic::Fxtract => self.execute_fxtract(),
             Mnemonic::Fldcw => self.execute_fldcw(inst),
             Mnemonic::Fnstsw | Mnemonic::Fstsw => self.execute_fnstsw(inst),
             Mnemonic::Fnstenv => self.execute_fnstenv(inst),
             Mnemonic::Fnstcw | Mnemonic::Fstcw => self.execute_fnstcw(inst),
-            Mnemonic::Fidivr => self.execute_fidivr(inst),
             Mnemonic::Ldmxcsr | Mnemonic::Vldmxcsr => self.execute_ldmxcsr(inst),
             Mnemonic::Stmxcsr | Mnemonic::Vstmxcsr => self.execute_stmxcsr(inst),
             Mnemonic::Fxrstor | Mnemonic::Fxrstor64 => self.execute_fxrstor(inst),

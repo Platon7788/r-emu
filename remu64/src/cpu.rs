@@ -446,6 +446,19 @@ impl Default for FpuState {
     }
 }
 
+/// x87 tag values (Intel SDM Vol. 1 Table 8-1), two bits per register in
+/// [`FpuState::tag_word`]. Named because `0b11` at a call site says nothing
+/// about which of the four it is, and because `FXAM`'s empty class is decided
+/// by exactly this comparison.
+pub const FPU_TAG_VALID: u16 = 0b00;
+/// See [`FPU_TAG_VALID`].
+pub const FPU_TAG_ZERO: u16 = 0b01;
+/// See [`FPU_TAG_VALID`]. NaN or infinity — *not* a denormal, for the reason
+/// `FpuState::tag_for` gives.
+pub const FPU_TAG_SPECIAL: u16 = 0b10;
+/// See [`FPU_TAG_VALID`].
+pub const FPU_TAG_EMPTY: u16 = 0b11;
+
 impl FpuState {
     /// Get the physical register index for ST(i)
     #[inline]
@@ -457,6 +470,19 @@ impl FpuState {
     #[inline]
     pub fn read_st(&self, i: u8) -> f64 {
         self.st_regs[self.st_index(i)]
+    }
+
+    /// The two-bit tag of ST(i) — [`FPU_TAG_VALID`], [`FPU_TAG_ZERO`],
+    /// [`FPU_TAG_SPECIAL`] or [`FPU_TAG_EMPTY`].
+    ///
+    /// Indexed by `ST(i)`, not by physical register: [`Self::tag_word`] is laid
+    /// out physically, which is what `FXSAVE` and `FNSTENV` want, and which is
+    /// the *other* order from the one `FXAM` and the stack-fault rules ask
+    /// questions in. Doing the rotation here rather than at each call site is
+    /// what keeps the two from being confused.
+    #[inline]
+    pub fn tag_of(&self, i: u8) -> u16 {
+        (self.tag_word >> (self.st_index(i) * 2)) & 0b11
     }
 
     /// Write ST(i)
@@ -487,11 +513,11 @@ impl FpuState {
     /// tags as valid. Only NaN and infinity are special here.
     fn tag_for(value: f64) -> u16 {
         if value == 0.0 {
-            0b01
+            FPU_TAG_ZERO
         } else if !value.is_finite() {
-            0b10
+            FPU_TAG_SPECIAL
         } else {
-            0b00
+            FPU_TAG_VALID
         }
     }
 
@@ -513,7 +539,7 @@ impl FpuState {
     pub fn pop(&mut self) {
         // Mark current ST(0) as empty (11)
         let tag_shift = (self.top as usize) * 2;
-        self.tag_word |= 0b11 << tag_shift;
+        self.tag_word |= FPU_TAG_EMPTY << tag_shift;
         self.top = (self.top + 1) & 7;
     }
 }

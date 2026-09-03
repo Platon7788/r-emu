@@ -34,7 +34,9 @@
 //! condition codes become observable — `FNSTCW`, `FLDCW`, and `FNSTENV
 //! m28byte`, including the `fldz; fnstenv; pop` GetEIP idiom that packers use
 //! to find their own address. And the integer conversions `FILD m16/m32/m64int`
-//! and `FIST`/`FISTP`, and the compares — `FCOM`/`FCOMP`/`FCOMPP` and the
+//! and `FIST`/`FISTP` — and `FISTTP` at all three widths, under all four
+//! rounding-control settings, because truncating regardless of RC is the whole
+//! of what it is — and the compares — `FCOM`/`FCOMP`/`FCOMPP` and the
 //! unordered `FUCOM` forms through the status word, `FCOMI`/`FCOMIP` and
 //! `FUCOMI`/`FUCOMIP` through EFLAGS. And the arithmetic — `FADD`, `FSUB`,
 //! `FSUBR`, `FMUL`, `FDIV`, `FDIVR` against memory at both widths, against
@@ -42,6 +44,11 @@
 //! unary and stack-control instructions — `FABS`, `FCHS`, `FSQRT`,
 //! `FRNDINT`, `FSCALE`, `FXCH` — and the five constant loads (`FLDPI`,
 //! `FLDL2E`, `FLDL2T`, `FLDLG2`, `FLDLN2`).
+//!
+//! And the integer-operand family at both operand widths — `FIADD`, `FIMUL`,
+//! `FISUB`, `FISUBR`, `FIDIV`, `FIDIVR` and the comparisons `FICOM`/`FICOMP` —
+//! and the three unary status-word instructions `FTST`, `FXAM` and `FXTRACT`,
+//! `FXAM` including the `empty` class that only `FFREE` can reach.
 //!
 //! And all eight `FCMOVcc`, each paired with the `Jcc` on the same condition so
 //! the harness can refuse a case whose condition never varied — see
@@ -76,9 +83,6 @@
 //!   would diverge constantly and say nothing. The invalid-operation and
 //!   denormal flags *are* modelled and are compared after the loads, stores and
 //!   compares, which is where they can be read cleanly.
-//! - **The integer-operand arithmetic** — `FIADD`, `FISUB` and friends. Only
-//!   `FIDIVR` is implemented, and nothing in the traces that motivated this
-//!   reaches the others.
 //! - **Unmasked FPU exceptions.** `FNINIT` masks all six, and the sequences
 //!   never unmask them: an unmasked invalid operation would raise #MF inside the
 //!   stub and take the test process down, the same reason DIV is excluded.
@@ -116,18 +120,40 @@
 //!   state crosses the oracle boundary" problem the module preamble already
 //!   explains. `x87_state_test.rs` covers all seven hand-written, directly
 //!   against `FpuState`.
-//! - **The x87 instructions that do not dispatch yet.** Re-measured by the P1.5
+//! - **The x87 instructions that do not dispatch yet.** Measured by the P1.5
 //!   probe, which enumerates every x87 `Code` variant `iced_x86` has rather
 //!   than an opcode range someone typed: of the 148 encodings in the
-//!   FPU/FPU287/FPU387/FPU+CMOV/FPU+SSE3 families, **115 dispatch and 33 do
-//!   not** (the other 12 `Code` variants are the `FWAIT` aliases below). That is
-//!   the same 33 the previous probe found — this list is confirmed rather than
-//!   corrected, which is the first time that has happened here. By name:
-//!   `FLDENV` (both images), `FNSAVE`/`FRSTOR` (both images), `FTST`, `FXAM`,
-//!   `FXTRACT`, the integer-operand arithmetic at both operand sizes (`FIADD`,
-//!   `FIMUL`, `FISUB`, `FISUBR`, `FIDIV`, `FICOM`, `FICOMP` — only `FIDIVR`
-//!   exists), `FISTTP` at all three widths, `FBLD`/`FBSTP`, `FFREEP`,
-//!   `FSTPNCE` and the obsolete 287 no-ops `FNENI`/`FNDISI`/`FNSETPM`.
+//!   FPU/FPU287/FPU387/FPU+CMOV/FPU+SSE3 families, **135 dispatch and 13 do
+//!   not** (the other 12 `Code` variants are the `FWAIT` aliases below). Task 15
+//!   moved 20 of them across — `FISTTP` at all three widths, the
+//!   integer-operand arithmetic and comparisons at both operand sizes
+//!   (`FIADD`, `FIMUL`, `FISUB`, `FISUBR`, `FIDIV`, `FICOM`, `FICOMP`), and
+//!   `FTST`, `FXAM`, `FXTRACT` — and every one of them is covered above rather
+//!   than merely dispatched. What is left, by name: `FLDENV` (both images),
+//!   `FNSAVE`/`FRSTOR` (both images), `FBLD`/`FBSTP`, `FFREEP`, `FSTPNCE` and
+//!   the obsolete 287 no-ops `FNENI`/`FNDISI`/`FNSETPM`.
+//!
+//!   `FIDIVR` was never on that list, and was the odd one out. It *did*
+//!   dispatch — from a handler that had been left in `system.rs` rather than
+//!   beside its family, with its own operand decoding, a bare `int / ST(0)`,
+//!   and **no status-word write at all**, so the invalid-operation flag the
+//!   rest of the family sets was simply absent. Task 15 deleted it and routed
+//!   `FIDIVR` through the family handler with the others.
+//!
+//!   What that change is and is not worth is worth being exact about, because
+//!   it was measured rather than asserted. The old handler's *values* were
+//!   right: with the family handler's `x87_binary` replaced by the same bare
+//!   host arithmetic, `integer_arithmetic` stayed green over 240,000
+//!   comparisons. Rust's `/` lowers to `DIVSD`, whose masked invalid response
+//!   is the same QNaN indefinite x87 produces and whose NaN quieting matches
+//!   x87's whenever at most one operand is a NaN — which for an integer-source
+//!   form is always. So it agreed with the hardware by inheriting the host's
+//!   SSE unit rather than by any rule written down, and this file cannot tell
+//!   the two apart. The IE difference it *can't* see either, for the reason
+//!   the "status word after arithmetic" entry above gives: PE is set by most
+//!   inexact results and is not modelled, so no case here may read FNSTSW
+//!   after an arithmetic operation. Sharing `x87_binary` is therefore a
+//!   one-encoding-of-the-rule choice, not something the oracle forced.
 //!
 //!   The `FWAIT`-prefixed aliases — `FSTENV`, `FSTCW`, `FCLEX`, `FINIT`,
 //!   `FSTSW`, `FSAVE` — are *not* on that list and are not a gap: each is two
@@ -1625,4 +1651,421 @@ fn fip_case(name: &'static str, op: fn(&mut CodeAssembler) -> Result<(), IcedErr
         }),
     )
     .defined(0)
+}
+
+// ---------------------------------------------------------------------------
+// FISTTP — SSE3's truncating integer store, and the one instruction in this
+// file whose defining property is invisible under the control word everything
+// else here runs at.
+//
+// FISTTP truncates toward zero **whatever the rounding-control field says**.
+// That is its entire reason for existing: SSE3 added it so `(int)x` in C would
+// stop costing an FNSTCW / FLDCW / FISTP / FLDCW round trip. An implementation
+// that reads RC like FIST does is therefore correct on every draw whose
+// rounded and truncated answers coincide — which under round-to-nearest is
+// most integers, most halves (2.5 rounds to even 2 and truncates to 2), every
+// infinity and every NaN — so a roster run only at the default control word can
+// agree with the hardware for the wrong reason.
+//
+// So these run the same three widths under **all four** RC settings. Where each
+// setting gets its separating power, and how often:
+//
+// * **RC = up** separates on any positive magnitude below 1, because `ceil`
+//   makes it 1 and truncation makes it 0. Every *positive denormal* is such a
+//   value, and `float_lane` spends three of its eighteen arms on denormals, so
+//   roughly one draw in twelve separates here. It also separates on `+2.5`
+//   (3 against 2), which the generator draws by name.
+// * **RC = down** is the mirror image, on negative magnitudes below 1 and on
+//   `-2.5`, at the same rate.
+// * **RC = nearest** separates only on a value with a nonzero fraction whose
+//   nearest integer is not the truncated one — 1.7 to 2 against 1. Halves do
+//   *not* qualify, because ties go to even and `2.5` rounds to the 2 it also
+//   truncates to, and denormals do not either, because both answers are 0. So
+//   this one needs the draw to land in the narrow band where a double has a
+//   fractional part at all, and it is measurably rarer: with the truncation
+//   replaced by a control-word read, the three RC = up and RC = down cases
+//   died at iterations 1, 4 and 5, and the three RC = nearest ones survived
+//   the whole default run. The pinned test below is what makes the nearest
+//   case a certainty rather than a hope.
+// * **RC = zero** is the setting under which the two instructions agree by
+//   construction, which is exactly what makes it worth running: it is the
+//   control. A handler that read RC still passes this one.
+//
+// `fisttp_ignores_the_rounding_control_field` pins six separations by name,
+// with FISTP beside each answering differently, so none of this depends on a
+// draw being re-found.
+// ---------------------------------------------------------------------------
+
+/// A control-word scratch slot of this section's own.
+///
+/// [`use_double_precision`] borrows [`X87_DST2`] for the same purpose, and
+/// several cases below need a control word *and* two result slots at once, so
+/// the two cannot share.
+const X87_CW: i32 = X87_DST2 + 0x20;
+
+/// The four control words that differ only in RC, bits 11:10. All six
+/// exceptions stay masked and PC stays at the power-up `11b`, so nothing but
+/// the rounding direction moves between them — which is what makes a
+/// disagreement between two of them attributable.
+const CW_NEAREST: i32 = 0x037F;
+/// Round toward negative infinity. See [`CW_NEAREST`].
+const CW_DOWN: i32 = 0x077F;
+/// Round toward positive infinity. See [`CW_NEAREST`].
+const CW_UP: i32 = 0x0B7F;
+/// Round toward zero. See [`CW_NEAREST`].
+const CW_TRUNCATE: i32 = 0x0F7F;
+
+/// Emit the control-word load that puts the FPU in rounding mode `cw`.
+fn use_rounding(a: &mut CodeAssembler, cw: i32) -> Result<(), IcedError> {
+    a.mov(word_ptr(rsp + X87_CW), cw)?;
+    a.fldcw(word_ptr(rsp + X87_CW))
+}
+
+#[test]
+fn truncating_integer_stores() {
+    let mut cases = Vec::new();
+    for (mode, cw) in [
+        ("rc=nearest", CW_NEAREST),
+        ("rc=down", CW_DOWN),
+        ("rc=up", CW_UP),
+        ("rc=zero", CW_TRUNCATE),
+    ] {
+        cases.push(Case::x87(
+            format!("fisttp m16int ({mode})"),
+            64,
+            seq(move |a| {
+                use_rounding(a, cw)?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fisttp(word_ptr(rsp + X87_DST))
+            }),
+        ));
+        cases.push(Case::x87(
+            format!("fisttp m32int ({mode})"),
+            64,
+            seq(move |a| {
+                use_rounding(a, cw)?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fisttp(dword_ptr(rsp + X87_DST))
+            }),
+        ));
+        cases.push(Case::x87(
+            format!("fisttp m64int ({mode})"),
+            64,
+            seq(move |a| {
+                use_rounding(a, cw)?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fisttp(qword_ptr(rsp + X87_DST))
+            }),
+        ));
+    }
+    // FISTTP always pops — there is no non-popping form — so two of them must
+    // come back in the opposite order from the two loads. A handler that
+    // forgot the pop stores the same operand twice, which the byte-for-byte
+    // page comparison catches on any draw where the two differ.
+    cases.push(Case::x87(
+        "fld m64fp x2; fisttp m32int x2",
+        64,
+        seq(|a| {
+            a.fld(qword_ptr(rsp + X87_SRC_A))?;
+            a.fld(qword_ptr(rsp + X87_SRC_B))?;
+            a.fisttp(dword_ptr(rsp + X87_DST))?;
+            a.fisttp(dword_ptr(rsp + X87_DST2))
+        }),
+    ));
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// FISTTP truncates under a *directed* rounding mode, pinned by name — with
+/// FISTP beside it under the same control word, answering differently.
+///
+/// This is the check the roster above cannot make on its own, because a fuzz
+/// result has to be re-found and a green run says nothing about which draws
+/// carried it. Each row asserts three things: what the hardware stored, that
+/// remu64 stored the same, and — the part that makes the row evidence rather
+/// than decoration — that the rounding store's answer *differs*. A handler
+/// that read the control word would produce the second number for the first
+/// instruction.
+///
+/// The last two rows are the ones worth noticing: they run at the **default**
+/// control word, where 1.7 still rounds to 2 and truncates to 1. So the
+/// separation does not depend on a directed mode at all; the directed modes are
+/// here because they are where the halves — 2.5, whose two answers coincide
+/// under nearest — separate too.
+#[test]
+fn fisttp_ignores_the_rounding_control_field() {
+    for (what, value, cw, truncated, rounded) in [
+        ("2.5 under RC=up", 2.5f64, CW_UP, 2i32, 3i32),
+        ("-2.5 under RC=down", -2.5, CW_DOWN, -2, -3),
+        ("0.5 under RC=up", 0.5, CW_UP, 0, 1),
+        ("-0.5 under RC=down", -0.5, CW_DOWN, 0, -1),
+        ("1.7 under RC=nearest", 1.7, CW_NEAREST, 1, 2),
+        ("-1.7 under RC=nearest", -1.7, CW_NEAREST, -1, -2),
+    ] {
+        assert_ne!(
+            truncated, rounded,
+            "{what}: the row cannot separate anything unless the two answers differ"
+        );
+
+        let truncating = seq(|a| {
+            use_rounding(a, cw)?;
+            a.fld(qword_ptr(rsp + X87_SRC_A))?;
+            a.fisttp(dword_ptr(rsp + X87_DST))
+        });
+        let (hardware, remu) = both_engines(&truncating, value.to_bits(), 0);
+        assert_eq!(
+            hardware, truncated as u32 as u64,
+            "{what}: the host's FISTTP should truncate"
+        );
+        assert_eq!(remu, hardware, "{what}: remu64's FISTTP should agree");
+
+        let rounding = seq(|a| {
+            use_rounding(a, cw)?;
+            a.fld(qword_ptr(rsp + X87_SRC_A))?;
+            a.fistp(dword_ptr(rsp + X87_DST))
+        });
+        let (hardware, remu) = both_engines(&rounding, value.to_bits(), 0);
+        assert_eq!(
+            hardware, rounded as u32 as u64,
+            "{what}: the host's FISTP should follow RC, which is what FISTTP must not do"
+        );
+        assert_eq!(remu, hardware, "{what}: remu64's FISTP should agree");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The integer-operand arithmetic: FIADD, FIMUL, FISUB, FISUBR, FIDIV, FIDIVR,
+// at both operand widths.
+//
+// The source is a signed word or doubleword from memory, converted exactly,
+// and the destination is always ST(0) — there are no register forms. So what
+// these add over the float arithmetic above is the conversion and the operand
+// *order*: `FISUBR` computes `m - ST(0)` and `FISUB` computes `ST(0) - m`, and
+// a roster that only ever saw equal operands could not tell them apart.
+// Reversal is the classic x87 mistake and the reason the pair runs side by
+// side here.
+//
+// They need the same double-precision control word the float arithmetic needs,
+// and for the same reason: the hardware computes at 64 significand bits and
+// stores at 53, remu64 computes at 53. See that section's preamble.
+//
+// And they inherit the same residual, in the same three places. The products
+// and quotients declare [`Case::double_rounded_slot`]; the sums and differences
+// do not, because a sum or difference that lands in the subnormal range is
+// *exact* — every value down there is a multiple of `2^-1074` and so is their
+// difference — so it rounds once on both engines. That is the float section's
+// argument and nothing about an integer source changes it, but it was
+// confirmed rather than assumed: `fidiv m16int` diverged at iteration 5,916 of
+// this file's own generator, one ulp, below `2^-1022`, and `fiadd`, `fisub`
+// and `fisubr` did not diverge at all over the full 100,000-draw run.
+//
+// The integer operand comes out of the low half of the generated
+// floating-point draw at [`X87_SRC_B`], which is exactly the arbitrary bit
+// pattern wanted here: an integer has no special classes to reach, so nothing
+// is lost by not drawing it as one, and ST(0) stays a full IEEE draw so the
+// NaN and infinity rules are still fed.
+// ---------------------------------------------------------------------------
+
+/// `fld A; <op> B; fstp` — ST(0) against the integer at [`X87_SRC_B`].
+fn int_arith_case(
+    name: &'static str,
+    encode: impl Fn(&mut CodeAssembler) -> Result<(), IcedError> + 'static,
+) -> Case {
+    Case::x87(
+        name,
+        64,
+        seq(move |a| {
+            use_double_precision(a)?;
+            a.fld(qword_ptr(rsp + X87_SRC_A))?;
+            encode(a)?;
+            a.fstp(qword_ptr(rsp + X87_DST))
+        }),
+    )
+}
+
+#[test]
+fn integer_arithmetic() {
+    let cases = vec![
+        int_arith_case("fiadd m32int", |a| a.fiadd(dword_ptr(rsp + X87_SRC_B))),
+        int_arith_case("fiadd m16int", |a| a.fiadd(word_ptr(rsp + X87_SRC_B))),
+        int_arith_case("fimul m32int", |a| a.fimul(dword_ptr(rsp + X87_SRC_B)))
+            .double_rounded_slot(X87_DST),
+        int_arith_case("fimul m16int", |a| a.fimul(word_ptr(rsp + X87_SRC_B)))
+            .double_rounded_slot(X87_DST),
+        int_arith_case("fisub m32int", |a| a.fisub(dword_ptr(rsp + X87_SRC_B))),
+        int_arith_case("fisub m16int", |a| a.fisub(word_ptr(rsp + X87_SRC_B))),
+        int_arith_case("fisubr m32int", |a| a.fisubr(dword_ptr(rsp + X87_SRC_B))),
+        int_arith_case("fisubr m16int", |a| a.fisubr(word_ptr(rsp + X87_SRC_B))),
+        int_arith_case("fidiv m32int", |a| a.fidiv(dword_ptr(rsp + X87_SRC_B)))
+            .double_rounded_slot(X87_DST),
+        int_arith_case("fidiv m16int", |a| a.fidiv(word_ptr(rsp + X87_SRC_B)))
+            .double_rounded_slot(X87_DST),
+        int_arith_case("fidivr m32int", |a| a.fidivr(dword_ptr(rsp + X87_SRC_B)))
+            .double_rounded_slot(X87_DST),
+        int_arith_case("fidivr m16int", |a| a.fidivr(word_ptr(rsp + X87_SRC_B)))
+            .double_rounded_slot(X87_DST),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// FICOM / FICOMP, and the unary FTST and FXAM. All four report through the
+// status word's condition codes, so all four end in FNSTSW AX and the
+// comparison is of RAX — the same route `compares_through_the_status_word`
+// takes.
+//
+// The **unordered** encoding — C3, C2 and C0 all set — is what these exist to
+// reach, and no integer operand can produce it: it needs a NaN, and the only
+// place a NaN can come from here is ST(0). The stack is loaded from
+// [`X87_SRC_A`], which is a full IEEE draw, so quiet NaNs, signalling NaNs and
+// both infinities all arrive; `Harness::finish` refuses a case whose draws
+// never included a NaN, so this is checked rather than hoped for.
+//
+// FICOMP pops and FICOM does not, and the difference is visible in the very
+// value being compared: FNSTSW reports TOP in bits 13:11, so the popping form
+// answers with a different AX for identical condition codes.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn integer_compares() {
+    let cases = vec![
+        Case::x87(
+            "ficom m32int; fnstsw ax",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.ficom(dword_ptr(rsp + X87_SRC_B))?;
+                a.fnstsw(ax)
+            }),
+        ),
+        Case::x87(
+            "ficom m16int; fnstsw ax",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.ficom(word_ptr(rsp + X87_SRC_B))?;
+                a.fnstsw(ax)
+            }),
+        ),
+        Case::x87(
+            "ficomp m32int; fnstsw ax",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.ficomp(dword_ptr(rsp + X87_SRC_B))?;
+                a.fnstsw(ax)
+            }),
+        ),
+        Case::x87(
+            "ficomp m16int; fnstsw ax",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.ficomp(word_ptr(rsp + X87_SRC_B))?;
+                a.fnstsw(ax)
+            }),
+        ),
+        // FICOMP's pop, shown as a value rather than as a TOP field: the store
+        // afterwards must find the *other* operand on the stack.
+        Case::x87(
+            "fld m64fp x2; ficomp m32int; fstp m64fp",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fld(qword_ptr(rsp + X87_SRC_B))?;
+                a.ficomp(dword_ptr(rsp + X87_SRC_B))?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+#[test]
+fn test_and_examine() {
+    let cases = vec![
+        // FTST compares against +0.0 and takes the same unordered case. -0.0
+        // must compare *equal*, which the generator supplies by name.
+        Case::x87(
+            "ftst; fnstsw ax",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.ftst()?;
+                a.fnstsw(ax)
+            }),
+        ),
+        // FXAM's seven-way classification. The draws reach NaN (both kinds),
+        // both infinities, both zeroes and both denormal extremes, and C1
+        // carries the sign of every one of them — including the zeroes, where
+        // it is the only thing that distinguishes the two.
+        Case::x87(
+            "fxam; fnstsw ax",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fxam()?;
+                a.fnstsw(ax)
+            }),
+        ),
+        // The empty class, which nothing else in this file can reach: FFREE
+        // retags ST(0) without disturbing the bits under it, so FXAM must
+        // report `empty` *and* the sign the freed register still carries.
+        Case::x87(
+            "fld m64fp; ffree st(0); fxam; fnstsw ax",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.ffree(st0)?;
+                a.fxam()?;
+                a.fnstsw(ax)
+            }),
+        ),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// FXTRACT: split ST(0) into its unbiased exponent and its significand, and
+// push, so the significand ends on top.
+//
+// Both halves are exact — the exponent is an integer and the significand is
+// the operand's own fraction field with a new exponent — so this is compared
+// byte for byte at the *default* control word, with no precision-control help
+// and no window. If either half ever needs one, something is wrong.
+//
+// Two rows a roster of ordinary values would miss: a zero, whose exponent is
+// `-inf` rather than 0, and a negative infinity, which is the one input whose
+// two results have opposite signs (exponent `+inf`, significand `-inf`). And
+// one row that is not a special case at all but behaves like one — an `f64`
+// **subnormal**, whose exponent is that of its *normalized* form (down to
+// -1074) rather than the -1022 its stored exponent field encodes, because on
+// the hardware's 80-bit stack it is an ordinary normal. `float_lane` draws the
+// smallest and the largest subnormal by name, so an implementation that read
+// the exponent field straight out of the `f64` fails on the first of them.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn extract_exponent_and_significand() {
+    let cases = vec![Case::x87(
+        "fxtract; fstp m64fp x2",
+        64,
+        seq(|a| {
+            a.fld(qword_ptr(rsp + X87_SRC_A))?;
+            a.fxtract()?;
+            // The significand is on top; the exponent is under it.
+            a.fstp(qword_ptr(rsp + X87_DST))?;
+            a.fstp(qword_ptr(rsp + X87_DST2))
+        }),
+    )];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
 }

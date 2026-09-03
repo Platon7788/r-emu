@@ -262,6 +262,47 @@ fn ieee_remainder(a: f64, b: f64) -> f64 {
     }
 }
 
+/// Split a finite nonzero `value` into the pair `FXTRACT` produces: its
+/// unbiased base-2 exponent, and the significand in `[1, 2)` that carries the
+/// sign.
+///
+/// Done on the bits rather than through `log2` and a division, because both
+/// halves have to be *exact*: the exponent is an integer the hardware computes
+/// exactly however extreme it is, and the significand is the operand's own
+/// fraction field with a new exponent glued on, so no arithmetic should be
+/// able to perturb either.
+///
+/// The subnormal branch is the one that is easy to get wrong and impossible to
+/// notice: an `f64` subnormal is an ordinary *normal* value in the hardware's
+/// 80-bit register, so its `FXTRACT` exponent is the one its normalized form
+/// has — down to -1074 for the smallest — and not the -1022 its stored
+/// exponent field encodes. Normalizing here is what reproduces that. See
+/// `execute_fxam`, which makes the same point about the same population.
+fn split_exponent(value: f64) -> (f64, f64) {
+    const FRACTION: u64 = (1u64 << 52) - 1;
+    let bits = value.to_bits();
+    let sign = bits & (1u64 << 63);
+    let field = ((bits >> 52) & 0x7FF) as i32;
+    let fraction = bits & FRACTION;
+
+    let (exponent, fraction) = if field == 0 {
+        // Shift the leading one up to the hidden-bit position and pay for it
+        // out of the exponent. `fraction` is nonzero here — a zero operand was
+        // handled before this was called — so it has a leading one to find,
+        // and it occupies only the low 52 bits, so `leading_zeros` is at least
+        // 12 and the shift is at least 1.
+        let shift = fraction.leading_zeros() - 11;
+        (-1022 - shift as i32, (fraction << shift) & FRACTION)
+    } else {
+        (field - 1023, fraction)
+    };
+
+    (
+        exponent as f64,
+        f64::from_bits(sign | (1023u64 << 52) | fraction),
+    )
+}
+
 /// Decode the 80-bit extended-precision format into the f64 the FPU stack holds.
 ///
 /// Layout: a 64-bit significand carrying an *explicit* integer bit, then a
@@ -536,6 +577,315 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if pops {
             self.engine.cpu.fpu.pop();
         }
+        Ok(())
+    }
+
+    /// FISTTP: truncate ST(0) toward zero, store the integer, and pop.
+    ///
+    /// **The rounding-control field is not consulted, and that is the whole
+    /// reason the instruction exists.** SSE3 added it so a C compiler could
+    /// emit `(int)x` without the `FNSTCW` / `FLDCW` / `FISTP` / `FLDCW` round
+    /// trip that setting RC to truncate and putting it back had cost since the
+    /// 8087. So this shares `FIST`'s conversion but pins the mode to
+    /// [`RoundingMode::Zero`](super::RoundingMode::Zero) rather than reading
+    /// `from_x87_control_word` — the one line that separates the two handlers,
+    /// and the one an implementation copied from `FIST` gets wrong invisibly
+    /// under the default round-to-nearest, where a great many values round and
+    /// truncate to the same integer.
+    ///
+    /// The pop is unconditional: there is no non-popping form, unlike
+    /// `FIST`/`FISTP`.
+    ///
+    /// Out of range is `float_to_int`'s answer, the integer indefinite, not a
+    /// saturated value — see [`execute_fist`](Self::execute_fist), whose note
+    /// on why the width has to reach the conversion applies here unchanged.
+    pub(crate) fn execute_fisttp(&mut self, inst: &Instruction) -> Result<()> {
+        let width = match inst.code() {
+            Code::Fisttp_m16int => 2usize,
+            Code::Fisttp_m32int => 4,
+            Code::Fisttp_m64int => 8,
+            code => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported FISTTP encoding: {:?}",
+                    code
+                )));
+            }
+        };
+
+        let value = self.engine.cpu.fpu.read_st(0);
+        let bits = (width * 8) as u32;
+        let stored = super::float_to_int(value, bits, super::RoundingMode::Zero);
+        if stored == super::integer_indefinite(bits) && value != stored as f64 {
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
+        }
+
+        let addr = self.calculate_memory_address(inst, 0)?;
+        self.write_memory_sized(addr, stored as u64, width)?;
+
+        self.engine.cpu.fpu.pop();
+        Ok(())
+    }
+
+    /// The signed integer an `m16int` / `m32int` operand denotes, as the `f64`
+    /// the stack works in.
+    ///
+    /// Both widths convert exactly, so nothing is lost here — unlike `FILD
+    /// m64int`, which has no counterpart in this family: the integer-operand
+    /// arithmetic and comparison are defined at word and doubleword only.
+    ///
+    /// The width comes from `memory_size()` rather than from the `Code`,
+    /// because every caller has already matched the `Code` and rejected
+    /// everything that is not one of these encodings; a size other than 2 or 4
+    /// cannot reach here.
+    fn int_source(&mut self, inst: &Instruction) -> Result<f64> {
+        let addr = self.calculate_memory_address(inst, 0)?;
+        Ok(match inst.memory_size().size() {
+            2 => self.read_memory_sized(addr, 2)? as u16 as i16 as f64,
+            _ => self.read_memory_sized(addr, 4)? as u32 as i32 as f64,
+        })
+    }
+
+    /// FIADD / FIMUL / FISUB / FISUBR / FIDIV / FIDIVR: combine ST(0) with a
+    /// signed integer from memory, writing ST(0).
+    ///
+    /// These are the float forms with an integer source, and they share
+    /// [`x87_binary`] with them so the NaN rules cannot drift apart: an integer
+    /// operand is never a NaN, so the only NaN in play is ST(0)'s, and the
+    /// larger-significand tie-break degenerates to "propagate ST(0), quieted".
+    /// What is left that can produce a NaN is an invalid operation on two
+    /// non-NaN operands — `inf - inf`, `0 * inf`, `0 / 0`, `inf / inf` — and
+    /// its masked answer is the QNaN indefinite rather than whatever the host's
+    /// arithmetic happened to return.
+    ///
+    /// The reversed forms swap the operands and nothing else, exactly as
+    /// `FSUBR` and `FDIVR` do; keeping that a flag rather than two more
+    /// arithmetic paths is what stops `FISUB`/`FISUBR` from having anywhere to
+    /// hide.
+    ///
+    /// No denormal-operand exception is reported: neither source can be one.
+    /// The integer is exact by construction, and ST(0) is a register, which in
+    /// the hardware's 80-bit format holds every `f64` — subnormals included —
+    /// as an ordinary normal. That is the same argument `FpuState::tag_for`
+    /// makes, and the one `fpu_source` already makes for register operands.
+    ///
+    /// The zero-divide exception `FIDIV`/`FIDIVR` raise on a nonzero numerator
+    /// over zero is not modelled, in company with the rest of the status word's
+    /// arithmetic flags — see [`FPU_SW_INVALID`]'s note.
+    ///
+    /// **What the oracle does and does not hold here.** `FIDIVR` used to have a
+    /// handler of its own in `system.rs` that computed `int / ST(0)` with bare
+    /// Rust arithmetic and wrote no status word; this replaces it. Measured,
+    /// the two agree on every *value*: swapping `x87_binary` out for the bare
+    /// form leaves `integer_arithmetic` green over 240,000 comparisons, because
+    /// `DIVSD`'s masked invalid response is the same QNaN indefinite and its
+    /// NaN quieting matches x87's whenever at most one operand is a NaN — which
+    /// an integer source guarantees. The difference is the IE flag, and the
+    /// differential suite may not read the status word after arithmetic at all
+    /// (PE is set by most inexact results and is not modelled). So sharing
+    /// `x87_binary` is a one-encoding-of-the-rule choice rather than something
+    /// a divergence forced, and it is recorded as such rather than as a fix.
+    pub(crate) fn execute_fpu_int_arith(&mut self, inst: &Instruction) -> Result<()> {
+        use Code::*;
+        let (op, reversed) = match inst.code() {
+            Fiadd_m16int | Fiadd_m32int => (FpuOp::Add, false),
+            Fimul_m16int | Fimul_m32int => (FpuOp::Mul, false),
+            Fisub_m16int | Fisub_m32int => (FpuOp::Sub, false),
+            Fisubr_m16int | Fisubr_m32int => (FpuOp::Sub, true),
+            Fidiv_m16int | Fidiv_m32int => (FpuOp::Div, false),
+            Fidivr_m16int | Fidivr_m32int => (FpuOp::Div, true),
+            code => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported x87 integer arithmetic encoding: {:?}",
+                    code
+                )));
+            }
+        };
+
+        let source = self.int_source(inst)?;
+        let dst = self.engine.cpu.fpu.read_st(0);
+        let (a, b) = if reversed {
+            (source, dst)
+        } else {
+            (dst, source)
+        };
+        let result = x87_binary(a, b, |x, y| match op {
+            FpuOp::Add => x + y,
+            FpuOp::Sub => x - y,
+            FpuOp::Mul => x * y,
+            FpuOp::Div => x / y,
+        });
+
+        if is_signalling(dst) || (!dst.is_nan() && result.is_nan()) {
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
+        }
+
+        self.engine.cpu.fpu.write_st(0, result);
+        Ok(())
+    }
+
+    /// FICOM / FICOMP: compare ST(0) against a signed integer from memory and
+    /// report through the status word's condition codes, popping for the P
+    /// form.
+    ///
+    /// The unordered answer — C3, C2 and C0 all set — is the one that hides. It
+    /// needs a NaN, and no integer operand can be one, so it can only arrive
+    /// through ST(0); a roster of finite stack values answers "less" or
+    /// "greater" every time and cannot tell an implementation that collapsed
+    /// the unordered case into one of those from a correct one.
+    /// [`compare_condition_codes`] is shared with `FCOM`, so there is one
+    /// encoding of that table rather than two, and `integer_compares` in the
+    /// differential suite is what feeds it NaNs.
+    ///
+    /// Like `FCOM` and unlike `FUCOM`, *any* NaN is an invalid operation here:
+    /// the integer comparison has no unordered form.
+    pub(crate) fn execute_ficom(&mut self, inst: &Instruction) -> Result<()> {
+        let pops = match inst.code() {
+            Code::Ficom_m16int | Code::Ficom_m32int => false,
+            Code::Ficomp_m16int | Code::Ficomp_m32int => true,
+            code => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported FICOM encoding: {:?}",
+                    code
+                )));
+            }
+        };
+
+        let source = self.int_source(inst)?;
+        let top = self.engine.cpu.fpu.read_st(0);
+        let codes = compare_condition_codes(top, source);
+
+        let fpu = &mut self.engine.cpu.fpu;
+        fpu.status_word =
+            (fpu.status_word & !(FPU_SW_C0 | FPU_SW_C1 | FPU_SW_C2 | FPU_SW_C3)) | codes;
+        if top.is_nan() {
+            fpu.status_word |= FPU_SW_INVALID;
+        }
+
+        if pops {
+            self.engine.cpu.fpu.pop();
+        }
+        Ok(())
+    }
+
+    /// FTST: compare ST(0) against `+0.0`, reporting through the same condition
+    /// codes `FCOM` writes and signalling invalid operation on any NaN.
+    ///
+    /// `-0.0` compares *equal* to `+0.0`, which is IEEE-754's rule and the
+    /// hardware's; an implementation that looked at the sign bit would answer
+    /// "less" for it.
+    ///
+    /// Stack underflow — `FTST` with ST(0) empty, whose answer is C3, C2 and C0
+    /// all set with the stack-fault flag — is not modelled, in company with
+    /// every other stack fault in this engine.
+    pub(crate) fn execute_ftst(&mut self) -> Result<()> {
+        let top = self.engine.cpu.fpu.read_st(0);
+        let codes = compare_condition_codes(top, 0.0);
+        let fpu = &mut self.engine.cpu.fpu;
+        fpu.status_word =
+            (fpu.status_word & !(FPU_SW_C0 | FPU_SW_C1 | FPU_SW_C2 | FPU_SW_C3)) | codes;
+        if top.is_nan() {
+            fpu.status_word |= FPU_SW_INVALID;
+        }
+        Ok(())
+    }
+
+    /// FXAM: classify ST(0) into the status word's condition codes.
+    ///
+    /// C3/C2/C0 carry the class (Intel SDM Vol. 2, FXAM) and C1 carries the
+    /// **sign** independently of it — including the sign of a zero, which is
+    /// the only thing separating `-0.0` from `+0.0` here.
+    ///
+    /// ```text
+    ///   C3 C2 C0                      C3 C2 C0
+    ///    0  0  0   unsupported         0  0  1   NaN
+    ///    0  1  0   normal finite       0  1  1   infinity
+    ///    1  0  0   zero                1  0  1   empty
+    ///    1  1  0   denormal            1  1  1   (unused)
+    /// ```
+    ///
+    /// Two of those rows this engine can never produce, both because the stack
+    /// is an `f64` where the hardware's is 80-bit extended:
+    ///
+    /// * **Unsupported** describes an 80-bit encoding with no `f64`
+    ///   counterpart at all — a pseudo-NaN, pseudo-infinity or unnormal, which
+    ///   is to say a register whose explicit integer bit disagrees with its
+    ///   exponent. No `f64` widens into one.
+    /// * **Denormal** is subtler, and it is the row a careless implementation
+    ///   gets wrong by writing `value.is_subnormal()`. The class describes the
+    ///   *register*, and extended precision's exponent range is so much wider
+    ///   than double's that every finite nonzero `f64` — subnormals
+    ///   emphatically included — is an ordinary **normal** number once it is on
+    ///   the stack. `FLD m64fp` of `5e-324` followed by `FXAM` reports normal
+    ///   on the hardware, not denormal. Same argument `FpuState::tag_for`
+    ///   makes for the tag word; the differential suite's draws include the
+    ///   smallest and largest denormals, so an `is_subnormal()` implementation
+    ///   dies on the first one.
+    ///
+    /// Reaching **empty** needs a register the stack has not pushed to, which
+    /// no ordinary sequence produces; `FFREE` is how the oracle gets there. The
+    /// class comes from the tag word while the sign still comes from the bits
+    /// the freed register kept — which is what `FFREE`'s "the tag moves, the
+    /// bits underneath do not" buys.
+    ///
+    /// `FXAM` raises no exception at all, not even for a signalling NaN, which
+    /// it reports as NaN without quieting it.
+    pub(crate) fn execute_fxam(&mut self) -> Result<()> {
+        let fpu = &mut self.engine.cpu.fpu;
+        let value = fpu.read_st(0);
+        let class = if fpu.tag_of(0) == crate::cpu::FPU_TAG_EMPTY {
+            FPU_SW_C3 | FPU_SW_C0
+        } else if value.is_nan() {
+            FPU_SW_C0
+        } else if value.is_infinite() {
+            FPU_SW_C2 | FPU_SW_C0
+        } else if value == 0.0 {
+            FPU_SW_C3
+        } else {
+            FPU_SW_C2
+        };
+        let sign = if value.is_sign_negative() {
+            FPU_SW_C1
+        } else {
+            0
+        };
+        fpu.status_word =
+            (fpu.status_word & !(FPU_SW_C0 | FPU_SW_C1 | FPU_SW_C2 | FPU_SW_C3)) | class | sign;
+        Ok(())
+    }
+
+    /// FXTRACT: split ST(0) into its unbiased exponent and its significand,
+    /// writing the exponent to ST(0) and then **pushing** the significand — so
+    /// the significand ends on top and the exponent is ST(1).
+    ///
+    /// Both come back as floating-point values: the exponent as the integer it
+    /// is, the significand in `[1, 2)` carrying ST(0)'s sign. `FSCALE` over the
+    /// pair puts the original back together, which is what the instruction is
+    /// for.
+    ///
+    /// The three special rows each differ from the general case, and a roster
+    /// of ordinary values reaches none of them:
+    ///
+    /// * **±0** — the exponent is `-inf` (a zero-divide exception, masked to
+    ///   that value) and the significand is the zero itself, sign and all.
+    /// * **±inf** — the exponent is `+inf` for *either* sign, and the
+    ///   significand is the infinity with its own sign. A negative infinity is
+    ///   therefore the one input whose two results have different signs.
+    /// * **NaN** — both results are the operand, quieted, with invalid
+    ///   operation signalled if it was signalling.
+    pub(crate) fn execute_fxtract(&mut self) -> Result<()> {
+        let value = self.engine.cpu.fpu.read_st(0);
+        let (exponent, significand) = if value.is_nan() {
+            let quieted = self.quiet_nan_operand(value);
+            (quieted, quieted)
+        } else if value == 0.0 {
+            (f64::NEG_INFINITY, value)
+        } else if value.is_infinite() {
+            (f64::INFINITY, value)
+        } else {
+            split_exponent(value)
+        };
+        self.engine.cpu.fpu.write_st(0, exponent);
+        self.engine.cpu.fpu.push(significand);
         Ok(())
     }
 
@@ -1430,7 +1780,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let index = Self::sti_index(inst);
         let fpu = &mut self.engine.cpu.fpu;
         let physical = fpu.st_index(index);
-        fpu.tag_word |= 0b11 << (physical * 2);
+        fpu.tag_word |= crate::cpu::FPU_TAG_EMPTY << (physical * 2);
         Ok(())
     }
 
@@ -1500,7 +1850,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         for physical in 0..8u16 {
             if (abridged_tag >> physical) & 1 == 0 {
-                fpu.tag_word |= 0b11 << (physical * 2);
+                fpu.tag_word |= crate::cpu::FPU_TAG_EMPTY << (physical * 2);
             }
         }
     }

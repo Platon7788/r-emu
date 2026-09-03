@@ -464,62 +464,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
-    pub(crate) fn execute_fidivr(&mut self, inst: &Instruction) -> Result<()> {
-        // FIDIVR: Reverse Divide Integer
-        // Divides the source integer operand by ST(0) and stores the result in ST(0)
-        // ST(0) = m16int / ST(0)  or  ST(0) = m32int / ST(0)
-        // Format: FIDIVR m16int or FIDIVR m32int
-
-        if inst.op_count() < 1 {
-            return Err(EmulatorError::UnsupportedInstruction(
-                "FIDIVR requires at least 1 operand".to_string(),
-            ));
-        }
-
-        match inst.op_kind(0) {
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 0)?;
-                let mem_size = inst.memory_size().size();
-
-                // Read integer from memory and convert to f64
-                let int_value: f64 = match mem_size {
-                    2 => {
-                        // 16-bit signed integer (word)
-                        let mut buf = [0u8; 2];
-                        self.mem_read_with_hooks(addr, &mut buf)?;
-                        i16::from_le_bytes(buf) as f64
-                    }
-                    4 => {
-                        // 32-bit signed integer (dword)
-                        let mut buf = [0u8; 4];
-                        self.mem_read_with_hooks(addr, &mut buf)?;
-                        i32::from_le_bytes(buf) as f64
-                    }
-                    _ => {
-                        return Err(EmulatorError::UnsupportedInstruction(format!(
-                            "FIDIVR unsupported memory size: {}",
-                            mem_size
-                        )));
-                    }
-                };
-
-                // Read ST(0)
-                let st0 = self.engine.cpu.fpu.read_st(0);
-
-                // Compute: int_value / ST(0)
-                let result = int_value / st0;
-
-                // Store result back to ST(0)
-                self.engine.cpu.fpu.write_st(0, result);
-
-                Ok(())
-            }
-            _ => Err(EmulatorError::UnsupportedInstruction(
-                "FIDIVR requires memory operand".to_string(),
-            )),
-        }
-    }
-
     pub(crate) fn execute_ldmxcsr(&mut self, inst: &Instruction) -> Result<()> {
         // LDMXCSR m32: load the SSE control/status register from memory.
         // Keep only the bits MXCSR_MASK reports as implemented; the reserved

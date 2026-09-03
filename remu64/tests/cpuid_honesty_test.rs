@@ -40,7 +40,10 @@
 //! VPHMINPOSUW and VMASKMOVDQU have no dispatch arm. (SSE3, SSSE3, SSE4.1,
 //! AVX2, BMI1, BMI2 and — as of P1.10, and unlike every earlier revision of
 //! this paragraph, which named the whole of it as missing — FMA have none
-//! left; the P1.5 probe measured that.) Those names are carried here rather
+//! left; the P1.5 probe measured that. SSE3 was on that list *wrongly* until
+//! Task 15: `FISTTP` is an SSE3 instruction and had no arm, which is exactly
+//! the defect this paragraph describes, sitting inside the sentence that
+//! denies it. See the SSE3 row below.) Those names are carried here rather
 //! than replaced by a pointer, deliberately: this file's whole subject is a
 //! *set bit* promising an instruction that is not there, and that argument is
 //! abstract until a name makes it concrete. But they are not a source — every
@@ -420,6 +423,28 @@ fn table() -> Vec<Row> {
         // whole of it to be the promise — and because the two `*DUP` mnemonics
         // differ by one letter, so a row naming only one of them would let the
         // other go missing.
+        //
+        // **And that argument was still not enough.** "All nine" meant all
+        // nine *vector* instructions, and SSE3 does not stop at the vector
+        // unit: `FISTTP` is an SSE3 instruction too — the x87 store that
+        // truncates without a control-word round trip, which is why SSE3
+        // introduced it — and it had no dispatch arm in any of its three
+        // widths. So CPUID.(01H):ECX bit 0 was lying for as long as it has been
+        // set, and this test could not see it, because the promise it checked
+        // was a hand-written subset of the family and `FISTTP` was outside the
+        // subset. Task 15 implemented it and named it here. That is the lesson
+        // this project keeps re-learning: *a list of defining members beside a
+        // rule about the whole family is not the rule*, and the shortfall is
+        // invisible from inside the list.
+        //
+        // (`MONITOR`/`MWAIT` arrived with the same processor generation but are
+        // **not** this bit's promise — they have their own feature bit,
+        // CPUID.(01H):ECX bit 3, which this engine leaves clear. They belong to
+        // that row if it is ever set, not to this one.)
+        //
+        // All three widths of `FISTTP` are named, because they are three
+        // separate `Code` variants behind one mnemonic and a handler matching
+        // only two of them would still satisfy a row naming one.
         Row {
             leaf: 1,
             subleaf: 0,
@@ -440,6 +465,12 @@ fn table() -> Vec<Row> {
                 // before this wave; it is named so the row is the family
                 // rather than the part of it that happened to be new.
                 ("lddqu xmm0, [rax]", |a| a.lddqu(xmm0, xmmword_ptr(rax))),
+                // And the eleventh, twelfth and thirteenth: the x87 half of
+                // SSE3, missing from this row until Task 15. See the note
+                // above — this is the omission that let the bit lie.
+                ("fisttp word [rax]", |a| a.fisttp(word_ptr(rax))),
+                ("fisttp dword [rax]", |a| a.fisttp(dword_ptr(rax))),
+                ("fisttp qword [rax]", |a| a.fisttp(qword_ptr(rax))),
             ]),
         },
         // Set by P1.8, and not before. The narrowest promise in this word, and
