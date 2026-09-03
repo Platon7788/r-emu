@@ -465,7 +465,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///
     /// * `0F C5` (SSE2, and the MMX form) — `PEXTRW r32, xmm/mm, imm8`. A
     ///   register destination only, and the extracted word is zero-extended to
-    ///   fill it.
+    ///   fill it. remu64 executes the XMM source and refuses the MM one, like
+    ///   every MMX operand in the tree: `remu64::Register` has no MM variant,
+    ///   so `convert_register` rejects it before this function reads anything.
     /// * `66 0F 3A 15` (SSE4.1) — `PEXTRW r/m16, xmm, imm8`. The only one of
     ///   the two that can name memory, where it writes **exactly two bytes**.
     ///
@@ -512,10 +514,22 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
             // The SSE4.1 memory form. The extract itself is that family's
             // shared core, which already writes exactly `mem_size` bytes for a
-            // memory destination; the register arm above stays where it is
-            // because it also serves the MMX source form, which the core does
-            // not model — `try_read_xmm` refuses an MM register rather than
-            // guessing at one.
+            // memory destination.
+            //
+            // The register arm above stays where it is for no reason stronger
+            // than that it is already there and already right. The two
+            // computations are the same one — same `imm8 & 0x07`, same shift
+            // and mask, same `try_write_reg` — so routing the whole match
+            // through the core would change no behaviour, the MMX source form
+            // included: `PEXTRW r32, mm, imm8` is refused before either path
+            // reads a register file, and refused identically, because both
+            // begin with `convert_register(inst.op_register(1))` and
+            // `remu64::Register` has no MM variant at all — `convert_register`
+            // has no arm for one, so an MM operand lands in its catch-all
+            // `Unsupported register: {:?}`. Consolidating the two paths is
+            // therefore a tidying question and not a correctness one, and it
+            // was kept out of the commit that added this arm so that commit
+            // stayed the size of the bug it fixes.
             (OpKind::Memory, OpKind::Register, OpKind::Immediate8) => {
                 self.execute_pextr(inst, "PEXTRW", 16, 0x07, 2)
             }

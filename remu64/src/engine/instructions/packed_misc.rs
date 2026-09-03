@@ -1208,9 +1208,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///
     /// `pub(crate)` rather than private because `PEXTRW`'s memory-destination
     /// encoding is served from `packed_shuffle.rs`: `execute_pextrw` there owns
-    /// the register-only `0F C5` opcode, including its MMX source form, which
-    /// this core does not model, while the SSE4.1 `66 0F 3A 15` form is an
-    /// ordinary member of this family.
+    /// the register-only `0F C5` opcode, while the SSE4.1 `66 0F 3A 15` form is
+    /// an ordinary member of this family and comes here. That split is
+    /// historical rather than semantic — the two register-destination paths
+    /// compute the same thing, and the MM source form `0F C5` also carries is
+    /// refused identically by either, in `convert_register`, which has no arm
+    /// for a register class `remu64::Register` does not have.
     pub(crate) fn execute_pextr(
         &mut self,
         inst: &Instruction,
@@ -1426,8 +1429,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// a register destination from a memory one.
     ///
     /// Note this is *not* [`execute_pextrw`](Self::execute_pextrw), the legacy
-    /// handler: that one also takes the MMX source form and accepts only a
-    /// register destination.
+    /// handler: that one serves the `0F C5` opcode, whose source may be written
+    /// as MM (remu64 refuses that in `convert_register`, having no such
+    /// register) and whose destination may only be a register.
     pub(crate) fn execute_vpextrw(&mut self, inst: &Instruction) -> Result<()> {
         self.execute_pextr(inst, "VPEXTRW", 16, 0x07, 2)
     }
