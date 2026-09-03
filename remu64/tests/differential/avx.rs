@@ -1528,9 +1528,19 @@ fn vex_gpr_moves() {
 ///   which the byte-for-byte scratch-page comparison decides against a page
 ///   refilled with fresh noise every iteration.
 ///
-/// `VPEXTRW` appears in three shapes because it is three encodings: `r32`
-/// (VEX.0F.C5, register only), `r64` of the same, and `r32/m16`
+/// `VPEXTRW` appears in three shapes below because it is three encodings:
+/// `r32` (VEX.0F.C5, register only), `r64` of the same, and `r32/m16`
 /// (VEX.0F3A.15). Closing one is not closing the others.
+///
+/// **Not covered, and why:** `VEX_/EVEX_Vpextrw_r64m16_xmm_imm8`. It has an
+/// `isa_surface` line and no case here, because `code_asm` will not emit a
+/// REX.W memory-destination `VPEXTRW` — `vpextrw(word_ptr(..), ..)` assembles
+/// the `r32m16` encoding instead. The handler path it would take *is*
+/// exercised: `execute_pextr`'s memory branch never consults REX.W — it
+/// branches on `OpKind::Memory` and writes `mem_size` bytes — so `r64m16`
+/// reaches byte-identical code to the `r32m16` cases below, and the SDM gives
+/// REX.W no defined effect on this mnemonic's memory form, only on its
+/// register-destination width. A gap in the roster, not in the semantics.
 #[test]
 fn vex_lane_insert_extract() {
     run(vec![

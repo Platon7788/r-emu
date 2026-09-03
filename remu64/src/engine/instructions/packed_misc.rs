@@ -1205,7 +1205,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// zero-extends to the full register, matching the x86-64 rule for
     /// 32-bit writes; `try_write_reg` already implements that for the 32-bit
     /// register variants, so this needs no special-casing here.
-    fn execute_pextr(
+    ///
+    /// `pub(crate)` rather than private because `PEXTRW`'s memory-destination
+    /// encoding is served from `packed_shuffle.rs`: `execute_pextrw` there owns
+    /// the register-only `0F C5` opcode, including its MMX source form, which
+    /// this core does not model, while the SSE4.1 `66 0F 3A 15` form is an
+    /// ordinary member of this family.
+    pub(crate) fn execute_pextr(
         &mut self,
         inst: &Instruction,
         name: &str,

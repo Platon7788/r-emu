@@ -105,6 +105,40 @@
 //! `evex_guard_test.rs` (which checks the guard across the feature dimension a
 //! single canonical build cannot reach).
 //!
+//! ### One shape per `Code`, and the half that is never measured
+//!
+//! "Registers rather than memory wherever the operand kind allows either" is
+//! the sentence with teeth, so it is worth spelling out. A great many `Code`
+//! variants name an operand kind that is *either* — `r32_or_mem`,
+//! `xmm_or_mem`, `r64_or_mem`, and everything whose `Code` name carries an
+//! `rm32`, `rm64`, `r32m8`, `r32m16`, `r64m16` … . `build` resolves every one
+//! of those to a **register** (`K::r32_or_mem => reg(IcedReg::ECX)` and its
+//! siblings). So for such a `Code`, this file measures one of its two operand
+//! shapes and says nothing at all about the other.
+//!
+//! **Choosing is unavoidable here, not a shortcut.** The expectation file is
+//! keyed on `Code`, one line each — that key is what makes "implement
+//! something and this file must change in the same commit" a mechanical fact
+//! rather than a convention. Two shapes cannot share one line, and splitting
+//! the key would mean an expectation file that no longer answers the question
+//! this one exists to answer.
+//!
+//! **What it costs, measured rather than imagined.** `PEXTRW m16, xmm, imm8`
+//! — the SSE4.1 `66 0F 3A 15` encoding, `Pextrw_r32m16_xmm_imm8` — returned
+//! `UnsupportedInstruction` for its entire life, because `execute_pextrw`'s
+//! match had no memory arm. This file recorded that `Code` as `Executes` the
+//! whole time and was not lying: it had built the *register* shape, which works.
+//! The gap was found in P1.7d only because the differential oracle was pointed
+//! at the memory shape, and it is fixed and gated there now
+//! (`differential/packed.rs`'s `legacy_extract_to_memory`).
+//!
+//! So: a green line here means "one canonical shape of this encoding reached a
+//! handler". The other shape, and every answer either shape produces, is the
+//! **differential oracle's** job — it assembles real operand shapes through
+//! `code_asm` and compares against the host. A `Code` with an `rNNmMM` name and
+//! no oracle case is measured in one shape only, and that is the standing
+//! blind spot of this file.
+//!
 //! Building from `Code` also sidesteps the trap `docs/plans/production.md`
 //! records against `CodeAssembler`: the assembler silently drops an opmask and
 //! emits the VEX form unless `set_prefer_vex(false)` is called, so an EVEX

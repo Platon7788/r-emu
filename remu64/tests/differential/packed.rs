@@ -23,10 +23,19 @@
 //!
 //! # What is deliberately not here
 //!
-//! - **GPR-destination packed instructions** — PMOVMSKB, PEXTRW. They are
-//!   comparable in principle, but the coverage checks read the packed result
-//!   out of XMM0, so admitting them means a second notion of "the result" for
-//!   two instructions. They are covered only by the hand-written tests.
+//! - **GPR-destination packed instructions** — PMOVMSKB, and PEXTRW's
+//!   register form. They are comparable in principle, but the coverage checks
+//!   read the packed result out of XMM0, so admitting them means a second
+//!   notion of "the result" for two instructions. They are covered only by the
+//!   hand-written tests.
+//!
+//!   Their **memory**-destination siblings *are* here, in
+//!   [`legacy_extract_to_memory`] below, and for a reason that is not a change
+//!   of mind: a store writes no XMM0 either, so `Case::float_to_memory` gives
+//!   it the same shape with none of the packed checks — and what decides it is
+//!   the byte-for-byte scratch-page comparison, against a page refilled with
+//!   fresh noise every iteration. That is the only thing in this tree that can
+//!   see a store of the wrong width, and `PEXTRW m16` was broken until it did.
 //! - **The legacy SSE/SSE2 integer encodings with no dispatch arm.** Not a
 //!   scoping decision — remu64 does not implement them, so there is nothing to
 //!   compare against. Measured by the P1.5 probe, which builds every `Code`
@@ -393,6 +402,99 @@ fn packed_sse41() {
         // MPSADBW: two fixed imm8s so both the src block and dst offset vary.
         Case::packed("mpsadbw_0", 16, asm(|a| a.mpsadbw(xmm0, xmm1, 0))),
         Case::packed("mpsadbw_5", 16, asm(|a| a.mpsadbw(xmm0, xmm1, 5))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// The extract family with a **memory** destination — the operand shape
+/// `isa_surface` structurally cannot measure.
+///
+/// `PEXTRB`, `PEXTRW`, `PEXTRD`, `PEXTRQ` and `EXTRACTPS` each have one `Code`
+/// whose name says `r32m8`/`r32m16`/`rm32`/`rm64`: one encoding, two operand
+/// shapes. `isa_surface`'s probe builds **one canonical shape per `Code`** and
+/// picks the register, so every one of these was recorded `Executes` on the
+/// strength of a shape that is not the one under test here. `PEXTRW m16, xmm,
+/// imm8` was in fact returning `UnsupportedInstruction` the whole time
+/// — `execute_pextrw`'s match had no memory arm — and nothing in the tree
+/// could see it. This test is what covers that shape now.
+///
+/// Two things have to be separable, and both are:
+///
+/// * **The store happens at all.** A refusal is reported as "remu64 refused to
+///   execute", not as a divergence, which is how the `PEXTRW` bug surfaces.
+/// * **The store is exactly 1, 2, 4 or 8 bytes wide.** The scratch page is
+///   refilled with fresh noise every iteration and compared byte for byte, so a
+///   store that runs past its width lands on noise and is named down to the
+///   offset.
+///
+/// Half the immediates are **above the lane count** — `imm8` is masked to
+/// `[3:0]`/`[2:0]`/`[1:0]`/`[0]` and a roster that never exceeds it cannot tell
+/// a correct mask from a missing one.
+#[test]
+fn legacy_extract_to_memory() {
+    let cases = vec![
+        Case::float_to_memory(
+            "pextrb m8 idx 11",
+            8,
+            asm(|a| a.pextrb(byte_ptr(rsp + X87_DST), xmm1, 11u32)),
+        )
+        .integer_sources(),
+        // 0x1D & 0x0F = 13.
+        Case::float_to_memory(
+            "pextrb m8 idx 0x1D",
+            8,
+            asm(|a| a.pextrb(byte_ptr(rsp + X87_DST), xmm1, 0x1Du32)),
+        )
+        .integer_sources(),
+        // The one that was broken: `Pextrw_r32m16_xmm_imm8` in its memory shape.
+        Case::float_to_memory(
+            "pextrw m16 idx 6",
+            16,
+            asm(|a| a.pextrw(word_ptr(rsp + X87_DST), xmm1, 6u32)),
+        )
+        .integer_sources(),
+        // 0xAF & 7 = 7.
+        Case::float_to_memory(
+            "pextrw m16 idx 0xAF",
+            16,
+            asm(|a| a.pextrw(word_ptr(rsp + X87_DST), xmm1, 0xAFu32)),
+        )
+        .integer_sources(),
+        Case::float_to_memory(
+            "pextrd m32 idx 3",
+            32,
+            asm(|a| a.pextrd(dword_ptr(rsp + X87_DST), xmm1, 3u32)),
+        )
+        .integer_sources(),
+        // 0xF6 & 3 = 2.
+        Case::float_to_memory(
+            "pextrd m32 idx 0xF6",
+            32,
+            asm(|a| a.pextrd(dword_ptr(rsp + X87_DST), xmm1, 0xF6u32)),
+        )
+        .integer_sources(),
+        Case::float_to_memory(
+            "pextrq m64 idx 1",
+            64,
+            asm(|a| a.pextrq(qword_ptr(rsp + X87_DST), xmm1, 1u32)),
+        )
+        .integer_sources(),
+        // 0xFE & 1 = 0.
+        Case::float_to_memory(
+            "pextrq m64 idx 0xFE",
+            64,
+            asm(|a| a.pextrq(qword_ptr(rsp + X87_DST), xmm1, 0xFEu32)),
+        )
+        .integer_sources(),
+        // EXTRACTPS is PEXTRD's float-domain twin and the same dword store.
+        Case::float_to_memory(
+            "extractps m32 idx 2",
+            32,
+            asm(|a| a.extractps(dword_ptr(rsp + X87_DST), xmm1, 2u32)),
+        )
+        .integer_sources(),
     ];
     let mut h = Harness::new();
     h.run_all(cases);

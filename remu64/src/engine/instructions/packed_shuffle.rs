@@ -457,11 +457,27 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
+    /// `PEXTRW` — extract one 16-bit word of an XMM register, selected by
+    /// `imm8[2:0]`, into a general-purpose register or into memory.
+    ///
+    /// **Two different opcodes wear this mnemonic**, and the difference is what
+    /// the destination may be:
+    ///
+    /// * `0F C5` (SSE2, and the MMX form) — `PEXTRW r32, xmm/mm, imm8`. A
+    ///   register destination only, and the extracted word is zero-extended to
+    ///   fill it.
+    /// * `66 0F 3A 15` (SSE4.1) — `PEXTRW r/m16, xmm, imm8`. The only one of
+    ///   the two that can name memory, where it writes **exactly two bytes**.
+    ///
+    /// This match had no memory arm until P1.7d, so the second opcode's memory
+    /// shape returned `UnsupportedInstruction` — a wrong-answer-shaped gap that
+    /// sat behind a green expectation file, because `isa_surface`'s probe builds
+    /// **one canonical operand shape per `Code`** and picks the register for an
+    /// `r32m16` operand. `Pextrw_r32m16_xmm_imm8` was therefore recorded as
+    /// `Executes` on the strength of its register shape alone. See the note on
+    /// the canonical form in `tests/isa_surface.rs`; what covers the other
+    /// shape is the differential oracle, which assembles real operands.
     pub(crate) fn execute_pextrw(&mut self, inst: &Instruction) -> Result<()> {
-        // PEXTRW: Extract Word
-        // Extracts a 16-bit word from an XMM register based on an immediate index
-        // The word is zero-extended to 32 bits and stored in a general-purpose register
-
         if inst.op_count() != 3 {
             return Err(EmulatorError::UnsupportedInstruction(
                 "PEXTRW requires exactly 3 operands".to_string(),
@@ -493,6 +509,15 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // Zero-extend to destination size and write to general-purpose register
                 self.engine.cpu.try_write_reg(dst_reg, extracted_word)?;
                 Ok(())
+            }
+            // The SSE4.1 memory form. The extract itself is that family's
+            // shared core, which already writes exactly `mem_size` bytes for a
+            // memory destination; the register arm above stays where it is
+            // because it also serves the MMX source form, which the core does
+            // not model — `try_read_xmm` refuses an MM register rather than
+            // guessing at one.
+            (OpKind::Memory, OpKind::Register, OpKind::Immediate8) => {
+                self.execute_pextr(inst, "PEXTRW", 16, 0x07, 2)
             }
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
                 "Unsupported PEXTRW operand types: {:?}, {:?}, {:?}",

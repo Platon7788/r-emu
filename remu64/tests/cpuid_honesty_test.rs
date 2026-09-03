@@ -34,18 +34,27 @@
 //!
 //! What this cannot catch: a bit whose promised instruction set is only
 //! *partially* dispatched. SSE, SSE2 and AVX each promise dozens of
-//! instructions and each still has real gaps — PADDSB and the rest of the
-//! saturating family, PSLLDQ, VMOVD/VMOVQ, VPERMILPS,
-//! VTESTPS, VPCMPISTRI and the whole of FMA have no dispatch arm. (SSE3,
+//! instructions and each still has real gaps — the MMX-register interop
+//! (CVTPI2PS/CVTPS2PI/CVTTPS2PI, CVTPI2PD/CVTPD2PI/CVTTPD2PI, MOVDQ2Q/MOVQ2DQ,
+//! MASKMOVQ, MOVNTQ, PSHUFW), VPERMILPS/VPERMILPD, VTESTPS/VTESTPD,
+//! VPHMINPOSUW, VMASKMOVDQU and the whole of FMA have no dispatch arm. (SSE3,
 //! SSSE3, SSE4.1, AVX2, BMI1 and BMI2 have none left; the P1.5 probe measured
-//! that.) The probes below are the defining members of each set, not its
+//! that.) Those names are carried here rather than replaced by a pointer,
+//! deliberately: this file's whole subject is a *set bit* promising an
+//! instruction that is not there, and that argument is abstract until a name
+//! makes it concrete. But they are not a source — every one was re-derived
+//! from `tests/isa_surface.expected`, where a `NoArm` line **is** the
+//! definition of "no dispatch arm", and that file is what a reader should
+//! check them against rather than trusting this paragraph. The probes below
+//! are the defining members of each set, not its
 //! closure, and `tests/differential/{packed,avx,x87,main}.rs` carry the
 //! measured gap lists in full. The
 //! examples named here used to be SQRTPS, ADDPD and MOVNTDQA, then
-//! VEXTRACTF128, VPERM2F128, VPMADDWD and the VPMOVSX/VPMOVZX family, and then
-//! VCVTPS2PD, VHADDPS, VMOVMSKPS, VCMPSS, VBLENDPS, VROUNDPS and VPTEST — every
-//! one of which the SSE/SSE2 and AVX waves have since closed. **A list of gaps
-//! goes stale twice over**:
+//! VEXTRACTF128, VPERM2F128, VPMADDWD and the VPMOVSX/VPMOVZX family, then
+//! VCVTPS2PD, VHADDPS, VMOVMSKPS, VCMPSS, VBLENDPS, VROUNDPS and VPTEST, and
+//! then PADDSB and the rest of the saturating family, PSLLDQ, VMOVD/VMOVQ,
+//! VPCMPISTRI and VPEXTRB/VPINSRB — every one of which the SSE/SSE2 and AVX
+//! waves have since closed. **A list of gaps goes stale twice over**:
 //! once when the gaps are filled, and once when it is read as the list. The
 //! gaps are found by probing and not by reading this paragraph. Clearing those
 //! bits is not an option — they are the x86-64 baseline — so the gaps are
