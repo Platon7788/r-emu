@@ -188,21 +188,75 @@ work because they make every later wave self-checking rather than checked by who
   without a test noticing. Re-run it over the oracle-gated surface with a **recorded count**, so
   the number moving is visible. It is too slow for every push (~50 minutes for one file), so it
   is a periodic step with its scope and its last count written down, not a silent tradition.
-- [ ] **M3 Real-binary coverage as an `xtask` command.** The measurement behind this plan's own
-  numbers lives in a scratchpad and will die with it. As `cargo xtask coverage` - taking a
-  directory of binaries and printing the four-way classification - the 99.81% becomes a figure
-  anyone can re-take next month and see move. Without it, the next person has only this file's
-  assertion that it was ever true.
+- [x] **M3 Real-binary coverage as an `xtask` command — done.** `cargo xtask coverage`, backed by
+  the `remu64-coverage` workspace member, with the 59 x64 and 43 SysWOW64 sample paths checked in
+  beside it. The method is the scratchpad tool's, unchanged and now documented as a method: PE
+  parsed by hand, x64 images swept **function-scoped through `.pdata`** as well as linearly, every
+  distinct `Code` classified by **executing its real bytes out of the binary**. `xtask` stays
+  dependency-free — `coverage` shells out to the new crate exactly as every gate step already
+  shells out to cargo — and it is deliberately *not* a gate step.
+  **A path in the sample that does not exist on this host is a failure, exit 2, not a skip**: a
+  percentage printed under a heading naming a sample it was not taken over is the failure this
+  project's whole gate exists to prevent.
+  It reproduced `a7ebfff`'s published figures to the digit before anything was built on it, two
+  runs differ only in the elapsed-time line, and commenting out one dispatch arm moves the number
+  and names the orphaned encoding in the tail. Cross-checked against `isa_surface.expected` — of
+  the 313 ranked tail rows, 219 fall in that file's claimed set and **219 agree**; the three that
+  differ are EVEX codes whose *real* bytes carry an opmask where the canonical synthesised form
+  does not, so both artefacts are right and P1.6's guard is visibly firing on production code.
 
 ## Phase 1 - the remaining work, ordered by measurement
 
-- [ ] **P1.7 The singletons - first, not last.** They were bottom of the old list; they are the
-  **broadest** real gaps in shipped x64 code, and each is a handler that already exists in a
-  sibling form.
-  `PSLLDQ` - **13 of 59 binaries, 785 sites** - while `PSRLDQ` dispatches two lines away.
-  `VMOVD`/`VMOVQ` - **9-12 binaries, 1,665 sites** - the scalar-vector boundary.
-  Then `VANDNPS`/`VANDNPD`, the legacy saturating `PADDS*`/`PSUBUS*` family, `PCMPESTRI64`/
-  `PCMPESTRM64`, and `XSAVE`/`XRSTOR`/`XSETBV`.
+**Where the tail starts now (re-measured after P1.7, `cargo xtask coverage`).** The singletons are
+gone from the top of it, and what is left is the ordering below, confirmed rather than assumed -
+by *breadth*, files out of 59:
+
+| files | encoding | item |
+| --- | --- | --- |
+| 18 / 18 | `HLT`, `INT1` | ring-0 and debug: outside the claimed set, not gaps |
+| 16 | `ENTER` with a nesting level | **check it is real before implementing it.** The refused levels are 117, 153, 224 - values no compiler emits - so these are very likely data decoded as code, and in the 32-bit sample (linear sweep, no `.pdata`) it is 40 of 43 files and 9,384 sites, which all but confirms it. Breadth is only evidence when the sites are instructions. |
+| 8 | `VFMADD213SD`, `VFMADD231SD`, `VFMSUB213SD` | **P1.10** |
+| 8 / 6 | `PCLMULQDQ`, `VPCLMULQDQ` | **P1.8** |
+| 7 / 6 | `FISTTP`, `FISUBR`, `FICOM` | the x87 integer family, moved to before Phase 3 |
+| 6 | four `EVEX` ZMM forms | `RefusedByGuard` - P1.6 working, not a gap |
+| 6 | `VPINSRD` | a singleton the P1.7 sweep did not name; fold into P1.8's wave |
+| 5 | `SHA256RNDS2` | **P1.8** |
+
+- [x] **P1.7 The singletons - done, and they were the broadest real gaps exactly as measured.**
+  Landed in two waves, each gated by the differential oracle and each re-measured afterwards
+  rather than declared.
+  `PSLLDQ` - 13 of 59 binaries, 785 sites - while `PSRLDQ` dispatched two lines away.
+  `VMOVD`/`VMOVQ` - 9-12 binaries, 1,665 sites - the scalar-vector boundary, and the one place a
+  reflex would have been silently wrong: the legacy pair leaves `DEST[255:128]` alone, the VEX
+  forms zero everything above the datum, so the two paths share everything *except* the write
+  accessor. Every covering case seeds a non-zero upper lane, without which the test could not
+  fail.
+  `VANDNPS`/`VANDNPD`, the legacy saturating `PADDS*`/`PSUBUS*` family, and the string compares -
+  where the plan named two encodings and the measurement found the family was **two-eighths
+  done**: `PCMPESTRI`, `PCMPESTRM`, `PCMPISTRI` and `PCMPISTRM` executed only in their plain
+  legacy form, and all six VEX encodings plus the two REX.W ones were missing. The `64` forms are
+  a separate `iced` mnemonic, which is why the existing arm never caught them - P1.11's lesson,
+  arriving again.
+  **`XSAVE`/`XRSTOR`/`XSETBV` was cut from this item and is now P1.14.** It is not a singleton
+  with a sibling already in the tree: `isa_surface.expected` records
+  `FEATURE XSAVE unclaimed [CPUID.(00000001H):ECX bit 26 clear]`, and that bit is clear *by
+  decision*. Implementing means flipping it, which pulls the whole family into the claimed set,
+  and it needs an `XCR0` model and the `XSTATE_BV` layout; `XSETBV` is ring-0 and outside the
+  claimed set regardless.
+  **Measured after, with `cargo xtask coverage`** - the command M3 built, which is the point of
+  having built it:
+
+  | | before P1.7 | after |
+  | --- | --- | --- |
+  | instructions reaching a dispatch arm | 99.9516% | **99.9554%** |
+  | instructions executing | 99.8083% | **99.8121%** |
+  | **functions containing a halt** | 910 (0.1095%) | **685 (0.0824%)** |
+  | binaries with no such function | 15 of 59 | **18 of 59** |
+  | distinct encodings executing (x64) | 78.89% | **80.11%** |
+  | distinct encodings executing (x86) | 80.05% | **81.16%** |
+
+  225 fewer functions in shipped Windows binaries now contain something remu64 refuses, and three
+  more binaries are entirely clean.
 - [ ] **P1.8 Crypto - AES-NI, PCLMULQDQ, SHA-NI. In no ordered list before, and 33% of the x64
   misses.** `bcryptprimitives.dll` is the worst binary in the whole sample - **3.0% of its
   functions halt** - and it is *entirely* this. CPUID having the bits clear is honest, but honesty
@@ -238,13 +292,48 @@ work because they make every later wave self-checking rather than checked by who
   MMX and unmodelled EVEX as *passing* `RefusedByGuard`, which is what makes "refuse honestly" a
   finishable answer instead of a permanent TODO.
 - [ ] **P1.13 MMX - decide in writing**, the way Mode16 must be. 6,373 sites in 32-bit media DLLs.
-  It is currently coherent - CPUID clears the bit, 51 of 60 encodings reach an arm and every one
-  refuses the MM operand - so the decision is whether to implement or to document.
+  It is currently coherent - CPUID clears the bit, and every encoding that reaches an arm refuses
+  the `MM` operand - so the decision is whether to implement or to document. P1.7b added eight
+  more mnemonics that reach an arm and refuse, so **the count lives in
+  `tests/isa_surface.expected` and is not repeated here**; a hand-carried number beside a
+  generated measurement is this project's most-repeated defect.
+- [ ] **P1.14 `XSAVE`/`XRSTOR`/`XSETBV` - split out of P1.7, because it is a decision and not a
+  handler.** `CPUID.(01H):ECX` bit 26 is clear on purpose: the CPUID-honesty work cleared SEP, MSR
+  and XSAVE so that no bit advertises what does not dispatch. Implementing means setting it, which
+  by M1's design pulls the whole family into the claimed set at once, and needs an `XCR0` model
+  and the `XSTATE_BV` header layout. `XSETBV` is ring-0, so it is outside the claimed set by the
+  "not privileged" predicate whatever else is decided. `FXSAVE`/`FXRSTOR` already execute, and
+  `XSAVEC64`/`XRSTOR64` have arms - which is where the second half of this task lives:
+  **`execute_xsavec64` (`src/engine/instructions/system.rs:706`) writes a hard-coded `0x037F`
+  control word into the saved image instead of the live one**, found while reading during the x87
+  work and not yet fixed. That one is a plain bug and does not need the decision above.
 
 **Moved:** P1.3's 33 remaining x87 encodings are **no longer Phase 1**; they belong immediately
 before Phase 3. They appear in **28-38 of 43 `SysWOW64` binaries** (the integer family,
 `FLDENV`/`FNSAVE`/`FRSTOR`, `FBLD`/`FBSTP`), so P1.3's note that "none blocks Stage 6.5" was true
 when written and is false for Phase 3.
+
+**And a new x87 item, found by running the oracle hard rather than by reading anything.** A full
+`REMU64_DIFF_ITERS=100000` run - 200 cases, 74 minutes - diverged from the host once, in
+`fdiv m64fp`, at iteration 75,466 of 600,000. The cause is not a bug in a handler: **precision
+control narrows the significand and not the exponent**, so a result below `2^-1022` sits in the
+hardware's 80-bit register as an ordinary normal value and `FSTP m64fp` rounds it a *second* time
+onto the subnormal grid, where remu64's `f64` stack rounded once. The disagreement is one ulp and
+only products and quotients can reach it - measured over 1,000,000 draws per operation: `FMUL` 3,
+`FDIV` 2, and `FADD`/`FSUB`/`FSUBR`/`FSQRT`/`FSCALE` **zero** against hundreds of thousands of
+subnormal results each.
+The oracle now compares those eight bytes under a one-ulp subnormal window, bounded by two tests
+that pin one draw from each precision regime by its exact bytes, so the window cannot become a
+blind spot: a one-ulp bug injected to fire *only* on subnormal quotients - precisely what the
+window tolerates - is still caught by the pinning test.
+**The number that matters for this plan is the other one.** At `0x037F`, the control word the FPU
+powers up in and which real x87 code does not change, this engine is one ulp adrift on **2.18% of
+`FDIV` and 2.47% of `FSQRT` results**. That is the regime nearly every program remu64 runs is in.
+`FpuState::st_regs` now says so instead of "f64 is sufficient for most emulation", and closing it
+means holding the stack in the extended format - a software significand-and-exponent
+implementation of add, subtract, multiply, divide and square root plus the conversions at three
+widths. **A real project, costed and not started, and a decision this plan should make in writing
+the way it must for Mode16 and MMX.**
 
 **A correction to what this file used to say about the oracle.** "EVEX cannot be assembled by the
 current oracle" is wrong twice over. This host executes AVX-512 - `avx512f/vl/bw/dq`, `vaes` and
