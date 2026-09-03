@@ -35,10 +35,11 @@
 //! One representative from each family of `execute_*` functions that was
 //! switched to `try_write_xmm_legacy`, wrapped in `.wide()`: `ADDPS`/`MULPS`
 //! (arithmetic), `PXOR`/`ANDPS` (logical), `MOVAPS`/`MOVDQA` (data transfer),
-//! `PADDB` and `PSLLDQ` (packed integer), `PCMPEQB` (comparison), and `ADDSS`
-//! (scalar — the case that also proves the fix holds when only part of the
-//! *low* 128 bits changes: the upper 96 bits of the low lane merge with the
-//! untouched destination, and the upper 128 bits must be untouched regardless).
+//! `PADDB`, `PSLLDQ` and `PADDSB` (packed integer), `PCMPEQB` (comparison), and
+//! `ADDSS` (scalar — the case that also proves the fix holds when only part
+//! of the *low* 128 bits changes: the upper 96 bits of the low lane merge with
+//! the untouched destination, and the upper 128 bits must be untouched
+//! regardless).
 //!
 //! This is not every one of the ~135 switched call sites — it is one per
 //! family, chosen the same way `avx.rs` samples the VEX side: enough to have
@@ -123,6 +124,13 @@ fn wide_legacy_packed_integer() {
         // the low 128 bits, so `try_write_xmm` in place of
         // `try_write_xmm_legacy` there would pass everything. Here it does not.
         wide_packed("pslldq 3 (legacy)", 8, asm(|a| a.pslldq(xmm0, 3))),
+        // PADDSB, added in P1.7b, for the same reason and with the same risk:
+        // its handler shares `sat_add_sub` with `VPADDSB`, whose write zeroes
+        // the upper half, and the *only* thing separating the two is which
+        // write accessor the last line of `sse_saturating` names.
+        // `packed.rs`'s eight cases compare the low 128 bits alone and would
+        // pass either way.
+        wide_packed("paddsb xmm (legacy)", 8, asm(|a| a.paddsb(xmm0, xmm1))),
     ]);
 }
 

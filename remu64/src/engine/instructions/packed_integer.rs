@@ -232,6 +232,78 @@ pub(super) fn packed_minmax(
     result
 }
 
+/// Saturating add/sub at byte or word lanes, signed or unsigned per `signed`.
+/// PADDSB/PADDSW/PSUBSB/PSUBSW are the signed forms; PADDUSB/PADDUSW/
+/// PSUBUSB/PSUBUSW the unsigned ones. `lane_bits` is 8 or 16 — this family has
+/// no dword or qword form.
+///
+/// Saturation, rather than the wraparound of `PADDB`'s family, is the entire
+/// content of these instructions: a signed lane clamps to `i8`/`i16`'s bounds
+/// and an unsigned one to `0..=u8::MAX`/`u16::MAX`. An input that never reaches
+/// a bound is therefore an input on which this and a plain wrapping add agree,
+/// which is why `packed.rs`'s cases declare `LaneCross::Add`/`Sub` on the
+/// unsigned forms — that declaration is the harness checking a draw actually
+/// hit the clamp, rather than this comment asserting it.
+///
+/// `pub(super)` because both widths share it: the VEX/AVX2 forms in
+/// `avx2_integer.rs` dispatched years before the legacy ones below did, so this
+/// body was written there first and moved here when P1.7b closed the SSE side.
+pub(super) fn sat_add_sub(a: u128, b: u128, lane_bits: u32, signed: bool, is_add: bool) -> u128 {
+    let lane_mask = (1u128 << lane_bits) - 1;
+    let mut result = 0u128;
+    let mut shift = 0;
+    while shift < 128 {
+        let araw = (a >> shift) & lane_mask;
+        let braw = (b >> shift) & lane_mask;
+        let lane = match (signed, lane_bits) {
+            (true, 8) => {
+                let av = araw as u8 as i8;
+                let bv = braw as u8 as i8;
+                let r = if is_add {
+                    av.saturating_add(bv)
+                } else {
+                    av.saturating_sub(bv)
+                };
+                r as u8 as u128
+            }
+            (true, 16) => {
+                let av = araw as u16 as i16;
+                let bv = braw as u16 as i16;
+                let r = if is_add {
+                    av.saturating_add(bv)
+                } else {
+                    av.saturating_sub(bv)
+                };
+                r as u16 as u128
+            }
+            (false, 8) => {
+                let av = araw as u8;
+                let bv = braw as u8;
+                let r = if is_add {
+                    av.saturating_add(bv)
+                } else {
+                    av.saturating_sub(bv)
+                };
+                r as u128
+            }
+            (false, 16) => {
+                let av = araw as u16;
+                let bv = braw as u16;
+                let r = if is_add {
+                    av.saturating_add(bv)
+                } else {
+                    av.saturating_sub(bv)
+                };
+                r as u128
+            }
+            _ => unreachable!("saturating add/sub is only defined at byte or word lanes"),
+        };
+        result |= lane << shift;
+        shift += lane_bits;
+    }
+    result
+}
+
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
     pub(crate) fn execute_paddb(&mut self, inst: &Instruction) -> Result<()> {
         // PADDB: Add packed byte integers
@@ -507,6 +579,99 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
+    }
+
+    /// The legacy SSE2 saturating add/subtract family — `PADDSB`, `PADDSW`,
+    /// `PADDUSB`, `PADDUSW`, `PSUBSB`, `PSUBSW`, `PSUBUSB`, `PSUBUSW` — as one
+    /// body told the lane width, the signedness and the direction.
+    ///
+    /// Eight instructions rather than eight functions for the same reason
+    /// `sse_bitwise` serves eight: everything except the three parameters is
+    /// identical, and a second copy of the operand decode is only a second
+    /// place for it to be wrong. The per-lane math is [`sat_add_sub`], shared
+    /// with the `VPADDS*` handlers in `avx2_integer.rs` — those dispatched
+    /// while these did not, which is the wrong way round and is exactly the
+    /// shape a reader's list never catches.
+    ///
+    /// Two things here are the architecture rather than a choice:
+    ///
+    /// * the clamp is at the **lane's** bounds, `i8`/`i16` for the signed forms
+    ///   and `0..=u8::MAX`/`u16::MAX` for the unsigned ones, so a draw that
+    ///   never reaches a bound cannot tell this from a wrapping add — see
+    ///   [`sat_add_sub`]; and
+    /// * the write **preserves** YMM bits 255:128, because these are legacy SSE
+    ///   encodings. Their VEX siblings zero that half, which is the one thing
+    ///   this handler must not borrow from them along with the math.
+    ///
+    /// An `MM` operand is refused rather than quietly treated as a 64-bit XMM:
+    /// `convert_register` has no mapping for `MM0..MM7`, so the first line
+    /// turns `PADDSB mm1, mm2/m64` into an `UnsupportedInstruction`. That is
+    /// the same refusal the other MMX encodings reaching an XMM handler give,
+    /// and it is deliberately **not** an implementation of MMX — that stays the
+    /// open decision P1.13 records, with the CPUID bit clear to match. The
+    /// visible consequence is in `tests/isa_surface.expected`, where `Executes`
+    /// means "a handler ran, to completion **or to its own error**": the eight
+    /// `*_mm_mmm64` lines move to `Executes` because the handler now runs and
+    /// refuses them.
+    fn sse_saturating(
+        &mut self,
+        inst: &Instruction,
+        what: &str,
+        lane_bits: u32,
+        signed: bool,
+        is_add: bool,
+    ) -> Result<()> {
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src_value = self.sse_source_128(inst, what)?;
+        let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        self.engine.cpu.try_write_xmm_legacy(
+            dst_reg,
+            sat_add_sub(dst_value, src_value, lane_bits, signed, is_add),
+        )
+    }
+
+    /// `PADDSB xmm1, xmm2/m128` — signed byte add, clamped to `i8`'s bounds.
+    /// See [`sse_saturating`](Self::sse_saturating).
+    pub(crate) fn execute_paddsb(&mut self, inst: &Instruction) -> Result<()> {
+        self.sse_saturating(inst, "PADDSB", 8, true, true)
+    }
+
+    /// `PADDSW xmm1, xmm2/m128` — signed word add, clamped to `i16`'s bounds.
+    pub(crate) fn execute_paddsw(&mut self, inst: &Instruction) -> Result<()> {
+        self.sse_saturating(inst, "PADDSW", 16, true, true)
+    }
+
+    /// `PADDUSB xmm1, xmm2/m128` — unsigned byte add, clamped to `u8::MAX`.
+    pub(crate) fn execute_paddusb(&mut self, inst: &Instruction) -> Result<()> {
+        self.sse_saturating(inst, "PADDUSB", 8, false, true)
+    }
+
+    /// `PADDUSW xmm1, xmm2/m128` — unsigned word add, clamped to `u16::MAX`.
+    pub(crate) fn execute_paddusw(&mut self, inst: &Instruction) -> Result<()> {
+        self.sse_saturating(inst, "PADDUSW", 16, false, true)
+    }
+
+    /// `PSUBSB xmm1, xmm2/m128` — signed byte subtract, clamped to `i8`'s
+    /// bounds.
+    pub(crate) fn execute_psubsb(&mut self, inst: &Instruction) -> Result<()> {
+        self.sse_saturating(inst, "PSUBSB", 8, true, false)
+    }
+
+    /// `PSUBSW xmm1, xmm2/m128` — signed word subtract, clamped to `i16`'s
+    /// bounds.
+    pub(crate) fn execute_psubsw(&mut self, inst: &Instruction) -> Result<()> {
+        self.sse_saturating(inst, "PSUBSW", 16, true, false)
+    }
+
+    /// `PSUBUSB xmm1, xmm2/m128` — unsigned byte subtract, clamped at zero
+    /// rather than borrowing.
+    pub(crate) fn execute_psubusb(&mut self, inst: &Instruction) -> Result<()> {
+        self.sse_saturating(inst, "PSUBUSB", 8, false, false)
+    }
+
+    /// `PSUBUSW xmm1, xmm2/m128` — unsigned word subtract, clamped at zero.
+    pub(crate) fn execute_psubusw(&mut self, inst: &Instruction) -> Result<()> {
+        self.sse_saturating(inst, "PSUBUSW", 16, false, false)
     }
 
     pub(crate) fn execute_pmullw(&mut self, inst: &Instruction) -> Result<()> {

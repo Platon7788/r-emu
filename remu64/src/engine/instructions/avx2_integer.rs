@@ -29,9 +29,11 @@
 //! `sad_halves`) reproduce that inlined math instead.
 //!
 //! The saturating add/sub family (PADDSB/PADDUSB/PSUBSB/PSUBUSB and their word
-//! forms) has no SSE counterpart in this codebase at all — see the note in
-//! `tests/differential/packed.rs` — so `sat_add_sub` below is new math, not a
-//! reuse, built directly on `i8`/`u8`/`i16`/`u16::saturating_add`/`saturating_sub`.
+//! forms) had no SSE counterpart in this codebase when these handlers were
+//! written, so `sat_add_sub` was new math rather than a reuse. P1.7b closed
+//! that the other way round: the legacy `PADDS*`/`PSUBUS*` forms now dispatch
+//! too, and `sat_add_sub` moved to `packed_integer.rs` with the rest of this
+//! file's borrowed per-lane math, so the two widths share one body.
 //!
 //! # Lane movement: shuffle, unpack, pack, align, blend
 //!
@@ -53,6 +55,7 @@
 use super::packed_conversion::packed_madd_wd;
 use super::packed_integer::{
     mpsadbw_lane, packed_abs, packed_horizontal, packed_madd_ubsw, packed_minmax, packed_sign,
+    sat_add_sub,
 };
 use crate::HookManager;
 use crate::cpu::Register;
@@ -79,66 +82,6 @@ fn wrapping_add_sub(a: u128, b: u128, lane_bits: u32, is_add: bool) -> u128 {
             av.wrapping_sub(bv)
         };
         result |= (r & lane_mask) << shift;
-        shift += lane_bits;
-    }
-    result
-}
-
-/// Saturating add/sub at byte or word lanes, signed or unsigned per `signed`.
-/// PADDSB/PADDSW/PSUBSB/PSUBSW are the signed forms; PADDUSB/PADDUSW/
-/// PSUBUSB/PSUBUSW the unsigned ones. `lane_bits` is 8 or 16 — this family has
-/// no dword or qword form.
-fn sat_add_sub(a: u128, b: u128, lane_bits: u32, signed: bool, is_add: bool) -> u128 {
-    let lane_mask = (1u128 << lane_bits) - 1;
-    let mut result = 0u128;
-    let mut shift = 0;
-    while shift < 128 {
-        let araw = (a >> shift) & lane_mask;
-        let braw = (b >> shift) & lane_mask;
-        let lane = match (signed, lane_bits) {
-            (true, 8) => {
-                let av = araw as u8 as i8;
-                let bv = braw as u8 as i8;
-                let r = if is_add {
-                    av.saturating_add(bv)
-                } else {
-                    av.saturating_sub(bv)
-                };
-                r as u8 as u128
-            }
-            (true, 16) => {
-                let av = araw as u16 as i16;
-                let bv = braw as u16 as i16;
-                let r = if is_add {
-                    av.saturating_add(bv)
-                } else {
-                    av.saturating_sub(bv)
-                };
-                r as u16 as u128
-            }
-            (false, 8) => {
-                let av = araw as u8;
-                let bv = braw as u8;
-                let r = if is_add {
-                    av.saturating_add(bv)
-                } else {
-                    av.saturating_sub(bv)
-                };
-                r as u128
-            }
-            (false, 16) => {
-                let av = araw as u16;
-                let bv = braw as u16;
-                let r = if is_add {
-                    av.saturating_add(bv)
-                } else {
-                    av.saturating_sub(bv)
-                };
-                r as u128
-            }
-            _ => unreachable!("saturating add/sub is only defined at byte or word lanes"),
-        };
-        result |= lane << shift;
         shift += lane_bits;
     }
     result

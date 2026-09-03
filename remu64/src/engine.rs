@@ -1370,6 +1370,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Vucomisd => self.execute_ucomisd(inst),
             Mnemonic::Vandps => self.execute_vandps(inst),
             Mnemonic::Vandpd => self.execute_vandpd(inst),
+            // `(NOT SRC1) AND SRC2`, and the one member of this family whose
+            // operands are not interchangeable — see `execute_vandnps`. Its
+            // legacy sibling `ANDNPS` dispatched, and so did every other VEX
+            // member beside it, which is exactly the shape a reader's list
+            // never catches.
+            Mnemonic::Vandnps => self.execute_vandnps(inst),
+            Mnemonic::Vandnpd => self.execute_vandnpd(inst),
             Mnemonic::Vorps => self.execute_vorps(inst),
             Mnemonic::Vorpd => self.execute_vorpd(inst),
             Mnemonic::Vxorps => self.execute_vxorps(inst),
@@ -1900,6 +1907,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Pcmpestri => self.execute_pcmpestri(inst),
             Mnemonic::Pcmpistrm => self.execute_pcmpistrm(inst),
             Mnemonic::Pcmpestrm => self.execute_pcmpestrm(inst),
+            // The REX.W explicit-length forms are their **own** iced
+            // `Mnemonic`, not a wider operand on the four above — which is why
+            // the arms above never caught them, and the reason P1.11 recorded
+            // that "every mnemonic dispatches in all its `Code` forms" cannot
+            // work as a rule. They read RAX/RDX rather than EAX/EDX.
+            Mnemonic::Pcmpestri64 => self.execute_pcmpestri64(inst),
+            Mnemonic::Pcmpestrm64 => self.execute_pcmpestrm64(inst),
+            // The VEX forms. The index ones are their legacy originals exactly;
+            // the mask ones zero YMM0[255:128] the legacy forms preserve.
+            Mnemonic::Vpcmpistri => self.execute_vpcmpistri(inst),
+            Mnemonic::Vpcmpestri => self.execute_vpcmpestri(inst),
+            Mnemonic::Vpcmpestri64 => self.execute_vpcmpestri64(inst),
+            Mnemonic::Vpcmpistrm => self.execute_vpcmpistrm(inst),
+            Mnemonic::Vpcmpestrm => self.execute_vpcmpestrm(inst),
+            Mnemonic::Vpcmpestrm64 => self.execute_vpcmpestrm64(inst),
             Mnemonic::Bswap => self.execute_bswap(inst),
             Mnemonic::Jo => self.execute_jcc(inst, self.engine.cpu.rflags.contains(Flags::OF)),
             Mnemonic::Jno => self.execute_jcc(inst, !self.engine.cpu.rflags.contains(Flags::OF)),
@@ -2043,6 +2065,19 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Psubw => self.execute_psubw(inst),
             Mnemonic::Psubd => self.execute_psubd(inst),
             Mnemonic::Psubq => self.execute_psubq(inst),
+            // The saturating half of the same family. Their `VPADDS*` siblings
+            // dispatched from `avx2_integer.rs` while these eight did not,
+            // which is the wrong way round: the SSE2 forms are what a compiler
+            // emits without `-march=`. Same math, `try_write_xmm_legacy`
+            // instead of the VEX write. See `sse_saturating`.
+            Mnemonic::Paddsb => self.execute_paddsb(inst),
+            Mnemonic::Paddsw => self.execute_paddsw(inst),
+            Mnemonic::Paddusb => self.execute_paddusb(inst),
+            Mnemonic::Paddusw => self.execute_paddusw(inst),
+            Mnemonic::Psubsb => self.execute_psubsb(inst),
+            Mnemonic::Psubsw => self.execute_psubsw(inst),
+            Mnemonic::Psubusb => self.execute_psubusb(inst),
+            Mnemonic::Psubusw => self.execute_psubusw(inst),
             Mnemonic::Pmullw => self.execute_pmullw(inst),
             Mnemonic::Pmulhw => self.execute_pmulhw(inst),
             Mnemonic::Pmulhuw => self.execute_pmulhuw(inst),

@@ -241,6 +241,47 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
+    /// `VANDNPS xmm1, xmm2, xmm3/m128` and its 256-bit form — **`(NOT SRC1)
+    /// AND SRC2`**, in that order, exactly as legacy
+    /// [`execute_andnps`](Self::execute_andnps).
+    ///
+    /// The operand order is the whole risk of this instruction, and it is the
+    /// reason the oracle case is drawn on asymmetric operands: `!a & b` and
+    /// `a & !b` are both a perfectly plausible AND of two masks, they agree
+    /// exactly when the two operands are equal, and an implementation with them
+    /// swapped keeps precisely the bits the program asked to drop. This project
+    /// has already been bitten once by an `ANDNPD` whose order was right but
+    /// unproven.
+    ///
+    /// What changes from the legacy pair is not the math but which register the
+    /// inversion lands on and what happens to the bits nobody wrote. These are
+    /// non-destructive three-operand forms, so the inverted operand is the
+    /// *first source* rather than the destination; and the write goes through
+    /// [`execute_vex_binop`](Self::execute_vex_binop) — `try_write_ymm` at 256
+    /// bits, and at 128 a `try_write_xmm` that zeroes YMM bits 255:128 which
+    /// `ANDNPS` preserves.
+    ///
+    /// Nothing here is floating-point beyond the register file: the `ps` and
+    /// `pd` forms differ only in the float-domain tag real hardware uses to
+    /// avoid a forwarding penalty, which is the same argument `sse_bitwise`
+    /// makes for the eight legacy forms it serves.
+    ///
+    /// Unmasked `EVEX.128`/`EVEX.256` arrive here too, deliberately: P1.6's
+    /// policy, since their only architectural difference is zeroing 511:128
+    /// rather than 255:128 and remu64 has no ZMM register file to hold those
+    /// bits. The masked, broadcast and ZMM forms never reach dispatch —
+    /// `engine/evex.rs` refuses them first.
+    pub(crate) fn execute_vandnps(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VANDNPS", |src1, src2| !src1 & src2)
+    }
+
+    /// `VANDNPD` — [`execute_vandnps`](Self::execute_vandnps)'s
+    /// double-precision twin, and the same `(NOT SRC1) AND SRC2` over the same
+    /// 128 or 256 bits.
+    pub(crate) fn execute_vandnpd(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop(inst, "VANDNPD", |src1, src2| !src1 & src2)
+    }
+
     pub(crate) fn execute_vorps(&mut self, inst: &Instruction) -> Result<()> {
         // VORPS - Bitwise OR of Packed Single-Precision Floating-Point Values
         // VEX.256: VORPS ymm1, ymm2, ymm3/m256

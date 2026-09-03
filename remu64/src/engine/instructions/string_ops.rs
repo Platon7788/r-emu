@@ -1253,15 +1253,35 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok((src1_data, src2_data, inst.immediate8()))
     }
 
-    /// Explicit valid lengths (ESTR forms): len1 from EAX, len2 from EDX. Each
-    /// is the absolute value of the signed 32-bit register value, saturated to
-    /// the element count (16 for byte formats, 8 for word formats), per the
-    /// SDM. `unsigned_abs` avoids the overflow of negating `i32::MIN`.
-    fn pcmpstr_explicit_lengths(&self, imm8: u8) -> (usize, usize) {
+    /// Explicit valid lengths (ESTR forms): len1 from EAX/RAX, len2 from
+    /// EDX/RDX. Each is the absolute value of the register read as a **signed**
+    /// value, saturated to the element count (16 for byte formats, 8 for word
+    /// formats), per the SDM. `unsigned_abs` avoids the overflow of negating
+    /// `i32::MIN`/`i64::MIN`.
+    ///
+    /// `bits` is 32 for `PCMPESTRI`/`PCMPESTRM` and 64 for the REX.W forms
+    /// `PCMPESTRI64`/`PCMPESTRM64`, which iced gives their own `Mnemonic` —
+    /// which is why the 32-bit arms never caught them, and why this is a
+    /// parameter rather than two copies of the clamp.
+    ///
+    /// The width is the *only* difference between the two forms, and it is
+    /// invisible on any length that is small and positive: the readings
+    /// disagree exactly when the upper 32 bits of RAX/RDX are not the sign
+    /// extension of the lower. `RAX = 0x0000_0000_FFFF_FFFF` is length 1 read
+    /// as an `i32` and, read as an `i64`, a length that saturates to the whole
+    /// element count — 16 at byte format, 8 at word. It is an `EDGE_VALUES`
+    /// entry the generator draws several times in a hundred, which is what
+    /// makes the `pcmpestri64` case able to fail against a 32-bit read rather
+    /// than merely able to pass.
+    fn pcmpstr_explicit_lengths(&self, imm8: u8, bits: u32) -> (usize, usize) {
         let n = pcmpstr_elem_count(imm8);
         let clamp = |raw: u64| -> usize {
-            let signed = (raw & 0xFFFF_FFFF) as u32 as i32;
-            (signed as i64).unsigned_abs().min(n as u64) as usize
+            let signed = if bits == 64 {
+                raw as i64
+            } else {
+                (raw & 0xFFFF_FFFF) as u32 as i32 as i64
+            };
+            signed.unsigned_abs().min(n as u64) as usize
         };
         let len1 = clamp(self.engine.cpu.read_reg(Register::RAX));
         let len2 = clamp(self.engine.cpu.read_reg(Register::RDX));
@@ -1287,8 +1307,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// Write the mask result to XMM0 (the M forms). imm8[6]=0 stores IntRes2
     /// zero-extended into XMM0's low bits (bit mask); imm8[6]=1 stores an
     /// element-wide mask, each element all-ones or all-zero per its IntRes2 bit
-    /// (expanded mask). Uses the legacy-SSE write path, preserving YMM[255:128].
-    fn pcmpstr_write_mask(&mut self, int_res2: u32, imm8: u8) -> Result<()> {
+    /// (expanded mask).
+    ///
+    /// `enc` decides the one thing that separates `PCMPxSTRM` from
+    /// `VPCMPxSTRM`: the legacy encodings write XMM0 through the legacy-SSE
+    /// path, preserving YMM0[255:128], while the VEX forms zero it. See
+    /// [`StringEncoding`].
+    fn pcmpstr_write_mask(&mut self, int_res2: u32, imm8: u8, enc: StringEncoding) -> Result<()> {
         let n = pcmpstr_elem_count(imm8);
         let elt_size = 16 / n;
         let expand = imm8 & 0x40 != 0;
@@ -1304,7 +1329,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
             out
         };
-        self.engine.cpu.try_write_xmm_legacy(Register::XMM0, value)
+        match enc {
+            StringEncoding::Legacy => self.engine.cpu.try_write_xmm_legacy(Register::XMM0, value),
+            StringEncoding::Vex => self.engine.cpu.try_write_xmm(Register::XMM0, value),
+        }
     }
 
     /// Apply the flag values PCMPxSTRx defines. AF and PF are architecturally
@@ -1318,49 +1346,207 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.engine.cpu.rflags.remove(Flags::PF);
     }
 
-    /// PCMPISTRI: Packed Compare Implicit Length Strings, Return Index.
-    /// Format: PCMPISTRI xmm1, xmm2/m128, imm8.
-    pub(crate) fn execute_pcmpistri(&mut self, inst: &Instruction) -> Result<()> {
+    /// One `PCMPxSTRx`, told where its lengths come from, which encoding it
+    /// arrived through, and which of the two results it writes.
+    ///
+    /// Twelve `Code` forms across eight `Mnemonic`s reach this. Everything they
+    /// share — the operand decode, the aggregation core, the flag rules, the
+    /// index and mask writes — is shared here rather than copied, because the
+    /// three axes below are genuinely all that differ between them, and a copy
+    /// of the rest would only be somewhere else for it to be wrong.
+    fn pcmpstr(
+        &mut self,
+        inst: &Instruction,
+        lengths: StringLengths,
+        enc: StringEncoding,
+        result: StringResult,
+    ) -> Result<()> {
         let (src1, src2, imm8) = self.pcmpstr_operands(inst)?;
-        let (len1, len2) = pcmpstr_implicit_lengths(src1, src2, imm8);
+        let (len1, len2) = match lengths {
+            StringLengths::Implicit => pcmpstr_implicit_lengths(src1, src2, imm8),
+            StringLengths::Explicit { bits } => self.pcmpstr_explicit_lengths(imm8, bits),
+        };
         let (int_res2, flags) = pcmpstr_core(src1, src2, len1, len2, imm8);
-        self.pcmpstr_write_index(int_res2, imm8);
+        match result {
+            StringResult::Index => self.pcmpstr_write_index(int_res2, imm8),
+            StringResult::Mask => self.pcmpstr_write_mask(int_res2, imm8, enc)?,
+        }
         self.pcmpstr_set_flags(flags);
         Ok(())
+    }
+
+    /// PCMPISTRI: Packed Compare Implicit Length Strings, Return Index.
+    /// Format: PCMPISTRI xmm1, xmm2/m128, imm8. Result → ECX.
+    pub(crate) fn execute_pcmpistri(&mut self, inst: &Instruction) -> Result<()> {
+        self.pcmpstr(
+            inst,
+            StringLengths::Implicit,
+            StringEncoding::Legacy,
+            StringResult::Index,
+        )
     }
 
     /// PCMPESTRI: Packed Compare Explicit Length Strings, Return Index.
     /// Lengths come from EAX (src1) and EDX (src2). Result → ECX.
     pub(crate) fn execute_pcmpestri(&mut self, inst: &Instruction) -> Result<()> {
-        let (src1, src2, imm8) = self.pcmpstr_operands(inst)?;
-        let (len1, len2) = self.pcmpstr_explicit_lengths(imm8);
-        let (int_res2, flags) = pcmpstr_core(src1, src2, len1, len2, imm8);
-        self.pcmpstr_write_index(int_res2, imm8);
-        self.pcmpstr_set_flags(flags);
-        Ok(())
+        self.pcmpstr(
+            inst,
+            StringLengths::Explicit { bits: 32 },
+            StringEncoding::Legacy,
+            StringResult::Index,
+        )
+    }
+
+    /// PCMPESTRI with REX.W — a **separate iced `Mnemonic`**, not a wider
+    /// operand on `Pcmpestri`, which is why the arm above never caught it. The
+    /// lengths come from the whole of RAX and RDX; see
+    /// [`pcmpstr_explicit_lengths`](Self::pcmpstr_explicit_lengths).
+    pub(crate) fn execute_pcmpestri64(&mut self, inst: &Instruction) -> Result<()> {
+        self.pcmpstr(
+            inst,
+            StringLengths::Explicit { bits: 64 },
+            StringEncoding::Legacy,
+            StringResult::Index,
+        )
     }
 
     /// PCMPISTRM: Packed Compare Implicit Length Strings, Return Mask.
-    /// Result → XMM0.
+    /// Result → XMM0, with YMM0[255:128] preserved.
     pub(crate) fn execute_pcmpistrm(&mut self, inst: &Instruction) -> Result<()> {
-        let (src1, src2, imm8) = self.pcmpstr_operands(inst)?;
-        let (len1, len2) = pcmpstr_implicit_lengths(src1, src2, imm8);
-        let (int_res2, flags) = pcmpstr_core(src1, src2, len1, len2, imm8);
-        self.pcmpstr_write_mask(int_res2, imm8)?;
-        self.pcmpstr_set_flags(flags);
-        Ok(())
+        self.pcmpstr(
+            inst,
+            StringLengths::Implicit,
+            StringEncoding::Legacy,
+            StringResult::Mask,
+        )
     }
 
     /// PCMPESTRM: Packed Compare Explicit Length Strings, Return Mask.
     /// Lengths come from EAX (src1) and EDX (src2). Result → XMM0.
     pub(crate) fn execute_pcmpestrm(&mut self, inst: &Instruction) -> Result<()> {
-        let (src1, src2, imm8) = self.pcmpstr_operands(inst)?;
-        let (len1, len2) = self.pcmpstr_explicit_lengths(imm8);
-        let (int_res2, flags) = pcmpstr_core(src1, src2, len1, len2, imm8);
-        self.pcmpstr_write_mask(int_res2, imm8)?;
-        self.pcmpstr_set_flags(flags);
-        Ok(())
+        self.pcmpstr(
+            inst,
+            StringLengths::Explicit { bits: 32 },
+            StringEncoding::Legacy,
+            StringResult::Mask,
+        )
     }
+
+    /// PCMPESTRM with REX.W: RAX/RDX read as 64-bit lengths. The `64` twin of
+    /// [`execute_pcmpestrm`](Self::execute_pcmpestrm), and its own `Mnemonic`.
+    pub(crate) fn execute_pcmpestrm64(&mut self, inst: &Instruction) -> Result<()> {
+        self.pcmpstr(
+            inst,
+            StringLengths::Explicit { bits: 64 },
+            StringEncoding::Legacy,
+            StringResult::Mask,
+        )
+    }
+
+    /// VPCMPISTRI — the VEX encoding of `PCMPISTRI`. It writes ECX and the
+    /// flags and no vector state at all, so it is its legacy original exactly;
+    /// see [`StringEncoding`] for why that is still spelled out.
+    pub(crate) fn execute_vpcmpistri(&mut self, inst: &Instruction) -> Result<()> {
+        self.pcmpstr(
+            inst,
+            StringLengths::Implicit,
+            StringEncoding::Vex,
+            StringResult::Index,
+        )
+    }
+
+    /// VPCMPESTRI — the VEX encoding of `PCMPESTRI`, lengths from EAX/EDX.
+    pub(crate) fn execute_vpcmpestri(&mut self, inst: &Instruction) -> Result<()> {
+        self.pcmpstr(
+            inst,
+            StringLengths::Explicit { bits: 32 },
+            StringEncoding::Vex,
+            StringResult::Index,
+        )
+    }
+
+    /// VPCMPESTRI with REX.W — lengths from RAX/RDX.
+    pub(crate) fn execute_vpcmpestri64(&mut self, inst: &Instruction) -> Result<()> {
+        self.pcmpstr(
+            inst,
+            StringLengths::Explicit { bits: 64 },
+            StringEncoding::Vex,
+            StringResult::Index,
+        )
+    }
+
+    /// VPCMPISTRM — the VEX encoding of `PCMPISTRM`, and **not** that
+    /// instruction with a `V` in front: it writes the same mask into XMM0 and
+    /// then zeroes YMM0[255:128], which the legacy form leaves alone.
+    pub(crate) fn execute_vpcmpistrm(&mut self, inst: &Instruction) -> Result<()> {
+        self.pcmpstr(
+            inst,
+            StringLengths::Implicit,
+            StringEncoding::Vex,
+            StringResult::Mask,
+        )
+    }
+
+    /// VPCMPESTRM — the VEX encoding of `PCMPESTRM`, lengths from EAX/EDX, and
+    /// the same upper-lane zeroing as
+    /// [`execute_vpcmpistrm`](Self::execute_vpcmpistrm).
+    pub(crate) fn execute_vpcmpestrm(&mut self, inst: &Instruction) -> Result<()> {
+        self.pcmpstr(
+            inst,
+            StringLengths::Explicit { bits: 32 },
+            StringEncoding::Vex,
+            StringResult::Mask,
+        )
+    }
+
+    /// VPCMPESTRM with REX.W — lengths from RAX/RDX, upper lane zeroed.
+    pub(crate) fn execute_vpcmpestrm64(&mut self, inst: &Instruction) -> Result<()> {
+        self.pcmpstr(
+            inst,
+            StringLengths::Explicit { bits: 64 },
+            StringEncoding::Vex,
+            StringResult::Mask,
+        )
+    }
+}
+
+/// Which encoding one of the `PCMPxSTRx` handlers was reached through.
+///
+/// It decides exactly one thing, and only for the `M` (mask) forms: the legacy
+/// SSE4.2 encodings write XMM0 and leave YMM0[255:128] as they found it, while
+/// `VPCMPESTRM`/`VPCMPISTRM` zero it, which is the general VEX.128 rule. The
+/// `I` (index) forms write ECX and the flags and no vector state at all, so for
+/// them the two encodings really are the same instruction.
+///
+/// It is a parameter rather than a second copy of the body because the mask
+/// expansion, the flag rules and the length handling are identical either way.
+/// But it is deliberately not left implicit: routing a VEX form into the legacy
+/// write would be right about the mask and wrong about 128 bits, silently —
+/// which is a wrong answer rather than an honest halt, and so the failure this
+/// project keeps removing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringEncoding {
+    Legacy,
+    Vex,
+}
+
+/// Where a `PCMPxSTRx` form gets the two string lengths it compares over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringLengths {
+    /// The `I` forms: a null element ends the string, so the lengths come out
+    /// of the operands themselves.
+    Implicit,
+    /// The `E` forms: an explicit signed length in EAX/EDX (`bits == 32`) or,
+    /// under REX.W, in RAX/RDX (`bits == 64`).
+    Explicit { bits: u32 },
+}
+
+/// Which result a `PCMPxSTRx` form writes: the `I` forms an index into ECX, the
+/// `M` forms a mask into XMM0. Both also write the flags.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringResult {
+    Index,
+    Mask,
 }
 
 /// The subset of RFLAGS that PCMPxSTRx computes. AF and PF are cleared

@@ -32,19 +32,9 @@
 //!   compare against. Measured by the P1.5 probe, which builds every `Code`
 //!   variant `iced_x86` has from its own operand kinds and executes it: over
 //!   SSE/SSE2/SSE3/SSSE3/SSE4.1/SSE4.2 plus AES and PCLMULQDQ, **365 legacy
-//!   encodings were probed, 337 dispatch and 28 do not.** SSE3, SSSE3 and
-//!   SSE4.1 have no missing arm at all. The 28, by name:
+//!   encodings were probed, 347 dispatch and 18 do not.** SSE3, SSSE3 and
+//!   SSE4.1 have no missing arm at all. The 18, by name:
 //!
-//!   * **Saturating add and subtract, XMM forms (8).** `PADDSB`/`PADDSW`/
-//!     `PADDUSB`/`PADDUSW` and `PSUBSB`/`PSUBSW`/`PSUBUSB`/`PSUBUSW`. Their
-//!     **VEX siblings `VPADDSB`… do dispatch**, which is the wrong way round
-//!     and is exactly why a reader's list never caught it. They are the natural
-//!     next case to add the day they land, and the generator is already biased
-//!     to the values that would test them, since the saturation boundary is the
-//!     signed lane boundary `lane_edge` draws from.
-//!   * **The REX.W string compares (2).** `PCMPESTRI64` and `PCMPESTRM64`.
-//!     The 32-bit-operand `PCMPESTRI`/`PCMPESTRM` dispatch; only the `W=1`
-//!     forms, which read RAX/RDX as 64-bit lengths, do not.
 //!   * **AES and PCLMULQDQ (7).** `AESENC`, `AESENCLAST`, `AESDEC`,
 //!     `AESDECLAST`, `AESIMC`, `AESKEYGENASSIST`, `PCLMULQDQ`. The whole of
 //!     both, legacy and VEX alike (`avx.rs` has the VEX half). CPUID does not
@@ -55,13 +45,15 @@
 //!     `MOVNTQ`, `PSHUFW`. These are the SSE/SSE2 instructions that name an MM
 //!     register, so they are MMX by another name and belong with it.
 //! - **MMX.** Deliberately unimplemented, and the probe says so cleanly: of 60
-//!   MMX-family encodings, 9 have no dispatch arm and the other 51 reach a
+//!   MMX-family encodings, 1 has no dispatch arm and the other 59 reach a
 //!   handler that **refuses the MM operand** — not one of the 60 runs to
-//!   completion. The 51 only "dispatch" because iced gives the MM and XMM forms
+//!   completion. The 59 only "dispatch" because iced gives the MM and XMM forms
 //!   the same `Mnemonic` (`PADDB mm, mm/m64` and `PADDB xmm, xmm/m128` are both
 //!   `Mnemonic::Paddb`), so the arm is the XMM handler and it rejects what it
-//!   is handed. CPUID clears the MMX bit to match. The 9 with no arm at all are
-//!   `EMMS` and the MM forms of the saturating add/sub family above.
+//!   is handed. CPUID clears the MMX bit to match. The one with no arm at all
+//!   is `EMMS`: the eight MM forms of the saturating add/sub family joined the
+//!   refusing majority in P1.7b, when their XMM siblings got a handler and the
+//!   `Mnemonic` they share carried the MM encodings along to the same rejection.
 //! - **VEX/AVX encodings and YMM widths.** The oracle transfers only the low
 //!   128 bits of each vector register; see `oracle.rs`.
 //! - **Packed floating point** — ADDPS/CMPPS and friends. The comparison would
@@ -94,6 +86,49 @@ fn packed_add_sub() {
         Case::packed("psubw", 16, asm(|a| a.psubw(xmm0, xmm1))).crossing(LaneCross::Sub),
         Case::packed("psubd", 32, asm(|a| a.psubd(xmm0, xmm1))).crossing(LaneCross::Sub),
         Case::packed("psubq", 64, asm(|a| a.psubq(xmm0, xmm1))).crossing(LaneCross::Sub),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// The saturating half of the same family, added in P1.7b. Their VEX siblings
+// `VPADDSB`… dispatched years before these did, which is the wrong way round:
+// the SSE2 forms are what a compiler emits without `-march=`.
+//
+// **What makes these able to fail is that the draws reach a bound.** An input
+// whose lanes never clamp is an input on which saturating and wrapping
+// arithmetic agree exactly, so a roster of ordinary values would pass against
+// a `PADDB` with a different name. Two things put the clamp in the stream:
+//
+// * `lane_edge` draws `0`, `1`, `max`, `max-1`, and the signed boundary
+//   `sign`/`sign±1` — so `0x7F + 0x7F`, `0x80 + 0x80`, `0xFF + 0xFF` and
+//   `0x00 - 0x01` are ordinary draws rather than lucky ones; and
+// * the four unsigned forms declare `LaneCross::Add`/`Sub`, which is the
+//   harness *checking* that some draw carried out of a lane (`PADDUS*`: the
+//   upper clamp) or borrowed out of one (`PSUBUS*`: the clamp at zero). Those
+//   two declarations are a machine-checked statement that saturation was
+//   reached at both bounds, not a comment claiming it.
+//
+// The signed forms have no equivalent declaration — `LaneCross` is defined in
+// unsigned terms — so what pins them is the injection discipline: replacing
+// `saturating_add` with `checked_add(..).unwrap_or(i8::MIN)` turns
+// `paddsb` red on the positive clamp, and `unwrap_or(i8::MAX)` on the negative
+// one.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn packed_add_sub_saturating() {
+    let cases = vec![
+        Case::packed("paddsb", 8, asm(|a| a.paddsb(xmm0, xmm1))),
+        Case::packed("paddsw", 16, asm(|a| a.paddsw(xmm0, xmm1))),
+        Case::packed("paddusb", 8, asm(|a| a.paddusb(xmm0, xmm1))).crossing(LaneCross::Add),
+        Case::packed("paddusw", 16, asm(|a| a.paddusw(xmm0, xmm1))).crossing(LaneCross::Add),
+        Case::packed("psubsb", 8, asm(|a| a.psubsb(xmm0, xmm1))),
+        Case::packed("psubsw", 16, asm(|a| a.psubsw(xmm0, xmm1))),
+        Case::packed("psubusb", 8, asm(|a| a.psubusb(xmm0, xmm1))).crossing(LaneCross::Sub),
+        Case::packed("psubusw", 16, asm(|a| a.psubusw(xmm0, xmm1))).crossing(LaneCross::Sub),
     ];
     let mut h = Harness::new();
     h.run_all(cases);

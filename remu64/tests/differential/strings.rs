@@ -913,3 +913,120 @@ fn pcmpistri_aggregation_and_polarity() {
     h.run_all(cases);
     h.finish();
 }
+
+// ---------------------------------------------------------------------------
+// The rest of the PCMPxSTRx surface, added in P1.7b. Before it, exactly one of
+// the family's twelve `Code` forms was fuzzed here (`PCMPISTRI`, above) and
+// four of them dispatched at all.
+//
+// Three axes separate the twelve, and each is a place to be silently wrong:
+//
+// * **Where the lengths come from.** The `I` forms find them by scanning for a
+//   null element; the `E` forms read them out of EAX/EDX, and under REX.W out
+//   of the whole of RAX/RDX. The REX.W pair are their own iced `Mnemonic`s
+//   (`Pcmpestri64`, `Pcmpestrm64`, and the two VEX ones), which is exactly why
+//   the 32-bit arms never caught them.
+// * **The length rule itself.** The SDM saturates the length to the element
+//   count and takes the *absolute value of a signed* register, so `RAX = -1`
+//   means one element and not sixteen, and `RAX = 0x7FFF_FFFF_FFFF_FFFF` means
+//   sixteen and not a panic. A roster fed only small positive lengths agrees
+//   with every wrong implementation of that rule, which is this project's rule
+//   4 in its plainest form.
+// * **The upper lane.** `VPCMPESTRM`/`VPCMPISTRM` write the mask into XMM0 and
+//   zero YMM0[255:128]; the legacy forms leave it. Both directions are pinned
+//   below, and both need a destination whose upper half is *not* already zero.
+//
+// # Why the drawn RAX/RDX are enough to separate a 32-bit read from a 64-bit one
+//
+// The two readings disagree only when the upper half of RAX is not the sign
+// extension of the lower — a near-impossible coincidence under uniform random
+// draws, and an ordinary one under this generator. `EDGE_VALUES` contains
+// `0x0000_0000_FFFF_FFFF`, which is length **1** read as an `i32` and, read as
+// an `i64`, a length that saturates to the **whole element count** (16 at byte
+// format, 8 at word); `gen_value` returns some edge value on 6 draws in 8
+// and picks uniformly among the 24, so that single value alone lands in RAX or
+// RDX several times in a hundred iterations, and its `±2` neighbours join it.
+// The same list supplies every other case the rule turns on: `0` and `1` and
+// `0xF` (short strings), `0x10` (exactly the element count), `0x7F` and
+// `0x7FFF_FFFF_FFFF_FFFF` (oversized, saturating down), `0xFFFF_FFFF_FFFF_FFFF`
+// (**negative**, meaning one element), and `0x8000_0000_0000_0000` (`i64::MIN`,
+// where a naive negation overflows and `unsigned_abs` does not).
+//
+// # Case shape
+//
+// `Case::new`, not `Case::packed`, for the same reason `pcmpistri` above uses
+// it: the packed coverage checks read a *lane-wise arithmetic* result out of
+// XMM0, and a PCMPxSTRx mask is a bit field rather than that shape. Nothing is
+// lost — `compare` holds every XMM register, and every YMM upper half of a
+// `.wide()` case, to bit equality regardless of whether a case is `packed`.
+//
+// Every case is `.wide()`, so they run through `avx.rs`'s AVX-gated `run()`.
+// For the VEX forms that is what makes the zeroing observable at all; for the
+// legacy forms it is the mirror-image claim, that the upper half comes back
+// exactly as it went in.
+// ---------------------------------------------------------------------------
+
+/// The explicit-length forms. `PCMPESTRI`/`PCMPESTRM` read EAX/EDX and had a
+/// dispatch arm; `PCMPESTRI64`/`PCMPESTRM64` read RAX/RDX and did not.
+///
+/// The 32-bit cases are here as the control the 64-bit ones are measured
+/// against: they are the same instruction on the same draws, differing only in
+/// how much of RAX and RDX they look at, so a `64` handler that reused the
+/// 32-bit read passes the first two lines and fails the rest.
+#[test]
+fn pcmpestr_explicit_lengths() {
+    if !host_has_sse42() {
+        return;
+    }
+    crate::avx::run(vec![
+        Case::new("pcmpestri byte", asm(|a| a.pcmpestri(xmm0, xmm1, 0x00u32))).wide(),
+        Case::new("pcmpestrm byte", asm(|a| a.pcmpestrm(xmm0, xmm1, 0x00u32))).wide(),
+        Case::new(
+            "pcmpestri64 byte",
+            asm(|a| a.pcmpestri64(xmm0, xmm1, 0x00u32)),
+        )
+        .wide(),
+        // The word format, where the element count — and so the value the
+        // length saturates *to* — is 8 rather than 16. A handler that hard-coded
+        // 16 agrees with the hardware on every byte-format draw.
+        Case::new(
+            "pcmpestri64 word",
+            asm(|a| a.pcmpestri64(xmm0, xmm1, 0x01u32)),
+        )
+        .wide(),
+        Case::new(
+            "pcmpestrm64 byte bitmask",
+            asm(|a| a.pcmpestrm64(xmm0, xmm1, 0x00u32)),
+        )
+        .wide(),
+        // imm8[6] on an M form selects the expanded, element-wide mask instead
+        // of the bit mask, and on this one the word format with it.
+        Case::new(
+            "pcmpestrm64 word expanded",
+            asm(|a| a.pcmpestrm64(xmm0, xmm1, 0x41u32)),
+        )
+        .wide(),
+    ]);
+}
+
+/// The six VEX string compares, none of which dispatched before P1.7b.
+///
+/// The `M` forms are the ones with something new to say: they zero
+/// YMM0[255:128] where their legacy originals preserve it, and `.wide()` is
+/// what makes the difference visible — `gen_state` seeds every YMM upper half
+/// with a drawn value, so an implementation that routed these into the legacy
+/// write path leaves a non-zero half the architecture requires be gone. The
+/// `I` forms write ECX and the flags and no vector state at all, so their
+/// `.wide()` is the mirror claim: all 256 bits of every vector register come
+/// back untouched.
+#[test]
+fn vex_string_compares() {
+    crate::avx::run(vec![
+        Case::new("vpcmpistri", asm(|a| a.vpcmpistri(xmm0, xmm1, 0x0Cu32))).wide(),
+        Case::new("vpcmpistrm", asm(|a| a.vpcmpistrm(xmm0, xmm1, 0x40u32))).wide(),
+        Case::new("vpcmpestri", asm(|a| a.vpcmpestri(xmm0, xmm1, 0x00u32))).wide(),
+        Case::new("vpcmpestri64", asm(|a| a.vpcmpestri64(xmm0, xmm1, 0x01u32))).wide(),
+        Case::new("vpcmpestrm", asm(|a| a.vpcmpestrm(xmm0, xmm1, 0x00u32))).wide(),
+        Case::new("vpcmpestrm64", asm(|a| a.vpcmpestrm64(xmm0, xmm1, 0x41u32))).wide(),
+    ]);
+}

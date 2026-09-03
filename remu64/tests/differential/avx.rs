@@ -23,8 +23,8 @@
 //! Covered at 256 bits, with the upper half seeded and compared: `VADDPS`,
 //! `VSUBPS`, `VMULPS`, `VDIVPS` and their double-precision forms; `VMAXPS`,
 //! `VMINPS`, `VMAXPD`, `VMINPD`; `VSQRTPS`, `VSQRTPD`; `VANDPS`, `VORPS`,
-//! `VXORPS` and their double forms; `VCMPPS` and `VCMPPD` at all eight
-//! predicates; `VSHUFPS`, `VSHUFPD`; the moves `VMOVAPS`, `VMOVUPS`,
+//! `VXORPS`, `VANDNPS` and their double forms; `VCMPPS` and `VCMPPD` at all
+//! eight predicates; `VSHUFPS`, `VSHUFPD`; the moves `VMOVAPS`, `VMOVUPS`,
 //! `VMOVAPD`, `VMOVUPD`, `VMOVDQA`, `VMOVDQU`; `VINSERTF128`, which is the one
 //! instruction here whose whole purpose is the boundary between the halves;
 //! `VZEROUPPER`, whose whole purpose is to clear the half this file exists to
@@ -79,10 +79,10 @@
 //!   looked for the dispatch table's single fall-through arm the way
 //!   `cpuid_honesty_test.rs` does. Over the VEX surface remu64 claims — AVX,
 //!   AVX2, F16C, FMA, and the VEX forms of AES and PCLMULQDQ — **669 encodings
-//!   were probed, 524 dispatch and 145 do not** (`BMI1`/`BMI2` are VEX too, but
+//!   were probed, 534 dispatch and 135 do not** (`BMI1`/`BMI2` are VEX too, but
 //!   they are general-purpose and are counted with them in `main.rs`; both are
 //!   complete). AVX2 is complete as well: 172 of 172.
-//!   The 145, by family and by name:
+//!   The 135, by family and by name:
 //!
 //!   * **FMA — the whole family, 96 encodings, 60 mnemonics.** `VFMADD`,
 //!     `VFMSUB`, `VFNMADD`, `VFNMSUB`, `VFMADDSUB` and `VFMSUBADD`, each in its
@@ -90,15 +90,11 @@
 //!     Nothing here dispatches at all. This is the single largest gap in the
 //!     tree and the one a modern compiler is likeliest to hit: `-march=haswell`
 //!     contracts every `a*b+c` in a float loop into one of these.
-//!   * **AVX, 38 encodings, 22 mnemonics.** `VANDNPS`/`VANDNPD` — with
-//!     `VANDPS`, `VORPS`, `VXORPS` and legacy `ANDNPS` all dispatching beside
-//!     them; the insert/extract lanes `VPEXTRB`/`VPEXTRD`/`VPEXTRQ`/`VPEXTRW`
-//!     and
+//!   * **AVX, 28 encodings, 14 mnemonics.** The insert/extract lanes
+//!     `VPEXTRB`/`VPEXTRD`/`VPEXTRQ`/`VPEXTRW` and
 //!     `VPINSRB`/`VPINSRD`/`VPINSRQ`/`VPINSRW`; `VPERMILPS`/`VPERMILPD` (both
 //!     the variable and the imm8 forms, both widths); `VTESTPS`/`VTESTPD`;
-//!     `VPHMINPOSUW`; `VMASKMOVDQU`; and the whole VEX string-compare set
-//!     `VPCMPESTRI`/`VPCMPESTRI64`/`VPCMPESTRM`/`VPCMPESTRM64`/`VPCMPISTRI`/
-//!     `VPCMPISTRM`.
+//!     `VPHMINPOSUW`; and `VMASKMOVDQU`.
 //!   * **F16C, 4 encodings.** `VCVTPH2PS` and `VCVTPS2PH`, both widths.
 //!   * **The VEX crypto forms, 7 encodings.** `VAESENC`, `VAESENCLAST`,
 //!     `VAESDEC`, `VAESDECLAST`, `VAESIMC`, `VAESKEYGENASSIST` and
@@ -115,6 +111,11 @@
 //!   missing instructions had their packed or legacy siblings dispatching
 //!   happily next to them, which is exactly the shape a reader cannot see. Only
 //!   the probe is the authority.
+//! - **The VEX string compares.** `VPCMPESTRI`/`VPCMPESTRI64`/`VPCMPESTRM`/
+//!   `VPCMPESTRM64`/`VPCMPISTRI`/`VPCMPISTRM` dispatch as of P1.7b, but their
+//!   cases are in `strings.rs` beside the legacy forms they mirror — through
+//!   this file's `run()`, since a `.wide()` case needs the AVX-gated stub
+//!   wherever it lives.
 //! - **`VDPPS`/`VDPPD`**, which dispatch but are gated by
 //!   `tests/dpps_test.rs` rather than from here, for the reason `floats.rs`
 //!   gives for `DPPS`: on a NaN operand the result is implementation-defined —
@@ -344,6 +345,28 @@ fn wide_sqrt_and_logic() {
         wide_float("vandpd ymm", 64, asm(|a| a.vandpd(ymm0, ymm0, ymm1))),
         wide_float("vorpd ymm", 64, asm(|a| a.vorpd(ymm0, ymm0, ymm1))),
         wide_float("vxorpd ymm", 64, asm(|a| a.vxorpd(ymm0, ymm0, ymm1))),
+        // VANDNPS/VANDNPD, added in P1.7b beside the three siblings above that
+        // dispatched all along. It is the one member of the family whose
+        // operands are **not** interchangeable — `(NOT SRC1) AND SRC2` — and
+        // therefore the only one these cases can say anything new about: an
+        // implementation with the order reversed computes `SRC1 AND NOT SRC2`,
+        // which is an equally plausible AND of two masks and keeps precisely
+        // the bits the program asked to drop.
+        //
+        // The order is what makes these able to fail, and it is the generator
+        // that supplies it: `~a & b` and `a & ~b` agree exactly when `a == b`,
+        // and `gen_state` puts XMM0 and XMM1 in general position on most draws
+        // (it relates them on 6 of 8, and only one of those relations is
+        // equality). A roster of symmetric operands would prove nothing here,
+        // which is rule 4 in one line.
+        //
+        // The VEX.128 pair are `.wide()` for the other half of the claim: these
+        // zero YMM bits 255:128 where legacy `ANDNPS` preserves them, and a
+        // destination whose upper half starts at zero cannot tell those apart.
+        wide_float("vandnps ymm", 32, asm(|a| a.vandnps(ymm0, ymm0, ymm1))),
+        wide_float("vandnpd ymm", 64, asm(|a| a.vandnpd(ymm0, ymm0, ymm1))),
+        vex128_float("vandnps xmm", 32, asm(|a| a.vandnps(xmm0, xmm0, xmm1))),
+        vex128_float("vandnpd xmm", 64, asm(|a| a.vandnpd(xmm0, xmm0, xmm1))),
         wide_float("vxorps ymm self", 32, asm(|a| a.vxorps(ymm0, ymm0, ymm0)))
             .shaped(LaneShape::Pinned),
     ]);
