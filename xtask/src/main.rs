@@ -575,6 +575,46 @@ fn parse_counts(value: &str) -> Result<Counts, String> {
     Ok(counts)
 }
 
+/// What `--recheck` should do with one scope entry, decided from the scope
+/// entry, the parsed record and the flag alone — no filesystem, no
+/// subprocess — so the decision can be unit-tested directly rather than only
+/// through the multi-hour command it gates.
+///
+/// The bug this exists to prevent: with no file argument, `selected` defaults
+/// to the whole [`MUTANTS_SCOPE`], which includes files recorded
+/// `not-measured:` on purpose. Under `--recheck` the command skips *running*
+/// `cargo mutants` and goes straight to reading an outcome directory that a
+/// `not-measured:` file never had populated — a `could not read ... (os error
+/// 3)`, reported as a record mismatch against a record that is entirely
+/// correct. The friendlier "this file is recorded not-measured" message lives
+/// after that read, so it never gets reached. Deciding *before* the read,
+/// from data the parsed record already carries, is what makes the skip
+/// reachable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecheckDecision {
+    /// Run the normal path: launch `cargo mutants` (unless `--recheck`), then
+    /// read and compare its outcome directory.
+    Proceed,
+    /// `--recheck` was asked for a file the record says was never measured.
+    /// There is no outcome directory to compare in good faith — the record
+    /// already says so — so this is a skip, not a mismatch.
+    SkipNotMeasured,
+}
+
+/// The pure decision behind the fix above: given one scope entry, the parsed
+/// record, and whether `--recheck` was asked, what should happen to it.
+///
+/// Only `--recheck` triggers the skip. A full run (no `--recheck`) naming a
+/// `not-measured:` file by slug is the deliberate way to *start* measuring
+/// it, and must still run the campaign.
+fn recheck_decision(target: &MutantsTarget, record: &Record, recheck: bool) -> RecheckDecision {
+    if recheck && record.is_not_measured(target.path) {
+        RecheckDecision::SkipNotMeasured
+    } else {
+        RecheckDecision::Proceed
+    }
+}
+
 /// What a run says about the record.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Verdict {
@@ -730,6 +770,17 @@ fn run_mutants(args: &[String]) -> ExitCode {
         let out_dir = root.join("target").join("mutants").join(target.slug);
         eprintln!("\n== {} ==", target.path);
         eprintln!("in scope because: {}", target.because);
+
+        if recheck_decision(target, &record, recheck) == RecheckDecision::SkipNotMeasured {
+            let why = record
+                .not_measured
+                .iter()
+                .find(|n| n.path == target.path)
+                .map(|n| n.why.as_str())
+                .unwrap_or("recorded `not-measured:`");
+            eprintln!("skip: --recheck was asked and the record has no run to compare -- {why}");
+            continue;
+        }
 
         if !recheck {
             // cargo-mutants requires the parent of --output to exist.
@@ -1376,7 +1427,11 @@ mod tests {
     /// that looks like a measurement.
     #[test]
     fn the_mutant_test_command_carries_every_oracle_strict_mode_variable() {
-        assert_eq!(GATE[2].env, ORACLE_STRICT_ENV);
+        let test = GATE
+            .iter()
+            .find(|step| step.name == "test")
+            .expect("GATE has a `test` step");
+        assert_eq!(test.env, ORACLE_STRICT_ENV);
         let names: Vec<&str> = ORACLE_STRICT_ENV.iter().map(|(k, _)| *k).collect();
         assert_eq!(
             names,
@@ -1478,6 +1533,62 @@ mod tests {
                 "{path} is in the record but not in MUTANTS_SCOPE"
             );
         }
+    }
+
+    // -----------------------------------------------------------------
+    // `recheck_decision` — the fix for `--recheck` with no file argument
+    // crying MISMATCH on a `not-measured:` file's absent outcome directory.
+    // -----------------------------------------------------------------
+
+    /// The exact bug: `cargo xtask mutants --recheck` with no argument
+    /// defaults to the whole scope, which includes files recorded
+    /// `not-measured:` on purpose. Before the fix, every one of those hit
+    /// `read_counts` against an outcome directory that was never populated —
+    /// this test calls the decision the old code *didn't* make, against the
+    /// real checked-in record and the real scope, so it fails if the skip
+    /// regresses for any current or future `not-measured:` entry.
+    #[test]
+    fn recheck_with_no_argument_skips_every_not_measured_file_instead_of_failing() {
+        let record = parse_record(RECORD).expect("record parses");
+        for target in MUTANTS_SCOPE {
+            if record.is_not_measured(target.path) {
+                assert_eq!(
+                    recheck_decision(target, &record, true),
+                    RecheckDecision::SkipNotMeasured,
+                    "{} is recorded not-measured, so --recheck must skip it rather than \
+                     read an outcome directory it never had",
+                    target.path
+                );
+            }
+        }
+    }
+
+    /// The file this whole record exists to gate: `--recheck` against a
+    /// measured file must still take the normal path, because that comparison
+    /// is the entire point of `--recheck`.
+    #[test]
+    fn recheck_against_a_measured_file_still_proceeds() {
+        let record = parse_record(RECORD).expect("record parses");
+        let evex = scope("evex");
+        assert!(!record.is_not_measured(evex.path));
+        assert_eq!(
+            recheck_decision(evex, &record, true),
+            RecheckDecision::Proceed
+        );
+    }
+
+    /// Without `--recheck`, naming a `not-measured:` file by slug is the
+    /// deliberate way to *start* measuring it — it must still launch the
+    /// campaign, not silently skip.
+    #[test]
+    fn a_full_run_of_a_not_measured_file_still_proceeds() {
+        let record = parse_record(RECORD).expect("record parses");
+        let packed_misc = scope("packed_misc");
+        assert!(record.is_not_measured(packed_misc.path));
+        assert_eq!(
+            recheck_decision(packed_misc, &record, false),
+            RecheckDecision::Proceed
+        );
     }
 
     const ONE_BLOCK: &str = "\

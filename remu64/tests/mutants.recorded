@@ -67,12 +67,12 @@
 # carrying each and asserts the guard refuses it by name. Each of the three was
 # re-injected by hand at its recorded line and confirmed red before the rerun.
 file: remu64/src/engine/evex.rs
-measured: 2026-09-03, commit b888060 plus the EVEX.b tests added in the same change, 28 mutants in 21m
+measured: 2026-09-03, commit 2491e81, 28 mutants in 21m
 counts: generated=28 caught=24 missed=2 unviable=2 timeout=0
 survivor: remu64/src/engine/evex.rs:243:49: replace | with ^ in modelled_features
 reason: NOT A GAP, the mutation is a no-op. `OPMASK | ZEROING | BROADCAST` are 1<<0, 1<<1 and 1<<2 -- pairwise disjoint -- and bitflags 2.13.1 implements `BitXor` as `symmetric_difference`, which is `from_bits_retain(self.bits() ^ other.bits())`. For disjoint bits `a ^ b == a | b`, so the mutated expression evaluates to the identical `EvexFeature`. No test can distinguish them because there is nothing to distinguish. That the *observable* mutation at the same two columns -- `replace | with &`, which collapses the set to empty -- was caught by `vpxorq_masked_forms_pass_the_guard` is the evidence that this line is tested; `^` merely cannot fail.
 survivor: remu64/src/engine/evex.rs:243:72: replace | with ^ in modelled_features
 reason: NOT A GAP, the same no-op at the second `|` of the same expression, for the same reason: disjoint single-bit flags make XOR and OR the same value.
 
-not-measured: remu64/src/engine/instructions/packed_misc.rs -- not yet run
+not-measured: remu64/src/engine/instructions/packed_misc.rs -- not yet run to completion; a started run reached 587 mutants to test, unmutated baseline 89s build + 104s test, so the full sweep is several hours at -j 4
 not-measured: remu64/src/engine/instructions/data_transfer.rs -- not yet run
