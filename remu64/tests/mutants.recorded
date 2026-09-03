@@ -61,15 +61,14 @@
 # `not-measured:` line. A unit test in xtask enforces that, so this file cannot
 # imply coverage it never had by leaving something out.
 
+# The three `carried_features` survivors this block used to name -- EVEX.b's
+# broadcast, embedded-rounding and suppress-all-exceptions bits -- were closed
+# by the EVEX.b section of tests/evex_guard_test.rs, which decodes an encoding
+# carrying each and asserts the guard refuses it by name. Each of the three was
+# re-injected by hand at its recorded line and confirmed red before the rerun.
 file: remu64/src/engine/evex.rs
-measured: 2026-09-03, commit 62f4bc5, 28 mutants in 25m
-counts: generated=28 caught=21 missed=5 unviable=2 timeout=0
-survivor: remu64/src/engine/evex.rs:196:11: replace |= with &= in carried_features
-reason: REAL GAP -- EVEX.b on a memory operand (embedded broadcast) is read by nothing in the suite. `f &= BROADCAST` only differs from `f |= BROADCAST` when `is_broadcast()` is true, and no test ever decodes such an encoding: the ISA-surface sweep's 1336 RefusedByGuard lines carry only ZMM, mask-operand and opmask reasons, and `vpxorq_test.rs`'s broadcast cases cannot see it because VPXORQ *models* BROADCAST, so dropping the carried bit leaves `missing` empty either way. The mutation is worse than losing one bit: at that point `f` may already hold OPMASK, and `&=` clears it, so a masked broadcast would be admitted. The test that should exist: decode an EVEX broadcast form of a mnemonic that does not model it -- `vaddps xmm0, xmm1, dword bcst [rax]` -- and assert `guard` refuses it naming the broadcast; and the masked-broadcast form, asserting it is refused too.
-survivor: remu64/src/engine/evex.rs:199:11: replace |= with &= in carried_features
-reason: REAL GAP -- the same shape one bit along: EVEX embedded rounding control (`{rn-sae}` on a register-form EVEX instruction) is carried by no encoding any test decodes, so the ROUNDING bit is set by a line nothing ever executes with the condition true. The test that should exist: decode `vaddss xmm0, xmm1, xmm2, {rn-sae}` and assert `guard` refuses it naming the embedded rounding.
-survivor: remu64/src/engine/evex.rs:202:11: replace |= with &= in carried_features
-reason: REAL GAP -- and the third: suppress-all-exceptions without embedded rounding. No test decodes an EVEX `{sae}` form, so this line is never reached with the condition true. The test that should exist: decode an EVEX `{sae}` form -- `vcomiss xmm0, xmm1, {sae}` -- and assert `guard` refuses it naming suppress-all-exceptions. Taken with the two above: three of EvexFeature's seven bits are set by code the suite never runs, which is rule 4's exact shape -- the other four bits' `|=` lines were all caught.
+measured: 2026-09-03, commit b888060 plus the EVEX.b tests added in the same change, 28 mutants in 21m
+counts: generated=28 caught=24 missed=2 unviable=2 timeout=0
 survivor: remu64/src/engine/evex.rs:243:49: replace | with ^ in modelled_features
 reason: NOT A GAP, the mutation is a no-op. `OPMASK | ZEROING | BROADCAST` are 1<<0, 1<<1 and 1<<2 -- pairwise disjoint -- and bitflags 2.13.1 implements `BitXor` as `symmetric_difference`, which is `from_bits_retain(self.bits() ^ other.bits())`. For disjoint bits `a ^ b == a | b`, so the mutated expression evaluates to the identical `EvexFeature`. No test can distinguish them because there is nothing to distinguish. That the *observable* mutation at the same two columns -- `replace | with &`, which collapses the set to empty -- was caught by `vpxorq_masked_forms_pass_the_guard` is the evidence that this line is tested; `^` merely cannot fail.
 survivor: remu64/src/engine/evex.rs:243:72: replace | with ^ in modelled_features

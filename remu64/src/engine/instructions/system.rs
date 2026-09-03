@@ -1,4 +1,4 @@
-use super::x87::{X87_LEGACY_CONTROL_AREA, X87_LEGACY_REGISTER_AREA, XMM_REGISTERS};
+use super::x87::{MXCSR_MASK, X87_LEGACY_CONTROL_AREA, X87_LEGACY_REGISTER_AREA, XMM_REGISTERS};
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
@@ -497,9 +497,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     pub(crate) fn execute_ldmxcsr(&mut self, inst: &Instruction) -> Result<()> {
         // LDMXCSR m32: load the SSE control/status register from memory.
-        // Only the low 16 bits are defined; the reserved upper bits are held
-        // at zero (a real CPU #GPs if any is set, but a functional emulator
-        // has no reason to fault a benign nonzero-reserved image).
+        // Keep only the bits MXCSR_MASK reports as implemented; the reserved
+        // upper bits are held at zero (a real CPU #GPs if any is set, but a
+        // functional emulator has no reason to fault a benign nonzero-reserved
+        // image). It is the same constant FXSAVE and XSAVEC64 write at offset
+        // 28, so what this engine reports and what it accepts cannot drift
+        // apart.
         if inst.op_count() != 1 || inst.op_kind(0) != OpKind::Memory {
             return Err(EmulatorError::UnsupportedInstruction(
                 "LDMXCSR requires a single memory operand".to_string(),
@@ -507,7 +510,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
         let addr = self.calculate_memory_address(inst, 0)?;
         let value = self.read_memory_32(addr)?;
-        self.engine.cpu.mxcsr = value & 0x0000_FFFF;
+        self.engine.cpu.mxcsr = value & MXCSR_MASK;
         Ok(())
     }
 
@@ -698,8 +701,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// * **FIP/FDP/FOP** are the host's real x87 instruction and data
     ///   pointers, inside the oracle's own JIT stub. This engine tracks none
     ///   of the three and writes zeros.
-    /// * **MXCSR_MASK** is whatever the host part reports; this engine writes
-    ///   a fixed value.
+    /// * **MXCSR_MASK** is whatever the executing processor reports; this
+    ///   engine writes a fixed constant, measured on one host (see
+    ///   [`MXCSR_MASK`]), which another processor is entitled to disagree with.
     /// * **The ST slots** are 80-bit on the host and `f64` here — exact for a
     ///   value loaded by `FLD m64fp`, not for one the FPU computed (see
     ///   `FpuState::st_regs`).
@@ -777,8 +781,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     let mxcsr = self.engine.cpu.mxcsr;
                     self.write_memory_sized(addr + 24, mxcsr as u64, 4)?;
 
-                    // Save MXCSR_MASK at offset 28
-                    self.write_memory_sized(addr + 28, 0xFFFF, 4)?;
+                    // Save MXCSR_MASK at offset 28 — the same constant
+                    // FXSAVE writes to the same four bytes of the same layout.
+                    // It used to be a second literal here, and it disagreed.
+                    self.write_memory_sized(addr + 28, MXCSR_MASK as u64, 4)?;
 
                     // Save XMM0-XMM15 at offsets 160-415 (16 bytes each)
                     for (i, xmm_reg) in XMM_REGISTERS.into_iter().enumerate() {
@@ -880,7 +886,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     if xstate_bv & 2 != 0 {
                         // Restore MXCSR from offset 24 (defined bits only).
                         let mxcsr = self.read_memory_32(addr + 24)?;
-                        self.engine.cpu.mxcsr = mxcsr & 0x0000_FFFF;
+                        self.engine.cpu.mxcsr = mxcsr & MXCSR_MASK;
 
                         // Restore XMM0-XMM15 from offsets 160-415 (16 bytes each)
                         for (i, xmm_reg) in XMM_REGISTERS.into_iter().enumerate() {

@@ -33,8 +33,13 @@
 //!
 //! The encodings below are written as raw bytes rather than assembled, so that
 //! what is pinned is the encoding P1.5 actually measured rather than whatever
-//! an assembler picks today.
+//! an assembler picks today. The `EVEX.b` section at the end of the file also
+//! *decodes* each of its encodings and asserts the feature the guard reads,
+//! because `iced-x86`'s assembler will hand you a VEX encoding with the
+//! feature silently discarded if you let it — see that section's header.
 
+use iced_x86::code_asm::*;
+use iced_x86::{Decoder, DecoderOptions, EncodingKind, Instruction, RoundingControl};
 use remu64::error::EmulatorError;
 use remu64::{Engine, EngineMode, Permission, Register, memory::MemoryTrait as _};
 
@@ -405,4 +410,279 @@ fn a_future_handlers_masked_evex_form_is_refused_today() {
     let (r, out) = run_xmm(&code, POISON, 0);
     assert!(r.is_err(), "an unmodelled masked EVEX form must be refused");
     assert_eq!(out, POISON);
+}
+
+// ---------------------------------------------------------------------------
+// EVEX.b — the one prefix bit that spells three different features.
+//
+// `EVEX.b` means "embedded broadcast" on a memory operand, "embedded rounding
+// control" on a register-form operand that has a rounding form, and
+// "suppress-all-exceptions" on one that does not. `carried_features` reads all
+// three off the decoder, and until this section existed **no test in the tree
+// decoded an encoding that set any of them**: the mutation run recorded in
+// `tests/mutants.recorded` turned each of the three `|=` lines into `&=` and
+// the whole suite stayed green.
+//
+// That is not a cosmetic gap. At the broadcast line the accumulator may
+// already hold `OPMASK`, and `&=` clears it — so a *masked broadcast* form
+// would have come out of `carried_features` as "carries nothing", been waved
+// through the guard, and landed on the VEX handler that ignores both. The
+// exact silent wrong answer this module exists to prevent, in the module that
+// exists to prevent it.
+//
+// # Why every case here asserts on the encoding before it asserts on remu64
+//
+// `iced-x86`'s `CodeAssembler` drops these features and emits the VEX form
+// unless `set_prefer_vex(false)` is set first. Measured, this version:
+//
+//   * `vaddps xmm0{k1}, xmm1, xmm2`     -> `c5 f0 58 c2`, VEX, no mask
+//   * `vaddss xmm0, xmm1, xmm2{rn-sae}` -> `c5 f2 58 c2`, VEX, no rounding
+//   * `vcomiss xmm0, xmm1{sae}`         -> `c5 f8 2f c1`, VEX, no SAE
+//
+// A test written against whatever the assembler produced would therefore be a
+// VEX test wearing an EVEX name: it would run a VEX encoding, watch `guard`
+// return `Ok` at its first line, execute the instruction, and prove nothing.
+// So each encoding below is pinned as bytes and then *decoded*, and the
+// feature accessor the guard reads is asserted directly. A silently-VEX
+// encoding fails `evex_carrying` before the guard is ever called.
+// ---------------------------------------------------------------------------
+
+/// A page for the broadcast source operand, away from the code page.
+const DATA_BASE: u64 = 0x2000;
+
+/// `vaddps xmm0, xmm1, dword bcst [rax]` — EVEX.128 with `EVEX.b` on a memory
+/// operand, so one dword is replicated into all four lanes.
+const BCST_VADDPS: [u8; 6] = [0x62, 0xF1, 0x74, 0x18, 0x58, 0x00];
+/// The same with `{k1}` — the form the surviving mutant would have admitted,
+/// because `&=` at the broadcast line clears the `OPMASK` bit already in the
+/// accumulator.
+const BCST_VADDPS_K1: [u8; 6] = [0x62, 0xF1, 0x74, 0x19, 0x58, 0x00];
+/// `vaddss xmm0, xmm1, xmm2, {rn-sae}` — EVEX.LIG with `EVEX.b` on a register
+/// operand: embedded rounding control, which overrides MXCSR.RC for this one
+/// instruction.
+const ER_VADDSS: [u8; 6] = [0x62, 0xF1, 0x76, 0x18, 0x58, 0xC2];
+/// `vcomiss xmm0, xmm1, {sae}` — `EVEX.b` on a register operand of an
+/// instruction that has no rounding form, which is suppress-all-exceptions.
+const SAE_VCOMISS: [u8; 6] = [0x62, 0xF1, 0x7C, 0x18, 0x2F, 0xC1];
+
+/// Decode `bytes` and prove they are the EVEX encoding the constant claims.
+///
+/// This is the check that stops any of the cases below from silently becoming
+/// a VEX test; see the section header for how easily that happens.
+fn evex_carrying(bytes: &[u8]) -> Instruction {
+    let mut d = Decoder::with_ip(64, bytes, CODE_BASE, DecoderOptions::NONE);
+    let inst = d.decode();
+    assert_eq!(
+        d.last_error(),
+        iced_x86::DecoderError::None,
+        "pinned encoding {bytes:02x?} did not decode"
+    );
+    assert_eq!(
+        inst.encoding(),
+        EncodingKind::EVEX,
+        "{bytes:02x?} is not an EVEX encoding, so it cannot exercise the guard"
+    );
+    assert_eq!(inst.len(), bytes.len(), "trailing bytes in {bytes:02x?}");
+    inst
+}
+
+/// Run one instruction with a data page at [`DATA_BASE`] holding four distinct
+/// `f32` lanes and RAX pointing at it, so a broadcast source is addressable.
+///
+/// The four lanes differ deliberately: a handler that ignored `EVEX.b` would
+/// read all sixteen bytes as a vector and use three lanes the architecture
+/// says are not operands at all. Nothing here asserts on that value — the
+/// point is that such a handler must never be reached — but it makes the wrong
+/// answer a *different* answer rather than an accidentally equal one.
+fn run_xmm_bcst(code: &[u8], dst: u128, k: u64) -> (Result<(), EmulatorError>, u128) {
+    /// 2.0f, 5.0f, 9.0f, 17.0f — only the first is the broadcast operand.
+    const LANES: u128 = 0x4188_0000_4110_0000_40A0_0000_4000_0000;
+
+    let mut engine = Engine::new(EngineMode::Mode64);
+    engine
+        .memory
+        .map(CODE_BASE, 0x1000, Permission::ALL)
+        .unwrap();
+    engine
+        .memory
+        .map(DATA_BASE, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    engine.memory.write(CODE_BASE, code).unwrap();
+    engine
+        .memory
+        .write(DATA_BASE, &LANES.to_le_bytes())
+        .unwrap();
+
+    engine.cpu.try_write_xmm(Register::XMM0, dst).unwrap();
+    engine.cpu.try_write_xmm(Register::XMM1, ONES).unwrap();
+    engine.reg_write(Register::RAX, DATA_BASE);
+    engine.reg_write(Register::K1, k);
+
+    let r = engine.emu_start(CODE_BASE, CODE_BASE + code.len() as u64, 0, 0);
+    let out = engine.cpu.try_read_xmm(Register::XMM0).unwrap();
+    (r, out)
+}
+
+/// Run one register-form instruction with XMM0 = `dst` and XMM1/XMM2 sourced,
+/// with no data page: the two `EVEX.b`-on-a-register cases below name no
+/// memory.
+fn run_xmm_regform(code: &[u8], dst: u128) -> (Result<(), EmulatorError>, u128) {
+    let mut engine = Engine::new(EngineMode::Mode64);
+    engine
+        .memory
+        .map(CODE_BASE, 0x1000, Permission::ALL)
+        .unwrap();
+    engine.memory.write(CODE_BASE, code).unwrap();
+
+    engine.cpu.try_write_xmm(Register::XMM0, dst).unwrap();
+    engine.cpu.try_write_xmm(Register::XMM1, ONES).unwrap();
+    engine.cpu.try_write_xmm(Register::XMM2, TWOS).unwrap();
+
+    let r = engine.emu_start(CODE_BASE, CODE_BASE + code.len() as u64, 0, 0);
+    let out = engine.cpu.try_read_xmm(Register::XMM0).unwrap();
+    (r, out)
+}
+
+/// Embedded broadcast on a mnemonic that does not model it.
+///
+/// `VADDPS` is in the dispatch table and absent from `modelled_features`, so
+/// the broadcast is the only thing there is to refuse and the message must
+/// name it. Without the guard this reaches `execute_vaddps`, which reads the
+/// operand as a full 128-bit vector and computes three lanes out of bytes the
+/// architecture says are not operands at all.
+#[test]
+fn embedded_broadcast_is_refused_naming_the_broadcast() {
+    let inst = evex_carrying(&BCST_VADDPS);
+    assert!(
+        inst.is_broadcast(),
+        "this case is worthless unless EVEX.b is actually set"
+    );
+    assert_eq!(inst.op_mask(), iced_x86::Register::None);
+
+    let (r, out) = run_xmm_bcst(&BCST_VADDPS, POISON, 0);
+    let msg = refusal_message(r);
+    assert!(
+        msg.contains("broadcast"),
+        "the refusal must name the broadcast: {msg}"
+    );
+    assert_eq!(
+        out, POISON,
+        "a refused instruction must not have written the destination"
+    );
+}
+
+/// The masked broadcast: the form the surviving mutant would have admitted.
+///
+/// `carried_features` accumulates, so by the time it reaches the broadcast
+/// line `f` already holds `OPMASK`. Replacing `|=` with `&=` there does not
+/// merely lose the broadcast bit — it clears the opmask bit too, leaving an
+/// empty set, and `guard` then waves the encoding through to a handler that
+/// honours neither. Both features must be named.
+#[test]
+fn masked_embedded_broadcast_is_refused_naming_both_features() {
+    let inst = evex_carrying(&BCST_VADDPS_K1);
+    assert!(inst.is_broadcast(), "EVEX.b must be set");
+    assert_eq!(
+        inst.op_mask(),
+        iced_x86::Register::K1,
+        "EVEX.aaa must select k1, or this is not the masked form"
+    );
+
+    let (r, out) = run_xmm_bcst(&BCST_VADDPS_K1, POISON, 0);
+    let msg = refusal_message(r);
+    assert!(
+        msg.contains("broadcast"),
+        "the refusal must name the broadcast: {msg}"
+    );
+    assert!(
+        msg.contains("opmask"),
+        "the refusal must name the opmask as well: {msg}"
+    );
+    assert_eq!(out, POISON);
+}
+
+/// Embedded rounding control.
+///
+/// `{rn-sae}` overrides MXCSR.RC for this instruction alone. `execute_vaddss`
+/// rounds the way the engine's ordinary scalar path rounds and has no way of
+/// being told otherwise, so the encoding has to be refused rather than rounded
+/// under whatever MXCSR happens to hold.
+#[test]
+fn embedded_rounding_is_refused_naming_the_rounding() {
+    let inst = evex_carrying(&ER_VADDSS);
+    assert_eq!(
+        inst.rounding_control(),
+        RoundingControl::RoundToNearest,
+        "this case is worthless unless embedded rounding is actually set"
+    );
+
+    let (r, out) = run_xmm_regform(&ER_VADDSS, POISON);
+    let msg = refusal_message(r);
+    assert!(
+        msg.contains("rounding"),
+        "the refusal must name the embedded rounding: {msg}"
+    );
+    assert_eq!(
+        out, POISON,
+        "a refused instruction must not have written the destination"
+    );
+}
+
+/// Suppress-all-exceptions, without embedded rounding.
+///
+/// iced reports the two separately — `rounding_control()` is `None` here while
+/// `suppress_all_exceptions()` is true — so this is a different line of
+/// `carried_features` from the one above and needs a case of its own.
+/// `VCOMISS` has no rounding form, so `EVEX.b` on its register operand can
+/// only mean SAE; `execute_comiss` sets EFLAGS from a comparison whose
+/// exception behaviour this encoding is asking to change.
+#[test]
+fn suppress_all_exceptions_is_refused_naming_it() {
+    let inst = evex_carrying(&SAE_VCOMISS);
+    assert!(
+        inst.suppress_all_exceptions(),
+        "this case is worthless unless SAE is actually set"
+    );
+    assert_eq!(
+        inst.rounding_control(),
+        RoundingControl::None,
+        "SAE must be the only thing EVEX.b means here, or this duplicates the case above"
+    );
+
+    let msg = refusal_message(run_xmm_regform(&SAE_VCOMISS, POISON).0);
+    assert!(
+        msg.contains("suppress-all-exceptions"),
+        "the refusal must name suppress-all-exceptions: {msg}"
+    );
+}
+
+/// The four encodings above are what an assembler emits for those source
+/// forms — and `set_prefer_vex(false)` is what it takes to get them.
+///
+/// This is the trap named in the section header, pinned. The bytes are written
+/// out by hand above so that what the suite runs is a fixed encoding rather
+/// than whatever `iced-x86` picks this version; this case checks that the two
+/// agree, so a hand-written byte that is subtly not the instruction its comment
+/// names cannot sit there unnoticed.
+#[test]
+fn the_pinned_bytes_are_the_evex_forms_they_claim_to_be() {
+    fn assemble(f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<u8> {
+        let mut a = CodeAssembler::new(64).expect("assembler init");
+        // Without this the two register-form cases below come out VEX, with
+        // the embedded rounding and the SAE silently discarded.
+        a.set_prefer_vex(false);
+        f(&mut a).expect("assemble");
+        a.assemble(CODE_BASE).expect("encode")
+    }
+
+    assert_eq!(
+        assemble(|a| a.vaddps(xmm0, xmm1, dword_bcst(rax))),
+        BCST_VADDPS
+    );
+    assert_eq!(
+        assemble(|a| a.vaddps(xmm0.k1(), xmm1, dword_bcst(rax))),
+        BCST_VADDPS_K1
+    );
+    assert_eq!(assemble(|a| a.vaddss(xmm0, xmm1, xmm2.rn_sae())), ER_VADDSS);
+    assert_eq!(assemble(|a| a.vcomiss(xmm0, xmm1.sae())), SAE_VCOMISS);
 }

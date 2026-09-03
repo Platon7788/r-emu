@@ -1,0 +1,236 @@
+//! MXCSR_MASK: the value this engine reports, measured against the processor
+//! it is running on.
+//!
+//! # Why this file exists
+//!
+//! MXCSR_MASK sits at offset 28 of the 512-byte legacy save image and names
+//! the bits of MXCSR the processor implements — the bits `LDMXCSR` will accept
+//! rather than `#GP` on. `FXSAVE` writes it there and so does `XSAVEC64`'s
+//! component-1 save: **one field, one offset, one layout, two writers.**
+//!
+//! They disagreed. `FXSAVE` wrote `0xFFFF_FFFF` and `XSAVEC64` wrote
+//! `0x0000_FFFF`, and nothing in the tree compared them, so a guest that saved
+//! its SSE state one way and read the field back got a different answer from
+//! the guest that saved it the other. That is the same shape as the x87 half
+//! of this image, which also had two implementations until they diverged.
+//!
+//! # How the disagreement was settled
+//!
+//! Not by argument. This project's second rule is that the reference sits
+//! outside the implementation, so [`host_mxcsr_mask`] executes a real
+//! `FXSAVE64` on the processor running this test and reads the four bytes back
+//! — the same "ask the silicon" the differential oracle is built on, in its
+//! smallest possible form. `FXSAVE` needs no state set up and no comparison
+//! harness: it reports a constant of the processor.
+//!
+//! On the machine this was written on it reported `0x0000_FFFF` — every one of
+//! the sixteen defined bits (the six exception flags, DAZ, the six exception
+//! masks, RC and FTZ) implemented, and the reserved upper half zero. So
+//! `XSAVEC64` was right and `FXSAVE` was wrong, and the upper half `FXSAVE`
+//! was setting is reserved-zero in the layout regardless.
+//!
+//! Both writers now read one `MXCSR_MASK` constant, and so does every path
+//! that *loads* MXCSR — `LDMXCSR`, `FXRSTOR` and `XRSTOR64` — which is what
+//! makes the reported value a fact about the engine rather than a decoration.
+//!
+//! # What this file can and cannot claim
+//!
+//! It cannot claim `0x0000_FFFF` is universal: the SDM is explicit that the
+//! field is processor-dependent, and an early P6-era part reports `0x0000_FFBF`
+//! (no DAZ). What it claims is narrower and checkable: the constant this engine
+//! compiles in is the value *this* host reports, both writers emit it, and it
+//! is exactly the set of bits the engine will let a guest load. If a future
+//! host disagrees, [`what_the_engine_reports_is_what_this_host_reports`] says so
+//! out loud instead of the emulator quietly reporting a foreign CPU's mask.
+
+use iced_x86::code_asm::*;
+use remu64::{Engine, EngineMode, Permission, Register, memory::MemoryTrait as _};
+
+const CODE: u64 = 0x1000;
+const DATA: u64 = 0x6000;
+/// The save area, comfortably inside the mapped data page and 64-byte aligned
+/// as `XSAVEC64` requires.
+const AREA: u64 = DATA + 0x200;
+
+/// The value both writers must emit, written out as a literal rather than
+/// imported from the engine.
+///
+/// Importing the constant would make every assertion below a tautology: the
+/// test would agree with whatever `src/` said, which is precisely the failure
+/// this file exists to close. The literal is what makes a change to the
+/// constant show up as a red test rather than as a silently-updated
+/// expectation.
+const MEASURED_MXCSR_MASK: u32 = 0x0000_FFFF;
+
+// ---------------------------------------------------------------------------
+// The measurement.
+// ---------------------------------------------------------------------------
+
+/// A 512-byte `FXSAVE` image, aligned as the instruction requires.
+#[cfg(target_arch = "x86_64")]
+#[repr(align(16))]
+struct FxsaveImage([u8; 512]);
+
+/// MXCSR_MASK as reported by the processor executing this test.
+///
+/// The field is zeroed before the save because of the rule in the SDM's
+/// `FXSAVE` description: a processor that does not write the field leaves
+/// whatever was there, and a resulting zero means "the default mask,
+/// `0x0000_FFBF`". Handling that here rather than asserting it never happens
+/// keeps the measurement honest on a part old enough to do it.
+#[cfg(target_arch = "x86_64")]
+fn host_mxcsr_mask() -> u32 {
+    let mut image = FxsaveImage([0u8; 512]);
+    // SAFETY: `fxsave64` writes exactly 512 bytes at the pointer it is given,
+    // which is the whole of `image`, 16-byte aligned by `repr(align(16))`. It
+    // reads no other memory, touches no stack and clobbers no register.
+    unsafe {
+        std::arch::asm!(
+            "fxsave64 [{p}]",
+            p = in(reg) image.0.as_mut_ptr(),
+            options(nostack),
+        );
+    }
+    let reported = u32::from_le_bytes(image.0[28..32].try_into().expect("four bytes"));
+    if reported == 0 { 0x0000_FFBF } else { reported }
+}
+
+/// What the emulator's `FXSAVE` reports is what this processor's `FXSAVE`
+/// reports — the same instruction, the same field, run twice.
+///
+/// This is the whole point of the file, and it is deliberately end to end
+/// rather than a comparison against the literal above: it reads the value out
+/// of the emulator the way a guest would, so nothing about it can be satisfied
+/// by the test and the engine sharing a constant.
+///
+/// It is allowed to fail on a processor that genuinely reports something else
+/// — that failure is a finding, not a flake, and the answer is to re-measure
+/// and say so rather than to loosen the assertion.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn what_the_engine_reports_is_what_this_host_reports() {
+    let host = host_mxcsr_mask();
+    let mut engine = engine();
+    let emulated = saved_mxcsr_mask(&mut engine, &assemble(|a| a.fxsave64(ptr(rsi))));
+    assert_eq!(
+        emulated, host,
+        "this host's FXSAVE reports MXCSR_MASK = {host:#010x} and remu64's reports \
+         {emulated:#010x}. One of them has to change, and the processor is not the \
+         one that can."
+    );
+}
+
+/// The upper half of the field is reserved, so the old `0xFFFF_FFFF` could not
+/// have been right on any processor.
+///
+/// Stated separately from the equality above because it is the part that does
+/// not depend on which machine this runs on: a processor may implement fewer
+/// bits than `0x0000_FFFF`, never more.
+#[cfg(target_arch = "x86_64")]
+fn host_mask_upper_half_is_zero() -> bool {
+    host_mxcsr_mask() & 0xFFFF_0000 == 0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn no_processor_reports_bits_in_the_reserved_upper_half() {
+    assert!(
+        host_mask_upper_half_is_zero(),
+        "MXCSR's upper 16 bits are reserved; a mask claiming them is the bug \
+         FXSAVE used to ship"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// What the engine writes, in both places that write it.
+// ---------------------------------------------------------------------------
+
+fn engine() -> Engine<remu64::OwnedMemory> {
+    let mut engine = Engine::new(EngineMode::Mode64);
+    engine.memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    engine
+        .memory
+        .map(DATA, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    engine.reg_write(Register::RSI, AREA);
+    engine
+}
+
+fn assemble(f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<u8> {
+    let mut a = CodeAssembler::new(64).expect("assembler init");
+    f(&mut a).expect("assemble");
+    a.assemble(CODE).expect("encode")
+}
+
+/// Run `code` and return the four bytes at offset 28 of the save area.
+fn saved_mxcsr_mask(engine: &mut Engine<remu64::OwnedMemory>, code: &[u8]) -> u32 {
+    // A pattern neither writer could produce, so "the field was written" is
+    // distinguishable from "the field was left alone".
+    engine.memory.write(AREA + 28, &[0xA5; 4]).unwrap();
+    engine.memory.write(CODE, code).unwrap();
+    engine.emu_start(CODE, 0, 0, 1).unwrap();
+    engine.memory.read_u32(AREA + 28).unwrap()
+}
+
+/// `FXSAVE64` reports the measured mask — it used to report `0xFFFF_FFFF`.
+#[test]
+fn fxsave_reports_the_measured_mxcsr_mask() {
+    let mut engine = engine();
+    let code = assemble(|a| a.fxsave64(ptr(rsi)));
+    assert_eq!(saved_mxcsr_mask(&mut engine, &code), MEASURED_MXCSR_MASK);
+}
+
+/// `XSAVEC64`'s component-1 save reports the same value, from the same
+/// constant. It always held the right one; what it lacked was anything tying
+/// it to the other writer.
+#[test]
+fn xsavec64_reports_the_measured_mxcsr_mask() {
+    let mut engine = engine();
+    // Component 1 (SSE) only: MXCSR and MXCSR_MASK belong to it, not to the
+    // x87 component.
+    engine.reg_write(Register::RAX, 2);
+    engine.reg_write(Register::RDX, 0);
+    let code = assemble(|a| a.xsavec64(ptr(rsi)));
+    assert_eq!(saved_mxcsr_mask(&mut engine, &code), MEASURED_MXCSR_MASK);
+}
+
+/// The two writers agree with each other, which is the property that was false
+/// before and is not implied by either test above passing on its own.
+#[test]
+fn both_writers_of_the_field_agree() {
+    let mut fx = engine();
+    let fxsave = saved_mxcsr_mask(&mut fx, &assemble(|a| a.fxsave64(ptr(rsi))));
+
+    let mut xc = engine();
+    xc.reg_write(Register::RAX, 2);
+    xc.reg_write(Register::RDX, 0);
+    let xsavec = saved_mxcsr_mask(&mut xc, &assemble(|a| a.xsavec64(ptr(rsi))));
+
+    assert_eq!(
+        fxsave, xsavec,
+        "FXSAVE and XSAVEC64 write the same four bytes of the same layout and \
+         must not disagree about them"
+    );
+}
+
+/// The reported mask is the mask actually enforced.
+///
+/// A processor that reports a bit as unimplemented `#GP`s when `LDMXCSR` is
+/// asked to set it; this engine drops the bit instead. Either way the bits a
+/// guest can end up with are exactly the reported mask, and this pins the tie
+/// between the two — a constant that said one thing while the load path did
+/// another would be a report the engine does not honour.
+#[test]
+fn the_reported_mask_is_the_set_of_bits_a_guest_can_load() {
+    let mut engine = engine();
+    engine.memory.write_u32(DATA, 0xFFFF_FFFF).unwrap();
+    engine.reg_write(Register::RDI, DATA);
+    let code = assemble(|a| a.ldmxcsr(dword_ptr(rdi)));
+    engine.memory.write(CODE, &code).unwrap();
+    engine.emu_start(CODE, 0, 0, 1).unwrap();
+
+    assert_eq!(
+        engine.cpu.mxcsr, MEASURED_MXCSR_MASK,
+        "asking for every bit must leave exactly the implemented ones"
+    );
+}
