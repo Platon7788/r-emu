@@ -475,12 +475,19 @@ fn constants_and_stack_order() {
 /// round-to-nearest-even.
 ///
 /// The name is load-bearing, so it is worth saying what happens if it is wrong.
+/// Neither figure below is measured by a committed test: every roster in this
+/// file runs at PC = 53 through [`use_double_precision`], so both came from a
+/// throwaway counting harness driving these same sequences and this same
+/// generator at the other two control words.
+///
 /// At `0x037F` the hardware rounds every result at 64 bits and the store rounds
-/// again at 53, and this roster reports `FDIV` diverging on 2.18% of draws,
-/// `FSQRT` on 2.47%, `FDIVR` on 0.17% and `FMUL` on 0.001% — all one ulp, all in
-/// the *normal* range, none of them a remu64 bug. At `0x017F`, the reserved
-/// encoding, this host rounds narrower still and three of the six memory cases
-/// diverge inside the first three hundred draws.
+/// again at 53. Over 100,000 draws per operation, `FDIV` diverged on 2.18% of
+/// them, `FSQRT` on 2.47%, `FDIVR` on 0.17% and `FMUL` on 0.001% — all one ulp,
+/// all in the *normal* range, none of them a remu64 bug. At `0x017F`, the
+/// reserved encoding, this host rounds narrower still: three of the six memory
+/// cases diverge instead of one, `fdiv` at draw 50 and `fdivr` at draw 279 —
+/// and `fsub`, which diverged on neither of the other two settings, at draw
+/// 51,735.
 const CW_DOUBLE_PRECISION: i32 = 0x027F;
 
 /// Emit the control-word load the arithmetic cases open with.
