@@ -38,6 +38,27 @@
 //! term for term, because two tools in one repository must not classify the same
 //! thing into two vocabularies.
 //!
+//! **One sample per encoding, not every shape.** `Counts::feed` keeps the
+//! *first* byte sequence it sees for a given `Code`; `Counts::merge` keeps the
+//! first across binaries, in the order the sample list names them; and `probe`
+//! classifies that one sample. So this tool has the same property
+//! `tests/isa_surface.rs` documents for its own synthesised probe — one operand
+//! shape per `Code`, and whatever this tool says about a `Code` is a claim about
+//! that one shape. It is a *narrower* limit than the synthesised probe's: the
+//! shape here comes from real shipped code rather than a canonical form this
+//! tool built, so a memory-destination form some binary actually uses will be
+//! the one probed. But it is not absent, and `tests/isa_surface.rs`'s "One
+//! shape per `Code`" section is the other half of the same argument, kept
+//! discoverable from either end.
+//!
+//! One consequence follows from *which* shape gets kept. `rank_missing`'s
+//! ordering is deliberately independent of input order, and
+//! `report::the_order_does_not_depend_on_the_input_order` tests exactly that —
+//! but *sample selection* is not independent of it: re-ordering
+//! `samples/deep64.list` could, in principle, hand `feed` a different first
+//! sample for some `Code` and move it between classes. So this crate's
+//! determinism claim is "same list, same order", not merely "same list".
+//!
 //! **C. Roll it up per function.** The `.pdata` extents are swept a second time
 //! to answer the question a user of the emulator actually has: not "what
 //! fraction of instructions works" but "would this function get to the end". One

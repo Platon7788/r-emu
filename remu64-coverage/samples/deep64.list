@@ -14,6 +14,12 @@
 # The paths are absolute Windows system paths on purpose. This is a *reference
 # sample*, not a portable fixture: it names the exact corpus the project's
 # published numbers describe, on the kind of host this emulator is used on.
+# That is not true of every entry, though: the five `rustup` toolchain paths
+# below are marked `?` because they are version- and installation-specific —
+# a different toolchain, or the same one reinstalled, changes the path or the
+# content-hashed filename — unlike the Windows system paths above them, which
+# any Windows host has in the same place. Optional for that reason, not
+# because they matter less.
 
 C:/Windows/System32/ntdll.dll
 C:/Windows/System32/kernel32.dll
@@ -62,11 +68,11 @@ C:/Windows/System32/edgehtml.dll
 C:/Windows/System32/clbcatq.dll
 C:/Windows/System32/cmd.exe
 C:/Windows/System32/notepad.exe
-C:/Users/Platon/.rustup/toolchains/1.98.0-x86_64-pc-windows-msvc/bin/rustc.exe
-C:/Users/Platon/.rustup/toolchains/1.98.0-x86_64-pc-windows-msvc/bin/rustc_driver-7a414a5d7a84f668.dll
-C:/Users/Platon/.rustup/toolchains/1.98.0-x86_64-pc-windows-msvc/bin/std-f01d16aa207effe6.dll
-C:/Users/Platon/.rustup/toolchains/1.98.0-x86_64-pc-windows-msvc/bin/cargo.exe
-C:/Users/Platon/.rustup/toolchains/1.98.0-x86_64-pc-windows-msvc/bin/rust-analyzer.exe
+?C:/Users/Platon/.rustup/toolchains/1.98.0-x86_64-pc-windows-msvc/bin/rustc.exe
+?C:/Users/Platon/.rustup/toolchains/1.98.0-x86_64-pc-windows-msvc/bin/rustc_driver-7a414a5d7a84f668.dll
+?C:/Users/Platon/.rustup/toolchains/1.98.0-x86_64-pc-windows-msvc/bin/std-f01d16aa207effe6.dll
+?C:/Users/Platon/.rustup/toolchains/1.98.0-x86_64-pc-windows-msvc/bin/cargo.exe
+?C:/Users/Platon/.rustup/toolchains/1.98.0-x86_64-pc-windows-msvc/bin/rust-analyzer.exe
 C:/Windows/System32/smartscreen.dll
 C:/Windows/System32/ThreatAssessment.dll
 C:/Windows/System32/WinCsFlags.exe

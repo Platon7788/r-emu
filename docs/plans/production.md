@@ -201,9 +201,23 @@ work because they make every later wave self-checking rather than checked by who
   It reproduced `a7ebfff`'s published figures to the digit before anything was built on it, two
   runs differ only in the elapsed-time line, and commenting out one dispatch arm moves the number
   and names the orphaned encoding in the tail. Cross-checked against `isa_surface.expected` — of
-  the 313 ranked tail rows, 219 fall in that file's claimed set and **219 agree**; the three that
+  the 313 ranked tail rows, 222 fall in that file's claimed set and **219 agree**; the three that
   differ are EVEX codes whose *real* bytes carry an opmask where the canonical synthesised form
   does not, so both artefacts are right and P1.6's guard is visibly firing on production code.
+  **Two corrections to commit messages that cannot themselves be edited, recorded here because
+  this branch corrects its own record in the open rather than rewriting history:** `c8758c4`'s
+  message states that 219 of the 313 rows fall in the claimed set; the claimed-set figure is 222,
+  not 219 — the agreeing count above and the three named EVEX divergences are unaffected. And
+  `96cc0c2`'s message states "130 FMA rows, zero of them `Executes`"; the reproducible figure is
+  **404 rows, 202 per mode — 147 `NoArm` and 55 `RefusedByGuard` in each — and zero `Executes`**,
+  from:
+  ```
+  grep -cE "^CODE(64|32) (VEX_|EVEX_)?Vf(n?m(add|sub))" remu64/tests/isa_surface.expected
+  grep -E "^CODE(64|32) (VEX_|EVEX_)?Vf(n?m(add|sub))" remu64/tests/isa_surface.expected \
+      | awk '{print $1, $3}' | sort | uniq -c
+  ```
+  a hand-carried count beside a generated artefact goes stale; a count that ships with the
+  command that regenerates it does not.
 
 ## Phase 1 - the remaining work, ordered by measurement
 

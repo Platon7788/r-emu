@@ -671,8 +671,8 @@ fn both_engines(insn: &[u8], a: u64, b: u64) -> (u64, u64) {
 
 /// The draw the 100,000-iteration run found, at the roster's own control word.
 ///
-/// `-0x1.fffffffffffffp-1023 / 2.7516439910684216` — the largest-magnitude
-/// subnormal over a value just under 2.75 — has an exact quotient whose 53-bit
+/// `-0x1.ffffffffffffep-1023 / 2.7516439910684216` — the largest-magnitude
+/// subnormal over a value just over 2.75 — has an exact quotient whose 53-bit
 /// rounding sits exactly on a halfway point of the subnormal grid it then has
 /// to be stored onto. The hardware rounds there twice and lands on `…8c`;
 /// remu64 rounds once and lands on `…8b`. Both are one ulp from each other and
@@ -733,7 +733,7 @@ fn default_precision_control_double_rounds_on_the_hardware() {
         a.fdiv(qword_ptr(rsp + X87_SRC_B))?;
         a.fstp(qword_ptr(rsp + X87_DST))
     });
-    // 2^31 / (2^31 - 2^-21).
+    // 2^31 / (2^31 - 2^-22).
     let (hardware, remu) = both_engines(&insn, 0x41e0_0000_0000_0000, 0x41df_ffff_ffff_ffff);
 
     assert_eq!(
