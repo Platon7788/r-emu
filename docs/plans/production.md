@@ -133,7 +133,13 @@ EVEX, including a 47-instruction routine inside `ntdll.dll`'s own `.pdata`. Of 1
 instructions in the deep sample, exactly 6,444 execute - **every one of them `VPXORQ`**, the one
 op remu64 models with opmask support. `SysWOW64` ships none at all.
 
-## Phase 0 - the machinery, built before the remaining content
+## Phase 0 - the machinery, built before the remaining content — **COMPLETE**
+
+All three pieces are in the tree: **M1** the `Code`-keyed expectation file, **M3**
+`cargo xtask coverage`, **M2** `cargo xtask mutants`. Each of the six rules below now has a
+machine behind it, and each machine has already found something no reading had: M1 found EVEX
+running as VEX, M3 re-ranked this plan's own priorities three times, and M2's first reading found
+three bits of the EVEX guard that no test executed.
 
 The method that has found every real bug in this stage is six rules, and each was earned by a
 specific finding rather than reasoned into existence:
@@ -182,12 +188,28 @@ work because they make every later wave self-checking rather than checked by who
   **Totals now recorded:** CODE64 2,064 `Executes` / 859 `NoArm` / 668 `RefusedByGuard` / 63
   `DecoderRejects`; CODE32 1,943 / 811 / 667 / 15.
 
-- [ ] **M2 Mutation testing as a recurring gate, not a one-off.** Rule 4 has no mechanical
-  enforcement today. A surviving mutant *is* the definition of "a test that cannot fail", and
-  `cargo-mutants` already found 136 of them over the Stage 2 surface - 21% of it breakable
-  without a test noticing. Re-run it over the oracle-gated surface with a **recorded count**, so
-  the number moving is visible. It is too slow for every push (~50 minutes for one file), so it
-  is a periodic step with its scope and its last count written down, not a silent tradition.
+- [x] **M2 Mutation testing as a recurring gate — done, and it paid for itself on the first
+  reading.** `cargo xtask mutants`, with the scope written down as data in `xtask` and the result
+  compared against `remu64/tests/mutants.recorded`. Deliberately not a gate step: one mutant costs
+  a rebuild plus the whole suite.
+  **The record holds identities, not a count** — that is the difference between a gate and a
+  diary. A run whose survivors are all named passes; one producing a survivor the record does not
+  name fails, naming it. Every survivor carries a reason that must be either "a real gap, and here
+  is the test that should exist" or "this mutation is unobservable, and here is why", and the
+  parser refuses a survivor without one. `unviable` is kept apart from `caught` (an unviable
+  mutant never compiled, so nothing was measured on it), the four categories must sum to
+  `generated`, and a unit test requires every file in scope to appear exactly once — measured or
+  explicitly `not-measured:` — so the file cannot imply coverage it never had.
+  **First reading, `engine/evex.rs`: 28 mutants, 5 survivors, and three were real.** The `|=`
+  lines carrying embedded broadcast, embedded rounding and suppress-all-exceptions were executed
+  by no test in the tree with their condition true — three of `EvexFeature`'s seven bits set by
+  code the suite never ran, in the default-deny guard whose whole job is refusing them. Worse than
+  losing a bit: `&=` clears an already-accumulated `OPMASK`, so a *masked broadcast* would have
+  been admitted. Closed by five tests; survivors **5 -> 2**, and the two that remain are argued
+  unobservable (`|` -> `^` on disjoint single-bit flags is the same value).
+  Scope status: `evex.rs` measured; `packed_misc.rs` **587 mutants, several hours at `-j 4`**,
+  recorded as not-measured with that cost; `data_transfer.rs` not measured and its size not
+  guessed.
 - [x] **M3 Real-binary coverage as an `xtask` command — done.** `cargo xtask coverage`, backed by
   the `remu64-coverage` workspace member, with the 59 x64 and 43 SysWOW64 sample paths checked in
   beside it. The method is the scratchpad tool's, unchanged and now documented as a method: PE
@@ -278,7 +300,26 @@ by *breadth*, files out of 59:
   is oracle-gateable.
 - [ ] **P1.9 `ADCX`/`ADOX`** - two instructions, and they unblock the bignum path of every RSA and
   ECC routine (3 binaries, 2,823 sites).
-- [ ] **P1.10 FMA - and only the ~16 encodings that exist.** The old plan called this "the single
+- [x] **P1.10 FMA — done, and as the whole family rather than the ~16 encodings that occur.**
+  The scope below was overridden deliberately. FMA is uniform — four sign variants × three operand
+  orders × four types × two widths over one arithmetic core — so the extra encodings cost a table
+  row each, not a handler each. And half of it was not a coherent state: **setting
+  `CPUID.(01H):ECX` bit 12 is part of the task**, this tree's rule is that a bit promising an
+  instruction stays clear until every instruction it promises dispatches, and without the bit the
+  family stays outside `isa_surface.expected`'s claimed set so none of the work is measured.
+  `VFMADDSUB`/`VFMSUBADD` are in for that reason, despite occurring zero times in 345M
+  instructions: the bit promises them.
+  **The rounding warning below was exactly right, and is what the task turned on.** `mul_add` is
+  fused on this target but rounds under the *host process's* MXCSR. Round-to-nearest uses it; the
+  three directed modes are derived exactly from the residual through integer arithmetic, so they
+  do not depend on the host's mode at all. Proved rather than asserted: replacing the guest-MXCSR
+  read with a hardcoded `Nearest` — the naive implementation — turns exactly one oracle case red,
+  and replacing the fused primitive with `a * b + c` turns seven red.
+  `isa_surface.expected` 7,090 -> 7,282 lines, `Executes` (CODE64) 2,137 -> 2,329, and nothing
+  outside FMA moved.
+
+  *The original entry, kept because its warning is the reason this went right:*
+  **P1.10 FMA - and only the ~16 encodings that exist.** The old plan called this "the single
   largest thing"; measured, it is **2.4% of the gap and fifth by count** - but **top-tier by
   breadth** (8 binaries including `ucrtbase` and every Rust binary). `VFMADDSUB`/`VFMSUBADD` occur
   **zero times in 345M instructions**, so implementing all 96 encodings would be work aimed at
@@ -317,10 +358,21 @@ by *breadth*, files out of 59:
   by M1's design pulls the whole family into the claimed set at once, and needs an `XCR0` model
   and the `XSTATE_BV` header layout. `XSETBV` is ring-0, so it is outside the claimed set by the
   "not privileged" predicate whatever else is decided. `FXSAVE`/`FXRSTOR` already execute, and
-  `XSAVEC64`/`XRSTOR64` have arms - which is where the second half of this task lives:
-  **`execute_xsavec64` (`src/engine/instructions/system.rs:706`) writes a hard-coded `0x037F`
-  control word into the saved image instead of the live one**, found while reading during the x87
-  work and not yet fixed. That one is a plain bug and does not need the decision above.
+  `XSAVEC64`/`XRSTOR64` have arms.
+  **The plain-bug half is done.** It was recorded as "a hard-coded `0x037F` control word" and was
+  larger: every field of component 0 was a constant and `ST0`-`ST7` were not written at all, while
+  `XRSTOR64` called the restore "mostly a no-op" — so a guest that saved and restored around a
+  call lost its whole FPU stack, silently. Both directions now go through the *one* implementation
+  of that layout that `FXSAVE`/`FXRSTOR` already had, and the component mask is respected: the
+  eight bytes between the x87 control fields and the ST slots are MXCSR and MXCSR_MASK, so saving
+  component 0 is two writes around them, not one across. And MXCSR_MASK itself, which the two
+  handlers disagreed about, was settled by executing `FXSAVE` on this CPU — `0x0000_FFFF`, so
+  `FXSAVE`'s `0xFFFF_FFFF` was the wrong one — and is now a single constant.
+  **What remains here, both measured rather than assumed:** component 2 (`YMM_Hi128`) is
+  **dropped rather than refused** in both directions — `EDX:EAX=7` returns `Ok` with
+  `XSTATE_BV=0x3`, so the header claims YMM was in its initial state; and `CPUID` leaf `0x0D`
+  answers zeros at subleaves 0, 1 and 2, so a guest that sizes its buffer from it gets a 0-byte
+  allocation and 576 bytes written over it. Both are the "refuse rather than guess" rule, unmet.
 
 **Moved:** P1.3's 33 remaining x87 encodings are **no longer Phase 1**; they belong immediately
 before Phase 3. They appear in **28-38 of 43 `SysWOW64` binaries** (the integer family,
