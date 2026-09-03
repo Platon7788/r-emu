@@ -94,12 +94,13 @@
 //! therefore assumed to model *nothing* about EVEX until somebody writes it
 //! into that table on purpose.
 //!
-//! The consequence is the property that matters: adding
-//! `Mnemonic::Vfmadd231ps => self.execute_vfmadd231ps(inst)` to the dispatch
-//! table tomorrow gains its author the VEX form and nothing else. The masked,
-//! broadcast, or rounded EVEX forms keep being refused until that author also
-//! opts in here — which is a line of code they have to write while looking at
-//! this documentation. Widening the exposure cannot happen by omission.
+//! The consequence is the property that matters, and P1.10's FMA landing is
+//! the worked example rather than a hypothetical now: adding
+//! `Mnemonic::Vfmadd231ps => self.execute_fma(inst)` to the dispatch table
+//! gained its author the VEX form and nothing else. The masked, broadcast, or
+//! rounded EVEX forms keep being refused until that author also opts in here
+//! — which is a line of code they have to write while looking at this
+//! documentation. Widening the exposure cannot happen by omission.
 //! `modelled_features`'s unit tests pin that.
 
 use crate::error::{EmulatorError, Result};
@@ -315,18 +316,19 @@ mod tests {
         assert!(err.contains("opmask"), "error must name the feature: {err}");
     }
 
-    /// Default-deny, proved on a mnemonic that has **no dispatch arm today**
-    /// and is the next one scheduled to get one (P1.7's FMA family).
+    /// Default-deny, proved on a mnemonic that now **does** have a dispatch
+    /// arm (P1.10's FMA family; `Mnemonic::Vfmadd231ps` dispatches to
+    /// `execute_fma`).
     ///
     /// The guard runs before the dispatch `match`, so this refusal does not
-    /// depend on whether `Mnemonic::Vfmadd231ps` has a handler. Adding
-    /// `Mnemonic::Vfmadd231ps => self.execute_vfmadd231ps(inst)` to
-    /// `execute_instruction` tomorrow changes nothing about this assertion:
-    /// the masked EVEX form stays refused until somebody adds an arm to
-    /// `modelled_features` as well. That is the whole property — a new handler
-    /// cannot silently widen the EVEX exposure.
+    /// depend on whether `Mnemonic::Vfmadd231ps` has a handler — it did not
+    /// change when the handler was added, and this test now demonstrates
+    /// that directly rather than by forecast: the masked EVEX form stays
+    /// refused even though the VEX form works, because nobody has added an
+    /// arm for it to `modelled_features`. That is the whole property — a new
+    /// handler cannot silently widen the EVEX exposure.
     #[test]
-    fn a_future_handlers_masked_evex_form_is_already_refused() {
+    fn a_working_handlers_masked_evex_form_is_already_refused() {
         assert_eq!(
             modelled_features(Mnemonic::Vfmadd231ps),
             EvexFeature::empty(),

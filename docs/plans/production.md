@@ -92,8 +92,11 @@ is gated by the differential oracle; that is what makes "implemented" mean anyth
   unsupported.
   **Default-deny, and verified as such:** the opt-in table is a separate match from the dispatch
   table with an empty catch-all, so a new handler gains its author the VEX form and nothing
-  else. Checked by adding a `Vfmadd231ps` arm — P1.7's next mnemonic — and confirming its masked
-  EVEX form is still refused.
+  else. Checked by adding a `Vfmadd231ps` arm — then P1.10's next mnemonic, with no dispatch arm
+  of its own yet — and confirming its masked EVEX form was still refused. P1.10 has since landed
+  and given it a real one (`execute_fma`, commit `1f45081`): the same mnemonic that was checked as
+  a hypothetical is now a shipped handler, and its masked EVEX form is still refused — a stronger
+  result than the one originally verified, not a weaker one.
   **Measured, with the denominator reproduced to the unit:** of 1,496 encodable masked forms,
   306 previously *ran to completion with the opmask silently ignored*; **2 now do**, and those
   two are the `VPXORQ` codes that genuinely model it. Zero capability lost — the list of
@@ -168,14 +171,17 @@ three pieces below turn the method into machinery, and they come **before** the 
 work because they make every later wave self-checking rather than checked by whoever is driving.
 
 - [x] **M1 The `Code`-keyed expectation file — done.** `remu64/tests/isa_surface.{rs,expected}`,
-  7,259 lines, one per encoding, compared **in both directions**, sweeping in 0.07s.
+  7,259 lines whole-file (7,090 of them `CODE` rows, one per encoding), compared **in both
+  directions**, sweeping in 0.07s.
   The claimed set is **computed rather than listed**: four pure-`iced` predicates
   (`is_instruction`, mode legality, `!is_privileged` — whose flag covers ring-0 *and* IOPL, which
   is exactly P1.12's rule — and `encoding() in {Legacy, VEX, EVEX}`, which drops XOP/3DNow!/KNC
   without naming a mnemonic), plus one that makes the set **grow by itself**: a family is claimed
-  when remu64's own CPUID, *executed in the engine*, sets its advertising bit. So AES, SHA,
-  PCLMUL, FMA and F16C are absent today **because their bits are clear**, and P1.8 setting bit 25
-  makes them appear with no edit to the test.
+  when remu64's own CPUID, *executed in the engine*, sets its advertising bit. So AES, SHA, PCLMUL
+  and F16C are absent today **because their bits are clear**, and P1.8 setting bit 25 makes them
+  appear with no edit to the test — which is exactly what happened to FMA under P1.10 setting bit
+  12: it was on this same list until the bit went live, and then it grew into the claimed set by
+  itself.
   Two exceptions, argued in the file: MMX (bit deliberately clear while P1.13 is open) and EVEX
   (keyed structurally on `encoding()`, not on fourteen `AVX512_*` names that would rot when iced
   adds a fifteenth — P1.6 made remu64's EVEX answer a *decision*, and a decision must not drift).
@@ -230,16 +236,22 @@ work because they make every later wave self-checking rather than checked by who
   this branch corrects its own record in the open rather than rewriting history:** `c8758c4`'s
   message states that 219 of the 313 rows fall in the claimed set; the claimed-set figure is 222,
   not 219 — the agreeing count above and the three named EVEX divergences are unaffected. And
-  `96cc0c2`'s message states "130 FMA rows, zero of them `Executes`"; the reproducible figure is
-  **404 rows, 202 per mode — 147 `NoArm` and 55 `RefusedByGuard` in each — and zero `Executes`**,
-  from:
+  `96cc0c2`'s message states "130 FMA rows, zero of them `Executes`"; at the time this paragraph
+  was written the reproducible figure was **404 rows, 202 per mode — 147 `NoArm` and 55
+  `RefusedByGuard` in each — and zero `Executes`**, from:
   ```
   grep -cE "^CODE(64|32) (VEX_|EVEX_)?Vf(n?m(add|sub))" remu64/tests/isa_surface.expected
   grep -E "^CODE(64|32) (VEX_|EVEX_)?Vf(n?m(add|sub))" remu64/tests/isa_surface.expected \
       | awk '{print $1, $3}' | sort | uniq -c
   ```
-  a hand-carried count beside a generated artefact goes stale; a count that ships with the
-  command that regenerates it does not.
+  **P1.10, later in this same branch, made every number in that paragraph wrong** by setting the
+  FMA CPUID bit and dispatching the family. Run today, those same two commands report **596 rows,
+  298 per mode — 192 `Executes`, 51 `NoArm` and 55 `RefusedByGuard` in each** — `RefusedByGuard`
+  unchanged (the EVEX-masked forms P1.6's guard already refused), `NoArm` down and `Executes` up
+  by exactly the encodings P1.10 wired in. This is the argument surviving its own counter-example:
+  a hand-carried count beside a generated artefact goes stale — this one did, mid-branch — but a
+  count that ships with the command that regenerates it is discoverable in one line instead of
+  never, which is what just happened.
 
 ## Phase 1 - the remaining work, ordered by measurement
 
@@ -315,8 +327,8 @@ by *breadth*, files out of 59:
   do not depend on the host's mode at all. Proved rather than asserted: replacing the guest-MXCSR
   read with a hardcoded `Nearest` — the naive implementation — turns exactly one oracle case red,
   and replacing the fused primitive with `a * b + c` turns seven red.
-  `isa_surface.expected` 7,090 -> 7,282 lines, `Executes` (CODE64) 2,137 -> 2,329, and nothing
-  outside FMA moved.
+  `isa_surface.expected` 7,090 -> 7,282 `CODE` rows (whole-file 7,259 -> 7,451 lines),
+  `Executes` (CODE64) 2,137 -> 2,329, and nothing outside FMA moved.
 
   *The original entry, kept because its warning is the reason this went right:*
   **P1.10 FMA - and only the ~16 encodings that exist.** The old plan called this "the single

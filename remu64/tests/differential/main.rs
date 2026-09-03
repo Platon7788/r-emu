@@ -173,18 +173,21 @@
 //!   561 of 1733 EVEX encodings landing on some handler this way. None of them
 //!   should. That is a correctness question for whoever adds EVEX, not a gap in
 //!   this file.
-//! - **The AVX/AVX2/FMA encodings with no dispatch arm**, which `avx.rs` names
-//!   in full. AVX2 is complete (172 of 172); AVX has 44 encodings missing and
-//!   FMA has all 96.
-//! - **A varied MXCSR rounding mode, for everything but the square roots**, and
-//!   **the x87 80-bit memory formats**. Both are cases where remu64 holds less
-//!   state than the hardware — its ordinary floating point is Rust arithmetic
-//!   that inherits the *host process's* rounding mode rather than the emulated
-//!   MXCSR, and its FPU stack is `f64` — so the divergence would be constant
-//!   and uninformative rather than a finding. The square roots are the one
-//!   family that derives its directed result from the nearest one instead of
-//!   asking the host, so they *are* run under all four modes; `Case::rounding`,
-//!   `floats.rs` and `x87.rs` set out each in full.
+//! - **The AVX/AVX2 encodings with no dispatch arm**, which `avx.rs` names in
+//!   full. AVX2 is complete (172 of 172); AVX has 14 encodings missing. FMA
+//!   used to head this list at all 96 encodings — P1.10 closed it, and
+//!   `avx.rs` (updated in the same commit) is the authority for the current
+//!   count.
+//! - **A varied MXCSR rounding mode, for everything but the square roots and
+//!   FMA**, and **the x87 80-bit memory formats**. Both are cases where
+//!   remu64 holds less state than the hardware — its ordinary floating point
+//!   is Rust arithmetic that inherits the *host process's* rounding mode
+//!   rather than the emulated MXCSR, and its FPU stack is `f64` — so the
+//!   divergence would be constant and uninformative rather than a finding.
+//!   The square roots and FMA are the two families that derive their
+//!   directed result from the nearest one instead of asking the host, so
+//!   they *are* run under all four modes; `Case::rounding`, `floats.rs`,
+//!   `x87.rs` and `fma::fma_directed_rounding` set out each in full.
 //! - **Memory operands beyond the scratch stack**, and RIP-relative
 //!   addressing, which cannot name the same byte in both engines.
 //! - **`Mode16` string operations**, and the 16-bit address size generally.

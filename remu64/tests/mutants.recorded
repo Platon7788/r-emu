@@ -60,6 +60,23 @@
 # A file in the scope must appear exactly once, as a block or as a
 # `not-measured:` line. A unit test in xtask enforces that, so this file cannot
 # imply coverage it never had by leaving something out.
+#
+# WHAT THIS RECORD CANNOT DETECT
+#
+# The checks above are real, but they do not close every gap in the gate, and
+# a record whose whole argument is self-honesty should name its own blind
+# spots:
+#
+#   * `measured:` is free text. `--recheck` reads the outcome directory it
+#     names without checking that directory was produced by the *current*
+#     source, so a file rewritten since that run would still print `ok`.
+#   * a mutant that moves from `caught` to `timeout` between runs produces a
+#     stale-counts note and exit 0 -- even though the paragraph above argues
+#     at length that `unviable` must not be folded into `caught` for exactly
+#     this reason (a category change silently stops meaning what it used to).
+#   * `counts:` is not enforced against the run by design; only the survivor
+#     identities are the gate. That is true, and the command says so at
+#     runtime -- but until now it was not said here.
 
 # The three `carried_features` survivors this block used to name -- EVEX.b's
 # broadcast, embedded-rounding and suppress-all-exceptions bits -- were closed

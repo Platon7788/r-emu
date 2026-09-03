@@ -392,19 +392,22 @@ fn evex_compare_to_a_mask_register_is_refused() {
     assert!(msg.contains("mask-register"), "{msg}");
 }
 
-/// The default-deny property, stated against a mnemonic that has **no dispatch
-/// arm today** and is next in line to get one.
+/// The default-deny property, stated against a mnemonic that now *does* have a
+/// working dispatch arm.
 ///
-/// `Mnemonic::Vfmadd231ps` is P1.7's target. It is refused today because no arm
-/// exists; the point of this test is that it will still be refused *in its
-/// masked EVEX form* on the day an arm is added, because the guard runs before
-/// the dispatch `match` and consults a separate opt-in table whose fall-through
-/// is "models nothing". The unit tests in `src/engine/evex.rs` assert that
-/// second half directly, on the guard rather than on the dispatch table, since
-/// only they can see the table. Here we pin the end-to-end half: it is refused,
-/// and once FMA lands this assertion must be *re-argued* rather than deleted.
+/// `Mnemonic::Vfmadd231ps` was P1.10's target; FMA landed in commit `1f45081`
+/// and `execute_fma` handles it. This test used to prove the nearly-free
+/// property "a mnemonic with no handler is refused" — that argument no longer
+/// applies. What it proves now is the strictly stronger claim the guard exists
+/// for: the guard refuses this mnemonic's masked EVEX form *even though the
+/// VEX form works*, because the guard runs before the dispatch `match` and
+/// consults a separate opt-in table whose fall-through is "models nothing",
+/// independent of whether a handler exists. The unit tests in
+/// `src/engine/evex.rs` assert that half directly, on the guard rather than on
+/// the dispatch table, since only they can see the table. Here we pin the
+/// end-to-end half.
 #[test]
-fn a_future_handlers_masked_evex_form_is_refused_today() {
+fn a_working_handlers_masked_evex_form_is_refused_today() {
     // vfmadd231ps xmm0{k1}, xmm1, xmm2 — EVEX.128
     let code = [0x62, 0xF2, 0x75, 0x09, 0xB8, 0xC2];
     let (r, out) = run_xmm(&code, POISON, 0);

@@ -43,9 +43,15 @@
 //!
 //! and the mode then picks a side of that bracket. Note what the bracket needs
 //! of `n`: only that it is a *faithful* rounding of the exact result — one of
-//! the two neighbours. Every IEEE-754 rounding mode produces one, so the three
-//! directed modes stay correct even if the host process's own MXCSR is not
-//! round-to-nearest. Round-to-nearest is the one mode that returns `n`
+//! the two neighbours. Every IEEE-754 rounding mode produces one, so on this
+//! bracket the three directed modes stay correct even if the host process's
+//! own MXCSR is not round-to-nearest. (The one exception is the residual == 0
+//! case below, where the exact result is representable and there is no
+//! bracket to pick a side of: `Down` corrects the sign of an exact-zero
+//! cancellation by hand, but `Up` and round-toward-zero return the host's `n`
+//! verbatim, so only there does the host's rounding mode still reach the
+//! guest — harmlessly, since remu64 never changes it and the process default
+//! is round-to-nearest.) Round-to-nearest is the one mode that returns `n`
 //! unexamined, and it is the mode the rest of remu64's floating point already
 //! inherits from the host.
 //!

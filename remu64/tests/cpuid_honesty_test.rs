@@ -40,13 +40,14 @@
 //! VPHMINPOSUW and VMASKMOVDQU have no dispatch arm. (SSE3, SSSE3, SSE4.1,
 //! AVX2, BMI1, BMI2 and — as of P1.10, and unlike every earlier revision of
 //! this paragraph, which named the whole of it as missing — FMA have none
-//! left; the P1.5 probe measured that.) Those names are carried here rather than replaced by a pointer,
-//! deliberately: this file's whole subject is a *set bit* promising an
-//! instruction that is not there, and that argument is abstract until a name
-//! makes it concrete. But they are not a source — every one was re-derived
-//! from `tests/isa_surface.expected`, where a `NoArm` line **is** the
-//! definition of "no dispatch arm", and that file is what a reader should
-//! check them against rather than trusting this paragraph. The probes below
+//! left; the P1.5 probe measured that.) Those names are carried here rather
+//! than replaced by a pointer, deliberately: this file's whole subject is a
+//! *set bit* promising an instruction that is not there, and that argument is
+//! abstract until a name makes it concrete. But they are not a source — every
+//! one was re-derived from `tests/isa_surface.expected`, where a `NoArm` line
+//! **is** the definition of "no dispatch arm", and that file is what a reader
+//! should check them against rather than trusting this paragraph. The probes
+//! below
 //! are the defining members of each set, not its
 //! closure, and `tests/differential/{packed,avx,x87,main}.rs` carry the
 //! measured gap lists in full. The
