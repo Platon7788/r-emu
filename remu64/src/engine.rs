@@ -259,6 +259,15 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
 /// FRSTOR. That exception is precisely what makes the packer `GetEIP` idiom
 /// `fldz; fnstenv [esp-0Ch]; pop eax` yield the address of the `fldz`.
 ///
+/// The 287-era leftovers `FNENI`, `FNDISI` and `FNSETPM` are *absent*, and that
+/// is a measurement too: on this host `fldz; fneni; fnstenv` reports the
+/// `FLDZ`'s address, so they are in the control subset with `FNSTENV` and not
+/// with `FNOP`. `FFREEP`, `FSTPNCE`, `FBLD` and `FBSTP` are present for the same
+/// reason in the other direction — each of them moves FIP to its own address.
+/// `obsolete_287_control_instructions`, `undocumented_free_and_store_aliases`
+/// and `packed_decimal_stores` in `tests/differential/x87.rs` carry a
+/// `fip_case` apiece for all seven, so both halves are held by execution.
+///
 /// Listed positively rather than derived from iced's CPUID data, which spreads
 /// x87 over FPU/FPU287/FPU387/FPU_and_CMOV; extend it alongside any new x87
 /// handler.
@@ -331,6 +340,10 @@ fn updates_fpu_instruction_pointer(mnemonic: Mnemonic) -> bool {
             | Mnemonic::Fdecstp
             | Mnemonic::Fincstp
             | Mnemonic::Ffree
+            | Mnemonic::Ffreep
+            | Mnemonic::Fstpnce
+            | Mnemonic::Fbld
+            | Mnemonic::Fbstp
             | Mnemonic::Fcmovb
             | Mnemonic::Fcmove
             | Mnemonic::Fcmovbe
@@ -2061,7 +2074,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Fld => self.execute_fld(inst),
             Mnemonic::Fld1 => self.execute_fld_const(1.0),
             Mnemonic::Fldz => self.execute_fld_const(0.0),
-            Mnemonic::Fst | Mnemonic::Fstp => self.execute_fst(inst),
+            // FSTPNCE is the undocumented `DD D8+i` alias of FSTP ST(i); see
+            // `execute_fst` for what "no check for exceptions" costs in an
+            // engine that masks all six of them.
+            Mnemonic::Fst | Mnemonic::Fstp | Mnemonic::Fstpnce => self.execute_fst(inst),
+            Mnemonic::Fbld => self.execute_fbld(inst),
+            Mnemonic::Fbstp => self.execute_fbstp(inst),
             Mnemonic::Fadd => self.execute_fpu_arith(inst),
             Mnemonic::Faddp => self.execute_fpu_arith(inst),
             Mnemonic::Fsub => self.execute_fpu_arith(inst),
@@ -2095,6 +2113,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Fldcw => self.execute_fldcw(inst),
             Mnemonic::Fnstsw | Mnemonic::Fstsw => self.execute_fnstsw(inst),
             Mnemonic::Fnstenv => self.execute_fnstenv(inst),
+            Mnemonic::Fldenv => self.execute_fldenv(inst),
+            Mnemonic::Fnsave => self.execute_fnsave(inst),
+            Mnemonic::Frstor => self.execute_frstor(inst),
             Mnemonic::Fnstcw | Mnemonic::Fstcw => self.execute_fnstcw(inst),
             Mnemonic::Ldmxcsr | Mnemonic::Vldmxcsr => self.execute_ldmxcsr(inst),
             Mnemonic::Stmxcsr | Mnemonic::Vstmxcsr => self.execute_stmxcsr(inst),
@@ -2137,7 +2158,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Fnclex => self.execute_fnclex(),
             Mnemonic::Fdecstp => self.execute_fdecstp(),
             Mnemonic::Fincstp => self.execute_fincstp(),
-            Mnemonic::Ffree => self.execute_ffree(inst),
+            // FFREEP is the undocumented `DF /0` alias: free ST(i), then pop.
+            Mnemonic::Ffree | Mnemonic::Ffreep => self.execute_ffree(inst),
+            // The 287-era control instructions, which are no-ops on every
+            // processor since the 387 — measured on this host rather than
+            // assumed. See `execute_x87_obsolete_noop`.
+            Mnemonic::Fneni | Mnemonic::Fndisi | Mnemonic::Fnsetpm => {
+                self.execute_x87_obsolete_noop()
+            }
             Mnemonic::Rdsspq => self.execute_rdsspq(inst),
             Mnemonic::Clflushopt => self.execute_clflush(inst), // Same as CLFLUSH for emulation
             Mnemonic::Adc => self.execute_adc(inst),

@@ -526,6 +526,38 @@ impl FpuState {
         self.tag_word = (self.tag_word & !(0b11 << shift)) | (tag << shift);
     }
 
+    /// Install the tag word an `FLDENV` or `FRSTOR` image carries — which is
+    /// **not** the same as storing it.
+    ///
+    /// The hardware keeps one *valid* bit per physical register and derives the
+    /// two-bit tag from the register's contents whenever it is asked for one,
+    /// so only "empty against not-empty" survives a load. Measured on the host:
+    /// `fninit; fld 1.5; fldenv <tag word 0xAAAA>; fnstenv` reports `0x1555`,
+    /// not the `0xAAAA` that went in — every not-empty slot came back re-derived
+    /// from its value, seven zeros tagged `01` and the loaded 1.5 tagged `00`.
+    /// `0x5555` and `0x0000` over the same stack report `0x1555` too, and
+    /// `0xFFFF` — all empty — is the one word that survives unchanged.
+    ///
+    /// So an implementation that assigned `tag_word = stored` would agree with
+    /// the hardware only on the all-empty image, and disagree on every image a
+    /// real `FNSAVE` ever wrote.
+    ///
+    /// `FXRSTOR`'s abridged byte says the same thing in one bit per register;
+    /// `load_x87_legacy_state` spells that path out separately because the
+    /// field is a different width, but it is this rule.
+    pub fn load_tag_word(&mut self, stored: u16) {
+        let mut rebuilt = 0u16;
+        for physical in 0..8usize {
+            let tag = if (stored >> (physical * 2)) & 0b11 == FPU_TAG_EMPTY {
+                FPU_TAG_EMPTY
+            } else {
+                Self::tag_for(self.st_regs[physical])
+            };
+            rebuilt |= tag << (physical * 2);
+        }
+        self.tag_word = rebuilt;
+    }
+
     /// The status word as `FNSTSW`/`FNSTENV` observe it.
     ///
     /// TOP is kept in its own field for convenience, but architecturally it

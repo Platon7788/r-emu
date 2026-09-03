@@ -89,6 +89,96 @@ pub(crate) const XMM_REGISTERS: [Register; 16] = [
     Register::XMM15,
 ];
 
+/// Where the four fields this engine models sit in an FPU environment image,
+/// and how long that image is.
+///
+/// **The two sizes are not one layout with a length attached.** The 28-byte
+/// image is the 32-bit protected-mode one: each of the three 16-bit state words
+/// occupies a 32-bit slot whose upper half is reserved, and the instruction
+/// pointer is a 32-bit offset at +12. The 14-byte image is the 16-bit one:
+/// the same three words packed with no padding at all, and a 16-bit pointer at
+/// +6. Every field but the control word therefore lands somewhere different,
+/// which is why this is a table rather than a `wide` flag threaded through four
+/// handlers — `FNSTENV`, `FLDENV`, `FNSAVE` and `FRSTOR` all read it, and a
+/// disagreement between any two of them would be invisible in a round trip that
+/// used the same wrong offsets in both directions.
+///
+/// Checked against the host, not only against the manual: `fnstenv` after three
+/// pushes writes `7F 03 FF FF | 00 28 FF FF | FF 03 FF FF | <FIP32>` at 28
+/// bytes and `7F 03 | 00 28 | FF 03 | <FIP16>` at 14, and `fldenv` of an image
+/// carrying `0xDEADBEEF` at +12 (28-byte) or `0xBEEF` at +6 (14-byte) reports
+/// exactly those back through `FNSTENV`.
+#[derive(Clone, Copy)]
+struct EnvironmentLayout {
+    /// Total length of the environment image. The control word is at 0 in both.
+    len: usize,
+    /// Offset of the status word, TOP included in bits 11-13.
+    status: usize,
+    /// Offset of the tag word.
+    tag: usize,
+    /// Offset and width of the FPU instruction-pointer *offset* field. The
+    /// selector beside it is not modelled: this host writes zero there — the
+    /// FCS/FDS deprecation modern parts implement — and so does this engine.
+    instruction_pointer: usize,
+    /// See [`Self::instruction_pointer`].
+    pointer_width: usize,
+}
+
+/// The 16-bit environment image, which the operand-size prefix selects.
+const ENVIRONMENT_16: EnvironmentLayout = EnvironmentLayout {
+    len: 14,
+    status: 2,
+    tag: 4,
+    instruction_pointer: 6,
+    pointer_width: 2,
+};
+
+/// The 32-bit environment image. See [`ENVIRONMENT_16`].
+const ENVIRONMENT_32: EnvironmentLayout = EnvironmentLayout {
+    len: 28,
+    status: 4,
+    tag: 8,
+    instruction_pointer: 12,
+    pointer_width: 4,
+};
+
+/// The larger of the two environment images, so one buffer serves both.
+const ENVIRONMENT_MAX: usize = 28;
+
+/// The eight `ST` slots an `FNSAVE`/`FRSTOR` image carries after its
+/// environment: 10 bytes each, in `ST(0)`..`ST(7)` order, in the **legacy
+/// 80-bit format** — not `FXSAVE`'s 16-byte-stride MMX-aliased slots.
+///
+/// That is why `store_x87_legacy_state` is not reused here despite describing
+/// "the same" eight registers: the stride is 10 rather than 16, the environment
+/// in front of it is a different layout at a different length, and there is no
+/// abridged tag byte. Sharing the *encoding* — `f64_to_f80` — is the part the
+/// two genuinely have in common, and that is shared.
+const SAVE_REGISTER_BYTES: usize = 80;
+
+/// The larger of the two save images: [`ENVIRONMENT_32`] plus the eight slots.
+const SAVE_MAX: usize = ENVIRONMENT_MAX + SAVE_REGISTER_BYTES;
+
+/// The 80-bit packed-decimal *indefinite*, which `FBSTP` stores in place of a
+/// value it cannot represent (Intel SDM Vol. 1, 4.7): sign byte `0xFF` and the
+/// top digit byte `0xFF`, with `0xC0` beneath it.
+///
+/// Measured rather than transcribed — this host writes
+/// `00 00 00 00 00 00 00 C0 FF FF` for `+1e18`, for `-1e18`, for either
+/// infinity and for a NaN, and raises `IE` with it in each case.
+const BCD_INDEFINITE: [u8; 10] = [0, 0, 0, 0, 0, 0, 0, 0xC0, 0xFF, 0xFF];
+
+/// One past the largest magnitude eighteen packed decimal digits can hold.
+///
+/// Written as the *exclusive* bound because the inclusive one is not
+/// representable: `999_999_999_999_999_999f64` rounds to exactly `1e18`, so a
+/// `<=` test against it would let the first value that does **not** fit through.
+/// `1e18` is exact as an `f64` (2^18 · 5^18, and 5^18 < 2^53), so `< BCD_LIMIT`
+/// is an exact test, and the largest integral `f64` below it —
+/// `999_999_999_999_999_872` — is eighteen digits, which is what the hardware
+/// stores.
+const BCD_LIMIT: f64 = 1e18;
+
 /// The C3/C2/C0 encoding `FCOM` writes for `a` against `b` (Intel SDM Vol. 2,
 /// FCOM): greater is all clear, less is C0, equal is C3, and unordered is all
 /// three — which is what makes `sahf` after `fnstsw ax` land the result on
@@ -322,11 +412,30 @@ fn f80_to_f64(bytes: [u8; 10]) -> f64 {
     if exponent == 0x7FFF {
         // A maximal exponent is infinity when only the integer bit is set,
         // and a NaN otherwise.
-        return if significand << 1 == 0 {
-            sign * f64::INFINITY
-        } else {
-            f64::NAN
-        };
+        if significand << 1 == 0 {
+            return sign * f64::INFINITY;
+        }
+        // A NaN, and it keeps its sign and its payload. Returning the bare
+        // `f64::NAN` here — which is what this did — throws away both, and
+        // `FNSAVE`/`FRSTOR` is where that shows: the oracle's very first draw
+        // saved a negative quiet NaN and restored a positive one, so a second
+        // `FNSAVE` wrote a sign byte the hardware did not.
+        //
+        // The narrowing is the obvious one. f80 significand bit 62 is the quiet
+        // bit and lands on f64 fraction bit 51, so a right shift of 11 carries
+        // the quiet bit and the 51 payload bits below it across and drops the
+        // low 11. Dropping all of them would leave a zero fraction, which
+        // encodes an infinity rather than a NaN, so a payload that lived only
+        // down there is replaced by the smallest one that survives — lossy, and
+        // reachable only from an 80-bit image this engine did not write, since
+        // every NaN it puts *into* one came from an `f64` and has eleven zeros
+        // at the bottom by construction.
+        let sign_bit = ((sign_exponent & 0x8000) as u64) << 48;
+        let mut fraction = (significand >> 11) & 0x000F_FFFF_FFFF_FFFF;
+        if fraction == 0 {
+            fraction = 1;
+        }
+        return f64::from_bits(sign_bit | 0x7FF0_0000_0000_0000 | fraction);
     }
     if significand == 0 {
         return sign * 0.0;
@@ -468,6 +577,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     /// FST / FSTP: store ST(0), popping afterwards for the P forms.
+    ///
+    /// `FSTPNCE` (`DD D8+i`, undocumented) is `FSTP ST(i)` with the "no check
+    /// for exceptions" the name expands to, and it shares this handler. That
+    /// sharing is a claim about the check rather than about the store: this
+    /// engine masks all six exceptions at `FNINIT` and models no mechanism for
+    /// delivering an unmasked one — the same exclusion `execute_fwait`
+    /// documents — so there is no check here for `FSTPNCE` to be skipping, and
+    /// the two are the same instruction under that assumption. Measured on the
+    /// host, `fstpnce st(1)` moves ST(0)'s value into ST(1) and pops, leaving
+    /// exactly the TOP and tag word `fstp st(1)` leaves.
     pub(crate) fn execute_fst(&mut self, inst: &Instruction) -> Result<()> {
         let value = self.engine.cpu.fpu.read_st(0);
 
@@ -478,7 +597,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             | Code::Fstp_m80fp
             | Code::Fstp_sti
             | Code::Fstp_sti_DFD0
-            | Code::Fstp_sti_DFD8 => true,
+            | Code::Fstp_sti_DFD8
+            | Code::Fstpnce_sti => true,
             code => {
                 return Err(EmulatorError::UnsupportedInstruction(format!(
                     "Unsupported FST/FSTP encoding: {:?}",
@@ -1154,18 +1274,76 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
+    /// Fill `image[..layout.len]` with the FPU environment, at the offsets
+    /// [`EnvironmentLayout`] names.
+    ///
+    /// Every byte of the image is written, reserved fields included, so the
+    /// result does not depend on what the buffer held first. Those reserved
+    /// fields go out as **zero**, which this host does not do — it writes
+    /// `0xFFFF` into the upper half of each 32-bit state slot — and neither
+    /// answer is more correct than the other, so `tests/differential/x87.rs`
+    /// blanks them before comparing rather than pinning one CPU's choice. The
+    /// FPU data pointer and both selectors go out as zero too, for the harder
+    /// reason that this engine tracks neither.
+    fn store_x87_environment(&self, layout: EnvironmentLayout, image: &mut [u8]) {
+        let fpu = &self.engine.cpu.fpu;
+        image[..layout.len].fill(0);
+        image[0..2].copy_from_slice(&fpu.control_word.to_le_bytes());
+        image[layout.status..layout.status + 2]
+            .copy_from_slice(&fpu.status_word_with_top().to_le_bytes());
+        image[layout.tag..layout.tag + 2].copy_from_slice(&fpu.tag_word.to_le_bytes());
+
+        let pointer = fpu.last_instruction_pointer.to_le_bytes();
+        let at = layout.instruction_pointer;
+        image[at..at + layout.pointer_width].copy_from_slice(&pointer[..layout.pointer_width]);
+    }
+
+    /// Read an FPU environment back out of `image`, the exact inverse of
+    /// [`Self::store_x87_environment`], and return the **stored tag word** so a
+    /// caller that also loads registers can re-apply it after they land.
+    ///
+    /// TOP travels inside the status word's bits 11-13 and is split back out
+    /// here, which has to happen before any `ST(i)` is written — `ST(i)` is only
+    /// defined relative to TOP. The tag word is installed through
+    /// `FpuState::load_tag_word`, which explains why storing it verbatim would
+    /// be wrong; `FRSTOR` calls that a second time once the register values are
+    /// in place, since the tags it derives depend on them.
+    ///
+    /// The status word is taken as the image gives it. The hardware does not
+    /// quite: bits 7 (ES) and 15 (B) are *derived* from the exception flags and
+    /// masks rather than loaded, so a host that is handed `0xFFFF` reports
+    /// `0x7F7F` back. This engine models neither bit anywhere — it never sets
+    /// them — so the two agree on every image whose ES and B are clear, which is
+    /// every image a real `FNSTENV`/`FNSAVE` on either engine ever wrote. See
+    /// the gap list in `tests/differential/x87.rs`.
+    fn load_x87_environment(&mut self, layout: EnvironmentLayout, image: &[u8]) -> u16 {
+        let at = layout.status;
+        let status_word = u16::from_le_bytes([image[at], image[at + 1]]);
+        let at = layout.tag;
+        let tag_word = u16::from_le_bytes([image[at], image[at + 1]]);
+        let mut pointer = [0u8; 8];
+        let at = layout.instruction_pointer;
+        pointer[..layout.pointer_width].copy_from_slice(&image[at..at + layout.pointer_width]);
+
+        let fpu = &mut self.engine.cpu.fpu;
+        fpu.control_word = u16::from_le_bytes([image[0], image[1]]);
+        fpu.top = ((status_word >> 11) & 7) as u8;
+        fpu.status_word = status_word & !0x3800;
+        fpu.last_instruction_pointer = u64::from_le_bytes(pointer);
+        fpu.load_tag_word(tag_word);
+        tag_word
+    }
+
     /// FNSTENV: write the FPU environment image, then mask every
     /// floating-point exception (Intel SDM Vol. 2 "FSTENV").
     ///
-    /// The 28-byte 32-bit protected-mode image places CW/SW/TW at +0/+4/+8
-    /// and the instruction-pointer offset at +0Ch; the 14-byte 16-bit image
-    /// packs them at +0/+2/+4 with the offset at +6. Only the offsets are
-    /// meaningful here — the selector and opcode fields are written as zero,
-    /// since the engine models neither a descriptor table nor FOP.
+    /// The two image sizes are [`ENVIRONMENT_32`] and [`ENVIRONMENT_16`], which
+    /// is where the field offsets live and where the argument for their being a
+    /// table rather than a flag is made.
     pub(crate) fn execute_fnstenv(&mut self, inst: &Instruction) -> Result<()> {
-        let wide = match inst.code() {
-            Code::Fnstenv_m28byte => true,
-            Code::Fnstenv_m14byte => false,
+        let layout = match inst.code() {
+            Code::Fnstenv_m28byte => ENVIRONMENT_32,
+            Code::Fnstenv_m14byte => ENVIRONMENT_16,
             code => {
                 return Err(EmulatorError::UnsupportedInstruction(format!(
                     "Unsupported FNSTENV encoding: {:?}",
@@ -1175,29 +1353,257 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         let addr = self.calculate_memory_address(inst, 0)?;
-        let fpu = &self.engine.cpu.fpu;
-        let control_word = fpu.control_word;
-        let status_word = fpu.status_word_with_top();
-        let tag_word = fpu.tag_word;
-        let instruction_pointer = fpu.last_instruction_pointer;
-
-        if wide {
-            let mut image = [0u8; 28];
-            image[0..2].copy_from_slice(&control_word.to_le_bytes());
-            image[4..6].copy_from_slice(&status_word.to_le_bytes());
-            image[8..10].copy_from_slice(&tag_word.to_le_bytes());
-            image[12..16].copy_from_slice(&(instruction_pointer as u32).to_le_bytes());
-            self.mem_write_with_hooks(addr, &image)?;
-        } else {
-            let mut image = [0u8; 14];
-            image[0..2].copy_from_slice(&control_word.to_le_bytes());
-            image[2..4].copy_from_slice(&status_word.to_le_bytes());
-            image[4..6].copy_from_slice(&tag_word.to_le_bytes());
-            image[6..8].copy_from_slice(&(instruction_pointer as u16).to_le_bytes());
-            self.mem_write_with_hooks(addr, &image)?;
-        }
+        let mut image = [0u8; ENVIRONMENT_MAX];
+        self.store_x87_environment(layout, &mut image);
+        self.mem_write_with_hooks(addr, &image[..layout.len])?;
 
         self.engine.cpu.fpu.control_word |= 0x3F;
+        Ok(())
+    }
+
+    /// FLDENV: load the FPU environment — control, status and tag words and the
+    /// instruction pointer — and **leave the eight data registers exactly as
+    /// they were**.
+    ///
+    /// That is the whole difference between this and `FRSTOR`, and it is not
+    /// visible in a test whose registers happen to hold what the image claims.
+    /// Demonstrated on the host: build a stack, `FLDENV` an environment naming a
+    /// different TOP, and the value the new `ST(0)` reports is the one that was
+    /// already in that physical register — not a slot from the image, and not
+    /// zero. `load_environment_leaves_the_stack_registers_alone` in
+    /// `tests/differential/x87.rs` is that sequence, at both image sizes.
+    ///
+    /// The tag word is a consequence of the registers rather than a copy of the
+    /// image's: `FpuState::load_tag_word` keeps only empty-against-not-empty
+    /// and re-derives the rest from the values that stayed put, which is what
+    /// the hardware does and is measured there.
+    pub(crate) fn execute_fldenv(&mut self, inst: &Instruction) -> Result<()> {
+        let layout = match inst.code() {
+            Code::Fldenv_m28byte => ENVIRONMENT_32,
+            Code::Fldenv_m14byte => ENVIRONMENT_16,
+            code => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported FLDENV encoding: {:?}",
+                    code
+                )));
+            }
+        };
+
+        let addr = self.calculate_memory_address(inst, 0)?;
+        let mut image = [0u8; ENVIRONMENT_MAX];
+        self.mem_read_with_hooks(addr, &mut image[..layout.len])?;
+        self.load_x87_environment(layout, &image);
+        Ok(())
+    }
+
+    /// FNSAVE: write the environment **and** the eight data registers, then
+    /// initialise the FPU exactly as `FNINIT` does (Intel SDM Vol. 2 "FSAVE").
+    ///
+    /// The second half is the one that gets forgotten, and a test that only
+    /// reads the saved image back cannot see it missing. Measured on the host:
+    /// `fldcw 0x0300; fnsave; fnstcw` reports `0x037F`, and an `FNSTENV` after
+    /// the save reports status word 0, tag word `0xFFFF` and FIP 0 whatever the
+    /// stack held a moment earlier. `save_writes_the_whole_state_and_reinitialises`
+    /// in `tests/differential/x87.rs` reads the environment back after the save
+    /// for exactly that reason.
+    ///
+    /// What the re-initialisation does *not* do is clear the registers. Measured
+    /// too: two `FNSAVE`s in a row write the same eight slots, the second one
+    /// out of registers the first had already tagged empty. That is why this
+    /// calls [`Self::reset_x87`] — `FNINIT`'s state — rather than
+    /// [`Self::initialize_x87_state`], which zeroes them and belongs to
+    /// `XRSTOR`'s initial *configuration*.
+    ///
+    /// The register slots are 10 bytes each in `ST(0)`..`ST(7)` order — see
+    /// [`SAVE_REGISTER_BYTES`] for why they are not `FXSAVE`'s.
+    pub(crate) fn execute_fnsave(&mut self, inst: &Instruction) -> Result<()> {
+        let layout = match inst.code() {
+            Code::Fnsave_m108byte => ENVIRONMENT_32,
+            Code::Fnsave_m94byte => ENVIRONMENT_16,
+            code => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported FNSAVE encoding: {:?}",
+                    code
+                )));
+            }
+        };
+
+        let addr = self.calculate_memory_address(inst, 0)?;
+        let mut image = [0u8; SAVE_MAX];
+        self.store_x87_environment(layout, &mut image);
+        for i in 0..8usize {
+            let at = layout.len + i * 10;
+            let value = self.engine.cpu.fpu.read_st(i as u8);
+            image[at..at + 10].copy_from_slice(&f64_to_f80(value));
+        }
+        self.mem_write_with_hooks(addr, &image[..layout.len + SAVE_REGISTER_BYTES])?;
+
+        self.reset_x87();
+        Ok(())
+    }
+
+    /// FRSTOR: read back what [`Self::execute_fnsave`] wrote — environment and
+    /// all eight data registers — at exactly the offsets that handler fills.
+    ///
+    /// The tag word is applied twice on purpose. `load_x87_environment` installs
+    /// it once so TOP is in place before any `ST(i)` is named, and again here
+    /// once the values have landed, because the tag a not-empty slot ends up
+    /// with is derived from the value in it and the values were not there the
+    /// first time. Measured: an image whose tag word says `0x000F` — two empty,
+    /// six live — over slots holding one 1.5 and five zeros comes back as
+    /// `0x554F`, which is those two empties plus one `valid` and five `zero`
+    /// tags that no image field carried.
+    pub(crate) fn execute_frstor(&mut self, inst: &Instruction) -> Result<()> {
+        let layout = match inst.code() {
+            Code::Frstor_m108byte => ENVIRONMENT_32,
+            Code::Frstor_m94byte => ENVIRONMENT_16,
+            code => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported FRSTOR encoding: {:?}",
+                    code
+                )));
+            }
+        };
+
+        let addr = self.calculate_memory_address(inst, 0)?;
+        let mut image = [0u8; SAVE_MAX];
+        let len = layout.len + SAVE_REGISTER_BYTES;
+        self.mem_read_with_hooks(addr, &mut image[..len])?;
+
+        let tag_word = self.load_x87_environment(layout, &image);
+        for i in 0..8u8 {
+            let at = layout.len + i as usize * 10;
+            let bytes: [u8; 10] = image[at..at + 10].try_into().expect("ten bytes");
+            self.engine.cpu.fpu.write_st(i, f80_to_f64(bytes));
+        }
+        self.engine.cpu.fpu.load_tag_word(tag_word);
+        Ok(())
+    }
+
+    /// FBSTP: round `ST(0)` to an integer, store it as an 80-bit packed decimal,
+    /// and pop.
+    ///
+    /// Eighteen BCD digits, two per byte, least significant byte first, and a
+    /// whole byte of sign on top — so **negative zero is representable**, and a
+    /// roster of positive values cannot see a sign bug at all.
+    ///
+    /// Three things here are not what an implementation reaches for by default,
+    /// and all three were measured on the host rather than read off:
+    ///
+    /// * **The value is rounded first, by the control word's RC field** — not
+    ///   truncated. On this host `-2.5` stores `3` under round-down and `2`
+    ///   under round-to-nearest, and `0.5` stores `1` under round-up and `0`
+    ///   otherwise.
+    /// * **A value that does not fit stores [`BCD_INDEFINITE`] and raises
+    ///   `IE`.** It does not saturate to eighteen nines and it does not wrap.
+    ///   `1e18`, `-1e18`, both infinities and every NaN all take this path.
+    /// * **The pop happens either way**, indefinite included.
+    ///
+    /// The precision exception this raises on an inexact rounding is not
+    /// modelled, in company with the rest of the status word's arithmetic flags
+    /// — see [`FPU_SW_INVALID`]'s note. `IE` is set, because it is how a guest
+    /// learns the store failed rather than succeeded; no oracle case reads it
+    /// back, for the same reason none reads the status word after arithmetic,
+    /// so it is modelled from the SDM and the host measurement rather than
+    /// gated. What *is* gated is the indefinite image itself, byte for byte.
+    pub(crate) fn execute_fbstp(&mut self, inst: &Instruction) -> Result<()> {
+        let value = self.engine.cpu.fpu.read_st(0);
+        let mode = super::RoundingMode::from_x87_control_word(self.engine.cpu.fpu.control_word);
+        let rounded = mode.round(value);
+
+        let image = if rounded.is_finite() && rounded.abs() < BCD_LIMIT {
+            let mut remaining = rounded.abs() as u64;
+            let mut bytes = [0u8; 10];
+            for byte in bytes[..9].iter_mut() {
+                *byte = (remaining % 10) as u8 | (((remaining / 10) % 10) as u8) << 4;
+                remaining /= 100;
+            }
+            // The sign comes off the *rounded* value, which is what carries it
+            // through the cases where the digits are all zero: rounding a
+            // negative operand can only produce a negative result or a negative
+            // zero, never a positive one, so -0.4 under round-to-nearest lands
+            // on -0.0 and stores the 0x80 the hardware stores. Reading the sign
+            // off the magnitude instead — after `abs()` — loses every one of
+            // them, and `fbstp -0.5 rc=nearest` is the pinned case that says so.
+            if rounded.is_sign_negative() {
+                bytes[9] = 0x80;
+            }
+            bytes
+        } else {
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
+            BCD_INDEFINITE
+        };
+
+        let addr = self.calculate_memory_address(inst, 0)?;
+        self.mem_write_with_hooks(addr, &image)?;
+        self.engine.cpu.fpu.pop();
+        Ok(())
+    }
+
+    /// FBLD: push the value an 80-bit packed decimal denotes.
+    ///
+    /// The digits are read **as they are found**, and that is not a shortcut.
+    /// `FBSTP` cannot produce a nibble above 9, but nothing stops a program
+    /// handing one to `FBLD`, and the hardware does not reject it: measured on
+    /// this host, a low byte of `0x0A` loads 10, `0x0F` loads 15 and `0xFF`
+    /// loads 165 — each of them exactly the positional sum
+    /// `sum(nibble[i] * 10^i)` with no validation and no exception. The load of
+    /// the *indefinite* encoding is the same rule and is the sharpest check of
+    /// it: [`BCD_INDEFINITE`] — seven zero bytes, then `C0 FF FF` — comes back
+    /// as `-1.662e18`, which is exactly
+    /// `-(12·10^15 + 15·10^16 + 15·10^17)`: the `C` and the four `F`s read as
+    /// digits, with no notice taken of what they were supposed to mean.
+    ///
+    /// Only bit 7 of the sign byte is consulted; this host loads `0x7F` as
+    /// positive and `0xFF` as negative, and stores the sign back as `0x80`.
+    ///
+    /// The sum cannot overflow: eighteen nibbles of 15 come to
+    /// 1,666,666,666,666,666,665, comfortably inside `u64`. It can, however,
+    /// exceed what an `f64` holds exactly — the hardware's 64-bit significand
+    /// takes every one of those values and this engine's 53 do not, so a value
+    /// above 2^53 is rounded on the way in. Same root cause as `FILD m64int`,
+    /// and recorded in `FpuState::st_regs` with the rest of it.
+    pub(crate) fn execute_fbld(&mut self, inst: &Instruction) -> Result<()> {
+        let addr = self.calculate_memory_address(inst, 0)?;
+        let mut bytes = [0u8; 10];
+        self.mem_read_with_hooks(addr, &mut bytes)?;
+
+        let mut digits = 0u64;
+        for byte in bytes[..9].iter().rev() {
+            digits = digits * 100 + ((byte >> 4) as u64) * 10 + (byte & 0x0F) as u64;
+        }
+        let magnitude = digits as f64;
+        let value = if bytes[9] & 0x80 != 0 {
+            -magnitude
+        } else {
+            magnitude
+        };
+
+        self.engine.cpu.fpu.push(value);
+        Ok(())
+    }
+
+    /// FNENI / FNDISI / FNSETPM: the 287-era control instructions, which every
+    /// processor since the 387 executes as no-ops.
+    ///
+    /// This is a measurement, not a reading. On the host, each of the three
+    /// leaves the control word, the status word, the tag word, TOP and all eight
+    /// registers bit for bit as it found them — including the case that would
+    /// catch the 287 behaviour if any of it survived: `FNDISI` is supposed to
+    /// *set* control-word bit 7 and `FNENI` to clear it, and after either one
+    /// the control word is unchanged. (Bit 7 is not implemented at all on this
+    /// host: `FLDCW` of `0x03FF` reports `0x037F` back.)
+    ///
+    /// They do not update FIP either, which puts them in the control subset
+    /// alongside `FNSTENV` rather than with `FNOP` —
+    /// `updates_fpu_instruction_pointer` in `engine.rs` reflects that, and
+    /// `obsolete_287_control_instructions` in `tests/differential/x87.rs` is
+    /// what holds both halves of the claim.
+    ///
+    /// `FNSETPM` was the 287's "set protected mode", and the reason it is here
+    /// rather than refused is that the oracle can run it and did: it is
+    /// reachable from user code in long mode, and what it does there is nothing.
+    pub(crate) fn execute_x87_obsolete_noop(&mut self) -> Result<()> {
         Ok(())
     }
 
@@ -1742,13 +2148,33 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    /// FNINIT: reset the FPU to its power-up state.
-    pub(crate) fn execute_fninit(&mut self) -> Result<()> {
+    /// The FPU's power-up state: control word `0x037F`, status and tag words
+    /// clear, TOP zero — and **FIP zero**, which is the part a reading of
+    /// "FNINIT resets the FPU" does not obviously include.
+    ///
+    /// Measured: `fninit; fldz; fninit; fnstenv` reports FIP 0, not the address
+    /// of the `FLDZ`, and so does the same sequence with `FNSAVE` in place of
+    /// the second `FNINIT`. That matters here because it is the one piece of
+    /// state the `FNSTENV` GetEIP idiom reads, so an engine that kept a stale
+    /// FIP across an `FNINIT` would hand a packer the wrong address.
+    ///
+    /// The eight data registers are deliberately left alone: two `FNSAVE`s in a
+    /// row write the same eight slots on the host, so the re-initialisation
+    /// retags them without clearing them. [`Self::initialize_x87_state`] is the
+    /// other one, and says why it differs.
+    fn reset_x87(&mut self) {
         let fpu = &mut self.engine.cpu.fpu;
         fpu.control_word = 0x037F;
         fpu.status_word = 0;
         fpu.tag_word = 0xFFFF;
         fpu.top = 0;
+        fpu.last_instruction_pointer = 0;
+    }
+
+    /// FNINIT: reset the FPU to its power-up state. See [`Self::reset_x87`],
+    /// which `FNSAVE`'s tail shares so the two cannot drift.
+    pub(crate) fn execute_fninit(&mut self) -> Result<()> {
+        self.reset_x87();
         Ok(())
     }
 
@@ -1776,11 +2202,22 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     /// FFREE: mark ST(i) empty without disturbing its value — the tag moves,
     /// the bits underneath do not.
+    ///
+    /// `FFREEP` (`DF /0`, undocumented but universally implemented) is the same
+    /// thing followed by a pop, which is why it shares this handler rather than
+    /// getting one that could disagree about the free. Measured on the host with
+    /// a three-deep stack at TOP 5: `ffreep st(1)` leaves TOP at 6 and the tag
+    /// word at `0x3FFF` — physical 5 empty from the pop *and* physical 6 empty
+    /// from the free — while the value in each of them is still there for a
+    /// later `FNSAVE` to write out.
     pub(crate) fn execute_ffree(&mut self, inst: &Instruction) -> Result<()> {
         let index = Self::sti_index(inst);
         let fpu = &mut self.engine.cpu.fpu;
         let physical = fpu.st_index(index);
         fpu.tag_word |= crate::cpu::FPU_TAG_EMPTY << (physical * 2);
+        if inst.code() == Code::Ffreep_sti {
+            fpu.pop();
+        }
         Ok(())
     }
 
@@ -1862,12 +2299,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// only retags them; the initial *configuration* has them empty **and**
     /// zero, which is why this is not `execute_fninit`.
     pub(crate) fn initialize_x87_state(&mut self) {
-        let fpu = &mut self.engine.cpu.fpu;
-        fpu.control_word = 0x037F;
-        fpu.status_word = 0;
-        fpu.tag_word = 0xFFFF;
-        fpu.top = 0;
-        fpu.st_regs = [0.0; 8];
+        self.reset_x87();
+        self.engine.cpu.fpu.st_regs = [0.0; 8];
     }
 
     /// FXSAVE / FXSAVE64: store x87 FPU, MMX, XMM and MXCSR state to a

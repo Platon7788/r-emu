@@ -590,8 +590,8 @@ CODE64 Fdivr_st0_sti Executes
 CODE64 Fld_m32fp Executes
 CODE64 Fst_m32fp Executes
 CODE64 Fstp_m32fp Executes
-CODE64 Fldenv_m14byte NoArm
-CODE64 Fldenv_m28byte NoArm
+CODE64 Fldenv_m14byte Executes
+CODE64 Fldenv_m28byte Executes
 CODE64 Fldcw_m2byte Executes
 CODE64 Fnstenv_m14byte Executes
 CODE64 Fstenv_m14byte DecoderRejects [FWAIT prefix, decoded as two instructions]
@@ -602,7 +602,7 @@ CODE64 Fstcw_m2byte DecoderRejects [FWAIT prefix, decoded as two instructions]
 CODE64 Fld_sti Executes
 CODE64 Fxch_st0_sti Executes
 CODE64 Fnop Executes
-CODE64 Fstpnce_sti NoArm
+CODE64 Fstpnce_sti Executes
 CODE64 Fchs Executes
 CODE64 Fabs Executes
 CODE64 Ftst Executes
@@ -653,15 +653,15 @@ CODE64 Fcmovnb_st0_sti Executes
 CODE64 Fcmovne_st0_sti Executes
 CODE64 Fcmovnbe_st0_sti Executes
 CODE64 Fcmovnu_st0_sti Executes
-CODE64 Fneni NoArm
+CODE64 Fneni Executes
 CODE64 Feni DecoderRejects [FWAIT prefix, decoded as two instructions]
-CODE64 Fndisi NoArm
+CODE64 Fndisi Executes
 CODE64 Fdisi DecoderRejects [FWAIT prefix, decoded as two instructions]
 CODE64 Fnclex Executes
 CODE64 Fclex DecoderRejects [FWAIT prefix, decoded as two instructions]
 CODE64 Fninit Executes
 CODE64 Finit DecoderRejects [FWAIT prefix, decoded as two instructions]
-CODE64 Fnsetpm NoArm
+CODE64 Fnsetpm Executes
 CODE64 Fsetpm DecoderRejects [FWAIT prefix, decoded as two instructions]
 CODE64 Fucomi_st0_sti Executes
 CODE64 Fcomi_st0_sti Executes
@@ -685,11 +685,11 @@ CODE64 Fld_m64fp Executes
 CODE64 Fisttp_m64int Executes
 CODE64 Fst_m64fp Executes
 CODE64 Fstp_m64fp Executes
-CODE64 Frstor_m94byte NoArm
-CODE64 Frstor_m108byte NoArm
-CODE64 Fnsave_m94byte NoArm
+CODE64 Frstor_m94byte Executes
+CODE64 Frstor_m108byte Executes
+CODE64 Fnsave_m94byte Executes
 CODE64 Fsave_m94byte DecoderRejects [FWAIT prefix, decoded as two instructions]
-CODE64 Fnsave_m108byte NoArm
+CODE64 Fnsave_m108byte Executes
 CODE64 Fsave_m108byte DecoderRejects [FWAIT prefix, decoded as two instructions]
 CODE64 Fnstsw_m2byte Executes
 CODE64 Fstsw_m2byte DecoderRejects [FWAIT prefix, decoded as two instructions]
@@ -719,11 +719,11 @@ CODE64 Fild_m16int Executes
 CODE64 Fisttp_m16int Executes
 CODE64 Fist_m16int Executes
 CODE64 Fistp_m16int Executes
-CODE64 Fbld_m80bcd NoArm
+CODE64 Fbld_m80bcd Executes
 CODE64 Fild_m64int Executes
-CODE64 Fbstp_m80bcd NoArm
+CODE64 Fbstp_m80bcd Executes
 CODE64 Fistp_m64int Executes
-CODE64 Ffreep_sti NoArm
+CODE64 Ffreep_sti Executes
 CODE64 Fxch_st0_sti_DFC8 Executes
 CODE64 Fstp_sti_DFD0 Executes
 CODE64 Fstp_sti_DFD8 Executes
@@ -4298,8 +4298,8 @@ CODE32 Fdivr_st0_sti Executes
 CODE32 Fld_m32fp Executes
 CODE32 Fst_m32fp Executes
 CODE32 Fstp_m32fp Executes
-CODE32 Fldenv_m14byte NoArm
-CODE32 Fldenv_m28byte NoArm
+CODE32 Fldenv_m14byte Executes
+CODE32 Fldenv_m28byte Executes
 CODE32 Fldcw_m2byte Executes
 CODE32 Fnstenv_m14byte Executes
 CODE32 Fstenv_m14byte DecoderRejects [FWAIT prefix, decoded as two instructions]
@@ -4310,7 +4310,7 @@ CODE32 Fstcw_m2byte DecoderRejects [FWAIT prefix, decoded as two instructions]
 CODE32 Fld_sti Executes
 CODE32 Fxch_st0_sti Executes
 CODE32 Fnop Executes
-CODE32 Fstpnce_sti NoArm
+CODE32 Fstpnce_sti Executes
 CODE32 Fchs Executes
 CODE32 Fabs Executes
 CODE32 Ftst Executes
@@ -4361,15 +4361,15 @@ CODE32 Fcmovnb_st0_sti Executes
 CODE32 Fcmovne_st0_sti Executes
 CODE32 Fcmovnbe_st0_sti Executes
 CODE32 Fcmovnu_st0_sti Executes
-CODE32 Fneni NoArm
+CODE32 Fneni Executes
 CODE32 Feni DecoderRejects [FWAIT prefix, decoded as two instructions]
-CODE32 Fndisi NoArm
+CODE32 Fndisi Executes
 CODE32 Fdisi DecoderRejects [FWAIT prefix, decoded as two instructions]
 CODE32 Fnclex Executes
 CODE32 Fclex DecoderRejects [FWAIT prefix, decoded as two instructions]
 CODE32 Fninit Executes
 CODE32 Finit DecoderRejects [FWAIT prefix, decoded as two instructions]
-CODE32 Fnsetpm NoArm
+CODE32 Fnsetpm Executes
 CODE32 Fsetpm DecoderRejects [FWAIT prefix, decoded as two instructions]
 CODE32 Fucomi_st0_sti Executes
 CODE32 Fcomi_st0_sti Executes
@@ -4393,11 +4393,11 @@ CODE32 Fld_m64fp Executes
 CODE32 Fisttp_m64int Executes
 CODE32 Fst_m64fp Executes
 CODE32 Fstp_m64fp Executes
-CODE32 Frstor_m94byte NoArm
-CODE32 Frstor_m108byte NoArm
-CODE32 Fnsave_m94byte NoArm
+CODE32 Frstor_m94byte Executes
+CODE32 Frstor_m108byte Executes
+CODE32 Fnsave_m94byte Executes
 CODE32 Fsave_m94byte DecoderRejects [FWAIT prefix, decoded as two instructions]
-CODE32 Fnsave_m108byte NoArm
+CODE32 Fnsave_m108byte Executes
 CODE32 Fsave_m108byte DecoderRejects [FWAIT prefix, decoded as two instructions]
 CODE32 Fnstsw_m2byte Executes
 CODE32 Fstsw_m2byte DecoderRejects [FWAIT prefix, decoded as two instructions]
@@ -4427,11 +4427,11 @@ CODE32 Fild_m16int Executes
 CODE32 Fisttp_m16int Executes
 CODE32 Fist_m16int Executes
 CODE32 Fistp_m16int Executes
-CODE32 Fbld_m80bcd NoArm
+CODE32 Fbld_m80bcd Executes
 CODE32 Fild_m64int Executes
-CODE32 Fbstp_m80bcd NoArm
+CODE32 Fbstp_m80bcd Executes
 CODE32 Fistp_m64int Executes
-CODE32 Ffreep_sti NoArm
+CODE32 Ffreep_sti Executes
 CODE32 Fxch_st0_sti_DFC8 Executes
 CODE32 Fstp_sti_DFD0 Executes
 CODE32 Fstp_sti_DFD8 Executes
