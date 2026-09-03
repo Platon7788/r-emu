@@ -41,14 +41,20 @@
 //!   compare against. Measured by the P1.5 probe, which builds every `Code`
 //!   variant `iced_x86` has from its own operand kinds and executes it: over
 //!   SSE/SSE2/SSE3/SSSE3/SSE4.1/SSE4.2 plus AES and PCLMULQDQ, **365 legacy
-//!   encodings were probed, 347 dispatch and 18 do not.** SSE3, SSSE3 and
-//!   SSE4.1 have no missing arm at all. The 18, by name:
+//!   encodings were probed, 347 dispatched and 18 did not.** **P1.8 has since
+//!   closed one of the 18** — `PCLMULQDQ`, the one legacy encoding of the
+//!   carry-less multiply — so 348 dispatch and 17 do not. SSE3, SSSE3 and
+//!   SSE4.1 have no missing arm at all. As always, the authority for that is
+//!   `tests/isa_surface.expected` and not this paragraph. The 17, by name:
 //!
-//!   * **AES and PCLMULQDQ (7).** `AESENC`, `AESENCLAST`, `AESDEC`,
-//!     `AESDECLAST`, `AESIMC`, `AESKEYGENASSIST`, `PCLMULQDQ`. The whole of
-//!     both, legacy and VEX alike (`avx.rs` has the VEX half). CPUID does not
-//!     advertise either bit, so this is consistent rather than a lie — but a
-//!     packer that uses AES-NI unconditionally still stops here.
+//!   * **AES (6).** `AESENC`, `AESENCLAST`, `AESDEC`, `AESDECLAST`, `AESIMC`,
+//!     `AESKEYGENASSIST`. The whole of it, legacy and VEX alike (`avx.rs` has
+//!     the VEX half). CPUID does not advertise `AES`, so this is consistent
+//!     rather than a lie — but a packer that uses AES-NI unconditionally still
+//!     stops here. `PCLMULQDQ` used to head this bullet and is now covered in
+//!     `clmul.rs` — all three of its non-EVEX encodings, each in its register
+//!     and memory form — with `CPUID.(01H):ECX` bit 1 and `CPUID.(07H,0):ECX`
+//!     bit 10 set in the same change.
 //!   * **The MMX-register interop (11).** `CVTPI2PS`/`CVTPS2PI`/`CVTTPS2PI`,
 //!     `CVTPI2PD`/`CVTPD2PI`/`CVTTPD2PI`, `MOVDQ2Q`/`MOVQ2DQ`, `MASKMOVQ`,
 //!     `MOVNTQ`, `PSHUFW`. These are the SSE/SSE2 instructions that name an MM

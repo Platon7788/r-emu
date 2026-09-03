@@ -1796,6 +1796,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Pmaddubsw => self.execute_pmaddubsw(inst),
             Mnemonic::Pmulhrsw => self.execute_pmulhrsw(inst),
             Mnemonic::Palignr => self.execute_palignr(inst),
+            // Carry-less multiply, both encodings. The VEX arm also takes the
+            // unmasked EVEX.128/256 forms, by evex.rs's standing policy.
+            Mnemonic::Pclmulqdq => self.execute_pclmulqdq(inst),
+            Mnemonic::Vpclmulqdq => self.execute_vpclmulqdq(inst),
             Mnemonic::Pextrw => self.execute_pextrw(inst),
             Mnemonic::Pinsrw => self.execute_pinsrw(inst),
             Mnemonic::Pmovmskb => self.execute_pmovmskb(inst),

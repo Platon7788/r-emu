@@ -64,8 +64,17 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 //     which is how software sizes the save area — answers
                 //     zeros, so a believer would XSAVE into a 0-byte buffer.
                 //     Turn it back on with XSAVE/XRSTOR *and* leaf 0x0D.
-                // Left set: SSE3, SSSE3, FMA, CMPXCHG16B, SSE4.1, SSE4.2,
-                // POPCNT, OSXSAVE and AVX.
+                // Left set: SSE3, PCLMULQDQ, SSSE3, FMA, CMPXCHG16B, SSE4.1,
+                // SSE4.2, POPCNT, OSXSAVE and AVX.
+                //
+                //   bit 1 PCLMULQDQ — set by P1.8, and, like FMA and SSE3
+                //     below, not before the instruction it promises
+                //     dispatched. This bit is the narrowest promise in the
+                //     word: one mnemonic, `PCLMULQDQ xmm, xmm/m128, imm8`,
+                //     plus — because CPUID.1:ECX.AVX is also set — its VEX.128
+                //     form `VPCLMULQDQ xmm, xmm, xmm/m128, imm8`. Both
+                //     dispatch; the 256-bit form is a *different* bit, and it
+                //     is CPUID.(07H,0):ECX bit 10 below that promises it.
                 //
                 //   bit 12 FMA — set by P1.10, and, like SSE3 below, not
                 //     before every instruction it promises dispatched. That
@@ -104,7 +113,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 (
                     0x000906EA,    // Version info
                     0x00040800,    // Brand/Cache info
-                    0x18983201,    // ECX
+                    0x18983203,    // ECX
                     0xBF6BF3DFu32, // EDX
                 )
             }
@@ -133,10 +142,26 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // advertises and `engine.rs` cannot execute — they are inert
                 // rather than false, so they are left set; a user-mode believer
                 // goes looking for an MSR interface, not for an opcode.
+                //
+                // ECX was zero until P1.8, and now carries exactly one bit:
+                //
+                //   bit 10 VPCLMULQDQ — the **256-bit** carry-less multiply,
+                //     `VPCLMULQDQ ymm, ymm, ymm/m256, imm8`. It is a separate
+                //     bit from CPUID.1:ECX.PCLMULQDQ for a real reason —
+                //     hardware exists that has the 128-bit forms and not this
+                //     one — so setting it is a separate claim, and it is set
+                //     here only because the YMM form dispatches *and* because
+                //     this project's build host executes it, which is what
+                //     lets `tests/differential/clmul.rs` prove it against
+                //     silicon rather than against a second reading of the
+                //     manual. (With AVX-512 the same bit would also promise
+                //     the ZMM form; remu64 advertises no AVX-512, and
+                //     `evex.rs` refuses a 512-bit operand before dispatch, so
+                //     nothing here promises it.)
                 (
                     0,          // Max sub-leaves
                     0x029023AA, // Extended features EBX
-                    0x00000000, // Extended features ECX
+                    0x00000400, // Extended features ECX
                     0x00000000, // Extended features EDX
                 )
             }

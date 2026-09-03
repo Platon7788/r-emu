@@ -67,6 +67,11 @@
 //! `imm8` indices both below and above the lane count — in
 //! `vex_lane_insert_extract` below.
 //!
+//! Covered in a file of its own, `clmul.rs`, because its cases are gated on two
+//! host feature bits nothing else here needs: the whole of `PCLMULQDQ` and
+//! `VPCLMULQDQ` — the legacy encoding, the VEX.128 form and the 256-bit form,
+//! each in its register and memory shape, at six `imm8` values.
+//!
 //! Covered in a file of its own, `fma.rs`, because its cases need a third
 //! source register and a rounding-mode roster this one has no other use for:
 //! the whole **FMA** family, all 96 encodings, under all four MXCSR rounding
@@ -98,7 +103,17 @@
 //!   compiler is likeliest to hit", `-march=haswell` contracting every `a*b+c`
 //!   in a float loop into one of them. It is covered in `fma.rs`, and the
 //!   authority for that is `tests/isa_surface.expected`, not this paragraph:
-//!   644 of the 669 now dispatch. The remaining 25, by family and by name:
+//!   644 of the 669 dispatched then.
+//!
+//!   **P1.8 has since closed one more** — `VPCLMULQDQ`, which the crypto
+//!   bullet below used to name, so 645 of the 669 dispatch and 24 do not. That
+//!   bullet counts seven mnemonics as seven encodings, and `VPCLMULQDQ` has
+//!   two VEX forms; whichever of them the probe's feature filter admitted,
+//!   **both** dispatch now and both are compared against the hardware in
+//!   `clmul.rs`. The 256-bit one needed a CPUID bit of its own —
+//!   `CPUID.(07H,0):ECX` bit 10, separate from `CPUID.(01H):ECX` bit 1 because
+//!   the hardware distinction is real — and got it in the same change. The
+//!   remaining 24, by family and by name:
 //!
 //!   * **AVX, 14 encodings, 6 mnemonics.** `VPERMILPS`/`VPERMILPD` (both the
 //!     variable and the imm8 forms, both widths); `VTESTPS`/`VTESTPD`;
@@ -107,10 +122,12 @@
 //!     `VPINSRB`/`VPINSRD`/`VPINSRQ`/`VPINSRW` were the other 14 of this
 //!     family's 28 and are closed — see `vex_lane_insert_extract` below.
 //!   * **F16C, 4 encodings.** `VCVTPH2PS` and `VCVTPS2PH`, both widths.
-//!   * **The VEX crypto forms, 7 encodings.** `VAESENC`, `VAESENCLAST`,
-//!     `VAESDEC`, `VAESDECLAST`, `VAESIMC`, `VAESKEYGENASSIST` and
-//!     `VPCLMULQDQ` — matching their legacy siblings, which are also missing;
-//!     see `packed.rs`.
+//!   * **The VEX crypto forms, 6 encodings.** `VAESENC`, `VAESENCLAST`,
+//!     `VAESDEC`, `VAESDECLAST`, `VAESIMC` and `VAESKEYGENASSIST` — matching
+//!     their legacy siblings, which are also missing; see `packed.rs`.
+//!     `VPCLMULQDQ` was the seventh and is closed; its cases are in
+//!     `clmul.rs`, which needs two host feature bits nothing else here does
+//!     and so has a file of its own.
 //!
 //!   They are missing from the *emulator*, not from this file, so a case for
 //!   one would report "refused to execute" on every draw. Follow-up waves.

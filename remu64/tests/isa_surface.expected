@@ -119,7 +119,7 @@ FEATURE PADLOCK_PMM unclaimed [unmapped]
 FEATURE PADLOCK_RNG unclaimed [unmapped]
 FEATURE PADLOCK_UNDOC unclaimed [unmapped]
 FEATURE PAUSE claimed [baseline]
-FEATURE PCLMULQDQ unclaimed [CPUID.(00000001H):ECX bit 1 clear]
+FEATURE PCLMULQDQ claimed [CPUID.(00000001H):ECX bit 1 set]
 FEATURE PCOMMIT unclaimed [unmapped]
 FEATURE PKU unclaimed [unmapped]
 FEATURE POPCNT claimed [CPUID.(00000001H):ECX bit 23 set]
@@ -159,7 +159,7 @@ FEATURE UINTR unclaimed [unmapped]
 FEATURE UMOV unclaimed [unmapped]
 FEATURE VAES unclaimed [CPUID.(00000007H,0):ECX bit 9 clear]
 FEATURE VMX unclaimed [unmapped]
-FEATURE VPCLMULQDQ unclaimed [CPUID.(00000007H,0):ECX bit 10 clear]
+FEATURE VPCLMULQDQ claimed [CPUID.(00000007H,0):ECX bit 10 set]
 FEATURE WAITPKG unclaimed [CPUID.(00000007H,0):ECX bit 5 clear]
 FEATURE WIDE_KL unclaimed [unmapped]
 FEATURE X64 claimed [baseline]
@@ -3590,8 +3590,11 @@ CODE64 EVEX_Vshufi32x4_ymm_k1z_ymm_ymmm256b32_imm8 NoArm
 CODE64 EVEX_Vshufi32x4_zmm_k1z_zmm_zmmm512b32_imm8 RefusedByGuard [a 512-bit ZMM operand]
 CODE64 EVEX_Vshufi64x2_ymm_k1z_ymm_ymmm256b64_imm8 NoArm
 CODE64 EVEX_Vshufi64x2_zmm_k1z_zmm_zmmm512b64_imm8 RefusedByGuard [a 512-bit ZMM operand]
-CODE64 EVEX_Vpclmulqdq_xmm_xmm_xmmm128_imm8 NoArm
-CODE64 EVEX_Vpclmulqdq_ymm_ymm_ymmm256_imm8 NoArm
+CODE64 Pclmulqdq_xmm_xmmm128_imm8 Executes
+CODE64 VEX_Vpclmulqdq_xmm_xmm_xmmm128_imm8 Executes
+CODE64 VEX_Vpclmulqdq_ymm_ymm_ymmm256_imm8 Executes
+CODE64 EVEX_Vpclmulqdq_xmm_xmm_xmmm128_imm8 Executes
+CODE64 EVEX_Vpclmulqdq_ymm_ymm_ymmm256_imm8 Executes
 CODE64 EVEX_Vpclmulqdq_zmm_zmm_zmmm512_imm8 RefusedByGuard [a 512-bit ZMM operand]
 CODE64 VEX_Vperm2i128_ymm_ymm_ymmm256_imm8 Executes
 CODE64 VEX_Vblendvps_xmm_xmm_xmmm128_xmm Executes
@@ -7135,8 +7138,11 @@ CODE32 EVEX_Vshufi32x4_ymm_k1z_ymm_ymmm256b32_imm8 NoArm
 CODE32 EVEX_Vshufi32x4_zmm_k1z_zmm_zmmm512b32_imm8 RefusedByGuard [a 512-bit ZMM operand]
 CODE32 EVEX_Vshufi64x2_ymm_k1z_ymm_ymmm256b64_imm8 NoArm
 CODE32 EVEX_Vshufi64x2_zmm_k1z_zmm_zmmm512b64_imm8 RefusedByGuard [a 512-bit ZMM operand]
-CODE32 EVEX_Vpclmulqdq_xmm_xmm_xmmm128_imm8 NoArm
-CODE32 EVEX_Vpclmulqdq_ymm_ymm_ymmm256_imm8 NoArm
+CODE32 Pclmulqdq_xmm_xmmm128_imm8 Executes
+CODE32 VEX_Vpclmulqdq_xmm_xmm_xmmm128_imm8 Executes
+CODE32 VEX_Vpclmulqdq_ymm_ymm_ymmm256_imm8 Executes
+CODE32 EVEX_Vpclmulqdq_xmm_xmm_xmmm128_imm8 Executes
+CODE32 EVEX_Vpclmulqdq_ymm_ymm_ymmm256_imm8 Executes
 CODE32 EVEX_Vpclmulqdq_zmm_zmm_zmmm512_imm8 RefusedByGuard [a 512-bit ZMM operand]
 CODE32 VEX_Vperm2i128_ymm_ymm_ymmm256_imm8 Executes
 CODE32 VEX_Vblendvps_xmm_xmm_xmmm128_xmm Executes

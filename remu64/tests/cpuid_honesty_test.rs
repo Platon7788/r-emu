@@ -442,6 +442,33 @@ fn table() -> Vec<Row> {
                 ("lddqu xmm0, [rax]", |a| a.lddqu(xmm0, xmmword_ptr(rax))),
             ]),
         },
+        // Set by P1.8, and not before. The narrowest promise in this word, and
+        // the one place a short row would still have been wrong: the bit
+        // promises the legacy `PCLMULQDQ`, and — because CPUID.1:ECX.AVX is
+        // also set — the VEX.128 `VPCLMULQDQ` alongside it, so both are named.
+        // They are genuinely two dispatch arms, not one mnemonic seen twice:
+        // `iced_x86` decodes them as `Pclmulqdq` and `Vpclmulqdq`, and the
+        // engine's match has an arm for each. The **256-bit** form is not this
+        // bit's promise at all — that is CPUID.(07H,0):ECX bit 10, which has
+        // its own row below.
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Ecx,
+            bit: 1,
+            feature: "PCLMULQDQ",
+            promise: Instructions(&[
+                ("pclmulqdq xmm0, xmm1, 0x11", |a| {
+                    a.pclmulqdq(xmm0, xmm1, 0x11)
+                }),
+                ("pclmulqdq xmm0, [rax], 0x00", |a| {
+                    a.pclmulqdq(xmm0, xmmword_ptr(rax), 0x00)
+                }),
+                ("vpclmulqdq xmm0, xmm1, xmm2, 0x11", |a| {
+                    a.vpclmulqdq(xmm0, xmm1, xmm2, 0x11)
+                }),
+            ]),
+        },
         Row {
             leaf: 1,
             subleaf: 0,
@@ -902,6 +929,32 @@ fn table() -> Vec<Row> {
             bit: 25,
             feature: "Intel Processor Trace",
             promise: Capability(MSR_ONLY),
+        },
+        // ---------------------------------------------------------------
+        // Leaf 7 subleaf 0, ECX
+        // ---------------------------------------------------------------
+        // This word was zero until P1.8 and carries exactly one bit. It is a
+        // separate bit from CPUID.1:ECX.PCLMULQDQ because the hardware
+        // distinction is real — a part can have the 128-bit carry-less
+        // multiply and not the 256-bit one — so it is a separate claim, and it
+        // is set only because `VPCLMULQDQ ymm` dispatches. (With AVX-512 the
+        // same bit would additionally promise the ZMM form; remu64 advertises
+        // no AVX-512 anywhere, and `src/engine/evex.rs` refuses a 512-bit
+        // operand before dispatch, so no set bit here promises it.)
+        Row {
+            leaf: 7,
+            subleaf: 0,
+            reg: Reg::Ecx,
+            bit: 10,
+            feature: "VPCLMULQDQ (256-bit carry-less multiply)",
+            promise: Instructions(&[
+                ("vpclmulqdq ymm0, ymm1, ymm2, 0x11", |a| {
+                    a.vpclmulqdq(ymm0, ymm1, ymm2, 0x11)
+                }),
+                ("vpclmulqdq ymm0, ymm1, [rax], 0x00", |a| {
+                    a.vpclmulqdq(ymm0, ymm1, ymmword_ptr(rax), 0x00)
+                }),
+            ]),
         },
         // ---------------------------------------------------------------
         // Leaf 0x80000001, ECX

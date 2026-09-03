@@ -304,6 +304,65 @@ pub(super) fn sat_add_sub(a: u128, b: u128, lane_bits: u32, signed: bool, is_add
     result
 }
 
+// ---------------------------------------------------------------------------
+// Carry-less multiply: PCLMULQDQ, and its VEX.128/VEX.256 form VPCLMULQDQ.
+//
+// Every rule below was taken off this host with a probe before it was written,
+// and is gated afterwards by `tests/differential/clmul.rs` against the silicon.
+// The numbers quoted in the doc comments are that probe's output, not a
+// paraphrase of the manual.
+// ---------------------------------------------------------------------------
+
+/// Carry-less multiply of two 64-bit values into a 128-bit product.
+///
+/// **This is not multiplication.** The product is the XOR-accumulation of the
+/// shifted copies of `b` selected by the set bits of `a` — arithmetic in
+/// GF(2)[x], where addition is XOR and nothing carries into the next column.
+/// `(a as u128) * (b as u128)` is a different function on almost every input
+/// (they agree only when no column accumulates two ones, e.g. when either
+/// operand is a single bit), which is why the differential roster runs random
+/// 64-bit draws rather than hand-chosen ones.
+fn clmul64(a: u64, b: u64) -> u128 {
+    let b = b as u128;
+    let mut result = 0u128;
+    for i in 0..64 {
+        if (a >> i) & 1 == 1 {
+            result ^= b << i;
+        }
+    }
+    result
+}
+
+/// One 128-bit lane of PCLMULQDQ: pick a qword out of each source by `imm8`
+/// and carry-lessly multiply them.
+///
+/// **The two selector bits are not adjacent, and every other bit is ignored.**
+/// `imm8[0]` chooses the half of the first source and **`imm8[4]`** — not
+/// `imm8[1]` — chooses the half of the second. Measured on this host: `0x1F`
+/// answers identically to `0x11`, `0xEE` and `0x02` identically to `0x00`, and
+/// `0xFF` identically to `0x11`. Both of the plausible mistakes here — reading
+/// the second selector one bit up instead of four, and letting a reserved bit
+/// reach the selection — are invisible to a roster of `0x00` and `0x11` alone,
+/// so the oracle runs `0x01`, `0x10`, `0x1F` and `0xEE` as well.
+///
+/// At 256 bits the same `imm8` applies to each 128-bit lane independently,
+/// with no multiplication across the lane boundary; that is why this is a
+/// per-lane function handed to [`ExecutionContext::execute_vex_binop_imm`],
+/// whose `lane` argument it therefore ignores.
+fn clmul_lane(src1: u128, src2: u128, imm8: u8) -> u128 {
+    let a = if imm8 & 0x01 != 0 {
+        (src1 >> 64) as u64
+    } else {
+        src1 as u64
+    };
+    let b = if imm8 & 0x10 != 0 {
+        (src2 >> 64) as u64
+    } else {
+        src2 as u64
+    };
+    clmul64(a, b)
+}
+
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
     pub(crate) fn execute_paddb(&mut self, inst: &Instruction) -> Result<()> {
         // PADDB: Add packed byte integers
@@ -2173,5 +2232,39 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.engine.cpu.rflags.set(Flags::ZF, zf);
         self.engine.cpu.rflags.set(Flags::CF, cf);
         Ok(())
+    }
+
+    /// PCLMULQDQ xmm1, xmm2/m128, imm8 (legacy SSE encoding).
+    ///
+    /// One 128-bit lane, and the destination is also the first source. Written
+    /// through [`crate::cpu::CpuState::try_write_xmm_legacy`], which
+    /// **preserves** bits 255:128 of the underlying YMM register — the legacy
+    /// half of the distinction the VEX form below inverts, and measured on this
+    /// host rather than inferred: a destination seeded with a non-zero upper
+    /// lane still held it after the legacy encoding ran, and held zero after
+    /// the VEX one.
+    pub(crate) fn execute_pclmulqdq(&mut self, inst: &Instruction) -> Result<()> {
+        let dst_reg = self.convert_register(inst.op_register(0))?;
+        let src2 = self.sse_source_128(inst, "PCLMULQDQ")?;
+        let src1 = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let result = clmul_lane(src1, src2, inst.immediate8());
+        self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
+    }
+
+    /// VPCLMULQDQ xmm1, xmm2, xmm3/m128, imm8 and its 256-bit form.
+    ///
+    /// [`Self::execute_vex_binop_imm`] is the whole of the difference from the
+    /// legacy encoding: three named operands instead of two, the same `imm8`
+    /// applied to each 128-bit lane independently at 256 bits, and a write
+    /// that **zeroes** bits 255:128 at VEX.128 where the legacy form preserves
+    /// them.
+    ///
+    /// Unmasked EVEX.128/256 forms reach here too, by the policy in
+    /// `src/engine/evex.rs`; the masked, broadcast and ZMM forms are refused
+    /// before dispatch, so there is deliberately no EVEX-specific code.
+    pub(crate) fn execute_vpclmulqdq(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_vex_binop_imm(inst, "VPCLMULQDQ", |a, b, imm8, _lane| {
+            clmul_lane(a, b, imm8)
+        })
     }
 }

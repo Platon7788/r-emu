@@ -304,6 +304,7 @@ mod avx;
 mod bcd;
 mod branches;
 mod cases;
+mod clmul;
 mod decode;
 mod floats;
 mod fma;
