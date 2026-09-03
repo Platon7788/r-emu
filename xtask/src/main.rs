@@ -32,6 +32,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
@@ -48,23 +50,38 @@ struct Step {
     env: &'static [(&'static str, &'static str)],
 }
 
+/// The strict-mode variable of every oracle in the workspace, in one place.
+///
+/// Each of these turns a host-capability *skip* into a loud failure. They are a
+/// named constant rather than a literal inside `GATE` because a second command
+/// now needs exactly the same set: `cargo mutants` runs this suite once per
+/// mutant, and a mutant scored "caught" by a suite that skipped the differential
+/// oracle would be scored for the wrong reason — the same failure as a green
+/// gate that skipped it, repeated several hundred times and then written into a
+/// checked-in record. One list, two callers, one test below pinning that they
+/// agree.
+///
+/// `RDEX_REQUIRE_WIN64_ORACLE` is carried here rather than left to the
+/// pre-flight on purpose. `preflight` already demands x86-64, which happens to
+/// make the Win64 oracle's only skip condition unreachable — so the variable is
+/// inert today. That is an accident of two independent conditions coinciding,
+/// not a guarantee: the moment that oracle's gate grows a term the pre-flight
+/// does not check, an unset variable means it skips while the gate stays green.
+/// Carrying every strict-mode variable explicitly costs nothing and does not
+/// depend on the coincidence holding.
+const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
+    ("REMU64_REQUIRE_AVX", "1"),
+    ("RDEX_REQUIRE_WIN64_ORACLE", "1"),
+    ("REMU64_REQUIRE_MODE32", "1"),
+];
+
 /// The gate, in order. First failure wins.
 ///
 /// This list is the requirement, so it is asserted on in the tests below:
 /// `fmt` must be `--check` (a gate reports, it does not quietly rewrite the
 /// tree under a push), clippy must be `-D warnings` across every target, and
-/// the test step must carry the strict-mode variable of **every** oracle in the
-/// workspace — today `REMU64_REQUIRE_AVX=1`, `RDEX_REQUIRE_WIN64_ORACLE=1` and
-/// `REMU64_REQUIRE_MODE32=1`.
-///
-/// The second one is registered here rather than left to the pre-flight on
-/// purpose. `preflight` already demands x86-64, which happens to make the
-/// Win64 oracle's only skip condition unreachable — so the variable is inert
-/// today. That is an accident of two independent conditions coinciding, not a
-/// guarantee: the moment that oracle's gate grows a term the pre-flight does
-/// not check, an unset variable means it skips while the gate stays green.
-/// Carrying every strict-mode variable explicitly costs nothing and does not
-/// depend on the coincidence holding.
+/// the test step must carry [`ORACLE_STRICT_ENV`] — the strict-mode variable of
+/// **every** oracle in the workspace.
 const GATE: &[Step] = &[
     Step {
         name: "fmt",
@@ -89,11 +106,7 @@ const GATE: &[Step] = &[
         name: "test",
         proves: "the suite passes and every differential oracle actually ran",
         args: &["test", "--workspace"],
-        env: &[
-            ("REMU64_REQUIRE_AVX", "1"),
-            ("RDEX_REQUIRE_WIN64_ORACLE", "1"),
-            ("REMU64_REQUIRE_MODE32", "1"),
-        ],
+        env: ORACLE_STRICT_ENV,
     },
 ];
 
@@ -115,6 +128,726 @@ fn coverage_args(forwarded: &[String]) -> Vec<String> {
     let mut args: Vec<String> = COVERAGE.iter().map(|s| s.to_string()).collect();
     args.extend(forwarded.iter().cloned());
     args
+}
+
+// ---------------------------------------------------------------------------
+// `cargo xtask mutants` — the machine behind rule 4
+// ---------------------------------------------------------------------------
+//
+// This project's fourth rule is that the dangerous defect is a test that
+// *cannot fail* — MPSADBW's roster ran exactly the two `imm8` values on which
+// the bug was invisible, and an assertion of `contains("x86")` was satisfied by
+// the message's own trailing "x86-64 only". A surviving mutant is the
+// mechanical definition of that: source changed, suite still green.
+//
+// The reason this is a command with a checked-in record and not a note in a
+// wiki is that a *count* is a diary. "136 survivors over the Stage 2 surface"
+// ages into a number nobody re-takes. What makes it a gate is the recorded
+// **identity** of each survivor: a run whose survivor set is a subset of the
+// record passes, and a run that produces a survivor the record does not name
+// fails, naming it. So a change that quietly blinds an existing test is caught,
+// while the known-and-argued survivors do not cry wolf on every run.
+//
+// It is deliberately *not* a `GATE` step — see `mutants_is_not_a_gate_step`.
+
+/// One file in the mutation scope, and the reason it is worth the wall clock.
+///
+/// A scope with no reasons written next to it is a habit rather than a
+/// decision, and habits are what this file exists to replace.
+struct MutantsTarget {
+    /// Path from the workspace root, forward slashes, exactly as the record
+    /// spells it and as `cargo mutants --file` takes it.
+    path: &'static str,
+    /// Short name: what the user types to run one file, and the directory the
+    /// run's output lands in under `target/mutants/`.
+    slug: &'static str,
+    /// Why this file is in the scope.
+    because: &'static str,
+}
+
+/// The scope of the mutation run, in the order it runs.
+///
+/// Small on purpose. One mutant costs a full rebuild of `remu64` plus its whole
+/// test suite, so the scope is a list of files somebody argued for, not a
+/// wildcard. Growing it is a deliberate edit with a reason attached, and the
+/// record below has to grow a block or a `not-measured:` line with it.
+const MUTANTS_SCOPE: &[MutantsTarget] = &[
+    MutantsTarget {
+        path: "remu64/src/engine/evex.rs",
+        slug: "evex",
+        because: "the P1.6 guard, and the highest-value file in the workspace for this: \
+                  it is a default-deny decision, so a mutation that makes it admit \
+                  something without a test noticing puts the engine back to running EVEX \
+                  encodings on VEX handlers — the exact bug P1.6 was written to remove",
+    },
+    MutantsTarget {
+        path: "remu64/src/engine/instructions/packed_misc.rs",
+        slug: "packed_misc",
+        because: "carries the PSLLDQ/PSRLDQ shared helper, whose byte-shift edge cases \
+                  are precisely the shape that a roster of two convenient immediates \
+                  fails to see",
+    },
+    MutantsTarget {
+        path: "remu64/src/engine/instructions/data_transfer.rs",
+        slug: "data_transfer",
+        because: "carries the VMOVD/VMOVQ handler, whose whole correctness is one \
+                  accessor choice and one zero-extension width",
+    },
+];
+
+/// The fixed part of the `cargo mutants` invocation, with the argument for
+/// every flag that is not obvious.
+///
+/// Pure data for the same reason `GATE` and `COVERAGE` are: what the run
+/// actually did is the thing the record is a record *of*, so it is asserted on
+/// below rather than assembled inline where checking it costs an hour.
+const MUTANTS: &[&str] = &[
+    "mutants",
+    // The workspace's `target/` is tens of gigabytes. Copied into every
+    // parallel build directory it exhausts the disk before the first mutant
+    // runs, and a sweep that dies half way through is worse than one that never
+    // started.
+    "--copy-target=false",
+    // Only the mutated package's tests. Every file in the scope is `remu64`'s,
+    // and `remu64`'s own suite — the differential oracle included — is what
+    // covers them; rdex's and the TUI's would add minutes per mutant to prove
+    // nothing about the mutation. This is cargo-mutants' default; it is written
+    // out because the record depends on it.
+    "--test-workspace=false",
+    // A mutation can turn a bounded loop into an unbounded one. The unmutated
+    // suite takes about four minutes, and up to four of these run at once, so
+    // this is a ceiling well above the honest worst case rather than a target.
+    // A mutant that hits it is reported as a timeout, which is its own outcome
+    // and is *not* "caught".
+    "--timeout",
+    "900",
+    // Four build directories, each a full unoptimised build of remu64 and its
+    // ~100 test binaries. More would contend for the same disk and turn slow
+    // tests into spurious timeouts.
+    "-j",
+    "4",
+];
+
+/// The full `cargo` argument list for one file's run.
+fn mutants_args(target: &MutantsTarget, out_dir: &Path) -> Vec<String> {
+    let mut args: Vec<String> = MUTANTS.iter().map(|s| (*s).to_string()).collect();
+    args.push("--file".to_string());
+    args.push(target.path.to_string());
+    args.push("--output".to_string());
+    args.push(out_dir.display().to_string());
+    args
+}
+
+/// Where the record lives, from the workspace root.
+///
+/// Beside `isa_surface.expected`, following that file's precedent: a measured
+/// fact is checked in next to the thing it measures.
+const RECORD_PATH: &str = "remu64/tests/mutants.recorded";
+
+/// The workspace root, derived from this crate's manifest directory.
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask/ always has a parent, which is the workspace root")
+        .to_path_buf()
+}
+
+/// [`RECORD_PATH`] resolved against the workspace root, one component at a
+/// time so the result is spelled with the platform's separator throughout
+/// rather than half one and half the other.
+fn record_path() -> PathBuf {
+    RECORD_PATH
+        .split('/')
+        .fold(workspace_root(), |path, part| path.join(part))
+}
+
+/// How one file's mutants came out.
+///
+/// The four outcomes are kept apart on purpose. **A compile error is not a
+/// caught mutant**: `unviable` means the mutated tree did not build, which says
+/// nothing at all about whether a test would have noticed the change. Folding
+/// it into `caught` — which is what a single "killed" number does — inflates the
+/// score with mutants no test ever ran against.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Counts {
+    generated: usize,
+    caught: usize,
+    missed: usize,
+    unviable: usize,
+    timeout: usize,
+}
+
+impl Counts {
+    /// `generated` must be the other four summed. Enforced when a record is
+    /// parsed, so a record cannot quietly lose a category.
+    fn adds_up(&self) -> bool {
+        self.generated == self.caught + self.missed + self.unviable + self.timeout
+    }
+
+    fn render(&self) -> String {
+        format!(
+            "generated={} caught={} missed={} unviable={} timeout={}",
+            self.generated, self.caught, self.missed, self.unviable, self.timeout
+        )
+    }
+}
+
+/// A survivor in the record: the mutant, and the argument for it being there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordedSurvivor {
+    /// The line `cargo mutants` prints, verbatim: `file:line:col: mutation`.
+    mutant: String,
+    /// Either "this is a real gap, and here is the test that should exist" or
+    /// "this mutation is unobservable, and here is why". The parser refuses a
+    /// survivor without one, because an unexplained survivor in the record is
+    /// this whole command's failure mode one level up.
+    reason: String,
+}
+
+/// One measured file's block in the record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordedFile {
+    path: String,
+    measured: String,
+    counts: Counts,
+    survivors: Vec<RecordedSurvivor>,
+}
+
+/// A file in the scope that has deliberately *not* been measured, and why.
+///
+/// The point of carrying these is honesty about coverage: a record that names
+/// what it has not covered can be trusted about what it has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NotMeasured {
+    path: String,
+    why: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Record {
+    files: Vec<RecordedFile>,
+    not_measured: Vec<NotMeasured>,
+}
+
+impl Record {
+    fn file(&self, path: &str) -> Option<&RecordedFile> {
+        self.files.iter().find(|f| f.path == path)
+    }
+
+    fn is_not_measured(&self, path: &str) -> bool {
+        self.not_measured.iter().any(|n| n.path == path)
+    }
+}
+
+/// Put a mutant line into the one spelling the record and the run both use.
+///
+/// `cargo mutants` prints the path with the platform's separator, so the same
+/// mutant is `remu64\src\...` on Windows and `remu64/src/...` in the checked-in
+/// record. Only the path is rewritten — the mutation text after the first
+/// `": "` is left exactly as printed, because a backslash there would belong to
+/// the mutated expression and not to a directory.
+fn normalize_mutant(line: &str) -> String {
+    let line = line.trim();
+    match line.find(": ") {
+        Some(cut) => format!("{}{}", line[..cut].replace('\\', "/"), &line[cut..]),
+        None => line.replace('\\', "/"),
+    }
+}
+
+/// Parse the checked-in record.
+///
+/// Strict by design. Every rejection below is a way the record could otherwise
+/// come to say something it has not measured:
+///
+/// * a `survivor:` with no `reason:` — the unexplained survivor;
+/// * `counts:` whose parts do not sum to `generated` — a lost category, which
+///   is how `unviable` gets quietly counted as `caught`;
+/// * a block naming fewer survivors than its own `missed:` count — a record
+///   that claims a gate it does not hold;
+/// * an unknown key — a typo that would otherwise be silently ignored, taking
+///   whatever it was carrying with it.
+fn parse_record(text: &str) -> Result<Record, String> {
+    let mut record = Record::default();
+    let mut block: Option<(RecordedFile, bool, bool)> = None;
+    let mut pending: Option<String> = None;
+
+    // A survivor is only recorded once its reason has been read; this closes
+    // the one that is open, and refuses if there is nothing to close it with.
+    fn close_pending(pending: &mut Option<String>, line_no: usize) -> Result<(), String> {
+        match pending.take() {
+            None => Ok(()),
+            Some(mutant) => Err(format!(
+                "line {line_no}: the survivor `{mutant}` has no `reason:` line. Every \
+                 recorded survivor must say either why it is a real gap and what test \
+                 should exist, or why the mutation is unobservable."
+            )),
+        }
+    }
+
+    fn close_block(
+        record: &mut Record,
+        block: &mut Option<(RecordedFile, bool, bool)>,
+    ) -> Result<(), String> {
+        let Some((file, has_measured, has_counts)) = block.take() else {
+            return Ok(());
+        };
+        if !has_measured {
+            return Err(format!("`file: {}` has no `measured:` line", file.path));
+        }
+        if !has_counts {
+            return Err(format!("`file: {}` has no `counts:` line", file.path));
+        }
+        if file.survivors.len() != file.counts.missed {
+            return Err(format!(
+                "`file: {}` records missed={} but names {} survivor(s). The identities \
+                 are what makes this a gate; a count without them is a diary.",
+                file.path,
+                file.counts.missed,
+                file.survivors.len()
+            ));
+        }
+        record.files.push(file);
+        Ok(())
+    }
+
+    for (index, raw) in text.lines().enumerate() {
+        let line_no = index + 1;
+        let line = raw.trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) = match line.split_once(':') {
+            Some((key, value)) => (key.trim(), value.trim()),
+            None => return Err(format!("line {line_no}: no `key: value` on `{line}`")),
+        };
+        match key {
+            "file" => {
+                close_pending(&mut pending, line_no)?;
+                close_block(&mut record, &mut block)?;
+                if record.files.iter().any(|f| f.path == value) {
+                    return Err(format!("line {line_no}: `{value}` is recorded twice"));
+                }
+                block = Some((
+                    RecordedFile {
+                        path: value.to_string(),
+                        measured: String::new(),
+                        counts: Counts::default(),
+                        survivors: Vec::new(),
+                    },
+                    false,
+                    false,
+                ));
+            }
+            "measured" => {
+                let Some((file, has_measured, _)) = block.as_mut() else {
+                    return Err(format!("line {line_no}: `measured:` before any `file:`"));
+                };
+                if *has_measured {
+                    return Err(format!(
+                        "line {line_no}: a second `measured:` for `{}`",
+                        file.path
+                    ));
+                }
+                if value.is_empty() {
+                    return Err(format!("line {line_no}: `measured:` is empty"));
+                }
+                file.measured = value.to_string();
+                *has_measured = true;
+            }
+            "counts" => {
+                let Some((file, _, has_counts)) = block.as_mut() else {
+                    return Err(format!("line {line_no}: `counts:` before any `file:`"));
+                };
+                if *has_counts {
+                    return Err(format!(
+                        "line {line_no}: a second `counts:` for `{}`",
+                        file.path
+                    ));
+                }
+                file.counts =
+                    parse_counts(value).map_err(|why| format!("line {line_no}: {why}"))?;
+                *has_counts = true;
+            }
+            "survivor" => {
+                close_pending(&mut pending, line_no)?;
+                let Some((file, _, _)) = block.as_mut() else {
+                    return Err(format!("line {line_no}: `survivor:` before any `file:`"));
+                };
+                let mutant = normalize_mutant(value);
+                if mutant.is_empty() {
+                    return Err(format!("line {line_no}: `survivor:` is empty"));
+                }
+                if file.survivors.iter().any(|s| s.mutant == mutant) {
+                    return Err(format!("line {line_no}: `{mutant}` is recorded twice"));
+                }
+                pending = Some(mutant);
+            }
+            "reason" => {
+                let Some(mutant) = pending.take() else {
+                    return Err(format!(
+                        "line {line_no}: `reason:` with no `survivor:` above it"
+                    ));
+                };
+                if value.is_empty() {
+                    return Err(format!("line {line_no}: `reason:` for `{mutant}` is empty"));
+                }
+                let (file, _, _) = block
+                    .as_mut()
+                    .expect("a pending survivor implies an open block");
+                file.survivors.push(RecordedSurvivor {
+                    mutant,
+                    reason: value.to_string(),
+                });
+            }
+            "not-measured" => {
+                close_pending(&mut pending, line_no)?;
+                close_block(&mut record, &mut block)?;
+                let Some((path, why)) = value.split_once("--") else {
+                    return Err(format!(
+                        "line {line_no}: `not-measured:` needs `<path> -- <why it was not \
+                         measured>`; a file left out without a reason is exactly the \
+                         silence this record exists to break"
+                    ));
+                };
+                let (path, why) = (path.trim(), why.trim());
+                if path.is_empty() || why.is_empty() {
+                    return Err(format!(
+                        "line {line_no}: `not-measured:` needs both a path and a reason"
+                    ));
+                }
+                record.not_measured.push(NotMeasured {
+                    path: path.to_string(),
+                    why: why.to_string(),
+                });
+            }
+            other => {
+                return Err(format!(
+                    "line {line_no}: unknown key `{other}`. Known keys: file, measured, \
+                     counts, survivor, reason, not-measured."
+                ));
+            }
+        }
+    }
+
+    close_pending(&mut pending, text.lines().count())?;
+    close_block(&mut record, &mut block)?;
+    Ok(record)
+}
+
+/// `generated=28 caught=27 missed=1 unviable=0 timeout=0`, in any order, all
+/// five required, and they must add up.
+fn parse_counts(value: &str) -> Result<Counts, String> {
+    let mut counts = Counts::default();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for field in value.split_whitespace() {
+        let Some((name, number)) = field.split_once('=') else {
+            return Err(format!("`{field}` is not `name=number`"));
+        };
+        let number: usize = number
+            .parse()
+            .map_err(|_| format!("`{number}` in `{field}` is not a number"))?;
+        if !seen.insert(name) {
+            return Err(format!("`{name}` given twice"));
+        }
+        match name {
+            "generated" => counts.generated = number,
+            "caught" => counts.caught = number,
+            "missed" => counts.missed = number,
+            "unviable" => counts.unviable = number,
+            "timeout" => counts.timeout = number,
+            other => return Err(format!("unknown count `{other}`")),
+        }
+    }
+    for required in ["generated", "caught", "missed", "unviable", "timeout"] {
+        if !seen.contains(required) {
+            return Err(format!("`counts:` is missing `{required}`"));
+        }
+    }
+    if !counts.adds_up() {
+        return Err(format!(
+            "generated={} but caught+missed+unviable+timeout={}. An unviable mutant did \
+             not build, so no test ran against it; it is not caught, and it must not \
+             vanish either.",
+            counts.generated,
+            counts.caught + counts.missed + counts.unviable + counts.timeout
+        ));
+    }
+    Ok(counts)
+}
+
+/// What a run says about the record.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Verdict {
+    /// Survivors the run produced that the record does not name. **This is the
+    /// failure**: something in this tree can now be changed without a test
+    /// noticing, and nobody has argued for it.
+    unrecorded: Vec<String>,
+    /// Survivors the record names that the run did not produce. Deliberately
+    /// **not** a failure: it means a gap got closed, and failing the run for
+    /// that would punish the fix. It is reported so the stale line gets deleted.
+    fixed: Vec<String>,
+}
+
+impl Verdict {
+    fn passes(&self) -> bool {
+        self.unrecorded.is_empty()
+    }
+}
+
+fn compare(recorded: &[RecordedSurvivor], produced: &[String]) -> Verdict {
+    let recorded_set: BTreeSet<&str> = recorded.iter().map(|s| s.mutant.as_str()).collect();
+    let produced_set: BTreeSet<&str> = produced.iter().map(String::as_str).collect();
+    Verdict {
+        unrecorded: produced_set
+            .difference(&recorded_set)
+            .map(|s| (*s).to_string())
+            .collect(),
+        fixed: recorded_set
+            .difference(&produced_set)
+            .map(|s| (*s).to_string())
+            .collect(),
+    }
+}
+
+/// Read one of `cargo mutants`' outcome files into normalised mutant lines.
+///
+/// A missing file is an error rather than an empty list: "no survivors" and
+/// "the run never got far enough to say" must not look the same.
+fn read_outcome(dir: &Path, name: &str) -> Result<Vec<String>, String> {
+    let path = dir.join(name);
+    let text = std::fs::read_to_string(&path).map_err(|err| {
+        format!(
+            "could not read {}: {err}\nThe run did not produce an outcome file, so there \
+             is nothing to compare. Re-run without --recheck.",
+            path.display()
+        )
+    })?;
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(normalize_mutant)
+        .collect())
+}
+
+/// The `mutants.out` directory `cargo mutants` writes under `--output`.
+fn outcome_dir(out_dir: &Path) -> PathBuf {
+    out_dir.join("mutants.out")
+}
+
+fn read_counts(dir: &Path) -> Result<(Counts, Vec<String>), String> {
+    let caught = read_outcome(dir, "caught.txt")?;
+    let missed = read_outcome(dir, "missed.txt")?;
+    let unviable = read_outcome(dir, "unviable.txt")?;
+    let timeout = read_outcome(dir, "timeout.txt")?;
+    let counts = Counts {
+        generated: caught.len() + missed.len() + unviable.len() + timeout.len(),
+        caught: caught.len(),
+        missed: missed.len(),
+        unviable: unviable.len(),
+        timeout: timeout.len(),
+    };
+    Ok((counts, missed))
+}
+
+/// A block a human can paste into the record, for a file that has none yet.
+fn suggest_block(path: &str, counts: &Counts, missed: &[String]) -> String {
+    let mut out = format!(
+        "file: {path}\nmeasured: <date> commit <sha>\ncounts: {}\n",
+        counts.render()
+    );
+    for mutant in missed {
+        out.push_str(&format!(
+            "survivor: {mutant}\nreason: <a real gap and the test that should exist, or \
+             why this mutation is unobservable>\n"
+        ));
+    }
+    out
+}
+
+/// `cargo xtask mutants [--recheck] [slug...]`.
+fn run_mutants(args: &[String]) -> ExitCode {
+    let mut recheck = false;
+    let mut wanted: Vec<&str> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--recheck" => recheck = true,
+            other if other.starts_with('-') => {
+                eprintln!("xtask: `mutants` does not take `{other}`");
+                usage();
+                return ExitCode::from(2);
+            }
+            other => wanted.push(other),
+        }
+    }
+
+    let selected: Vec<&MutantsTarget> = if wanted.is_empty() {
+        MUTANTS_SCOPE.iter().collect()
+    } else {
+        let mut selected = Vec::new();
+        for name in &wanted {
+            match MUTANTS_SCOPE
+                .iter()
+                .find(|t| t.slug == *name || t.path == *name)
+            {
+                Some(target) => selected.push(target),
+                None => {
+                    eprintln!("xtask: `{name}` is not in the mutation scope. It holds:");
+                    for target in MUTANTS_SCOPE {
+                        eprintln!("  {:<14} {}", target.slug, target.path);
+                    }
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        selected
+    };
+
+    let root = workspace_root();
+    let record_path = record_path();
+    let text = match std::fs::read_to_string(&record_path) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!("xtask: could not read {}: {err}", record_path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let record = match parse_record(&text) {
+        Ok(record) => record,
+        Err(why) => {
+            return fail_with(
+                "MUTATION RECORD MALFORMED",
+                &format!("{} is malformed:\n  {why}", record_path.display()),
+                1,
+            );
+        }
+    };
+
+    let cargo = cargo_bin();
+    let mut failures: Vec<String> = Vec::new();
+
+    for target in selected {
+        let out_dir = root.join("target").join("mutants").join(target.slug);
+        eprintln!("\n== {} ==", target.path);
+        eprintln!("in scope because: {}", target.because);
+
+        if !recheck {
+            // cargo-mutants requires the parent of --output to exist.
+            if let Err(err) = std::fs::create_dir_all(&out_dir) {
+                eprintln!("xtask: could not create {}: {err}", out_dir.display());
+                return ExitCode::from(1);
+            }
+            // Its build directories are this workspace's build artifacts, and
+            // there are four of them at several gigabytes each. Keeping them
+            // beside `target/` rather than on the system drive is what stops a
+            // multi-hour sweep from dying on a full C:.
+            let scratch = root.join("target").join("mutants").join("scratch");
+            if let Err(err) = std::fs::create_dir_all(&scratch) {
+                eprintln!("xtask: could not create {}: {err}", scratch.display());
+                return ExitCode::from(1);
+            }
+
+            let args = mutants_args(target, &out_dir);
+            eprintln!("$ cargo {}", args.join(" "));
+            let started = Instant::now();
+            let mut command = Command::new(&cargo);
+            command.args(&args);
+            for (key, value) in ORACLE_STRICT_ENV {
+                command.env(key, value);
+            }
+            for key in ["TMP", "TEMP", "TMPDIR"] {
+                command.env(key, &scratch);
+            }
+            // The exit code is deliberately not treated as the verdict:
+            // cargo-mutants exits non-zero merely because mutants survived,
+            // which is the normal case here and is what the record adjudicates.
+            match command.status() {
+                Ok(status) => eprintln!(
+                    "-- cargo mutants exited {} in {:.1}s --",
+                    status.code().unwrap_or(-1),
+                    started.elapsed().as_secs_f64()
+                ),
+                Err(err) => {
+                    eprintln!("xtask: could not launch `{cargo}`: {err}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+
+        let dir = outcome_dir(&out_dir);
+        let (counts, missed) = match read_counts(&dir) {
+            Ok(pair) => pair,
+            Err(why) => {
+                failures.push(format!("{}: {why}", target.path));
+                continue;
+            }
+        };
+        eprintln!("run:      {}", counts.render());
+
+        let Some(recorded) = record.file(target.path) else {
+            let extra = if record.is_not_measured(target.path) {
+                format!(
+                    "\n{} is currently listed under `not-measured:`. This run measured \
+                     it, so remove that line and paste the block below in its place.",
+                    target.path
+                )
+            } else {
+                String::new()
+            };
+            failures.push(format!(
+                "{} has no block in {}.{extra}\n\nPaste and fill in:\n\n{}",
+                target.path,
+                record_path.display(),
+                suggest_block(target.path, &counts, &missed)
+            ));
+            continue;
+        };
+        eprintln!(
+            "recorded: {}  ({})",
+            recorded.counts.render(),
+            recorded.measured
+        );
+        if recorded.counts != counts {
+            eprintln!(
+                "note: the recorded counts are stale — refresh them and the `measured:` \
+                 line. Only the survivor identities decide the verdict."
+            );
+        }
+
+        let verdict = compare(&recorded.survivors, &missed);
+        for mutant in &verdict.fixed {
+            eprintln!(
+                "note: recorded survivor no longer survives — delete its two lines from \
+                 the record:\n        {mutant}"
+            );
+        }
+        if verdict.passes() {
+            eprintln!("ok: every survivor is one the record names and argues for");
+        } else {
+            let mut detail = format!(
+                "{} produced {} survivor(s) the record does not name:\n",
+                target.path,
+                verdict.unrecorded.len()
+            );
+            for mutant in &verdict.unrecorded {
+                detail.push_str(&format!("  {mutant}\n"));
+            }
+            detail.push_str(
+                "\nEach of these is source that can be changed with the whole suite still \
+                 green. Either write the test that notices it, or add it to \
+                 remu64/tests/mutants.recorded with the argument for why the mutation is \
+                 unobservable. Adding it with no argument is the thing this record exists \
+                 to prevent.",
+            );
+            failures.push(detail);
+        }
+    }
+
+    if failures.is_empty() {
+        eprintln!("\nmutants: every survivor is accounted for");
+        return ExitCode::SUCCESS;
+    }
+    fail_with("MUTATION RECORD MISMATCH", &failures.join("\n\n"), 1)
 }
 
 /// What the host can offer the differential oracle.
@@ -277,18 +1010,32 @@ fn usage() {
          \x20           Deliberately NOT part of `gate`: it reads ~100 files from\n\
          \x20           outside the repository that exist only on a Windows host,\n\
          \x20           so it is a command someone runs, not a cost every push pays.\n\
+         \x20 mutants   run cargo-mutants over the written-down scope and check the\n\
+         \x20           result against remu64/tests/mutants.recorded. A survivor the\n\
+         \x20           record does not name fails the command, naming it.\n\
+         \x20             cargo xtask mutants              every file in the scope\n\
+         \x20             cargo xtask mutants evex         one file, by slug or path\n\
+         \x20             cargo xtask mutants --recheck    re-compare the last run's\n\
+         \x20                                              output without re-running it\n\
+         \x20           Deliberately NOT part of `gate`: one mutant costs a rebuild\n\
+         \x20           plus the whole suite, so a full run is tens of minutes to\n\
+         \x20           hours. It is a periodic step with its scope written down.\n\
          \n\
          The pre-push hook in .githooks/ runs `cargo xtask gate`. Enable it with:\n\
          \x20 git config core.hooksPath .githooks"
     );
 }
 
-fn fail(step: &str, detail: &str, code: u8) -> ExitCode {
+fn fail_with(banner: &str, detail: &str, code: u8) -> ExitCode {
     eprintln!("\n=============================================================");
-    eprintln!("GATE FAILED at step `{step}`");
+    eprintln!("{banner}");
     eprintln!("{detail}");
     eprintln!("=============================================================");
     ExitCode::from(code)
+}
+
+fn fail(step: &str, detail: &str, code: u8) -> ExitCode {
+    fail_with(&format!("GATE FAILED at step `{step}`"), detail, code)
 }
 
 /// The `cargo` to shell out to.
@@ -398,6 +1145,8 @@ fn main() -> ExitCode {
         // Unlike `gate`, this one forwards whatever follows: a path, a `@list`,
         // or nothing at all for the checked-in reference sample.
         Some("coverage") => run_coverage(&args[1..]),
+        // Also forwards: `--recheck`, and any subset of the scope by slug.
+        Some("mutants") => run_mutants(&args[1..]),
         Some("help" | "-h" | "--help") => {
             usage();
             ExitCode::SUCCESS
@@ -592,6 +1341,274 @@ mod tests {
             !GATE.iter().any(|step| step.name == "coverage"),
             "coverage must stay a command someone runs, not a step every push pays for"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // `mutants`
+    // -----------------------------------------------------------------
+
+    /// The checked-in record, as the tests see it. Read at compile time so a
+    /// malformed record fails `cargo test` and not only the hour-long command.
+    const RECORD: &str = include_str!("../../remu64/tests/mutants.recorded");
+
+    fn scope(slug: &str) -> &'static MutantsTarget {
+        MUTANTS_SCOPE
+            .iter()
+            .find(|t| t.slug == slug)
+            .expect("slug must be in the scope")
+    }
+
+    /// The same reason `coverage_is_not_a_gate_step` exists, an order of
+    /// magnitude more so: a full run is tens of minutes to hours. A push gate
+    /// nobody can afford to wait for is a push gate that gets bypassed.
+    #[test]
+    fn mutants_is_not_a_gate_step() {
+        assert!(
+            !GATE.iter().any(|step| step.name == "mutants"),
+            "mutation testing is a periodic step, not a cost every push pays for"
+        );
+    }
+
+    /// The whole point of running the suite per mutant is that the suite is
+    /// the thing doing the catching. If the differential oracle skips inside
+    /// the mutant's test command, every mutant in the engine's arithmetic is
+    /// scored for the wrong reason — and then written into a checked-in record
+    /// that looks like a measurement.
+    #[test]
+    fn the_mutant_test_command_carries_every_oracle_strict_mode_variable() {
+        assert_eq!(GATE[2].env, ORACLE_STRICT_ENV);
+        let names: Vec<&str> = ORACLE_STRICT_ENV.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            names,
+            vec![
+                "REMU64_REQUIRE_AVX",
+                "RDEX_REQUIRE_WIN64_ORACLE",
+                "REMU64_REQUIRE_MODE32"
+            ]
+        );
+        assert!(ORACLE_STRICT_ENV.iter().all(|(_, v)| *v == "1"));
+    }
+
+    #[test]
+    fn mutants_args_name_the_file_and_the_output_and_nothing_else_moves() {
+        let args = mutants_args(scope("evex"), Path::new("target/mutants/evex"));
+        assert_eq!(args[0], "mutants");
+        // The two flags the record's meaning depends on.
+        assert!(
+            args.iter().any(|a| a == "--test-workspace=false"),
+            "{args:?}"
+        );
+        assert!(args.iter().any(|a| a == "--copy-target=false"), "{args:?}");
+        // A timeout must be present: an infinite loop is a mutation outcome,
+        // not a reason for the sweep to hang.
+        let timeout = args
+            .iter()
+            .position(|a| a == "--timeout")
+            .expect("--timeout");
+        assert!(args[timeout + 1].parse::<u32>().expect("seconds") >= 600);
+        let file = args.iter().position(|a| a == "--file").expect("--file");
+        assert_eq!(args[file + 1], "remu64/src/engine/evex.rs");
+        let output = args.iter().position(|a| a == "--output").expect("--output");
+        assert_eq!(args[output + 1], "target/mutants/evex");
+    }
+
+    /// A scope is a decision, and a decision has a reason and no duplicates.
+    #[test]
+    fn every_scope_entry_is_a_real_file_with_a_reason_and_a_unique_slug() {
+        let mut slugs = BTreeSet::new();
+        let mut paths = BTreeSet::new();
+        for target in MUTANTS_SCOPE {
+            assert!(slugs.insert(target.slug), "duplicate slug {}", target.slug);
+            assert!(paths.insert(target.path), "duplicate path {}", target.path);
+            assert!(
+                !target.path.contains('\\'),
+                "scope paths are spelled with forward slashes: {}",
+                target.path
+            );
+            assert!(
+                target.because.len() > 40,
+                "{} is in the scope without saying why",
+                target.path
+            );
+            assert!(
+                workspace_root().join(target.path).is_file(),
+                "{} is in the scope but is not a file",
+                target.path
+            );
+        }
+    }
+
+    #[test]
+    fn the_checked_in_record_parses() {
+        parse_record(RECORD).expect("remu64/tests/mutants.recorded must parse");
+    }
+
+    /// The honesty property. Every file in the scope is either measured or
+    /// explicitly recorded as *not* measured with a reason. A record that
+    /// silently omits a file it never ran is the failure this task exists to
+    /// prevent, one level up from the survivors themselves.
+    #[test]
+    fn every_scope_file_is_either_measured_or_recorded_as_not_measured() {
+        let record = parse_record(RECORD).expect("record parses");
+        for target in MUTANTS_SCOPE {
+            let measured = record.file(target.path).is_some();
+            let excused = record.is_not_measured(target.path);
+            assert!(
+                measured ^ excused,
+                "{} must appear in the record exactly once, as a `file:` block or as a \
+                 `not-measured:` line (measured={measured}, not-measured={excused})",
+                target.path
+            );
+        }
+    }
+
+    /// Everything the record says it measured is in the scope, so the two
+    /// cannot drift into describing different things.
+    #[test]
+    fn the_record_describes_only_files_in_the_scope() {
+        let record = parse_record(RECORD).expect("record parses");
+        for path in record
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .chain(record.not_measured.iter().map(|n| n.path.as_str()))
+        {
+            assert!(
+                MUTANTS_SCOPE.iter().any(|t| t.path == path),
+                "{path} is in the record but not in MUTANTS_SCOPE"
+            );
+        }
+    }
+
+    const ONE_BLOCK: &str = "\
+file: remu64/src/engine/evex.rs
+measured: 2026-09-03 commit deadbee
+counts: generated=3 caught=2 missed=1 unviable=0 timeout=0
+survivor: remu64/src/engine/evex.rs:1:1: replace a with b
+reason: unobservable — b is what a already is
+";
+
+    #[test]
+    fn a_well_formed_block_parses_into_its_parts() {
+        let record = parse_record(ONE_BLOCK).expect("parses");
+        let file = record.file("remu64/src/engine/evex.rs").expect("the block");
+        assert_eq!(file.counts.generated, 3);
+        assert_eq!(file.counts.caught, 2);
+        assert_eq!(file.survivors.len(), 1);
+        assert_eq!(
+            file.survivors[0].mutant,
+            "remu64/src/engine/evex.rs:1:1: replace a with b"
+        );
+        assert!(file.survivors[0].reason.contains("unobservable"));
+    }
+
+    /// The rule the record exists to enforce on itself.
+    #[test]
+    fn a_survivor_without_a_reason_is_refused() {
+        let text = ONE_BLOCK.replace("reason: unobservable — b is what a already is\n", "");
+        let err = parse_record(&text).expect_err("an unexplained survivor must not parse");
+        assert!(err.contains("no `reason:`"), "{err}");
+    }
+
+    /// `unviable` folded into `caught` is the specific arithmetic this refuses:
+    /// a mutant that did not compile had no test run against it.
+    #[test]
+    fn counts_that_do_not_add_up_are_refused() {
+        let text = ONE_BLOCK.replace(
+            "counts: generated=3 caught=2 missed=1 unviable=0 timeout=0",
+            "counts: generated=3 caught=3 missed=1 unviable=0 timeout=0",
+        );
+        let err = parse_record(&text).expect_err("a lost category must not parse");
+        assert!(err.contains("not caught"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_count_is_refused() {
+        let text = ONE_BLOCK.replace(" unviable=0", "");
+        let err = parse_record(&text).expect_err("a missing category must not parse");
+        assert!(err.contains("unviable"), "{err}");
+    }
+
+    /// A block claiming survivors it does not name is a count, and a count is a
+    /// diary.
+    #[test]
+    fn a_missed_count_without_matching_identities_is_refused() {
+        let text = ONE_BLOCK
+            .replace("missed=1", "missed=2")
+            .replace("counts: generated=3", "counts: generated=4");
+        let err = parse_record(&text).expect_err("a count without identities must not parse");
+        assert!(err.contains("names 1 survivor"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_key_is_refused_rather_than_ignored() {
+        let text = format!("{ONE_BLOCK}surviver: typo\n");
+        let err = parse_record(&text).expect_err("a typo must not be silently dropped");
+        assert!(err.contains("unknown key"), "{err}");
+    }
+
+    #[test]
+    fn a_not_measured_line_without_a_reason_is_refused() {
+        let err = parse_record("not-measured: remu64/src/engine/evex.rs\n")
+            .expect_err("a file left out silently must not parse");
+        assert!(err.contains("not-measured"), "{err}");
+    }
+
+    #[test]
+    fn a_file_recorded_twice_is_refused() {
+        let text = format!("{ONE_BLOCK}{ONE_BLOCK}");
+        let err = parse_record(&text).expect_err("two blocks for one file must not parse");
+        assert!(err.contains("recorded twice"), "{err}");
+    }
+
+    /// Windows prints the mutant with backslashes; the record is checked in
+    /// with forward ones. Only the path is rewritten — a backslash after the
+    /// location belongs to the mutated expression.
+    #[test]
+    fn a_windows_spelled_mutant_matches_the_recorded_one() {
+        assert_eq!(
+            normalize_mutant("remu64\\src\\engine\\evex.rs:1:1: replace a with b"),
+            "remu64/src/engine/evex.rs:1:1: replace a with b"
+        );
+        assert_eq!(
+            normalize_mutant("a\\b.rs:1:1: replace x with \"c\\\\d\""),
+            "a/b.rs:1:1: replace x with \"c\\\\d\""
+        );
+    }
+
+    fn survivor(mutant: &str) -> RecordedSurvivor {
+        RecordedSurvivor {
+            mutant: mutant.to_string(),
+            reason: "argued for elsewhere".to_string(),
+        }
+    }
+
+    /// The gate, in the direction that matters: a survivor nobody has argued
+    /// for fails the run and is named.
+    #[test]
+    fn a_survivor_the_record_does_not_name_fails_the_run() {
+        let verdict = compare(&[survivor("f.rs:1:1: a")], &["f.rs:2:2: b".to_string()]);
+        assert!(!verdict.passes());
+        assert_eq!(verdict.unrecorded, vec!["f.rs:2:2: b".to_string()]);
+        assert_eq!(verdict.fixed, vec!["f.rs:1:1: a".to_string()]);
+    }
+
+    /// The other direction, and it is a deliberate decision rather than an
+    /// oversight: a recorded survivor that no longer survives means somebody
+    /// closed the gap. Failing the run for that would punish the fix. It is
+    /// reported so the stale line gets deleted, and it passes.
+    #[test]
+    fn a_recorded_survivor_that_no_longer_survives_still_passes() {
+        let verdict = compare(&[survivor("f.rs:1:1: a")], &[]);
+        assert!(verdict.passes());
+        assert_eq!(verdict.fixed, vec!["f.rs:1:1: a".to_string()]);
+    }
+
+    #[test]
+    fn a_run_matching_the_record_exactly_passes_with_nothing_to_say() {
+        let verdict = compare(&[survivor("f.rs:1:1: a")], &["f.rs:1:1: a".to_string()]);
+        assert_eq!(verdict, Verdict::default());
+        assert!(verdict.passes());
     }
 
     #[test]
