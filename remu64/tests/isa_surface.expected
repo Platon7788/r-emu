@@ -29,7 +29,7 @@
 # lines here, and the test fails until this file moves with them in the same
 # commit. That is the whole point of it.
 FEATURE ADX claimed [CPUID.(00000007H,0):EBX bit 19 set]
-FEATURE AES unclaimed [CPUID.(00000001H):ECX bit 25 clear]
+FEATURE AES claimed [CPUID.(00000001H):ECX bit 25 set]
 FEATURE AESKLE unclaimed [unmapped]
 FEATURE AMX_BF16 unclaimed [unmapped]
 FEATURE AMX_COMPLEX unclaimed [unmapped]
@@ -157,7 +157,7 @@ FEATURE TSC claimed [CPUID.(00000001H):EDX bit 4 set]
 FEATURE TSXLDTRK unclaimed [CPUID.(00000007H,0):EDX bit 16 clear]
 FEATURE UINTR unclaimed [unmapped]
 FEATURE UMOV unclaimed [unmapped]
-FEATURE VAES unclaimed [CPUID.(00000007H,0):ECX bit 9 clear]
+FEATURE VAES claimed [CPUID.(00000007H,0):ECX bit 9 set]
 FEATURE VMX unclaimed [unmapped]
 FEATURE VPCLMULQDQ claimed [CPUID.(00000007H,0):ECX bit 10 set]
 FEATURE WAITPKG unclaimed [CPUID.(00000007H,0):ECX bit 5 clear]
@@ -3369,17 +3369,31 @@ CODE64 EVEX_Vrsqrt28sd_xmm_k1z_xmm_xmmm64_sae NoArm
 CODE64 EVEX_Vgf2p8mulb_xmm_k1z_xmm_xmmm128 NoArm
 CODE64 EVEX_Vgf2p8mulb_ymm_k1z_ymm_ymmm256 NoArm
 CODE64 EVEX_Vgf2p8mulb_zmm_k1z_zmm_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
-CODE64 EVEX_Vaesenc_xmm_xmm_xmmm128 NoArm
-CODE64 EVEX_Vaesenc_ymm_ymm_ymmm256 NoArm
+CODE64 Aesimc_xmm_xmmm128 Executes
+CODE64 VEX_Vaesimc_xmm_xmmm128 Executes
+CODE64 Aesenc_xmm_xmmm128 Executes
+CODE64 VEX_Vaesenc_xmm_xmm_xmmm128 Executes
+CODE64 VEX_Vaesenc_ymm_ymm_ymmm256 Executes
+CODE64 EVEX_Vaesenc_xmm_xmm_xmmm128 Executes
+CODE64 EVEX_Vaesenc_ymm_ymm_ymmm256 Executes
 CODE64 EVEX_Vaesenc_zmm_zmm_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
-CODE64 EVEX_Vaesenclast_xmm_xmm_xmmm128 NoArm
-CODE64 EVEX_Vaesenclast_ymm_ymm_ymmm256 NoArm
+CODE64 Aesenclast_xmm_xmmm128 Executes
+CODE64 VEX_Vaesenclast_xmm_xmm_xmmm128 Executes
+CODE64 VEX_Vaesenclast_ymm_ymm_ymmm256 Executes
+CODE64 EVEX_Vaesenclast_xmm_xmm_xmmm128 Executes
+CODE64 EVEX_Vaesenclast_ymm_ymm_ymmm256 Executes
 CODE64 EVEX_Vaesenclast_zmm_zmm_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
-CODE64 EVEX_Vaesdec_xmm_xmm_xmmm128 NoArm
-CODE64 EVEX_Vaesdec_ymm_ymm_ymmm256 NoArm
+CODE64 Aesdec_xmm_xmmm128 Executes
+CODE64 VEX_Vaesdec_xmm_xmm_xmmm128 Executes
+CODE64 VEX_Vaesdec_ymm_ymm_ymmm256 Executes
+CODE64 EVEX_Vaesdec_xmm_xmm_xmmm128 Executes
+CODE64 EVEX_Vaesdec_ymm_ymm_ymmm256 Executes
 CODE64 EVEX_Vaesdec_zmm_zmm_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
-CODE64 EVEX_Vaesdeclast_xmm_xmm_xmmm128 NoArm
-CODE64 EVEX_Vaesdeclast_ymm_ymm_ymmm256 NoArm
+CODE64 Aesdeclast_xmm_xmmm128 Executes
+CODE64 VEX_Vaesdeclast_xmm_xmm_xmmm128 Executes
+CODE64 VEX_Vaesdeclast_ymm_ymm_ymmm256 Executes
+CODE64 EVEX_Vaesdeclast_xmm_xmm_xmmm128 Executes
+CODE64 EVEX_Vaesdeclast_ymm_ymm_ymmm256 Executes
 CODE64 EVEX_Vaesdeclast_zmm_zmm_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
 CODE64 Crc32_r32_rm8 Executes
 CODE64 Crc32_r64_rm8 Executes
@@ -3682,6 +3696,8 @@ CODE64 EVEX_Vgf2p8affineqb_zmm_k1z_zmm_zmmm512b64_imm8 RefusedByGuard [a 512-bit
 CODE64 EVEX_Vgf2p8affineinvqb_xmm_k1z_xmm_xmmm128b64_imm8 NoArm
 CODE64 EVEX_Vgf2p8affineinvqb_ymm_k1z_ymm_ymmm256b64_imm8 NoArm
 CODE64 EVEX_Vgf2p8affineinvqb_zmm_k1z_zmm_zmmm512b64_imm8 RefusedByGuard [a 512-bit ZMM operand]
+CODE64 Aeskeygenassist_xmm_xmmm128_imm8 Executes
+CODE64 VEX_Vaeskeygenassist_xmm_xmmm128_imm8 Executes
 CODE64 VEX_Rorx_r32_rm32_imm8 Executes
 CODE64 VEX_Rorx_r64_rm64_imm8 Executes
 CODE64 Prefetchreserved3_m8 Executes
@@ -6960,17 +6976,31 @@ CODE32 EVEX_Vrsqrt28sd_xmm_k1z_xmm_xmmm64_sae NoArm
 CODE32 EVEX_Vgf2p8mulb_xmm_k1z_xmm_xmmm128 NoArm
 CODE32 EVEX_Vgf2p8mulb_ymm_k1z_ymm_ymmm256 NoArm
 CODE32 EVEX_Vgf2p8mulb_zmm_k1z_zmm_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
-CODE32 EVEX_Vaesenc_xmm_xmm_xmmm128 NoArm
-CODE32 EVEX_Vaesenc_ymm_ymm_ymmm256 NoArm
+CODE32 Aesimc_xmm_xmmm128 Executes
+CODE32 VEX_Vaesimc_xmm_xmmm128 Executes
+CODE32 Aesenc_xmm_xmmm128 Executes
+CODE32 VEX_Vaesenc_xmm_xmm_xmmm128 Executes
+CODE32 VEX_Vaesenc_ymm_ymm_ymmm256 Executes
+CODE32 EVEX_Vaesenc_xmm_xmm_xmmm128 Executes
+CODE32 EVEX_Vaesenc_ymm_ymm_ymmm256 Executes
 CODE32 EVEX_Vaesenc_zmm_zmm_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
-CODE32 EVEX_Vaesenclast_xmm_xmm_xmmm128 NoArm
-CODE32 EVEX_Vaesenclast_ymm_ymm_ymmm256 NoArm
+CODE32 Aesenclast_xmm_xmmm128 Executes
+CODE32 VEX_Vaesenclast_xmm_xmm_xmmm128 Executes
+CODE32 VEX_Vaesenclast_ymm_ymm_ymmm256 Executes
+CODE32 EVEX_Vaesenclast_xmm_xmm_xmmm128 Executes
+CODE32 EVEX_Vaesenclast_ymm_ymm_ymmm256 Executes
 CODE32 EVEX_Vaesenclast_zmm_zmm_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
-CODE32 EVEX_Vaesdec_xmm_xmm_xmmm128 NoArm
-CODE32 EVEX_Vaesdec_ymm_ymm_ymmm256 NoArm
+CODE32 Aesdec_xmm_xmmm128 Executes
+CODE32 VEX_Vaesdec_xmm_xmm_xmmm128 Executes
+CODE32 VEX_Vaesdec_ymm_ymm_ymmm256 Executes
+CODE32 EVEX_Vaesdec_xmm_xmm_xmmm128 Executes
+CODE32 EVEX_Vaesdec_ymm_ymm_ymmm256 Executes
 CODE32 EVEX_Vaesdec_zmm_zmm_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
-CODE32 EVEX_Vaesdeclast_xmm_xmm_xmmm128 NoArm
-CODE32 EVEX_Vaesdeclast_ymm_ymm_ymmm256 NoArm
+CODE32 Aesdeclast_xmm_xmmm128 Executes
+CODE32 VEX_Vaesdeclast_xmm_xmm_xmmm128 Executes
+CODE32 VEX_Vaesdeclast_ymm_ymm_ymmm256 Executes
+CODE32 EVEX_Vaesdeclast_xmm_xmm_xmmm128 Executes
+CODE32 EVEX_Vaesdeclast_ymm_ymm_ymmm256 Executes
 CODE32 EVEX_Vaesdeclast_zmm_zmm_zmmm512 RefusedByGuard [a 512-bit ZMM operand]
 CODE32 Crc32_r32_rm8 Executes
 CODE32 Crc32_r32_rm16 Executes
@@ -7235,6 +7265,8 @@ CODE32 EVEX_Vgf2p8affineqb_zmm_k1z_zmm_zmmm512b64_imm8 RefusedByGuard [a 512-bit
 CODE32 EVEX_Vgf2p8affineinvqb_xmm_k1z_xmm_xmmm128b64_imm8 NoArm
 CODE32 EVEX_Vgf2p8affineinvqb_ymm_k1z_ymm_ymmm256b64_imm8 NoArm
 CODE32 EVEX_Vgf2p8affineinvqb_zmm_k1z_zmm_zmmm512b64_imm8 RefusedByGuard [a 512-bit ZMM operand]
+CODE32 Aeskeygenassist_xmm_xmmm128_imm8 Executes
+CODE32 VEX_Vaeskeygenassist_xmm_xmmm128_imm8 Executes
 CODE32 VEX_Rorx_r32_rm32_imm8 Executes
 CODE32 Prefetchreserved3_m8 Executes
 CODE32 Prefetchreserved4_m8 Executes

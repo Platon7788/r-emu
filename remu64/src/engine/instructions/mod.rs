@@ -1,3 +1,4 @@
+mod aes;
 mod arithmetic;
 mod avx2_integer;
 mod avx_arithmetic;

@@ -768,6 +768,41 @@ fn table() -> Vec<Row> {
             feature: "POPCNT",
             promise: Instructions(&[("popcnt eax, ecx", |a| a.popcnt(eax, ecx))]),
         },
+        // Set by P1.8b, and not before. Six mnemonics, and all six are named
+        // rather than one standing in for the family: AES-NI is used as a unit
+        // — a single round of an unrolled AES-128 encryption issues nine
+        // `AESENC` and one `AESENCLAST` in the same basic block, and any key
+        // schedule computed at run time issues `AESKEYGENASSIST` before either
+        // — so a row naming a subset would let the bit be true of an engine
+        // that stops partway through the first block it meets.
+        //
+        // The VEX.128 forms are named here too, and they belong to *this* bit:
+        // CPUID.1:ECX.AVX is set, and AVX plus this bit is what promises them.
+        // Naming one of them is enough for that argument (they share the
+        // `execute_vex_*` plumbing, so they are not six independent claims the
+        // way the legacy six are), and `VAESENC` is the one a decrypting or
+        // encrypting loop reaches first. The **256-bit** forms are not this
+        // bit's promise at all — that is CPUID.(07H,0):ECX bit 9, which has its
+        // own row below.
+        Row {
+            leaf: 1,
+            subleaf: 0,
+            reg: Reg::Ecx,
+            bit: 25,
+            feature: "AES (AES-NI)",
+            promise: Instructions(&[
+                ("aesenc xmm0, xmm1", |a| a.aesenc(xmm0, xmm1)),
+                ("aesenclast xmm0, xmm1", |a| a.aesenclast(xmm0, xmm1)),
+                ("aesdec xmm0, xmm1", |a| a.aesdec(xmm0, xmm1)),
+                ("aesdeclast xmm0, xmm1", |a| a.aesdeclast(xmm0, xmm1)),
+                ("aesimc xmm0, xmm1", |a| a.aesimc(xmm0, xmm1)),
+                ("aesenc xmm0, [rax]", |a| a.aesenc(xmm0, xmmword_ptr(rax))),
+                ("aeskeygenassist xmm0, xmm1, 0x1b", |a| {
+                    a.aeskeygenassist(xmm0, xmm1, 0x1b)
+                }),
+                ("vaesenc xmm0, xmm1, xmm2", |a| a.vaesenc(xmm0, xmm1, xmm2)),
+            ]),
+        },
         // Cleared. XSAVE/XRSTOR have no dispatch arm (only XGETBV, XSAVEC64 and
         // XRSTOR64 do), and leaf 0x0D — how software sizes the save area —
         // answers zeros, so a believer would XSAVE into a 0-byte buffer.
@@ -1001,14 +1036,39 @@ fn table() -> Vec<Row> {
         // ---------------------------------------------------------------
         // Leaf 7 subleaf 0, ECX
         // ---------------------------------------------------------------
-        // This word was zero until P1.8 and carries exactly one bit. It is a
-        // separate bit from CPUID.1:ECX.PCLMULQDQ because the hardware
-        // distinction is real — a part can have the 128-bit carry-less
-        // multiply and not the 256-bit one — so it is a separate claim, and it
-        // is set only because `VPCLMULQDQ ymm` dispatches. (With AVX-512 the
-        // same bit would additionally promise the ZMM form; remu64 advertises
-        // no AVX-512 anywhere, and `src/engine/evex.rs` refuses a 512-bit
-        // operand before dispatch, so no set bit here promises it.)
+        // This word was zero until P1.8 and carries exactly two bits, each the
+        // 256-bit half of a family whose 128-bit half is a separate bit in
+        // CPUID.1:ECX. Both separations are real in hardware — a part can have
+        // the 128-bit forms and not the 256-bit ones — so each is its own
+        // claim. (With AVX-512 either bit would additionally promise the ZMM
+        // forms; remu64 advertises no AVX-512 anywhere, and
+        // `src/engine/evex.rs` refuses a 512-bit operand before dispatch, so no
+        // set bit here promises them.)
+        //
+        // VAES, set by P1.8b: four mnemonics on `ymm`, and all four are named.
+        // `VAESIMC` and `VAESKEYGENASSIST` are deliberately absent — they have
+        // no 256-bit encoding at all, so this bit does not promise them and a
+        // probe for one would be asserting something about `CPUID.1:ECX.AES`
+        // in the wrong row. The bit is set only because all four dispatch *and*
+        // because this host executes them, which is what
+        // `tests/differential/aes.rs` needs to prove them against silicon.
+        Row {
+            leaf: 7,
+            subleaf: 0,
+            reg: Reg::Ecx,
+            bit: 9,
+            feature: "VAES (256-bit AES rounds)",
+            promise: Instructions(&[
+                ("vaesenc ymm0, ymm1, ymm2", |a| a.vaesenc(ymm0, ymm1, ymm2)),
+                ("vaesenclast ymm0, ymm1, ymm2", |a| {
+                    a.vaesenclast(ymm0, ymm1, ymm2)
+                }),
+                ("vaesdec ymm0, ymm1, ymm2", |a| a.vaesdec(ymm0, ymm1, ymm2)),
+                ("vaesdeclast ymm0, ymm1, [rax]", |a| {
+                    a.vaesdeclast(ymm0, ymm1, ymmword_ptr(rax))
+                }),
+            ]),
+        },
         Row {
             leaf: 7,
             subleaf: 0,

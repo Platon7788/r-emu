@@ -38,8 +38,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // ECX/EDX: Feature flags
                 //
                 // These used to be hardcoded real-CPU bitmasks claiming ~20
-                // features (AVX, SSE4.1/4.2, FMA, AES-NI, ...) this engine
-                // never dispatches. The concrete failure mode: MSVC's CRT
+                // features (AVX, SSE4.1/4.2, FMA, AES-NI, ...) this engine did
+                // not dispatch *at the time*. Each of those four has since
+                // landed and each waited for its own bit, which is the process
+                // working rather than a reason to stop naming them. The
+                // concrete failure mode: MSVC's CRT
                 // startup (`__isa_available_init`) checks OSXSAVE+AVX here
                 // and then unconditionally executes XGETBV, which used to
                 // have nowhere to dispatch to.
@@ -65,7 +68,17 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 //     zeros, so a believer would XSAVE into a 0-byte buffer.
                 //     Turn it back on with XSAVE/XRSTOR *and* leaf 0x0D.
                 // Left set: SSE3, PCLMULQDQ, SSSE3, FMA, CMPXCHG16B, SSE4.1,
-                // SSE4.2, POPCNT, OSXSAVE and AVX.
+                // SSE4.2, POPCNT, AES, OSXSAVE and AVX.
+                //
+                //   bit 25 AES — set by P1.8b, the last piece of P1.8, and not
+                //     before all six of its instructions dispatched:
+                //     `AESENC`, `AESENCLAST`, `AESDEC`, `AESDECLAST`, `AESIMC`
+                //     and `AESKEYGENASSIST`. Like PCLMULQDQ below, this bit
+                //     promises two encodings of each — the legacy form and,
+                //     because CPUID.1:ECX.AVX is also set, the VEX.128 form —
+                //     and all twelve arms landed together. The **256-bit**
+                //     forms are a different bit: CPUID.(07H,0):ECX bit 9,
+                //     below. See engine/instructions/aes.rs.
                 //
                 //   bit 1 PCLMULQDQ — set by P1.8, and, like FMA and SSE3
                 //     below, not before the instruction it promises
@@ -113,7 +126,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 (
                     0x000906EA,    // Version info
                     0x00040800,    // Brand/Cache info
-                    0x18983203,    // ECX
+                    0x1A983203,    // ECX
                     0xBF6BF3DFu32, // EDX
                 )
             }
@@ -166,7 +179,28 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // user-mode believer goes looking for an MSR interface, not
                 // for an opcode.
                 //
-                // ECX was zero until P1.8, and now carries exactly one bit:
+                // ECX was zero until P1.8, and now carries exactly two bits,
+                // both of them the 256-bit half of a family whose 128-bit half
+                // lives in CPUID.1:ECX:
+                //
+                //   bit 9 VAES — the **256-bit** AES rounds, `VAESENC`,
+                //     `VAESENCLAST`, `VAESDEC` and `VAESDECLAST` on `ymm`.
+                //     (`VAESIMC` and `VAESKEYGENASSIST` have no 256-bit form
+                //     at all, so this bit does not promise one.) Separate from
+                //     CPUID.1:ECX.AES for the same real reason bit 10 is
+                //     separate from CPUID.1:ECX.PCLMULQDQ — hardware exists
+                //     with the 128-bit forms and not these — so it is a
+                //     separate claim, and it is set only because the YMM forms
+                //     dispatch *and* because this project's build host
+                //     executes them: `CPUID.(07H,0):ECX` bit 9 read back 1
+                //     here and a real `vaesenc ymm` was assembled and run with
+                //     unequal 128-bit lanes before the scope of the work was
+                //     decided. That is what lets `tests/differential/aes.rs`
+                //     prove the 256-bit forms against silicon rather than
+                //     against a second reading of the manual. (With AVX-512
+                //     the same bit would also promise the ZMM forms; remu64
+                //     advertises no AVX-512, and `evex.rs` refuses a 512-bit
+                //     operand before dispatch, so nothing here promises them.)
                 //
                 //   bit 10 VPCLMULQDQ — the **256-bit** carry-less multiply,
                 //     `VPCLMULQDQ ymm, ymm, ymm/m256, imm8`. It is a separate
@@ -184,7 +218,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 (
                     0,          // Max sub-leaves
                     0x229823AA, // Extended features EBX
-                    0x00000400, // Extended features ECX
+                    0x00000600, // Extended features ECX
                     0x00000000, // Extended features EDX
                 )
             }

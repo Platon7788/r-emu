@@ -1824,6 +1824,24 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // unmasked EVEX.128/256 forms, by evex.rs's standing policy.
             Mnemonic::Pclmulqdq => self.execute_pclmulqdq(inst),
             Mnemonic::Vpclmulqdq => self.execute_vpclmulqdq(inst),
+            // AES-NI. Six primitives behind two bits that promise different
+            // things: `CPUID.(01H):ECX` bit 25 covers the legacy encodings and,
+            // with AVX, their VEX.128 forms; `CPUID.(07H,0):ECX` bit 9 covers
+            // the VEX.256 ones. The VEX arms also take the unmasked
+            // EVEX.128/256 forms, by evex.rs's standing policy. See
+            // `engine/instructions/aes.rs`.
+            Mnemonic::Aesenc => self.execute_aesenc(inst),
+            Mnemonic::Aesenclast => self.execute_aesenclast(inst),
+            Mnemonic::Aesdec => self.execute_aesdec(inst),
+            Mnemonic::Aesdeclast => self.execute_aesdeclast(inst),
+            Mnemonic::Aesimc => self.execute_aesimc(inst),
+            Mnemonic::Aeskeygenassist => self.execute_aeskeygenassist(inst),
+            Mnemonic::Vaesenc => self.execute_vaesenc(inst),
+            Mnemonic::Vaesenclast => self.execute_vaesenclast(inst),
+            Mnemonic::Vaesdec => self.execute_vaesdec(inst),
+            Mnemonic::Vaesdeclast => self.execute_vaesdeclast(inst),
+            Mnemonic::Vaesimc => self.execute_vaesimc(inst),
+            Mnemonic::Vaeskeygenassist => self.execute_vaeskeygenassist(inst),
             // SHA-NI, all seven of what `CPUID.(07H,0):EBX` bit 29 promises.
             // See `engine/instructions/sha.rs`.
             Mnemonic::Sha1msg1 => self.execute_sha1msg1(inst),

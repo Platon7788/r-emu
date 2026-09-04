@@ -72,6 +72,12 @@
 //! `VPCLMULQDQ` — the legacy encoding, the VEX.128 form and the 256-bit form,
 //! each in its register and memory shape, at six `imm8` values.
 //!
+//! Covered in a file of its own, `aes.rs`, for exactly that reason and with
+//! exactly that shape: `AES` gates the legacy and VEX.128 encodings and the
+//! separate `VAES` the 256-bit rounds. All six primitives, legacy, VEX.128 and
+//! — for the four that have one — VEX.256, each in its register and memory
+//! form, with `AESKEYGENASSIST` at six `imm8` values.
+//!
 //! Covered in a file of its own, `fma.rs`, because its cases need a third
 //! source register and a rounding-mode roster this one has no other use for:
 //! the whole **FMA** family, all 96 encodings, under all four MXCSR rounding
@@ -105,15 +111,21 @@
 //!   authority for that is `tests/isa_surface.expected`, not this paragraph:
 //!   644 of the 669 dispatched then.
 //!
-//!   **P1.8 has since closed one more** — `VPCLMULQDQ`, which the crypto
-//!   bullet below used to name, so 645 of the 669 dispatch and 24 do not. That
-//!   bullet counts seven mnemonics as seven encodings, and `VPCLMULQDQ` has
-//!   two VEX forms; whichever of them the probe's feature filter admitted,
-//!   **both** dispatch now and both are compared against the hardware in
-//!   `clmul.rs`. The 256-bit one needed a CPUID bit of its own —
-//!   `CPUID.(07H,0):ECX` bit 10, separate from `CPUID.(01H):ECX` bit 1 because
-//!   the hardware distinction is real — and got it in the same change. The
-//!   remaining 24, by family and by name:
+//!   **P1.8 has since closed the whole crypto bullet** — first `VPCLMULQDQ`
+//!   and then the six VEX AES forms — so 651 of the 669 dispatch and 18 do
+//!   not. That bullet counted seven mnemonics as seven encodings, and the
+//!   mnemonics have more VEX forms than that between them: `VPCLMULQDQ` has
+//!   two, the four AES rounds have two each and `VAESIMC`/`VAESKEYGENASSIST`
+//!   one each. Whichever of them the probe's feature filter admitted, **all**
+//!   of them dispatch now and all are compared against the hardware — the
+//!   carry-less multiply in `clmul.rs`, AES in `aes.rs` — and that much is
+//!   re-takeable in one line:
+//!   `grep -cE '^CODE64 VEX_Vaes.* Executes' remu64/tests/isa_surface.expected`
+//!   answers 10. Each family's 256-bit form needed a CPUID bit of its own —
+//!   `CPUID.(07H,0):ECX` bit 10 for `VPCLMULQDQ` and bit 9 for `VAES`,
+//!   separate from `CPUID.(01H):ECX` bits 1 and 25 because the hardware
+//!   distinction is real — and each got it in the same change. The
+//!   remaining 18, by family and by name:
 //!
 //!   * **AVX, 14 encodings, 6 mnemonics.** `VPERMILPS`/`VPERMILPD` (both the
 //!     variable and the imm8 forms, both widths); `VTESTPS`/`VTESTPD`;
@@ -122,12 +134,12 @@
 //!     `VPINSRB`/`VPINSRD`/`VPINSRQ`/`VPINSRW` were the other 14 of this
 //!     family's 28 and are closed — see `vex_lane_insert_extract` below.
 //!   * **F16C, 4 encodings.** `VCVTPH2PS` and `VCVTPS2PH`, both widths.
-//!   * **The VEX crypto forms, 6 encodings.** `VAESENC`, `VAESENCLAST`,
-//!     `VAESDEC`, `VAESDECLAST`, `VAESIMC` and `VAESKEYGENASSIST` — matching
-//!     their legacy siblings, which are also missing; see `packed.rs`.
-//!     `VPCLMULQDQ` was the seventh and is closed; its cases are in
-//!     `clmul.rs`, which needs two host feature bits nothing else here does
-//!     and so has a file of its own.
+//!
+//!   The VEX crypto forms used to be the third bullet here, six encodings
+//!   deep — `VAESENC`, `VAESENCLAST`, `VAESDEC`, `VAESDECLAST`, `VAESIMC` and
+//!   `VAESKEYGENASSIST`, with `VPCLMULQDQ` as a seventh. All of it is closed.
+//!   Both families have a file of its own for the same reason — two host
+//!   feature bits nothing else here needs — `clmul.rs` and `aes.rs`.
 //!
 //!   They are missing from the *emulator*, not from this file, so a case for
 //!   one would report "refused to execute" on every draw. Follow-up waves.

@@ -317,6 +317,7 @@
 // nothing rather than failing the build.
 #![cfg(all(windows, target_arch = "x86_64"))]
 
+mod aes;
 mod avx;
 mod bcd;
 mod branches;
