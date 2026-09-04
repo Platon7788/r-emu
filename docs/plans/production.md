@@ -597,6 +597,28 @@ ABI is hardware-verified. They are not the same claim.**
 - [ ] **P5.2 `#![warn(missing_docs)]` and crate-level `//!` overviews on all four crates.** A
   library nobody can read the API of is not a library.
 - [ ] **P5.3 `rustfmt.toml` / `clippy.toml`**, once CI enforces them.
+- [ ] **P5.6 `rdex` cannot be published, and nothing in this plan said so.** `rdex/Cargo.toml:17`
+  carries `pdb = { git = "https://github.com/trumank/pdb", version = "0.8.0" }` — a **git**
+  dependency, with no `rev`, `tag` or `branch`. Two separate consequences, and both are
+  production-shaped rather than cosmetic:
+  - **`cargo publish -p rdex` cannot succeed.** crates.io refuses a dependency sourced from a
+    repository, and `rdex` has no `publish = false` — unlike `xtask` and `remu64-coverage`, which
+    say so deliberately — while `[workspace.package]` carries `license`, `keywords` and
+    `categories`, so publishing is plainly intended. Confirm with
+    `cargo publish --dry-run -p rdex` before deciding anything; the answer decides the item.
+  - **The build is reproducible only by accident.** `Cargo.lock` pins the commit
+    (`7053e702967a70f87c7a1d6598ad9a1edf6f62d1`), and a lock file is the right place for that in
+    a workspace with binaries — but a bare `git =` with no `rev` means `cargo update` silently
+    moves to whatever the branch tip is that day, in a dependency that parses **PDBs**, i.e.
+    attacker-influenced input. Pinning `rev` in `Cargo.toml` costs one line and removes the
+    silent-move failure entirely.
+
+  Three answers are defensible and the item is to pick one **in writing**: pin the `rev` and
+  accept that `rdex` is a workspace binary rather than a publishable library (mark it
+  `publish = false`, the way the other two non-publishable crates already do); vendor the fork;
+  or move the PDB symbolizer behind a feature so the core crate publishes without it. What is not
+  defensible is leaving a publishable manifest that cannot be published and a dependency that can
+  move under the tree.
 - [ ] **P5.4 The TUI's open items** (`docs/ROADMAP.md` Tier 4): breakpoints, editable state, a
   memory panel, and the `Duration::ZERO` busy-poll that currently spins a core.
 - [ ] **P5.5 Mode16 — decide in writing.** It has **zero tests**, no segment-base model, and no
