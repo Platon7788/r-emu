@@ -45,8 +45,11 @@
 //!   preserve them.** The legacy handlers below write through
 //!   `try_write_xmm_legacy` and the VEX ones through the `try_write_xmm` /
 //!   `try_write_ymm` inside the shared VEX plumbing. Every oracle case is
-//!   `.wide()` so the destination arrives with a non-zero upper lane and the
-//!   two rules are a comparison rather than zero against zero.
+//!   `.wide()`, so the destination's upper lane is *drawn* rather than left at
+//!   zero — on all but a vanishing fraction of draws it is non-zero and the two
+//!   rules are decided by the comparison rather than assumed. The deterministic
+//!   statement of the same thing, with a seeded upper lane that cannot come out
+//!   zero, is `tests/aes_test.rs`.
 //!
 //! And one measured non-trap, recorded because a reviewer will otherwise look
 //! for it: **`SubBytes` and `ShiftRows` commute**, in both directions. One is a

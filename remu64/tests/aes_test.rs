@@ -27,6 +27,13 @@
 //! * **A non-zero upper lane before a write.** The legacy encodings must leave
 //!   YMM bits 255:128 alone and the VEX ones must zero them; a destination
 //!   entering at zero cannot tell those apart.
+//! * **Every S-box entry, against the algebra that defines it.** The four
+//!   pinned vectors below are built from `s0`, whose bytes are `0x00..=0x0f`,
+//!   so they touch sixteen of two hundred and fifty-six entries — a review
+//!   found that a wrong entry outside that range passed all of them. The last
+//!   test reads the whole table out through `AESENCLAST` and checks it against
+//!   FIPS-197's *definition* (inverse in GF(2^8), then the affine transform)
+//!   rather than against a second copy of the table.
 //!
 //! Every expected value here was **measured on this project's build host**
 //! before the implementation existed — assembled, executed, and printed — not
@@ -252,4 +259,83 @@ fn the_legacy_forms_preserve_the_upper_lane_and_the_vex_forms_zero_it() {
         "VEX.128 computes the same round the legacy form does"
     );
     assert_eq!(vex[1], 0, "a VEX.128 write zeroes bits 255:128");
+}
+
+/// The whole S-box, recovered through the instruction and checked against
+/// FIPS-197's **definition** of it rather than against a second copy of the
+/// table.
+///
+/// A review found the gap this closes: every other vector in this file is built
+/// from `S0`, whose bytes are `0x00..=0x0f`, so the five deterministic tests
+/// above touch sixteen of the two hundred and fifty-six S-box entries. A wrong
+/// entry anywhere else was caught by the differential oracle and by nothing
+/// else — which matters precisely on the host this file exists for, one without
+/// AES-NI, where the oracle skips and says nothing at all.
+///
+/// The recovery is exact and needs no measured constant. `AESENCLAST` is
+/// `ShiftRows`, then `SubBytes`, then XOR the round key; with **every byte of
+/// the state equal** `ShiftRows` is the identity, and with a zero key the XOR
+/// is too, so the sixteen output bytes are all `SBOX[v]`. Two hundred and
+/// fifty-six runs of one instruction therefore read the table out through the
+/// real dispatch path.
+///
+/// The reference is the algebra, not the table: FIPS-197 §5.1.1 defines
+/// `SubBytes` as the multiplicative inverse in GF(2^8) modulo
+/// `x^8 + x^4 + x^3 + x + 1` (0 maps to 0), followed by an affine transform
+/// over GF(2). That is computed here from first principles — the inverse by
+/// search, so there is no shared code with the engine's `gmul` to be wrong in
+/// the same direction — which is what makes this a check rather than a
+/// restatement.
+///
+/// What it does **not** prove: `INV_SBOX` is derived from `SBOX` in the engine,
+/// so a wrong forward entry would produce a compensating inverse and a
+/// decrypt-then-encrypt round trip would still close. That is why this reads
+/// the forward table against an outside definition instead of testing a round
+/// trip, and why `InvMixColumns`, the row shifts and the round structure remain
+/// the oracle's job.
+#[test]
+fn every_sbox_entry_matches_its_algebraic_definition() {
+    /// The multiplicative inverse in GF(2^8) mod 0x11B, by search.
+    fn gf_inverse(b: u8) -> u8 {
+        fn mul(mut a: u8, mut b: u8) -> u8 {
+            let mut p = 0u8;
+            while b != 0 {
+                if b & 1 != 0 {
+                    p ^= a;
+                }
+                let high = a & 0x80;
+                a <<= 1;
+                if high != 0 {
+                    a ^= 0x1b;
+                }
+                b >>= 1;
+            }
+            p
+        }
+        if b == 0 {
+            return 0;
+        }
+        (1u8..=255)
+            .find(|&a| mul(a, b) == 1)
+            .expect("the field is a field")
+    }
+
+    /// FIPS-197 §5.1.1's affine transform, over the inverse.
+    fn affine(x: u8) -> u8 {
+        x ^ x.rotate_left(1) ^ x.rotate_left(2) ^ x.rotate_left(3) ^ x.rotate_left(4) ^ 0x63
+    }
+
+    let code = assemble(|a| a.aesenclast(xmm0, xmm1));
+
+    for v in 0..=255u8 {
+        let state = u128::from_le_bytes([v; 16]);
+        let out = run_legacy_round(&code, state, 0).to_le_bytes();
+        let expected = affine(gf_inverse(v));
+
+        assert_eq!(
+            out, [expected; 16],
+            "AESENCLAST on a uniform state with a zero key is SBOX[{v:#04x}] in \
+             every byte; FIPS-197's definition says {expected:#04x}"
+        );
+    }
 }

@@ -776,14 +776,26 @@ fn table() -> Vec<Row> {
         // — so a row naming a subset would let the bit be true of an engine
         // that stops partway through the first block it meets.
         //
-        // The VEX.128 forms are named here too, and they belong to *this* bit:
-        // CPUID.1:ECX.AVX is set, and AVX plus this bit is what promises them.
-        // Naming one of them is enough for that argument (they share the
-        // `execute_vex_*` plumbing, so they are not six independent claims the
-        // way the legacy six are), and `VAESENC` is the one a decrypting or
-        // encrypting loop reaches first. The **256-bit** forms are not this
-        // bit's promise at all — that is CPUID.(07H,0):ECX bit 9, which has its
-        // own row below.
+        // The VEX.128 forms are named here too, and they belong to *this*
+        // bit: CPUID.1:ECX.AVX is set, and AVX plus this bit is what promises
+        // them. This row first named only `VAESENC` for all six of them, on
+        // the argument that they share the `execute_vex_*` plumbing and so are
+        // not six independent claims the way the legacy six are. **That
+        // argument was wrong, and a review proved it by mutation**: commenting
+        // out the `Mnemonic::Vaesimc` and `Mnemonic::Vaeskeygenassist` arms in
+        // `engine.rs` left this test green with bit 25 still set. Two of the
+        // six do not share `VAESENC`'s plumbing at all — `VAESIMC` goes
+        // through `execute_vex_unop` and `VAESKEYGENASSIST` through
+        // `execute_vex_unop_imm` — and, decisively, *every* one of the six has
+        // its own dispatch arm, and a missing dispatch arm is the only thing
+        // this test measures. Shared plumbing behind an arm is not a reason to
+        // skip probing the arm. The two are named below; the other three rounds
+        // genuinely do share `VAESENC`'s single arm-per-mnemonic shape and one
+        // of them still stands for the group by the same (now narrower)
+        // argument, which `isa_surface.expected` backs up encoding by encoding.
+        //
+        // The **256-bit** forms are not this bit's promise at all — that is
+        // CPUID.(07H,0):ECX bit 9, which has its own row below.
         Row {
             leaf: 1,
             subleaf: 0,
@@ -801,6 +813,10 @@ fn table() -> Vec<Row> {
                     a.aeskeygenassist(xmm0, xmm1, 0x1b)
                 }),
                 ("vaesenc xmm0, xmm1, xmm2", |a| a.vaesenc(xmm0, xmm1, xmm2)),
+                ("vaesimc xmm0, xmm1", |a| a.vaesimc(xmm0, xmm1)),
+                ("vaeskeygenassist xmm0, xmm1, 0x1b", |a| {
+                    a.vaeskeygenassist(xmm0, xmm1, 0x1b)
+                }),
             ]),
         },
         // Cleared. XSAVE/XRSTOR have no dispatch arm (only XGETBV, XSAVEC64 and
