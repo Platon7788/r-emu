@@ -31,9 +31,11 @@
 //!    thirteen — and [`CENSUS_ENV`] pointing at a fresh file, which is what
 //!    makes [`record`] write and what stops the child from recursing into this
 //!    test;
-//! 2. read the file and count the **distinct** test names;
-//! 3. ask the same executable for `--list` to get the denominator;
-//! 4. report both, and fail if the count has *fallen*.
+//! 2. read the file and count the **distinct** test names, and separately the
+//!    distinct `test`+`case` pairs;
+//! 3. ask the same executable for `--list` to get the denominator, less this
+//!    module's own rows — the meter is not part of what it measures;
+//! 4. report them, and fail if either count has *fallen*.
 //!
 //! The child writes to a file rather than to its own stderr, and that is not
 //! an arbitrary choice — it was the first version and it was wrong. libtest's
@@ -50,6 +52,22 @@
 //! Mode32 path, not whether the comparison they then ran had enough draws
 //! behind it. What is *not* ignored is the child having run at all — if it
 //! produced no test-result line, that is a failure and says so.
+//!
+//! # Two floors, because one was not enough
+//!
+//! The first version counted **tests** only, and the review falsified its own
+//! description by experiment: replacing `stack32.rs`'s `h.run_all(cases)` with
+//! `run_all(cases.into_iter().take(1).collect())` deletes twenty of the
+//! twenty-one Mode32 cases in `the_stack_slot_is_four_bytes` — every `POP`,
+//! every `PUSH imm`, `PUSHFD` and both `POPFD` images — and the count stayed at
+//! fourteen and passed, because the test still reached the path once. A ratchet
+//! that catches a roster being unhooked but not a roster being hollowed out is
+//! most of the defect it was written to prevent, since hollowing out is the
+//! likelier regression.
+//!
+//! So [`record`] writes the **case** name beside the test's, and there are two
+//! floors: one on distinct tests and one on distinct `test`+`case` pairs. The
+//! second is the one that moves when a roster shrinks.
 //!
 //! # Why a floor and not a pin
 //!
@@ -92,24 +110,40 @@ use crate::mode32::host_supports_mode32;
 /// catch.
 pub(crate) const CENSUS_ENV: &str = "REMU64_MODE32_CENSUS";
 
+/// Set by the parent on the child it spawns, and by nothing else.
+///
+/// [`CENSUS_ENV`] alone used to do double duty — the recursion guard *and* the
+/// switch that makes [`record`] write — so a value exported in an ambient shell
+/// turned the whole ratchet into a silent no-op and pointed every ordinary
+/// `cargo test` at whatever path it named. Requiring this second variable means
+/// a stray `CENSUS_ENV` can no longer disable the check: this test steps aside
+/// only when it is *the child*, and a child is what the parent marks.
+pub(crate) const CENSUS_CHILD_ENV: &str = "REMU64_MODE32_CENSUS_CHILD";
+
 /// Prefix of the census lines. The file holds nothing else, so this is belt and
 /// braces: a name can only be read out of a line that was written as one.
 const MARKER: &str = "mode32-census:";
 
-/// The floor. Raise it — never lower it — when a genuine Mode32 case is added.
+/// The floor on distinct **tests**. Raise it — never lower it.
 ///
 /// Nine was the state before task X1: one BCD test, four decode tests, four
 /// string tests. Fourteen is that plus `stack32.rs`'s three and
 /// `counters32.rs`'s two.
 const MODE32_FLOOR: usize = 14;
 
+/// The floor on distinct **cases**, which is the one that notices a roster
+/// being hollowed out rather than unhooked. See the header.
+const MODE32_CASE_FLOOR: usize = 104;
+
 /// Note that the calling test executed a Mode32 case.
 ///
-/// The name is the *thread's*, which under libtest is the name of the test
+/// The test name is the *thread's*, which under libtest is the name of the test
 /// being run — so two tests sharing a helper are two names, and a helper called
-/// twice by one test is one. Called from `Harness::run_mode32_case`, which is
-/// the single point every Mode32 case in this binary passes through.
-pub(crate) fn record() {
+/// twice by one test is one. `case` is the case's own name, so a roster that
+/// shrinks is visible even when the test running it still reaches this
+/// function. Called from `Harness::run_mode32_case`, the single point every
+/// Mode32 case in this binary passes through.
+pub(crate) fn record(case: &str) {
     let Some(path) = std::env::var_os(CENSUS_ENV) else {
         return;
     };
@@ -125,7 +159,7 @@ pub(crate) fn record() {
         .append(true)
         .open(&path)
     {
-        let _ = file.write_all(format!("{MARKER} {name}\n").as_bytes());
+        let _ = file.write_all(format!("{MARKER} {name}\t{case}\n").as_bytes());
     }
 }
 
@@ -138,31 +172,55 @@ fn report(text: &str) {
     let _ = std::io::stderr().lock().write_all(text.as_bytes());
 }
 
-/// The distinct test names in a census file.
+/// The distinct `test`+`case` pairs in a census file.
 ///
 /// Split out from the spawning so the parsing can be tested against text
-/// instead of against a subprocess: the two properties that matter — a name
-/// reached twice counts once, and a line that is not a census line is not a
-/// name — are properties of this function.
-fn census_names(text: &str) -> BTreeSet<String> {
+/// instead of against a subprocess: the properties that matter — a pair reached
+/// twice counts once, a line that is not a census line is not a pair, and a
+/// line with no case name still yields its test — are properties of this
+/// function.
+fn census_pairs(text: &str) -> BTreeSet<String> {
     text.lines()
-        .filter_map(|line| line.trim().strip_prefix(MARKER))
-        .map(|name| name.trim().to_string())
+        .filter_map(|line| line.trim_end().strip_prefix(MARKER))
+        .map(|rest| rest.trim().to_string())
+        .filter(|pair| !pair.is_empty())
+        .collect()
+}
+
+/// The distinct test names in a census file — the pairs with the case dropped.
+fn census_names(text: &str) -> BTreeSet<String> {
+    census_pairs(text)
+        .into_iter()
+        .map(|pair| match pair.split_once(TAB_CH) {
+            Some((test, _)) => test.trim().to_string(),
+            None => pair,
+        })
         .filter(|name| !name.is_empty())
         .collect()
 }
 
-/// How many tests `--list` says this binary has.
+/// The separator between a test's name and its case's, in a census line.
+const TAB_CH: char = '\t';
+
+/// How many tests `--list` says this binary has, **not counting this file's**.
 ///
 /// libtest lists one `<name>: test` line each and then a summary line, so the
 /// suffix is what identifies a row. `None` means the output was not a listing
 /// at all, which is a failure rather than a count of zero.
+///
+/// This module's own rows are excluded because the meter is not part of what it
+/// measures: none of them can ever execute a Mode32 case, so counting them
+/// dilutes the printed fraction, and the dilution would get *worse* every time
+/// someone added a unit test to the parser below. The review caught it as
+/// "the denominator counts the meter".
 fn listed_tests(stdout: &str) -> Option<usize> {
-    let count = stdout
+    let rows = stdout
         .lines()
-        .filter(|line| line.trim_end().ends_with(": test"))
-        .count();
-    (count > 0).then_some(count)
+        .map(str::trim_end)
+        .filter(|line| line.ends_with(": test"));
+    let total = rows.clone().count();
+    let mine = rows.filter(|line| line.starts_with("census::")).count();
+    (total > 0).then_some(total - mine)
 }
 
 /// Did the child actually run a suite? Its exit status cannot answer that —
@@ -180,8 +238,14 @@ fn ran_a_suite(text: &str) -> bool {
 /// that loud instead of quiet.
 #[test]
 fn mode32_coverage_does_not_regress() {
-    if std::env::var_os(CENSUS_ENV).is_some() {
+    if std::env::var_os(CENSUS_CHILD_ENV).is_some() {
         // This *is* the census run. Counting from inside itself would recurse.
+        // Keyed on the child marker rather than on `CENSUS_ENV`, because that
+        // one used to be both the guard and `record`'s on-switch: exporting it
+        // in a shell turned this whole check into a silent no-op. Only the
+        // parent sets the marker, so a stray `CENSUS_ENV` can no longer
+        // disable the ratchet — at worst it makes `record` also write to a
+        // second file nobody reads.
         return;
     }
     if !host_supports_mode32() {
@@ -199,6 +263,7 @@ fn mode32_coverage_does_not_regress() {
 
     let run = Command::new(&exe)
         .env(CENSUS_ENV, &path)
+        .env(CENSUS_CHILD_ENV, "1")
         // One draw per case. The census asks which tests reach the Mode32
         // path, not how well they cover it, and 256 draws would cost a hundred
         // times as long to answer the same question.
@@ -222,6 +287,7 @@ fn mode32_coverage_does_not_regress() {
     let listing = Command::new(&exe)
         .arg("--list")
         .env(CENSUS_ENV, &path)
+        .env(CENSUS_CHILD_ENV, "1")
         .output()
         .expect("listing this test binary's tests");
     let _ = std::fs::remove_file(&path);
@@ -229,19 +295,26 @@ fn mode32_coverage_does_not_regress() {
         .expect("`--list` did not produce a listing, so there is no denominator");
 
     let names = census_names(&census);
+    let pairs = census_pairs(&census);
     let count = names.len();
+    let cases = pairs.len();
 
     let mut text = format!(
         "\nMode32 coverage: {count} of {total} differential tests execute a case \
-         in EngineMode::Mode32 (floor {MODE32_FLOOR}).\n"
+         in EngineMode::Mode32 (floor {MODE32_FLOOR}), running {cases} distinct \
+         cases between them (floor {MODE32_CASE_FLOOR}).\n"
     );
     for name in &names {
-        text.push_str(&format!("  {name}\n"));
+        let mine = pairs
+            .iter()
+            .filter(|p| p.split_once(TAB_CH).map(|(t, _)| t) == Some(name.as_str()))
+            .count();
+        text.push_str(&format!("  {name}  ({mine} cases)\n"));
     }
-    if count > MODE32_FLOOR {
+    if count > MODE32_FLOOR || cases > MODE32_CASE_FLOOR {
         text.push_str(&format!(
-            "  note: MODE32_FLOOR in census.rs is {MODE32_FLOOR} and should be \
-             raised to {count}.\n"
+            "  note: census.rs's floors are {MODE32_FLOOR}/{MODE32_CASE_FLOOR} \
+             and should be raised to {count}/{cases}.\n"
         ));
     }
     report(&text);
@@ -254,6 +327,23 @@ fn mode32_coverage_does_not_regress() {
         names
             .iter()
             .map(|n| format!("  {n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+
+    // The floor the review had to add. A test can go on reaching the Mode32
+    // path while its roster is gutted, and the count above cannot see that:
+    // twenty of twenty-one cases were deleted from one test and it stayed
+    // green. This is the one that moves when a roster shrinks.
+    assert!(
+        cases >= MODE32_CASE_FLOOR,
+        "Mode32 case coverage fell to {cases} distinct cases, below the floor \
+         of {MODE32_CASE_FLOOR}, while {count} tests still reach the path — so a \
+         roster was hollowed out rather than unhooked. The cases that still run \
+         are:\n{}",
+        pairs
+            .iter()
+            .map(|p| format!("  {}", p.replace(TAB_CH, " :: ")))
             .collect::<Vec<_>>()
             .join("\n")
     );
@@ -310,6 +400,47 @@ strings::string_rep_mode32: test
 3 tests, 0 benchmarks
 ";
         assert_eq!(listed_tests(stdout), Some(3));
+    }
+
+    /// The meter is not part of what it measures: this module's own rows come
+    /// out of the denominator, or the printed fraction gets worse every time
+    /// someone adds a unit test to the parser above.
+    #[test]
+    fn the_census_does_not_count_itself() {
+        let stdout = "\
+bcd::bcd_adjusts: test
+census::mode32_coverage_does_not_regress: test
+census::tests::a_name_reached_twice_is_counted_once: test
+
+3 tests, 0 benchmarks
+";
+        assert_eq!(listed_tests(stdout), Some(1));
+    }
+
+    /// A case reached twice is one pair, and two cases under one test are two
+    /// pairs while still being one name. This is the distinction the test-level
+    /// floor could not make: a roster hollowed out from four cases to one keeps
+    /// its name and loses three pairs.
+    #[test]
+    fn cases_are_counted_separately_from_the_tests_that_run_them() {
+        let stderr = "\
+mode32-census: stack32::the_stack_slot_is_four_bytes\tpush eax
+mode32-census: stack32::the_stack_slot_is_four_bytes\tpush eax
+mode32-census: stack32::the_stack_slot_is_four_bytes\tpop ecx
+mode32-census: counters32::the_loop_family_counts_in_ecx\tloop
+";
+        assert_eq!(census_names(stderr).len(), 2);
+        assert_eq!(census_pairs(stderr).len(), 3);
+    }
+
+    /// A line written before the case name existed still yields its test, so
+    /// the name-level floor cannot be broken by a malformed line.
+    #[test]
+    fn a_line_without_a_case_is_still_a_name() {
+        let stderr = "mode32-census: bcd::bcd_adjusts\n";
+        let names = census_names(stderr);
+        assert_eq!(names.len(), 1);
+        assert!(names.contains("bcd::bcd_adjusts"));
     }
 
     /// Output that is not a listing must not be read as a denominator of zero,

@@ -172,8 +172,13 @@
 //!   and fall to the unsupported arm, so a case for one would report the same
 //!   "refused to execute" on every draw. They are Stage 4B work, and the point
 //!   of building this oracle first is that it will gate them when they land.
-//!   `ENTER` with a nesting level above zero is in the same position for the
-//!   same reason: `execute_enter` rejects it outright.
+//!
+//! - **`ENTER` with a nesting level above zero**, which is a gap in the engine
+//!   rather than in this file and is **not** mode-dependent: `execute_enter`
+//!   rejects a non-zero level in 64-bit mode too, so a case for one would
+//!   report the same refusal on every draw at either bitness. It is listed
+//!   separately because filing it under the mode-dependent surface, as an
+//!   earlier revision of this list did, says something untrue about it.
 //!
 //!   `Mode16` stays out of reach by this route, and that was measured: a scan
 //!   of every RPL=3 GDT selector found no user-reachable 16-bit code segment.
@@ -1642,8 +1647,14 @@ struct Mode32Tally {
     /// [`Mode32Reach::Data`] neither is used; `values` carries the answer.
     held: bool,
     failed: bool,
-    /// Distinct values seen at the absolute address, capped — two is all the
-    /// check needs.
+    /// Distinct values seen, and what "value" means depends on the reach.
+    ///
+    /// For [`Mode32Reach::Data`] it is the word at the absolute address, and
+    /// two distinct ones are all that check needs. For
+    /// [`Mode32Reach::Counter`] it is the drawn counter masked by
+    /// [`COUNTER_SHAPE`], and **all four** are needed — the shapes are what
+    /// separate a 16-bit counter from a 32-bit one, and a run that saw only
+    /// some of them compared the widths on values where they agree.
     values: HashSet<u32>,
 }
 
@@ -1739,7 +1750,11 @@ impl Mode32Tally {
                     .to_string()
             }),
             Mode32Reach::Counter { reads_zf, .. } => {
-                if self.values.len() < 4 {
+                // Derived from the mask rather than written as `4`, so the
+                // shape and the count it implies cannot drift apart: one bit
+                // set in `COUNTER_SHAPE` is two values, two bits is four.
+                let wanted = 1usize << COUNTER_SHAPE.count_ones();
+                if self.values.len() < wanted {
                     Some(format!(
                         "the shaped counter took only {} of its four values \
                          ({:#x?}), so some input on which a 16-bit counter and a \
@@ -1900,7 +1915,7 @@ impl Harness {
         // which is what makes the coverage number in `census.rs` a count of
         // what runs rather than of what a grep finds. Off unless the census
         // run set its variable; it changes nothing else.
-        census::record();
+        census::record(&case.name);
         let oracle = self.mode32.get_or_insert_with(Mode32Oracle::new);
         oracle
             .compile(&case.insn)
