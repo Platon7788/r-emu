@@ -57,14 +57,35 @@ is gated by the differential oracle; that is what makes "implemented" mean anyth
   so these are hit before the legacy forms are.
 - [x] **P1.2 the stragglers — done.** `FCMOVcc`, `FXRSTOR64`, `PREFETCH`. See
   `docs/ROADMAP.md`.
-- [~] **P1.3 x87 — the roadmap's whole 1B list was already implemented**, which a probe by
+- [x] **P1.3 x87 — done, and the roadmap's whole 1B list was already implemented**, which a probe by
   execution established and no reading would have. What was actually missing was different and
   worse: `WAIT`/`FWAIT` had no dispatch arm, so every `FN`-form instruction halted on its own
   first byte; and `FXRSTOR` silently dropped the entire x87 state. Both closed, along with the
-  eight transcendentals' gating and eight real disagreements with silicon. **33 x87 encodings
-  remain**, each named in `differential/x87.rs`: `FLDENV`, `FNSAVE`/`FRSTOR`, `FTST`/`FXAM`/
-  `FXTRACT`, the `FI*` integer-arithmetic family, `FISTTP`, `FBLD`/`FBSTP`, and the 287
-  no-ops. None blocks Stage 6.5, which needed the return path and now has it.
+  eight transcendentals' gating and eight real disagreements with silicon. The 33 that remained
+  are **now zero** — `grep -cE "^CODE64 F.* NoArm" remu64/tests/isa_surface.expected` answers 0,
+  which is the form this entry should have carried from the start.
+  Closed in two waves. The first took `FISTTP`, the `FI*` integer family and
+  `FTST`/`FXAM`/`FXTRACT`, and closed a live CPUID violation with them: **`CPUID.(01H):ECX`
+  bit 0 was set, SSE3 promises `FISTTP`, and none of its three widths had an arm.**
+  `cpuid_honesty_test.rs` could not see it because its SSE3 row is a hand-written list of ten
+  "defining members" — a list standing in for a rule about a family, the sixth time that shape has
+  been found here and the first time it was hiding something live.
+  The second took `FLDENV`, `FNSAVE`/`FRSTOR`, `FBLD`/`FBSTP` and the five 287-era leftovers.
+  **The leftovers were decided by execution rather than by guessing what a no-op should do**:
+  `FNENI`/`FNDISI`/`FNSETPM` measured as exact no-ops that do not move the FPU instruction
+  pointer, `FFREEP` as free-then-pop, `FSTPNCE` as `FSTP`.
+  **Two pre-existing bugs fell out.** `f80_to_f64` returned a bare `f64::NAN` for every NaN,
+  discarding sign and payload — found on the oracle's *first draw* of the `FNSAVE`/`FRSTOR` round
+  trip, and shared with `FLD m80fp` and `FXRSTOR`. And `FIST`'s overflow check asked whether
+  truncation changed the value rather than whether the result fit, so the destination's legitimate
+  minimum was reported as an overflow: silicon leaves `PE` only for `-32768.5`, remu64 set `IE`.
+  **That one is the sharpest lesson in this entry**: no oracle case read the status word after an
+  integer store, and the new roster alone was *still* green at 20,000 iterations, because random
+  draws never land on a boundary of measure zero. A fuzzer covers the space; a pinned case covers
+  the point the space has no room for. Both are now in the tree.
+  Recorded and not fixed: reserved control/status-word bits are unmasked on load, and
+  `xsave_state_test.rs` currently **pins that wrong answer**, which makes the fix more urgent
+  rather than less; `FDP` is unmodelled; `FBSTP`'s `IE` is modelled but not oracle-gated.
 - [x] **P1.4 rounding for the narrowing and int-to-float conversions — done, and the entry was
   already stale.** `RoundingMode::narrow_f64_to_f32` and `round_i64_to_f32`/`_f64` were already
   in the tree and already wired: `CVTPD2PS` and friends read MXCSR before this task started —
@@ -255,20 +276,26 @@ work because they make every later wave self-checking rather than checked by who
 
 ## Phase 1 - the remaining work, ordered by measurement
 
-**Where the tail starts now (re-measured after P1.7, `cargo xtask coverage`).** The singletons are
-gone from the top of it, and what is left is the ordering below, confirmed rather than assumed -
-by *breadth*, files out of 59:
+**Where the tail stands now — re-measured with `cargo xtask coverage` after P1.7, P1.10, PCLMUL
+and the x87 work, so this table is the current one and not a historical note.**
+
+| | after P1.7 | after P1.10 + PCLMUL | now |
+| --- | --- | --- | --- |
+| functions containing a halt | 685 (0.0824%) | 486 (0.0585%) | **432 (0.0520%)** |
+| binaries with none, of 59 | 18 | 19 | **23** |
+| distinct encodings executing (x64) | 80.11% | 82.20% | **83.68%** |
+| instructions executing | 99.8121% | 99.8270% | **99.8273%** |
+
+Ranked by **breadth** — files out of 59 — what is left at the top is:
 
 | files | encoding | item |
 | --- | --- | --- |
 | 18 / 18 | `HLT`, `INT1` | ring-0 and debug: outside the claimed set, not gaps |
-| 16 | `ENTER` with a nesting level | **check it is real before implementing it.** The refused levels are 117, 153, 224 - values no compiler emits - so these are very likely data decoded as code, and in the 32-bit sample (linear sweep, no `.pdata`) it is 40 of 43 files and 9,384 sites, which all but confirms it. Breadth is only evidence when the sites are instructions. |
-| 8 | `VFMADD213SD`, `VFMADD231SD`, `VFMSUB213SD` | **P1.10** |
-| 8 / 6 | `PCLMULQDQ`, `VPCLMULQDQ` | **P1.8** |
-| 7 / 6 | `FISTTP`, `FISUBR`, `FICOM` | the x87 integer family, moved to before Phase 3 |
-| 6 | four `EVEX` ZMM forms | `RefusedByGuard` - P1.6 working, not a gap |
-| 6 | `VPINSRD` | a singleton the P1.7 sweep did not name; fold into P1.8's wave |
-| 5 | `SHA256RNDS2` | **P1.8** |
+| 16 | `ENTER` with a nesting level | **check it is real before implementing it** — the refused levels are 117, 153 and 224, values no compiler emits, and the 32-bit sample is a linear sweep with no `.pdata` to scope it. Breadth is evidence only when the sites are instructions. |
+| 6 | four `EVEX` ZMM forms | `RefusedByGuard` — P1.6 working, not a gap |
+| 5 | `SHA256RNDS2`, `SHA256MSG1`/`MSG2` | **P1.8, next** |
+| 5 | `VEX_Kmovw_kr_r32` | AVX-512 mask-register moves; no decision taken yet |
+| 1 | the AES family | one binary, but it is `bcryptprimitives.dll` — **P1.8** |
 
 - [x] **P1.7 The singletons - done, and they were the broadest real gaps exactly as measured.**
   Landed in two waves, each gated by the differential oracle and each re-measured afterwards
@@ -305,11 +332,23 @@ by *breadth*, files out of 59:
 
   225 fewer functions in shipped Windows binaries now contain something remu64 refuses, and three
   more binaries are entirely clean.
-- [ ] **P1.8 Crypto - AES-NI, PCLMULQDQ, SHA-NI. In no ordered list before, and 33% of the x64
-  misses.** `bcryptprimitives.dll` is the worst binary in the whole sample - **3.0% of its
-  functions halt** - and it is *entirely* this. CPUID having the bits clear is honest, but honesty
-  does not help a program that calls `BCryptEncrypt`. This host has `vaes` and `sha`, so every one
-  is oracle-gateable.
+- [~] **P1.8 Crypto — being done broadest-first, because "33% of the x64 misses" was a ranking by
+  raw count and this file warns against exactly that two sections earlier.** By *breadth* the three
+  families are not one item: PCLMUL was in 8 of 59 binaries, SHA is in 5, and **AES is in one**.
+  - [x] **PCLMULQDQ / VPCLMULQDQ — done.** The legacy form, the VEX-128 and the VEX-256, with
+    **both** bits that promise them: `CPUID.(01H):ECX` bit 1 covers the first two (with the
+    already-set AVX bit), and `CPUID.(07H,0):ECX` bit 10 covers the per-lane 256-bit form. The
+    scope was made conditional on the host being able to execute the 256-bit form and settled by
+    *executing* one, not by reading the CPU's model name — an unprovable handler behind a set bit
+    is the dishonesty this tree spends its effort removing.
+    The traps, both invisible to a lazy roster: carry-less multiply is the XOR of shifted copies,
+    not `a * b`; and the two selector bits are **not adjacent** — `imm8[0]` and `imm8[4]`, every
+    other bit ignored — so `0x00` and `0x11` alone cannot separate a wrong bit from a missing mask.
+  - [ ] **SHA-NI** — 5 of 59 binaries: `SHA256RNDS2` (352 sites), `SHA256MSG1`/`MSG2` (132 each).
+    Next by breadth.
+  - [ ] **AES-NI** — one binary, but that binary is `bcryptprimitives.dll`, the worst in the
+    sample, and it is *entirely* this. Low breadth, concentrated depth; worth taking after SHA.
+  This host has `vaes` and `sha`, so every one is oracle-gateable.
 - [ ] **P1.9 `ADCX`/`ADOX`** - two instructions, and they unblock the bignum path of every RSA and
   ECC routine (3 binaries, 2,823 sites).
 - [x] **P1.10 FMA — done, and as the whole family rather than the ~16 encodings that occur.**
