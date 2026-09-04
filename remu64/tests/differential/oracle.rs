@@ -91,6 +91,7 @@
 //! the process down rather than failing a test, which is why the far jump is
 //! only ever attempted on a host whose descriptor has already been read.
 
+use iced_x86::Code;
 use iced_x86::code_asm::*;
 use std::ffi::c_void;
 
@@ -986,3 +987,70 @@ const _: () = {
          a transfer area"
     );
 };
+
+/// The exemptions this file owns: encodings **no case can be written for**
+/// because of something that is true of the *reference*, not of remu64.
+///
+/// They live here rather than in `census.rs` because the reason is a property
+/// of the stub above and of the machine it runs on, and this is the file that
+/// argues both. `main.rs`'s "Not covered, and why" list states each of them in
+/// prose; this is the same statement in a form the census can subtract, so
+/// that "exempt" is a decision a reader can see and count rather than a silent
+/// absence from a gap list.
+pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[
+    crate::census::Exemption {
+        label: "faults inside the stub",
+        reason: "the stub is executed in-process, so an exception it raises \
+                 kills the test process instead of failing a case: DIV/IDIV's \
+                 #DE, INT/INT3's software interrupt, UD2's #UD, IRET outside \
+                 an interrupt handler, and SYSCALL's mode transfer. \
+                 `user_mode_fault_test.rs` covers this family hand-written \
+                 instead. See main.rs, 'Faulting instructions'.",
+        covers: faults_inside_the_stub,
+    },
+    crate::census::Exemption {
+        label: "host state remu64 deliberately does not model",
+        reason: "these are not merely hard to compare, they are wrong to \
+                 compare: since cb5bfdd remu64's TSC is a deterministic \
+                 emulated counter precisely so that traces reproduce, while \
+                 the host's is a free-running clock, and remu64's CPUID \
+                 answers for remu64 rather than for this machine. A case for \
+                 one would report a divergence on every iteration and be \
+                 silenced by whoever hit it next. See main.rs.",
+        covers: reads_host_state_remu64_does_not_model,
+    },
+];
+
+/// The encodings whose whole behaviour is to leave the stub the hard way.
+///
+/// A list rather than a predicate, and that is the point: it is fifteen
+/// encodings, each one a decision, and a list of fifteen is auditable where a
+/// pattern over mnemonics would quietly grow. `census.rs` fails if any entry
+/// here stops matching anything, so a rename cannot leave a dead row behind.
+fn faults_inside_the_stub(code: Code) -> bool {
+    matches!(
+        code,
+        Code::Div_rm8
+            | Code::Div_rm16
+            | Code::Div_rm32
+            | Code::Div_rm64
+            | Code::Idiv_rm8
+            | Code::Idiv_rm16
+            | Code::Idiv_rm32
+            | Code::Idiv_rm64
+            | Code::Int3
+            | Code::Int_imm8
+            | Code::Int1
+            | Code::Into
+            | Code::Iretw
+            | Code::Iretd
+            | Code::Iretq
+            | Code::Ud2
+            | Code::Syscall
+    )
+}
+
+/// The three encodings whose correct answer is that the two engines disagree.
+fn reads_host_state_remu64_does_not_model(code: Code) -> bool {
+    matches!(code, Code::Cpuid | Code::Rdtsc | Code::Rdtscp)
+}

@@ -164,6 +164,27 @@
 //! single point every Mode32 case passes through, and fails if that count ever
 //! falls. It prints the number on every run.
 //!
+//! **And so is which encodings this list actually covers.** The list below was
+//! prose, and prose beside a generated artefact is this project's most-repeated
+//! defect. `census.rs` now also records the `Code` variant of every instruction
+//! every case executes — taken at [`Harness::run_all`], from the bytes the case
+//! is about to hand both engines, so a roster nobody registered anywhere is
+//! still counted — and partitions `tests/isa_surface.expected`'s `Executes` set
+//! against it. At the commit that added it: of **2,402** `Code` variants that
+//! dispatch at `CODE64`, **1,252** have an oracle case behind them, **609**
+//! carry a named exemption, and **541** do not — which is Phase 1's remaining
+//! work, measured rather than guessed. Nothing this suite executes is missing
+//! from the `Executes` set, in either bitness.
+//!
+//! Each bullet below that names a class of encoding no case can be written for
+//! is therefore also an [`Exemption`](census::Exemption), living in the roster
+//! that owns the fact and carrying its reason as a string the census prints.
+//! Four exist: MMX (`packed.rs`), EVEX (`avx.rs`), the instructions that fault
+//! inside the stub and the ones that read host state remu64 does not model
+//! (both `oracle.rs`). The rest of this list is prose because it describes how
+//! a *case* is built rather than a property of a `Code`, and a predicate over
+//! `Code` cannot see it.
+//!
 //! Not covered, and why:
 //!
 //! - **The rest of the mode-dependent surface**: `C4/C5` as LES/LDS rather
@@ -1888,6 +1909,14 @@ impl Harness {
 
     pub fn run_all(&mut self, cases: Vec<Case>) {
         for case in cases {
+            // Every case in this binary arrives here — `run_case` and
+            // `run_mode32_case` are private and called from nowhere else — so
+            // this is where the `Code` census takes its record. It decodes the
+            // bytes the case is about to hand both engines, which is why it
+            // cannot miss a roster a maintainer forgot to register anywhere:
+            // there is no roster registry to forget. Off unless the census run
+            // set its variable; it changes nothing else.
+            census::record_codes(&case.insn, case.mode32);
             if case.mode32 {
                 self.run_mode32_case(&case);
             } else {

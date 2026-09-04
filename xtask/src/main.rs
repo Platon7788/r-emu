@@ -1493,18 +1493,54 @@ mod tests {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            for prefix in ["REMU64_REQUIRE_", "RDEX_REQUIRE_"] {
-                let mut rest = text.as_str();
-                while let Some(start) = rest.find(prefix) {
-                    let candidate = &rest[start..];
-                    let end = candidate
-                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                        .unwrap_or(candidate.len());
+            strict_env_names_in(&text, out);
+        }
+    }
+
+    /// The name-finding half of [`find_strict_env_names`], split out so the one
+    /// rule it has can be checked against text instead of against a directory.
+    fn strict_env_names_in(text: &str, out: &mut BTreeSet<String>) {
+        for prefix in ["REMU64_REQUIRE_", "RDEX_REQUIRE_"] {
+            let mut rest = text;
+            while let Some(start) = rest.find(prefix) {
+                let candidate = &rest[start..];
+                let end = candidate
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(candidate.len());
+                // The bare prefix is the *family*, not a member of it:
+                // `REMU64_REQUIRE_*` in a doc comment, and the literal that a
+                // scanner like this one has to hold in order to find the family
+                // at all — `remu64/tests/differential/census.rs` contains both,
+                // because it scans the same way for the same reason. Neither is
+                // a variable anything reads, and collecting one makes this test
+                // demand that `ORACLE_STRICT_ENV` carry a name that cannot be
+                // set.
+                if end > prefix.len() {
                     out.insert(candidate[..end].to_string());
-                    rest = &candidate[end.max(1)..];
                 }
+                rest = &candidate[end.max(1)..];
             }
         }
+    }
+
+    /// A real name is found; the bare prefix is not a name.
+    #[test]
+    fn the_family_prefix_is_not_a_variable() {
+        let mut found = BTreeSet::new();
+        strict_env_names_in(
+            "/// Every `REMU64_REQUIRE_*` variable, and the literal \
+             \"REMU64_REQUIRE_\" a scanner holds.\n\
+             std::env::var(\"REMU64_REQUIRE_AVX\");\n\
+             std::env::var(\"RDEX_REQUIRE_WIN64_ORACLE\");\n",
+            &mut found,
+        );
+        assert_eq!(
+            found,
+            ["RDEX_REQUIRE_WIN64_ORACLE", "REMU64_REQUIRE_AVX"]
+                .into_iter()
+                .map(String::from)
+                .collect::<BTreeSet<String>>()
+        );
     }
 
     #[test]

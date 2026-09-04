@@ -3024,3 +3024,40 @@ fn vex_reciprocal_approximations() {
 fn wide_zeroall() {
     run(vec![Case::new("vzeroall", asm(|a| a.vzeroall())).wide()]);
 }
+
+/// The exemption this roster owns: **EVEX**.
+///
+/// Every case in this file is VEX, and that is not an accident of scope. An
+/// EVEX-encoded instruction *decodes* — remu64 hands iced no `DecoderOptions`
+/// that would refuse one — and then dispatches on `Mnemonic`, which for
+/// `EVEX_Vaddps_zmm_k1z_zmm_zmmm512b32_er` is plain `Mnemonic::Vaddps`: the
+/// handler this file's cases exercise. So `isa_surface.expected` records five
+/// hundred EVEX encodings as `Executes` at CODE64, and every one of them ran a
+/// handler that knows nothing of the mask register, the broadcast, or the upper
+/// 256 bits.
+///
+/// That makes them **the opposite of a coverage gap this suite could close**.
+/// An oracle case for one would compare a correct hardware result against a
+/// handler that is wrong by construction and fail on every draw, and the ZMM
+/// state it would have to transfer does not exist on either side of the
+/// comparison — remu64 has no ZMM registers and the stub saves none. They are a
+/// correctness question for whoever adds EVEX, which is what `main.rs` says and
+/// what `evex_guard_test.rs` and `engine/evex.rs`'s guard exist for; this
+/// exemption is that sentence in a form the census can subtract, so the number
+/// it prints is not five hundred rows of noise.
+pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[crate::census::Exemption {
+    label: "EVEX: no EVEX support to compare against",
+    reason: "an EVEX encoding decodes and dispatches on Mnemonic onto a \
+                 128/256-bit VEX handler that models neither the mask register \
+                 nor the broadcast nor the upper 256 bits, and remu64 has no \
+                 ZMM state for a case to transfer. A case would diverge on \
+                 every draw and prove nothing. See main.rs, 'AVX-512 and ZMM'.",
+    covers: is_evex_encoded,
+}];
+
+/// Structural — iced's encoding kind — not a list of names, for the same
+/// reason `isa_surface.rs`'s EVEX rule is structural: a list of five hundred
+/// names is the artefact that decays.
+fn is_evex_encoded(code: iced_x86::Code) -> bool {
+    code.encoding() == iced_x86::EncodingKind::EVEX
+}

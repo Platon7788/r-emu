@@ -1,5 +1,6 @@
-//! How much of this suite actually runs in 32-bit mode, counted from what
-//! executes rather than from what a `grep` finds.
+//! What this suite actually runs — how much of it in 32-bit mode, and which
+//! of remu64's dispatching encodings have a comparison behind them — counted
+//! from what executes rather than from what a `grep` finds.
 //!
 //! # Why this file exists
 //!
@@ -87,15 +88,120 @@
 //! anyway — a second full suite run in the gate to learn something the first
 //! one already knew. And a check that lives in `xtask` runs when someone runs
 //! `xtask`; this one runs on every `cargo test`, which is what everyone runs.
+//!
+//! # The second census: which encodings the oracle actually runs
+//!
+//! Everything above is about one question — how much of this suite runs in
+//! 32-bit mode — and P1.12 asks a wider one with the same shape.
+//!
+//! `tests/isa_surface.expected` recorded, at the commit that added this file's
+//! second half, **2,402 `Code` variants as `Executes` at `CODE64`** — and that
+//! file's own header says what `Executes` means and what it does not: *a
+//! handler ran and did not fall through*, deliberately not a correctness
+//! claim. Which of those 2,402 has a differential comparison
+//! behind it, and which merely dispatches, was a question nobody in this tree
+//! could answer without reading every roster by hand — a list beside a
+//! generated artefact, which is this project's most-repeated defect.
+//!
+//! So [`record_codes`] sits at the top of [`Harness::run_all`](crate::Harness),
+//! the one public way into the harness, and decodes the bytes each case is
+//! about to hand both engines. [`the_oracle_covers_what_it_claims_to`] re-reads
+//! that record against `isa_surface.expected` and partitions the `Executes`
+//! set three ways: covered, not covered, and — the one that should be empty —
+//! executed by this suite while the file calls it something other than
+//! `Executes`.
+//!
+//! ## Why the unit is the `Code` variant
+//!
+//! It is the same lesson as the two floors above, one level along. A census
+//! that counted **rosters** would report full coverage while a roster was
+//! hollowed out; a census that counted **tests** would report full coverage
+//! while a test's roster shrank to one case. A census of `Code` variants
+//! reports exactly the encodings that stopped being executed, whatever else
+//! stayed the same — and it is also the unit `isa_surface.expected` is keyed
+//! on, so the comparison is a set operation on identical strings rather than a
+//! translation nobody checks.
+//!
+//! It follows that the denominator must not contain rows that cannot be in the
+//! numerator, which was the other correction the Mode32 review made. Two things
+//! do that work here. The partition is taken over the **claimed** set only —
+//! `isa_surface.expected` lists nothing else, so an encoding behind a CPUID bit
+//! remu64 does not answer is absent from both sides. And the [`Exemption`]
+//! channel subtracts the rows for which a case cannot be *written*: MMX, EVEX,
+//! the instructions that fault inside the stub, and the ones whose right answer
+//! is that the two engines disagree.
+//!
+//! ## Why exemptions carry a reason, and where they live
+//!
+//! An exemption list with no reasons is an allowlist beside a generated
+//! artefact — the defect again, in a hat. So [`Exemption`] carries a `reason`
+//! string, every exemption is printed with its count on every run, and a unit
+//! test refuses one whose reason is a label.
+//!
+//! They live in the module that owns the fact — MMX in `packed.rs`, EVEX in
+//! `avx.rs`, the faulting and host-state families in `oracle.rs` — because each
+//! is exempt for something already argued at length there, and a copy of that
+//! argument here is a second list to drift from the first.
+//!
+//! A predicate over `Code` is stronger than a list of names for classes that
+//! are hundreds of rows wide, and weaker in exactly one way: it can be widened
+//! until it swallows the gap it was meant to describe. Four things hold it
+//! down. Every exemption must capture at least one variant; no two may capture
+//! the same one; none may capture a row this suite demonstrably executes, which
+//! would make the claim "no case can be written" false by inspection; and the
+//! exempt total is held under a **ceiling**, which is the floor's dual — a
+//! floor catches coverage being removed, and only a ceiling catches an
+//! exemption being widened.
+//!
+//! ## Why the census must run strict, and what happens if it does not
+//!
+//! A case that *skips* on a missing host capability executes nothing, so its
+//! encodings would move silently from partition 1 to partition 2 and the report
+//! would call them uncovered. The child is therefore spawned with every
+//! [`STRICT_ENV`] variable set, which makes the child *say* which capability
+//! was absent; and [`first_missing_feature`] is what stops the floors from
+//! being compared against a number taken on a machine that could not reach
+//! them. On a host that has the features — which is the host `cargo xtask gate`
+//! insists on — running without them changes nothing at all, and that is the
+//! point: the floor, not the environment, is what makes a shrinking partition 1
+//! loud.
 
 #![cfg(test)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
+use std::path::PathBuf;
 use std::process::{self, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+
+use iced_x86::{Code, Decoder, DecoderOptions};
 
 use crate::mode32::host_supports_mode32;
+
+/// Serialises every append to the census file.
+///
+/// Module-level rather than a `static` inside [`record`], because [`record`]
+/// is no longer the only writer: [`record_codes`] appends to the same file
+/// from the same threads, and two independent mutexes over one file is the
+/// interleaving hazard this file's header already argues about, moved one
+/// level down.
+static WRITING: Mutex<()> = Mutex::new(());
+
+/// Append one already-formatted census line to the census file, if there is
+/// one. The single point at which anything is written.
+fn append(text: &str) {
+    let Some(path) = std::env::var_os(CENSUS_ENV) else {
+        return;
+    };
+    let _held = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = file.write_all(text.as_bytes());
+    }
+}
 
 /// Set on the child to the path of the census file, and read by [`record`].
 /// Its presence does two things and only two: it makes `record` write, and it
@@ -124,6 +230,31 @@ pub(crate) const CENSUS_CHILD_ENV: &str = "REMU64_MODE32_CENSUS_CHILD";
 /// braces: a name can only be read out of a line that was written as one.
 const MARKER: &str = "mode32-census:";
 
+/// Prefix of the `Code` census lines, which share the file with the Mode32
+/// ones. A distinct marker rather than a second file, because a second file is
+/// a second thing to leave behind, a second thing to forget to delete between
+/// runs, and a second chance for one of the two to describe a tree the other
+/// does not.
+///
+/// The rest of the line is `CODE64 <Code>` or `CODE32 <Code>` — deliberately
+/// the exact key shape `isa_surface.expected` uses, so the comparison below is
+/// a set operation on identical strings rather than a translation nobody
+/// checks.
+const CODE_MARKER: &str = "code-census:";
+
+/// Prefix of the lines that say a variant was executed **alone** — the case's
+/// whole blob was that one instruction.
+///
+/// It qualifies partition 1 rather than defining it. Every byte of every case's
+/// blob runs on both engines and its effect on architectural state is compared,
+/// so a `Code` reached only inside a sequence is genuinely covered — a wrong
+/// `Mov_r64_imm64` fails the branch case that sets its witness with one. But it
+/// is covered *as scaffolding for something else*, with whatever operands that
+/// case happened to need, and a reader deciding what to work on next is
+/// entitled to know which rows those are. Without this the headline number
+/// would quietly conflate the two.
+const SOLO_MARKER: &str = "code-census-solo:";
+
 /// The floor on distinct **tests**. Raise it — never lower it.
 ///
 /// Nine was the state before task X1: one BCD test, four decode tests, four
@@ -144,23 +275,70 @@ const MODE32_CASE_FLOOR: usize = 104;
 /// function. Called from `Harness::run_mode32_case`, the single point every
 /// Mode32 case in this binary passes through.
 pub(crate) fn record(case: &str) {
-    let Some(path) = std::env::var_os(CENSUS_ENV) else {
+    if std::env::var_os(CENSUS_ENV).is_none() {
         return;
-    };
+    }
     let thread = std::thread::current();
     let name = thread.name().unwrap_or("<unnamed thread>").to_string();
-    // The child runs its tests in parallel, so the append is serialised here
-    // rather than left to the file system's opinion about concurrent writes to
-    // the same handle.
-    static WRITING: Mutex<()> = Mutex::new(());
-    let _held = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        let _ = file.write_all(format!("{MARKER} {name}\t{case}\n").as_bytes());
+    // The child runs its tests in parallel, so the append is serialised in
+    // `append` rather than left to the file system's opinion about concurrent
+    // writes to the same handle.
+    append(&format!("{MARKER} {name}\t{case}\n"));
+}
+
+/// Note the `Code` variants a case is about to execute.
+///
+/// Called from [`Harness::run_all`](crate::Harness), which is the only public
+/// way into the harness and therefore the single point every case in this
+/// binary passes through — the same argument [`record`] rests on, one level
+/// up so that it catches the 64-bit cases too.
+///
+/// It decodes **the bytes the case hands both engines**, at the bitness the
+/// case runs at, and records every instruction in them. Three consequences,
+/// each deliberate:
+///
+/// * A roster nobody registered anywhere is still counted, because there is no
+///   registry — the record is taken from the bytes.
+/// * A branch or x87 *sequence* records its scaffolding as well as the
+///   instruction it is named for. That is not padding of the number: every
+///   byte in a case's blob executes on both engines and its effect on
+///   architectural state is compared, so a wrong `Mov_r64_imm64` fails the case
+///   that uses one. It is nonetheless weaker coverage, so a variant executed as
+///   a case's *whole* blob is marked with [`SOLO_MARKER`] as well, and the
+///   report prints both numbers rather than one that conflates them.
+/// * The bitness decides the tag, so a Mode32 case's `Code` is compared against
+///   `isa_surface.expected`'s `CODE32` rows and a 64-bit case's against
+///   `CODE64`. The same bytes are a different `Code` at the two bitnesses,
+///   which is the whole subject of `decode.rs`.
+pub(crate) fn record_codes(insn: &[u8], mode32: bool) {
+    if std::env::var_os(CENSUS_ENV).is_none() {
+        return;
     }
+    let (bitness, tag) = if mode32 {
+        (32, "CODE32")
+    } else {
+        (64, "CODE64")
+    };
+    let mut decoder = Decoder::with_ip(bitness, insn, 0, DecoderOptions::NONE);
+    let mut rows = Vec::new();
+    while decoder.can_decode() {
+        let decoded = decoder.decode();
+        // A blob that does not decode cleanly is a bug in the case, not a
+        // coverage row: `INVALID` names no encoding, so recording it would put
+        // a name in the census that no `isa_surface.expected` row can match.
+        if decoded.code() != Code::INVALID {
+            rows.push(format!("{tag} {:?}", decoded.code()));
+        }
+    }
+    let alone = rows.len() == 1;
+    let mut text = String::new();
+    for row in rows {
+        text.push_str(&format!("{CODE_MARKER} {row}\n"));
+        if alone {
+            text.push_str(&format!("{SOLO_MARKER} {row}\n"));
+        }
+    }
+    append(&text);
 }
 
 /// Write straight to the process's stderr rather than through `eprintln!`.
@@ -230,6 +408,105 @@ fn ran_a_suite(text: &str) -> bool {
     text.lines().any(|line| line.starts_with("test result:"))
 }
 
+/// The strict-mode variables the census sets on its child.
+///
+/// Derived from `xtask`'s `ORACLE_STRICT_ENV` by dropping the one entry that
+/// belongs to another crate's oracle (`RDEX_REQUIRE_WIN64_ORACLE`); the
+/// pinning test in `xtask` is what keeps that list honest, and
+/// `every_strict_variable_this_binary_reads_is_set` below is what keeps *this*
+/// one honest — it greps the directory for `REMU64_REQUIRE_` and fails if a
+/// roster starts reading a variable the census does not set.
+///
+/// **Why the census must run strict.** A case that skips on a missing host
+/// capability executes nothing, so its `Code` variants silently move from
+/// partition 1 to partition 2 and the report says "not covered" about an
+/// encoding that is covered on every machine that can run it. Strict mode does
+/// not *make* the case run — nothing can — but it makes the child say out loud
+/// which capability was absent, and [`host_has_every_gated_feature`] is what
+/// stops the floor below from being compared against a number taken on a
+/// machine that could not reach it.
+const STRICT_ENV: &[&str] = &[
+    "REMU64_REQUIRE_AVX",
+    "REMU64_REQUIRE_MODE32",
+    "REMU64_REQUIRE_SSE42",
+    "REMU64_REQUIRE_AVX512F",
+    "REMU64_REQUIRE_PCLMULQDQ",
+    "REMU64_REQUIRE_VPCLMULQDQ",
+    "REMU64_REQUIRE_ADX",
+    "REMU64_REQUIRE_SHA",
+    "REMU64_REQUIRE_AES",
+    "REMU64_REQUIRE_VAES",
+];
+
+/// What one re-run of this binary produced. Both censuses read the same run.
+struct CensusRun {
+    /// Every line [`record`] and [`record_codes`] wrote in the child.
+    census: String,
+    /// The child's `--list` output, which is the Mode32 denominator.
+    listing: String,
+}
+
+/// Re-run this binary once, with one draw per case, and hand both censuses the
+/// same record.
+///
+/// One spawn rather than one per census: a second spawn is a second population
+/// to explain when the two disagree, and there is no question either census
+/// asks that the other's run could not answer.
+fn census_run() -> &'static CensusRun {
+    static RUN: OnceLock<CensusRun> = OnceLock::new();
+    RUN.get_or_init(|| {
+        let exe = std::env::current_exe().expect("the test binary's own path");
+
+        // A fresh path per run, and removed afterwards, so a count can never be
+        // inflated by a previous run's names — a census file left behind would
+        // describe a tree that no longer exists, which is the failure this whole
+        // file is an argument against.
+        let path = std::env::temp_dir().join(format!("remu64-census-{}.txt", process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let mut command = Command::new(&exe);
+        command
+            .env(CENSUS_ENV, &path)
+            .env(CENSUS_CHILD_ENV, "1")
+            // One draw per case. A census asks which cases reach which
+            // instruction, not how well they cover it, and 256 draws would cost
+            // a hundred times as long to answer the same question.
+            .env("REMU64_DIFF_ITERS", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for key in STRICT_ENV {
+            command.env(key, "1");
+        }
+        let run = command
+            .output()
+            .expect("re-running this test binary for the census");
+        let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+        let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+        let census = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            ran_a_suite(&stdout) || ran_a_suite(&stderr),
+            "the census run produced no libtest result line, so it did not run \
+             the suite and its count of {} names means nothing.\nstdout:\n\
+             {stdout}\nstderr:\n{stderr}",
+            census_names(&census).len()
+        );
+
+        let listing = Command::new(&exe)
+            .arg("--list")
+            .env(CENSUS_ENV, &path)
+            .env(CENSUS_CHILD_ENV, "1")
+            .output()
+            .expect("listing this test binary's tests");
+        let _ = std::fs::remove_file(&path);
+
+        CensusRun {
+            census,
+            listing: String::from_utf8_lossy(&listing.stdout).into_owned(),
+        }
+    })
+}
+
 /// The census, and the ratchet under it.
 ///
 /// Skipped on a host with no 32-bit code segment, exactly as every other
@@ -252,50 +529,13 @@ fn mode32_coverage_does_not_regress() {
         return;
     }
 
-    let exe = std::env::current_exe().expect("the test binary's own path");
-
-    // A fresh path per run, and removed afterwards, so a count can never be
-    // inflated by a previous run's names — a census file left behind would
-    // describe a tree that no longer exists, which is the failure this whole
-    // file is an argument against.
-    let path = std::env::temp_dir().join(format!("remu64-mode32-census-{}.txt", process::id()));
-    let _ = std::fs::remove_file(&path);
-
-    let run = Command::new(&exe)
-        .env(CENSUS_ENV, &path)
-        .env(CENSUS_CHILD_ENV, "1")
-        // One draw per case. The census asks which tests reach the Mode32
-        // path, not how well they cover it, and 256 draws would cost a hundred
-        // times as long to answer the same question.
-        .env("REMU64_DIFF_ITERS", "1")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("re-running this test binary for the Mode32 census");
-    let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
-    let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
-    let census = std::fs::read_to_string(&path).unwrap_or_default();
-    let _ = std::fs::remove_file(&path);
-    assert!(
-        ran_a_suite(&stdout) || ran_a_suite(&stderr),
-        "the census run produced no libtest result line, so it did not run the \
-         suite and its count of {} names means nothing.\nstdout:\n{stdout}\n\
-         stderr:\n{stderr}",
-        census_names(&census).len()
-    );
-
-    let listing = Command::new(&exe)
-        .arg("--list")
-        .env(CENSUS_ENV, &path)
-        .env(CENSUS_CHILD_ENV, "1")
-        .output()
-        .expect("listing this test binary's tests");
-    let _ = std::fs::remove_file(&path);
-    let total = listed_tests(&String::from_utf8_lossy(&listing.stdout))
+    let run = census_run();
+    let census = &run.census;
+    let total = listed_tests(&run.listing)
         .expect("`--list` did not produce a listing, so there is no denominator");
 
-    let names = census_names(&census);
-    let pairs = census_pairs(&census);
+    let names = census_names(census);
+    let pairs = census_pairs(census);
     let count = names.len();
     let cases = pairs.len();
 
@@ -346,6 +586,413 @@ fn mode32_coverage_does_not_regress() {
             .map(|p| format!("  {}", p.replace(TAB_CH, " :: ")))
             .collect::<Vec<_>>()
             .join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The `Code` census: which of `isa_surface.expected`'s `Executes` rows have an
+// oracle case behind them
+// ---------------------------------------------------------------------------
+
+/// The `Code` rows a census file records, as `isa_surface.expected` keys.
+///
+/// Split out from the spawning for the same reason [`census_pairs`] is: the
+/// properties that matter — a variant reached by twenty cases is one row, a
+/// line that is not a code-census line is not a row, and the two bitnesses do
+/// not merge — are properties of this function and are tested against text.
+fn code_rows(text: &str) -> BTreeSet<String> {
+    rows_marked(text, CODE_MARKER)
+}
+
+/// The rows some case executed as its **whole** blob. A subset of
+/// [`code_rows`] by construction. See [`SOLO_MARKER`].
+fn solo_rows(text: &str) -> BTreeSet<String> {
+    rows_marked(text, SOLO_MARKER)
+}
+
+fn rows_marked(text: &str, marker: &str) -> BTreeSet<String> {
+    text.lines()
+        .filter_map(|line| line.trim_end().strip_prefix(marker))
+        .map(|rest| rest.trim().to_string())
+        .filter(|row| row.contains(' '))
+        .collect()
+}
+
+/// Where `isa_surface.expected` is, from this test binary.
+fn expected_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("isa_surface.expected")
+}
+
+/// `isa_surface.expected`'s rows, keyed exactly as [`code_rows`] keys the
+/// census's: `"<TAG> <Code>"` mapped to the classification word.
+///
+/// Only the first word of the classification is kept, because that is the part
+/// the partition depends on: `RefusedByGuard [Avx512F]` and
+/// `DecoderRejects [encode]` differ from each other in ways this file has no
+/// opinion about, and both differ from `Executes` in the one way it does.
+fn expected_surface(text: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim_end();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.splitn(4, ' ');
+        let (Some(tag), Some(key), Some(class)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        if tag != "CODE64" && tag != "CODE32" {
+            continue;
+        }
+        out.insert(format!("{tag} {key}"), class.to_string());
+    }
+    out
+}
+
+/// One reason a `Code` that dispatches will never have an oracle case behind
+/// it.
+///
+/// The point of the type is the `reason` field. An exemption list with no
+/// reasons is a second allowlist beside a generated artefact — this project's
+/// most-repeated defect — so every row this mechanism removes from the gap list
+/// has to say, in the report it prints, what removed it and why. `covers` is a
+/// predicate over `Code` rather than a list of names because the classes are
+/// hundreds of rows wide (500 EVEX, 200-odd MMX) and a hand-typed list of those
+/// is precisely the artefact that decays.
+///
+/// The predicate's hazard is the mirror of the list's: a predicate that is too
+/// broad quietly exempts a real gap. Three things hold it down, and all three
+/// are checked below — every exemption must capture at least one row, no two
+/// may capture the same row, and the total is under a **ceiling** that a
+/// widened predicate walks straight into.
+pub(crate) struct Exemption {
+    /// Short name of the class, for the report.
+    pub(crate) label: &'static str,
+    /// Why no oracle case can ever cover these.
+    pub(crate) reason: &'static str,
+    /// Which `Code` variants it captures.
+    pub(crate) covers: fn(Code) -> bool,
+}
+
+/// Every exemption in the tree, collected from the module that owns the fact.
+///
+/// Deliberately not written here: each class is exempt because of something
+/// that is *true of a roster*, and the roster is where that truth is already
+/// argued at length. Putting the reasons here instead would create the second
+/// list beside the first that this directory keeps being bitten by.
+fn exemptions() -> Vec<&'static Exemption> {
+    crate::oracle::ORACLE_EXEMPTIONS
+        .iter()
+        .chain(crate::packed::ORACLE_EXEMPTIONS)
+        .chain(crate::avx::ORACLE_EXEMPTIONS)
+        .collect()
+}
+
+/// Every `Code` variant, by the debug name `isa_surface.expected` keys on.
+fn codes_by_name() -> BTreeMap<String, Code> {
+    Code::values().map(|c| (format!("{c:?}"), c)).collect()
+}
+
+/// The host features some roster in this directory gates its cases on, and the
+/// first one this machine does not have.
+///
+/// The floors below are a statement about a machine that can run every case.
+/// On a machine that cannot, the covered set is legitimately smaller and
+/// comparing it against a floor would be red for a reason that is not a
+/// regression — the same argument `avx.rs` and `mode32.rs` already make one
+/// roster at a time, made once for the whole census.
+fn first_missing_feature() -> Option<&'static str> {
+    let checks: [(&str, bool); 9] = [
+        ("avx", is_x86_feature_detected!("avx")),
+        ("avx2", is_x86_feature_detected!("avx2")),
+        ("fma", is_x86_feature_detected!("fma")),
+        ("sse4.2", is_x86_feature_detected!("sse4.2")),
+        ("aes", is_x86_feature_detected!("aes")),
+        ("vaes", is_x86_feature_detected!("vaes")),
+        ("sha", is_x86_feature_detected!("sha")),
+        ("pclmulqdq", is_x86_feature_detected!("pclmulqdq")),
+        ("vpclmulqdq", is_x86_feature_detected!("vpclmulqdq")),
+    ];
+    checks
+        .into_iter()
+        .find(|(_, present)| !present)
+        .map(|(name, _)| name)
+}
+
+/// The floor on distinct `CODE64` `Code` variants the oracle executes.
+///
+/// **Not** a floor on rosters, tests or cases, and that distinction is the
+/// whole reason this number exists rather than a count of files: a roster can
+/// be hollowed out to one case and still reach every test in it, which is the
+/// mutation that falsified the first version of this file's Mode32 counterpart.
+/// A floor on `Code` variants moves the moment an encoding stops being
+/// executed, whatever else stays the same.
+///
+/// Raise it — never lower it.
+const CODE64_COVERED_FLOOR: usize = 1252;
+
+/// The same for `CODE32`, which only a Mode32 case can reach.
+const CODE32_COVERED_FLOOR: usize = 55;
+
+/// The ceiling on exempted `CODE64` rows — the floor's dual.
+///
+/// A floor catches coverage being removed. Nothing in a floor catches an
+/// *exemption* being widened until it swallows the gap it was meant to
+/// describe, which is the cheaper way to make this file report good news. So
+/// the exempt count is pinned from above: widen a predicate and this fails.
+const CODE64_EXEMPT_CEILING: usize = 609;
+
+/// The floor on rows covered **as a case's own subject** — its whole blob —
+/// rather than anywhere at all.
+///
+/// The covered floors above cannot see a case being deleted when the same
+/// encoding also appears as scaffolding in somebody else's sequence, and that
+/// is not hypothetical: removing `cases.rs`'s `add r8,r8`, the only case whose
+/// whole blob is `Add_rm8_r8`, changed **nothing** — a `setter` in
+/// `branches.rs` issues the same instruction on its way to setting flags. This
+/// is the count that shrinks in that case. Same lesson as X1's second floor: a
+/// ratchet only ratchets on the unit it counts.
+const CODE64_SOLO_FLOOR: usize = 1077;
+
+/// The CODE32 counterpart of [`CODE64_SOLO_FLOOR`].
+const CODE32_SOLO_FLOOR: usize = 39;
+
+/// Partition the `Executes` set by whether an oracle case executes it, and
+/// hold the covered half to a floor.
+///
+/// This is P1.12's second half. Its first half is `tests/isa_surface.rs`: every
+/// claimed `Code` classifies, and the classification matches a checked-in file.
+/// `Executes` there means only "a handler ran and did not fall through" — the
+/// file's own header says so, and says it is deliberately not a correctness
+/// claim. This test is what says which of those rows a differential comparison
+/// stands behind.
+#[test]
+fn the_oracle_covers_what_it_claims_to() {
+    if std::env::var_os(CENSUS_CHILD_ENV).is_some() {
+        return;
+    }
+
+    let run = census_run();
+    let recorded = code_rows(&run.census);
+    let solo = solo_rows(&run.census);
+    let expected_text =
+        std::fs::read_to_string(expected_path()).expect("reading tests/isa_surface.expected");
+    let surface = expected_surface(&expected_text);
+    let by_name = codes_by_name();
+    let rules = exemptions();
+
+    let mut text = String::from("\nOracle Code census\n");
+    let mut sizes: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
+    let mut exempt_by_rule: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut uncovered_rows: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut stray: Vec<String> = Vec::new();
+    let mut contradicted: Vec<String> = Vec::new();
+    let mut sequence_rows: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+
+    for tag in ["CODE64", "CODE32"] {
+        let executes: BTreeSet<&String> = surface
+            .iter()
+            .filter(|(key, class)| key.starts_with(tag) && *class == "Executes")
+            .map(|(key, _)| key)
+            .collect();
+        let mine: BTreeSet<&String> = recorded.iter().filter(|r| r.starts_with(tag)).collect();
+
+        let mut covered = 0usize;
+        let mut sequence_only: Vec<String> = Vec::new();
+        for key in executes.iter().filter(|k| mine.contains(*k)) {
+            covered += 1;
+            // Covered, but never as a case's whole blob. See `SOLO_MARKER`.
+            if !solo.contains(*key) {
+                sequence_only.push(
+                    key.split_once(' ')
+                        .map(|(_, n)| n)
+                        .unwrap_or("")
+                        .to_string(),
+                );
+            }
+            // An exemption says *no case can be written* for the rows it
+            // captures. One that captures a row a case demonstrably executes
+            // is not a narrow claim that turned out to be broad — it is a
+            // false one, and it would be removing real rows from the gap list
+            // somewhere else.
+            let name = key.split_once(' ').map(|(_, n)| n).unwrap_or("");
+            if let Some(code) = by_name.get(name).copied()
+                && let Some(rule) = rules.iter().find(|r| (r.covers)(code))
+            {
+                contradicted.push(format!("{key} -- exempted as \"{}\"", rule.label));
+            }
+        }
+        let mut exempt = 0usize;
+        let mut uncovered: Vec<String> = Vec::new();
+        for key in executes.iter().filter(|k| !mine.contains(*k)) {
+            let name = key.split_once(' ').map(|(_, n)| n).unwrap_or("");
+            let code = by_name.get(name).copied();
+            let rule = code.and_then(|c| rules.iter().find(|r| (r.covers)(c)));
+            match rule {
+                Some(r) => {
+                    exempt += 1;
+                    if tag == "CODE64" {
+                        exempt_by_rule
+                            .entry(r.label)
+                            .or_default()
+                            .push(name.to_string());
+                    }
+                }
+                None => uncovered.push(name.to_string()),
+            }
+        }
+        sizes.insert(tag, (covered, uncovered.len(), exempt));
+        sequence_rows.insert(tag, sequence_only);
+        uncovered_rows.insert(tag, uncovered);
+
+        // Partition 3: something this oracle executed that the file does not
+        // call `Executes`. It should be empty, and if it is not, one of the two
+        // measurements is wrong about the same encoding.
+        for key in &mine {
+            match surface.get(*key) {
+                Some(class) if class == "Executes" => {}
+                Some(class) => stray.push(format!("{key} -- expected says {class}")),
+                None => stray.push(format!("{key} -- absent from the claimed set")),
+            }
+        }
+    }
+
+    let (c64, u64_, x64) = sizes["CODE64"];
+    let (c32, u32_, x32) = sizes["CODE32"];
+    // Covered as a case's own subject: the covered rows less the ones only ever
+    // reached as scaffolding. See [`CODE64_SOLO_FLOOR`].
+    let solo64 = c64 - sequence_rows["CODE64"].len();
+    let solo32 = c32 - sequence_rows["CODE32"].len();
+    text.push_str(&format!(
+        "  CODE64: {c64} of {} Executes rows are oracle-covered; {u64_} are \
+         not; {x64} carry a named exemption (floor {CODE64_COVERED_FLOOR}, \
+         exempt ceiling {CODE64_EXEMPT_CEILING}).\n",
+        c64 + u64_ + x64
+    ));
+    text.push_str(&format!(
+        "  CODE32: {c32} of {} Executes rows are oracle-covered; {u32_} are \
+         not; {x32} carry a named exemption (floor {CODE32_COVERED_FLOOR}).\n",
+        c32 + u32_ + x32
+    ));
+    for (label, rows) in &exempt_by_rule {
+        let reason = rules
+            .iter()
+            .find(|r| r.label == *label)
+            .map(|r| r.reason)
+            .unwrap_or("");
+        text.push_str(&format!(
+            "  exempt: {label} — {} CODE64 rows — {reason}\n",
+            rows.len()
+        ));
+    }
+    text.push_str(&format!(
+        "  of those covered rows, {} CODE64 and {} CODE32 are only ever \
+         executed inside a multi-instruction sequence, never as a case's whole \
+         blob — real coverage, but of scaffolding rather than of a case's \
+         subject. That leaves {solo64} CODE64 (floor {CODE64_SOLO_FLOOR}) and \
+         {solo32} CODE32 (floor {CODE32_SOLO_FLOOR}) covered as a subject.\n",
+        sequence_rows["CODE64"].len(),
+        sequence_rows["CODE32"].len()
+    ));
+    if c64 > CODE64_COVERED_FLOOR || c32 > CODE32_COVERED_FLOOR {
+        text.push_str(&format!(
+            "  note: census.rs's Code floors are \
+             {CODE64_COVERED_FLOOR}/{CODE32_COVERED_FLOOR} and should be \
+             raised to {c64}/{c32}.\n"
+        ));
+    }
+    if let Some(missing) = first_missing_feature() {
+        text.push_str(&format!(
+            "  note: this host has no {missing}, so the counts above are a \
+             floor on a floor and the assertions below are skipped.\n"
+        ));
+    }
+    // The gap list itself, which is the point of the whole mechanism. Written
+    // to a file rather than to the report, because it is thousands of lines on
+    // a tree with work left in it and nobody reads a thousand lines of stderr.
+    let gaps = std::env::temp_dir().join("remu64-oracle-gaps.txt");
+    let mut dump = String::new();
+    for (tag, rows) in &uncovered_rows {
+        for row in rows {
+            dump.push_str(&format!("{tag} {row}\n"));
+        }
+    }
+    for (tag, rows) in &sequence_rows {
+        for row in rows {
+            dump.push_str(&format!("SEQUENCE-ONLY {tag} {row}\n"));
+        }
+    }
+    if std::fs::write(&gaps, &dump).is_ok() {
+        text.push_str(&format!("  gap list: {}\n", gaps.display()));
+    }
+    report(&text);
+
+    assert!(
+        contradicted.is_empty(),
+        "{} exemption(s) claim no case can be written for an encoding this \
+         suite executes. An exemption that captures a covered row is not a \
+         narrow claim that turned out broad — it is a false one, and it is \
+         silently removing rows from the gap list elsewhere:\n{}",
+        contradicted.len(),
+        contradicted.join("\n")
+    );
+
+    assert!(
+        stray.is_empty(),
+        "the oracle executed {} encoding(s) that tests/isa_surface.expected \
+         does not classify as Executes. The two measurements disagree about \
+         the same encoding, which means one of them is wrong:\n{}",
+        stray.len(),
+        stray.join("\n")
+    );
+
+    if first_missing_feature().is_some() {
+        return;
+    }
+
+    assert!(
+        c64 >= CODE64_COVERED_FLOOR,
+        "oracle Code coverage fell to {c64} CODE64 variants, below the floor \
+         of {CODE64_COVERED_FLOOR}. An encoding that used to be executed by a \
+         differential case no longer is."
+    );
+    assert!(
+        c32 >= CODE32_COVERED_FLOOR,
+        "oracle Code coverage fell to {c32} CODE32 variants, below the floor \
+         of {CODE32_COVERED_FLOOR}."
+    );
+    assert!(
+        x64 <= CODE64_EXEMPT_CEILING,
+        "the exemptions now capture {x64} CODE64 rows, above the ceiling of \
+         {CODE64_EXEMPT_CEILING}. An exemption predicate was widened, and a \
+         widened exemption removes rows from the gap list without anyone \
+         deciding to."
+    );
+
+    // The floor the controller had to add, for the same reason X1 needed a
+    // second one: a floor only ratchets on the unit it counts. `c64` counts a
+    // row as covered wherever it executed, **including as scaffolding inside
+    // somebody else's sequence** — so deleting `cases.rs`'s `add r8,r8`, the
+    // only case whose whole blob is `Add_rm8_r8`, moved nothing at all: a
+    // `setter` in `branches.rs` still runs the instruction on its way to
+    // setting flags. A row can therefore lose its only real case in silence.
+    // This floors the rows covered *as a case's own subject*, which is the
+    // count that shrinks when a case is deleted.
+    assert!(
+        solo64 >= CODE64_SOLO_FLOOR,
+        "oracle Code coverage as a case's *subject* fell to {solo64} CODE64 \
+         variants, below the floor of {CODE64_SOLO_FLOOR}, while the overall \
+         covered count is {c64} (floor {CODE64_COVERED_FLOOR}). An encoding \
+         that used to be the subject of a case is now reached only as \
+         scaffolding inside a sequence — which is coverage of the sequence, \
+         not of the encoding."
+    );
+    assert!(
+        solo32 >= CODE32_SOLO_FLOOR,
+        "oracle Code coverage as a case's *subject* fell to {solo32} CODE32 \
+         variants, below the floor of {CODE32_SOLO_FLOOR}."
     );
 }
 
@@ -456,5 +1103,188 @@ mode32-census: counters32::the_loop_family_counts_in_ecx\tloop
     fn a_result_line_is_what_proves_the_child_ran() {
         assert!(ran_a_suite("test result: FAILED. 84 passed; 185 failed\n"));
         assert!(!ran_a_suite("error[E0432]: unresolved import\n"));
+    }
+
+    // -----------------------------------------------------------------------
+    // The `Code` census
+    // -----------------------------------------------------------------------
+
+    /// The property that makes this a count of **encodings** and not of cases:
+    /// a variant twenty cases execute is one row. It is the whole reason the
+    /// gap list is a set of `Code` names rather than a set of rosters — a
+    /// roster hollowed out to one case keeps its name, and only the encodings
+    /// it stopped running disappear from here.
+    #[test]
+    fn a_variant_executed_by_many_cases_is_one_row() {
+        let census = "\
+code-census: CODE64 Add_rm8_r8
+code-census: CODE64 Add_rm8_r8
+code-census: CODE64 Xor_rm64_r64
+";
+        assert_eq!(code_rows(census).len(), 2);
+    }
+
+    /// The two bitnesses do not merge. `27` is DAA in 32-bit code and #UD in
+    /// 64-bit; a census that pooled them would credit a `CODE64` row to a case
+    /// that only ever ran in the excursion.
+    #[test]
+    fn the_two_bitnesses_are_separate_rows() {
+        let census = "\
+code-census: CODE64 Inc_rm32
+code-census: CODE32 Inc_rm32
+";
+        let rows = code_rows(census);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains("CODE64 Inc_rm32"));
+        assert!(rows.contains("CODE32 Inc_rm32"));
+    }
+
+    /// Text the census did not write is not a row — the same belt and braces
+    /// [`census_names`] has, and for the same reason: at one draw per case most
+    /// of this binary's tests panic, and a panic message is arbitrary text.
+    #[test]
+    fn unmarked_output_is_not_a_code_row() {
+        let census = "\
+running 284 tests
+mode32-census: bcd::bcd_adjusts\tdaa
+code-census: CODE64 Daa
+thread 'x' panicked at CODE64 Nothing
+";
+        let rows = code_rows(census);
+        assert_eq!(rows.len(), 1);
+        assert!(rows.contains("CODE64 Daa"));
+    }
+
+    /// The census's keys must be `isa_surface.expected`'s keys, or every row
+    /// lands in partition 2 and the report says the oracle covers nothing.
+    /// Checked against the real file rather than against a sample of it.
+    #[test]
+    fn the_census_keys_the_way_the_expectation_file_does() {
+        let text = std::fs::read_to_string(expected_path()).expect("isa_surface.expected");
+        let surface = expected_surface(&text);
+        assert!(surface.contains_key("CODE64 Add_rm8_r8"));
+        assert_eq!(
+            surface.get("CODE64 Add_rm8_r8").map(String::as_str),
+            Some("Executes")
+        );
+        // And the classification word is the first one, so a reason in
+        // brackets does not turn `RefusedByGuard [x]` into a class of its own.
+        assert!(
+            surface.values().all(|c| matches!(
+                c.as_str(),
+                "Executes" | "RefusedByGuard" | "NoArm" | "DecoderRejects"
+            )),
+            "expected_surface kept more than the classification word"
+        );
+    }
+
+    /// An exemption that captures nothing is a dead row: it names a reason for
+    /// encodings that no longer exist under those names, and it will go on
+    /// looking like a decision long after it has stopped being one.
+    #[test]
+    fn no_exemption_is_dead() {
+        for rule in exemptions() {
+            let hits = Code::values().filter(|c| (rule.covers)(*c)).count();
+            assert!(
+                hits > 0,
+                "the exemption {:?} captures no Code variant at all",
+                rule.label
+            );
+        }
+    }
+
+    /// Two exemptions that capture the same row make the per-class counts in
+    /// the report a lie — the row is subtracted once and attributed to
+    /// whichever rule happened to be first in the chain.
+    #[test]
+    fn exemptions_do_not_overlap() {
+        let rules = exemptions();
+        let mut clashes = Vec::new();
+        for code in Code::values() {
+            let hit: Vec<&str> = rules
+                .iter()
+                .filter(|r| (r.covers)(code))
+                .map(|r| r.label)
+                .collect();
+            if hit.len() > 1 {
+                clashes.push(format!("{code:?} -- {}", hit.join(" and ")));
+            }
+        }
+        assert!(
+            clashes.is_empty(),
+            "exemptions overlap, so the report's per-class counts do not add \
+             up:\n{}",
+            clashes.join("\n")
+        );
+    }
+
+    /// Every exemption must say **why**, and say it in more than a label.
+    ///
+    /// An exemption list with no reasons is the same defect in a different
+    /// hat, so the reason being non-empty is a property worth asserting rather
+    /// than a convention worth hoping for.
+    #[test]
+    fn every_exemption_carries_a_reason() {
+        for rule in exemptions() {
+            assert!(
+                rule.reason.len() > 60,
+                "the exemption {:?} carries no real reason: {:?}",
+                rule.label,
+                rule.reason
+            );
+        }
+    }
+
+    /// Every `REMU64_REQUIRE_*` variable any file in this directory reads must
+    /// be one the census sets on its child.
+    ///
+    /// This is the local counterpart of `xtask`'s `ORACLE_STRICT_ENV` pinning
+    /// test, and it exists because the failure it prevents is silent: a roster
+    /// added tomorrow that gates on a new capability would skip inside the
+    /// census child, its encodings would move from partition 1 to partition 2,
+    /// and the report would call them uncovered when they are covered on every
+    /// machine that can run them.
+    #[test]
+    fn the_census_sets_every_strict_variable_this_directory_reads() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("differential");
+        let mut read: BTreeSet<String> = BTreeSet::new();
+        for entry in std::fs::read_dir(&dir).expect("the differential directory") {
+            let path = entry.expect("a directory entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("a source file");
+            let mut rest = text.as_str();
+            while let Some(at) = rest.find("REMU64_REQUIRE_") {
+                rest = &rest[at..];
+                let end = rest
+                    .find(|c: char| !c.is_ascii_uppercase() && !c.is_ascii_digit() && c != '_')
+                    .unwrap_or(rest.len());
+                // `REMU64_REQUIRE_*` in prose is not a variable read: the
+                // prefix with nothing after it names the family, not a member
+                // of it.
+                if end > "REMU64_REQUIRE_".len() {
+                    read.insert(rest[..end].to_string());
+                }
+                rest = &rest[end..];
+            }
+        }
+        assert!(
+            !read.is_empty(),
+            "no strict-mode variable was found in {}, so this test is \
+             measuring nothing",
+            dir.display()
+        );
+        let set: BTreeSet<&str> = STRICT_ENV.iter().copied().collect();
+        let missing: Vec<&String> = read.iter().filter(|v| !set.contains(v.as_str())).collect();
+        assert!(
+            missing.is_empty(),
+            "these strict-mode variables are read in tests/differential but \
+             are not set on the census child, so the cases they gate skip \
+             inside the census and their encodings are reported as \
+             uncovered: {missing:?}"
+        );
     }
 }
