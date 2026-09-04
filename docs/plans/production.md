@@ -759,6 +759,35 @@ PE32 image is in neither**, and it is not free work that falls out of the two.
   by name, and gate the choice on a real WoW64 dump rather than on a hand-built one — **a fixture
   this tree does not have yet, and acquiring it is part of the item.**
 
+- [ ] **X8. The synthetic PEB (Stage 7A.3) is a dependency of Phase 2, not a Stage 7 nicety, and
+  the ordering currently says otherwise.** `docs/plans/dual-architecture.md`'s own gap list already
+  records "**There is no PEB.** `winapi/` models a TEB and nothing else", and 7A.3 is the item that
+  fixes it — but Stage 7 is P4.3 here, three phases after PE loading lands.
+
+  **Why that ordering breaks the Phase 2 deliverable rather than merely delaying a feature.** On
+  the dump path the TEB is *real*: `thread_context.rs:236` sets `GS_BASE` to the dump's own TEB
+  address, so a guest reading `GS:[0x60]` gets the process's actual PEB pointer and, where the dump
+  captured that page, the actual PEB. On the PE path 5.4 gives the process a **synthetic** TEB,
+  and there is nothing behind that field. So the *same function* — one that reaches the PEB for the
+  image base, the loader list, the process heap, or `BeingDebugged` — runs from a dump and either
+  faults or reads invented zeroes from a PE. That is not a missing feature, it is **the two input
+  formats disagreeing about the same code**, which is precisely what the 2×2 above exists to
+  prevent.
+
+  The item is small and mostly ordering: 7A.3 already depends on Stage 6.3 for the
+  architecture-aware offsets (`GS:[0x60]` against `FS:[0x30]`), so it cannot come before 6.3 — but
+  it should come **immediately after**, and before Phase 2's deliverable is claimed to run real
+  code. Whichever way it is scheduled, the tree must not claim "runs a function out of a PE file"
+  and mean "runs a function that never touches the PEB", without saying the second half.
+
+  *(Not in scope here and correctly a non-goal: SEH/VEH dispatch and unwinding, stated in both
+  plans. **One x86 sub-case is not covered by that non-goal and should be**: a 32-bit function
+  compiled with `__try` writes `FS:[0]` in its **prologue** and restores it in its epilogue, with
+  no exception involved — that is ordinary entry and exit, not dispatch. It needs `FS:[0]` to be
+  readable and writable and to hold a plausible chain terminator. Fold that into X6/6.2's
+  address-space layout rather than leaving it to be discovered by a guest that corrupts its own
+  frame.)*
+
 **What this does not change.** The 64-bit path is unaffected, and nothing above is a reason to
 delay Phase 2: X6 sits behind Stage 5 by construction, because it is Stage 5's design decisions
 taken at a second width. The point of writing it down now is that **5.4's "which type is
