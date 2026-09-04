@@ -73,6 +73,10 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     ("REMU64_REQUIRE_AVX", "1"),
     ("RDEX_REQUIRE_WIN64_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
+    ("REMU64_REQUIRE_SSE42", "1"),
+    ("REMU64_REQUIRE_AVX512F", "1"),
+    ("REMU64_REQUIRE_PCLMULQDQ", "1"),
+    ("REMU64_REQUIRE_VPCLMULQDQ", "1"),
 ];
 
 /// The gate, in order. First failure wins.
@@ -1332,23 +1336,24 @@ mod tests {
     #[test]
     fn the_test_step_forbids_a_silent_oracle_skip() {
         let test = &GATE[2];
-        assert_eq!(
-            test.env,
-            &[
-                ("REMU64_REQUIRE_AVX", "1"),
-                ("RDEX_REQUIRE_WIN64_ORACLE", "1"),
-                ("REMU64_REQUIRE_MODE32", "1"),
-            ]
-        );
+        // The name-by-name enumeration lives in one place —
+        // `the_mutant_test_command_carries_every_oracle_strict_mode_variable`,
+        // which derives it from what the test trees actually reference —
+        // rather than restated here too, where it would drift the same way
+        // the list this replaced did.
+        assert_eq!(test.env, ORACLE_STRICT_ENV);
         assert!(test.args.contains(&"--workspace"), "{:?}", test.args);
     }
 
     #[test]
     fn describe_renders_a_pasteable_command_line() {
+        let expected_env: String = ORACLE_STRICT_ENV
+            .iter()
+            .map(|(k, v)| format!("{k}={v} "))
+            .collect();
         assert_eq!(
             describe(&GATE[2]),
-            "REMU64_REQUIRE_AVX=1 RDEX_REQUIRE_WIN64_ORACLE=1 REMU64_REQUIRE_MODE32=1 \
-             cargo test --workspace"
+            format!("{expected_env}cargo test --workspace")
         );
         assert_eq!(describe(&GATE[0]), "cargo fmt --all --check");
     }
@@ -1425,6 +1430,15 @@ mod tests {
     /// the mutant's test command, every mutant in the engine's arithmetic is
     /// scored for the wrong reason — and then written into a checked-in record
     /// that looks like a measurement.
+    ///
+    /// The expected set is not a literal list here on purpose: a list beside
+    /// `ORACLE_STRICT_ENV` is exactly the trap `ORACLE_STRICT_ENV`'s own
+    /// preamble warns about — a second place that has to be remembered and
+    /// can drift. `find_strict_env_names` walks `remu64/tests/` and
+    /// `rdex/tests/` the same way a human would `grep` before adding one, so
+    /// a fifth `REMU64_REQUIRE_*`/`RDEX_REQUIRE_*` variable that lands in test
+    /// code without being carried here fails this test by construction,
+    /// rather than by someone remembering to update this test to match it.
     #[test]
     fn the_mutant_test_command_carries_every_oracle_strict_mode_variable() {
         let test = GATE
@@ -1432,16 +1446,61 @@ mod tests {
             .find(|step| step.name == "test")
             .expect("GATE has a `test` step");
         assert_eq!(test.env, ORACLE_STRICT_ENV);
-        let names: Vec<&str> = ORACLE_STRICT_ENV.iter().map(|(k, _)| *k).collect();
-        assert_eq!(
-            names,
-            vec![
-                "REMU64_REQUIRE_AVX",
-                "RDEX_REQUIRE_WIN64_ORACLE",
-                "REMU64_REQUIRE_MODE32"
-            ]
-        );
         assert!(ORACLE_STRICT_ENV.iter().all(|(_, v)| *v == "1"));
+
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask is a workspace member, one directory below the root");
+        let mut referenced = BTreeSet::new();
+        for tree in ["remu64/tests", "rdex/tests"] {
+            find_strict_env_names(&workspace_root.join(tree), &mut referenced);
+        }
+        let carried: BTreeSet<&str> = ORACLE_STRICT_ENV.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            referenced,
+            carried.into_iter().map(String::from).collect(),
+            "every REMU64_REQUIRE_*/RDEX_REQUIRE_* variable referenced under \
+             remu64/tests/ or rdex/tests/ must be carried in ORACLE_STRICT_ENV \
+             (found vs. carried differ above) — see the doc comment on \
+             ORACLE_STRICT_ENV for why an unset variable is a silent skip, not \
+             a loud one"
+        );
+    }
+
+    /// Walk `dir` recursively and collect every `REMU64_REQUIRE_*` /
+    /// `RDEX_REQUIRE_*` identifier appearing anywhere in a `.rs` file under
+    /// it — in a `std::env::var("...")` call, a doc comment, an assertion
+    /// message, wherever. Over-collecting a name mentioned only in prose is
+    /// harmless; the test above compares sets and either variable class not
+    /// being *executed* here defeats its own point.
+    fn find_strict_env_names(dir: &Path, out: &mut BTreeSet<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                find_strict_env_names(&path, out);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for prefix in ["REMU64_REQUIRE_", "RDEX_REQUIRE_"] {
+                let mut rest = text.as_str();
+                while let Some(start) = rest.find(prefix) {
+                    let candidate = &rest[start..];
+                    let end = candidate
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(candidate.len());
+                    out.insert(candidate[..end].to_string());
+                    rest = &candidate[end.max(1)..];
+                }
+            }
+        }
     }
 
     #[test]

@@ -288,6 +288,13 @@ and the x87 work, so this table is the current one and not a historical note.**
 
 Ranked by **breadth** — files out of 59 — what is left at the top is:
 
+**`cargo xtask coverage` prints two ranked tails, the 32-bit sample first and
+the 64-bit one after it, under separate `## Aggregate` headings.** This table
+is about the 64-bit tail; reading the first block the command prints — the
+32-bit one — is exactly how the AES row below was wrong for one revision
+(single-binary AES is a fact about the 32-bit sample, not this one). Read
+under `## Aggregate — 64-bit` before taking a number from this command.
+
 | files | encoding | item |
 | --- | --- | --- |
 | 18 / 18 | `HLT`, `INT1` | ring-0 and debug: outside the claimed set, not gaps |
@@ -295,7 +302,7 @@ Ranked by **breadth** — files out of 59 — what is left at the top is:
 | 6 | four `EVEX` ZMM forms | `RefusedByGuard` — P1.6 working, not a gap |
 | 5 | `SHA256RNDS2`, `SHA256MSG1`/`MSG2` | **P1.8, next** |
 | 5 | `VEX_Kmovw_kr_r32` | AVX-512 mask-register moves; no decision taken yet |
-| 1 | the AES family | one binary, but it is `bcryptprimitives.dll` — **P1.8** |
+| 4 | the AES family (`AESKEYGENASSIST`, `AESIMC`, widest; `AESENC`/`AESDEC`/`AESENCLAST`/`AESDECLAST` at 3) | `bcryptprimitives.dll` among them — **P1.8**. The one-EVEX-ZMM-file form (`EVEX_Vaesenc_zmm…`) is `RefusedByGuard` and excluded from this count by the same rule as the row above. |
 
 - [x] **P1.7 The singletons - done, and they were the broadest real gaps exactly as measured.**
   Landed in two waves, each gated by the differential oracle and each re-measured afterwards
@@ -334,7 +341,11 @@ Ranked by **breadth** — files out of 59 — what is left at the top is:
   more binaries are entirely clean.
 - [~] **P1.8 Crypto — being done broadest-first, because "33% of the x64 misses" was a ranking by
   raw count and this file warns against exactly that two sections earlier.** By *breadth* the three
-  families are not one item: PCLMUL was in 8 of 59 binaries, SHA is in 5, and **AES is in one**.
+  families are not one item: PCLMUL was in 8 of 59 binaries, SHA is in 5, and **AES is in 4** —
+  widest at `AESKEYGENASSIST`/`AESIMC`, 3 for the other four. The ordering survives the correction
+  (SHA at 5 still outranks AES at 4), but "AES is in one" was the argument for taking it last, and
+  that argument was wrong; see the tail-table preamble above for the 32-bit/64-bit trap that
+  produced it.
   - [x] **PCLMULQDQ / VPCLMULQDQ — done.** The legacy form, the VEX-128 and the VEX-256, with
     **both** bits that promise them: `CPUID.(01H):ECX` bit 1 covers the first two (with the
     already-set AVX bit), and `CPUID.(07H,0):ECX` bit 10 covers the per-lane 256-bit form. The
@@ -344,13 +355,24 @@ Ranked by **breadth** — files out of 59 — what is left at the top is:
     The traps, both invisible to a lazy roster: carry-less multiply is the XOR of shifted copies,
     not `a * b`; and the two selector bits are **not adjacent** — `imm8[0]` and `imm8[4]`, every
     other bit ignored — so `0x00` and `0x11` alone cannot separate a wrong bit from a missing mask.
-  - [ ] **SHA-NI** — 5 of 59 binaries: `SHA256RNDS2` (352 sites), `SHA256MSG1`/`MSG2` (132 each).
-    Next by breadth.
-  - [ ] **AES-NI** — one binary, but that binary is `bcryptprimitives.dll`, the worst in the
-    sample, and it is *entirely* this. Low breadth, concentrated depth; worth taking after SHA.
+  - [ ] **SHA-NI** — 5 of 59 binaries: `SHA256RNDS2` (352 sites), `SHA256MSG1`/`MSG2` (132 each);
+    `SHA1NEXTE`, `SHA1RNDS4`, `SHA1MSG1`, `SHA1MSG2` are in 4 binaries at 792 sites (220 + 220 +
+    176 + 176) — smaller by breadth than the SHA256 trio, still part of this item. Next by breadth.
+  - [ ] **AES-NI** — 4 of 59 binaries, and one of them is `bcryptprimitives.dll`. That binary is
+    the worst in the sample **by rate**, but it is not entirely AES: measured on it directly
+    (`cargo xtask coverage C:/Windows/System32/bcryptprimitives.dll`), `ADCX`/`ADOX` alone account
+    for 2,055 of its halting sites (`Adcx_r64_rm64` 1,043, `Adox_r64_rm64` 1,011, `Adox_r32_rm32`
+    1) against 436 for legacy AES and 112 for VAES — ADX outnumbers all of AES and VAES together
+    there by roughly four to one. "Entirely this" described crypto as a
+    whole before AES was split out as its own line; the word stayed after the referent narrowed to
+    AES alone, without being re-measured. Low breadth, concentrated depth; worth taking after SHA.
   This host has `vaes` and `sha`, so every one is oracle-gateable.
 - [ ] **P1.9 `ADCX`/`ADOX`** - two instructions, and they unblock the bignum path of every RSA and
-  ECC routine (3 binaries, 2,823 sites).
+  ECC routine (3 binaries, 2,823 sites). **The worst binary in the coverage sample,
+  `bcryptprimitives.dll`, is dominated by these two — not by crypto** — 2,055 of its halting sites
+  are `ADCX`/`ADOX` against 548 for AES and VAES combined (see the AES-NI note above). Two
+  instructions is a small item; whoever picks the next task after P1.8 should read this as the
+  actual size of what is waiting, not as the size the instruction count suggests.
 - [x] **P1.10 FMA — done, and as the whole family rather than the ~16 encodings that occur.**
   The scope below was overridden deliberately. FMA is uniform — four sign variants × three operand
   orders × four types × two widths over one arithmetic core — so the extra encodings cost a table

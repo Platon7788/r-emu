@@ -1011,8 +1011,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// The three special rows each differ from the general case, and a roster
     /// of ordinary values reaches none of them:
     ///
-    /// * **±0** — the exponent is `-inf` (a zero-divide exception, masked to
-    ///   that value) and the significand is the zero itself, sign and all.
+    /// * **±0** — the exponent is `-inf`, the masked result of a zero-divide
+    ///   exception. `ZE` is **not** set here, unlike every neighbouring
+    ///   handler that raises an exception it does not model — see
+    ///   `execute_fpu_int_arith`'s note on `FIDIV`/`FIDIVR`'s zero-divide, in
+    ///   company with the rest of the status word's arithmetic flags this
+    ///   engine does not track. The significand is the zero itself, sign and
+    ///   all.
     /// * **±inf** — the exponent is `+inf` for *either* sign, and the
     ///   significand is the infinity with its own sign. A negative infinity is
     ///   therefore the one input whose two results have different signs.
