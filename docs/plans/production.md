@@ -539,7 +539,7 @@ VEX form by default - `vaddps xmm0.k1(), xmm1, xmm2` assembles to `c5 f0 58 c2`,
 call would be a VEX roster wearing an EVEX name - the same silent-wrong-test shape the Mode32
 decode-back guard exists to catch, and it needs the same guard.
 
-## Phase 2 — PE images (new capability, x64 only, no 32-bit work needed)
+## Phase 2 — PE images (new capability, x64 first; the 32-bit half is **X6**, not free)
 
 `docs/plans/dual-architecture.md` **Stage 5**, six tasks, unchanged: grow the trampoline
 region; PE parsing and section mapping with `object` (verified: one crate, `memchr`, already in
@@ -548,6 +548,12 @@ to the INT3 trampolines; and the `LoadLibraryExW` oracle.
 
 Deliverable at the end of Phase 2: **`rdex` runs a function out of a 64-bit PE file**, with the
 loader checked against the OS loader.
+
+**This heading used to end "x64 only, no 32-bit work needed", which was true of the deliverable
+and false as a statement about the finish line.** Loading a PE32 image is planned in neither
+Stage 5 nor Stage 6 and does not fall out of them — see **X6** below for what actually differs
+and why one of its questions (what type `PeProcess` is generic over) is cheap to decide **before**
+5.4 is written and expensive afterwards.
 
 ## Phase 3 — the 32-bit process layer
 
@@ -689,6 +695,76 @@ cannot run in 64-bit mode at all. Adding a case to it is cheap. Nobody has been 
   Either build the segmentation model or document `EngineMode::Mode16` as flat-model-only. The
   recommendation in P5.5 is still to document.
 
+## The finish line is a 2×2, and one of its cells is in no plan item
+
+The deliverable everything else serves is: **`rdex` runs a function out of a minidump or a PE
+file, at either width.** That is four cells, and writing them out is what showed that one of them
+is planned nowhere.
+
+| | dumps | PE images |
+| --- | --- | --- |
+| **x64** | **done** — `MinidumpLoader`, `CowMemory` over a read-only dump, Win64 ABI hardware-verified | **Phase 2 / Stage 5**, six tasks, planned in full |
+| **x86** | **refused honestly, planned as Stage 6** — `minidump_loader.rs:279-287` bails on any `processor_architecture` but `AMD64` with a named reason | **planned nowhere** — see below |
+
+The bottom-left cell is in good order: it is refused rather than answered wrongly, and Stage 6
+is what changes that. **The bottom-right cell is the gap.** Stage 5 opens with "No 32-bit work is
+needed for any of it", which is true of *its own* deliverable and was never a claim about the
+finish line; Stage 6 is titled "the 32-bit process layer" and its seven tasks are the process
+layer — architecture, address space, TEB, thread contexts, ABI, trampoline, oracle. **Loading a
+PE32 image is in neither**, and it is not free work that falls out of the two.
+
+- [ ] **X6. PE32 loading, as its own item, because it is not Stage 5 with a different constant.**
+  What actually differs, each of them a silent wrongness rather than a compile error:
+  - **The optional header is a different structure.** `IMAGE_NT_OPTIONAL_HDR32_MAGIC` (`0x10B`)
+    against `0x20B`; `ImageBase`, `SizeOfStackReserve` and the data-directory-adjacent fields are
+    `u32`, and `SizeOfOptionalHeader` moves the section table. `object` reads both, so this is a
+    question of `PeProcess` choosing at run time rather than of parsing — which means it is a
+    question about **which type the rest of the crate is generic over**, and that is a design
+    decision to take before 5.4 is written, not after.
+  - **The import tables are 4 bytes wide, and the ordinal flag is bit 31.** A binder written for
+    PE32+ writes an 8-byte trampoline address into a 4-byte IAT slot and **silently overwrites the
+    next import**. The guest then calls the wrong API with the right arguments — the exact shape
+    of failure `loader.rs:19-25` argues against, arriving through a different door.
+  - **Every trampoline address must fit in 32 bits.** 5.1 sizes the trampoline region and 6.2
+    places the address-space bands; for PE32 those two items are **one** item, and neither says
+    so today. A trampoline above 4 GiB is not a wrong answer, it is a truncated pointer.
+  - **The relocation type is `HIGHLOW`, not `DIR64`.** 5.3 already names both, so this half is
+    covered — recorded here only so the list is complete rather than suggestive.
+  - **`LoadLibraryExW` cannot be the oracle.** A 64-bit process cannot load a 32-bit image *as an
+    image*, so 5.6's method does not transfer to this cell — the same structural break Stage 6.7
+    already records for the 32-bit ABI, arriving in the loader instead. **Settle it by execution
+    before designing around it**, the way the VAES scope and the Mode32 excursion were settled:
+    the open question is whether `LOAD_LIBRARY_AS_IMAGE_RESOURCE` maps a 32-bit image with its
+    section layout and page protections intact from a 64-bit process. If it does, the byte-and-
+    permission half of 5.6 transfers and only the relocation/import half needs another answer. If
+    it does not, say so and the cell's claim is "hand-verified", not "hardware-checked", until
+    something else fills it. **Do not assume either answer; `LoadLibraryExW` returning `NULL` and
+    being treated as a skip is the failure 5.6 already warns about.**
+  - **The TLS directory and load-config are 32-bit structures**, and the non-goals list in Stage 5
+    (no TLS callbacks run automatically, but they are parsed and exposed) has to mean the 32-bit
+    layout here or it exposes garbage.
+
+  **Ordering: X6 comes after Stage 5 and needs 6.1 and 6.2 in front of it**, because it has no
+  correct architecture to branch on and no 32-bit band to place a trampoline in until those land.
+  It does *not* need the ABI half of Stage 6 (6.5-6.7) — loading an image and calling into it are
+  separable, and separating them means the loader can be gated before the ABI is.
+
+- [ ] **X7. A WoW64 dump is not simply an x86 dump.** Stage 6.1 makes architecture an honest read,
+  which is necessary and not sufficient here. A dump of a 32-bit process taken by a 64-bit tool
+  carries **two** thread-context views — the WoW64 one and the native one — and
+  `MinidumpThread::context` resolves the flavour from the system-info stream, so a loader that
+  fixes only the `processor_architecture` check gets a *plausible* context of the wrong width.
+  That is Stage 6.3's failure mode (every field reads back a live value, just not the one meant)
+  moved one layer out. The item is: decide in writing which view `rdex` presents, refuse the other
+  by name, and gate the choice on a real WoW64 dump rather than on a hand-built one — **a fixture
+  this tree does not have yet, and acquiring it is part of the item.**
+
+**What this does not change.** The 64-bit path is unaffected, and nothing above is a reason to
+delay Phase 2: X6 sits behind Stage 5 by construction, because it is Stage 5's design decisions
+taken at a second width. The point of writing it down now is that **5.4's "which type is
+`PeProcess` generic over" is cheap to decide before it is written and expensive after**, and that
+question is invisible from inside an x64-only reading of Stage 5.
+
 ## The claim the tree is allowed to make, at each phase
 
 | after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
@@ -696,8 +772,9 @@ cannot run in 64-bit mode at all. Adding a case to it is cheap. Nobody has been 
 | today | hardware, 85.6% of encodings | **dispatched; hardware-proven only where 9 of 269 oracle cases reach** | hardware | — | yes | no |
 | Phase 1 | hardware, **complete** | unchanged — Phase 1 is a 64-bit phase | hardware | — | yes | no |
 | after X1 | complete | **hardware, for the families where the modes differ** | hardware | — | yes | no |
-| Phase 2 | complete | as X1 left it | hardware | — | yes | **x64, hardware-checked** |
-| Phase 3 / X4 | complete | as X1 left it | hardware | **hardware** (6.7) | yes | both widths |
+| Phase 2 | complete | as X1 left it | hardware | — | yes | **x64, hardware-checked**; x86 not loadable |
+| Phase 3 / X4 | complete | as X1 left it | hardware | **hardware** (6.7) | yes | x64 hardware-checked; x86 only after **X6** |
+| X6 + X7 | complete | as X1 left it | hardware | hardware | **both widths** | **both widths** — x86's oracle strength is X6's open question, not assumed |
 
 **The 32-bit column said "hardware" at every row before this measurement.** It was reading across
 from the expectation file, which proves a dispatch arm exists — not that the arm is right in
