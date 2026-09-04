@@ -276,15 +276,43 @@ work because they make every later wave self-checking rather than checked by who
 
 ## Phase 1 - the remaining work, ordered by measurement
 
-**Where the tail stands now — re-measured with `cargo xtask coverage` after P1.7, P1.10, PCLMUL
-and the x87 work, so this table is the current one and not a historical note.**
+**Where the tail stands now — re-measured with `cargo xtask coverage` after P1.7, P1.10, PCLMUL,
+the x87 work, ADX/SHA and AES/VAES, so this table is the current one and not a historical note.**
 
-| | after P1.7 | after P1.10 + PCLMUL | now |
-| --- | --- | --- | --- |
-| functions containing a halt | 685 (0.0824%) | 486 (0.0585%) | **432 (0.0520%)** |
-| binaries with none, of 59 | 18 | 19 | **23** |
-| distinct encodings executing (x64) | 80.11% | 82.20% | **83.68%** |
-| instructions executing | 99.8121% | 99.8270% | **99.8273%** |
+| | after P1.7 | after P1.10 + PCLMUL | after x87 | after ADX + SHA | now (AES + VAES) |
+| --- | --- | --- | --- | --- | --- |
+| functions containing a halt | 685 (0.0824%) | 486 (0.0585%) | 432 (0.0520%) | 393 (0.0473%) | **331 (0.0398%)** |
+| binaries with none, of 59 | 18 | 19 | 23 | 24 | **24** |
+| distinct encodings executing (x64) | 80.11% | 82.20% | 83.68% | 84.36% | **85.57%** |
+| distinct encodings executing (x86) | 81.16% | — | — | 84.34% | **85.10%** |
+| instructions executing | 99.8121% | 99.8270% | 99.8273% | — | **99.8422%** |
+
+**Read the "binaries with none" row against the one above it.** It did not move, and that is not a
+stall: `bcryptprimitives.dll` went from 28 halting functions to **3**, which is most of the 62 this
+wave removed, and three is not zero. What is left in it is one MMX `PSUBB mm`, one `RDRAND` and one
+`RDSEED` — a binary is counted clean or not, so the last three functions cost as much as the first
+twenty-five did. Rate is the honest measure here; the binary count is a threshold and thresholds
+move in steps.
+
+**The character of the tail has changed with this wave, and that is the finding.** The classic
+SIMD, x87 and crypto families are done. What now stands at the top by breadth is two things
+neither of which is "another family to implement": AVX-512 (ZMM forms `RefusedByGuard` by P1.6's
+guard, working as designed; plus `NoArm` on the AVX-512-only *mnemonics* at 128/256 width, which
+is a different question — see below), and the segment/descriptor group. Whoever picks the next
+implementation wave should take that as the ordering, not the raw counts.
+
+**A gap the previous tails hid, now visible: EVEX-only mnemonics at 128/256 width.** P1.6's policy
+routes an unmasked `EVEX.128/256` through the VEX handler, which works whenever the mnemonic *has*
+a VEX sibling. `VPXORD`, `VMOVDQU64`, `VMOVDQA64` and `VMOVDQU8` do not — they are AVX-512-only
+names for operations remu64 already implements under other names — so those forms show `NoArm`
+rather than executing, at 2-3 binaries each. Cheap to close and it claims no new CPUID bit
+(dispatching more than is claimed is allowed; the honesty rule binds the other direction). Sized
+and decided before it is scheduled, not assumed.
+
+**`STR`, `VERR`, `VERW`, `LTR` and `LLDT` are in the 64-bit sample too**, at 4-5 binaries each —
+the plan's X2 framed the descriptor question as a 32-bit one on the strength of the SysWOW64 tail.
+It is not; it is both. That does not change X2's substance (a descriptor model, or a written
+refusal) but it does raise its priority, and X2 should be re-read as an item on the main axis.
 
 Ranked by **breadth** — files out of 59 — what is left at the top is:
 
@@ -300,9 +328,15 @@ under `## Aggregate — 64-bit` before taking a number from this command.
 | 18 / 18 | `HLT`, `INT1` | ring-0 and debug: outside the claimed set, not gaps |
 | 16 | `ENTER` with a nesting level | **check it is real before implementing it** — the refused levels are 117, 153 and 224, values no compiler emits, and the 32-bit sample is a linear sweep with no `.pdata` to scope it. Breadth is evidence only when the sites are instructions. |
 | 6 | four `EVEX` ZMM forms | `RefusedByGuard` — P1.6 working, not a gap |
-| 5 | `SHA256RNDS2`, `SHA256MSG1`/`MSG2` | **P1.8, next** |
 | 5 | `VEX_Kmovw_kr_r32` | AVX-512 mask-register moves; no decision taken yet |
-| 4 | the AES family (`AESKEYGENASSIST`, `AESIMC`, widest; `AESENC`/`AESDEC`/`AESENCLAST`/`AESDECLAST` at 3) | `bcryptprimitives.dll` among them — **P1.8**. The one-EVEX-ZMM-file form (`EVEX_Vaesenc_zmm…`) is `RefusedByGuard` and excluded from this count by the same rule as the row above. |
+| 5 | `STR` | **X2** — the descriptor group, and it is not 32-bit-only |
+| 4 | `EVEX_Vpclmulqdq_zmm…` and the other ZMM forms | `RefusedByGuard` — P1.6 working, not a gap |
+| 4 | `VERR`, `VERW`, `LTR`, `LLDT` | **X2** — same item, same measurement |
+| 3 | `EVEX_Vpxord_ymm…`, `EVEX_Vmovdqu64_xmm/ymm…`, `EVEX_Vmovdqa64_ymm…`, `EVEX_Vmovdqu8_ymm…` | **the EVEX-only-mnemonic gap described above** — `NoArm`, not `RefusedByGuard`, so P1.6's guard is not what is stopping them |
+
+SHA-NI and the AES family were the top two rows of this table one wave ago. Both are gone from it
+because both landed; the table is regenerated rather than edited, so a row leaving it is the
+measurement, not a claim.
 
 - [x] **P1.7 The singletons - done, and they were the broadest real gaps exactly as measured.**
   Landed in two waves, each gated by the differential oracle and each re-measured afterwards
@@ -339,8 +373,9 @@ under `## Aggregate — 64-bit` before taking a number from this command.
 
   225 fewer functions in shipped Windows binaries now contain something remu64 refuses, and three
   more binaries are entirely clean.
-- [~] **P1.8 Crypto — being done broadest-first, because "33% of the x64 misses" was a ranking by
-  raw count and this file warns against exactly that two sections earlier.** By *breadth* the three
+- [x] **P1.8 Crypto — done, all three families.** It was taken broadest-first, because "33% of
+  the x64 misses" was a ranking by raw count and this file warns against exactly that two sections
+  earlier. By *breadth* the three
   families are not one item: PCLMUL was in 8 of 59 binaries, SHA is in 5, and **AES is in 4** —
   widest at `AESKEYGENASSIST`/`AESIMC`, 3 for the other four. The ordering survives the correction
   (SHA at 5 still outranks AES at 4), but "AES is in one" was the argument for taking it last, and
@@ -355,11 +390,28 @@ under `## Aggregate — 64-bit` before taking a number from this command.
     The traps, both invisible to a lazy roster: carry-less multiply is the XOR of shifted copies,
     not `a * b`; and the two selector bits are **not adjacent** — `imm8[0]` and `imm8[4]`, every
     other bit ignored — so `0x00` and `0x11` alone cannot separate a wrong bit from a missing mask.
-  - [ ] **SHA-NI** — 5 of 59 binaries: `SHA256RNDS2` (352 sites), `SHA256MSG1`/`MSG2` (132 each);
-    `SHA1NEXTE`, `SHA1RNDS4`, `SHA1MSG1`, `SHA1MSG2` are in 4 binaries at 792 sites (220 + 220 +
-    176 + 176) — smaller by breadth than the SHA256 trio, still part of this item. Next by breadth.
-  - [ ] **AES-NI** — 4 of 59 binaries, and one of them is `bcryptprimitives.dll`. That binary is
-    the worst in the sample **by rate**, but it is not entirely AES: measured on it directly
+  - [x] **SHA-NI — done**, all seven encodings behind `CPUID.(07H,0):EBX` bit 29. 5 of 59
+    binaries: `SHA256RNDS2` (352 sites), `SHA256MSG1`/`MSG2` (132 each); `SHA1NEXTE`, `SHA1RNDS4`,
+    `SHA1MSG1`, `SHA1MSG2` in 4 binaries at 792 sites. The two traps that a careless roster cannot
+    see: `SHA1RNDS4`'s `imm8[1:0]` selects one of **four** round functions and constants, so a
+    roster at `imm8 = 0` tests a quarter of the instruction; and `SHA256RNDS2` takes an **implicit
+    `XMM0`** as its third operand, so a case where `XMM0` is not distinct from both explicit
+    operands cannot see the wrong register being read.
+  - [x] **AES-NI and VAES — done, and they finished the worst binary in the sample.** Twelve
+    dispatch arms behind two bits: `CPUID.(01H):ECX` bit 25 for the legacy and VEX.128 forms,
+    `CPUID.(07H,0):ECX` bit 9 for the VEX.256 ones. The 256-bit half was scoped **by execution** —
+    bit 9 read back 1 here *and* a real `vaesenc ymm` was run with unequal 128-bit lanes before any
+    engine code existed — and that decision was load-bearing: 112 `ymm`-form sites in
+    `bcryptprimitives.dll` would otherwise still halt. That binary goes **28 of 1466 halting
+    functions (1.9100%) to 3 (0.2046%)**, and the three left are one MMX `PSUBB mm` (P1.13), one
+    `RDRAND` and one `RDSEED`, all deliberately out of scope.
+    One measured non-trap is worth carrying, because a reader will otherwise look for the test:
+    **`SubBytes` and `ShiftRows` commute** — one permutes the sixteen byte positions, the other
+    applies the same map to every byte — so "the two swapped" is not a mutation an oracle can
+    catch. It is not a mistake. The orders that *are* observable are `MixColumns` against its
+    omission and the round key's position relative to `InvMixColumns`.
+    4 of 59 binaries, and one of them is `bcryptprimitives.dll`. That binary was
+    the worst in the sample **by rate**, but it was not entirely AES: measured on it directly
     (`cargo xtask coverage C:/Windows/System32/bcryptprimitives.dll`), `ADCX`/`ADOX` alone account
     for 2,055 of its halting sites (`Adcx_r64_rm64` 1,043, `Adox_r64_rm64` 1,011, `Adox_r32_rm32`
     1) against 436 for legacy AES and 112 for VAES — ADX outnumbers all of AES and VAES together
@@ -367,7 +419,7 @@ under `## Aggregate — 64-bit` before taking a number from this command.
     whole before AES was split out as its own line; the word stayed after the referent narrowed to
     AES alone, without being re-measured. Low breadth, concentrated depth; worth taking after SHA.
   This host has `vaes` and `sha`, so every one is oracle-gateable.
-- [ ] **P1.9 `ADCX`/`ADOX`** - two instructions, and they unblock the bignum path of every RSA and
+- [x] **P1.9 `ADCX`/`ADOX` — done.** Two instructions, and they unblock the bignum path of every RSA and
   ECC routine (3 binaries, 2,823 sites). **The worst binary in the coverage sample,
   `bcryptprimitives.dll`, is dominated by these two — not by crypto** — 2,055 of its halting sites
   are `ADCX`/`ADOX` against 548 for AES and VAES combined (see the AES-NI note above). Two
@@ -558,8 +610,10 @@ axis stated on its own terms, with the measurement each item rests on.
 ### Where it actually stands
 
 **The ISA is not the weak half.** `cargo xtask coverage` over the 43-binary `SysWOW64` sample:
-**84.34% of distinct encodings execute** — slightly *ahead* of the 64-bit sample's 84.36%, and
-99.85% of instructions reach a dispatch arm. `isa_surface.expected` records **2,257 encodings
+**85.10% of distinct encodings execute** — close behind the 64-bit sample's 85.57%, and
+99.85% of instructions reach a dispatch arm. (It was *ahead* before the AES wave, 84.34% against
+84.36%; AES-NI is commoner in the 64-bit binaries, so landing it moved that sample further. The
+point stands either way: the two are within a point of each other.) `isa_surface.expected` records **2,257 encodings
 executing in `CODE32`** against 2,402 in `CODE64`.
 
 **What is weak is that almost none of it is proven in its own mode.** The differential oracle has
@@ -618,7 +672,7 @@ cannot run in 64-bit mode at all. Adding a case to it is cheap. Nobody has been 
 
 | after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
 | --- | --- | --- | --- | --- | --- | --- |
-| today | hardware, 84.4% of encodings | **dispatched; hardware-proven only where 8 of 269 oracle cases reach** | hardware | — | yes | no |
+| today | hardware, 85.6% of encodings | **dispatched; hardware-proven only where 8 of 269 oracle cases reach** | hardware | — | yes | no |
 | Phase 1 | hardware, **complete** | unchanged — Phase 1 is a 64-bit phase | hardware | — | yes | no |
 | after X1 | complete | **hardware, for the families where the modes differ** | hardware | — | yes | no |
 | Phase 2 | complete | as X1 left it | hardware | — | yes | **x64, hardware-checked** |
