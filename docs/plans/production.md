@@ -837,8 +837,9 @@ the two disagree, the items are right and this is stale.
 
 | # | item | why here |
 | --- | --- | --- |
-| 1 | **X1** Mode32 coverage as a derived number, then the cases where the modes differ | in flight |
-| 2 | **P1.12** what "complete" means, as a *mechanism* | **moved earlier than its number.** It is the item that *finds* the rest of Phase 1 instead of assuming it — see below |
+| 1 | **X1** Mode32 coverage as a derived number, then the cases where the modes differ | **done** — `census.rs`, two floors |
+| 2 | **P1.12** what "complete" means, as a *mechanism* | **done, and it did what it was moved up to do** — it found the rest of Phase 1 instead of assuming it. See the measurement below; it changes rows 3 and 4 |
+| 2a | **the 541** — close the gap list the census produced, broadest batch first | **new, and it is most of what is left of Phase 1.** Cut from the measurement rather than from a roster nobody re-read |
 | 3 | **X2, X3, P1.13, P5.5/X5** — the decisions wave | four "decide in writing" items with no code between them: descriptor queries, whether `BOUND`/`LES`/`LDS` are real, MMX, Mode16. Batchable, and each is an hour of measurement plus a paragraph |
 | 4 | **P1.14** `XSAVE`/`XRSTOR` | the last Phase 1 item that is a handler as well as a decision; needs `XCR0` and the `XSTATE_BV` layout |
 | 5 | — | **Phase 1 complete**: the 64-bit ISA claim becomes "hardware, complete" |
@@ -855,6 +856,44 @@ the two disagree, the items are right and this is stale.
 | 16 | **Stage 6.7** the 32-bit ABI oracle | **blocked on a decision only the user can take**: it needs `rustup target add i686-pc-windows-msvc`, which mutates the toolchain. Until it lands the tree must say the 32-bit ABI is hand-verified while the Win64 ABI is hardware-verified, and that these are not the same claim |
 | 17 | — | **all four cells of the 2×2**, at the oracle strength each has earned |
 | 18 | **P5.6** the publish/pin decision, **P5.2** `#![warn(missing_docs)]`, **P5.4** the TUI, **P4.1/P4.2** the decode cache and `convert_register` | product and performance work, none of it blocking a correctness claim |
+
+### What P1.12 measured, and why it changes the two rows after it
+
+Over `isa_surface.expected`'s claimed set:
+
+| | CODE64 | CODE32 |
+| --- | --- | --- |
+| `Executes` rows | 2402 | 2257 |
+| oracle-covered | 1252 | 55 |
+| **not covered** | **541** | **1618** |
+| named exemption | 609 | 584 |
+| covered but not `Executes` | **0** | **0** |
+
+The last row is the one to read first: two independent measurements — the expectation file and the
+oracle's own record of what it ran — **do not disagree about a single encoding**.
+
+**The 541 are not what the plan assumed, and that is the finding.** The largest block is not an
+exotic family; it is the **integer core in its alternate operand forms**: 123 ALU
+other-direction/immediate/accumulator encodings, 51 shift-and-rotate count forms, 39 `CMOVcc`, 28
+in the MOV family, 26 VEX BMI. `Add_rm8_r8` is covered; `Add_r8_rm8`, `Add_rm8_imm8` and
+`Add_AL_imm8` are not. What is untested in those rows is **operand decode and write-back**, not
+arithmetic — the handler behind them is shared with a covered sibling. So the remaining Phase 1
+work is **wider and shallower than the queue assumed**: 215 of the 541 fall into four bulk batches
+of alternate encodings, which is a different kind of task from the family-at-a-time waves that got
+the tree this far, and should be scoped as batches rather than as families.
+
+A qualifier the census measures rather than assumes: **175 of the 1252 covered CODE64 rows are only
+ever executed inside a multi-instruction sequence**, never as a case's own subject. That is real
+coverage of the sequence and weak coverage of the encoding, and it is floored separately for
+exactly that reason — deleting the only case whose whole blob is `Add_rm8_r8` moved *nothing* until
+that third floor existed, because a `setter` in `branches.rs` issues the same instruction as
+scaffolding.
+
+**The 609 exemptions are not a clean bill of health.** EVEX is 500 of them, and those rows are
+actively *wrong* rather than merely untested — an EVEX encoding dispatches onto a VEX handler that
+models neither the mask nor the broadcast nor the upper 256 bits. "Exempt" here means "an oracle
+case cannot express it", not "this is fine". An **exempt ceiling** guards the number so a predicate
+cannot be widened into an excuse: taking it from 609 to 610 fails.
 
 **Why P1.12 moved up.** As written it is a definition — "every `Code` in the claimed set
 classifies, and every `Executes` is oracle-covered or carries a named in-tree exemption" — and a
