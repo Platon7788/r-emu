@@ -816,6 +816,47 @@ taken at a second width. The point of writing it down now is that **5.4's "which
 `PeProcess` generic over" is cheap to decide before it is written and expensive after**, and that
 question is invisible from inside an x64-only reading of Stage 5.
 
+## The queue, in execution order
+
+The items above are grouped by *kind* — phases, the 32-bit axis, the 2×2. That is the right way to
+argue about them and the wrong way to work through them, because the dependencies run across the
+groups rather than down them. This is the order the work is actually dispatched in, and the reason
+each item sits where it does. **It is derived from the items above, not a second list of them**: if
+the two disagree, the items are right and this is stale.
+
+| # | item | why here |
+| --- | --- | --- |
+| 1 | **X1** Mode32 coverage as a derived number, then the cases where the modes differ | in flight |
+| 2 | **P1.12** what "complete" means, as a *mechanism* | **moved earlier than its number.** It is the item that *finds* the rest of Phase 1 instead of assuming it — see below |
+| 3 | **X2, X3, P1.13, P5.5/X5** — the decisions wave | four "decide in writing" items with no code between them: descriptor queries, whether `BOUND`/`LES`/`LDS` are real, MMX, Mode16. Batchable, and each is an hour of measurement plus a paragraph |
+| 4 | **P1.14** `XSAVE`/`XRSTOR` | the last Phase 1 item that is a handler as well as a decision; needs `XCR0` and the `XSTATE_BV` layout |
+| 5 | — | **Phase 1 complete**: the 64-bit ISA claim becomes "hardware, complete" |
+| 6 | **Stage 5 wave A** — 5.1 trampoline sizing, 5.2 PE parse + section mapping, 5.3 relocations | the `object` dependency is the first thing to verify, because it is the only thing here that can *stop* the work |
+| 7 | **the X6 genericity decision**, taken *before* 5.4 is written | one design question, cheap now and expensive later: what type is `PeProcess` generic over, given PE32's different optional header |
+| 8 | **Stage 5 wave B** — 5.4 `PeProcess`, 5.5 import binding | |
+| 9 | **Stage 5 wave C** — 5.6 the PE-load oracle, plus the `LOAD_LIBRARY_AS_IMAGE_RESOURCE` experiment X6 needs | the experiment costs nothing extra here and decides X6's oracle strength |
+| 10 | — | **Phase 2 complete**: `rdex` runs a function out of a 64-bit PE |
+| 11 | **Stage 6.1 + 6.2** architecture as a fact, `AddressSpaceLayout` | nothing else in the 32-bit half can be done first: there is no correct answer to branch on until 6.1 |
+| 12 | **Stage 6.3 + 6.4 + X7** TEB layout, 32-bit thread contexts, the WoW64 dump | where the crate's silent wrongness is concentrated; X7 rides with 6.3 because it is the same failure one layer out |
+| 13 | **X8 / 7A.3** the synthetic PEB | immediately after 6.3, which is what makes the offset architecture-aware. Before this, "runs a function out of a PE" means "one that never touches the PEB" |
+| 14 | **X6** PE32 loading | needs 6.1 and 6.2 in front of it, and does *not* need the ABI half — loading an image and calling into it are separable, so the loader gets gated before the ABI does |
+| 15 | **Stage 6.5 + 6.6** the 32-bit ABI, outbound and inbound | |
+| 16 | **Stage 6.7** the 32-bit ABI oracle | **blocked on a decision only the user can take**: it needs `rustup target add i686-pc-windows-msvc`, which mutates the toolchain. Until it lands the tree must say the 32-bit ABI is hand-verified while the Win64 ABI is hardware-verified, and that these are not the same claim |
+| 17 | — | **all four cells of the 2×2**, at the oracle strength each has earned |
+| 18 | **P5.6** the publish/pin decision, **P5.2** `#![warn(missing_docs)]`, **P5.4** the TUI, **P4.1/P4.2** the decode cache and `convert_register` | product and performance work, none of it blocking a correctness claim |
+
+**Why P1.12 moved up.** As written it is a definition — "every `Code` in the claimed set
+classifies, and every `Executes` is oracle-covered or carries a named in-tree exemption" — and a
+definition that only lives in a plan is the thing this project has been burned by seven times. Its
+first half is already mechanised: `isa_surface.expected` classifies every `Code` and fails on a
+drift. **Its second half is not mechanised at all**, and that half is the one that would answer the
+question nobody can answer today: *which of the 2,402 `Executes` rows has an oracle case behind
+it?* `Executes` means a handler ran and returned; it is not a correctness claim, and the AES report
+said so in as many words. Until something derives that set, "Phase 1 complete" is a judgement call
+about a list, and the remaining Phase 1 items are guesses about what is missing rather than
+measurements of it. Building the mechanism first turns items 3 and 4 from a plan into a worklist —
+and it may well lengthen that worklist, which is the point.
+
 ## The claim the tree is allowed to make, at each phase
 
 | after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
