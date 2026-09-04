@@ -77,6 +77,8 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     ("REMU64_REQUIRE_AVX512F", "1"),
     ("REMU64_REQUIRE_PCLMULQDQ", "1"),
     ("REMU64_REQUIRE_VPCLMULQDQ", "1"),
+    ("REMU64_REQUIRE_ADX", "1"),
+    ("REMU64_REQUIRE_SHA", "1"),
 ];
 
 /// The gate, in order. First failure wins.

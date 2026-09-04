@@ -215,13 +215,30 @@
 //!   its own `OpCodeInfo` operand kinds, executed it in the engine and looked
 //!   for the dispatch table's one fall-through arm. Over the general-purpose
 //!   integer, `CMOV`, string, `BMI1`/`BMI2`, `POPCNT`/`LZCNT`, cache, `XSAVE`
-//!   and system families in 64-bit mode: **843 encodings probed, 728 dispatch,
-//!   115 do not.** By name, and split by whether user-mode code can reach them:
+//!   and system families in 64-bit mode: **843 encodings probed, 732 dispatch,
+//!   111 do not.**
+//!
+//!   **Where that number comes from, because a hand-carried count beside a
+//!   generated artefact is this project's most-repeated defect.** It is the
+//!   P1.5 probe's, adjusted for what has been closed since, and it is carried
+//!   by hand because it *cannot* be re-taken from `tests/isa_surface.expected`:
+//!   that file records only the **claimed** universe, so `MOVBE`,
+//!   `RDRAND`/`RDSEED`, `CLWB`, the `XSAVE` family and `RESERVEDNOP` are absent
+//!   from it entirely rather than listed as `NoArm`, and it carries no family
+//!   tag to select the probe's subset by. Re-taking it means re-running the
+//!   P1.5 probe, not grepping. The most recent adjustment is **P1.9**, which
+//!   moved `ADCX`/`ADOX`'s four encodings out of the list below and took the
+//!   figure from 728/115 to 732/111 — and *that* much is re-takeable in one
+//!   line: `grep -cE '^CODE64 Ad(c|o)x_.* Executes' remu64/tests/isa_surface.expected`
+//!   answers 4. Whoever closes the next entry below should subtract the same
+//!   way and say so here.
+//!
+//!   By name, and split by whether user-mode code can reach them:
 //!
 //!   * **User-mode, and a compiler or a packer emits these.** `MOVBE` (6
 //!     encodings — GCC/Clang emit it for byte swaps at `-march=haswell`);
-//!     `ADCX`/`ADOX` (4 — bignum and crypto code); `RDRAND`/`RDSEED` (6);
-//!     `CLWB` (1); `UD0`/`UD1` (6 — `UD2` dispatches, its two siblings do not);
+//!     `RDRAND`/`RDSEED` (6); `CLWB` (1);
+//!     `UD0`/`UD1` (6 — `UD2` dispatches, its two siblings do not);
 //!     `XSAVE`/`XSAVE64`/`XRSTOR`/`XSAVEC`/`XSAVEOPT`/`XSAVEOPT64`/`XSAVES`/
 //!     `XSAVES64`/`XRSTORS`/`XRSTORS64`/`XSETBV` (11 — note the asymmetry:
 //!     `XSAVEC64`, `XRSTOR64` and `XGETBV` *do* dispatch); and `RESERVEDNOP`

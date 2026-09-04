@@ -15,6 +15,7 @@ mod packed_conversion;
 mod packed_integer;
 mod packed_misc;
 mod packed_shuffle;
+mod sha;
 mod sse_arithmetic;
 mod sse_conversion;
 mod sse_logical;

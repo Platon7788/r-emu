@@ -127,21 +127,44 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // EAX: Maximum sub-leaves
                 // EBX, ECX, EDX: Extended feature flags
                 // EBX keeps TSC_ADJUST, BMI1, AVX2, SMEP, BMI2, ERMS,
-                // "deprecates FPU CS/DS", SMAP, CLFLUSHOPT and Processor Trace.
+                // "deprecates FPU CS/DS", ADX, SMAP, CLFLUSHOPT, Processor
+                // Trace and SHA.
                 // AVX2 (bit 5) is now backed — the full VEX.256 integer roster
                 // is implemented (see engine/instructions/avx2_integer.rs).
                 // Still dropped, as none are dispatched: FSGSBASE, HLE/RTM,
-                // INVPCID, MPX, RDSEED and ADX.
+                // INVPCID, MPX and RDSEED.
+                //
+                // Two bits joined this word in P1.9/P1.8b, each with its whole
+                // family in the same change:
+                //
+                //   bit 19 ADX — `ADCX` and `ADOX`, in all four of their
+                //     encodings. The broadest single finding left in the
+                //     measured sample by value rather than by breadth: they
+                //     are in 3 of 59 binaries, but 2,055 of the sites are in
+                //     `bcryptprimitives.dll` alone, roughly four times all of
+                //     AES and VAES there, because they are the bignum inner
+                //     loop of every RSA and ECC routine in it. See
+                //     `engine/instructions/arithmetic.rs`'s `execute_adx` for
+                //     the flag discipline that is their entire reason to
+                //     exist.
+                //   bit 29 SHA — the seven SHA-1/SHA-256 round primitives, in
+                //     `engine/instructions/sha.rs`. Set only because all seven
+                //     dispatch *and* because this project's build host
+                //     executes them, which is what lets
+                //     `tests/differential/packed.rs` prove them against
+                //     silicon rather than against a second reading of the
+                //     manual.
                 //
                 // Of the bits that stay set, the instruction-promising ones are
-                // BMI1, BMI2, AVX2, ERMS (REP MOVSB/STOSB) and CLFLUSHOPT, all
-                // dispatched. TSC_ADJUST (bit 1), SMEP (7), "deprecates FPU
-                // CS/DS" (13), SMAP (20) and Processor Trace (25) promise no
-                // instruction at all. TSC_ADJUST and Processor Trace are
-                // reached only through MSRs, which CPUID.1:EDX.MSR no longer
-                // advertises and `engine.rs` cannot execute — they are inert
-                // rather than false, so they are left set; a user-mode believer
-                // goes looking for an MSR interface, not for an opcode.
+                // BMI1, BMI2, AVX2, ERMS (REP MOVSB/STOSB), CLFLUSHOPT, ADX
+                // and SHA, all dispatched. TSC_ADJUST (bit 1), SMEP (7),
+                // "deprecates FPU CS/DS" (13), SMAP (20) and Processor Trace
+                // (25) promise no instruction at all. TSC_ADJUST and Processor
+                // Trace are reached only through MSRs, which CPUID.1:EDX.MSR
+                // no longer advertises and `engine.rs` cannot execute — they
+                // are inert rather than false, so they are left set; a
+                // user-mode believer goes looking for an MSR interface, not
+                // for an opcode.
                 //
                 // ECX was zero until P1.8, and now carries exactly one bit:
                 //
@@ -160,7 +183,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 //     nothing here promises it.)
                 (
                     0,          // Max sub-leaves
-                    0x029023AA, // Extended features EBX
+                    0x229823AA, // Extended features EBX
                     0x00000400, // Extended features ECX
                     0x00000000, // Extended features EDX
                 )

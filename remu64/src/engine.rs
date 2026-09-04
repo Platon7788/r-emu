@@ -1824,6 +1824,15 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // unmasked EVEX.128/256 forms, by evex.rs's standing policy.
             Mnemonic::Pclmulqdq => self.execute_pclmulqdq(inst),
             Mnemonic::Vpclmulqdq => self.execute_vpclmulqdq(inst),
+            // SHA-NI, all seven of what `CPUID.(07H,0):EBX` bit 29 promises.
+            // See `engine/instructions/sha.rs`.
+            Mnemonic::Sha1msg1 => self.execute_sha1msg1(inst),
+            Mnemonic::Sha1msg2 => self.execute_sha1msg2(inst),
+            Mnemonic::Sha1nexte => self.execute_sha1nexte(inst),
+            Mnemonic::Sha1rnds4 => self.execute_sha1rnds4(inst),
+            Mnemonic::Sha256msg1 => self.execute_sha256msg1(inst),
+            Mnemonic::Sha256msg2 => self.execute_sha256msg2(inst),
+            Mnemonic::Sha256rnds2 => self.execute_sha256rnds2(inst),
             Mnemonic::Pextrw => self.execute_pextrw(inst),
             Mnemonic::Pinsrw => self.execute_pinsrw(inst),
             Mnemonic::Pmovmskb => self.execute_pmovmskb(inst),
@@ -2169,6 +2178,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Rdsspq => self.execute_rdsspq(inst),
             Mnemonic::Clflushopt => self.execute_clflush(inst), // Same as CLFLUSH for emulation
             Mnemonic::Adc => self.execute_adc(inst),
+            // ADX. Same addition as ADC, but each carries through one flag and
+            // leaves the other five alone — see `execute_adx`, and
+            // `CPUID.(07H,0):EBX` bit 19, which promises exactly this pair.
+            Mnemonic::Adcx => self.execute_adcx(inst),
+            Mnemonic::Adox => self.execute_adox(inst),
             Mnemonic::Not => self.execute_not(inst),
             Mnemonic::Ror => self.execute_ror(inst),
             Mnemonic::Xchg => self.execute_xchg(inst),

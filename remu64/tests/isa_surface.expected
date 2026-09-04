@@ -28,7 +28,7 @@
 # Adding a dispatch arm, removing one, or changing a guard's reason all move
 # lines here, and the test fails until this file moves with them in the same
 # commit. That is the whole point of it.
-FEATURE ADX unclaimed [CPUID.(00000007H,0):EBX bit 19 clear]
+FEATURE ADX claimed [CPUID.(00000007H,0):EBX bit 19 set]
 FEATURE AES unclaimed [CPUID.(00000001H):ECX bit 25 clear]
 FEATURE AESKLE unclaimed [unmapped]
 FEATURE AMX_BF16 unclaimed [unmapped]
@@ -139,7 +139,7 @@ FEATURE SEP unclaimed [CPUID.(00000001H):EDX bit 11 clear]
 FEATURE SERIALIZE unclaimed [CPUID.(00000007H,0):EDX bit 14 clear]
 FEATURE SEV_ES unclaimed [unmapped]
 FEATURE SGX1 unclaimed [unmapped]
-FEATURE SHA unclaimed [CPUID.(00000007H,0):EBX bit 29 clear]
+FEATURE SHA claimed [CPUID.(00000007H,0):EBX bit 29 set]
 FEATURE SHA512 unclaimed [unmapped]
 FEATURE SM3 unclaimed [unmapped]
 FEATURE SM4 unclaimed [unmapped]
@@ -3350,14 +3350,20 @@ CODE64 EVEX_Vscatterpf0qps_vm64z_k1 RefusedByGuard [an EVEX opmask register (k1-
 CODE64 EVEX_Vscatterpf0qpd_vm64z_k1 RefusedByGuard [an EVEX opmask register (k1-k7), a 512-bit ZMM operand]
 CODE64 EVEX_Vscatterpf1qps_vm64z_k1 RefusedByGuard [an EVEX opmask register (k1-k7), a 512-bit ZMM operand]
 CODE64 EVEX_Vscatterpf1qpd_vm64z_k1 RefusedByGuard [an EVEX opmask register (k1-k7), a 512-bit ZMM operand]
+CODE64 Sha1nexte_xmm_xmmm128 Executes
 CODE64 EVEX_Vexp2ps_zmm_k1z_zmmm512b32_sae RefusedByGuard [a 512-bit ZMM operand]
 CODE64 EVEX_Vexp2pd_zmm_k1z_zmmm512b64_sae RefusedByGuard [a 512-bit ZMM operand]
+CODE64 Sha1msg1_xmm_xmmm128 Executes
+CODE64 Sha1msg2_xmm_xmmm128 Executes
 CODE64 EVEX_Vrcp28ps_zmm_k1z_zmmm512b32_sae RefusedByGuard [a 512-bit ZMM operand]
 CODE64 EVEX_Vrcp28pd_zmm_k1z_zmmm512b64_sae RefusedByGuard [a 512-bit ZMM operand]
+CODE64 Sha256rnds2_xmm_xmmm128 Executes
 CODE64 EVEX_Vrcp28ss_xmm_k1z_xmm_xmmm32_sae NoArm
 CODE64 EVEX_Vrcp28sd_xmm_k1z_xmm_xmmm64_sae NoArm
+CODE64 Sha256msg1_xmm_xmmm128 Executes
 CODE64 EVEX_Vrsqrt28ps_zmm_k1z_zmmm512b32_sae RefusedByGuard [a 512-bit ZMM operand]
 CODE64 EVEX_Vrsqrt28pd_zmm_k1z_zmmm512b64_sae RefusedByGuard [a 512-bit ZMM operand]
+CODE64 Sha256msg2_xmm_xmmm128 Executes
 CODE64 EVEX_Vrsqrt28ss_xmm_k1z_xmm_xmmm32_sae NoArm
 CODE64 EVEX_Vrsqrt28sd_xmm_k1z_xmm_xmmm64_sae NoArm
 CODE64 EVEX_Vgf2p8mulb_xmm_k1z_xmm_xmmm128 NoArm
@@ -3394,6 +3400,10 @@ CODE64 VEX_Pext_r32_r32_rm32 Executes
 CODE64 VEX_Pext_r64_r64_rm64 Executes
 CODE64 VEX_Pdep_r32_r32_rm32 Executes
 CODE64 VEX_Pdep_r64_r64_rm64 Executes
+CODE64 Adcx_r32_rm32 Executes
+CODE64 Adcx_r64_rm64 Executes
+CODE64 Adox_r32_rm32 Executes
+CODE64 Adox_r64_rm64 Executes
 CODE64 VEX_Mulx_r32_r32_rm32 Executes
 CODE64 VEX_Mulx_r64_r64_rm64 Executes
 CODE64 VEX_Bextr_r32_rm32_r32 Executes
@@ -3665,6 +3675,7 @@ CODE64 EVEX_Vpshrdd_zmm_k1z_zmm_zmmm512b32_imm8 RefusedByGuard [a 512-bit ZMM op
 CODE64 EVEX_Vpshrdq_xmm_k1z_xmm_xmmm128b64_imm8 NoArm
 CODE64 EVEX_Vpshrdq_ymm_k1z_ymm_ymmm256b64_imm8 NoArm
 CODE64 EVEX_Vpshrdq_zmm_k1z_zmm_zmmm512b64_imm8 RefusedByGuard [a 512-bit ZMM operand]
+CODE64 Sha1rnds4_xmm_xmmm128_imm8 Executes
 CODE64 EVEX_Vgf2p8affineqb_xmm_k1z_xmm_xmmm128b64_imm8 NoArm
 CODE64 EVEX_Vgf2p8affineqb_ymm_k1z_ymm_ymmm256b64_imm8 NoArm
 CODE64 EVEX_Vgf2p8affineqb_zmm_k1z_zmm_zmmm512b64_imm8 RefusedByGuard [a 512-bit ZMM operand]
@@ -6930,14 +6941,20 @@ CODE32 EVEX_Vscatterpf0qps_vm64z_k1 RefusedByGuard [an EVEX opmask register (k1-
 CODE32 EVEX_Vscatterpf0qpd_vm64z_k1 RefusedByGuard [an EVEX opmask register (k1-k7), a 512-bit ZMM operand]
 CODE32 EVEX_Vscatterpf1qps_vm64z_k1 RefusedByGuard [an EVEX opmask register (k1-k7), a 512-bit ZMM operand]
 CODE32 EVEX_Vscatterpf1qpd_vm64z_k1 RefusedByGuard [an EVEX opmask register (k1-k7), a 512-bit ZMM operand]
+CODE32 Sha1nexte_xmm_xmmm128 Executes
 CODE32 EVEX_Vexp2ps_zmm_k1z_zmmm512b32_sae RefusedByGuard [a 512-bit ZMM operand]
 CODE32 EVEX_Vexp2pd_zmm_k1z_zmmm512b64_sae RefusedByGuard [a 512-bit ZMM operand]
+CODE32 Sha1msg1_xmm_xmmm128 Executes
+CODE32 Sha1msg2_xmm_xmmm128 Executes
 CODE32 EVEX_Vrcp28ps_zmm_k1z_zmmm512b32_sae RefusedByGuard [a 512-bit ZMM operand]
 CODE32 EVEX_Vrcp28pd_zmm_k1z_zmmm512b64_sae RefusedByGuard [a 512-bit ZMM operand]
+CODE32 Sha256rnds2_xmm_xmmm128 Executes
 CODE32 EVEX_Vrcp28ss_xmm_k1z_xmm_xmmm32_sae NoArm
 CODE32 EVEX_Vrcp28sd_xmm_k1z_xmm_xmmm64_sae NoArm
+CODE32 Sha256msg1_xmm_xmmm128 Executes
 CODE32 EVEX_Vrsqrt28ps_zmm_k1z_zmmm512b32_sae RefusedByGuard [a 512-bit ZMM operand]
 CODE32 EVEX_Vrsqrt28pd_zmm_k1z_zmmm512b64_sae RefusedByGuard [a 512-bit ZMM operand]
+CODE32 Sha256msg2_xmm_xmmm128 Executes
 CODE32 EVEX_Vrsqrt28ss_xmm_k1z_xmm_xmmm32_sae NoArm
 CODE32 EVEX_Vrsqrt28sd_xmm_k1z_xmm_xmmm64_sae NoArm
 CODE32 EVEX_Vgf2p8mulb_xmm_k1z_xmm_xmmm128 NoArm
@@ -6965,6 +6982,8 @@ CODE32 VEX_Blsi_r32_rm32 Executes
 CODE32 VEX_Bzhi_r32_rm32_r32 Executes
 CODE32 VEX_Pext_r32_r32_rm32 Executes
 CODE32 VEX_Pdep_r32_r32_rm32 Executes
+CODE32 Adcx_r32_rm32 Executes
+CODE32 Adox_r32_rm32 Executes
 CODE32 VEX_Mulx_r32_r32_rm32 Executes
 CODE32 VEX_Bextr_r32_rm32_r32 Executes
 CODE32 VEX_Shlx_r32_rm32_r32 Executes
@@ -7209,6 +7228,7 @@ CODE32 EVEX_Vpshrdd_zmm_k1z_zmm_zmmm512b32_imm8 RefusedByGuard [a 512-bit ZMM op
 CODE32 EVEX_Vpshrdq_xmm_k1z_xmm_xmmm128b64_imm8 NoArm
 CODE32 EVEX_Vpshrdq_ymm_k1z_ymm_ymmm256b64_imm8 NoArm
 CODE32 EVEX_Vpshrdq_zmm_k1z_zmm_zmmm512b64_imm8 RefusedByGuard [a 512-bit ZMM operand]
+CODE32 Sha1rnds4_xmm_xmmm128_imm8 Executes
 CODE32 EVEX_Vgf2p8affineqb_xmm_k1z_xmm_xmmm128b64_imm8 NoArm
 CODE32 EVEX_Vgf2p8affineqb_ymm_k1z_ymm_ymmm256b64_imm8 NoArm
 CODE32 EVEX_Vgf2p8affineqb_zmm_k1z_zmm_zmmm512b64_imm8 RefusedByGuard [a 512-bit ZMM operand]

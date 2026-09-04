@@ -10,7 +10,7 @@
 
 use iced_x86::code_asm::*;
 
-use crate::{AF, CF, Case, Harness, OF, PF, SF, ZF, asm};
+use crate::{AF, CF, Case, Harness, OF, PF, SF, X87_SRC_B, ZF, asm};
 
 // ---------------------------------------------------------------------------
 // ADC / SBB — carry *propagation*, the category with the worst track record in
@@ -423,4 +423,268 @@ fn generator_reaches_the_boundaries() {
         seen_shift_boundary,
         "generator never produced a shift-count boundary"
     );
+}
+
+// ---------------------------------------------------------------------------
+// ADX — `ADCX` and `ADOX`, whose entire reason to exist is which flags they
+// leave alone.
+//
+// # Why a flag mask is deliberately *not* declared here
+//
+// Every case below keeps `Case::new`'s default, the full arithmetic set, and
+// that default is what makes these cases mean anything. `gen_state` draws CF,
+// PF, AF, ZF, SF and OF at random for every iteration and hands the same six to
+// both engines, and the comparison then holds all six against the hardware
+// afterwards. So for `ADCX`: CF is compared as a *result*, and PF, AF, ZF, SF
+// and OF are compared as *preserved inputs* — five flags seeded to something
+// distinctive on essentially every draw and asserted to survive. Narrowing the
+// mask to `.defined(CF)` would delete exactly the property that separates a
+// correct `ADCX` from a call to `execute_adc`, and the roster would pass either
+// way. That is the mistake this comment exists to prevent.
+//
+// # What the host said
+//
+// Measured before any of this was written, entering with PF, AF, ZF, SF and OF
+// all set: `adcx rax, rbx` came out with all five still set and only CF
+// replaced; `adox rax, rbx` came out with CF still set and only OF replaced;
+// and the same `adc` came out with all six rewritten. `adox` entered with CF
+// set and OF clear added nothing — it does not read CF at all. The 32-bit forms
+// zero-extended their destination to 64 bits.
+// ---------------------------------------------------------------------------
+
+/// How many ADX cases skipped for lack of the host feature. Same reasoning as
+/// `AVX_SKIPPED` in `avx.rs`: a skip that leaves no trace is a run that
+/// verified nothing and said so nowhere.
+static ADX_SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether this host can execute `ADCX`/`ADOX` at all. The oracle runs the
+/// instruction on the host, so without the feature the stub takes `#UD` and the
+/// test process with it — this is not an optimisation.
+fn host_has_adx() -> bool {
+    adx_check(
+        std::arch::is_x86_feature_detected!("adx"),
+        std::env::var("REMU64_REQUIRE_ADX").as_deref() == Ok("1"),
+    )
+}
+
+/// The decision behind the above, taking its inputs as arguments so the
+/// strict-mode panic path can be exercised on a host that *has* the feature —
+/// there is otherwise no way to prove that path works. Mirrors `avx_check`.
+fn adx_check(present: bool, strict: bool) -> bool {
+    if present {
+        return true;
+    }
+    ADX_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if strict {
+        panic!(
+            "REMU64_REQUIRE_ADX=1 but this host reports no ADX support: the \
+             ADCX/ADOX comparisons in this test did not run, so it verified nothing"
+        );
+    }
+    eprintln!("skipping: this host has no ADX, so those cases cannot run");
+    false
+}
+
+#[cfg(test)]
+mod adx_check_tests {
+    use super::*;
+
+    /// The path a host without ADX would take with the opt-in set.
+    #[test]
+    fn strict_mode_panics_on_skip() {
+        let before = ADX_SKIPPED.load(std::sync::atomic::Ordering::Relaxed);
+        let result = std::panic::catch_unwind(|| adx_check(false, true));
+        assert!(result.is_err(), "strict mode must panic on a skip");
+        assert!(
+            ADX_SKIPPED.load(std::sync::atomic::Ordering::Relaxed) > before,
+            "a strict-mode skip must still be counted before it panics"
+        );
+    }
+
+    /// The unchanged default: no feature, no opt-in, a quiet `false`.
+    #[test]
+    fn lenient_mode_skips_quietly() {
+        assert!(!adx_check(false, false));
+    }
+
+    /// The opt-in must never fire when the feature is actually present.
+    #[test]
+    fn present_short_circuits_before_the_strict_check() {
+        assert!(adx_check(true, true));
+    }
+}
+
+/// All four encodings — `Adcx_r32_rm32`, `Adcx_r64_rm64`, `Adox_r32_rm32`,
+/// `Adox_r64_rm64` — in their register and memory-source forms.
+///
+/// The memory forms read the shared scratch window, which the harness refills
+/// with fresh noise every iteration and hands byte for byte to both engines, so
+/// the loaded operand is a real per-draw value rather than a constant.
+///
+/// The 32-bit cases are also where zero-extension is decided: RAX's upper 32
+/// bits are drawn and non-zero on nearly every iteration, and a `write_operand`
+/// that merged instead of zero-extending leaves them there.
+#[test]
+fn adcx_adox_single_chains() {
+    if !host_has_adx() {
+        return;
+    }
+    let cases = vec![
+        Case::new("adcx r64,r64", asm(|a| a.adcx(rax, rbx))),
+        Case::new("adcx r32,r32", asm(|a| a.adcx(eax, ebx))),
+        Case::new("adox r64,r64", asm(|a| a.adox(rax, rbx))),
+        Case::new("adox r32,r32", asm(|a| a.adox(eax, ebx))),
+        Case::new(
+            "adcx r64,m64",
+            asm(|a| a.adcx(rax, qword_ptr(rsp + X87_SRC_B))),
+        ),
+        Case::new(
+            "adcx r32,m32",
+            asm(|a| a.adcx(eax, dword_ptr(rsp + X87_SRC_B))),
+        ),
+        Case::new(
+            "adox r64,m64",
+            asm(|a| a.adox(rax, qword_ptr(rsp + X87_SRC_B))),
+        ),
+        Case::new(
+            "adox r32,m32",
+            asm(|a| a.adox(eax, dword_ptr(rsp + X87_SRC_B))),
+        ),
+        // The carry-out edge reached by construction rather than waited for:
+        // doubling a drawn value carries out exactly when its top bit is set,
+        // which `gen_value`'s edge draws make roughly half of them.
+        Case::new("adcx r64,rsame", asm(|a| a.adcx(rax, rax))),
+        Case::new("adox r64,rsame", asm(|a| a.adox(rax, rax))),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// The two chains interleaved, which is the only shape that can see them
+/// sharing a flag by mistake.
+///
+/// A roster of single instructions cannot. Each one is compared against the
+/// hardware on its own, so an `ADCX` that also wrote OF is caught — OF is in
+/// the compared set — but an `ADOX` that *read* CF instead of OF produces the
+/// right answer on every draw where the drawn CF and OF happen to agree, which
+/// is half of them. Here the flags each instruction sees are the ones the
+/// previous instructions left, so the two chains have to stay separated across
+/// four instructions rather than one.
+///
+/// Read it as a bignum inner loop, which is what it is: RAX/RSI carry one limb
+/// chain through CF and RCX/R8 carry a second through OF, and neither saves
+/// flags between limbs, because with ADX neither has to.
+///
+/// The two sequences differ only in which chain goes first, so an
+/// implementation whose mistake happens to be masked by one ordering has the
+/// other to answer.
+#[test]
+fn adcx_adox_interleave_without_disturbing_each_other() {
+    if !host_has_adx() {
+        return;
+    }
+    let cases = vec![
+        Case::new(
+            "adcx/adox interleaved",
+            asm(|a| {
+                a.adcx(rax, rbx)?;
+                a.adox(rcx, rdx)?;
+                a.adcx(rsi, rdi)?;
+                a.adox(r8, r9)
+            }),
+        ),
+        Case::new(
+            "adox/adcx interleaved",
+            asm(|a| {
+                a.adox(rax, rbx)?;
+                a.adcx(rcx, rdx)?;
+                a.adox(rsi, rdi)?;
+                a.adcx(r8, r9)
+            }),
+        ),
+        // The other half of the independence claim: an ordinary ADC between the
+        // two ADX instructions rewrites *both* CF and OF, so both chains
+        // restart from it. This is the case that would fail if remu64's ADC
+        // were the one that had stopped writing a flag, which is what makes the
+        // pair above evidence about ADX rather than about the comparison.
+        Case::new(
+            "adcx/adc/adox interleaved",
+            asm(|a| {
+                a.adcx(rax, rbx)?;
+                a.adc(rcx, rdx)?;
+                a.adox(rsi, rdi)
+            }),
+        ),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// The encodings are asserted, not intended — `clmul.rs` has the argument for
+/// why. Four `Code` variants, each reached through both a register and a
+/// memory-source form, which is what "four encodings" means here: the memory
+/// forms are the same variants with a different ModRM, not four more.
+#[test]
+fn the_adx_roster_covers_the_encodings_it_claims() {
+    use iced_x86::{Code, Decoder, DecoderOptions};
+
+    let expected: [(&str, Vec<u8>, Code); 8] = [
+        (
+            "adcx r64,r64",
+            asm(|a| a.adcx(rax, rbx)),
+            Code::Adcx_r64_rm64,
+        ),
+        (
+            "adcx r32,r32",
+            asm(|a| a.adcx(eax, ebx)),
+            Code::Adcx_r32_rm32,
+        ),
+        (
+            "adox r64,r64",
+            asm(|a| a.adox(rax, rbx)),
+            Code::Adox_r64_rm64,
+        ),
+        (
+            "adox r32,r32",
+            asm(|a| a.adox(eax, ebx)),
+            Code::Adox_r32_rm32,
+        ),
+        (
+            "adcx r64,m64",
+            asm(|a| a.adcx(rax, qword_ptr(rsp + X87_SRC_B))),
+            Code::Adcx_r64_rm64,
+        ),
+        (
+            "adcx r32,m32",
+            asm(|a| a.adcx(eax, dword_ptr(rsp + X87_SRC_B))),
+            Code::Adcx_r32_rm32,
+        ),
+        (
+            "adox r64,m64",
+            asm(|a| a.adox(rax, qword_ptr(rsp + X87_SRC_B))),
+            Code::Adox_r64_rm64,
+        ),
+        (
+            "adox r32,m32",
+            asm(|a| a.adox(eax, dword_ptr(rsp + X87_SRC_B))),
+            Code::Adox_r32_rm32,
+        ),
+    ];
+
+    for (label, bytes, want) in expected {
+        let mut decoder = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::NONE);
+        let inst = decoder.decode();
+        assert_eq!(
+            inst.len(),
+            bytes.len(),
+            "`{label}` assembled to more than one instruction"
+        );
+        assert_eq!(
+            inst.code(),
+            want,
+            "`{label}` assembled to the wrong encoding"
+        );
+    }
 }

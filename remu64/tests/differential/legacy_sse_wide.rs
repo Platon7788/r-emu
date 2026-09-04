@@ -35,7 +35,8 @@
 //! One representative from each family of `execute_*` functions that was
 //! switched to `try_write_xmm_legacy`, wrapped in `.wide()`: `ADDPS`/`MULPS`
 //! (arithmetic), `PXOR`/`ANDPS` (logical), `MOVAPS`/`MOVDQA` (data transfer),
-//! `PADDB`, `PSLLDQ` and `PADDSB` (packed integer), `PCMPEQB` (comparison), and
+//! `PADDB`, `PSLLDQ` and `PADDSB` (packed integer), `SHA1MSG1` (SHA-NI),
+//! `PCMPEQB` (comparison), and
 //! `ADDSS` (scalar — the case that also proves the fix holds when only part
 //! of the *low* 128 bits changes: the upper 96 bits of the low lane merge with
 //! the untouched destination, and the upper 128 bits must be untouched
@@ -132,6 +133,32 @@ fn wide_legacy_packed_integer() {
         // pass either way.
         wide_packed("paddsb xmm (legacy)", 8, asm(|a| a.paddsb(xmm0, xmm1))),
     ]);
+}
+
+/// SHA-NI's representative, added in P1.8b with the family and
+/// `CPUID.(07H,0):EBX` bit 29.
+///
+/// It is here for the same reason `PSLLDQ` and `PADDSB` are: `sha.rs` is a new
+/// file whose seven handlers all end in a write accessor, `try_write_xmm` and
+/// `try_write_xmm_legacy` are one identifier apart, and every SHA case in
+/// `packed.rs` compares the low 128 bits alone and would pass either way. These
+/// are legacy encodings with no VEX form at all, so preserving bits 255:128 is
+/// the only correct answer and there is no sibling handler to borrow the wrong
+/// one from — which is exactly the situation in which nothing else would notice.
+///
+/// Gated on SHA-NI on top of the AVX every case in this file needs: the wide
+/// stub's own transfer is a `VMOVUPS` on YMM, and the instruction under test
+/// still has to be executable.
+#[test]
+fn wide_legacy_sha() {
+    if !crate::packed::host_has_sha() {
+        return;
+    }
+    run(vec![wide_packed(
+        "sha1msg1 xmm (legacy)",
+        32,
+        asm(|a| a.sha1msg1(xmm0, xmm1)),
+    )]);
 }
 
 #[test]

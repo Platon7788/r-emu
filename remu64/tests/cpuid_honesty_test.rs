@@ -116,7 +116,6 @@ const DELIBERATELY_CLEARED: &[(u32, Reg, u32)] = &[
     (0x1, Reg::Edx, 23), // MMX
     (0x7, Reg::Ebx, 0),  // FSGSBASE
     (0x7, Reg::Ebx, 18), // RDSEED
-    (0x7, Reg::Ebx, 19), // ADX
 ];
 
 /// A scratch address held in RAX for every memory-operand probe: mapped,
@@ -925,7 +924,14 @@ fn table() -> Vec<Row> {
             feature: "RDSEED",
             promise: Instructions(&[("rdseed eax", |a| a.rdseed(eax))]),
         },
-        // Cleared: ADCX/ADOX have no dispatch arm.
+        // Set by P1.9, and not before. The bit promises two instructions in
+        // two operand sizes each, and all four are named rather than one
+        // standing in for the family: `Adcx_r32_rm32` and `Adcx_r64_rm64` are
+        // separate `Code` variants that reach the same arm, but the arm is
+        // reached through `Mnemonic::Adcx` either way, and a row that named
+        // only the 32-bit form would still be true of an engine that refused
+        // the 64-bit one on operand size. The memory-source forms share those
+        // same two `Code` variants, so they are not separate promises.
         Row {
             leaf: 7,
             subleaf: 0,
@@ -934,7 +940,9 @@ fn table() -> Vec<Row> {
             feature: "ADX (ADCX/ADOX)",
             promise: Instructions(&[
                 ("adcx eax, ecx", |a| a.adcx(eax, ecx)),
+                ("adcx rax, rcx", |a| a.adcx(rax, rcx)),
                 ("adox eax, ecx", |a| a.adox(eax, ecx)),
+                ("adox rax, rcx", |a| a.adox(rax, rcx)),
             ]),
         },
         Row {
@@ -960,6 +968,35 @@ fn table() -> Vec<Row> {
             bit: 25,
             feature: "Intel Processor Trace",
             promise: Capability(MSR_ONLY),
+        },
+        // Set by P1.8b, and not before. One bit promising seven distinct
+        // mnemonics, so all seven are named: SHA-NI is a family a detecting
+        // program uses as a unit — a SHA-256 compression loop issues
+        // `SHA256MSG1`, `SHA256MSG2` and `SHA256RNDS2` in the same basic block
+        // — so a row naming a subset would let the bit be true of an engine
+        // that stops partway through the first block it meets. Each is its own
+        // `Mnemonic` and its own dispatch arm; none is shared with anything
+        // outside this bit.
+        Row {
+            leaf: 7,
+            subleaf: 0,
+            reg: Reg::Ebx,
+            bit: 29,
+            feature: "SHA (SHA-1/SHA-256 round primitives)",
+            promise: Instructions(&[
+                ("sha1msg1 xmm1, xmm2", |a| a.sha1msg1(xmm1, xmm2)),
+                ("sha1msg2 xmm1, xmm2", |a| a.sha1msg2(xmm1, xmm2)),
+                ("sha1nexte xmm1, xmm2", |a| a.sha1nexte(xmm1, xmm2)),
+                ("sha1rnds4 xmm1, xmm2, 3", |a| a.sha1rnds4(xmm1, xmm2, 3)),
+                ("sha256msg1 xmm1, xmm2", |a| a.sha256msg1(xmm1, xmm2)),
+                ("sha256msg2 xmm1, xmm2", |a| a.sha256msg2(xmm1, xmm2)),
+                // The implicit third source is XMM0, which is why the explicit
+                // operands here are XMM1 and XMM2: a probe written
+                // `sha256rnds2 xmm0, xmm1` would still dispatch, but it would
+                // be the one shape in which reading the wrong register is
+                // invisible.
+                ("sha256rnds2 xmm1, xmm2", |a| a.sha256rnds2(xmm1, xmm2)),
+            ]),
         },
         // ---------------------------------------------------------------
         // Leaf 7 subleaf 0, ECX

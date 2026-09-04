@@ -531,4 +531,70 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.write_operand(inst, 0, result)?;
         Ok(())
     }
+
+    /// `ADCX r32/r64, r/m32/64` — unsigned add-with-carry through **CF alone**.
+    pub(crate) fn execute_adcx(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_adx(inst, Flags::CF, "ADCX")
+    }
+
+    /// `ADOX r32/r64, r/m32/64` — the same addition carried through **OF**.
+    pub(crate) fn execute_adox(&mut self, inst: &Instruction) -> Result<()> {
+        self.execute_adx(inst, Flags::OF, "ADOX")
+    }
+
+    /// The shared body of `ADCX` and `ADOX`, which differ only in `carry` —
+    /// the one flag each reads on the way in and writes on the way out.
+    ///
+    /// **The flags they leave alone are the entire reason these instructions
+    /// exist**, and the reason this is not `execute_adc` with a different mask.
+    /// `ADC` writes all six of CF, OF, SF, ZF, AF and PF; `ADCX` writes CF and
+    /// nothing else, `ADOX` writes OF and nothing else, and neither touches SF,
+    /// ZF, AF or PF at all. That independence is what lets a bignum inner loop
+    /// interleave two carry chains — one on CF, one on OF — without saving and
+    /// restoring flags between the limbs, which is why `bcryptprimitives.dll`
+    /// is full of them. Anything here that wrote a flag outside `carry` would
+    /// corrupt the *other* chain, and the corruption would look like an
+    /// arithmetic bug several thousand instructions later.
+    ///
+    /// Measured on this project's build host rather than read off the page:
+    /// entering with PF, AF, ZF, SF and OF set, `adcx rax, rbx` came out with
+    /// all five still set and only CF replaced, and `adox` came out with CF
+    /// still set and only OF replaced. `adox` with CF set on the way in and OF
+    /// clear added **nothing** — it does not read CF. See
+    /// `tests/differential/cases.rs`.
+    ///
+    /// So there is no call to `update_flags_arithmetic_iced` in here on
+    /// purpose: that helper writes the full arithmetic set, and the whole
+    /// difference between this and `ADC` is the five flags it must not touch.
+    ///
+    /// Only the 32- and 64-bit operand sizes are encodable; the 32-bit form's
+    /// register write zero-extends to 64 bits like every other one, which
+    /// `write_operand` does for us.
+    fn execute_adx(&mut self, inst: &Instruction, carry: Flags, what: &str) -> Result<()> {
+        let dst_value = self.read_operand(inst, 0)?;
+        let src_value = self.read_operand(inst, 1)?;
+        let carry_in = u64::from(self.engine.cpu.rflags.contains(carry));
+
+        let size = self.get_operand_size_from_instruction(inst, 0)?;
+        let mask: u64 = match size {
+            4 => 0xFFFF_FFFF,
+            8 => u64::MAX,
+            other => {
+                return Err(EmulatorError::UnsupportedInstruction(format!(
+                    "Unsupported {what} operand size: {other}"
+                )));
+            }
+        };
+
+        // One bit wider than the operand, for the same reason `execute_adc`
+        // does it: folding the incoming carry into the source first
+        // (`src + carry`) wraps to zero when the source is all-ones for the
+        // width and silently drops the carry-out — which in a bignum loop is
+        // exactly the limb that mattered.
+        let wide = (dst_value & mask) as u128 + (src_value & mask) as u128 + carry_in as u128;
+        self.engine.cpu.rflags.set(carry, wide > mask as u128);
+
+        self.write_operand(inst, 0, (wide as u64) & mask)?;
+        Ok(())
+    }
 }

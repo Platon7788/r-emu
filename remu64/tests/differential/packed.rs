@@ -704,3 +704,376 @@ fn maskmovdqu_stores_only_the_selected_bytes() {
     h.run_all(cases);
     h.finish();
 }
+
+// ---------------------------------------------------------------------------
+// SHA-NI — the seven SHA-1/SHA-256 round primitives, the family
+// `CPUID.(07H,0):EBX` bit 29 promises.
+//
+// # Why these belong to the packed roster
+//
+// They are legacy-SSE encodings over 32-bit lanes of XMM registers, they write
+// no flag, and every case below declares `lanes = 32` so a divergence names the
+// dword that moved. What is unusual about them is that there is no arithmetic
+// to get wrong — the operations are fixed permutations of dwords through
+// rotates, XORs and wrapping adds — so **every** plausible mistake is about
+// which operand supplied what, and each one produces a well-formed 128-bit
+// answer that looks like a hash round. That is what the roster has to be built
+// against.
+//
+// # This host executes all seven, and said so before any of it was written
+//
+// `CPUID.(07H,0):EBX` bit 29 reads 1 here, and — because a model name is not
+// evidence — all seven were then assembled, executed and checked against a
+// reference model of the SDM pseudocode, which agreed with silicon bit for bit
+// on all ten forms (the four `SHA1RNDS4` selectors count separately). The
+// ignored `imm8` bits were measured the same way: `0xFC`, `0xFD`, `0xFE` and
+// `0xFF` answered exactly as `0`, `1`, `2` and `3`, and `0x04` exactly as `0`.
+// ---------------------------------------------------------------------------
+
+/// How many SHA cases skipped for lack of the host feature. See `AVX_SKIPPED`
+/// in `avx.rs`, whose reasoning this mirrors.
+static SHA_SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether this host can execute SHA-NI at all. The oracle runs the instruction
+/// on the host, so without the feature the stub takes `#UD` and the test
+/// process with it.
+///
+/// `pub(crate)` because `legacy_sse_wide.rs` gates the family's upper-half
+/// representative on the same answer.
+pub(crate) fn host_has_sha() -> bool {
+    sha_check(
+        std::arch::is_x86_feature_detected!("sha"),
+        std::env::var("REMU64_REQUIRE_SHA").as_deref() == Ok("1"),
+    )
+}
+
+/// The decision behind the above, taking its inputs as arguments so the
+/// strict-mode panic path can be exercised on a host that *has* the feature.
+/// Mirrors `avx_check` in `avx.rs`.
+fn sha_check(present: bool, strict: bool) -> bool {
+    if present {
+        return true;
+    }
+    SHA_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if strict {
+        panic!(
+            "REMU64_REQUIRE_SHA=1 but this host reports no SHA-NI support: the \
+             SHA comparisons in this test did not run, so it verified nothing"
+        );
+    }
+    eprintln!("skipping: this host has no SHA-NI, so those cases cannot run");
+    false
+}
+
+#[cfg(test)]
+mod sha_check_tests {
+    use super::*;
+
+    /// The path a host without SHA-NI would take with the opt-in set.
+    #[test]
+    fn strict_mode_panics_on_skip() {
+        let before = SHA_SKIPPED.load(std::sync::atomic::Ordering::Relaxed);
+        let result = std::panic::catch_unwind(|| sha_check(false, true));
+        assert!(result.is_err(), "strict mode must panic on a skip");
+        assert!(
+            SHA_SKIPPED.load(std::sync::atomic::Ordering::Relaxed) > before,
+            "a strict-mode skip must still be counted before it panics"
+        );
+    }
+
+    /// The unchanged default: no feature, no opt-in, a quiet `false`.
+    #[test]
+    fn lenient_mode_skips_quietly() {
+        assert!(!sha_check(false, false));
+    }
+
+    /// The opt-in must never fire when the feature is actually present.
+    #[test]
+    fn present_short_circuits_before_the_strict_check() {
+        assert!(sha_check(true, true));
+    }
+}
+
+/// A SHA case whose destination is XMM0: 32-bit lanes, and subject to the
+/// packed coverage checks, which read the result out of XMM0.
+fn sha_case(name: impl Into<String>, insn: Vec<u8>) -> Case {
+    Case::packed(name, 32, insn)
+}
+
+/// A SHA case whose destination is **not** XMM0 — `SHA256RNDS2`, whose third
+/// source is the implicit XMM0 and which therefore must not also write it.
+///
+/// `Case::float_to_gpr`'s argument, in the integer key: the packed coverage
+/// checks read XMM0, so declaring this case packed would assert that the
+/// *input* varied and had mixed lanes, which is true of every draw and says
+/// nothing about the instruction. What decides this case is the same thing that
+/// decides every case — the full byte-for-byte comparison of all sixteen XMM
+/// registers against the hardware, which sees XMM2 either way. The lane width
+/// is still set, because it is what structures the drawn operands and what a
+/// divergence report counts in.
+fn sha_case_off_xmm0(name: impl Into<String>, insn: Vec<u8>) -> Case {
+    let mut case = Case::new(name, insn);
+    case.lanes = 32;
+    case
+}
+
+/// The `SHA1RNDS4` `imm8` roster, and why each value is in it.
+///
+/// * `0`, `1`, `2`, `3` — all four round functions and all four constants. Two
+///   of the four (`1` and `3`) share the same function and differ only in `K`,
+///   so a roster missing either cannot tell the constants apart; and a roster of
+///   `0` alone tests one quarter of the instruction.
+/// * `0xFC` and `0xFF` — selectors `0` and `3` with every ignored bit (7:2) set.
+///   Silicon answers them identically to `0x00` and `0x03`, so an
+///   implementation that switched on the whole `imm8`, or that masked to three
+///   bits instead of two, is separated here and nowhere else.
+const SHA1_IMMS: [u32; 6] = [0x00, 0x01, 0x02, 0x03, 0xFC, 0xFF];
+
+/// `SHA1MSG1`, `SHA1MSG2` and `SHA1NEXTE` — the SHA-1 message schedule and the
+/// `E`-term fold, in their register and `m128` forms.
+///
+/// Operand *order* is the mistake these are built against, and it is invisible
+/// on symmetric inputs. `gen_state` relates XMM1 to XMM0 on five draws in eight
+/// — equal, complemented, negated, one lane perturbed, rotated by a lane — and
+/// draws them independently otherwise, so the two operands are unequal on all
+/// but one draw in eight and their dword lanes are in general position. All
+/// three of these instructions read a *different subset* of each source
+/// (`SHA1MSG1` takes SRC2's top two dwords, `SHA1MSG2` its bottom three,
+/// `SHA1NEXTE` passes three of SRC2's four through untouched), so a swap of
+/// SRC1 and SRC2 changes the answer in every case.
+#[test]
+fn sha1_message_schedule() {
+    if !host_has_sha() {
+        return;
+    }
+    let cases = vec![
+        sha_case("sha1msg1 xmm,xmm", asm(|a| a.sha1msg1(xmm0, xmm1))),
+        sha_case(
+            "sha1msg1 xmm,m128",
+            asm(|a| a.sha1msg1(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory(),
+        sha_case("sha1msg2 xmm,xmm", asm(|a| a.sha1msg2(xmm0, xmm1))),
+        sha_case(
+            "sha1msg2 xmm,m128",
+            asm(|a| a.sha1msg2(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory(),
+        sha_case("sha1nexte xmm,xmm", asm(|a| a.sha1nexte(xmm0, xmm1))),
+        sha_case(
+            "sha1nexte xmm,m128",
+            asm(|a| a.sha1nexte(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory(),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// `SHA1RNDS4 xmm1, xmm2/m128, imm8` at every selector, plus two values with
+/// the ignored bits set. See [`SHA1_IMMS`].
+#[test]
+fn sha1_rnds4_every_selector() {
+    if !host_has_sha() {
+        return;
+    }
+    let mut cases = Vec::new();
+    for imm in SHA1_IMMS {
+        cases.push(sha_case(
+            format!("sha1rnds4 xmm,xmm {imm:#04x}"),
+            asm(|a| a.sha1rnds4(xmm0, xmm1, imm)),
+        ));
+        cases.push(
+            sha_case(
+                format!("sha1rnds4 xmm,m128 {imm:#04x}"),
+                asm(|a| a.sha1rnds4(xmm0, xmmword_ptr(rsp + X87_SRC_B), imm)),
+            )
+            .from_memory(),
+        );
+    }
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// `SHA256MSG1` and `SHA256MSG2` — the SHA-256 message schedule.
+///
+/// Each reads only part of SRC2 (`MSG1` its lowest dword, `MSG2` its top two),
+/// and each computes its upper results from its own lower ones rather than from
+/// inputs, so the four output lanes are not interchangeable and a shifted
+/// window is wrong in every lane but at most one.
+///
+/// `σ0` and `σ1` both end in a **shift**, not a rotate — one character apart —
+/// and the difference only appears in the bits the shift discards, which is why
+/// the comparison is against silicon and not against a second reading.
+#[test]
+fn sha256_message_schedule() {
+    if !host_has_sha() {
+        return;
+    }
+    let cases = vec![
+        sha_case("sha256msg1 xmm,xmm", asm(|a| a.sha256msg1(xmm0, xmm1))),
+        sha_case(
+            "sha256msg1 xmm,m128",
+            asm(|a| a.sha256msg1(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory(),
+        sha_case("sha256msg2 xmm,xmm", asm(|a| a.sha256msg2(xmm0, xmm1))),
+        sha_case(
+            "sha256msg2 xmm,m128",
+            asm(|a| a.sha256msg2(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory(),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// `SHA256RNDS2 xmm1, xmm2/m128, <XMM0>` — two SHA-256 rounds, and the one
+/// instruction in this family with an operand that is in no operand.
+///
+/// **XMM0 is the third source and is not encoded.** So the destination here is
+/// XMM2 and the explicit source XMM3 — three registers `gen_state` draws
+/// independently, which means XMM0 differs from *both* explicit operands on
+/// essentially every draw. Written the obvious way, `sha256rnds2 xmm0, xmm1`,
+/// the destination and the implicit source are the same register and an
+/// implementation that read the destination in XMM0's place would agree on
+/// every input; written `sha256rnds2 xmm1, xmm0` the explicit source and the
+/// implicit one would coincide instead. Neither of those shapes can see the
+/// mistake, and both look like a test of SHA256RNDS2.
+///
+/// The `m128` form loads XMM1's drawn value out of the scratch page, so its
+/// three operands are XMM2 (destination), the loaded XMM1 draw and XMM0 — again
+/// three separate draws.
+///
+/// XMM0 carries the two `W+K` terms in its **low** two dwords, low one first,
+/// while the working variables are read from the high dwords down. Getting that
+/// backwards swaps the two rounds' constants and produces a perfectly
+/// well-formed wrong state.
+#[test]
+fn sha256_rnds2_reads_its_third_source_from_xmm0() {
+    if !host_has_sha() {
+        return;
+    }
+    let cases = vec![
+        sha_case_off_xmm0("sha256rnds2 xmm,xmm", asm(|a| a.sha256rnds2(xmm2, xmm3))),
+        sha_case_off_xmm0(
+            "sha256rnds2 xmm,m128",
+            asm(|a| a.sha256rnds2(xmm2, xmmword_ptr(rsp + X87_SRC_B))),
+        )
+        .from_memory(),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// The encodings are asserted, not intended — see `clmul.rs` for the argument.
+/// Seven mnemonics, each in its register and memory form, plus the fact that
+/// `iced_x86` really does emit the two-operand `SHA256RNDS2` whose third source
+/// is implicit.
+#[test]
+fn the_sha_roster_covers_the_encodings_it_claims() {
+    use iced_x86::{Code, Decoder, DecoderOptions};
+
+    let expected: [(&str, Vec<u8>, Code); 14] = [
+        (
+            "sha1msg1 xmm,xmm",
+            asm(|a| a.sha1msg1(xmm0, xmm1)),
+            Code::Sha1msg1_xmm_xmmm128,
+        ),
+        (
+            "sha1msg1 xmm,m128",
+            asm(|a| a.sha1msg1(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+            Code::Sha1msg1_xmm_xmmm128,
+        ),
+        (
+            "sha1msg2 xmm,xmm",
+            asm(|a| a.sha1msg2(xmm0, xmm1)),
+            Code::Sha1msg2_xmm_xmmm128,
+        ),
+        (
+            "sha1msg2 xmm,m128",
+            asm(|a| a.sha1msg2(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+            Code::Sha1msg2_xmm_xmmm128,
+        ),
+        (
+            "sha1nexte xmm,xmm",
+            asm(|a| a.sha1nexte(xmm0, xmm1)),
+            Code::Sha1nexte_xmm_xmmm128,
+        ),
+        (
+            "sha1nexte xmm,m128",
+            asm(|a| a.sha1nexte(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+            Code::Sha1nexte_xmm_xmmm128,
+        ),
+        (
+            "sha1rnds4 xmm,xmm",
+            asm(|a| a.sha1rnds4(xmm0, xmm1, 3u32)),
+            Code::Sha1rnds4_xmm_xmmm128_imm8,
+        ),
+        (
+            "sha1rnds4 xmm,m128",
+            asm(|a| a.sha1rnds4(xmm0, xmmword_ptr(rsp + X87_SRC_B), 3u32)),
+            Code::Sha1rnds4_xmm_xmmm128_imm8,
+        ),
+        (
+            "sha256msg1 xmm,xmm",
+            asm(|a| a.sha256msg1(xmm0, xmm1)),
+            Code::Sha256msg1_xmm_xmmm128,
+        ),
+        (
+            "sha256msg1 xmm,m128",
+            asm(|a| a.sha256msg1(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+            Code::Sha256msg1_xmm_xmmm128,
+        ),
+        (
+            "sha256msg2 xmm,xmm",
+            asm(|a| a.sha256msg2(xmm0, xmm1)),
+            Code::Sha256msg2_xmm_xmmm128,
+        ),
+        (
+            "sha256msg2 xmm,m128",
+            asm(|a| a.sha256msg2(xmm0, xmmword_ptr(rsp + X87_SRC_B))),
+            Code::Sha256msg2_xmm_xmmm128,
+        ),
+        (
+            "sha256rnds2 xmm,xmm",
+            asm(|a| a.sha256rnds2(xmm2, xmm3)),
+            Code::Sha256rnds2_xmm_xmmm128,
+        ),
+        (
+            "sha256rnds2 xmm,m128",
+            asm(|a| a.sha256rnds2(xmm2, xmmword_ptr(rsp + X87_SRC_B))),
+            Code::Sha256rnds2_xmm_xmmm128,
+        ),
+    ];
+
+    for (label, bytes, want) in expected {
+        let mut decoder = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::NONE);
+        let inst = decoder.decode();
+        assert_eq!(
+            inst.len(),
+            bytes.len(),
+            "`{label}` assembled to more than one instruction"
+        );
+        assert_eq!(
+            inst.code(),
+            want,
+            "`{label}` assembled to the wrong encoding"
+        );
+        // The implicit third source really is implicit: two encoded operands,
+        // and XMM0 named by neither. If a future `iced_x86` started reporting
+        // it as a third operand, the handler's `Register::XMM0` would still be
+        // right — but this assertion is what would say the shape changed.
+        if label.starts_with("sha256rnds2") {
+            assert_eq!(
+                inst.op_count(),
+                2,
+                "`{label}`: SHA256RNDS2's XMM0 source is not an encoded operand"
+            );
+        }
+    }
+}
