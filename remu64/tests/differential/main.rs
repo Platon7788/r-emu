@@ -223,9 +223,14 @@
 //!   P1.5 probe's, adjusted for what has been closed since, and it is carried
 //!   by hand because it *cannot* be re-taken from `tests/isa_surface.expected`:
 //!   that file records only the **claimed** universe, so `MOVBE`,
-//!   `RDRAND`/`RDSEED`, `CLWB`, the `XSAVE` family and `RESERVEDNOP` are absent
-//!   from it entirely rather than listed as `NoArm`, and it carries no family
-//!   tag to select the probe's subset by. Re-taking it means re-running the
+//!   `RDRAND`/`RDSEED`, `CLWB` and the `XSAVE` family are absent from it
+//!   entirely rather than listed as `NoArm`, and it carries no family tag to
+//!   select the probe's subset by. (`RESERVEDNOP` was named here too and is
+//!   the exception that the whole-branch review caught: it *is* in the file,
+//!   27 rows of it — `grep -cE '^CODE64 .*Reservednop'` — 24 `NoArm` and 3
+//!   `DecoderRejects`. The paragraph's conclusion survives on the other four;
+//!   one of its five supporting facts did not, in a paragraph written
+//!   expressly to establish provenance.) Re-taking it means re-running the
 //!   P1.5 probe, not grepping. The most recent adjustment is **P1.9**, which
 //!   moved `ADCX`/`ADOX`'s four encodings out of the list below and took the
 //!   figure from 728/115 to 732/111 — and *that* much is re-takeable in one

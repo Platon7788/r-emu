@@ -283,12 +283,12 @@ the x87 work, ADX/SHA and AES/VAES, so this table is the current one and not a h
 | --- | --- | --- | --- | --- | --- |
 | functions containing a halt | 685 (0.0824%) | 486 (0.0585%) | 432 (0.0520%) | 393 (0.0473%) | **331 (0.0398%)** |
 | binaries with none, of 59 | 18 | 19 | 23 | 24 | **24** |
-| distinct encodings executing (x64) | 80.11% | 82.20% | 83.68% | 84.36% | **85.57%** |
-| distinct encodings executing (x86) | 81.16% | — | — | 84.34% | **85.10%** |
+| distinct encodings executing (x64) | 80.11% | 82.20% | 83.68% | 84.35% | **85.57%** |
+| distinct encodings executing (x86) | 81.16% | — | — | 84.59% | **85.10%** |
 | instructions executing | 99.8121% | 99.8270% | 99.8273% | — | **99.8422%** |
 
 **Read the "binaries with none" row against the one above it.** It did not move, and that is not a
-stall: `bcryptprimitives.dll` went from 28 halting functions to **3**, which is most of the 62 this
+stall: `bcryptprimitives.dll` went from 28 halting functions to **3**, which is 25 of the 62 this
 wave removed, and three is not zero. What is left in it is one MMX `PSUBB mm`, one `RDRAND` and one
 `RDSEED` — a binary is counted clean or not, so the last three functions cost as much as the first
 twenty-five did. Rate is the honest measure here; the binary count is a threshold and thresholds
@@ -332,7 +332,8 @@ under `## Aggregate — 64-bit` before taking a number from this command.
 | 5 | `STR` | **X2** — the descriptor group, and it is not 32-bit-only |
 | 4 | `EVEX_Vpclmulqdq_zmm…` and the other ZMM forms | `RefusedByGuard` — P1.6 working, not a gap |
 | 4 | `VERR`, `VERW`, `LTR`, `LLDT` | **X2** — same item, same measurement |
-| 3 | `EVEX_Vpxord_ymm…`, `EVEX_Vmovdqu64_xmm/ymm…`, `EVEX_Vmovdqa64_ymm…`, `EVEX_Vmovdqu8_ymm…` | **the EVEX-only-mnemonic gap described above** — `NoArm`, not `RefusedByGuard`, so P1.6's guard is not what is stopping them |
+| 3 | `EVEX_Vpxord_ymm…` | **the EVEX-only-mnemonic gap described above** — `NoArm`, not `RefusedByGuard`, so P1.6's guard is not what is stopping them |
+| 2 | `EVEX_Vmovdqu64_xmm/ymm…`, `EVEX_Vmovdqa64_ymm…`, `EVEX_Vmovdqu8_ymm…` | same item, one binary narrower — the prose above says "2-3 binaries each" and this is the 2 |
 
 SHA-NI and the AES family were the top two rows of this table one wave ago. Both are gone from it
 because both landed; the table is regenerated rather than edited, so a row leaving it is the
@@ -410,14 +411,15 @@ measurement, not a claim.
     applies the same map to every byte — so "the two swapped" is not a mutation an oracle can
     catch. It is not a mistake. The orders that *are* observable are `MixColumns` against its
     omission and the round key's position relative to `InvMixColumns`.
-    4 of 59 binaries, and one of them is `bcryptprimitives.dll`. That binary was
-    the worst in the sample **by rate**, but it was not entirely AES: measured on it directly
-    (`cargo xtask coverage C:/Windows/System32/bcryptprimitives.dll`), `ADCX`/`ADOX` alone account
-    for 2,055 of its halting sites (`Adcx_r64_rm64` 1,043, `Adox_r64_rm64` 1,011, `Adox_r32_rm32`
-    1) against 436 for legacy AES and 112 for VAES — ADX outnumbers all of AES and VAES together
-    there by roughly four to one. "Entirely this" described crypto as a
-    whole before AES was split out as its own line; the word stayed after the referent narrowed to
-    AES alone, without being re-measured. Low breadth, concentrated depth; worth taking after SHA.
+    It was 4 of 59 binaries, and it was taken last on breadth — correctly, but for a while on a
+    wrong reason. `bcryptprimitives.dll` was called "entirely AES-NI"; **measured before this wave
+    landed** (`cargo xtask coverage C:/Windows/System32/bcryptprimitives.dll` at `ae0b6d1`, which
+    is where those counts are re-derivable — the same command today answers three halting
+    functions and none of these encodings), `ADCX`/`ADOX` alone accounted for 2,055 of its halting
+    sites (`Adcx_r64_rm64` 1,043, `Adox_r64_rm64` 1,011, `Adox_r32_rm32` 1) against 436 for legacy
+    AES and 112 for VAES — ADX outnumbered all of AES and VAES together there by roughly four to
+    one. "Entirely this" described crypto as a whole before AES was split out as its own line; the
+    word stayed after the referent narrowed to AES alone, without being re-measured.
   This host has `vaes` and `sha`, so every one is oracle-gateable.
 - [x] **P1.9 `ADCX`/`ADOX` — done.** Two instructions, and they unblock the bignum path of every RSA and
   ECC routine (3 binaries, 2,823 sites). **The worst binary in the coverage sample,
@@ -611,14 +613,31 @@ axis stated on its own terms, with the measurement each item rests on.
 
 **The ISA is not the weak half.** `cargo xtask coverage` over the 43-binary `SysWOW64` sample:
 **85.10% of distinct encodings execute** — close behind the 64-bit sample's 85.57%, and
-99.85% of instructions reach a dispatch arm. (It was *ahead* before the AES wave, 84.34% against
-84.36%; AES-NI is commoner in the 64-bit binaries, so landing it moved that sample further. The
-point stands either way: the two are within a point of each other.) `isa_surface.expected` records **2,257 encodings
-executing in `CODE32`** against 2,402 in `CODE64`.
+99.85% of instructions reach a dispatch arm. It was *ahead* before the AES wave — **84.59%
+against 84.35%** — and AES-NI being commoner in the 64-bit binaries is what moved that sample
+past it. The two are within half a point of each other either way.
+(**The earlier revision of this paragraph said "84.34% against 84.36%", which is two mistakes in
+one clause**: 84.34% is the *64-bit* figure at that commit, taken from the wrong one of the two
+ranked tails `cargo xtask coverage` prints — the exact misreading the warning three lines under
+the tail table exists to prevent — and the sentence then called the smaller number "ahead". Both
+were caught by re-measuring at `11f9ee9` in a throwaway worktree over the identical 43-binary
+sample, 32,278,742 instructions in both runs: 988/1168 = 84.5890% at 32-bit, 1250/1482 = 84.3455%
+at 64-bit.)
+`isa_surface.expected` records **2,257 encodings executing in `CODE32`** against 2,402 in
+`CODE64`.
 
 **What is weak is that almost none of it is proven in its own mode.** The differential oracle has
-**269 tests, of which exactly 8 construct a case that runs in `EngineMode::Mode32`** — one BCD,
-five decode/address-size, two string. Everything else proves the *shared* handler in 64-bit mode.
+**269 tests, of which exactly 9 execute a case in `EngineMode::Mode32`** — one BCD, four
+decode/address-size, four string.
+
+**That number was "8 of 269 — one BCD, five decode, two string" for one revision, and getting it
+wrong is the point.** Eight was a count of `Case::mode32`/`Case::string_mode32` **constructor call
+sites** found by `grep`, one of which is in a comment; the tests that actually run in Mode32 are
+nine, because `strings.rs` calls one helper from four tests and `decode.rs` calls one from two.
+Constructor sites are not tests, and the unit matters more than the digit here: X1 exists to make
+this number tracked, and a tracker counting the wrong thing would have been the defect it was
+built to prevent. The nine were established by **instrumenting `Harness::run_mode32_case` to print
+the test thread's name** — by execution, not by grep. Everything else proves the *shared* handler in 64-bit mode.
 That is real evidence for the arithmetic, and no evidence at all for the places 32-bit differs:
 default operand and address size, the address-wrap semantics, segment-relative addressing, and
 every flag whose width depends on the mode.
@@ -634,8 +653,10 @@ cannot run in 64-bit mode at all. Adding a case to it is cheap. Nobody has been 
 
 ### The work, in the order the measurement suggests
 
-- [ ] **X1. Make Mode32 coverage a measured number, then move it.** Today "8 of 269" is a fact
-  nobody had written down. Add it to the ISA-surface machinery or to `differential/main.rs`'s own
+- [ ] **X1. Make Mode32 coverage a measured number, then move it.** Today "9 of 269" is a fact
+  nobody had written down — and which was first written down wrong, as 8, by counting constructor
+  call sites instead of tests. **Count what executes, derived at run time**, not what a `grep`
+  finds in the source. Add it to the ISA-surface machinery or to `differential/main.rs`'s own
   coverage assertions, so a wave that adds sixty 64-bit cases and no 32-bit ones is visible.
   Then take the families where the two modes genuinely differ — the string operations with a
   32-bit address size, the `PUSH`/`POP` and stack-relative forms, `LOOP`/`JECXZ`, the BCD family,
@@ -672,7 +693,7 @@ cannot run in 64-bit mode at all. Adding a case to it is cheap. Nobody has been 
 
 | after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
 | --- | --- | --- | --- | --- | --- | --- |
-| today | hardware, 85.6% of encodings | **dispatched; hardware-proven only where 8 of 269 oracle cases reach** | hardware | — | yes | no |
+| today | hardware, 85.6% of encodings | **dispatched; hardware-proven only where 9 of 269 oracle cases reach** | hardware | — | yes | no |
 | Phase 1 | hardware, **complete** | unchanged — Phase 1 is a 64-bit phase | hardware | — | yes | no |
 | after X1 | complete | **hardware, for the families where the modes differ** | hardware | — | yes | no |
 | Phase 2 | complete | as X1 left it | hardware | — | yes | **x64, hardware-checked** |
@@ -680,6 +701,6 @@ cannot run in 64-bit mode at all. Adding a case to it is cheap. Nobody has been 
 
 **The 32-bit column said "hardware" at every row before this measurement.** It was reading across
 from the expectation file, which proves a dispatch arm exists — not that the arm is right in
-32-bit mode. Eight oracle cases is what stands behind it today, and X1 is what changes that.
+32-bit mode. Nine oracle cases is what stands behind it today, and X1 is what changes that.
 
 The gate is local and stays local, by decision — see P5.1.

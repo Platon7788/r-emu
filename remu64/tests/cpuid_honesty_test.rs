@@ -789,10 +789,16 @@ fn table() -> Vec<Row> {
         // `execute_vex_unop_imm` — and, decisively, *every* one of the six has
         // its own dispatch arm, and a missing dispatch arm is the only thing
         // this test measures. Shared plumbing behind an arm is not a reason to
-        // skip probing the arm. The two are named below; the other three rounds
-        // genuinely do share `VAESENC`'s single arm-per-mnemonic shape and one
-        // of them still stands for the group by the same (now narrower)
-        // argument, which `isa_surface.expected` backs up encoding by encoding.
+        // skip probing the arm.
+        //
+        // The first fix kept that argument for the other three rounds, and the
+        // whole-branch review knocked that down too: commenting out
+        // `Mnemonic::Vaesenclast` failed only through the **VAES** row below,
+        // never through this one, so this bit's guard on those three was an
+        // accident of what the bit-9 row happens to contain. Narrow that row —
+        // or drop it, which is what un-advertising AVX-512 would rightly do —
+        // and bit 25 silently over-promises three instructions. So all six are
+        // named here, at the width *this* bit promises them.
         //
         // The **256-bit** forms are not this bit's promise at all — that is
         // CPUID.(07H,0):ECX bit 9, which has its own row below.
@@ -813,6 +819,13 @@ fn table() -> Vec<Row> {
                     a.aeskeygenassist(xmm0, xmm1, 0x1b)
                 }),
                 ("vaesenc xmm0, xmm1, xmm2", |a| a.vaesenc(xmm0, xmm1, xmm2)),
+                ("vaesenclast xmm0, xmm1, xmm2", |a| {
+                    a.vaesenclast(xmm0, xmm1, xmm2)
+                }),
+                ("vaesdec xmm0, xmm1, xmm2", |a| a.vaesdec(xmm0, xmm1, xmm2)),
+                ("vaesdeclast xmm0, xmm1, xmm2", |a| {
+                    a.vaesdeclast(xmm0, xmm1, xmm2)
+                }),
                 ("vaesimc xmm0, xmm1", |a| a.vaesimc(xmm0, xmm1)),
                 ("vaeskeygenassist xmm0, xmm1, 0x1b", |a| {
                     a.vaeskeygenassist(xmm0, xmm1, 0x1b)
@@ -979,10 +992,22 @@ fn table() -> Vec<Row> {
         // two operand sizes each, and all four are named rather than one
         // standing in for the family: `Adcx_r32_rm32` and `Adcx_r64_rm64` are
         // separate `Code` variants that reach the same arm, but the arm is
-        // reached through `Mnemonic::Adcx` either way, and a row that named
-        // only the 32-bit form would still be true of an engine that refused
-        // the 64-bit one on operand size. The memory-source forms share those
-        // same two `Code` variants, so they are not separate promises.
+        // reached through `Mnemonic::Adcx` either way. The memory-source forms
+        // share those same two `Code` variants, so they are not separate
+        // promises.
+        //
+        // **What the two 64-bit probes do not do**, corrected here after the
+        // whole-branch review measured it: this row once said they guarded
+        // against "an engine that refused the 64-bit form on operand size".
+        // They cannot. `dispatches()` below reports a miss only when the error
+        // text equals the bare `{mnemonic:?}` of the fall-through arm, so an
+        // arm that is reached and *then* rejects the operand size reads as
+        // dispatched — deleting `execute_adx`'s `8 => u64::MAX` size arm
+        // leaves this whole test green. That is not a hole in the tree,
+        // because `adx_test.rs` turns six of seven red on the same mutation;
+        // it is a hole in this row's reasoning, and the two probes are kept
+        // because they cost nothing and would catch a genuinely absent arm,
+        // not because they prove what the old comment claimed.
         Row {
             leaf: 7,
             subleaf: 0,
