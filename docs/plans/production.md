@@ -548,13 +548,84 @@ ABI is hardware-verified. They are not the same claim.**
 
 ---
 
+## The 32-bit axis, end to end — written down because it was being carried implicitly
+
+Every phase heading above is about 64-bit work, and 32-bit has been arriving as a side effect:
+a handler shared between the modes, an expectation file that happens to have a `CODE32` half. That
+is not a plan, and the claim table below was overstating the result. This section is the 32-bit
+axis stated on its own terms, with the measurement each item rests on.
+
+### Where it actually stands
+
+**The ISA is not the weak half.** `cargo xtask coverage` over the 43-binary `SysWOW64` sample:
+**84.34% of distinct encodings execute** — slightly *ahead* of the 64-bit sample's 84.36%, and
+99.85% of instructions reach a dispatch arm. `isa_surface.expected` records **2,257 encodings
+executing in `CODE32`** against 2,402 in `CODE64`.
+
+**What is weak is that almost none of it is proven in its own mode.** The differential oracle has
+**269 tests, of which exactly 8 construct a case that runs in `EngineMode::Mode32`** — one BCD,
+five decode/address-size, two string. Everything else proves the *shared* handler in 64-bit mode.
+That is real evidence for the arithmetic, and no evidence at all for the places 32-bit differs:
+default operand and address size, the address-wrap semantics, segment-relative addressing, and
+every flag whose width depends on the mode.
+
+So the honest statement is: **the 32-bit ISA is dispatched and asserted; it is hardware-proven only
+where those eight cases reach.** The claim table at the end of this file said "hardware" for every
+phase; it now says what is true.
+
+**The machinery to fix that already exists and was the hard part.** Stage 4A built a
+compatibility-mode excursion — a 64-bit thread far-jumps into selector `0x23`, runs 32-bit code,
+returns through `retf` — measured at 200,000 round trips at 53 ns, executing `DAA`, an opcode that
+cannot run in 64-bit mode at all. Adding a case to it is cheap. Nobody has been adding them.
+
+### The work, in the order the measurement suggests
+
+- [ ] **X1. Make Mode32 coverage a measured number, then move it.** Today "8 of 269" is a fact
+  nobody had written down. Add it to the ISA-surface machinery or to `differential/main.rs`'s own
+  coverage assertions, so a wave that adds sixty 64-bit cases and no 32-bit ones is visible.
+  Then take the families where the two modes genuinely differ — the string operations with a
+  32-bit address size, the `PUSH`/`POP` and stack-relative forms, `LOOP`/`JECXZ`, the BCD family,
+  the flag-width cases — and give each a `Case::mode32` sibling. **The rule for this item is that a
+  case is only worth adding where 32-bit can differ**; duplicating a roster that exercises one
+  shared code path proves nothing and costs an hour of oracle time.
+- [ ] **X2. Decide the segmentation queries in writing** — `LAR`, `LSL`, `VERR`, `VERW`, `STR`, in
+  13-16 of 43 binaries and **in the claimed set** (they are readable at CPL 3, so P1.12's rule does
+  not excuse them). They need a descriptor model — a GDT/LDT this engine does not have. Either
+  build the minimum that answers them, or refuse them by name and say why, as Mode16 and MMX must
+  be decided. Note that Stage 4A already probes `LAR` on the *host* to find its excursion selector,
+  so the shape of the answer is known.
+- [ ] **X3. Check `BOUND`, `LES` and `LDS` are real before implementing them.** They top the
+  32-bit tail — `BOUND` in **41 of 43** files at 24,210 sites, `LES`/`LDS` in 41 and 40 — and that
+  is almost certainly an artefact: the 32-bit sample is a **linear sweep with no `.pdata`**, no
+  compiler emits `BOUND`, and far pointers do not exist in the Win32 flat model. This is the same
+  trap `ENTER` sits in. **The cheap test is to re-measure with function scoping**, which needs the
+  32-bit sample to be scoped by something other than `.pdata` — exported symbols, or a linear sweep
+  restricted to `.text` ranges reachable from exports. If they are real, they are the broadest gap
+  in the tree; if they are data, saying so removes six encodings from every future tail and stops
+  the next reader chasing them.
+- [ ] **X4. The process layer — `docs/plans/dual-architecture.md` Stage 6, seven tasks.** This is
+  where "32-bit" stops meaning instructions: architecture as a fact the crate reads (6.1 has *zero*
+  callers today), the address space and the 32-bit TEB layout together (6.2/6.3 — nothing runs
+  until both are right), then the Win32 ABI, and 6.7's i686 fixture, which is what makes the
+  32-bit ABI claim as strong as the 64-bit one. **Until 6.7 lands the tree must say the 32-bit ABI
+  is hand-verified while the Win64 ABI is hardware-verified. They are not the same claim.**
+- [ ] **X5. Mode16 — still a decision, still unmade.** Zero tests, no segment-base model, and no
+  reachable hardware oracle (measured: no RPL=3 selector on this host names a 16-bit code segment).
+  Either build the segmentation model or document `EngineMode::Mode16` as flat-model-only. The
+  recommendation in P5.5 is still to document.
+
 ## The claim the tree is allowed to make, at each phase
 
 | after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
 | --- | --- | --- | --- | --- | --- | --- |
-| today (P1.1 done) | hardware, float surface complete | hardware | hardware | — | yes | no |
-| Phase 1 | hardware, **complete** | hardware | hardware | — | yes | no |
-| Phase 2 | complete | hardware | hardware | — | yes | **x64, hardware-checked** |
-| Phase 3 | complete | hardware | hardware | **hardware** (6.7) | yes | both widths |
+| today | hardware, 84.4% of encodings | **dispatched; hardware-proven only where 8 of 269 oracle cases reach** | hardware | — | yes | no |
+| Phase 1 | hardware, **complete** | unchanged — Phase 1 is a 64-bit phase | hardware | — | yes | no |
+| after X1 | complete | **hardware, for the families where the modes differ** | hardware | — | yes | no |
+| Phase 2 | complete | as X1 left it | hardware | — | yes | **x64, hardware-checked** |
+| Phase 3 / X4 | complete | as X1 left it | hardware | **hardware** (6.7) | yes | both widths |
+
+**The 32-bit column said "hardware" at every row before this measurement.** It was reading across
+from the expectation file, which proves a dispatch arm exists — not that the arm is right in
+32-bit mode. Eight oracle cases is what stands behind it today, and X1 is what changes that.
 
 The gate is local and stays local, by decision — see P5.1.
