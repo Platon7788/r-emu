@@ -139,16 +139,41 @@
 //! makes a 64-bit stub run the instruction those cases run — `67 A5` in 32-bit
 //! mode is address size *16*.
 //!
+//! And with them, the rest of what the mode itself decides: **the four-byte
+//! stack slot** and **PUSHA/POPA** in `stack32.rs`, and **the counter-register
+//! branches** in `counters32.rs`. This list used to name the first two as
+//! reachable and simply not done, and they are now done: `Push_r32`,
+//! `Pop_r32`, `Pushfd`, `Popfd`, `Leaved`, `Enterd_imm16_imm8`, the `PUSH imm`
+//! forms and all four of `Pushad`/`Popad`/`Pushaw`/`Popaw` run against the
+//! silicon, with the *stack pointer* compared and not only the datum, which is
+//! what a handler that moved it by eight and wrote four bytes would fail.
+//! Two things measured along the way are recorded where they belong rather
+//! than here: `Leavew`/`Enterw` were dropped because they decode identically
+//! in 64-bit mode and the only difference left is a stack-pointer wrap this
+//! oracle cannot reach (`stack32.rs`), and ECX cannot be told from RCX in this
+//! mode at all, because the input is narrowed and the comparison masked to 32
+//! bits — so what `counters32.rs` separates is ECX from **CX**
+//! (`counters32.rs`).
+//!
+//! **How much of this suite that is, is measured rather than written down.**
+//! The figure was first recorded as "8 of 269" by counting `Case::mode32`
+//! constructor call sites, one of which was in a comment; the real number was
+//! nine, and the difference is two rosters that reach one constructor from
+//! several tests. `census.rs` re-runs this binary with one draw per case and
+//! counts the tests that arrive at [`Harness::run_mode32_case`], which is the
+//! single point every Mode32 case passes through, and fails if that count ever
+//! falls. It prints the number on every run.
+//!
 //! Not covered, and why:
 //!
-//! - **The rest of the mode-dependent surface.** PUSHA/POPA and the 4-byte
-//!   stack width, and `C4/C5` as LES/LDS rather than VEX. The first is
-//!   reachable and simply not done; the second is not, because remu64 does not
-//!   implement LDS/LES/LFS/LGS/LSS or BOUND at all — they decode cleanly at
-//!   bitness 32 and fall to the unsupported arm, so a case for one would report
-//!   the same "refused to execute" on every draw. They are Stage 4B work, and
-//!   the point of building this oracle first is that it will gate them when
-//!   they land.
+//! - **The rest of the mode-dependent surface**: `C4/C5` as LES/LDS rather
+//!   than VEX. Not merely not done — remu64 does not implement
+//!   LDS/LES/LFS/LGS/LSS or BOUND at all, and they decode cleanly at bitness 32
+//!   and fall to the unsupported arm, so a case for one would report the same
+//!   "refused to execute" on every draw. They are Stage 4B work, and the point
+//!   of building this oracle first is that it will gate them when they land.
+//!   `ENTER` with a nesting level above zero is in the same position for the
+//!   same reason: `execute_enter` rejects it outright.
 //!
 //!   `Mode16` stays out of reach by this route, and that was measured: a scan
 //!   of every RPL=3 GDT selector found no user-reachable 16-bit code segment.
@@ -327,7 +352,9 @@ mod avx;
 mod bcd;
 mod branches;
 mod cases;
+mod census;
 mod clmul;
+mod counters32;
 mod decode;
 mod floats;
 mod fma;
@@ -336,6 +363,7 @@ mod mode32;
 mod oracle;
 mod packed;
 mod remu;
+mod stack32;
 mod state;
 mod strings;
 mod transfers;
@@ -502,7 +530,9 @@ pub enum BcdReach {
 /// easily could not: ARPL does nothing at all unless the destination's RPL is
 /// below the source's, SALC's whole content is the flag it reads, and an
 /// absolute-`disp32` case addressing a window that never changed would agree
-/// with a wrong address that also never changed.
+/// with a wrong address that also never changed. `counters32.rs` joined them
+/// for the same reason and one roster later: LOOP and JECXZ read a register
+/// whose two candidate widths agree on almost every value a draw produces.
 ///
 /// Every variant reduces to the same two-sided question, and `finish` checks
 /// both sides were reached — including, for [`Mode32Reach::Wrap`], the claim
@@ -533,7 +563,33 @@ pub enum Mode32Reach {
     /// implementation that computed the wrong address would have read the same
     /// bytes as the right one.
     Data { offset: usize },
+    /// A counter-register case — `LOOP`, `LOOPE`, `LOOPNE`, `JECXZ`, `JCXZ` —
+    /// whose sequence shapes the drawn `reg` down to the two bits that decide
+    /// the answer, with [`COUNTER_SHAPE`]. All four of those shapes must have
+    /// been drawn: it is bit 16 that separates ECX from CX and bit 0 that
+    /// separates a counter that reaches zero from one that does not, and a run
+    /// that saw only some of the four compared the two widths on exactly the
+    /// values where they agree. `reads_zf` additionally requires both settings
+    /// of the flag LOOPE and LOOPNE fold in — drawn as whether EAX and EBX
+    /// arrived equal, since the sequence's `cmp` is what installs it.
+    /// See `counters32.rs`.
+    Counter { reg: usize, reads_zf: bool },
 }
+
+/// The bits a counter case's sequence keeps of the drawn counter register.
+///
+/// Bit 0 and bit 16, and the reason for each: with bit 16 set and bit 0 clear
+/// the register is nonzero while CX is zero, which is the *only* input on which
+/// a 16-bit counter and a 32-bit one give different answers; bit 0 is what
+/// decides whether the decremented counter lands on zero, and so which way
+/// LOOP goes. A counter left as drawn reaches the first of those about twice in
+/// a hundred draws and could pass a whole default-length run without it.
+///
+/// Defined here rather than in `counters32.rs` because [`Mode32Reach::Counter`]
+/// has to apply the same mask to the input that the case's own `AND` applies to
+/// the register; two copies of it could disagree and the tally would then be
+/// counting shapes the instruction never saw.
+pub const COUNTER_SHAPE: u32 = 0x0001_0001;
 
 /// How much of a case's result is an *approximation* rather than a value the
 /// architecture pins.
@@ -1617,6 +1673,17 @@ impl Mode32Tally {
                 }
                 return;
             }
+            Mode32Reach::Counter { reg, .. } => {
+                self.values.insert(input.gpr[reg] as u32 & COUNTER_SHAPE);
+                // `held`/`failed` carry the second condition here rather than
+                // the only one: whether the draw made the sequence's `cmp`
+                // set ZF, which is what LOOPE and LOOPNE fold in.
+                let equal =
+                    input.gpr[state::RAX_INDEX] as u32 == input.gpr[state::RBX_INDEX] as u32;
+                self.held |= equal;
+                self.failed |= !equal;
+                return;
+            }
         };
         self.held |= condition;
         self.failed |= !condition;
@@ -1671,6 +1738,33 @@ impl Mode32Tally {
                  read the same bytes"
                     .to_string()
             }),
+            Mode32Reach::Counter { reads_zf, .. } => {
+                if self.values.len() < 4 {
+                    Some(format!(
+                        "the shaped counter took only {} of its four values \
+                         ({:#x?}), so some input on which a 16-bit counter and a \
+                         32-bit one disagree was never drawn",
+                        self.values.len(),
+                        self.values
+                    ))
+                } else if reads_zf && !self.held {
+                    Some(
+                        "no draw arrived with EAX equal to EBX, so the sequence's \
+                         `cmp` never set ZF and the flag half of this condition \
+                         went untested"
+                            .to_string(),
+                    )
+                } else if reads_zf && !self.failed {
+                    Some(
+                        "every draw arrived with EAX equal to EBX, so ZF was set \
+                         throughout and nothing distinguished this from a repeat \
+                         that ignores the flag"
+                            .to_string(),
+                    )
+                } else {
+                    None
+                }
+            }
         };
         complaint.map(|what| format!("  {}: {what}", self.name))
     }
@@ -1802,6 +1896,11 @@ impl Harness {
     /// 32-bit code segment, and a fault inside the stub takes the process down
     /// rather than failing a test.
     fn run_mode32_case(&mut self, case: &Case) {
+        // Every Mode32 case in this binary arrives here and nowhere else,
+        // which is what makes the coverage number in `census.rs` a count of
+        // what runs rather than of what a grep finds. Off unless the census
+        // run set its variable; it changes nothing else.
+        census::record();
         let oracle = self.mode32.get_or_insert_with(Mode32Oracle::new);
         oracle
             .compile(&case.insn)
@@ -2461,7 +2560,7 @@ impl Harness {
         let thin: Vec<String> = self.mode32_reach.iter().filter_map(|t| t.unmet()).collect();
         assert!(
             thin.is_empty(),
-            "\n{} decode-divergence case(s) ran on inputs too weak to test \
+            "\n{} mode-dependent case(s) ran on inputs too weak to test \
              them:\n{}\n",
             thin.len(),
             thin.join("\n")
