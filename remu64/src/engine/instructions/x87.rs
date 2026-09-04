@@ -664,7 +664,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// to a 32-bit answer afterwards.
     ///
     /// Rounding follows the x87 control-word RC field (bits 10-11), the x87
-    /// analogue of the MXCSR RC the SSE conversions honor.
+    /// analogue of the MXCSR RC the SSE conversions honor. That mode is the
+    /// only thing this passes to
+    /// [`store_st0_as_integer`](Self::store_st0_as_integer), which `FISTTP`
+    /// shares — so the conversion, the invalid-operation flag and the store
+    /// have one encoding between the three instructions rather than two.
     pub(crate) fn execute_fist(&mut self, inst: &Instruction) -> Result<()> {
         let (width, pops) = match inst.code() {
             Code::Fist_m16int => (2usize, false),
@@ -680,24 +684,47 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let value = self.engine.cpu.fpu.read_st(0);
-        let bits = (width * 8) as u32;
         let mode = super::RoundingMode::from_x87_control_word(self.engine.cpu.fpu.control_word);
-        let stored = super::float_to_int(value, bits, mode);
-        // An unrepresentable result is an invalid operation, and the indefinite
-        // value is its masked response — the same pairing FLD makes for a
-        // signalling NaN.
-        if stored == super::integer_indefinite(bits) && value != stored as f64 {
-            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
-        }
-
-        let addr = self.calculate_memory_address(inst, 0)?;
-        self.write_memory_sized(addr, stored as u64, width)?;
+        self.store_st0_as_integer(inst, width, mode)?;
 
         if pops {
             self.engine.cpu.fpu.pop();
         }
         Ok(())
+    }
+
+    /// Convert ST(0) to a `width`-byte integer under `mode` and store it,
+    /// raising invalid operation if it did not fit. Shared by `FIST`, `FISTP`
+    /// and `FISTTP`, which differ only in the rounding mode they pass and in
+    /// whether they pop afterwards.
+    ///
+    /// **The overflow test belongs to the conversion, not to its result.**
+    /// [`float_to_int_checked`](super::float_to_int_checked) reports whether
+    /// the value was representable, because the integer indefinite this family
+    /// stores on overflow is also a legal in-range answer — `0x8000` at
+    /// `m16int` is both — so no inspection of the stored bits can tell the two
+    /// apart. Asking instead whether truncation changed the value, which is
+    /// what this did until the oracle started reading `FNSTSW` after an integer
+    /// store, mistakes a fractional source for an out-of-range one: `-32768.5`
+    /// rounds in range to `-32768` and the host signals nothing, while this
+    /// engine raised IE. The precision exception the host *does* raise there is
+    /// not modelled — see [`FPU_SW_INVALID`]'s note.
+    fn store_st0_as_integer(
+        &mut self,
+        inst: &Instruction,
+        width: usize,
+        mode: super::RoundingMode,
+    ) -> Result<()> {
+        let value = self.engine.cpu.fpu.read_st(0);
+        let (stored, invalid) = super::float_to_int_checked(value, (width * 8) as u32, mode);
+        // The indefinite value is the masked response to that invalid
+        // operation — the same pairing FLD makes for a signalling NaN.
+        if invalid {
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
+        }
+
+        let addr = self.calculate_memory_address(inst, 0)?;
+        self.write_memory_sized(addr, stored as u64, width)
     }
 
     /// FISTTP: truncate ST(0) toward zero, store the integer, and pop.
@@ -719,6 +746,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// Out of range is `float_to_int`'s answer, the integer indefinite, not a
     /// saturated value — see [`execute_fist`](Self::execute_fist), whose note
     /// on why the width has to reach the conversion applies here unchanged.
+    ///
+    /// The precision exception (PE) an inexact store raises is not modelled,
+    /// and truncation makes it the common case rather than the rare one: every
+    /// source with a fraction sets it on the hardware and nothing here. In
+    /// company with the rest of the status word's arithmetic flags — see
+    /// [`FPU_SW_INVALID`]'s note — and measured, it is one of the two bits
+    /// `integer_stores_through_the_status_word` has to mask out.
     pub(crate) fn execute_fisttp(&mut self, inst: &Instruction) -> Result<()> {
         let width = match inst.code() {
             Code::Fisttp_m16int => 2usize,
@@ -732,15 +766,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let value = self.engine.cpu.fpu.read_st(0);
-        let bits = (width * 8) as u32;
-        let stored = super::float_to_int(value, bits, super::RoundingMode::Zero);
-        if stored == super::integer_indefinite(bits) && value != stored as f64 {
-            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
-        }
-
-        let addr = self.calculate_memory_address(inst, 0)?;
-        self.write_memory_sized(addr, stored as u64, width)?;
+        self.store_st0_as_integer(inst, width, super::RoundingMode::Zero)?;
 
         self.engine.cpu.fpu.pop();
         Ok(())
@@ -858,6 +884,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///
     /// Like `FCOM` and unlike `FUCOM`, *any* NaN is an invalid operation here:
     /// the integer comparison has no unordered form.
+    ///
+    /// Stack underflow — `FICOM` with ST(0) empty, whose answer is C3, C2 and
+    /// C0 all set with the stack-fault flag — is not modelled, in company with
+    /// every other stack fault in this engine, exactly as
+    /// [`execute_ftst`](Self::execute_ftst) records for itself.
     pub(crate) fn execute_ficom(&mut self, inst: &Instruction) -> Result<()> {
         let pops = match inst.code() {
             Code::Ficom_m16int | Code::Ficom_m32int => false,
@@ -874,11 +905,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let top = self.engine.cpu.fpu.read_st(0);
         let codes = compare_condition_codes(top, source);
 
-        let fpu = &mut self.engine.cpu.fpu;
-        fpu.status_word =
-            (fpu.status_word & !(FPU_SW_C0 | FPU_SW_C1 | FPU_SW_C2 | FPU_SW_C3)) | codes;
+        self.write_condition_codes(codes);
         if top.is_nan() {
-            fpu.status_word |= FPU_SW_INVALID;
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
         }
 
         if pops {
@@ -900,11 +929,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_ftst(&mut self) -> Result<()> {
         let top = self.engine.cpu.fpu.read_st(0);
         let codes = compare_condition_codes(top, 0.0);
-        let fpu = &mut self.engine.cpu.fpu;
-        fpu.status_word =
-            (fpu.status_word & !(FPU_SW_C0 | FPU_SW_C1 | FPU_SW_C2 | FPU_SW_C3)) | codes;
+        self.write_condition_codes(codes);
         if top.is_nan() {
-            fpu.status_word |= FPU_SW_INVALID;
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
         }
         Ok(())
     }
@@ -968,8 +995,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else {
             0
         };
-        fpu.status_word =
-            (fpu.status_word & !(FPU_SW_C0 | FPU_SW_C1 | FPU_SW_C2 | FPU_SW_C3)) | class | sign;
+        self.write_condition_codes(class | sign);
         Ok(())
     }
 
@@ -1053,6 +1079,22 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
+    /// Replace the condition-code field — C0, C1, C2 and C3 — with `codes`,
+    /// leaving the rest of the status word untouched.
+    ///
+    /// C3 is bit 14 and the other three are bits 8-10, so the field is not
+    /// contiguous and the clearing mask has to name all four; writing it out at
+    /// each site is how one of them ends up clearing three. `FCOM`, `FICOM`,
+    /// `FTST` and `FXAM` all replace the whole field in one go and share this.
+    /// `FPREM`/`FPREM1` do not: they clear the field and then set the quotient
+    /// bits across the rest of the handler, which is a different shape rather
+    /// than a fifth copy of this one.
+    fn write_condition_codes(&mut self, codes: u16) {
+        let fpu = &mut self.engine.cpu.fpu;
+        fpu.status_word =
+            (fpu.status_word & !(FPU_SW_C0 | FPU_SW_C1 | FPU_SW_C2 | FPU_SW_C3)) | codes;
+    }
+
     /// FCOM/FCOMP/FCOMPP and the unordered FUCOM forms: compare ST(0) against
     /// the source and report through the status word's condition codes.
     ///
@@ -1088,11 +1130,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else {
             top.is_nan() || source.is_nan()
         };
-        let fpu = &mut self.engine.cpu.fpu;
-        fpu.status_word =
-            (fpu.status_word & !(FPU_SW_C0 | FPU_SW_C1 | FPU_SW_C2 | FPU_SW_C3)) | codes;
+        self.write_condition_codes(codes);
         if invalid {
-            fpu.status_word |= FPU_SW_INVALID;
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
         } else {
             self.record_denormal(denormal);
         }

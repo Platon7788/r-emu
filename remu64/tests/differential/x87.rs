@@ -36,7 +36,9 @@
 //! to find their own address. And the integer conversions `FILD m16/m32/m64int`
 //! and `FIST`/`FISTP` — and `FISTTP` at all three widths, under all four
 //! rounding-control settings, because truncating regardless of RC is the whole
-//! of what it is — and the compares — `FCOM`/`FCOMP`/`FCOMPP` and the
+//! of what it is — both for the value they store and for the status word they
+//! leave behind, which is where the invalid-operation flag lives — and the
+//! compares — `FCOM`/`FCOMP`/`FCOMPP` and the
 //! unordered `FUCOM` forms through the status word, `FCOMI`/`FCOMIP` and
 //! `FUCOMI`/`FUCOMIP` through EFLAGS. And the arithmetic — `FADD`, `FSUB`,
 //! `FSUBR`, `FMUL`, `FDIV`, `FDIVR` against memory at both widths, against
@@ -108,6 +110,15 @@
 //!   would diverge constantly and say nothing. The invalid-operation and
 //!   denormal flags *are* modelled and are compared after the loads, stores and
 //!   compares, which is where they can be read cleanly.
+//! - **C1 after an integer store.** `FIST`/`FISTP` set C1 when the rounding went
+//!   up, and remu64 does not model it — so
+//!   `integer_stores_through_the_status_word` clears C1 and PE inside the
+//!   sequence before the comparison, and cannot catch a bug in either. Which two
+//!   bits diverge is measured rather than assumed; the section note above that
+//!   case carries the numbers. Everything else in the word is held, IE above
+//!   all — which is what that case exists for, because until it was written
+//!   nothing here read `FNSTSW` after an integer store and the invalid-operation
+//!   flag all three instructions raise was simply wrong.
 //! - **Unmasked FPU exceptions.** `FNINIT` masks all six, and the sequences
 //!   never unmask them: an unmasked invalid operation would raise #MF inside the
 //!   stub and take the test process down, the same reason DIV is excluded.
@@ -379,6 +390,250 @@ fn integer_stores() {
     let mut h = Harness::new();
     h.run_all(cases);
     h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// The integer stores' *status word*. What the roster above compares is the
+// value that reached memory; nothing in this file read `FNSTSW` after an
+// integer store, so the invalid-operation flag those three instructions raise
+// went unmeasured — and it was wrong. `execute_fist` decided a conversion had
+// overflowed by asking whether the stored integer differed from the source
+// value, which at every width mistakes "the source had a fraction" for "the
+// result did not fit": at `m16int` the indefinite value `0x8000` *is* the
+// legitimate minimum, so `-32768.5` rounds in range to `-32768` and the check
+// fired anyway — measured, the host stores `0x8000` there and raises nothing but
+// the precision flag. `FISTTP` inherited the same check verbatim.
+//
+// Two bits of the word genuinely are unmodelled, and are cleared inside the
+// sequence rather than by widening the comparison — the way `erase_env_and_fip`
+// blanks the fields of the environment image this engine does not keep:
+//
+// * **PE** (bit 5), the precision flag, which the host sets on every inexact
+//   store and which no path in this engine models.
+// * **C1** (bit 9), which `FIST`/`FISTP` set when the rounding went up.
+//   `FISTTP` never sets it — truncation cannot round up.
+//
+// Those two are exactly what a measurement found diverging. Over 514 draws per
+// sequence, the OR of every differing bit was 0x0221 for `FISTP m16int` and
+// `FIST m16int` — PE, C1 and the IE this fixed — 0x0220 for the wider rounding
+// forms, and 0x0021 then 0x0020 for `FISTTP`. Once IE is right, PE and C1 are
+// what is left. Everything else in the word is compared — IE, the other
+// exception flags, the stack-fault and summary bits, C0/C2/C3 and TOP. So this
+// case cannot catch a PE or C1 bug, and is recorded as not catching one; the IE
+// column is what it exists to hold.
+// ---------------------------------------------------------------------------
+
+/// Every status-word bit except PE and C1 — see the section note above.
+const STATUS_WORD_WITHOUT_PE_AND_C1: i32 = (!(0x0020u16 | 0x0200u16)) as i16 as i32;
+
+/// `FNSTSW AX`, with the two unmodelled bits cleared, so what the harness
+/// compares is what remu64 claims to model.
+fn masked_status_word_to_ax(a: &mut CodeAssembler) -> Result<(), IcedError> {
+    a.fnstsw(ax)?;
+    a.and(ax, STATUS_WORD_WITHOUT_PE_AND_C1)
+}
+
+#[test]
+fn integer_stores_through_the_status_word() {
+    let cases = vec![
+        Case::x87(
+            "fist m16int; fnstsw ax",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fist(word_ptr(rsp + X87_DST))?;
+                masked_status_word_to_ax(a)
+            }),
+        ),
+        Case::x87(
+            "fistp m16int; fnstsw ax",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fistp(word_ptr(rsp + X87_DST))?;
+                masked_status_word_to_ax(a)
+            }),
+        ),
+        Case::x87(
+            "fistp m32int; fnstsw ax",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fistp(dword_ptr(rsp + X87_DST))?;
+                masked_status_word_to_ax(a)
+            }),
+        ),
+        Case::x87(
+            "fistp m64int; fnstsw ax",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fistp(qword_ptr(rsp + X87_DST))?;
+                masked_status_word_to_ax(a)
+            }),
+        ),
+        // FISTTP runs beside them because it carries a copy of the same rule,
+        // and a fix applied to only one of the two handlers would leave these
+        // three red.
+        Case::x87(
+            "fisttp m16int; fnstsw ax",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fisttp(word_ptr(rsp + X87_DST))?;
+                masked_status_word_to_ax(a)
+            }),
+        ),
+        Case::x87(
+            "fisttp m32int; fnstsw ax",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fisttp(dword_ptr(rsp + X87_DST))?;
+                masked_status_word_to_ax(a)
+            }),
+        ),
+        Case::x87(
+            "fisttp m64int; fnstsw ax",
+            64,
+            seq(|a| {
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fisttp(qword_ptr(rsp + X87_DST))?;
+                masked_status_word_to_ax(a)
+            }),
+        ),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// Load ST(0), store it as an integer somewhere harmless, and leave the status
+/// word at [`X87_DST`] where [`both_engines`] reads it.
+fn store_then_status_word(
+    store: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+) -> Vec<u8> {
+    seq(|a| {
+        a.fld(qword_ptr(rsp + X87_SRC_A))?;
+        store(a)?;
+        a.fnstsw(word_ptr(rsp + X87_DST))
+    })
+}
+
+/// The boundary the fuzz roster reaches but cannot name: a source whose
+/// conversion lands exactly on the destination's **minimum**, which is also the
+/// integer indefinite value the overflow response uses.
+///
+/// `-32768.5` rounds in range to `-32768`, and `FISTTP` truncates `-32768.6`
+/// there too. Both are ordinary in-range conversions and the host raises no
+/// invalid operation for either — only the precision flag, which this engine
+/// does not model. An implementation that asks "did the value change?" instead
+/// of "does the value fit?" sets IE on every one of them.
+///
+/// The overflow rows underneath are what stop this from being satisfiable by an
+/// implementation that never sets IE at all, and the `FISTP` row for `-32768.6`
+/// is the pair to the `FISTTP` one directly above it: the same input, one
+/// rounding out of range and the other truncating into it.
+#[test]
+fn the_destination_minimum_is_not_an_overflow() {
+    const IE: u16 = 0x0001;
+    for (what, insn, value, invalid) in [
+        (
+            "fistp m16int -32768.5",
+            store_then_status_word(|a| a.fistp(word_ptr(rsp + X87_DST2))),
+            -32768.5f64,
+            false,
+        ),
+        (
+            "fist m16int -32768.5",
+            store_then_status_word(|a| a.fist(word_ptr(rsp + X87_DST2))),
+            -32768.5,
+            false,
+        ),
+        (
+            "fisttp m16int -32768.5",
+            store_then_status_word(|a| a.fisttp(word_ptr(rsp + X87_DST2))),
+            -32768.5,
+            false,
+        ),
+        (
+            "fisttp m16int -32768.6",
+            store_then_status_word(|a| a.fisttp(word_ptr(rsp + X87_DST2))),
+            -32768.6,
+            false,
+        ),
+        (
+            "fistp m16int -32768.6",
+            store_then_status_word(|a| a.fistp(word_ptr(rsp + X87_DST2))),
+            -32768.6,
+            true,
+        ),
+        (
+            "fistp m32int -2147483648.5",
+            store_then_status_word(|a| a.fistp(dword_ptr(rsp + X87_DST2))),
+            -2147483648.5,
+            false,
+        ),
+        (
+            "fisttp m32int -2147483648.5",
+            store_then_status_word(|a| a.fisttp(dword_ptr(rsp + X87_DST2))),
+            -2147483648.5,
+            false,
+        ),
+        // -2^63 is the m64int minimum and is representable exactly, so it is
+        // the 64-bit shape of the first row. Nothing between it and the next
+        // f64 below it is representable, which is why the fractional source the
+        // narrower widths trip over has no 64-bit counterpart.
+        (
+            "fistp m64int -2^63",
+            store_then_status_word(|a| a.fistp(qword_ptr(rsp + X87_DST2))),
+            -9223372036854775808.0,
+            false,
+        ),
+        (
+            "fistp m16int -32769",
+            store_then_status_word(|a| a.fistp(word_ptr(rsp + X87_DST2))),
+            -32769.0,
+            true,
+        ),
+        (
+            "fistp m32int -2147483649",
+            store_then_status_word(|a| a.fistp(dword_ptr(rsp + X87_DST2))),
+            -2147483649.0,
+            true,
+        ),
+        (
+            "fistp m64int -(2^63 + 2048)",
+            store_then_status_word(|a| a.fistp(qword_ptr(rsp + X87_DST2))),
+            -9223372036854777856.0,
+            true,
+        ),
+        (
+            "fistp m16int NaN",
+            store_then_status_word(|a| a.fistp(word_ptr(rsp + X87_DST2))),
+            f64::NAN,
+            true,
+        ),
+        (
+            "fistp m16int +inf",
+            store_then_status_word(|a| a.fistp(word_ptr(rsp + X87_DST2))),
+            f64::INFINITY,
+            true,
+        ),
+    ] {
+        let (hardware, remu) = both_engines(&insn, value.to_bits(), 0);
+        assert_eq!(
+            hardware as u16 & IE != 0,
+            invalid,
+            "{what}: the host should {}raise invalid operation",
+            if invalid { "" } else { "not " }
+        );
+        assert_eq!(
+            remu as u16 & IE,
+            hardware as u16 & IE,
+            "{what}: remu64's IE should agree with the host's"
+        );
+    }
 }
 
 /// FILD, and the round trip back out through FIST.

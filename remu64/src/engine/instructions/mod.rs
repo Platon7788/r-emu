@@ -86,6 +86,23 @@ pub(crate) fn integer_indefinite(dst_bits: u32) -> i64 {
 /// values (2.5 to 3 rather than to 2); [`RoundingMode::Nearest`] uses
 /// `round_ties_even`, which is what MXCSR RC = 00 actually does.
 pub(crate) fn float_to_int(value: f64, dst_bits: u32, mode: RoundingMode) -> i64 {
+    float_to_int_checked(value, dst_bits, mode).0
+}
+
+/// [`float_to_int`]'s answer, and whether producing it was an **invalid
+/// operation** — which is to say whether the rounded value did not fit.
+///
+/// The flag has to come from here rather than be reconstructed by the caller,
+/// because the indefinite value is not a reliable marker of overflow: it is the
+/// most negative integer of the destination width, and that is also a perfectly
+/// ordinary in-range result. `FIST m16int` of `-32768.5` rounds to `-32768`,
+/// stores `0x8000`, and signals nothing; a caller that inferred overflow from
+/// the stored bits — even one that also asked whether the value had changed,
+/// which conflates "had a fraction" with "did not fit" — reports an exception
+/// the hardware does not, measured. That was the bug in `execute_fist` and its
+/// copy in `execute_fisttp`, and moving the answer in here is what leaves one
+/// encoding of the rule for the whole family to share.
+pub(crate) fn float_to_int_checked(value: f64, dst_bits: u32, mode: RoundingMode) -> (i64, bool) {
     let rounded = mode.round(value);
     // A destination of `b` bits holds [-2^(b-1), 2^(b-1) - 1]. Since `rounded`
     // is integral, the upper test can be the exclusive `< 2^(b-1)`, which is
@@ -95,9 +112,9 @@ pub(crate) fn float_to_int(value: f64, dst_bits: u32, mode: RoundingMode) -> i64
     // cases rather than needing a test of its own.
     let limit = 2f64.powi(dst_bits as i32 - 1);
     if rounded >= -limit && rounded < limit {
-        rounded as i64
+        (rounded as i64, false)
     } else {
-        integer_indefinite(dst_bits)
+        (integer_indefinite(dst_bits), true)
     }
 }
 
