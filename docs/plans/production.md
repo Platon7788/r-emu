@@ -681,16 +681,27 @@ cannot run in 64-bit mode at all. Adding a case to it is cheap. Nobody has been 
 
 ### The work, in the order the measurement suggests
 
-- [ ] **X1. Make Mode32 coverage a measured number, then move it.** Today "9 of 269" is a fact
-  nobody had written down — and which was first written down wrong, as 8, by counting constructor
-  call sites instead of tests. **Count what executes, derived at run time**, not what a `grep`
-  finds in the source. Add it to the ISA-surface machinery or to `differential/main.rs`'s own
-  coverage assertions, so a wave that adds sixty 64-bit cases and no 32-bit ones is visible.
-  Then take the families where the two modes genuinely differ — the string operations with a
-  32-bit address size, the `PUSH`/`POP` and stack-relative forms, `LOOP`/`JECXZ`, the BCD family,
-  the flag-width cases — and give each a `Case::mode32` sibling. **The rule for this item is that a
-  case is only worth adding where 32-bit can differ**; duplicating a roster that exercises one
-  shared code path proves nothing and costs an hour of oracle time.
+- [x] **X1 — done. Mode32 coverage is a number the suite prints, with two floors under it.**
+  `remu64/tests/differential/census.rs`. **Do not repeat the figure here** — it is printed on every
+  `cargo test` and the file is the authority; a hand-carried count beside a generated measurement
+  is this project's most-repeated defect. What is worth recording is how it went wrong twice, since
+  both are reusable:
+  - It was first written down as **8**, by counting `Case::mode32` constructor call sites, one of
+    them inside a comment. The number of *tests* was 9, because two rosters reach one constructor
+    from several tests each. **Count executions, not source text.**
+  - The first mechanism then counted *tests* only, and a reviewer falsified its own documentation
+    by deleting twenty of twenty-one cases from one test: the test still reached the path, so the
+    count held and the suite passed. It now counts `test`+`case` pairs too, with a second floor.
+    **A coverage ratchet must ratchet on the unit that can shrink**, which is rarely the unit that
+    is easiest to count.
+
+  The cases went to the three places the modes genuinely differ — the four-byte stack slot,
+  `PUSHA`/`POPA` (the only instructions here no 64-bit oracle could run at all), and the
+  counter-register branches. Two candidates were **measured and rejected**: ECX cannot be told from
+  RCX in this oracle at all (upper halves zero by construction, comparison masked to 32 bits — so
+  what `counters32.rs` separates is ECX from **CX**), and `Leavew`/`Enterw` decode identically in
+  64-bit mode leaving only an unreachable stack-pointer wrap. Both rejections were re-proved by the
+  reviewer's own mutations rather than accepted.
 - [ ] **X2. Decide the segmentation queries in writing** — `LAR`, `LSL`, `VERR`, `VERW`, `STR`, in
   13-16 of 43 binaries and **in the claimed set** (they are readable at CPL 3, so P1.12's rule does
   not excuse them). They need a descriptor model — a GDT/LDT this engine does not have. Either
@@ -861,7 +872,7 @@ and it may well lengthen that worklist, which is the point.
 
 | after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
 | --- | --- | --- | --- | --- | --- | --- |
-| today | hardware, 85.6% of encodings | **dispatched; hardware-proven only where 9 of 269 oracle cases reach** | hardware | — | yes | no |
+| today | hardware, 85.6% of encodings | **hardware where the modes differ** (X1 done: the stack width, `PUSHA`/`POPA`, the counter branches, BCD, the decode divergences, the strings); dispatched-only elsewhere | hardware | — | yes | no |
 | Phase 1 | hardware, **complete** | unchanged — Phase 1 is a 64-bit phase | hardware | — | yes | no |
 | after X1 | complete | **hardware, for the families where the modes differ** | hardware | — | yes | no |
 | Phase 2 | complete | as X1 left it | hardware | — | yes | **x64, hardware-checked**; x86 not loadable |
