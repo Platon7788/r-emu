@@ -1,5 +1,11 @@
 # Stage 2 hardening — give the new axis an oracle, and automate the gate
 
+> **STATUS: COMPLETE — history, not backlog (banner added 2026-09-05).** All four tasks shipped
+> and each has an artefact in the tree, checked rather than assumed: H1 is `cargo xtask gate`
+> plus the crate-wide `unsafe` policy; H2 is `rdex/tests/win64_abi_oracle.rs`; H3 is
+> `cargo xtask mutants` with `remu64/tests/mutants.recorded`; H4 is the proptest in
+> `remu64/tests/memory_model_test.rs`. **The live queue is `docs/plans/production.md`.**
+
 Stage 2 shipped ~14.5k lines on an axis the differential oracle does not cover. The oracle
 validates **instruction semantics** against the host CPU; Stage 2's machinery — fault routing,
 hooks, the CoW memory model, the Win64 ABI, the emulated WinAPI — is verified only by

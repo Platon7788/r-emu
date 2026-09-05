@@ -45,9 +45,10 @@ So every number below is measured against **`a7ebfff`'s content** — P1.6 inclu
 | `vpxorq xmm0{k1},xmm1,xmm2` | runs (remu64 models this one's mask) |
 
 So the refusal is per-feature and per-handler exactly as P1.6 asked. **P1.6 is done**;
-`docs/plans/production.md` still lists it as `[ ]` and "the most urgent thing in this
-plan", which is now stale. The EVEX numbers below — and only they — depend on that
-commit.
+~~`docs/plans/production.md` still lists it as `[ ]` and "the most urgent thing in this
+plan", which is now stale.~~ **Corrected 2026-09-05: that sentence has itself gone stale, in the
+good direction — `production.md` marks P1.6 `[x]` and carries the decision.** The EVEX numbers
+below — and only they — depend on that commit.
 
 ---
 
@@ -60,7 +61,11 @@ commit.
   `onnxruntime`, `bcryptprimitives`, `smartscreen`, …), 5 Rust toolchain binaries
   (`rustc_driver.dll` — 26.6M instructions on its own — `cargo.exe`, `rust-analyzer.exe`,
   `std-*.dll`, `rustc.exe`), and this repo's `target/release/rdex.exe`.
-  **66,784,910 instructions in 830,824 functions.**
+  **66,784,910 instructions in 830,824 functions.** *(2026-09-05: the sample list is now
+  checked in as `remu64-coverage/samples/deep64.list`, and 58 of its 59 paths are present on
+  this host — `?target/release/rdex.exe` is marked optional and absent unless `rdex` has been
+  release-built. The current counts are 66,400,365 instructions in 826,553 functions; the
+  difference is that one binary plus Windows updates to the others.)*
 * **x86:** 43 `SysWOW64` counterparts. **32,278,742 instructions** (linear sweep).
 * **Census (breadth only):** every PE in `System32` (3,525 files, 345.7M instructions) and
   `SysWOW64` (2,112 files, 283.5M instructions).
@@ -126,6 +131,22 @@ made `rdex.exe` look 25.8% broken).
 ---
 
 ## 2. Headline: what fraction of real shipped code does remu64 cover?
+
+> **Superseded as a current figure, kept as the starting point (noted 2026-09-05).** Everything
+> in this section is the tree of 2026-09-02, before P1.1, P1.2, P1.3, P1.7, P1.8, P1.9 and
+> P1.10. The same measurement is now a checked-in command — `cargo xtask coverage`, built by M3 —
+> and re-run on 2026-09-05 it answers: x64 **99.8415%** of 66,400,365 instructions execute and
+> **85.6275%** of distinct encodings (1269/1482), with **295 of 826,553** functions containing a
+> halt and **24 of 58** binaries clean; x86 **99.8338%** of 32,278,742 and **85.2740%**
+> (996/1168). The progression between the two is tabulated in
+> `docs/plans/production.md` ("Where the tail stands now"). Nothing below is edited to match —
+> this is a record of what was measured on the day, and the method is the reusable part.
+>
+> Two denominators also became easy to confuse after this document was written, so read the
+> percentages here as **shipped-binary encodings**. The *other* number the tree quotes — how many
+> of the encodings remu64 claims have an oracle case behind them — comes from
+> `cargo test -p remu64 --test differential census` and is a different question over a different
+> set.
 
 ### 64-bit — 66,784,910 instructions, function-scoped, UD* excluded
 
@@ -546,9 +567,12 @@ plan's binary into something a project can actually finish.
 > On a stated corpus of real binaries, ≥ *N*% of `.pdata` functions contain no instruction
 > that remu64 refuses.
 
-Today that is **99.890%** (910 of 830,824). It is a single number, it moves when work
-lands, it cannot be gamed by implementing rare instructions, and re-running it costs 4
-minutes. Keep the corpus list in-tree; the binaries stay on the machine.
+~~Today that is **99.890%** (910 of 830,824).~~ **This recommendation was taken, and the number
+has moved as predicted: re-run 2026-09-05 it is 99.964% — 295 halting functions of 826,553.**
+The corpus list is in-tree (`remu64-coverage/samples/`), the measurement is
+`cargo xtask coverage`, and a sample path that does not exist on the host is a failure rather
+than a skip. It is a single number, it moves when work lands, it cannot be gamed by implementing
+rare instructions, and re-running it costs minutes. Take it from the command, not from here.
 
 ---
 

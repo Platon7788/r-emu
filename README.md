@@ -28,33 +28,59 @@ calls `memcpy`), and it does so behind a small, hackable, trait-based API.
 ## Highlights
 
 - **Pure Rust.** Decoding via [`iced-x86`](https://crates.io/crates/iced-x86); zero native dependencies.
-- **Modern vector ISA.** SSE, SSE2, SSE3, SSSE3, SSE4.1/4.2, AVX and AVX2 (256-bit).
-  Measured against 59 shipped Windows and Rust binaries: **99.81% of 66.8M real instructions
-  execute**, and 15 of the 59 contain nothing remu64 refuses.
+- **Modern ISA, and the list is generated rather than written.** A family is *claimed* when
+  remu64's own CPUID — executed in the engine, not read off a table — advertises it: SSE, SSE2,
+  SSE3, SSSE3, SSE4.1, SSE4.2, AVX, AVX2, FMA, BMI1, BMI2, ADX, AES-NI, VAES, SHA-NI,
+  PCLMULQDQ, VPCLMULQDQ, POPCNT, LZCNT, CMOV, CMPXCHG16B, FXSR and the full x87.
+  `grep '^FEATURE .* claimed' remu64/tests/isa_surface.expected` is the current answer;
+  MMX, XSAVE, F16C, MOVBE, RDRAND, RDSEED, SEP and every AVX-512 bit are deliberately clear.
+- **Measured against real shipped code, not against an argument about compilers.**
+  `cargo xtask coverage` disassembles 58 x64 binaries (System32, the Rust toolchain) and 43
+  32-bit `SysWOW64` binaries and *executes* every distinct encoding in the engine:
+
+  | | x64 | x86 |
+  | --- | --- | --- |
+  | instructions counted | 66,400,365 | 32,278,742 |
+  | execute without halting | **99.8415%** | **99.8338%** |
+  | distinct encodings executing | **85.6275%** (1269/1482) | **85.2740%** (996/1168) |
+  | functions containing a halt | 295 / 826,553 (0.0357%) | n/a (no `.pdata`) |
+  | binaries with no such function | **24 of 58** | n/a |
+
+  The x64 sample is swept function-scoped through `.pdata`; the x86 one linearly, and the tool
+  prints the discount that costs (most of the 32-bit tail is switch-table data read as code —
+  see [X3](docs/plans/production.md)).
 - **AVX-512 is refused, on purpose, and that is the feature.** An EVEX encoding decodes to the
   same mnemonic as its VEX sibling, so a naive dispatcher runs it on the VEX handler and ignores
   the opmask — a wrong vector, silently. remu64 checks what an encoding *carries* against what
-  the handler *models* and refuses the difference by name. Only `VPXORQ` models an opmask today;
-  everything else halts rather than guessing.
+  the handler *models* and refuses the difference by name. `VPXORQ` is the only handler that
+  models an opmask; `VPCMPEQB` models a mask-register *operand* and still refuses a write-mask
+  on it. Everything else halts rather than guessing.
 - **Pluggable memory.** `Engine` is generic over a `MemoryTrait`, so you can back it with
   fully-owned pages (`OwnedMemory`, Unicorn-style) or a read-only base with a
   copy-on-write overlay (`CowMemory`, used by the minidump loader). Page size is a `const` generic.
 - **Ergonomic hooks.** Instrumentation is a Rust trait (`HookManager`), not a C callback.
-- **Verified against hardware, in both modes.** A differential-fuzzing oracle runs the *same*
-  encoded instruction on remu64 and on the host CPU and compares registers, flags and memory —
-  and for 32-bit mode it does so by far-jumping the host into a compatibility-mode code segment,
-  so `EngineMode::Mode32` is checked against silicon rather than against hand-written expectations.
+- **Verified against hardware.** A differential-fuzzing oracle runs the *same* encoded
+  instruction on remu64 and on the host CPU and compares registers, flags and memory. For
+  64-bit mode this is now closed: of the 2,402 encodings the engine claims and executes,
+  **2,271 are oracle-covered, none is uncovered, and the remaining 131 carry a written "no case
+  can be written" argument.** 32-bit mode is checked the same way — by far-jumping the host into a
+  compatibility-mode code segment — but only **290 of its 2,257** encodings have a case so far,
+  concentrated where the modes genuinely differ. Both figures are printed by the suite itself;
+  see [Coverage, in the engine's own words](#coverage-in-the-engines-own-words).
 - **Coverage is a checked fact, not a claim.** `remu64/tests/isa_surface.expected` records how the
-  engine answers **every** encoding in the claimed instruction set, in both modes. Implement
-  something and the file must change in the same commit; regress and it fails the same way.
-- **Batteries included.** A minidump loader + function caller (`rdex`) and a trace/inspection
-  **TUI** (`remu64-tui`, built on ratatui).
+  engine answers **every** encoding in the claimed instruction set, in both modes — 7,340 rows.
+  Implement something and the file must change in the same commit; regress and it fails the same
+  way. A second test, the census, then asks which of those rows an oracle case actually stands
+  behind, and floors every number so it cannot shrink quietly.
+- **Batteries included.** A minidump loader + function caller (`rdex`), a trace/inspection
+  **TUI** (`remu64-tui`, built on ratatui), and a real-binary coverage measurer
+  (`remu64-coverage`, driven by `cargo xtask coverage`).
 
 ## Architecture
 
 ```mermaid
 flowchart TB
-    subgraph WS["remu64 workspace"]
+    subgraph WS["remu64 workspace — the runtime crates<br/>(remu64-coverage and xtask are tooling, not shown)"]
         direction TB
         subgraph CORE["remu64 · core engine"]
             direction TB
@@ -94,9 +120,11 @@ flowchart TB
 | Crate | Role |
 |-------|------|
 | [`remu64`](remu64) | The engine: CPU state, memory traits, hooks, and instruction semantics split by family under `src/engine/instructions/`. |
-| [`rdex`](rdex) | Minidump loader + utilities to call functions inside a dump (PE/PDB symbolization). |
+| [`rdex`](rdex) | Minidump loader + utilities to call functions inside a dump (PE/PDB symbolization). x86-64 dumps only — a 32-bit dump is refused by name, not answered wrongly. |
 | [`remu64-tui`](remu64-tui) | Terminal UI for stepping traces and inspecting CPU/memory at any point in time. |
 | [`remu64-protocol`](remu64-protocol) | Small binary protocol for remote memory access. |
+| [`remu64-coverage`](remu64-coverage) | Disassembles real shipped binaries and executes every distinct encoding in the engine. Not published; run it through `cargo xtask coverage`. |
+| [`xtask`](xtask) | The gate runner (`cargo xtask gate` / `coverage` / `mutants`). Dependency-free, not published. |
 
 ## Quick start
 
@@ -129,17 +157,25 @@ assert_eq!(engine.reg_read(Register::RAX), 0x1337 + 0x42);
 
 ### Hook every instruction
 
+Every hook returns a decision, not `()` — `HookAction::{Continue, Skip, Stop}` — so any hook can
+steer or halt the run:
+
 ```rust
-use remu64::hooks::HookManager;
+use remu64::hooks::{HookAction, HookManager};
 use remu64::memory::MemoryTrait;
 use remu64::{Engine, EngineMode, Permission, Register};
 
 struct MyHooks;
 
 impl<M: MemoryTrait> HookManager<M> for MyHooks {
-    fn on_code(&mut self, engine: &mut Engine<M>, address: u64, _size: usize) -> remu64::Result<()> {
+    fn on_code(
+        &mut self,
+        engine: &mut Engine<M>,
+        address: u64,
+        _size: usize,
+    ) -> remu64::Result<HookAction> {
         println!("exec @ {:#x}, RAX = {:#x}", address, engine.reg_read(Register::RAX));
-        Ok(())
+        Ok(HookAction::Continue)
     }
 }
 
@@ -164,6 +200,14 @@ Using TEB address 0x24e000 from thread 2476
 decrypted: 'this is an encrypted string'
 ```
 
+**You will not get that output from a fresh clone**, and the example says so rather than
+pretending: it needs `StringEncryptionFun_x64.dmp`, a third-party sample this repository may not
+redistribute and cannot synthesize. Without it the run exits 1 after printing where it looked,
+what the file is and how to point it at your own dump. The *capability* is not what is missing —
+`rdex/tests/` calls functions out of synthetic dumps built by
+`rdex/tests/minidump_context_test.rs`'s builder, which is the supported path to a runnable
+fixture.
+
 See more in [`remu64/examples`](remu64/examples) and [`rdex/examples`](rdex/examples).
 
 ## Build & test
@@ -181,13 +225,13 @@ cargo xtask gate                 # fmt --check, clippy -D warnings, then the sui
 git config core.hooksPath .githooks
 ```
 
-The hook runs `cargo xtask gate` — `fmt --check`, then `clippy -D warnings`, then the suite
-with `REMU64_REQUIRE_AVX=1`, `REMU64_REQUIRE_MODE32=1` and `RDEX_REQUIRE_WIN64_ORACLE=1` —
-stopping at the first failure
-and naming it. It refuses to start on a host that cannot execute the differential oracle,
-because a green run that quietly skipped the oracle is exactly what this project must not
-believe. `git push --no-verify` bypasses it on
-purpose; skipping it *by accident* is what it exists to prevent.
+The hook runs `cargo xtask gate` — `fmt --check`, then `clippy -D warnings`, then the suite with
+**every** strict-mode variable set (all 18: 17 `REMU64_REQUIRE_*` plus `RDEX_REQUIRE_WIN64_ORACLE`; the
+list is `ORACLE_STRICT_ENV` in `xtask/src/main.rs`, and a test pins it) — stopping at the first
+failure and naming it. Every oracle gets a strict-mode variable and a `preflight` term, so a
+green run cannot mean a skipped oracle; the gate refuses to start on a host that cannot execute
+the differential oracle at all. `git push --no-verify` bypasses it on purpose; skipping it *by
+accident* is what it exists to prevent.
 
 - **Toolchain is pinned to Rust 1.98.0** (`rust-toolchain.toml`); the workspace MSRV is `1.98`.
 - **Tests must run on an x86-64 host with AVX** — the differential oracle JITs the
@@ -200,6 +244,8 @@ purpose; skipping it *by accident* is what it exists to prevent.
 | `REMU64_REQUIRE_AVX512F=1` | Same, for the AVX-512F comparisons. |
 | `REMU64_REQUIRE_MODE32=1` | Turn the 32-bit oracle's *skip* into a hard failure. It skips only where the host offers no 32-bit user code segment. |
 | `RDEX_REQUIRE_WIN64_ORACLE=1` | Turn the Win64 ABI oracle's non-x86-64 *skip* into a hard failure (`rdex/tests/win64_abi_oracle.rs`). |
+| `REMU64_REQUIRE_AVX2/SSE42/AVX512VL/AVX512BW/AVX512DQ/PCLMULQDQ/VPCLMULQDQ/ADX/BMI1/BMI2/SHA/AES/VAES/CMPXCHG16B=1` | The same, per host feature. `cargo xtask gate` sets all of them; a CPU-capability skip is never silent under it. |
+| `REMU64_ISA_SURFACE_BLESS=1` | Regenerate `remu64/tests/isa_surface.expected` after a deliberate change to what dispatches. |
 
 ```bash
 # example: hammer the oracle
@@ -225,10 +271,13 @@ flowchart LR
 
 Coverage spans the 64-bit integer core, the full shift/rotate family, conditional branches for
 all 16 condition codes, near control flow (CALL/RET/indirect), REP string ops, packed-integer
-SSE2, scalar/packed floating point, x87, and 256-bit AVX. See
-[`remu64/tests/differential`](remu64/tests/differential).
+SSE2, scalar/packed floating point, x87, 256-bit AVX, and the crypto and bit-manipulation
+families the engine advertises — FMA, AES-NI/VAES, SHA-NI, PCLMULQDQ/VPCLMULQDQ, BMI1/BMI2 and
+ADX. The authoritative answer to "is *this* encoding covered" is the census, not this sentence;
+see [`remu64/tests/differential`](remu64/tests/differential).
 
-**32-bit mode is held to the same standard.** The obvious reading is that it cannot be — the
+**32-bit mode is checked by the same mechanism, and is not yet at the same depth.** The obvious
+reading is that it cannot be checked at all — the
 oracle runs inside a 64-bit process, so the same bytes do not mean the same instruction. The way
 through is a **compatibility-mode excursion**: the stub far-jumps into selector `0x23`, the
 32-bit user code segment Windows already keeps, runs the instruction there, and returns through a
@@ -242,6 +291,15 @@ the BCD adjusts, `INC`/`DEC` where 64-bit mode reads a REX prefix, `ARPL` where 
 caught by nothing else in the suite, because the instructions carrying them cannot run in 64-bit
 mode.
 
+What it does **not** yet reach is most of the 32-bit surface. 22 of the suite's 398 tests run a
+case in `Mode32`, between them 339 distinct cases, and 290 of the 2,257 encodings the engine
+claims and executes at that bitness have a case behind them. Everything else is the *same*
+handler, proven in 64-bit mode — real evidence for the arithmetic, no evidence for what the
+modes do differently. Closing that honestly is one open item
+([X9](docs/plans/production.md)) — a written, checkable rule plus real cases only where the
+modes genuinely differ. The plan measures that residue at 120–275 rows depending on how a
+scaffolding-only twin is judged; either way it is one wave, not 1,838 cases.
+
 `EngineMode::Mode16` is **not** covered and cannot be by this route — an exhaustive scan of every
 user-reachable descriptor on this host found no 16-bit code segment. That is why it is documented
 rather than built out: `Mode16` decodes 16-bit code with a 2-byte stack slot and 16-bit addresses
@@ -249,6 +307,58 @@ rather than built out: `Mode16` decodes 16-bit code with a 2-byte stack slot and
 selector and not its base, so `DS:[BX]` resolves to `BX`. See the `EngineMode` docs, and the crate
 docs' "What this emulator does not model", which also covers MMX and the descriptor queries
 (`LAR`/`LSL`/`VERR`/`VERW`/`STR`).
+
+## Coverage, in the engine's own words
+
+Do not take a coverage number from this file. Take it from the suite, which prints it on every
+run and floors it so it cannot shrink quietly:
+
+```bash
+cargo test -p remu64 --test differential census -- --nocapture   # what the oracle covers
+cargo xtask coverage                                             # what real binaries contain
+```
+
+The two answer different questions and have **different denominators**, which is worth saying
+because conflating them has caused a wrong claim here before:
+
+| | denominator | what it means |
+| --- | --- | --- |
+| the census | every encoding `isa_surface.expected` says the engine *claims and executes* | is there an oracle case behind this encoding? |
+| `cargo xtask coverage` | every distinct encoding that actually appears in 101 shipped binaries | does the engine run the code people ship? |
+
+At the time of writing the census answers **CODE64: 2271 covered / 0 uncovered / 131 named
+exemptions of 2402**, and **CODE32: 290 / 1838 / 129 of 2257**. An "exemption" always means *no
+case can be written and here is the argument* — 80-bit x87 memory operands, faults that would
+kill the test process, host state remu64 deliberately does not model — never "this is fine".
+
+## What remu64 does not do
+
+Written here rather than only in a plan, because a limitation recorded where nobody meets it is
+one nobody finds. The engine's own crate docs (`remu64/src/lib.rs`, "What this emulator does not
+model") carry the three absences that are decisions rather than gaps: **MMX** and the
+**descriptor queries** halt the guest with `UnsupportedInstruction`, and **`Mode16`** is
+flat-model-only and does *not* halt — it returns `Ok(())` and reads the wrong address, which is
+why it carries the loudest warning of the three. AVX-512 is refused per feature, as above.
+
+Beyond the engine, the deliverable is a 2×2 — run a function out of a minidump *or* a PE file,
+at *either* width — and two of its cells are open:
+
+| | minidumps | PE images |
+| --- | --- | --- |
+| **x64** | **works.** `MinidumpLoader` + `CowMemory` over a read-only dump; the Win64 ABI is hardware-verified by its own oracle | **not built.** Nothing in the workspace maps sections, applies relocations or binds imports |
+| **x86** | **refused by name.** `MinidumpLoader` bails on any `processor_architecture` but `AMD64` rather than answering wrongly | **not built** |
+
+Two consequences a user should know before reaching for `rdex`:
+
+- **`rdex` loads dumps, not PE files.** `pe_symbolizer` reads symbols out of memory something
+  else already mapped, and it is PE32+ only. There is no PE loader.
+- **The 32-bit process layer does not exist yet.** Every `rdex` address-space constant is above
+  4 GiB, the TEB offsets are the x64 layout, and `get_architecture()` has no callers. When the
+  32-bit ABI does land it will be **hand-verified**, while the Win64 ABI is **hardware-verified**
+  — and those are not the same claim until its own oracle (Stage 6.7) is written.
+
+Both are planned in full, in the order the measurements suggest: see
+[docs/plans/production.md](docs/plans/production.md)'s queue.
 
 ## Roadmap
 
@@ -262,7 +372,9 @@ Correctness-first, staged, with a **test gate on every task**.
 - [docs/plans/dual-architecture.md](docs/plans/dual-architecture.md) — 32-bit, PE loading, and
   the devirtualization workbench.
 - [docs/research/2026-09-02-real-binary-coverage.md](docs/research/2026-09-02-real-binary-coverage.md)
-  — the coverage measurement the numbers above come from, and how to retake it.
+  — the study that first turned "every instruction a modern compiler emits" into a number, and
+  the method behind it. It is **dated**: its figures are the tree of 2026-09-02, corrected in
+  place where later work falsified them. The live numbers come from `cargo xtask coverage`.
 
 ## Credits
 

@@ -24,10 +24,18 @@ Say it plainly, because the two crates are different products with different bar
 
 ## Build targets — settled, and verified
 
-`rustup target add i686-pc-windows-msvc` is **installed for the pinned 1.98.0 toolchain**, and
-the arrangement was verified end to end before this plan relied on it: `cargo +1.98.0 build
---target i686-pc-windows-msvc` produces a linked, running executable whose PE machine field is
-`0x14c`, containing a real `extern "stdcall"` callee. So:
+`i686-pc-windows-msvc` is **installed for the pinned 1.98.0 toolchain**, and the arrangement was
+verified end to end before this plan relied on it. **Re-verified 2026-09-05**: `rustup target
+list --installed` inside the repo answers `i686-pc-windows-msvc` and `x86_64-pc-windows-msvc`,
+and `rustc +1.98.0 --target i686-pc-windows-msvc` produces a linked executable whose PE machine
+field is `0x14c`, containing a real `extern "stdcall"` callee, which runs and prints its answer.
+
+**The caveat, because it is probably how the opposite belief arose and is recorded here so it
+does not arise again:** that is true under the toolchain this repository pins. The same build
+run from a directory outside the repo uses the *default* toolchain, which does not have the
+target, and fails with "the `i686-pc-windows-msvc` target may not be installed". The honest
+statement is "installed for the pinned toolchain the repo uses", never "installed globally".
+So:
 
 - **32-bit fixtures are built as 32-bit.** The Stage 6.7 ABI oracle cross-compiles its callees
   to `i686-pc-windows-msvc`, lifts their bytes out of that PE **with Stage 5's own loader**, and
@@ -137,17 +145,24 @@ is gated by the differential oracle; that is what makes "implemented" mean anyth
 
 ### The goal, measured (2026-09-02) - `docs/research/2026-09-02-real-binary-coverage.md`
 
-"Every instruction a modern compiler emits" was a slogan. It is now a number, taken against 59
-real shipped binaries - `System32`, the Rust toolchain, and this repo's own `rdex.exe` -
-disassembled **function-scoped through `.pdata`** rather than by a linear sweep, and cross-checked
-by *executing* each distinct encoding in the engine:
+"Every instruction a modern compiler emits" was a slogan. It is now a number, taken against the
+x64 sample - `System32`, the Rust toolchain, and this repo's own `rdex.exe`, 59 paths of which 58
+are present on this host - disassembled **function-scoped through `.pdata`** rather than by a
+linear sweep, and cross-checked by *executing* each distinct encoding in the engine.
 
-- **66.8M instructions in 830,824 functions. 99.9516% reach a dispatch arm; 99.8083% execute.**
-- **0.110% of functions** (910 of 830,824) contain something remu64 refuses. **15 of the 59
-  binaries are at 0.000%.** Zero panics, zero hangs across 2,655 real encodings.
-- By *distinct encoding*, 78.9% - which is the number that matters for finishing. The gap between
-  the two is the long tail: 199 of 313 missing encodings occur fewer than 100 times, 117 fewer
-  than ten.
+**The figures below are the tree of 2026-09-02 and every one of them has since moved. They are
+kept, struck, as the starting point the progression table below measures from; the live numbers
+come from `cargo xtask coverage` and the current column of that table.**
+
+- ~~**66.8M instructions in 830,824 functions. 99.9516% reach a dispatch arm; 99.8083%
+  execute.**~~ → 66,400,365 instructions in 826,553 functions; 99.9854% reach; **99.8415%**
+  execute (re-run 2026-09-05).
+- ~~**0.110% of functions** (910 of 830,824) contain something remu64 refuses. **15 of the 59
+  binaries are at 0.000%.**~~ → **295 of 826,553 (0.0357%)**, and **24 of the 58 present
+  binaries** are clean. Zero panics, zero hangs across the real encodings, then and now.
+- ~~By *distinct encoding*, 78.9%~~ → **85.6275%** (1269 of 1482) - which is still the number
+  that matters for finishing. The gap between the two is the long tail, and the tail's shape is
+  what `cargo xtask coverage` prints rather than what this bullet used to assert.
 
 **Rank by breadth, not by count.** Raw counts are dominated by two crypto/ML kernels; how many
 binaries contain a thing is what predicts halting. The old order was wrong on three points.
@@ -213,8 +228,16 @@ work because they make every later wave self-checking rather than checked by who
   *(Verified all three ways, each reverted: adding a `Pslldq` arm reports `NoArm -> Executes` for
   both modes; deleting `Psrldq`'s reports the reverse; renaming one word inside a guard reason
   moves 1,083 lines. Every failure opens with what to do, not with a diff.)*
-  **Totals now recorded:** CODE64 2,064 `Executes` / 859 `NoArm` / 668 `RefusedByGuard` / 63
-  `DecoderRejects`; CODE32 1,943 / 811 / 667 / 15.
+  **Totals: do not read them here.** This entry used to carry "CODE64 2,064 `Executes` / 859
+  `NoArm` / 668 `RefusedByGuard` / 63 `DecoderRejects`; CODE32 1,943 / 811 / 667 / 15", which was
+  true when it was typed and is not now — P1.1, P1.2, P1.3, P1.8, P1.9 and P1.10 each moved rows
+  from `NoArm` into `Executes` without anyone editing this line. Re-taken 2026-09-05 it is
+  **CODE64 2402 / 647 / 668 / 63; CODE32 2257 / 621 / 667 / 15**, and it will be wrong again. The
+  answer that stays true is the command:
+  ```
+  grep '^CODE64 ' remu64/tests/isa_surface.expected | awk '{print $3}' | sed 's/(.*//' \
+      | sort | uniq -c
+  ```
 
 - [x] **M2 Mutation testing as a recurring gate — done, and it paid for itself on the first
   reading.** `cargo xtask mutants`, with the scope written down as data in `xtask` and the result
@@ -459,7 +482,10 @@ measurement, not a claim.
   read with a hardcoded `Nearest` — the naive implementation — turns exactly one oracle case red,
   and replacing the fused primitive with `a * b + c` turns seven red.
   `isa_surface.expected` 7,090 -> 7,282 `CODE` rows (whole-file 7,259 -> 7,451 lines),
-  `Executes` (CODE64) 2,137 -> 2,329, and nothing outside FMA moved.
+  `Executes` (CODE64) 2,137 -> 2,329, and nothing outside FMA moved. *(Those four numbers are
+  the delta P1.10 itself caused and are left as its record. They are no longer the file's size:
+  re-taken 2026-09-05 it is 7,340 `CODE` rows in 7,509 lines, with 2,402 CODE64 `Executes`,
+  because later waves added rows too.)*
 
   *The original entry, kept because its warning is the reason this went right:*
   **P1.10 FMA - and only the ~16 encodings that exist.** The old plan called this "the single
@@ -599,6 +625,12 @@ the address space and the TEB layout are both right), then the ABI.
 64-bit one. **Until it does, the tree must say the 32-bit ABI is hand-verified while the Win64
 ABI is hardware-verified. They are not the same claim.**
 
+**6.7 is not blocked on anything.** It was written down as awaiting a user decision because it
+needs `rustup target add i686-pc-windows-msvc`; that target is already installed for this repo's
+pinned toolchain and links and runs a 32-bit executable (re-verified 2026-09-05 — see "Build
+targets" above). The item is simply unwritten. An item marked "blocked on the user" while nothing
+blocks it is worse than an item marked todo, because it stops being scheduled.
+
 ## Phase 4 — performance, and the workload that needs it
 
 - [ ] **P4.1 The decode cache** (`docs/ROADMAP.md` 3B). Its gate **must** include a
@@ -704,30 +736,39 @@ at 64-bit.)
 `isa_surface.expected` records **2,257 encodings executing in `CODE32`** against 2,402 in
 `CODE64`.
 
-**What is weak is that almost none of it is proven in its own mode.** The differential oracle has
-**269 tests, of which exactly 9 execute a case in `EngineMode::Mode32`** — one BCD, four
-decode/address-size, four string.
+**What is weak is that almost none of it is proven in its own mode.** The differential oracle runs
+only a small fraction of its tests in `EngineMode::Mode32`, and the census prints the fraction on
+every run under two floors — **read it there, not here.** (At the time of writing, 2026-09-05: 22
+of 398 tests, 339 distinct cases, and 290 of 2,257 `CODE32` `Executes` rows covered. Those digits
+are quoted only so a reader knows the order of magnitude; they move with the tree and the
+authority is `cargo test -p remu64 --test differential census -- --nocapture`.)
 
-**That number was "8 of 269 — one BCD, five decode, two string" for one revision, and getting it
-wrong is the point.** Eight was a count of `Case::mode32`/`Case::string_mode32` **constructor call
-sites** found by `grep`, one of which is in a comment; the tests that actually run in Mode32 are
-nine, because `strings.rs` calls one helper from four tests and `decode.rs` calls one from two.
-Constructor sites are not tests, and the unit matters more than the digit here: X1 exists to make
-this number tracked, and a tracker counting the wrong thing would have been the defect it was
-built to prevent. The nine were established by **instrumenting `Harness::run_mode32_case` to print
-the test thread's name** — by execution, not by grep. Everything else proves the *shared* handler in 64-bit mode.
-That is real evidence for the arithmetic, and no evidence at all for the places 32-bit differs:
-default operand and address size, the address-wrap semantics, segment-relative addressing, and
-every flag whose width depends on the mode.
+**The count in this paragraph has now been wrong twice, and both times the way it was wrong is
+the reusable part.** It was first "8 of 269" — a count of `Case::mode32`/`Case::string_mode32`
+**constructor call sites** found by `grep`, one of them inside a comment. The tests that actually
+run in Mode32 were nine, because `strings.rs` reaches one helper from four tests and `decode.rs`
+from two; the nine were established by **instrumenting `Harness::run_mode32_case` to print the
+test thread's name** — by execution, not by grep. It was then left at "9 of 269" while the suite
+grew past it, which is the *second* failure and the plainer one: a hand-carried figure beside a
+generated measurement goes stale, and X1 exists precisely so that this number does not have to
+live in prose. Everything the oracle does not reach in Mode32 proves the *shared* handler in
+64-bit mode. That is real evidence for the arithmetic, and no evidence at all for the places
+32-bit differs: default operand and address size, the address-wrap semantics, segment-relative
+addressing, and every flag whose width depends on the mode.
 
-So the honest statement is: **the 32-bit ISA is dispatched and asserted; it is hardware-proven only
-where those eight cases reach.** The claim table at the end of this file said "hardware" for every
-phase; it now says what is true.
+So the honest statement is: **the 32-bit ISA is dispatched and asserted; it is hardware-proven
+only where those Mode32 cases reach.** The claim table at the end of this file said "hardware" for
+every phase; it now says what is true.
 
 **The machinery to fix that already exists and was the hard part.** Stage 4A built a
 compatibility-mode excursion — a 64-bit thread far-jumps into selector `0x23`, runs 32-bit code,
 returns through `retf` — measured at 200,000 round trips at 53 ns, executing `DAA`, an opcode that
-cannot run in 64-bit mode at all. Adding a case to it is cheap. Nobody has been adding them.
+cannot run in 64-bit mode at all. Adding a case to it is cheap. **When this paragraph was written
+nobody had been adding them; that has partly changed** — X1 and the batch waves since have taken
+the Mode32 count from the 9 tests this paragraph was written against to **22**, running **339**
+distinct cases, with a floor under each. What has *not* changed is the shape: the census reads
+**290 of 2,257** covered rows at `CODE32` against **2,271 of 2,402** at `CODE64` (re-run
+2026-09-05), and X9 below is the item that decides what the rest is owed.
 
 ### The work, in the order the measurement suggests
 
@@ -898,7 +939,9 @@ cannot run in 64-bit mode at all. Adding a case to it is cheap. Nobody has been 
   callers today), the address space and the 32-bit TEB layout together (6.2/6.3 — nothing runs
   until both are right), then the Win32 ABI, and 6.7's i686 fixture, which is what makes the
   32-bit ABI claim as strong as the 64-bit one. **Until 6.7 lands the tree must say the 32-bit ABI
-  is hand-verified while the Win64 ABI is hardware-verified. They are not the same claim.**
+  is hand-verified while the Win64 ABI is hardware-verified. They are not the same claim.** 6.7
+  itself is **not blocked** — the i686 target is installed for the pinned toolchain (Phase 3 and
+  "Build targets" above); it has simply not been written.
 - [x] **X5 — done, with P5.5.** `EngineMode::Mode16` is documented as flat-model-only, on the enum
   variant and in `remu64/src/lib.rs`. The three facts were re-verified, and the fourth that decides
   it — loading a segment register writes the selector and not the base, and no base is added to a
@@ -1027,7 +1070,9 @@ test, which is precisely the trap.
 
 **And it has now been sampled, so the size is known rather than feared.** The review of the BMI
 batch cross-referenced every non-differential test file that asserts an RFLAGS or FPU-status bit
-against the 301-row gap list, kept the ones whose instruction has a subtle rule the oracle cannot
+against the gap list *as it stood then* — 301 rows; the `CODE64` half of it is now empty and the
+`CODE32` half is 1,838, so a re-run of this exercise starts from a different and much more
+32-bit-shaped list — kept the ones whose instruction has a subtle rule the oracle cannot
 have settled, and checked each against the SDM by hand. It sampled `LZCNT`/`TZCNT` (all eleven
 CF/ZF assertions), the `BT` family's memory bit-base addressing including the negative-offset case,
 `CMPXCHG8B`/`CMPXCHG16B`'s which-side-loads-on-failure, `LAHF`'s hardwired bit 1, `ARPL`'s
@@ -1076,7 +1121,8 @@ the two disagree, the items are right and this is stale.
 | 2 | **P1.12** what "complete" means, as a *mechanism* | **done, and it did what it was moved up to do** — it found the rest of Phase 1 instead of assuming it. See the measurement below; it changes rows 3 and 4 |
 | 2a | **the 233** — close the gap list the census produced, broadest batch first | **done. The CODE64 gap list is empty**: 2271 covered / 0 uncovered / 131 exempt, every `Executes` row at that bitness accounted for. Six waves, cut from the measurement rather than from a roster nobody re-read. Ten engine bugs and one unimplemented instruction found on the way. The 1,838 remaining CODE32 rows are row 3's problem, not this one's — see below |
 | 3 | **X2, X3, P1.13, P5.5/X5, and the CODE32 rule** — the decisions wave | **done.** Five "decide in writing" items, answered by measurement rather than by argument, and one of the measurements changed the shape of the other four. **X3 first, because it was load-bearing:** `BOUND`/`LES`/`LDS` are data, and so is essentially all of the rest of the 32-bit tail — 99.3% of its sites are bytes an anchored decode never touches, 23.33% of all linearly-swept 32-bit instructions are starts under an export-anchored decode against 0.73% of the tail's 53,642 sites, a ~32x over-count, with the mechanism being jump tables inside `.text` rather than a desynchronised decoder. That discount then decided two more items by removing their premise: **X2**'s five descriptor queries drop from 605 sites in 13-16 of 43 binaries to **one** anchored site, and **P1.13**'s MMX from 6,856 to **one**, 91% of it a single blob in `WindowsCodecs.dll` at up to 61% MMX-per-page. Both are therefore refused/documented rather than built, and the refusals stay in the fall-through arm — an explicit refusing arm would classify as `Executes` and make the tree look *more* covered. **P5.5/X5** documents `Mode16` as flat-model-only, on the fact `dual-architecture.md` 4B.8 had already diagnosed and this item did not carry: loading a segment register writes the selector and not the base, so `DS:[BX]` resolves to `BX`. 4B.8 is closed with it. **X9** is designed and costed rather than implemented: the twin relation is string equality on the same `Code` (2,101 of 2,257 rows), mode-independence is a mode-equivalence probe rather than an assertion, `EngineMode` is read in exactly three places in the engine (only two of them live), and the residue is **110 rows with no twin at all — precisely X1's categories — plus ten that touch the stack**, so 120 to 275 depending on whether a scaffolding-only twin counts. One wave, not four. Every limitation is now stated where a user of the crate meets it (`remu64/src/lib.rs`, `cpu.rs`, `engine.rs`) rather than only here |
-| 4 | **P1.14** `XSAVE`/`XRSTOR` | the last Phase 1 item that is a handler as well as a decision; needs `XCR0` and the `XSTATE_BV` layout |
+| 3b | **X9 implemented** — the twin-coverage classification plus its own floor, and the real cases for the residue | **added 2026-09-05: this row was missing.** Row 3 closed X9's *design*; nothing in the queue then dispatched the wave that builds it, so the largest open correctness number in the tree (1,838 uncovered `CODE32` rows) had no position in the execution order. One wave — the mode-equivalence probe, the census classification with a separate floor, and 120–275 real cases depending on how a scaffolding-only twin is judged |
+| 4 | **P1.14** `XSAVE`/`XRSTOR` | the last Phase 1 item that is a handler as well as a decision; needs `XCR0` and the `XSTATE_BV` layout. **Take `docs/ROADMAP.md` 3C.8 with it** — leaf 0 claims a maximum standard leaf of `0x16` while leaves 3-6 and 8-`0x16` answer zeros, and leaf `0x0D` is exactly the one that becomes load-bearing the moment `XSAVE` is advertised (verified 2026-09-05: `system.rs:28` still returns `0x16`, `:228` still returns `0x80000008`) |
 | 5 | — | **Phase 1 complete**: the 64-bit ISA claim becomes "hardware, complete" |
 | 6 | **Stage 5 wave A** — 5.1 trampoline sizing, 5.2 PE parse + section mapping, 5.3 relocations | **the dependency question is smaller than this row assumed, and it was checked rather than assumed.** `remu64-coverage/src/pe.rs` is already a 431-line hand-rolled PE reader that resolves sections, the image base and the data directories, **and it already handles PE32 and PE32+ at their differing offsets** (`0x10b`: base at opt+28, directories at opt+96; `0x20b`: opt+24 and opt+112), with a unit test for each. Its doc comment argues *against* `object`/`goblin` on the grounds that a coverage number must not be blamable on a third parser's opinion about a malformed image. So the choice is three ways, not two — adopt `object`, extend this parser, or a third crate — and the argument does **not** transfer unexamined, because it was made for a read-only corpus sweep and Stage 5 needs relocations, imports and mapping into a live address space, which is the real new surface |
 | 7 | **the X6 genericity decision**, taken *before* 5.4 is written | one design question, cheap now and expensive later: what type is `PeProcess` generic over, given PE32's different optional header. **Partly pre-answered by row 6's finding**: `pe.rs` handles the two magics by resolving both layouts into one flat struct with a `bitness` field, rather than by a generic. That is one of the two candidate answers, already written and already tested in this tree — so X6 is now "is the flat-struct-plus-bitness shape enough once relocations, imports and a TEB are involved, or does `PeProcess` need the type parameter", which is a sharper question than the row was carrying |
@@ -1088,7 +1134,7 @@ the two disagree, the items are right and this is stale.
 | 13 | **X8 / 7A.3** the synthetic PEB | immediately after 6.3, which is what makes the offset architecture-aware. Before this, "runs a function out of a PE" means "one that never touches the PEB" |
 | 14 | **X6** PE32 loading | needs 6.1 and 6.2 in front of it, and does *not* need the ABI half — loading an image and calling into it are separable, so the loader gets gated before the ABI does |
 | 15 | **Stage 6.5 + 6.6** the 32-bit ABI, outbound and inbound | |
-| 16 | **Stage 6.7** the 32-bit ABI oracle | **blocked on a decision only the user can take**: it needs `rustup target add i686-pc-windows-msvc`, which mutates the toolchain. Until it lands the tree must say the 32-bit ABI is hand-verified while the Win64 ABI is hardware-verified, and that these are not the same claim |
+| 16 | **Stage 6.7** the 32-bit ABI oracle | ~~blocked on a decision only the user can take: it needs `rustup target add i686-pc-windows-msvc`, which mutates the toolchain~~ — **falsified 2026-09-05: nothing blocks it.** `i686-pc-windows-msvc` is already installed for the pinned 1.98.0 toolchain and links and runs a 32-bit exe (PE machine `0x14c`); this row and the "Build targets" section at the top of this file had disagreed for some time and the section was the right one. The item is unwritten, not blocked. Until it lands the tree must still say the 32-bit ABI is hand-verified while the Win64 ABI is hardware-verified, and that these are not the same claim — that half stands, only the reason changed |
 | 17 | — | **all four cells of the 2×2**, at the oracle strength each has earned |
 | 18 | **P5.6** the publish/pin decision, **P5.2** `#![warn(missing_docs)]`, **P5.4** the TUI, **P4.1/P4.2** the decode cache and `convert_register` | product and performance work, none of it blocking a correctness claim |
 

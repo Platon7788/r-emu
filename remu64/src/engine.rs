@@ -2519,14 +2519,29 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// All three had the same shape and the same bug (no address-size
     /// mask), so fixing it in one place is both cleaner and safer.
     ///
-    /// The effective address `base + index*scale + disp` is masked to
-    /// the instruction's address size (32 bits in Mode32 by default,
-    /// 16 bits under a 0x67 prefix) BEFORE the segment base is added.
-    /// Real x86 CPUs wrap effective addresses at the address-size
-    /// boundary; without the mask, a 32-bit `[esp + edx*1 + disp32]`
-    /// crossing 0xFFFFFFFF gets garbage in bits 32-63 and hits
-    /// "Memory not mapped" for an address that hardware would have
-    /// wrapped.
+    /// The effective address `base + index*scale + disp` is masked
+    /// BEFORE the segment base is added. Real x86 CPUs wrap effective
+    /// addresses at the address-size boundary; without the mask, a
+    /// 32-bit `[esp + edx*1 + disp32]` crossing 0xFFFFFFFF gets garbage
+    /// in bits 32-63 and hits "Memory not mapped" for an address that
+    /// hardware would have wrapped.
+    ///
+    /// **What the mask actually reads, which is not the address size.**
+    /// It reads `inst.code_size()`, which iced stamps from the *decoder
+    /// bitness* — its own docs call the field informational. So the
+    /// width is the mode's default and **does not move with a `0x67`
+    /// prefix**: there is no path on which a 16-bit mask is applied, and
+    /// in Mode64 a `67`-prefixed 32-bit address is not wrapped at all.
+    /// Measured, not inferred: in Mode64, `mov rax, 0xFFFFFFF8` followed
+    /// by `67 8B 40 10` computes `0x1_0000_0008` and returns
+    /// `UnmappedMemory`, where hardware reads `[0x8]`.
+    ///
+    /// This comment used to claim the opposite ("16 bits under a 0x67
+    /// prefix"), describing behaviour the function has never had. The
+    /// fix is an address-size attribute derived from the register class
+    /// of `memory_base()`/`memory_index()` — `docs/plans/dual-architecture.md`
+    /// task 4B.2, which is open. Until it lands, this is the honest
+    /// description.
     ///
     /// Segment bases are NOT truncated: Windows FS on x86 points at
     /// TEB in the full 32-bit linear address space; GS on x64 uses

@@ -7,6 +7,8 @@
 > `docs/ROADMAP.md` section 3A for what each one closed and how it was gated. The per-*step*
 > checkboxes below were never ticked because execution ticks tasks rather than steps - they are
 > a record of how the work was planned, not a list of anything outstanding.
+> **The live queue is `docs/plans/production.md`** (banner extended 2026-09-05); this file is
+> history, not backlog, and its 42 unticked step boxes should not be read as open work.
 
 **Goal:** pay down the eight items of measured debt Stage 2 recorded, before the Stage 3B
 decode cache rewrites the very code Stage 2 learned to check.

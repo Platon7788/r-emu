@@ -26,24 +26,43 @@ was re-verified independently before being written down here — see **Verified 
 
 These were checked directly, not taken from a report. Each is the reason a task below exists.
 
+**Audited 2026-09-05 against the tree at `d351b6b`.** Every fact below was re-run rather than
+re-read; two of them are now false and are struck in place, and stale line references are
+corrected. A "verified fact" that nobody re-verifies is a list, and rule 1 says a list is never
+the authority.
+
 1. **`EngineMode` is consulted in exactly three places** in all of `remu64/src`: `stack_width()`
-   (`engine.rs:198-202`), the decoder bitness (`engine.rs:586-590`), and a `CodeSize::Unknown`
-   fallback (`engine.rs:1921-1925`). Everything else that differs in 32-bit mode differs
-   because *iced-x86's decoder bitness* changed the `Code` variant. That design is why Mode32
-   works as well as it does, and it is also why everything mode-dependent that is **not**
+   (~~`engine.rs:198-202`~~ → **`engine.rs:264`**), the decoder bitness
+   (~~`engine.rs:586-590`~~ → **`engine.rs:691`**), and a `CodeSize::Unknown` fallback
+   (~~`engine.rs:1921-1925`~~ → **`engine.rs:2566`**). Still exactly three, re-taken with
+   `grep -rn "self\.mode\|engine\.mode" remu64/src/`. **Corrected 2026-09-05 (task 34): only two
+   of the three are live.** iced stamps `code_size()` from the decoder's bitness, so
+   `CodeSize::Unknown` never occurs on a decoded instruction and mutating that arm alone changes
+   nothing observable; and `stack_width` masks the stack *pointer* rather than sizing the slot,
+   which comes from iced's `stack_pointer_increment`. Everything else that differs in 32-bit mode
+   differs because *iced-x86's decoder bitness* changed the `Code` variant. That design is why
+   Mode32 works as well as it does, and it is also why everything mode-dependent that is **not**
    encoded in the opcode is missing.
-2. **The address-size mask reads `inst.code_size()`** (`engine.rs:1918-1929`), which is the
-   *decoder bitness* — iced's own docs call it "informational". It does not move with a `0x67`
-   prefix. The doc comment directly above it (`engine.rs:1877-1879`) claims it handles exactly
-   that: "*32 bits in Mode32 by default, 16 bits under a 0x67 prefix*". **The comment is wrong
-   about its own code.** There is no path on which a 16-bit mask is applied, and in Mode64 a
-   `67`-prefixed 32-bit address is never wrapped.
-3. **`SYSENTER`/`SYSEXIT` have no dispatch arm** — the only `0F 3x` fast-call arm is
-   `Mnemonic::Syscall` (`engine.rs:1565`). Meanwhile CPUID leaf 1 returns EDX `0xBF6BFBFF`
-   (`system.rs:53`), whose **bit 11 (SEP) is set**. This is the project's own recorded policy
-   being violated: *do not advertise an instruction-set bit via CPUID until it is implemented,
-   or detection-based code will crash on the missing instruction.* On 32-bit Windows
-   `SYSENTER` **is** the system-call gateway (`ntdll!KiFastSystemCall`).
+2. **The address-size mask reads `inst.code_size()`**, which is the *decoder bitness* — iced's
+   own docs call it "informational". It does not move with a `0x67` prefix. The doc comment
+   directly above it claims it handles exactly that: "*32 bits in Mode32 by default, 16 bits
+   under a 0x67 prefix*". **The comment is wrong about its own code.** There is no path on which
+   a 16-bit mask is applied, and in Mode64 a `67`-prefixed 32-bit address is never wrapped.
+   **Still true, and now executed rather than argued (2026-09-05).** In `Mode64`,
+   `mov rax, 0xFFFFFFF8` then `67 8B 40 10` returns
+   `Err(UnmappedMemory { address: 4294967304, size: 4, kind: Read })` — i.e. it computed
+   `0x1_0000_0008` instead of wrapping to `0x8`, exactly as this fact predicted. The doc comment
+   has been corrected to describe what the code does and to name 4B.2 as the item that would
+   make the old sentence true; the **behaviour** is unchanged and 4B.2 is still open.
+3. ~~**`SYSENTER`/`SYSEXIT` have no dispatch arm** … Meanwhile CPUID leaf 1 returns EDX
+   `0xBF6BFBFF`, whose **bit 11 (SEP) is set**.~~ **Half-falsified 2026-09-05 by 4B.1, which
+   landed.** `SYSENTER`/`SYSEXIT` still have no dispatch arm — `grep -rn "Sysenter\|Sysexit"
+   remu64/src/` returns nothing — but the CPUID half is fixed: leaf 1 EDX is now `0xBF6BF3DF`
+   with **bit 11 (SEP) and bit 5 (MSR) cleared**, and `isa_surface.expected` records
+   `FEATURE SEP unclaimed [CPUID.(00000001H):EDX bit 11 clear]`. The policy violation this fact
+   existed to report is closed; implementing `SYSENTER` (4B.5) remains open, and restoring the
+   bit is part of that item and not of this one. On 32-bit Windows `SYSENTER` **is** the
+   system-call gateway (`ntdll!KiFastSystemCall`), which is why 4B.5 stays on the list.
 4. **`ProcessTrait::get_architecture()` has zero callers** anywhere in the workspace. Every
    implementation returns `X64`, `ProcessArchitecture::X86` is dead, and `VMContext::new`
    hardcodes `EngineMode::Mode64` + `set_gs_base` without ever asking.
@@ -57,11 +76,16 @@ These were checked directly, not taken from a report. Each is the reason a task 
    **200,000 round trips, 53 ns each, zero mismatches.** The stack pointer must be switched to
    a below-4-GiB stack across the excursion — entering compat mode truncates RSP to ESP, and
    omitting that is a crash, not a wrong answer.
-7. **`pe_symbolizer` is PE32+ only and rejects PE32 loudly** (`pe_symbolizer.rs:237-240`,
-   magic must be `0x20b`), and reads the data directory at `opt_header + 0x70` — the PE32+
-   offset; PE32's is `+0x60`. **There is no PE *loader* anywhere in the workspace** — nothing
-   maps sections, applies relocations or binds imports. `pe_symbolizer` reads symbols out of
-   memory something else already mapped.
+7. **`pe_symbolizer` is PE32+ only and rejects PE32 loudly** (`pe_symbolizer.rs:238`, magic must
+   be `0x20b` — re-checked 2026-09-05), and reads the data directory at `opt_header + 0x70` — the
+   PE32+ offset; PE32's is `+0x60`. **There is no PE *loader* anywhere in the workspace** —
+   nothing maps sections, applies relocations or binds imports. `pe_symbolizer` reads symbols out
+   of memory something else already mapped. **Amended 2026-09-05:** a PE *reader* has since
+   appeared — `remu64-coverage/src/pe.rs`, which resolves sections, the image base and the data
+   directories and **already handles both PE32 and PE32+** at their differing offsets, with a
+   unit test for each. That does not make it a loader, and its own doc comment argues against
+   reusing it, but it does change Stage 5.2's dependency question from two options to three; see
+   `production.md`'s queue rows 6 and 7.
 8. **Every `rdex` address-space constant is above 4 GiB** and unrepresentable in a 32-bit
    guest: `stack_base = 0x7fff_f000_0000` (`executor.rs:39`), `DEFAULT_HEAP_BASE =
    0x0000_7FFC_0000_0000` (`heap.rs:34`), `DEFAULT_TRAMPOLINE_BASE = 0x0000_7FFE_0000_0000`
@@ -71,9 +95,23 @@ These were checked directly, not taken from a report. Each is the reason a task 
    stride (`tls.rs:20`, `:87`; 32-bit is `0xE10` with a 4-byte stride). Guest code reads these
    *through the segment register*, so a wrong offset is caught by no handler — it silently
    reads a different, live field of the TEB.
-10. **`i686-pc-windows-msvc` is available but not installed** — `rustup target list --installed`
-    returns only `x86_64-pc-windows-msvc`. Adding it mutates the toolchain and is the one
-    decision in this plan that is the user's, not mine.
+10. ~~**`i686-pc-windows-msvc` is available but not installed** — `rustup target list
+    --installed` returns only `x86_64-pc-windows-msvc`. Adding it mutates the toolchain and is
+    the one decision in this plan that is the user's, not mine.~~
+    **Falsified 2026-09-05, measured.** Inside this repository — i.e. under the toolchain
+    `rust-toolchain.toml` pins, `1.98.0-x86_64-pc-windows-msvc` — `rustup target list
+    --installed` answers **both** `i686-pc-windows-msvc` and `x86_64-pc-windows-msvc`, and
+    `rustc +1.98.0 --target i686-pc-windows-msvc` links an executable containing an
+    `extern "stdcall"` callee whose PE machine field is `0x14c`; it runs and prints its answer.
+    The x86 MSVC linker is present.
+    **The caveat, because it is probably how the original reading arose:** the same build from a
+    directory *outside* the repo uses the default toolchain, which does not have the target, and
+    fails with "the `i686-pc-windows-msvc` target may not be installed". The correct statement is
+    "installed for the pinned toolchain this repo uses", not "installed globally".
+    **Consequence: Stage 6.7 is not blocked, and never was blocked on tooling.** What stays true
+    is the other half — until 6.7 is written the 32-bit ABI is hand-verified while the Win64 ABI
+    is hardware-verified, and those are not the same claim. Only the *reason* 6.7 is open
+    changed: it has not been written.
 11. **`object 0.40.0` costs exactly one crate.** Resolved and built against the pinned 1.98.0
     toolchain with `--no-default-features --features read_core,pe,std`; `cargo tree` shows
     `object → memchr 2.8.3` and nothing else, and `memchr 2.8.3` is **already in the
@@ -354,10 +392,13 @@ one deliberately); no PEB; no SEH/VEH dispatch or unwinding; no delay-load; no .
   the native reference by running the same bytes through **Stage 4A's compatibility-mode
   excursion**. No child process, no IPC, no state-transfer protocol duplicated into a second
   binary — and it joins the two halves of this plan rather than adding a third mechanism.
-  *(**This is the one step that needs the user's decision**: it requires
-  `rustup target add i686-pc-windows-msvc`, which mutates the toolchain. Until it lands, the
-  tree must state that the 32-bit ABI is hand-verified while the Win64 ABI is hardware-verified,
-  and that these are not the same claim.)*
+  *(~~**This is the one step that needs the user's decision**: it requires
+  `rustup target add i686-pc-windows-msvc`, which mutates the toolchain.~~ **Falsified
+  2026-09-05 — see Verified fact 10.** The target is already installed for this repo's pinned
+  toolchain and links and runs a 32-bit executable, so nothing blocks this step; it is simply
+  unwritten, and should be scheduled like any other task. What stands unchanged: until it lands,
+  the tree must state that the 32-bit ABI is hand-verified while the Win64 ABI is
+  hardware-verified, and that these are not the same claim.)*
 
 ---
 
@@ -493,11 +534,20 @@ checks something unmodelled will fail loudly and name it, which is the useful ou
 
 ## The claim this plan is allowed to make at each point
 
+**Corrected 2026-09-05.** The 32-bit column used to say a bare "hardware" from Stage 4A onward.
+That reads across from "an oracle case exists for this mode" to "this mode is proven", and the
+census does not support it: 290 of 2,257 `CODE32` `Executes` rows are oracle-covered, against
+2,271 of 2,402 at `CODE64`. `production.md`'s own claim table says "hardware where the modes
+differ; dispatched-only elsewhere", and the two files disagreeing about the same claim is exactly
+the defect this pass exists to remove — so this one now matches it. **Do not read a number out of
+this table**; the census prints both, floored, on every run.
+
 | after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
 | --- | --- | --- | --- | --- | --- | --- |
 | before Stage 4 | hardware | author's own tests | hardware | — | yes | no |
-| **now (Stage 4A complete)** | hardware | **hardware** — the BCD adjusts, INC/DEC-vs-REX, ARPL-vs-MOVSXD, absolute-disp32-vs-RIP-relative, SALC, and the string address-size fallback | hardware | — | yes | no |
-| Stage 4 | hardware | **hardware** | hardware | — | yes | no |
-| Stage 5 | hardware | hardware | hardware | — | yes | **yes, x64, hardware-checked** |
-| Stage 6.6 | hardware | hardware | hardware | hand-written | yes | yes, both widths |
-| Stage 6.7 | hardware | hardware | hardware | **hardware** | yes | yes |
+| **now (Stage 4A complete)** | **hardware, complete** — the `CODE64` gap list is empty; the remainder carry a written "no case can be written" argument | **hardware where the modes differ** — the BCD adjusts, INC/DEC-vs-REX, ARPL-vs-MOVSXD, absolute-disp32-vs-RIP-relative, SALC, the string address-size fallback, the 4-byte stack slot, PUSHA/POPA and the counter branches. **Dispatched-and-asserted elsewhere**, which is most of it | hardware | — | yes, x64 only | no |
+| Stage 4 | hardware, complete | as above, plus 4B's semantics | hardware | — | yes, x64 only | no |
+| X9 | hardware, complete | **hardware, or a checked twin-coverage classification that is counted separately and never called covered** | hardware | — | yes, x64 only | no |
+| Stage 5 | hardware, complete | as X9 left it | hardware | — | yes, x64 only | **yes, x64, hardware-checked** |
+| Stage 6.6 | hardware, complete | as X9 left it | hardware | **hand-written** | yes, both widths | yes, x64; x86 only after X6 |
+| Stage 6.7 | hardware, complete | as X9 left it | hardware | **hardware** | yes, both widths | as above |

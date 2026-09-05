@@ -1,5 +1,11 @@
 # Stage 2 — Real-code execution capability (implementation plan)
 
+> **STATUS: COMPLETE — history, not backlog (banner added 2026-09-05).** Stage 2 closed
+> 2026-08-29; `docs/ROADMAP.md` § "Stage 2" carries the per-task record, the exit criterion and
+> the one honest caveat about the third-party dump the example needs. This file is the
+> implementation argument, kept because the reasoning is reusable. **The live queue is
+> `docs/plans/production.md`.**
+
 Argues from the spec in `docs/ROADMAP.md` § "Stage 2 — Real-code execution capability".
 The ROADMAP section is the binding authority; this file is how we get there.
 

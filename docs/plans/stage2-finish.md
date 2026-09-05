@@ -1,5 +1,13 @@
 # Stage 2 — finishing the leftovers
 
+> **STATUS: COMPLETE — history, not backlog (banner added 2026-09-05).** Every task here landed
+> in Stage 2; `docs/ROADMAP.md` § "Stage 2 — Real-code execution capability" is the record of
+> what each one closed and how it was gated. This file has no checkboxes, so nothing in it is
+> outstanding *by omission* — it is the argument for how the work was planned. **The live queue
+> is `docs/plans/production.md`.** Task 11's three-way hook outcome (`FaultOutcome::{Handled,
+> Declined, Stop}`) is in `remu64/src/hooks.rs` and Task 13's generalisation is recorded in the
+> ROADMAP's Stage 2 exit-criterion note, including the caveat about the third-party dump.
+
 Everything recorded as honestly-unclosed when Stage 2 merged (`d32fdb4`). The Global
 Constraints from `docs/plans/stage2-real-code.md` apply unchanged to every task here:
 edition 2024 / toolchain 1.98.0, no undeclared dependencies; `cargo fmt --all` and
