@@ -17,6 +17,27 @@ members = [
 [profile.release]
 debug = true
 
+# The emulator is optimized even in a debug build, and the test suite is why.
+#
+# `cargo test` builds everything at `opt-level = 0` by default, and the
+# differential oracle runs one instruction through remu64 a hundred thousand
+# times per case over three hundred-odd cases. The interpreter loop is the hot
+# code in that, and at `opt-level = 0` it is the slowest it can possibly be.
+# Optimizing only this package keeps the test files themselves cheap to compile,
+# which is where the edit-run cycle actually lives.
+#
+# **`overflow-checks` and `debug-assertions` stay on, deliberately.** They are
+# not incidental here: `execute_sar`'s comment records that without a
+# size-aware mask, `val as i16 >> 40` panics in debug with "attempt to shift
+# right with overflow" — that check has caught real bugs, and `opt-level` is an
+# independent setting from it. Buying speed by turning them off would be the
+# wrong trade in a tree whose whole argument is that a wrong answer is worse
+# than a slow one.
+[profile.dev.package.remu64]
+opt-level = 3
+overflow-checks = true
+debug-assertions = true
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
