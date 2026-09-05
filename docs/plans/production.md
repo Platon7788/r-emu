@@ -865,22 +865,44 @@ Over `isa_surface.expected`'s claimed set:
 | --- | --- | --- |
 | `Executes` rows | 2402 | 2257 |
 | oracle-covered | 1252 | 55 |
-| **not covered** | **541** | **1618** |
-| named exemption | 609 | 584 |
+| **not covered** | **1049** | **2106** |
+| named exemption | 101 | 96 |
 | covered but not `Executes` | **0** | **0** |
+
+**These numbers were 541 and 609 for one commit, and the correction is the more
+useful half of this item.** The largest exemption removed 500 EVEX rows on a reason that described
+a *different* set: it spoke of masks, broadcasts and absent ZMM state, but P1.6's guard had already
+refused every such encoding — those are 668 separate `RefusedByGuard` rows that were never in the
+gap list, and the exemption's own worked example is one of them. Not one of the 500 it removed
+names a ZMM operand. They are the plain EVEX.128/256 forms `engine/evex.rs` argues are bit-for-bit
+the VEX computation, they are writable on this host, and a case for one would be expected to
+*pass*. The ceiling then pinned that shut, so restoring them would have read as a regression. Eight
+DIV/IDIV rows moved out for a related reason — "cannot write a case" was really "did not", since
+the harness already constrains inputs after the draw. **An exemption channel is only as honest as
+its reasons, and a reason nobody re-reads against the rows it captures is the same defect as a
+hand-written list beside a generated artefact.**
 
 The last row is the one to read first: two independent measurements — the expectation file and the
 oracle's own record of what it ran — **do not disagree about a single encoding**.
 
-**The 541 are not what the plan assumed, and that is the finding.** The largest block is not an
+**The uncovered rows are not what the plan assumed, and that is the finding.** The largest block is not an
 exotic family; it is the **integer core in its alternate operand forms**: 123 ALU
 other-direction/immediate/accumulator encodings, 51 shift-and-rotate count forms, 39 `CMOVcc`, 28
 in the MOV family, 26 VEX BMI. `Add_rm8_r8` is covered; `Add_r8_rm8`, `Add_rm8_imm8` and
 `Add_AL_imm8` are not. What is untested in those rows is **operand decode and write-back**, not
 arithmetic — the handler behind them is shared with a covered sibling. So the remaining Phase 1
-work is **wider and shallower than the queue assumed**: 215 of the 541 fall into four bulk batches
-of alternate encodings, which is a different kind of task from the family-at-a-time waves that got
-the tree this far, and should be scoped as batches rather than as families.
+work is **wider and shallower than the queue assumed**: 215 of them fall into four bulk batches of
+alternate encodings, which is a different kind of task from the family-at-a-time waves that got the
+tree this far, and should be scoped as batches rather than as families.
+
+Two cautions on reading the list, both from the review that corrected the number. **Roughly 45 rows
+are alias noise** a planner should discount — the 24 fence rows are `LFENCE`/`MFENCE`/`SFENCE` plus
+seven ModRM aliases each, 12 are the `/6` alias of `SHL`, 5 are `Prefetchreserved3..7`. And **a set
+of rows are architecturally distinct rather than operand forms**, and must not be batched with
+them: `Movsxd_r16_rm16`/`_r32_rm32` do not sign-extend at all, `Bswap_r16` is undefined per the SDM,
+`Lea_r16_m`/`_r32_m` truncate the address to the operand size, the 24 RCL/RCR rows reduce the count
+modulo 9 or 17 — a different algorithm, not a different write-back — and
+`VEX_Vmovsd_xmm_xmm_xmm_0F11` merges the upper lane where its memory form zeroes it.
 
 A qualifier the census measures rather than assumes: **175 of the 1252 covered CODE64 rows are only
 ever executed inside a multi-instruction sequence**, never as a case's own subject. That is real
@@ -889,11 +911,17 @@ exactly that reason — deleting the only case whose whole blob is `Add_rm8_r8` 
 that third floor existed, because a `setter` in `branches.rs` issues the same instruction as
 scaffolding.
 
-**The 609 exemptions are not a clean bill of health.** EVEX is 500 of them, and those rows are
-actively *wrong* rather than merely untested — an EVEX encoding dispatches onto a VEX handler that
-models neither the mask nor the broadcast nor the upper 256 bits. "Exempt" here means "an oracle
-case cannot express it", not "this is fine". An **exempt ceiling** guards the number so a predicate
-cannot be widened into an excuse: taking it from 609 to 610 fails.
+**What survives as exempt is now small and argued**: MMX (no MM register file to put an input in),
+seven genuinely process-killing faults, and three encodings whose host state remu64 deliberately
+does not model. "Exempt" means "an oracle case cannot be *written*", never "this is fine". Two
+ceilings guard it, one per bitness — the CODE32 one added because the original guarded only CODE64,
+on the side with three times the gaps.
+
+**A limitation recorded rather than fixed, because it is its own task:** the census counts `Code`
+variants, not cases. Deleting five of six round constants from `differential/aes.rs` removes ten of
+twelve `AESKEYGENASSIST` cases and **no number moves**, because 315 covered rows have two or more
+providers. This branch's own lesson — a ratchet only ratchets on the unit it counts — applied one
+level short.
 
 **Why P1.12 moved up.** As written it is a definition — "every `Code` in the claimed set
 classifies, and every `Executes` is oracle-covered or carries a named in-tree exemption" — and a
