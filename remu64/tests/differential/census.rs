@@ -918,7 +918,7 @@ const GAP_LIST_HEADER: &str = "\
 /// `branches.rs` issues the same instruction on its way to setting flags. This
 /// is the count that shrinks in that case. Same lesson as X1's second floor: a
 /// ratchet only ratchets on the unit it counts.
-const CODE64_SOLO_FLOOR: usize = 1199;
+const CODE64_SOLO_FLOOR: usize = 1200;
 
 /// The CODE32 counterpart of [`CODE64_SOLO_FLOOR`].
 const CODE32_SOLO_FLOOR: usize = 39;

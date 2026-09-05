@@ -52,11 +52,16 @@
 //!    here.
 //!
 //! 3. **16-bit destinations preserve bits 63:16; 32-bit destinations clear bits
-//!    63:32.** Opposite rules, both in this batch. Every 16-bit case writes
-//!    `BX` and every 32-bit case writes `EBX`, out of a state whose RBX is
-//!    drawn full-width, so the upper half is non-zero on essentially every
-//!    draw: a 16-bit write that zero-extended, or a 32-bit write that merged,
-//!    is a divergence in RBX's high bits even when the low half is right. See
+//!    63:32.** Opposite rules, both in this batch. Most 16-bit cases write `BX`
+//!    and most 32-bit ones write `EBX`, out of a state whose RBX is drawn
+//!    full-width, so the upper half is non-zero on essentially every draw: a
+//!    16-bit write that zero-extended, or a 32-bit write that merged, is a
+//!    divergence in RBX's high bits even when the low half is right.
+//!    **Both register files are pinned, not just B.** The `_rm16_r16` rows
+//!    write `AX` or (for `CMP`/`TEST`) nothing, `add`/`sub`/`cmp r16,r16`
+//!    write `AX`, and every accumulator and direction row writes `EAX` — a
+//!    review confirmed it by zero-extending the `AX` write instead of the `BX`
+//!    one and watching nine cases across three rosters go red. See
 //!    [`sixteen_bit_full_immediates`] and [`thirty_two_and_sixty_four_bit_full_immediates`].
 //!
 //! 4. **The accumulator short forms have no ModRM byte.** `04 ib` is
@@ -706,6 +711,20 @@ fn byte_immediate_forms() -> Vec<Form> {
             asm(|a| a.cmp(ebx, IMM8_NEG)),
             Code::Cmp_rm32_imm8,
         ),
+        // `AND r/m32, imm8` was left out of the first revision of this roster
+        // on the grounds that the census already called it covered. It does —
+        // but **only SEQUENCE-ONLY**, and its one site is `transfers.rs`'s
+        // `and r9d, 1`: a *positive* immediate inside scaffolding, which is
+        // exactly the input this test's doc says cannot see the sign extension.
+        // Measured rather than argued: with `Immediate8to32` zero-extended,
+        // `transfers.rs` stays green and only this roster fails. One table row
+        // closes the one hole in an otherwise complete 8/16/32/64 x 9-mnemonic
+        // matrix.
+        logic(
+            "and r32,imm8sx",
+            asm(|a| a.and(ebx, IMM8_NEG)),
+            Code::And_rm32_imm8,
+        ),
         logic(
             "or r32,imm8sx",
             asm(|a| a.or(ebx, IMM8_NEG)),
@@ -777,7 +796,7 @@ fn byte_immediate_forms() -> Vec<Form> {
 /// The 16-bit destination rows: `66 81 /r iw`, plus the four `_rm16_r16` rows
 /// the census still had open.
 ///
-/// Every one writes `BX`, and RBX is drawn full width, so **bits 63:16 are
+/// Most write `BX`; the `_rm16_r16` rows write `AX` or nothing, so both files are pinned, and RBX is drawn full width, so **bits 63:16 are
 /// non-zero on essentially every draw and must come out unchanged**. That is
 /// the assertion; it is the harness's ordinary full-width register comparison
 /// and it needs nothing declared, but it only means something because the
@@ -849,7 +868,7 @@ fn sixteen_bit_forms() -> Vec<Form> {
 
 /// The 32- and 64-bit destination rows: `81 /r id` and `REX.W 81 /r id`.
 ///
-/// Every 32-bit case writes `EBX` out of a full-width RBX, so **bits 63:32 must
+/// Most 32-bit cases write `EBX`, and the accumulator and direction rows write `EAX` out of a full-width RBX, so **bits 63:32 must
 /// come out zero** — the opposite rule from the test above, applied to the same
 /// register in the same harness, which is what makes an implementation that
 /// used one rule for both impossible to pass. The 64-bit cases use the same
@@ -1074,15 +1093,26 @@ fn the_alu_form_roster_covers_the_encodings_it_claims() {
 /// would leave that row uncovered while every test here still passed. The
 /// census would catch it — its covered floor is the real ratchet — but it
 /// catches it as a number nobody can attribute, and this catches it by name.
+///
+/// **123, not 122.** The gap list held 122; the 123rd is `And_rm32_imm8`, which
+/// the census already called covered — but **`SEQUENCE-ONLY`**, from
+/// `transfers.rs`'s `and r9d, 1`, a positive immediate inside scaffolding.
+/// That is exactly the input this file's sign-extension test says cannot see
+/// the property, and a review proved it by measurement: with `Immediate8to32`
+/// zero-extended, `transfers.rs` stays green and only this roster fails. So the
+/// batch closes one row more than the list named, and the extra row is the
+/// difference between "some case ran this encoding" and "a case is pointed at
+/// what this encoding does".
 #[test]
-fn the_roster_claims_one_hundred_and_twenty_two_distinct_encodings() {
+fn the_roster_claims_one_hundred_and_twenty_three_distinct_encodings() {
     use std::collections::BTreeSet;
 
     let claimed: BTreeSet<Code> = every_form().into_iter().map(|f| f.code).collect();
     assert_eq!(
         claimed.len(),
-        122,
-        "this file is the census's 122-row ALU gap batch; it now claims {} distinct encodings",
+        123,
+        "this file is the census's 122-row ALU gap batch plus And_rm32_imm8; \
+         it now claims {} distinct encodings",
         claimed.len()
     );
 }

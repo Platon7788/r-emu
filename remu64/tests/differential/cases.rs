@@ -25,11 +25,19 @@ fn adc_sbb_carry_propagation() {
         Case::new("adc r64,r64", asm(|a| a.adc(rax, rbx))),
         Case::new("adc r32,r32", asm(|a| a.adc(eax, ebx))),
         Case::new("adc r16,r16", asm(|a| a.adc(ax, bx))),
+        // The eleven accumulator rows below name their register explicitly —
+        // `adc rax,imm32` rather than `adc r64,imm32` — because `alu_forms.rs`
+        // introduced ModRM rows for the same nine mnemonics and widths, and a
+        // case's name is not decoration here: `seed_for` derives its whole RNG
+        // stream from the name, so two cases sharing one would have drawn the
+        // *identical* input sequence instead of two independent ones, and a
+        // divergence line would not say which encoding diverged. Accumulator
+        // rows say `al`/`ax`/`eax`/`rax`; ModRM rows say `r8`/`r16`/`r32`/`r64`.
         Case::new("adc r8,r8", asm(|a| a.adc(al, bl))),
-        Case::new("adc r64,imm32", asm(|a| a.adc(rax, -1i32))),
-        Case::new("adc r32,imm32", asm(|a| a.adc(eax, -1i32))),
-        Case::new("adc r16,imm16", asm(|a| a.adc(ax, 0xFFFFu32 as i32))),
-        Case::new("adc r8,imm8", asm(|a| a.adc(al, 0xFFu32 as i32))),
+        Case::new("adc rax,imm32", asm(|a| a.adc(rax, -1i32))),
+        Case::new("adc eax,imm32", asm(|a| a.adc(eax, -1i32))),
+        Case::new("adc ax,imm16", asm(|a| a.adc(ax, 0xFFFFu32 as i32))),
+        Case::new("adc al,imm8", asm(|a| a.adc(al, 0xFFu32 as i32))),
         // Named `adc r64,imm8sx` until the ALU-forms batch measured it. It is
         // not: iced's `CodeAsmAdc<AsmRegister64, i32>` tests `op0 == RAX`
         // before it tests whether the immediate fits in a byte, so an
@@ -46,9 +54,9 @@ fn adc_sbb_carry_propagation() {
         Case::new("sbb r32,r32", asm(|a| a.sbb(eax, ebx))),
         Case::new("sbb r16,r16", asm(|a| a.sbb(ax, bx))),
         Case::new("sbb r8,r8", asm(|a| a.sbb(al, bl))),
-        Case::new("sbb r64,imm32", asm(|a| a.sbb(rax, -1i32))),
-        Case::new("sbb r32,imm32", asm(|a| a.sbb(eax, -1i32))),
-        Case::new("sbb r8,imm8", asm(|a| a.sbb(al, 0xFFu32 as i32))),
+        Case::new("sbb rax,imm32", asm(|a| a.sbb(rax, -1i32))),
+        Case::new("sbb eax,imm32", asm(|a| a.sbb(eax, -1i32))),
+        Case::new("sbb al,imm8", asm(|a| a.sbb(al, 0xFFu32 as i32))),
         Case::new("sbb r64,rsame", asm(|a| a.sbb(rax, rax))),
     ];
     let mut h = Harness::new();
@@ -68,12 +76,12 @@ fn add_sub_cmp_neg_inc_dec() {
         Case::new("add r32,r32", asm(|a| a.add(eax, ebx))),
         Case::new("add r16,r16", asm(|a| a.add(ax, bx))),
         Case::new("add r8,r8", asm(|a| a.add(al, bl))),
-        Case::new("add r64,imm32", asm(|a| a.add(rax, i32::MIN))),
+        Case::new("add rax,imm32", asm(|a| a.add(rax, i32::MIN))),
         Case::new("sub r64,r64", asm(|a| a.sub(rax, rbx))),
         Case::new("sub r32,r32", asm(|a| a.sub(eax, ebx))),
         Case::new("sub r16,r16", asm(|a| a.sub(ax, bx))),
         Case::new("sub r8,r8", asm(|a| a.sub(al, bl))),
-        Case::new("sub r64,imm32", asm(|a| a.sub(rax, i32::MIN))),
+        Case::new("sub rax,imm32", asm(|a| a.sub(rax, i32::MIN))),
         Case::new("cmp r64,r64", asm(|a| a.cmp(rax, rbx))),
         Case::new("cmp r32,r32", asm(|a| a.cmp(eax, ebx))),
         Case::new("cmp r8,r8", asm(|a| a.cmp(al, bl))),
@@ -236,8 +244,8 @@ fn logical_ops() {
         Case::new("test r64,r64", asm(|a| a.test(rax, rbx))).defined(defined),
         Case::new("test r32,r32", asm(|a| a.test(eax, ebx))).defined(defined),
         Case::new("test r8,r8", asm(|a| a.test(al, bl))).defined(defined),
-        Case::new("and r64,imm32", asm(|a| a.and(rax, -256i32))).defined(defined),
-        Case::new("or r32,imm32", asm(|a| a.or(eax, 0x0F0Fi32))).defined(defined),
+        Case::new("and rax,imm32", asm(|a| a.and(rax, -256i32))).defined(defined),
+        Case::new("or eax,imm32", asm(|a| a.or(eax, 0x0F0Fi32))).defined(defined),
         // NOT writes no flags at all: this is purely a preservation check.
         Case::new("not r64", asm(|a| a.not(rax))),
         Case::new("not r32", asm(|a| a.not(eax))),
