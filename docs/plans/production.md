@@ -828,6 +828,39 @@ taken at a second width. The point of writing it down now is that **5.4's "which
 `PeProcess` generic over" is cheap to decide before it is written and expensive after**, and that
 question is invisible from inside an x64-only reading of Stage 5.
 
+## A hand-written test that pins the wrong answer, and how many there are
+
+**Measured, not suspected.** The BMI wave fixed four flag rules in the engine, and **three of the
+four had a hand-written test asserting the wrong rule**: `blsmsk_test.rs` and `blsr_test.rs` both
+agreed with an inverted `CF`, and `bzhi_test.rs` asserted "CF should be cleared" in three tests
+whose indices were 32, 64 and 100 — the exact inputs where the architecture sets it. Five stale
+assertions in three files, in a corner where only four rules were examined.
+
+`BLSI` is why it survived so long: it is the one member of the family whose `CF` rule is the
+*opposite* of its siblings', and remu64 had that one right. A reader checking the roster saw a
+consistent set of tests and one correct instruction, and had no reason to look further.
+
+**This is the fifth kind of blind spot this tree has found, and the most dangerous.** An absent
+test leaves a gap somebody can measure — `census.rs` exists to count exactly those. A test that
+pins the wrong answer makes the gap *invisible*, and worse, makes fixing the bug look like breaking
+a test. The known instance recorded before this one is `xsave_state_test.rs`, which pins the wrong
+answer for the unmasked reserved control and status word bits; that one has been carried as a
+deferred defect for several branches on the grounds that fixing the masking means changing the
+test, which is precisely the trap.
+
+- [ ] **P1.15. Audit the hand-written tests that assert a flag rule the oracle does not cover.**
+  The differential oracle is the reference, so any rule it checks is safe by construction. The
+  exposure is exactly the set of hand-written assertions about instructions or corners the oracle
+  does **not** reach — and that set is enumerable now that `census.rs` prints the uncovered rows.
+  Take each, state the SDM's rule in writing, and compare. Expect a non-trivial hit rate: the one
+  corner anybody has looked at came in at three of four.
+
+  Two rules for whoever takes it. **Do not fix an assertion by reading the code it tests** — that
+  is how three of these were written in the first place. Read the SDM, or better, write a
+  differential case and let the hardware answer. And **where a case can be written, write it
+  instead of correcting the assertion**: a hand-written pin is a last resort for what the oracle
+  cannot reach, not a substitute for asking.
+
 ## The queue, in execution order
 
 The items above are grouped by *kind* — phases, the 32-bit axis, the 2×2. That is the right way to
@@ -840,7 +873,7 @@ the two disagree, the items are right and this is stale.
 | --- | --- | --- |
 | 1 | **X1** Mode32 coverage as a derived number, then the cases where the modes differ | **done** — `census.rs`, two floors |
 | 2 | **P1.12** what "complete" means, as a *mechanism* | **done, and it did what it was moved up to do** — it found the rest of Phase 1 instead of assuming it. See the measurement below; it changes rows 3 and 4 |
-| 2a | **the 329** — close the gap list the census produced, broadest batch first | **new, and it is most of what is left of Phase 1.** Cut from the measurement rather than from a roster nobody re-read |
+| 2a | **the 301** — close the gap list the census produced, broadest batch first | **new, and it is most of what is left of Phase 1.** Cut from the measurement rather than from a roster nobody re-read |
 | 3 | **X2, X3, P1.13, P5.5/X5** — the decisions wave | four "decide in writing" items with no code between them: descriptor queries, whether `BOUND`/`LES`/`LDS` are real, MMX, Mode16. Batchable, and each is an hour of measurement plus a paragraph |
 | 4 | **P1.14** `XSAVE`/`XRSTOR` | the last Phase 1 item that is a handler as well as a decision; needs `XCR0` and the `XSTATE_BV` layout |
 | 5 | — | **Phase 1 complete**: the 64-bit ISA claim becomes "hardware, complete" |
@@ -865,8 +898,8 @@ Over `isa_surface.expected`'s claimed set:
 | | CODE64 | CODE32 |
 | --- | --- | --- |
 | `Executes` rows | 2402 | 2257 |
-| oracle-covered | **1972** | **183** |
-| **not covered** | **329** | **1978** |
+| oracle-covered | **2000** | **196** |
+| **not covered** | **301** | **1965** |
 | named exemption | 101 | 96 |
 | covered but not `Executes` | **0** | **0** |
 
@@ -921,7 +954,7 @@ memory form is a *store*, which zeroes nothing. What that row actually adds is w
 holds the destination — operand decode, i.e. exactly the bulk category the paragraph was carving
 it out of.
 
-A qualifier the census measures rather than assumes: **176 of the 1972 covered CODE64 rows are only
+A qualifier the census measures rather than assumes: **178 of the 2000 covered CODE64 rows are only
 ever executed inside a multi-instruction sequence**, never as a case's own subject. That is real
 coverage of the sequence and weak coverage of the encoding, and it is floored separately for
 exactly that reason — deleting the only case whose whole blob is `Add_rm8_r8` moved *nothing* until
@@ -956,7 +989,7 @@ and it may well lengthen that worklist, which is the point.
 
 | after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
 | --- | --- | --- | --- | --- | --- | --- |
-| today | **hardware for 1972 of 2402 encodings**; the other 329 dispatch and have never met silicon (85.6% of *shipped-binary* encodings execute — a different denominator) | **hardware where the modes differ** (X1 done: the stack width, `PUSHA`/`POPA`, the counter branches, BCD, the decode divergences, the strings); dispatched-only elsewhere | hardware | — | yes | no |
+| today | **hardware for 2000 of 2402 encodings**; the other 301 dispatch and have never met silicon (85.6% of *shipped-binary* encodings execute — a different denominator) | **hardware where the modes differ** (X1 done: the stack width, `PUSHA`/`POPA`, the counter branches, BCD, the decode divergences, the strings); dispatched-only elsewhere | hardware | — | yes | no |
 | Phase 1 | hardware, **complete** | unchanged — Phase 1 is a 64-bit phase | hardware | — | yes | no |
 | Phase 2 | complete | as X1 left it | hardware | — | yes | **x64, hardware-checked**; x86 not loadable |
 | Phase 3 / X4 | complete | as X1 left it | hardware | **hardware** (6.7) | yes | x64 hardware-checked; x86 only after **X6** |
@@ -969,7 +1002,7 @@ behind it on every run rather than leaving a figure here to go stale.
 
 **And the 64-bit cell has now earned the same criticism.** "Hardware, 85.6% of encodings" is the
 real-binary coverage figure — a different denominator, and a true one — but P1.12 measured that
-**1049 of 2402 dispatching CODE64 encodings had never been compared against silicon** — 329 after the ALU, shift/CMOV and EVEX batches, and the figure moves with every wave, so `census.rs` prints it rather than this file
+**1049 of 2402 dispatching CODE64 encodings had never been compared against silicon** — 301 after the ALU, shift/CMOV, EVEX and BMI batches, and the figure moves with every wave, so `census.rs` prints it rather than this file
 pinning it. Reading
 "hardware" across from a dispatch-arm count is exactly what this branch faulted the 32-bit column
 for, and the fix is the same: the cell says what it can prove, and the rest is work with a number
