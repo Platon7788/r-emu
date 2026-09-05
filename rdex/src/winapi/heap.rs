@@ -66,11 +66,38 @@ pub struct HeapAllocator {
     /// out at least once.
     brk: u64,
     installed: bool,
-    /// Payload address to payload size, for every block the guest currently
-    /// owns.
-    live: HashMap<u64, u64>,
-    /// Returned blocks available for reuse, as `(address, size)`.
+    /// Payload address to what is known about the block, for every block the
+    /// guest currently owns.
+    live: HashMap<u64, Block>,
+    /// Returned blocks available for reuse, as `(address, size)`, where the
+    /// size is the *committed* one — the bytes the block really occupies.
     free: Vec<(u64, u64)>,
+}
+
+/// What a live block records.
+///
+/// Two numbers rather than one, and the reason is `HeapSize`. The real NT heap
+/// keeps both as well: the block's own extent, and `_HEAP_ENTRY.UnusedBytes`,
+/// the difference between it and what the caller asked for. `RtlSizeHeap`
+/// subtracts them and hands back **the request, to the byte** — measured on a
+/// live Windows host by `rdex/tests/winapi_host_oracle.rs`, for every size from
+/// 0 to a megabyte, and not merely read out of the documentation.
+///
+/// This allocator kept only the committed size once, and `HeapSize` therefore
+/// over-reported: `HeapAlloc(20)` answered 32. That is not the harmless
+/// rounding it was documented as. A guest that sizes a copy, a loop or a
+/// realloc from `HeapSize` walks a different number of bytes here than it would
+/// on Windows, which is a difference in the *analysis result*, not in the
+/// emulator's comfort.
+#[derive(Clone, Copy, Debug)]
+struct Block {
+    /// What the guest asked for. This is `HeapSize`'s answer.
+    requested: u64,
+    /// What the block actually occupies, which is the request rounded up to
+    /// [`HEAP_GRANULARITY`], or the whole of a reused block whose remainder was
+    /// too small to split. This is what goes back on the free list, and
+    /// recording the request there instead would leak the tail on every free.
+    committed: u64,
 }
 
 impl HeapAllocator {
@@ -149,9 +176,19 @@ impl HeapAllocator {
         self.live.contains_key(&address)
     }
 
-    /// Size of the block starting at `address`, if the guest owns one there.
+    /// `HeapSize`'s answer for the block starting at `address`: the number of
+    /// bytes the guest asked for, which is what `RtlSizeHeap` returns.
     pub fn block_size(&self, address: u64) -> Option<u64> {
-        self.live.get(&address).copied()
+        self.live.get(&address).map(|block| block.requested)
+    }
+
+    /// How many bytes the block starting at `address` really occupies.
+    ///
+    /// Not what `HeapSize` reports — see [`block_size`](Self::block_size) — but
+    /// the number the free list and the splitter work in, and the one a test
+    /// asking "did the remainder go back" has to look at.
+    pub fn committed_size(&self, address: u64) -> Option<u64> {
+        self.live.get(&address).map(|block| block.committed)
     }
 
     /// Hand out `bytes` of zero-or-more bytes, or `None` if the region is
@@ -184,7 +221,7 @@ impl HeapAllocator {
             return Ok(None);
         };
 
-        let (address, block) = match self.take_free_block(want) {
+        let (address, committed) = match self.take_free_block(want) {
             Some(reused) => reused,
             None => {
                 // Bump. `checked_add` rather than a bare `+` because `want`
@@ -201,10 +238,23 @@ impl HeapAllocator {
             }
         };
 
-        self.live.insert(address, block);
+        self.live.insert(
+            address,
+            Block {
+                requested: bytes,
+                committed,
+            },
+        );
 
         if zero {
-            engine.memory.write(address, &vec![0u8; block as usize])?;
+            // The whole committed block, not merely the requested prefix: the
+            // bytes past the request are still bytes the guest can reach
+            // without leaving its own block, and leaving the last owner's data
+            // in them would make a `HEAP_ZERO_MEMORY` allocation's contents
+            // depend on the allocator's rounding.
+            engine
+                .memory
+                .write(address, &vec![0u8; committed as usize])?;
         }
 
         Ok(Some(address))
@@ -215,8 +265,11 @@ impl HeapAllocator {
     /// and the caller should surface it rather than shrug.
     pub fn free(&mut self, address: u64) -> bool {
         match self.live.remove(&address) {
-            Some(size) => {
-                self.free.push((address, size));
+            Some(block) => {
+                // The committed size, not the request: the tail the splitter
+                // decided was not worth carving off belongs to this block, and
+                // returning less than was taken would leak it.
+                self.free.push((address, block.committed));
                 true
             }
             None => false,
@@ -312,23 +365,41 @@ mod tests {
     }
 
     #[test]
-    fn a_reused_block_reports_the_size_committed_to_it_not_the_request() {
+    fn a_reused_block_keeps_the_committed_tail_but_still_reports_the_request() {
         let mut engine = engine();
         let mut heap = heap(&mut engine, 0x1000);
 
         // 48 bytes freed, then 32 asked for: the 16-byte remainder is below
-        // MIN_SPLIT_REMAINDER, so the whole block is committed and HeapSize has
-        // to say 48. Recording the request instead would leak the tail on the
-        // next free.
+        // MIN_SPLIT_REMAINDER, so the whole 48 is committed to the block.
+        //
+        // Both numbers matter and they are different numbers. The free list has
+        // to get 48 back or the tail leaks; `HeapSize` has to say 32, because
+        // that is what RtlSizeHeap says — see `heap_size_reports_the_requested_\
+        // size_exactly_as_the_host_does` in `tests/winapi_host_oracle.rs`, which
+        // measured it against the real function.
         let big = heap.allocate(&mut engine, 48, false).unwrap().unwrap();
         assert!(heap.free(big));
         let reused = heap.allocate(&mut engine, 32, false).unwrap().unwrap();
 
         assert_eq!(reused, big);
         assert_eq!(
-            heap.block_size(reused),
+            heap.committed_size(reused),
             Some(48),
-            "a remainder too small to split is committed to the block, and HeapSize must say so"
+            "a remainder too small to split is committed to the block"
+        );
+        assert_eq!(
+            heap.block_size(reused),
+            Some(32),
+            "but HeapSize reports the request, which is what Windows reports"
+        );
+
+        // And the tail really did come back: freeing the block and asking for
+        // all 48 again must reuse it rather than bump the break.
+        assert!(heap.free(reused));
+        let again = heap.allocate(&mut engine, 48, false).unwrap().unwrap();
+        assert_eq!(
+            again, big,
+            "the whole 48-byte block must go back on the free list, not just the 32 reported"
         );
     }
 
@@ -345,7 +416,11 @@ mod tests {
 
         let head = heap.allocate(&mut engine, 32, false).unwrap().unwrap();
         assert_eq!(head, big);
-        assert_eq!(heap.block_size(head), Some(32), "the block was split");
+        assert_eq!(
+            heap.committed_size(head),
+            Some(32),
+            "the block was split, so only the request is committed to it"
+        );
 
         let tail = heap.allocate(&mut engine, 32, false).unwrap().unwrap();
         assert_eq!(

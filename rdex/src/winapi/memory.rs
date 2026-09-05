@@ -12,15 +12,32 @@
 //! - `ProcessHandle` is ignored. There is one address space here and it is the
 //!   dumped process's; a call naming another process could not be honoured by
 //!   any means, so refusing to notice is no worse than pretending.
-//! - `PAGE_GUARD`, `PAGE_NOCACHE` and `PAGE_WRITECOMBINE` are accepted and
-//!   dropped. remu64's [`Permission`] has three bits and no one-shot guard
-//!   semantics; a guard page here would have to be `Permission::NONE`, which
-//!   traps *every* access rather than the first, and silently turning a
-//!   protection change into a permanent trap is worse than ignoring the
-//!   modifier.
+//! - `PAGE_NOCACHE` and `PAGE_WRITECOMBINE` are accepted and dropped: they
+//!   carry no access rights of their own, so the page ends up with exactly the
+//!   rights of the `PAGE_*` value they modify. Windows accepts them the same
+//!   way, which `rdex/tests/winapi_host_oracle.rs` measures rather than assumes.
+//! - **`PAGE_GUARD` is refused**, and this is a divergence: Windows *accepts*
+//!   `PAGE_GUARD | PAGE_READWRITE` and arms the page. remu64's [`Permission`]
+//!   has three bits and no one-shot guard semantics, so the two things this
+//!   layer could do are both lies — dropping the bit hands back a page whose
+//!   guard silently never fires, and honouring it as `Permission::NONE` traps
+//!   *every* access rather than the first. `protection_to_permission` collapses
+//!   any guard protection to `NONE`, and [`protect`] turns an empty permission
+//!   that is not `PAGE_NOACCESS` into `STATUS_INVALID_PAGE_PROTECTION`, so the
+//!   call fails naming itself. That is the failing direction, which costs a run
+//!   and says why. (This paragraph used to claim the bit was "accepted and
+//!   dropped", grouped with the two above; it never was, and the oracle's
+//!   `page_guard_is_refused_although_the_host_accepts_it` is what keeps the
+//!   claim and the code together from here on.)
 //! - `OldProtect` is reconstructed from the three permission bits, so it is the
 //!   simplest `PAGE_*` value with those rights rather than the exact value the
-//!   process last set. `PAGE_WRITECOPY` comes back as `PAGE_READWRITE`.
+//!   process last set. Measured against the host, the reconstruction is exact
+//!   for `PAGE_NOACCESS`, `PAGE_READONLY`, `PAGE_READWRITE`, `PAGE_EXECUTE`,
+//!   `PAGE_EXECUTE_READ` and `PAGE_EXECUTE_READWRITE`. `PAGE_WRITECOPY` comes
+//!   back as `PAGE_READWRITE`; there is no host answer to compare that against,
+//!   because Windows refuses `PAGE_WRITECOPY` outright on private memory and
+//!   accepts it only on a file-backed section, and this layer has one kind of
+//!   page.
 
 use remu64::memory::MemoryTrait;
 use remu64::{Permission, Result};

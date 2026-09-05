@@ -77,6 +77,14 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // and not the other is told which it is missing.
     ("REMU64_REQUIRE_AVX2", "1"),
     ("RDEX_REQUIRE_WIN64_ORACLE", "1"),
+    // `rdex/tests/winapi_host_oracle.rs`'s gate, and the one entry here whose
+    // skip condition the pre-flight genuinely does not cover: that oracle's
+    // reference is this host's own kernel32, so it needs **Windows** as well as
+    // x86-64. `preflight` demands the second and says nothing about the first,
+    // which is exactly the coincidence the paragraph above warns is not a
+    // guarantee. Unset, a Linux CI runner would skip every winapi comparison
+    // and still report a green gate.
+    ("RDEX_REQUIRE_WINAPI_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

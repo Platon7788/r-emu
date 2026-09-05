@@ -128,20 +128,64 @@ pub struct WinEnvState {
 }
 
 impl WinEnvState {
-    /// The module whose name matches `name`, comparing case-insensitively and
-    /// ignoring any directory part, with a missing `.dll` suffix tolerated —
-    /// `LoadLibraryA("kernel32")` and `LoadLibraryA("C:\\Windows\\System32\\KERNEL32.DLL")`
-    /// both have to find the same module.
+    /// The module whose name matches `name`, by the rule Windows' own loader
+    /// uses — see [`module_name_matches`].
     pub fn find_module(&self, name: &str) -> Option<&ModuleInfo> {
-        let wanted = normalise_module_name(name);
         self.modules
             .iter()
-            .find(|module| normalise_module_name(&module.name) == wanted)
+            .find(|module| module_name_matches(name, &module.name))
     }
 }
 
-/// Reduce a module name or path to the key module lookup compares on.
-fn normalise_module_name(name: &str) -> String {
+/// Whether a guest asking for `requested` means the module the dump recorded as
+/// `recorded`.
+///
+/// Two independent halves, and the second one exists because the host said so.
+///
+/// **The leaf** is compared case-insensitively with a missing `.dll` tolerated,
+/// which is Windows' rule: `GetModuleHandleW(L"kernel32")`,
+/// `L"KERNEL32.DLL"` and `L"Kernel32.Dll"` all find the same module, while
+/// `L"kernel32."` — a trailing dot, the documented way to say "this name has no
+/// extension" — and `L"kernel32.dll.dll"` find nothing. All five verdicts were
+/// measured on a live Windows host by `rdex/tests/winapi_host_oracle.rs`, which
+/// asks the real `GetModuleHandleW` and requires this function to agree.
+///
+/// **The directory**, when the request has one and the dump recorded one, must
+/// be the module's. This half was missing, and its absence was the exact shape
+/// of bug this crate's oracles exist to catch: `GetModuleHandleW` reduced
+/// `C:\Nonexistent\kernel32.dll` to `kernel32` and answered with the real
+/// kernel32's base address, where Windows answers `NULL` /
+/// `ERROR_MOD_NOT_FOUND`. Succeeding where Windows fails is the dangerous
+/// direction — the guest then computes every offset from a base address the
+/// process never had, and nothing downstream can tell.
+///
+/// ## Where this is stricter than Windows, deliberately
+///
+/// Windows resolves a *relative* path (`..\System32\kernel32.dll`, or plain
+/// `System32\kernel32.dll`) against the DLL search order, and finds the loaded
+/// module. Nothing here has a search order — there is a module list out of a
+/// dump and nothing else — so a relative path with a directory part in it does
+/// not match. That is the failing direction: it costs a run and says so, rather
+/// than resolving to a module the request did not name.
+///
+/// A dump that records bare leaf names rather than full paths (some writers do)
+/// keeps the old behaviour, because there is no recorded directory to compare
+/// against and refusing every path lookup would be worse than accepting one.
+fn module_name_matches(requested: &str, recorded: &str) -> bool {
+    if module_leaf(requested) != module_leaf(recorded) {
+        return false;
+    }
+    match (directory_of(requested), directory_of(recorded)) {
+        (Some(asked), Some(known)) => canonical_directory(asked) == canonical_directory(known),
+        // One side or the other names no directory, so there is nothing to
+        // disagree about and the leaf match stands.
+        _ => true,
+    }
+}
+
+/// Reduce a module name or path to its final component, lower-cased, with a
+/// `.dll` suffix removed so that a name given without one still matches.
+fn module_leaf(name: &str) -> String {
     let leaf = name
         .rsplit(['\\', '/'])
         .next()
@@ -151,6 +195,41 @@ fn normalise_module_name(name: &str) -> String {
         Some(stem) => stem.to_string(),
         None => leaf,
     }
+}
+
+/// The directory part of `name`, or `None` when it names no directory at all.
+fn directory_of(name: &str) -> Option<&str> {
+    name.rfind(['\\', '/']).map(|at| &name[..at])
+}
+
+/// Reduce a directory to the form two spellings of the same directory share:
+/// lower-cased, one separator style, no empty or `.` components, and `..`
+/// resolved against what precedes it.
+///
+/// `..` that has nothing to pop is kept, so a relative path stays distinct from
+/// the absolute one it would resolve to under a search order this layer does
+/// not have.
+fn canonical_directory(directory: &str) -> String {
+    let directory = directory
+        .strip_prefix("\\\\?\\")
+        .or_else(|| directory.strip_prefix("//?/"))
+        .unwrap_or(directory);
+
+    let mut components: Vec<&str> = Vec::new();
+    for component in directory.split(['\\', '/']) {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if matches!(components.last(), Some(&last) if last != "..") {
+                    components.pop();
+                } else {
+                    components.push("..");
+                }
+            }
+            other => components.push(other),
+        }
+    }
+    components.join("\\").to_ascii_lowercase()
 }
 
 /// Reject a value [`MemoryTrait::map`] would assert on rather than reject.
@@ -703,21 +782,18 @@ mod heap_api {
 
     /// `SIZE_T HeapSize(HANDLE hHeap, DWORD dwFlags, LPCVOID lpMem)`.
     ///
-    /// ## Divergence from Windows
+    /// Reports the number of bytes the guest asked for, which is what
+    /// `RtlSizeHeap` reports: measured on a live Windows host by
+    /// `rdex/tests/winapi_host_oracle.rs` for every size from 0 to a megabyte,
+    /// each time returning the request back to the byte.
     ///
-    /// Reports the *committed* size — the request rounded up to the heap's
-    /// 16-byte granularity, or the whole of a reused block whose remainder was
-    /// too small to split — where `RtlSizeHeap` reports the **requested** size
-    /// exactly. The real NT heap can: `_HEAP_ENTRY.UnusedBytes` records the
-    /// difference between the block and the request for precisely this purpose.
-    /// This allocator keeps no per-block header (see [`heap`](super::heap)) and
-    /// records only the committed size, so the request is not recoverable.
-    ///
-    /// The over-report is safe for the thing guests do with the answer — sizing
-    /// a copy or a realloc, where the extra bytes are real and writable — and
-    /// wrong for a guest that compares it against the value it asked for. The
-    /// alternative is tracking both numbers per block; it is not done because
-    /// nothing observed needs it, not because Windows behaves this way.
+    /// This used to report the *committed* size instead — the request rounded
+    /// up to the heap's 16-byte granularity — and was documented as a harmless
+    /// over-report. It is not harmless: a guest that sizes a copy, a loop or a
+    /// realloc from `HeapSize` walks a different number of bytes than it would
+    /// on Windows, and that is a difference in the answer the analysis
+    /// produces. [`HeapAllocator`](super::heap::HeapAllocator) now records both
+    /// numbers, exactly as `_HEAP_ENTRY.UnusedBytes` lets the real heap.
     pub fn size(call: &mut ApiCall<'_>) -> Result<u64> {
         let address = call.arg(2)?;
         match call.state().heap.block_size(address) {

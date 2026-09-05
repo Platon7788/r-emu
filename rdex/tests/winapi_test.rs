@@ -975,7 +975,7 @@ fn an_allocation_size_that_overflows_the_rounding_returns_null_rather_than_a_poi
 }
 
 #[test]
-fn heap_size_reports_the_committed_size_of_a_live_block() {
+fn heap_size_reports_the_requested_size_of_a_live_block() {
     let mut executor = executor();
     let get_process_heap = trampoline(&mut executor, "GetProcessHeap");
     let heap_alloc = trampoline(&mut executor, "HeapAlloc");
@@ -1011,9 +1011,13 @@ fn heap_size_reports_the_committed_size_of_a_live_block() {
 
     assert_eq!(
         run(&mut executor, &body).unwrap(),
-        32,
-        "HeapSize reports the committed size — 20 bytes rounded up to the heap's granularity. \
-         See the divergence note on the handler: RtlSizeHeap would say 20."
+        20,
+        "HeapSize reports the size the guest asked for, which is what RtlSizeHeap reports. \
+         This line said 32 once — the request rounded up to the heap's 16-byte granularity — \
+         and the handler carried a note calling the over-report harmless. It is not: a guest \
+         that sizes a copy or a loop from HeapSize walks twelve bytes it never allocated. \
+         `tests/winapi_host_oracle.rs` measured the real HeapSize for every size from 0 to a \
+         megabyte and got the request back every time."
     );
 }
 
