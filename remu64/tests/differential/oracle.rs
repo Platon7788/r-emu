@@ -997,15 +997,39 @@ const _: () = {
 /// prose; this is the same statement in a form the census can subtract, so
 /// that "exempt" is a decision a reader can see and count rather than a silent
 /// absence from a gap list.
+///
+/// # What DIV and IDIV are doing in the gap list instead
+///
+/// They used to be in the first exemption below, on the strength of #DE. That
+/// was a *choice* dressed as an impossibility, and the review caught it. The
+/// harness already constrains generated inputs **after** the draw and in one
+/// place — [`Case::cl_max`](crate::Case::cl_max) rewrites the low byte of RCX
+/// so a shift count stays in range, and
+/// [`Case::implicit_pointer`](crate::Case::implicit_pointer) rewrites a whole
+/// GPR so an implicitly-addressed destination lands in the scratch window. A
+/// constraint of the same shape (`divisor |= 1` and then `rdx %= divisor`, or
+/// its signed counterpart) makes #DE **architecturally impossible** rather than
+/// merely unlikely, and the stub never sees a fault at all.
+///
+/// So a DIV/IDIV case can be written. It has not been, and "not yet written" is
+/// a gap, which is the one thing an exemption must never be used to hide. The
+/// eight CODE64 rows and six CODE32 rows are in the gap list where the next
+/// planner will see them.
 pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[
     crate::census::Exemption {
         label: "faults inside the stub",
         reason: "the stub is executed in-process, so an exception it raises \
-                 kills the test process instead of failing a case: DIV/IDIV's \
-                 #DE, INT/INT3's software interrupt, UD2's #UD, IRET outside \
-                 an interrupt handler, and SYSCALL's mode transfer. \
-                 `user_mode_fault_test.rs` covers this family hand-written \
-                 instead. See main.rs, 'Faulting instructions'.",
+                 kills the test process instead of failing a case: INT3's and \
+                 INT imm8's software interrupt, UD2's #UD, INTO's #OF, IRET's \
+                 return through a frame the harness never builds, and \
+                 SYSCALL's mode transfer. remu64's own side is no better: it \
+                 refuses IRET, and INTO with OF set, as FaultsInUserMode \
+                 whatever the frame holds, so the comparison has no second \
+                 half either. Hand-written instead: interrupt_test.rs (INT3, \
+                 INT imm8, SYSCALL), ud2_test.rs (UD2), user_mode_fault_test.rs \
+                 (IRET, INTO in both OF states, port I/O). DIV and IDIV are \
+                 NOT here -- see this item's doc comment. See main.rs, \
+                 'Faulting instructions'.",
         covers: faults_inside_the_stub,
     },
     crate::census::Exemption {
@@ -1023,31 +1047,34 @@ pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[
 
 /// The encodings whose whole behaviour is to leave the stub the hard way.
 ///
-/// A list rather than a predicate, and that is the point: it is fifteen
-/// encodings, each one a decision, and a list of fifteen is auditable where a
-/// pattern over mnemonics would quietly grow. `census.rs` fails if any entry
-/// here stops matching anything, so a rename cannot leave a dead row behind.
+/// A list rather than a predicate, and that is the point: each name is a
+/// decision, and a list this short is auditable where a pattern over mnemonics
+/// would quietly grow. **Eight names**, which at the last measurement was seven
+/// `Executes` rows at CODE64 (`Into` is not encodable there) and seven at
+/// CODE32 (`Iretq` is not encodable there) — the name count and the row count
+/// are different numbers and an earlier revision of this comment conflated
+/// them.
+///
+/// It is a `const` slice rather than a `matches!` body so that
+/// `census::tests::every_faulting_encoding_named_is_a_live_row` can walk the
+/// entries themselves. `no_exemption_is_dead` cannot: it iterates *rules*, so a
+/// name that stops matching any `Executes` row hides behind its seven
+/// neighbours. `Code::Int1` did exactly that — `NoArm` in both bitnesses,
+/// exempting nothing, and passing — until the entry-level test above found it
+/// and it was dropped.
+pub(crate) const FAULTS_INSIDE_THE_STUB: &[Code] = &[
+    Code::Int3,
+    Code::Int_imm8,
+    Code::Into,
+    Code::Iretw,
+    Code::Iretd,
+    Code::Iretq,
+    Code::Ud2,
+    Code::Syscall,
+];
+
 fn faults_inside_the_stub(code: Code) -> bool {
-    matches!(
-        code,
-        Code::Div_rm8
-            | Code::Div_rm16
-            | Code::Div_rm32
-            | Code::Div_rm64
-            | Code::Idiv_rm8
-            | Code::Idiv_rm16
-            | Code::Idiv_rm32
-            | Code::Idiv_rm64
-            | Code::Int3
-            | Code::Int_imm8
-            | Code::Int1
-            | Code::Into
-            | Code::Iretw
-            | Code::Iretd
-            | Code::Iretq
-            | Code::Ud2
-            | Code::Syscall
-    )
+    FAULTS_INSIDE_THE_STUB.contains(&code)
 }
 
 /// The three encodings whose correct answer is that the two engines disagree.

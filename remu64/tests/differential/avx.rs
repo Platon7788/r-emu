@@ -3025,39 +3025,65 @@ fn wide_zeroall() {
     run(vec![Case::new("vzeroall", asm(|a| a.vzeroall())).wide()]);
 }
 
-/// The exemption this roster owns: **EVEX**.
+/// The exemption this roster owns: **none**, and the deletion is the point.
 ///
-/// Every case in this file is VEX, and that is not an accident of scope. An
-/// EVEX-encoded instruction *decodes* — remu64 hands iced no `DecoderOptions`
-/// that would refuse one — and then dispatches on `Mnemonic`, which for
-/// `EVEX_Vaddps_zmm_k1z_zmm_zmmm512b32_er` is plain `Mnemonic::Vaddps`: the
-/// handler this file's cases exercise. So `isa_surface.expected` records five
-/// hundred EVEX encodings as `Executes` at CODE64, and every one of them ran a
-/// handler that knows nothing of the mask register, the broadcast, or the upper
-/// 256 bits.
+/// This file used to carry an EVEX exemption that removed five hundred CODE64
+/// rows from the census's gap list. Every clause of its stated reason was true
+/// of a *different* set of rows than the ones it removed, and the review that
+/// caught it re-measured this tree:
 ///
-/// That makes them **the opposite of a coverage gap this suite could close**.
-/// An oracle case for one would compare a correct hardware result against a
-/// handler that is wrong by construction and fail on every draw, and the ZMM
-/// state it would have to transfer does not exist on either side of the
-/// comparison — remu64 has no ZMM registers and the stub saves none. They are a
-/// correctness question for whoever adds EVEX, which is what `main.rs` says and
-/// what `evex_guard_test.rs` and `engine/evex.rs`'s guard exist for; this
-/// exemption is that sentence in a form the census can subtract, so the number
-/// it prints is not five hundred rows of noise.
-pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[crate::census::Exemption {
-    label: "EVEX: no EVEX support to compare against",
-    reason: "an EVEX encoding decodes and dispatches on Mnemonic onto a \
-                 128/256-bit VEX handler that models neither the mask register \
-                 nor the broadcast nor the upper 256 bits, and remu64 has no \
-                 ZMM state for a case to transfer. A case would diverge on \
-                 every draw and prove nothing. See main.rs, 'AVX-512 and ZMM'.",
-    covers: is_evex_encoded,
-}];
-
-/// Structural — iced's encoding kind — not a list of names, for the same
-/// reason `isa_surface.rs`'s EVEX rule is structural: a list of five hundred
-/// names is the artefact that decays.
-fn is_evex_encoded(code: iced_x86::Code) -> bool {
-    code.encoding() == iced_x86::EncodingKind::EVEX
-}
+/// ```text
+/// $ grep -E '^CODE64 EVEX_' tests/isa_surface.expected | awk '{print $3}' | sed 's/\[.*//' | sort | uniq -c
+///     500 Executes
+///     565 NoArm
+///     668 RefusedByGuard
+/// $ grep -E '^CODE64 EVEX_.* Executes$' tests/isa_surface.expected | grep -c zmm
+/// 0
+/// ```
+///
+/// The reason said the rows "dispatch onto a VEX handler that models neither
+/// the mask register nor the broadcast nor the upper 256 bits", and that
+/// "remu64 has no ZMM state for a case to transfer". Those sentences describe
+/// the 668 `RefusedByGuard` rows — P1.6's guard in `engine/evex.rs` refuses
+/// every masked, broadcast, embedded-rounding and ZMM-width encoding — and
+/// those rows were never in the gap list at all, because the census partitions
+/// the `Executes` set only. The exemption's own worked example,
+/// `EVEX_Vaddps_zmm_k1z_zmm_zmmm512b32_er`, is one of them:
+/// `isa_surface.expected` classifies it `RefusedByGuard [a 512-bit ZMM
+/// operand]`. Not one of the 500 rows the predicate actually removed names a
+/// ZMM operand.
+///
+/// What the 500 are is the exact complement: the plain, unmasked, unbroadcast
+/// EVEX.128 and EVEX.256 forms that `engine/evex.rs`'s "Plain EVEX runs"
+/// section argues at length are **bit-for-bit the VEX computation** over the
+/// state remu64 has, and that remu64 therefore executes on purpose. A
+/// differential case for one of them would be expected to *pass*, not to
+/// "diverge on every draw and prove nothing".
+///
+/// They are also writable. An EVEX.128/256 stub needs `avx512vl` (plus
+/// `avx512bw`/`avx512dq` for some rosters) on the host, which is a
+/// host-capability gate of exactly the shape `REMU64_REQUIRE_AVX512F` and
+/// `tests/vpxorq_test.rs` already use, and which this file's `wide_*`
+/// constructors already build for AVX. "Nobody has written the gate yet" is a
+/// statement about this suite, not about the encodings, and it is not a reason
+/// this tree subtracts a row from a gap list.
+///
+/// So the exemption is gone and the 500 rows are in the gap list, where the
+/// engine's own argument puts them: visible as work rather than excused. That
+/// moves the headline number — this deletion alone takes the CODE64 gap list
+/// from 541 rows to 1041 and drops the CODE64 exempt ceiling by 500, and the
+/// CODE32 gap list from 1618 to 2100 — and that movement is the correction, not
+/// a regression. (The measured totals after this commit are 1049 and 2106; the
+/// remaining eight and six rows are DIV/IDIV, which the same review moved out
+/// of `oracle.rs`'s faults exemption for a related reason.)
+///
+/// **Do not restore a blanket EVEX exemption.** If some subset really cannot be
+/// compared, name that subset with a predicate that matches it exactly and say
+/// what makes those rows different; "hard to write" is not a reason this tree
+/// accepts. The `CODE64_EXEMPT_CEILING` of 101 now refuses the blanket
+/// predicate outright — restoring it reports 601 captured rows and fails.
+///
+/// The list is left here, empty, rather than unhooked from `census.rs`'s
+/// `exemptions()`, because this comment is where the next reader of the EVEX
+/// rows will look.
+pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[];

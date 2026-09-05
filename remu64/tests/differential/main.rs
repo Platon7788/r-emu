@@ -170,20 +170,52 @@
 //! every case executes — taken at [`Harness::run_all`], from the bytes the case
 //! is about to hand both engines, so a roster nobody registered anywhere is
 //! still counted — and partitions `tests/isa_surface.expected`'s `Executes` set
-//! against it. At the commit that added it: of **2,402** `Code` variants that
-//! dispatch at `CODE64`, **1,252** have an oracle case behind them, **609**
-//! carry a named exemption, and **541** do not — which is Phase 1's remaining
-//! work, measured rather than guessed. Nothing this suite executes is missing
-//! from the `Executes` set, in either bitness.
+//! against it. Currently: of **2,402** `Code` variants that dispatch at
+//! `CODE64`, **1,252** have an oracle case behind them, **101** carry a named
+//! exemption, and **1,049** do not — which is Phase 1's remaining work,
+//! measured rather than guessed. At `CODE32` it is 55 covered, 96 exempt and
+//! **2,106** not. Nothing this suite executes is missing from the `Executes`
+//! set, in either bitness.
+//!
+//! **The first published version of those numbers said 609 exempt and 541 not,
+//! and it was wrong.** 500 of the 609 were an EVEX exemption whose stated
+//! reason — no mask, no broadcast, no upper 256 bits, no ZMM state to transfer
+//! — was true of the 668 encodings `engine/evex.rs`'s guard **refuses**, which
+//! were never in the gap list at all, and false of every one of the 500 plain
+//! EVEX.128/256 rows it actually removed. Those are the rows the guard lets
+//! through *because* they are bit-for-bit the VEX computation, so a case for
+//! one would be expected to pass. It is deleted; `avx.rs` carries the full
+//! argument. A further 8 rows moved when DIV/IDIV came out of the faults
+//! exemption, for the related reason that a post-draw divisor constraint makes
+//! #DE impossible and the harness already has two constraints of that shape.
 //!
 //! Each bullet below that names a class of encoding no case can be written for
 //! is therefore also an [`Exemption`](census::Exemption), living in the roster
 //! that owns the fact and carrying its reason as a string the census prints.
-//! Four exist: MMX (`packed.rs`), EVEX (`avx.rs`), the instructions that fault
-//! inside the stub and the ones that read host state remu64 does not model
-//! (both `oracle.rs`). The rest of this list is prose because it describes how
-//! a *case* is built rather than a property of a `Code`, and a predicate over
-//! `Code` cannot see it.
+//! Three exist: MMX (`packed.rs`), the instructions that fault inside the stub
+//! and the ones that read host state remu64 does not model (both `oracle.rs`).
+//! The rest of this list is prose because it describes how a *case* is built
+//! rather than a property of a `Code`, and a predicate over `Code` cannot see
+//! it.
+//!
+//! **Two things a planner must not read into the gap list**, which the
+//! generated file now also states at its own head because the commit that first
+//! shipped it got this wrong in prose. About 41 of the CODE64 rows are alias
+//! noise to be discounted before sizing anything — 24 fence rows
+//! (LFENCE/MFENCE/SFENCE with seven ModRM aliases each), 12 `Sal_*` rows (the
+//! `/6` alias of SHL), 5 `Prefetchreserved3..7`. And a set of rows are
+//! **architecturally distinct rather than another operand form**, so batching
+//! them with the operand-form work would be wrong: `Movsxd_r16_rm16` and
+//! `Movsxd_r32_rm32` (which do not sign-extend at all), `Bswap_r16` (undefined
+//! result per the SDM), `Cmpxchg16b_m128`/`Cmpxchg8b_m64`,
+//! `Lea_r16_m`/`Lea_r32_m` (address truncated to the operand size),
+//! `Enterq_imm16_imm8`, `VEX_Vmovsd_xmm_xmm_xmm_0F11` (the reg-reg form merges
+//! the upper lane where the memory form zeroes it), the 12 CODE64 RCL/RCR rows
+//! (a modulo-9/17 count reduction — a different algorithm), the 16-bit stack
+//! forms, and the `Loop`/`Jecxz` counter-register pairs. The shift-and-rotate
+//! group in particular is **not** "the forms where only the `_CL` form runs":
+//! `Sal_rm8_CL`, `Sal_rm16_CL`, `Sal_rm32_CL` and `Sal_rm64_CL` are themselves
+//! in the gap list.
 //!
 //! Not covered, and why:
 //!
@@ -203,27 +235,52 @@
 //!
 //!   `Mode16` stays out of reach by this route, and that was measured: a scan
 //!   of every RPL=3 GDT selector found no user-reachable 16-bit code segment.
-//! - **Faulting instructions.** DIV/IDIV can raise #DE, which inside the JIT
-//!   stub would kill the test process rather than produce a comparison. The
-//!   same excludes the whole family remu64 reports as `FaultsInUserMode` —
-//!   port I/O, IRET, INTO with OF set — which is why those are covered by
-//!   `user_mode_fault_test.rs` hand-written instead.
+//! - **Faulting instructions**, meaning the ones whose whole behaviour is to
+//!   leave the stub the hard way: INT3 and `INT imm8`, UD2, SYSCALL's mode
+//!   transfer, INTO with OF set, and IRET through a frame the harness never
+//!   builds. remu64's side is no better — it reports IRET and a set-OF INTO as
+//!   `FaultsInUserMode` whatever the frame holds — so the comparison has no
+//!   second half either. Hand-written instead, and this is which file covers
+//!   what: `interrupt_test.rs` (INT3, `INT imm8`, SYSCALL), `ud2_test.rs`
+//!   (UD2), `user_mode_fault_test.rs` (IRET, INTO in both OF states, port I/O).
+//!
+//!   **DIV and IDIV are not in that class**, though they were listed in it
+//!   until the P1.12 review. #DE is avoidable rather than inherent: the harness
+//!   already constrains generated inputs *after* the draw in two places
+//!   (`Case::cl_max` rewrites the low byte of RCX, `Case::implicit_pointer`
+//!   rewrites a whole GPR), and a constraint of the same shape — `divisor |= 1`
+//!   then `rdx %= divisor` — makes #DE architecturally impossible. So a case
+//!   can be written, has not been, and the 8 CODE64 and 6 CODE32 rows sit in
+//!   the gap list. `mul_div_test.rs` is what covers them by hand today, and
+//!   `user_mode_fault_test.rs` — which an earlier revision of this list named —
+//!   does not cover them at all.
 //! - **MMX.** Not a scoping decision: remu64 has no MM registers, so there is
 //!   nothing to compare against. (The *dispatch table* is not empty of MMX
 //!   mnemonics — iced names `PADDB mm, mm/m64` and `PADDB xmm, xmm/m128` alike
 //!   — but the handler behind the arm refuses an MM operand, and CPUID clears
 //!   the bit to match. `packed.rs` has the measured breakdown.)
-//! - **AVX-512 and ZMM** — no EVEX support to compare against. What does exist
-//!   is a hazard rather than a feature, and it is recorded here because it is
-//!   invisible from the dispatch table: EVEX-encoded instructions **decode**
-//!   (remu64 hands iced no `DecoderOptions` that would refuse them) and then
-//!   dispatch on `Mnemonic`, which for `EVEX_Vaddps_zmm_k1z_zmm_zmmm512b32_er`
-//!   is plain `Mnemonic::Vaddps` — the VEX handler. So `vaddps zmm0{k1}, zmm1,
-//!   zmm2` reaches a 128/256-bit handler that knows nothing of the mask
-//!   register, the broadcast, or the upper 256 bits. The P1.5 probe measured
-//!   561 of 1733 EVEX encodings landing on some handler this way. None of them
-//!   should. That is a correctness question for whoever adds EVEX, not a gap in
-//!   this file.
+//! - **AVX-512 and ZMM.** This bullet used to say "no EVEX support to compare
+//!   against" and to carry an exemption. Both halves have to be split apart,
+//!   because the tree contains two disjoint sets of EVEX rows and the exemption
+//!   described one while removing the other.
+//!
+//!   The hazard the P1.5 probe found is real and is **closed**: an EVEX
+//!   encoding decodes (remu64 hands iced no `DecoderOptions` that would refuse
+//!   one) and dispatches on `Mnemonic`, so `vaddps zmm0{k1}, zmm1, zmm2`
+//!   reached a 128/256-bit handler that knows nothing of the mask register, the
+//!   broadcast or the upper 256 bits — 561 of 1733 EVEX encodings landed on a
+//!   handler that way. P1.6's guard in `engine/evex.rs` now refuses every one
+//!   of them, and `isa_surface.expected` records 668 CODE64 EVEX rows as
+//!   `RefusedByGuard`. **Those rows were never in the gap list**, because the
+//!   census partitions the `Executes` set only.
+//!
+//!   What *is* in the gap list is the other set: the **500** plain, unmasked,
+//!   unbroadcast EVEX.128/256 rows the guard deliberately lets through, on
+//!   `engine/evex.rs`'s argument that they are bit-for-bit the VEX computation
+//!   over the state remu64 has. A differential case for one of those would be
+//!   expected to *pass*, and needs only an `avx512vl` host-capability gate of
+//!   the shape `REMU64_REQUIRE_AVX512F` and `tests/vpxorq_test.rs` already use.
+//!   They are work, not an exclusion. See `avx.rs`.
 //! - **The AVX/AVX2 encodings with no dispatch arm**, which `avx.rs` names in
 //!   full. AVX2 is complete (172 of 172); AVX has 14 encodings missing. FMA
 //!   used to head this list at all 96 encodings — P1.10 closed it, and

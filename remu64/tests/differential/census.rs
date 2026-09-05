@@ -1,6 +1,15 @@
 //! What this suite actually runs — how much of it in 32-bit mode, and which
 //! of remu64's dispatching encodings have a comparison behind them — counted
-//! from what executes rather than from what a `grep` finds.
+//! from the run rather than from what a `grep` finds.
+//!
+//! "From the run" is two different strengths for the two censuses, and the
+//! difference is stated here rather than glossed. The Mode32 count is taken
+//! from **executions**: [`record`] is called from inside the function that runs
+//! a Mode32 case, so a case that never ran is never counted. The `Code` count
+//! is taken from **the bytes a case hands both engines**, decoded by
+//! [`record_codes`] at the top of `Harness::run_all` — that is, from what is
+//! about to be dispatched, a moment before it is. See [`record_codes`] for what
+//! that does and does not entitle a reader to conclude.
 //!
 //! # Why this file exists
 //!
@@ -122,14 +131,44 @@
 //! on, so the comparison is a set operation on identical strings rather than a
 //! translation nobody checks.
 //!
+//! ## What a covered row does and does not promise
+//!
+//! Two limitations, both known, both measured, and neither fixed here.
+//!
+//! **The unit is coarser than a case.** A `Code` row goes from uncovered to
+//! covered the moment *one* case executes it, and 315 of the covered CODE64
+//! rows have two or more cases behind them. So deleting cases can be invisible
+//! to this census even when it deletes real comparisons: cutting `aes.rs`'s six
+//! `RCONS` values to one deletes **ten of the twelve** AESKEYGENASSIST cases
+//! and ten of the twelve VAESKEYGENASSIST ones — measured, by doing it — and
+//! **no number in this report moves**, because both families are a single
+//! `Code` row apiece (`Aeskeygenassist_xmm_xmmm128_imm8` and
+//! `VEX_Vaeskeygenassist_xmm_xmmm128_imm8`, twelve cases each) and the
+//! survivors still execute them. The [`SOLO_MARKER`]
+//! floor narrows this — it catches a row losing its *last* case-as-subject —
+//! but it cannot catch a roster going from twelve cases to two. A case-level
+//! census is a different mechanism and its own task; until then, "covered"
+//! means *at least one comparison exists*, not *the encoding is well covered*.
+//!
+//! **The record is of dispatch, not of completion.** [`record_codes`] runs
+//! before the case does. Nothing here would notice a case whose blob decoded
+//! and then failed to execute, and the word "covered" would still be printed
+//! for its rows. What stops that mattering in this tree is not this file: it is
+//! that such a case *fails*, loudly, in the roster that owns it. That is an
+//! argument from the suite being green, not a property this census enforces,
+//! and it is written down rather than assumed.
+//!
 //! It follows that the denominator must not contain rows that cannot be in the
 //! numerator, which was the other correction the Mode32 review made. Two things
 //! do that work here. The partition is taken over the **claimed** set only —
 //! `isa_surface.expected` lists nothing else, so an encoding behind a CPUID bit
 //! remu64 does not answer is absent from both sides. And the [`Exemption`]
-//! channel subtracts the rows for which a case cannot be *written*: MMX, EVEX,
-//! the instructions that fault inside the stub, and the ones whose right answer
-//! is that the two engines disagree.
+//! channel subtracts the rows for which a case cannot be *written*: MMX, the
+//! instructions that fault inside the stub, and the ones whose right answer is
+//! that the two engines disagree. EVEX used to be a fourth, and the review that
+//! deleted it is the reason the word is *written* rather than *convenient*: the
+//! 500 rows it removed were the plain EVEX.128/256 forms `engine/evex.rs`
+//! executes on purpose, for which a case can be written on any AVX-512VL host.
 //!
 //! ## Why exemptions carry a reason, and where they live
 //!
@@ -138,20 +177,29 @@
 //! string, every exemption is printed with its count on every run, and a unit
 //! test refuses one whose reason is a label.
 //!
-//! They live in the module that owns the fact — MMX in `packed.rs`, EVEX in
-//! `avx.rs`, the faulting and host-state families in `oracle.rs` — because each
+//! They live in the module that owns the fact — MMX in `packed.rs`, the
+//! faulting and host-state families in `oracle.rs` — because each
 //! is exempt for something already argued at length there, and a copy of that
 //! argument here is a second list to drift from the first.
 //!
 //! A predicate over `Code` is stronger than a list of names for classes that
 //! are hundreds of rows wide, and weaker in exactly one way: it can be widened
 //! until it swallows the gap it was meant to describe. Four things hold it
-//! down. Every exemption must capture at least one variant; no two may capture
-//! the same one; none may capture a row this suite demonstrably executes, which
-//! would make the claim "no case can be written" false by inspection; and the
-//! exempt total is held under a **ceiling**, which is the floor's dual — a
-//! floor catches coverage being removed, and only a ceiling catches an
-//! exemption being widened.
+//! down. Every exemption must capture at least one row the surface file calls
+//! `Executes` — capturing a `NoArm` row exempts nothing and is a decision that
+//! has quietly stopped being one; no two may capture the same variant; none may
+//! capture a row this suite demonstrably executes, which would make the claim
+//! "no case can be written" false by inspection; and the exempt totals are held
+//! under **ceilings**, which are the floors' dual — a floor catches coverage
+//! being removed, and only a ceiling catches an exemption being widened.
+//!
+//! There is a ceiling for **each bitness**, and the second one is not
+//! decoration. This tree's CODE32 gap list is three times the size of its
+//! CODE64 one and 156 rows `Execute` at CODE32 that do not at CODE64, so a
+//! CODE64-only ceiling leaves a predicate free to grow along the axis with more
+//! room in it: adding three CODE32-only rows to a predicate took the CODE32
+//! exempt count 584 → 587 and the gap list 1618 → 1615 with the whole suite
+//! green.
 //!
 //! ## Why the census must run strict, and what happens if it does not
 //!
@@ -314,6 +362,25 @@ pub(crate) fn record_codes(insn: &[u8], mode32: bool) {
     if std::env::var_os(CENSUS_ENV).is_none() {
         return;
     }
+    append(&code_census_lines(insn, mode32));
+}
+
+/// The census lines one case's blob produces — [`record_codes`] with the file
+/// taken out of it.
+///
+/// Split out so the **marking** can be unit-tested, which is the hole the
+/// review found: nothing exercised `record_codes` at all, and changing
+/// `rows.len() == 1` to a bare `true` marked every row solo, took `solo64` up
+/// to equal the covered count, made the third floor permanently vacuous — and
+/// left all nineteen census tests passing. Only the *deflating* direction was
+/// guarded: `false` failed loudly, `true` did not, and `true` is the direction
+/// someone making a red build green would reach for.
+///
+/// [`tests::a_lone_instruction_is_marked_solo_and_a_sequence_is_not`] is the
+/// unit test that now fails for that mutation, and the non-empty check on the
+/// sequence-only set in [`the_oracle_covers_what_it_claims_to`] is the second,
+/// end-to-end guard on the same property.
+fn code_census_lines(insn: &[u8], mode32: bool) -> String {
     let (bitness, tag) = if mode32 {
         (32, "CODE32")
     } else {
@@ -338,7 +405,7 @@ pub(crate) fn record_codes(insn: &[u8], mode32: bool) {
             text.push_str(&format!("{SOLO_MARKER} {row}\n"));
         }
     }
-    append(&text);
+    text
 }
 
 /// Write straight to the process's stderr rather than through `eprintln!`.
@@ -659,8 +726,11 @@ fn expected_surface(text: &str) -> BTreeMap<String, String> {
 /// most-repeated defect — so every row this mechanism removes from the gap list
 /// has to say, in the report it prints, what removed it and why. `covers` is a
 /// predicate over `Code` rather than a list of names because the classes are
-/// hundreds of rows wide (500 EVEX, 200-odd MMX) and a hand-typed list of those
-/// is precisely the artefact that decays.
+/// hundreds of rows wide (200-odd MMX encodings, by iced's own operand
+/// metadata) and a hand-typed list of those is precisely the artefact that
+/// decays. The mirror hazard is why `avx.rs` now holds an *empty* list: a
+/// predicate is also the cheapest way to remove five hundred rows on a reason
+/// that fits none of them.
 ///
 /// The predicate's hazard is the mirror of the list's: a predicate that is too
 /// broad quietly exempts a real gap. Three things hold it down, and all three
@@ -742,7 +812,65 @@ const CODE32_COVERED_FLOOR: usize = 55;
 /// *exemption* being widened until it swallows the gap it was meant to
 /// describe, which is the cheaper way to make this file report good news. So
 /// the exempt count is pinned from above: widen a predicate and this fails.
-const CODE64_EXEMPT_CEILING: usize = 609;
+///
+/// It was 609 at the commit that added it, and 500 of those 609 were an EVEX
+/// exemption whose stated reason was true of a different set of rows than the
+/// one it removed — see `avx.rs`, which now holds the empty list and the
+/// argument. Deleting it moved the ceiling by 500 and the CODE64 gap list from
+/// 541 to 1041, which is the correction rather than a regression. Splitting
+/// DIV/IDIV out of the faults exemption (`oracle.rs`) accounts for the rest.
+const CODE64_EXEMPT_CEILING: usize = 101;
+
+/// The same ceiling for `CODE32`, and it is not decoration.
+///
+/// A ceiling on one bitness leaves a predicate free to grow along the other,
+/// and the other is the bigger one here: CODE32 carries three times the gap
+/// rows and 156 encodings that `Execute` at CODE32 and not at CODE64. The
+/// review demonstrated it — three CODE32-only rows added to a predicate moved
+/// the CODE32 exempt count and the gap list and nothing went red.
+///
+/// 96 is measured, not derived: 584 at the previous commit, less the 482 CODE32
+/// EVEX rows the deleted exemption removed and the 6 CODE32 DIV/IDIV rows that
+/// moved to the gap list.
+const CODE32_EXEMPT_CEILING: usize = 96;
+
+/// What the gap list is, and the two things a planner must not read into it.
+///
+/// It ships at the top of the generated file rather than in a commit message,
+/// because the commit message that first shipped this list got the narrative
+/// wrong in a way the list itself refutes: it described the 51 shift-and-rotate
+/// rows as the forms "where only the `_CL` form runs", and `Sal_rm8_CL`,
+/// `Sal_rm16_CL`, `Sal_rm32_CL` and `Sal_rm64_CL` are themselves in the list.
+/// A correction that lives anywhere but beside the rows is a correction the
+/// next reader does not get.
+///
+/// Both counts below were re-taken from this tree's own gap list.
+const GAP_LIST_HEADER: &str = "\
+# remu64 oracle gap list: Executes rows with no differential case behind them.
+#
+# Read it with two corrections.
+#
+# (a) About 41 of the CODE64 rows are alias noise and should be discounted
+#     before anyone sizes the work: 24 fence rows (LFENCE/MFENCE/SFENCE, each
+#     with seven ModRM aliases), 12 Sal_* rows (the /6 alias of SHL, the same
+#     instruction), and 5 Prefetchreserved3..7. Closing an alias closes its
+#     siblings for free, or does nothing at all.
+#
+# (b) Some rows are architecturally DISTINCT, not another operand form of a
+#     covered row, and batching them with the operand-form work would be
+#     wrong. Known members: Movsxd_r16_rm16 and Movsxd_r32_rm32 (which do not
+#     sign-extend at all); Bswap_r16 (result undefined per the SDM);
+#     Cmpxchg16b_m128 and Cmpxchg8b_m64; Lea_r16_m and Lea_r32_m (address
+#     truncated to the operand size); Enterq_imm16_imm8;
+#     VEX_Vmovsd_xmm_xmm_xmm_0F11 (the reg-reg form merges the upper lane
+#     where the memory form zeroes it); the 12 CODE64 RCL/RCR rows (a
+#     modulo-9/17 count reduction, a different algorithm); the 16-bit stack
+#     forms; and the Loop/Jecxz counter-register pairs.
+#
+# SEQUENCE-ONLY rows are covered, but only as scaffolding inside some other
+# case's blob, never as a case's own subject.
+#
+";
 
 /// The floor on rows covered **as a case's own subject** — its whole blob —
 /// rather than anywhere at all.
@@ -873,7 +1001,8 @@ fn the_oracle_covers_what_it_claims_to() {
     ));
     text.push_str(&format!(
         "  CODE32: {c32} of {} Executes rows are oracle-covered; {u32_} are \
-         not; {x32} carry a named exemption (floor {CODE32_COVERED_FLOOR}).\n",
+         not; {x32} carry a named exemption (floor {CODE32_COVERED_FLOOR}, \
+         exempt ceiling {CODE32_EXEMPT_CEILING}).\n",
         c32 + u32_ + x32
     ));
     for (label, rows) in &exempt_by_rule {
@@ -909,11 +1038,30 @@ fn the_oracle_covers_what_it_claims_to() {
              floor on a floor and the assertions below are skipped.\n"
         ));
     }
+    if !host_supports_mode32() {
+        text.push_str(
+            "  note: this host has no 32-bit code segment, so no Mode32 case \
+             ran, the CODE32 covered counts above are legitimately zero, and \
+             the two CODE32 floors are skipped.\n",
+        );
+    }
     // The gap list itself, which is the point of the whole mechanism. Written
     // to a file rather than to the report, because it is thousands of lines on
     // a tree with work left in it and nobody reads a thousand lines of stderr.
-    let gaps = std::env::temp_dir().join("remu64-oracle-gaps.txt");
-    let mut dump = String::new();
+    //
+    // Per-pid, and the previous name removed first, for the reason the census
+    // file three functions above is per-pid: a fixed name means two checkouts
+    // overwrite each other's list, and a run that dies before this point leaves
+    // the *last* run's list sitting at the path this report names. A gap list
+    // describing a tree that no longer exists is the exact defect this file is
+    // an argument against.
+    //
+    // Unlike the census file it is **not** deleted afterwards: it is the
+    // artefact a reader is being pointed at, and deleting it would leave the
+    // path in the report naming nothing.
+    let gaps = std::env::temp_dir().join(format!("remu64-oracle-gaps-{}.txt", process::id()));
+    let _ = std::fs::remove_file(&gaps);
+    let mut dump = String::from(GAP_LIST_HEADER);
     for (tag, rows) in &uncovered_rows {
         for row in rows {
             dump.push_str(&format!("{tag} {row}\n"));
@@ -959,16 +1107,42 @@ fn the_oracle_covers_what_it_claims_to() {
          differential case no longer is."
     );
     assert!(
-        c32 >= CODE32_COVERED_FLOOR,
-        "oracle Code coverage fell to {c32} CODE32 variants, below the floor \
-         of {CODE32_COVERED_FLOOR}."
-    );
-    assert!(
         x64 <= CODE64_EXEMPT_CEILING,
         "the exemptions now capture {x64} CODE64 rows, above the ceiling of \
          {CODE64_EXEMPT_CEILING}. An exemption predicate was widened, and a \
          widened exemption removes rows from the gap list without anyone \
          deciding to."
+    );
+    // The second ceiling, and the reason it is not redundant: CODE32 is the
+    // bitness with three times the gap rows and 156 encodings that exist only
+    // there, so it is where a widened predicate has room to hide. It is
+    // *outside* the Mode32 guard below on purpose — the exempt count is taken
+    // over the rows no case covered, and `contradicted` has already been
+    // asserted empty, so no covered row is exempt and losing coverage cannot
+    // lower this number. It measures the predicates, not the host.
+    assert!(
+        x32 <= CODE32_EXEMPT_CEILING,
+        "the exemptions now capture {x32} CODE32 rows, above the ceiling of \
+         {CODE32_EXEMPT_CEILING}. An exemption predicate was widened along the \
+         bitness the CODE64 ceiling cannot see."
+    );
+
+    // A row that no case executes as its whole blob is the only thing that
+    // makes the solo floors mean anything, and the marking that produces them
+    // had no test at all: `let alone = true` in `code_census_lines` marked
+    // every row solo, made `solo64` equal `c64`, and left the third floor
+    // permanently satisfied with all nineteen census tests green. The unit test
+    // beside `code_census_lines` catches that at the source; this catches it
+    // end to end, on the real run.
+    assert!(
+        !sequence_rows["CODE64"].is_empty(),
+        "no covered CODE64 row is sequence-only, which makes the \
+         {CODE64_SOLO_FLOOR}-row solo floor identical to the covered floor and \
+         therefore vacuous. Either the solo marking in `code_census_lines` \
+         stopped distinguishing a lone instruction from a sequence — check that \
+         first — or every multi-instruction case in this suite gained a \
+         single-instruction sibling, in which case say so here and delete this \
+         assertion on purpose."
     );
 
     // The floor the controller had to add, for the same reason X1 needed a
@@ -988,6 +1162,26 @@ fn the_oracle_covers_what_it_claims_to() {
          that used to be the subject of a case is now reached only as \
          scaffolding inside a sequence — which is coverage of the sequence, \
          not of the encoding."
+    );
+    // The two CODE32 floors, and the guard the review had to add. Every CODE32
+    // row this census can cover comes from a Mode32 case, and a host with no
+    // 32-bit code segment at RPL=3 runs none of them — which `mode32.rs`
+    // argues at length is entitled to a quiet skip, and which every other
+    // Mode32 test in this directory already treats that way. Without this
+    // guard a plain `cargo test --workspace` on such a host went red with
+    // "oracle Code coverage fell to 0 CODE32 variants", which is not a
+    // regression and not this test's news to break.
+    //
+    // `REMU64_REQUIRE_MODE32=1` — which `cargo xtask gate` sets, and which the
+    // census sets on its own child — is what turns that skip back into a loud
+    // failure on a machine that is supposed to have the segment.
+    if !host_supports_mode32() {
+        return;
+    }
+    assert!(
+        c32 >= CODE32_COVERED_FLOOR,
+        "oracle Code coverage fell to {c32} CODE32 variants, below the floor \
+         of {CODE32_COVERED_FLOOR}."
     );
     assert!(
         solo32 >= CODE32_SOLO_FLOOR,
@@ -1155,6 +1349,74 @@ thread 'x' panicked at CODE64 Nothing
         assert!(rows.contains("CODE64 Daa"));
     }
 
+    /// The marking itself, which had no test at all until the review found
+    /// that only one of its two failure directions was loud.
+    ///
+    /// `let alone = rows.len() == 1` → `let alone = false` fails everywhere,
+    /// noisily. `→ true` marked all 1,252 covered CODE64 rows solo, made the
+    /// solo floor identical to the covered floor and so permanently satisfied,
+    /// and **passed all nineteen census tests**. The inflating direction is the
+    /// one someone reaches for to make a red build green, and it was the one
+    /// nothing guarded. This is the property, tested against bytes:
+    ///
+    /// * one instruction alone → a `Code` row *and* a solo row;
+    /// * two instructions in one blob → two `Code` rows and **no** solo row.
+    #[test]
+    fn a_lone_instruction_is_marked_solo_and_a_sequence_is_not() {
+        // 48 31 C0 = xor rax,rax
+        let solo = code_census_lines(&[0x48, 0x31, 0xC0], false);
+        assert_eq!(
+            solo.lines().filter(|l| l.starts_with(CODE_MARKER)).count(),
+            1,
+            "one instruction is one code row: {solo:?}"
+        );
+        assert_eq!(
+            solo.lines().filter(|l| l.starts_with(SOLO_MARKER)).count(),
+            1,
+            "a case whose whole blob is one instruction covers it as a \
+             subject: {solo:?}"
+        );
+
+        // The same instruction twice: a sequence, so neither row is solo.
+        let seq = code_census_lines(&[0x48, 0x31, 0xC0, 0x48, 0x31, 0xC0], false);
+        assert_eq!(
+            seq.lines().filter(|l| l.starts_with(CODE_MARKER)).count(),
+            2,
+            "two instructions are two code rows: {seq:?}"
+        );
+        assert_eq!(
+            seq.lines().filter(|l| l.starts_with(SOLO_MARKER)).count(),
+            0,
+            "a row reached inside a multi-instruction blob is scaffolding, not \
+             a case's subject, and must not be marked solo: {seq:?}"
+        );
+    }
+
+    /// The bitness decides the tag, and it is not cosmetic: the same three
+    /// bytes are a different `Code` at the two bitnesses, which is the whole
+    /// subject of `decode.rs`.
+    #[test]
+    fn the_recorded_tag_follows_the_bitness() {
+        assert!(code_census_lines(&[0x48, 0x31, 0xC0], false).contains("CODE64 "));
+        // 0x48 is DEC EAX in 32-bit mode, so this is two instructions there.
+        let m32 = code_census_lines(&[0x48, 0x31, 0xC0], true);
+        assert!(m32.contains("CODE32 "), "{m32:?}");
+        assert!(!m32.contains("CODE64 "), "{m32:?}");
+    }
+
+    /// A blob that does not decode is not a row. `INVALID` names no encoding,
+    /// so recording it would put a name in the census that no
+    /// `isa_surface.expected` row can ever match.
+    #[test]
+    fn bytes_that_do_not_decode_are_not_rows() {
+        // 0x06 is PUSH ES, which does not exist in 64-bit mode.
+        assert!(
+            code_census_lines(&[0x06], false).is_empty(),
+            "an undecodable blob is a bug in the case, not a coverage row"
+        );
+        assert!(code_census_lines(&[], false).is_empty());
+    }
+
     /// The census's keys must be `isa_surface.expected`'s keys, or every row
     /// lands in partition 2 and the report says the oracle covers nothing.
     /// Checked against the real file rather than against a sample of it.
@@ -1178,19 +1440,68 @@ thread 'x' panicked at CODE64 Nothing
         );
     }
 
+    /// The `Code` variants `isa_surface.expected` calls `Executes`, in either
+    /// bitness — the only rows an exemption can actually remove from anything.
+    fn executing_codes() -> BTreeSet<Code> {
+        let text = std::fs::read_to_string(expected_path()).expect("isa_surface.expected");
+        let by_name = codes_by_name();
+        expected_surface(&text)
+            .into_iter()
+            .filter(|(_, class)| class == "Executes")
+            .filter_map(|(key, _)| {
+                key.split_once(' ')
+                    .and_then(|(_, n)| by_name.get(n).copied())
+            })
+            .collect()
+    }
+
     /// An exemption that captures nothing is a dead row: it names a reason for
     /// encodings that no longer exist under those names, and it will go on
     /// looking like a decision long after it has stopped being one.
+    ///
+    /// Counted over the **`Executes`** set, not over `Code::values()`, and the
+    /// difference is the whole strength of the test. A predicate that captures
+    /// only `NoArm` or `RefusedByGuard` rows subtracts nothing from any gap
+    /// list while reading, in the report, exactly like a decision — and the
+    /// weaker version could not tell the two apart.
     #[test]
     fn no_exemption_is_dead() {
+        let executes = executing_codes();
         for rule in exemptions() {
-            let hits = Code::values().filter(|c| (rule.covers)(*c)).count();
+            let hits = executes.iter().filter(|c| (rule.covers)(**c)).count();
             assert!(
                 hits > 0,
-                "the exemption {:?} captures no Code variant at all",
+                "the exemption {:?} captures no Code variant that \
+                 isa_surface.expected calls Executes, in either bitness, so it \
+                 removes nothing from any gap list and is a decision only in \
+                 appearance",
                 rule.label
             );
         }
+    }
+
+    /// The entry-level check `no_exemption_is_dead` cannot make.
+    ///
+    /// That test iterates *rules*, so a name inside a list-shaped predicate can
+    /// stop matching any live row and hide behind its neighbours. `Code::Int1`
+    /// did precisely that: `NoArm` in both bitnesses, exempting zero rows, and
+    /// the suite green — while `oracle.rs`'s comment claimed "`census.rs` fails
+    /// if any entry here stops matching anything, so a rename cannot leave a
+    /// dead row behind". This is that claim, made true.
+    #[test]
+    fn every_faulting_encoding_named_is_a_live_row() {
+        let executes = executing_codes();
+        let dead: Vec<String> = crate::oracle::FAULTS_INSIDE_THE_STUB
+            .iter()
+            .filter(|c| !executes.contains(c))
+            .map(|c| format!("{c:?}"))
+            .collect();
+        assert!(
+            dead.is_empty(),
+            "these names in oracle.rs's FAULTS_INSIDE_THE_STUB exempt no row \
+             that isa_surface.expected calls Executes, in either bitness, so \
+             they are decisions only in appearance and belong deleted: {dead:?}"
+        );
     }
 
     /// Two exemptions that capture the same row make the per-class counts in
