@@ -961,6 +961,79 @@ pub fn narrow_to_mode32(state: &X86State) -> X86State {
     out
 }
 
+/// The six segment selectors this process is executing with, read out of the
+/// segment registers themselves.
+///
+/// This is [`NativeOracle::data_base`]'s shape applied to a second host fact:
+/// a value the **host** determines, that remu64 is then handed, so the two
+/// engines are given the same input rather than compared on two different
+/// ones. It exists for `final_forms.rs`'s `the_segment_reads`, which stores
+/// and pushes selectors, and it is deliberately not a hard-coded `0x53`:
+/// whatever a platform numbers its selectors, the case seeds remu64 with the
+/// number this process actually has.
+///
+/// Read once. A user-mode thread's own CS, SS, DS, ES, FS and GS do not change
+/// under it — the Mode32 excursion in this file restores every one of them
+/// before it returns — so caching the answer costs nothing and keeps the
+/// per-draw path free of inline assembly.
+pub fn host_selectors() -> &'static HostSelectors {
+    static SELECTORS: std::sync::OnceLock<HostSelectors> = std::sync::OnceLock::new();
+    SELECTORS.get_or_init(HostSelectors::read)
+}
+
+/// See [`host_selectors`]. Ordered as `iced`'s `Register::CS..GS` are, which is
+/// the order the seeding loop in `remu.rs` walks.
+pub struct HostSelectors {
+    pub cs: u16,
+    pub ss: u16,
+    pub ds: u16,
+    pub es: u16,
+    pub fs: u16,
+    pub gs: u16,
+}
+
+impl HostSelectors {
+    fn read() -> Self {
+        // Named `sel_*` rather than `cs`/`ss`/...: this file glob-imports
+        // `iced_x86::code_asm`, where those six names are assembler operands.
+        let sel_cs: u16;
+        let sel_ss: u16;
+        let sel_ds: u16;
+        let sel_es: u16;
+        let sel_fs: u16;
+        let sel_gs: u16;
+        // SAFETY: `tests/` is exempt from the workspace's `unsafe` ban so that
+        // the oracle can ask the machine directly, which is what this is. Six
+        // register-to-register reads of a segment register: no memory, no
+        // stack, no flags, and nothing written but the six destinations.
+        unsafe {
+            std::arch::asm!(
+                "mov {a:x}, cs",
+                "mov {b:x}, ss",
+                "mov {c:x}, ds",
+                "mov {d:x}, es",
+                "mov {e:x}, fs",
+                "mov {f:x}, gs",
+                a = out(reg) sel_cs,
+                b = out(reg) sel_ss,
+                c = out(reg) sel_ds,
+                d = out(reg) sel_es,
+                e = out(reg) sel_fs,
+                f = out(reg) sel_gs,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        Self {
+            cs: sel_cs,
+            ss: sel_ss,
+            ds: sel_ds,
+            es: sel_es,
+            fs: sel_fs,
+            gs: sel_gs,
+        }
+    }
+}
+
 /// The excursion's private stack must be in the second page — the one remu64
 /// never maps and nothing compares — and it must not grow down into any
 /// transfer area defined there.
@@ -1057,13 +1130,35 @@ pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[
                  the host's is a free-running clock, and remu64's CPUID \
                  answers for remu64 rather than for this machine. A case for \
                  one would report a divergence on every iteration and be \
-                 silenced by whoever hit it next. SLDT, SMSW, SGDT and SIDT \
-                 are the same case one register file along: they read the LDT \
-                 selector, CR0 and the two descriptor-table registers, none of \
-                 which remu64 has anything but an invented answer for and all \
-                 of which the host answers for Windows. See this item's doc \
+                 silenced by whoever hit it next. SGDT and SIDT are the same \
+                 case one register file along, and measurably so: the host \
+                 stores a live kernel descriptor-table base -- 0xfffff8534b590000 \
+                 and 0xfffff80000100000 on this machine, per-processor values \
+                 that move when the thread migrates -- against remu64's zeroed \
+                 gdtr/idtr, on every draw. SLDT and SMSW are NOT here; they are \
+                 the next entry, for the opposite reason. See this item's doc \
                  comment and main.rs.",
         covers: reads_host_state_remu64_does_not_model,
+    },
+    crate::census::Exemption {
+        label: "no architectural answer to compare",
+        reason: "SLDT and SMSW read state that has no architecturally-fixed \
+                 value: remu64 answers from a fixed plausible constant \
+                 (`CpuState::new` sets ldtr = 0 and cr0 = 0x80050033) and the \
+                 host answers for whatever OS it booted. Measured on this \
+                 machine, the two answers are IDENTICAL -- host sldt = 0x0000, \
+                 smsw = 0x80050033; remu64 sldt = 0x0000, smsw = 0x80050033 -- \
+                 so a case here would be green today, and that is exactly why \
+                 there is not one. The agreement is a coincidence of two \
+                 constants, not a property either engine has to keep: 0x80050033 \
+                 is the standard Windows x64 CR0 and Windows x64 uses no LDT. A \
+                 case would pin remu64's constant to this host's and go red the \
+                 day either moved, for no defect -- which is CLAUDE.md's \
+                 'follow the SDM rather than the host' rule. What the exemption \
+                 does not say is that remu64's answers are right; whether it \
+                 should answer at all is P1.13-shaped, and this oracle cannot \
+                 be what decides it. See this item's doc comment and main.rs.",
+        covers: has_no_architectural_answer,
     },
 ];
 
@@ -1099,48 +1194,92 @@ fn faults_inside_the_stub(code: Code) -> bool {
     FAULTS_INSIDE_THE_STUB.contains(&code)
 }
 
-/// The encodings whose correct answer is that the two engines disagree.
+/// The encodings whose correct answer is that the two engines disagree, **on
+/// every draw**.
 ///
-/// # Why `SLDT` and `SMSW` are here and not in the gap list
+/// # Why `SGDT` and `SIDT` are here and not in the gap list
 ///
-/// They were the open question X2 asked, and the answer is that they are the
-/// `CPUID` case rather than the `DIV` one. Both **already execute** in remu64
-/// and answer with synthetic state: `SLDT` returns remu64's idea of the LDT
-/// selector, `SMSW` returns the low half of a `CR0` remu64 invents, and `SGDT`
-/// and `SIDT` store a base and limit for descriptor tables remu64 does not
-/// have. On the host all four answer for **Windows** — a real LDT selector, a
-/// real `CR0` with PE, MP, NE and WP set, and the kernel's real GDT and IDT
-/// bases, which are per-processor and change when the thread migrates.
+/// They are the `RDTSC` case rather than the `DIV` one. Both already execute in
+/// remu64 and store a base and limit for descriptor tables remu64 does not
+/// have; on the host they store the kernel's real GDT and IDT bases, which are
+/// per-processor and change when the thread migrates. Measured on this machine,
+/// with remu64 driven through the engine and the host asked by inline `asm!`:
+///
+/// ```text
+/// host   sgdt=[7f, 00, 00, 00, 59, 4b, 53, f8, ff, ff]   (base 0xfffff853_4b590000)
+/// host   sidt=[ff, 0f, 00, 10, 00, 00, 00, f8, ff, ff]   (base 0xfffff800_00100000)
+/// remu64 sgdt=[00, 00, 00, 00, 00, 00, 00, 00, 00, 00]
+/// remu64 sidt=[00, 00, 00, 00, 00, 00, 00, 00, 00, 00]
+/// ```
 ///
 /// That is not a gap a constraint can close, and the distinction from `DIV` is
 /// exactly the one the review drew there. `DIV` faults on a *subset* of inputs
 /// and the harness can shape the input out of that subset, after which the
 /// remaining comparison is arithmetic both engines are obliged to agree about.
-/// There is no subset of any input for which remu64's invented `CR0` equals
-/// this machine's: the divergence is in the *answer*, on every draw, and a case
-/// for one would be red from the first iteration and silenced by whoever hit it
-/// next. That is the `RDTSC` argument verbatim, which is why they join it.
+/// There is no subset of any input for which remu64's zeroed `gdtr` equals a
+/// live kernel address: the divergence is in the *answer*, on every draw, and a
+/// case for one would be red from the first iteration and silenced by whoever
+/// hit it next. That is the `RDTSC` argument verbatim, which is why they join
+/// it.
 ///
-/// What the exemption does **not** say is that the invented answers are right.
-/// Whether remu64 should answer at all, or refuse, is a live question and it is
-/// P1.13-shaped: a decision about the emulator, recorded in the surface file as
-/// `Executes` today. Exempting the rows says only that this oracle cannot be
-/// the thing that decides it.
+/// **`SLDT` and `SMSW` used to be here and are not any more**, and the entry is
+/// worth keeping in the past tense because the reason this list gave for them
+/// was measurably false: it said there is no subset of any input for which
+/// remu64's invented `CR0` equals this machine's, and on this machine the two
+/// are equal on every draw. They are [`has_no_architectural_answer`] now, which
+/// is the true reason and the opposite fact.
 fn reads_host_state_remu64_does_not_model(code: Code) -> bool {
     matches!(
         code,
         Code::Cpuid
             | Code::Rdtsc
             | Code::Rdtscp
-            | Code::Sldt_rm16
+            | Code::Sgdt_m1632
+            | Code::Sgdt_m1664
+            | Code::Sidt_m1632
+            | Code::Sidt_m1664
+    )
+}
+
+/// `SLDT` and `SMSW`: the encodings whose two answers **agree today, by
+/// coincidence**.
+///
+/// The opposite fact from the exemption above, which is why it is a second
+/// entry rather than six more names in the first one. `CpuState::new`
+/// (`cpu.rs`) sets `ldtr: 0` and `cr0: 0x8005_0033`; this host answers with
+/// exactly those. Measured, remu64 driven through the engine and the host asked
+/// by inline `asm!`:
+///
+/// ```text
+/// host   sldt=0x0000 smsw=0x80050033
+/// remu64 sldt=0x0000 smsw=0x80050033
+/// agree: sldt=true smsw=true
+/// ```
+///
+/// So six `CODE64` rows would compare equal on every draw with no seeding and
+/// no harness change, and they are still exempt — because a green case is not
+/// the same thing as a case worth having. `0x8005_0033` is the standard Windows
+/// x64 `CR0` (PG, AM, WP, NE, ET, MP, PE) and Windows x64 does not use an LDT;
+/// the agreement is between two constants nobody is obliged to keep equal, and
+/// a case would pin remu64's to this host's. That is CLAUDE.md's "follow the
+/// SDM rather than the host" rule, and the day either constant moved — a
+/// different OS, or remu64 deciding to model `CR0` properly — the case would go
+/// red for no defect. There is no architectural answer here to compare against
+/// instead: the SDM fixes neither value.
+///
+/// What the exemption does **not** say is that the invented answers are right.
+/// Whether remu64 should answer at all, or refuse, is a live question and it is
+/// P1.13-shaped: a decision about the emulator, recorded in the surface file as
+/// `Executes` today. Exempting the rows says only that this oracle cannot be
+/// the thing that decides it.
+fn has_no_architectural_answer(code: Code) -> bool {
+    matches!(
+        code,
+        Code::Sldt_rm16
             | Code::Sldt_r32m16
             | Code::Sldt_r64m16
             | Code::Smsw_rm16
             | Code::Smsw_r32m16
             | Code::Smsw_r64m16
-            | Code::Sgdt_m1632
-            | Code::Sgdt_m1664
-            | Code::Sidt_m1632
-            | Code::Sidt_m1664
     )
 }

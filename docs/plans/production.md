@@ -703,13 +703,16 @@ cannot run in 64-bit mode at all. Adding a case to it is cheap. Nobody has been 
   what `counters32.rs` separates is ECX from **CX**), and `Leavew`/`Enterw` decode identically in
   64-bit mode leaving only an unreachable stack-pointer wrap. Both rejections were re-proved by the
   reviewer's own mutations rather than accepted.
-- [ ] **X9. Decide what the 1,824 uncovered `CODE32` rows are owed** — a rule, not 1,824 cases.
-  With the CODE64 gap list closed at 2264/0/138, the census's remaining number is the 32-bit one,
+- [ ] **X9. Decide what the 1,838 uncovered `CODE32` rows are owed** — a rule, not 1,838 cases.
+  With the CODE64 gap list closed at 2271/0/131, the census's remaining number is the 32-bit one,
   and taking it literally would be a mistake: the great majority of those rows reach a handler that
   is **mode-independent**, whose CODE64 twin is already oracle-covered, and a second case for it
   would draw different bytes to exercise identical code. Six waves have each taken the twins that
   were cheap — 55 in the last one — and the honest finish is a **written rule** ("the handler is
   mode-independent and its CODE64 twin is covered") applied as a *classification* in `census.rs`,
+  **plus the rows that are simply unwritten and should say so** — the review of the final batch moved
+  the 14 `CODE32` segment-read rows out of an exemption and into the gap list for exactly that
+  reason, which is why this number went *up* by 14 while the tree got more honest, not less,
   plus real cases only where the modes genuinely differ. `X1`'s Mode32 work already found what that
   second set looks like: address and operand-size defaults, the stack slot width, `PUSHA`/`POPA`,
   the counter-register branches. **The trap to avoid is inventing a third classification that
@@ -910,7 +913,7 @@ the two disagree, the items are right and this is stale.
 | --- | --- | --- |
 | 1 | **X1** Mode32 coverage as a derived number, then the cases where the modes differ | **done** — `census.rs`, two floors |
 | 2 | **P1.12** what "complete" means, as a *mechanism* | **done, and it did what it was moved up to do** — it found the rest of Phase 1 instead of assuming it. See the measurement below; it changes rows 3 and 4 |
-| 2a | **the 233** — close the gap list the census produced, broadest batch first | **done. The CODE64 gap list is empty**: 2264 covered / 0 uncovered / 138 exempt, every `Executes` row at that bitness accounted for. Six waves, cut from the measurement rather than from a roster nobody re-read. Nine engine bugs found on the way. The 1,824 remaining CODE32 rows are row 3's problem, not this one's — see below |
+| 2a | **the 233** — close the gap list the census produced, broadest batch first | **done. The CODE64 gap list is empty**: 2271 covered / 0 uncovered / 131 exempt, every `Executes` row at that bitness accounted for. Six waves, cut from the measurement rather than from a roster nobody re-read. Ten engine bugs and one unimplemented instruction found on the way. The 1,838 remaining CODE32 rows are row 3's problem, not this one's — see below |
 | 3 | **X2, X3, P1.13, P5.5/X5, and the CODE32 rule** — the decisions wave | five "decide in writing" items with no code between them: descriptor queries, whether `BOUND`/`LES`/`LDS` are real, MMX, Mode16, and what the 1,824 uncovered CODE32 rows are owed. Batchable, and each is an hour of measurement plus a paragraph. **X2 is now half-answered, and the half is not the one it first looked like.** The wave at row 2a exempted `SLDT`/`SMSW`/`SGDT`/`SIDT` on the `RDTSC` argument — that the divergence is in the answer on every draw — and **its review measured that false for six of the eight rows**: `CpuState::new()`'s `cr0: 0x8005_0033` and `ldtr: 0` are *exactly* what this host answers, because 0x80050033 is the standard Windows x64 CR0 and Windows x64 has no LDT. They agree bit for bit, and the agreement is a coincidence rather than a property. The true reason to exempt them is the opposite one: there is no **architectural** answer to compare, so a case could only pin remu64 to a host-specific constant, which is what CLAUDE.md forbids. Only `SGDT`/`SIDT`, whose host answer is a live kernel address, are the `RDTSC` case. That settles the *oracle's* side and explicitly does **not** settle X2's, which asks whether remu64 should be answering with an invented constant at all — a question the measurement makes sharper, because the constant is currently right by luck. `LAR`, `LSL`, `VERR`, `VERW` and `STR` are a different question again — they query a descriptor given a selector rather than read a table register — and remain wholly open |
 | 4 | **P1.14** `XSAVE`/`XRSTOR` | the last Phase 1 item that is a handler as well as a decision; needs `XCR0` and the `XSTATE_BV` layout |
 | 5 | — | **Phase 1 complete**: the 64-bit ISA claim becomes "hardware, complete" |
@@ -935,9 +938,9 @@ Over `isa_surface.expected`'s claimed set:
 | | CODE64 | CODE32 |
 | --- | --- | --- |
 | `Executes` rows | 2402 | 2257 |
-| oracle-covered | **2264** | **290** |
-| **not covered** | **0** | **1824** |
-| named exemption | 138 | 143 |
+| oracle-covered | **2271** | **290** |
+| **not covered** | **0** | **1838** |
+| named exemption | 131 | 129 |
 | covered but not `Executes` | **0** | **0** |
 
 **These numbers were 541 and 609 for one commit, and the correction is the more
@@ -991,7 +994,7 @@ memory form is a *store*, which zeroes nothing. What that row actually adds is w
 holds the destination — operand decode, i.e. exactly the bulk category the paragraph was carving
 it out of.
 
-A qualifier the census measures rather than assumes: **218 of the 2264 covered CODE64 rows are only
+A qualifier the census measures rather than assumes: **218 of the 2271 covered CODE64 rows are only
 ever executed inside a multi-instruction sequence**, never as a case's own subject. That is real
 coverage of the sequence and weak coverage of the encoding, and it is floored separately for
 exactly that reason — deleting the only case whose whole blob is `Add_rm8_r8` moved *nothing* until
@@ -1026,7 +1029,7 @@ and it may well lengthen that worklist, which is the point.
 
 | after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
 | --- | --- | --- | --- | --- | --- | --- |
-| today | **hardware for 2264 of 2402 encodings, and the other 138 carry a named "a case cannot be written" argument** — the CODE64 gap list is empty (85.6% of *shipped-binary* encodings execute — a different denominator) | **hardware where the modes differ** (X1 done: the stack width, `PUSHA`/`POPA`, the counter branches, BCD, the decode divergences, the strings); dispatched-only elsewhere | hardware | — | yes | no |
+| today | **hardware for 2271 of 2402 encodings, and the other 131 carry a named "a case cannot be written" argument** — the CODE64 gap list is empty (85.6% of *shipped-binary* encodings execute — a different denominator) | **hardware where the modes differ** (X1 done: the stack width, `PUSHA`/`POPA`, the counter branches, BCD, the decode divergences, the strings); dispatched-only elsewhere | hardware | — | yes | no |
 | Phase 1 | hardware, **complete** | unchanged — Phase 1 is a 64-bit phase | hardware | — | yes | no |
 | Phase 2 | complete | as X1 left it | hardware | — | yes | **x64, hardware-checked**; x86 not loadable |
 | Phase 3 / X4 | complete | as X1 left it | hardware | **hardware** (6.7) | yes | x64 hardware-checked; x86 only after **X6** |
@@ -1039,7 +1042,7 @@ behind it on every run rather than leaving a figure here to go stale.
 
 **And the 64-bit cell has now earned the same criticism.** "Hardware, 85.6% of encodings" is the
 real-binary coverage figure — a different denominator, and a true one — but P1.12 measured that
-**1049 of 2402 dispatching CODE64 encodings had never been compared against silicon** — **0 after the ALU, shift/CMOV, EVEX, BMI, vector-VEX and final batches**, with 138 carrying an argued exemption. The CODE32 figure still moves, so `census.rs` prints both rather than this file
+**1049 of 2402 dispatching CODE64 encodings had never been compared against silicon** — **0 after the ALU, shift/CMOV, EVEX, BMI, vector-VEX and final batches**, with 131 carrying an argued exemption. The CODE32 figure still moves, so `census.rs` prints both rather than this file
 pinning it. Reading
 "hardware" across from a dispatch-arm count is exactly what this branch faulted the 32-bit column
 for, and the fix is the same: the cell says what it can prove, and the rest is work with a number

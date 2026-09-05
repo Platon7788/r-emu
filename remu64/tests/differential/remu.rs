@@ -67,6 +67,29 @@ pub fn run(
     // changes nothing; for those it is the whole point of the case. See
     // `Case::rounding`.
     engine.cpu.mxcsr = state.mxcsr;
+    // The six selectors this process is executing with, so an instruction that
+    // *reads* one is given the same input on both sides. This is
+    // `data_base`'s shape on a second host fact — see `oracle::host_selectors`
+    // for why the host is the source of them and why nothing is hard-coded.
+    //
+    // Unconditional, because it is inert for every case but those seven: a
+    // selector is not part of the compared state, and remu64 keeps a segment's
+    // base separately from its selector and leaves every base at zero, so no
+    // address computation on either side moves. Only in 64-bit mode: the
+    // Mode32 excursion runs under selectors it installs itself, and seeding
+    // remu64 with this thread's would be handing the two engines different
+    // values rather than the same one.
+    let sel = super::oracle::host_selectors();
+    for (reg, value) in [
+        (Register::CS, sel.cs),
+        (Register::SS, sel.ss),
+        (Register::DS, sel.ds),
+        (Register::ES, sel.es),
+        (Register::FS, sel.fs),
+        (Register::GS, sel.gs),
+    ] {
+        engine.reg_write(reg, value as u64);
+    }
 
     let end = CODE_BASE + insn.len() as u64;
     engine.emu_start(CODE_BASE, end, 0, MAX_STEPS)?;

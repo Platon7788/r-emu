@@ -100,6 +100,10 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     ("REMU64_REQUIRE_SHA", "1"),
     ("REMU64_REQUIRE_AES", "1"),
     ("REMU64_REQUIRE_VAES", "1"),
+    // `remu64/tests/differential/final_forms.rs`'s CX16 gate. Its own name for
+    // the same reason every other entry here has one: CX16 is a separate CPUID
+    // bit, and a virtual machine can mask it while passing AVX through.
+    ("REMU64_REQUIRE_CMPXCHG16B", "1"),
 ];
 
 /// The gate, in order. First failure wins.

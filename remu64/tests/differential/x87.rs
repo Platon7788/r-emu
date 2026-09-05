@@ -230,9 +230,12 @@
 //!   touched it, at three call sites covering five `Code` variants — `FLD
 //!   m80fp`, `FRSTOR` at both image sizes, and `FXRSTOR` (`FXRSTOR` and
 //!   `FXRSTOR64`) — it returned the bare `f64::NAN` for *every* NaN,
-//!   discarding the sign and the payload. Nothing had noticed: `FLD m80fp`
-//!   and `FXRSTOR` are both on the Not-covered list above for other reasons,
-//!   but the `FNSAVE`/`FRSTOR` round trip is not, and that is the case that
+//!   discarding the sign and the payload. Nothing had noticed: `FLD m80fp` is
+//!   on the Not-covered list above and `FXRSTOR` was on it **at the time** —
+//!   the final gap wave took it off, which is what the past-tense entry above
+//!   records, so this sentence is about the tree as it was when the bug was
+//!   found rather than about the tree now — but the `FNSAVE`/`FRSTOR` round
+//!   trip was not on it, and that is the case that
 //!   caught it — it saved a negative quiet NaN and restored a positive one on
 //!   the oracle's first draw.
 //!
@@ -3657,11 +3660,31 @@ fn the_stack_and_status_control_instructions() {
 ///
 /// # What is erased, and why each is not a comparison being dodged
 ///
-/// * **FOP at +6 and the FIP/FDP fields at +8..24.** remu64 tracks neither an
-///   opcode nor a data pointer and says so at `execute_fxsave`; the host tracks
-///   both, and they are its own code and data addresses. `FNSTENV`'s cases
-///   erase the same fields for the same reason, and normalise the one part of
-///   FIP that means anything across two address spaces separately.
+/// * **FIP[31:0], at +8, and nothing else of FOP/FIP/FDP.** remu64 tracks
+///   neither an opcode nor a data pointer and says so at `execute_fxsave`; the
+///   host writes the address of the last x87 instruction it executed, which is
+///   its own code address and cannot mean anything in remu64's.
+///
+///   The erasure used to be wider — FOP at +6 and all four dwords of FIP/FDP
+///   at +8..24 — on the premise that "the host tracks both". Bisected, that
+///   premise was half wrong: **this host does not write FOP or FDP here
+///   either**, consistent with `FDP_EXCPTN_ONLY`, so four fields were being
+///   erased for nothing. The measurement, on this machine:
+///
+///   1. erase nothing → red, `mem: 321 byte(s) differ over [0x7a0, 0xa9f]`, so
+///      the region is genuinely compared;
+///   2. erase only `416..512`, keeping FOP/FIP/FDP → red, and **8 bytes**
+///      differ across the two images — offset +8 in each, FIP[31:0], and
+///      nothing else;
+///   3. erase +8 and the tail → green at 100,000 draws.
+///
+///   FOP, +12, FDP and FDS are compared now, which is four fields of coverage
+///   the wide erasure was throwing away — and that is a mutation rather than a
+///   claim: `execute_fxsave` made to write `0x1234` into FOP at +6 leaves this
+///   case **green under the old erasure** and turns it **red under this one**,
+///   `mem : 4 byte(s) differ ... first at 0x706: hardware=0x00 remu64=0x34`, in
+///   both the 32- and 64-bit rows. `FNSTENV`'s cases erase their own fields for
+///   their own reasons; this list is no longer derived from them.
 /// * **Bytes 416..512.** The SDM calls 416..464 reserved and 464..512
 ///   "available for software use", and a processor is not obliged to write
 ///   either. This host leaves them as it found them and remu64 writes zeros, so
@@ -3712,11 +3735,9 @@ fn the_legacy_save_area() {
 /// Blank the fields of an `FXSAVE` image at `at` that two engines cannot agree
 /// on. See [`the_legacy_save_area`] for which and why. MOV writes no flags.
 fn erase_incomparable_fxsave_fields(a: &mut CodeAssembler, at: i32) -> Result<(), IcedError> {
-    // FOP, then FIP/FCS and FDP/FDS as four dwords.
-    a.mov(word_ptr(rsp + at + 6), 0i32)?;
-    for offset in [8, 12, 16, 20] {
-        a.mov(dword_ptr(rsp + at + offset), 0i32)?;
-    }
+    // FIP[31:0], the one field of FOP/FIP/FDP that the two engines measurably
+    // disagree about. See the bisection in `the_legacy_save_area`.
+    a.mov(dword_ptr(rsp + at + 8), 0i32)?;
     // The reserved and software-available tail.
     for offset in (416..512).step_by(4) {
         a.mov(dword_ptr(rsp + at + offset), 0i32)?;

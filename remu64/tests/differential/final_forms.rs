@@ -1032,14 +1032,88 @@ fn bit_test_forms() -> Vec<Form> {
 /// `defined(ZF)` says. `CMPXCHG r/m16, r16` sets the whole arithmetic set from
 /// its comparison, and keeps the default.
 ///
-/// `CMPXCHG16B` is not gated on a CPUID bit. It arrived with the first x86-64
-/// parts and is universal on anything that can run this suite at all, which
-/// needs AVX; a host without it would take `#UD` in the stub rather than
-/// failing a case, and that is stated here rather than guarded because the
-/// guard would never fire.
+/// The two `CMPXCHG16B` rows are **not** here: they are
+/// [`the_wide_compare_exchange`], behind this host's `CX16` bit.
 #[test]
 fn the_exchange_family() {
     run(xchg_forms());
+}
+
+/// How many `CMPXCHG16B` cases skipped for lack of the host feature. Same
+/// reasoning as `AVX_SKIPPED` in `avx.rs`: a skip that leaves no trace is a run
+/// that verified nothing and said so nowhere.
+static CX16_SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether this host can execute `CMPXCHG16B` at all.
+///
+/// The wave that wrote these rows left them ungated on the argument that
+/// anything with AVX has `CX16`. That is true of silicon and false of a
+/// **virtual machine**, where `CX16` can be masked out of the guest's CPUID
+/// while AVX is passed through — and there the missing bit is not a skipped
+/// case but `#UD` inside the stub, which takes the whole test binary down. The
+/// failure is loud, and it is also uninformative: cargo reports a process that
+/// died, not an instruction this host cannot run. The gate is what turns it
+/// back into a sentence.
+fn host_has_cmpxchg16b() -> bool {
+    cx16_check(
+        std::arch::is_x86_feature_detected!("cmpxchg16b"),
+        std::env::var("REMU64_REQUIRE_CMPXCHG16B").as_deref() == Ok("1"),
+    )
+}
+
+/// The decision behind the above, taking its inputs as arguments so the
+/// strict-mode panic path can be exercised on a host that *has* the feature —
+/// there is otherwise no way to prove that path works. Mirrors `adx_check` in
+/// `cases.rs`.
+fn cx16_check(present: bool, strict: bool) -> bool {
+    if present {
+        return true;
+    }
+    CX16_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if strict {
+        panic!(
+            "REMU64_REQUIRE_CMPXCHG16B=1 but this host reports no CX16 support: \
+             the CMPXCHG16B comparisons in this test did not run, so it verified \
+             nothing"
+        );
+    }
+    eprintln!("skipping: this host has no CX16, so those cases cannot run");
+    false
+}
+
+#[cfg(test)]
+mod cx16_check_tests {
+    use super::*;
+
+    /// The gate answers yes when the feature is present, whatever strict mode
+    /// says, and no when it is absent and strict mode is off.
+    #[test]
+    fn the_gate_follows_the_feature_bit() {
+        assert!(cx16_check(true, false));
+        assert!(cx16_check(true, true));
+        assert!(!cx16_check(false, false));
+    }
+
+    /// And strict mode turns an absent feature into a failure rather than a
+    /// silent skip — which is the whole point of the variable.
+    #[test]
+    fn strict_mode_refuses_to_skip() {
+        let caught = std::panic::catch_unwind(|| cx16_check(false, true));
+        assert!(caught.is_err(), "strict mode must panic rather than skip");
+    }
+}
+
+/// The 128-bit compare-exchange, behind its own CPUID bit.
+///
+/// Its own test rather than two rows inside [`the_exchange_family`] so that a
+/// host without `CX16` loses two cases instead of the whole exchange roster.
+/// See [`host_has_cmpxchg16b`] for why the bit is asked about at all.
+#[test]
+fn the_wide_compare_exchange() {
+    if !host_has_cmpxchg16b() {
+        return;
+    }
+    run(cmpxchg16b_forms());
 }
 
 fn xchg_forms() -> Vec<Form> {
@@ -1088,6 +1162,11 @@ fn xchg_forms() -> Vec<Form> {
             .defined(ZF),
             Code::Cmpxchg8b_m64,
         ),
+    ]
+}
+
+fn cmpxchg16b_forms() -> Vec<Form> {
+    vec![
         form(
             Case::new(
                 "cmpxchg16b [rsp] (mismatching)",
@@ -1133,9 +1212,37 @@ fn xchg_forms() -> Vec<Form> {
 /// incremented it, and getting that wrong moves the store eight bytes.
 ///
 /// `LEAVE` needs a frame pointer that points somewhere real, so RBP is aimed at
-/// the scratch page the same way; `ENTER` builds its own with nesting level
-/// zero, which is the level that copies no display and therefore reads nothing
-/// through the incoming RBP.
+/// the scratch page the same way.
+///
+/// # `ENTER` at three nesting levels, because one of them was invisible
+///
+/// The batch that wrote these rows used `imm8 = 0` in both, and the review
+/// found what that hid: `execute_enter` refused **every** other level with
+/// `UnsupportedInstruction`, so two rows counted oracle-covered while
+/// thirty-one of each one's thirty-two immediates were a live refusal nothing
+/// could see. That is the `VPBROADCAST` failure mode — "covered" meaning "one
+/// input works" — reproduced inside the wave written to close it.
+///
+/// The fix was to implement the nesting rather than to document the refusal;
+/// it is about fifteen lines of `control_flow.rs` and the SDM specifies it
+/// exactly. **Three levels per width, and each is a different code path:**
+///
+/// * **0** — push the frame pointer, take it, subtract the immediate. No
+///   display at all.
+/// * **1** — the display's copy loop runs `level - 1` times, so at 1 it does
+///   not run, and yet the new frame pointer is still pushed a second time. A
+///   level-1 row alone would not see the loop; without a level-1 row, an
+///   implementation that pushed the second copy only above 1 would pass.
+/// * **3** — the copy loop runs twice, reading two saved frame pointers through
+///   the **caller's** RBP and pushing each. Which is why `ENTER`'s rows aim RBP
+///   at the scratch page the way `LEAVE`'s do: at any level above 1 it is a
+///   memory operand, and the bytes it reads are drawn noise both engines were
+///   handed.
+///
+/// Both widths run all three. The `66`-prefixed form walks **BP** rather than
+/// RBP down the display, and the hardware is what settled that its addresses
+/// are still formed from the full register — the level-3 `enterw` row is that
+/// measurement.
 ///
 /// None of these writes a flag.
 #[test]
@@ -1219,6 +1326,30 @@ fn stack_forms() -> Vec<Form> {
         ),
         form(
             Case::new("enterw 0x20, 0", vec![0x66, 0xC8, 0x20, 0x00, 0x00]).defined(ALL),
+            Code::Enterw_imm16_imm8,
+        ),
+        form(
+            Case::new("enterq 0x20, 1", vec![0xC8, 0x20, 0x00, 0x01])
+                .defined(ALL)
+                .pointing(RBP, MEM_D),
+            Code::Enterq_imm16_imm8,
+        ),
+        form(
+            Case::new("enterq 0x20, 3", vec![0xC8, 0x20, 0x00, 0x03])
+                .defined(ALL)
+                .pointing(RBP, MEM_D),
+            Code::Enterq_imm16_imm8,
+        ),
+        form(
+            Case::new("enterw 0x20, 1", vec![0x66, 0xC8, 0x20, 0x00, 0x01])
+                .defined(ALL)
+                .pointing(RBP, MEM_D),
+            Code::Enterw_imm16_imm8,
+        ),
+        form(
+            Case::new("enterw 0x20, 3", vec![0x66, 0xC8, 0x20, 0x00, 0x03])
+                .defined(ALL)
+                .pointing(RBP, MEM_D),
             Code::Enterw_imm16_imm8,
         ),
     ]
@@ -1735,7 +1866,16 @@ fn element_transfer_forms() -> Vec<Form> {
 /// than tidy.** `DPPS` sums four products in an order the SDM does not pin, so
 /// a draw that overflows or produces a NaN compares this silicon's summation
 /// tree rather than the architecture — the argument `Case::bounded_float_lanes`
-/// carries. `DPPD` has one multiply pair and one add, each an ordinary IEEE
+/// carries, now with the probe that settles what the asymmetry *is*: this host
+/// splits the destination into its **low 64-bit half and its high half**,
+/// writing `Temp2 + Temp3` into one and `Temp3 + Temp2` into the other, which
+/// are two different NaNs whenever the two half-sums are. The SDM writes one
+/// `Temp4` everywhere, remu64 does too, and it is the silicon that deviates —
+/// so the bound on this row is not a hole, it is a refusal to pin remu64 to a
+/// deviation. That is the third independent confirmation of the asymmetry and
+/// the first that reads the payloads directly rather than inferring it from
+/// rounding; the numbers are on `Case::bounded_float_lanes`, and they justify
+/// the constraint on the VEX row in `vex_vector_forms.rs` for the same reason. `DPPD` has one multiply pair and one add, each an ordinary IEEE
 /// operation whose NaN rule x86 fixes, so there is nothing to exempt; the wave
 /// before this one found that constraining it there hid a live bug in
 /// `dot_product`, and leaving it unconstrained here is what keeps the legacy
@@ -1780,14 +1920,25 @@ fn dot_product_forms() -> Vec<Form> {
 /// per-element compare.
 #[test]
 fn the_implicit_length_mask_compare() {
-    run_wide(vec![form(
+    run_wide(implicit_length_mask_forms());
+}
+
+/// One row, but a `*_forms()` function like every other roster in this file
+/// rather than a case written out at the call site.
+///
+/// It was written out twice — once here and once in [`every_form`] — and the
+/// review caught what that costs: the self-check decoded the copy while the
+/// test ran the original, so editing either one silently stopped checking the
+/// other. One function, both callers.
+fn implicit_length_mask_forms() -> Vec<Form> {
+    vec![form(
         Case::new(
             "pcmpistrm xmm0, xmm1, 0x0C",
             asm(|a| a.pcmpistrm(xmm0, xmm1, 0x0Cu32)),
         )
         .wide(),
         Code::Pcmpistrm_xmm_xmmm128_imm8,
-    )]);
+    )]
 }
 
 /// `LDMXCSR` and `STMXCSR`, the legacy encodings of the pair
@@ -1832,6 +1983,143 @@ fn mxcsr_forms() -> Vec<Form> {
 }
 
 // ---------------------------------------------------------------------------
+// 19. Reading a segment register.
+// ---------------------------------------------------------------------------
+
+/// `PUSH FS`/`GS` and `MOV r/m, Sreg` — the **read** direction of the segment
+/// registers, which needs no segment model on either side.
+///
+/// # Why these are cases and the write direction is an exemption
+///
+/// The wave before this one exempted all fourteen rows on one sentence: that
+/// there is no way to hand both engines the same selector. For a *load* that
+/// is true and the exemption below still says so. For a **store** it was
+/// measurably false, and this roster is what the measurement turned into: the
+/// host's selectors are process constants a user-mode thread cannot change,
+/// [`oracle::host_selectors`](crate::oracle::host_selectors) reads them out of
+/// the segment registers themselves, and `remu.rs` seeds remu64 with what it
+/// read before every 64-bit draw. Neither engine executes a selector load; the
+/// value is an **input**, handed to both sides the way `Harness::data_base`
+/// hands both sides the address of the shared page.
+///
+/// Nothing here hard-codes `0x53`. Pinning remu64 to a number this host
+/// happens to use is exactly what the `SLDT`/`SMSW` exemption in `oracle.rs`
+/// refuses to do, and a case that read the selector at runtime and then
+/// compared it against a literal would be that same defect wearing a
+/// measurement.
+///
+/// # What is therefore under test, none of which anything else in the tree runs
+///
+/// * **`PUSH FS` moves RSP by 8 and zero-extends**, writing six bytes of zero
+///   above the selector. The scratch page is refilled with fresh noise every
+///   draw, so a two-byte push into an eight-byte slot leaves six bytes of that
+///   noise behind and the page comparison names them.
+/// * **`66`-prefixed `PUSH FS` moves RSP by 2**, and by two rather than eight
+///   is what RSP itself decides.
+/// * **`MOV r/m16, Sreg` stores two bytes** — at every operand size, including
+///   the `REX.W` form, because the SDM fixes a *memory* destination at 16 bits
+///   whatever the operand size says. An implementation that took the operand
+///   size from the encoding rather than from the operand kind writes four or
+///   eight bytes into a page that is compared byte for byte.
+///
+/// # The one form deliberately not here
+///
+/// `MOV r32, Sreg` and `MOV r64, Sreg` with a **register** destination. The SDM
+/// says the two high-order bytes are implementation-dependent — "for the
+/// Pentium 4, Intel Xeon, and P6 family processors, the two high-order bytes
+/// are filled with zeros; for earlier 32-bit IA-32 processors, the two high
+/// order bytes are undefined" — so a register-destination case would pin
+/// remu64 to this silicon's choice, which is the `BSWAP r16` argument in the
+/// exemption list below. Both `Code` variants are covered here through their
+/// memory destination, where the width the architecture pins is two bytes.
+#[test]
+fn the_segment_reads() {
+    run(segment_read_forms());
+}
+
+/// `8C /r` storing `sreg` into the scratch slot, at the operand size `rex_w`
+/// and `prefix_66` select.
+///
+/// Hand-built rather than assembled because the point of three of these four
+/// rows is *which* operand-size encoding of `8C` they are — the three
+/// `Code` variants differ by a prefix byte and nothing else — and an assembler
+/// that chose a prefix for us would be choosing the row's subject.
+/// `the_roster_covers_the_encodings_it_claims` decodes every one of them back
+/// and is what checks the claim.
+fn segment_store(prefix_66: bool, rex_w: bool, sreg: u8) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if prefix_66 {
+        bytes.push(0x66);
+    }
+    if rex_w {
+        bytes.push(0x48);
+    }
+    bytes.push(0x8C);
+    // mod=10 (disp32), reg=sreg, rm=100 (a SIB follows); SIB base=RSP, no index.
+    bytes.push(0x80 | (sreg << 3) | 0b100);
+    bytes.push(0x24);
+    bytes.extend_from_slice(&MEM_D.to_le_bytes());
+    bytes
+}
+
+fn segment_read_forms() -> Vec<Form> {
+    // The `reg` field of `8C /r`: ES=0, CS=1, SS=2, DS=3, FS=4, GS=5. Spread
+    // across the rows below so that four of the six segment registers are read
+    // rather than only FS — they are one `Code` variant however many are used,
+    // and a handler that decoded the field wrongly would still pass a roster
+    // that only ever named one. (DS is read by the hand-built register row,
+    // whose ModRM byte carries the field directly.)
+    const ES: u8 = 0;
+    const CS: u8 = 1;
+    const FS: u8 = 4;
+
+    vec![
+        form(
+            Case::new("push fs", vec![0x0F, 0xA0]).defined(ALL),
+            Code::Pushq_FS,
+        ),
+        form(
+            Case::new("push gs", vec![0x0F, 0xA8]).defined(ALL),
+            Code::Pushq_GS,
+        ),
+        form(
+            Case::new("pushw fs", vec![0x66, 0x0F, 0xA0]).defined(ALL),
+            Code::Pushw_FS,
+        ),
+        form(
+            Case::new("pushw gs", vec![0x66, 0x0F, 0xA8]).defined(ALL),
+            Code::Pushw_GS,
+        ),
+        form(
+            // The register destination the architecture does pin: a 16-bit one,
+            // which leaves RCX's upper 48 bits alone. `reg`=DS, `rm`=CX.
+            Case::new("mov cx, ds", vec![0x66, 0x8C, 0xD9]).defined(ALL),
+            Code::Mov_rm16_Sreg,
+        ),
+        form(
+            Case::new("mov word [rsp+MEM_D], fs", segment_store(true, false, FS)).defined(ALL),
+            Code::Mov_rm16_Sreg,
+        ),
+        form(
+            Case::new(
+                "mov word [rsp+MEM_D], es (32-bit form)",
+                segment_store(false, false, ES),
+            )
+            .defined(ALL),
+            Code::Mov_r32m16_Sreg,
+        ),
+        form(
+            Case::new(
+                "mov word [rsp+MEM_D], cs (REX.W form)",
+                segment_store(false, true, CS),
+            )
+            .defined(ALL),
+            Code::Mov_r64m16_Sreg,
+        ),
+    ]
+}
+
+// ---------------------------------------------------------------------------
 // The exemptions this file owns.
 // ---------------------------------------------------------------------------
 
@@ -1850,20 +2138,32 @@ fn mxcsr_forms() -> Vec<Form> {
 /// demonstrably executes.
 pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[
     crate::census::Exemption {
-        label: "segment registers",
-        reason: "remu64 has no segment model worth the name: its selectors are \
-                 whatever `CpuState::default` left, the host's are Windows's, \
-                 and there is no way to hand both engines the same one because \
-                 the oracle's stub cannot load a selector without leaving the \
-                 flat model its excursion depends on. `MOV r/m, Sreg` would \
-                 therefore compare remu64's invented FS against this process's \
-                 real one on every draw, and `MOV Sreg, r/m` and `POP FS` would \
-                 load a drawn value that is `#GP` on the host and a dead test \
-                 process. `PUSH FS` is the read direction of the same fact. The \
-                 gap is real and is in remu64 rather than in the oracle; \
-                 closing it means a segment model, not a case. See main.rs, \
-                 'Segment registers'.",
-        covers: names_a_segment_register,
+        label: "segment-register loads",
+        reason: "`MOV Sreg, r/m` and `POP FS`/`GS`/`ES`/`SS`/`DS` LOAD a \
+                 selector, and this oracle has nowhere to observe the load. \
+                 The stub transfers GPRs, XMM/YMM, RFLAGS and MXCSR and no \
+                 segment register at all, and `X86State` has no field for one, \
+                 so the only thing a case could compare is the stack pointer \
+                 the pop moved -- the instruction's side effect, with its \
+                 actual effect invisible. Making the effect visible is a change \
+                 to the state transfer and to `compare`, which is the same \
+                 boundary the `BSWAP r16` exemption below draws, not a case. \
+                 The `DivPlan` answer to 'a drawn value faults' -- constrain it \
+                 after the draw -- does not rescue this: the selectors this \
+                 process may load are a handful of platform constants rather \
+                 than a subset of a drawn range, so the input would be a \
+                 hard-coded host number of exactly the kind oracle.rs's \
+                 SLDT/SMSW exemption refuses; and for GS a load of any \
+                 selector, valid ones included, zeroes the GS base that holds \
+                 this thread's TEB, which is the flat model the stub's own \
+                 return depends on. The READ direction is not here and is not \
+                 exempt: `PUSH FS`/`GS` and `MOV r/m, Sreg` need no load on \
+                 either side, and `the_segment_reads` above covers all seven \
+                 CODE64 rows of it by seeding remu64 with the selectors \
+                 `oracle::host_selectors` reads off this machine. The CODE32 \
+                 read rows are in the gap list, where a case that is merely \
+                 unwritten belongs. See main.rs, 'Segment registers'.",
+        covers: loads_a_segment_register,
     },
     crate::census::Exemption {
         label: "far transfers",
@@ -1900,22 +2200,23 @@ pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[
     },
 ];
 
-/// `MOV` to or from a segment register, and `PUSH`/`POP` of one.
+/// `MOV Sreg, r/m` and `POP` of a segment register — the forms that **load** a
+/// selector, and only those.
 ///
 /// A list rather than a predicate over the mnemonic, because the class is small
-/// enough to audit and a pattern would quietly grow: `Mov_rm16_Sreg` and
-/// `Mov_rm16_r16` are one character apart.
-const SEGMENT_REGISTER_FORMS: &[Code] = &[
+/// enough to audit and a pattern would quietly grow: `Mov_Sreg_rm16` and
+/// `Mov_rm16_Sreg` are a transposition apart, and one of them is covered by
+/// [`the_segment_reads`] while the other is exempt.
+///
+/// **The read direction is deliberately absent.** `PUSH FS`/`GS` and
+/// `MOV r/m, Sreg` were on this list until the review measured the reason
+/// false for them; the seven `CODE64` rows are cases now and the fourteen
+/// `CODE32` rows are gap-list rows. Adding either back here would exempt a row
+/// this file executes, which `census.rs` refuses outright.
+const SEGMENT_REGISTER_LOADS: &[Code] = &[
     Code::Mov_Sreg_rm16,
     Code::Mov_Sreg_r32m16,
     Code::Mov_Sreg_r64m16,
-    Code::Mov_rm16_Sreg,
-    Code::Mov_r32m16_Sreg,
-    Code::Mov_r64m16_Sreg,
-    Code::Pushq_FS,
-    Code::Pushq_GS,
-    Code::Pushw_FS,
-    Code::Pushw_GS,
     Code::Popq_FS,
     Code::Popq_GS,
     Code::Popw_FS,
@@ -1923,18 +2224,8 @@ const SEGMENT_REGISTER_FORMS: &[Code] = &[
     // The CODE32 members of the same family. Named here rather than left to a
     // pattern for the reason above, and named at all because an exemption is a
     // predicate over `Code` and applies at both bitnesses: leaving these out
-    // would exempt `PUSH FS` in 64-bit mode and not in 32-bit, which is not a
-    // decision anybody made.
-    Code::Pushd_FS,
-    Code::Pushd_GS,
-    Code::Pushd_ES,
-    Code::Pushd_CS,
-    Code::Pushd_SS,
-    Code::Pushd_DS,
-    Code::Pushw_ES,
-    Code::Pushw_CS,
-    Code::Pushw_SS,
-    Code::Pushw_DS,
+    // would exempt `POP FS` in 64-bit mode and not in 32-bit, which is not a
+    // decision anybody made. There is no `POP CS`.
     Code::Popd_FS,
     Code::Popd_GS,
     Code::Popd_ES,
@@ -1945,8 +2236,8 @@ const SEGMENT_REGISTER_FORMS: &[Code] = &[
     Code::Popw_DS,
 ];
 
-fn names_a_segment_register(code: Code) -> bool {
-    SEGMENT_REGISTER_FORMS.contains(&code)
+fn loads_a_segment_register(code: Code) -> bool {
+    SEGMENT_REGISTER_LOADS.contains(&code)
 }
 
 /// The far transfers: an indirect far `CALL` or `JMP`, and every width of far
@@ -2003,6 +2294,7 @@ fn every_form() -> Vec<Form> {
     all.extend(imul_forms());
     all.extend(bit_test_forms());
     all.extend(xchg_forms());
+    all.extend(cmpxchg16b_forms());
     all.extend(stack_forms());
     all.extend(counter_forms());
     all.extend(near_jump_forms());
@@ -2011,14 +2303,8 @@ fn every_form() -> Vec<Form> {
     all.extend(element_transfer_forms());
     all.extend(dot_product_forms());
     all.extend(mxcsr_forms());
-    all.push(form(
-        Case::new(
-            "pcmpistrm xmm0, xmm1, 0x0C",
-            asm(|a| a.pcmpistrm(xmm0, xmm1, 0x0Cu32)),
-        )
-        .wide(),
-        Code::Pcmpistrm_xmm_xmmm128_imm8,
-    ));
+    all.extend(segment_read_forms());
+    all.extend(implicit_length_mask_forms());
     all
 }
 
@@ -2111,7 +2397,10 @@ fn the_roster_claims_the_encodings_the_batch_is_defined_by() {
 /// Measured from the roster rather than derived from the gap list, and asserted
 /// so that a row going missing is a named failure here as well as a number in
 /// the census.
-const ROSTER_ENCODINGS: usize = 166;
+///
+/// 166 when the batch landed; **173** after `the_segment_reads` closed the read
+/// direction of the segment registers, which the wave before it had exempted.
+const ROSTER_ENCODINGS: usize = 173;
 
 /// No two cases in this file share a name.
 ///
@@ -2215,8 +2504,13 @@ impl Roster32 {
 /// which is a wider change than this batch; `LOOP`/`JECXZ` at `CODE32` are
 /// already `counters32.rs`'s subject and adding a second roster for them would
 /// be two case names for one encoding. Those are decisions about scope, not
-/// exemptions: the `CODE32` gap list is 1,879 rows long and is the next
-/// planner's, not this batch's.
+/// exemptions: the `CODE32` gap list is **1,838** rows long and is the next
+/// planner's, not this batch's. (It said 1,879 here, which was 1,824 plus the
+/// 55 rows this roster covers -- the count from before this file existed.
+/// 1,824 was the measurement when the file landed; the review's segment-read
+/// change then moved 14 `CODE32` rows out of an exemption and into the list,
+/// which is the 1,838. `census.rs`'s `GAP_LIST_HEADER` and the census's own
+/// printed report are where the number is measured.)
 #[test]
 fn the_final_forms_at_bitness_32() {
     if !host_supports_mode32() {

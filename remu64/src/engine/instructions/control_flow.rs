@@ -468,21 +468,26 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.engine.cpu.write_reg(reg, value);
     }
 
+    /// `ENTER imm16, imm8` — build a stack frame, at every nesting level the
+    /// SDM defines rather than only at zero.
+    ///
+    /// The nesting level is taken **modulo 32**, which the SDM states in as
+    /// many words, so `enter n, 33` is `enter n, 1` and there is no immediate
+    /// this handler refuses.
+    ///
+    /// The order is the manual's and it is load-bearing in two places. The
+    /// display copy reads through the **caller's** frame pointer, so `RBP` may
+    /// not be repointed at the new frame until after the loop; and the copy
+    /// runs `level - 1` times, followed by one push of the new frame pointer
+    /// itself, so a level of 1 pushes the frame pointer twice and copies
+    /// nothing. The differential oracle covers levels 0, 1 and 3 against the
+    /// hardware for that reason: level 1 is the only level at which the copy
+    /// loop is empty and the second push still happens.
     pub(crate) fn execute_enter(&mut self, inst: &Instruction) -> Result<()> {
-        // ENTER: Create stack frame for procedure
-        // Enter imm16, imm8
-        // imm16 = size of stack frame, imm8 = nesting level (we'll only implement level 0)
-
-        // Get operands - for ENTER, operands are immediates
         let frame_size = inst.immediate(0);
-        let nesting_level = inst.immediate(1) as u8;
-
-        if nesting_level != 0 {
-            return Err(EmulatorError::UnsupportedInstruction(format!(
-                "ENTER with nesting level {} not supported",
-                nesting_level
-            )));
-        }
+        // "The nesting level ranges from 0 to 31" — an immediate above that is
+        // reduced, not refused.
+        let nesting_level = (inst.immediate(1) as u8) % 32;
 
         // The pushed/restored frame-pointer width follows the `66h`
         // operand-size override (`enter_leave_width`); RSP's own wrap width
@@ -490,20 +495,40 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let slot = enter_leave_width(inst);
         let sp_width = self.engine.stack_width();
 
-        // Push RBP
+        // Push the caller's frame pointer. `FrameTemp` is the stack pointer
+        // that leaves behind, and it is both what the new frame pointer
+        // becomes and what the display's last entry holds.
         let rbp_value = self.engine.cpu.read_reg(Register::RBP);
         let rsp_value = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
+        let frame_temp = mask_to_width(rsp_value.wrapping_sub(slot as u64), sp_width);
+        self.write_memory_sized(frame_temp, rbp_value, slot)?;
+        let mut sp = frame_temp;
 
-        // Decrement RSP and store RBP
-        let new_rsp = mask_to_width(rsp_value.wrapping_sub(slot as u64), sp_width);
-        self.write_memory_sized(new_rsp, rbp_value, slot)?;
-        self.engine.cpu.write_reg(Register::RSP, new_rsp);
+        if nesting_level > 0 {
+            // Copy `level - 1` saved frame pointers out of the enclosing
+            // frame. Each is found by stepping the caller's frame pointer down
+            // one slot *first* and reading there — and the step is a write
+            // through the register of the operand-selected width, so a
+            // `66h`-prefixed ENTER walks BP and leaves RBP's upper bits alone
+            // exactly as its push and its frame-pointer transfer do.
+            for _ in 1..nesting_level {
+                let walked = self.engine.cpu.read_reg(Register::RBP);
+                self.write_frame_reg(Register::RBP, walked.wrapping_sub(slot as u64), slot);
+                let addr = self.engine.cpu.read_reg(Register::RBP);
+                let entry = self.read_memory_sized(addr, slot)?;
+                sp = mask_to_width(sp.wrapping_sub(slot as u64), sp_width);
+                self.write_memory_sized(sp, entry, slot)?;
+            }
+            // And the new frame's own pointer on top of them.
+            sp = mask_to_width(sp.wrapping_sub(slot as u64), sp_width);
+            self.write_memory_sized(sp, frame_temp, slot)?;
+        }
 
-        // Set (E/R)BP to the new (E/R)SP, at the same operand-selected width.
-        self.write_frame_reg(Register::RBP, new_rsp, slot);
+        // Set (E/R)BP to the frame pointer, at the same operand-selected width.
+        self.write_frame_reg(Register::RBP, frame_temp, slot);
 
-        // Allocate space for local variables (subtract frame_size from RSP)
-        let final_rsp = mask_to_width(new_rsp.wrapping_sub(frame_size), sp_width);
+        // Allocate space for local variables (subtract frame_size from RSP).
+        let final_rsp = mask_to_width(sp.wrapping_sub(frame_size), sp_width);
         self.engine.cpu.write_reg(Register::RSP, final_rsp);
 
         Ok(())

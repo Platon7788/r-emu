@@ -186,10 +186,10 @@
 //! is about to hand both engines, so a roster nobody registered anywhere is
 //! still counted — and partitions `tests/isa_surface.expected`'s `Executes` set
 //! against it. Currently: of **2,402** `Code` variants that dispatch at
-//! `CODE64`, **2,264** have an oracle case behind them, **138** carry a named
+//! `CODE64`, **2,271** have an oracle case behind them, **131** carry a named
 //! exemption, and **none** do not — the `CODE64` gap list is empty, which is
 //! P1.12's definition of complete for that bitness. At `CODE32` it is 290
-//! covered, 143 exempt and **1,824** not, which is what Phase 1 has left.
+//! covered, 129 exempt and **1,838** not, which is what Phase 1 has left.
 //! Nothing this suite executes is missing from the `Executes` set, in either
 //! bitness.
 //!
@@ -216,17 +216,20 @@
 //! `STATUS_INTEGER_OVERFLOW` rather than a case going red.
 //!
 //! **A further 37 rows moved the ceiling to 138 in the final gap wave**, and
-//! every one of them is argued on `census.rs`'s `CODE64_EXEMPT_CEILING`: segment
-//! registers (14), far transfers (12), `SLDT`/`SMSW`/`SGDT`/`SIDT` (8),
-//! `Bswap_r16` (1) and the two 80-bit x87 memory forms.
+//! **7 came back off it in the review of that wave, leaving 131.** Every one is
+//! argued on `census.rs`'s `CODE64_EXEMPT_CEILING`: segment-register loads (7,
+//! down from 14 — the read direction is covered now), far transfers (12),
+//! `SGDT`/`SIDT` (2), `SLDT`/`SMSW` (6, a separate exemption because the fact
+//! is the opposite one), `Bswap_r16` (1) and the two 80-bit x87 memory forms.
 //!
 //! Each bullet below that names a class of encoding no case can be written for
 //! is therefore also an [`Exemption`](census::Exemption), living in the roster
 //! that owns the fact and carrying its reason as a string the census prints.
-//! Six exist: MMX (`packed.rs`), the instructions that fault inside the stub
-//! and the ones that read host state remu64 does not model (both `oracle.rs`),
-//! segment registers, far transfers and `BSWAP r16`'s undefined result (all
-//! three `final_forms.rs`), and the 80-bit x87 memory operands (`x87.rs`).
+//! Seven exist: MMX (`packed.rs`), the instructions that fault inside the stub,
+//! the ones that read host state remu64 does not model, and the two whose two
+//! answers agree by coincidence (all three `oracle.rs`), segment-register
+//! loads, far transfers and `BSWAP r16`'s undefined result (all three
+//! `final_forms.rs`), and the 80-bit x87 memory operands (`x87.rs`).
 //! The rest of this list is prose because it describes how a *case* is built
 //! rather than a property of a `Code`, and a predicate over `Code` cannot see
 //! it.
@@ -289,8 +292,9 @@
 //!   until the P1.12 review. #DE is avoidable rather than inherent: the harness
 //!   already constrains generated inputs *after* the draw in two places
 //!   (`Case::cl_max` rewrites the low byte of RCX, `Case::implicit_pointer`
-//!   rewrites a whole GPR), and a constraint of the same shape — `divisor |= 1`
-//!   then `rdx %= divisor` — makes #DE architecturally impossible. So a case
+//!   rewrites a whole GPR), and a constraint of the same shape — move a zero
+//!   divisor to 1, and for `IDIV` a -1 divisor to -2, then bound the dividend's
+//!   high half — makes #DE architecturally impossible. So a case
 //!   can be written, has not been, and the 8 CODE64 and 6 CODE32 rows sit in
 //!   the gap list. `mul_div_test.rs` covers `Div_rm64` and `Idiv_rm64` by hand
 //!   today — two of the eight, which is why the rows are named here and the
@@ -362,31 +366,51 @@
 //!   testing, it needs a state-machine test (does it advance monotonically by
 //!   the documented step?), not a hardware comparison.
 //!
-//!   `SLDT`, `SMSW`, `SGDT` and `SIDT` are here too, and the final gap wave is
-//!   what put them here rather than leaving them in the gap list. All four
-//!   already **execute** in remu64, answering with synthetic state: an invented
-//!   LDT selector, the low half of an invented `CR0`, and a base and limit for
-//!   descriptor tables remu64 does not have. On the host all four answer for
-//!   Windows — a real selector, a real `CR0`, and per-processor GDT and IDT
-//!   bases that move when the thread migrates. The distinction from `DIV`,
-//!   which was moved *out* of an exemption for the opposite reason, is that a
-//!   divide faults on a **subset** of its inputs and the harness can shape the
-//!   input out of that subset; there is no subset of any input for which
-//!   remu64's `CR0` equals this machine's. Whether answering with an invented
-//!   value is the right thing for remu64 to do at all is a live question and a
-//!   P1.13-shaped one; exempting the rows says only that this oracle cannot be
-//!   what decides it.
-//! - **Segment registers.** `MOV Sreg, r/m`, `MOV r/m, Sreg` and `PUSH`/`POP`
-//!   of `FS`/`GS` at both widths. remu64 has no segment model worth the name:
-//!   its selectors are whatever `CpuState::default` left, the host's are
-//!   Windows's, and there is no way to hand both engines the same one — the
-//!   oracle's stub cannot load a selector without leaving the flat model its
-//!   compatibility-mode excursion returns through. So the read direction would
-//!   compare an invented value against a real one on every draw, and the write
-//!   direction would load a drawn selector, which is `#GP` on the host and a
-//!   dead test process. The gap is in remu64 rather than in this oracle, and
-//!   closing it means a segment model rather than a case. `final_forms.rs`
-//!   carries the exemption.
+//!   `SGDT` and `SIDT` are here too, and the final gap wave is what put them
+//!   here rather than leaving them in the gap list. Both already **execute** in
+//!   remu64, storing a base and limit for descriptor tables it does not have;
+//!   on the host they store the kernel's real GDT and IDT bases, which are
+//!   per-processor and move when the thread migrates. Measured: the host answers
+//!   `0xfffff853_4b590000` and `0xfffff800_00100000` against remu64's zeroes.
+//!   The distinction from `DIV`, which was moved *out* of an exemption for the
+//!   opposite reason, is that a divide faults on a **subset** of its inputs and
+//!   the harness can shape the input out of that subset; there is no subset of
+//!   any input for which remu64's zeroed `gdtr` equals a live kernel address.
+//! - **`SLDT` and `SMSW`, which are a different fact and now a separate
+//!   exemption.** The wave that exempted them said the same thing about them as
+//!   about `SGDT`/`SIDT` — that no input makes remu64's invented `CR0` equal
+//!   this machine's — and its review measured that **false**: `CpuState::new`
+//!   sets `ldtr: 0` and `cr0: 0x8005_0033`, and this host answers exactly those,
+//!   so the two engines agree bit for bit on every draw. They are still exempt,
+//!   and for the opposite reason: 0x80050033 is the standard Windows x64 `CR0`
+//!   and Windows x64 uses no LDT, so the agreement is a coincidence of two
+//!   constants rather than anything the architecture pins, and a case would pin
+//!   remu64's constant to this host's — the "follow the SDM rather than the
+//!   host" rule. Whether answering with an invented value is the right thing
+//!   for remu64 to do at all is a live question and a P1.13-shaped one;
+//!   exempting the rows says only that this oracle cannot be what decides it,
+//!   and the measurement makes the question sharper, because the constant is
+//!   currently right by luck. `oracle.rs` carries both exemptions.
+//! - **Segment-register *loads*.** `MOV Sreg, r/m` and `POP FS`/`GS` at both
+//!   widths — and only those. A load is invisible to this oracle: the stub
+//!   transfers GPRs, XMM/YMM, RFLAGS and MXCSR and no segment register at all,
+//!   and `X86State` has no field for one, so the only thing a case could
+//!   compare is the stack pointer a `POP` moved. Making the load visible is a
+//!   change to the state transfer and to `compare`, not a case. `DivPlan`'s
+//!   answer to "a drawn value faults" — constrain it after the draw — does not
+//!   rescue it either: the selectors this process may load are a handful of
+//!   platform constants rather than a subset of a drawn range, and for `GS` any
+//!   load at all zeroes the base that holds this thread's TEB.
+//!
+//!   **The read direction is covered and is no longer here.** `PUSH FS`/`GS`
+//!   and `MOV r/m, Sreg` were exempt on the same sentence until the review
+//!   measured it false for them: neither engine executes a selector load, the
+//!   host's selectors are process constants, and seeding remu64 with what the
+//!   host reports is `Harness::data_base`'s shape one fact along. All seven
+//!   `CODE64` rows are cases now — `final_forms.rs`'s `the_segment_reads` —
+//!   and the fourteen `CODE32` rows are in the gap list, because a case that is
+//!   merely unwritten is not an exemption. `final_forms.rs` carries what is
+//!   left of the exemption.
 //! - **Far transfers.** `CALL m16:16/32/64`, `JMP m16:16/32/64` and every width
 //!   of `RETF`. The same fact at the control-flow end of it: they load CS, the
 //!   stub runs on a flat 64-bit code segment its own `retf` depends on, and
@@ -1013,11 +1037,13 @@ pub struct Vsib {
 /// Two rewrites, both applied to the shared input before it is handed to either
 /// engine, so both engines are still given byte-for-byte the same state:
 ///
-/// * **the divisor is made odd** — `d |= 1` — which makes it non-zero at every
-///   width and every signedness, so the divide-by-zero half of `#DE` cannot
-///   happen. For `IDIV` a divisor of all-ones (that is, `-1`) is additionally
-///   moved to `-3`, because `INT_MIN / -1` is the one signed quotient that
-///   overflows;
+/// * **two divisor values are moved, and no others.** A divisor of **zero**
+///   becomes 1; it is the only divisor that faults at every dividend. For
+///   `IDIV` a divisor of all-ones (that is, `-1`) becomes `-2`, because
+///   `INT_MIN / -1` is the one signed quotient that overflows and the dividend
+///   the harness would have to constrain instead is drawn. **Every other
+///   divisor is handed through exactly as drawn**, sign, magnitude and parity
+///   included;
 /// * **the dividend's high half is bounded.** For `DIV` it becomes
 ///   `high % divisor`, which makes the dividend strictly less than
 ///   `divisor << width` and so the quotient strictly less than `1 << width`.
@@ -1025,25 +1051,55 @@ pub struct Vsib {
 ///   dividend a `width`-bit signed value whose quotient by anything of
 ///   magnitude one or more is representable.
 ///
-/// What that removes from the comparison is precisely the faulting inputs: a
-/// zero divisor, and a quotient that overflows. Neither can be compared here
-/// for the reason `oracle.rs`'s first exemption gives — the stub runs
-/// in-process, so `#DE` kills the test process rather than failing a case — and
+/// # Exactly what that removes, and exactly what it does not
+///
+/// From the **divisor**: two values out of `2^width` — 0, and for `IDIV` -1.
+/// Nothing else. From the **dividend**: rather more, and it is worth being
+/// plain about it. For `DIV` the drawn high half is replaced by a remainder, so
+/// the dividend is not uniform over `2^(2 * width)` and every quotient
+/// generated fits in `width` bits; for `IDIV` the high half is discarded
+/// entirely in favour of a sign extension, so the dividend is a `width`-bit
+/// signed value and the `2 * width`-bit dividends the instruction can also take
+/// are not reached. Those are the inputs whose answer is `#DE`, and the stub
+/// runs in-process, so `#DE` kills the test process rather than failing a case —
 /// **that half stays exempt in prose while the arithmetic itself stops being**.
 /// remu64's own `#DE` path is covered hand-written, by
 /// `remu64/tests/mul_div_test.rs`'s `test_div_by_zero`.
 ///
-/// That the constraint is what makes the case possible rather than merely
-/// tidier was measured rather than argued: with `.divides(..)` removed from
-/// `final_forms.rs`'s eight rows, `cargo test` does not report a failure — the
-/// test **process** exits with `STATUS_INTEGER_OVERFLOW`, which is the stub
-/// taking `#DE` in-process and is exactly the fault the original exemption
-/// named.
+/// # The `VDPPD` lesson, in this constraint
 ///
-/// Everything else about the operands is still drawn: the divisor keeps 63 of
-/// its 64 bits, the low half of the dividend keeps all of them, and for `DIV`
-/// the high half keeps whatever a modulo leaves — so the quotient ranges over
-/// essentially the whole representable space and both signs reach `IDIV`.
+/// The constraint used to be `divisor |= 1`, and the paragraph above used to
+/// say it removed "precisely the faulting inputs". It did not: forcing the
+/// divisor odd removed **every even divisor**, so no `DIV` or `IDIV` case in
+/// this suite had ever been given one — no division by 2, 4, 8 or any power of
+/// two, which is exactly the divisor class an implementation might shortcut
+/// with a shift. That is the `VDPPD` finding in a new place: a constraint that
+/// quiets more than it advertises, with a narrower one available.
+///
+/// The narrower one is what is written above, and three measurements stand
+/// behind it rather than an argument.
+///
+/// * **It is not over-constrained.** Instrumented to print every power-of-two
+///   divisor it produces, and run at `REMU64_DIFF_ITERS=20000` over the eight
+///   `CODE64` and six `CODE32` divide rows, it produced **25,134** of them —
+///   division by 2 at all four widths and both signednesses among them. The
+///   same probe under the old `divisor |= 1` produced **0**.
+/// * **It is still sufficient.** The whole roster, both bitnesses, at
+///   `REMU64_DIFF_ITERS=100000`: `final_forms::the_divides` and
+///   `final_forms::the_final_forms_at_bitness_32` both pass, which is 800,000
+///   draws of `DIV`/`IDIV` with even divisors included and no `#DE`.
+/// * **It is load-bearing.** With the constraint skipped entirely — the whole
+///   body of this function, not just the divisor rewrite — `cargo test` does
+///   not report a failure: `final_forms::the_divides` exits
+///   `STATUS_INTEGER_OVERFLOW` and `the_final_forms_at_bitness_32` exits
+///   `STATUS_INTEGER_DIVIDE_BY_ZERO`, which is the stub taking `#DE` in-process
+///   in each mode and is exactly the fault the original exemption named.
+///
+/// Everything else about the operands is still drawn: the divisor keeps every
+/// one of its `width` bits except at two values, the low half of the dividend
+/// keeps all of them, and for `DIV` the high half keeps whatever a modulo
+/// leaves — so the quotient ranges over essentially the whole representable
+/// space and both signs reach `IDIV`.
 #[derive(Clone, Copy)]
 pub struct DivPlan {
     /// Operand width in bits: 8, 16, 32 or 64.
@@ -1066,11 +1122,15 @@ fn constrain_division(plan: &DivPlan, input: &mut X86State) {
     };
     let sign = 1u64 << (width - 1);
 
-    let mut divisor = (input.gpr[plan.divisor] & mask) | 1;
+    let mut divisor = input.gpr[plan.divisor] & mask;
+    if divisor == 0 {
+        // The only divisor that faults at every dividend.
+        divisor = 1;
+    }
     if plan.signed && divisor == mask {
         // All-ones is -1, and `INT_MIN / -1` is the one signed quotient that
-        // does not fit. Flipping bit 1 makes it -3 and keeps it odd.
-        divisor ^= 2;
+        // does not fit. -2 is the nearest divisor that is not it.
+        divisor = mask - 1;
     }
     input.gpr[plan.divisor] = (input.gpr[plan.divisor] & !mask) | divisor;
 
@@ -1582,16 +1642,43 @@ impl Case {
     /// this harness.
     ///
     /// `DPPS`/`DPPD` reduce four products through a fixed add tree, and on a
-    /// NaN the answer is **not pinned by the architecture**: measured on this
-    /// host, `VDPPS` writes `Temp2 + Temp3` into destination element 0 and
-    /// `Temp3 + Temp2` into elements 2 and 3, which are two different NaNs
-    /// whenever the two half-sums are two different NaNs. The SDM's own
-    /// pseudocode names one `Temp4` and writes it to every selected element, so
-    /// the silicon and the specification disagree — `sse_conversion.rs`'s
+    /// NaN the answer is **not pinned by the architecture**. The SDM's own
+    /// pseudocode names one `Temp4` and writes it to every selected element;
+    /// this silicon writes two different NaNs into one destination, so the
+    /// silicon and the specification disagree — `sse_conversion.rs`'s
     /// `dot_product` says so in as many words — and comparing the two bit for
     /// bit would pin remu64 to this CPU's tie-break rather than to the
     /// architecture. What *is* pinned is every finite result, which is what a
     /// bounded case compares.
+    ///
+    /// **The split is the low 64-bit half against the high half**, and that is
+    /// measured rather than inferred. Two earlier readings of it — through
+    /// rounding differences, and then as "element 0 against elements 2 and 3" —
+    /// were both artefacts of the immediates those cases used; `dpps xmm imm
+    /// 0x7D`'s low nibble `D` does not select element 1, which is what made the
+    /// second reading look elementwise. The probe that settles it feeds two
+    /// QNaNs with **distinct payloads**, so which half received which is read
+    /// off the answer instead of deduced:
+    ///
+    /// ```text
+    /// Temp1 = [QNaN(..AA), 0, QNaN(..BB), 0]  →  Temp2 = QNaN(..AA), Temp3 = QNaN(..BB)
+    ///
+    /// imm=0xFF   host   = [7fc000aa, 7fc000aa, 7fc000bb, 7fc000bb]
+    ///            remu64 = [7fc000aa, 7fc000aa, 7fc000aa, 7fc000aa]
+    ///
+    /// swapped (QB low, QA high)
+    ///            host   = [7fc000bb, 7fc000bb, 7fc000aa, 7fc000aa]
+    ///            remu64 = [7fc000bb, 7fc000bb, 7fc000bb, 7fc000bb]
+    /// ```
+    ///
+    /// The low half receives `Temp2 + Temp3` and the high half `Temp3 + Temp2`;
+    /// x86 `ADDPS` returns the *first* source's NaN, so each half carries the
+    /// payload of the half-sum named first for it. Swapping the payloads swaps
+    /// the halves, which is the falsification test and it did not falsify.
+    /// **remu64 is the one following the SDM here**, and that is why this
+    /// constraint is a bound on the input rather than a hole in the comparison:
+    /// what it declines to compare is the one value the manual and the silicon
+    /// disagree about, not a value remu64 gets wrong.
     ///
     /// Zeros and denormals still arrive as drawn; see [`bound_float_lanes`].
     pub fn bounded_float_lanes(mut self) -> Self {
@@ -2535,15 +2622,6 @@ impl Harness {
         }
     }
 
-    /// The base of the data page the Mode32 oracle and remu64 share, for the
-    /// one kind of case that has to know it before its bytes exist: an absolute
-    /// `disp32` operand names an address, and the address has to be one both
-    /// engines map.
-    ///
-    /// Building the oracle is what produces the answer, so this builds it —
-    /// which means **the caller must have established
-    /// `mode32::host_supports_mode32` first**, exactly as
-    /// [`Harness::run_mode32_case`] requires.
     /// The base of the data page the 64-bit oracle and remu64 share, for the
     /// one kind of 64-bit case that has to know it before its bytes exist: a
     /// `moffs` operand carries a **full 64-bit absolute address** and no ModRM
@@ -2558,6 +2636,18 @@ impl Harness {
         self.oracle.data_base()
     }
 
+    /// The base of the data page the **Mode32** oracle and remu64 share, for
+    /// the one kind of 32-bit case that has to know it before its bytes exist:
+    /// an absolute `disp32` operand names an address, and the address has to be
+    /// one both engines map. `decode.rs`'s absolute-`disp32` cases use it.
+    ///
+    /// Building the Mode32 oracle is what produces the answer, so this builds
+    /// it — which means **the caller must have established
+    /// `mode32::host_supports_mode32` first**, exactly as
+    /// [`Harness::run_mode32_case`] requires. Its 64-bit counterpart,
+    /// [`Harness::data_base`], has no such precondition; the two doc comments
+    /// were one block until the review noticed that `data_base` was carrying
+    /// this paragraph and contradicting it in the next.
     pub fn mode32_data_base(&mut self) -> u64 {
         self.mode32
             .get_or_insert_with(Mode32Oracle::new)
