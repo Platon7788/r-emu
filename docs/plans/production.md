@@ -203,7 +203,8 @@ work because they make every later wave self-checking rather than checked by who
   appear with no edit to the test — which is exactly what happened to FMA under P1.10 setting bit
   12: it was on this same list until the bit went live, and then it grew into the claimed set by
   itself.
-  Two exceptions, argued in the file: MMX (bit deliberately clear while P1.13 is open) and EVEX
+  Two exceptions, argued in the file: MMX (bit deliberately clear, and P1.13 decided that is
+  where it stays) and EVEX
   (keyed structurally on `encoding()`, not on fourteen `AVX512_*` names that would rot when iced
   adds a fifteenth — P1.6 made remu64's EVEX answer a *decision*, and a decision must not drift).
   The guard reason is keyed on the **feature list only**, because `VPCMPEQB` models the mask
@@ -279,13 +280,17 @@ work because they make every later wave self-checking rather than checked by who
 **Where the tail stands now — re-measured with `cargo xtask coverage` after P1.7, P1.10, PCLMUL,
 the x87 work, ADX/SHA and AES/VAES, so this table is the current one and not a historical note.**
 
-| | after P1.7 | after P1.10 + PCLMUL | after x87 | after ADX + SHA | now (AES + VAES) |
-| --- | --- | --- | --- | --- | --- |
-| functions containing a halt | 685 (0.0824%) | 486 (0.0585%) | 432 (0.0520%) | 393 (0.0473%) | **331 (0.0398%)** |
-| binaries with none, of 59 | 18 | 19 | 23 | 24 | **24** |
-| distinct encodings executing (x64) | 80.11% | 82.20% | 83.68% | 84.35% | **85.57%** |
-| distinct encodings executing (x86) | 81.16% | — | — | 84.59% | **85.10%** |
-| instructions executing | 99.8121% | 99.8270% | 99.8273% | — | **99.8422%** |
+| | after P1.7 | after P1.10 + PCLMUL | after x87 | after ADX + SHA | AES + VAES | now (2026-09-05) |
+| --- | --- | --- | --- | --- | --- | --- |
+| functions containing a halt | 685 (0.0824%) | 486 (0.0585%) | 432 (0.0520%) | 393 (0.0473%) | 331 (0.0398%) | **295 (0.0357%)** |
+| binaries with none, of 58 present | 18 | 19 | 23 | 24 | 24 | **24** |
+| distinct encodings executing (x64) | 80.11% | 82.20% | 83.68% | 84.35% | 85.57% | **85.6275%** (1269/1482) |
+| distinct encodings executing (x86) | 81.16% | — | — | 84.59% | 85.10% | **85.2740%** (996/1168) |
+| instructions executing | 99.8121% | 99.8270% | 99.8273% | — | 99.8422% | **99.8415%** |
+
+**The x86 column is a linear sweep and X3 measured what that costs**: 99.3% of the sites in the
+32-bit *tail* are data-in-code, so the encodings it counts as missing are largely encodings that
+are not there. `cargo xtask coverage` now prints that discount above the tail it applies to.
 
 **Read the "binaries with none" row against the one above it.** It did not move, and that is not a
 stall: `bcryptprimitives.dll` went from 28 halting functions to **3**, which is 25 of the 62 this
@@ -309,10 +314,21 @@ rather than executing, at 2-3 binaries each. Cheap to close and it claims no new
 (dispatching more than is claimed is allowed; the honesty rule binds the other direction). Sized
 and decided before it is scheduled, not assumed.
 
-**`STR`, `VERR`, `VERW`, `LTR` and `LLDT` are in the 64-bit sample too**, at 4-5 binaries each —
+~~**`STR`, `VERR`, `VERW`, `LTR` and `LLDT` are in the 64-bit sample too**, at 4-5 binaries each —
 the plan's X2 framed the descriptor question as a 32-bit one on the strength of the SysWOW64 tail.
 It is not; it is both. That does not change X2's substance (a descriptor model, or a written
-refusal) but it does raise its priority, and X2 should be re-read as an item on the main axis.
+refusal) but it does raise its priority, and X2 should be re-read as an item on the main axis.~~
+**Falsified 2026-09-05 by X2, and left here because the reasoning is the reusable part.** "In the
+64-bit sample too" was read off this table, and breadth in a table is not presence in code even
+when the sweep is function-scoped: a `.pdata` extent runs to the end of the `RUNTIME_FUNCTION`,
+which includes the jump table emitted after the body. Measured against a `.pdata`-seeded recursive
+descent with **88.22% recall**, `STR` keeps **0** of its 20 sites, `VERR` 0 of 37, `VERW` 0 of 19,
+`LTR`/`LLDT`/`SLDT` 0, and `HLT`/`INT1` 0 of 162 and 64. The one survivor is `LSL`, 2 of 3 sites,
+both `ntdll.dll`, both the same `mov eax, 0x53; lsl eax, eax` probe of a Windows selector's limit.
+So the descriptor group is not on the main axis, it is barely on any axis, and X2 is closed as a
+refusal. **The row entries below are left unedited on purpose** — this table is regenerated from
+the tool, and editing a generated table to match a conclusion is the defect this file most often
+records.
 
 Ranked by **breadth** — files out of 59 — what is left at the top is:
 
@@ -329,9 +345,9 @@ under `## Aggregate — 64-bit` before taking a number from this command.
 | 16 | `ENTER` with a nesting level | **check it is real before implementing it** — the refused levels are 117, 153 and 224, values no compiler emits, and the 32-bit sample is a linear sweep with no `.pdata` to scope it. Breadth is evidence only when the sites are instructions. |
 | 6 | four `EVEX` ZMM forms | `RefusedByGuard` — P1.6 working, not a gap |
 | 5 | `VEX_Kmovw_kr_r32` | AVX-512 mask-register moves; no decision taken yet |
-| 5 | `STR` | **X2** — the descriptor group, and it is not 32-bit-only |
+| 5 | `STR` | **X2 — closed as a refusal.** 0 of these 20 sites survive a `.pdata`-seeded descent; see the falsification note above |
 | 4 | `EVEX_Vpclmulqdq_zmm…` and the other ZMM forms | `RefusedByGuard` — P1.6 working, not a gap |
-| 4 | `VERR`, `VERW`, `LTR`, `LLDT` | **X2** — same item, same measurement |
+| 4 | `VERR`, `VERW`, `LTR`, `LLDT` | **X2 — closed as a refusal**, same measurement: 0 anchored sites of 37/19/17/16 |
 | 3 | `EVEX_Vpxord_ymm…` | **the EVEX-only-mnemonic gap described above** — `NoArm`, not `RefusedByGuard`, so P1.6's guard is not what is stopping them |
 | 2 | `EVEX_Vmovdqu64_xmm/ymm…`, `EVEX_Vmovdqa64_ymm…`, `EVEX_Vmovdqu8_ymm…` | same item, one binary narrower — the prose above says "2-3 binaries each" and this is the 2 |
 
@@ -474,12 +490,28 @@ measurement, not a claim.
   baseline. **Excludes** ring-0, non-64-bit encodings, XOP/3DNow!/SSE4a, AMX and `UD*` - and counts
   MMX and unmodelled EVEX as *passing* `RefusedByGuard`, which is what makes "refuse honestly" a
   finishable answer instead of a permanent TODO.
-- [ ] **P1.13 MMX - decide in writing**, the way Mode16 must be. 6,373 sites in 32-bit media DLLs.
-  It is currently coherent - CPUID clears the bit, and every encoding that reaches an arm refuses
-  the `MM` operand - so the decision is whether to implement or to document. P1.7b added eight
-  more mnemonics that reach an arm and refuse, so **the count lives in
-  `tests/isa_surface.expected` and is not repeated here**; a hand-carried number beside a
-  generated measurement is this project's most-repeated defect.
+- [x] **P1.13 — done. MMX is documented, not implemented.** The state was already coherent - CPUID
+  clears `CPUID.(01H):EDX` bit 23 and every encoding that reaches an arm refuses the `MM` operand -
+  so the decision was implement-or-document, and **the premise that would have argued for
+  implementing is measured false**. The encoding count still lives in `tests/isa_surface.expected`
+  and is not repeated here.
+  **The 6,373 sites this entry ranked by were a linear-sweep artefact.** Re-taken over the same
+  43-binary `SysWOW64` sample: **6,856** sites by linear sweep, of which **one** survives the
+  export-anchored decode X3 built, against a baseline predicting ~1,600. Where they are: **6,243 of
+  6,856 (91%) are in `WindowsCodecs.dll`**, occupying **28 of its 447 pages of `.text`** in a run
+  around RVA `0x4b000`-`0x62000` where **20-61% of every decode on the page is MMX** - a density no
+  code reaches and a data blob does. Sampled sites elsewhere are visibly data: an ascending dword
+  table, UTF-16 next to a "PSUBUSB", and a byte-identical 40-byte neighbourhood shared between
+  `DWrite.dll` and `D3DCompiler_47.dll`. `docs/research/2026-09-02-real-binary-coverage.md` marked
+  `Movq_mm_mmm64` "*** REAL" and concluded "32-bit's real gap is x87 and MMX"; the MMX half of that
+  is now corrected in place, in §3.3a.
+  The alternative, costed: an `MM` register file aliased onto the x87 stack with its tag-word
+  interaction, ~100 handlers, and - by M1's CPUID-honesty rule - setting the MMX bit, which pulls
+  all 102 encodings into the claimed set at once, exactly as P1.14 says `XSAVE` would. Weighed
+  against the 91 exempt CODE64 rows the census already counts as *passing* `RefusedByGuard`, and
+  against one measured site in 32.3 M instructions of shipped 32-bit Windows code.
+  **Where a user meets the limitation**: `remu64/src/lib.rs`, "What this emulator does not model" -
+  not this file.
 - [ ] **P1.14 `XSAVE`/`XRSTOR`/`XSETBV` - split out of P1.7, because it is a decision and not a
   handler.** `CPUID.(01H):ECX` bit 26 is clear on purpose: the CPUID-honesty work cleared SEP, MSR
   and XSAVE so that no bit advertises what does not dispatch. Implementing means setting it, which
@@ -526,8 +558,9 @@ powers up in and which real x87 code does not change, this engine is one ulp adr
 `FpuState::st_regs` now says so instead of "f64 is sufficient for most emulation", and closing it
 means holding the stack in the extended format - a software significand-and-exponent
 implementation of add, subtract, multiply, divide and square root plus the conversions at three
-widths. **A real project, costed and not started, and a decision this plan should make in writing
-the way it must for Mode16 and MMX.**
+widths. **A real project, costed and not started, and a decision this plan should make in writing —
+the way Mode16 (P5.5/X5) and MMX (P1.13) now have been: measure what real code actually does, cost
+the alternative, and state the limitation where a user of the crate meets it rather than here.**
 
 **A correction to what this file used to say about the oracle.** "EVEX cannot be assembled by the
 current oracle" is wrong twice over. This host executes AVX-512 - `avx512f/vl/bw/dq`, `vaes` and
@@ -622,12 +655,23 @@ ABI is hardware-verified. They are not the same claim.**
   move under the tree.
 - [ ] **P5.4 The TUI's open items** (`docs/ROADMAP.md` Tier 4): breakpoints, editable state, a
   memory panel, and the `Duration::ZERO` busy-poll that currently spins a core.
-- [ ] **P5.5 Mode16 — decide in writing.** It has **zero tests**, no segment-base model, and no
-  reachable hardware oracle (measured: no RPL=3 selector on this host names a 16-bit code
-  segment). Either build the segmentation model (3-5 days — it is really "make Mode16 work"), or
-  **document `EngineMode::Mode16` as flat-model-only and stop implying otherwise** (an hour).
-  Recommendation: document. Nothing in the workspace uses it, and a half-supported mode that
-  looks supported is the failure this project keeps removing.
+- [x] **P5.5 — done. `EngineMode::Mode16` is documented as flat-model-only**, in its own doc
+  comment and in `remu64/src/lib.rs`'s "What this emulator does not model", which is where a user of
+  the crate meets it. The three facts this item rested on were re-verified rather than quoted:
+  **zero tests** (`grep -rn "Mode16" --include=*.rs` finds four hits in `engine.rs` and three in
+  `differential/main.rs`, all three of the latter prose — nothing constructs the variant); **no
+  segment-base model**; **nothing in the workspace uses it**.
+  A fourth fact matters more than those three, and **it was already in the tree, in
+  `docs/plans/dual-architecture.md` 4B.8** — re-verified here rather than discovered, which is why
+  this decision cost an hour instead of a day. `get_segment_base`
+  reads `cpu.segments.<seg>.base` and is consulted **only when the instruction carries an explicit
+  segment prefix**, while `CpuState::write_reg` for a segment register writes `.selector` and never
+  `.base`. So in `Mode16`, `mov ax, 0x1234` / `mov ds, ax` changes nothing, and a following `[bx]`
+  resolves to `BX` where hardware gives `DS * 16 + BX` — wrong addresses, no error. The doc says
+  exactly that.
+  What `Mode16` *does* is now stated exhaustively, because it is short: a 2-byte stack slot, 16-bit
+  decoding, and addresses masked to 16 bits. Those are the only three places the whole engine
+  consults `EngineMode` at all.
 
 ---
 
@@ -640,9 +684,14 @@ axis stated on its own terms, with the measurement each item rests on.
 
 ### Where it actually stands
 
-**The ISA is not the weak half.** `cargo xtask coverage` over the 43-binary `SysWOW64` sample:
-**85.10% of distinct encodings execute** — close behind the 64-bit sample's 85.57%, and
-99.85% of instructions reach a dispatch arm. It was *ahead* before the AES wave — **84.59%
+**The ISA is not the weak half.** `cargo xtask coverage` over the 43-binary `SysWOW64` sample,
+re-taken 2026-09-05: **85.2740% of distinct encodings execute** (996 of 1,168) — close behind the
+64-bit sample's **85.6275%** (1,269 of 1,482) — and 99.8546% of instructions reach a dispatch arm.
+(The previous revision of this paragraph said 85.10% and 85.57%; both moved with the tree and both
+are re-taken here rather than carried.) **Read the 32-bit figure with X3's discount**: its
+denominator is a linear sweep, and 99.3% of the sites in its *tail* are data, so the encodings
+counted as missing are mostly not missing — which flatters neither number, but does mean the gap
+between the two halves is smaller than even these figures suggest. It was *ahead* before the AES wave — **84.59%
 against 84.35%** — and AES-NI being commoner in the 64-bit binaries is what moved that sample
 past it. The two are within half a point of each other either way.
 (**The earlier revision of this paragraph said "84.34% against 84.36%", which is two mistakes in
@@ -719,31 +768,137 @@ cannot run in 64-bit mode at all. Adding a case to it is cheap. Nobody has been 
   quietly means "assumed"** — the EVEX exemption on this branch was exactly that, and it hid 500
   rows and two real engine bugs. Whatever the rule is, it must be checkable, and a row it covers
   must be one a reader can follow to a twin by name.
-- [ ] **X2. Decide the segmentation queries in writing** — `LAR`, `LSL`, `VERR`, `VERW`, `STR`, in
-  13-16 of 43 binaries and **in the claimed set** (they are readable at CPL 3, so P1.12's rule does
-  not excuse them). They need a descriptor model — a GDT/LDT this engine does not have. Either
-  build the minimum that answers them, or refuse them by name and say why, as Mode16 and MMX must
-  be decided. Note that Stage 4A already probes `LAR` on the *host* to find its excursion selector,
-  so the shape of the answer is known.
-- [ ] **X3. Check `BOUND`, `LES` and `LDS` are real before implementing them.** They top the
-  32-bit tail — `BOUND` in **41 of 43** files at 24,210 sites, `LES`/`LDS` in 41 and 40 — and that
-  is almost certainly an artefact: the 32-bit sample is a **linear sweep with no `.pdata`**, no
-  compiler emits `BOUND`, and far pointers do not exist in the Win32 flat model. This is the same
-  trap `ENTER` sits in. **The cheap test is to re-measure with function scoping**, which needs the
-  32-bit sample to be scoped by something other than `.pdata` — exported symbols, or a linear sweep
-  restricted to `.text` ranges reachable from exports. If they are real, they are the broadest gap
-  in the tree; if they are data, saying so removes six encodings from every future tail and stops
-  the next reader chasing them.
+
+  **Re-scoped 2026-09-05: the rule is designed, the residue is measured, and it is one wave.** The
+  design and its argument are in `.superpowers/sdd/production/task-31-report.md`; what belongs here
+  is the four things a planner needs.
+
+  *The twin relation is free, and easier than this entry assumed.* Both halves of
+  `isa_surface.expected` are keyed on the same `Code` enum, so for **2,101 of the 2,257** CODE32
+  `Executes` rows the twin is not an analogous encoding — it is literally the same variant listed
+  twice. No mnemonic matching, no handler-identity analysis: a reader follows `CODE32 Add_rm32_r32`
+  to `CODE64 Add_rm32_r32` by reading it, and the census's lookup is a set intersection over
+  identical keys.
+
+  *"Mode-independent" must be executed, not asserted.* The proposed mechanism is a
+  **mode-equivalence probe**: the same bytes, run by remu64 at `Mode32` and at `Mode64` from
+  identical state, must produce identical state. That composes soundly with the CODE64 case
+  (hardware-verified twin + measured mode-equivalence = verified in Mode32), and it ejects a row
+  the moment a handler gains a mode dependence, whatever file that dependence lives in. It is cheap
+  because the static half is small: **`EngineMode` is consulted in exactly three places in the whole
+  engine** — `Engine::stack_width`, the decoder's bitness, and `calculate_memory_address`'s address
+  mask. Mode-dependence is three named functions, not 1,838 handlers to audit.
+
+  *The residue, measured against the live gap list* (`the_oracle_covers_what_it_claims_to`, this
+  tree):
+  ```
+  1,838 CODE32 gap rows
+    110  have NO CODE64 Executes row with the same Code at all
+  1,728  have one — of which 155 are covered only as scaffolding inside another
+         case's blob, and 1,573 as a case's own subject
+  ```
+  **The 110 are exactly the categories X1 named**, arriving as a list the census generates rather
+  than one somebody wrote: the eight `_82` group-1 aliases; `Arpl_rm16_r16`; near `CALL`/`JMP`/`RET`
+  at 16- and 32-bit widths; the whole `Jcc` family at `rel16`/`rel32_32`/`rel8_16`/`rel8_32`;
+  `Jcxz_rel8_16`, `Jecxz_rel8_16` and the six `Loop*_rel8_16_{CX,ECX}`; `Inc_r16`/`Dec_r16`;
+  `Push_rm32`/`Pop_rm32`; the twelve `Pushd_`/`Pushw_` segment forms; and
+  `Sgdt_m1632_16`/`Sidt_m1632_16`. Of the 1,573 subject-twinned rows only **ten** touch the stack,
+  so `stack_width` removes ten rows and not a category; and the address-size axis is one
+  implementation covered once, not per row. **Residue: 120 rows on the lenient reading, 275 if a
+  scaffolding-only twin does not count as a twin.** That is a wave, and this entry could not say so
+  before.
+
+  *It must not be counted as covered.* Twin-coverage is not an exemption (an exemption says no case
+  can be written; this says a named case exists and applies in this mode) and must have its **own
+  floor** in `census.rs`, separate from `CODE32_COVERED_FLOOR`, so that twin-coverage shrinking is
+  as loud as case-coverage shrinking. The one residual risk, stated rather than buried: if
+  *hardware* differs between the modes while remu64 is uniform, the probe says "equal" and nothing
+  goes red — which is why the exclusions above must stay structural (no twin / touches the stack /
+  address-mask probe) and never become a hand-written list.
+- [x] **X2 — done. `LAR`, `LSL`, `VERR`, `VERW` and `STR` are refused, and the refusal is now
+  argued where the state that would back them lives** (`remu64/src/cpu.rs`, on
+  `DescriptorTableRegister`) and where a user of the crate meets it (`remu64/src/lib.rs`, "What
+  this emulator does not model"). No engine change: all fifteen encodings already classify `NoArm`
+  in `isa_surface.expected`, i.e. they reach the dispatch match's fall-through arm and halt with
+  `UnsupportedInstruction`. **None of the five invents an answer**, which was the urgent half of
+  this item and does not exist.
+  Three measurements decided it, and the third falsified this file's own priority note.
+  1. **An explicit refusing arm would make the tree look *more* covered.** `isa_surface.rs`
+     recognises `NoArm` by the fall-through arm's exact payload, so a named arm returning any other
+     refusal classifies as `Executes` — "a handler ran, to its own error" — and moves all fifteen
+     rows into the claimed, oracle-owing set. The fall-through arm *is* the right mechanism; the
+     decision belongs in prose beside it.
+  2. **The oracle cannot hold a descriptor model honest.** `tests/differential/mode32.rs`'s `lar`
+     already reads a selector's rights on the host, so that half is cheap — but the host's GDT is
+     kernel memory and unreadable at CPL 3, and `LAR`/`LSL` return rights and limit and never a
+     base. A case could only check `LAR` against `LAR`, or build a synthetic table the host cannot
+     be given. This is the `SLDT`/`SMSW` finding with a whole table instead of one constant.
+  3. **The real-binary count collapses under X3's anchoring — at *both* widths.** Re-taken: 605
+     sites across the five, 13-16 of 43 files by *linear* sweep — and **one** anchored site,
+     against a baseline predicting ~141. They are jump-table bytes.
+     **The 64-bit half had to be measured separately and was**, because the x64 sample is
+     function-scoped and X3's discount does not apply to it — this file's own tail table listed
+     `STR` at 5 of 59 binaries and `VERR`/`VERW`/`LTR`/`LLDT` at 4, and said on that basis that X2
+     "should be re-read as an item on the main axis". Against a `.pdata`-seeded descent with
+     **88.22% recall** (58,671,763 of 66,503,244 function-scoped instructions): `STR` **0** of 20
+     sites, `VERR` **0** of 37, `VERW` **0** of 19, `LAR` **0** of 4, `LTR`/`LLDT`/`SLDT` **0**, and
+     `HLT`/`INT1` **0** of 162 and 64 — `.pdata` extents include the jump tables that follow a
+     function body, so a function-scoped sweep carries data too, just far less of it.
+     **The one exception is real and it argues the same way.** `LSL` is 2 of 3 sites anchored, both
+     in `ntdll.dll`, and both are one idiom: `mov eax, 0x53; lsl eax, eax; jnz …` on the way to
+     `gs:[0x1860]` — reading the limit of a Windows-specific selector. The right answer is a
+     platform constant remu64 cannot know, which is the `SLDT`/`SMSW` case exactly, so halting is
+     right and inventing a limit would fingerprint a machine this is not.
+  The alternative, costed: a GDT/LDT walk over guest memory (selector → table → index, TI bit,
+  limit check, RPL/CPL/DPL, rights mask, ZF polarity), a `tr` field for `STR`, five handlers and
+  hand-written SDM tests — ~400 lines, buying correct behaviour for a guest that builds its own
+  table (nothing in this workspace does) in exchange for turning fifteen loud halts into quiet
+  wrong branches for every guest that does not, since an empty GDT fails every selector's limit
+  check.
+- [x] **X3 — done. `BOUND`, `LES` and `LDS` are data, and so is essentially all of the rest of
+  the 32-bit tail: 99.3% of its sites are bytes an anchored decode never touches.** Do not
+  implement them; do not rank anything by that table again without the discount.
+  Measured by **anchoring**: each 32-bit image re-swept by recursive descent from its export
+  directory and entry point (every seed a symbol the linker published), then every site the linear
+  sweep reports classified against what the anchored decode found at the same byte.
+  **23.33% of all 32.3 M linearly-swept instructions are anchored instruction starts** — that is
+  the baseline, an exports-only anchor having low recall — against **0.73% of the 53,642 sites in
+  the 172-row tail** (390; 243 after excluding instructions that begin inside a relocated dword).
+  A ~32x over-count. `Bound_r32_m3232` keeps 253 of 24,210; `Les`/`Lds` 11 of 6,056 and 28 of
+  5,827; `Hlt` 6 of 4,929 in what were 40 of 43 *user-mode* DLLs; `Lldt`/`Ltr`/`Clts`/`Wbinvd`/
+  `Invd`/`Wrmsr`/`Getsecd`/`Sysretd` keep **zero** of 525.
+  **Two things this plan said about the mechanism were wrong**, and both were wrong in the same
+  direction — assuming the decoder loses synchronisation. It does not: sweeping from +0/+1/+2/+3
+  moves the totals by 83 instructions in 32.5 M (x86 re-synchronises within a few bytes, so the
+  brief's start-offset test cannot discriminate and should not be re-run expecting it to), and the
+  anchored and linear decodes disagree about an instruction boundary 235 times in 32.3 M. Nor can a
+  VEX prefix be misread as `LES`/`LDS`: a correctly-positioned `C4`/`C5` always has `mod == 11` in
+  the next byte. The real mechanism is **switch jump tables, literal pools and data blobs inside
+  `.text`** — an absolute code address in an image based at `0x10000000` is stored as e.g.
+  `46 79 62 10`, so a sweep landing on the `62` reads `bound edx, [eax]` and again four bytes
+  later. These counts measure how much table data points at pages `0x1062xxxx`/`0x10C4xxxx`/
+  `0x10C5xxxx`.
+  **Where it is written down, so this cannot be re-chased:** `remu64-coverage/src/main.rs`'s "How
+  much noise, measured"; `report::render_tally`, which now prints the discount above any linearly-
+  swept tail with a unit test pinning it in both directions; and
+  `docs/research/2026-09-02-real-binary-coverage.md` §3.3a.
+  **Anchoring was deliberately *not* adopted as the tool's sweep**: 23.33% recall would compute
+  every 32-bit percentage over less than a quarter of the code, and adding base-relocation seeds
+  re-imports the noise wholesale (a reloc-seeded descent recovers 25,551 of the 36,153
+  `BOUND`/`LES`/`LDS` sites by falling through past non-returning calls into the tables). A sound
+  version needs a data-in-code filter, which is a project and not a wave.
 - [ ] **X4. The process layer — `docs/plans/dual-architecture.md` Stage 6, seven tasks.** This is
   where "32-bit" stops meaning instructions: architecture as a fact the crate reads (6.1 has *zero*
   callers today), the address space and the 32-bit TEB layout together (6.2/6.3 — nothing runs
   until both are right), then the Win32 ABI, and 6.7's i686 fixture, which is what makes the
   32-bit ABI claim as strong as the 64-bit one. **Until 6.7 lands the tree must say the 32-bit ABI
   is hand-verified while the Win64 ABI is hardware-verified. They are not the same claim.**
-- [ ] **X5. Mode16 — still a decision, still unmade.** Zero tests, no segment-base model, and no
-  reachable hardware oracle (measured: no RPL=3 selector on this host names a 16-bit code segment).
-  Either build the segmentation model or document `EngineMode::Mode16` as flat-model-only. The
-  recommendation in P5.5 is still to document.
+- [x] **X5 — done, with P5.5.** `EngineMode::Mode16` is documented as flat-model-only, on the enum
+  variant and in `remu64/src/lib.rs`. The three facts were re-verified, and the fourth that decides
+  it — loading a segment register writes the selector and not the base, and no base is added to a
+  reference without an explicit segment prefix, so `DS:[BX]` resolves to `BX` — was **already
+  recorded in `docs/plans/dual-architecture.md` 4B.8**, which is now closed too. See P5.5 above for
+  the detail; the decision is recorded there and in the code, not in a report.
 
 ## The finish line is a 2×2, and one of its cells is in no plan item
 
@@ -914,7 +1069,7 @@ the two disagree, the items are right and this is stale.
 | 1 | **X1** Mode32 coverage as a derived number, then the cases where the modes differ | **done** — `census.rs`, two floors |
 | 2 | **P1.12** what "complete" means, as a *mechanism* | **done, and it did what it was moved up to do** — it found the rest of Phase 1 instead of assuming it. See the measurement below; it changes rows 3 and 4 |
 | 2a | **the 233** — close the gap list the census produced, broadest batch first | **done. The CODE64 gap list is empty**: 2271 covered / 0 uncovered / 131 exempt, every `Executes` row at that bitness accounted for. Six waves, cut from the measurement rather than from a roster nobody re-read. Ten engine bugs and one unimplemented instruction found on the way. The 1,838 remaining CODE32 rows are row 3's problem, not this one's — see below |
-| 3 | **X2, X3, P1.13, P5.5/X5, and the CODE32 rule** — the decisions wave | five "decide in writing" items with no code between them: descriptor queries, whether `BOUND`/`LES`/`LDS` are real, MMX, Mode16, and what the 1,824 uncovered CODE32 rows are owed. Batchable, and each is an hour of measurement plus a paragraph. **X2 is now half-answered, and the half is not the one it first looked like.** The wave at row 2a exempted `SLDT`/`SMSW`/`SGDT`/`SIDT` on the `RDTSC` argument — that the divergence is in the answer on every draw — and **its review measured that false for six of the eight rows**: `CpuState::new()`'s `cr0: 0x8005_0033` and `ldtr: 0` are *exactly* what this host answers, because 0x80050033 is the standard Windows x64 CR0 and Windows x64 has no LDT. They agree bit for bit, and the agreement is a coincidence rather than a property. The true reason to exempt them is the opposite one: there is no **architectural** answer to compare, so a case could only pin remu64 to a host-specific constant, which is what CLAUDE.md forbids. Only `SGDT`/`SIDT`, whose host answer is a live kernel address, are the `RDTSC` case. That settles the *oracle's* side and explicitly does **not** settle X2's, which asks whether remu64 should be answering with an invented constant at all — a question the measurement makes sharper, because the constant is currently right by luck. `LAR`, `LSL`, `VERR`, `VERW` and `STR` are a different question again — they query a descriptor given a selector rather than read a table register — and remain wholly open |
+| 3 | **X2, X3, P1.13, P5.5/X5, and the CODE32 rule** — the decisions wave | **done.** Five "decide in writing" items, answered by measurement rather than by argument, and one of the measurements changed the shape of the other four. **X3 first, because it was load-bearing:** `BOUND`/`LES`/`LDS` are data, and so is essentially all of the rest of the 32-bit tail — 99.3% of its sites are bytes an anchored decode never touches, 23.33% of all linearly-swept 32-bit instructions are starts under an export-anchored decode against 0.73% of the tail's 53,642 sites, a ~32x over-count, with the mechanism being jump tables inside `.text` rather than a desynchronised decoder. That discount then decided two more items by removing their premise: **X2**'s five descriptor queries drop from 605 sites in 13-16 of 43 binaries to **one** anchored site, and **P1.13**'s MMX from 6,856 to **one**, 91% of it a single blob in `WindowsCodecs.dll` at up to 61% MMX-per-page. Both are therefore refused/documented rather than built, and the refusals stay in the fall-through arm — an explicit refusing arm would classify as `Executes` and make the tree look *more* covered. **P5.5/X5** documents `Mode16` as flat-model-only, on the fact `dual-architecture.md` 4B.8 had already diagnosed and this item did not carry: loading a segment register writes the selector and not the base, so `DS:[BX]` resolves to `BX`. 4B.8 is closed with it. **X9** is designed and costed rather than implemented: the twin relation is string equality on the same `Code` (2,101 of 2,257 rows), mode-independence is a mode-equivalence probe rather than an assertion, `EngineMode` is consulted in exactly three places in the engine, and the residue is **110 rows with no twin at all — precisely X1's categories — plus ten that touch the stack**, so 120 to 275 depending on whether a scaffolding-only twin counts. One wave, not four. Every limitation is now stated where a user of the crate meets it (`remu64/src/lib.rs`, `cpu.rs`, `engine.rs`) rather than only here |
 | 4 | **P1.14** `XSAVE`/`XRSTOR` | the last Phase 1 item that is a handler as well as a decision; needs `XCR0` and the `XSTATE_BV` layout |
 | 5 | — | **Phase 1 complete**: the 64-bit ISA claim becomes "hardware, complete" |
 | 6 | **Stage 5 wave A** — 5.1 trampoline sizing, 5.2 PE parse + section mapping, 5.3 relocations | **the dependency question is smaller than this row assumed, and it was checked rather than assumed.** `remu64-coverage/src/pe.rs` is already a 431-line hand-rolled PE reader that resolves sections, the image base and the data directories, **and it already handles PE32 and PE32+ at their differing offsets** (`0x10b`: base at opt+28, directories at opt+96; `0x20b`: opt+24 and opt+112), with a unit test for each. Its doc comment argues *against* `object`/`goblin` on the grounds that a coverage number must not be blamable on a third parser's opinion about a malformed image. So the choice is three ways, not two — adopt `object`, extend this parser, or a third crate — and the argument does **not** transfer unexamined, because it was made for a read-only corpus sweep and Stage 5 needs relocations, imports and mapping into a live address space, which is the real new surface |

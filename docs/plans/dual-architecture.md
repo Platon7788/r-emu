@@ -214,13 +214,32 @@ at ~2000× the cost.
   `IA32_SYSENTER_CS/ESP/EIP` and there is no MSR model. Recommendation: route it to
   `on_interrupt` as `execute_int` does, document that the MSRs are not modelled, and restore
   the CPUID bit only then.
-- [ ] **4B.6 `BOUND`, `LDS`, `LES`, `LFS`, `LGS`, `LSS`** — all six decode cleanly at bitness
+- [ ] **4B.6 ~~`BOUND`, `LDS`, `LES`~~, `LFS`, `LGS`, `LSS`** — all six decode cleanly at bitness
   32 and all six fall to the unsupported arm. `LSS` in particular is how any stack switch is
   written. Depends on 4B.2.
+  **Re-scoped 2026-09-05 by production.md's X3: `BOUND`, `LDS` and `LES` are struck, and the
+  breadth that put them here is measured noise.** Their 24,210 / 5,827 / 6,056 sites across 40-41
+  of 43 `SysWOW64` binaries are a *linear* sweep reading switch jump tables inside `.text`: an
+  absolute code address in an image based at `0x10000000` is stored as e.g. `46 79 62 10`, so a
+  sweep landing on the `62` reads `bound edx, [eax]` and again four bytes later. Under a decode
+  anchored on the export directory, 253 / 28 / 11 of those sites survive and every sampled survivor
+  is itself inside a pointer table. `LSS`, `LFS` and `LGS` keep the item — `LSS` for the reason
+  above — but note they are not evidenced by breadth either (`Lss_r32_m1632`: 8 sites in 8 files,
+  **0** anchored); implement them because a stack switch needs them, not because the tail ranks
+  them.
 - [ ] **4B.7 Mode16 stack SP preservation** — the stack handlers zero `ESP[31:16]` where the
   architecture preserves it, because they write `Register::RSP` masked; `write_frame_reg`
   (`control_flow.rs:462-471`) already does it correctly and is the model.
-- [ ] **4B.8 Decide Mode16's status, in writing.** Segment bases are never added except under
+- [x] **4B.8 — done (production.md P5.5/X5, 2026-09-05): documented, not built.**
+  `EngineMode::Mode16` and each of its sibling variants now carry doc comments saying exactly what
+  the mode does — a 2-byte stack slot, 16-bit decoding, 16-bit address truncation, and nothing else,
+  because those are the only three places the whole engine consults `EngineMode` — and saying in as
+  many words that `mov ax, 0x1234 / mov ds, ax` followed by `[bx]` resolves to `BX` where hardware
+  gives `DS * 16 + BX`. `remu64/src/lib.rs` carries the same limitation under "What this emulator
+  does not model", which is where a user of the crate meets it, and `README.md` points at both.
+  **The diagnosis below was already right and was re-verified rather than re-discovered** — it is
+  the reason the decision could be taken in an hour. Original text:
+- [ ] ~~**4B.8 Decide Mode16's status, in writing.**~~ Segment bases are never added except under
   an explicit prefix (`engine.rs:1931-1934`), and `mov ds, ax` sets a selector without a base
   (`cpu.rs:852-857`), so every real-mode address is off by `selector << 4`. Mode16 also has
   **zero tests anywhere** and, per 4A, no hardware oracle is reachable for it. Either commit to

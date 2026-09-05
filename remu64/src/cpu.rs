@@ -368,6 +368,46 @@ pub const TSC_TICKS_PER_READ: u64 = 100;
 /// consumer that wants a specific answer sets them on [`CpuState`] directly.
 /// They default to zero, which is honest about the emulator not having a real
 /// table rather than impersonating some particular host.
+///
+/// # The instructions that query a descriptor are refused, on purpose
+///
+/// `LAR`, `LSL`, `VERR`, `VERW` and `STR` take a *selector* and answer from the
+/// descriptor it names. There is no table here for them to read, so all fifteen
+/// encodings fall through the dispatch match and halt the guest with
+/// `UnsupportedInstruction`. That is the decision (plan item X2), not an
+/// omission, and the reasoning is worth keeping next to the state a reader would
+/// otherwise assume backs them:
+///
+/// * **A model would answer wrongly and silently.** An empty GDT — which is what
+///   `gdtr`'s default is — makes every selector fail its limit check, so `VERR`
+///   on a perfectly ordinary Windows selector would clear `ZF` where the machine
+///   sets it and the guest would take the other branch with nothing raised.
+///   Halting is the worse-looking answer and the better one.
+/// * **It could not be held honest either.** The differential oracle can read a
+///   selector's rights on the host (`tests/differential/mode32.rs`'s `lar`), but
+///   the host's GDT lives in kernel memory and is unreadable at CPL 3, so the
+///   harness cannot give both engines the same table. A case would either check
+///   `LAR` against `LAR` or have no second engine at all. This is the
+///   `SLDT`/`SMSW` problem — an invented constant that happens to match this
+///   host — with a whole table instead of one value.
+/// * **They are barely there.** Measured over the 43-binary `SysWOW64` sample:
+///   605 sites across the five, in 13-16 of 43 files by a *linear* sweep — and
+///   exactly **one** survives an export-anchored decode, against a baseline that
+///   predicts ~141. Like most of that sample's tail, they are jump-table bytes
+///   read as code. See `remu64-coverage/src/main.rs`, "How much noise, measured".
+///   The 59-binary x64 sample is *function-scoped*, so that discount does not
+///   apply to it and it was measured separately, against a `.pdata`-seeded
+///   descent with **88.22%** recall: `STR` 0 of 20 sites, `VERR` 0 of 37,
+///   `VERW` 0 of 19, `LAR` 0 of 4 — and `LSL` **2 of 3, both in `ntdll.dll`**.
+///   Those two are one real idiom, and it argues the same way: `mov eax, 0x53;
+///   lsl eax, eax` reads the limit of a Windows-specific selector on the way to
+///   `gs:[0x1860]`. The right answer there is a platform constant this engine
+///   cannot know, which is the `SLDT`/`SMSW` case exactly — so halting is right,
+///   and inventing a limit would be a fingerprint of a machine remu64 is not.
+///
+/// A consumer that genuinely needs them wants a descriptor model, and that is a
+/// feature to argue for in the change that adds it — including what it does
+/// about a guest whose table is empty.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DescriptorTableRegister {
     pub base: u64,

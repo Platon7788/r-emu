@@ -29,6 +29,49 @@
 //! have no `.pdata` and are swept linearly, which is why their numbers carry
 //! more noise and are reported separately rather than pooled.
 //!
+//! ## How much noise, measured — read this before ranking work by the 32-bit tail
+//!
+//! "More noise" was an adjective until X3 measured it, and the number is large
+//! enough to change decisions. Each 32-bit image was re-swept by **recursive
+//! descent from its export directory and entry point** — every seed a symbol the
+//! linker published — and every site the linear sweep reports was classified
+//! against what that anchored decode found at the same byte:
+//!
+//! * **23.33%** of all 32.3 M linearly-swept instructions are also anchored
+//!   instruction starts (7,529,689 of 32,278,799). That is the baseline: an
+//!   exports-only anchor has low recall, because most functions in a DLL are
+//!   reached only through vtables and indirect calls.
+//! * Across the **172 rows of the 32-bit tail this tool prints** — the encodings
+//!   that halt the guest — only **0.73%** of the 53,642 sites are anchored (390;
+//!   243 after excluding instructions that begin inside a relocated dword). If
+//!   the tail were ordinary code, ~12,514 would be.
+//!
+//! **So the 32-bit tail is over-counted by roughly 32x and is essentially all
+//! data.** `BOUND` — 24,210 sites in 41 of 43 files, once the broadest apparent
+//! gap in the tree — keeps 253 of them under anchoring; `HLT` appears in 40 of
+//! 43 user-mode DLLs, which was never possible. The mechanism is *not* the
+//! decoder losing synchronisation: starting the sweep at +0/+1/+2/+3 moves the
+//! totals by 83 instructions in 32.5 M, because x86 re-synchronises within a few
+//! bytes, and the anchored and linear decodes disagree about an instruction
+//! boundary 235 times in 32.3 M. The mechanism is that a 32-bit MSVC image keeps
+//! **switch jump tables, literal pools and shared data blobs inside `.text`**. An
+//! absolute code address in an image based at `0x10000000` is stored as e.g.
+//! `46 79 62 10`, so a sweep that lands on the `62` reads `bound edx, [eax]` and
+//! does it again four bytes later. `62`, `C4` and `C5` are `BOUND`, `LES` and
+//! `LDS`; those counts measure how much table data happens to point at pages
+//! `0x1062xxxx`, `0x10C4xxxx` and `0x10C5xxxx`, which has no relationship to the
+//! ISA at all.
+//!
+//! This tool still sweeps 32-bit images linearly, and that is a decision rather
+//! than an omission: anchoring has 23.33% recall, so computing the headline
+//! percentages over it would under-report real gaps, and seeding additionally
+//! from base relocations re-imports the noise wholesale — a reloc-seeded descent
+//! recovers 25,551 of the 36,153 `BOUND`/`LES`/`LDS` sites, by falling through
+//! past non-returning calls straight into the tables that follow them. What is
+//! cheap and honest is to print the discount beside the tail, which
+//! [`report::render_tally`] does. See
+//! `docs/research/2026-09-02-real-binary-coverage.md` §3.3a for the method.
+//!
 //! **B. Ask the engine, by running it.** For every distinct encoding seen, the
 //! *real bytes out of the binary* are written into an [`Engine`](remu64::Engine)
 //! and executed for one instruction. Nothing reads `engine.rs`: every attempt in

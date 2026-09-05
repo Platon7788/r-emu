@@ -120,7 +120,7 @@ made `rdex.exe` look 25.8% broken).
 | x64 instruction/function coverage (§2) | **solid** — function-scoped, garbage measured at 0.35% |
 | the ranked x64 gap list, especially by **breadth** (§3.2) | **solid** |
 | EVEX/FMA presence and location (§4, §5) | **solid** for x64; the *absence* claim for 32-bit is solid, see §4.2 |
-| 32-bit coverage % (§3.3) | **indicative only** — linear sweep, 77% of misses are garbage |
+| 32-bit coverage % (§3.3) | **indicative only** — linear sweep, 77% of misses are garbage. Now measured rather than classified: **99.3% of the ranked tail's sites are data** (§3.3a), which also makes the MMX row of §3.3 wrong |
 | anything about hot paths or performance | **not measured** |
 
 ---
@@ -269,6 +269,80 @@ media DLLs and is honestly guard-refused today.
 
 Caveat kept honest: the 0.052% figure is an estimate obtained by *classifying* misses, not
 by a clean sweep. The x64 sample is the one to quote.
+
+### 3.3a — the same question, measured instead of classified (2026-09-05, plan item X3)
+
+**Everything in §3.3 above that says GARBAGE is now measured, and one line that says REAL is
+measured false.** The "verdict" column above was a judgement from the opcode's signature; X3
+replaced it with an experiment.
+
+The experiment. Each 32-bit image was re-swept by **recursive descent from its export directory
+and its entry point** — every seed a symbol the linker published, nothing assumed — and every site
+the linear sweep reports was classified against what that anchored decode found at the same byte:
+`START` (same instruction there), `DIFFERENT`, `INTERIOR` (inside another anchored instruction), or
+`UNREACHED`.
+
+The baseline, which every row below must be read against, is that an exports-only anchor has low
+recall: most functions in a DLL are reached only through vtables and indirect calls.
+
+```
+all instructions, linear 32-bit sweep : 32,278,799
+  also anchored instruction starts    :  7,529,689   23.33%   <- the baseline
+the 172 rows of the ranked tail       :     53,642 sites
+  anchored                            :        390    0.73%
+  after excluding instructions that begin inside a relocated dword : 243   0.45%
+```
+
+**The tail is over-counted ~32x.** Row by row, for the rows §3.3 ranked by:
+
+```
+Bound_r32_m3232   24,210 sites / 41 files ->   253 anchored /  9 files
+Les_r32_m1632      6,056 / 41            ->    11 /  4
+Lds_r32_m1632      5,827 / 40            ->    28 /  3
+Hlt                4,929 / 40            ->     6 /  6
+Int1               3,845 / 40            ->     8 /  4
+Lldt/Ltr/Clts/Wbinvd/Invd/Wrmsr/Getsecd/Sysretd   525 total   ->  0
+Lar/Lsl/Verr/Verw/Str (plan item X2)              605 total   ->  1
+```
+
+And the surviving `BOUND`/`LES`/`LDS` residue is not code either: every one of the 294 sits in a
+table of little-endian absolute code addresses, reached because recursive descent falls through
+past a call to a non-returning function into the jump table that follows it.
+
+**The mechanism is not what §4.2 and the plan both guessed.** It is not the decoder losing
+synchronisation and reading VEX-prefixed code as `LES`/`LDS`: a correctly-positioned `C4`/`C5` VEX
+prefix always has `mod == 11` in the byte after it and therefore *never* decodes as `LES`/`LDS`; and
+starting the sweep at +0/+1/+2/+3 changes the totals by 83 instructions in 32.5 M (x86 re-
+synchronises within a few bytes), while the anchored and linear decodes disagree about an
+instruction boundary 235 times in 32.3 M. The mechanism is that **a 32-bit MSVC image keeps switch
+jump tables, literal pools and shared data blobs inside `.text`**. An absolute code address in an
+image based at `0x10000000` is stored as e.g. `46 79 62 10`, so a sweep landing on the `62` reads
+`bound edx, [eax]` and does it again four bytes later. `62`/`C4`/`C5` are `BOUND`/`LES`/`LDS`, so
+those counts measure how much table data points at pages `0x1062xxxx`/`0x10C4xxxx`/`0x10C5xxxx` —
+which is exactly the same finding §4.2 already made for the phantom EVEX rows, generalised.
+
+**The correction: `Movq_mm_mmm64` and the MMX family are marked "*** REAL" above and are not.**
+Re-taken, the 43-binary sample holds **6,856** MMX sites by linear sweep (the 6,373 quoted above is
+a residual after a different subtraction), of which **one** survives anchoring against a baseline
+predicting ~1,600. Where they are:
+
+* **6,243 of 6,856 (91%) are in `WindowsCodecs.dll`**, and inside it they occupy **28 of 447 pages
+  of `.text`**, in a run around RVA `0x4b000`–`0x62000` where **20-61% of every decode on the page
+  is MMX**. Real code does not reach 61% MMX density; a data blob linked into `.text` does.
+* Sampled sites elsewhere are visibly data: `WindowsCodecs +0x11a0f` "FEMMS" sits inside an
+  ascending table of dwords; `advapi32 +0x99c7` "PSUBUSB" is adjacent to UTF-16 `p.e.r.f`; and
+  `DWrite.dll +0x2660a` and `D3DCompiler_47.dll +0x2ddfa` have byte-identical 40-byte
+  neighbourhoods — the same blob linked into two DLLs.
+
+So the sentence "32-bit's real gap is x87 and MMX" should read **x87, and nothing else of
+consequence**. The x87 half is unaffected: those are `D8`-`DF` opcodes in 23-38 of 43 files and
+they were never in question here. Plan item P1.13 was decided on this measurement — document, do
+not implement — and the limitation now lives in `remu64/src/lib.rs` where a user of the crate meets
+it.
+
+The discount itself is now printed by `cargo xtask coverage` above any linearly-swept tail, and
+argued in `remu64-coverage/src/main.rs`'s "How much noise, measured", so it cannot be lost the next
+time somebody ranks work by that table.
 
 ---
 
@@ -562,10 +636,14 @@ Windows code uses x87 the way 64-bit code uses SSE. P1.3 says "none blocks Stage
 true then, and false for Phase 3. **Move this to immediately before Phase 3**, and note
 that it is also worth ~180 sites in 64-bit code.
 
-**6. MMX — decide in writing, like Mode16.** 6,373 sites across the 32-bit media DLLs, all
+**6. MMX — decide in writing, like Mode16.** ~~6,373 sites across the 32-bit media DLLs, all
 honestly guard-refused today. Either add the eight MM registers (they alias the x87 stack,
 which exists) or state in `README.md` that 32-bit multimedia code is out of scope. Do not
-leave it implicit.
+leave it implicit.~~ **Decided 2026-09-05 (P1.13): document.** The premise of this item was
+that the sites are real, and §3.3a measures them: 6,856 by linear sweep, **one** under an
+export-anchored decode, 91% of them one data blob inside `WindowsCodecs.dll` at up to 61%
+MMX-per-page density. The refusal stays, and the limitation is now stated in
+`remu64/src/lib.rs` — where a user of the crate meets it — rather than only in a README.
 
 **7. `KMOVW`/`KMOVB`/`KMOVQ` (5 binaries)** — mask-register moves appear in code that is
 otherwise plain AVX2, because compilers use `k` registers for `VPCMP` results. Cheap, and a

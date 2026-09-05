@@ -285,6 +285,38 @@ pub fn render_per_binary(stats: &[FileStat]) {
 
 /// One aggregate section: the four-way classification, then the headline rates
 /// with their numerators and denominators in the open, then the tail.
+/// The discount a reader must apply to a tail taken from a linear sweep, or
+/// `None` when the sample was function-scoped and no discount applies.
+///
+/// This sits beside the ranked tail rather than in a document because the tail
+/// is where work gets prioritised, and the tail of a linearly-swept sample is
+/// almost entirely data. X3 measured it: against a baseline of **23.33%** of all
+/// linearly-swept 32-bit instructions being anchored instruction starts —
+/// recursive descent from the export directory and the entry point — only
+/// **0.73%** of the sites in this table's 32-bit rows are (390 of 53,642). The
+/// gap is 32x. `BOUND` at 24,210 sites in 41 of 43 binaries topped this table
+/// for six waves and is a switch jump table read as code; `HLT` in 40 of 43
+/// user-mode DLLs was never possible.
+///
+/// Keyed on `functions == 0` — no `.pdata`, so `main::Scanned::base` fell back
+/// to the linear sweep — rather than on the bitness, because the property that
+/// makes the tail noisy is the sweep and not the width. See `main`'s "How much
+/// noise, measured" and `docs/research/2026-09-02-real-binary-coverage.md`
+/// §3.3a.
+fn linear_sweep_caveat(t: &Tally) -> Option<&'static str> {
+    if t.functions != 0 {
+        return None;
+    }
+    Some(
+        "  NOTE: this sample has no .pdata and was swept linearly, so this table is\n\
+         \x20 dominated by data-in-code. Measured (X3): 23.3% of all instructions in a\n\
+         \x20 linear 32-bit sweep are also starts under an export-anchored decode, but\n\
+         \x20 only 0.7% of the sites below are. Read every count here as an upper bound\n\
+         \x20 of roughly 32x, and confirm a row against an anchored sweep before sizing\n\
+         \x20 work by it.\n",
+    )
+}
+
 pub fn render_tally(t: &Tally) {
     println!("\n## Aggregate — {}", t.label);
     println!("bitness                        : {}", t.bitness);
@@ -351,6 +383,9 @@ pub fn render_tally(t: &Tally) {
     }
 
     println!("\n### Encodings that halt the guest, ranked by breadth");
+    if let Some(caveat) = linear_sweep_caveat(t) {
+        print!("{caveat}");
+    }
     println!(
         "{:>6} {:>10} {:>8} {:<38} {:<9} {:<22} detail",
         "files", "count", "ppm", "Code", "encoding", "class"
@@ -385,6 +420,40 @@ mod tests {
             tag: "NoArm",
             detail: String::new(),
         }
+    }
+
+    fn empty_tally(functions: u64) -> Tally {
+        Tally {
+            label: "test",
+            bitness: 32,
+            binaries: 1,
+            instructions: 0,
+            reach_arm: 0,
+            running: 0,
+            occurrences_by_class: BTreeMap::new(),
+            distinct_by_class: BTreeMap::new(),
+            distinct_codes: 0,
+            distinct_running: 0,
+            functions,
+            functions_halting: 0,
+            binaries_with_no_halting_function: 0,
+            missing: Vec::new(),
+        }
+    }
+
+    /// The tail of a linearly-swept sample is 32x over-counted (X3), and the
+    /// place a reader meets that fact has to be the table itself. Pinned in both
+    /// directions: a function-scoped sample must *not* carry the caveat, because
+    /// a warning printed on every sample is a warning nobody reads.
+    #[test]
+    fn a_linear_sample_carries_its_discount_and_a_scoped_one_does_not() {
+        let caveat = linear_sweep_caveat(&empty_tally(0)).expect("a linear sample is discounted");
+        assert!(caveat.contains("23.3%"), "the baseline must be quoted");
+        assert!(
+            caveat.contains("0.7%"),
+            "the measured tail rate must be quoted"
+        );
+        assert!(linear_sweep_caveat(&empty_tally(1)).is_none());
     }
 
     /// The finding this ranking exists for: 20,000 occurrences inside a single

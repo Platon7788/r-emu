@@ -243,7 +243,12 @@ caught by nothing else in the suite, because the instructions carrying them cann
 mode.
 
 `EngineMode::Mode16` is **not** covered and cannot be by this route — an exhaustive scan of every
-user-reachable descriptor on this host found no 16-bit code segment.
+user-reachable descriptor on this host found no 16-bit code segment. That is why it is documented
+rather than built out: `Mode16` decodes 16-bit code with a 2-byte stack slot and 16-bit addresses
+**on a flat address space, with no real-mode segmentation**. Loading a segment register sets its
+selector and not its base, so `DS:[BX]` resolves to `BX`. See the `EngineMode` docs, and the crate
+docs' "What this emulator does not model", which also covers MMX and the descriptor queries
+(`LAR`/`LSL`/`VERR`/`VERW`/`STR`).
 
 ## Roadmap
 

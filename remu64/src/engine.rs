@@ -13,10 +13,53 @@ use crate::hooks::{FaultOutcome, HookAction, HookManager, NoHooks, PortInOutcome
 use crate::memory::{MemoryTrait, Permission};
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register as IcedRegister};
 
+/// The processor mode the engine decodes and executes in.
+///
+/// **This selects a decoding width and an address width. It does not select a
+/// memory model: remu64 is flat-address-space only in all three modes.** The
+/// engine consults this enum in exactly three places — [`Engine::stack_width`]
+/// (the width of a push/pop slot), the decoder's bitness, and the mask
+/// `calculate_memory_address` applies to a computed address. Nothing else in the
+/// engine reads it, and in particular nothing derives a segment base from it.
+///
+/// A segment base is whatever a caller wrote into
+/// [`CpuState::segments`](crate::CpuState) (see [`Engine::set_fs_base`]), it is
+/// added only when the instruction carries an explicit segment prefix, and
+/// loading a segment register writes the selector without touching the base. So
+/// segmentation is a thing a *host* sets up for the guest, not something the
+/// guest can establish for itself.
 #[derive(Debug, Clone, Copy)]
 pub enum EngineMode {
+    /// 16-bit decoding, a 2-byte stack slot, and addresses truncated to 16 bits
+    /// — **on a flat address space, with no real-mode segmentation**. This is
+    /// the whole of what `Mode16` does.
+    ///
+    /// It is deliberately not a real-mode model, and the difference is not
+    /// subtle: `mov ax, 0x1234` / `mov ds, ax` writes `ds.selector` and leaves
+    /// `ds.base` alone, and a following `[bx]` carries no segment prefix so no
+    /// base is added to it at all. On hardware that address is `DS * 16 + BX`;
+    /// here it is `BX`. Anything that walks memory through segment registers —
+    /// which is every real-mode program, a BIOS call, and a DOS binary — will
+    /// read and write the wrong addresses without any error being raised.
+    ///
+    /// This is a decision (plan items P5.5 and X5), taken because there is no
+    /// way to hold it honest: the differential oracle proves 32- and 64-bit
+    /// behaviour against this CPU through a compatibility-mode excursion, and an
+    /// exhaustive scan of every user-reachable descriptor on the development
+    /// host found **no 16-bit code segment** to make the same excursion into. A
+    /// segmentation model built here could be verified against the manual and
+    /// against nothing else. Building one is a real project — descriptor caches,
+    /// base-and-limit checks on every access, and the A20/wrap behaviour — and
+    /// nothing in this workspace uses `Mode16` today, so it has not been built.
+    /// Use `Mode16` to decode and execute 16-bit code in a flat space; do not
+    /// use it to emulate a real-mode machine.
     Mode16,
+    /// 32-bit decoding, a 4-byte stack slot, and addresses truncated to 32 bits.
+    /// Protected-mode flat model: segment bases are zero unless a host sets
+    /// them, which is what Win32 does anyway apart from `FS`.
     Mode32,
+    /// 64-bit decoding, an 8-byte stack slot, and no address truncation. The
+    /// mode everything else in this workspace runs in.
     Mode64,
 }
 
