@@ -101,10 +101,25 @@ fn put_element(dest: &mut [u128; 2], index: u32, bits: u32, value: u64) {
 ///   res[i] = (imm8 bit i) ? T4 : +0.0
 /// ```
 ///
-/// On a NaN operand the result is **implementation-defined** — real silicon
-/// diverges from the SDM's own pseudocode — so the differential oracle feeds
-/// these finite inputs rather than comparing NaN results bit for bit; see the
-/// `DPPS` cases in `tests/differential/`, and `tests/dpps_test.rs`.
+/// **On a NaN operand `DPPS` and `DPPD` are not the same case, and an earlier
+/// revision of this comment conflated them.**
+///
+/// `DPPD`'s tree is one multiply pair and one add, each an ordinary IEEE
+/// operation whose NaN rule x86 fixes — so it *is* architecturally pinned, and
+/// this silicon agrees with the SDM about it. Every arithmetic step below
+/// therefore goes through [`sse_binary`], which implements that rule
+/// (`src1`'s NaN wins, quieted; an invalid operation yields the indefinite
+/// rather than the host's choice). Before that it used raw `*` and `+`, so
+/// remu64 returned **source 2's** NaN where the hardware returns source 1's,
+/// and the oracle case that would have caught it was constrained away instead —
+/// found by the review of the commit that added the case.
+///
+/// `DPPS` is the one that is genuinely not pinned: measured on this host,
+/// `VDPPS` writes `Temp2+Temp3` to destination element 0 and `Temp3+Temp2` to
+/// elements 2 and 3, disagreeing with the SDM's single `Temp4` when the two
+/// half-sums are different NaNs. remu64 follows the SDM, and the `VDPPS`
+/// differential rows constrain their draws rather than comparing NaNs bit for
+/// bit. See `tests/differential/vex_vector_forms.rs` and `tests/dpps_test.rs`.
 fn dot_product<T>(src1: u128, src2: u128, imm8: u8) -> u128
 where
     T: SseFloat + Default + std::ops::Add<Output = T> + std::ops::Mul<Output = T>,
@@ -114,7 +129,11 @@ where
     for i in 0..lanes {
         if imm8 & (1 << (4 + i)) != 0 {
             let shift = i * T::LANE_BITS;
-            t[i as usize] = T::from_lane(src1 >> shift) * T::from_lane(src2 >> shift);
+            t[i as usize] = crate::engine::instructions::sse_binary(
+                T::from_lane(src1 >> shift),
+                T::from_lane(src2 >> shift),
+                |a, b| a * b,
+            );
         }
     }
     // DPPD's tree is `T[0] + T[1]` and stops there. Running the four-lane tree
@@ -125,10 +144,11 @@ where
     // differential oracle's `vdppd xmm imm 0x31` case on the first draw that
     // multiplied a zero by a negative number; a comment three lines up used to
     // claim the collapse was exact.
+    let add = |a: T, b: T| crate::engine::instructions::sse_binary(a, b, |x, y| x + y);
     let total = if lanes == 2 {
-        t[0] + t[1]
+        add(t[0], t[1])
     } else {
-        (t[0] + t[1]) + (t[2] + t[3])
+        add(add(t[0], t[1]), add(t[2], t[3]))
     };
 
     let mut result = 0u128;

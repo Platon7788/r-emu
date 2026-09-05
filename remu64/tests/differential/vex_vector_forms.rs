@@ -677,15 +677,23 @@ fn dot_product_forms() -> Vec<Form> {
                 64,
                 asm(|a| a.vdppd(xmm0, xmm1, xmm2, 0x31u32)),
             )
-            .wide()
-            .bounded_float_lanes(),
+            // **Deliberately unbounded**, unlike its `VDPPS` neighbours.
+            // `DPPD`'s tree is one multiply pair and one add, each an ordinary
+            // IEEE operation whose NaN rule x86 fixes — and this silicon agrees
+            // with the SDM about it, measured. So there is nothing here to
+            // exempt, and constraining it hid a live bug: `dot_product` used
+            // raw `*` and `+`, returning source 2's NaN where the hardware
+            // returns source 1's. Found by the review of the commit that added
+            // this row, with the constraint removed; green at 100k without it
+            // once `dot_product` went through `sse_binary`.
+            .wide(),
             Code::VEX_Vdppd_xmm_xmm_xmmm128_imm8,
         ),
         form(
             Case::float(
-                "vdpps xmm imm 0x5D",
+                "vdpps xmm imm 0x7D",
                 32,
-                asm(|a| a.vdpps(xmm0, xmm1, xmm2, 0x5Du32)),
+                asm(|a| a.vdpps(xmm0, xmm1, xmm2, 0x7Du32)),
             )
             .wide()
             .bounded_float_lanes(),
@@ -1764,7 +1772,8 @@ fn mode32_roster() -> Roster32 {
         "vdppd xmm0,xmm1,xmm2,0x31 at 32",
         Code::VEX_Vdppd_xmm_xmm_xmmm128_imm8,
         |a| a.vdppd(xmm0, xmm1, xmm2, 0x31u32),
-        |c| c.lane_width(64).bounded_float_lanes(),
+        // Unbounded, for the reason its 64-bit sibling gives.
+        |c| c.lane_width(64),
     );
     r.row(
         "vdpps xmm0,xmm1,xmm2,0x5D at 32",
