@@ -209,10 +209,16 @@
 //! `Movsxd_r32_rm32` (which do not sign-extend at all), `Bswap_r16` (undefined
 //! result per the SDM), `Cmpxchg16b_m128`/`Cmpxchg8b_m64`,
 //! `Lea_r16_m`/`Lea_r32_m` (address truncated to the operand size),
-//! `Enterq_imm16_imm8`, `VEX_Vmovsd_xmm_xmm_xmm_0F11` (the reg-reg form merges
-//! the upper lane where the memory form zeroes it), the 12 CODE64 RCL/RCR rows
-//! (a modulo-9/17 count reduction — a different algorithm), the 16-bit stack
-//! forms, and the `Loop`/`Jecxz` counter-register pairs. The shift-and-rotate
+//! `Enterq_imm16_imm8`, the 12 CODE64 RCL/RCR rows (all of them the `_1` and
+//! `_imm8` count sources — the `D0`/`D1` `_1` forms *define* `OF` where the
+//! `imm8` and `CL` forms leave it undefined for a count other than 1; **not**
+//! the modulo-9/17 reduction, which `cases.rs` already covers through the `CL`
+//! forms), the 16-bit stack forms, and the `Loop`/`Jecxz` counter-register
+//! pairs. `VEX_Vmovsd_xmm_xmm_xmm_0F11` was on this list and is off it: its
+//! `0F10` twin is covered and merges identically, so the merge is already
+//! hardware-proven, and the `0F11` memory form is a *store* that zeroes
+//! nothing — what the row adds is which ModRM field holds the destination,
+//! which is the bulk category. The shift-and-rotate
 //! group in particular is **not** "the forms where only the `_CL` form runs":
 //! `Sal_rm8_CL`, `Sal_rm16_CL`, `Sal_rm32_CL` and `Sal_rm64_CL` are themselves
 //! in the gap list.
@@ -251,7 +257,9 @@
 //!   rewrites a whole GPR), and a constraint of the same shape — `divisor |= 1`
 //!   then `rdx %= divisor` — makes #DE architecturally impossible. So a case
 //!   can be written, has not been, and the 8 CODE64 and 6 CODE32 rows sit in
-//!   the gap list. `mul_div_test.rs` is what covers them by hand today, and
+//!   the gap list. `mul_div_test.rs` covers `Div_rm64` and `Idiv_rm64` by hand
+//!   today — two of the eight, which is why the rows are named here and the
+//!   family is not — and
 //!   `user_mode_fault_test.rs` — which an earlier revision of this list named —
 //!   does not cover them at all.
 //! - **MMX.** Not a scoping decision: remu64 has no MM registers, so there is

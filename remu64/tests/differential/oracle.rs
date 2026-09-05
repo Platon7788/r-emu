@@ -1027,7 +1027,9 @@ pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[
                  whatever the frame holds, so the comparison has no second \
                  half either. Hand-written instead: interrupt_test.rs (INT3, \
                  INT imm8, SYSCALL), ud2_test.rs (UD2), user_mode_fault_test.rs \
-                 (IRET, INTO in both OF states, port I/O). DIV and IDIV are \
+                 (INTO in both OF states, port I/O, and `Iretd` only — the \
+                 other IRET widths have nothing, which is why the rows are \
+                 named rather than the family). DIV and IDIV are \
                  NOT here -- see this item's doc comment. See main.rs, \
                  'Faulting instructions'.",
         covers: faults_inside_the_stub,

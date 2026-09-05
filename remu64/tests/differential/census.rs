@@ -133,7 +133,11 @@
 //!
 //! ## What a covered row does and does not promise
 //!
-//! Two limitations, both known, both measured, and neither fixed here.
+//! Three limitations, all known, all measured, and none fixed here. They lie on
+//! different axes and closing one closes none of the others: the **unit** is
+//! coarser than a case, the **record** is of dispatch rather than completion,
+//! and — the one the whole-branch review added — a case can be **weakened**
+//! without being deleted, which nothing here can see at all.
 //!
 //! **The unit is coarser than a case.** A `Code` row goes from uncovered to
 //! covered the moment *one* case executes it, and 315 of the covered CODE64
@@ -149,6 +153,29 @@
 //! but it cannot catch a roster going from twelve cases to two. A case-level
 //! census is a different mechanism and its own task; until then, "covered"
 //! means *at least one comparison exists*, not *the encoding is well covered*.
+//!
+//! **A case can be weakened without being deleted, and that is invisible on
+//! every axis above.** The unit-and-count limitation is about cases going away;
+//! this one is about a case staying, keeping its name and its bytes, and
+//! comparing less. Two reproductions, both measured by the whole-branch review
+//! on this tree, both leaving **every** census number byte-identical and the
+//! whole suite green:
+//!
+//! * deleting `.wide()` from `avx.rs`'s `vex128_int` — after which every YMM
+//!   upper half enters the case as zero, so "VEX.128 zeroes bits 255:128" and
+//!   "leaves them alone" produce the same state and the comparison decides
+//!   nothing. `avx.rs`'s own doc says so, thirteen lines above the call;
+//! * turning `floats.rs`'s `Case::float(` into `Case::packed(` — which clears
+//!   `ieee_inputs`, and that flag both selects the IEEE input distribution
+//!   *and* gates the `FloatTally` demanding a NaN, an infinity and a denormal
+//!   actually reached the instruction. Both vanish together, so ADDPS/SUBPS/
+//!   MULPS/DIVPS quietly stop being fuzzed with special classes.
+//!
+//! Neither deletes a case, so a case-level census would not catch them either.
+//! The axis is case **strength** — input distribution, transfer width, tally
+//! flags — and a mechanism for it would have to know what each case is *for*,
+//! which is a different kind of artefact from anything here. Recorded rather
+//! than fixed, so that "covered" is never read as "well covered".
 //!
 //! **The record is of dispatch, not of completion.** [`record_codes`] runs
 //! before the case does. Nothing here would notice a case whose blob decoded
@@ -199,7 +226,10 @@
 //! CODE64-only ceiling leaves a predicate free to grow along the axis with more
 //! room in it: adding three CODE32-only rows to a predicate took the CODE32
 //! exempt count 584 → 587 and the gap list 1618 → 1615 with the whole suite
-//! green.
+//! green. (Those figures are from the commit *before* the EVEX exemption was
+//! deleted; the counts are 96 and 2106 now. The experiment is quoted at the
+//! numbers it was run at rather than restated at today's, because an undated
+//! quoted measurement is what goes stale silently.)
 //!
 //! ## Why the census must run strict, and what happens if it does not
 //!
@@ -824,7 +854,7 @@ const CODE64_EXEMPT_CEILING: usize = 101;
 /// The same ceiling for `CODE32`, and it is not decoration.
 ///
 /// A ceiling on one bitness leaves a predicate free to grow along the other,
-/// and the other is the bigger one here: CODE32 carries three times the gap
+/// and the other is the bigger one here: CODE32 carries twice the gap
 /// rows and 156 encodings that `Execute` at CODE32 and not at CODE64. The
 /// review demonstrated it — three CODE32-only rows added to a predicate moved
 /// the CODE32 exempt count and the gap list and nothing went red.
@@ -862,10 +892,16 @@ const GAP_LIST_HEADER: &str = "\
 #     sign-extend at all); Bswap_r16 (result undefined per the SDM);
 #     Cmpxchg16b_m128 and Cmpxchg8b_m64; Lea_r16_m and Lea_r32_m (address
 #     truncated to the operand size); Enterq_imm16_imm8;
-#     VEX_Vmovsd_xmm_xmm_xmm_0F11 (the reg-reg form merges the upper lane
-#     where the memory form zeroes it); the 12 CODE64 RCL/RCR rows (a
-#     modulo-9/17 count reduction, a different algorithm); the 16-bit stack
+#     the 12 CODE64 RCL/RCR rows (all of them the _1 and _imm8 count sources:
+#     the D0/D1 _1 forms *define* OF, where the imm8 and CL forms leave it
+#     undefined for a count other than 1 -- not the modulo-9/17 reduction,
+#     which cases.rs already covers through the CL forms); the 16-bit stack
 #     forms; and the Loop/Jecxz counter-register pairs.
+#     VEX_Vmovsd_xmm_xmm_xmm_0F11 was on this list and has been taken off it:
+#     its 0F10 twin is covered and merges identically, so the merging is
+#     already hardware-proven, and the 0F11 memory form is a *store* that
+#     zeroes nothing. What that row adds is which ModRM field holds the
+#     destination -- operand decode, which is exactly the bulk category.
 #
 # SEQUENCE-ONLY rows are covered, but only as scaffolding inside some other
 # case's blob, never as a case's own subject.
@@ -1035,7 +1071,9 @@ fn the_oracle_covers_what_it_claims_to() {
     if let Some(missing) = first_missing_feature() {
         text.push_str(&format!(
             "  note: this host has no {missing}, so the counts above are a \
-             floor on a floor and the assertions below are skipped.\n"
+             floor on a floor and the coverage floors are skipped. The two \
+             exemption ceilings still apply: they measure the predicates, not \
+             the host.\n"
         ));
     }
     if !host_supports_mode32() {
@@ -1096,6 +1134,41 @@ fn the_oracle_covers_what_it_claims_to() {
         stray.join("\n")
     );
 
+    // Both ceilings run **before** the host guard below, and that placement is
+    // the point rather than an accident.
+    //
+    // A ceiling measures the *predicates*, not the host: the exempt count is
+    // taken over rows no case covered, `contradicted` has already been asserted
+    // empty so no covered row is exempt, and losing coverage cannot lower the
+    // number. So a host missing a feature has no bearing on whether somebody
+    // widened an exemption.
+    //
+    // They used to sit after the return, and the whole-branch review measured
+    // what that cost: `first_missing_feature` lists `avx2` and `fma`, and
+    // **no `REMU64_REQUIRE_` variable exists for either** — ten do exist, and
+    // neither is among them. So on a host with AVX but without FMA or AVX2 the
+    // early return switched off the entire ratchet — four floors and two
+    // ceilings — and `cargo xtask gate` still passed, because nothing turns
+    // those two rosters' skips into loud failures either. A guard that silently
+    // disables the check it guards is the shape of defect this whole file is
+    // an argument against.
+    assert!(
+        x64 <= CODE64_EXEMPT_CEILING,
+        "the exemptions now capture {x64} CODE64 rows, above the ceiling of \
+         {CODE64_EXEMPT_CEILING}. An exemption predicate was widened, and a \
+         widened exemption removes rows from the gap list without anyone \
+         deciding to."
+    );
+    // The second ceiling, and the reason it is not redundant: CODE32 is the
+    // bitness with twice the gap rows and 156 encodings that exist only there,
+    // so it is where a widened predicate has room to hide.
+    assert!(
+        x32 <= CODE32_EXEMPT_CEILING,
+        "the exemptions now capture {x32} CODE32 rows, above the ceiling of \
+         {CODE32_EXEMPT_CEILING}. An exemption predicate was widened along the \
+         bitness the CODE64 ceiling cannot see."
+    );
+
     if first_missing_feature().is_some() {
         return;
     }
@@ -1105,26 +1178,6 @@ fn the_oracle_covers_what_it_claims_to() {
         "oracle Code coverage fell to {c64} CODE64 variants, below the floor \
          of {CODE64_COVERED_FLOOR}. An encoding that used to be executed by a \
          differential case no longer is."
-    );
-    assert!(
-        x64 <= CODE64_EXEMPT_CEILING,
-        "the exemptions now capture {x64} CODE64 rows, above the ceiling of \
-         {CODE64_EXEMPT_CEILING}. An exemption predicate was widened, and a \
-         widened exemption removes rows from the gap list without anyone \
-         deciding to."
-    );
-    // The second ceiling, and the reason it is not redundant: CODE32 is the
-    // bitness with three times the gap rows and 156 encodings that exist only
-    // there, so it is where a widened predicate has room to hide. It is
-    // *outside* the Mode32 guard below on purpose — the exempt count is taken
-    // over the rows no case covered, and `contradicted` has already been
-    // asserted empty, so no covered row is exempt and losing coverage cannot
-    // lower this number. It measures the predicates, not the host.
-    assert!(
-        x32 <= CODE32_EXEMPT_CEILING,
-        "the exemptions now capture {x32} CODE32 rows, above the ceiling of \
-         {CODE32_EXEMPT_CEILING}. An exemption predicate was widened along the \
-         bitness the CODE64 ceiling cannot see."
     );
 
     // A row that no case executes as its whole blob is the only thing that

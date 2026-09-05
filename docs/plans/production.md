@@ -464,7 +464,8 @@ measurement, not a claim.
   and `Pcmpestri64` are different `iced` mnemonics, as are `Xrstor`/`Xrstor64`, so the rule is
   blind to exactly the two cases that motivated it. Keying on `Code` is not a refinement of that
   idea; it is the only version of it that works.
-- [ ] **P1.12 Write down what "complete" means**, so it can be checked rather than felt:
+- [x] **P1.12 — done. "Complete" is a measurement now, not a judgement**, and the mechanism is
+  `remu64/tests/differential/census.rs`. The definition it enforces:
   > every `Code` in the **claimed set** classifies as `Executes`, `RefusedByGuard(reason)`,
   > `NoArm` or `DecoderRejects`, matching the checked-in file; and every `Executes` is
   > oracle-covered or carries a named in-tree exemption.
@@ -839,7 +840,7 @@ the two disagree, the items are right and this is stale.
 | --- | --- | --- |
 | 1 | **X1** Mode32 coverage as a derived number, then the cases where the modes differ | **done** — `census.rs`, two floors |
 | 2 | **P1.12** what "complete" means, as a *mechanism* | **done, and it did what it was moved up to do** — it found the rest of Phase 1 instead of assuming it. See the measurement below; it changes rows 3 and 4 |
-| 2a | **the 541** — close the gap list the census produced, broadest batch first | **new, and it is most of what is left of Phase 1.** Cut from the measurement rather than from a roster nobody re-read |
+| 2a | **the 1049** — close the gap list the census produced, broadest batch first | **new, and it is most of what is left of Phase 1.** Cut from the measurement rather than from a roster nobody re-read |
 | 3 | **X2, X3, P1.13, P5.5/X5** — the decisions wave | four "decide in writing" items with no code between them: descriptor queries, whether `BOUND`/`LES`/`LDS` are real, MMX, Mode16. Batchable, and each is an hour of measurement plus a paragraph |
 | 4 | **P1.14** `XSAVE`/`XRSTOR` | the last Phase 1 item that is a handler as well as a decision; needs `XCR0` and the `XSTATE_BV` layout |
 | 5 | — | **Phase 1 complete**: the 64-bit ISA claim becomes "hardware, complete" |
@@ -886,7 +887,7 @@ The last row is the one to read first: two independent measurements — the expe
 oracle's own record of what it ran — **do not disagree about a single encoding**.
 
 **The uncovered rows are not what the plan assumed, and that is the finding.** The largest block is not an
-exotic family; it is the **integer core in its alternate operand forms**: 123 ALU
+exotic family; it is the **integer core in its alternate operand forms**: 122 ALU
 other-direction/immediate/accumulator encodings, 51 shift-and-rotate count forms, 39 `CMOVcc`, 28
 in the MOV family, 26 VEX BMI. `Add_rm8_r8` is covered; `Add_r8_rm8`, `Add_rm8_imm8` and
 `Add_AL_imm8` are not. What is untested in those rows is **operand decode and write-back**, not
@@ -895,14 +896,30 @@ work is **wider and shallower than the queue assumed**: 215 of them fall into fo
 alternate encodings, which is a different kind of task from the family-at-a-time waves that got the
 tree this far, and should be scoped as batches rather than as families.
 
-Two cautions on reading the list, both from the review that corrected the number. **Roughly 45 rows
-are alias noise** a planner should discount — the 24 fence rows are `LFENCE`/`MFENCE`/`SFENCE` plus
-seven ModRM aliases each, 12 are the `/6` alias of `SHL`, 5 are `Prefetchreserved3..7`. And **a set
-of rows are architecturally distinct rather than operand forms**, and must not be batched with
-them: `Movsxd_r16_rm16`/`_r32_rm32` do not sign-extend at all, `Bswap_r16` is undefined per the SDM,
-`Lea_r16_m`/`_r32_m` truncate the address to the operand size, the 24 RCL/RCR rows reduce the count
-modulo 9 or 17 — a different algorithm, not a different write-back — and
-`VEX_Vmovsd_xmm_xmm_xmm_0F11` merges the upper lane where its memory form zeroes it.
+Two cautions on reading the list. **41 rows are alias noise** a planner should discount — the 24
+fence rows are `LFENCE`/`MFENCE`/`SFENCE` plus seven ModRM aliases each, 12 are the `/6` alias of
+`SHL`, 5 are `Prefetchreserved3..7`. And **a set of rows are architecturally distinct rather than
+operand forms**, and must not be batched with them: `Movsxd_r16_rm16`/`_r32_rm32` do not sign-extend
+at all, `Bswap_r16` is undefined per the SDM, `Lea_r16_m`/`_r32_m` truncate the address to the
+operand size, and the **12** CODE64 RCL/RCR rows are all `_1` and `_imm8` count sources, where the
+`D0`/`D1` `_1` forms *define* `OF` and the `imm8` and `CL` forms leave it undefined for a count
+other than 1.
+
+**Both of those numbers were wrong in the revision that introduced them, and the way they were
+wrong is the lesson.** "Roughly 45" was written beside its own breakdown, which sums to 41; "the 24
+RCL/RCR rows" copied the 24 from the fence sentence four lines above, when the measurement is 12.
+Both in-tree copies of the same caution — `census.rs` and `differential/main.rs` — carried the
+right numbers all along, because they were taken from the gap list. **A figure typed into a plan
+beside a generated artefact goes stale the moment it is typed**, which is the defect this very
+paragraph exists to warn a planner about. The RCL/RCR *reason* was wrong too: the modulo-9/17 count
+reduction is already hardware-verified, because `cases.rs` covers `rcl`/`rcr` with an unconstrained
+`CL` draw.
+
+`VEX_Vmovsd_xmm_xmm_xmm_0F11` was on this list and has been removed: its `0F10` twin **is covered**,
+and merges identically, so the merging behaviour already has hardware behind it; and the `0F11`
+memory form is a *store*, which zeroes nothing. What that row actually adds is which ModRM field
+holds the destination — operand decode, i.e. exactly the bulk category the paragraph was carving
+it out of.
 
 A qualifier the census measures rather than assumes: **175 of the 1252 covered CODE64 rows are only
 ever executed inside a multi-instruction sequence**, never as a case's own subject. That is real
@@ -915,7 +932,7 @@ scaffolding.
 seven genuinely process-killing faults, and three encodings whose host state remu64 deliberately
 does not model. "Exempt" means "an oracle case cannot be *written*", never "this is fine". Two
 ceilings guard it, one per bitness — the CODE32 one added because the original guarded only CODE64,
-on the side with three times the gaps.
+on the side with twice the gaps.
 
 **A limitation recorded rather than fixed, because it is its own task:** the census counts `Code`
 variants, not cases. Deleting five of six round constants from `differential/aes.rs` removes ten of
@@ -939,15 +956,22 @@ and it may well lengthen that worklist, which is the point.
 
 | after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
 | --- | --- | --- | --- | --- | --- | --- |
-| today | hardware, 85.6% of encodings | **hardware where the modes differ** (X1 done: the stack width, `PUSHA`/`POPA`, the counter branches, BCD, the decode divergences, the strings); dispatched-only elsewhere | hardware | — | yes | no |
+| today | **hardware for 1252 of 2402 encodings**; the other 1049 dispatch and have never met silicon (85.6% of *shipped-binary* encodings execute — a different denominator) | **hardware where the modes differ** (X1 done: the stack width, `PUSHA`/`POPA`, the counter branches, BCD, the decode divergences, the strings); dispatched-only elsewhere | hardware | — | yes | no |
 | Phase 1 | hardware, **complete** | unchanged — Phase 1 is a 64-bit phase | hardware | — | yes | no |
-| after X1 | complete | **hardware, for the families where the modes differ** | hardware | — | yes | no |
 | Phase 2 | complete | as X1 left it | hardware | — | yes | **x64, hardware-checked**; x86 not loadable |
 | Phase 3 / X4 | complete | as X1 left it | hardware | **hardware** (6.7) | yes | x64 hardware-checked; x86 only after **X6** |
 | X6 + X7 | complete | as X1 left it | hardware | hardware | **both widths** | **both widths** — x86's oracle strength is X6's open question, not assumed |
 
 **The 32-bit column said "hardware" at every row before this measurement.** It was reading across
 from the expectation file, which proves a dispatch arm exists — not that the arm is right in
-32-bit mode. Nine oracle cases is what stands behind it today, and X1 is what changes that.
+32-bit mode. X1 changed that where the modes actually differ, and `census.rs` prints what stands
+behind it on every run rather than leaving a figure here to go stale.
+
+**And the 64-bit cell has now earned the same criticism.** "Hardware, 85.6% of encodings" is the
+real-binary coverage figure — a different denominator, and a true one — but P1.12 measured that
+**1049 of 2402 dispatching CODE64 encodings have never been compared against silicon**. Reading
+"hardware" across from a dispatch-arm count is exactly what this branch faulted the 32-bit column
+for, and the fix is the same: the cell says what it can prove, and the rest is work with a number
+on it.
 
 The gate is local and stays local, by decision — see P5.1.
