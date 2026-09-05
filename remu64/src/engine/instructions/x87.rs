@@ -2224,10 +2224,29 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     /// FNCLEX: clear the exception flags (IE, DE, ZE, OE, UE, PE), the
-    /// exception-summary bit and the stack-fault bit — status word bits 0-7 —
-    /// leaving TOP and the condition codes alone.
+    /// stack-fault bit, the exception-summary bit **and the busy bit** —
+    /// status word bits 0-7 *and bit 15* — leaving TOP and the condition codes
+    /// alone.
+    ///
+    /// **Bit 15 was missing, and a hand-written test pinned the wrong answer.**
+    /// The SDM's FCLEX/FNCLEX operation is
+    /// `FPUStatusWord[0:7] <- 0; FPUStatusWord[15] <- 0` — nine bits, not
+    /// eight. `x87_state_test.rs` set the status word to `0xFFFF` and asserted
+    /// `0xFF00`, where the architecture answers `0x7F00`, and this comment said
+    /// "bits 0-7" so all three agreed with each other and with nothing else.
+    ///
+    /// It is reachable rather than theoretical: `FXRSTOR` and `FRSTOR` load bit
+    /// 15 straight out of the image (both mask only `0x3800`), and `FNSTSW` and
+    /// `FXSAVE` hand it back, so a guest that restores a busy state and clears
+    /// it reads the bit back set.
+    ///
+    /// The differential oracle cannot catch this — `differential/x87.rs`
+    /// excludes FNCLEX deliberately — which is exactly why it survived. Found
+    /// by the review of the BMI batch, which went looking for the same shape of
+    /// defect after three of four hand-written BMI flag tests turned out to
+    /// assert the bug rather than the architecture.
     pub(crate) fn execute_fnclex(&mut self) -> Result<()> {
-        self.engine.cpu.fpu.status_word &= !0x00FF;
+        self.engine.cpu.fpu.status_word &= !0x80FF;
         Ok(())
     }
 

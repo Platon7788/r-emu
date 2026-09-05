@@ -63,6 +63,10 @@ fn test_blsr_zero() {
         engine.cpu.rflags.contains(remu64::cpu::Flags::ZF),
         "ZF should be set for zero result"
     );
+    // BLSR sets CF for a **zero** source, the same rule as BLSMSK and the
+    // opposite of BLSI's. This assertion read `!contains(CF)` and agreed with an
+    // engine that had the polarity inverted, until `differential/bmi_forms.rs`
+    // asked the hardware.
     assert!(
         engine.cpu.rflags.contains(remu64::cpu::Flags::CF),
         "CF should be set for zero input"

@@ -87,8 +87,8 @@ fn fnclex_clears_only_the_exception_bits() {
     run(&mut engine, &code, 1);
 
     assert_eq!(
-        engine.cpu.fpu.status_word, 0xFF00,
-        "fnclex clears bits 0-7 and nothing else"
+        engine.cpu.fpu.status_word, 0x7F00,
+        "fnclex clears bits 0-7 **and bit 15**, the busy bit, and nothing else.          This assertion said 0xFF00 and agreed with an engine that left bit 15          alone; the SDM's operation is `FPUStatusWord[0:7] <- 0` *and*          `FPUStatusWord[15] <- 0`. Neither the test nor the implementation's          doc comment mentioned the busy bit, so the three of them were          consistent with each other and wrong together."
     );
 }
 

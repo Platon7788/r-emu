@@ -86,7 +86,7 @@
 //!    zero**, and neither separates a correct implementation from several wrong
 //!    ones — including from each other. So [`pdep_and_pext_shuffle_bits`] uses
 //!    [`SPARSE_MASK_64`] and [`SPARSE_MASK_32`], which are sparse and
-//!    irregular: twelve and six set bits, at no regular spacing.
+//!    irregular: thirteen and seven set bits, at no regular spacing.
 //!
 //! 6. **`BLSI`, `BLSMSK` and `BLSR` differ only in what they make of the lowest
 //!    set bit** — isolate it, mask up to and including it, reset it — so a case
@@ -186,12 +186,12 @@ const COUNT_ABOVE_MASK: i32 = 37;
 /// the comparison rather than a side channel.
 const FLAGS_ALL_SET: i32 = 0x202 | 0x8D5;
 
-/// A 64-bit `PDEP`/`PEXT` mask that is **sparse and irregular**: twelve set
+/// A 64-bit `PDEP`/`PEXT` mask that is **sparse and irregular**: thirteen set
 /// bits, no regular spacing, and neither of the two masks that make the two
 /// instructions indistinguishable. See property 5.
 const SPARSE_MASK_64: u64 = 0x0034_0091_2800_4C05;
 
-/// Its 32-bit counterpart — the low half of the same constant, six set bits.
+/// Its 32-bit counterpart — the low half of the same constant, seven set bits.
 const SPARSE_MASK_32: u32 = 0x2800_4C05;
 
 /// A `BEXTR` control whose start is inside the width and whose **length is
@@ -717,7 +717,7 @@ fn bzhi_forms() -> Vec<Form> {
 /// implementation from a wrong one, and neither separates `PDEP` from `PEXT`.
 ///
 /// So the last four rows fix [`SPARSE_MASK_64`] and [`SPARSE_MASK_32`] —
-/// twelve and six set bits at irregular spacing. Against those the two
+/// thirteen and seven set bits at irregular spacing. Against those the two
 /// instructions produce different answers from the same operands, which is what
 /// makes swapping them visible, and a single misplaced bit position is a
 /// register divergence rather than a coincidence.

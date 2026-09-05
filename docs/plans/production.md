@@ -848,6 +848,30 @@ answer for the unmasked reserved control and status word bits; that one has been
 deferred defect for several branches on the grounds that fixing the masking means changing the
 test, which is precisely the trap.
 
+**And it has now been sampled, so the size is known rather than feared.** The review of the BMI
+batch cross-referenced every non-differential test file that asserts an RFLAGS or FPU-status bit
+against the 301-row gap list, kept the ones whose instruction has a subtle rule the oracle cannot
+have settled, and checked each against the SDM by hand. It sampled `LZCNT`/`TZCNT` (all eleven
+CF/ZF assertions), the `BT` family's memory bit-base addressing including the negative-offset case,
+`CMPXCHG8B`/`CMPXCHG16B`'s which-side-loads-on-failure, `LAHF`'s hardwired bit 1, `ARPL`'s
+ZF-means-*changed* rule, `FNINIT`/`FDECSTP`/`FINCSTP`, `RETF`, and `DIV`/`IDIV` — where
+`mul_div_test.rs` asserts **no** flags at all, which is the right call because the SDM leaves all
+six undefined. **All correct.**
+
+It found exactly **one** more, and it is the same shape as the BMI four:
+
+- [x] **`FNCLEX` did not clear the busy bit — found, fixed.** The SDM's operation is
+  `FPUStatusWord[0:7] <- 0` **and** `FPUStatusWord[15] <- 0`: nine bits, not eight. remu64 masked
+  `0x00FF`, `x87_state_test.rs` set the word to `0xFFFF` and asserted `0xFF00` where the
+  architecture answers `0x7F00`, and the implementation's own doc comment said "bits 0-7" — so the
+  engine, the test and the comment were consistent with each other and with nothing else. Reachable
+  rather than theoretical: `FXRSTOR`/`FRSTOR` load bit 15 straight from the image and `FNSTSW`/
+  `FXSAVE` hand it back. The oracle excludes `FNCLEX` deliberately, which is why it survived.
+
+So the answer to "how many are there" is: **rare, not endemic** — roughly one in ten of the files
+worth suspecting, and both known clusters are in corners the oracle cannot reach by construction.
+That makes the item below smaller than it looked, and it also makes its method the valuable part.
+
 - [ ] **P1.15. Audit the hand-written tests that assert a flag rule the oracle does not cover.**
   The differential oracle is the reference, so any rule it checks is safe by construction. The
   exposure is exactly the set of hand-written assertions about instructions or corners the oracle

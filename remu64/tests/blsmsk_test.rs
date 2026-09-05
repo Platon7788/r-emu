@@ -25,9 +25,12 @@ fn test_blsmsk_basic() {
         "BLSMSK should create mask up to lowest set bit"
     );
     // BLSMSK clears ZF unconditionally and sets CF only for a **zero** source
-    // -- the opposite of BLSI's CF rule, and what the hardware does. Both of
-    // these assertions were the other way round, and so was the implementation,
+    // -- the opposite of BLSI's CF rule, and what the hardware does. The CF
+    // assertion below was the other way round, and so was the implementation,
     // until `tests/differential/bmi_forms.rs` put the question to the silicon.
+    // The ZF one already read correctly here; only its message changed. (An
+    // earlier revision of this comment said "both of these", which overstated
+    // what the fix corrected -- the review of that commit caught it.)
     assert!(
         !engine.cpu.rflags.contains(remu64::cpu::Flags::ZF),
         "ZF is cleared unconditionally"
