@@ -148,18 +148,10 @@ fn shifts_and_rotates() {
         Case::new("shr r8,cl", asm(|a| a.shr(al, cl)))
             .defined(CF | PF | ZF | SF)
             .cl_shift(8),
-        Case::new("sar r64,cl", asm(|a| a.sar(rax, cl)))
-            .defined(CF | PF | ZF | SF)
-            .cl_shift(64),
-        Case::new("sar r32,cl", asm(|a| a.sar(eax, cl)))
-            .defined(CF | PF | ZF | SF)
-            .cl_shift(32),
-        Case::new("sar r16,cl", asm(|a| a.sar(ax, cl)))
-            .defined(CF | PF | ZF | SF)
-            .cl_shift(16),
-        Case::new("sar r8,cl", asm(|a| a.sar(al, cl)))
-            .defined(CF | PF | ZF | SF)
-            .cl_shift(8),
+        Case::new("sar r64,cl", asm(|a| a.sar(rax, cl))).defined(CF | PF | ZF | SF),
+        Case::new("sar r32,cl", asm(|a| a.sar(eax, cl))).defined(CF | PF | ZF | SF),
+        Case::new("sar r16,cl", asm(|a| a.sar(ax, cl))).defined(CF | PF | ZF | SF),
+        Case::new("sar r8,cl", asm(|a| a.sar(al, cl))).defined(CF | PF | ZF | SF),
         // Count of exactly 1: OF becomes defined.
         Case::new("shl r64,1", asm(|a| a.shl(rax, 1i32))).defined(CF | PF | ZF | SF | OF),
         Case::new("shl r32,1", asm(|a| a.shl(eax, 1i32))).defined(CF | PF | ZF | SF | OF),

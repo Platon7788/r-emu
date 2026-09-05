@@ -113,8 +113,7 @@
 //! sixteen, are already covered as a case's own subject; the rows below are the
 //! exact complement, and their names say `r16`/`r32`/`r64` into `B` where
 //! `cases.rs` says the same into `A`. Two cases sharing a name would share an
-//! RNG stream — `packed.rs` runs `pminud` twice under one name and so draws the
-//! identical inputs twice — so the split is checked by
+//! RNG stream, so the split is checked by
 //! [`no_two_cases_in_this_file_share_a_name`], not assumed.
 
 #![cfg(test)]
@@ -1267,10 +1266,12 @@ fn the_roster_claims_ninety_eight_gap_rows_and_three_more() {
 ///
 /// `seed_for` derives a case's entire RNG stream from its name, so two cases
 /// with one name draw the *identical* input sequence: the second buys nothing
-/// and a divergence line cannot say which of the two produced it. `packed.rs`
-/// has a live instance of it — `pminud` appears in `packed_min_max_avg` and
-/// again in `packed_sse41` — which is what makes this worth asserting rather
-/// than intending.
+/// and a divergence line cannot say which of the two produced it. This is not
+/// hypothetical and it is not rare — `avx.rs` carried `vmpsadbw ymm 0x38`
+/// under one name in **four** separate tests, so three of them re-drew the
+/// first one's inputs, and `packed.rs` had `pminud` twice. Both were found and
+/// renamed by the waves that tripped over them, which is what makes this worth
+/// asserting rather than intending.
 ///
 /// This can only speak for this file. The cross-file half is in the naming
 /// convention the module header describes: every destination here is a `B`

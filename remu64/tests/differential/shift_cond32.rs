@@ -280,11 +280,9 @@ fn shift_roster() -> Roster {
     r.one("sar bl,1", Code::Sar_rm8_1, SHIFT_1, |a| a.sar(bl, 1i32));
     r.one("sar bx,1", Code::Sar_rm16_1, SHIFT_1, |a| a.sar(bx, 1i32));
     r.one("sar ebx,1", Code::Sar_rm32_1, SHIFT_1, |a| a.sar(ebx, 1i32));
-    r.one_cl("sar bl,cl", Code::Sar_rm8_CL, SHIFT, 8, |a| a.sar(bl, cl));
-    r.one_cl("sar bx,cl", Code::Sar_rm16_CL, SHIFT, 16, |a| a.sar(bx, cl));
-    r.one_cl("sar ebx,cl", Code::Sar_rm32_CL, SHIFT, 32, |a| {
-        a.sar(ebx, cl)
-    });
+    r.one("sar bl,cl", Code::Sar_rm8_CL, SHIFT, |a| a.sar(bl, cl));
+    r.one("sar bx,cl", Code::Sar_rm16_CL, SHIFT, |a| a.sar(bx, cl));
+    r.one("sar ebx,cl", Code::Sar_rm32_CL, SHIFT, |a| a.sar(ebx, cl));
     r.one("sar bl,37", Code::Sar_rm8_imm8, SHIFT, |a| {
         a.sar(bl, COUNT_ABOVE_MASK)
     });
@@ -751,9 +749,11 @@ fn the_roster_claims_one_hundred_and_twenty_eight_distinct_encodings() {
 ///
 /// `seed_for` derives a case's entire RNG stream from its name, so two cases
 /// with one name draw the *identical* input sequence: the second buys nothing,
-/// and a divergence line cannot say which of the two produced it. `packed.rs`
-/// has a live instance of it — `pminud` appears in `packed_min_max_avg` and
-/// again in `packed_sse41`.
+/// and a divergence line cannot say which of the two produced it. Not
+/// hypothetical and not rare — `avx.rs` carried `vmpsadbw ymm 0x38` under one
+/// name in **four** separate tests, so three re-drew the first one's inputs,
+/// and `packed.rs` had `pminud` twice. Both were renamed by the waves that
+/// tripped over them.
 ///
 /// The cross-file half is enforced by construction rather than asserted here:
 /// every name in this file spells a concrete 32-bit register and every name in

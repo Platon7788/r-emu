@@ -83,9 +83,28 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Update flags (this clears CF, we'll set it properly below)
         self.update_flags_logical_iced(result, inst)?;
 
-        // CF = last bit shifted out (bit shift_count-1 of original value)
+        // CF = the last bit shifted out.
+        //
+        // **The index saturates the same way the result does, and it did not
+        // used to.** The 0x1F mask admits counts up to 31, so an 8- or 16-bit
+        // SAR can be asked to shift by more than its own width; `dst_value` is
+        // zero-extended, so `dst_value >> (shift_count - 1)` answered 0 where
+        // the hardware answers the sign bit. Once every bit below the sign has
+        // been shifted out, every further bit shifted out *is* the sign — which
+        // is precisely the reasoning that saturates the result above, applied
+        // to the flag.
+        //
+        // SAR is not covered by the SDM's carve-out: CF "is undefined for SHL
+        // and SHR instructions where the count is greater than or equal to the
+        // size of the destination operand" names those two and not this one, so
+        // there is a right answer here and remu64 was giving the wrong one. It
+        // was hidden because `cases.rs`'s `sar r8,cl` and `sar r16,cl` rows
+        // narrowed CF out of the comparison through `Case::cl_shift`; the
+        // shift/CMOV batch's review removed the narrowing and the divergence
+        // appeared on the first draws.
         if shift_count > 0 {
-            let cf = ((dst_value >> (shift_count - 1)) & 1) != 0;
+            let last_out = shift_count.min(size as u64 * 8) - 1;
+            let cf = ((dst_value >> last_out) & 1) != 0;
             if cf {
                 self.engine.cpu.rflags.insert(Flags::CF);
             }

@@ -1390,7 +1390,7 @@ fn vex_square_roots_under_directed_rounding() {
         );
     }
     cases.push(wide_int(
-        "vmpsadbw ymm 0x38",
+        "vmpsadbw ymm 0x38 (avx2 roster)",
         16,
         asm(|a| a.vmpsadbw(ymm0, ymm0, ymm1, 0x38u32)),
     ));
@@ -1910,7 +1910,7 @@ fn vex_widening_moves() {
         cases.push(wide_int(format!("vpmovzx{name} ymm"), src_bits, zy));
     }
     cases.push(wide_int(
-        "vmpsadbw ymm 0x38",
+        "vmpsadbw ymm 0x38 (gather roster)",
         16,
         asm(|a| a.vmpsadbw(ymm0, ymm0, ymm1, 0x38u32)),
     ));
@@ -1993,7 +1993,7 @@ fn vex_mpsadbw() {
         ));
     }
     cases.push(wide_int(
-        "vmpsadbw ymm 0x38",
+        "vmpsadbw ymm 0x38 (wide roster)",
         16,
         asm(|a| a.vmpsadbw(ymm0, ymm0, ymm1, 0x38u32)),
     ));
