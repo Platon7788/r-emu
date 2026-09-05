@@ -343,7 +343,10 @@ const SOLO_MARKER: &str = "code-census-solo:";
 /// rows. Twenty-one is that plus `vex_vector_forms.rs`'s one, which carries the
 /// 39 `CODE32` vector-VEX rows — and with them the first VSIB memory operand
 /// this suite has decoded in 32-bit mode at all.
-const MODE32_FLOOR: usize = 21;
+///
+/// Twenty-two is that plus `final_forms.rs`'s one, which carries the 55
+/// `CODE32` rows of the final gap batch.
+const MODE32_FLOOR: usize = 22;
 
 /// The floor on distinct **cases**, which is the one that notices a roster
 /// being hollowed out rather than unhooked. See the header.
@@ -352,7 +355,9 @@ const MODE32_FLOOR: usize = 21;
 /// cases than the whole directory had run until then, which is what a `CODE32`
 /// covered count of 55 out of 2,257 meant in practice. 245 after
 /// `bmi_forms.rs`'s thirteen. 284 after `vex_vector_forms.rs`'s thirty-nine.
-const MODE32_CASE_FLOOR: usize = 284;
+///
+/// 339 after `final_forms.rs`'s fifty-five.
+const MODE32_CASE_FLOOR: usize = 339;
 
 /// Note that the calling test executed a Mode32 case.
 ///
@@ -820,6 +825,8 @@ fn exemptions() -> Vec<&'static Exemption> {
         .iter()
         .chain(crate::packed::ORACLE_EXEMPTIONS)
         .chain(crate::avx::ORACLE_EXEMPTIONS)
+        .chain(crate::final_forms::ORACLE_EXEMPTIONS)
+        .chain(crate::x87::ORACLE_EXEMPTIONS)
         .collect()
 }
 
@@ -890,7 +897,14 @@ fn first_missing_feature() -> Option<&'static str> {
 /// 2,068 after `vex_vector_forms.rs` closed all 68 `CODE64` vector-VEX rows —
 /// the gathers, the mask-moves, the `r64` sign-mask forms and the memory forms
 /// of the plain VEX moves — in one wave.
-const CODE64_COVERED_FLOOR: usize = 2068;
+///
+/// **2,264, and that is every `Executes` row at `CODE64` that is not exempt.**
+/// The final gap batch closed the remaining 196 - 166 in `final_forms.rs` and
+/// 30 in `x87.rs` - and the `CODE64` gap list is empty for the first time. So
+/// this floor and the exempt ceiling below now partition the whole claimed set:
+/// 2,264 + 138 = 2,402, and any future `Executes` row lands in the gap list the
+/// moment it appears.
+const CODE64_COVERED_FLOOR: usize = 2264;
 
 /// The part of [`CODE64_COVERED_FLOOR`] that does **not** depend on AVX-512, and
 /// therefore holds on every host this suite runs on.
@@ -907,7 +921,12 @@ const CODE64_COVERED_FLOOR: usize = 2068;
 ///
 /// 1,568 after `vex_vector_forms.rs`, for the same reason: all 68 of its rows
 /// are `VEX_*`, so every one of them holds on a host with AVX2 and no AVX-512.
-const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1568;
+///
+/// 1,764 after the final gap batch: not one of its 196 rows is an EVEX
+/// encoding - they are the `moffs` moves, the fences, the divides, the stack
+/// forms, the legacy SSE transfers and the x87 tail - so every one of them
+/// belongs here and the two floors move by the same 196.
+const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1764;
 
 /// The same for `CODE32`, which only a Mode32 case can reach.
 ///
@@ -921,7 +940,13 @@ const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1568;
 /// Not 68: a compatibility-mode excursion carries no YMM upper half, so every
 /// 256-bit row of that batch is out of reach until the Mode32 oracle grows
 /// one. That file's `mode32_roster` names the boundary in full.
-const CODE32_COVERED_FLOOR: usize = 235;
+///
+/// 290 after `final_forms.rs`'s 55 `CODE32` twins - the fences and their
+/// aliases, the flag instructions, the accumulator sign-extensions, the `NOP`s,
+/// `NOT`, `XCHG`, `XLAT` and the six divides. The divides are the ones that
+/// matter beyond the count: they are what makes "`Case::divides` is honoured in
+/// both modes" a measurement rather than a claim.
+const CODE32_COVERED_FLOOR: usize = 290;
 
 /// The ceiling on exempted `CODE64` rows — the floor's dual.
 ///
@@ -936,7 +961,40 @@ const CODE32_COVERED_FLOOR: usize = 235;
 /// argument. Deleting it moved the ceiling by 500 and the CODE64 gap list from
 /// 541 to 1041, which is the correction rather than a regression. Splitting
 /// DIV/IDIV out of the faults exemption (`oracle.rs`) accounts for the rest.
-const CODE64_EXEMPT_CEILING: usize = 101;
+///
+/// **138, and here is the argument for the 37 rows that moved it.** The final
+/// gap batch is the wave that had to decide the tail rather than only cover it,
+/// and every one of these says *a case cannot be written*, not *we did not*:
+///
+/// * **segment registers, 14** (`final_forms.rs`) - `MOV Sreg, r/m`, `MOV r/m,
+///   Sreg` and `PUSH`/`POP FS`/`GS` at both widths. remu64 has no segment
+///   model, the host's selectors are Windows's, and the oracle's stub cannot
+///   load one without leaving the flat model its compatibility-mode excursion
+///   returns through. The read direction would compare an invented value
+///   against a real one on every draw; the write direction is `#GP` and a dead
+///   test process.
+/// * **far transfers, 12** (`final_forms.rs`) - `CALL`/`JMP m16:16/32/64` and
+///   every width of `RETF`. The same fact at the control-flow end of it: they
+///   load CS, and neither engine has anywhere to load it from.
+/// * **`SLDT`, `SMSW`, `SGDT`, `SIDT`, 8** (`oracle.rs`) - they join `CPUID`
+///   and `RDTSC` rather than staying in the gap list, and the reason they are
+///   the `CPUID` case and not the `DIV` case is set out at
+///   `reads_host_state_remu64_does_not_model`: a divide faults on a *subset* of
+///   inputs the harness can shape away, and there is no subset of any input for
+///   which remu64's invented `CR0` equals this machine's.
+/// * **`BSWAP r16`, 1** (`final_forms.rs`) - the SDM leaves the *result*
+///   undefined, and `compare` has no `Case::defined` for a register.
+/// * **the 80-bit x87 memory operands, 2** (`x87.rs`) - `FLD m80fp` and
+///   `FSTP m80fp`, whose round trip through an `f64` stack is known to lose
+///   eleven bits of significand. Prose that was already in that file's "Not
+///   covered, and why"; now a row the census subtracts and counts.
+///
+/// Nothing moved it the other way, and two things that might have been expected
+/// to did not: `DIV`/`IDIV` were already in the gap list rather than exempt,
+/// and `FNCLEX`, `FNINIT`, `FDECSTP`, `FINCSTP`, `FNSTENV m14byte`, `FXSAVE`
+/// and `FXRSTOR` were prose on `x87.rs`'s "Not covered" list rather than
+/// exemptions. All nine are covered now; none of them was ever counted here.
+const CODE64_EXEMPT_CEILING: usize = 138;
 
 /// The same ceiling for `CODE32`, and it is not decoration.
 ///
@@ -949,7 +1007,16 @@ const CODE64_EXEMPT_CEILING: usize = 101;
 /// 96 is measured, not derived: 584 at the previous commit, less the 482 CODE32
 /// EVEX rows the deleted exemption removed and the 6 CODE32 DIV/IDIV rows that
 /// moved to the gap list.
-const CODE32_EXEMPT_CEILING: usize = 96;
+///
+/// **143 now, and the 47 that moved it are the CODE32 halves of the same four
+/// decisions the CODE64 ceiling above argues.** An exemption is a predicate
+/// over `Code` and applies at both bitnesses, so exempting `PUSH FS` in 64-bit
+/// mode and not in 32-bit would not be a decision anybody made - which is why
+/// `final_forms.rs`'s two lists name the `CODE32`-only members (`Pushd_ES`,
+/// `Call_ptr1632` and their neighbours) explicitly rather than leaving them to
+/// a pattern. 47 is measured from the census's own report on this tree, not
+/// derived from the CODE64 split.
+const CODE32_EXEMPT_CEILING: usize = 143;
 
 /// What the gap list is, and the two things a planner must not read into it.
 ///
@@ -965,20 +1032,32 @@ const CODE32_EXEMPT_CEILING: usize = 96;
 const GAP_LIST_HEADER: &str = "\
 # remu64 oracle gap list: Executes rows with no differential case behind them.
 #
-# Read it with two corrections.
+# THE CODE64 HALF IS EMPTY. Every Executes row at CODE64 is either
+# oracle-covered or carries a named exemption -- 2,264 and 138 of 2,402 -- and
+# has been since the final gap wave. If a CODE64 line appears below, it is a
+# new encoding that started dispatching without a case, and it is the whole
+# reason this list is still generated.
 #
-# (a) About 41 of the CODE64 rows are alias noise and should be discounted
-#     before anyone sizes the work: 24 fence rows (LFENCE/MFENCE/SFENCE, each
-#     with seven ModRM aliases), 12 Sal_* rows (the /6 alias of SHL, the same
-#     instruction), and 5 Prefetchreserved3..7. Closing an alias closes its
-#     siblings for free, or does nothing at all.
+# The rest of the list is CODE32, and it is 1,824 rows. Read it with two
+# corrections, both of which were written for the CODE64 half and both of which
+# still apply here:
+#
+# (a) Some rows are alias noise and should be discounted before anyone sizes
+#     the work: the fence rows (LFENCE/MFENCE/SFENCE, each with seven ModRM
+#     aliases), the Sal_* rows (the /6 alias of SHL, the same instruction), and
+#     Prefetchreserved3..7. Closing an alias closes its siblings for free, or
+#     does nothing at all. Note that this correction no longer sizes anything
+#     at CODE64: those 24 fence rows are covered there, and their CODE32 twins
+#     are covered too.
 #
 # (b) Some rows are architecturally DISTINCT, not another operand form of a
 #     covered row, and batching them with the operand-form work would be
-#     wrong. Known members: Movsxd_r16_rm16 and Movsxd_r32_rm32 (which do not
-#     sign-extend at all); Bswap_r16 (result undefined per the SDM);
-#     Cmpxchg16b_m128 and Cmpxchg8b_m64; Lea_r16_m and Lea_r32_m (address
-#     truncated to the operand size); Enterq_imm16_imm8;
+#     wrong. Known members, most of which are now covered at CODE64 and remain
+#     open at CODE32: Movsxd_r16_rm16 and Movsxd_r32_rm32 (which do not
+#     sign-extend at all); Bswap_r16 (result undefined per the SDM, and now an
+#     exemption -- see final_forms.rs); Cmpxchg16b_m128 and Cmpxchg8b_m64;
+#     Lea_r16_m and Lea_r32_m (address truncated to the operand size);
+#     Enterq_imm16_imm8;
 #     the 12 CODE64 RCL/RCR rows (all of them the _1 and _imm8 count sources:
 #     the D0/D1 _1 forms *define* OF, where the imm8 and CL forms leave it
 #     undefined for a count other than 1 -- not the modulo-9/17 reduction,
@@ -1025,7 +1104,15 @@ const GAP_LIST_HEADER: &str = "\
 /// reserved bit set there is `#GP` on the host and a dead test process. Its row
 /// is a write-load-store sequence, and the store is what makes the load
 /// observable at all. The 67/1 split is again why this floor is separate.
-const CODE64_SOLO_FLOOR: usize = 1889;
+///
+/// 2,046 after the final gap batch, which is 196 rows covered and only 157 of
+/// them solo - the widest split any wave has had, and deliberately so. Thirty
+/// of the thirty-nine that are not solo are `x87.rs`'s, where nothing can be a
+/// case's whole blob because the stack has to be built before it can be read;
+/// the rest are `final_forms.rs`'s sequence rows - the eight counter branches,
+/// `LDMXCSR`, and the sign-forced `MOVSX`/`MOVZX` pairs whose `or` preamble is
+/// what puts the sign bit where the fill becomes observable.
+const CODE64_SOLO_FLOOR: usize = 2046;
 
 /// The CODE32 counterpart of [`CODE64_SOLO_FLOOR`].
 ///
@@ -1041,7 +1128,12 @@ const CODE64_SOLO_FLOOR: usize = 1889;
 /// 216 after `vex_vector_forms.rs`: 38 of its 39 `CODE32` rows are a case's
 /// whole blob, and the one that is not is `VEX_Vldmxcsr_m32` — for the reason
 /// its `CODE64` twin is not either, set out on [`CODE64_SOLO_FLOOR`].
-const CODE32_SOLO_FLOOR: usize = 216;
+///
+/// 271 after `final_forms.rs`'s 55 `CODE32` twins, every one of which is a
+/// single-instruction blob: that roster has no sequences at all, because the
+/// one thing in it that needed a preamble in 64-bit mode - the counter
+/// branches - is `counters32.rs`'s subject in this mode already.
+const CODE32_SOLO_FLOOR: usize = 271;
 
 /// Partition the `Executes` set by whether an oracle case executes it, and
 /// hold the covered half to a floor.

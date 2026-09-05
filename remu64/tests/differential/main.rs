@@ -186,11 +186,18 @@
 //! is about to hand both engines, so a roster nobody registered anywhere is
 //! still counted — and partitions `tests/isa_surface.expected`'s `Executes` set
 //! against it. Currently: of **2,402** `Code` variants that dispatch at
-//! `CODE64`, **1,374** have an oracle case behind them, **101** carry a named
-//! exemption, and **927** do not — which is Phase 1's remaining work,
-//! measured rather than guessed. At `CODE32` it is 55 covered, 96 exempt and
-//! **2,106** not. Nothing this suite executes is missing from the `Executes`
-//! set, in either bitness.
+//! `CODE64`, **2,264** have an oracle case behind them, **138** carry a named
+//! exemption, and **none** do not — the `CODE64` gap list is empty, which is
+//! P1.12's definition of complete for that bitness. At `CODE32` it is 290
+//! covered, 143 exempt and **1,824** not, which is what Phase 1 has left.
+//! Nothing this suite executes is missing from the `Executes` set, in either
+//! bitness.
+//!
+//! Those five numbers have been wrong in this comment before — they sat at the
+//! ALU batch's 1,374/101/927 through four waves that moved them — so read them
+//! as the last hand-carried snapshot rather than as the measurement. The
+//! measurement is `census.rs`'s, printed on every run, and it is what the
+//! floors and ceilings are compared against.
 //!
 //! **The first published version of those numbers said 609 exempt and 541 not,
 //! and it was wrong.** 500 of the 609 were an EVEX exemption whose stated
@@ -203,20 +210,33 @@
 //! argument. A further 8 rows moved when DIV/IDIV came out of the faults
 //! exemption, for the related reason that a post-draw divisor constraint makes
 //! #DE impossible and the harness already has two constraints of that shape.
+//! That constraint is [`DivPlan`] now, and the eight rows are covered: the
+//! prediction the earlier revision of this paragraph made was tested by
+//! removing it, and without it the test **process** dies with
+//! `STATUS_INTEGER_OVERFLOW` rather than a case going red.
+//!
+//! **A further 37 rows moved the ceiling to 138 in the final gap wave**, and
+//! every one of them is argued on `census.rs`'s `CODE64_EXEMPT_CEILING`: segment
+//! registers (14), far transfers (12), `SLDT`/`SMSW`/`SGDT`/`SIDT` (8),
+//! `Bswap_r16` (1) and the two 80-bit x87 memory forms.
 //!
 //! Each bullet below that names a class of encoding no case can be written for
 //! is therefore also an [`Exemption`](census::Exemption), living in the roster
 //! that owns the fact and carrying its reason as a string the census prints.
-//! Three exist: MMX (`packed.rs`), the instructions that fault inside the stub
-//! and the ones that read host state remu64 does not model (both `oracle.rs`).
+//! Six exist: MMX (`packed.rs`), the instructions that fault inside the stub
+//! and the ones that read host state remu64 does not model (both `oracle.rs`),
+//! segment registers, far transfers and `BSWAP r16`'s undefined result (all
+//! three `final_forms.rs`), and the 80-bit x87 memory operands (`x87.rs`).
 //! The rest of this list is prose because it describes how a *case* is built
 //! rather than a property of a `Code`, and a predicate over `Code` cannot see
 //! it.
 //!
 //! **Two things a planner must not read into the gap list**, which the
 //! generated file now also states at its own head because the commit that first
-//! shipped it got this wrong in prose. About 41 of the CODE64 rows are alias
-//! noise to be discounted before sizing anything — 24 fence rows
+//! shipped it got this wrong in prose. Both were written when the CODE64 half
+//! was 927 rows long; that half is empty now, so read them against `CODE32`,
+//! where every one of them still holds. About 41 of what were the CODE64 rows
+//! are alias noise to be discounted before sizing anything — 24 fence rows
 //! (LFENCE/MFENCE/SFENCE with seven ModRM aliases each), 12 `Sal_*` rows (the
 //! `/6` alias of SHL), 5 `Prefetchreserved3..7`. And a set of rows are
 //! **architecturally distinct rather than another operand form**, so batching
@@ -341,6 +361,44 @@
 //!   be silenced by whoever hit it next. Do not add one. If the TSC ever needs
 //!   testing, it needs a state-machine test (does it advance monotonically by
 //!   the documented step?), not a hardware comparison.
+//!
+//!   `SLDT`, `SMSW`, `SGDT` and `SIDT` are here too, and the final gap wave is
+//!   what put them here rather than leaving them in the gap list. All four
+//!   already **execute** in remu64, answering with synthetic state: an invented
+//!   LDT selector, the low half of an invented `CR0`, and a base and limit for
+//!   descriptor tables remu64 does not have. On the host all four answer for
+//!   Windows — a real selector, a real `CR0`, and per-processor GDT and IDT
+//!   bases that move when the thread migrates. The distinction from `DIV`,
+//!   which was moved *out* of an exemption for the opposite reason, is that a
+//!   divide faults on a **subset** of its inputs and the harness can shape the
+//!   input out of that subset; there is no subset of any input for which
+//!   remu64's `CR0` equals this machine's. Whether answering with an invented
+//!   value is the right thing for remu64 to do at all is a live question and a
+//!   P1.13-shaped one; exempting the rows says only that this oracle cannot be
+//!   what decides it.
+//! - **Segment registers.** `MOV Sreg, r/m`, `MOV r/m, Sreg` and `PUSH`/`POP`
+//!   of `FS`/`GS` at both widths. remu64 has no segment model worth the name:
+//!   its selectors are whatever `CpuState::default` left, the host's are
+//!   Windows's, and there is no way to hand both engines the same one — the
+//!   oracle's stub cannot load a selector without leaving the flat model its
+//!   compatibility-mode excursion returns through. So the read direction would
+//!   compare an invented value against a real one on every draw, and the write
+//!   direction would load a drawn selector, which is `#GP` on the host and a
+//!   dead test process. The gap is in remu64 rather than in this oracle, and
+//!   closing it means a segment model rather than a case. `final_forms.rs`
+//!   carries the exemption.
+//! - **Far transfers.** `CALL m16:16/32/64`, `JMP m16:16/32/64` and every width
+//!   of `RETF`. The same fact at the control-flow end of it: they load CS, the
+//!   stub runs on a flat 64-bit code segment its own `retf` depends on, and
+//!   remu64 has no descriptor table to load from. `final_forms.rs` carries the
+//!   exemption.
+//! - **`BSWAP r16`**, whose *result* the SDM leaves undefined and which
+//!   `execute_bswap` refuses outright (`InvalidOperand` for any register size
+//!   but 4 or 8, which is why the surface file still calls the row
+//!   `Executes` — a handler ran, to its own error). There is nothing to
+//!   compare on either side, and `Case::defined` covers flags rather than
+//!   registers, so holding the destination out would be a change to `compare`.
+//!   The 32- and 64-bit forms are covered in `cases.rs`.
 //! - **The general-purpose and system encodings with no dispatch arm.** The
 //!   P1.5 probe enumerated every `Code` variant `iced_x86` has, built each from
 //!   its own `OpCodeInfo` operand kinds, executed it in the engine and looked
@@ -465,6 +523,7 @@ mod clmul;
 mod counters32;
 mod decode;
 mod evex_forms;
+mod final_forms;
 mod floats;
 mod fma;
 mod legacy_sse_wide;
@@ -934,6 +993,108 @@ pub struct Vsib {
     pub out_of_range: u64,
 }
 
+/// How a `DIV` or `IDIV` case's drawn operands are constrained **after** the
+/// draw, so that `#DE` is architecturally impossible rather than merely
+/// unlikely.
+///
+/// # Why this exists, and why "the stub would fault" was never the whole story
+///
+/// The eight `CODE64` and six `CODE32` divide rows were once exempted as
+/// "faults inside the stub", beside `INT3` and `UD2`. The review took that
+/// exemption apart: `INT3` faults on **every** input and no constraint can stop
+/// it, while `DIV` faults only on a divisor of zero or a quotient that does not
+/// fit — two conditions the harness can rule out before either engine sees the
+/// state, exactly as [`Case::cl_max`] rules out an out-of-range shift count and
+/// [`Case::pointing`] rules out an unmapped implicit pointer. So the divide
+/// rows were moved into the gap list on purpose, and this is what closes them.
+///
+/// # What it does, and what it therefore takes away
+///
+/// Two rewrites, both applied to the shared input before it is handed to either
+/// engine, so both engines are still given byte-for-byte the same state:
+///
+/// * **the divisor is made odd** — `d |= 1` — which makes it non-zero at every
+///   width and every signedness, so the divide-by-zero half of `#DE` cannot
+///   happen. For `IDIV` a divisor of all-ones (that is, `-1`) is additionally
+///   moved to `-3`, because `INT_MIN / -1` is the one signed quotient that
+///   overflows;
+/// * **the dividend's high half is bounded.** For `DIV` it becomes
+///   `high % divisor`, which makes the dividend strictly less than
+///   `divisor << width` and so the quotient strictly less than `1 << width`.
+///   For `IDIV` it becomes the sign extension of the low half, which makes the
+///   dividend a `width`-bit signed value whose quotient by anything of
+///   magnitude one or more is representable.
+///
+/// What that removes from the comparison is precisely the faulting inputs: a
+/// zero divisor, and a quotient that overflows. Neither can be compared here
+/// for the reason `oracle.rs`'s first exemption gives — the stub runs
+/// in-process, so `#DE` kills the test process rather than failing a case — and
+/// **that half stays exempt in prose while the arithmetic itself stops being**.
+/// remu64's own `#DE` path is covered hand-written, by
+/// `remu64/tests/mul_div_test.rs`'s `test_div_by_zero`.
+///
+/// That the constraint is what makes the case possible rather than merely
+/// tidier was measured rather than argued: with `.divides(..)` removed from
+/// `final_forms.rs`'s eight rows, `cargo test` does not report a failure — the
+/// test **process** exits with `STATUS_INTEGER_OVERFLOW`, which is the stub
+/// taking `#DE` in-process and is exactly the fault the original exemption
+/// named.
+///
+/// Everything else about the operands is still drawn: the divisor keeps 63 of
+/// its 64 bits, the low half of the dividend keeps all of them, and for `DIV`
+/// the high half keeps whatever a modulo leaves — so the quotient ranges over
+/// essentially the whole representable space and both signs reach `IDIV`.
+#[derive(Clone, Copy)]
+pub struct DivPlan {
+    /// Operand width in bits: 8, 16, 32 or 64.
+    pub width: u32,
+    /// Index of the GPR whose low `width` bits hold the divisor. Never RAX or
+    /// RDX, which hold the dividend — [`Case::divides`] refuses those.
+    pub divisor: usize,
+    /// `IDIV` rather than `DIV`.
+    pub signed: bool,
+}
+
+/// Apply a [`DivPlan`] to one drawn state. See that type's header for the
+/// argument; this is only the arithmetic.
+fn constrain_division(plan: &DivPlan, input: &mut X86State) {
+    let width = plan.width;
+    let mask = if width == 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    };
+    let sign = 1u64 << (width - 1);
+
+    let mut divisor = (input.gpr[plan.divisor] & mask) | 1;
+    if plan.signed && divisor == mask {
+        // All-ones is -1, and `INT_MIN / -1` is the one signed quotient that
+        // does not fit. Flipping bit 1 makes it -3 and keeps it odd.
+        divisor ^= 2;
+    }
+    input.gpr[plan.divisor] = (input.gpr[plan.divisor] & !mask) | divisor;
+
+    // The 8-bit forms divide AX by the operand and put both results in AX, so
+    // their "high half" is AH rather than DL. Every wider form is RDX:RAX
+    // narrowed to the operand width.
+    let low = input.gpr[0] & mask;
+    let drawn_high = if width == 8 {
+        (input.gpr[0] >> 8) & 0xFF
+    } else {
+        input.gpr[2] & mask
+    };
+    let high = if plan.signed {
+        if low & sign != 0 { mask } else { 0 }
+    } else {
+        drawn_high % divisor
+    };
+    if width == 8 {
+        input.gpr[0] = (input.gpr[0] & !0xFF00) | (high << 8);
+    } else {
+        input.gpr[2] = (input.gpr[2] & !mask) | high;
+    }
+}
+
 /// Which mask shapes a masked case's draws actually reached.
 ///
 /// Three, and each is a way this family passes without testing anything:
@@ -1248,6 +1409,9 @@ pub struct Case {
     /// that cannot overflow, because its result on a NaN or an infinity is not
     /// something the architecture pins. See [`Case::bounded_float_lanes`].
     pub bounded_lanes: bool,
+    /// This case is a `DIV` or `IDIV`, and its operands are constrained after
+    /// the draw so that `#DE` cannot happen. See [`DivPlan`].
+    pub divide: Option<DivPlan>,
 }
 
 impl Case {
@@ -1282,6 +1446,7 @@ impl Case {
             fma: None,
             masked: None,
             bounded_lanes: false,
+            divide: None,
         }
     }
 
@@ -1662,6 +1827,39 @@ impl Case {
             self.name
         );
         self.cl_limit = Some(max);
+        self
+    }
+
+    /// Constrain this case's drawn operands so that a divide cannot `#DE`.
+    /// See [`DivPlan`] for the whole argument.
+    ///
+    /// Unlike [`Case::cl_max`] this **is** honoured in 32-bit mode, applied
+    /// after the narrowing so that what it writes stays inside the subset a
+    /// compatibility-mode excursion can carry. A builder that silently did
+    /// nothing in one of the two modes is the defect `cl_max` refuses loudly,
+    /// and the divide rows are a gap at both bitnesses.
+    pub fn divides(mut self, plan: DivPlan) -> Self {
+        assert!(
+            matches!(plan.width, 8 | 16 | 32 | 64),
+            "{}: a divide is 8, 16, 32 or 64 bits wide, not {}",
+            self.name,
+            plan.width
+        );
+        assert!(
+            !matches!(plan.divisor, 0 | 2),
+            "{}: the divisor register must be neither RAX nor RDX — those hold \
+             the dividend, and constraining one of them would rewrite the very \
+             value the constraint is computed from",
+            self.name
+        );
+        assert!(
+            plan.divisor != 4,
+            "{}: the divisor register must not be RSP — the harness hands both \
+             engines the stack pointer it allocated, and overwriting it would \
+             point the case at unmapped memory",
+            self.name
+        );
+        self.divide = Some(plan);
         self
     }
 
@@ -2346,6 +2544,20 @@ impl Harness {
     /// which means **the caller must have established
     /// `mode32::host_supports_mode32` first**, exactly as
     /// [`Harness::run_mode32_case`] requires.
+    /// The base of the data page the 64-bit oracle and remu64 share, for the
+    /// one kind of 64-bit case that has to know it before its bytes exist: a
+    /// `moffs` operand carries a **full 64-bit absolute address** and no ModRM
+    /// at all, so the address is part of the encoding and has to be one both
+    /// engines map.
+    ///
+    /// Its 32-bit counterpart is [`Harness::mode32_data_base`], which
+    /// `decode.rs` uses for the absolute-`disp32` cases. This one needs no
+    /// host-capability precondition, because `NativeOracle` is built in
+    /// [`Harness::new`] and its page is placed by the same low-address search.
+    pub fn data_base(&self) -> u64 {
+        self.oracle.data_base()
+    }
+
     pub fn mode32_data_base(&mut self) -> u64 {
         self.mode32
             .get_or_insert_with(Mode32Oracle::new)
@@ -2470,6 +2682,12 @@ impl Harness {
                 if let Some(t) = &mut masked {
                     t.observe(enabled);
                 }
+            }
+            // And the fourth: a divide whose operands are shaped so that `#DE`
+            // cannot happen. Applied here as well as in `run_case` because the
+            // divide rows are a gap at both bitnesses; see [`DivPlan`].
+            if let Some(plan) = &case.divide {
+                constrain_division(plan, &mut input);
             }
             if let Some(t) = &mut bcd {
                 t.observe(&input);
@@ -2658,6 +2876,12 @@ impl Harness {
                 if let Some(t) = &mut masked {
                     t.observe(enabled);
                 }
+            }
+            // A divide's operands, shaped so that `#DE` is architecturally
+            // impossible. See [`DivPlan`] for what that removes and why it is a
+            // constraint rather than an exemption.
+            if let Some(plan) = &case.divide {
+                constrain_division(plan, &mut input);
             }
             if let Some(t) = &mut floats {
                 t.observe(&input);
@@ -3542,10 +3766,14 @@ fn compare(
         }
     }
 
-    // DF is compared for every case regardless of what the instruction defines,
-    // because no instruction in the roster writes it: it goes in as an input and
-    // has to come back out unchanged. A string operation that consumed the
-    // direction flag by clearing it would otherwise pass.
+    // DF is compared for every case regardless of what the instruction defines.
+    // For all but two rosters that is because nothing writes it: it goes in as
+    // an input and has to come back out unchanged, and a string operation that
+    // consumed the direction flag by clearing it would otherwise pass. The two
+    // that *do* write it — `final_forms.rs`'s `CLD` and `STD` — are covered by
+    // the same line rather than by a new one: both engines are handed the same
+    // input DF, both are expected to leave the architectural value behind, and
+    // comparing it unconditionally is exactly the check those two rows want.
     let defined = defined | DF;
     let native_flags = native.rflags & defined;
     let emulated_flags = emulated.rflags & defined;

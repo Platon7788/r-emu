@@ -1002,7 +1002,7 @@ const _: () = {
 /// that "exempt" is a decision a reader can see and count rather than a silent
 /// absence from a gap list.
 ///
-/// # What DIV and IDIV are doing in the gap list instead
+/// # Why DIV and IDIV are not here
 ///
 /// They used to be in the first exemption below, on the strength of #DE. That
 /// was a *choice* dressed as an impossibility, and the review caught it. The
@@ -1015,10 +1015,21 @@ const _: () = {
 /// its signed counterpart) makes #DE **architecturally impossible** rather than
 /// merely unlikely, and the stub never sees a fault at all.
 ///
-/// So a DIV/IDIV case can be written. It has not been, and "not yet written" is
-/// a gap, which is the one thing an exemption must never be used to hide. The
-/// eight CODE64 rows and six CODE32 rows are in the gap list where the next
-/// planner will see them.
+/// So a DIV/IDIV case can be written. It was not, for a while, and "not yet
+/// written" is a gap rather than an exemption — which is the one thing an
+/// exemption must never be used to hide, and is why the eight `CODE64` rows and
+/// six `CODE32` rows sat in the gap list where the next planner would see them.
+///
+/// **They are covered now.** The constraint is
+/// [`DivPlan`](crate::DivPlan) — `divisor |= 1`, then the dividend's high half
+/// bounded so the quotient must fit — and it is applied in `run_case` and
+/// `run_mode32_case` alike; the cases are `final_forms.rs`'s `the_divides` and
+/// the six divide rows of its `CODE32` roster. What stays exempt is only the
+/// *faulting inputs*: with the constraint removed the test process exits with
+/// `STATUS_INTEGER_OVERFLOW` rather than a case going red, which is this
+/// item's first exemption happening for real and is how that claim was
+/// checked rather than asserted. remu64's own `#DE` path is
+/// `remu64/tests/mul_div_test.rs`'s `test_div_by_zero`.
 pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[
     crate::census::Exemption {
         label: "faults inside the stub",
@@ -1046,7 +1057,12 @@ pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[
                  the host's is a free-running clock, and remu64's CPUID \
                  answers for remu64 rather than for this machine. A case for \
                  one would report a divergence on every iteration and be \
-                 silenced by whoever hit it next. See main.rs.",
+                 silenced by whoever hit it next. SLDT, SMSW, SGDT and SIDT \
+                 are the same case one register file along: they read the LDT \
+                 selector, CR0 and the two descriptor-table registers, none of \
+                 which remu64 has anything but an invented answer for and all \
+                 of which the host answers for Windows. See this item's doc \
+                 comment and main.rs.",
         covers: reads_host_state_remu64_does_not_model,
     },
 ];
@@ -1083,7 +1099,48 @@ fn faults_inside_the_stub(code: Code) -> bool {
     FAULTS_INSIDE_THE_STUB.contains(&code)
 }
 
-/// The three encodings whose correct answer is that the two engines disagree.
+/// The encodings whose correct answer is that the two engines disagree.
+///
+/// # Why `SLDT` and `SMSW` are here and not in the gap list
+///
+/// They were the open question X2 asked, and the answer is that they are the
+/// `CPUID` case rather than the `DIV` one. Both **already execute** in remu64
+/// and answer with synthetic state: `SLDT` returns remu64's idea of the LDT
+/// selector, `SMSW` returns the low half of a `CR0` remu64 invents, and `SGDT`
+/// and `SIDT` store a base and limit for descriptor tables remu64 does not
+/// have. On the host all four answer for **Windows** — a real LDT selector, a
+/// real `CR0` with PE, MP, NE and WP set, and the kernel's real GDT and IDT
+/// bases, which are per-processor and change when the thread migrates.
+///
+/// That is not a gap a constraint can close, and the distinction from `DIV` is
+/// exactly the one the review drew there. `DIV` faults on a *subset* of inputs
+/// and the harness can shape the input out of that subset, after which the
+/// remaining comparison is arithmetic both engines are obliged to agree about.
+/// There is no subset of any input for which remu64's invented `CR0` equals
+/// this machine's: the divergence is in the *answer*, on every draw, and a case
+/// for one would be red from the first iteration and silenced by whoever hit it
+/// next. That is the `RDTSC` argument verbatim, which is why they join it.
+///
+/// What the exemption does **not** say is that the invented answers are right.
+/// Whether remu64 should answer at all, or refuse, is a live question and it is
+/// P1.13-shaped: a decision about the emulator, recorded in the surface file as
+/// `Executes` today. Exempting the rows says only that this oracle cannot be
+/// the thing that decides it.
 fn reads_host_state_remu64_does_not_model(code: Code) -> bool {
-    matches!(code, Code::Cpuid | Code::Rdtsc | Code::Rdtscp)
+    matches!(
+        code,
+        Code::Cpuid
+            | Code::Rdtsc
+            | Code::Rdtscp
+            | Code::Sldt_rm16
+            | Code::Sldt_r32m16
+            | Code::Sldt_r64m16
+            | Code::Smsw_rm16
+            | Code::Smsw_r32m16
+            | Code::Smsw_r64m16
+            | Code::Sgdt_m1632
+            | Code::Sgdt_m1664
+            | Code::Sidt_m1632
+            | Code::Sidt_m1664
+    )
 }
