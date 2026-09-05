@@ -470,6 +470,8 @@ mod mode32;
 mod oracle;
 mod packed;
 mod remu;
+mod shift_cond32;
+mod shift_cond_forms;
 mod stack32;
 mod state;
 mod strings;
@@ -1302,6 +1304,21 @@ impl Case {
 
     /// Keep the generated CL at or below `max`.
     pub fn cl_max(mut self, max: u64) -> Self {
+        // `run_mode32_case` does not honour `cl_limit` — only `run_case` does —
+        // so accepting this on a Mode32 case would be a builder method that
+        // silently does nothing, which is the defect this directory hunts
+        // rather than one it should ship. Found by the shift/CMOV wave, which
+        // wanted it for two 16-bit double-shift rows and worked around it by
+        // masking inside the blob instead. Refuse loudly until somebody either
+        // teaches `run_mode32_case` the same trick or decides not to.
+        assert!(
+            !self.mode32,
+            "{}: `cl_max` is not honoured for a Mode32 case — `run_mode32_case` \
+             ignores `cl_limit`. Constrain the count inside the blob instead, \
+             the way `shift_cond32.rs` does, or teach the Mode32 path to apply \
+             it; do not set a limit that will not be applied.",
+            self.name
+        );
         self.cl_limit = Some(max);
         self
     }

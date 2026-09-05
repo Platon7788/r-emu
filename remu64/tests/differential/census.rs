@@ -337,12 +337,17 @@ const SOLO_MARKER: &str = "code-census-solo:";
 ///
 /// Nine was the state before task X1: one BCD test, four decode tests, four
 /// string tests. Fourteen is that plus `stack32.rs`'s three and
-/// `counters32.rs`'s two.
-const MODE32_FLOOR: usize = 14;
+/// `counters32.rs`'s two. Nineteen is that plus `shift_cond32.rs`'s five, which
+/// carry the 128 `CODE32` shift, rotate, `CMOVcc` and `SETcc` rows.
+const MODE32_FLOOR: usize = 19;
 
 /// The floor on distinct **cases**, which is the one that notices a roster
 /// being hollowed out rather than unhooked. See the header.
-const MODE32_CASE_FLOOR: usize = 104;
+///
+/// 104 before `shift_cond32.rs`, which added 128 in one batch — more Mode32
+/// cases than the whole directory had run until then, which is what a `CODE32`
+/// covered count of 55 out of 2,257 meant in practice.
+const MODE32_CASE_FLOOR: usize = 232;
 
 /// Note that the calling test executed a Mode32 case.
 ///
@@ -831,10 +836,17 @@ fn first_missing_feature() -> Option<&'static str> {
 /// executed, whatever else stays the same.
 ///
 /// Raise it — never lower it.
-const CODE64_COVERED_FLOOR: usize = 1374;
+///
+/// 1,374 after the ALU operand-form batch; 1,472 after `shift_cond_forms.rs`
+/// closed the 98-row shift/rotate, `CMOVcc` and `SETcc` gap.
+const CODE64_COVERED_FLOOR: usize = 1472;
 
 /// The same for `CODE32`, which only a Mode32 case can reach.
-const CODE32_COVERED_FLOOR: usize = 55;
+///
+/// 55 until `shift_cond32.rs` ran the `CODE32` twins of that batch — 128 rows,
+/// which is why this moved further in one commit than it had in every commit
+/// before it.
+const CODE32_COVERED_FLOOR: usize = 183;
 
 /// The ceiling on exempted `CODE64` rows — the floor's dual.
 ///
@@ -918,10 +930,16 @@ const GAP_LIST_HEADER: &str = "\
 /// `branches.rs` issues the same instruction on its way to setting flags. This
 /// is the count that shrinks in that case. Same lesson as X1's second floor: a
 /// ratchet only ratchets on the unit it counts.
-const CODE64_SOLO_FLOOR: usize = 1200;
+const CODE64_SOLO_FLOOR: usize = 1298;
 
 /// The CODE32 counterpart of [`CODE64_SOLO_FLOOR`].
-const CODE32_SOLO_FLOOR: usize = 39;
+///
+/// 165, not 167, and the two are the point of having this floor separate from
+/// the covered one: `Shld_rm16_r16_CL` and `Shrd_rm16_r16_CL` are covered by a
+/// two-instruction blob that masks ECX first, because a 16-bit double shift
+/// whose masked count exceeds 15 has an undefined *result* and `Case::cl_max`
+/// is not applied to a Mode32 case. See `shift_cond32.rs`.
+const CODE32_SOLO_FLOOR: usize = 165;
 
 /// Partition the `Executes` set by whether an oracle case executes it, and
 /// hold the covered half to a floor.

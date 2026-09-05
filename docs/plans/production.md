@@ -840,7 +840,7 @@ the two disagree, the items are right and this is stale.
 | --- | --- | --- |
 | 1 | **X1** Mode32 coverage as a derived number, then the cases where the modes differ | **done** — `census.rs`, two floors |
 | 2 | **P1.12** what "complete" means, as a *mechanism* | **done, and it did what it was moved up to do** — it found the rest of Phase 1 instead of assuming it. See the measurement below; it changes rows 3 and 4 |
-| 2a | **the 927** — close the gap list the census produced, broadest batch first | **new, and it is most of what is left of Phase 1.** Cut from the measurement rather than from a roster nobody re-read |
+| 2a | **the 829** — close the gap list the census produced, broadest batch first | **new, and it is most of what is left of Phase 1.** Cut from the measurement rather than from a roster nobody re-read |
 | 3 | **X2, X3, P1.13, P5.5/X5** — the decisions wave | four "decide in writing" items with no code between them: descriptor queries, whether `BOUND`/`LES`/`LDS` are real, MMX, Mode16. Batchable, and each is an hour of measurement plus a paragraph |
 | 4 | **P1.14** `XSAVE`/`XRSTOR` | the last Phase 1 item that is a handler as well as a decision; needs `XCR0` and the `XSTATE_BV` layout |
 | 5 | — | **Phase 1 complete**: the 64-bit ISA claim becomes "hardware, complete" |
@@ -865,8 +865,8 @@ Over `isa_surface.expected`'s claimed set:
 | | CODE64 | CODE32 |
 | --- | --- | --- |
 | `Executes` rows | 2402 | 2257 |
-| oracle-covered | **1374** | 55 |
-| **not covered** | **927** | **2106** |
+| oracle-covered | **1472** | **183** |
+| **not covered** | **829** | **1978** |
 | named exemption | 101 | 96 |
 | covered but not `Executes` | **0** | **0** |
 
@@ -921,7 +921,7 @@ memory form is a *store*, which zeroes nothing. What that row actually adds is w
 holds the destination — operand decode, i.e. exactly the bulk category the paragraph was carving
 it out of.
 
-A qualifier the census measures rather than assumes: **174 of the 1374 covered CODE64 rows are only
+A qualifier the census measures rather than assumes: **174 of the 1472 covered CODE64 rows are only
 ever executed inside a multi-instruction sequence**, never as a case's own subject. That is real
 coverage of the sequence and weak coverage of the encoding, and it is floored separately for
 exactly that reason — deleting the only case whose whole blob is `Add_rm8_r8` moved *nothing* until
@@ -956,7 +956,7 @@ and it may well lengthen that worklist, which is the point.
 
 | after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
 | --- | --- | --- | --- | --- | --- | --- |
-| today | **hardware for 1374 of 2402 encodings**; the other 927 dispatch and have never met silicon (85.6% of *shipped-binary* encodings execute — a different denominator) | **hardware where the modes differ** (X1 done: the stack width, `PUSHA`/`POPA`, the counter branches, BCD, the decode divergences, the strings); dispatched-only elsewhere | hardware | — | yes | no |
+| today | **hardware for 1472 of 2402 encodings**; the other 829 dispatch and have never met silicon (85.6% of *shipped-binary* encodings execute — a different denominator) | **hardware where the modes differ** (X1 done: the stack width, `PUSHA`/`POPA`, the counter branches, BCD, the decode divergences, the strings); dispatched-only elsewhere | hardware | — | yes | no |
 | Phase 1 | hardware, **complete** | unchanged — Phase 1 is a 64-bit phase | hardware | — | yes | no |
 | Phase 2 | complete | as X1 left it | hardware | — | yes | **x64, hardware-checked**; x86 not loadable |
 | Phase 3 / X4 | complete | as X1 left it | hardware | **hardware** (6.7) | yes | x64 hardware-checked; x86 only after **X6** |
@@ -969,8 +969,7 @@ behind it on every run rather than leaving a figure here to go stale.
 
 **And the 64-bit cell has now earned the same criticism.** "Hardware, 85.6% of encodings" is the
 real-binary coverage figure — a different denominator, and a true one — but P1.12 measured that
-**1049 of 2402 dispatching CODE64 encodings had never been compared against silicon** — 927 after
-the ALU batch, and the figure moves with every wave, so `census.rs` prints it rather than this file
+**1049 of 2402 dispatching CODE64 encodings had never been compared against silicon** — 829 after the ALU and shift/CMOV batches, and the figure moves with every wave, so `census.rs` prints it rather than this file
 pinning it. Reading
 "hardware" across from a dispatch-arm count is exactly what this branch faulted the 32-bit column
 for, and the fix is the same: the cell says what it can prove, and the rest is work with a number

@@ -390,7 +390,12 @@ fn packed_sse41() {
         Case::packed("pmaxsd", 32, asm(|a| a.pmaxsd(xmm0, xmm1))),
         Case::packed("pminuw", 16, asm(|a| a.pminuw(xmm0, xmm1))),
         Case::packed("pmaxuw", 16, asm(|a| a.pmaxuw(xmm0, xmm1))),
-        Case::packed("pminud", 32, asm(|a| a.pminud(xmm0, xmm1))),
+        // Named apart from `packed_min_max_avg`'s row deliberately: `seed_for`
+        // derives a case's whole RNG stream from its name, so two cases sharing
+        // one drew the *identical* input sequence and the second tested nothing
+        // the first had not. Found by the shift/CMOV wave; the same collision
+        // cost eleven cases their independence one wave earlier.
+        Case::packed("pminud (sse41 roster)", 32, asm(|a| a.pminud(xmm0, xmm1))),
         Case::packed("pmaxud", 32, asm(|a| a.pmaxud(xmm0, xmm1))),
         // INSERTPS and the blends. The immediate blends carry a fixed mask, so
         // the coverage check sees mixed src/dst lanes on a random operand pair.
