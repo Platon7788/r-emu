@@ -24,13 +24,17 @@ fn test_blsmsk_basic() {
         0x03,
         "BLSMSK should create mask up to lowest set bit"
     );
+    // BLSMSK clears ZF unconditionally and sets CF only for a **zero** source
+    // -- the opposite of BLSI's CF rule, and what the hardware does. Both of
+    // these assertions were the other way round, and so was the implementation,
+    // until `tests/differential/bmi_forms.rs` put the question to the silicon.
     assert!(
         !engine.cpu.rflags.contains(remu64::cpu::Flags::ZF),
-        "ZF should be clear for non-zero input"
+        "ZF is cleared unconditionally"
     );
     assert!(
-        engine.cpu.rflags.contains(remu64::cpu::Flags::CF),
-        "CF should be set for non-zero input"
+        !engine.cpu.rflags.contains(remu64::cpu::Flags::CF),
+        "CF should be clear for non-zero input"
     );
 }
 
@@ -41,7 +45,7 @@ fn test_blsmsk_zero() {
 
     // Test: BLSMSK with value 0
     // Operation: 0 ^ (0 - 1) = 0 ^ 0xFFFFFFFFFFFFFFFF = 0xFFFFFFFFFFFFFFFF
-    // But since src=0, result should be 0 and ZF=1, CF=0
+    // src=0 gives an all-ones mask, so ZF is clear (it always is) and CF is set
     let code = vec![
         0x48, 0x31, 0xC0, // xor rax, rax (rax = 0)
         0xC4, 0xE2, 0xF8, 0xF3, 0xD0, // blsmsk rax, rax (actual)
@@ -59,12 +63,12 @@ fn test_blsmsk_zero() {
         "BLSMSK of zero should be all 1s"
     );
     assert!(
-        engine.cpu.rflags.contains(remu64::cpu::Flags::ZF),
-        "ZF should be set for zero input"
+        !engine.cpu.rflags.contains(remu64::cpu::Flags::ZF),
+        "ZF is cleared unconditionally, even though the result is non-zero here"
     );
     assert!(
-        !engine.cpu.rflags.contains(remu64::cpu::Flags::CF),
-        "CF should be clear for zero input"
+        engine.cpu.rflags.contains(remu64::cpu::Flags::CF),
+        "CF should be set for zero input"
     );
 }
 

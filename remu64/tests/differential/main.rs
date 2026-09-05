@@ -457,6 +457,7 @@ mod aes;
 mod alu_forms;
 mod avx;
 mod bcd;
+mod bmi_forms;
 mod branches;
 mod cases;
 mod census;

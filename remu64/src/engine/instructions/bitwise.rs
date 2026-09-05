@@ -787,22 +787,23 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         // Update flags according to Intel manual
         // BLSMSK sets SF based on result
-        // CF is set if src is NOT zero
-        // ZF is cleared (result can never be zero if src != 0)
+        // CF is set if src IS zero, and ZF is cleared unconditionally
         // OF and AF are undefined (we'll clear them)
         // PF is undefined (we'll set it based on low byte)
         self.engine.cpu.rflags.remove(Flags::OF | Flags::AF);
 
-        // Set CF if source is not zero
-        if src != 0 {
-            self.engine.cpu.rflags.insert(Flags::CF);
-            // ZF is always clear when src != 0
-            self.engine.cpu.rflags.remove(Flags::ZF);
-        } else {
-            self.engine.cpu.rflags.remove(Flags::CF);
-            // ZF is set when src == 0 (result would be 0)
-            self.engine.cpu.rflags.insert(Flags::ZF);
-        }
+        // CF reports that there was no set bit to build a mask up to, so it is
+        // set for a source of **zero** — the opposite of BLSI's rule, and the
+        // same rule as BLSR's. ZF is cleared whatever happened: a zero source
+        // produces an all-ones mask, so the result is never zero at all.
+        //
+        // Both of these were inverted here, and `blsmsk_test.rs` asserted the
+        // inverted rule alongside them, until the differential oracle put the
+        // question to the silicon: entering `blsmsk` with a zero source, the
+        // hardware came out CF set and ZF clear. See
+        // `tests/differential/bmi_forms.rs`.
+        self.engine.cpu.rflags.set(Flags::CF, src == 0);
+        self.engine.cpu.rflags.remove(Flags::ZF);
 
         // SF is set to the MSB of the result
         let size = self.get_operand_size_from_instruction(inst, 0)?;
@@ -847,18 +848,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         // Update flags according to Intel manual
         // BLSR sets SF, ZF based on result
-        // CF is set if src is NOT zero
+        // CF is set if src IS zero
         // OF is cleared
         // AF is undefined (we'll clear it)
         // PF is undefined (we'll set it based on low byte)
         self.engine.cpu.rflags.remove(Flags::OF | Flags::AF);
 
-        // Set CF if source is not zero
-        if src != 0 {
-            self.engine.cpu.rflags.insert(Flags::CF);
-        } else {
-            self.engine.cpu.rflags.remove(Flags::CF);
-        }
+        // CF reports that there was no set bit to reset, so it is set for a
+        // source of **zero** — the same rule as BLSMSK's and the opposite of
+        // BLSI's. This was inverted here, with `blsr_test.rs` asserting the
+        // inverted rule beside it, until the differential oracle asked the
+        // hardware. See `tests/differential/bmi_forms.rs`.
+        self.engine.cpu.rflags.set(Flags::CF, src == 0);
 
         // Set ZF if result is zero
         if result == 0 {
@@ -928,8 +929,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.write_operand(inst, 0, result)?;
 
         // Update flags according to Intel manual
-        // BZHI clears CF and OF
-        self.engine.cpu.rflags.remove(Flags::CF | Flags::OF);
+        // BZHI clears OF, and sets CF when the index reached or passed the
+        // operand width — that CF is the whole difference between "the value
+        // was clamped" and "the index saturated and nothing was cleared", and
+        // it is the only way a caller can tell the two apart, since an index of
+        // exactly the width leaves the value alone. It was cleared
+        // unconditionally here, and `bzhi_test.rs` asserted "CF should be
+        // cleared" beside it, until the differential oracle asked the silicon.
+        // See `tests/differential/bmi_forms.rs`.
+        self.engine.cpu.rflags.remove(Flags::OF);
+        self.engine.cpu.rflags.set(Flags::CF, index >= size_bits);
 
         // Set ZF if result is zero
         if result == 0 {

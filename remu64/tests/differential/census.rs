@@ -338,16 +338,19 @@ const SOLO_MARKER: &str = "code-census-solo:";
 /// Nine was the state before task X1: one BCD test, four decode tests, four
 /// string tests. Fourteen is that plus `stack32.rs`'s three and
 /// `counters32.rs`'s two. Nineteen is that plus `shift_cond32.rs`'s five, which
-/// carry the 128 `CODE32` shift, rotate, `CMOVcc` and `SETcc` rows.
-const MODE32_FLOOR: usize = 19;
+/// carry the 128 `CODE32` shift, rotate, `CMOVcc` and `SETcc` rows. Twenty is
+/// that plus `bmi_forms.rs`'s one, which carries the 13 `CODE32` BMI1/BMI2
+/// rows.
+const MODE32_FLOOR: usize = 20;
 
 /// The floor on distinct **cases**, which is the one that notices a roster
 /// being hollowed out rather than unhooked. See the header.
 ///
 /// 104 before `shift_cond32.rs`, which added 128 in one batch — more Mode32
 /// cases than the whole directory had run until then, which is what a `CODE32`
-/// covered count of 55 out of 2,257 meant in practice.
-const MODE32_CASE_FLOOR: usize = 232;
+/// covered count of 55 out of 2,257 meant in practice. 245 after
+/// `bmi_forms.rs`'s thirteen.
+const MODE32_CASE_FLOOR: usize = 245;
 
 /// Note that the calling test executed a Mode32 case.
 ///
@@ -543,6 +546,11 @@ const STRICT_ENV: &[&str] = &[
     "REMU64_REQUIRE_PCLMULQDQ",
     "REMU64_REQUIRE_VPCLMULQDQ",
     "REMU64_REQUIRE_ADX",
+    // `bmi_forms.rs`'s two gates. BMI1 and BMI2 are two CPUID bits and a host
+    // can have one without the other, so a single name could not say which of
+    // the two a skipped roster was missing.
+    "REMU64_REQUIRE_BMI1",
+    "REMU64_REQUIRE_BMI2",
     "REMU64_REQUIRE_SHA",
     "REMU64_REQUIRE_AES",
     "REMU64_REQUIRE_VAES",
@@ -821,8 +829,13 @@ fn codes_by_name() -> BTreeMap<String, Code> {
 /// regression — the same argument `avx.rs` and `mode32.rs` already make one
 /// roster at a time, made once for the whole census.
 fn first_missing_feature() -> Option<&'static str> {
-    let checks: [(&str, bool); 13] = [
+    let checks: [(&str, bool); 15] = [
         ("avx", is_x86_feature_detected!("avx")),
+        // The two `bmi_forms.rs` gates its 39 rows on. Same reason as every
+        // other entry: 26 CODE64 and 13 CODE32 rows of the floors below are
+        // unreachable on a host without them.
+        ("bmi1", is_x86_feature_detected!("bmi1")),
+        ("bmi2", is_x86_feature_detected!("bmi2")),
         ("avx2", is_x86_feature_detected!("avx2")),
         ("fma", is_x86_feature_detected!("fma")),
         // The four `evex_forms.rs` gates its 500 rows on, per row. They are
@@ -863,8 +876,10 @@ fn first_missing_feature() -> Option<&'static str> {
 /// `evex_forms.rs` closed all 500 plain EVEX.128/256 rows in one wave — the
 /// largest single movement this floor has had, and the reason `avx512f`,
 /// `avx512vl`, `avx512bw` and `avx512dq` had to join `first_missing_feature`
-/// above.
-const CODE64_COVERED_FLOOR: usize = 1972;
+/// above. 2,000 after `bmi_forms.rs` closed all 26 `CODE64` BMI1/BMI2 rows —
+/// 28, in fact, because two rows nothing had ever run solo (`Mov_r32_imm32` and
+/// `Pushq_imm32`) are covered as scaffolding by that file's sequence preambles.
+const CODE64_COVERED_FLOOR: usize = 2000;
 
 /// The part of [`CODE64_COVERED_FLOOR`] that does **not** depend on AVX-512, and
 /// therefore holds on every host this suite runs on.
@@ -875,14 +890,17 @@ const CODE64_COVERED_FLOOR: usize = 1972;
 /// lowering the total is deliberate and was measured: a lowered total leaves
 /// slack, because on a host missing only `avx512f` some EVEX rows still run.
 /// See the assertion at the bottom of this file.
-const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1472;
+///
+/// 1,500 after `bmi_forms.rs`: BMI1 and BMI2 are not AVX-512, so all 28 of its
+/// `CODE64` rows are non-EVEX and every one of them belongs here.
+const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1500;
 
 /// The same for `CODE32`, which only a Mode32 case can reach.
 ///
 /// 55 until `shift_cond32.rs` ran the `CODE32` twins of that batch — 128 rows,
 /// which is why this moved further in one commit than it had in every commit
-/// before it.
-const CODE32_COVERED_FLOOR: usize = 183;
+/// before it. 196 after `bmi_forms.rs` ran the thirteen `CODE32` BMI rows.
+const CODE32_COVERED_FLOOR: usize = 196;
 
 /// The ceiling on exempted `CODE64` rows — the floor's dual.
 ///
@@ -974,7 +992,12 @@ const GAP_LIST_HEADER: &str = "\
 /// harness compares, which makes them sequences on purpose rather than by
 /// accident. The 498/2 split is exactly why this floor is separate from the
 /// covered one.
-const CODE64_SOLO_FLOOR: usize = 1796;
+///
+/// 1,822 after `bmi_forms.rs`: 26 of the 28 `CODE64` rows it added are a case's
+/// whole blob, and the two that are not — `Mov_r32_imm32` and `Pushq_imm32` —
+/// are its sequence preambles rather than any case's subject, which is the same
+/// 498/2 distinction one wave later.
+const CODE64_SOLO_FLOOR: usize = 1822;
 
 /// The CODE32 counterpart of [`CODE64_SOLO_FLOOR`].
 ///
@@ -983,7 +1006,10 @@ const CODE64_SOLO_FLOOR: usize = 1796;
 /// two-instruction blob that masks ECX first, because a 16-bit double shift
 /// whose masked count exceeds 15 has an undefined *result* and `Case::cl_max`
 /// is not applied to a Mode32 case. See `shift_cond32.rs`.
-const CODE32_SOLO_FLOOR: usize = 165;
+///
+/// 178 after `bmi_forms.rs`, whose thirteen `CODE32` rows are each a case's
+/// whole blob.
+const CODE32_SOLO_FLOOR: usize = 178;
 
 /// Partition the `Executes` set by whether an oracle case executes it, and
 /// hold the covered half to a floor.

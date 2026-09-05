@@ -87,6 +87,11 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     ("REMU64_REQUIRE_PCLMULQDQ", "1"),
     ("REMU64_REQUIRE_VPCLMULQDQ", "1"),
     ("REMU64_REQUIRE_ADX", "1"),
+    // The two the BMI1/BMI2 roster reads. Two names rather than one because
+    // BMI1 and BMI2 are separate CPUID bits: a host with one and not the other
+    // would otherwise be told it was missing something it has.
+    ("REMU64_REQUIRE_BMI1", "1"),
+    ("REMU64_REQUIRE_BMI2", "1"),
     ("REMU64_REQUIRE_SHA", "1"),
     ("REMU64_REQUIRE_AES", "1"),
     ("REMU64_REQUIRE_VAES", "1"),

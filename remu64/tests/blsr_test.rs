@@ -27,9 +27,13 @@ fn test_blsr_basic() {
         !engine.cpu.rflags.contains(remu64::cpu::Flags::ZF),
         "ZF should be clear for non-zero result"
     );
+    // BLSR's CF reports that there was no set bit to reset, so it is set for a
+    // **zero** source -- the opposite of BLSI's rule. This assertion, and the
+    // implementation beside it, were the other way round until
+    // `tests/differential/bmi_forms.rs` put the question to the silicon.
     assert!(
-        engine.cpu.rflags.contains(remu64::cpu::Flags::CF),
-        "CF should be set for non-zero input"
+        !engine.cpu.rflags.contains(remu64::cpu::Flags::CF),
+        "CF should be clear for non-zero input"
     );
 }
 
@@ -60,8 +64,8 @@ fn test_blsr_zero() {
         "ZF should be set for zero result"
     );
     assert!(
-        !engine.cpu.rflags.contains(remu64::cpu::Flags::CF),
-        "CF should be clear for zero input"
+        engine.cpu.rflags.contains(remu64::cpu::Flags::CF),
+        "CF should be set for zero input"
     );
 }
 

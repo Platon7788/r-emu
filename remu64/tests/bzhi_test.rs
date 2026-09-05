@@ -100,9 +100,14 @@ fn test_bzhi_32bit_full_width() {
         .unwrap();
 
     assert_eq!(engine.cpu.read_reg(Register::RBX) as u32, 0x12345678);
+    // The index reached the operand width, so nothing was cleared and **CF
+    // says so**. That CF is the only way a caller can tell "clamped" from
+    // "saturated", since the value comes out unchanged either way; it was
+    // cleared unconditionally here, and this assertion agreed with it, until
+    // `tests/differential/bmi_forms.rs` put the question to the silicon.
     assert!(
-        !engine.cpu.rflags.contains(remu64::Flags::CF),
-        "CF should be cleared"
+        engine.cpu.rflags.contains(remu64::Flags::CF),
+        "CF should be set once the index reaches the operand width"
     );
     assert!(
         !engine.cpu.rflags.contains(remu64::Flags::OF),
@@ -174,9 +179,14 @@ fn test_bzhi_32bit_negative_result() {
         .unwrap();
 
     assert_eq!(engine.cpu.read_reg(Register::RBX) as u32, 0x87654321);
+    // The index reached the operand width, so nothing was cleared and **CF
+    // says so**. That CF is the only way a caller can tell "clamped" from
+    // "saturated", since the value comes out unchanged either way; it was
+    // cleared unconditionally here, and this assertion agreed with it, until
+    // `tests/differential/bmi_forms.rs` put the question to the silicon.
     assert!(
-        !engine.cpu.rflags.contains(remu64::Flags::CF),
-        "CF should be cleared"
+        engine.cpu.rflags.contains(remu64::Flags::CF),
+        "CF should be set once the index reaches the operand width"
     );
     assert!(
         !engine.cpu.rflags.contains(remu64::Flags::OF),
@@ -288,9 +298,14 @@ fn test_bzhi_64bit_full_width() {
         .unwrap();
 
     assert_eq!(engine.cpu.read_reg(Register::RBX), 0xFEDCBA9876543210);
+    // The index reached the operand width, so nothing was cleared and **CF
+    // says so**. That CF is the only way a caller can tell "clamped" from
+    // "saturated", since the value comes out unchanged either way; it was
+    // cleared unconditionally here, and this assertion agreed with it, until
+    // `tests/differential/bmi_forms.rs` put the question to the silicon.
     assert!(
-        !engine.cpu.rflags.contains(remu64::Flags::CF),
-        "CF should be cleared"
+        engine.cpu.rflags.contains(remu64::Flags::CF),
+        "CF should be set once the index reaches the operand width"
     );
     assert!(
         !engine.cpu.rflags.contains(remu64::Flags::OF),
