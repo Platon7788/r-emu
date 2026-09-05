@@ -23,8 +23,16 @@ debug = true
 # differential oracle runs one instruction through remu64 a hundred thousand
 # times per case over three hundred-odd cases. The interpreter loop is the hot
 # code in that, and at `opt-level = 0` it is the slowest it can possibly be.
-# Optimizing only this package keeps the test files themselves cheap to compile,
-# which is where the edit-run cycle actually lives.
+# **This covers `remu64/tests/` too, and that is a cost, not a saving.** An
+# earlier revision of this comment claimed the opposite — that optimizing "only
+# this package" kept the test files cheap to compile. `[profile.dev.package.X]`
+# applies to *every target of package X*, integration tests included, which a
+# review demonstrated with `cargo build -p remu64 --test differential -v`
+# (`-C opt-level=3` on the test crate itself). Measured: rebuilding the
+# differential test target after editing a test file went from ~10 s to ~28-37 s.
+# The trade is still clearly worth taking — the suite's *runtime* went from
+# 15.6 s to 1.7 s — but it is a trade, and Cargo cannot express "the lib but not
+# its tests" without moving the harness into its own package.
 #
 # **`overflow-checks` and `debug-assertions` stay on, deliberately.** They are
 # not incidental here: `execute_sar`'s comment records that without a

@@ -866,6 +866,17 @@ fn first_missing_feature() -> Option<&'static str> {
 /// above.
 const CODE64_COVERED_FLOOR: usize = 1972;
 
+/// The part of [`CODE64_COVERED_FLOOR`] that does **not** depend on AVX-512, and
+/// therefore holds on every host this suite runs on.
+///
+/// It is a floor on the rows whose `Code` is **not** `EVEX_*`, and 1472 is what
+/// that count is today — which happens to equal the total before the EVEX batch,
+/// because that batch added only EVEX rows. Counting this way rather than
+/// lowering the total is deliberate and was measured: a lowered total leaves
+/// slack, because on a host missing only `avx512f` some EVEX rows still run.
+/// See the assertion at the bottom of this file.
+const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1472;
+
 /// The same for `CODE32`, which only a Mode32 case can reach.
 ///
 /// 55 until `shift_cond32.rs` ran the `CODE32` twins of that batch — 128 rows,
@@ -1002,6 +1013,7 @@ fn the_oracle_covers_what_it_claims_to() {
     let mut sizes: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
     let mut exempt_by_rule: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut uncovered_rows: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut non_evex: BTreeMap<&str, usize> = BTreeMap::new();
     let mut stray: Vec<String> = Vec::new();
     let mut contradicted: Vec<String> = Vec::new();
     let mut sequence_rows: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -1015,9 +1027,18 @@ fn the_oracle_covers_what_it_claims_to() {
         let mine: BTreeSet<&String> = recorded.iter().filter(|r| r.starts_with(tag)).collect();
 
         let mut covered = 0usize;
+        // Covered rows that are **not** EVEX, counted separately so a floor can
+        // be put under them that no host capability gates. See
+        // `CODE64_COVERED_FLOOR_ANY_HOST`: every EVEX row needs some AVX-512
+        // bit, every non-EVEX row needs none, and a single number over the
+        // whole set can only be as strong as the weakest host.
+        let mut covered_non_evex = 0usize;
         let mut sequence_only: Vec<String> = Vec::new();
         for key in executes.iter().filter(|k| mine.contains(*k)) {
             covered += 1;
+            if !key.contains(" EVEX_") {
+                covered_non_evex += 1;
+            }
             // Covered, but never as a case's whole blob. See `SOLO_MARKER`.
             if !solo.contains(*key) {
                 sequence_only.push(
@@ -1059,6 +1080,7 @@ fn the_oracle_covers_what_it_claims_to() {
             }
         }
         sizes.insert(tag, (covered, uncovered.len(), exempt));
+        non_evex.insert(tag, covered_non_evex);
         sequence_rows.insert(tag, sequence_only);
         uncovered_rows.insert(tag, uncovered);
 
@@ -1218,6 +1240,50 @@ fn the_oracle_covers_what_it_claims_to() {
         "the exemptions now capture {x32} CODE32 rows, above the ceiling of \
          {CODE32_EXEMPT_CEILING}. An exemption predicate was widened along the \
          bitness the CODE64 ceiling cannot see."
+    );
+
+    // **The floors that hold on every host, and why they exist separately.**
+    //
+    // The EVEX batch added `avx512f`/`vl`/`bw`/`dq` to `first_missing_feature`,
+    // because its 500 rows genuinely cannot run without them. But that guard
+    // gates *every* floor below, so adding those four names quietly turned the
+    // whole ratchet off on any host without AVX-512 — which is every AMD Zen
+    // through Zen 4 and every consumer Intel since Alder Lake. On such a machine
+    // a contributor could have deleted an entire roster and `cargo test` would
+    // have stayed green. The review that caught it proved it: with
+    // `avx512f` forced absent and the covered floor set to 999999, this test
+    // reported the real 1972 and **passed**.
+    //
+    // That is exactly the defect the paragraph above the ceilings argues
+    // against, committed by the commit that wrote the paragraph.
+    //
+    // **The floor is over the non-EVEX rows, not over a lower total.** The
+    // obvious repair — keep the pre-EVEX total, 1472, as an unconditional floor
+    // — was tried first and measured to be too weak: on a host without
+    // `avx512f` only 464 of the 500 EVEX rows skip (the rest need `vl`/`bw`/`dq`
+    // only), so the covered count lands at 1508 and unhooking a whole
+    // 122-row roster still passes. Counting the rows that need **no** AVX-512
+    // bit at all and flooring *that* has no such slack: every non-EVEX row is
+    // executable on every host this suite runs on, so a loss of even one is a
+    // real loss wherever the test is read.
+    let ne64 = non_evex["CODE64"];
+    assert!(
+        ne64 >= CODE64_COVERED_FLOOR_ANY_HOST,
+        "oracle Code coverage of the **non-EVEX** rows fell to {ne64} CODE64 \
+         variants, below the floor of {CODE64_COVERED_FLOOR_ANY_HOST}. Not one \
+         of those rows needs AVX-512, so this floor holds on every host and \
+         this is a real loss of coverage wherever you are reading it."
+    );
+    assert!(
+        c32 >= CODE32_COVERED_FLOOR,
+        "oracle Code coverage fell to {c32} CODE32 variants, below the floor \
+         of {CODE32_COVERED_FLOOR}. No CODE32 row needs AVX-512, so this floor \
+         is not gated on the host either."
+    );
+    assert!(
+        solo32 >= CODE32_SOLO_FLOOR,
+        "oracle Code coverage as a case's *subject* fell to {solo32} CODE32 \
+         variants, below the floor of {CODE32_SOLO_FLOOR}."
     );
 
     if first_missing_feature().is_some() {
