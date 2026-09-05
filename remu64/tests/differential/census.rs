@@ -831,7 +831,7 @@ fn first_missing_feature() -> Option<&'static str> {
 /// executed, whatever else stays the same.
 ///
 /// Raise it — never lower it.
-const CODE64_COVERED_FLOOR: usize = 1252;
+const CODE64_COVERED_FLOOR: usize = 1374;
 
 /// The same for `CODE32`, which only a Mode32 case can reach.
 const CODE32_COVERED_FLOOR: usize = 55;
@@ -918,7 +918,7 @@ const GAP_LIST_HEADER: &str = "\
 /// `branches.rs` issues the same instruction on its way to setting flags. This
 /// is the count that shrinks in that case. Same lesson as X1's second floor: a
 /// ratchet only ratchets on the unit it counts.
-const CODE64_SOLO_FLOOR: usize = 1077;
+const CODE64_SOLO_FLOOR: usize = 1199;
 
 /// The CODE32 counterpart of [`CODE64_SOLO_FLOOR`].
 const CODE32_SOLO_FLOOR: usize = 39;

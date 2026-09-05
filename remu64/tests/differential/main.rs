@@ -43,6 +43,21 @@
 //! SHLD/SHRD, bit tests and scans, MUL/IMUL, and the flag-preserving moves —
 //! at 8/16/32/64-bit operand sizes. See `cases.rs`.
 //!
+//! And with them, that family's **operand forms** rather than its arithmetic:
+//! the direction bit (`02 /r` against `00 /r`), the `imm8` that is
+//! sign-extended to the operand size, the 16-bit destinations that preserve
+//! bits 63:16 beside the 32-bit ones that clear bits 63:32, the accumulator
+//! short forms that carry their register in the opcode and have no ModRM byte
+//! at all, and `TEST`'s undocumented `/1` alias. 122 encodings, every one of
+//! which shares a handler with a case `cases.rs` already ran and none of which
+//! had ever been compared against silicon, because what separates them lives in
+//! `read_operand`/`write_operand` and not in the adder. See `alu_forms.rs`,
+//! which asserts the `Code` every one of its cases assembles to — the roster's
+//! whole subject is which encoding ran, and iced's assembler quietly prefers a
+//! shorter form (`a.adc(rax, 1i32)` is `Adc_RAX_imm32`, not `Adc_rm64_imm8`,
+//! which is how `cases.rs` came to have a case named `"adc r64,imm8sx"` that
+//! has never seen a sign-extended `imm8`).
+//!
 //! Also covered: which way a conditional jump actually goes, for every one of
 //! the 16 condition codes against each of those flag writers. Those cases run a
 //! short sequence rather than a single instruction; see `branches.rs` for the
@@ -171,8 +186,8 @@
 //! is about to hand both engines, so a roster nobody registered anywhere is
 //! still counted — and partitions `tests/isa_surface.expected`'s `Executes` set
 //! against it. Currently: of **2,402** `Code` variants that dispatch at
-//! `CODE64`, **1,252** have an oracle case behind them, **101** carry a named
-//! exemption, and **1,049** do not — which is Phase 1's remaining work,
+//! `CODE64`, **1,374** have an oracle case behind them, **101** carry a named
+//! exemption, and **927** do not — which is Phase 1's remaining work,
 //! measured rather than guessed. At `CODE32` it is 55 covered, 96 exempt and
 //! **2,106** not. Nothing this suite executes is missing from the `Executes`
 //! set, in either bitness.
@@ -439,6 +454,7 @@
 #![cfg(all(windows, target_arch = "x86_64"))]
 
 mod aes;
+mod alu_forms;
 mod avx;
 mod bcd;
 mod branches;

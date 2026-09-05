@@ -30,7 +30,16 @@ fn adc_sbb_carry_propagation() {
         Case::new("adc r32,imm32", asm(|a| a.adc(eax, -1i32))),
         Case::new("adc r16,imm16", asm(|a| a.adc(ax, 0xFFFFu32 as i32))),
         Case::new("adc r8,imm8", asm(|a| a.adc(al, 0xFFu32 as i32))),
-        Case::new("adc r64,imm8sx", asm(|a| a.adc(rax, 1i32))),
+        // Named `adc r64,imm8sx` until the ALU-forms batch measured it. It is
+        // not: iced's `CodeAsmAdc<AsmRegister64, i32>` tests `op0 == RAX`
+        // before it tests whether the immediate fits in a byte, so an
+        // accumulator destination never reaches `Adc_rm64_imm8` however small
+        // the immediate. What this case has always assembled is
+        // `Adc_RAX_imm32`, which is why `Adc_rm64_imm8` sat in the census gap
+        // list beside a case that claimed to cover it. The sign-extended byte
+        // forms are in `alu_forms.rs`, with a non-accumulator destination and
+        // an immediate whose bit 7 is set.
+        Case::new("adc rax,imm32(small)", asm(|a| a.adc(rax, 1i32))),
         Case::new("adc r8h,r8", asm(|a| a.adc(ah, bl))),
         Case::new("adc rex.r64,r64", asm(|a| a.adc(r8, r9))),
         Case::new("sbb r64,r64", asm(|a| a.sbb(rax, rbx))),
