@@ -681,6 +681,29 @@ fn permute_qwords(src: &[u128; 2], imm8: u8) -> [u128; 2] {
     out
 }
 
+/// `VPERMQ` / `VPERMPD` in their **variable** form: `for i in 0..4 { dst.qword[i]
+/// = data.qword[idx.qword[i] & 3] }`.
+///
+/// AVX2 gave `VPERMQ`/`VPERMPD` only the `imm8` form above. AVX-512VL added a
+/// second encoding — `VPERMQ ymm1{k1}{z}, ymm2, ymm3/m256` — whose control is a
+/// *register* of per-element indices, exactly like `VPERMD`'s, and whose data
+/// operand is therefore the third operand rather than the second. Same
+/// mnemonic, different operand roles, which is what made the imm8 handler read
+/// the index vector as data and an absent immediate as zero: every result qword
+/// came out as source qword 0. The differential oracle's EVEX roster is what
+/// caught it — `evex_forms.rs`, `EVEX_Vpermq_ymm_k1z_ymm_ymmm256b64`.
+///
+/// Only bits `[1:0]` of each index qword are read at 256 bits, as the SDM's
+/// pseudocode specifies for `VL = 256`.
+fn permute_qwords_variable(idx: &[u128; 2], data: &[u128; 2]) -> [u128; 2] {
+    let mut out = [0u128; 2];
+    for i in 0..4 {
+        let sel = (get_qword(idx, i) & 3) as usize;
+        out[i / 2] |= (get_qword(data, sel) as u128) << ((i % 2) * 64);
+    }
+    out
+}
+
 /// VPERM2I128: each output 128-bit lane is chosen by a 4-bit `imm8` field —
 /// lane0 by `imm8[3:0]`, lane1 by `imm8[7:4]`. Within a field `s`, bits
 /// `s[1:0]` pick the source 128-bit lane among {src1.low, src1.high, src2.low,
@@ -1549,8 +1572,19 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             .try_write_ymm(dst_reg, permute_dwords(&idx, &data))
     }
 
-    /// VPERMQ / VPERMPD (ymm1, ymm2/m256, imm8): permute the four source qwords
-    /// by `imm8`. 256-bit only. See [`permute_qwords`].
+    /// VPERMQ / VPERMPD, both of their control forms. 256-bit only.
+    ///
+    /// * `(ymm1, ymm2/m256, imm8)` — AVX2's form: permute the four source qwords
+    ///   by `imm8`. See [`permute_qwords`].
+    /// * `(ymm1, ymm2, ymm3/m256)` — AVX-512VL's form: the *indices* are a
+    ///   register (operand 1) and the *data* is operand 2, exactly as in
+    ///   `VPERMD`. See [`permute_qwords_variable`].
+    ///
+    /// Both are three operands and both are one mnemonic, so the discriminator
+    /// has to be the third operand's kind — an immediate or not. Reading it off
+    /// `op_count` alone is what the first version did, and it silently gave the
+    /// variable form `imm8 = 0` (splatting source qword 0 four times) while
+    /// reading the index vector as the data.
     pub(crate) fn execute_vpermq(&mut self, inst: &Instruction) -> Result<()> {
         if inst.op_count() != 3 {
             return Err(EmulatorError::UnsupportedInstruction(
@@ -1558,11 +1592,20 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             ));
         }
         let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src = self.read_ymm_source(inst, 1, "VPERMQ")?;
-        let imm8 = inst.immediate8();
+        if inst.op_kind(2) == OpKind::Immediate8 {
+            let src = self.read_ymm_source(inst, 1, "VPERMQ")?;
+            let imm8 = inst.immediate8();
+            return self
+                .engine
+                .cpu
+                .try_write_ymm(dst_reg, permute_qwords(&src, imm8));
+        }
+        let idx_reg = self.convert_register(inst.op_register(1))?;
+        let idx = self.engine.cpu.try_read_ymm(idx_reg)?;
+        let data = self.read_ymm_source(inst, 2, "VPERMQ")?;
         self.engine
             .cpu
-            .try_write_ymm(dst_reg, permute_qwords(&src, imm8))
+            .try_write_ymm(dst_reg, permute_qwords_variable(&idx, &data))
     }
 
     /// VPERM2I128 (ymm1, ymm2, ymm3/m256, imm8): assemble the two output lanes
@@ -1675,7 +1718,25 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let value = match inst.op_kind(1) {
             OpKind::Register => {
                 let reg = self.convert_register(inst.op_register(1))?;
-                self.engine.cpu.try_read_xmm(reg)?
+                if reg.is_xmm() {
+                    self.engine.cpu.try_read_xmm(reg)?
+                } else {
+                    // `VPBROADCASTB/W/D/Q xmm1{k1}{z}, reg` — AVX-512's
+                    // general-purpose-register source, which has no VEX
+                    // encoding at all: VEX VPBROADCASTB takes `xmm/m8`. The
+                    // handler read every register source as an XMM and so
+                    // refused these eight encodings with
+                    // `InvalidRegister("ECX is not in the XMM register file")`
+                    // — a dispatch that reached a handler and produced an
+                    // error, which is why `isa_surface.expected` still called
+                    // it `Executes` and why only a differential case could see
+                    // it. Found by `differential/evex_forms.rs`.
+                    //
+                    // `splat_lane` narrows to `elem_bits`, so the low 8, 16, 32
+                    // or 64 bits of the register are what gets replicated, as
+                    // the SDM specifies.
+                    self.engine.cpu.try_read_reg(reg)? as u128
+                }
             }
             OpKind::Memory => {
                 let addr = self.calculate_memory_address(inst, 1)?;

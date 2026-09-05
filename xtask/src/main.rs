@@ -75,6 +75,15 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),
+    // The three the 500-row EVEX.128/256 roster reads. Its gate is per row
+    // -- `remu64/tests/differential/evex_forms.rs` derives each row's
+    // requirement from `Code::cpuid_features()` -- so each feature needs its
+    // own strict-mode name, exactly as SSE4.2, AES, VAES, SHA, PCLMULQDQ and
+    // VPCLMULQDQ already have one. A blanket variable could not say which of
+    // the four AVX-512 bits a skipped slice was missing.
+    ("REMU64_REQUIRE_AVX512VL", "1"),
+    ("REMU64_REQUIRE_AVX512BW", "1"),
+    ("REMU64_REQUIRE_AVX512DQ", "1"),
     ("REMU64_REQUIRE_PCLMULQDQ", "1"),
     ("REMU64_REQUIRE_VPCLMULQDQ", "1"),
     ("REMU64_REQUIRE_ADX", "1"),

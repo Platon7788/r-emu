@@ -532,6 +532,14 @@ const STRICT_ENV: &[&str] = &[
     "REMU64_REQUIRE_MODE32",
     "REMU64_REQUIRE_SSE42",
     "REMU64_REQUIRE_AVX512F",
+    // `evex_forms.rs`'s per-row gate. Three names rather than one because that
+    // roster derives each row's requirement from `Code::cpuid_features()`, so a
+    // single variable could not say which of the four AVX-512 bits a slice was
+    // missing -- and 500 rows of this census's covered count now depend on
+    // them, which is the largest thing a silent skip could take away from it.
+    "REMU64_REQUIRE_AVX512VL",
+    "REMU64_REQUIRE_AVX512BW",
+    "REMU64_REQUIRE_AVX512DQ",
     "REMU64_REQUIRE_PCLMULQDQ",
     "REMU64_REQUIRE_VPCLMULQDQ",
     "REMU64_REQUIRE_ADX",
@@ -721,7 +729,11 @@ fn rows_marked(text: &str, marker: &str) -> BTreeSet<String> {
 }
 
 /// Where `isa_surface.expected` is, from this test binary.
-fn expected_path() -> PathBuf {
+///
+/// `pub(crate)` because `evex_forms.rs` reads the same file for the same reason
+/// this module does: its roster is the census's own EVEX gap list, and a second
+/// copy of the path would be a second thing to keep in step.
+pub(crate) fn expected_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("isa_surface.expected")
@@ -809,10 +821,19 @@ fn codes_by_name() -> BTreeMap<String, Code> {
 /// regression — the same argument `avx.rs` and `mode32.rs` already make one
 /// roster at a time, made once for the whole census.
 fn first_missing_feature() -> Option<&'static str> {
-    let checks: [(&str, bool); 9] = [
+    let checks: [(&str, bool); 13] = [
         ("avx", is_x86_feature_detected!("avx")),
         ("avx2", is_x86_feature_detected!("avx2")),
         ("fma", is_x86_feature_detected!("fma")),
+        // The four `evex_forms.rs` gates its 500 rows on, per row. They are
+        // here for this function's stated reason and no other: the covered
+        // floors below moved by 500 when that roster landed, and a host without
+        // AVX-512 legitimately cannot reach any of them, so comparing against
+        // the floor there would be red for a reason that is not a regression.
+        ("avx512f", is_x86_feature_detected!("avx512f")),
+        ("avx512vl", is_x86_feature_detected!("avx512vl")),
+        ("avx512bw", is_x86_feature_detected!("avx512bw")),
+        ("avx512dq", is_x86_feature_detected!("avx512dq")),
         ("sse4.2", is_x86_feature_detected!("sse4.2")),
         ("aes", is_x86_feature_detected!("aes")),
         ("vaes", is_x86_feature_detected!("vaes")),
@@ -838,8 +859,12 @@ fn first_missing_feature() -> Option<&'static str> {
 /// Raise it — never lower it.
 ///
 /// 1,374 after the ALU operand-form batch; 1,472 after `shift_cond_forms.rs`
-/// closed the 98-row shift/rotate, `CMOVcc` and `SETcc` gap.
-const CODE64_COVERED_FLOOR: usize = 1472;
+/// closed the 98-row shift/rotate, `CMOVcc` and `SETcc` gap; 1,972 after
+/// `evex_forms.rs` closed all 500 plain EVEX.128/256 rows in one wave — the
+/// largest single movement this floor has had, and the reason `avx512f`,
+/// `avx512vl`, `avx512bw` and `avx512dq` had to join `first_missing_feature`
+/// above.
+const CODE64_COVERED_FLOOR: usize = 1972;
 
 /// The same for `CODE32`, which only a Mode32 case can reach.
 ///
@@ -930,7 +955,15 @@ const GAP_LIST_HEADER: &str = "\
 /// `branches.rs` issues the same instruction on its way to setting flags. This
 /// is the count that shrinks in that case. Same lesson as X1's second floor: a
 /// ratchet only ratchets on the unit it counts.
-const CODE64_SOLO_FLOOR: usize = 1298;
+///
+/// 1,796 after `evex_forms.rs`: 498 of its 500 rows are a case's whole blob,
+/// and the two that are not are `EVEX_Vpcmpeqb_kr_k1_{xmm,ymm}*`, whose
+/// destination is a **mask register** the oracle does not transfer. Those two
+/// are followed by a merge-masked `VPXORQ` so that `k1` reaches a register the
+/// harness compares, which makes them sequences on purpose rather than by
+/// accident. The 498/2 split is exactly why this floor is separate from the
+/// covered one.
+const CODE64_SOLO_FLOOR: usize = 1796;
 
 /// The CODE32 counterpart of [`CODE64_SOLO_FLOOR`].
 ///
@@ -1163,8 +1196,8 @@ fn the_oracle_covers_what_it_claims_to() {
     //
     // They used to sit after the return, and the whole-branch review measured
     // what that cost: `first_missing_feature` lists `avx2` and `fma`, and
-    // **no `REMU64_REQUIRE_` variable exists for either** — ten do exist, and
-    // neither is among them. So on a host with AVX but without FMA or AVX2 the
+    // **no `REMU64_REQUIRE_` variable exists for either** — thirteen do exist,
+    // and neither is among them. So on a host with AVX but without FMA or AVX2 the
     // early return switched off the entire ratchet — four floors and two
     // ceilings — and `cargo xtask gate` still passed, because nothing turns
     // those two rosters' skips into loud failures either. A guard that silently

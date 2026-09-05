@@ -463,6 +463,7 @@ mod census;
 mod clmul;
 mod counters32;
 mod decode;
+mod evex_forms;
 mod floats;
 mod fma;
 mod legacy_sse_wide;
@@ -2080,6 +2081,16 @@ impl Harness {
             touched: false,
         });
 
+        // Allocated once and refilled per iteration rather than allocated per
+        // iteration. The *contents* must be fresh every draw — that is what
+        // makes a stray write into the scratch page show up as a difference
+        // instead of landing on a value that was already there — but the
+        // allocation never had to be. At 100,000 draws over three hundred-odd
+        // cases the old form was ~35 million allocations of 3 KiB per full run,
+        // and roughly 100 GiB of write traffic, for a buffer whose length never
+        // changes.
+        let mut stack = vec![0u8; STACK_HI - STACK_LO];
+
         for iter in 0..self.iters {
             // Narrowed once, here, and then handed to both engines — so the
             // thing remu64 is given is byte for byte the thing the hardware was
@@ -2091,7 +2102,6 @@ impl Harness {
                 t.observe(&input);
             }
 
-            let mut stack = vec![0u8; STACK_HI - STACK_LO];
             for chunk in stack.chunks_mut(8) {
                 chunk.copy_from_slice(&rng.next_u64().to_le_bytes()[..chunk.len()]);
             }
@@ -2238,6 +2248,11 @@ impl Harness {
             alternating_lanes: false,
         });
 
+        // Allocated once, refilled per draw — see the same hoist in
+        // `run_mode32_case`. The contents must be fresh every iteration; the
+        // allocation never had to be.
+        let mut stack = vec![0u8; STACK_HI - STACK_LO];
+
         for iter in 0..self.iters {
             let mut input = gen_state(&mut rng, rsp, case.lanes, case.kind, case.wide);
             input.mxcsr = case.mxcsr;
@@ -2259,8 +2274,8 @@ impl Harness {
 
             // Fresh, non-uniform stack bytes each iteration so a stray write
             // into the scratch stack shows up as a difference instead of
-            // landing on a value that happened to already be there.
-            let mut stack = vec![0u8; STACK_HI - STACK_LO];
+            // landing on a value that happened to already be there. The buffer
+            // is hoisted out of the loop; only its contents are per-draw.
             for chunk in stack.chunks_mut(8) {
                 chunk.copy_from_slice(&rng.next_u64().to_le_bytes()[..chunk.len()]);
             }
