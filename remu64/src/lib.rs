@@ -16,10 +16,15 @@
 //!
 //! # What this emulator does not model
 //!
-//! Three things are absent by decision rather than by accident, and each fails
-//! in a way a caller can see rather than by producing a plausible wrong answer.
-//! They are listed here because a limitation recorded only in a plan file is one
-//! the next reader does not find.
+//! Three things are absent by decision rather than by accident. **Two of the
+//! three fail loudly and the third does not**, and the difference is the most
+//! important thing on this page. MMX and the descriptor queries halt the guest
+//! with [`EmulatorError::UnsupportedInstruction`], so a caller sees the absence
+//! instead of a wrong answer. `Mode16` returns `Ok(())` and reads the wrong
+//! address — which is exactly why it carries the loudest warning of the three,
+//! and why it is spelled out below rather than merely listed. They are here at
+//! all because a limitation recorded only in a plan file is one the next reader
+//! does not find.
 //!
 //! **MMX.** There is no `MM` register file. [`CpuState`] holds no `MM` state,
 //! `CPUID.(01H):EDX` bit 23 is clear — executed, not asserted — and every
@@ -32,24 +37,42 @@
 //! does not advertise what it cannot do — setting the CPUID bit, which claims all
 //! 102 encodings at once. Measured against the 43-binary `SysWOW64` sample, that
 //! would be bought for **one** site: a linear disassembly of 32.3 M instructions
-//! reports 6,856 MMX sites, of which 6,243 are one data blob inside
-//! `WindowsCodecs.dll` and exactly one survives an export-anchored decode.
+//! reports 6,798 sites across the 86 MM-operand encodings it finds — 6,856 if
+//! the 58 `FEMMS`, which is 3DNow! rather than MMX, are counted with them — of
+//! which 6,236 are one data blob inside `WindowsCodecs.dll` and exactly one
+//! survives an export-anchored decode.
+//!
+//! The refusal is pinned by execution, not by inspection:
+//! `tests/mmx_refusal_test.rs` builds every MM-operand encoding iced can
+//! produce, in both the register and the memory operand shape, runs each one and
+//! asserts the error variant. `tests/isa_surface.expected` cannot stand in for
+//! that — by its own definition an MM row classifies as "a handler ran", which
+//! is true whether the handler refused the operand or computed with it.
 //!
 //! **Descriptor queries.** `LAR`, `LSL`, `VERR`, `VERW` and `STR` halt the guest.
 //! There is no GDT or LDT to walk — see
 //! [`DescriptorTableRegister`](cpu::DescriptorTableRegister), which carries the
 //! argument — and answering them from an empty table would turn a loud stop into
 //! a quiet wrong branch. `SGDT`, `SIDT`, `SLDT` and `SMSW` *do* execute, from
-//! fixed plausible constants on [`CpuState`] that a caller can overwrite; they
-//! read a register rather than query a table, and nothing about their answers is
+//! fixed values on [`CpuState`] that a caller can overwrite: `cr0` from a
+//! plausible constant, and `gdtr`/`idtr` from zero, which is honest about there
+//! being no table rather than impersonating some particular host. They read a
+//! register rather than query a table, and nothing about their answers is
 //! claimed beyond being settable.
 //!
 //! **Real-mode segmentation.** [`EngineMode::Mode16`] decodes 16-bit code with a
 //! 2-byte stack slot and 16-bit addresses, on a **flat address space**. Loading
 //! a segment register sets its selector and not its base, and no base is added
-//! to a reference without an explicit segment prefix, so `DS:[BX]` is `BX`. See
-//! [`EngineMode`] for why, and do not use `Mode16` to emulate a real-mode
-//! machine.
+//! to a reference without an explicit segment prefix, so `DS:[BX]` is `BX`.
+//! **No error is raised**: the run returns `Ok(())` and the guest reads a byte
+//! from somewhere else. That is the one absence on this page a caller cannot
+//! see, so it is the one to read twice. See [`EngineMode`] for why, and do not
+//! use `Mode16` to emulate a real-mode machine.
+//!
+//! `tests/mode16_semantics_test.rs` runs that exact program and pins the wrong
+//! answer on purpose, so the limitation cannot stop being documented by quietly
+//! stopping being true; the day segmentation is built, that file says which
+//! assertion to delete.
 #![forbid(unsafe_code)]
 
 pub mod cpu;

@@ -252,7 +252,13 @@ files  count  Code                    verdict
    24    151  Fbstp_m80bcd            ***
    23    145  Fbld_m80bcd             ***
    -    1441  Movq_mm_mmm64           *** REAL — MMX, guard-refused (deliberate)
+                                        ^^^^ WITHDRAWN 2026-09-05, see §3.3a
 ```
+
+**The `*** REAL — MMX` marking on the last row is withdrawn.** Strikethrough does not render
+inside a fence, so it is annotated in place instead: §3.3a measures the MMX sites and **one** of
+6,856 survives an export-anchored decode. The row is left visible because it is what this pass
+concluded; it is not what the sample says.
 
 Removing every ring-0 / known-garbage-signature mnemonic:
 
@@ -261,11 +267,13 @@ missing 72,521  ->  ring0/garbage 55,851 (77%)  ->  residual 16,670  = 0.052 % o
 of the residual:   x87 integer/env/BCD  8,369      MMX  6,373      everything else ~1,900
 ```
 
-So **32-bit's real gap is x87 and MMX, and nothing else of consequence.** The x87 integer
+So ~~**32-bit's real gap is x87 and MMX, and nothing else of consequence.**~~ **the MMX half of
+that is measured false in §3.3a; 32-bit's real gap is x87.** The x87 integer
 family (`FIADD/FIMUL/FICOM/FICOMP/FIDIV/FISUB/FISUBR/FISTTP`) appears in **28-38 of 43**
 SysWOW64 binaries; `FLDENV`/`FNSAVE`/`FRSTOR` in 26-29; `FBLD`/`FBSTP` in 23-24. That is
-*exactly* the 33-encoding leftover list P1.3 named and deferred. MMX is present in the
-media DLLs and is honestly guard-refused today.
+*exactly* the 33-encoding leftover list P1.3 named and deferred. ~~MMX is present in the
+media DLLs and is honestly guard-refused today.~~ **MMX is guard-refused today, but it is not
+"present": one anchored site in the whole sample (§3.3a, plan item P1.13).**
 
 Caveat kept honest: the 0.052% figure is an estimate obtained by *classifying* misses, not
 by a clean sweep. The x64 sample is the one to quote.
@@ -301,7 +309,8 @@ Les_r32_m1632      6,056 / 41            ->    11 /  4
 Lds_r32_m1632      5,827 / 40            ->    28 /  3
 Hlt                4,929 / 40            ->     6 /  6
 Int1               3,845 / 40            ->     8 /  4
-Lldt/Ltr/Clts/Wbinvd/Invd/Wrmsr/Getsecd/Sysretd   525 total   ->  0
+Lldt/Ltr/Clts/Wbinvd/Invd/Wrmsr/Getsecd/Sysretd   584 total   ->  0
+  (200 / 156 / 63 / 48 / 29 / 10 / 19 / 59)
 Lar/Lsl/Verr/Verw/Str (plan item X2)              605 total   ->  1
 ```
 

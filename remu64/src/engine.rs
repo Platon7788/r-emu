@@ -17,10 +17,22 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register 
 ///
 /// **This selects a decoding width and an address width. It does not select a
 /// memory model: remu64 is flat-address-space only in all three modes.** The
-/// engine consults this enum in exactly three places — [`Engine::stack_width`]
-/// (the width of a push/pop slot), the decoder's bitness, and the mask
-/// `calculate_memory_address` applies to a computed address. Nothing else in the
-/// engine reads it, and in particular nothing derives a segment base from it.
+/// engine reads this enum in exactly three places, of which **two are live**:
+///
+/// * [`Engine::stack_width`] — the width the *stack pointer* is masked to, so
+///   `SP` wraps within 16 bits in `Mode16`. It is not the size of a push/pop
+///   slot: that comes from iced's `Instruction::stack_pointer_increment`, and
+///   therefore from the decode width, not from here.
+/// * The decoder's bitness.
+/// * `calculate_memory_address`'s `CodeSize::Unknown` arm, which is a **dead
+///   fallback**. iced stamps `code_size()` from the decoder's bitness, so
+///   `Unknown` never occurs on a decoded instruction, and address truncation is
+///   really driven by `inst.code_size()` — which the mode reaches through that
+///   same bitness. Mutating this arm alone changes nothing observable.
+///
+/// Nothing else in the engine reads it, and in particular nothing derives a
+/// segment base from it. `tests/mode16_semantics_test.rs` executes both live
+/// consults and the flat-address-space consequence below.
 ///
 /// A segment base is whatever a caller wrote into
 /// [`CpuState::segments`](crate::CpuState) (see [`Engine::set_fs_base`]), it is
@@ -30,9 +42,10 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register 
 /// guest can establish for itself.
 #[derive(Debug, Clone, Copy)]
 pub enum EngineMode {
-    /// 16-bit decoding, a 2-byte stack slot, and addresses truncated to 16 bits
-    /// — **on a flat address space, with no real-mode segmentation**. This is
-    /// the whole of what `Mode16` does.
+    /// 16-bit decoding, a 2-byte stack slot with `SP` wrapping at 16 bits, and
+    /// addresses truncated to 16 bits — **on a flat address space, with no
+    /// real-mode segmentation**. This is the whole of what `Mode16` does, and
+    /// `tests/mode16_semantics_test.rs` executes all of it.
     ///
     /// It is deliberately not a real-mode model, and the difference is not
     /// subtle: `mov ax, 0x1234` / `mov ds, ax` writes `ds.selector` and leaves
@@ -239,7 +252,14 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         self.cpu.segments.fs.base = base;
     }
 
-    /// Width in bytes of the stack pointer / a stack push-pop slot for the current mode.
+    /// Width in bytes the **stack pointer** is masked to in the current mode, so
+    /// that `SP` wraps at 16 bits in `Mode16` and `ESP` at 32 in `Mode32`.
+    ///
+    /// This is not the size of a push/pop slot. Every caller takes that from
+    /// `stack_operand_size` — iced's `stack_pointer_increment` for the decoded
+    /// instruction — and uses this only to mask `RSP` before and after moving
+    /// it. The two agree in ordinary code and are separable at a wrap, which is
+    /// what `tests/mode16_semantics_test.rs` separates them with.
     pub fn stack_width(&self) -> usize {
         match self.mode {
             EngineMode::Mode64 => 8,

@@ -232,11 +232,19 @@ at ~2000× the cost.
   (`control_flow.rs:462-471`) already does it correctly and is the model.
 - [x] **4B.8 — done (production.md P5.5/X5, 2026-09-05): documented, not built.**
   `EngineMode::Mode16` and each of its sibling variants now carry doc comments saying exactly what
-  the mode does — a 2-byte stack slot, 16-bit decoding, 16-bit address truncation, and nothing else,
-  because those are the only three places the whole engine consults `EngineMode` — and saying in as
-  many words that `mov ax, 0x1234 / mov ds, ax` followed by `[bx]` resolves to `BX` where hardware
-  gives `DS * 16 + BX`. `remu64/src/lib.rs` carries the same limitation under "What this emulator
-  does not model", which is where a user of the crate meets it, and `README.md` points at both.
+  the mode does — a 2-byte stack slot with `SP` wrapping at 16 bits, 16-bit decoding, 16-bit address
+  truncation, and nothing else, because those are the only places the whole engine reads
+  `EngineMode` — and saying in as many words that `mov ax, 0x1234 / mov ds, ax` followed by `[bx]`
+  resolves to `BX` where hardware gives `DS * 16 + BX`. `remu64/src/lib.rs` carries the same
+  limitation under "What this emulator does not model", which is where a user of the crate meets it,
+  and `README.md` points at both. **Corrected 2026-09-05 (task 34):** of the three reads only two
+  are live — the `CodeSize::Unknown` fallback never fires, because iced stamps `code_size()` from
+  the decoder's bitness — and `stack_width` masks the stack *pointer* rather than sizing the slot,
+  which comes from iced's `stack_pointer_increment`. **And the whole of it is now executed** by
+  `remu64/tests/mode16_semantics_test.rs`, which pins the wrong answer deliberately and says so;
+  before it, all three behaviours could be changed at once with the workspace staying green.
+  Current line references for the diagnosis quoted below: the segment-selector write is
+  `cpu.rs:987-992` and the prefix check is `engine.rs:2576`.
   **The diagnosis below was already right and was re-verified rather than re-discovered** — it is
   the reason the decision could be taken in an hour. Original text:
 - [ ] ~~**4B.8 Decide Mode16's status, in writing.**~~ Segment bases are never added except under

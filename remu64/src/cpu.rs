@@ -395,7 +395,8 @@ pub const TSC_TICKS_PER_READ: u64 = 100;
 ///   exactly **one** survives an export-anchored decode, against a baseline that
 ///   predicts ~141. Like most of that sample's tail, they are jump-table bytes
 ///   read as code. See `remu64-coverage/src/main.rs`, "How much noise, measured".
-///   The 59-binary x64 sample is *function-scoped*, so that discount does not
+///   The x64 sample — 58 of the 59 entries in `samples/deep64.list` are present
+///   on the measuring host — is *function-scoped*, so that discount does not
 ///   apply to it and it was measured separately, against a `.pdata`-seeded
 ///   descent with **88.22%** recall: `STR` 0 of 20 sites, `VERR` 0 of 37,
 ///   `VERW` 0 of 19, `LAR` 0 of 4 — and `LSL` **2 of 3, both in `ntdll.dll`**.

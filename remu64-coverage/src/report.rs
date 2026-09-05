@@ -148,6 +148,15 @@ pub struct Tally {
     pub distinct_running: usize,
     pub functions: u64,
     pub functions_halting: u64,
+    /// How many binaries in this sample had no `.pdata`, so `main::Scanned::base`
+    /// fell back to a linear sweep for them.
+    ///
+    /// A *per-binary* count on purpose. The aggregate `functions` is a sum, so a
+    /// single `.pdata`-bearing image dropped into an otherwise 32-bit list would
+    /// take it off zero and silence [`linear_sweep_caveat`] for the whole table —
+    /// which is the failure that matters, a caveat printed too often being the
+    /// harmless direction.
+    pub binaries_linearly_swept: usize,
     pub binaries_with_no_halting_function: usize,
     pub missing: Vec<MissingRow>,
 }
@@ -218,6 +227,7 @@ pub fn tally(
         .clone()
         .filter(|s| s.functions > 0 && s.functions_halting == 0)
         .count();
+    let binaries_linearly_swept = mine.clone().filter(|s| s.functions == 0).count();
 
     Tally {
         label,
@@ -232,6 +242,7 @@ pub fn tally(
         distinct_running,
         functions,
         functions_halting,
+        binaries_linearly_swept,
         binaries_with_no_halting_function,
         missing,
     }
@@ -298,23 +309,42 @@ pub fn render_per_binary(stats: &[FileStat]) {
 /// for six waves and is a switch jump table read as code; `HLT` in 40 of 43
 /// user-mode DLLs was never possible.
 ///
-/// Keyed on `functions == 0` — no `.pdata`, so `main::Scanned::base` fell back
-/// to the linear sweep — rather than on the bitness, because the property that
-/// makes the tail noisy is the sweep and not the width. See `main`'s "How much
-/// noise, measured" and `docs/research/2026-09-02-real-binary-coverage.md`
-/// §3.3a.
-fn linear_sweep_caveat(t: &Tally) -> Option<&'static str> {
-    if t.functions != 0 {
+/// Keyed on how many *binaries* had no `.pdata` — so `main::Scanned::base` fell
+/// back to the linear sweep for them — rather than on the bitness, because the
+/// property that makes the tail noisy is the sweep and not the width.
+///
+/// **Per binary, because that is the direction that fails safe.** The obvious
+/// predicate is the aggregate `t.functions == 0`. It is correct for a list that
+/// is wholly one way or wholly the other, and wrong for a mixed one in the way
+/// that costs: `functions` is a sum over the sample, so a single
+/// `.pdata`-bearing image appearing in a 32-bit list takes it off zero and
+/// removes the warning from the *entire* table rather than weakening it.
+/// Counting binaries means a mixed sample still warns, and says what fraction of
+/// itself the warning is about.
+///
+/// See `main`'s "How much noise, measured" and
+/// `docs/research/2026-09-02-real-binary-coverage.md` §3.3a.
+fn linear_sweep_caveat(t: &Tally) -> Option<String> {
+    if t.binaries_linearly_swept == 0 {
         return None;
     }
-    Some(
-        "  NOTE: this sample has no .pdata and was swept linearly, so this table is\n\
+    let scope = if t.binaries_linearly_swept == t.binaries {
+        "this sample has no .pdata and was swept linearly, so this table is".to_string()
+    } else {
+        format!(
+            "{} of this sample's {} binaries have no .pdata and were swept linearly,\n\
+             \x20 so part of this table is",
+            t.binaries_linearly_swept, t.binaries
+        )
+    };
+    Some(format!(
+        "  NOTE: {scope}\n\
          \x20 dominated by data-in-code. Measured (X3): 23.3% of all instructions in a\n\
          \x20 linear 32-bit sweep are also starts under an export-anchored decode, but\n\
          \x20 only 0.7% of the sites below are. Read every count here as an upper bound\n\
          \x20 of roughly 32x, and confirm a row against an anchored sweep before sizing\n\
-         \x20 work by it.\n",
-    )
+         \x20 work by it.\n"
+    ))
 }
 
 pub fn render_tally(t: &Tally) {
@@ -423,10 +453,15 @@ mod tests {
     }
 
     fn empty_tally(functions: u64) -> Tally {
+        sample_tally(1, if functions == 0 { 1 } else { 0 }, functions)
+    }
+
+    /// `binaries` images, `linear` of which had no `.pdata`.
+    fn sample_tally(binaries: usize, linear: usize, functions: u64) -> Tally {
         Tally {
             label: "test",
             bitness: 32,
-            binaries: 1,
+            binaries,
             instructions: 0,
             reach_arm: 0,
             running: 0,
@@ -436,6 +471,7 @@ mod tests {
             distinct_running: 0,
             functions,
             functions_halting: 0,
+            binaries_linearly_swept: linear,
             binaries_with_no_halting_function: 0,
             missing: Vec::new(),
         }
@@ -454,6 +490,31 @@ mod tests {
             "the measured tail rate must be quoted"
         );
         assert!(linear_sweep_caveat(&empty_tally(1)).is_none());
+    }
+
+    /// The fail-safe direction, and the reason the predicate counts binaries
+    /// rather than reading the aggregate `functions`.
+    ///
+    /// A 43-binary list where one image happens to carry `.pdata` sums to
+    /// `functions > 0`, which under the old predicate silenced the caveat for
+    /// the *whole* table — 42 linearly-swept binaries' worth of data-in-code
+    /// presented with no warning at all. It must still warn, and it must say how
+    /// much of the sample it is warning about.
+    #[test]
+    fn a_mixed_sample_still_warns_and_says_how_much_of_it_is_linear() {
+        let mixed = sample_tally(43, 42, 900);
+        let caveat = linear_sweep_caveat(&mixed).expect("a mixed sample must still warn");
+        assert!(
+            caveat.contains("42 of this sample's 43 binaries"),
+            "the caveat must scope itself; got:\n{caveat}"
+        );
+        assert!(
+            caveat.contains("23.3%"),
+            "the baseline must survive scoping"
+        );
+
+        // And the other direction stays silent: every binary function-scoped.
+        assert!(linear_sweep_caveat(&sample_tally(43, 0, 900)).is_none());
     }
 
     /// The finding this ranking exists for: 20,000 occurrences inside a single
