@@ -1597,6 +1597,28 @@ fn odds_and_ends_forms() -> Vec<Form> {
                 .pointing(RBX, MEM_A),
             Code::Xlat_m8,
         ),
+        // The three rows X9 promoted from scaffolding to subject. None was in
+        // the original gap batch — the census called all three covered — and
+        // all three were covered only *inside somebody else's blob*, which
+        // X9's twin rule declines to lean a `CODE32` row on. A case's own blob
+        // here closes a `CODE64` solo row and its `CODE32` twin at once, which
+        // is a better outcome than a second `CODE32` case would have been.
+        form(
+            // `66 C7 /0 iw`, written out because the assembler prefers the
+            // shorter `B8+r` form and that is `Mov_r16_imm16`, a different row.
+            Case::new("mov bx, imm16 (C7 /0)", vec![0x66, 0xC7, 0xC3, 0x0D, 0xF0]).defined(ALL),
+            Code::Mov_rm16_imm16,
+        ),
+        form(
+            Case::new("pushfw alone", vec![0x66, 0x9C]).defined(ALL),
+            Code::Pushfw,
+        ),
+        // `FWAIT`, alone. It checks for a pending unmasked x87 exception and
+        // there is never one here, so what a case compares is that both engines
+        // did nothing at all — which is the whole content of the row, and is
+        // not what `x87.rs` tests, where every `9B` is folded into a sequence
+        // whose subject is the instruction after it.
+        form(Case::new("fwait", vec![0x9B]).defined(ALL), Code::Wait),
     ]
 }
 
@@ -2400,7 +2422,14 @@ fn the_roster_claims_the_encodings_the_batch_is_defined_by() {
 ///
 /// 166 when the batch landed; **173** after `the_segment_reads` closed the read
 /// direction of the segment registers, which the wave before it had exempted.
-const ROSTER_ENCODINGS: usize = 173;
+///
+/// **176 after X9.** `Mov_rm16_imm16`, `Pushfw` and `Wait` were already
+/// *covered* — the three of them only ever inside somebody else's sequence —
+/// and X9's twin rule is what named them: a `CODE32` row may not lean on a
+/// scaffolding-only `CODE64` twin, so the census listed all three as residue.
+/// A case's own blob closes the `CODE64` solo row and the `CODE32` twin row
+/// together, which is why they are here rather than in `mode32_forms.rs`.
+const ROSTER_ENCODINGS: usize = 176;
 
 /// No two cases in this file share a name.
 ///

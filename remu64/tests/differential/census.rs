@@ -333,6 +333,23 @@ const CODE_MARKER: &str = "code-census:";
 /// would quietly conflate the two.
 const SOLO_MARKER: &str = "code-census-solo:";
 
+/// Prefix of the lines that carry the **bytes** of a variant executed alone.
+///
+/// The rest of the line is `<TAG> <Code> <hex>`, and it is written only where
+/// [`SOLO_MARKER`] is written — for a case whose whole blob is that one
+/// instruction. That coupling is not an optimisation, it is the mechanism:
+/// [`twin_bytes`] is the *only* source of encodings the mode-equivalence probe
+/// runs, so a `CODE64` row that stops being a case's own subject stops having
+/// bytes here and its `CODE32` twin cannot be twin-covered on the next run.
+/// There is no table to fall out of step, because there is no table.
+///
+/// The hex is the case's own blob rather than something re-encoded here, so the
+/// probe runs the same bytes the `CODE64` case ran against silicon. That is
+/// what makes twin-coverage a *composition* — hardware verified the bytes at
+/// `CODE64`, the probe shows `Mode32` does the same thing with them — rather
+/// than two separate claims that happen to share a `Code` name.
+const BYTES_MARKER: &str = "code-census-bytes:";
+
 /// The floor on distinct **tests**. Raise it — never lower it.
 ///
 /// Nine was the state before task X1: one BCD test, four decode tests, four
@@ -346,7 +363,13 @@ const SOLO_MARKER: &str = "code-census-solo:";
 ///
 /// Twenty-two is that plus `final_forms.rs`'s one, which carries the 55
 /// `CODE32` rows of the final gap batch.
-const MODE32_FLOOR: usize = 22;
+///
+/// Twenty-eight is that plus `mode32_forms.rs`'s six, which carry the 51
+/// `CODE32` rows X9's census generated as having **no `CODE64` twin at all** —
+/// the sixteen conditional branches at two widths, the eight `82` group-1
+/// aliases, `INC`/`DEC r16`, the `r/m32` stack forms, the near transfers and
+/// the `66`-prefixed `ARPL`.
+const MODE32_FLOOR: usize = 28;
 
 /// The floor on distinct **cases**, which is the one that notices a roster
 /// being hollowed out rather than unhooked. See the header.
@@ -356,8 +379,11 @@ const MODE32_FLOOR: usize = 22;
 /// covered count of 55 out of 2,257 meant in practice. 245 after
 /// `bmi_forms.rs`'s thirteen. 284 after `vex_vector_forms.rs`'s thirty-nine.
 ///
-/// 339 after `final_forms.rs`'s fifty-five.
-const MODE32_CASE_FLOOR: usize = 339;
+/// 339 after `final_forms.rs`'s fifty-five. 402 after `mode32_forms.rs`'s
+/// sixty-three — more cases than rows, because both `INC r16` and `DEC r16`
+/// run all eight registers of their opcode-embedded field rather than a sample
+/// of it.
+const MODE32_CASE_FLOOR: usize = 402;
 
 /// Note that the calling test executed a Mode32 case.
 ///
@@ -448,6 +474,8 @@ fn code_census_lines(insn: &[u8], mode32: bool) -> String {
         text.push_str(&format!("{CODE_MARKER} {row}\n"));
         if alone {
             text.push_str(&format!("{SOLO_MARKER} {row}\n"));
+            let hex: String = insn.iter().map(|b| format!("{b:02x}")).collect();
+            text.push_str(&format!("{BYTES_MARKER} {row} {hex}\n"));
         }
     }
     text
@@ -745,6 +773,46 @@ fn solo_rows(text: &str) -> BTreeSet<String> {
     rows_marked(text, SOLO_MARKER)
 }
 
+/// The `CODE64` encodings a case ran **as its own subject**, keyed by `Code`
+/// name and holding every distinct blob that did so.
+///
+/// This is the twin relation, and it is generated: the key is the same `Code`
+/// string `isa_surface.expected` uses at both bitnesses, so a reader follows
+/// `CODE32 Add_rm32_r32` to `CODE64 Add_rm32_r32` by reading it, and the value
+/// is the bytes that `CODE64` case handed the silicon.
+///
+/// A `Code` with several cases contributes several blobs and the probe must
+/// agree on **all** of them, capped at [`TWIN_BLOBS_PROBED`] so that a family
+/// with a hundred cases cannot make the census cost a hundred times more than
+/// its neighbour. Sorted, so the cap takes the same blobs on every run.
+fn twin_bytes(text: &str) -> BTreeMap<String, BTreeSet<Vec<u8>>> {
+    let mut out: BTreeMap<String, BTreeSet<Vec<u8>>> = BTreeMap::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim_end().strip_prefix(BYTES_MARKER) else {
+            continue;
+        };
+        let mut it = rest.trim().split(' ');
+        let (Some(tag), Some(name), Some(hex)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        if tag != "CODE64" || hex.len() % 2 != 0 || hex.is_empty() {
+            continue;
+        }
+        let Some(bytes) = (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
+            .collect::<Option<Vec<u8>>>()
+        else {
+            continue;
+        };
+        out.entry(name.to_string()).or_default().insert(bytes);
+    }
+    out
+}
+
+/// How many distinct blobs of one `Code` the probe runs before it stops. See
+/// [`twin_bytes`].
+const TWIN_BLOBS_PROBED: usize = 4;
+
 fn rows_marked(text: &str, marker: &str) -> BTreeSet<String> {
     text.lines()
         .filter_map(|line| line.trim_end().strip_prefix(marker))
@@ -966,7 +1034,13 @@ const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1771;
 /// `NOT`, `XCHG`, `XLAT` and the six divides. The divides are the ones that
 /// matter beyond the count: they are what makes "`Case::divides` is honoured in
 /// both modes" a measurement rather than a claim.
-const CODE32_COVERED_FLOOR: usize = 290;
+///
+/// **345 after `mode32_forms.rs`**, which is X9's no-twin batch: 51 rows the
+/// twin rule can never reach because there is no `CODE64` row of the same
+/// `Code` to compose with, plus four scaffolding rows its sequences pick up
+/// (`Add_EAX_imm32`, `Sub_rm32_imm8`, `Xor_rm32_r32` and `Mov_rm32_imm32` in
+/// this mode).
+const CODE32_COVERED_FLOOR: usize = 345;
 
 /// The ceiling on exempted `CODE64` rows — the floor's dual.
 ///
@@ -1081,9 +1155,38 @@ const GAP_LIST_HEADER: &str = "\
 # new encoding that started dispatching without a case, and it is the whole
 # reason this list is still generated.
 #
-# The rest of the list is CODE32, and it is 1,838 rows. Read it with two
-# corrections, both of which were written for the CODE64 half and both of which
-# still apply here:
+# The rest of the list is CODE32. It is 1,783 rows, and **215 of them are the
+# work** -- the other 1,568 are TWIN-COVERED and are listed separately at the
+# bottom, under their own heading, so that nobody sizes the work off a list that
+# includes them.
+#
+# A TWIN-COVERED row has no case of its own. What it has is a CODE64 row of the
+# identical Code covered as a case's own subject -- hardware-verified, by that
+# case -- plus a mode-equivalence probe that ran that case's own bytes at Mode32
+# and at Mode64 in THIS RUN and found identical state. See mode_probe.rs. It is
+# not coverage and it is not an exemption; it is the composition of the two
+# halves, and either half failing puts the row back in the residue the same run.
+#
+# Each residue row carries the reason the rule does not reach it, generated:
+#   no-twin-row           no CODE64 Executes row of this Code exists at all, so
+#                         there is nothing to compose with. mode32_forms.rs is
+#                         where the writable part of this set gets written.
+#   twin-scaffolding-only the CODE64 twin is covered, but only inside somebody
+#                         else's blob. Sequence-only coverage is weak coverage
+#                         -- CODE64_SOLO_FLOOR exists to say so -- and leaning a
+#                         second bitness on it would launder that weakness. The
+#                         fix is usually to make the CODE64 twin a subject,
+#                         which closes both rows at once.
+#   not-the-same-encoding the bytes are not one encoding in the two modes, so
+#                         the twin is a different instruction. The moffs rows
+#                         live here: their absolute address is 64 bits wide at
+#                         CODE64 and 32 at CODE32.
+#   probe-rejected        the probe ran and remu64 does something different in
+#                         the two modes. This row needs a Mode32 case.
+#   probe-inconclusive    both engines refused, so nothing was compared.
+#
+# Read the residue with two corrections, both of which were written for the
+# CODE64 half and both of which still apply here:
 #
 # (a) Some rows are alias noise and should be discounted before anyone sizes
 #     the work: the fence rows (LFENCE/MFENCE/SFENCE, each with seven ModRM
@@ -1106,6 +1209,17 @@ const GAP_LIST_HEADER: &str = "\
 #     undefined for a count other than 1 -- not the modulo-9/17 reduction,
 #     which cases.rs already covers through the CL forms); the 16-bit stack
 #     forms; and the Loop/Jecxz counter-register pairs.
+#     THE 16-BIT STACK FORMS HAVE BEEN MEASURED AND THE ENTRY ABOVE IS WRONG
+#     ABOUT THEM. X9 expected stack_width to separate the modes for Push_r16,
+#     Pop_r16, Leavew, Enterw and their neighbours, and ran the probe instead of
+#     assuming: it separates none of them. An encoding whose Code is the same at
+#     both bitnesses and whose operand size is 16 moves the stack pointer by two
+#     in BOTH modes, so the four-versus-eight slot never enters into it, and
+#     stack_width's only effect -- masking RSP to the mode's width -- is
+#     invisible for any RSP a 32-bit program could hold. The rows where the slot
+#     really does differ (PUSH r32 against PUSH r64) are a different Code at the
+#     two bitnesses and appear here as no-twin-row instead. See
+#     mode_probe.rs::the_sixteen_bit_stack_forms_do_not_diverge.
 #     VEX_Vmovsd_xmm_xmm_xmm_0F11 was on this list and has been taken off it:
 #     its 0F10 twin is covered and merges identically, so the merging is
 #     already hardware-proven, and the 0F11 memory form is a *store* that
@@ -1160,7 +1274,13 @@ const GAP_LIST_HEADER: &str = "\
 /// whole blob: a `push fs` and a `mov word [rsp+d], fs` need no preamble,
 /// because the input they read is seeded into remu64 before the draw rather
 /// than built by an instruction in front of them.
-const CODE64_SOLO_FLOOR: usize = 2053;
+/// **2,058 after X9**, which is the shape of promotion this project prefers to
+/// a second case: five rows that were covered only as scaffolding
+/// (`And_AX_imm16`, `Test_rm8_imm8` in `alu_forms.rs`; `Mov_rm16_imm16`,
+/// `Pushfw` and `Wait` in `final_forms.rs`) became a case's own subject, which
+/// closes a `CODE64` solo row and its `CODE32` twin row at the same time. The
+/// covered floor above does not move with them: they were already covered.
+const CODE64_SOLO_FLOOR: usize = 2058;
 
 /// The CODE32 counterpart of [`CODE64_SOLO_FLOOR`].
 ///
@@ -1181,7 +1301,98 @@ const CODE64_SOLO_FLOOR: usize = 2053;
 /// single-instruction blob: that roster has no sequences at all, because the
 /// one thing in it that needed a preamble in 64-bit mode - the counter
 /// branches - is `counters32.rs`'s subject in this mode already.
-const CODE32_SOLO_FLOOR: usize = 271;
+///
+/// 282 after `mode32_forms.rs`. Eleven of its 51 rows are a case's whole blob —
+/// the eight `82` aliases, `INC r16`, `DEC r16` and the `66`-prefixed `ARPL` —
+/// and the other forty are not, because a branch needs arms to record which way
+/// it went and an indirect transfer needs the `call $+0; pop` that reads its own
+/// EIP. That 11/40 split is the widest any wave has had and is why this floor
+/// is separate from the covered one.
+const CODE32_SOLO_FLOOR: usize = 282;
+
+/// The floor on `CODE32` rows that are **twin-covered** — X9's rule.
+///
+/// A third population, deliberately not folded into
+/// [`CODE32_COVERED_FLOOR`]. A twin-covered row has **no case of its own**;
+/// what it has is a `CODE64` twin of the identical `Code` covered as a case's
+/// own subject, plus a mode-equivalence probe that ran *that case's own bytes*
+/// at `Mode32` and at `Mode64` in this run and found identical state. See
+/// `mode_probe.rs`.
+///
+/// It gets its own floor for the reason the solo floors are separate from the
+/// covered ones: a ratchet only ratchets on the unit it counts, and merging
+/// this into the covered number would make twin-coverage shrinking indis-
+/// tinguishable from case-coverage shrinking — and would let the weaker claim
+/// be read as the stronger one.
+///
+/// **A twin-covered row is not exempt and is not covered.** An exemption says
+/// no case can be written; coverage says a comparison against silicon exists.
+/// This says: a comparison against silicon exists *at the other bitness*, and
+/// the two bitnesses were measured to do the same thing. If either half stops
+/// being true the row is back in the gap list the same run — the `CODE64` case
+/// disappearing takes its bytes with it, and a handler that gains a mode
+/// dependence diverges in the probe.
+const CODE32_TWIN_FLOOR: usize = 1568;
+
+/// The part of [`CODE32_TWIN_FLOOR`] that does not depend on AVX-512, and so
+/// holds on every host this suite runs on.
+///
+/// The same argument as [`CODE64_COVERED_FLOOR_ANY_HOST`], one population
+/// along, and it is needed for the same reason: twin-coverage is computed from
+/// bytes recorded by `CODE64` cases, so a host missing an AVX-512 bit loses the
+/// EVEX twins along with the EVEX cases, and a single number over the whole set
+/// could only ever be as strong as the weakest host. Every non-EVEX twin's
+/// bytes come from a case that needs no AVX-512 bit at all.
+const CODE32_TWIN_FLOOR_ANY_HOST: usize = 1088;
+
+/// The floor on twin-covered rows whose probe reached [`Regime::Boundary`] —
+/// the ones for which the address-size mask was **exercised** rather than
+/// merely not contradicted.
+///
+/// It is the ratchet under the trap X9 was written against: "the address-size
+/// axis is one implementation, not 1,573 rows" is true, and it is exactly the
+/// kind of true statement that turns into a declaration that the axis is
+/// covered. This number says how many rows put a real wrapping effective
+/// address through the engine, and it goes red if that stops happening.
+///
+/// It is much smaller than the twin-covered count, and deliberately not padded
+/// to look better: reaching the wrap needs a `base + index*scale` whose sum
+/// crosses 4 GiB with both registers inside 32 bits, so an encoding whose only
+/// case is `[rsp+0x40]` cannot reach it at all — not because the probe is weak
+/// but because such an address cannot wrap in 32-bit mode either.
+///
+/// [`Regime::Boundary`]: crate::mode_probe
+const BOUNDARY_REACHED_FLOOR: usize = 204;
+
+/// The floor on `CODE32` rows the probe **actually ran** — the ones that had a
+/// `CODE64` twin covered as a subject, so bytes existed to run.
+///
+/// [`CODE32_TWIN_FLOOR`] counts the rows that *passed*; this one counts the
+/// rows that were *asked*, and the two catch different losses. If the bytes
+/// marker stopped being written, or `Harness::run_all` stopped being the single
+/// way in, every row would fall to `twin-not-a-subject` and the twin floor
+/// would go red for a reason that has nothing to do with the engine's
+/// behaviour. This floor is what names that case in the failure message
+/// instead.
+///
+/// **What no floor here can catch, said out loud rather than papered over.** A
+/// probe rewritten to answer `Equivalent` unconditionally is the cheapest way
+/// to make this file report good news, and it moves every number in this module
+/// *upwards*: a floor cannot see a count go up. A floor on rejections was tried
+/// and is worse than nothing — measured, the probe rejects **zero** rows on
+/// this tree, because remu64's three mode-dependent sites turn out not to be
+/// reachable by any encoding that decodes identically at both bitnesses (see
+/// `mode_probe.rs`'s header on `stack_width`), so such a floor would be a
+/// permanent zero pretending to be a ratchet.
+///
+/// What guards that direction is `mode_probe.rs`'s own unit tests, and they
+/// guard it end to end rather than only at the pre-checks:
+/// `a_mode_dependent_execution_is_caught` runs the probe's own comparison over
+/// two engines that genuinely differ and requires it to say so. Stub the probe
+/// out and that test fails, along with the four that pin the pre-checks. Same
+/// shape as `a_lone_instruction_is_marked_solo_and_a_sequence_is_not` guarding
+/// the solo marking this rule is built on.
+const CODE32_PROBED_FLOOR: usize = 1574;
 
 /// Partition the `Executes` set by whether an oracle case executes it, and
 /// hold the covered half to a floor.
@@ -1294,6 +1505,102 @@ fn the_oracle_covers_what_it_claims_to() {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // X9: the twin relation, and the probe that turns it from a claim into a
+    // measurement. See `mode_probe.rs` for the rule and for what each regime
+    // exercises; what happens *here* is only the bookkeeping, and the reason
+    // that bookkeeping is in this function is that both halves of the rule are
+    // already in scope: `executes64_names` is the surface file's own CODE64
+    // half, and `twins` is the record of what ran as a case's own subject.
+    //
+    // Nothing below is allowed to make a row look covered. The twin-covered
+    // set is kept as its own population, printed as its own line, floored by
+    // its own number, and subtracted from nothing.
+    // -----------------------------------------------------------------------
+    let executes64_names: BTreeSet<String> = surface
+        .iter()
+        .filter(|(key, class)| key.starts_with("CODE64") && *class == "Executes")
+        .filter_map(|(key, _)| key.split_once(' ').map(|(_, n)| n.to_string()))
+        .collect();
+    let twins = twin_bytes(&run.census);
+    let mut twin_verdict: BTreeMap<String, String> = BTreeMap::new();
+    let mut twin_detail: BTreeMap<String, String> = BTreeMap::new();
+    // Rows for which the probe could actually steer an effective address past
+    // 4 GiB, so the address-size mask was exercised rather than merely not
+    // contradicted. Reported separately: see `mode_probe::reaches_the_boundary`.
+    let mut boundary_reached: BTreeSet<String> = BTreeSet::new();
+    for name in &uncovered_rows["CODE32"] {
+        if !executes64_names.contains(name) {
+            twin_verdict.insert(name.clone(), "no-twin-row".to_string());
+            continue;
+        }
+        let Some(blobs) = twins.get(name) else {
+            // The strict reading, taken deliberately: a `CODE64` twin that is
+            // covered only as scaffolding inside somebody else's blob is not a
+            // twin. `CODE64_SOLO_FLOOR` exists as a separate ratchet precisely
+            // because sequence-only coverage is weak coverage, and leaning a
+            // second bitness on it would launder that weakness into a
+            // stronger-sounding claim.
+            let why = if recorded.contains(&format!("CODE64 {name}")) {
+                "twin-scaffolding-only"
+            } else {
+                "twin-not-a-subject"
+            };
+            twin_verdict.insert(name.clone(), why.to_string());
+            continue;
+        };
+        // Every blob must agree. A `Code` whose cases include one form the
+        // probe rejects is not mode-independent just because its other forms
+        // are, and picking the agreeable one would be the assumed
+        // classification this whole item is written against.
+        let mut worst: Option<crate::mode_probe::Verdict> = None;
+        for bytes in blobs.iter().take(TWIN_BLOBS_PROBED) {
+            if crate::mode_probe::reaches_the_boundary(bytes) {
+                boundary_reached.insert(name.clone());
+            }
+            let verdict = crate::mode_probe::probe(bytes);
+            if verdict != crate::mode_probe::Verdict::Equivalent {
+                worst = Some(verdict);
+                break;
+            }
+            worst.get_or_insert(verdict);
+        }
+        let verdict = worst.unwrap_or(crate::mode_probe::Verdict::Inconclusive(
+            "no blob recorded".to_string(),
+        ));
+        twin_verdict.insert(name.clone(), verdict.label().to_string());
+        if !verdict.detail().is_empty() {
+            twin_detail.insert(name.clone(), verdict.detail().to_string());
+        }
+    }
+    let mut twin_tally: BTreeMap<&str, usize> = BTreeMap::new();
+    for label in twin_verdict.values() {
+        *twin_tally.entry(label.as_str()).or_default() += 1;
+    }
+    let twin_covered: BTreeSet<&String> = twin_verdict
+        .iter()
+        .filter(|(_, label)| label.as_str() == "twin-covered")
+        .map(|(name, _)| name)
+        .collect();
+    let t32 = twin_covered.len();
+    let t32_non_evex = twin_covered
+        .iter()
+        .filter(|name| !name.starts_with("EVEX_"))
+        .count();
+    let residue32 = uncovered_rows["CODE32"].len() - t32;
+    // The rows the probe was actually *asked about* — those with a twin covered
+    // as a subject, so bytes existed to run. Everything else was decided before
+    // an engine started.
+    let probed32 = twin_verdict
+        .values()
+        .filter(|label| {
+            !matches!(
+                label.as_str(),
+                "no-twin-row" | "twin-scaffolding-only" | "twin-not-a-subject"
+            )
+        })
+        .count();
+
     let (c64, u64_, x64) = sizes["CODE64"];
     let (c32, u32_, x32) = sizes["CODE32"];
     // Covered as a case's own subject: the covered rows less the ones only ever
@@ -1312,6 +1619,37 @@ fn the_oracle_covers_what_it_claims_to() {
          exempt ceiling {CODE32_EXEMPT_CEILING}).\n",
         c32 + u32_ + x32
     ));
+    // The three populations, kept visibly apart. A single merged "covered"
+    // number would make the twin rule look like the coverage it is standing in
+    // for, which is the whole failure mode X9 was written against.
+    text.push_str(&format!(
+        "  of those {u32_} uncovered CODE32 rows, {t32} are TWIN-COVERED \
+         (floor {CODE32_TWIN_FLOOR}; {t32_non_evex} of them non-EVEX, floor \
+         {CODE32_TWIN_FLOOR_ANY_HOST}) and {residue32} are the residue. \
+         Twin-covered is NOT covered: the row has no case of its own, its \
+         CODE64 twin is covered as a case's own subject, and the \
+         mode-equivalence probe ran at Mode32 and Mode64 in this run, from \
+         identical state, and found identical state — on that case's own bytes \
+         for the semantics, and on the same Code with an index register added \
+         for the address-size mask.\n"
+    ));
+    text.push_str(&format!(
+        "  the probe was run for {probed32} of them (floor \
+         {CODE32_PROBED_FLOOR}); the rest were decided before an engine \
+         started, for want of a CODE64 twin covered as a subject. Of those, \
+         {} reached the Boundary regime (floor {BOUNDARY_REACHED_FLOOR}) — the \
+         encodings whose effective address the probe could steer past 4 GiB \
+         with every register still inside 32 bits, which is the only shape in \
+         which the address-size mask does anything at all.\n",
+        boundary_reached.len()
+    ));
+    text.push_str("  residue, by the reason the rule does not reach it:\n");
+    for (label, count) in &twin_tally {
+        if *label == "twin-covered" {
+            continue;
+        }
+        text.push_str(&format!("    {count:>5}  {label}\n"));
+    }
     for (label, rows) in &exempt_by_rule {
         let reason = rules
             .iter()
@@ -1373,8 +1711,30 @@ fn the_oracle_covers_what_it_claims_to() {
     let mut dump = String::from(GAP_LIST_HEADER);
     for (tag, rows) in &uncovered_rows {
         for row in rows {
-            dump.push_str(&format!("{tag} {row}\n"));
+            // The verdict map is keyed on the `Code` name alone, because the
+            // twin relation is exactly "the same name at the other bitness".
+            // So a CODE64 row must not read its twin's label off it: when the
+            // CODE64 gap list stops being empty, the reason is that a CODE64
+            // encoding lost its case, not anything about the rule.
+            match twin_verdict.get(row).filter(|_| *tag == "CODE32") {
+                // Twin-covered rows are listed separately, below the residue,
+                // so that nobody sizes the work off a list that includes them
+                // and nobody mistakes the list for coverage.
+                Some(label) if label == "twin-covered" => {}
+                Some(label) => {
+                    let detail = twin_detail.get(row).map(String::as_str).unwrap_or("");
+                    if detail.is_empty() {
+                        dump.push_str(&format!("{tag} {row}\t[{label}]\n"));
+                    } else {
+                        dump.push_str(&format!("{tag} {row}\t[{label}: {detail}]\n"));
+                    }
+                }
+                None => dump.push_str(&format!("{tag} {row}\n")),
+            }
         }
+    }
+    for row in &twin_covered {
+        dump.push_str(&format!("TWIN-COVERED CODE32 {row}\n"));
     }
     for (tag, rows) in &sequence_rows {
         for row in rows {
@@ -1484,6 +1844,33 @@ fn the_oracle_covers_what_it_claims_to() {
          variants, below the floor of {CODE32_SOLO_FLOOR}."
     );
 
+    // X9's two ratchets. The first is the ordinary floor on the twin-covered
+    // population; the second is the one that makes the rule a gate, and it runs
+    // here — before the host guard — for the same reason the exemption ceilings
+    // do: it measures the *probe*, and a host missing a feature has no bearing
+    // on whether somebody made the probe stop rejecting things.
+    assert!(
+        boundary_reached.len() >= BOUNDARY_REACHED_FLOOR,
+        "the probe steered an effective address past 4 GiB for only {} rows,          below the floor of {BOUNDARY_REACHED_FLOOR}. The address-size mask is          one implementation shared by every memory operand, which is exactly          why it is easy to declare covered without measuring: this number is          the measurement, and it has fallen.",
+        boundary_reached.len()
+    );
+    assert!(
+        probed32 >= CODE32_PROBED_FLOOR,
+        "the mode-equivalence probe was run for only {probed32} CODE32 rows, \
+         below the floor of {CODE32_PROBED_FLOOR}. That is not a divergence — \
+         it is rows losing the bytes they are probed with, so look at the \
+         CODE64 solo count and at the bytes marker in this file before looking \
+         at any handler."
+    );
+    assert!(
+        t32_non_evex >= CODE32_TWIN_FLOOR_ANY_HOST,
+        "twin-coverage of the **non-EVEX** CODE32 rows fell to {t32_non_evex}, \
+         below the floor of {CODE32_TWIN_FLOOR_ANY_HOST}. Not one of those rows \
+         leans on an AVX-512 case, so this floor holds on every host: either a \
+         CODE64 case stopped being its row's own subject, or a handler gained a \
+         mode dependence the probe can see."
+    );
+
     if first_missing_feature().is_some() {
         return;
     }
@@ -1555,6 +1942,15 @@ fn the_oracle_covers_what_it_claims_to() {
         solo32 >= CODE32_SOLO_FLOOR,
         "oracle Code coverage as a case's *subject* fell to {solo32} CODE32 \
          variants, below the floor of {CODE32_SOLO_FLOOR}."
+    );
+    assert!(
+        t32 >= CODE32_TWIN_FLOOR,
+        "twin-coverage fell to {t32} CODE32 rows, below the floor of \
+         {CODE32_TWIN_FLOOR}. A row is twin-covered only because a probe ran \
+         and passed in this run, so the loss is one of two things and the \
+         residue breakdown above says which: a CODE64 case stopped being its \
+         encoding's own subject and took its bytes with it, or a handler gained \
+         a Mode32 dependence and the probe measured it."
     );
 }
 

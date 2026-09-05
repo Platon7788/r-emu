@@ -552,6 +552,8 @@ mod floats;
 mod fma;
 mod legacy_sse_wide;
 mod mode32;
+mod mode32_forms;
+mod mode_probe;
 mod oracle;
 mod packed;
 mod remu;
@@ -769,6 +771,47 @@ pub enum Mode32Reach {
     /// arrived equal, since the sequence's `cmp` is what installs it.
     /// See `counters32.rs`.
     Counter { reg: usize, reads_zf: bool },
+    /// A conditional branch whose flags come from `cmp left, right`: the `tttn`
+    /// encoding `cc` must have been **true on some draw and false on another**.
+    ///
+    /// A branch case whose draws all went the same way compared one arm of the
+    /// sequence and never reached the other, so an implementation that always
+    /// took the branch — or never did — would have passed it. That is not
+    /// hypothetical for the rarer conditions: `JO` needs a signed `CMP` that
+    /// overflows, and `JP` a particular parity of the low byte.
+    ///
+    /// The condition is evaluated here from the drawn inputs rather than read
+    /// out of the result, which is the only way round that works: the flags the
+    /// branch reads are the ones the sequence's own `cmp` installs, and they are
+    /// gone from the compared state by the time the case ends. It is a
+    /// *coverage* predicate and never a comparison — nothing here decides
+    /// whether a case passes, only whether its draws reached both arms — so
+    /// re-deriving `CMP`'s flags at this one place cannot make a wrong answer
+    /// look right. See `mode32_forms.rs`.
+    Condition { cc: u8, left: usize, right: usize },
+}
+
+/// Whether the `tttn` condition `cc` holds after `cmp left, right` on two
+/// 32-bit values. See [`Mode32Reach::Condition`].
+fn cmp32_condition(cc: u8, left: u32, right: u32) -> bool {
+    let result = left.wrapping_sub(right);
+    let cf = left < right;
+    let zf = result == 0;
+    let sf = result >> 31 != 0;
+    let of = ((left ^ right) & (left ^ result)) >> 31 != 0;
+    let pf = (result as u8).count_ones().is_multiple_of(2);
+    let taken = match cc >> 1 {
+        0 => of,
+        1 => cf,
+        2 => zf,
+        3 => cf || zf,
+        4 => sf,
+        5 => pf,
+        6 => sf != of,
+        _ => zf || (sf != of),
+    };
+    // The low bit of every `tttn` encoding is the negation.
+    taken != (cc & 1 == 1)
 }
 
 /// The bits a counter case's sequence keeps of the drawn counter register.
@@ -2445,6 +2488,9 @@ impl Mode32Tally {
                 self.failed |= !equal;
                 return;
             }
+            Mode32Reach::Condition { cc, left, right } => {
+                cmp32_condition(cc, input.gpr[left] as u32, input.gpr[right] as u32)
+            }
         };
         self.held |= condition;
         self.failed |= !condition;
@@ -2491,6 +2537,17 @@ impl Mode32Tally {
             Mode32Reach::Carry => match (self.held, self.failed) {
                 (false, _) => Some("no draw arrived with CF set".to_string()),
                 (_, false) => Some("no draw arrived with CF clear".to_string()),
+                _ => None,
+            },
+            Mode32Reach::Condition { cc, .. } => match (self.held, self.failed) {
+                (false, _) => Some(format!(
+                    "no draw made condition {cc:#x} true, so the taken arm never \
+                     ran and a branch that never branches would have passed"
+                )),
+                (_, false) => Some(format!(
+                    "every draw made condition {cc:#x} true, so the not-taken arm \
+                     never ran and an unconditional jump would have passed"
+                )),
                 _ => None,
             },
             Mode32Reach::Data { .. } => (self.values.len() < 2).then(|| {

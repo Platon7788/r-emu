@@ -515,6 +515,17 @@ fn accumulator_forms() -> Vec<Form> {
             asm(|a| a.cmp(ax, IMM16)),
             Code::Cmp_AX_imm16,
         ),
+        // `AND AX, imm16` is not part of the original gap batch: the census
+        // called it covered. It was covered **as scaffolding** — some
+        // sequence's `66 25` on its way somewhere else — which is a weaker
+        // thing, and X9 made that weakness visible by refusing to let a
+        // CODE32 row lean on a scaffolding-only twin. One line here makes it a
+        // subject at both bitnesses at once.
+        logic(
+            "and ax,imm16",
+            asm(|a| a.and(ax, IMM16)),
+            Code::And_AX_imm16,
+        ),
         logic("or ax,imm16", asm(|a| a.or(ax, IMM16)), Code::Or_AX_imm16),
         arith(
             "sbb ax,imm16",
@@ -653,6 +664,15 @@ fn byte_immediate_forms() -> Vec<Form> {
             "xor r8,imm8",
             asm(|a| a.xor(bl, 0xA5u32)),
             Code::Xor_rm8_imm8,
+        ),
+        // `TEST r/m8, imm8` (`F6 /0`), for the reason `and ax,imm16` above is
+        // here: covered, but only as scaffolding, which X9's twin rule declines
+        // to lean a CODE32 row on. Its `/1` alias was already a subject — see
+        // `slash_one_forms` — which is what made the gap easy to miss.
+        logic(
+            "test r8,imm8",
+            asm(|a| a.test(bl, 0xA5u32)),
+            Code::Test_rm8_imm8,
         ),
         // 66 83 /r ib — r/m16, imm8 sign-extended to 16.
         arith(
@@ -1103,16 +1123,23 @@ fn the_alu_form_roster_covers_the_encodings_it_claims() {
 /// batch closes one row more than the list named, and the extra row is the
 /// difference between "some case ran this encoding" and "a case is pointed at
 /// what this encoding does".
+///
+/// **125 since X9.** Two more rows for the same reason as the 123rd, found the
+/// same way one wave later: `And_AX_imm16` and `Test_rm8_imm8` were covered
+/// only as scaffolding, and X9's twin rule refuses to let a `CODE32` row lean
+/// on a scaffolding-only twin, so the census named them. Promoting them to
+/// subjects here closes a `CODE64` solo row and a `CODE32` twin row apiece.
 #[test]
-fn the_roster_claims_one_hundred_and_twenty_three_distinct_encodings() {
+fn the_roster_claims_one_hundred_and_twenty_five_distinct_encodings() {
     use std::collections::BTreeSet;
 
     let claimed: BTreeSet<Code> = every_form().into_iter().map(|f| f.code).collect();
     assert_eq!(
         claimed.len(),
-        123,
-        "this file is the census's 122-row ALU gap batch plus And_rm32_imm8; \
-         it now claims {} distinct encodings",
+        125,
+        "this file is the census's 122-row ALU gap batch, plus And_rm32_imm8 \
+         and the two rows X9 promoted from scaffolding to subject; it now \
+         claims {} distinct encodings",
         claimed.len()
     );
 }
