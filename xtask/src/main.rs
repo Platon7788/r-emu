@@ -71,6 +71,11 @@ struct Step {
 /// depend on the coincidence holding.
 const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     ("REMU64_REQUIRE_AVX", "1"),
+    // `remu64/tests/differential/vex_vector_forms.rs`'s second gate. AVX2 is a
+    // separate CPUID bit from AVX, and the 32 gather and `VPMASKMOV` rows that
+    // file closes need it where its plain-move rows do not, so a host with one
+    // and not the other is told which it is missing.
+    ("REMU64_REQUIRE_AVX2", "1"),
     ("RDEX_REQUIRE_WIN64_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),

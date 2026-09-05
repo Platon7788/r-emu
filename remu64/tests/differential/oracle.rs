@@ -122,7 +122,11 @@ const PAGE_SIZE: usize = 0x1000;
 /// receives those values through its register API and never addresses them, so
 /// putting them out of the mapped window keeps the shared page's layout, and the
 /// stack window inside it, exactly as it was.
-const DATA_SIZE: usize = 2 * PAGE_SIZE;
+/// Public because `vex_vector_forms.rs` needs it: a gather aims its
+/// masked-*off* elements at the second page precisely because the host has
+/// committed it and remu64 has not mapped it, and the assertion that keeps
+/// those addresses inside it has to name the end of the allocation.
+pub const DATA_SIZE: usize = 2 * PAGE_SIZE;
 
 /// Where the search for a page below 4 GiB starts, and how far it runs.
 ///

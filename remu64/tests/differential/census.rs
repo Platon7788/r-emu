@@ -340,8 +340,10 @@ const SOLO_MARKER: &str = "code-census-solo:";
 /// `counters32.rs`'s two. Nineteen is that plus `shift_cond32.rs`'s five, which
 /// carry the 128 `CODE32` shift, rotate, `CMOVcc` and `SETcc` rows. Twenty is
 /// that plus `bmi_forms.rs`'s one, which carries the 13 `CODE32` BMI1/BMI2
-/// rows.
-const MODE32_FLOOR: usize = 20;
+/// rows. Twenty-one is that plus `vex_vector_forms.rs`'s one, which carries the
+/// 39 `CODE32` vector-VEX rows — and with them the first VSIB memory operand
+/// this suite has decoded in 32-bit mode at all.
+const MODE32_FLOOR: usize = 21;
 
 /// The floor on distinct **cases**, which is the one that notices a roster
 /// being hollowed out rather than unhooked. See the header.
@@ -349,8 +351,8 @@ const MODE32_FLOOR: usize = 20;
 /// 104 before `shift_cond32.rs`, which added 128 in one batch — more Mode32
 /// cases than the whole directory had run until then, which is what a `CODE32`
 /// covered count of 55 out of 2,257 meant in practice. 245 after
-/// `bmi_forms.rs`'s thirteen.
-const MODE32_CASE_FLOOR: usize = 245;
+/// `bmi_forms.rs`'s thirteen. 284 after `vex_vector_forms.rs`'s thirty-nine.
+const MODE32_CASE_FLOOR: usize = 284;
 
 /// Note that the calling test executed a Mode32 case.
 ///
@@ -532,6 +534,12 @@ fn ran_a_suite(text: &str) -> bool {
 /// machine that could not reach it.
 const STRICT_ENV: &[&str] = &[
     "REMU64_REQUIRE_AVX",
+    // `vex_vector_forms.rs`'s gate. A second name beside `REMU64_REQUIRE_AVX`
+    // rather than a widening of it, because the 32 gather and `VPMASKMOV` rows
+    // that batch closes are AVX2 while its `VMASKMOV` and plain-move rows are
+    // AVX1, and a host with one and not the other would otherwise be reported
+    // as missing something it has.
+    "REMU64_REQUIRE_AVX2",
     "REMU64_REQUIRE_MODE32",
     "REMU64_REQUIRE_SSE42",
     "REMU64_REQUIRE_AVX512F",
@@ -879,7 +887,10 @@ fn first_missing_feature() -> Option<&'static str> {
 /// above. 2,000 after `bmi_forms.rs` closed all 26 `CODE64` BMI1/BMI2 rows —
 /// 28, in fact, because two rows nothing had ever run solo (`Mov_r32_imm32` and
 /// `Pushq_imm32`) are covered as scaffolding by that file's sequence preambles.
-const CODE64_COVERED_FLOOR: usize = 2000;
+/// 2,068 after `vex_vector_forms.rs` closed all 68 `CODE64` vector-VEX rows —
+/// the gathers, the mask-moves, the `r64` sign-mask forms and the memory forms
+/// of the plain VEX moves — in one wave.
+const CODE64_COVERED_FLOOR: usize = 2068;
 
 /// The part of [`CODE64_COVERED_FLOOR`] that does **not** depend on AVX-512, and
 /// therefore holds on every host this suite runs on.
@@ -893,14 +904,24 @@ const CODE64_COVERED_FLOOR: usize = 2000;
 ///
 /// 1,500 after `bmi_forms.rs`: BMI1 and BMI2 are not AVX-512, so all 28 of its
 /// `CODE64` rows are non-EVEX and every one of them belongs here.
-const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1500;
+///
+/// 1,568 after `vex_vector_forms.rs`, for the same reason: all 68 of its rows
+/// are `VEX_*`, so every one of them holds on a host with AVX2 and no AVX-512.
+const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1568;
 
 /// The same for `CODE32`, which only a Mode32 case can reach.
 ///
 /// 55 until `shift_cond32.rs` ran the `CODE32` twins of that batch — 128 rows,
 /// which is why this moved further in one commit than it had in every commit
 /// before it. 196 after `bmi_forms.rs` ran the thirteen `CODE32` BMI rows.
-const CODE32_COVERED_FLOOR: usize = 196;
+///
+/// 235 after `vex_vector_forms.rs` ran the 39 `CODE32` vector-VEX twins its
+/// batch has — 39 rows and 40 encodings, the extra being the `Mov_rm32_imm32`
+/// preamble of its `VLDMXCSR` sequence, which nothing had run in this mode.
+/// Not 68: a compatibility-mode excursion carries no YMM upper half, so every
+/// 256-bit row of that batch is out of reach until the Mode32 oracle grows
+/// one. That file's `mode32_roster` names the boundary in full.
+const CODE32_COVERED_FLOOR: usize = 235;
 
 /// The ceiling on exempted `CODE64` rows — the floor's dual.
 ///
@@ -997,7 +1018,14 @@ const GAP_LIST_HEADER: &str = "\
 /// whole blob, and the two that are not — `Mov_r32_imm32` and `Pushq_imm32` —
 /// are its sequence preambles rather than any case's subject, which is the same
 /// 498/2 distinction one wave later.
-const CODE64_SOLO_FLOOR: usize = 1822;
+///
+/// 1,889 after `vex_vector_forms.rs`: 67 of its 68 rows are a case's whole
+/// blob, and the one that is not is `VEX_Vldmxcsr_m32`, which cannot be — a
+/// solo `VLDMXCSR` would load MXCSR from the scratch page's RNG noise, and a
+/// reserved bit set there is `#GP` on the host and a dead test process. Its row
+/// is a write-load-store sequence, and the store is what makes the load
+/// observable at all. The 67/1 split is again why this floor is separate.
+const CODE64_SOLO_FLOOR: usize = 1889;
 
 /// The CODE32 counterpart of [`CODE64_SOLO_FLOOR`].
 ///
@@ -1009,7 +1037,11 @@ const CODE64_SOLO_FLOOR: usize = 1822;
 ///
 /// 178 after `bmi_forms.rs`, whose thirteen `CODE32` rows are each a case's
 /// whole blob.
-const CODE32_SOLO_FLOOR: usize = 178;
+///
+/// 216 after `vex_vector_forms.rs`: 38 of its 39 `CODE32` rows are a case's
+/// whole blob, and the one that is not is `VEX_Vldmxcsr_m32` — for the reason
+/// its `CODE64` twin is not either, set out on [`CODE64_SOLO_FLOOR`].
+const CODE32_SOLO_FLOOR: usize = 216;
 
 /// Partition the `Executes` set by whether an oracle case executes it, and
 /// hold the covered half to a floor.

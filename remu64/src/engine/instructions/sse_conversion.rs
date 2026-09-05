@@ -117,9 +117,19 @@ where
             t[i as usize] = T::from_lane(src1 >> shift) * T::from_lane(src2 >> shift);
         }
     }
-    // Two lanes stop at T[0] + T[1]; the unused entries are +0.0 and the four-
-    // lane tree therefore collapses to the same sum for DPPD.
-    let total = (t[0] + t[1]) + (t[2] + t[3]);
+    // DPPD's tree is `T[0] + T[1]` and stops there. Running the four-lane tree
+    // and letting the unused entries be `+0.0` is *not* the same sum, and the
+    // one input that separates them is a **signed zero**: `(-0.0) + (+0.0)` is
+    // `+0.0` under round-to-nearest, so a DPPD whose two products are both
+    // `-0.0` came out `+0.0` here and `-0.0` on the silicon. Found by the
+    // differential oracle's `vdppd xmm imm 0x31` case on the first draw that
+    // multiplied a zero by a negative number; a comment three lines up used to
+    // claim the collapse was exact.
+    let total = if lanes == 2 {
+        t[0] + t[1]
+    } else {
+        (t[0] + t[1]) + (t[2] + t[3])
+    };
 
     let mut result = 0u128;
     for i in 0..lanes {

@@ -478,6 +478,7 @@ mod stack32;
 mod state;
 mod strings;
 mod transfers;
+mod vex_vector_forms;
 mod x87;
 
 use std::collections::{BTreeMap, HashSet};
@@ -855,6 +856,264 @@ pub struct ApproxSlot {
     pub compare_value: bool,
 }
 
+/// The per-element mask a masked vector instruction reads, and — for a gather —
+/// the vector index register whose elements decide its addresses.
+///
+/// # Why this exists at all
+///
+/// A gather's address is `base + index[i] * scale + disp`, and `index` is a
+/// *drawn* vector register. A uniformly random 32-bit index times a scale of 4
+/// names an address gigabytes away from the two pages this harness maps, so a
+/// gather case built out of an unconstrained draw does not compare a gather: it
+/// compares two engines' opinions about an unmapped read, and on the hardware
+/// side that is an access violation inside the stub, which takes the test
+/// process down.
+///
+/// So a gather case constrains its index vector *after* the draw. That is not a
+/// new mechanism — the harness already does exactly this in two places, and for
+/// the same reason: [`Case::cl_max`] rewrites the low byte of RCX so a shift
+/// count stays inside the range whose result the SDM defines, and
+/// [`Case::implicit_pointer`] rewrites a whole GPR so `MASKMOVDQU`'s invisible
+/// destination lands in the shared page. This is the third, one operand class
+/// along, and like both of those the constrained value is part of the input
+/// handed to *both* engines rather than a rule only one of them obeys.
+///
+/// # What it shapes, and why each half is needed
+///
+/// **The mask.** Every masked instruction here reads one bit per element — the
+/// element's top bit — and does nothing at all to the elements whose bit is
+/// clear. A run whose draws never enabled every element, or never disabled
+/// every element, is a run in which "does nothing at all" was never the whole
+/// answer; [`MaskTally`] requires both, and [`shape_masked`] forces each on one
+/// draw in eight so a case with eight elements does not have to wait for a
+/// 1-in-256 coincidence.
+///
+/// **The index.** [`Vsib::in_range`] masks a drawn index element down to a
+/// value whose address lands inside the shared scratch window, so an *enabled*
+/// element reads bytes both engines were handed. [`Vsib::out_of_range`] is then
+/// OR-ed into every **disabled** element, moving its address into the oracle's
+/// second page — which the host has committed and remu64 never maps. That is
+/// the architecture's fault-safety rule made observable: a masked-off element
+/// is not loaded *at all*, so the correct answer is that nothing happens, and
+/// an implementation that reads it anyway does not produce a wrong number, it
+/// produces `EmulatorError` and the harness reports "remu64 refused to
+/// execute".
+#[derive(Clone, Copy)]
+pub struct MaskPlan {
+    /// Which vector register holds the mask. Must be neither the destination
+    /// nor the index: the architecture makes an overlap `#UD` on a gather.
+    pub mask_reg: usize,
+    /// The mask element width in bits — the same as the destination element
+    /// width, which is what decides how many mask bits there are.
+    pub elem_bits: u32,
+    /// How many elements the instruction actually reads a mask bit for. For the
+    /// mixed-width gathers this is the *smaller* of what the destination holds
+    /// and what the index vector supplies, so `VPGATHERQD xmm, vm64x, xmm`
+    /// reads two and not four.
+    pub elems: usize,
+    /// The VSIB index vector, for a gather. `None` for the mask-moves, whose
+    /// memory operand is an ordinary base-plus-displacement.
+    pub vsib: Option<Vsib>,
+}
+
+/// The vector index half of a [`MaskPlan`]. See that type's header.
+#[derive(Clone, Copy)]
+pub struct Vsib {
+    /// Which vector register holds the index elements.
+    pub index_reg: usize,
+    /// The index element width in bits — 32 for the `…D…` forms, 64 for the
+    /// `…Q…` ones, and **independent of** [`MaskPlan::elem_bits`].
+    pub idx_bits: u32,
+    /// Bits of a drawn index element kept for an *enabled* element. Chosen with
+    /// the case's scale and displacement so that every address it can produce
+    /// is inside the shared scratch window.
+    pub in_range: u64,
+    /// OR-ed into a **disabled** element's index, moving its address out of the
+    /// page remu64 maps. Must exceed [`Vsib::in_range`], so that OR-ing cannot
+    /// bring an address back into the window.
+    pub out_of_range: u64,
+}
+
+/// Which mask shapes a masked case's draws actually reached.
+///
+/// Three, and each is a way this family passes without testing anything:
+///
+/// * **Every element enabled.** The draw on which a gather has to read all of
+///   its addresses and a masked store has to write all of its lanes — the one
+///   where getting the element count wrong is visible.
+/// * **Every element disabled.** The draw on which the answer is that *nothing*
+///   happens: the destination keeps its own bits, the memory keeps its own
+///   bytes, and — for a gather — the mask register is still cleared to zero.
+///   An implementation that treats "no elements" as "nothing to do" and skips
+///   the mask write-back is wrong exactly here and nowhere else.
+/// * **A mixture.** Without one, "reads the mask per element" and "reads the
+///   mask once for the whole vector" are the same instruction.
+struct MaskTally {
+    name: String,
+    elems: usize,
+    all_enabled: bool,
+    all_disabled: bool,
+    mixed: bool,
+}
+
+impl MaskTally {
+    fn observe(&mut self, enabled: usize) {
+        self.all_enabled |= enabled == self.elems;
+        self.all_disabled |= enabled == 0;
+        self.mixed |= enabled > 0 && enabled < self.elems;
+    }
+
+    fn unmet(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut want = |ok: bool, what: &str| {
+            if !ok {
+                out.push(format!("  {}: {what}", self.name));
+            }
+        };
+        want(
+            self.all_enabled,
+            "no draw enabled every element, so the full element count was never \
+             exercised",
+        );
+        want(
+            self.all_disabled,
+            "no draw disabled every element, so the case never saw the input on \
+             which the whole architectural answer is that nothing is read or \
+             written",
+        );
+        want(
+            self.mixed,
+            "no draw mixed enabled and disabled elements, so an implementation \
+             that consulted the mask once for the whole vector rather than once \
+             per element would have agreed",
+        );
+        out
+    }
+}
+
+/// How far from 1.0, in powers of two, a bounded lane's magnitude may stray.
+///
+/// Chosen so that a **dot product** of four such lanes cannot leave the finite
+/// range: at 32 bits a product is under `2^62` and a sum of four under `2^64`,
+/// against a format that overflows at `2^128`; at 64 bits the same argument
+/// runs at `2^602` against `2^1024`. See [`Case::bounded_float_lanes`].
+const BOUNDED_EXPONENT_RANGE: [u32; 2] = [30, 300];
+
+/// Rewrite every lane of every vector register so that it is finite and its
+/// magnitude is inside [`BOUNDED_EXPONENT_RANGE`] — see
+/// [`Case::bounded_float_lanes`] for why a case would want that.
+///
+/// Zeros and denormals are left exactly as drawn: a zero exponent stays a zero
+/// exponent, so the bottom of the range is still reached. Only the exponents
+/// that could make a product overflow, or that name an infinity or a NaN, are
+/// moved, and the sign and the mantissa are never touched — so the lane the
+/// instruction sees is still the drawn one in every respect that the case is
+/// about.
+fn bound_float_lanes(lanes: u32, wide: bool, input: &mut X86State) {
+    let (mantissa_bits, bias, range) = match lanes {
+        32 => (23u32, 127u64, u64::from(BOUNDED_EXPONENT_RANGE[0])),
+        64 => (52, 1023, u64::from(BOUNDED_EXPONENT_RANGE[1])),
+        other => panic!("bounded lanes are only defined for 32- and 64-bit floats, not {other}"),
+    };
+    let exponent_mask = (1u64 << (lanes - 1 - mantissa_bits)) - 1;
+    let bound = |v: u64| -> u64 {
+        let exponent = (v >> mantissa_bits) & exponent_mask;
+        if exponent == 0 {
+            return v;
+        }
+        let moved = bias - range + exponent % (2 * range + 1);
+        (v & !(exponent_mask << mantissa_bits)) | (moved << mantissa_bits)
+    };
+    for i in 0..16 {
+        for half in 0..if wide { 2 } else { 1 } {
+            let reg = if half == 0 {
+                &mut input.xmm[i]
+            } else {
+                &mut input.ymm_hi[i]
+            };
+            let mut out = 0u128;
+            for lane in 0..128 / lanes {
+                let v = bound(((*reg >> (lane * lanes)) & element_mask(lanes)) as u64);
+                out |= (u128::from(v) & element_mask(lanes)) << (lane * lanes);
+            }
+            *reg = out;
+        }
+    }
+}
+
+/// Read element `i` of `bits` bits out of a 256-bit vector held as its two
+/// 128-bit halves. Elements are numbered from the low half upward, which is the
+/// order every masked instruction in this suite numbers them in.
+fn vec_element(lo: u128, hi: u128, bits: u32, i: usize) -> u64 {
+    let per_half = 128 / bits as usize;
+    let half = if i < per_half { lo } else { hi };
+    let shift = (i % per_half) * bits as usize;
+    ((half >> shift) & element_mask(bits)) as u64
+}
+
+/// Write element `i` of `bits` bits back into such a vector.
+fn set_vec_element(lo: &mut u128, hi: &mut u128, bits: u32, i: usize, value: u64) {
+    let per_half = 128 / bits as usize;
+    let half = if i < per_half { lo } else { hi };
+    let shift = (i % per_half) * bits as usize;
+    let mask = element_mask(bits) << shift;
+    *half = (*half & !mask) | (((value as u128) & element_mask(bits)) << shift);
+}
+
+fn element_mask(bits: u32) -> u128 {
+    (1u128 << bits) - 1
+}
+
+/// Constrain one draw's mask and index registers to what [`MaskPlan`] describes,
+/// and report how many elements ended up enabled.
+///
+/// The forced shapes come out of the case's own RNG stream, so they are as
+/// reproducible as every other part of the input.
+fn shape_masked(plan: &MaskPlan, rng: &mut Rng, input: &mut X86State) -> usize {
+    // One draw in eight enables every element and one in eight disables every
+    // element. Left to the draw alone, an eight-element mask reaches either end
+    // about once in 256 iterations, which a default-length run can miss
+    // entirely — and those two ends are precisely where the element count and
+    // the "nothing happens" rule live.
+    let forced = match rng.below(8) {
+        0 => Some(true),
+        1 => Some(false),
+        _ => None,
+    };
+
+    let top = plan.elem_bits - 1;
+    let (mut mask_lo, mut mask_hi) = (input.xmm[plan.mask_reg], input.ymm_hi[plan.mask_reg]);
+    let mut enabled = 0usize;
+    for i in 0..plan.elems {
+        let mut v = vec_element(mask_lo, mask_hi, plan.elem_bits, i);
+        match forced {
+            Some(true) => v |= 1u64 << top,
+            Some(false) => v &= !(1u64 << top),
+            None => {}
+        }
+        set_vec_element(&mut mask_lo, &mut mask_hi, plan.elem_bits, i, v);
+        if (v >> top) & 1 == 1 {
+            enabled += 1;
+        }
+    }
+    input.xmm[plan.mask_reg] = mask_lo;
+    input.ymm_hi[plan.mask_reg] = mask_hi;
+
+    if let Some(vsib) = plan.vsib {
+        let (mut idx_lo, mut idx_hi) = (input.xmm[vsib.index_reg], input.ymm_hi[vsib.index_reg]);
+        for i in 0..plan.elems {
+            let bit = vec_element(mask_lo, mask_hi, plan.elem_bits, i) >> top;
+            let drawn = vec_element(idx_lo, idx_hi, vsib.idx_bits, i);
+            let shaped = (drawn & vsib.in_range) | if bit == 1 { 0 } else { vsib.out_of_range };
+            set_vec_element(&mut idx_lo, &mut idx_hi, vsib.idx_bits, i, shaped);
+        }
+        input.xmm[vsib.index_reg] = idx_lo;
+        input.ymm_hi[vsib.index_reg] = idx_hi;
+    }
+
+    enabled
+}
+
 /// What a packed case has to be shown to have *reached*, over and above
 /// producing a result.
 ///
@@ -981,6 +1240,14 @@ pub struct Case {
     /// This case is one of the FMA forms, and declares the operand roles the
     /// harness cannot read off the encoding. See [`FmaReach`].
     pub fma: Option<FmaReach>,
+    /// This case reads a per-element vector mask, and — if it is a gather — a
+    /// vector index whose elements have to be constrained after the draw. See
+    /// [`MaskPlan`].
+    pub masked: Option<MaskPlan>,
+    /// This case's vector lanes are constrained after the draw to finite values
+    /// that cannot overflow, because its result on a NaN or an infinity is not
+    /// something the architecture pins. See [`Case::bounded_float_lanes`].
+    pub bounded_lanes: bool,
 }
 
 impl Case {
@@ -1013,6 +1280,8 @@ impl Case {
             predicate: None,
             mxcsr: MXCSR_DEFAULT,
             fma: None,
+            masked: None,
+            bounded_lanes: false,
         }
     }
 
@@ -1108,6 +1377,65 @@ impl Case {
     /// conditions its draws have to have reached. See [`FmaReach`].
     pub fn fma(mut self, reach: FmaReach) -> Self {
         self.fma = Some(reach);
+        self
+    }
+
+    /// Declare that this case reads a per-element vector mask, and constrain its
+    /// mask — and, for a gather, its vector index — accordingly. See
+    /// [`MaskPlan`].
+    pub fn masked(mut self, plan: MaskPlan) -> Self {
+        // A 32-bit excursion transfers the low 128 bits of eight XMM registers
+        // and no YMM upper half at all, so a Mode32 plan that reached above bit
+        // 127 would shape a register neither engine was handed — and
+        // `assert_mode32_expressible` would then refuse the state. Checked here,
+        // once, rather than discovered as a panic inside the run.
+        if self.mode32 {
+            let mask_bits = plan.elems * plan.elem_bits as usize;
+            let index_bits = plan.vsib.map_or(0, |v| plan.elems * v.idx_bits as usize);
+            assert!(
+                mask_bits <= 128 && index_bits <= 128,
+                "{}: a Mode32 masked case must keep its mask ({mask_bits} bits) \
+                 and its vector index ({index_bits} bits) inside the low 128, \
+                 which is all a compatibility-mode excursion carries",
+                self.name
+            );
+        }
+        self.masked = Some(plan);
+        self
+    }
+
+    /// Constrain every drawn vector lane to a **finite** value whose magnitude
+    /// cannot make this case's arithmetic overflow, and stop demanding that the
+    /// IEEE special classes were fed in.
+    ///
+    /// **Almost nothing may use this**, and what it costs is stated rather than
+    /// glossed: a case that takes it is no longer testing what the instruction
+    /// does with a NaN, an infinity or an overflow, which for every other
+    /// floating-point family in this suite is the most valuable part of the
+    /// input distribution. It exists for one family — the **dot products** —
+    /// and for a reason that is a property of the architecture rather than of
+    /// this harness.
+    ///
+    /// `DPPS`/`DPPD` reduce four products through a fixed add tree, and on a
+    /// NaN the answer is **not pinned by the architecture**: measured on this
+    /// host, `VDPPS` writes `Temp2 + Temp3` into destination element 0 and
+    /// `Temp3 + Temp2` into elements 2 and 3, which are two different NaNs
+    /// whenever the two half-sums are two different NaNs. The SDM's own
+    /// pseudocode names one `Temp4` and writes it to every selected element, so
+    /// the silicon and the specification disagree — `sse_conversion.rs`'s
+    /// `dot_product` says so in as many words — and comparing the two bit for
+    /// bit would pin remu64 to this CPU's tie-break rather than to the
+    /// architecture. What *is* pinned is every finite result, which is what a
+    /// bounded case compares.
+    ///
+    /// Zeros and denormals still arrive as drawn; see [`bound_float_lanes`].
+    pub fn bounded_float_lanes(mut self) -> Self {
+        self.bounded_lanes = true;
+        // The `FloatTally` demands that a NaN, an infinity and a denormal all
+        // reached the instruction, and this constraint makes two of the three
+        // impossible. Leaving the flag set would fail the run for doing exactly
+        // what the case asked for.
+        self.ieee_inputs = false;
         self
     }
 
@@ -1282,6 +1610,18 @@ impl Case {
     /// bit-for-bit comparison against the hardware then decides it.
     pub fn pairs_lanes(mut self) -> Self {
         self.pairs_lanes = true;
+        self
+    }
+
+    /// Set the lane width this case's operands and its divergence report are
+    /// structured around, for a case built through [`Case::new`] or
+    /// [`Case::mode32`] rather than through [`Case::packed`] or [`Case::float`].
+    ///
+    /// It changes what `lane_diff` prints and what [`Case::bounded_float_lanes`]
+    /// treats as one lane; it does **not** turn on the packed coverage checks,
+    /// which is exactly why a store or a Mode32 case wants it.
+    pub fn lane_width(mut self, lanes: u32) -> Self {
+        self.lanes = lanes;
         self
     }
 
@@ -1529,6 +1869,10 @@ pub struct Harness {
     /// *relations* — three values that differ, a negative addend, a dirty
     /// destination, two unequal addend lanes. See [`FmaTally`].
     fma_reach: Vec<FmaTally>,
+    /// And for the masked vector forms — the gathers and the mask-moves — where
+    /// what has to be reached is a set of mask *shapes*: every element enabled,
+    /// every element disabled, and a mixture. See [`MaskTally`].
+    mask_reach: Vec<MaskTally>,
 }
 
 struct BranchTally {
@@ -1989,6 +2333,7 @@ impl Harness {
             mode32_reach: Vec::new(),
             predicate_reach: Vec::new(),
             fma_reach: Vec::new(),
+            mask_reach: Vec::new(),
         }
     }
 
@@ -2081,6 +2426,13 @@ impl Harness {
             ran_to_end: false,
             touched: false,
         });
+        let mut masked = case.masked.map(|plan| MaskTally {
+            name: case.name.clone(),
+            elems: plan.elems,
+            all_enabled: false,
+            all_disabled: false,
+            mixed: false,
+        });
 
         // Allocated once and refilled per iteration rather than allocated per
         // iteration. The *contents* must be fresh every draw — that is what
@@ -2099,6 +2451,26 @@ impl Harness {
             let mut input = narrow_to_mode32(&gen_state(
                 &mut rng, rsp, case.lanes, case.kind, /* wide */ false,
             ));
+            // The three post-draw constraints a vector case can ask for, applied
+            // *after* the narrowing so that what each one writes is inside the
+            // subset a 32-bit excursion can carry — and applied here as well as
+            // in `run_case` because a builder that silently did nothing in this
+            // mode is the defect `Case::cl_max` refuses loudly. See
+            // `Case::bounded_float_lanes`, `Case::implicit_pointer` and
+            // `MaskPlan`; `Case::masked` is what checks that a Mode32 plan stays
+            // inside the low 128 bits the excursion transfers.
+            if case.bounded_lanes {
+                bound_float_lanes(case.lanes, /* wide */ false, &mut input);
+            }
+            if let Some((reg, offset)) = case.implicit_pointer {
+                input.gpr[reg] = rsp.wrapping_add_signed(offset as i64) & u64::from(u32::MAX);
+            }
+            if let Some(plan) = &case.masked {
+                let enabled = shape_masked(plan, &mut rng, &mut input);
+                if let Some(t) = &mut masked {
+                    t.observe(enabled);
+                }
+            }
             if let Some(t) = &mut bcd {
                 t.observe(&input);
             }
@@ -2197,6 +2569,9 @@ impl Harness {
         if let Some(t) = strings {
             self.string_reach.push(t);
         }
+        if let Some(t) = masked {
+            self.mask_reach.push(t);
+        }
     }
 
     fn run_case(&mut self, case: &Case) {
@@ -2248,6 +2623,13 @@ impl Harness {
             dirty_upper: false,
             alternating_lanes: false,
         });
+        let mut masked = case.masked.map(|plan| MaskTally {
+            name: case.name.clone(),
+            elems: plan.elems,
+            all_enabled: false,
+            all_disabled: false,
+            mixed: false,
+        });
 
         // Allocated once, refilled per draw — see the same hoist in
         // `run_mode32_case`. The contents must be fresh every iteration; the
@@ -2261,6 +2643,21 @@ impl Harness {
             // scratch window in both engines. See `Case::implicit_pointer`.
             if let Some((reg, offset)) = case.implicit_pointer {
                 input.gpr[reg] = rsp.wrapping_add_signed(offset as i64);
+            }
+            // A dot product's operands, held inside the range where its result
+            // is a number the architecture actually pins. See
+            // `Case::bounded_float_lanes`.
+            if case.bounded_lanes {
+                bound_float_lanes(case.lanes, case.wide, &mut input);
+            }
+            // A masked form's mask — and a gather's vector index with it — is
+            // constrained after the draw and before either engine sees it, so
+            // both are handed the identical shaped state. See `MaskPlan`.
+            if let Some(plan) = &case.masked {
+                let enabled = shape_masked(plan, &mut rng, &mut input);
+                if let Some(t) = &mut masked {
+                    t.observe(enabled);
+                }
             }
             if let Some(t) = &mut floats {
                 t.observe(&input);
@@ -2414,6 +2811,9 @@ impl Harness {
         }
         if let Some(t) = fma {
             self.fma_reach.push(t);
+        }
+        if let Some(t) = masked {
+            self.mask_reach.push(t);
         }
     }
 
@@ -2653,6 +3053,21 @@ impl Harness {
             weak.join("\n")
         );
 
+        // And the masked equivalent, over mask *shapes*. A gather or a masked
+        // move does nothing at all to an element whose mask bit is clear, so a
+        // run that never disabled every element never asked what the whole
+        // instruction does when there is nothing to do — which is the draw on
+        // which a gather still has to clear its mask register and a masked store
+        // still has to leave every byte alone. See [`MaskTally`].
+        let unshaped: Vec<String> = self.mask_reach.iter().flat_map(MaskTally::unmet).collect();
+        assert!(
+            unshaped.is_empty(),
+            "\n{} masked case(s) never saw the mask shapes that decide \
+             them:\n{}\n",
+            unshaped.len(),
+            unshaped.join("\n")
+        );
+
         // And the BCD equivalent, over the *input* conditions each adjust
         // branches on. These six instructions are the ones in this file that
         // most easily pass without testing anything: each is a conditional
@@ -2777,13 +3192,19 @@ fn describe_input(case: &Case, input: &X86State) -> String {
         s.push_str(&format!(" {name}={:#x}", input.gpr[i]));
     }
     s.push('\n');
-    // The operand pair every vector case names. Without these a packed
-    // divergence report says which lane moved but not what was in it, which is
-    // most of what you need to reproduce one by hand.
+    // The operands a vector case names. Without these a packed divergence
+    // report says which lane moved but not what was in it, which is most of
+    // what you need to reproduce one by hand.
+    //
+    // Three registers and not two: a three-operand VEX case — `vdpps xmm0,
+    // xmm1, xmm2`, every masked form in `vex_vector_forms.rs` — has its second
+    // source in XMM2, and with only the first two printed a divergence caused
+    // by it is a report you cannot reason about. That is not hypothetical; it
+    // is how the DPPD signed-zero bug in `dot_product` was found.
     if case.packed || case.ieee_inputs {
         s.push_str(&format!(
-            "  xmm0={:#034x} xmm1={:#034x}\n",
-            input.xmm[0], input.xmm[1]
+            "  xmm0={:#034x} xmm1={:#034x} xmm2={:#034x}\n",
+            input.xmm[0], input.xmm[1], input.xmm[2]
         ));
     }
     s
