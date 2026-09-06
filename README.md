@@ -49,6 +49,12 @@ calls `memcpy`), and it does so behind a small, hackable, trait-based API.
   The x64 sample is swept function-scoped through `.pdata`; the x86 one linearly, and the tool
   prints the discount that costs (most of the 32-bit tail is switch-table data read as code —
   see [X3](docs/plans/production.md)).
+
+  **This table has not been re-taken since the alignment `#GP` landed** (2026-09-06), and that
+  change can move it in the direction that matters: 219 encodings now refuse a misaligned operand
+  where they previously returned an answer, so any of them the sweep feeds an unaligned address
+  would count as a halt rather than an execution. Re-run `cargo xtask coverage` before quoting
+  these figures — the command is the authority and this table is a snapshot of an older tree.
 - **AVX-512 is refused, on purpose, and that is the feature.** An EVEX encoding decodes to the
   same mnemonic as its VEX sibling, so a naive dispatcher runs it on the VEX handler and ignores
   the opmask — a wrong vector, silently. remu64 checks what an encoding *carries* against what
@@ -77,7 +83,8 @@ calls `memcpy`), and it does so behind a small, hackable, trait-based API.
   which prints both modes with a floor under every figure. See
   [Coverage, in the engine's own words](#coverage-in-the-engines-own-words).
 - **Coverage is a checked fact, not a claim.** `remu64/tests/isa_surface.expected` records how the
-  engine answers **every** encoding in the claimed instruction set, in both modes — 7,340 rows.
+  engine answers **every** encoding in the claimed instruction set, in both modes — 7,507 rows on
+  2026-09-06, and `wc -l` on that file is the authority rather than this sentence.
   Implement something and the file must change in the same commit; regress and it fails the same
   way. A second test, the census, then asks which of those rows an oracle case actually stands
   behind, and floors every number so it cannot shrink quietly.
@@ -94,17 +101,23 @@ flowchart TB
         subgraph CORE["remu64 · core engine"]
             direction TB
             DEC["iced-x86 decoder"]
-            ENG["Engine&lt;M, const PS&gt;"]
+            ENG["Engine&lt;M, const PS&gt;<br/>Mode64 · Mode32 · Mode16"]
             INSTR["instructions/*<br/>arith · bitwise · control_flow<br/>sse · avx · x87 · strings · system"]
             CPU["CpuState<br/>GPR · XMM/YMM · RFLAGS · x87"]
+            F80["f80 · soft 80-bit float<br/>the x87 stack's real width"]
             MEM["MemoryTrait"]
             HOOK["HookManager trait"]
         end
         OWNED["OwnedMemory"]
         COW["CowMemory<br/>read-only base + CoW overlay"]
-        subgraph RDEX["rdex"]
-            LOAD["MinidumpLoader"]
-            SYM["PE symbolizer + PDB"]
+        subgraph RDEX["rdex · two input formats, two widths"]
+            direction TB
+            LOAD["MinidumpLoader<br/>+ thread_context · Wow64View"]
+            PE["PE loader<br/>pe_image · pe_imports · pe_process"]
+            SPACE["AddressSpaceLayout<br/>synthetic TEB + PEB, by architecture"]
+            WIN["WindowsEnvironment<br/>126 API shims · INT3 trampolines"]
+            CALL["executor<br/>Win64 ABI · Win32 ABI ×4"]
+            SYM["PE symbolizer + PDB<br/>(PE32+ only)"]
         end
         TUI["remu64-tui · ratatui TUI"]
         PROTO["remu64-protocol · remote memory"]
@@ -113,16 +126,27 @@ flowchart TB
     DEC --> ENG
     INSTR --> ENG
     ENG --> CPU
+    CPU --> F80
     ENG --> MEM
     ENG --> HOOK
     MEM --> OWNED
     MEM --> COW
     LOAD --> COW
-    RDEX --> CORE
+    PE --> OWNED
+    LOAD --> SPACE
+    PE --> SPACE
+    SPACE --> WIN
+    WIN --> CALL
+    CALL --> CORE
+    SYM --> LOAD
     TUI --> CORE
     TUI --> RDEX
     TUI --> PROTO
 ```
+
+*`remu64-coverage` and `xtask` are tooling and are deliberately not drawn; so are the two
+census recorders (`remu64/src/insn_census.rs`, `rdex/src/api_census.rs`), which are off unless
+their environment variable is set and exist to answer "what does nothing check?".*
 
 ### Crates
 
@@ -235,8 +259,10 @@ git config core.hooksPath .githooks
 ```
 
 The hook runs `cargo xtask gate` — `fmt --check`, then `clippy -D warnings`, then the suite with
-**every** strict-mode variable set (all 18: 17 `REMU64_REQUIRE_*` plus `RDEX_REQUIRE_WIN64_ORACLE`; the
-list is `ORACLE_STRICT_ENV` in `xtask/src/main.rs`, and a test pins it) — stopping at the first
+**every** strict-mode variable set (**28**: 18 `REMU64_REQUIRE_*` for host capabilities and 10
+`RDEX_REQUIRE_*` for the `rdex` oracles and censuses; the list is `ORACLE_STRICT_ENV` in
+`xtask/src/main.rs`, a test derives it from the sources rather than from this sentence, and it is
+the authority — do not hand-count it here) — stopping at the first
 failure and naming it. Every oracle gets a strict-mode variable and a `preflight` term, so a
 green run cannot mean a skipped oracle; the gate refuses to start on a host that cannot execute
 the differential oracle at all. `git push --no-verify` bypasses it on purpose; skipping it *by
@@ -252,7 +278,7 @@ accident* is what it exists to prevent.
 | `REMU64_REQUIRE_AVX=1` | Turn an AVX host-capability *skip* into a hard failure (use in CI on capable hardware). |
 | `REMU64_REQUIRE_AVX512F=1` | Same, for the AVX-512F comparisons. |
 | `REMU64_REQUIRE_MODE32=1` | Turn the 32-bit oracle's *skip* into a hard failure. It skips only where the host offers no 32-bit user code segment. |
-| `RDEX_REQUIRE_WIN64_ORACLE=1` | Turn the Win64 ABI oracle's non-x86-64 *skip* into a hard failure (`rdex/tests/win64_abi_oracle.rs`). |
+| `RDEX_REQUIRE_WIN64_ORACLE/WIN32_ABI_ORACLE/WIN32_JOIN_ORACLE/MINIDUMP_ORACLE/WINAPI_ORACLE/PE_LOAD_ORACLE/PE_PROCESS_ORACLE/PE_SYMBOLIZER_ORACLE/WOW64_ORACLE/API_CENSUS=1` | Ten of them, one per `rdex` oracle or census. Each turns "this host cannot run these comparisons" from a printed skip into a failure naming the missing capability. `cargo xtask gate` sets all ten. |
 | `REMU64_REQUIRE_AVX2/SSE42/AVX512VL/AVX512BW/AVX512DQ/PCLMULQDQ/VPCLMULQDQ/ADX/BMI1/BMI2/SHA/AES/VAES/CMPXCHG16B=1` | The same, per host feature. `cargo xtask gate` sets all of them; a CPU-capability skip is never silent under it. |
 | `REMU64_ISA_SURFACE_BLESS=1` | Regenerate `remu64/tests/isa_surface.expected` after a deliberate change to what dispatches. |
 
@@ -399,6 +425,51 @@ What a user should know before reaching for `rdex`:
 
 All of these are planned in full, in the order the measurements suggest: see
 [docs/plans/production.md](docs/plans/production.md)'s queue.
+
+## Readiness, measured
+
+**Every figure below is printed by a command, and the command is named beside it.** They are a
+snapshot taken on **2026-09-06**; nothing here is maintained by hand, and if this table and the
+tool disagree, the tool is right. That rule is not decoration — a stale number copied into a
+document is the specific defect this project has been bitten by more than once.
+
+```mermaid
+flowchart LR
+    P1["Phase 1<br/>64-bit ISA<br/>■■■■■■■■■■ done"]
+    P2["Phase 2<br/>PE images<br/>■■■■■■■■■■ done"]
+    P3["Phase 3<br/>32-bit process layer<br/>■■■■■■■■■■ done"]
+    P4["Phase 4<br/>performance<br/>□□□□□□□□□□ not started"]
+    P5["Phase 5<br/>product<br/>■■□□□□□□□□ partial"]
+    P1 --> P2 --> P3 --> P4 --> P5
+```
+
+| What | Measured | Ready | Printed by |
+|---|---|---|---|
+| **64-bit ISA vs silicon** | 2283 covered · 0 uncovered · 126 argued exemptions of 2409 | `██████████` 100% accounted (94.8% covered, 5.2% argued) | `cargo test -p remu64 --test differential census -- --nocapture` |
+| **32-bit ISA vs silicon** | 345 covered · 1570 twin-covered · 125 exempt · 221 residue of 2261 | `████████░░` 84.7% covered-or-twin, 9.8% residue | same command |
+| **The 2×2 deliverable** | 4 of 4 cells load *and* run a function | `██████████` 100% of cells | `cargo test --workspace` (the `*_oracle` binaries) |
+| **rdex Windows API shims** | 107 checked · 1 called-but-unnamed · 18 called by nothing, of 126 | `████████░░` 84.9% | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` |
+| **Real shipped binaries** | 85.6% of distinct x64 encodings execute, 85.3% of x86 | `████████░░` see note | `cargo xtask coverage` — **a different denominator** |
+| **Instruments audited** | 95 of 129 probed by injection | `███████░░░` 73.6% | `.superpowers/sdd/production/task-64-report.md` §7 |
+| **Mutation coverage** | 1 of 5 files in scope measured | `██░░░░░░░░` 20% | `cargo xtask mutants --recheck` |
+| **Hand-written checks** | 1973 of 2324 oracle-uncovered rows are run by no hand-written test | `██░░░░░░░░` 15.1% | the census command above |
+
+**Read the last three rows as the honest ones.** The first four say what has been proven; these
+say what has not been *asked*. In particular:
+
+- **"Instruments audited" is the count of measuring mechanisms that were made to fail on purpose.**
+  Of the 55 probed in the first pass, five could pass while measuring nothing — including the
+  entire `rdex` oracle surface, which reported `ok` with all strict variables set. 34 remain
+  unprobed.
+- **Mutation coverage is the strongest available test of "can these tests fail at all"**, and it is
+  unrun for four of five files in scope, `cpu.rs` and `memory.rs` among them. The cost is measured,
+  not guessed: 78–209 hours on this host, and `remu64/tests/mutants.recorded` says why.
+- **The shipped-binary row has a different denominator from every other row** and is not
+  comparable to them: it counts encodings that appear in 101 real binaries, not encodings the
+  engine claims. Conflating the two has produced a wrong claim here before.
+- **Everything is measured against one host.** Every oracle's reference is this machine's CPU and
+  this machine's Windows, and several argued exemptions rest on that explicitly. "Hardware-verified"
+  here means *this* hardware.
 
 ## Roadmap
 
