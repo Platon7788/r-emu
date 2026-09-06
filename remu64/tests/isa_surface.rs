@@ -172,9 +172,15 @@
 //!   with AVX-512VL — so the answer of most memory forms is still unmeasured by
 //!   the oracle. This section closes the *dispatch* half of that gap and not
 //!   the answer half. `tests/shape_equivalence.rs` is the instrument that
-//!   attacks the answer half without a host: for a dual-shaped encoding whose
-//!   `r/m` slot is a pure source, the two shapes fed identical bits must reach
-//!   identical state, and remu64 is its own reference for that.
+//!   attacks the answer half without a host, in both directions. Where the
+//!   `r/m` slot is a pure **source**, the two shapes fed identical bits must
+//!   reach identical state. Where it is a **destination** — the 384 `CODE64`
+//!   and 300 `CODE32` rows with `r/m` at operand 0, which that file's first
+//!   version could not compare — the answer is read out of the register on one
+//!   side and out of the operand's bytes on the other, and the memory shape is
+//!   required to have written nothing outside them. remu64 is its own
+//!   reference for both, which is exactly as strong as that sounds: it is not
+//!   hardware, and a bug both shapes share is invisible to it.
 //! * *Two refusals with different words.* The comparison is on the outcome, not
 //!   on the message, so a shape refused for one reason and the other shape
 //!   refused for a different one is silent. Measured: the only encodings in
@@ -186,7 +192,12 @@
 //!   through the engine's shared address computation cannot tell them apart,
 //!   which is why one memory form is enough here and why the ones that *are*
 //!   different (`decode.rs`, `page_boundary_test.rs`) are tested where the
-//!   difference lives.
+//!   difference lives. That sentence is no longer an assumption:
+//!   `shape_equivalence.rs` runs three memory spellings against each other for
+//!   a source and four for a destination — the fourth landing across a mapped
+//!   region boundary, unaligned — and an injected index-scale bug and an
+//!   injected region-crossing write bug each show red there and nowhere else in
+//!   the tree.
 //!
 //! Building from `Code` also sidesteps the trap `docs/plans/production.md`
 //! records against `CodeAssembler`: the assembler silently drops an opmask and

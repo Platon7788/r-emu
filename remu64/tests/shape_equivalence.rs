@@ -59,25 +59,52 @@
 //! oracle is thinnest on. Nor does it decide which shape is right when they
 //! disagree — it says they disagree, and names the encoding.
 //!
+//! # Two halves, two comparisons
+//!
+//! The comparison above works because both shapes can be handed the same input
+//! and are required to produce the same output. That is true only while the
+//! `r/m` slot is **read**. When it is *written* — `ADD [r15], rcx` against
+//! `ADD rcx, rax` — the two shapes put their answers in different places, and
+//! "compare the resulting state" compares a register against memory and is
+//! trivially different.
+//!
+//! So the file has two sweeps over one surface, split on whether the dual slot
+//! is operand 0:
+//!
+//! * **The source half** — [`Role::Source`], everything above — 1,365 `CODE64`
+//!   and 1,274 `CODE32` rows, four shapes each, whole-state comparison.
+//! * **The destination half** — [`Role::Destination`], the section at the
+//!   bottom — 364 `CODE64` and 284 `CODE32` rows, five shapes each, comparing
+//!   *the answer wherever it landed* plus the extent it was written over. That
+//!   is the block the wave that built the source half named and could not
+//!   reach: "384 `CODE64` and 300 `CODE32` rows whose `r/m` slot is a
+//!   destination have no instrument at all."
+//!
+//! [`the_two_sweeps_partition_the_dual_shaped_surface`] is what keeps them from
+//! overlapping, and therefore what keeps the second set of numbers from being
+//! the first set counted twice.
+//!
 //! # The three rules that keep it from manufacturing findings
 //!
-//! 1. **The dual slot must not be operand 0.** `r/m` at index 0 is the
-//!    destination for almost everything that has one — `ADD [r15], rcx` writes
-//!    memory where `ADD rcx, rax` writes a register, and comparing those is
-//!    comparing two different requirements, not two shapes of one. That single
-//!    rule removes every store, every read-modify-write, every `PUSH`/`POP`,
-//!    `CALL`/`JMP r/m`, `DIV`, `NOT`, `NEG` and `SETcc`. What is left is the
-//!    `reg <- r/m` direction, which is a pure load, plus every vector source.
+//! 1. **A row is in exactly one of the two sweeps**, by whether its dual slot is
+//!    operand 0 — and each sweep's comparison is the one its half is entitled
+//!    to. The source half gets whole-state equality; the destination half gets
+//!    the four assertions the section at the bottom of this file sets out. What
+//!    neither gets is the other's comparison, because that would be comparing
+//!    two different requirements rather than two shapes of one.
 //! 2. **Only operand kinds this file can express.** Anything naming x87, MMX,
 //!    ZMM, a segment or control register, a VSIB index, an implicit string
 //!    pointer, a `moffs` or a branch target is skipped and **counted**, so the
 //!    population cannot shrink in silence. [`SKIPPED_KIND_CEILING`] is the
 //!    ratchet on that.
 //! 3. **A legitimate difference is written down, with the sentence of the SDM
-//!    that makes it legitimate.** [`SHAPE_DIFFERS_BY_DESIGN`] is that list, and
-//!    it is short on purpose: an entry there is an assertion that the
-//!    architecture requires the two shapes to differ, not a way to quiet a
-//!    failing row.
+//!    that makes it legitimate.** [`SHAPE_DIFFERS_BY_DESIGN`] and
+//!    [`DEST_SHAPE_DIFFERS_BY_DESIGN`] are those lists, and both are short on
+//!    purpose: an entry there is an assertion that the architecture requires
+//!    the two shapes to differ, not a way to quiet a failing row. Between them
+//!    they hold fourteen rows — two `MOVSS`/`MOVSD` loads and the twelve
+//!    `BT`-family register-offset forms — and each names the paragraph that
+//!    makes it true.
 //!
 //! # Which registers hold the address, and why it is those two
 //!
@@ -122,8 +149,26 @@ const SCRATCH_LEN: usize = 0x2000;
 /// (`MOVAPS`, `MOVDQA`, `MOVNTDQA`) do not `#GP` on an alignment rule that is a
 /// different question from this one.
 const OPERAND_OFF: u64 = 0x400;
+/// The *second* place a destination operand is put: one byte below the page
+/// boundary in the middle of the scratch region, so that any write wider than
+/// a byte **straddles two pages** and is unaligned to every natural boundary.
+///
+/// The whole point of it is that remu64's write path splits at page edges, and
+/// nothing else in this tree drives a store across one across the surface. It
+/// is only used by the destination sweep — see [`Shape::MemCrossing`] — and the
+/// value under test is planted at both offsets in every shape, so the four
+/// shapes still start byte-identical.
+///
+/// It is *not* an alignment test. remu64 does not implement the `#GP` that
+/// hardware raises for `MOVAPS`/`MOVDQA` at an unaligned address — the comment
+/// in `tests/movapd_test.rs` says so in as many words, and this file inherits
+/// that. So for the `A` forms this spelling exercises an address real silicon
+/// would refuse: a *disagreement* there is still a real inconsistency in
+/// remu64's own write path, but an agreement is no evidence about hardware.
+const CROSS_OFF: u64 = 0xFFF;
 /// Where `RSP` points, well above the operand slot and well inside the region,
-/// so an encoding that touches the stack touches memory every shape has.
+/// so an encoding that touches the stack touches memory every shape has. Above
+/// [`CROSS_OFF`] plus the widest operand, so a push and a store never overlap.
 const STACK_OFF: u64 = 0x1800;
 
 /// How many drawn states each encoding is compared under.
@@ -276,8 +321,12 @@ enum Skip {
     /// No `*_or_mem` slot: there is no second shape to compare.
     SingleShaped,
     /// The dual slot is operand 0 — a destination, see rule 1 in the module
-    /// docs.
+    /// docs. Not compared by the *source* sweep; the destination sweep at the
+    /// bottom of this file is what reaches these.
     DualSlotIsOperandZero,
+    /// The dual slot is **not** operand 0 — the destination sweep's mirror of
+    /// the rule above, and the reason the two populations cannot overlap.
+    DualSlotIsNotOperandZero,
     /// An operand kind this file cannot express: x87, MMX, ZMM, VSIB, segment
     /// and control registers, `moffs`, branch targets, implicit string
     /// pointers.
@@ -316,6 +365,12 @@ enum Skip {
 /// register shape and as each other; the difference is entirely in how that
 /// address is spelled — a plain base, a scaled index with a negative
 /// displacement, and no base register at all.
+///
+/// The destination half adds a fourth ([`Shape::MemCrossing`]) that names a
+/// *different* address on purpose: unaligned, and across the boundary between
+/// two mapped regions. That one is not about how the address is spelled but
+/// about where it lands, and it is the only thing in this tree that drives a
+/// store across a region edge.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Shape {
     /// `XMM1`/`RCX`/… — the shape every roster in this tree reaches for.
@@ -331,11 +386,32 @@ enum Shape {
     /// absolute `disp32` at 32 bits, which is that mode's version of the same
     /// "no register in the address at all" spelling.
     MemNoBase,
+    /// `[base + 0xbff]` — the same base register, displaced to [`CROSS_OFF`],
+    /// where every operand wider than a byte straddles a page boundary and is
+    /// aligned to nothing.
+    ///
+    /// Only the destination sweep uses it ([`DEST_MEM_SHAPES`]). The source
+    /// sweep's population and floors are task 50's and are left exactly as they
+    /// were measured; adding a shape to them would move a gated number for a
+    /// reason unrelated to what it counts.
+    MemCrossing,
 }
 
 impl Shape {
     fn is_mem(self) -> bool {
         self != Shape::Reg
+    }
+
+    /// Which offset into the scratch region this shape's `r/m` slot names.
+    ///
+    /// [`run`] plants the operand's value at **both** offsets in every shape,
+    /// so the four shapes are still handed byte-identical memory and the one
+    /// that differs is the instruction.
+    fn operand_off(self) -> u64 {
+        match self {
+            Shape::MemCrossing => CROSS_OFF,
+            _ => OPERAND_OFF,
+        }
     }
 
     fn label(self, sweep: Sweep) -> &'static str {
@@ -347,12 +423,40 @@ impl Shape {
             (Shape::MemIndexed, Sweep::Bits32) => "[esi+edi*2-16]",
             (Shape::MemNoBase, Sweep::Bits64) => "[rip+disp32]",
             (Shape::MemNoBase, Sweep::Bits32) => "[disp32]",
+            (Shape::MemCrossing, Sweep::Bits64) => "[r15+0xbff], across a page boundary",
+            (Shape::MemCrossing, Sweep::Bits32) => "[esi+0xbff], across a page boundary",
         }
     }
 }
 
 /// The three memory spellings, in report order.
 const MEM_SHAPES: [Shape; 3] = [Shape::MemBase, Shape::MemIndexed, Shape::MemNoBase];
+
+/// The destination sweep's four: the three above plus the page-crossing one.
+const DEST_MEM_SHAPES: [Shape; 4] = [
+    Shape::MemBase,
+    Shape::MemIndexed,
+    Shape::MemNoBase,
+    Shape::MemCrossing,
+];
+
+/// Which half of the surface a build belongs to.
+///
+/// The two are disjoint by construction and each is the other's complement:
+/// [`Role::Source`] takes the rows whose dual slot is **not** operand 0 and
+/// [`Role::Destination`] takes the rows where it is. Every claimed dual-shaped
+/// row is therefore in exactly one of the two sweeps, and the two skip reasons
+/// ([`Skip::DualSlotIsOperandZero`] and [`Skip::DualSlotIsNotOperandZero`]) are
+/// each other's population count.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Role {
+    /// The `r/m` slot is read. Both shapes are handed the same value and must
+    /// leave the same state — the comparison the top of this file describes.
+    Source,
+    /// The `r/m` slot is written. The shapes write to *different places*, so
+    /// the comparison is the one at the bottom of this file.
+    Destination,
+}
 
 /// What the index register holds, so that `[base + index*2 - 16]` is `[base]`.
 const INDEX_VALUE: u64 = 8;
@@ -379,7 +483,7 @@ const IMM8: u8 = 0x1B;
 /// two slots collide — which matters because iced's *decoder* answers
 /// `InvalidInstruction` for the encodings that require a unique destination
 /// register number.
-fn build(code: Code, sweep: Sweep, shape: Shape) -> Result<Instruction, Skip> {
+fn build(code: Code, sweep: Sweep, shape: Shape, role: Role, imm: u8) -> Result<Instruction, Skip> {
     let op = code.op_code();
     let kinds = op.op_kinds();
     let (base, index_reg, _, _) = sweep.base_index();
@@ -387,8 +491,10 @@ fn build(code: Code, sweep: Sweep, shape: Shape) -> Result<Instruction, Skip> {
     let Some(dual) = kinds.iter().position(|&k| dual_shaped(k)) else {
         return Err(Skip::SingleShaped);
     };
-    if dual == 0 {
-        return Err(Skip::DualSlotIsOperandZero);
+    match role {
+        Role::Source if dual == 0 => return Err(Skip::DualSlotIsOperandZero),
+        Role::Destination if dual != 0 => return Err(Skip::DualSlotIsNotOperandZero),
+        _ => {}
     }
 
     let mut inst = Instruction::default();
@@ -428,6 +534,23 @@ fn build(code: Code, sweep: Sweep, shape: Shape) -> Result<Instruction, Skip> {
                         }
                     }
                     inst.set_memory_displacement64(SCRATCH_BASE + OPERAND_OFF);
+                }
+                Shape::MemCrossing => {
+                    inst.set_memory_base(base);
+                    inst.set_memory_index(IcedReg::None);
+                    inst.set_memory_index_scale(1);
+                    // iced's `displ_size` is the width the displacement is
+                    // *sign-extended to*, not the width it is encoded in, so a
+                    // `disp32` off a 64-bit base is 8 and off a 32-bit base is
+                    // 4. Getting it wrong is not silent — the encoder answers
+                    // `Invalid memory_displ_size() value` — but it is answered
+                    // as `NoRoundTrip`, which reads as "this encoding has no
+                    // memory form" rather than "the harness built it wrong".
+                    inst.set_memory_displ_size(match sweep {
+                        Sweep::Bits64 => 8,
+                        Sweep::Bits32 => 4,
+                    });
+                    inst.set_memory_displacement64(CROSS_OFF - OPERAND_OFF);
                 }
                 Shape::Reg => unreachable!("is_mem() is false for Reg"),
             }
@@ -473,11 +596,11 @@ fn build(code: Code, sweep: Sweep, shape: Shape) -> Result<Instruction, Skip> {
 
             K::imm8 if immediates > 0 => {
                 inst.set_op_kind(i, OpKind::Immediate8_2nd);
-                inst.set_immediate8_2nd(IMM8);
+                inst.set_immediate8_2nd(imm);
             }
             K::imm8 => {
                 inst.set_op_kind(i, OpKind::Immediate8);
-                inst.set_immediate8(IMM8);
+                inst.set_immediate8(imm);
             }
             K::imm8_const_1 => {
                 inst.set_op_kind(i, OpKind::Immediate8);
@@ -485,31 +608,31 @@ fn build(code: Code, sweep: Sweep, shape: Shape) -> Result<Instruction, Skip> {
             }
             K::imm8sex16 => {
                 inst.set_op_kind(i, OpKind::Immediate8to16);
-                inst.set_immediate8to16(IMM8 as i16);
+                inst.set_immediate8to16(imm as i16);
             }
             K::imm8sex32 => {
                 inst.set_op_kind(i, OpKind::Immediate8to32);
-                inst.set_immediate8to32(IMM8 as i32);
+                inst.set_immediate8to32(imm as i32);
             }
             K::imm8sex64 => {
                 inst.set_op_kind(i, OpKind::Immediate8to64);
-                inst.set_immediate8to64(IMM8 as i64);
+                inst.set_immediate8to64(imm as i64);
             }
             K::imm16 => {
                 inst.set_op_kind(i, OpKind::Immediate16);
-                inst.set_immediate16(IMM8 as u16);
+                inst.set_immediate16(imm as u16);
             }
             K::imm32 => {
                 inst.set_op_kind(i, OpKind::Immediate32);
-                inst.set_immediate32(IMM8 as u32);
+                inst.set_immediate32(imm as u32);
             }
             K::imm32sex64 => {
                 inst.set_op_kind(i, OpKind::Immediate32to64);
-                inst.set_immediate32to64(IMM8 as i64);
+                inst.set_immediate32to64(imm as i64);
             }
             K::imm64 => {
                 inst.set_op_kind(i, OpKind::Immediate64);
-                inst.set_immediate64(IMM8 as u64);
+                inst.set_immediate64(imm as u64);
             }
 
             _ => return Err(Skip::UnsupportedKind),
@@ -539,16 +662,27 @@ fn build(code: Code, sweep: Sweep, shape: Shape) -> Result<Instruction, Skip> {
 /// encodings whose memory form is a *different* `Code` entirely, and comparing
 /// one instruction against a different instruction would be a finding about
 /// nothing.
-fn encoded(code: Code, sweep: Sweep, shape: Shape) -> Result<Vec<u8>, Skip> {
-    let inst = build(code, sweep, shape)?;
+fn encoded(code: Code, sweep: Sweep, shape: Shape, role: Role, imm: u8) -> Result<Vec<u8>, Skip> {
+    let inst = build(code, sweep, shape, role, imm)?;
     let mut encoder = Encoder::new(sweep.bitness());
-    if encoder.encode(&inst, CODE_BASE).is_err() {
+    if let Err(e) = encoder.encode(&inst, CODE_BASE) {
+        if std::env::var_os("REMU64_RT_DEBUG").is_some() {
+            eprintln!("RT {code:?} {shape:?} encode failed: {e}");
+        }
         return Err(Skip::NoRoundTrip);
     }
     let bytes = encoder.take_buffer();
     let mut decoder = Decoder::with_ip(sweep.bitness(), &bytes, CODE_BASE, DecoderOptions::NONE);
     let back = decoder.decode();
     if back.code() != code || back.len() != bytes.len() {
+        if std::env::var_os("REMU64_RT_DEBUG").is_some() {
+            eprintln!(
+                "RT {code:?} {shape:?} decoded as {:?} len {} of {}",
+                back.code(),
+                back.len(),
+                bytes.len()
+            );
+        }
         return Err(Skip::NoRoundTrip);
     }
     if shape.is_mem() {
@@ -573,7 +707,7 @@ fn encoded(code: Code, sweep: Sweep, shape: Shape) -> Result<Vec<u8>, Skip> {
         });
         assert_eq!(
             addr,
-            Some(SCRATCH_BASE + OPERAND_OFF),
+            Some(SCRATCH_BASE + shape.operand_off()),
             "{code:?} {shape:?} addresses {addr:x?} and not the slot the source \
              value is planted at — every comparison against it would be reading \
              the drawn noise beside the operand"
@@ -712,21 +846,37 @@ type Outcome = (
     Vec<u8>,
 );
 
-fn run(code_bytes: &[u8], sweep: Sweep, d: &Draw, planted: Option<(&[u8], usize)>) -> Outcome {
+fn run(code_bytes: &[u8], sweep: Sweep, d: &Draw, planted: &[(u64, &[u8])]) -> Outcome {
     let mut engine = Engine::new(sweep.engine_mode());
     engine
         .memory
         .map(CODE_BASE, 0x1000, Permission::ALL)
         .unwrap();
+    // Two adjacent mappings rather than one, so that the region boundary falls
+    // exactly where [`CROSS_OFF`] straddles it. `OwnedMemory::write` and
+    // `::read` walk regions in a loop and copy `min(available, remaining)` out
+    // of each; with one 0x2000 region that loop runs once for every access this
+    // file makes and its second iteration is dead code. With two, the
+    // page-crossing destination shape is the thing that drives it. The
+    // permissions and contents are identical either way, so every other shape
+    // is unaffected.
     engine
         .memory
-        .map(SCRATCH_BASE, SCRATCH_LEN, Permission::ALL)
+        .map(SCRATCH_BASE, SCRATCH_LEN / 2, Permission::ALL)
+        .unwrap();
+    engine
+        .memory
+        .map(
+            SCRATCH_BASE + SCRATCH_LEN as u64 / 2,
+            SCRATCH_LEN / 2,
+            Permission::ALL,
+        )
         .unwrap();
 
     let mut scratch = d.scratch.clone();
-    if let Some((bytes, len)) = planted {
-        let at = OPERAND_OFF as usize;
-        scratch[at..at + len].copy_from_slice(&bytes[..len]);
+    for (off, bytes) in planted {
+        let at = *off as usize;
+        scratch[at..at + bytes.len()].copy_from_slice(bytes);
     }
     engine.memory.write(SCRATCH_BASE, &scratch).unwrap();
     engine.memory.write_code(CODE_BASE, code_bytes).unwrap();
@@ -801,6 +951,17 @@ struct Verdict {
     skipped: Option<Skip>,
     /// The disagreements found, if it was compared.
     failures: Vec<String>,
+    /// Whether any draw actually **executed**, as opposed to every shape
+    /// refusing in agreement.
+    ///
+    /// The destination sweep needs this and the source sweep does not, because
+    /// the two treat a refusing register shape differently: the source sweep
+    /// gives up on the row ([`Skip::RegisterShapeRefuses`]), while the
+    /// destination sweep keeps it and requires the *memory* shapes to refuse
+    /// the same way — see [`compare_destination`]. A row held only by that
+    /// weaker check is a row where nothing computed anything, and reporting it
+    /// in the same number as a row that ran would overstate what is covered.
+    ran: bool,
 }
 
 fn by_design() -> BTreeSet<&'static str> {
@@ -813,12 +974,13 @@ fn compare(code: Code, sweep: Sweep) -> Verdict {
         code,
         skipped: None,
         failures: Vec::new(),
+        ran: false,
     };
     if by_design().contains(format!("{code:?}").as_str()) {
         v.skipped = Some(Skip::DiffersByDesign);
         return v;
     }
-    let reg_bytes = match encoded(code, sweep, Shape::Reg) {
+    let reg_bytes = match encoded(code, sweep, Shape::Reg, Role::Source, IMM8) {
         Ok(b) => b,
         Err(why) => {
             v.skipped = Some(why);
@@ -827,7 +989,7 @@ fn compare(code: Code, sweep: Sweep) -> Verdict {
     };
     let mut mem_bytes = Vec::new();
     for shape in MEM_SHAPES {
-        match encoded(code, sweep, shape) {
+        match encoded(code, sweep, shape, Role::Source, IMM8) {
             Ok(b) => mem_bytes.push((shape, b)),
             Err(why) => {
                 v.skipped = Some(why);
@@ -860,16 +1022,17 @@ fn compare(code: Code, sweep: Sweep) -> Verdict {
             v.skipped = Some(Skip::UnsupportedKind);
             return v;
         };
-        let planted = Some((&src[..], width));
+        let planted = [(OPERAND_OFF, &src[..width])];
 
-        let a = run(&reg_bytes, sweep, &d, planted);
+        let a = run(&reg_bytes, sweep, &d, &planted);
         if a.0.is_err() {
             v.skipped = Some(Skip::RegisterShapeRefuses);
             return v;
         }
+        v.ran = true;
         for (shape, bytes) in &mem_bytes {
             let how = shape.label(sweep);
-            let b = run(bytes, sweep, &d, planted);
+            let b = run(bytes, sweep, &d, &planted);
 
             if let Err(e) = &b.0 {
                 v.failures.push(format!(
@@ -1033,15 +1196,23 @@ fn disagreements(verdicts: &[Verdict]) -> Vec<String> {
     bad
 }
 
-fn assert_agrees(verdicts: &[Verdict], sweep: Sweep) {
+fn assert_agrees(verdicts: &[Verdict], sweep: Sweep, role: Role) {
     let bad = disagreements(verdicts);
+    let (what, list) = match role {
+        Role::Source => (
+            "compute something different through memory than through a register",
+            "SHAPE_DIFFERS_BY_DESIGN",
+        ),
+        Role::Destination => (
+            "leave a different answer in a memory destination than in a register one",
+            "DEST_SHAPE_DIFFERS_BY_DESIGN",
+        ),
+    };
     assert!(
         bad.is_empty(),
-        "\n{} {} encoding(s) compute something different through memory than \
-         through a register:\n{}\n\nEach one is either a defect in the memory \
-         arm of its handler or a difference the SDM requires, in which case it \
-         belongs in SHAPE_DIFFERS_BY_DESIGN with the sentence that makes it \
-         legitimate.\n",
+        "\n{} {} encoding(s) {what}:\n{}\n\nEach one is either a defect in the \
+         memory arm of its handler or a difference the SDM requires, in which \
+         case it belongs in {list} with the sentence that makes it legitimate.\n",
         bad.len(),
         sweep.tag(),
         bad.join("\n")
@@ -1052,13 +1223,13 @@ fn assert_agrees(verdicts: &[Verdict], sweep: Sweep) {
 /// must agree.
 #[test]
 fn both_operand_shapes_compute_the_same_answer() {
-    assert_agrees(&sweep(Sweep::Bits64), Sweep::Bits64);
+    assert_agrees(&sweep(Sweep::Bits64), Sweep::Bits64, Role::Source);
 }
 
 /// The same in 32-bit mode, where the oracle's coverage is thinnest of all.
 #[test]
 fn both_operand_shapes_agree_in_mode32() {
-    assert_agrees(&sweep(Sweep::Bits32), Sweep::Bits32);
+    assert_agrees(&sweep(Sweep::Bits32), Sweep::Bits32, Role::Source);
 }
 
 /// Count the verdicts of one sweep, print them, and hold them to their floor.
@@ -1196,8 +1367,8 @@ fn the_by_design_list_is_all_reachable() {
              the exemption covers nothing"
         );
         assert!(
-            encoded(code, Sweep::Bits64, Shape::Reg).is_ok()
-                && encoded(code, Sweep::Bits64, Shape::MemBase).is_ok(),
+            encoded(code, Sweep::Bits64, Shape::Reg, Role::Source, IMM8).is_ok()
+                && encoded(code, Sweep::Bits64, Shape::MemBase, Role::Source, IMM8).is_ok(),
             "{name} is exempted but this file could not build both of its \
              shapes anyway, so the exemption is doing no work"
         );
@@ -1225,13 +1396,13 @@ fn every_compared_row_really_addresses_memory() {
             if v.skipped.is_some() {
                 continue;
             }
-            let reg =
-                encoded(v.code, sweep_kind, Shape::Reg).expect("it was compared, so it builds");
+            let reg = encoded(v.code, sweep_kind, Shape::Reg, Role::Source, IMM8)
+                .expect("it was compared, so it builds");
             let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
             seen.insert(reg.clone());
             for shape in MEM_SHAPES {
-                let mem =
-                    encoded(v.code, sweep_kind, shape).expect("it was compared, so it builds");
+                let mem = encoded(v.code, sweep_kind, shape, Role::Source, IMM8)
+                    .expect("it was compared, so it builds");
                 assert!(
                     seen.insert(mem.clone()),
                     "{:?}: {} assembles to bytes another shape already used",
@@ -1257,5 +1428,766 @@ fn every_compared_row_really_addresses_memory() {
             checked += 1;
         }
         assert!(checked >= floor);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The other direction: the `r/m` slot as a destination
+// ---------------------------------------------------------------------------
+//
+// Everything above compares rows whose `r/m` slot is *read*. The first version
+// of this file compared only those, and set the rows where the slot is
+// *written* aside — 384 `CODE64` and 300 `CODE32` of them — on the honest
+// grounds that "compare the resulting state" compares a register against memory
+// and is trivially different. That left the single largest block of the surface
+// with no instrument on its second shape at all: every store, every
+// read-modify-write, `POP r/m`, `DIV`, `NOT`, `NEG`, `SETcc`, `XCHG`,
+// `CMPXCHG`, `VMOVAPS m128, xmm`.
+//
+// The comparison that works for them is not "the states are equal", it is
+// **"the answer is the same, wherever it landed"**:
+//
+// ```text
+//   run  NOT RCX      with RCX  = V    -> read RCX
+//   run  NOT [r15]    with [r15] = V   -> read the 8 bytes at [r15]
+//   require them equal
+// ```
+//
+// with the same byte-identical starting state the source sweep uses, and `V`
+// planted in **both** places in **every** shape, so a read-modify-write reads
+// the same value through either spelling. Four properties are asserted per
+// draw, per memory spelling — and there are four of those here rather than the
+// source half's three, because [`Shape::MemCrossing`] is a destination
+// question: it puts the write across a mapped-region boundary. Each property is
+// a distinct real failure mode:
+//
+// 1. **The answer.** The destination register after the register shape equals
+//    the operand's bytes after the memory shape. This is the check that a
+//    memory destination is written *at all*, and written with the right thing.
+// 2. **The extent.** The two runs' scratch regions must be byte-identical
+//    *outside* the operand — so a handler that writes 32 bytes where 16 were
+//    asked for is caught. That is the `VCVTPD2PS ymm, m512` defect arriving
+//    through the other door: the previous wave found it reading too much, and
+//    this finds it writing too much. Compared against the *register* shape's
+//    scratch rather than against the input, because some of this population
+//    legitimately writes elsewhere too — `PUSH r/m` and `POP r/m` move the
+//    stack — and both shapes must move it identically.
+// 3. **Neither shape writes the other's place.** The register shape must leave
+//    the operand's bytes exactly as planted, and the memory shape must leave
+//    the register the register shape used as its destination exactly as drawn.
+//    A handler with a stale write-back writes both, and checks 1 and 2 alone
+//    would pass it.
+// 4. **The upper lane.** A VEX/EVEX 128-bit *register* destination zeroes bits
+//    255:128; a 128-bit *memory* destination has no upper lane and must not
+//    touch YMM at all. Those are opposite requirements out of what is often one
+//    code path, so both halves are pinned explicitly rather than left to fall
+//    out of the state comparison — which cannot see them, because the
+//    destination register is exactly what it has to exclude.
+//
+// **Refusals are compared, not discarded.** The source sweep drops a row whose
+// register shape refuses, because there is then no answer to compare against.
+// Here that would throw away `DIV`, `IDIV` and `JMP r/m` — where a drawn
+// divisor overflows or a drawn target is unmapped on essentially every draw —
+// and those are rows worth holding: if the register shape raises #DE and the
+// memory shape *runs*, or faults at a different address, that is a finding and
+// not a skip. So a refusing register shape requires the memory shapes to refuse
+// with the identical error, and the row is reported separately from the rows
+// that executed, because a row held only by that check has computed nothing.
+//
+// **Four immediates, not one.** [`DEST_IMMEDIATES`] rotates through
+// `0x00`/`0x01`/`0x1B`/`0xFF` by draw, because a destination's immediate is
+// usually the lane selector for what it *writes* and two arms that mask that
+// selector differently agree on any single value.
+//
+// **What this still is not.** The same sentence as the top of the file, with
+// the same force: this is remu64 against remu64, not against silicon. A store
+// that writes the same *wrong* answer through both shapes is invisible here.
+// The report beside [`DEST_COMPARED_FLOOR`] says which of these rows most
+// deserve a differential case instead.
+
+/// Which register the `r/m` slot names when it is a *register* destination —
+/// the place the answer lands in the register shape.
+///
+/// It is always operand slot 1's register in [`build`]'s assignment: `CL`/`CX`/
+/// `ECX`/`RCX` for the integer kinds, `XMM1`/`YMM1` for the vector ones and
+/// `K3` for a mask. Held as an enum rather than a `Register` because the three
+/// live in three different arrays of [`Outcome`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DestSlot {
+    /// `cpu.regs[1]` — the `RCX` family.
+    Gpr,
+    /// `cpu.ymm_regs[1]` — `XMM1` / `YMM1`.
+    Vector,
+    /// `cpu.k_regs[3]` — `K3`.
+    Mask,
+}
+
+fn dest_slot(kind: K) -> Option<DestSlot> {
+    Some(match kind {
+        K::r8_or_mem | K::r16_or_mem | K::r32_or_mem | K::r64_or_mem => DestSlot::Gpr,
+        K::xmm_or_mem | K::ymm_or_mem => DestSlot::Vector,
+        K::k_or_mem => DestSlot::Mask,
+        _ => return None,
+    })
+}
+
+/// The first `width` bytes of the destination register, little-endian.
+///
+/// Only `width` of them, because that is what the memory shape wrote and the
+/// only part the two shapes are required to agree on. `SLDT r32/m16` is the
+/// reason it is stated rather than assumed: its register form writes 32 bits
+/// and its memory form 16, and the SDM says so — comparing the whole register
+/// would report that as a defect.
+fn dest_bytes(slot: DestSlot, o: &Outcome, width: usize) -> Vec<u8> {
+    let mut buf = [0u8; 32];
+    match slot {
+        DestSlot::Gpr => buf[..8].copy_from_slice(&o.1[1].to_le_bytes()),
+        DestSlot::Vector => {
+            buf[..16].copy_from_slice(&o.2[1][0].to_le_bytes());
+            buf[16..].copy_from_slice(&o.2[1][1].to_le_bytes());
+        }
+        DestSlot::Mask => buf[..8].copy_from_slice(&o.3[3].to_le_bytes()),
+    }
+    buf[..width.min(32)].to_vec()
+}
+
+/// The destination register's whole value, for the "the memory shape left it
+/// alone" half of check 3.
+fn dest_register_state(slot: DestSlot, o: &Outcome) -> [u128; 2] {
+    match slot {
+        DestSlot::Gpr => [u128::from(o.1[1]), 0],
+        DestSlot::Vector => o.2[1],
+        DestSlot::Mask => [u128::from(o.3[3]), 0],
+    }
+}
+
+/// The same, read out of the drawn state rather than out of a run.
+fn drawn_register_state(slot: DestSlot, d: &Draw) -> [u128; 2] {
+    match slot {
+        DestSlot::Gpr => [u128::from(d.gpr[1]), 0],
+        DestSlot::Vector => d.ymm[1],
+        DestSlot::Mask => [u128::from(d.k[3]), 0],
+    }
+}
+
+/// The immediates a destination row is compared under, one per draw in
+/// rotation.
+///
+/// The source sweep can get away with the single [`IMM8`] because its immediate
+/// selects out of the operand it is *reading*. A destination's immediate is
+/// usually the lane selector for what it *writes* — `PEXTRB m8, xmm, imm8`
+/// picks one of sixteen bytes, `PEXTRW` one of eight words, `EXTRACTPS` one of
+/// four dwords, `VEXTRACTF128 m128, ymm, imm8` one of two halves — and a
+/// register arm that masks the selector with `& 15` beside a memory arm that
+/// masks it with `& 7` agrees on every value below eight. Four values rather
+/// than one, chosen so that no two of them are congruent under any of those
+/// masks:
+///
+/// * `0x00` — lane zero, the identity, and a shift count of nothing.
+/// * `0x01` — the low bit only: separates `VEXTRACTF128`'s two halves from
+///   `0x00`, and is the smallest count a rotate can be given.
+/// * `0x1B` — `[3,2,1,0]` as a two-bit selector, a valid `VCMPPS` predicate and
+///   a valid `ROUNDPS` control, and `IMM8`'s reason for being what it is.
+/// * `0xFF` — every bit set, so a selector masked one bit too wide reads a lane
+///   that does not exist and a count masked one bit too wide shifts by twice
+///   what was asked.
+const DEST_IMMEDIATES: [u8; 4] = [0x00, 0x01, IMM8, 0xFF];
+
+/// The architecture requires these two shapes to write different things.
+///
+/// The same contract as [`SHAPE_DIFFERS_BY_DESIGN`]: an entry is a claim about
+/// the SDM with the sentence that makes it true, not a way to quiet a red row,
+/// and [`the_destination_by_design_list_is_all_reachable`] fails if one stops
+/// being reachable.
+///
+/// All twelve entries are one family and one sentence. SDM Vol. 2, `BT`,
+/// "Operation": when the bit base is a **register**, the bit offset is taken
+/// modulo the operand size; when it is **memory**, it is not — the processor
+/// addresses the byte at `effective address + (BitOffset DIV 8)`, with
+/// `BitOffset` read as a signed value in the range −2^31 … 2^31−1. So
+/// `BTS RCX, RAX` and `BTS [r15], RAX` with the same `RAX` are required to
+/// touch different bits, and with a drawn `RAX` they are usually required to
+/// touch a different *page*. That is not a shape difference this file can
+/// compare, and it is not a defect: `tests/bt_family_memory_test.rs` is the
+/// instrument that holds the memory form to the SDM's addressing rule, and
+/// `differential/*` holds the register form to silicon.
+///
+/// Note what is **not** here: the `_imm8` forms of the same four mnemonics.
+/// Those mask the offset modulo the operand size in *both* shapes, so they are
+/// compared like everything else — and they are, in all four immediates.
+const DEST_SHAPE_DIFFERS_BY_DESIGN: &[(&str, &str)] = &[
+    ("Bt_rm16_r16", BT_MEMORY_BIT_BASE),
+    ("Bt_rm32_r32", BT_MEMORY_BIT_BASE),
+    ("Bt_rm64_r64", BT_MEMORY_BIT_BASE),
+    ("Bts_rm16_r16", BT_MEMORY_BIT_BASE),
+    ("Bts_rm32_r32", BT_MEMORY_BIT_BASE),
+    ("Bts_rm64_r64", BT_MEMORY_BIT_BASE),
+    ("Btr_rm16_r16", BT_MEMORY_BIT_BASE),
+    ("Btr_rm32_r32", BT_MEMORY_BIT_BASE),
+    ("Btr_rm64_r64", BT_MEMORY_BIT_BASE),
+    ("Btc_rm16_r16", BT_MEMORY_BIT_BASE),
+    ("Btc_rm32_r32", BT_MEMORY_BIT_BASE),
+    ("Btc_rm64_r64", BT_MEMORY_BIT_BASE),
+];
+
+const BT_MEMORY_BIT_BASE: &str = "SDM Vol. 2, BT/BTS/BTR/BTC: a register bit base masks the offset modulo \
+     the operand size; a memory bit base does not, and addresses the byte at \
+     `effective address + (BitOffset DIV 8)`. The two shapes are required to \
+     touch different bits. Held instead by tests/bt_family_memory_test.rs.";
+
+/// One immediate's worth of built shapes for one encoding.
+struct Built {
+    imm: u8,
+    reg_bytes: Vec<u8>,
+    mem_bytes: Vec<(Shape, Vec<u8>)>,
+}
+
+/// Compare the register and the memory *destination* of one encoding.
+fn compare_destination(code: Code, sweep: Sweep) -> Verdict {
+    let mut v = Verdict {
+        code,
+        skipped: None,
+        failures: Vec::new(),
+        ran: false,
+    };
+    let name = format!("{code:?}");
+    if DEST_SHAPE_DIFFERS_BY_DESIGN.iter().any(|(n, _)| *n == name) {
+        v.skipped = Some(Skip::DiffersByDesign);
+        return v;
+    }
+
+    // One build per immediate, because a destination's immediate is usually
+    // the *lane selector* — `PEXTRB m8, xmm, imm8` says which byte reaches
+    // memory, `VEXTRACTF128 m128, ymm, imm8` which half — and a register arm
+    // and a memory arm that mask that selector differently agree on any single
+    // value. See [`DEST_IMMEDIATES`].
+    let mut builds: Vec<Built> = Vec::new();
+    for imm in DEST_IMMEDIATES {
+        let reg_bytes = match encoded(code, sweep, Shape::Reg, Role::Destination, imm) {
+            Ok(b) => b,
+            Err(why) => {
+                v.skipped = Some(why);
+                return v;
+            }
+        };
+        let mut mem_bytes = Vec::new();
+        for shape in DEST_MEM_SHAPES {
+            match encoded(code, sweep, shape, Role::Destination, imm) {
+                Ok(b) => mem_bytes.push((shape, b)),
+                Err(why) => {
+                    v.skipped = Some(why);
+                    return v;
+                }
+            }
+        }
+        builds.push(Built {
+            imm,
+            reg_bytes,
+            mem_bytes,
+        });
+    }
+
+    let dual_kind = code.op_code().op_kinds()[0];
+    let Some(slot) = dest_slot(dual_kind) else {
+        v.skipped = Some(Skip::UnsupportedKind);
+        return v;
+    };
+    let mut decoder = Decoder::with_ip(
+        sweep.bitness(),
+        &builds[0].mem_bytes[0].1,
+        CODE_BASE,
+        DecoderOptions::NONE,
+    );
+    let mem_inst = decoder.decode();
+    let width = mem_inst.memory_size().size();
+    if width == 0 || width > 32 {
+        v.skipped = Some(Skip::UnsupportedKind);
+        return v;
+    }
+    // Each memory spelling has its own extent, because the page-crossing one
+    // names a different address.
+    let extent_of = |shape: Shape| {
+        let at = shape.operand_off() as usize;
+        at..at + width
+    };
+    // A VEX/EVEX 128-bit destination zeroes the upper lane of a register and
+    // has no upper lane at all in memory. Only asserted where the architecture
+    // says it: a legacy SSE store (`MOVAPS xmm1, xmm2`) preserves YMM's high
+    // half, and asserting it there would be a manufactured finding.
+    let vex_zeroes_upper = slot == DestSlot::Vector
+        && width <= 16
+        && matches!(
+            code.op_code().encoding(),
+            iced_x86::EncodingKind::VEX | iced_x86::EncodingKind::EVEX
+        );
+
+    for iteration in 0..DRAWS {
+        let d = draw(code, iteration);
+        let Some(src) = source_bytes(dual_kind, &d) else {
+            v.skipped = Some(Skip::UnsupportedKind);
+            return v;
+        };
+        // The value is planted at *both* candidate offsets in every shape, so
+        // the four still start byte-identical and the page-crossing spelling
+        // reads the same value a read-modify-write would read anywhere else.
+        let planted = [(OPERAND_OFF, &src[..width]), (CROSS_OFF, &src[..width])];
+        let Built {
+            imm,
+            reg_bytes,
+            mem_bytes,
+        } = &builds[iteration % builds.len()];
+        let imm = *imm;
+
+        let a = run(reg_bytes, sweep, &d, &planted);
+        match &a.0 {
+            Err(e) => {
+                // The register shape refused. Every memory shape must refuse
+                // identically — see the section header for why this is kept
+                // rather than skipped.
+                for (shape, bytes) in mem_bytes {
+                    let how = shape.label(sweep);
+                    let b = run(bytes, sweep, &d, &planted);
+                    match &b.0 {
+                        Ok(()) => v.failures.push(format!(
+                            "draw {iteration} (imm {imm:#04x}): a register destination refused with \
+                             `{e}` and {how} ran"
+                        )),
+                        Err(e2) if e2 != e => v.failures.push(format!(
+                            "draw {iteration} (imm {imm:#04x}): a register destination refused with \
+                             `{e}` and {how} refused with `{e2}`"
+                        )),
+                        Err(_) => {}
+                    }
+                }
+                if !v.failures.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            Ok(()) => v.ran = true,
+        }
+
+        // Check 3, first half: the register shape must not have written the
+        // operand's bytes — at either offset a memory shape could have named.
+        for at in [OPERAND_OFF as usize, CROSS_OFF as usize] {
+            if a.6[at..at + width] != src[..width] {
+                v.failures.push(format!(
+                    "draw {iteration} (imm {imm:#04x}): a register destination wrote the \
+                     operand's memory as well — {:02x?} was planted at {at:#x} and \
+                     {:02x?} is there after",
+                    &src[..width],
+                    &a.6[at..at + width]
+                ));
+            }
+        }
+        // Check 4, first half: the register shape's upper lane.
+        if vex_zeroes_upper && a.2[1][1] != 0 {
+            v.failures.push(format!(
+                "draw {iteration} (imm {imm:#04x}): a VEX/EVEX 128-bit register destination left \
+                 YMM1[255:128] = {:#034x} instead of zeroing it",
+                a.2[1][1]
+            ));
+        }
+        let want = dest_bytes(slot, &a, width);
+        let drawn_reg = drawn_register_state(slot, &d);
+
+        for (shape, bytes) in mem_bytes {
+            let how = shape.label(sweep);
+            let extent = extent_of(*shape);
+            let b = run(bytes, sweep, &d, &planted);
+
+            if let Err(e) = &b.0 {
+                v.failures.push(format!(
+                    "draw {iteration} (imm {imm:#04x}): a register destination ran and {how} refused: {e}"
+                ));
+                continue;
+            }
+            // Check 1: the answer, wherever it landed.
+            let got = &b.6[extent.clone()];
+            if got != want.as_slice() {
+                v.failures.push(format!(
+                    "draw {iteration} (imm {imm:#04x}): the answer is {:02x?} in the destination \
+                     register and {:02x?} in the {width} destination bytes at {how}",
+                    want, got
+                ));
+            }
+            // Check 2: the extent. Everything outside the operand must match
+            // the register shape's memory byte for byte.
+            if let Some(at) = (0..SCRATCH_LEN).find(|i| !extent.contains(i) && a.6[*i] != b.6[*i]) {
+                v.failures.push(format!(
+                    "draw {iteration} (imm {imm:#04x}): {how} wrote outside the operand's {width} \
+                     bytes — scratch byte {at:#x} (offset {:#x} from the operand) \
+                     is {:#04x} with a register destination and {:#04x} with {how}",
+                    at as i64 - shape.operand_off() as i64,
+                    a.6[at],
+                    b.6[at]
+                ));
+            }
+            // Check 3's second half, and check 4's with it: the memory shape
+            // must not touch the register the other shape wrote — neither its
+            // low bits nor its upper lane.
+            let after = dest_register_state(slot, &b);
+            if after != drawn_reg {
+                v.failures.push(format!(
+                    "draw {iteration} (imm {imm:#04x}): {how} wrote the destination *register* too \
+                     — it was drawn {drawn_reg:#034x?} and is {after:#034x?} after"
+                ));
+            }
+            // Everything else: the whole state bar the destination register and
+            // the operand's own bytes.
+            for i in 0..16 {
+                if slot == DestSlot::Gpr && i == 1 {
+                    continue;
+                }
+                if a.1[i] != b.1[i] {
+                    v.failures.push(format!(
+                        "draw {iteration} (imm {imm:#04x}): GPR {i} is {:#018x} with a register \
+                         destination and {:#018x} with {how}",
+                        a.1[i], b.1[i]
+                    ));
+                }
+            }
+            for i in 0..32 {
+                if slot == DestSlot::Vector && i == 1 {
+                    continue;
+                }
+                if a.2[i] != b.2[i] {
+                    v.failures.push(format!(
+                        "draw {iteration} (imm {imm:#04x}): YMM{i} is {:#034x?} with a register \
+                         destination and {:#034x?} with {how}",
+                        a.2[i], b.2[i]
+                    ));
+                }
+            }
+            for i in 0..8 {
+                if slot == DestSlot::Mask && i == 3 {
+                    continue;
+                }
+                if a.3[i] != b.3[i] {
+                    v.failures.push(format!(
+                        "draw {iteration} (imm {imm:#04x}): K{i} is {:#x} with a register \
+                         destination and {:#x} with {how}",
+                        a.3[i], b.3[i]
+                    ));
+                }
+            }
+            if a.4 != b.4 {
+                v.failures.push(format!(
+                    "draw {iteration} (imm {imm:#04x}): RFLAGS is {:#x} with a register \
+                     destination and {:#x} with {how} (differing bits {:#x})",
+                    a.4,
+                    b.4,
+                    a.4 ^ b.4
+                ));
+            }
+            if a.5 != b.5 {
+                v.failures.push(format!(
+                    "draw {iteration} (imm {imm:#04x}): MXCSR is {:#x} with a register \
+                     destination and {:#x} with {how}",
+                    a.5, b.5
+                ));
+            }
+        }
+        if !v.failures.is_empty() {
+            break;
+        }
+    }
+    v
+}
+
+/// Every claimed `Executes` encoding of one mode, swept in the destination
+/// direction.
+fn sweep_destinations(sweep_kind: Sweep) -> Vec<Verdict> {
+    claimed_executing_codes(sweep_kind)
+        .into_iter()
+        .map(|c| compare_destination(c, sweep_kind))
+        .collect()
+}
+
+/// The floor on rows whose destination shapes are compared **and executed**.
+///
+/// A floor rather than a pin, for [`COMPARED_FLOOR`]'s reason. It counts only
+/// the rows where the register shape actually ran on at least one draw; rows
+/// held solely by refusal agreement are reported beside it under their own
+/// number and are deliberately *not* in this one, because a row that refuses in
+/// all four shapes has had no answer compared.
+///
+/// **364 as this lands**, out of the 384 `CODE64` rows whose `r/m` slot is
+/// operand 0 — the block the wave before this one measured and could not
+/// reach. The remaining twenty are enumerated, not estimated: **12** are the
+/// `BT`/`BTS`/`BTR`/`BTC` register-offset forms, which the SDM *requires* to
+/// address different bytes in the two shapes
+/// ([`DEST_SHAPE_DIFFERS_BY_DESIGN`]); **6** name an operand kind [`build`]
+/// cannot express (`MOV r/m16, Sreg` at three widths and three MMX moves);
+/// and **2** are `CALL r/m64` and `JMP r/m64`, which are held by refusal
+/// agreement rather than by an answer, because a drawn branch target is
+/// unmapped on every draw.
+///
+/// This is **not** hardware coverage of those 364 memory destinations, for the
+/// same reason the source half is not: it is remu64 against remu64. See the
+/// section header above for which rows most deserve a differential case.
+const DEST_COMPARED_FLOOR: usize = 364;
+
+/// The same for `CODE32`, separate for [`COMPARED_FLOOR_32`]'s reason.
+///
+/// **284 as this lands**, out of 300: 8 `BT`-family rows (`rm64` has no 32-bit
+/// encoding), 4 unexpressible (`MOV r/m16, Sreg` at two widths, two MMX moves),
+/// and 4 held by refusal agreement (`CALL`/`JMP r/m` at both widths).
+const DEST_COMPARED_FLOOR_32: usize = 284;
+
+/// The ceiling on destination rows skipped for an operand kind [`build`] cannot
+/// express — [`SKIPPED_KIND_CEILING`]'s counterpart for this half, and it may
+/// only go **down**.
+///
+/// **6**, enumerated: `Mov_rm16_Sreg`, `Mov_r32m16_Sreg`, `Mov_r64m16_Sreg`,
+/// `Movd_rm32_mm`, `Movq_rm64_mm`, `Movq_mmm64_mm`. The `Sreg` rows would need
+/// the segment file in the comparison and the MMX rows are a family remu64
+/// refuses wholesale, which is why neither is an item of work.
+const DEST_SKIPPED_KIND_CEILING: usize = 6;
+
+/// The same for `CODE32`: **4** — `Mov_rm16_Sreg`, `Mov_r32m16_Sreg`,
+/// `Movd_rm32_mm`, `Movq_mmm64_mm`. `Mov_r64m16_Sreg` and `Movq_rm64_mm` have
+/// no 32-bit encoding.
+const DEST_SKIPPED_KIND_CEILING_32: usize = 4;
+
+/// The register and the memory *destination* of every `CODE64` row whose `r/m`
+/// slot is operand 0 must receive the same answer.
+#[test]
+fn both_destination_shapes_receive_the_same_answer() {
+    assert_agrees(
+        &sweep_destinations(Sweep::Bits64),
+        Sweep::Bits64,
+        Role::Destination,
+    );
+}
+
+#[test]
+fn both_destination_shapes_agree_in_mode32() {
+    assert_agrees(
+        &sweep_destinations(Sweep::Bits32),
+        Sweep::Bits32,
+        Role::Destination,
+    );
+}
+
+/// Count the destination verdicts, print them, and hold them to their floor.
+fn assert_destination_population(sweep_kind: Sweep, floor: usize, ceiling: usize) {
+    let verdicts = sweep_destinations(sweep_kind);
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut executed = 0usize;
+    let mut refusal_only = 0usize;
+    for v in &verdicts {
+        match v.skipped {
+            None if v.ran => executed += 1,
+            None => refusal_only += 1,
+            Some(s) => *counts.entry(format!("{s:?}")).or_default() += 1,
+        }
+    }
+    let claimed = verdicts.len();
+    let unsupported = counts.get("UnsupportedKind").copied().unwrap_or(0);
+    let tag = sweep_kind.tag();
+
+    let mut report = format!(
+        "\ndestination shape equivalence over {claimed} claimed {tag} \
+         `Executes` rows:\n  compared and executed: {executed} (floor {floor})\n  \
+         compared by refusal agreement only: {refusal_only}\n"
+    );
+    for (why, n) in &counts {
+        report.push_str(&format!("  skipped, {why}: {n}\n"));
+    }
+    eprintln!("{report}");
+    if std::env::var_os("REMU64_DEST_DUMP").is_some() {
+        for v in &verdicts {
+            match v.skipped {
+                Some(Skip::SingleShaped) | Some(Skip::DualSlotIsNotOperandZero) => {}
+                Some(s) => eprintln!("DUMP {tag} {:?} skipped {s:?}", v.code),
+                None if v.ran => eprintln!("DUMP {tag} {:?} executed", v.code),
+                None => eprintln!("DUMP {tag} {:?} refusal-only", v.code),
+            }
+        }
+    }
+
+    assert!(
+        executed >= floor,
+        "{report}\nthe executed {tag} destination population fell to {executed}, \
+         below the floor of {floor}."
+    );
+    assert!(
+        unsupported <= ceiling,
+        "{report}\n{unsupported} {tag} destination rows were skipped for an \
+         operand kind this file cannot express, above the ceiling of {ceiling}."
+    );
+    // Every row in this population builds in all five shapes, so a
+    // `NoRoundTrip` here is the harness failing to construct an instruction,
+    // not an encoding without a memory form. It is pinned at zero because it
+    // has already happened once: `MemCrossing` was written with iced's
+    // `displ_size` set to 4 in both modes, the 64-bit encoder answered
+    // `Invalid memory_displ_size() value`, `encoded` turned that into
+    // `NoRoundTrip`, and the whole 364-row `CODE64` population vanished into a
+    // skip class while every test stayed green. A floor alone did not catch it
+    // because the floor was still being written.
+    let no_round_trip = counts.get("NoRoundTrip").copied().unwrap_or(0);
+    assert_eq!(
+        no_round_trip, 0,
+        "{report}\n{no_round_trip} {tag} destination rows would not round-trip. \
+         Every row in this population has a memory form by construction, so \
+         this is the harness building an instruction it cannot encode — run \
+         with REMU64_RT_DEBUG=1 to see which and why."
+    );
+}
+
+#[test]
+fn the_compared_destination_population_does_not_shrink() {
+    assert_destination_population(
+        Sweep::Bits64,
+        DEST_COMPARED_FLOOR,
+        DEST_SKIPPED_KIND_CEILING,
+    );
+}
+
+#[test]
+fn the_compared_destination_population_does_not_shrink_in_mode32() {
+    assert_destination_population(
+        Sweep::Bits32,
+        DEST_COMPARED_FLOOR_32,
+        DEST_SKIPPED_KIND_CEILING_32,
+    );
+}
+
+/// Every destination exemption names a row the destination sweep would reach.
+#[test]
+fn the_destination_by_design_list_is_all_reachable() {
+    let by_name: BTreeMap<String, Code> = Code::values().map(|c| (format!("{c:?}"), c)).collect();
+    let claimed: BTreeSet<Code> = claimed_executing_codes(Sweep::Bits64).into_iter().collect();
+    for (name, why) in DEST_SHAPE_DIFFERS_BY_DESIGN {
+        assert!(!why.is_empty(), "{name} is exempted with no reason");
+        let code = *by_name
+            .get(*name)
+            .unwrap_or_else(|| panic!("{name} is not an iced Code"));
+        assert!(
+            claimed.contains(&code),
+            "{name} is exempted but is not a claimed CODE64 `Executes` row, so \
+             the exemption covers nothing"
+        );
+        assert!(
+            encoded(
+                code,
+                Sweep::Bits64,
+                Shape::Reg,
+                Role::Destination,
+                DEST_IMMEDIATES[0]
+            )
+            .is_ok()
+                && encoded(
+                    code,
+                    Sweep::Bits64,
+                    Shape::MemBase,
+                    Role::Destination,
+                    DEST_IMMEDIATES[0]
+                )
+                .is_ok(),
+            "{name} is exempted but this file could not build both of its \
+             shapes anyway, so the exemption is doing no work"
+        );
+    }
+}
+
+/// The two sweeps partition the dual-shaped surface and do not overlap.
+///
+/// The guard against the failure that would make the destination floor a lie:
+/// if [`Role::Destination`] quietly built the instructions the source sweep
+/// builds, the new numbers would be the old rows counted twice. Every claimed
+/// row is required to be in exactly one of the two populations, or in neither
+/// for the one reason both roles agree on.
+#[test]
+fn the_two_sweeps_partition_the_dual_shaped_surface() {
+    for sweep_kind in [Sweep::Bits64, Sweep::Bits32] {
+        let mut source_rows = 0usize;
+        let mut destination_rows = 0usize;
+        for code in claimed_executing_codes(sweep_kind) {
+            let s = build(code, sweep_kind, Shape::Reg, Role::Source, IMM8);
+            let d = build(code, sweep_kind, Shape::Reg, Role::Destination, IMM8);
+            match (
+                matches!(s, Err(Skip::DualSlotIsOperandZero)),
+                matches!(d, Err(Skip::DualSlotIsNotOperandZero)),
+            ) {
+                (false, true) => source_rows += 1,
+                (true, false) => destination_rows += 1,
+                (true, true) => panic!("{code:?} is refused by both sweeps for the other's reason"),
+                (false, false) => assert!(
+                    matches!(s, Err(Skip::SingleShaped)) && matches!(d, Err(Skip::SingleShaped)),
+                    "{code:?} is claimed by both sweeps"
+                ),
+            }
+        }
+        assert!(
+            source_rows > 1000 && destination_rows > 100,
+            "{}: the split is {source_rows} source rows and {destination_rows} \
+             destination rows, which is not the shape of this surface",
+            sweep_kind.tag()
+        );
+    }
+}
+
+/// The destination memory shapes really address memory, and the register shape
+/// really does not.
+///
+/// [`every_compared_row_really_addresses_memory`]'s argument for the other
+/// half: a destination sweep whose "memory" arms were secretly the register arm
+/// would compare a register against itself and report every row green.
+#[test]
+fn every_compared_destination_row_really_addresses_memory() {
+    for sweep_kind in [Sweep::Bits64, Sweep::Bits32] {
+        let bits = sweep_kind.bitness();
+        let mut checked = 0usize;
+        for v in sweep_destinations(sweep_kind) {
+            if v.skipped.is_some() {
+                continue;
+            }
+            let reg = encoded(
+                v.code,
+                sweep_kind,
+                Shape::Reg,
+                Role::Destination,
+                DEST_IMMEDIATES[0],
+            )
+            .expect("it was compared, so it builds");
+            let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
+            seen.insert(reg.clone());
+            for shape in DEST_MEM_SHAPES {
+                let mem = encoded(
+                    v.code,
+                    sweep_kind,
+                    shape,
+                    Role::Destination,
+                    DEST_IMMEDIATES[0],
+                )
+                .expect("it was compared, so it builds");
+                assert!(
+                    seen.insert(mem.clone()),
+                    "{:?}: {} assembles to bytes another shape already used",
+                    v.code,
+                    shape.label(sweep_kind)
+                );
+                let mut decoder = Decoder::with_ip(bits, &mem, CODE_BASE, DecoderOptions::NONE);
+                let inst = decoder.decode();
+                assert_eq!(
+                    inst.op_kind(0),
+                    OpKind::Memory,
+                    "{:?}: {}'s operand 0 is not memory",
+                    v.code,
+                    shape.label(sweep_kind)
+                );
+            }
+            let mut decoder = Decoder::with_ip(bits, &reg, CODE_BASE, DecoderOptions::NONE);
+            let inst = decoder.decode();
+            assert!(
+                !(0..inst.op_count()).any(|i| inst.op_kind(i) == OpKind::Memory),
+                "{:?}: the register destination shape names a memory operand",
+                v.code
+            );
+            checked += 1;
+        }
+        assert!(checked > 0);
     }
 }
