@@ -41,6 +41,14 @@ pub struct Pe {
     pub bitness: u32,
     pub image_base: u64,
     pub sections: Vec<Section>,
+    /// `AddressOfEntryPoint`. Zero for a DLL that declares none, and zero is
+    /// therefore "no seed" rather than "seed at the image base".
+    pub entry_point: u32,
+    /// Every data directory the image declares, `(rva, size)`, in order and
+    /// capped at the architectural sixteen. Index 0 is the export directory,
+    /// 1 the import directory, 3 the exception directory, 13 the delay-load
+    /// descriptor array — see [`crate::imports`].
+    pub dirs: Vec<(u32, u32)>,
     /// `(rva, size)` of the exception directory (data directory 3), x64 only.
     ///
     /// This is the whole reason the measurement is trustworthy — see
@@ -93,6 +101,15 @@ pub fn parse_pe(b: &[u8]) -> Option<Pe> {
         _ => return None,
     };
     let nrva = rd32(b, dd_off - 4)? as usize;
+    let entry_point = rd32(b, opt + 16)?;
+    let mut dirs = Vec::new();
+    for i in 0..nrva.min(16) {
+        let e = dd_off + i * 8;
+        match (rd32(b, e), rd32(b, e + 4)) {
+            (Some(rva), Some(sz)) => dirs.push((rva, sz)),
+            _ => break,
+        }
+    }
     let pdata = if bitness == 64 && nrva > 3 {
         let e = dd_off + 3 * 8;
         match (rd32(b, e), rd32(b, e + 4)) {
@@ -126,6 +143,8 @@ pub fn parse_pe(b: &[u8]) -> Option<Pe> {
         bitness,
         image_base,
         sections,
+        entry_point,
+        dirs,
         pdata,
     })
 }
@@ -155,6 +174,49 @@ impl Pe {
             return Some(&b[start..end]);
         }
         None
+    }
+
+    /// One data directory by index, `None` when the image declares fewer or
+    /// when the slot is empty. Never invents: an image with `nrva <= i` has no
+    /// directory `i`, and reading past the array would read whatever follows.
+    pub fn data_dir(&self, i: usize) -> Option<(u32, u32)> {
+        match self.dirs.get(i) {
+            Some(&(rva, size)) if rva != 0 && size != 0 => Some((rva, size)),
+            _ => None,
+        }
+    }
+
+    /// Is this RVA inside an executable section? The question a code-anchoring
+    /// sweep asks of every branch target before it follows it — a target
+    /// outside `.text` is data, a forwarder, or a decode that went wrong, and
+    /// following it would manufacture code where none exists.
+    pub fn is_exec_rva(&self, rva: u32) -> bool {
+        self.sections.iter().any(|s| {
+            s.exec
+                && s.raw_size > 0
+                && rva >= s.va
+                && rva < s.va.saturating_add(s.vsize.max(s.raw_size))
+        })
+    }
+
+    /// One past the highest RVA any section covers. The size a per-RVA bitmap
+    /// has to be to hold the whole image.
+    pub fn max_rva(&self) -> u32 {
+        self.sections
+            .iter()
+            .map(|s| s.va.saturating_add(s.vsize.max(s.raw_size)))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// A NUL-terminated ASCII string at an RVA — a DLL name or an import name.
+    /// Bounded at 512 bytes so a missing terminator cannot run the length of
+    /// the section, and `None` rather than a partial string when no terminator
+    /// is found in that window.
+    pub fn cstr_at_rva(&self, b: &[u8], rva: u32) -> Option<String> {
+        let raw = self.at_rva(b, rva, 512)?;
+        let end = raw.iter().position(|&c| c == 0)?;
+        Some(String::from_utf8_lossy(&raw[..end]).to_string())
     }
 
     /// Every executable section's raw bytes, with the virtual address the first

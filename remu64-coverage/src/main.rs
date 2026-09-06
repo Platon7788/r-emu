@@ -131,6 +131,7 @@
 
 #![forbid(unsafe_code)]
 
+mod imports;
 mod pe;
 mod probe;
 mod report;
@@ -208,7 +209,17 @@ fn repo_root() -> PathBuf {
 
 fn usage() {
     eprintln!(
-        "usage: cargo xtask coverage [--] [PATH | @LISTFILE]...\n\
+        "usage: cargo xtask coverage [--] [--imports] [PATH | @LISTFILE]...\n\
+         \n\
+         --imports [--have NAME,NAME,...]\n\
+         \n\
+         --imports measures a different question over the same sample: which\n\
+         Windows API functions shipped code actually *calls*, counted as call\n\
+         sites in anchored code rather than entries in an import table, plus\n\
+         how much API surface stands between calling one exported function and\n\
+         its completing. `--have` names the APIs that are already implemented,\n\
+         so the run also reports the fraction of entry points that never meet\n\
+         one that is not. See `imports.rs`.\n\
          \n\
          With no arguments, measures the checked-in reference sample:\n\
          \x20 remu64-coverage/samples/deep64.list  (x64 System32 + toolchain)\n\
@@ -376,6 +387,669 @@ fn count_halting_functions(
         }
     }
     Ok(bad)
+}
+
+/// Resolve the sample into the files that are actually present, failing loudly
+/// on an absent mandatory entry for the reason `usage` gives.
+fn resolve(entries: Vec<Entry>) -> Result<(Vec<Entry>, Vec<Entry>), String> {
+    let mut present = Vec::new();
+    let mut skipped = Vec::new();
+    let mut absent = Vec::new();
+    for entry in entries {
+        if entry.path.is_file() {
+            present.push(entry);
+        } else if entry.optional {
+            skipped.push(entry);
+        } else {
+            absent.push(entry);
+        }
+    }
+    if !absent.is_empty() {
+        let mut message = format!(
+            "{} of the sample's paths do not exist on this host:\n",
+            absent.len()
+        );
+        for entry in &absent {
+            message.push_str(&format!("  - {}\n", entry.path.display()));
+        }
+        message.push_str(
+            "\nThis is a failure and not a skip on purpose. Measuring the rest would \
+             print a percentage under a heading that names a sample it was not taken \
+             over. Mark an entry `?` in the list if its absence is expected on some \
+             hosts; it will then be reported as skipped by name.",
+        );
+        return Err(message);
+    }
+    Ok((present, skipped))
+}
+
+/// What the import measurement accumulates for one *function name*.
+///
+/// Keyed by name and not by `dll!name` deliberately. Windows resolves
+/// `EnterCriticalSection` through `kernel32.dll`, `ntdll.dll` and a dozen
+/// `api-ms-win-core-*` API-set stubs depending on which SDK the caller was
+/// built against, and ranking those as separate rows would split one shim's
+/// constituency across a dozen lines. `rdex`'s own registry is keyed by the
+/// bare name too (`winapi::mod.rs` upper-cases and looks up), so this grouping
+/// is the one a shim actually serves.
+#[derive(Default)]
+struct ImportAgg {
+    /// Binaries whose import *table* names it.
+    table_files: BTreeSet<usize>,
+    /// Binaries with at least one anchored call site through it.
+    call_files: BTreeSet<usize>,
+    /// Anchored call sites, summed over the sample.
+    sites: u64,
+    /// Byte-scan sites — the credulous upper bound the recall is taken against.
+    scan_sites: u64,
+    /// `mov reg, [slot]` positions: uncounted calls, bounded.
+    reg_load_sites: u64,
+    /// Byte-scan positions that are the `jmp` (thunk) shape.
+    thunk_positions: u64,
+    /// Exported entry points that reach it at call depth ≤ 0, 1, 2, 3.
+    reached_by_depth: [u64; 4],
+    /// The DLLs it was imported from, so an API-set name is visible.
+    dlls: BTreeSet<String>,
+}
+
+/// The key one import is ranked under.
+///
+/// The bare name for a named import — that is what a shim is written against
+/// and what `rdex`'s registry looks up. An *ordinal* import has no name, so
+/// `#6` from `ws2_32.dll` and `#6` from `oleaut32.dll` are unrelated functions;
+/// leaving them un-qualified merged thirty-eight binaries' unrelated ordinals
+/// into a single row that ranked fifteenth by call sites.
+fn rank_key(imp: &imports::Import) -> String {
+    if imp.name.starts_with('#') {
+        format!("{}!{}", imp.dll, imp.name)
+    } else {
+        imp.name.clone()
+    }
+}
+
+/// Per-bitness totals for the method's own error bars.
+#[derive(Default)]
+struct RecallTotals {
+    files: usize,
+    anchored_inst: u64,
+    linear_inst: u64,
+    /// Sites straight through an IAT slot.
+    direct: u64,
+    /// Sites through a `jmp [__imp_Foo]` thunk.
+    thunk: u64,
+    /// Byte-scan sites — a superset of `direct` alone.
+    scan: u64,
+    /// How many of those the anchored decode also found.
+    scan_found: u64,
+    /// The control: sites reported against a decoy IAT. Must be zero.
+    decoy: u64,
+    /// `mov reg, [slot]` positions: the size of the uncounted third call form.
+    reg_load: u64,
+}
+
+/// Import call-site measurement over the sample. `cargo xtask coverage --imports`.
+fn run_imports(args: &[String]) -> Result<ExitCode, String> {
+    const MAX_DEPTH: usize = 3;
+    /// Entry points per binary in the depth measurement. The whole export
+    /// table of `mshtml.dll` is tens of thousands of functions and the profile
+    /// converges long before that; the cap is reported, never silent.
+    const ENTRY_CAP: usize = 1500;
+    const BFS_BUDGET: usize = 20_000;
+
+    let root = repo_root();
+    // `--have a,b,c` names the shims that already exist, so the run can report
+    // what they buy rather than only what is popular.
+    let mut have_names: BTreeSet<String> = BTreeSet::new();
+    let mut rest: Vec<String> = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.strip_prefix("--have=") {
+            Some(list) => have_names.extend(list.split(',').map(str::to_string)),
+            None if a == "--have" => {
+                let Some(list) = it.next() else {
+                    return Err("--have needs a comma-separated list of function names".to_string());
+                };
+                have_names.extend(list.split(',').map(str::to_string));
+            }
+            None => rest.push(a.clone()),
+        }
+    }
+    let entries = entries_from_args(&rest, &root)?;
+    if entries.is_empty() {
+        return Err("nothing to measure: the sample is empty".to_string());
+    }
+    let (present, skipped) = resolve(entries)?;
+
+    println!("# remu64 Windows-API call-site measurement");
+    println!("binaries measured : {}", present.len());
+    println!("binaries skipped  : {}", skipped.len());
+    for entry in &skipped {
+        println!("  skipped: {}", entry.raw);
+    }
+    println!();
+
+    let started = Instant::now();
+    let mut agg: BTreeMap<String, ImportAgg> = BTreeMap::new();
+    let mut per_bits: BTreeMap<u32, RecallTotals> = BTreeMap::new();
+    // Distinct imports reached at each depth, one row per entry point.
+    let mut depth_rows: Vec<[usize; MAX_DEPTH + 1]> = Vec::new();
+    let mut entry_points = 0u64;
+    let mut capped_walks = 0u64;
+    let mut functions_walked = 0u64;
+    let mut dangling_edges = 0u64;
+    // Distinct *functions* reached, one row per entry point — the sanity check
+    // on the depth figure. A small import count is only good news if the walk
+    // really visited code.
+    let mut fn_rows: Vec<u64> = Vec::new();
+    // One row per entry point: the interned keys of every import it reaches
+    // within `MAX_DEPTH` calls. This is what turns a ranking into an answer —
+    // "with these shims, what fraction of functions never meet one that is
+    // missing" is a question about *sets*, and no per-function popularity
+    // column can answer it.
+    let mut intern: BTreeMap<String, u32> = BTreeMap::new();
+    let mut reached: Vec<Vec<u32>> = Vec::new();
+    let mut binaries: Vec<String> = Vec::new();
+
+    for (index, entry) in present.iter().enumerate() {
+        let bytes = std::fs::read(&entry.path)
+            .map_err(|e| format!("{}: cannot read: {e}", entry.path.display()))?;
+        let image = pe::parse_pe(&bytes).ok_or_else(|| {
+            format!(
+                "{}: not a PE32/PE32+ image for x86 or x86-64",
+                entry.path.display()
+            )
+        })?;
+        let scan = imports::scan(&image, &bytes);
+        let name = entry
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| entry.path.display().to_string());
+
+        let mut sites_per_import: BTreeMap<usize, u64> = BTreeMap::new();
+        for s in &scan.sites {
+            *sites_per_import.entry(s.import).or_default() += 1;
+        }
+        for (i, imp) in scan.imports.iter().enumerate() {
+            let a = agg.entry(rank_key(imp)).or_default();
+            a.table_files.insert(index);
+            a.dlls.insert(imp.dll.clone());
+            a.scan_sites += scan.scan_per_import.get(i).copied().unwrap_or(0);
+            a.reg_load_sites += scan.reg_load_per_import.get(i).copied().unwrap_or(0);
+            a.thunk_positions += scan.thunk_per_import.get(i).copied().unwrap_or(0);
+            if let Some(&n) = sites_per_import.get(&i) {
+                a.call_files.insert(index);
+                a.sites += n;
+            }
+        }
+
+        // Depth: from each exported function, how much API surface stands
+        // between "call this" and "it completes"?
+        let mut exports = scan.exports.clone();
+        // An EXE publishes no exports at all; its entry point is the only
+        // function a caller can name, and leaving it out would drop every
+        // `.exe` in the sample out of the depth measurement entirely.
+        if image.entry_point != 0 && image.is_exec_rva(image.entry_point) {
+            exports.push(image.entry_point);
+        }
+        exports.sort_unstable();
+        exports.dedup();
+        let truncated = exports.len() > ENTRY_CAP;
+        if truncated {
+            exports.truncate(ENTRY_CAP);
+        }
+        for &e in &exports {
+            let (per_depth, walk) = imports::depth_profile(&scan.funcs, e, MAX_DEPTH, BFS_BUDGET);
+            if walk.capped {
+                capped_walks += 1;
+            }
+            functions_walked += walk.functions;
+            dangling_edges += walk.dangling;
+            entry_points += 1;
+            let mut row = [0usize; MAX_DEPTH + 1];
+            let mut running = 0usize;
+            let mut needs: Vec<u32> = Vec::new();
+            for d in 0..=MAX_DEPTH {
+                running += per_depth[d].len();
+                row[d] = running;
+                // `depth_profile` reports each import once, at the shallowest
+                // depth that reaches it, so crediting `d..=MAX_DEPTH` here is
+                // what makes the columns cumulative.
+                for &i in &per_depth[d] {
+                    let key = rank_key(&scan.imports[i]);
+                    let next = intern.len() as u32;
+                    needs.push(*intern.entry(key.clone()).or_insert(next));
+                    let a = agg.entry(key).or_default();
+                    for bucket in d..=MAX_DEPTH {
+                        a.reached_by_depth[bucket] += 1;
+                    }
+                }
+            }
+            needs.sort_unstable();
+            needs.dedup();
+            reached.push(needs);
+            depth_rows.push(row);
+            fn_rows.push(walk.functions);
+        }
+
+        let r = per_bits.entry(image.bitness).or_default();
+        r.files += 1;
+        r.anchored_inst += scan.anchored_instructions;
+        r.linear_inst += scan.linear_instructions;
+        r.direct += scan.sites.iter().filter(|s| !s.via_thunk).count() as u64;
+        r.thunk += scan.sites.iter().filter(|s| s.via_thunk).count() as u64;
+        r.scan += scan.recall.scan_sites;
+        r.scan_found += scan.recall.scan_sites_anchored;
+        r.decoy += scan.recall.decoy_sites;
+        r.reg_load += scan.recall.reg_load_sites;
+
+        eprintln!(
+            "{name} ({}-bit): {} imports, {} anchored sites, {} byte-scan sites, \
+             {} anchored inst / {} linear, {} exports{}",
+            image.bitness,
+            scan.imports.len(),
+            scan.sites.len(),
+            scan.recall.scan_sites,
+            scan.anchored_instructions,
+            scan.linear_instructions,
+            scan.exports.len(),
+            if truncated {
+                " (entry points capped)"
+            } else {
+                ""
+            }
+        );
+        binaries.push(name);
+    }
+
+    println!("## Method recall, measured");
+    println!(
+        "{:<6} {:>5} {:>14} {:>14} {:>8} {:>10} {:>9} {:>10} {:>8} {:>7}",
+        "bits",
+        "files",
+        "anchored inst",
+        "linear inst",
+        "inst-rec",
+        "direct",
+        "thunk",
+        "byte-scan",
+        "site-rec",
+        "decoy",
+    );
+    for (bits, r) in &per_bits {
+        println!(
+            "{:<6} {:>5} {:>14} {:>14} {:>7.2}% {:>10} {:>9} {:>10} {:>7.2}% {:>7}",
+            bits,
+            r.files,
+            r.anchored_inst,
+            r.linear_inst,
+            100.0 * r.anchored_inst as f64 / r.linear_inst.max(1) as f64,
+            r.direct,
+            r.thunk,
+            r.scan,
+            100.0 * r.scan_found as f64 / r.scan.max(1) as f64,
+            r.decoy
+        );
+    }
+    for (bits, r) in &per_bits {
+        println!(
+            "{bits}-bit: {} `mov reg,[IAT slot]` positions — the third call form, which this \
+             method does not count.",
+            r.reg_load
+        );
+    }
+    println!(
+        "inst-rec: anchored instruction starts as a fraction of a linear sweep of the same bytes.\n\
+         site-rec: byte-scan `FF 15`/`FF 25`-through-an-IAT-slot positions the anchored decode\n\
+         \x20         also reached. The byte scan is a superset of the *direct* form only, and\n\
+         \x20         includes the shape occurring inside data, so this is a floor, not an estimate.\n\
+         decoy:    the control. The same pipeline against IAT addresses displaced 1 MiB clear of\n\
+         \x20         the real table: a set whose true count is zero."
+    );
+    println!();
+
+    let total_files = present.len();
+    // The positive control. §3.3a's was a set whose true count is zero; this is
+    // its mirror — functions whose true count cannot be zero. A binary that
+    // imports `GetProcAddress` resolves symbols, and one that imports `memcpy`
+    // copies memory; if either shows no anchored call site, the descent is
+    // missing a call form and the whole ranking is worth nothing.
+    const MUST_BE_CALLED: [&str; 8] = [
+        "GetProcAddress",
+        "LoadLibraryExW",
+        "memcpy",
+        "memset",
+        "EnterCriticalSection",
+        "HeapAlloc",
+        "GetLastError",
+        "RtlAllocateHeap",
+    ];
+    println!("## Positive control: functions whose true call count cannot be zero");
+    println!(
+        "{:<28} {:>8} {:>8} {:>9} {:>9}",
+        "function", "table", "calls", "sites", "movreg"
+    );
+    for name in MUST_BE_CALLED {
+        let Some(a) = agg.get(name) else {
+            println!("{name:<28} {:>8} {:>8} {:>9} {:>9}", 0, 0, 0, 0);
+            continue;
+        };
+        println!(
+            "{name:<28} {:>8} {:>8} {:>9} {:>9}",
+            a.table_files.len(),
+            a.call_files.len(),
+            a.sites,
+            a.reg_load_sites
+        );
+    }
+    println!();
+
+    println!("## Denominators");
+    println!(
+        "distinct imported function names (import tables) : {}",
+        agg.len()
+    );
+    println!(
+        "distinct names with >=1 anchored call site       : {}",
+        agg.values().filter(|a| !a.call_files.is_empty()).count()
+    );
+    println!("entry points walked for the depth profile        : {entry_points}");
+    println!("function bodies expanded across those walks      : {functions_walked}");
+    println!("call edges with no body in the graph (dangling)  : {dangling_edges}");
+    println!("depth walks that hit the budget                  : {capped_walks}");
+    {
+        let mut col = fn_rows.clone();
+        col.sort_unstable();
+        let pick = |p: f64| -> u64 {
+            if col.is_empty() {
+                0
+            } else {
+                col[(((col.len() - 1) as f64) * p) as usize]
+            }
+        };
+        println!(
+            "functions reached per entry point within 3 calls : median {}, p75 {}, p90 {}, p99 {}",
+            pick(0.5),
+            pick(0.75),
+            pick(0.90),
+            pick(0.99)
+        );
+    }
+    println!();
+
+    // The shape of the denominator, which is the whole argument against
+    // "19 of N done": N is dominated by names one or two binaries import.
+    println!(
+        "## How the {} names are distributed across the sample",
+        agg.len()
+    );
+    println!("{:<14} {:>12} {:>12}", "in >= N", "by table", "by calls");
+    for n in [1usize, 2, 5, 10, 25, 50, 75, 90] {
+        println!(
+            "{:<14} {:>12} {:>12}",
+            n,
+            agg.values().filter(|a| a.table_files.len() >= n).count(),
+            agg.values().filter(|a| a.call_files.len() >= n).count()
+        );
+    }
+    println!();
+
+    println!("## Depth profile: distinct imports reachable from one exported function");
+    println!(
+        "{:<10} {:>8} {:>8} {:>8} {:>8} {:>8}",
+        "depth", "median", "p75", "p90", "p99", "mean"
+    );
+    for d in 0..=MAX_DEPTH {
+        let mut col: Vec<usize> = depth_rows.iter().map(|r| r[d]).collect();
+        col.sort_unstable();
+        let pick = |p: f64| -> usize {
+            if col.is_empty() {
+                0
+            } else {
+                col[(((col.len() - 1) as f64) * p) as usize]
+            }
+        };
+        let mean = if col.is_empty() {
+            0.0
+        } else {
+            col.iter().sum::<usize>() as f64 / col.len() as f64
+        };
+        println!(
+            "{:<10} {:>8} {:>8} {:>8} {:>8} {:>8.2}",
+            format!("<= {d}"),
+            pick(0.5),
+            pick(0.75),
+            pick(0.90),
+            pick(0.99),
+            mean
+        );
+    }
+    println!();
+
+    let mut rows: Vec<(&String, &ImportAgg)> = agg.iter().collect();
+
+    println!("## Ranked by breadth of *anchored call sites*: binaries that call it");
+    println!("`*` marks a name given to `--have`, i.e. already implemented.");
+    println!(
+        "{:<2}{:<42} {:>6} {:>6} {:>9} {:>9}",
+        "", "function", "calls", "table", "sites", "d<=3"
+    );
+    rows.sort_by(|a, b| {
+        b.1.call_files
+            .len()
+            .cmp(&a.1.call_files.len())
+            .then(b.1.sites.cmp(&a.1.sites))
+            .then(a.0.cmp(b.0))
+    });
+    // Every name at least five of the sample's binaries call. Not a top-N: a
+    // cut-off by breadth, so that looking up a specific candidate shim does not
+    // depend on where an arbitrary limit happened to fall.
+    for (name, a) in rows.iter() {
+        if a.call_files.len() < 5 {
+            break;
+        }
+        println!(
+            "{:<2}{:<42} {:>6} {:>6} {:>9} {:>9}",
+            if have_names.contains(*name) { "*" } else { "" },
+            truncate(name, 42),
+            a.call_files.len(),
+            a.table_files.len(),
+            a.sites,
+            a.reached_by_depth[MAX_DEPTH],
+        );
+    }
+    println!("(of {total_files} binaries)");
+    println!();
+
+    println!("## Ranked by total anchored call sites");
+    println!(
+        "{:<44} {:>9} {:>6} {:>6}",
+        "function", "sites", "calls", "table"
+    );
+    rows.sort_by(|a, b| b.1.sites.cmp(&a.1.sites).then(a.0.cmp(b.0)));
+    for (name, a) in rows.iter().take(120) {
+        if a.sites == 0 {
+            break;
+        }
+        println!(
+            "{:<44} {:>9} {:>6} {:>6}",
+            truncate(name, 44),
+            a.sites,
+            a.call_files.len(),
+            a.table_files.len()
+        );
+    }
+    println!();
+
+    println!("## Ranked by depth: entry points that reach it within 3 calls");
+    println!("`*` marks a name given to `--have`, i.e. already implemented.");
+    println!(
+        "{:<2}{:<42} {:>10} {:>10} {:>10} {:>10} {:>6}",
+        "", "function", "d<=0", "d<=1", "d<=2", "d<=3", "calls"
+    );
+    rows.sort_by(|a, b| {
+        b.1.reached_by_depth[MAX_DEPTH]
+            .cmp(&a.1.reached_by_depth[MAX_DEPTH])
+            .then(a.0.cmp(b.0))
+    });
+    for (name, a) in rows.iter().take(160) {
+        if a.reached_by_depth[MAX_DEPTH] == 0 {
+            break;
+        }
+        println!(
+            "{:<2}{:<42} {:>10} {:>10} {:>10} {:>10} {:>6}",
+            if have_names.contains(*name) { "*" } else { "" },
+            truncate(name, 42),
+            a.reached_by_depth[0],
+            a.reached_by_depth[1],
+            a.reached_by_depth[2],
+            a.reached_by_depth[3],
+            a.call_files.len()
+        );
+    }
+    println!();
+
+    println!("## Ranked by import-table breadth — the number this measurement exists to replace");
+    println!(
+        "{:<44} {:>6} {:>6} {:>9}",
+        "function", "table", "calls", "sites"
+    );
+    rows.sort_by(|a, b| {
+        b.1.table_files
+            .len()
+            .cmp(&a.1.table_files.len())
+            .then(a.0.cmp(b.0))
+    });
+    for (name, a) in rows.iter().take(80) {
+        println!(
+            "{:<44} {:>6} {:>6} {:>9}",
+            truncate(name, 44),
+            a.table_files.len(),
+            a.call_files.len(),
+            a.sites
+        );
+    }
+    println!();
+
+    // ---- The question a ranking cannot answer on its own.
+    println!("## What a shim set buys: entry points that never meet a missing API");
+    println!(
+        "An entry point is *covered* when every import it reaches within {MAX_DEPTH} calls is in\n\
+         the set. Sets are the top N of the depth ranking, cumulatively, plus whatever\n\
+         `--have` named. {} entry points in the denominator.",
+        reached.len()
+    );
+    println!(
+        "{:<34} {:>7} {:>10} {:>10} {:>10}",
+        "shim set", "size", "covered", "%", "median gap"
+    );
+    let by_depth: Vec<&String> = {
+        let mut v: Vec<(&String, &ImportAgg)> = agg.iter().collect();
+        v.sort_by(|a, b| {
+            b.1.reached_by_depth[MAX_DEPTH]
+                .cmp(&a.1.reached_by_depth[MAX_DEPTH])
+                .then(a.0.cmp(b.0))
+        });
+        v.into_iter().map(|(k, _)| k).collect()
+    };
+    let report_cover = |label: &str, have: &BTreeSet<u32>| {
+        let mut covered = 0usize;
+        let mut gaps: Vec<usize> = Vec::with_capacity(reached.len());
+        for row in &reached {
+            let missing = row.iter().filter(|k| !have.contains(k)).count();
+            if missing == 0 {
+                covered += 1;
+            }
+            gaps.push(missing);
+        }
+        gaps.sort_unstable();
+        let median = gaps.get(gaps.len() / 2).copied().unwrap_or(0);
+        println!(
+            "{:<34} {:>7} {:>10} {:>9.1}% {:>10}",
+            label,
+            have.len(),
+            covered,
+            100.0 * covered as f64 / reached.len().max(1) as f64,
+            median
+        );
+    };
+    report_cover("nothing implemented", &BTreeSet::new());
+    for n in [10usize, 20, 40, 80, 160, 320, 640] {
+        let have: BTreeSet<u32> = by_depth
+            .iter()
+            .take(n)
+            .filter_map(|k| intern.get(*k).copied())
+            .collect();
+        report_cover(&format!("top {n} by depth rank"), &have);
+    }
+    if !have_names.is_empty() {
+        let have: BTreeSet<u32> = have_names
+            .iter()
+            .filter_map(|k| intern.get(k).copied())
+            .collect();
+        report_cover("--have (named on the command line)", &have);
+        let unknown: Vec<&String> = have_names
+            .iter()
+            .filter(|k| !intern.contains_key(*k))
+            .collect();
+        if !unknown.is_empty() {
+            println!(
+                "  of the {} names given, {} are reached by no entry point in this sample: {:?}",
+                have_names.len(),
+                unknown.len(),
+                unknown
+            );
+        }
+    }
+    println!();
+
+    println!("## Imported by many, called by none — the gap the two rankings disagree about");
+    println!(
+        "`scan` is the credulous `FF 15`/`FF 25` byte count, `thunk` how many of those are the\n\
+         `jmp [slot]` thunk shape, and `movreg` the `mov reg,[slot]` count. `scan == thunk` with\n\
+         no anchored call site means the image builds the import's *address* and stores it\n\
+         somewhere — a vtable slot, an exception-handler pointer — rather than calling it."
+    );
+    println!(
+        "{:<44} {:>6} {:>9} {:>9} {:>9}",
+        "function", "table", "scan", "thunk", "movreg"
+    );
+    rows.sort_by(|a, b| {
+        b.1.table_files
+            .len()
+            .cmp(&a.1.table_files.len())
+            .then(a.0.cmp(b.0))
+    });
+    let mut shown = 0;
+    for (name, a) in rows.iter() {
+        if !a.call_files.is_empty() || a.table_files.len() < 20 {
+            continue;
+        }
+        println!(
+            "{:<44} {:>6} {:>9} {:>9} {:>9}",
+            truncate(name, 44),
+            a.table_files.len(),
+            a.scan_sites,
+            a.thunk_positions,
+            a.reg_load_sites
+        );
+        shown += 1;
+        if shown >= 60 {
+            break;
+        }
+    }
+    println!();
+
+    eprintln!("measured in {:.1}s", started.elapsed().as_secs_f64());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    if s.len() <= n {
+        s.to_string()
+    } else {
+        format!("{}~", &s[..n - 1])
+    }
 }
 
 fn run(args: &[String]) -> Result<ExitCode, String> {
@@ -570,7 +1244,17 @@ fn main() -> ExitCode {
     // `--` is what `cargo run -p remu64-coverage -- ...` leaves behind when the
     // caller passes one of their own; accept and drop it.
     let args: Vec<String> = args.into_iter().skip_while(|a| a == "--").collect();
-    match run(&args) {
+    // `--imports` measures a different thing over the same sample: which
+    // Windows APIs shipped code actually calls, and from how deep. It shares
+    // the sample-list handling and nothing else.
+    let imports_mode = args.iter().any(|a| a == "--imports");
+    let args: Vec<String> = args.into_iter().filter(|a| a != "--imports").collect();
+    let outcome = if imports_mode {
+        run_imports(&args)
+    } else {
+        run(&args)
+    };
+    match outcome {
         Ok(code) => code,
         Err(message) => {
             eprintln!("\ncoverage: {message}");

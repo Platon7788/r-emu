@@ -1139,6 +1139,213 @@ taken at a second width. The point of writing it down now is that **5.4's "which
 `PeProcess` generic over" is cheap to decide before it is written and expensive after**, and that
 question is invisible from inside an x64-only reading of Stage 5.
 
+- [ ] **X10. The Windows API shim backlog is ordered by *depth*, and the ordering is now a
+  measurement rather than whatever the next example needed.** `rdex` has **19** shims
+  (`grep -c 'self.register("' rdex/src/winapi/mod.rs`). The reading that ranks that against the
+  ~6,400 distinct functions the sample imports is wrong, and so is the reading that ranks by call
+  sites: **rank by how many entry points *reach* a function within three calls.**
+
+  **How to re-take every number below, when the sample changes:**
+  ```bash
+  cargo run --release -p remu64-coverage -- --imports \
+      --have <comma-separated list of the shims that exist today>
+  ```
+  `remu64-coverage/src/imports.rs` is the method, with thirteen unit tests, and its module doc
+  carries the same headline numbers as this item so neither can drift alone. `--imports` sweeps the
+  same `samples/deep64.list` + `deep32.list` the ISA number is taken over, so the two measurements
+  can never disagree about which binaries "the sample" means.
+
+  **The method, so the number can be re-taken rather than re-argued.** Anchored recursive descent,
+  X3's technique, seeded from the export directory, the entry point and — on x64 — every `.pdata`
+  function start. Two call forms are counted: straight through an IAT slot (`call [rip+d]` /
+  `call [abs32]` and their `jmp` tails) **and through the linker's `jmp [__imp_Foo]` thunk**. The
+  second is not optional: `rustc_driver.dll` has 219,343 anchored sites of which only 1,493 are the
+  direct shape. A third form, `mov reg,[__imp]; call reg`, is not counted and is *bounded* instead
+  — 3,160 positions against 674,905 sites, **0.47%**.
+
+  **The method's own error bars, stated the way X3 stated its 23.33%:**
+  * **Instruction recall reproduces X3 independently.** Written from scratch, this tool measures
+    **23.14%** of 32,559,084 linearly-swept 32-bit instructions as anchored starts, against X3's
+    23.33% of 32,278,799. Two implementations, two-tenths of a point apart.
+  * **Call-site recall against a credulous byte scan for the same shape: 97.30% on x64** (the
+    `.pdata` seeds are the compiler's own map of every function) **and 41.64% on x86** (exports
+    only, so every 32-bit count here is a **floor**).
+  * **The zero control — X3's ring-0 instructions, in this problem's terms — is a decoy IAT**: the
+    same pipeline against every slot address displaced 1 MiB clear of the real table, a set whose
+    true count is known to be zero. **0 sites at both widths across all 101 binaries.**
+  * **The positive control is its mirror**, functions whose true count cannot be zero: **435 of
+    450 (binary, function) pairs** show an anchored call site, and all fifteen misses have **zero**
+    byte-scan positions too — they are the uncounted register form, not a missed call form.
+  * The call graph the depth walk runs on has **4 dangling edges over 487,397 expanded bodies** —
+    one in 120,000, reported by a counter rather than assumed away.
+
+  **Two bugs the method had, both in the *comparison* rather than the subject, both caught by a
+  control and both pinned by a test.** They are recorded because that is now the third and fourth
+  time in this tree, after AES's raw count and `BOUND`'s linear sweep, and all four produced
+  numbers that looked publishable. **(1)** MSVC emits *both* `FF 15 d32` and a redundantly
+  REX.W-prefixed `48 FF 15 d32` for the same IAT call, so keying the recall comparison on the
+  instruction start rather than the `FF` opcode byte scored 1,551 of `notepad.exe`'s 1,575 real
+  sites as unreached — a **1.49%** recall figure that was entirely an artefact, against the true
+  97.58%. **(2)** The call graph was seeded from every address the descent queued, which includes
+  every *branch* target. On x64 the `.pdata` extents masked it; on x86, where a function's extent
+  is "up to the next known function", **every function was truncated at its first branch and its
+  own control flow was re-labelled as call edges**. The x86 mean distinct imports within three
+  calls read 1.74 and reads **5.67** with the graph seeded from call targets only — while the x64
+  mean moved from 7.37 to 7.36, exactly as the diagnosis predicts.
+
+  **The finding that matters most is negative, and it should be said rather than implied: the
+  anchoring discount does not reproduce for imports.** `BOUND` kept 253 of 24,210 sites, a 32x
+  discount. Here the import-table breadth and the anchored-call breadth agree to about **1.03x**
+  (`LeaveCriticalSection` 92 tables / 89 callers), and **10,166 of 11,238 distinct imported names —
+  90.5% — really are called from anchored code**. An IAT slot address is a specific pointer and
+  data does not accidentally match `FF 15 <that displacement>` the way it matches a one-byte `62`.
+  Anchoring is still the right method, because it is what makes the 0-decoy control and the 97.30%
+  sayable — but nobody should claim it corrected a ranking here. **What is wrong with the
+  denominator is its shape, not its honesty:** of 11,238 names, only **264 are imported by 25 of
+  the 101 binaries, 85 by 50, and 7 by 90.**
+
+  **The second measurement, which reframes the whole item.** From each of **43,371** entry points
+  (every exported function in the sample, plus each EXE's entry point) the same anchored graph was
+  walked to call depth 3:
+
+  ```
+  depth      median   p75   p90   p99   mean
+  <= 0            0     1     2     8   0.85
+  <= 1            1     3     7    19   2.27
+  <= 2            1     5    12    35   4.28
+  <= 3            2     8    18    57   6.58
+  ```
+
+  **The median function reaches two Windows APIs within three calls; 28.9% reach none at all.** The
+  shim backlog is bounded per target; what makes it long is the union over many targets, and that
+  union is measurable directly — an entry point is *covered* when every import it reaches within
+  three calls exists:
+
+  ```
+  shim set                     size   covered   median gap
+  nothing implemented             0     28.9%            2
+  rdex's nineteen, today         19     30.6%            1
+  Tier 0 below                   35     31.7%            1
+  Tier 0 + Tier 1 below          80     36.9%            1
+  top 160 by depth rank         160     47.4%            1
+  top 640 by depth rank         640     62.4%            0
+  ```
+
+  Three things follow. **The nineteen are a reasonable set, not an optimal one** — they buy 1.7
+  points, between the best ten and the best twenty. **The median gap is 1 across almost the whole
+  curve**, which is the most actionable number here: the typical uncovered function is uncovered by
+  exactly *one* missing API, and which one varies — so marginal shims keep paying, slowly, for a
+  long time, and no single wave closes it. And **the curve never closes**: 640 names reach 62.4%,
+  because the tail is registry, files, windowing and RPC.
+
+  **Tier 0 — without these nothing runs.** Present: the heap six, `LoadLibraryA`/`W`,
+  `GetModuleHandleA`/`W`, `GetProcAddress`, `VirtualProtect`, `NtProtectVirtualMemory`, the TLS
+  four, `GetLastError`/`SetLastError`. Missing, in depth order, with `d<=3` / callers:
+  `FlsSetValue` 4444/27 and `FlsGetValue` 3638/19, with `FlsAlloc` 59/23 and `FlsFree` 30/22 (FLS
+  is TLS plus a callback in a single-fibre emulator, and the TLS half exists);
+  `RtlSetLastWin32Error` 3092/12 — `ntdll`'s own `SetLastError`, same TEB field, **1,114 entry
+  points reach it at depth 0**, second-highest depth-0 count in the ranking, behind only `SetLastError`, and the highest-value
+  single missing name in the tree; `RtlNtStatusToDosError` 2613/36 (a table lookup, no state);
+  `FreeLibrary` 1314/80; `LoadLibraryExW` 1176/**84**; `HeapReAlloc` 766/39;
+  `GetModuleHandleExW` 406/**71**; `GetModuleHandleExA` 238/32;
+  `VirtualAlloc`/`VirtualFree`/`VirtualQuery` 55/41, 204/36, 31/36; `LoadLibraryExA` 48/35;
+  `RtlReAllocateHeap` 31/6.
+
+  **On the `…Ex` pairs the plan asked about, decided rather than deferred.**
+  `LoadLibraryExW` **is** effectively a wrapper — the flags an emulator can honour are search-path
+  flags it has no filesystem for, and the one that matters (`LOAD_LIBRARY_AS_DATAFILE`) hands back
+  a resource handle for APIs `rdex` does not have. Ship it as `LoadLibraryW` ignoring flags: it is
+  **84 binaries against `LoadLibraryW`'s 29**, so the tree currently implements the rarer one.
+  `GetModuleHandleExW` is **not** a wrapper — it returns `BOOL` through an out-parameter, takes a
+  reference by default, and `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` makes it a *reverse* lookup
+  (which module owns this address?) that the CRT's own startup uses. It needs a handler and a
+  module→range map, which `pe_symbolizer.rs` half-has.
+
+  **Tier 1 — reached by ordinary code doing ordinary work. Both clusters confirmed.**
+  *Locks*: `LeaveCriticalSection` 89 callers / 11,684 sites, `EnterCriticalSection` 88 / 10,430,
+  `DeleteCriticalSection` 82, `InitializeCriticalSection` 60, `InitializeCriticalSectionEx` **60
+  callers against 79 tables** — the largest table-vs-callers gap in the top thirty, and a warning
+  against ranking it by 79 — `InitializeCriticalSectionAndSpinCount` 43, `TryEnterCriticalSection`
+  14, the four `Rtl*CriticalSection` forms 16-20, the SRW exclusive pair 70 and the shared pair 51,
+  `InitOnceExecuteOnce` 41, `InitializeSListHead` 58.
+  **They must not be no-ops, and the reason is measured, not stylistic.** A guest can read all six
+  `RTL_CRITICAL_SECTION` fields (40 bytes x64 / 24 x86), and three specific things break:
+  `TryEnterCriticalSection` **returns a value derived from the structure** and 14 binaries call it;
+  `InitializeCriticalSectionEx` and `…AndSpinCount` **return `BOOL`** and 43-60 binaries call them,
+  so garbage in `EAX` sends a caller down its initialisation-failed path; and
+  `DeleteCriticalSection` (82 binaries) is routinely paired with a re-`Initialize`, so a structure
+  that is never written leaves whatever the dump had there. **The answer is to maintain the
+  structure and never block** — `DebugInfo = NULL`, `LockCount = -1` unheld, `RecursionCount` and
+  `OwningThread` maintained across nesting — because a single-threaded emulator can never contend.
+  ~80 lines. SRW locks are genuinely trivial: one pointer-sized word, zero means unowned.
+  *CRT memory and strings*: `memset` 77 callers / 16,834 sites / d≤3 5,251 (the largest non-Rust
+  site count in the sample **and** fifth by depth), `memcpy` 74 / 8,952 / 4,695, `memmove` 63 /
+  2,322 / 783, `memcmp` 70 / 1,821 / 679, `memcpy_s` 24 / 2,705, `wcscmp` 27 / 1,126. These are
+  what a string-decryption routine calls, which is this project's own example, and they are the
+  cheapest correct shims in the ranking — a read/write loop with no state, no handle table and no
+  policy. **If one thing in this item becomes code first, it is this cluster, then last-error.**
+  *A third cluster the first cut did not name*: identity and feature probes — `GetCurrentProcess`
+  88 callers / d≤3 **2,505**, `IsThreadAFiber` **6 callers but d≤3 2,097** (it gates the UCRT's FLS
+  path, which is why it ranks with `FlsGetValue`), `IsProcessorFeaturePresent` 56 / **1,902**,
+  `GetCurrentThreadId` 86 / 1,103, `IsDebuggerPresent` 75 / 630, `GetCurrentThread` 57 / 576,
+  `GetCurrentProcessId` 89 / 483, `GetSystemInfo` 51 / 187. Each is a constant or a PEB/TEB field,
+  and the first two are reached by more entry points than `GetProcAddress` is.
+
+  **Tier 2 — whole-program surface, out of scope for "run one function", and what would change
+  that.** Registry (`RegCloseKey` 75, `RegOpenKeyExW` 73, `RegQueryValueExW` 66 …), files, the
+  `MultiByteToWideChar` pair, `user32`, `rpcrt4`. These are breadth-heavy and depth-light —
+  `RegCloseKey` is 75 binaries wide but 1,590 by depth against `GetLastError`'s 7,356 — which is
+  exactly the signature of "a whole program needs it, one function does not". **A target that reads
+  a config key is not exotic, and the answer when it arrives is three functions backed by a
+  caller-supplied key/value map**, the same shape the module-handle table already uses — not a
+  registry. Files are the same: `CreateFileW`/`ReadFile`/`CloseHandle` over caller-supplied byte
+  slices. The line to hold is that these enter the tree *when a target needs them, backed by data
+  the caller provides*, never as speculative emulation.
+
+  **Explicitly refused, with the reason, in this tree's style.**
+  * **`QueryPerformanceCounter` (88 callers), `QueryPerformanceFrequency` (42),
+    `GetSystemTimeAsFileTime` (88), `GetTickCount` (52), `GetTickCount64` (35) should be
+    implemented — from `CpuState::tsc`, never from the host clock.** This is the `RDTSC` question
+    in a new place and `remu64/src/cpu.rs` has already answered it: the TSC is *"deliberately a
+    counter rather than the host clock. Emulation has to be reproducible to be useful — a trace
+    that reads the TSC and branches on it otherwise takes a different path run to run"*, with
+    `TSC_TICKS_PER_READ` nonzero so a spin-until-changed terminates and small so a timing check
+    infers a plausible delta. The same answer is *more* honest here than the host's, because the
+    host's makes a trace irreproducible and hands an anti-analysis check a real wall-clock delta
+    measured across an emulator running thousands of times slower than silicon.
+  * **The x64 unwinder — `RtlCaptureContext` (d≤3 2,914), `RtlLookupFunctionEntry` (2,902),
+    `RtlVirtualUnwind` (2,900), `_CxxThrowException` (1,966), the `UnhandledExceptionFilter` pair
+    (1,717 and 1,690) — is refused for now, and the refusal is about cost, not honesty.** They rank
+    12-14 and 24-28 by depth because every function with a `__try` or a destructor *leads* there,
+    but only on the throwing path. **A stub is worse than nothing**: `RtlVirtualUnwind` returning
+    nothing gives a guest an unwind loop that never terminates, and `RtlLookupFunctionEntry`
+    returning `NULL` makes it conclude the frame is a leaf and unwind wrong. Unlike `LAR`/`STR`
+    there *is* a correct answer — `.pdata`/`.xdata` unwinding against guest memory — and it is a
+    coherent project rather than a shim.
+  * **`_purecall`/`_o__purecall` (24 and 38 binaries), `__std_terminate` (29),
+    `_except_handler4_common` (30): nothing to implement.** Zero anchored call sites; the byte scan
+    finds exactly one position per binary and **every one is the `jmp [__imp_…]` thunk shape, never
+    a call**. What the image uses is their *address*, in vtable slots and SEH scope tables. The
+    tool's "imported by many, called by none" section exists to keep that visible.
+  * **The Rust runtime symbols** — 23 of the depth-ranked top 160 — are a property of the *sample*,
+    two rustup toolchain DLLs, not of Windows. **They are also this item's live demonstration of
+    why raw site count is the wrong ranking**: the top four rows of a 674,905-site census are Rust
+    symbols imported by two binaries, above `memset`'s 16,834 across 77. That is the AES story
+    reproducing itself, in a table this file warns about two sections earlier. Dropping the five
+    toolchain binaries moves the coverage figures by a tenth of a point (28.9% → 29.0%, 30.6% →
+    30.6%) and the raw-site ranking entirely.
+
+  **What this measurement cannot support.** The 32-bit half is a floor at 41.64% site recall.
+  Vtable and callback dispatch is not counted *and not bounded*, so a COM-heavy target reaches more
+  than this says. An **outlined cold block** — MSVC moves them to the end of `.text` with their own
+  `.pdata` entry — leaves its parent's extent, so an import reached only through a cold path is
+  charged one depth level too deep; the error is conservative and in one direction. Depth is
+  measured from *exported* functions, which skew toward small public wrappers — trust the tail for
+  an adversarially chosen target, not the median.
+  And **the real `rdex` workload was not walked**: `StringEncryptionFun_x64.dmp` is not in the tree
+  and not on the host, so 43,371 shipped functions stand in for it. Re-run `--imports` against a
+  loadable dump when one exists; the entry-point set is the only thing that has to change.
+
 ## A hand-written test that pins the wrong answer, and how many there are
 
 **Measured, not suspected.** The BMI wave fixed four flag rules in the engine, and **three of the
@@ -1216,9 +1423,10 @@ the two disagree, the items are right and this is stale.
 | 4 | **P1.14** `XSAVE`/`XRSTOR` | **done.** Component 2 implemented rather than refused, leaf `0x0D` answered from the same constants the handlers write with, `CPUID.(01H):ECX` bit 26 set, and eleven encodings entered the claimed set as `Executes`. `docs/ROADMAP.md` 3C.8 went with it: both max-leaf ceilings came down to the highest leaf that answers. Four facts were settled by executing on this host — component 2's offset and size, and which header bytes `XSAVE` and `XSAVEC` actually write, which found a live bug (`XSAVEC64` was zeroing 48 reserved bytes no such instruction touches) |
 | 4a | **P1.15** the XSAVE family's oracle cases | row 4 emptied its own CODE64 gap list into seven rows and said so. Six are writable on `the_legacy_save_area`'s shape; `XGETBV` wants a named exemption instead, and writing that first is what keeps the two halves distinct. **This is what stands between row 5 and the words it uses** |
 | 5 | — | **Phase 1 complete**: the 64-bit ISA claim becomes "hardware, complete" |
-| 6 | **Stage 5 wave A** — 5.1 trampoline sizing, 5.2 PE parse + section mapping, 5.3 relocations | **the dependency question is smaller than this row assumed, and it was checked rather than assumed.** `remu64-coverage/src/pe.rs` is already a 431-line hand-rolled PE reader that resolves sections, the image base and the data directories, **and it already handles PE32 and PE32+ at their differing offsets** (`0x10b`: base at opt+28, directories at opt+96; `0x20b`: opt+24 and opt+112), with a unit test for each. Its doc comment argues *against* `object`/`goblin` on the grounds that a coverage number must not be blamable on a third parser's opinion about a malformed image. So the choice is three ways, not two — adopt `object`, extend this parser, or a third crate — and the argument does **not** transfer unexamined, because it was made for a read-only corpus sweep and Stage 5 needs relocations, imports and mapping into a live address space, which is the real new surface |
+| 6 | **Stage 5 wave A** — 5.1 trampoline sizing, 5.2 PE parse + section mapping, 5.3 relocations | **the dependency question is smaller than this row assumed, and it was checked rather than assumed.** `remu64-coverage/src/pe.rs` is already a hand-rolled PE reader that resolves sections, the image base and the data directories, **and it already handles PE32 and PE32+ at their differing offsets** (`0x10b`: base at opt+28, directories at opt+96; `0x20b`: opt+24 and opt+112), with a unit test for each. **X10 extended it further (2026-09-06)**: the entry point, all sixteen data directories rather than only the exception directory, and `is_exec_rva`/`max_rva`/`cstr_at_rva`; and `remu64-coverage/src/imports.rs` now parses the **import, delay-load and export directories** at both widths, with tests. So more of Stage 5's parsing surface than this row assumed is written and tested already — what is still genuinely new is relocations and mapping into a live address space. Its doc comment argues *against* `object`/`goblin` on the grounds that a coverage number must not be blamable on a third parser's opinion about a malformed image. So the choice is three ways, not two — adopt `object`, extend this parser, or a third crate — and the argument does **not** transfer unexamined, because it was made for a read-only corpus sweep and Stage 5 needs relocations, imports and mapping into a live address space, which is the real new surface |
 | 7 | **the X6 genericity decision**, taken *before* 5.4 is written | one design question, cheap now and expensive later: what type is `PeProcess` generic over, given PE32's different optional header. **Partly pre-answered by row 6's finding**: `pe.rs` handles the two magics by resolving both layouts into one flat struct with a `bitness` field, rather than by a generic. That is one of the two candidate answers, already written and already tested in this tree — so X6 is now "is the flat-struct-plus-bitness shape enough once relocations, imports and a TEB are involved, or does `PeProcess` need the type parameter", which is a sharper question than the row was carrying |
 | 8 | **Stage 5 wave B** — 5.4 `PeProcess`, 5.5 import binding | |
+| 8a | **X10's Tier 0 + Tier 1 shims**, in depth order | **added 2026-09-06. The measurement is done; the wave that acts on it is this row.** `cargo run -p remu64-coverage -- --imports` ranks by how many entry points *reach* a function within three calls, not by import-table entries and never by raw sites. Today's nineteen shims cover **30.6%** of 43,371 shipped entry points against a **28.9%** floor with nothing implemented; the Tier 0 + Tier 1 eighty reach **36.9%**, and across almost the whole curve the median uncovered function is short by exactly *one* API. **Order within the row: the CRT memory cluster (`memset`/`memcpy`/`memcmp`/`memmove` — cheapest correct shims in the ranking and what this project's own example calls), then `RtlSetLastWin32Error` and `RtlNtStatusToDosError`, then the critical-section/SRW cluster *maintaining the structure rather than as no-ops*, then FLS, then `LoadLibraryExW`/`GetModuleHandleExW`.** It does not block Stage 5 and is not blocked by it: the same shims serve the dump path today. What it *does* interact with is 5.5 — an import-binding design that assumes every named import gets a handler will be wrong for the 63% tail, and the honest shape is the one `winapi/mod.rs` already has: an unimplemented import halts by name |
 | 9 | **Stage 5 wave C** — 5.6 the PE-load oracle, plus the `LOAD_LIBRARY_AS_IMAGE_RESOURCE` experiment X6 needs | the experiment costs nothing extra here and decides X6's oracle strength |
 | 10 | — | **Phase 2 complete**: `rdex` runs a function out of a 64-bit PE |
 | 11 | **Stage 6.1 + 6.2** architecture as a fact, `AddressSpaceLayout` | nothing else in the 32-bit half can be done first: there is no correct answer to branch on until 6.1 |
