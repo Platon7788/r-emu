@@ -1140,7 +1140,7 @@ distinct cases, with a floor under each. What has *not* changed is the shape: th
   re-imports the noise wholesale (a reloc-seeded descent recovers 25,551 of the 36,153
   `BOUND`/`LES`/`LDS` sites by falling through past non-returning calls into the tables). A sound
   version needs a data-in-code filter, which is a project and not a wave.
-- [ ] **X4. The process layer — `docs/plans/dual-architecture.md` Stage 6, seven tasks.** This is
+- [x] **X4. The process layer — done 2026-09-06, all seven tasks of `docs/plans/dual-architecture.md` Stage 6.** This is
   where "32-bit" stops meaning instructions: architecture as a fact the crate reads (6.1 has *zero*
   callers today), the address space and the 32-bit TEB layout together (6.2/6.3 — nothing runs
   until both are right), then the Win32 ABI, and 6.7's i686 fixture, which is what makes the
