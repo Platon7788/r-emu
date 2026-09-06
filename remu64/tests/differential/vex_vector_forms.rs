@@ -103,18 +103,34 @@
 //! are essentially never zero to begin with. That is stated here rather than
 //! assumed because the whole check rests on it.
 //!
-//! # The alignment rule, and what is out of reach
+//! # The alignment rule, and the half of it this file owns
 //!
 //! `VMOVAPS`/`VMOVAPD`/`VMOVDQA` require a 16- or 32-byte aligned address and
-//! `#GP` otherwise; `VMOVUPS`/`VMOVUPD`/`VMOVDQU` do not. The oracle cannot
-//! compare a fault — a `#GP` inside the JITted stub takes the test process down
-//! rather than failing a case, which is the argument `oracle.rs`'s faulting
-//! exemption already makes — so **the alignment rule itself is out of reach
-//! here**. What the roster does instead is aim the `A` forms at an aligned
-//! address ([`ALIGNED_SRC`], [`ALIGNED_DST`]) and the `U` forms at an
-//! unaligned one ([`UNALIGNED_SRC`], [`UNALIGNED_DST`]), so that the unaligned
-//! forms are shown to work unaligned and the aligned ones are never quietly run
-//! at an address they are not allowed to name.
+//! `#GP` otherwise; `VMOVUPS`/`VMOVUPD`/`VMOVDQU` do not.
+//!
+//! This paragraph used to say that the rule itself was **out of reach**, on
+//! the grounds that a `#GP` inside the JITted stub takes the test process down
+//! rather than failing a case. `veh.rs` made that false and `faults.rs`
+//! now owns the refusing half: every `A` and `NT` form in this family, at both
+//! widths, has a case there that runs it at a misaligned address and compares
+//! the two refusals. The engine raises the `#GP` — see `data_transfer.rs`'s
+//! `require_operand_alignment`.
+//!
+//! What this file owns is **the other direction, which is the one a roster of
+//! refusals cannot see**: an engine that refused *every* address would satisfy
+//! `faults.rs` completely and turn a working guest into a halt. So the rows
+//! here are the addresses each form must **accept**:
+//!
+//! * the `U` forms at an address aligned to nothing ([`UNALIGNED_SRC`],
+//!   [`UNALIGNED_DST`]) — an over-eager check applied to the whole family
+//!   fails here;
+//! * the **VEX.128** `A` forms at [`MIN_ALIGNED_SRC`]/[`MIN_ALIGNED_DST`],
+//!   which are 16-byte aligned and **not** 32-byte aligned — a check that
+//!   demanded 32 bytes at both widths fails here, and nowhere else in the
+//!   suite, because every other aligned slot in this directory happens to be
+//!   32-byte aligned;
+//! * the **VEX.256** `A` forms at [`ALIGNED_SRC`]/[`ALIGNED_DST`], which are.
+//!
 //! [`the_aligned_forms_are_aligned_and_the_unaligned_ones_are_not`] asserts
 //! that split rather than leaving it to the eye.
 //!
@@ -167,11 +183,23 @@ use crate::{Case, Harness, LaneShape, MaskPlan, Vsib, X87_DST, X87_SRC_A, asm, a
 // ---------------------------------------------------------------------------
 
 /// A 32-byte-aligned source inside the shared scratch window: `data_base +
-/// 0x500`. The `A` forms load from here.
+/// 0x500`. The **256-bit** `A` forms load from here.
 const ALIGNED_SRC: i32 = X87_SRC_A;
-/// A 32-byte-aligned destination: `data_base + 0x540`. The `A` forms store
-/// here, and the mask-move stores write here.
+/// A 32-byte-aligned destination: `data_base + 0x540`. The 256-bit `A` forms
+/// store here, and the mask-move stores write here.
 const ALIGNED_DST: i32 = X87_DST;
+/// `data_base + 0x510`: **16-byte aligned and deliberately not 32-byte
+/// aligned**, and where the VEX.**128** `A` loads point.
+///
+/// The narrowest address a 128-bit `VMOVAPS` is allowed to name, which is what
+/// makes it worth having. Every other aligned slot in this directory is
+/// 32-byte aligned by accident of where the x87 operand offsets landed, so an
+/// engine that required 32 bytes at *both* widths — the plausible wrong edit,
+/// since one constant serves both — would run green through all of them. Here
+/// it goes red.
+const MIN_ALIGNED_SRC: i32 = ALIGNED_SRC + 16;
+/// `data_base + 0x550`, likewise, for the VEX.128 `A` stores.
+const MIN_ALIGNED_DST: i32 = ALIGNED_DST + 16;
 /// Seven bytes past [`ALIGNED_SRC`], which is aligned to nothing. The `U` forms
 /// load from here, so that "unaligned is allowed" is a property the case
 /// actually exercises rather than one it happens not to contradict.
@@ -383,22 +411,24 @@ fn plain_vex_moves_in_their_memory_forms() {
 
 fn plain_move_forms() -> Vec<Form> {
     vec![
-        // --- The aligned forms, at an aligned address. See the module header
-        // for why the alignment *rule* is out of reach and this is what stands
-        // in for it.
+        // --- The aligned forms, at the narrowest address each width is
+        // allowed to name: 16-byte-aligned-and-no-more for the 128-bit rows,
+        // 32 for the 256-bit ones. `faults.rs` owns the refusing half of the
+        // rule; these rows are the half that says the refusal is not
+        // over-eager. See the module header.
         form(
             Case::packed(
-                "vmovaps xmm,m128 aligned",
+                "vmovaps xmm,m128 16-byte aligned",
                 32,
-                asm(|a| a.vmovaps(xmm0, xmmword_ptr(rsp + ALIGNED_SRC))),
+                asm(|a| a.vmovaps(xmm0, xmmword_ptr(rsp + MIN_ALIGNED_SRC))),
             )
             .wide(),
             Code::VEX_Vmovaps_xmm_xmmm128,
         ),
         form(
             Case::new(
-                "vmovaps m128,xmm aligned",
-                asm(|a| a.vmovaps(xmmword_ptr(rsp + ALIGNED_DST), xmm0)),
+                "vmovaps m128,xmm 16-byte aligned",
+                asm(|a| a.vmovaps(xmmword_ptr(rsp + MIN_ALIGNED_DST), xmm0)),
             )
             .wide(),
             Code::VEX_Vmovaps_xmmm128_xmm,
@@ -413,8 +443,8 @@ fn plain_move_forms() -> Vec<Form> {
         ),
         form(
             Case::new(
-                "vmovapd m128,xmm aligned",
-                asm(|a| a.vmovapd(xmmword_ptr(rsp + ALIGNED_DST), xmm0)),
+                "vmovapd m128,xmm 16-byte aligned",
+                asm(|a| a.vmovapd(xmmword_ptr(rsp + MIN_ALIGNED_DST), xmm0)),
             )
             .wide(),
             Code::VEX_Vmovapd_xmmm128_xmm,
@@ -429,17 +459,17 @@ fn plain_move_forms() -> Vec<Form> {
         ),
         form(
             Case::packed(
-                "vmovdqa xmm,m128 aligned",
+                "vmovdqa xmm,m128 16-byte aligned",
                 32,
-                asm(|a| a.vmovdqa(xmm0, xmmword_ptr(rsp + ALIGNED_SRC))),
+                asm(|a| a.vmovdqa(xmm0, xmmword_ptr(rsp + MIN_ALIGNED_SRC))),
             )
             .wide(),
             Code::VEX_Vmovdqa_xmm_xmmm128,
         ),
         form(
             Case::new(
-                "vmovdqa m128,xmm aligned",
-                asm(|a| a.vmovdqa(xmmword_ptr(rsp + ALIGNED_DST), xmm0)),
+                "vmovdqa m128,xmm 16-byte aligned",
+                asm(|a| a.vmovdqa(xmmword_ptr(rsp + MIN_ALIGNED_DST), xmm0)),
             )
             .wide(),
             Code::VEX_Vmovdqa_xmmm128_xmm,
@@ -1466,13 +1496,20 @@ fn every_gathered_address_lands_where_this_file_says_it_does() {
     }
 }
 
-/// The `A` forms address an aligned address and the `U` forms do not.
+/// Each of the three slots is aligned exactly as much as the rows that address
+/// it need, and no more.
 ///
-/// The oracle cannot compare the `#GP` an unaligned `VMOVAPS` raises, so the
-/// alignment *rule* is out of reach here — see the module header. What is in
-/// reach is not quietly running the aligned forms at an address they are not
-/// allowed to name, and running the unaligned ones at one they are, and this is
-/// where that is asserted rather than eyeballed.
+/// `faults.rs` owns the refusing half of the alignment rule; this file's rows
+/// are the addresses each form must **accept**, and this is where that split is
+/// asserted rather than eyeballed. Three claims, and the middle one is the one
+/// that did not exist before the rule was implemented:
+///
+/// * `ALIGNED_*` is 32-byte aligned, so a 256-bit `A` form may name it;
+/// * `MIN_ALIGNED_*` is 16-byte aligned and **not** 32-byte aligned, so a
+///   128-bit `A` form may name it and an engine that demanded 32 bytes at both
+///   widths could not;
+/// * `UNALIGNED_*` is aligned to nothing, so a `U` form run there is actually
+///   run unaligned and an engine that checked the whole family could not.
 ///
 /// The offsets are checked within the page, which decides the answer: the data
 /// page comes from `VirtualAlloc` at an allocation-granularity boundary, so its
@@ -1487,6 +1524,25 @@ fn the_aligned_forms_are_aligned_and_the_unaligned_ones_are_not() {
             0,
             "{what} is at {at:#x} in the data page, which a 256-bit VMOVAPS may \
              not name"
+        );
+    }
+    for (what, offset) in [
+        ("MIN_ALIGNED_SRC", MIN_ALIGNED_SRC),
+        ("MIN_ALIGNED_DST", MIN_ALIGNED_DST),
+    ] {
+        let at = (STACK_OFF as i64 + offset as i64) as u64;
+        assert_eq!(
+            at % 16,
+            0,
+            "{what} is at {at:#x}, which a 128-bit VMOVAPS may not name — these \
+             rows are supposed to be legal"
+        );
+        assert_ne!(
+            at % 32,
+            0,
+            "{what} is at {at:#x}, which is 32-byte aligned — so an engine that \
+             wrongly required 32 bytes of a 128-bit form would pass here, and \
+             nothing else in this directory would catch it"
         );
     }
     for (what, offset) in [
@@ -1513,6 +1569,8 @@ fn every_fixed_operand_is_inside_the_compared_window() {
     for (what, offset) in [
         ("ALIGNED_SRC", ALIGNED_SRC),
         ("ALIGNED_DST", ALIGNED_DST),
+        ("MIN_ALIGNED_SRC", MIN_ALIGNED_SRC),
+        ("MIN_ALIGNED_DST", MIN_ALIGNED_DST),
         ("UNALIGNED_SRC", UNALIGNED_SRC),
         ("UNALIGNED_DST", UNALIGNED_DST),
     ] {
@@ -1659,21 +1717,21 @@ fn mode32_roster() -> Roster32 {
 
     // --- The plain moves, aligned and unaligned, through ESP.
     r.row(
-        "vmovaps xmm0,[esp] aligned",
+        "vmovaps xmm0,[esp] 16-byte aligned",
         Code::VEX_Vmovaps_xmm_xmmm128,
-        |a| a.vmovaps(xmm0, xmmword_ptr(esp + ALIGNED_SRC)),
+        |a| a.vmovaps(xmm0, xmmword_ptr(esp + MIN_ALIGNED_SRC)),
         plain,
     );
     r.row(
-        "vmovaps [esp],xmm0 aligned",
+        "vmovaps [esp],xmm0 16-byte aligned",
         Code::VEX_Vmovaps_xmmm128_xmm,
-        |a| a.vmovaps(xmmword_ptr(esp + ALIGNED_DST), xmm0),
+        |a| a.vmovaps(xmmword_ptr(esp + MIN_ALIGNED_DST), xmm0),
         plain,
     );
     r.row(
-        "vmovapd [esp],xmm0 aligned",
+        "vmovapd [esp],xmm0 16-byte aligned",
         Code::VEX_Vmovapd_xmmm128_xmm,
-        |a| a.vmovapd(xmmword_ptr(esp + ALIGNED_DST), xmm0),
+        |a| a.vmovapd(xmmword_ptr(esp + MIN_ALIGNED_DST), xmm0),
         plain,
     );
     r.row(
@@ -1695,15 +1753,15 @@ fn mode32_roster() -> Roster32 {
         plain,
     );
     r.row(
-        "vmovdqa xmm0,[esp] aligned",
+        "vmovdqa xmm0,[esp] 16-byte aligned",
         Code::VEX_Vmovdqa_xmm_xmmm128,
-        |a| a.vmovdqa(xmm0, xmmword_ptr(esp + ALIGNED_SRC)),
+        |a| a.vmovdqa(xmm0, xmmword_ptr(esp + MIN_ALIGNED_SRC)),
         plain,
     );
     r.row(
-        "vmovdqa [esp],xmm0 aligned",
+        "vmovdqa [esp],xmm0 16-byte aligned",
         Code::VEX_Vmovdqa_xmmm128_xmm,
-        |a| a.vmovdqa(xmmword_ptr(esp + ALIGNED_DST), xmm0),
+        |a| a.vmovdqa(xmmword_ptr(esp + MIN_ALIGNED_DST), xmm0),
         plain,
     );
     r.row(

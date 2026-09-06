@@ -1372,10 +1372,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // execute_vmovups already implements width-generically.
             Mnemonic::Vmovupd => self.execute_vmovups(inst),
             Mnemonic::Vmovaps => self.execute_vmovaps(inst),
-            // VMOVAPD vs. VMOVAPS: same bit move, same VEX zero/full-width behavior as above.
-            // execute_vmovaps ignores the 16/32-byte alignment requirement the SDM specifies for
-            // the aligned forms (see the comment on execute_vmovaps itself); VMOVAPD inherits that
-            // same documented gap rather than getting a stricter policy of its own.
+            // VMOVAPD vs. VMOVAPS: same bit move, same VEX zero/full-width behavior as above,
+            // and the same alignment requirement -- 16 bytes at VEX.128, 32 at VEX.256, enforced
+            // by `vex_move` and measured against the host by `tests/differential/faults.rs`.
             Mnemonic::Vmovapd => self.execute_vmovaps(inst),
             Mnemonic::Movdqu => self.execute_movdqu(inst),
             Mnemonic::Movdqa => self.execute_movdqa(inst),
@@ -1982,9 +1981,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // difference between the packed-single and packed-double move mnemonics is the
             // float-domain tag used by real hardware to avoid an SSE domain-crossing forwarding
             // penalty; remu64 does not model execution timing, so aliasing the handler is exact.
-            // Alignment: execute_movaps ignores the 16-byte alignment MOVAPS/MOVAPD require on
-            // real hardware (see its own comment) instead of #GP-ing on a misaligned operand;
-            // MOVAPD keeps that same documented gap rather than becoming a stricter lone opcode.
+            // Alignment: MOVAPS/MOVAPD both #GP(0) on a memory operand that is not 16-byte
+            // aligned, which `sse_move_128` raises for the whole family at once, so MOVAPD is
+            // neither laxer nor stricter than the opcode it shares a handler with.
             Mnemonic::Movapd => self.execute_movaps(inst),
             Mnemonic::Addps => self.execute_addps(inst),
             Mnemonic::Subps => self.execute_subps(inst),

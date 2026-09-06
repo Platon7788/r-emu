@@ -962,6 +962,15 @@ struct Verdict {
     /// weaker check is a row where nothing computed anything, and reporting it
     /// in the same number as a row that ran would overstate what is covered.
     ran: bool,
+    /// How many `(draw, immediate)` pairs refused [`Shape::MemCrossing`] for
+    /// **alignment**, which is the correct answer rather than a divergence.
+    ///
+    /// A page is 4096 bytes and 4096 is a multiple of both 16 and 32, so an
+    /// access aligned to either cannot straddle a page boundary — the crossing
+    /// spelling is unreachable for an encoding that requires one, by
+    /// arithmetic. Counted rather than silently skipped, and floored below, so
+    /// the bucket cannot grow to swallow a real divergence.
+    crossing_needs_alignment: usize,
 }
 
 fn by_design() -> BTreeSet<&'static str> {
@@ -975,6 +984,7 @@ fn compare(code: Code, sweep: Sweep) -> Verdict {
         skipped: None,
         failures: Vec::new(),
         ran: false,
+        crossing_needs_alignment: 0,
     };
     if by_design().contains(format!("{code:?}").as_str()) {
         v.skipped = Some(Skip::DiffersByDesign);
@@ -1649,6 +1659,7 @@ fn compare_destination(code: Code, sweep: Sweep) -> Verdict {
         skipped: None,
         failures: Vec::new(),
         ran: false,
+        crossing_needs_alignment: 0,
     };
     let name = format!("{code:?}");
     if DEST_SHAPE_DIFFERS_BY_DESIGN.iter().any(|(n, _)| *n == name) {
@@ -1797,6 +1808,27 @@ fn compare_destination(code: Code, sweep: Sweep) -> Verdict {
             let b = run(bytes, sweep, &d, &planted);
 
             if let Err(e) = &b.0 {
+                // An encoding that requires an aligned operand cannot be
+                // reached by [`Shape::MemCrossing`] **at all**, and that is
+                // arithmetic rather than a limitation: a page is 4096 bytes,
+                // 4096 is a multiple of both 16 and 32, so an access aligned to
+                // either can never straddle a page boundary. The crossing
+                // spelling deliberately lands at `0x…fff`, so for `MOVAPS`,
+                // `MOVDQA`, `MOVNT*` and their VEX/EVEX forms the memory shape
+                // is *right* to refuse where the register shape ran.
+                //
+                // This is recognised by the refusal itself rather than by a
+                // list of mnemonics, so an encoding that gains an alignment
+                // requirement later lands here on its own instead of being
+                // reported as a disagreement. It is counted, and the count is
+                // floored below, so the bucket cannot quietly swallow a real
+                // divergence.
+                let alignment_refusal =
+                    *shape == Shape::MemCrossing && e.to_string().contains("raises #GP(0)");
+                if alignment_refusal {
+                    v.crossing_needs_alignment += 1;
+                    continue;
+                }
                 v.failures.push(format!(
                     "draw {iteration} (imm {imm:#04x}): a register destination ran and {how} refused: {e}"
                 ));
@@ -2052,6 +2084,55 @@ fn the_compared_destination_population_does_not_shrink_in_mode32() {
         DEST_COMPARED_FLOOR_32,
         DEST_SKIPPED_KIND_CEILING_32,
     );
+}
+
+/// The rows whose crossing spelling is unreachable **by arithmetic**, and the
+/// count is a ratchet rather than a note.
+///
+/// A page is 4096 bytes; 4096 is a multiple of both 16 and 32; so an access
+/// aligned to either can never straddle a page boundary. [`Shape::MemCrossing`]
+/// deliberately lands at `0x...fff`, so for every encoding that requires an
+/// aligned operand -- `MOVAPS`, `MOVAPD`, `MOVDQA`, `MOVNT*` and their VEX and
+/// EVEX forms -- the memory shape is **right** to refuse where the register
+/// shape ran.
+///
+/// It is recognised by the refusal itself and not by a list of mnemonics, so an
+/// encoding that gains an alignment requirement later lands here on its own.
+/// That is convenient and it is also the risk: a bucket keyed on an error
+/// string could quietly grow to swallow a real divergence. Hence a floor **and**
+/// a ceiling — the population is known and is not supposed to move without
+/// somebody saying why.
+///
+/// Thirteen encodings at each bitness, times [`DRAWS`] draws times the four
+/// immediates the destination sweep rotates.
+#[test]
+fn the_crossing_spelling_is_refused_only_where_alignment_makes_it_unreachable() {
+    for (sweep, want_rows) in [(Sweep::Bits64, 13usize), (Sweep::Bits32, 13usize)] {
+        let rows: Vec<_> = sweep_destinations(sweep)
+            .into_iter()
+            .filter(|v| v.crossing_needs_alignment > 0)
+            .collect();
+        assert_eq!(
+            rows.len(),
+            want_rows,
+            "{}: {} encodings refuse the crossing spelling for alignment, not {want_rows}.              If an encoding gained or lost an alignment requirement, say which and move this              number; if it is something else refusing with a #GP(0), it does not belong here.
+{}",
+            sweep.tag(),
+            rows.len(),
+            rows.iter()
+                .map(|v| format!("  {:?} x{}", v.code, v.crossing_needs_alignment))
+                .collect::<Vec<_>>()
+                .join("
+"),
+        );
+        for v in &rows {
+            assert!(
+                v.failures.is_empty(),
+                "{:?} refuses the crossing spelling for alignment *and* disagrees elsewhere",
+                v.code
+            );
+        }
+    }
 }
 
 /// Every destination exemption names a row the destination sweep would reach.

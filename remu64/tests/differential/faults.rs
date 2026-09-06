@@ -101,7 +101,9 @@
 
 use iced_x86::code_asm::*;
 
-use crate::{Case, Harness, asm};
+use crate::avx::host_has_avx;
+use crate::oracle::{STACK_HI, STACK_LO, STACK_OFF};
+use crate::{Case, Harness, X87_SRC_A, asm};
 
 /// The scratch-page slot the `XRSTOR` case builds its image in: 576 bytes of
 /// standard-format area, 64-byte aligned as the instruction requires.
@@ -218,4 +220,359 @@ fn the_xrstor_reserved_mxcsr_word() {
         )
         .faulting(),
     ]);
+}
+
+// ---------------------------------------------------------------------------
+// The alignment `#GP`, and the rule that was established by execution.
+// ---------------------------------------------------------------------------
+
+/// Eight bytes past a sixteen-byte boundary: `X87_SRC_A + 8`, so
+/// `data_base + 0x508`.
+///
+/// **Eight, and not one, and that is the whole point of the number.** An odd
+/// address is refused by any alignment check at all, including a wrong one
+/// that made the requirement 2, 4 or 8; an address at `+8` is refused by a
+/// check that requires 16 and accepted by every weaker one. So a mutation that
+/// writes `& 7` where the family needs `& 15` shows up here as remu64
+/// completing an encoding the hardware refused — the finding — rather than as
+/// a green run.
+///
+/// The whole 16 bytes from here are inside the compared stack window, which
+/// [`the_misaligned_slots_are_misaligned_by_the_right_amount`] checks rather
+/// than leaving to arithmetic in a doc comment.
+const MIS_16: i32 = X87_SRC_A + 8;
+
+/// Sixteen bytes past a thirty-two-byte boundary: `X87_SRC_A + 16`, so
+/// `data_base + 0x510` — **16-byte aligned and not 32-byte aligned**.
+///
+/// This is the address that separates the two widths, and it is the only one
+/// in the suite that can. A VEX.256 form must refuse it; a VEX.128 form must
+/// *accept* it, which is what `final_forms.rs`'s and `vex_vector_forms.rs`'s
+/// `A`-form rows now say from the other side. A check that skipped the 256-bit
+/// width — or applied 16 to it — is green everywhere else and red here.
+const MIS_32: i32 = X87_SRC_A + 16;
+
+/// The rule this file measured, before any of it was implemented, and the
+/// three answers it would have been easy to assume and be wrong about.
+///
+/// A standalone probe assembled each encoding at displacements 0, 1, 4, 8, 16
+/// and 32 from a 64-byte-aligned page and ran it under the same kind of
+/// vectored handler `veh.rs` installs. What came back:
+///
+/// ```text
+///   movaps/movapd/movdqa m128       fault at 1, 4, 8      not at 0, 16, 32
+///   movntps/movntpd/movntdq m128    fault at 1, 4, 8      not at 0, 16, 32
+///   movntdqa xmm, m128              fault at 1, 4, 8      not at 0, 16, 32
+///   movups/movupd/movdqu/lddqu      fault nowhere
+///   movnti m32/m64, r               fault nowhere
+///   VEX.128 vmova* / vmovnt*        fault at 1, 4, 8      not at 0, 16, 32
+///   VEX.128 vmovu* / vlddqu         fault nowhere
+///   VEX.256 vmova* / vmovnt*        fault at 1, 4, 8, 16  not at 0, 32
+///   VEX.256 vmovu*                  fault nowhere
+///   EVEX.128/256 unmasked vmova*    as the VEX form of the same width
+///   EVEX vmova*/vmovdqa32 {k1}      fault only when the opmask is NON-ZERO
+///   EVEX vmovdqu32 {k1}             fault nowhere
+/// ```
+///
+/// Three of those lines are the ones worth having run rather than read:
+///
+/// * **`MOVNTDQA` is a load and it faults.** Grouping the non-temporal family
+///   as "stores that carry a hint" and giving the load a pass would be wrong.
+/// * **`MOVNTI` does not fault at either width**, so the non-temporal family
+///   does not have one rule. It is the member whose source is a GPR, and
+///   `execute_movnti` routes it through the ordinary operand path, which is
+///   what makes remu64 right about it for free.
+/// * **An EVEX aligned move with an all-zero opmask does not fault at any
+///   misalignment**, and one with any element enabled faults on the *whole*
+///   operand's alignment — `k1 = 0x5` on a `ymm` destination, which enables
+///   only elements inside the low 16 bytes, still refuses a 16-byte-aligned
+///   address. So masking suppresses the check entirely or not at all; it does
+///   not narrow it. Nothing in remu64 has to model that, because
+///   `engine/evex.rs`'s guard refuses every masked encoding before a handler
+///   sees it — but a wave that lifts the guard will need the rule, and this is
+///   where it is written down.
+///
+/// The `#GP` reaches user mode as `0xC0000005`, like every other one in this
+/// file; `FaultTally` is what pins that each case below produced exactly one
+/// `(code, offset)` pair across all of its draws.
+#[test]
+fn the_misaligned_slots_are_misaligned_by_the_right_amount() {
+    let at16 = (STACK_OFF as i64 + MIS_16 as i64) as u64;
+    assert_eq!(
+        at16 % 16,
+        8,
+        "MIS_16 is at {at16:#x}, which a check requiring only 8 bytes would \
+         accept — so these cases would be green with the wrong constant \
+         compiled in"
+    );
+    let at32 = (STACK_OFF as i64 + MIS_32 as i64) as u64;
+    assert_eq!(
+        at32 % 16,
+        0,
+        "MIS_32 at {at32:#x} must be legal at 128 bits"
+    );
+    assert_ne!(
+        at32 % 32,
+        0,
+        "MIS_32 at {at32:#x} must be illegal at 256 bits, or the width half of \
+         the rule is untested"
+    );
+    // Both slots, at the widest access any case below makes through them.
+    for (what, at, width) in [("MIS_16", at16, 16u64), ("MIS_32", at32, 32)] {
+        assert!(
+            at >= STACK_LO as u64 && at + width <= STACK_HI as u64,
+            "{what} addresses [{at:#x}, {:#x}), which is not inside the \
+             compared window [{STACK_LO:#x}, {STACK_HI:#x})",
+            at + width
+        );
+    }
+}
+
+/// The legacy 128-bit aligned moves and the whole non-temporal family, each at
+/// an address eight bytes past a sixteen-byte boundary.
+///
+/// # Which case pins which direction
+///
+/// These ten pin the **positive** direction only: remu64 must refuse what the
+/// hardware refuses. On their own they are satisfied by an engine that refuses
+/// *everything*, which would be a worse defect than the one they close — a
+/// guest that ran correctly before would halt on a legal `MOVUPS` with an
+/// error indistinguishable from a real fault. The negative direction is pinned
+/// elsewhere on purpose, by rows that were already there and by two sets that
+/// were not:
+///
+/// | direction | what pins it |
+/// | --- | --- |
+/// | the `A` and `NT` forms **refuse** a misaligned operand | this roster and [`the_vex_aligned_moves_refuse_a_misaligned_operand`] |
+/// | the `U` forms **accept** one | `final_forms.rs`'s `MEM_UNALIGNED` rows and `vex_vector_forms.rs`'s `UNALIGNED_SRC`/`UNALIGNED_DST` rows |
+/// | the `A` forms **accept** a merely 16-byte-aligned one | `final_forms.rs`'s `MEM_HALF` rows and `vex_vector_forms.rs`'s `MIN_ALIGNED_*` rows — new, because every aligned slot in this suite was 32-byte aligned and an over-strict 32-byte check would have sailed through all of them |
+/// | `MOVNTI` accepts any address | `packed.rs`'s two `movnti` rows |
+/// | a register-to-register `A` form is legal at any register value | `avx.rs`'s and `final_forms.rs`'s register rows |
+///
+/// `MOVNTDQA` is here as a **load**, which is the line of the measurement most
+/// worth not having guessed.
+#[test]
+fn the_aligned_packed_moves_refuse_a_misaligned_operand() {
+    run(vec![
+        Case::new(
+            "movaps xmm,m128 misaligned",
+            asm(|a| a.movaps(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        Case::new(
+            "movaps m128,xmm misaligned",
+            asm(|a| a.movaps(xmmword_ptr(rsp + MIS_16), xmm0)),
+        )
+        .faulting(),
+        Case::new(
+            "movapd xmm,m128 misaligned",
+            asm(|a| a.movapd(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        Case::new(
+            "movapd m128,xmm misaligned",
+            asm(|a| a.movapd(xmmword_ptr(rsp + MIS_16), xmm0)),
+        )
+        .faulting(),
+        Case::new(
+            "movdqa xmm,m128 misaligned",
+            asm(|a| a.movdqa(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        Case::new(
+            "movdqa m128,xmm misaligned",
+            asm(|a| a.movdqa(xmmword_ptr(rsp + MIS_16), xmm0)),
+        )
+        .faulting(),
+        Case::new(
+            "movntps m128,xmm misaligned",
+            asm(|a| a.movntps(xmmword_ptr(rsp + MIS_16), xmm0)),
+        )
+        .faulting(),
+        Case::new(
+            "movntpd m128,xmm misaligned",
+            asm(|a| a.movntpd(xmmword_ptr(rsp + MIS_16), xmm0)),
+        )
+        .faulting(),
+        Case::new(
+            "movntdq m128,xmm misaligned",
+            asm(|a| a.movntdq(xmmword_ptr(rsp + MIS_16), xmm0)),
+        )
+        .faulting(),
+        Case::new(
+            "movntdqa xmm,m128 misaligned",
+            asm(|a| a.movntdqa(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+    ]);
+}
+
+/// The VEX.128 forms at the same address, and the VEX.256 forms at one that is
+/// legal for VEX.128 and not for VEX.256.
+///
+/// One test rather than two, because the pairing is the point: every 256-bit
+/// row here addresses `MIS_32`, which its 128-bit twin above accepts. A check
+/// that used 16 bytes for both widths, or skipped the wider one, leaves the
+/// first half green and the second half red — and the report names the case,
+/// so the reader is told which width was got wrong rather than that "the
+/// alignment cases failed".
+///
+/// Gated on AVX for the ordinary reason `avx.rs` gives: a VEX encoding on a
+/// host without it raises `#UD`, which the net would catch and report at the
+/// right byte with the wrong exception code — a manufactured divergence rather
+/// than a missing feature. The gate is counted, and `REMU64_REQUIRE_AVX=1`,
+/// which `cargo xtask gate` sets, turns the skip into a failure. That is the
+/// **zero-cap** on this roster's "could not measure" bucket; the **floor** on
+/// what it did measure is [`the_alignment_roster_has_not_shrunk`], and a
+/// mechanism with only one of the two is the shape that ships a population
+/// that entirely skipped and stays green.
+#[test]
+fn the_vex_aligned_moves_refuse_a_misaligned_operand() {
+    if !host_has_avx() {
+        return;
+    }
+    run(vex_alignment_cases());
+}
+
+/// The VEX rows, built separately so [`the_alignment_roster_has_not_shrunk`]
+/// can count them on a host that cannot run them.
+fn vex_alignment_cases() -> Vec<Case> {
+    vec![
+        // --- VEX.128: 16 bytes, exactly as the legacy forms above.
+        Case::new(
+            "vmovaps xmm,m128 misaligned",
+            asm(|a| a.vmovaps(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        Case::new(
+            "vmovaps m128,xmm misaligned",
+            asm(|a| a.vmovaps(xmmword_ptr(rsp + MIS_16), xmm0)),
+        )
+        .faulting(),
+        Case::new(
+            "vmovapd xmm,m128 misaligned",
+            asm(|a| a.vmovapd(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        Case::new(
+            "vmovapd m128,xmm misaligned",
+            asm(|a| a.vmovapd(xmmword_ptr(rsp + MIS_16), xmm0)),
+        )
+        .faulting(),
+        Case::new(
+            "vmovdqa xmm,m128 misaligned",
+            asm(|a| a.vmovdqa(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        Case::new(
+            "vmovdqa m128,xmm misaligned",
+            asm(|a| a.vmovdqa(xmmword_ptr(rsp + MIS_16), xmm0)),
+        )
+        .faulting(),
+        Case::new(
+            "vmovntps m128,xmm misaligned",
+            asm(|a| a.vmovntps(xmmword_ptr(rsp + MIS_16), xmm0)),
+        )
+        .faulting(),
+        Case::new(
+            "vmovntpd m128,xmm misaligned",
+            asm(|a| a.vmovntpd(xmmword_ptr(rsp + MIS_16), xmm0)),
+        )
+        .faulting(),
+        Case::new(
+            "vmovntdq m128,xmm misaligned",
+            asm(|a| a.vmovntdq(xmmword_ptr(rsp + MIS_16), xmm0)),
+        )
+        .faulting(),
+        Case::new(
+            "vmovntdqa xmm,m128 misaligned",
+            asm(|a| a.vmovntdqa(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        // --- VEX.256: 32 bytes, at an address every row above accepts.
+        Case::new(
+            "vmovaps ymm,m256 16-byte aligned",
+            asm(|a| a.vmovaps(ymm0, ymmword_ptr(rsp + MIS_32))),
+        )
+        .faulting(),
+        Case::new(
+            "vmovaps m256,ymm 16-byte aligned",
+            asm(|a| a.vmovaps(ymmword_ptr(rsp + MIS_32), ymm0)),
+        )
+        .faulting(),
+        Case::new(
+            "vmovapd ymm,m256 16-byte aligned",
+            asm(|a| a.vmovapd(ymm0, ymmword_ptr(rsp + MIS_32))),
+        )
+        .faulting(),
+        Case::new(
+            "vmovapd m256,ymm 16-byte aligned",
+            asm(|a| a.vmovapd(ymmword_ptr(rsp + MIS_32), ymm0)),
+        )
+        .faulting(),
+        Case::new(
+            "vmovdqa ymm,m256 16-byte aligned",
+            asm(|a| a.vmovdqa(ymm0, ymmword_ptr(rsp + MIS_32))),
+        )
+        .faulting(),
+        Case::new(
+            "vmovdqa m256,ymm 16-byte aligned",
+            asm(|a| a.vmovdqa(ymmword_ptr(rsp + MIS_32), ymm0)),
+        )
+        .faulting(),
+        Case::new(
+            "vmovntps m256,ymm 16-byte aligned",
+            asm(|a| a.vmovntps(ymmword_ptr(rsp + MIS_32), ymm0)),
+        )
+        .faulting(),
+        Case::new(
+            "vmovntpd m256,ymm 16-byte aligned",
+            asm(|a| a.vmovntpd(ymmword_ptr(rsp + MIS_32), ymm0)),
+        )
+        .faulting(),
+        Case::new(
+            "vmovntdq m256,ymm 16-byte aligned",
+            asm(|a| a.vmovntdq(ymmword_ptr(rsp + MIS_32), ymm0)),
+        )
+        .faulting(),
+        Case::new(
+            "vmovntdqa ymm,m256 16-byte aligned",
+            asm(|a| a.vmovntdqa(ymm0, ymmword_ptr(rsp + MIS_32))),
+        )
+        .faulting(),
+    ]
+}
+
+/// The floor: how many alignment cases this roster carries, and what each
+/// width contributes.
+///
+/// The second of the two ratchets, and the half that is easy to leave out. The
+/// AVX gate is a *zero-cap* on the "could not measure" bucket. But a zero-cap
+/// alone is satisfied by a roster that measures nothing at all, which is
+/// exactly the shape a wave on this branch shipped: a 364-row population that
+/// fell entirely into a skip class, green because its floor was 0. So the
+/// count is asserted here, and asserted **per width**, because the widths are
+/// what a wrong edit collapses — deleting the 256-bit rows leaves a roster
+/// that still reads as "the alignment rule is covered" and can no longer tell
+/// 16 from 32.
+///
+/// It runs on every host, gate or no gate: `vex_alignment_cases` builds the
+/// rows without executing them, so a machine that skips the VEX test still
+/// fails if somebody deletes half of it.
+#[test]
+fn the_alignment_roster_has_not_shrunk() {
+    let vex = vex_alignment_cases();
+    let (m256, m128): (Vec<_>, Vec<_>) = vex.iter().partition(|c| c.name.contains("ymm"));
+    assert_eq!(m128.len(), 10, "the VEX.128 rows");
+    assert_eq!(
+        m256.len(),
+        10,
+        "the VEX.256 rows — the only ones that can tell a 32-byte requirement \
+         from a 16-byte one"
+    );
+    assert!(
+        vex.iter().all(|c| c.faults),
+        "every row in this roster is a refusal on both engines, or it is not \
+         part of this roster"
+    );
 }

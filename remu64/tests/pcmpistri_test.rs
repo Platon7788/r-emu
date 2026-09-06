@@ -13,7 +13,12 @@ use remu64::{Engine, EngineMode, Flags, Permission, Register, memory::MemoryTrai
 fn run_pcmpistri(a: [u8; 16], b: [u8; 16], imm8: u8) -> (u64, Flags) {
     const CODE_BASE: u64 = 0x1000;
     const CODE_LEN: u64 = 8 + 8 + 6;
-    let a_addr = CODE_BASE + CODE_LEN;
+    // Rounded up to the next 16-byte boundary rather than placed flush against
+    // the code: `MOVDQA` raises `#GP(0)` on a memory operand that is not
+    // 16-byte aligned, and `CODE_BASE + CODE_LEN` is `0x1016`. The stub these
+    // cases build would fault on real silicon, and since the engine raises
+    // that fault it faults here too. See `tests/differential/faults.rs`.
+    let a_addr = (CODE_BASE + CODE_LEN).next_multiple_of(16);
     let b_addr = a_addr + 16;
 
     let mut code = Vec::new();

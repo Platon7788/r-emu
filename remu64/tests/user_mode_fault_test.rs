@@ -21,11 +21,24 @@
 //!   64-bit mode.
 //! * Intel SDM Vol. 2 "IRET": returning from an interrupt handler that this
 //!   engine never built a frame for.
+//! * Intel SDM Vol. 2 "MOVAPS"/"MOVAPD"/"MOVDQA"/"MOVNTPS"/"MOVNTPD"/
+//!   "MOVNTDQ"/"MOVNTDQA": #GP(0) if the memory operand is not aligned to the
+//!   width of the operand.
 //!
-//! These cannot be covered by the differential oracle: every one of them would
-//! fault inside its JIT stub and take the test process down rather than produce
-//! a comparison — the same reason DIV by zero is excluded there.
+//! This file's header used to end by saying that **none** of these could be
+//! covered by the differential oracle, because each would fault inside its JIT
+//! stub and take the test process down. `tests/differential/veh.rs` made that
+//! false: a vectored handler catches the fault, names it and resumes, and
+//! `differential/faults.rs` compares the two refusals against silicon for the
+//! `IRET` widths and for the alignment `#GP` below. What is here is the
+//! hand-written half — the one that still holds on a host the oracle skips —
+//! plus the encodings that genuinely have no oracle case: `INTO`, which exists
+//! only at CODE32 and would have to fault inside the compatibility-mode
+//! excursion the net is not armed around, and the port I/O forms, which are
+//! not in the oracle's population at all because it is built from encodings
+//! legal at CPL 3.
 
+use iced_x86::code_asm::*;
 use remu64::{Engine, EngineMode, Permission, Register, memory::MemoryTrait as _};
 
 const CODE: u64 = 0x1000;
@@ -202,4 +215,199 @@ fn a_user_mode_fault_is_never_offered_to_the_on_invalid_hook() {
         other => panic!("expected a user-mode fault to stay fatal, got {other:?}"),
     }
     assert_eq!(hooks.calls, 0, "on_invalid must not see a user-mode fault");
+}
+
+// ===========================================================================
+// The alignment #GP of the aligned packed moves.
+// ===========================================================================
+
+/// Where the alignment cases point their memory operand. Page-aligned, so the
+/// alignment of `DATA + n` is the alignment of `n`.
+const DATA: u64 = 0x7000;
+
+/// Assemble one 64-bit instruction at [`CODE`].
+fn asm64(build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<u8> {
+    let mut a = CodeAssembler::new(64).unwrap();
+    build(&mut a).unwrap();
+    a.assemble(CODE).unwrap()
+}
+
+/// Run one instruction in 64-bit mode with `RAX` = `DATA + offset`.
+fn move_at(
+    offset: u64,
+    build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+) -> remu64::Result<()> {
+    let mut e = engine(EngineMode::Mode64);
+    e.reg_write(Register::RAX, DATA + offset);
+    run_one(&mut e, &asm64(build))
+}
+
+/// The aligned packed moves `#GP(0)` on an operand that is not aligned to the
+/// width of the operand, and **only** then.
+///
+/// The oracle owns this rule — `tests/differential/faults.rs` compares the
+/// refusal against the host's, and `final_forms.rs`/`vex_vector_forms.rs`
+/// compare the acceptance — so what this test is for is the host that skips
+/// those: it holds on any machine, with no AVX and no vectored handler.
+///
+/// Both directions, because only one of them is a defect anyone would notice
+/// as a defect. A `#GP` remu64 fails to raise is a wrong answer that looks
+/// right; a `#GP` it raises where the hardware does not turns a working guest
+/// into a halt indistinguishable from a real fault, which is worse. So the
+/// `U` forms and `MOVNTI` are here in as much detail as the `A` forms, and the
+/// `A` forms are run at the *narrowest* address they are allowed to name —
+/// `+16` for a 128-bit operand, which a 32-byte requirement would refuse.
+///
+/// `+8` rather than `+1` for the misaligned 128-bit rows on purpose: an odd
+/// address is refused by a requirement of 2, 4 or 8 as well, so it could not
+/// tell a correct check from one of those. See `faults.rs`'s `MIS_16`.
+#[test]
+fn the_aligned_packed_moves_require_their_operand_to_be_aligned() {
+    // (name, the offset that must fault, the offset that must not, blob)
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let rows: &[(&str, u64, u64, Build)] = &[
+        // --- legacy 128-bit: 16 bytes, both directions.
+        ("movaps xmm0,m128", 8, 16, |a| {
+            a.movaps(xmm0, xmmword_ptr(rax))
+        }),
+        ("movaps m128,xmm0", 8, 16, |a| {
+            a.movaps(xmmword_ptr(rax), xmm0)
+        }),
+        ("movapd xmm0,m128", 8, 16, |a| {
+            a.movapd(xmm0, xmmword_ptr(rax))
+        }),
+        ("movapd m128,xmm0", 8, 16, |a| {
+            a.movapd(xmmword_ptr(rax), xmm0)
+        }),
+        ("movdqa xmm0,m128", 8, 16, |a| {
+            a.movdqa(xmm0, xmmword_ptr(rax))
+        }),
+        ("movdqa m128,xmm0", 8, 16, |a| {
+            a.movdqa(xmmword_ptr(rax), xmm0)
+        }),
+        // --- the non-temporal family, which shares the rule and does not
+        // share a mnemonic prefix with it. MOVNTDQA is the load.
+        ("movntps m128,xmm0", 8, 16, |a| {
+            a.movntps(xmmword_ptr(rax), xmm0)
+        }),
+        ("movntpd m128,xmm0", 8, 16, |a| {
+            a.movntpd(xmmword_ptr(rax), xmm0)
+        }),
+        ("movntdq m128,xmm0", 8, 16, |a| {
+            a.movntdq(xmmword_ptr(rax), xmm0)
+        }),
+        ("movntdqa xmm0,m128", 8, 16, |a| {
+            a.movntdqa(xmm0, xmmword_ptr(rax))
+        }),
+        // --- VEX.128: the same 16.
+        ("vmovaps xmm0,m128", 8, 16, |a| {
+            a.vmovaps(xmm0, xmmword_ptr(rax))
+        }),
+        ("vmovaps m128,xmm0", 8, 16, |a| {
+            a.vmovaps(xmmword_ptr(rax), xmm0)
+        }),
+        ("vmovapd m128,xmm0", 8, 16, |a| {
+            a.vmovapd(xmmword_ptr(rax), xmm0)
+        }),
+        ("vmovdqa xmm0,m128", 8, 16, |a| {
+            a.vmovdqa(xmm0, xmmword_ptr(rax))
+        }),
+        ("vmovdqa m128,xmm0", 8, 16, |a| {
+            a.vmovdqa(xmmword_ptr(rax), xmm0)
+        }),
+        ("vmovntdq m128,xmm0", 8, 16, |a| {
+            a.vmovntdq(xmmword_ptr(rax), xmm0)
+        }),
+        ("vmovntdqa xmm0,m128", 8, 16, |a| {
+            a.vmovntdqa(xmm0, xmmword_ptr(rax))
+        }),
+        // --- VEX.256: 32, and the address that separates the two widths.
+        // `+16` is legal for every row above and illegal for every row here.
+        ("vmovaps ymm0,m256", 16, 32, |a| {
+            a.vmovaps(ymm0, ymmword_ptr(rax))
+        }),
+        ("vmovaps m256,ymm0", 16, 32, |a| {
+            a.vmovaps(ymmword_ptr(rax), ymm0)
+        }),
+        ("vmovapd m256,ymm0", 16, 32, |a| {
+            a.vmovapd(ymmword_ptr(rax), ymm0)
+        }),
+        ("vmovdqa ymm0,m256", 16, 32, |a| {
+            a.vmovdqa(ymm0, ymmword_ptr(rax))
+        }),
+        ("vmovdqa m256,ymm0", 16, 32, |a| {
+            a.vmovdqa(ymmword_ptr(rax), ymm0)
+        }),
+        ("vmovntps m256,ymm0", 16, 32, |a| {
+            a.vmovntps(ymmword_ptr(rax), ymm0)
+        }),
+        ("vmovntdq m256,ymm0", 16, 32, |a| {
+            a.vmovntdq(ymmword_ptr(rax), ymm0)
+        }),
+        ("vmovntdqa ymm0,m256", 16, 32, |a| {
+            a.vmovntdqa(ymm0, ymmword_ptr(rax))
+        }),
+    ];
+
+    for (name, bad, good, build) in rows {
+        match move_at(*bad, *build) {
+            Err(remu64::EmulatorError::FaultsInUserMode(detail)) => {
+                assert!(
+                    detail.contains("aligned"),
+                    "{name} at +{bad}: refused with {detail:?}, which does not \
+                     say why"
+                );
+            }
+            other => panic!(
+                "{name} at +{bad} is misaligned for its operand width and must \
+                 raise #GP(0); got {other:?}"
+            ),
+        }
+        assert!(
+            move_at(*good, *build).is_ok(),
+            "{name} at +{good} is aligned for its operand width and must run — \
+             an over-eager check turns a working guest into a halt that cannot \
+             be told from a real fault"
+        );
+    }
+}
+
+/// The forms that must **not** fault at any address, which is the half a
+/// roster of refusals cannot see.
+///
+/// `MOVNTI` is here rather than with its family above because it is the member
+/// that does not share the rule: measured on the host, `movnti m32/m64, r`
+/// completes at every misalignment, and `execute_movnti` routes it through the
+/// ordinary operand path rather than through `sse_move_128`.
+#[test]
+fn the_unaligned_moves_have_no_alignment_requirement() {
+    type Build = fn(&mut CodeAssembler) -> Result<(), IcedError>;
+    let rows: &[(&str, Build)] = &[
+        ("movups xmm0,m128", |a| a.movups(xmm0, xmmword_ptr(rax))),
+        ("movups m128,xmm0", |a| a.movups(xmmword_ptr(rax), xmm0)),
+        ("movupd xmm0,m128", |a| a.movupd(xmm0, xmmword_ptr(rax))),
+        ("movupd m128,xmm0", |a| a.movupd(xmmword_ptr(rax), xmm0)),
+        ("movdqu xmm0,m128", |a| a.movdqu(xmm0, xmmword_ptr(rax))),
+        ("movdqu m128,xmm0", |a| a.movdqu(xmmword_ptr(rax), xmm0)),
+        ("lddqu xmm0,m128", |a| a.lddqu(xmm0, xmmword_ptr(rax))),
+        ("vmovups xmm0,m128", |a| a.vmovups(xmm0, xmmword_ptr(rax))),
+        ("vmovups ymm0,m256", |a| a.vmovups(ymm0, ymmword_ptr(rax))),
+        ("vmovupd m256,ymm0", |a| a.vmovupd(ymmword_ptr(rax), ymm0)),
+        ("vmovdqu xmm0,m128", |a| a.vmovdqu(xmm0, xmmword_ptr(rax))),
+        ("vmovdqu m256,ymm0", |a| a.vmovdqu(ymmword_ptr(rax), ymm0)),
+        ("vlddqu ymm0,m256", |a| a.vlddqu(ymm0, ymmword_ptr(rax))),
+        ("movnti m32,eax", |a| a.movnti(dword_ptr(rax), ecx)),
+        ("movnti m64,rax", |a| a.movnti(qword_ptr(rax), rcx)),
+    ];
+
+    // Every offset that is misaligned for something: odd, and each of the
+    // powers of two below 32.
+    for offset in [1u64, 2, 4, 8, 16] {
+        for (name, build) in rows {
+            assert!(
+                move_at(offset, *build).is_ok(),
+                "{name} at +{offset} has no alignment requirement and must run"
+            );
+        }
+    }
 }

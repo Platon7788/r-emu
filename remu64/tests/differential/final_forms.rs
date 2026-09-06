@@ -132,9 +132,24 @@ const MEM_B: i32 = X87_SRC_B;
 const MEM_D: i32 = X87_DST;
 
 /// Deliberately **not** sixteen-byte aligned: the unaligned SSE moves must not
-/// need it, and an implementation that quietly aligned the address down would
-/// read the wrong sixteen bytes.
+/// need it, an implementation that quietly aligned the address down would read
+/// the wrong sixteen bytes — and, since the alignment `#GP` exists in the
+/// engine, an implementation that applied the `A` forms' check to the whole
+/// family would refuse an encoding the hardware runs. These rows are what says
+/// it does not.
 const MEM_UNALIGNED: i32 = X87_SRC_A + 1;
+
+/// `data_base + 0x510`: **sixteen-byte aligned and deliberately not
+/// thirty-two-byte aligned**, and where the legacy `A` forms address.
+///
+/// The narrowest address `MOVAPS`/`MOVAPD`/`MOVDQA` are allowed to name.
+/// [`MEM_A`], [`MEM_B`] and [`MEM_D`] are all 32-byte aligned — an accident of
+/// where the x87 operand slots landed — so an engine that required 32 bytes of
+/// a 128-bit form would run green through every one of them. `faults.rs` owns
+/// the direction where these forms must refuse; this is the direction where
+/// they must not, and it is the only address in this file that can tell the
+/// two apart. See `vex_vector_forms.rs`'s `MIN_ALIGNED_SRC` for the VEX half.
+const MEM_HALF: i32 = X87_SRC_A + 16;
 
 /// Offset from the entry RSP that the RSP-based stack operands use. Far enough
 /// above the pushes below RSP that the two cannot overlap.
@@ -1652,10 +1667,19 @@ fn odds_and_ends_forms() -> Vec<Form> {
 /// `legacy_sse_wide.rs` argues that mechanism at length and this is one more
 /// family under it.
 ///
-/// The load rows use a **deliberately unaligned** address, which is the whole
-/// difference between `MOVDQU` and `MOVDQA`: an implementation that aligned the
-/// address down would read the wrong sixteen bytes and an aligned test could
-/// never say so.
+/// The `U` rows use a **deliberately unaligned** address ([`MEM_UNALIGNED`]),
+/// which is the whole difference between `MOVDQU` and `MOVDQA`: an
+/// implementation that aligned the address down would read the wrong sixteen
+/// bytes, and one that raised the `A` forms' `#GP` here would refuse an
+/// encoding the hardware runs. Neither could be seen from an aligned address.
+///
+/// The `A` rows use [`MEM_HALF`] — 16-byte aligned and **not** 32-byte
+/// aligned. That is the other half of the same argument, added when the
+/// alignment `#GP` was implemented: `faults.rs` says these encodings refuse a
+/// misaligned operand, and something has to say they still *accept* the
+/// narrowest one they are allowed to name. Every other aligned slot in this
+/// file is 32-byte aligned, so an engine that demanded 32 bytes of a 128-bit
+/// form would have passed all of them.
 ///
 /// `MOVQ xmm, xmm/m64` (`F3 0F 7E`) **zeroes bits 127:64** of its destination
 /// while `MOVQ xmm/m64, xmm` (`66 0F D6`) is a store that zeroes nothing —
@@ -1670,7 +1694,7 @@ fn sse_transfer_forms() -> Vec<Form> {
         form(
             Case::new(
                 "movaps [rsp], xmm0",
-                asm(|a| a.movaps(xmmword_ptr(rsp + MEM_A), xmm0)),
+                asm(|a| a.movaps(xmmword_ptr(rsp + MEM_HALF), xmm0)),
             )
             .defined(ALL)
             .wide(),
@@ -1679,7 +1703,7 @@ fn sse_transfer_forms() -> Vec<Form> {
         form(
             Case::new(
                 "movapd [rsp], xmm0",
-                asm(|a| a.movapd(xmmword_ptr(rsp + MEM_A), xmm0)),
+                asm(|a| a.movapd(xmmword_ptr(rsp + MEM_HALF), xmm0)),
             )
             .defined(ALL)
             .wide(),
@@ -1688,11 +1712,52 @@ fn sse_transfer_forms() -> Vec<Form> {
         form(
             Case::new(
                 "movdqa [rsp], xmm0",
-                asm(|a| a.movdqa(xmmword_ptr(rsp + MEM_A), xmm0)),
+                asm(|a| a.movdqa(xmmword_ptr(rsp + MEM_HALF), xmm0)),
             )
             .defined(ALL)
             .wide(),
             Code::Movdqa_xmmm128_xmm,
+        ),
+        // The load direction of the same three. `sse_move_128` asks for the
+        // alignment separately on its load arm and on its store arm, so the
+        // store rows above pin one literal and these pin the other; without
+        // them a requirement of 32 on the load path alone would be green
+        // everywhere.
+        //
+        // The `Code` rows themselves were already covered, and by their
+        // *register* shape: `floats.rs`'s `movaps` case is `movaps xmm0, xmm1`,
+        // which is the same `Movaps_xmm_xmmm128` because the r/m operand
+        // covers both. So these three add no row to the census — what they add
+        // is the memory shape of a row whose register shape stood for it.
+        form(
+            Case::packed(
+                "movaps xmm0, [rsp]",
+                32,
+                asm(|a| a.movaps(xmm0, xmmword_ptr(rsp + MEM_HALF))),
+            )
+            .defined(ALL)
+            .wide(),
+            Code::Movaps_xmm_xmmm128,
+        ),
+        form(
+            Case::packed(
+                "movapd xmm0, [rsp]",
+                32,
+                asm(|a| a.movapd(xmm0, xmmword_ptr(rsp + MEM_HALF))),
+            )
+            .defined(ALL)
+            .wide(),
+            Code::Movapd_xmm_xmmm128,
+        ),
+        form(
+            Case::packed(
+                "movdqa xmm0, [rsp]",
+                32,
+                asm(|a| a.movdqa(xmm0, xmmword_ptr(rsp + MEM_HALF))),
+            )
+            .defined(ALL)
+            .wide(),
+            Code::Movdqa_xmm_xmmm128,
         ),
         form(
             Case::new(
@@ -2444,7 +2509,22 @@ fn the_roster_claims_the_encodings_the_batch_is_defined_by() {
 /// scaffolding-only `CODE64` twin, so the census listed all three as residue.
 /// A case's own blob closes the `CODE64` solo row and the `CODE32` twin row
 /// together, which is why they are here rather than in `mode32_forms.rs`.
-const ROSTER_ENCODINGS: usize = 176;
+///
+/// **179 with the alignment `#GP`.** `Movaps_xmm_xmmm128`,
+/// `Movapd_xmm_xmmm128` and `Movdqa_xmm_xmmm128` — the **load** direction of
+/// the three aligned packed moves — joined section 16 when the engine started
+/// raising the alignment fault. `sse_move_128` asks for the alignment
+/// separately on its load arm and on its store arm, and until these rows
+/// existed only the store arm had a case saying the requirement is 16 and not
+/// 32.
+///
+/// This number went up and the **census's** did not, which is worth saying
+/// because it is the shape of a claim that would otherwise be wrong: all three
+/// `Code` rows were already covered by their register shape (`floats.rs`'s
+/// `movaps xmm0, xmm1` is `Movaps_xmm_xmmm128`), so what these rows add is the
+/// memory shape, not a census row. `ROSTER_ENCODINGS` counts what *this file*
+/// claims.
+const ROSTER_ENCODINGS: usize = 179;
 
 /// No two cases in this file share a name.
 ///

@@ -121,8 +121,12 @@ fn movupd_reg_to_reg() {
 fn movupd_load_from_memory() {
     let mut e = engine();
     // Deliberately unaligned offset — MOVUPD has no alignment requirement, and
-    // execute_movups (like execute_movaps) does not check alignment even for
-    // the "aligned" mnemonic, so an odd offset should work uniformly.
+    // it must keep not having one now that `execute_movaps` does: the check in
+    // `sse_move_128` is a parameter, and this is one of the rows that says
+    // MOVUPD was passed `false`. The rest of that argument — and the aligned
+    // forms' `#GP` — is `tests/user_mode_fault_test.rs`'s
+    // `the_aligned_packed_moves_require_their_operand_to_be_aligned`, with the
+    // oracle's half in `tests/differential/faults.rs`.
     let addr = DATA + 1;
     e.memory.write(addr, &PATTERN_128.to_le_bytes()).unwrap();
     e.reg_write(Register::RAX, addr);
