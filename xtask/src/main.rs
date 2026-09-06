@@ -165,6 +165,12 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // of the three would leave "runs 32-bit code out of a file or a dump" an
     // inference from two proven halves again, while the file reported `ok`.
     ("RDEX_REQUIRE_WIN32_JOIN_ORACLE", "1"),
+    // `rdex/tests/api_census.rs`'s gate — Task 66. Not a host-capability
+    // variable like the eight above it: it turns "the sibling test binaries are
+    // not built, or are older than the source they were built from, or this is
+    // not a Windows x86-64 host" into a failure instead of a printed skip. The
+    // step that sets it runs `cargo test --workspace`, so it has every sibling.
+    ("RDEX_REQUIRE_API_CENSUS", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

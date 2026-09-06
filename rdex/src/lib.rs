@@ -11,6 +11,7 @@
 #![deny(unsafe_code)]
 
 pub mod address_space;
+pub mod api_census;
 pub mod execution_controller;
 pub mod executor;
 pub mod fastcall;

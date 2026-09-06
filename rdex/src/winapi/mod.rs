@@ -977,6 +977,13 @@ impl WindowsEnvironment {
         abi: CallAbi,
         entry_rsp: u64,
     ) -> Result<u64> {
+        // The one choke point every guest call to an emulated import passes
+        // through, and therefore the only place `rdex` can answer "which of the
+        // APIs this crate claims to implement does nothing call?" from
+        // executions rather than from a guess. Off by default at the cost of
+        // one already-initialised `OnceLock` load; see `crate::api_census`.
+        crate::api_census::record(name);
+
         let WindowsEnvironment {
             state, handlers, ..
         } = self;

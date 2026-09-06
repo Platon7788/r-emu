@@ -1,0 +1,1294 @@
+//! What does nothing check, for the surface where `rdex` has a choke point?
+//!
+//! # The asymmetry this file exists to close
+//!
+//! `remu64` can answer "what does nothing check?" — `remu64/tests/differential/census.rs`
+//! re-runs every hand-written test binary with the engine's instruction census
+//! switched on and partitions the claimed encodings against what they executed.
+//! It can do that because the engine has **one choke point**: every instruction
+//! is decoded exactly once, in `ExecutionContext::step_inner`.
+//!
+//! `rdex` has no equivalent for its functions, and this file does not pretend
+//! otherwise. Its population is not "every function in `rdex/src`" — see
+//! *What the population is, and what it is not* below, which reports the three
+//! candidate denominators and says why the one chosen is the one that can be
+//! answered honestly today.
+//!
+//! What `rdex` *does* have is one surface where the `remu64` property holds
+//! exactly. Every guest call to an emulated Windows API arrives, from a `call`
+//! to a trampoline address, at `WindowsEnvironment::service_trampoline` and is
+//! dispatched by one private function, `invoke`. There is exactly one of those
+//! and no other way in. So [`crate::api_census`](rdex::api_census) records
+//! there, this file re-runs the sibling test binaries with it switched on, and
+//! the question becomes a measurement:
+//!
+//! > **Of the APIs this crate registers, how many does no test binary ever
+//! > call?**
+//!
+//! # What the population is, and what it is not
+//!
+//! Four denominators were counted before this one was picked. All are
+//! defensible and they give very different numbers. The counts are from the
+//! tree at the commit that added this file.
+//!
+//! | Candidate | Count | Why not |
+//! |---|---|---|
+//! | every `fn` in `rdex/src`, `#[cfg(test)]` excluded | **643** | not answerable — below |
+//! | every `pub fn` in `rdex/src` | **457** | not answerable — below |
+//! | the public API surface: `pub fn` reachable from the crate root | **446** | not answerable — below |
+//! | the item names `lib.rs` re-exports | **58** | types and functions mixed; not a unit |
+//! | **registered Windows APIs** | **126** | *this file* |
+//!
+//! The public-API figure is 457 less the **11** `pub fn`s that sit inside
+//! private inline modules of `winapi/mod.rs` (`heap_api`, `tls_api`,
+//! `last_error_api`) and are therefore not reachable from outside the crate at
+//! all. It is nearly the same number as "every `pub fn`" because almost every
+//! module here is `pub mod` — which is itself the finding that makes the
+//! public-API denominator uninteresting for this crate.
+//!
+//! "Not answerable" is a measurement, not an opinion. A function-level answer
+//! needs to know which functions *ran*, and there are exactly two ways to know
+//! that: instrument the compiler, or instrument every function. The first is
+//! unavailable — this workspace pins a stable toolchain and neither
+//! `cargo-llvm-cov` nor the `llvm-tools` component is present, so a checked-in
+//! ratchet built on `-C instrument-coverage` would be a permanent skip on a
+//! default clone, which is the exact failure mode every strict-mode variable in
+//! this workspace exists to prevent. The second is 643 edits to a crate that is
+//! `#![deny(unsafe_code)]` and has no macro through which to do it.
+//!
+//! The static substitute — *reachability* rather than execution, over a call
+//! graph built from the source — was built and thrown away, and the reason is
+//! worth writing down because it is the trap this whole exercise is about. A
+//! name-matching call graph over-approximates edges, so its unreached set is a
+//! sound lower bound on "checked by nothing". Measured on this tree it puts
+//! **605 of 643** functions "reached", leaving 38. That number is not wrong; it
+//! is *useless*, because `fn new`, `fn read`, `fn size` and `fn load` are
+//! defined many times over and every call site matches all of them. A number
+//! that cannot be made much worse is not a measurement of anything.
+//!
+//! The 126 registered APIs are the part of the crate that **carries the
+//! claims**. `WindowsEnvironment::implemented_names()` is what
+//! `remu64-coverage --imports --have <list>` is driven from, and the fraction
+//! of a real binary corpus's entry points that never meet a missing API is
+//! quoted from that list. A name on it that nothing calls is a claim with
+//! nothing behind it, and that is precisely the thing this file counts.
+//!
+//! It is also, by a long way, the largest single thing in the crate:
+//! `rdex/src/winapi/**` is **291 of the 643** functions, 45 % of it, and the
+//! 126 names are the surface through which every one of them is reached by a
+//! guest. The remainder — the PE loader, the minidump loader, the Win32/Win64
+//! ABI, the PEB — is ranked in this task's report, with the choke point each
+//! one would need, rather than guessed at here.
+//!
+//! # What counts as a check, and the sweep this shape is vulnerable to
+//!
+//! Two relations, because the gap between them is the finding:
+//!
+//! - **called** — some counted test binary made a guest call to the API. This
+//!   is what the recorder sees, and it is deliberately weak: a call may be
+//!   scaffolding for some other question entirely.
+//! - **named and called** — the same, by a binary whose own source *names* the
+//!   API. That is the difference between a test somebody wrote about an API and
+//!   a loop over the environment's own list.
+//!
+//! The second relation exists because of the defect `remu64`'s own audit found
+//! in the equivalent number: adding one whole-population sweep to the
+//! hand-written set took "rows nothing checks" from 1,973 to **0** with every
+//! ratchet still green. The same attack here is four lines —
+//! `for name in environment.implemented_names() { call_api(name) }` — and it
+//! was **run**, not imagined: it takes "called by nothing" from 18 to 0.
+//! [`PER_BINARY_UNNAMED_CEILING`] catches that one, because a sweep takes its
+//! names from the environment instead of writing them down.
+//!
+//! Then the same attack was run again with the names written down — nineteen
+//! string literals and a loop, calling each once and asserting nothing — and
+//! **it got past every ratchet in the first version of this file**. What
+//! catches it is [`PER_TEST_API_CEILING`]: each recorded call carries the name
+//! of the *test* that made it, because libtest runs every test on a thread it
+//! names after the test, so one test that touches nineteen APIs is a different
+//! shape from nineteen tests that touch one each however the names are spelled.
+//! Both injections are in this task's report, with what each moved.
+//!
+//! None of this makes the number un-gameable, and the file does not claim it
+//! does. What no ratchet here can see is whether a call *asserted* anything;
+//! that is why the printed text says "called" and not "checked", and it is the
+//! same residual `remu64`'s census states about its own.
+//!
+//! # Host
+//!
+//! The two ceilings are gated on a Windows x86-64 host, because roughly half
+//! the calls come from `winapi_host_oracle.rs`, whose comparisons are removed
+//! by `#[cfg]` everywhere else. The gate is `cfg!(...)` — a runtime bool — and
+//! **not** a module-level `#[cfg]`, deliberately: Task 64 found that one false
+//! term in such an attribute collapsed four rdex oracle binaries to three tests
+//! each while every one of them reported `ok`. Nothing here is removed from any
+//! build, so nothing here can silently vanish from one. `RDEX_REQUIRE_API_CENSUS=1`
+//! turns the skip into a failure.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{self, Command, Stdio};
+use std::sync::OnceLock;
+
+use anyhow::Result;
+use rdex::process_trait::VmMemory;
+use rdex::{FunctionExecutor, ModuleInfo, ProcessArchitecture, ProcessTrait};
+use remu64::memory::OwnedMemory;
+
+// ===========================================================================
+// The population: the APIs this crate registers, asked of a live environment
+// ===========================================================================
+
+/// A process with no modules and no memory of its own — the minimum
+/// [`FunctionExecutor::new`] needs to stand up a [`rdex::WindowsEnvironment`].
+///
+/// Nothing here executes guest code; the environment is built only so the
+/// registered set can be *asked for* rather than transcribed. A second copy of
+/// the shim list in this file would be free to keep agreeing with itself while
+/// `register_defaults` moved, which is the failure this whole file is about.
+struct BareProcess;
+
+/// Where the fixture's TEB would live. Never read: nothing runs.
+const TEB: u64 = 0x7fff_0000_0000;
+
+impl ProcessTrait for BareProcess {
+    fn get_module_by_name(&self, _name: &str) -> Option<ModuleInfo> {
+        None
+    }
+
+    fn get_module_base_address(&self, _name: &str) -> Option<u64> {
+        None
+    }
+
+    fn list_modules(&self) -> Vec<ModuleInfo> {
+        Vec::new()
+    }
+
+    fn find_module_for_address(&self, _address: u64) -> Option<(String, u64, u64)> {
+        None
+    }
+
+    fn create_memory(&self) -> Result<VmMemory> {
+        Ok(std::rc::Rc::new(OwnedMemory::new()))
+    }
+
+    fn get_teb_address(&self) -> Result<u64> {
+        Ok(TEB)
+    }
+
+    fn get_architecture(&self) -> ProcessArchitecture {
+        ProcessArchitecture::X64
+    }
+}
+
+static PROCESS: BareProcess = BareProcess;
+
+/// Every API `register_defaults` implements, upper-cased.
+///
+/// Upper-cased because that is how `WindowsEnvironment` keys its handler map
+/// and therefore how [`rdex::api_census`] records: `HeapAlloc` and `HEAPALLOC`
+/// are one API to the dispatcher and must be one row here.
+fn population() -> &'static BTreeMap<String, String> {
+    static POPULATION: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+    POPULATION.get_or_init(|| {
+        let mut executor =
+            FunctionExecutor::new(&PROCESS).expect("an executor over a bare process");
+        executor
+            .install_windows_environment()
+            .expect("the default Windows environment installs over a bare process");
+        let environment = executor
+            .windows_environment()
+            .expect("install_windows_environment just succeeded");
+        environment
+            .implemented_names()
+            .into_iter()
+            .map(|name| (name.to_uppercase(), name.to_string()))
+            .collect()
+    })
+}
+
+// ===========================================================================
+// Which sibling binaries count, and which are argued out
+// ===========================================================================
+
+/// A test target excluded from the count, and the argument for excluding it.
+///
+/// Same shape, and the same rule, as `NOT_A_HAND_WRITTEN_CHECK` in
+/// `remu64/tests/differential/census.rs`: a set that can be shortened quietly
+/// is a number that can be made flattering quietly, so the set is pinned by
+/// name in [`the_binaries_argued_out_of_the_count_are_exactly_this_one`] and a
+/// change to it needs the argument written beside it here.
+struct NotACheck {
+    /// The test target's name — its file's stem under `rdex/tests/`.
+    binary: &'static str,
+    /// Why a call recorded from it is not a check of the API called.
+    reason: &'static str,
+}
+
+/// The binaries argued out of the count.
+///
+/// **One**, and the asymmetry with `remu64` — which had to argue out four — is
+/// itself a finding worth recording. `remu64`'s exclusions are whole-population
+/// sweeps: `isa_surface` builds and executes every claimed encoding from
+/// iced's own metadata, so leaving it in makes the answer zero by construction.
+/// Measured on this tree, `rdex` has no such harness on this surface. The
+/// closest thing is `win32_abi_test.rs`, which *enumerates* the shim set with
+/// `registered_abis()` — but what it does with each row is compare a stack
+/// discipline, and it calls only the handful it also names. The one exclusion
+/// below is this file itself, for the reason the census gives about its own
+/// child: the meter is not part of what it measures.
+///
+/// [`PER_BINARY_UNNAMED_CEILING`] is what keeps that emptiness honest, because
+/// a sweep added tomorrow would not be on this list.
+const NOT_A_CHECK: &[NotACheck] = &[NotACheck {
+    binary: "api_census",
+    reason: "this file. It stands up an environment to read the population out \
+             of it and runs no guest code at all, so it calls nothing -- but a \
+             meter that counted itself would be one edit away from calling \
+             everything.",
+}];
+
+/// Every test target under `rdex/tests/`, less the ones [`NOT_A_CHECK`] argues
+/// out.
+///
+/// Taken from the directory rather than from a list, so a test file added
+/// tomorrow is measured tomorrow. Sub-directories contribute no stem: they hold
+/// `mod` bodies and separately-compiled 32-bit fixtures, neither of which is a
+/// test target.
+fn census_targets() -> Vec<String> {
+    let dir = tests_dir();
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&dir).expect("rdex/tests") {
+        let path = entry.expect("a directory entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if NOT_A_CHECK.iter().any(|n| n.binary == stem) {
+            continue;
+        }
+        out.push(stem.to_string());
+    }
+    out.sort();
+    out
+}
+
+fn tests_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests")
+}
+
+/// The extension a built test binary has on this platform.
+#[cfg(windows)]
+const EXE_EXTENSION: Option<&str> = Some("exe");
+/// The extension a built test binary has on this platform.
+#[cfg(not(windows))]
+const EXE_EXTENSION: Option<&str> = None;
+
+/// The newest built binary for each named test target, from the directory this
+/// test binary is itself running out of.
+///
+/// **Newest** rather than "the one binary", because `target/debug/deps`
+/// accumulates one executable per build hash and an old one left behind would
+/// otherwise be run in place of the tree under test.
+fn newest_sibling_binaries(stems: &[String]) -> (BTreeMap<String, PathBuf>, Vec<String>) {
+    let deps = std::env::current_exe()
+        .expect("this test binary's own path")
+        .parent()
+        .expect("a test binary lives in target/<profile>/deps")
+        .to_path_buf();
+    let wanted: BTreeSet<&str> = stems.iter().map(String::as_str).collect();
+    let mut best: BTreeMap<String, (std::time::SystemTime, PathBuf)> = BTreeMap::new();
+    if let Ok(entries) = std::fs::read_dir(&deps) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != EXE_EXTENSION {
+                continue;
+            }
+            let Some(file) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            // `<target>-<hash>`, and the hash half must be a hash: without
+            // that, `pe_image_test` would claim `pe_image_test_extra-<hash>`.
+            let Some((stem, hash)) = file.rsplit_once('-') else {
+                continue;
+            };
+            if !wanted.contains(stem)
+                || hash.is_empty()
+                || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                continue;
+            }
+            let Ok(when) = entry.metadata().and_then(|m| m.modified()) else {
+                continue;
+            };
+            let slot = best.entry(stem.to_string());
+            match slot {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert((when, path));
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    if when > slot.get().0 {
+                        slot.insert((when, path));
+                    }
+                }
+            }
+        }
+    }
+    let found: BTreeMap<String, PathBuf> = best.into_iter().map(|(k, (_, p))| (k, p)).collect();
+    let missing = stems
+        .iter()
+        .filter(|stem| !found.contains_key(*stem))
+        .cloned()
+        .collect();
+    (found, missing)
+}
+
+/// The newest modification time anywhere under `dir`, recursively.
+fn newest_mtime_under(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut newest: Option<std::time::SystemTime> = None;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return newest;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let when = if path.is_dir() {
+            newest_mtime_under(&path)
+        } else {
+            entry.metadata().and_then(|m| m.modified()).ok()
+        };
+        if let Some(when) = when
+            && newest.is_none_or(|best| when > best)
+        {
+            newest = Some(when);
+        }
+    }
+    newest
+}
+
+/// The test targets whose executable predates the source it was built from.
+///
+/// Found rather than feared, in `remu64`: `cargo test -p remu64 --test differential`
+/// builds *that* target and nothing else, so a sibling edited and reverted an
+/// hour earlier still has yesterday's executable on disk and the census happily
+/// re-runs it. The same is true here, one crate over.
+fn stale_sibling_binaries(found: &BTreeMap<String, PathBuf>) -> Vec<String> {
+    let crate_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lib = newest_mtime_under(&crate_root.join("src"));
+    let tests = crate_root.join("tests");
+    let mut stale = Vec::new();
+    for (stem, exe) in found {
+        let Ok(built) = std::fs::metadata(exe).and_then(|m| m.modified()) else {
+            // Unreadable metadata is not evidence of freshness.
+            stale.push(stem.clone());
+            continue;
+        };
+        let source = std::fs::metadata(tests.join(format!("{stem}.rs")))
+            .and_then(|m| m.modified())
+            .ok();
+        if [lib, source]
+            .into_iter()
+            .flatten()
+            .any(|input| input > built)
+        {
+            stale.push(stem.clone());
+        }
+    }
+    stale
+}
+
+/// How many tests a child's libtest summary says it ran.
+///
+/// `test result: ok. 110 passed; 0 failed; 0 ignored; ...` — passed plus failed
+/// plus ignored, because all three are tests that exist.
+///
+/// `None` also answers "did this child run a suite at all": a binary that
+/// produced no summary did not run, and the APIs it would have called are about
+/// to be reported as called by nothing. That is [`Called::silent`], and it is a
+/// zero-cap rather than a count of zero.
+fn tests_in_summary(text: &str) -> Option<usize> {
+    let line = text.lines().find(|line| line.starts_with("test result:"))?;
+    let mut total = 0usize;
+    for field in ["passed", "failed", "ignored"] {
+        let Some(at) = line.find(&format!(" {field}")) else {
+            continue;
+        };
+        let head = line[..at].trim_end();
+        let digits: String = head
+            .chars()
+            .rev()
+            .take_while(char::is_ascii_digit)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        total += digits.parse::<usize>().unwrap_or(0);
+    }
+    Some(total)
+}
+
+/// The `(upper-cased API, test name)` rows in one census file's text.
+///
+/// Split out of the spawning so the parse can be tested against text rather
+/// than against a subprocess: the properties that matter — a pair recorded
+/// twice is one pair, and a line the recorder did not write is not a row — are
+/// properties of this function.
+fn census_rows(text: &str) -> BTreeSet<(String, String)> {
+    text.lines()
+        .filter_map(|line| line.trim_end().strip_prefix(rdex::api_census::API_MARKER))
+        .filter_map(|rest| {
+            let mut fields = rest.trim_start().split('\t');
+            let api = fields.next()?.trim();
+            let _exe = fields.next()?;
+            let test = fields.next()?.trim();
+            if api.is_empty() || test.is_empty() {
+                return None;
+            }
+            Some((api.to_string(), test.to_string()))
+        })
+        .collect()
+}
+
+// ===========================================================================
+// Which binaries *name* which APIs
+// ===========================================================================
+
+/// Whether `haystack` contains `needle` as a whole token.
+///
+/// Whole-token rather than substring, because `HeapAlloc` is a substring of
+/// `HeapAllocFoo` and of nothing this file wants to credit. Both sides are
+/// upper-cased by the caller, so `"HeapAlloc"`, `HEAPALLOC` and a `heap_alloc`
+/// spelled with the API's own capitalisation all match, while `heap_alloc`
+/// does not — and should not.
+fn names_token(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let n = needle.len();
+    let mut from = 0usize;
+    while let Some(at) = haystack[from..].find(needle) {
+        let start = from + at;
+        let end = start + n;
+        let before_ok = start == 0 || !is_word_byte(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// The whole source of one test target: its own `.rs` file plus every
+/// `mod <name>;` it pulls in from `rdex/tests/`.
+///
+/// The `mod` resolution is not decoration — `pe_imports_test`, `pe_process_test`
+/// and `peb_cross_format_oracle` all say `mod pe_fixture;`, and a name written
+/// only in the fixture would otherwise read as a call from a binary that never
+/// names it, which is the bucket this file treats as *weaker than a check*.
+fn target_source(stem: &str) -> String {
+    let dir = tests_dir();
+    let own = dir.join(format!("{stem}.rs"));
+    let mut text = std::fs::read_to_string(&own).unwrap_or_default();
+    for line in text.clone().lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("mod ") else {
+            continue;
+        };
+        let Some(name) = rest.strip_suffix(';') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() || !name.bytes().all(is_word_byte) {
+            continue;
+        }
+        for candidate in [
+            dir.join(format!("{name}.rs")),
+            dir.join(name).join("mod.rs"),
+        ] {
+            if let Ok(extra) = std::fs::read_to_string(&candidate) {
+                text.push('\n');
+                text.push_str(&extra);
+            }
+        }
+    }
+    text.to_uppercase()
+}
+
+// ===========================================================================
+// The run
+// ===========================================================================
+
+/// Set on every child so a future test binary that links this directory cannot
+/// recurse into the census.
+const CENSUS_CHILD_ENV: &str = "RDEX_API_CENSUS_CHILD";
+
+/// Turn "the sibling test binaries are not built, or are older than their
+/// source" into a loud failure, and turn a non-Windows host into one too.
+///
+/// This file can only measure what `cargo test` has already built. Run as
+/// `cargo test -p rdex --test api_census`, cargo builds *this* binary and
+/// nothing else, so the siblings are absent or stale and the honest answer is
+/// "not measured" — which is a skip, and a skip is exactly how a mechanism
+/// stops meaning anything quietly.
+const REQUIRE_API_CENSUS: &str = "RDEX_REQUIRE_API_CENSUS";
+
+/// What re-running the sibling test binaries found.
+struct Called {
+    /// Upper-cased API name -> the binaries that made a guest call to it.
+    by_api: BTreeMap<String, BTreeSet<String>>,
+    /// `"<binary>::<test>"` -> the APIs that one test called.
+    ///
+    /// The per-binary total cannot express the ratchet this file needs: a sweep
+    /// and a file of per-API tests look identical in it. It is the *shape* that
+    /// tells them apart, and the shape lives one level down.
+    by_test: BTreeMap<String, BTreeSet<String>>,
+    /// Rows that arrived attributed to no test — a call from a thread the test
+    /// spawned itself, or from a runner that does not name its threads.
+    ///
+    /// A zero-cap rather than a ceiling. Such a call is outside
+    /// [`PER_TEST_API_CEILING`]'s reach entirely, and a sweep that ran its calls
+    /// on a thread of its own would arrive exactly this way — so the honest
+    /// answer is none, not few.
+    unattributed: Vec<String>,
+    /// How many tests each binary's own libtest summary said it ran.
+    tests_run: BTreeMap<String, usize>,
+    /// How many binaries were run.
+    binaries: usize,
+    /// Test targets with no built binary. Must be empty: a missing binary is
+    /// an un-measured population, not an empty one.
+    missing: Vec<String>,
+    /// Test targets whose built binary is older than its own source, or older
+    /// than the library it links. Must be empty for the same reason.
+    stale: Vec<String>,
+    /// Binaries that produced no libtest result line, so they did not run.
+    silent: Vec<String>,
+}
+
+/// Re-run every counted test binary with the API census switched on, and read
+/// back which emulated APIs each one called.
+///
+/// Cached, because more than one test below reads it and spawning the suite
+/// twice would be minutes of nothing.
+fn api_census() -> &'static Called {
+    static RUN: OnceLock<Called> = OnceLock::new();
+    RUN.get_or_init(|| {
+        let stems = census_targets();
+        let (found, missing) = newest_sibling_binaries(&stems);
+        let stale = stale_sibling_binaries(&found);
+
+        let mut silent = Vec::new();
+        let mut by_api: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut by_test: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut unattributed: Vec<String> = Vec::new();
+        let mut tests_run: BTreeMap<String, usize> = BTreeMap::new();
+        for (stem, exe) in &found {
+            // One file per binary rather than one shared file appended to by
+            // twenty processes. The per-binary attribution is the whole of
+            // `PER_BINARY_UNNAMED_CEILING`, and a shared file cannot say who
+            // called what.
+            let path = std::env::temp_dir().join(format!("rdex-api-{}-{stem}.txt", process::id()));
+            let _ = std::fs::remove_file(&path);
+            let run = Command::new(exe)
+                .env(rdex::api_census::API_CENSUS_ENV, &path)
+                .env(CENSUS_CHILD_ENV, "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output();
+            match run {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    match tests_in_summary(&stdout).or_else(|| tests_in_summary(&stderr)) {
+                        Some(n) => {
+                            tests_run.insert(stem.clone(), n);
+                        }
+                        None => silent.push(stem.clone()),
+                    }
+                }
+                Err(_) => silent.push(stem.clone()),
+            }
+            let mine = census_rows(&std::fs::read_to_string(&path).unwrap_or_default());
+            let _ = std::fs::remove_file(&path);
+            for (api, test) in mine {
+                if test == rdex::api_census::UNATTRIBUTED {
+                    unattributed.push(format!("{stem}: {api}"));
+                }
+                by_api.entry(api.clone()).or_default().insert(stem.clone());
+                by_test
+                    .entry(format!("{stem}::{test}"))
+                    .or_default()
+                    .insert(api);
+            }
+        }
+
+        Called {
+            by_api,
+            by_test,
+            unattributed,
+            tests_run,
+            binaries: found.len(),
+            missing,
+            stale,
+            silent,
+        }
+    })
+}
+
+fn report(text: &str) {
+    let _ = std::io::stderr().lock().write_all(text.as_bytes());
+}
+
+// ===========================================================================
+// The ratchets
+// ===========================================================================
+
+/// The floor on the population itself.
+///
+/// **126** when this was written, and the floor sits *exactly* on the
+/// measurement rather than below it. That is deliberate, and it is the one
+/// place this file departs from `winapi_test.rs`'s weaker version of the same
+/// idea (`names.len() >= 60`).
+///
+/// The floor is the guard on the *denominator*, and slack in a denominator
+/// guard is slack in the direction of a flattering answer. With a floor of 120
+/// — which is what this constant said first — deleting six shims makes the
+/// build green, and if the six deleted are six of the eighteen nothing calls,
+/// [`NEVER_CALLED_CEILING`] falls from 18 to 12 and the answer *improves*.
+/// Removing a shim is removing a claim: it is a row out of the list
+/// `remu64-coverage --imports --have` is driven from. So it is red, and a
+/// deliberate removal moves this number with the reason beside it.
+const POPULATION_FLOOR: usize = 126;
+
+/// The floor on how many sibling test binaries this file re-runs.
+///
+/// **19** at the commit that added it — every `.rs` under `rdex/tests/` less
+/// this file — and, like [`POPULATION_FLOOR`], it sits on the measurement. A
+/// floor and not a pin, so adding a test file is not a red build; on the
+/// measurement rather than below it, so *losing* one is, because the whole
+/// number is "what did these binaries call" and a version of it that found
+/// three of them would answer confidently and mean nothing.
+const BINARY_FLOOR: usize = 19;
+
+/// The ceiling on registered APIs that **no** counted test binary calls.
+///
+/// This is the headline, and it is a ceiling rather than a floor because the
+/// direction that must not happen quietly is *growth*: a shim registered,
+/// counted by `remu64-coverage --imports --have`, and called by nothing, is
+/// exactly the thing this counts.
+///
+/// **18** when it was first taken, of a population of 126. The composition is
+/// the finding rather than the total: thirteen are `Rtl*` aliases of a
+/// `kernel32` name that *is* called (`RtlAllocateHeap` for `HeapAlloc`) or the
+/// SRW-lock family, and five are the `_o_*` UCRT forwarders. An alias shares
+/// its handler with a checked name, so what has no check is the *registration
+/// row* — that this spelling reaches that handler with that stack discipline —
+/// rather than the behaviour behind it. That is weaker than nothing checking
+/// the code at all and stronger than a name with no implementation, and it is
+/// the same distinction `remu64`'s census draws when it marks a row whose
+/// `Code` is executed at the other bitness.
+const NEVER_CALLED_CEILING: usize = 18;
+
+/// The ceiling on registered APIs that no binary **which names them** calls.
+///
+/// The weaker half of the pair, and the gap between the two is the finding: an
+/// API in this bucket but not the one above is reached by some fixture without
+/// anybody having decided it was worth a test. Marked rather than filtered, so
+/// a reader can choose — the same choice `remu64`'s census offers with "the
+/// same Code is executed at the other bitness".
+///
+/// **19** when first taken: the eighteen above plus `GetModuleHandleExA`, which
+/// `win32_abi_test.rs` calls without naming because its arity sweep takes one
+/// name per registered argument count out of `registered_abis()`.
+const UNNAMED_CEILING: usize = 19;
+
+/// The ceiling on how many APIs any **one** binary calls without naming.
+///
+/// This is the first of the two anti-flattery guards, and it exists because of
+/// a defect found somewhere else. `remu64`'s equivalent number could be driven
+/// from 1,973 to **0** by adding a single whole-population sweep to the counted
+/// set, with every ratchet still green: the ceilings were upper bounds and 0 is
+/// under them, and the floors *rose*, because a sweep is a binary and its rows
+/// are rows.
+///
+/// The same attack here is four lines in any test file:
+/// `for name in environment.implemented_names() { call_api(&mut ex, name, vec![]) }`.
+/// It would take [`NEVER_CALLED_CEILING`] to zero and lift both floors while
+/// checking nothing whatsoever.
+///
+/// What it cannot do is *name* the APIs, because it took them from the
+/// environment. So the ceiling is on the unnamed count per binary rather than
+/// on any total: a sweep maximises exactly that quantity and a hand-written
+/// test minimises it. Both halves of the gap are measured. The largest
+/// legitimate value on this tree is **1** — `win32_abi_test.rs`, whose
+/// `the_pop_matches_the_registered_count_for_every_arity` picks one name per
+/// registered argument count out of `registered_abis()`, and there are six
+/// distinct stdcall arities (0 to 5), so that pattern's structural maximum is
+/// six. **8** is where the ceiling sits: above the structural maximum of the
+/// one legitimate pattern with room to spare, and a fifteenth of the
+/// population, so anything that walks the registered set walks into it.
+const PER_BINARY_UNNAMED_CEILING: usize = 8;
+
+/// The ceiling on how many distinct APIs any **one test** calls.
+///
+/// The second anti-flattery guard, and the one that catches what the first
+/// cannot. [`PER_BINARY_UNNAMED_CEILING`] is defeated by a sweep that also
+/// writes the names down: nineteen string literals and a loop, calling each API
+/// once and asserting nothing, takes the headline from 18 to 0 with every other
+/// ratchet green. That was measured, not imagined — the injection is in this
+/// task's report.
+///
+/// A sweep cannot stop being **one test**, though, and that is what this looks
+/// at. The recorder carries the name of the test that made each call — libtest
+/// names each test's thread after the test, so it is exact and it is free — so
+/// "one test that touched the whole set" and "a file of tests each written
+/// about an API" stop being the same number.
+///
+/// Both halves of the gap are measured, and the distribution is printed on
+/// every run so a raise is argued against a measurement rather than a guess.
+/// Of the **136** tests in this crate that call any emulated API, the busiest
+/// is `winapi_host_oracle`'s `a_local_realloc_that_may_move_keeps_what_the_block_held`
+/// at **8** — a `LocalReAlloc` test and the `LocalAlloc`/`LocalLock`/`LocalSize`
+/// scaffolding around it — then a tier at 6 and a long tail of one and two.
+/// **10** is where it sits: clear of the busiest real test and well clear of the
+/// tier below it, and a twelfth of the population.
+///
+/// It is worth being exact about what this does and does not buy, because the
+/// honest answer is not "the number cannot be gamed". It cannot be gamed by
+/// *one* test, which is what a sweep is; an attacker willing to write two tests
+/// of ten calls each is still under it. What no ratchet in this file can do is
+/// tell a call that checks something from a call that does not — the same
+/// residual `remu64`'s census carries and states, and the reason the printed
+/// text says "called" rather than "checked".
+const PER_TEST_API_CEILING: usize = 10;
+
+// ===========================================================================
+// The tests
+// ===========================================================================
+
+/// The exclusion set is the one input to the number below that no ratchet
+/// guards, and dropping or adding an entry makes the answer *flattering*
+/// rather than alarming.
+///
+/// Pinned by name, for the reason
+/// `the_binaries_argued_out_of_the_count_are_exactly_these_four` gives one
+/// crate over: a wave that wants to add or drop one writes the argument in
+/// [`NOT_A_CHECK`] and updates this list in the same change.
+#[test]
+fn the_binaries_argued_out_of_the_count_are_exactly_this_one() {
+    let mut named: Vec<&str> = NOT_A_CHECK.iter().map(|n| n.binary).collect();
+    named.sort_unstable();
+    assert_eq!(
+        named,
+        ["api_census"],
+        "the set of binaries argued out of `the_population_nothing_calls` changed. \
+         Each one added makes the reported number smaller with no ratchet firing, \
+         so the set is pinned here and a change to it needs the argument written \
+         beside it in NOT_A_CHECK"
+    );
+
+    // Each named binary must still exist, or it is arguing out nothing and the
+    // reason beside it has quietly stopped describing the tree.
+    for entry in NOT_A_CHECK {
+        let as_file = tests_dir().join(format!("{}.rs", entry.binary));
+        assert!(
+            as_file.is_file(),
+            "`{}` is argued out of the count but no such test target exists: {}",
+            entry.binary,
+            as_file.display()
+        );
+    }
+}
+
+/// Every `RDEX_REQUIRE_*` gate reads its own name, in its own file.
+///
+/// Task 64 probed all nine strict variables and found three inert on a Windows
+/// x86-64 host: their `host_can_run_the_oracle()` is called only from a
+/// `#[cfg(not(all(windows, target_arch = "x86_64")))]` test that does not exist
+/// here, so setting the variable on this host produces no failure of any kind.
+/// That is correct behaviour — on a Linux runner the module-level `#[cfg]`
+/// removes the comparisons, the gate test appears, and the variable does its
+/// job — but it leaves one thing unchecked on **every host that can run the
+/// gate**: that each file reads *its own* variable rather than a neighbour's.
+/// A gate reading the wrong name would be invisible everywhere.
+///
+/// So it is checked statically, which is the one way that does work: an oracle
+/// file's `std::env::var("RDEX_REQUIRE_...")` reads must be exactly one name,
+/// and the panic text beside it must print that same name. This is Task 64's
+/// recommendation R2(b), written where the crate it belongs to lives.
+#[test]
+fn every_strict_gate_reads_its_own_variable_name() {
+    let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for entry in std::fs::read_dir(tests_dir()).expect("rdex/tests") {
+        let path = entry.expect("a directory entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .expect("a .rs file has a stem")
+            .to_string();
+        // This file is excluded for the reason it excludes itself from the
+        // count: the meter is not part of what it measures. It reads a tenth
+        // variable, `RDEX_REQUIRE_API_CENSUS`, through a named constant rather
+        // than a literal, and every message it prints interpolates that same
+        // constant, so there is no second copy to drift.
+        if stem == "api_census" {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("a test source");
+        let names = strict_names_read(&text);
+        if names.is_empty() {
+            continue;
+        }
+        assert_eq!(
+            names.len(),
+            1,
+            "`{stem}.rs` reads {} different RDEX_REQUIRE_* variables ({:?}). A gate \
+             that reads more than one cannot say which capability it is asserting, \
+             and a gate that reads a neighbour's name is invisible on every host \
+             that can run it.",
+            names.len(),
+            names
+        );
+        let name = names.into_iter().next().expect("exactly one");
+        // The panic text is what a contributor reads when the gate fires, and if
+        // it prints a different variable than the one the gate reads, the
+        // instruction is wrong in exactly the way nobody notices until they
+        // follow it. So the name must appear somewhere **besides** the
+        // `env::var` call that reads it — at least twice in the file. Counting
+        // occurrences rather than asserting `text.contains(&name)`, which the
+        // read itself makes trivially true: an assertion that cannot fail is
+        // the thing this whole file is about.
+        let mentions = text.matches(&name).count();
+        assert!(
+            mentions >= 2,
+            "`{stem}.rs` reads `{name}` and mentions it {mentions} time(s) -- only \
+             in the read itself -- so nothing it prints when the gate fires can \
+             tell a contributor which variable to set"
+        );
+        found.entry(name).or_default().insert(stem);
+    }
+
+    // Nine, and the count is pinned rather than floored because these are gates
+    // on comparisons that already exist: a tenth is a new claim and an eighth
+    // is a comparison that stopped being gated.
+    let mut summary: Vec<String> = found
+        .iter()
+        .map(|(name, files)| {
+            format!(
+                "  {name}: {}",
+                files.iter().cloned().collect::<Vec<_>>().join(", ")
+            )
+        })
+        .collect();
+    summary.sort();
+    report(&format!(
+        "\nRDEX_REQUIRE_* gates, one variable per file:\n{}\n",
+        summary.join("\n")
+    ));
+    assert_eq!(
+        found.len(),
+        9,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 9. Add the new \
+         one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate \
+         stopped being gated:\n{}",
+        found.len(),
+        summary.join("\n")
+    );
+}
+
+/// The `RDEX_REQUIRE_*` names one source actually *reads*, as opposed to
+/// mentions in prose.
+///
+/// A doc comment naming a neighbour's variable is documentation and is fine;
+/// what the test above is about is the `std::env::var` call itself.
+fn strict_names_read(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut from = 0usize;
+    while let Some(at) = text[from..].find("env::var") {
+        let start = from + at;
+        from = start + 1;
+        let rest = &text[start..];
+        let Some(open) = rest.find('"') else { continue };
+        // Only a literal immediately inside the call parentheses counts: a
+        // quote further away belongs to something else on the same line.
+        if !rest[..open].contains('(') || rest[..open].contains(')') {
+            continue;
+        }
+        let Some(close) = rest[open + 1..].find('"') else {
+            continue;
+        };
+        let name = &rest[open + 1..open + 1 + close];
+        if name.starts_with("RDEX_REQUIRE_") {
+            out.insert(name.to_string());
+        }
+    }
+    out
+}
+
+/// The number: of the APIs this crate registers, how many does nothing call?
+#[test]
+fn the_population_nothing_calls() {
+    if std::env::var_os(CENSUS_CHILD_ENV).is_some() {
+        return;
+    }
+
+    let population = population();
+    let strict = std::env::var_os(REQUIRE_API_CENSUS).is_some();
+
+    assert!(
+        population.len() >= POPULATION_FLOOR,
+        "the environment registers {} APIs, below the floor of {POPULATION_FLOOR}. \
+         Every number below is a fraction of that, so a hollowed-out denominator \
+         makes them small rather than red.",
+        population.len()
+    );
+
+    let called = api_census();
+    let unmeasured = called.missing.len() + called.stale.len();
+    if unmeasured > 0 && !strict {
+        report(&format!(
+            "\nthe population nothing calls: NOT MEASURED — {} of this crate's \
+             test binaries are not built and {} are older than the source they \
+             were built from, so no number is reported. Run `cargo test -p rdex` \
+             (or the whole workspace) rather than `--test api_census` alone; \
+             {REQUIRE_API_CENSUS}=1 makes this a failure, and `cargo xtask gate` \
+             sets it.\n",
+            called.missing.len(),
+            called.stale.len()
+        ));
+        return;
+    }
+    assert!(
+        called.missing.is_empty(),
+        "{REQUIRE_API_CENSUS} is set, so a test target with no built binary is a \
+         failure rather than a smaller population: {:?}",
+        called.missing
+    );
+    assert!(
+        called.stale.is_empty(),
+        "{REQUIRE_API_CENSUS} is set, and these test binaries are older than the \
+         source they were built from, so the number below would be taken over a \
+         tree that no longer exists: {:?}",
+        called.stale
+    );
+    assert!(
+        called.silent.is_empty(),
+        "these test binaries produced no libtest result line, so they did not run \
+         and the APIs they would have called are being reported as called by \
+         nothing: {:?}",
+        called.silent
+    );
+    assert!(
+        called.binaries >= BINARY_FLOOR,
+        "only {} sibling test binaries were re-run, below the floor of \
+         {BINARY_FLOOR}. The number below is taken from what they called, so a \
+         runner that finds three of them reports a confident and meaningless \
+         answer.",
+        called.binaries
+    );
+
+    // Which binary names which API. Read once per binary rather than once per
+    // (binary, API) pair.
+    let sources: BTreeMap<String, String> = census_targets()
+        .into_iter()
+        .map(|stem| {
+            let text = target_source(&stem);
+            (stem, text)
+        })
+        .collect();
+
+    let mut never_called: Vec<&String> = Vec::new();
+    let mut called_unnamed: Vec<String> = Vec::new();
+    let mut checked = 0usize;
+    // Per binary: how many APIs it called that its own source never names.
+    let mut unnamed_per_binary: BTreeMap<String, usize> = BTreeMap::new();
+    // Per binary: how many APIs it is *credited* with checking — called and
+    // named by the same binary. Printed rather than ratcheted: it was a ratchet
+    // for one revision of this file ("a binary may not be credited with more
+    // APIs than it has tests") and the named sweep of §5 walked straight past
+    // it at 36 credited against 38 tests. Per *test* is where the shape shows,
+    // so that is where the ceiling went; this stays because it is the number a
+    // reader wants beside it.
+    let mut credited_per_binary: BTreeMap<String, usize> = BTreeMap::new();
+    for (upper, spelled) in population {
+        let Some(callers) = called.by_api.get(upper) else {
+            never_called.push(spelled);
+            continue;
+        };
+        let namers: Vec<&String> = callers
+            .iter()
+            .filter(|stem| {
+                sources
+                    .get(*stem)
+                    .is_some_and(|text| names_token(text, upper))
+            })
+            .collect();
+        if namers.is_empty() {
+            called_unnamed.push(format!(
+                "{spelled}\t[called by {} but named by none of them]",
+                callers.iter().cloned().collect::<Vec<_>>().join(", ")
+            ));
+            for stem in callers {
+                *unnamed_per_binary.entry(stem.clone()).or_default() += 1;
+            }
+        } else {
+            checked += 1;
+            for stem in namers {
+                *credited_per_binary.entry(stem.clone()).or_default() += 1;
+            }
+        }
+    }
+
+    let unnamed_total = never_called.len() + called_unnamed.len();
+    let mut text = String::from("\nThe population nothing calls (rdex, Task 66)\n");
+    text.push_str(&format!(
+        "  population: {} registered Windows APIs (floor {POPULATION_FLOOR}), \
+         measured by re-running {} sibling test binaries (floor {BINARY_FLOOR}).\n",
+        population.len(),
+        called.binaries
+    ));
+    text.push_str(&format!(
+        "  {checked} are called by a test binary that also names them.\n"
+    ));
+    text.push_str(&format!(
+        "  {} are called only by binaries that never name them (ceiling on the \
+         sum below).\n",
+        called_unnamed.len()
+    ));
+    text.push_str(&format!(
+        "  {} are called by nothing at all (ceiling {NEVER_CALLED_CEILING}); \
+         {unnamed_total} have no test binary that both names and calls them \
+         (ceiling {UNNAMED_CEILING}).\n",
+        never_called.len()
+    ));
+    if !never_called.is_empty() {
+        text.push_str("  called by nothing:\n");
+        for name in &never_called {
+            text.push_str(&format!("    {name}\n"));
+        }
+    }
+    if !called_unnamed.is_empty() {
+        text.push_str("  called but never named:\n");
+        for row in &called_unnamed {
+            text.push_str(&format!("    {row}\n"));
+        }
+    }
+    text.push_str(
+        "  every registered API's *stack discipline* is separately checked \
+         against the Windows SDK's own x86 import libraries by \
+         win32_abi_oracle.rs, which asks the environment for the list rather \
+         than keeping a copy. What the rows above have no check of is what the \
+         shim computes.\n",
+    );
+    text.push_str("  unnamed calls per binary (see PER_BINARY_UNNAMED_CEILING):\n");
+    if unnamed_per_binary.is_empty() {
+        text.push_str("    none\n");
+    }
+    for (stem, n) in &unnamed_per_binary {
+        text.push_str(&format!("    {stem}: {n}\n"));
+    }
+    text.push_str("  APIs credited per binary, and the tests it ran:\n");
+    for (stem, n) in &credited_per_binary {
+        text.push_str(&format!(
+            "    {stem}: {n} credited, {} tests\n",
+            called.tests_run.get(stem).copied().unwrap_or(0)
+        ));
+    }
+    let mut busiest_tests: Vec<(&String, usize)> = called
+        .by_test
+        .iter()
+        .map(|(test, apis)| (test, apis.len()))
+        .collect();
+    busiest_tests.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    text.push_str(&format!(
+        "  the five tests that call the most APIs (ceiling \
+         {PER_TEST_API_CEILING} each), of {} tests that called any, {} rows \
+         unattributed (must be none):\n",
+        called.by_test.len(),
+        called.unattributed.len()
+    ));
+    for (test, n) in busiest_tests.iter().take(5) {
+        text.push_str(&format!("    {test}: {n}\n"));
+    }
+    for skipped in NOT_A_CHECK {
+        text.push_str(&format!(
+            "  not counted as a check: {} — {}\n",
+            skipped.binary, skipped.reason
+        ));
+    }
+    report(&text);
+
+    let busiest: Vec<String> = unnamed_per_binary
+        .iter()
+        .filter(|(_, n)| **n > PER_BINARY_UNNAMED_CEILING)
+        .map(|(stem, n)| format!("  {stem}: {n} APIs called but never named"))
+        .collect();
+    assert!(
+        busiest.is_empty(),
+        "these test binaries each call more than {PER_BINARY_UNNAMED_CEILING} \
+         emulated APIs whose names appear nowhere in their own source, which is \
+         the shape of a loop over `implemented_names()` rather than of a test \
+         somebody wrote about an API. Counting one as a check makes every API it \
+         touches stop being 'called by nothing' without anybody deciding that. \
+         Either argue it out in NOT_A_CHECK (and update \
+         `the_binaries_argued_out_of_the_count_are_exactly_this_one` in the same \
+         change), or raise this ceiling with the reason:\n{}",
+        busiest.join("\n")
+    );
+
+    // The second anti-flattery guard, and the sharper of the two, because it is
+    // the one the *named* sweep does not get past.
+    //
+    // Measured, not feared. A nineteen-line test that names the nineteen APIs
+    // nothing calls and calls each once, asserting nothing, takes the headline
+    // from 18 to 0 and leaves [`PER_BINARY_UNNAMED_CEILING`] untouched — the
+    // names are right there in the source, so none of the calls is "unnamed".
+    // Every ratchet above stays green. That injection is in this task's report.
+    //
+    // What it cannot look like is many tests, and that is what this asks. The
+    // recorder carries the name of the test that made each call, so a sweep is
+    // visible as **one test that touches the whole set**, which is a different
+    // shape from a file of tests each written about an API however the names are
+    // spelled.
+    let overloaded: Vec<String> = called
+        .by_test
+        .iter()
+        .filter(|(_, apis)| apis.len() > PER_TEST_API_CEILING)
+        .map(|(test, apis)| {
+            let mut names: Vec<&str> = apis.iter().map(String::as_str).collect();
+            names.sort_unstable();
+            format!("  {test}: {} APIs — {}", apis.len(), names.join(", "))
+        })
+        .collect();
+    assert!(
+        overloaded.is_empty(),
+        "these single tests each call more than {PER_TEST_API_CEILING} distinct \
+         emulated APIs, which is the shape of one test walking the registered set \
+         rather than of a test somebody wrote about an API. Counting one as a \
+         check makes every API it touches stop being 'called by nothing' without \
+         anybody deciding that. Split it, argue it out in NOT_A_CHECK (and update \
+         `the_binaries_argued_out_of_the_count_are_exactly_this_one` in the same \
+         change), or raise this ceiling with the reason:\n{}",
+        overloaded.join("\n")
+    );
+    assert!(
+        called.unattributed.is_empty(),
+        "{} recorded calls could not be attributed to a test. The ceiling above \
+         is per test, so a call that belongs to no test is a call outside its \
+         reach -- and a sweep that ran its calls on a thread of its own would \
+         arrive exactly this way:\n{}",
+        called.unattributed.len(),
+        called.unattributed.join("\n")
+    );
+
+    // The two ceilings are host-gated: roughly half the calls come from
+    // `winapi_host_oracle.rs`, whose comparisons `#[cfg]` removes on a
+    // non-Windows host. `cfg!` rather than `#[cfg]` on purpose — see the module
+    // header.
+    let host_can_measure = cfg!(all(windows, target_arch = "x86_64"));
+    if !host_can_measure {
+        if strict {
+            panic!(
+                "{REQUIRE_API_CENSUS} is set but this is not a Windows x86-64 host, \
+                 so roughly half of this crate's API calls come from comparisons \
+                 that `#[cfg]` removed and the two ceilings below would be \
+                 measuring the host rather than the tree"
+            );
+        }
+        report(
+            "  the two ceilings are NOT CHECKED on this host: winapi_host_oracle's \
+             comparisons are removed by #[cfg] off Windows x86-64. \
+             RDEX_REQUIRE_API_CENSUS=1 makes that a failure.\n",
+        );
+        return;
+    }
+
+    assert!(
+        never_called.len() <= NEVER_CALLED_CEILING,
+        "{} of the {} registered Windows APIs are called by no test binary in \
+         this crate, above the ceiling of {NEVER_CALLED_CEILING}. Each one is a \
+         name on the list `remu64-coverage --imports --have` is driven from with \
+         nothing whatsoever behind it. Write the test, or raise this number with \
+         the argument for why it may grow:\n{}",
+        never_called.len(),
+        population.len(),
+        never_called
+            .iter()
+            .map(|s| format!("  {s}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(
+        unnamed_total <= UNNAMED_CEILING,
+        "{unnamed_total} of the {} registered Windows APIs have no test binary \
+         that both names and calls them, above the ceiling of {UNNAMED_CEILING}.",
+        population.len()
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The properties that make this a count of `(API, test)` pairs rather than
+    /// of anything else: a pair recorded twice is one, and the same API from two
+    /// tests is two.
+    #[test]
+    fn a_pair_recorded_twice_is_counted_once() {
+        let text = "\
+api-census: HEAPALLOC\twinapi_test\tan_allocation_round_trips
+api-census: HEAPALLOC\twinapi_test\tan_allocation_round_trips
+api-census: HEAPALLOC\twinapi_test\ta_second_test
+api-census: HEAPFREE\twinapi_test\tan_allocation_round_trips
+";
+        let rows = census_rows(text);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.iter().filter(|(api, _)| api == "HEAPALLOC").count(), 2);
+    }
+
+    #[test]
+    fn text_the_recorder_did_not_write_is_not_a_row() {
+        let text = "\
+running 3 tests
+HEAPALLOC\twinapi_test\tsome_test
+api-census: HEAPFREE\twinapi_test\tsome_test
+api-census: NOTENOUGHFIELDS\twinapi_test
+test result: ok. 3 passed
+";
+        let rows = census_rows(text);
+        assert_eq!(rows.len(), 1);
+        assert!(rows.contains(&("HEAPFREE".to_string(), "some_test".to_string())));
+    }
+
+    /// A name is named only as a whole token: the guard that stops
+    /// `HeapAlloc` being credited to a file that only mentions `HeapAllocFoo`.
+    #[test]
+    fn a_name_is_matched_as_a_whole_token() {
+        assert!(names_token("CALL \"HEAPALLOC\" HERE", "HEAPALLOC"));
+        assert!(names_token("HEAPALLOC", "HEAPALLOC"));
+        assert!(!names_token("HEAPALLOCFOO", "HEAPALLOC"));
+        assert!(!names_token("MY_HEAPALLOC", "HEAPALLOC"));
+    }
+
+    /// A strict variable is "read" only where `env::var` reads it; a doc
+    /// comment naming a neighbour's variable is documentation.
+    #[test]
+    fn a_variable_is_read_only_where_env_var_reads_it() {
+        let text = "\
+//! See RDEX_REQUIRE_WINAPI_ORACLE for the neighbouring gate.
+fn gate() -> bool {
+    std::env::var(\"RDEX_REQUIRE_PE_LOAD_ORACLE\").as_deref() == Ok(\"1\")
+}
+";
+        let names = strict_names_read(text);
+        assert_eq!(names.len(), 1);
+        assert!(names.contains("RDEX_REQUIRE_PE_LOAD_ORACLE"));
+    }
+}
