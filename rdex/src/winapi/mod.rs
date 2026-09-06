@@ -31,6 +31,53 @@
 //! is made. The goal is that a dumped function which allocates, resolves an
 //! import or touches TLS produces the *right answer*, not that a hostile program
 //! cannot tell it is being emulated.
+//!
+//! # What the depth ranking asked for next, and what is refused
+//!
+//! `docs/plans/production.md`'s X10 item ranks the missing surface by how many
+//! of 43,371 shipped entry points *reach* a function within three calls. Each
+//! wave takes the next slice by that rank, and each wave meets names it should
+//! not implement. Refusing them here, by name and with the reason, is the point:
+//! the next reader should not have to re-derive the argument, and a run that
+//! stops at an unregistered import naming itself is a better outcome than a
+//! plausible answer. What this wave declined, in depth order:
+//!
+//! * **`CloseHandle` (2,299) and `NtClose` (1,413).** There is no kernel-object
+//!   table here, so every handle a guest could close came from somewhere this
+//!   layer does not model. `TRUE` would be a lie; `FALSE` with
+//!   `ERROR_INVALID_HANDLE` would be *honest and useless*, because the only
+//!   guests that reach a `CloseHandle` are ones that got the handle from a
+//!   `CreateFile`/`CreateEvent` that already halted. It enters the tree with the
+//!   object table, not before.
+//! * **`TerminateProcess` (1,547) and `NtTerminateProcess` (713).** These do not
+//!   return, and "the guest asked to exit" is a *run outcome* rather than a
+//!   return value — it belongs to the executor's stop conditions, next to the
+//!   trap handling, not to a handler that has to answer in RAX.
+//! * **`MultiByteToWideChar` (1,271) and `WideCharToMultiByte` (1,083).** Their
+//!   answer depends on the code page, and the two that matter — `CP_ACP` and
+//!   `CP_OEMCP` — are properties of the *host's* locale, which is exactly what
+//!   this crate's clocks and TSC already refuse to read. A conversion that is
+//!   wrong in a way the guest cannot see corrupts a string silently, which is
+//!   the direction that costs an analysis its answer. `CP_UTF8` alone is
+//!   well-defined and would be honest, but registering the name while servicing
+//!   one code page buys a coverage point and hands the other code pages a
+//!   handler that fails *later*, further from the cause.
+//! * **`InitOnceExecuteOnce` (608).** Its whole contract is that it *calls the
+//!   callback*, and a `TRUE` without the call leaves the guest's singleton
+//!   uninitialised while telling it the opposite. Re-entering the emulator from
+//!   inside a handler is a real mechanism worth building — `FlsAlloc`'s callback
+//!   wants it too — and it is a project rather than a shim.
+//! * **The ETW four** (`EtwEventRegister` 558, `EventWriteTransfer` 525,
+//!   `EtwEventWriteTransfer` 485, `EtwTraceMessage` 887). Deferred rather than
+//!   refused on principle: with no session enabled the host really does return
+//!   `ERROR_SUCCESS` and discard every write, so there is a correct answer here.
+//!   What stopped it is that `EtwTraceMessage` is variadic and the write pair
+//!   take a descriptor array, so the oracle costs more than the 0.3 coverage
+//!   points, and this wave spent that budget on the CRT block instead.
+//!
+//! The refusals the tree already carries stand: the x64 unwinder trio and
+//! `_CxxThrowException` (see the plan), the SList interlocked operations (see
+//! [`sync`]), and `LocalAlloc`'s `LMEM_MOVEABLE` (see [`local_heap`]).
 
 pub mod clock;
 pub mod crt;
@@ -39,6 +86,7 @@ pub mod fls;
 pub mod heap;
 pub mod last_error;
 pub mod loader;
+pub mod local_heap;
 pub mod memory;
 pub mod ntstatus;
 pub mod sync;
@@ -954,6 +1002,58 @@ impl WindowsEnvironment {
         self.register("memcmp", crt::memcmp)?;
         self.register("memcpy_s", crt::memcpy_s)?;
         self.register("wcscmp", crt::wcscmp)?;
+        self.register("memchr", crt::memchr)?;
+
+        // The CRT allocator, over the same heap `HeapAlloc` uses — which is
+        // what the host does: `HeapSize(GetProcessHeap(), 0, malloc(24))`
+        // answers 24 there.
+        //
+        // The `_o_` forms are the UCRT's second copy of each entry point.
+        // They are *different addresses* on this host — checked, all five —
+        // but the same function, and they rank as high as the plain names:
+        // `_o_malloc` is reached by 989 entry points against `malloc`'s 868,
+        // because a statically-linked CRT imports the `_o_` half.
+        self.register("malloc", crt::malloc)?;
+        self.register("_o_malloc", crt::malloc)?;
+        self.register("calloc", crt::calloc)?;
+        self.register("_o_calloc", crt::calloc)?;
+        self.register("realloc", crt::realloc)?;
+        self.register("_o_realloc", crt::realloc)?;
+        self.register("free", crt::free)?;
+        self.register("_o_free", crt::free)?;
+        self.register("_callnewh", crt::callnewh)?;
+        self.register("_o__callnewh", crt::callnewh)?;
+
+        self.register("_lock_locales", crt::lock_locales)?;
+        self.register("_unlock_locales", crt::lock_locales)?;
+
+        self.register("strlen", crt::strlen)?;
+        self.register("wcslen", crt::wcslen)?;
+        self.register("strcmp", crt::strcmp)?;
+        self.register("strncmp", crt::strncmp)?;
+        self.register("wcsncmp", crt::wcsncmp)?;
+        self.register("_stricmp", crt::stricmp)?;
+        self.register("_strnicmp", crt::strnicmp)?;
+        self.register("_wcsicmp", crt::wcsicmp)?;
+        self.register("_wcsnicmp", crt::wcsnicmp)?;
+        self.register("strchr", crt::strchr)?;
+        self.register("strrchr", crt::strrchr)?;
+        self.register("wcschr", crt::wcschr)?;
+        self.register("wcsrchr", crt::wcsrchr)?;
+        self.register("strstr", crt::strstr)?;
+        self.register("wcsstr", crt::wcsstr)?;
+
+        self.register("LocalAlloc", local_heap::local_alloc)?;
+        self.register("LocalFree", local_heap::local_free)?;
+        self.register("LocalSize", local_heap::local_size)?;
+        self.register("LocalReAlloc", local_heap::local_realloc)?;
+        self.register("GlobalAlloc", local_heap::global_alloc)?;
+        self.register("GlobalFree", local_heap::global_free)?;
+        self.register("GlobalSize", local_heap::global_size)?;
+        self.register("GlobalReAlloc", local_heap::global_realloc)?;
+
+        self.register("OutputDebugStringA", environment::output_debug_string)?;
+        self.register("OutputDebugStringW", environment::output_debug_string)?;
 
         self.register("GetCurrentProcess", environment::get_current_process)?;
         self.register("GetCurrentThread", environment::get_current_thread)?;
@@ -978,6 +1078,8 @@ impl WindowsEnvironment {
         )?;
         self.register("GetTickCount", clock::get_tick_count)?;
         self.register("GetTickCount64", clock::get_tick_count_64)?;
+        self.register("Sleep", clock::sleep_api)?;
+        self.register("SleepEx", clock::sleep_ex)?;
 
         Ok(())
     }

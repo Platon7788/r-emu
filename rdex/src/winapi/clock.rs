@@ -157,6 +157,61 @@ pub fn get_tick_count_64(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(tick_count(call.engine()))
 }
 
+/// `void Sleep(DWORD dwMilliseconds)` and
+/// `DWORD SleepEx(DWORD dwMilliseconds, BOOL bAlertable)`.
+///
+/// **The wait is taken on the emulated clock, not the host's**, which is the
+/// same decision this module's header argues for every other function here.
+/// Sleeping the *host* thread would burn real seconds of an analysis run to
+/// simulate a delay nothing is waiting for, and it would still not make the
+/// guest's own `GetTickCount` move — the counter these clocks read from is
+/// [`CpuState::tsc`](remu64::cpu::CpuState), and only advancing it makes a
+/// `Sleep(500)` observable to the code that asked for it. So the whole
+/// requested interval is added to the TSC and the call returns immediately: a
+/// guest that sleeps and then measures sees the delay it asked for, and the run
+/// takes no longer.
+///
+/// `TSC_TICKS_PER_READ` goes on top, so `Sleep(0)` — a yield, and the one a
+/// spin loop uses — still moves the clock. A `Sleep(0)` that left the counter
+/// where it was would hang the loop that `RDTSC`'s own nonzero step exists to
+/// let terminate.
+///
+/// The `DWORD` truncation is real: `Sleep`'s parameter is 32 bits, so an
+/// argument register carrying more than that is masked before it is believed.
+/// `INFINITE` (`0xFFFFFFFF`) is *not* special-cased into an infinite advance —
+/// it is 49.7 days of emulated time, which is what the arithmetic gives and is
+/// the answer a guest computing an elapsed interval can use. A guest genuinely
+/// waiting forever on a single-threaded emulator has nothing that could ever
+/// wake it, and stopping the run at the `Sleep` would hide *which* wait it was.
+pub fn sleep(engine: &mut GuestEngine, milliseconds: u32) {
+    let advance = u64::from(milliseconds)
+        .saturating_mul(TICKS_PER_MILLISECOND)
+        .saturating_add(TSC_TICKS_PER_READ);
+    engine.cpu.tsc = engine.cpu.tsc.wrapping_add(advance);
+}
+
+/// `void Sleep(DWORD dwMilliseconds)`.
+pub fn sleep_api(call: &mut ApiCall<'_>) -> Result<u64> {
+    let milliseconds = call.arg_u32(0)?;
+    sleep(call.engine(), milliseconds);
+    Ok(0)
+}
+
+/// `DWORD SleepEx(DWORD dwMilliseconds, BOOL bAlertable)`.
+///
+/// Always `0`, which is "the interval elapsed" — measured on the host for both
+/// `bAlertable` values. The other answer, `WAIT_IO_COMPLETION` (192), means an
+/// APC ran during the wait, and a single-fibre emulator with no APC queue has
+/// nothing that could have queued one. That is not a stub standing in for
+/// something unimplemented: it is the only answer the modelled state can
+/// produce.
+pub fn sleep_ex(call: &mut ApiCall<'_>) -> Result<u64> {
+    let milliseconds = call.arg_u32(0)?;
+    let _alertable = call.arg_u32(1)?;
+    sleep(call.engine(), milliseconds);
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,5 +254,25 @@ mod tests {
         let first = read_and_advance(&mut engine);
         let second = read_and_advance(&mut engine);
         assert_eq!(second - first, TSC_TICKS_PER_READ);
+    }
+
+    #[test]
+    fn a_sleep_moves_the_clock_the_guest_reads_by_what_the_guest_asked_for() {
+        let mut engine = GuestEngine::new_memory(
+            remu64::EngineMode::Mode64,
+            remu64::memory::CowMemory::new(std::rc::Rc::new(remu64::memory::OwnedMemory::new())),
+        );
+        // A guest that reads the tick count, sleeps 500 ms and reads again must
+        // see 500 ms — the whole point of taking the wait on this clock.
+        let before = tick_count(&mut engine);
+        sleep(&mut engine, 500);
+        let after = tick_count(&mut engine);
+        assert_eq!(after - before, 500);
+
+        // And a zero sleep still moves it, or a spin loop that yields until the
+        // clock changes never terminates.
+        let before = engine.cpu.tsc;
+        sleep(&mut engine, 0);
+        assert!(engine.cpu.tsc > before);
     }
 }

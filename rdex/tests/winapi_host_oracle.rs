@@ -373,6 +373,21 @@ mod oracle {
             pub fn QueryPerformanceCounter(value: *mut i64) -> i32;
             pub fn GetSystemTimeAsFileTime(value: *mut u64);
             pub fn FileTimeToSystemTime(file_time: *const u64, system: *mut SystemTime) -> i32;
+            pub fn SleepEx(milliseconds: u32, alertable: i32) -> u32;
+
+            // The local/global heap, which on this host is the process heap
+            // wearing a 16-bit API.
+            pub fn LocalAlloc(flags: u32, bytes: usize) -> *mut u8;
+            pub fn LocalFree(handle: *mut u8) -> *mut u8;
+            pub fn LocalSize(handle: *mut u8) -> usize;
+            pub fn LocalReAlloc(handle: *mut u8, bytes: usize, flags: u32) -> *mut u8;
+            pub fn GlobalAlloc(flags: u32, bytes: usize) -> *mut u8;
+            pub fn GlobalFree(handle: *mut u8) -> *mut u8;
+            pub fn GlobalSize(handle: *mut u8) -> usize;
+            pub fn GlobalReAlloc(handle: *mut u8, bytes: usize, flags: u32) -> *mut u8;
+
+            pub fn OutputDebugStringA(text: *const u8);
+            pub fn HeapValidate(heap: Handle, flags: u32, block: *const u8) -> i32;
         }
     }
 
@@ -4366,6 +4381,36 @@ mod oracle {
             pub fn _set_thread_local_invalid_parameter_handler(
                 handler: Option<InvalidParameterHandler>,
             ) -> usize;
+
+            // The allocator. Declared here rather than reached through
+            // `GetProcAddress` because these are the very symbols this test
+            // crate already links against, so a mismatch would be a link
+            // error rather than a silently different function.
+            pub fn malloc(bytes: usize) -> *mut u8;
+            pub fn calloc(count: usize, size: usize) -> *mut u8;
+            pub fn realloc(block: *mut u8, bytes: usize) -> *mut u8;
+            pub fn free(block: *mut u8);
+            pub fn _msize(block: *mut u8) -> usize;
+
+            // The string block. `strlen` takes `*const i8` because that is the
+            // signature the standard library declares for the same symbol and
+            // `rustc` warns about a second, differing one.
+            pub fn strlen(text: *const i8) -> usize;
+            pub fn wcslen(text: *const u16) -> usize;
+            pub fn strcmp(left: *const u8, right: *const u8) -> i32;
+            pub fn strncmp(left: *const u8, right: *const u8, count: usize) -> i32;
+            pub fn _stricmp(left: *const u8, right: *const u8) -> i32;
+            pub fn _strnicmp(left: *const u8, right: *const u8, count: usize) -> i32;
+            pub fn wcsncmp(left: *const u16, right: *const u16, count: usize) -> i32;
+            pub fn _wcsicmp(left: *const u16, right: *const u16) -> i32;
+            pub fn _wcsnicmp(left: *const u16, right: *const u16, count: usize) -> i32;
+            pub fn strchr(text: *const u8, unit: i32) -> *const u8;
+            pub fn strrchr(text: *const u8, unit: i32) -> *const u8;
+            pub fn wcschr(text: *const u16, unit: u16) -> *const u16;
+            pub fn wcsrchr(text: *const u16, unit: u16) -> *const u16;
+            pub fn strstr(haystack: *const u8, needle: *const u8) -> *const u8;
+            pub fn wcsstr(haystack: *const u16, needle: *const u16) -> *const u16;
+            pub fn memchr(block: *const u8, unit: i32, count: usize) -> *const u8;
         }
     }
 
@@ -6912,5 +6957,1378 @@ mod oracle {
                 "GetModuleHandleW({name:?})"
             );
         }
+    }
+
+    // =======================================================================
+    // The CRT string block
+    //
+    // Why these cases exist: these functions have no state, no handle table
+    // and no policy, so the *only* thing a shim can get wrong is the answer —
+    // and the answer is a number, not a direction. Two rules here look like
+    // house style and are not:
+    //
+    //   * `strcmp`/`wcscmp` normalise to -1/0/1 and every other comparison
+    //     returns the raw difference. A shim that normalised all of them would
+    //     pass any test written by someone who assumed it, and would hand a
+    //     guest computing an index off the result a different number.
+    //   * `_stricmp`/`_wcsicmp` fold `A`-`Z` and nothing else, downward.
+    //
+    // Both are read off the host below rather than asserted from this file.
+    // =======================================================================
+
+    /// Where the comparison cases put their left operand.
+    const LEFT: u64 = DATA + 0x400;
+    /// And their right one, far enough that a runaway scan crosses the other.
+    const RIGHT: u64 = DATA + 0x600;
+
+    fn write_bytes(executor: &mut FunctionExecutor<'_>, address: u64, bytes: &[u8]) {
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write(address, bytes)
+            .unwrap();
+    }
+
+    /// A NUL-terminated copy, for both sides: the host is handed the same
+    /// bytes the guest gets.
+    fn terminated(bytes: &[u8]) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        out.push(0);
+        out
+    }
+
+    fn terminated_wide(units: &[u16]) -> Vec<u16> {
+        let mut out = units.to_vec();
+        out.push(0);
+        out
+    }
+
+    fn write_units(executor: &mut FunctionExecutor<'_>, address: u64, units: &[u16]) {
+        let mut bytes = Vec::with_capacity(units.len() * 2);
+        for unit in units {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        write_bytes(executor, address, &bytes);
+    }
+
+    /// What a shim returned, read as the `int` the C signature declares.
+    ///
+    /// The handler puts a sign-extended value in RAX, so the comparison has to
+    /// go through `u32` first or `-1` and `0xFFFFFFFF` stop being the same
+    /// answer.
+    fn as_c_int(returned: u64) -> i32 {
+        returned as u32 as i32
+    }
+
+    /// The narrow operand pairs every comparison is run over.
+    ///
+    /// Raw bytes rather than `&str` so a byte above 0x7F is *one* byte: the
+    /// first version of this table used string literals, and `"\u{80}"` is two
+    /// UTF-8 bytes, which quietly turned a "does it compare unsigned" case into
+    /// a comparison of `0xC2` against `'a'`.
+    fn narrow_pairs() -> Vec<(Vec<u8>, Vec<u8>)> {
+        [
+            (&b"abc"[..], &b"abd"[..]),
+            (&b"abd"[..], &b"abc"[..]),
+            (&b"abc"[..], &b"abc"[..]),
+            (&b"a"[..], &b"z"[..]),
+            (&b"z"[..], &b"a"[..]),
+            (&b""[..], &b""[..]),
+            (&b""[..], &b"a"[..]),
+            (&b"abc"[..], &b"ab"[..]),
+            (&b"AbC"[..], &b"abc"[..]),
+            (&b"["[..], &b"_"[..]),
+            (&b"["[..], &b"{"[..]),
+            (&b"@"[..], &b"`"[..]),
+            (&b"_"[..], &b"a"[..]),
+            (&b"a"[..], &b"_"[..]),
+            (&b"\x80bc"[..], &b"abc"[..]),
+            (&b"\xff"[..], &b"\x01"[..]),
+            (&b"\xc0"[..], &b"\xe0"[..]),
+        ]
+        .into_iter()
+        .map(|(l, r)| (l.to_vec(), r.to_vec()))
+        .collect()
+    }
+
+    /// The wide operand pairs, as raw code units so the non-BMP-adjacent and
+    /// above-`0x7F` cases are exactly one unit each.
+    fn wide_pairs() -> Vec<(Vec<u16>, Vec<u16>)> {
+        vec![
+            (vec![0x61, 0x62, 0x63], vec![0x61, 0x62, 0x64]),
+            (vec![0x61], vec![0x7A]),
+            (vec![0x7A], vec![0x61]),
+            (vec![], vec![]),
+            (vec![], vec![0x61]),
+            (vec![0x41, 0x62, 0x43], vec![0x61, 0x62, 0x63]),
+            (vec![0x5B], vec![0x5F]),
+            (vec![0x5B], vec![0x7B]),
+            (vec![0x40], vec![0x60]),
+            (vec![0x5F], vec![0x61]),
+            (vec![0xFFFF], vec![0x0001]),
+            (vec![0x00C0], vec![0x00E0]),
+            (vec![0x0100], vec![0x0101]),
+            (vec![0x0410], vec![0x0430]),
+            (vec![0x0130], vec![0x0069]),
+        ]
+    }
+
+    #[test]
+    fn every_narrow_comparison_returns_the_int_the_host_returns() {
+        let mut executor = executor();
+        for (left, right) in narrow_pairs() {
+            let host_left = terminated(&left);
+            let host_right = terminated(&right);
+            write_bytes(&mut executor, LEFT, &host_left);
+            write_bytes(&mut executor, RIGHT, &host_right);
+
+            // SAFETY: both buffers are this frame's and NUL-terminated.
+            let (host_cmp, host_icmp) = unsafe {
+                (
+                    crt::strcmp(host_left.as_ptr(), host_right.as_ptr()),
+                    crt::_stricmp(host_left.as_ptr(), host_right.as_ptr()),
+                )
+            };
+            for (name, expected) in [("strcmp", host_cmp), ("_stricmp", host_icmp)] {
+                let guest = call_api(
+                    &mut executor,
+                    name,
+                    vec![ArgumentType::Pointer(LEFT), ArgumentType::Pointer(RIGHT)],
+                )
+                .unwrap_or_else(|error| panic!("`{name}` failed on the emulated side: {error}"));
+                assert_eq!(
+                    as_c_int(guest),
+                    expected,
+                    "{name}({left:?}, {right:?}) — the host's exact int, not merely its sign"
+                );
+            }
+
+            for count in 0..=left.len().max(right.len()) + 1 {
+                // SAFETY: as above; `count` never exceeds either buffer.
+                let (host_n, host_in) = unsafe {
+                    (
+                        crt::strncmp(host_left.as_ptr(), host_right.as_ptr(), count),
+                        crt::_strnicmp(host_left.as_ptr(), host_right.as_ptr(), count),
+                    )
+                };
+                for (name, expected) in [("strncmp", host_n), ("_strnicmp", host_in)] {
+                    let guest = call_api(
+                        &mut executor,
+                        name,
+                        vec![
+                            ArgumentType::Pointer(LEFT),
+                            ArgumentType::Pointer(RIGHT),
+                            ArgumentType::Integer(count as u64),
+                        ],
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("`{name}` failed on the emulated side: {error}")
+                    });
+                    assert_eq!(
+                        as_c_int(guest),
+                        expected,
+                        "{name}({left:?}, {right:?}, {count})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_wide_comparison_returns_the_int_the_host_returns() {
+        let mut executor = executor();
+        for (left, right) in wide_pairs() {
+            let host_left = terminated_wide(&left);
+            let host_right = terminated_wide(&right);
+            write_units(&mut executor, LEFT, &host_left);
+            write_units(&mut executor, RIGHT, &host_right);
+
+            // SAFETY: both buffers are this frame's and NUL-terminated.
+            let (host_cmp, host_icmp) = unsafe {
+                (
+                    crt::wcscmp(host_left.as_ptr(), host_right.as_ptr()),
+                    crt::_wcsicmp(host_left.as_ptr(), host_right.as_ptr()),
+                )
+            };
+            for (name, expected) in [("wcscmp", host_cmp), ("_wcsicmp", host_icmp)] {
+                let guest = call_api(
+                    &mut executor,
+                    name,
+                    vec![ArgumentType::Pointer(LEFT), ArgumentType::Pointer(RIGHT)],
+                )
+                .unwrap_or_else(|error| panic!("`{name}` failed on the emulated side: {error}"));
+                assert_eq!(
+                    as_c_int(guest),
+                    expected,
+                    "{name}({left:04x?}, {right:04x?})"
+                );
+            }
+
+            for count in 0..=left.len().max(right.len()) + 1 {
+                // SAFETY: as above.
+                let (host_n, host_in) = unsafe {
+                    (
+                        crt::wcsncmp(host_left.as_ptr(), host_right.as_ptr(), count),
+                        crt::_wcsnicmp(host_left.as_ptr(), host_right.as_ptr(), count),
+                    )
+                };
+                for (name, expected) in [("wcsncmp", host_n), ("_wcsnicmp", host_in)] {
+                    let guest = call_api(
+                        &mut executor,
+                        name,
+                        vec![
+                            ArgumentType::Pointer(LEFT),
+                            ArgumentType::Pointer(RIGHT),
+                            ArgumentType::Integer(count as u64),
+                        ],
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("`{name}` failed on the emulated side: {error}")
+                    });
+                    assert_eq!(
+                        as_c_int(guest),
+                        expected,
+                        "{name}({left:04x?}, {right:04x?}, {count})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_normalising_and_raw_families_really_do_disagree_on_this_host() {
+        // A guard on the two cases above rather than a claim of its own: if a
+        // future UCRT normalised everything, those cases would still pass while
+        // silently testing nothing about the distinction the shims encode.
+        //
+        // The count is a `black_box` rather than a literal, and that is not
+        // decoration. With a literal, LLVM rewrites `strncmp(a, b, 1)` into a
+        // byte subtraction and never calls the CRT — which is exactly how the
+        // first version of `crt.rs` came to believe `strncmp` returns the raw
+        // difference. The measurement was wrong, not the subject.
+        let left = terminated(b"a");
+        let right = terminated(b"z");
+        let (a, b) = (
+            std::hint::black_box(left.as_ptr()),
+            std::hint::black_box(right.as_ptr()),
+        );
+        let one = std::hint::black_box(1usize);
+        let wide_left = terminated_wide(&[0x61]);
+        let wide_right = terminated_wide(&[0x7A]);
+        let (wa, wb) = (
+            std::hint::black_box(wide_left.as_ptr()),
+            std::hint::black_box(wide_right.as_ptr()),
+        );
+        // SAFETY: all four buffers are this frame's and NUL-terminated, and
+        // the count never exceeds them.
+        let measured = unsafe {
+            (
+                crt::strcmp(a, b),
+                crt::strncmp(a, b, one),
+                crt::_stricmp(a, b),
+                crt::wcscmp(wa, wb),
+                crt::wcsncmp(wa, wb, one),
+                crt::_wcsicmp(wa, wb),
+            )
+        };
+        assert_eq!(
+            measured,
+            (-1, -1, -25, -1, -25, -25),
+            "on this host `strncmp` normalises to a sign and `wcsncmp` — the same algorithm one \
+             width up — does not, and the case-insensitive four never do. `crt.rs` encodes that \
+             split function by function; if this row ever changes, the shims change with it \
+             rather than this expectation being relaxed"
+        );
+    }
+
+    #[test]
+    fn every_search_lands_on_the_offset_the_host_lands_on() {
+        let mut executor = executor();
+        let haystacks: [&[u8]; 5] = [b"hello world", b"", b"aaa", b"hello", b"ab"];
+        let needles: [&[u8]; 6] = [b"", b"lo w", b"zz", b"hello", b"abc", b"a"];
+        let units = [b'o' as i32, b'h' as i32, b'z' as i32, 0, 0x16F, b'a' as i32];
+
+        for text in haystacks {
+            let host_text = terminated(text);
+            write_bytes(&mut executor, LEFT, &host_text);
+            let base = host_text.as_ptr() as u64;
+
+            for unit in units {
+                // SAFETY: `host_text` is this frame's and NUL-terminated.
+                let (first, last) = unsafe {
+                    (
+                        crt::strchr(host_text.as_ptr(), unit),
+                        crt::strrchr(host_text.as_ptr(), unit),
+                    )
+                };
+                for (name, host_result) in [("strchr", first), ("strrchr", last)] {
+                    let expected = if host_result.is_null() {
+                        0
+                    } else {
+                        LEFT + (host_result as u64 - base)
+                    };
+                    let guest = call_api(
+                        &mut executor,
+                        name,
+                        vec![
+                            ArgumentType::Pointer(LEFT),
+                            ArgumentType::Integer(unit as u64),
+                        ],
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("`{name}` failed on the emulated side: {error}")
+                    });
+                    assert_eq!(guest, expected, "{name}({text:?}, {unit:#x})");
+                }
+
+                // memchr is counted rather than terminated, so it gets its own
+                // sweep over every length up to and past the string.
+                for count in 0..=host_text.len() {
+                    // SAFETY: `count` never exceeds the buffer.
+                    let host_result = unsafe { crt::memchr(host_text.as_ptr(), unit, count) };
+                    let expected = if host_result.is_null() {
+                        0
+                    } else {
+                        LEFT + (host_result as u64 - base)
+                    };
+                    let guest = call_api(
+                        &mut executor,
+                        "memchr",
+                        vec![
+                            ArgumentType::Pointer(LEFT),
+                            ArgumentType::Integer(unit as u64),
+                            ArgumentType::Integer(count as u64),
+                        ],
+                    )
+                    .unwrap();
+                    assert_eq!(guest, expected, "memchr({text:?}, {unit:#x}, {count})");
+                }
+            }
+
+            for needle in needles {
+                let host_needle = terminated(needle);
+                write_bytes(&mut executor, RIGHT, &host_needle);
+                // SAFETY: both buffers are this frame's and NUL-terminated.
+                let host_result = unsafe { crt::strstr(host_text.as_ptr(), host_needle.as_ptr()) };
+                let expected = if host_result.is_null() {
+                    0
+                } else {
+                    LEFT + (host_result as u64 - base)
+                };
+                let guest = call_api(
+                    &mut executor,
+                    "strstr",
+                    vec![ArgumentType::Pointer(LEFT), ArgumentType::Pointer(RIGHT)],
+                )
+                .unwrap();
+                assert_eq!(guest, expected, "strstr({text:?}, {needle:?})");
+            }
+        }
+    }
+
+    #[test]
+    fn every_wide_search_lands_on_the_offset_the_host_lands_on() {
+        let mut executor = executor();
+        let haystacks: [&[u16]; 4] = [
+            &[0x68, 0x65, 0x6C, 0x6C, 0x6F],
+            &[],
+            &[0xFFFF, 0x61, 0xFFFF],
+            &[0x61, 0x62],
+        ];
+        let needles: [&[u16]; 5] = [&[], &[0x6C, 0x6C], &[0x7A], &[0x61, 0x62], &[0xFFFF]];
+        let units: [u16; 5] = [0x6C, 0x7A, 0x0000, 0xFFFF, 0x61];
+
+        for text in haystacks {
+            let host_text = terminated_wide(text);
+            write_units(&mut executor, LEFT, &host_text);
+            let base = host_text.as_ptr() as u64;
+
+            for unit in units {
+                // SAFETY: `host_text` is this frame's and NUL-terminated.
+                let (first, last) = unsafe {
+                    (
+                        crt::wcschr(host_text.as_ptr(), unit),
+                        crt::wcsrchr(host_text.as_ptr(), unit),
+                    )
+                };
+                for (name, host_result) in [("wcschr", first), ("wcsrchr", last)] {
+                    let expected = if host_result.is_null() {
+                        0
+                    } else {
+                        LEFT + (host_result as u64 - base)
+                    };
+                    let guest = call_api(
+                        &mut executor,
+                        name,
+                        vec![
+                            ArgumentType::Pointer(LEFT),
+                            ArgumentType::Integer(u64::from(unit)),
+                        ],
+                    )
+                    .unwrap();
+                    assert_eq!(guest, expected, "{name}({text:04x?}, {unit:#06x})");
+                }
+            }
+
+            for needle in needles {
+                let host_needle = terminated_wide(needle);
+                write_units(&mut executor, RIGHT, &host_needle);
+                // SAFETY: both buffers are this frame's and NUL-terminated.
+                let host_result = unsafe { crt::wcsstr(host_text.as_ptr(), host_needle.as_ptr()) };
+                let expected = if host_result.is_null() {
+                    0
+                } else {
+                    LEFT + (host_result as u64 - base)
+                };
+                let guest = call_api(
+                    &mut executor,
+                    "wcsstr",
+                    vec![ArgumentType::Pointer(LEFT), ArgumentType::Pointer(RIGHT)],
+                )
+                .unwrap();
+                assert_eq!(guest, expected, "wcsstr({text:04x?}, {needle:04x?})");
+            }
+        }
+    }
+
+    #[test]
+    fn the_two_lengths_are_the_lengths_the_host_measures() {
+        let mut executor = executor();
+        for text in [&b""[..], &b"a"[..], &b"hello world"[..], &b"\x80\xff"[..]] {
+            let host_text = terminated(text);
+            write_bytes(&mut executor, LEFT, &host_text);
+            // SAFETY: `host_text` is this frame's and NUL-terminated.
+            let host_length = unsafe { crt::strlen(host_text.as_ptr() as *const i8) };
+            let guest =
+                call_api(&mut executor, "strlen", vec![ArgumentType::Pointer(LEFT)]).unwrap();
+            assert_eq!(guest, host_length as u64, "strlen({text:?})");
+        }
+        for text in [&[][..], &[0x61][..], &[0x68, 0x69][..], &[0xFFFF, 0x41][..]] {
+            let host_text = terminated_wide(text);
+            write_units(&mut executor, LEFT, &host_text);
+            // SAFETY: as above.
+            let host_length = unsafe { crt::wcslen(host_text.as_ptr()) };
+            let guest =
+                call_api(&mut executor, "wcslen", vec![ArgumentType::Pointer(LEFT)]).unwrap();
+            assert_eq!(guest, host_length as u64, "wcslen({text:04x?})");
+        }
+    }
+
+    // =======================================================================
+    // The CRT allocator
+    //
+    // Why these cases exist: `malloc` is not `HeapAlloc` with a shorter name.
+    // Three of its rules are the *opposite* of the heap family's, and each was
+    // taken off the host below rather than out of the C standard.
+    // =======================================================================
+
+    /// The size the host reports for a block the host's `malloc` handed out,
+    /// asked two ways so a disagreement between them is visible.
+    ///
+    /// `HeapSize(GetProcessHeap(), …)` answering at all is the measurement that
+    /// says the UCRT allocates out of the process heap on this machine, which
+    /// is the premise the shim is built on.
+    fn host_malloc_size(bytes: usize) -> (usize, usize) {
+        // SAFETY: the block is freed before returning and never dereferenced.
+        unsafe {
+            let block = crt::malloc(bytes);
+            assert!(!block.is_null(), "the host's malloc refused {bytes} bytes");
+            assert_ne!(
+                win32::HeapValidate(win32::GetProcessHeap(), 0, block),
+                0,
+                "this host's malloc does not allocate out of the process heap, which is the \
+                 premise `crt.rs` is built on; report this rather than relaxing it"
+            );
+            let sizes = (
+                crt::_msize(block),
+                win32::HeapSize(win32::GetProcessHeap(), 0, block),
+            );
+            crt::free(block);
+            sizes
+        }
+    }
+
+    #[test]
+    fn malloc_of_nothing_is_one_byte_on_both_sides() {
+        // The rule that is *not* the heap's: `HeapAlloc(h, 0, 0)` gives a
+        // zero-byte block and `malloc(0)` gives a one-byte one.
+        let (host_msize, host_heap_size) = host_malloc_size(0);
+        assert_eq!(
+            (host_msize, host_heap_size),
+            (1, 1),
+            "this host's malloc(0) is not a one-byte block; the shim rounds because this said 1"
+        );
+
+        let mut executor = executor();
+        let block = call_api(&mut executor, "malloc", vec![ArgumentType::Integer(0)]).unwrap();
+        assert_ne!(block, 0, "malloc(0) must not answer NULL");
+        let heap = call_api(&mut executor, "GetProcessHeap", vec![]).unwrap();
+        let reported = call_api(
+            &mut executor,
+            "HeapSize",
+            vec![
+                ArgumentType::Pointer(heap),
+                ArgumentType::Integer(0),
+                ArgumentType::Pointer(block),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            reported, host_heap_size as u64,
+            "a guest that sizes its own malloc(0) block must get the host's number"
+        );
+    }
+
+    #[test]
+    fn malloc_reports_the_request_back_the_way_the_host_does() {
+        let mut executor = executor();
+        let heap = call_api(&mut executor, "GetProcessHeap", vec![]).unwrap();
+        let mut merged = 0u64;
+        for i in 0..64u64 {
+            let request = 1 + 7 * i;
+            let (host_msize, host_heap_size) = host_malloc_size(request as usize);
+            assert_eq!(host_msize, host_heap_size);
+
+            let block = call_api(
+                &mut executor,
+                "malloc",
+                vec![ArgumentType::Integer(request)],
+            )
+            .unwrap();
+            assert_ne!(block, 0, "malloc({request}) answered NULL");
+            merged |= block;
+            let reported = call_api(
+                &mut executor,
+                "HeapSize",
+                vec![
+                    ArgumentType::Pointer(heap),
+                    ArgumentType::Integer(0),
+                    ArgumentType::Pointer(block),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                reported, host_heap_size as u64,
+                "the size of a malloc({request}) block"
+            );
+        }
+        assert!(
+            merged.trailing_zeros() >= host_measured_heap_alignment(),
+            "the CRT's blocks come out of the same heap, so they meet the same alignment"
+        );
+    }
+
+    #[test]
+    fn calloc_zeroes_what_it_hands_out_and_refuses_a_product_that_overflows() {
+        let mut executor = executor();
+        // SAFETY: freed before the assertion, never dereferenced beyond the
+        // 63 bytes it was asked for.
+        let (host_size, host_zeroed) = unsafe {
+            let block = crt::calloc(7, 9);
+            assert!(!block.is_null());
+            let size = crt::_msize(block);
+            let zeroed = (0..63).all(|i| *block.add(i) == 0);
+            crt::free(block);
+            (size, zeroed)
+        };
+        assert_eq!((host_size, host_zeroed), (63, true));
+
+        // The block has to be *dirtied* first, and this is not belt and
+        // braces: a freshly mapped emulated arena reads as zeroes, so a
+        // `calloc` that never zeroed anything passed this case until a mutation
+        // proved it could. The allocator reuses a freed block of the same size,
+        // so filling one with 0xFF and releasing it puts the next `calloc` on
+        // top of bytes that are not zero.
+        let dirty = call_api(&mut executor, "malloc", vec![ArgumentType::Integer(63)]).unwrap();
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write(dirty, &[0xFFu8; 64])
+            .unwrap();
+        call_api(&mut executor, "free", vec![ArgumentType::Pointer(dirty)]).unwrap();
+
+        let block = call_api(
+            &mut executor,
+            "calloc",
+            vec![ArgumentType::Integer(7), ArgumentType::Integer(9)],
+        )
+        .unwrap();
+        assert_eq!(
+            block, dirty,
+            "this case is only a test of zeroing if the block it gets back is the one it just \
+             filled with 0xFF; the allocator reuses a free block of the same size, and if that \
+             ever stops being true this needs a different way to dirty it"
+        );
+        let mut seen = vec![0u8; 63];
+        executor
+            .vm_context
+            .engine
+            .memory
+            .read(block, &mut seen)
+            .unwrap();
+        assert!(seen.iter().all(|byte| *byte == 0), "calloc must zero");
+
+        // A product that wraps must answer NULL rather than a small block the
+        // guest then writes 2^64 bytes into. The host is not asked here: its
+        // own answer for a request this size is an out-of-memory NULL, and the
+        // wrap is arithmetic rather than allocator behaviour.
+        let overflowed = call_api(
+            &mut executor,
+            "calloc",
+            vec![
+                ArgumentType::Integer(u64::MAX / 2 + 1),
+                ArgumentType::Integer(4),
+            ],
+        )
+        .unwrap();
+        assert_eq!(overflowed, 0, "calloc(2^63, 4) wraps and must answer NULL");
+    }
+
+    #[test]
+    fn realloc_follows_the_three_rules_that_are_not_heap_realloc_s() {
+        // Measured on the host, all three in one place because the shim's
+        // whole risk here is copying `HeapReAlloc`'s answers instead.
+        // SAFETY: every block below is freed on exactly one path.
+        let (host_from_null, host_to_zero, host_grow_preserved) = unsafe {
+            let fresh = crt::realloc(std::ptr::null_mut(), 32);
+            let from_null = (!fresh.is_null(), crt::_msize(fresh));
+            let to_zero = crt::realloc(fresh, 0).is_null();
+
+            let block = crt::malloc(16);
+            *block = 0xAB;
+            let grown = crt::realloc(block, 4096);
+            let preserved = (!grown.is_null(), *grown, crt::_msize(grown));
+            crt::free(grown);
+            (from_null, to_zero, preserved)
+        };
+        assert_eq!(host_from_null, (true, 32));
+        assert!(
+            host_to_zero,
+            "this host's realloc(p, 0) frees and answers NULL; the shim does because this did"
+        );
+        assert_eq!(host_grow_preserved, (true, 0xAB, 4096));
+
+        let mut executor = executor();
+        let heap = call_api(&mut executor, "GetProcessHeap", vec![]).unwrap();
+
+        let fresh = call_api(
+            &mut executor,
+            "realloc",
+            vec![ArgumentType::Pointer(0), ArgumentType::Integer(32)],
+        )
+        .unwrap();
+        assert_ne!(fresh, 0, "realloc(NULL, 32) allocates");
+        assert_eq!(
+            call_api(
+                &mut executor,
+                "HeapSize",
+                vec![
+                    ArgumentType::Pointer(heap),
+                    ArgumentType::Integer(0),
+                    ArgumentType::Pointer(fresh),
+                ],
+            )
+            .unwrap(),
+            32
+        );
+
+        let released = call_api(
+            &mut executor,
+            "realloc",
+            vec![ArgumentType::Pointer(fresh), ArgumentType::Integer(0)],
+        )
+        .unwrap();
+        assert_eq!(released, 0, "realloc(p, 0) answers NULL");
+        // And it really released it: the block is gone, so sizing it is the
+        // loud refusal the heap gives for a pointer it never handed out. A
+        // shim that answered NULL without freeing would leak on every guest
+        // that uses the idiom, and nothing else here would notice.
+        assert!(
+            call_api(
+                &mut executor,
+                "HeapSize",
+                vec![
+                    ArgumentType::Pointer(heap),
+                    ArgumentType::Integer(0),
+                    ArgumentType::Pointer(fresh),
+                ],
+            )
+            .is_err(),
+            "realloc(p, 0) must free p, not merely answer NULL"
+        );
+
+        let block = call_api(&mut executor, "malloc", vec![ArgumentType::Integer(16)]).unwrap();
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write_u8(block, 0xAB)
+            .unwrap();
+        let grown = call_api(
+            &mut executor,
+            "realloc",
+            vec![ArgumentType::Pointer(block), ArgumentType::Integer(4096)],
+        )
+        .unwrap();
+        assert_ne!(grown, 0);
+        assert_eq!(
+            executor.vm_context.engine.memory.read_u8(grown).unwrap(),
+            0xAB,
+            "a grown block keeps its contents"
+        );
+        assert_eq!(
+            call_api(
+                &mut executor,
+                "HeapSize",
+                vec![
+                    ArgumentType::Pointer(heap),
+                    ArgumentType::Integer(0),
+                    ArgumentType::Pointer(grown),
+                ],
+            )
+            .unwrap(),
+            4096
+        );
+
+        // free(NULL) returns, on both sides.
+        // SAFETY: freeing a null pointer is defined and does nothing.
+        unsafe { crt::free(std::ptr::null_mut()) };
+        assert_eq!(
+            call_api(&mut executor, "free", vec![ArgumentType::Pointer(0)]).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn callnewh_answers_zero_for_every_size_as_the_host_does() {
+        // Resolved by name rather than declared, because `_callnewh` is not in
+        // any import library this test links.
+        let address = ucrt_export(c"_callnewh");
+        // SAFETY: `_callnewh` takes one `size_t` and returns `int`; with no
+        // new-handler installed it does not call anything.
+        let host: [i32; 3] = unsafe {
+            let f: extern "C" fn(usize) -> i32 = std::mem::transmute(address);
+            [f(0), f(32), f(usize::MAX)]
+        };
+        assert_eq!(host, [0, 0, 0]);
+
+        let mut executor = executor();
+        for (index, size) in [0u64, 32, u64::MAX].into_iter().enumerate() {
+            let guest = call_api(
+                &mut executor,
+                "_callnewh",
+                vec![ArgumentType::Integer(size)],
+            )
+            .unwrap();
+            assert_eq!(as_c_int(guest), host[index], "_callnewh({size})");
+        }
+    }
+
+    /// A function out of `ucrtbase`, by name — the CRT's counterpart to
+    /// [`ntdll_export`].
+    fn ucrt_export(name: &std::ffi::CStr) -> *mut u8 {
+        // SAFETY: `ucrtbase` is loaded in this process because this crate
+        // links against it, and the name is NUL-terminated by construction.
+        unsafe {
+            let ucrt = win32::GetModuleHandleW(wide("ucrtbase.dll").as_ptr());
+            assert!(
+                !ucrt.is_null(),
+                "this process has no ucrtbase, so it cannot be the CRT reference"
+            );
+            let address = win32::GetProcAddress(ucrt, name.as_ptr() as *const u8);
+            assert!(
+                !address.is_null(),
+                "this host's ucrtbase does not export {name:?}"
+            );
+            address
+        }
+    }
+
+    #[test]
+    fn the_locale_locks_are_the_no_ops_a_single_thread_makes_them() {
+        // The host's are real locks; what is compared is that a nested
+        // lock/unlock pair returns on both sides, which is the whole of what a
+        // single-threaded guest can observe — they take no arguments and
+        // return nothing.
+        let lock = ucrt_export(c"_lock_locales");
+        let unlock = ucrt_export(c"_unlock_locales");
+        // SAFETY: both take no arguments and return nothing; every acquire
+        // below is released on this thread before the frame ends.
+        unsafe {
+            let l: extern "C" fn() = std::mem::transmute(lock);
+            let u: extern "C" fn() = std::mem::transmute(unlock);
+            l();
+            l();
+            u();
+            u();
+        }
+
+        let mut executor = executor();
+        for name in [
+            "_lock_locales",
+            "_lock_locales",
+            "_unlock_locales",
+            "_unlock_locales",
+        ] {
+            call_api(&mut executor, name, vec![])
+                .unwrap_or_else(|error| panic!("`{name}` failed on the emulated side: {error}"));
+        }
+    }
+
+    // =======================================================================
+    // The local and global heaps
+    //
+    // Why these cases exist: `LocalAlloc` and `GlobalAlloc` look like the same
+    // function and are not — they validate *different flag masks*, which was
+    // found by walking every bit against both. And `LMEM_MOVEABLE` returns
+    // something that is not a pointer, which is the one place in this file
+    // where the shim deliberately fails where the host succeeds.
+    // =======================================================================
+
+    /// Every flag bit worth asking about, including the three the two families
+    /// disagree on and the two both reject.
+    const LOCAL_FLAG_PROBES: [u32; 16] = [
+        0x0000, 0x0002, 0x0010, 0x0020, 0x0040, 0x0042, 0x0080, 0x0100, 0x0200, 0x0400, 0x0800,
+        0x0F00, 0x1000, 0x2000, 0x4000, 0x8000,
+    ];
+
+    /// `LMEM_MOVEABLE`, the bit the shim refuses.
+    const LMEM_MOVEABLE: u32 = 0x0002;
+
+    #[test]
+    fn the_two_families_reject_the_flags_the_host_rejects_and_differ_where_it_differs() {
+        let mut executor = executor();
+        let mut disagreements = 0;
+
+        for flag in LOCAL_FLAG_PROBES {
+            for family in ["Local", "Global"] {
+                // SAFETY: a successful block is freed immediately and never
+                // dereferenced; a movable handle is freed through the same
+                // `*Free` that made it, which is what it is for.
+                let (host_refused, host_error) = unsafe {
+                    win32::SetLastError(LAST_ERROR_SENTINEL);
+                    let block = if family == "Local" {
+                        win32::LocalAlloc(flag, 16)
+                    } else {
+                        win32::GlobalAlloc(flag, 16)
+                    };
+                    let error = win32::GetLastError();
+                    if !block.is_null() {
+                        if family == "Local" {
+                            win32::LocalFree(block);
+                        } else {
+                            win32::GlobalFree(block);
+                        }
+                    }
+                    (block.is_null(), error)
+                };
+
+                guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+                let guest = call_api(
+                    &mut executor,
+                    &format!("{family}Alloc"),
+                    vec![
+                        ArgumentType::Integer(u64::from(flag)),
+                        ArgumentType::Integer(16),
+                    ],
+                );
+
+                if flag & LMEM_MOVEABLE != 0 {
+                    // The deliberate divergence, asserted rather than glossed:
+                    // the host hands back a handle, and this shim stops instead
+                    // of pretending it is memory.
+                    assert!(
+                        !host_refused,
+                        "the host services LMEM_MOVEABLE, which is why the shim has to refuse it \
+                         rather than merely not implement it"
+                    );
+                    assert!(
+                        guest.is_err(),
+                        "{family}Alloc({flag:#06x}) must refuse LMEM_MOVEABLE loudly; a plain \
+                         pointer there is a handle the guest would dereference"
+                    );
+                    continue;
+                }
+
+                let block = guest.unwrap_or_else(|error| {
+                    panic!("`{family}Alloc({flag:#06x})` failed on the emulated side: {error}")
+                });
+                assert_eq!(
+                    block == 0,
+                    host_refused,
+                    "{family}Alloc({flag:#06x}): the host {} and the shim {}",
+                    if host_refused { "refused" } else { "allocated" },
+                    if block == 0 { "refused" } else { "allocated" }
+                );
+                if host_refused {
+                    assert_eq!(
+                        guest_last_error(&mut executor),
+                        host_error,
+                        "{family}Alloc({flag:#06x}) failure code"
+                    );
+                } else {
+                    call_api(
+                        &mut executor,
+                        &format!("{family}Free"),
+                        vec![ArgumentType::Pointer(block)],
+                    )
+                    .unwrap();
+                }
+            }
+
+            // SAFETY: as above; both blocks are released.
+            let (local_ok, global_ok) = unsafe {
+                let l = win32::LocalAlloc(flag, 16);
+                let g = win32::GlobalAlloc(flag, 16);
+                let pair = (!l.is_null(), !g.is_null());
+                if !l.is_null() {
+                    win32::LocalFree(l);
+                }
+                if !g.is_null() {
+                    win32::GlobalFree(g);
+                }
+                pair
+            };
+            if local_ok != global_ok {
+                disagreements += 1;
+            }
+        }
+
+        assert_eq!(
+            disagreements, 3,
+            "the two masks differ on exactly three bits on this host (0x1000, 0x2000, 0x4000); \
+             if that changes, `local_heap.rs`'s two constants have to change with it rather \
+             than this number being relaxed"
+        );
+    }
+
+    #[test]
+    fn the_local_heap_reports_the_request_the_host_reports() {
+        let mut executor = executor();
+        let mut merged = 0u64;
+        for request in [0u64, 1, 8, 15, 48, 100, 4096] {
+            // SAFETY: the block is freed before the frame ends and only the
+            // bytes it was given are read.
+            let (host_size, host_zeroed) = unsafe {
+                let block = win32::LocalAlloc(0x0040, request as usize); // LPTR
+                assert!(!block.is_null(), "the host refused LPTR {request}");
+                let size = win32::LocalSize(block);
+                let zeroed = (0..request as usize).all(|i| *block.add(i) == 0);
+                win32::LocalFree(block);
+                (size, zeroed)
+            };
+            assert_eq!(
+                host_size, request as usize,
+                "this host's LocalSize reports the request; the shim does because this did"
+            );
+            assert!(host_zeroed);
+
+            let block = call_api(
+                &mut executor,
+                "LocalAlloc",
+                vec![
+                    ArgumentType::Integer(0x0040),
+                    ArgumentType::Integer(request),
+                ],
+            )
+            .unwrap();
+            assert_ne!(block, 0, "LocalAlloc(LPTR, {request})");
+            merged |= block;
+            assert_eq!(
+                call_api(
+                    &mut executor,
+                    "LocalSize",
+                    vec![ArgumentType::Pointer(block)]
+                )
+                .unwrap(),
+                host_size as u64,
+                "LocalSize of an LPTR {request}"
+            );
+            call_api(
+                &mut executor,
+                "LocalFree",
+                vec![ArgumentType::Pointer(block)],
+            )
+            .unwrap();
+        }
+        assert!(merged.trailing_zeros() >= host_measured_heap_alignment());
+    }
+
+    #[test]
+    fn an_lptr_allocation_zeroes_a_block_that_was_not_already_zero() {
+        // Its own case, on its own executor, for a reason worth stating: a
+        // freshly mapped emulated arena reads as zeroes, so "the block came
+        // back zeroed" proves nothing until the block has been *dirtied*. The
+        // mutation that removed the zeroing survived the version of this that
+        // checked the pointer LocalAlloc returned without doing that.
+        //
+        // One executor and one size, because the allocator's free list hands
+        // out the first block large enough rather than the most recently
+        // released one — with several free blocks in flight, which one comes
+        // back is policy, and this case needs it to be the dirty one.
+        const SIZE: u64 = 64;
+
+        // SAFETY: the block is freed before the frame ends and only the bytes
+        // it was given are read.
+        let host_zeroed = unsafe {
+            let block = win32::LocalAlloc(0x0040, SIZE as usize); // LPTR
+            assert!(!block.is_null());
+            let zeroed = (0..SIZE as usize).all(|i| *block.add(i) == 0);
+            win32::LocalFree(block);
+            zeroed
+        };
+        assert!(
+            host_zeroed,
+            "LPTR is LMEM_FIXED|LMEM_ZEROINIT on the host too"
+        );
+
+        let mut executor = executor();
+        let dirty = call_api(&mut executor, "malloc", vec![ArgumentType::Integer(SIZE)]).unwrap();
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write(dirty, &[0xFFu8; SIZE as usize])
+            .unwrap();
+        call_api(&mut executor, "free", vec![ArgumentType::Pointer(dirty)]).unwrap();
+
+        let block = call_api(
+            &mut executor,
+            "LocalAlloc",
+            vec![ArgumentType::Integer(0x0040), ArgumentType::Integer(SIZE)],
+        )
+        .unwrap();
+        assert_eq!(
+            block, dirty,
+            "this case only tests zeroing if it gets back the block it filled with 0xFF"
+        );
+        let mut seen = vec![0u8; SIZE as usize];
+        executor
+            .vm_context
+            .engine
+            .memory
+            .read(block, &mut seen)
+            .unwrap();
+        assert!(seen.iter().all(|byte| *byte == 0), "LPTR must zero");
+    }
+
+    #[test]
+    fn the_local_heap_touches_the_last_error_exactly_where_the_host_touches_it() {
+        // Three calls, and the host leaves the error alone in two of them. A
+        // shim that "helpfully" cleared it on success would break a guest that
+        // reads GetLastError after a failing call and a LocalFree.
+        // SAFETY: the block is freed by the very call being measured.
+        let host_free_null =
+            host_with_last_error(|| unsafe { win32::LocalFree(std::ptr::null_mut()) as u64 });
+        // SAFETY: as above.
+        let host_free_live = host_with_last_error(|| unsafe {
+            let block = win32::LocalAlloc(0, 16);
+            assert!(!block.is_null());
+            win32::LocalFree(block) as u64
+        });
+        // SAFETY: `LocalSize` only reads the heap's bookkeeping, and NULL is
+        // the documented invalid handle rather than a dereference.
+        let host_size_null =
+            host_with_last_error(|| unsafe { win32::LocalSize(std::ptr::null_mut()) as u64 });
+
+        assert_eq!(host_free_null, (0, LAST_ERROR_SENTINEL));
+        assert_eq!(host_free_live, (0, LAST_ERROR_SENTINEL));
+        assert_eq!(
+            host_size_null,
+            (0, 6),
+            "LocalSize(NULL) is ERROR_INVALID_HANDLE and LocalAlloc's bad flag is \
+             ERROR_INVALID_PARAMETER; the two codes are why they are measured separately"
+        );
+
+        let mut executor = executor();
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let returned =
+            call_api(&mut executor, "LocalFree", vec![ArgumentType::Pointer(0)]).unwrap();
+        assert_eq!(
+            (returned, guest_last_error(&mut executor)),
+            host_free_null,
+            "LocalFree(NULL)"
+        );
+
+        let block = call_api(
+            &mut executor,
+            "LocalAlloc",
+            vec![ArgumentType::Integer(0), ArgumentType::Integer(16)],
+        )
+        .unwrap();
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let returned = call_api(
+            &mut executor,
+            "LocalFree",
+            vec![ArgumentType::Pointer(block)],
+        )
+        .unwrap();
+        assert_eq!(
+            (returned, guest_last_error(&mut executor)),
+            host_free_live,
+            "LocalFree(a live block)"
+        );
+
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let returned =
+            call_api(&mut executor, "LocalSize", vec![ArgumentType::Pointer(0)]).unwrap();
+        assert_eq!(
+            (returned, guest_last_error(&mut executor)),
+            host_size_null,
+            "LocalSize(NULL)"
+        );
+
+        // And GlobalSize is the same function under the other name.
+        // SAFETY: as above.
+        let host_global_size_null =
+            host_with_last_error(|| unsafe { win32::GlobalSize(std::ptr::null_mut()) as u64 });
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let returned =
+            call_api(&mut executor, "GlobalSize", vec![ArgumentType::Pointer(0)]).unwrap();
+        assert_eq!(
+            (returned, guest_last_error(&mut executor)),
+            host_global_size_null,
+            "GlobalSize(NULL)"
+        );
+    }
+
+    #[test]
+    fn a_local_realloc_that_may_move_keeps_what_the_block_held() {
+        // SAFETY: the block is freed on the one path out.
+        let (host_size, host_first) = unsafe {
+            let block = win32::LocalAlloc(0, 16);
+            assert!(!block.is_null());
+            *block = 0x5A;
+            let grown = win32::LocalReAlloc(block, 4096, LMEM_MOVEABLE);
+            assert!(
+                !grown.is_null(),
+                "the host's LocalReAlloc with LMEM_MOVEABLE grew a fixed block; the shim's rule \
+                 that the flag means 'you may move it' comes from this"
+            );
+            let measured = (win32::LocalSize(grown), *grown);
+            win32::LocalFree(grown);
+            measured
+        };
+        assert_eq!((host_size, host_first), (4096, 0x5A));
+
+        let mut executor = executor();
+        let block = call_api(
+            &mut executor,
+            "LocalAlloc",
+            vec![ArgumentType::Integer(0), ArgumentType::Integer(16)],
+        )
+        .unwrap();
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write_u8(block, 0x5A)
+            .unwrap();
+        let grown = call_api(
+            &mut executor,
+            "LocalReAlloc",
+            vec![
+                ArgumentType::Pointer(block),
+                ArgumentType::Integer(4096),
+                ArgumentType::Integer(u64::from(LMEM_MOVEABLE)),
+            ],
+        )
+        .unwrap();
+        assert_ne!(grown, 0);
+        assert_eq!(
+            (
+                call_api(
+                    &mut executor,
+                    "LocalSize",
+                    vec![ArgumentType::Pointer(grown)]
+                )
+                .unwrap(),
+                executor.vm_context.engine.memory.read_u8(grown).unwrap()
+            ),
+            (host_size as u64, host_first),
+        );
+
+        // Without LMEM_MOVEABLE the block may not move. The host's own heap
+        // can often absorb its neighbour and succeed anyway, so this is a
+        // one-way check: where the *host* refuses, the shim must refuse too.
+        // The other direction — this allocator refusing an in-place grow the
+        // NT heap services — is the failing direction and is documented in
+        // `HeapAllocator::reallocate`.
+        let shrunk = call_api(
+            &mut executor,
+            "LocalReAlloc",
+            vec![
+                ArgumentType::Pointer(grown),
+                ArgumentType::Integer(8),
+                ArgumentType::Integer(0),
+            ],
+        )
+        .unwrap();
+        assert_ne!(shrunk, 0, "a shrink never has to move");
+        assert_eq!(
+            call_api(
+                &mut executor,
+                "LocalSize",
+                vec![ArgumentType::Pointer(shrunk)]
+            )
+            .unwrap(),
+            8
+        );
+        call_api(
+            &mut executor,
+            "LocalFree",
+            vec![ArgumentType::Pointer(shrunk)],
+        )
+        .unwrap();
+
+        // The `Global*` four are the same eight bytes of code under other
+        // names, and the host agrees: the same sequence through
+        // `GlobalAlloc`/`GlobalReAlloc`/`GlobalSize` gives the same answers.
+        // SAFETY: the block is freed on the one path out.
+        let host_global = unsafe {
+            let block = win32::GlobalAlloc(0, 16);
+            assert!(!block.is_null());
+            *block = 0x5A;
+            let grown = win32::GlobalReAlloc(block, 4096, LMEM_MOVEABLE);
+            assert!(!grown.is_null());
+            let measured = (win32::GlobalSize(grown) as u64, *grown);
+            win32::GlobalFree(grown);
+            measured
+        };
+        assert_eq!(host_global, (4096, 0x5A));
+
+        let block = call_api(
+            &mut executor,
+            "GlobalAlloc",
+            vec![ArgumentType::Integer(0), ArgumentType::Integer(16)],
+        )
+        .unwrap();
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write_u8(block, 0x5A)
+            .unwrap();
+        let grown = call_api(
+            &mut executor,
+            "GlobalReAlloc",
+            vec![
+                ArgumentType::Pointer(block),
+                ArgumentType::Integer(4096),
+                ArgumentType::Integer(u64::from(LMEM_MOVEABLE)),
+            ],
+        )
+        .unwrap();
+        assert_ne!(grown, 0);
+        assert_eq!(
+            (
+                call_api(
+                    &mut executor,
+                    "GlobalSize",
+                    vec![ArgumentType::Pointer(grown)]
+                )
+                .unwrap(),
+                executor.vm_context.engine.memory.read_u8(grown).unwrap()
+            ),
+            host_global,
+        );
+        call_api(
+            &mut executor,
+            "GlobalFree",
+            vec![ArgumentType::Pointer(grown)],
+        )
+        .unwrap();
+    }
+
+    // =======================================================================
+    // Sleep, and the clock it is taken on
+    // =======================================================================
+
+    #[test]
+    fn a_sleep_moves_the_guests_own_clock_and_not_the_wall_clock() {
+        // The host's answer for the return value, which is the only part of
+        // `SleepEx` a caller reads: 0 means the interval elapsed rather than an
+        // APC interrupting it.
+        // SAFETY: a zero-millisecond sleep on this thread.
+        let host_ex = unsafe { (win32::SleepEx(0, 0), win32::SleepEx(0, 1)) };
+        assert_eq!(
+            host_ex,
+            (0, 0),
+            "SleepEx returns WAIT_IO_COMPLETION only when an APC ran, and a single-fibre \
+             emulator has no APC queue"
+        );
+
+        let mut executor = executor();
+        for (alertable, expected) in [(0u64, host_ex.0), (1, host_ex.1)] {
+            assert_eq!(
+                call_api(
+                    &mut executor,
+                    "SleepEx",
+                    vec![ArgumentType::Integer(0), ArgumentType::Integer(alertable)]
+                )
+                .unwrap(),
+                u64::from(expected),
+                "SleepEx(0, {alertable})"
+            );
+        }
+
+        // The guest's own clock has to move by what the guest asked for, read
+        // through the same `GetTickCount64` a real program would use.
+        let before = call_api(&mut executor, "GetTickCount64", vec![]).unwrap();
+        let started = std::time::Instant::now();
+        call_api(&mut executor, "Sleep", vec![ArgumentType::Integer(5_000)]).unwrap();
+        let elapsed = started.elapsed();
+        let after = call_api(&mut executor, "GetTickCount64", vec![]).unwrap();
+        assert_eq!(
+            after - before,
+            5_000,
+            "a guest that sleeps five seconds and then reads the tick count must see five \
+             seconds of them"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "and the analysis run must not actually have waited five seconds — it waited {:?}. \
+             Sleeping the host thread is the version of this that looks right and burns an \
+             afternoon on a target that polls",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn output_debug_string_leaves_the_last_error_where_it_found_it() {
+        // Measured on the host: with no debugger attached the call is observable
+        // only by not being observable, and the error code is part of that.
+        let text = terminated(b"rdex oracle probe");
+        // SAFETY: `text` is this frame's and NUL-terminated.
+        let host = host_with_last_error(|| unsafe {
+            win32::OutputDebugStringA(text.as_ptr());
+            0
+        });
+        assert_eq!(host, (0, LAST_ERROR_SENTINEL));
+
+        let mut executor = executor();
+        write_bytes(&mut executor, LEFT, &text);
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let returned = call_api(
+            &mut executor,
+            "OutputDebugStringA",
+            vec![ArgumentType::Pointer(LEFT)],
+        )
+        .unwrap();
+        assert_eq!((returned, guest_last_error(&mut executor)), host);
+
+        // Including for a pointer that is not a string: the host does not fault
+        // the caller, so neither may this. A shim that read the argument would
+        // stop the run here.
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        call_api(
+            &mut executor,
+            "OutputDebugStringW",
+            vec![ArgumentType::Pointer(0xDEAD_BEEF)],
+        )
+        .unwrap();
+        assert_eq!(guest_last_error(&mut executor), LAST_ERROR_SENTINEL);
     }
 }

@@ -421,6 +421,36 @@ pub fn get_system_info(call: &mut ApiCall<'_>) -> Result<u64> {
     Ok(0)
 }
 
+/// `void OutputDebugStringA(LPCSTR)` and `void OutputDebugStringW(LPCWSTR)`.
+///
+/// Nothing, and that is the *answer* rather than a stub.
+///
+/// `OutputDebugString` raises `DBG_PRINTEXCEPTION_C` for a debugger to catch.
+/// With no debugger attached the exception is handled by the kernel and
+/// discarded, and the observable effect on the calling process is exactly
+/// none — no return value, no output, and (measured on this host, twice)
+/// **`GetLastError` is not touched**, which matters because a guest may call it
+/// for tracing between a failing call and its own error check.
+///
+/// This emulator's [`is_debugger_present`] answers from `PEB.BeingDebugged`,
+/// which is zero unless a dump recorded otherwise, so "no debugger is attached"
+/// is not an assumption here — it is the state being modelled, and doing
+/// nothing is the behaviour that state produces.
+///
+/// The string is deliberately **not read**. Reading it could only invent a
+/// failure the host does not have: `OutputDebugStringA` with a pointer that is
+/// not a string does not fault the caller, and an emulator that halted the run
+/// there would stop a trace over a call whose whole contract is that it does
+/// not matter. Nothing observable depends on the bytes, so nothing observable
+/// depends on their being readable.
+///
+/// It is 1,424 entry points deep in the ranking, from 20 binaries, which is why
+/// a call with no observable effect is still worth registering: the alternative
+/// is a run that stops at an import whose only job is to be ignored.
+pub fn output_debug_string(_call: &mut ApiCall<'_>) -> Result<u64> {
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

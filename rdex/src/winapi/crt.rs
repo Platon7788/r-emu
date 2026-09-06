@@ -1,5 +1,6 @@
-//! The CRT memory and string block: `memset`, `memcpy`, `memmove`, `memcmp`,
-//! `memcpy_s`, `wcscmp`.
+//! The CRT memory, allocation and string block: `memset`, `memcpy`, `memmove`,
+//! `memcmp`, `memcpy_s`, the `malloc` four, and the narrow and wide string
+//! comparisons and searches.
 //!
 //! `memset` is the largest non-Rust call-site count in the whole sample —
 //! 16,834 anchored sites across 77 of 101 binaries — and fifth by *depth*,
@@ -42,6 +43,94 @@
 //! against, and this one copies forwards without complaint. That is the same
 //! call the oracle already makes about `HeapFree` of a pointer the heap never
 //! handed out.
+//!
+//! # The CRT allocator *is* the process heap, and `malloc(0)` is one byte
+//!
+//! Measured, not assumed: `HeapSize(GetProcessHeap(), 0, malloc(24))` answers
+//! `24` on this host, so the UCRT's allocator and `HeapAlloc` hand out of the
+//! same heap and a guest may mix them. This module therefore allocates from the
+//! same [`HeapAllocator`](super::heap::HeapAllocator) everything else uses.
+//!
+//! Two of its rules are *not* the ones the heap family follows, and both were
+//! taken from the host:
+//!
+//! - **`malloc(0)` and `calloc(0, 0)` allocate one byte**, not zero: `_msize`
+//!   and `HeapSize` both report `1`. `LocalAlloc(LMEM_FIXED, 0)` by contrast
+//!   reports `0`, which is why the rounding lives here and not in the
+//!   allocator.
+//! - **`realloc(p, 0)` frees `p` and returns `NULL`.** That is the UCRT's
+//!   answer, and it is the opposite of `HeapReAlloc(h, 0, p, 0)`, which returns
+//!   a live zero-byte block. A shim that returned a block here would leave the
+//!   guest a pointer it believes it already released.
+//!
+//! `realloc(NULL, n)` is `malloc(n)`; a failing `realloc` returns `NULL` and
+//! **leaves the original block live and untouched**, which the allocator
+//! already guarantees and which the host was measured doing.
+//!
+//! `_callnewh` answers `0`: with no `new` handler installed the host's returns
+//! `0` for every size, including a size no heap could service.
+//!
+//! # The comparison functions do not all normalise, and the split is not where
+//! # it looks like it should be
+//!
+//! Three of the eight return **-1, 0 or 1** — `strcmp`, **`strncmp`** and
+//! `wcscmp`. The other five return the **raw difference of the first differing
+//! unit, compared unsigned** — `wcsncmp`, `_stricmp`, `_strnicmp`, `_wcsicmp`,
+//! `_wcsnicmp`. Measured on this host:
+//!
+//! ```text
+//! strcmp("a", "z")            -1     wcscmp(U+FFFF, U+0001)          1
+//! strncmp("a", "z", 1)        -1     wcsncmp(U+FFFF, U+0001, 1)  65534
+//! _stricmp("a", "z")         -25     _wcsicmp(U+FFFF, U+0001)    65534
+//! _strnicmp("a", "z", 1)     -25     _wcsnicmp(U+FFFF, U+0001, 1) 65534
+//! ```
+//!
+//! **`strncmp` normalises and `wcsncmp` does not**, which is the row nobody
+//! would guess: the two functions are the same algorithm at two widths and
+//! their answers are shaped differently. A guest that branches on the *sign*
+//! cannot tell the two conventions apart; one that stores the result, or that
+//! computes an index from it, can.
+//!
+//! ## How this was nearly got wrong, recorded because it is the fourth time
+//!
+//! The first measurement said `strncmp("a", "z", 1)` was `-25`, and the shim
+//! was written to return `-25`. It was not the CRT's answer: the probe called
+//! `strncmp` with a **literal** count, and LLVM rewrites `strncmp(a, b, 1)`
+//! into a byte subtraction rather than emitting the call. The bug was in the
+//! *reference*, not in the subject — the same shape as the two the plan already
+//! records for the coverage tool, where a REX-prefixed opcode and a
+//! branch-seeded call graph each produced a publishable-looking number.
+//! `winapi_host_oracle.rs` caught it on the first run, because its counts come
+//! out of a loop variable and cannot be folded. Every row of the table above
+//! now survives `black_box` on both pointers and the count, in debug and in
+//! release.
+//!
+//! ## Case folding is ASCII-only, and it folds *down*
+//!
+//! `_wcsicmp` is not a Unicode comparison in the C locale this emulator
+//! models. Measured, one code point at a time:
+//!
+//! ```text
+//! 'A' vs 'a'                 0     U+00C0 vs U+00E0        -32   (unfolded)
+//! 'Z' vs 'z'                 0     U+0100 vs U+0101         -1   (unfolded)
+//! '[' vs '{'               -32     U+0410 vs U+0430        -32   (unfolded)
+//! ```
+//!
+//! Only `A`-`Z` fold. And the fold is to *lower* case, which the ordering of
+//! the punctuation between the two ASCII cases settles: `_stricmp("_", "a")` is
+//! `-2` (`0x5F - 0x61`), where folding up would have given `+30`
+//! (`0x5F - 0x41`). The same measurement was taken for `_wcsicmp`, and it
+//! agrees.
+//!
+//! # Every scan is bounded
+//!
+//! A guest hands these functions raw pointers, and a `strlen` of a pointer that
+//! is not a string would otherwise walk the address space until it faulted —
+//! or, in an emulator with a large mapped region, not fault at all. Each scan
+//! stops after [`MAX_SCAN_UNITS`] and the call then fails naming the pointer,
+//! which is the same call [`compare_wide`] already makes. The bound is much
+//! larger than `read_c_string`'s because these run over guest *data* — a
+//! decrypted buffer — rather than over a DLL name.
 
 use remu64::Result;
 use remu64::memory::MemoryTrait;
@@ -295,9 +384,503 @@ pub fn memcpy_s(call: &mut ApiCall<'_>) -> Result<u64> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Allocation.
+// ---------------------------------------------------------------------------
+
+/// `void *malloc(size_t size)`.
+///
+/// `size == 0` allocates **one** byte, which is what this host does: `_msize`
+/// and `HeapSize` both report 1 for `malloc(0)`. A guest that sizes a copy from
+/// the block it just allocated therefore gets the host's number.
+pub fn malloc(call: &mut ApiCall<'_>) -> Result<u64> {
+    let bytes = call.arg(0)?;
+    allocate(call, bytes.max(1), false)
+}
+
+/// `void *calloc(size_t count, size_t size)`.
+///
+/// The product is checked: `calloc(SIZE_MAX/2, 2)` must answer `NULL` rather
+/// than wrap to a small allocation the guest then writes past the end of.
+pub fn calloc(call: &mut ApiCall<'_>) -> Result<u64> {
+    let count = call.arg(0)?;
+    let size = call.arg(1)?;
+    let Some(bytes) = count.checked_mul(size) else {
+        return Ok(0);
+    };
+    allocate(call, bytes.max(1), true)
+}
+
+/// The half of [`malloc`] and [`calloc`] that talks to the heap.
+fn allocate(call: &mut ApiCall<'_>, bytes: u64, zero: bool) -> Result<u64> {
+    let (engine, state) = call.split();
+    Ok(state.heap.allocate(engine, bytes, zero)?.unwrap_or(0))
+}
+
+/// `void free(void *block)`.
+///
+/// `free(NULL)` is a no-op that returns. A pointer this heap never handed out
+/// fails loudly, for the reason `HeapFree` gives: on the host it is heap
+/// corruption rather than a documented failure, so there is no answer to copy.
+pub fn free(call: &mut ApiCall<'_>) -> Result<u64> {
+    let block = call.arg(0)?;
+    if block == 0 {
+        return Ok(0);
+    }
+    if call.state_mut().heap.free(block) {
+        Ok(0)
+    } else {
+        Err(call.fail(format!(
+            "{:#x} is not a live block of this heap — a double free, an interior pointer, or a \
+             pointer from somewhere else",
+            block
+        )))
+    }
+}
+
+/// `void *realloc(void *block, size_t size)`.
+///
+/// Three rules, all measured, and two of them are the opposite of
+/// `HeapReAlloc`'s: a null block **allocates**, and a zero size **frees and
+/// answers NULL**. A failure answers `NULL` with the original block still live,
+/// which the allocator guarantees.
+pub fn realloc(call: &mut ApiCall<'_>) -> Result<u64> {
+    let block = call.arg(0)?;
+    let bytes = call.arg(1)?;
+
+    if block == 0 {
+        return allocate(call, bytes.max(1), false);
+    }
+    if !call.state().heap.is_live(block) {
+        return Err(call.fail(format!(
+            "{:#x} is not a live block of this heap, so there is nothing to reallocate — an \
+             interior pointer, one already freed, or one from somewhere else",
+            block
+        )));
+    }
+    if bytes == 0 {
+        call.state_mut().heap.free(block);
+        return Ok(0);
+    }
+
+    let (engine, state) = call.split();
+    Ok(state
+        .heap
+        .reallocate(engine, block, bytes, false, false)?
+        .unwrap_or(0))
+}
+
+/// `int _callnewh(size_t size)`.
+///
+/// Zero, for every size. The host's answer with no `new` handler installed, and
+/// there is no way to install one here: `_set_new_handler` would have to call
+/// back into guest code.
+pub fn callnewh(call: &mut ApiCall<'_>) -> Result<u64> {
+    let _ = call.arg(0)?;
+    Ok(0)
+}
+
+/// `void _lock_locales(void)` and `void _unlock_locales(void)`.
+///
+/// No-ops, and for the reason the SRW locks are: a single-fibre emulator has
+/// exactly one thread of control, so a lock that exists to keep two of them out
+/// of the UCRT's locale table can never be contended and has nothing to record.
+/// Unlike a critical section there is no *structure* a guest can read back —
+/// these take no arguments and return nothing — so there is no observable state
+/// a no-op could get wrong.
+///
+/// They are here rather than refused because the depth ranking puts them at
+/// 1,421 and 1,405 entry points: the UCRT's locale-sensitive entry points all
+/// pass through them.
+pub fn lock_locales(_call: &mut ApiCall<'_>) -> Result<u64> {
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// Strings: the scan bound, the fold, and the walkers.
+// ---------------------------------------------------------------------------
+
+/// How far any of the scanning functions below will walk before deciding the
+/// pointer it was given is not a string.
+///
+/// A megabyte, which is generous next to any string a decryption routine
+/// produces and small enough that a runaway pointer stops rather than walking
+/// the address space. `wcscmp`'s older, tighter [`MAX_WIDE_COMPARE_UNITS`] is
+/// left as it is: it was chosen for the same reason and changing a bound that
+/// nothing has hit is churn.
+pub const MAX_SCAN_UNITS: u64 = 0x10_0000;
+
+/// The case fold `_stricmp` and `_wcsicmp` apply, measured one code point at a
+/// time on the host: **`A`-`Z` only, and downward**.
+///
+/// Taking `u32` so the narrow and wide forms share it — a byte widens without
+/// changing any answer, because nothing above `0x5A` folds.
+pub fn fold_case(unit: u32) -> u32 {
+    if (0x41..=0x5A).contains(&unit) {
+        unit + 0x20
+    } else {
+        unit
+    }
+}
+
+/// The width one of these functions walks in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Width {
+    Byte,
+    Wide,
+}
+
+impl Width {
+    fn stride(self) -> u64 {
+        match self {
+            Width::Byte => 1,
+            Width::Wide => 2,
+        }
+    }
+
+    fn read(self, engine: &GuestEngine, address: u64) -> Result<u32> {
+        match self {
+            Width::Byte => Ok(u32::from(engine.memory.read_u8(address)?)),
+            Width::Wide => Ok(u32::from(engine.memory.read_u16(address)?)),
+        }
+    }
+}
+
+/// The number of units before the terminator at `pointer`, or `None` when
+/// nothing terminated within [`MAX_SCAN_UNITS`].
+fn scan_length(engine: &GuestEngine, width: Width, pointer: u64) -> Result<Option<u64>> {
+    for index in 0..MAX_SCAN_UNITS {
+        if width.read(engine, pointer + index * width.stride())? == 0 {
+            return Ok(Some(index));
+        }
+    }
+    Ok(None)
+}
+
+/// Compare two strings unit by unit, unsigned, returning the **raw difference**
+/// of the first pair that differs.
+///
+/// `limit` is `strncmp`'s count; `None` is the unbounded form, which stops at
+/// the first terminator. `fold` applies [`fold_case`] to both sides. `None` is
+/// returned when neither string terminated within [`MAX_SCAN_UNITS`], which the
+/// caller turns into a loud failure.
+fn compare_strings(
+    engine: &GuestEngine,
+    width: Width,
+    left: u64,
+    right: u64,
+    limit: Option<u64>,
+    fold: bool,
+) -> Result<Option<i64>> {
+    let stride = width.stride();
+    let ceiling = limit.unwrap_or(MAX_SCAN_UNITS).min(MAX_SCAN_UNITS);
+    for index in 0..ceiling {
+        let a = width.read(engine, left + index * stride)?;
+        let b = width.read(engine, right + index * stride)?;
+        let (a, b) = if fold {
+            (fold_case(a), fold_case(b))
+        } else {
+            (a, b)
+        };
+        if a != b {
+            return Ok(Some(i64::from(a) - i64::from(b)));
+        }
+        if a == 0 {
+            return Ok(Some(0));
+        }
+    }
+    // A count that ran out is "equal so far", which is the answer; a scan that
+    // ran out of *bound* without a terminator is not.
+    match limit {
+        Some(count) if count <= MAX_SCAN_UNITS => Ok(Some(0)),
+        _ => Ok(None),
+    }
+}
+
+/// The address of the first (or last) `unit` in the string at `pointer`,
+/// terminator included, or `Ok(Some(0))` for no match.
+///
+/// The terminator is part of the search on purpose: `strchr(s, 0)` returns a
+/// pointer to it, measured.
+fn search_unit(
+    engine: &GuestEngine,
+    width: Width,
+    pointer: u64,
+    unit: u32,
+    last: bool,
+) -> Result<Option<u64>> {
+    let stride = width.stride();
+    let mut found = 0u64;
+    for index in 0..MAX_SCAN_UNITS {
+        let address = pointer + index * stride;
+        let value = width.read(engine, address)?;
+        if value == unit && (last || found == 0) {
+            found = address;
+            if !last {
+                return Ok(Some(found));
+            }
+        }
+        if value == 0 {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// The address of the first occurrence of the string at `needle` inside the one
+/// at `haystack`, or `Ok(Some(0))` for no match.
+///
+/// An empty needle answers `haystack`, measured.
+fn search_string(
+    engine: &GuestEngine,
+    width: Width,
+    haystack: u64,
+    needle: u64,
+) -> Result<Option<u64>> {
+    let stride = width.stride();
+    let (Some(hay_len), Some(needle_len)) = (
+        scan_length(engine, width, haystack)?,
+        scan_length(engine, width, needle)?,
+    ) else {
+        return Ok(None);
+    };
+    if needle_len == 0 {
+        return Ok(Some(haystack));
+    }
+    if needle_len > hay_len {
+        return Ok(Some(0));
+    }
+    for start in 0..=(hay_len - needle_len) {
+        let mut matched = true;
+        for offset in 0..needle_len {
+            if width.read(engine, haystack + (start + offset) * stride)?
+                != width.read(engine, needle + offset * stride)?
+            {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return Ok(Some(haystack + start * stride));
+        }
+    }
+    Ok(Some(0))
+}
+
+// ---------------------------------------------------------------------------
+// Strings: the handlers.
+// ---------------------------------------------------------------------------
+
+/// The failure a scan that never terminated produces, phrased the same way for
+/// every function that can hit it.
+fn runaway(call: &ApiCall<'_>, pointer: u64) -> remu64::EmulatorError {
+    call.fail(format!(
+        "no terminator within {} units of {:#x}, so this is not a string and there is no answer \
+         to report",
+        MAX_SCAN_UNITS, pointer
+    ))
+}
+
+/// `size_t strlen(const char *s)`.
+pub fn strlen(call: &mut ApiCall<'_>) -> Result<u64> {
+    let s = call.arg(0)?;
+    match scan_length(call.engine_ref(), Width::Byte, s)? {
+        Some(length) => Ok(length),
+        None => Err(runaway(call, s)),
+    }
+}
+
+/// `size_t wcslen(const wchar_t *s)`.
+pub fn wcslen(call: &mut ApiCall<'_>) -> Result<u64> {
+    let s = call.arg(0)?;
+    match scan_length(call.engine_ref(), Width::Wide, s)? {
+        Some(length) => Ok(length),
+        None => Err(runaway(call, s)),
+    }
+}
+
+/// The shape every comparison handler below has: read two pointers and an
+/// optional count, walk, and sign-extend the answer into RAX because the C
+/// return type is `int`.
+fn compare_handler(
+    call: &mut ApiCall<'_>,
+    width: Width,
+    limit: Option<u64>,
+    fold: bool,
+    normalise: bool,
+) -> Result<u64> {
+    let left = call.arg(0)?;
+    let right = call.arg(1)?;
+    match compare_strings(call.engine_ref(), width, left, right, limit, fold)? {
+        Some(difference) => Ok(if normalise {
+            difference.signum() as u64
+        } else {
+            difference as u64
+        }),
+        None => Err(runaway(call, left)),
+    }
+}
+
+/// `int strcmp(const char *a, const char *b)` — normalised to -1 / 0 / 1.
+pub fn strcmp(call: &mut ApiCall<'_>) -> Result<u64> {
+    compare_handler(call, Width::Byte, None, false, true)
+}
+
+/// `int strncmp(const char *a, const char *b, size_t n)` — normalised to
+/// -1 / 0 / 1, unlike its wide twin [`wcsncmp`]. Measured, twice.
+pub fn strncmp(call: &mut ApiCall<'_>) -> Result<u64> {
+    let count = call.arg(2)?;
+    compare_handler(call, Width::Byte, Some(count), false, true)
+}
+
+/// `int _stricmp(const char *a, const char *b)` — ASCII fold, raw difference.
+pub fn stricmp(call: &mut ApiCall<'_>) -> Result<u64> {
+    compare_handler(call, Width::Byte, None, true, false)
+}
+
+/// `int _strnicmp(const char *a, const char *b, size_t n)`.
+pub fn strnicmp(call: &mut ApiCall<'_>) -> Result<u64> {
+    let count = call.arg(2)?;
+    compare_handler(call, Width::Byte, Some(count), true, false)
+}
+
+/// `int wcsncmp(const wchar_t *a, const wchar_t *b, size_t n)` — the raw
+/// difference, which for wide units reaches 65,534.
+///
+/// **Not** normalised, where the narrow [`strncmp`] is. The oracle compares the
+/// exact integer for both, which is the only way that row is visible.
+pub fn wcsncmp(call: &mut ApiCall<'_>) -> Result<u64> {
+    let count = call.arg(2)?;
+    compare_handler(call, Width::Wide, Some(count), false, false)
+}
+
+/// `int _wcsicmp(const wchar_t *a, const wchar_t *b)`.
+pub fn wcsicmp(call: &mut ApiCall<'_>) -> Result<u64> {
+    compare_handler(call, Width::Wide, None, true, false)
+}
+
+/// `int _wcsnicmp(const wchar_t *a, const wchar_t *b, size_t n)`.
+pub fn wcsnicmp(call: &mut ApiCall<'_>) -> Result<u64> {
+    let count = call.arg(2)?;
+    compare_handler(call, Width::Wide, Some(count), true, false)
+}
+
+/// The shape of `strchr`/`strrchr`/`wcschr`/`wcsrchr`.
+fn search_unit_handler(call: &mut ApiCall<'_>, width: Width, last: bool) -> Result<u64> {
+    let pointer = call.arg(0)?;
+    // The C parameter is `int` for the narrow forms and `wchar_t` for the wide
+    // ones, and the host converts before comparing: `strchr(s, 0x16F)` finds
+    // `'o'`. Measured, both widths.
+    let unit = match width {
+        Width::Byte => u32::from(call.arg(1)? as u8),
+        Width::Wide => u32::from(call.arg(1)? as u16),
+    };
+    match search_unit(call.engine_ref(), width, pointer, unit, last)? {
+        Some(address) => Ok(address),
+        None => Err(runaway(call, pointer)),
+    }
+}
+
+/// `char *strchr(const char *s, int c)`.
+pub fn strchr(call: &mut ApiCall<'_>) -> Result<u64> {
+    search_unit_handler(call, Width::Byte, false)
+}
+
+/// `char *strrchr(const char *s, int c)`.
+pub fn strrchr(call: &mut ApiCall<'_>) -> Result<u64> {
+    search_unit_handler(call, Width::Byte, true)
+}
+
+/// `wchar_t *wcschr(const wchar_t *s, wchar_t c)`.
+pub fn wcschr(call: &mut ApiCall<'_>) -> Result<u64> {
+    search_unit_handler(call, Width::Wide, false)
+}
+
+/// `wchar_t *wcsrchr(const wchar_t *s, wchar_t c)`.
+pub fn wcsrchr(call: &mut ApiCall<'_>) -> Result<u64> {
+    search_unit_handler(call, Width::Wide, true)
+}
+
+/// The shape of `strstr`/`wcsstr`.
+fn search_string_handler(call: &mut ApiCall<'_>, width: Width) -> Result<u64> {
+    let haystack = call.arg(0)?;
+    let needle = call.arg(1)?;
+    match search_string(call.engine_ref(), width, haystack, needle)? {
+        Some(address) => Ok(address),
+        None => Err(runaway(call, haystack)),
+    }
+}
+
+/// `char *strstr(const char *haystack, const char *needle)`.
+pub fn strstr(call: &mut ApiCall<'_>) -> Result<u64> {
+    search_string_handler(call, Width::Byte)
+}
+
+/// `wchar_t *wcsstr(const wchar_t *haystack, const wchar_t *needle)`.
+pub fn wcsstr(call: &mut ApiCall<'_>) -> Result<u64> {
+    search_string_handler(call, Width::Wide)
+}
+
+/// `void *memchr(const void *block, int c, size_t count)`.
+///
+/// Counted rather than terminated, so unlike everything above it is not bounded
+/// by [`MAX_SCAN_UNITS`]: the guest named the length, exactly as it does for
+/// `memcmp`, and a length that runs off its mapping faults where the host would
+/// fault. `count == 0` answers NULL without reading anything, measured.
+pub fn memchr(call: &mut ApiCall<'_>) -> Result<u64> {
+    let block = call.arg(0)?;
+    let wanted = call.arg(1)? as u8;
+    let count = call.arg(2)?;
+
+    let mut buffer = [0u8; CHUNK];
+    let mut done = 0u64;
+    while done < count {
+        let step = (count - done).min(CHUNK as u64) as usize;
+        call.engine_ref()
+            .memory
+            .read(block + done, &mut buffer[..step])?;
+        if let Some(offset) = buffer[..step].iter().position(|byte| *byte == wanted) {
+            return Ok(block + done + offset as u64);
+        }
+        done += step as u64;
+    }
+    Ok(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fold_is_ascii_only_and_downward() {
+        // Every measured pair, as a table: (left, right, host answer).
+        let measured: [(u32, u32, i64); 7] = [
+            (0x41, 0x61, 0),    // 'A' vs 'a'
+            (0x5A, 0x7A, 0),    // 'Z' vs 'z'
+            (0x5B, 0x7B, -32),  // '[' vs '{' — past 'Z', so unfolded
+            (0x40, 0x60, -32),  // '@' vs '`' — before 'A', so unfolded
+            (0xC0, 0xE0, -32),  // U+00C0 vs U+00E0 — not folded
+            (0x100, 0x101, -1), // U+0100 vs U+0101 — not folded
+            (0x410, 0x430, -32),
+        ];
+        for (left, right, expected) in measured {
+            assert_eq!(
+                i64::from(fold_case(left)) - i64::from(fold_case(right)),
+                expected,
+                "_wcsicmp({left:#x}, {right:#x})"
+            );
+        }
+    }
+
+    #[test]
+    fn the_fold_goes_down_because_the_punctuation_between_the_cases_says_so() {
+        // `_stricmp("_", "a")` measured -2. Folding up would give +30, and the
+        // sign is what a caller branches on.
+        assert_eq!(i64::from(fold_case(0x5F)) - i64::from(fold_case(0x61)), -2);
+        assert_eq!(i64::from(fold_case(0x5B)) - i64::from(fold_case(0x61)), -6);
+        // And with the arguments the other way, +2 rather than -30.
+        assert_eq!(i64::from(fold_case(0x61)) - i64::from(fold_case(0x5F)), 2);
+    }
 
     #[test]
     fn memcpy_s_matches_the_four_answers_the_host_gave() {

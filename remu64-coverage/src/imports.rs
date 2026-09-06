@@ -71,8 +71,9 @@
 //!   0.47%**.
 //! * **Depth is the ranking that matters.** From 43,371 entry points, the
 //!   median reaches **2** distinct imports within three calls, p90 18, mean
-//!   6.58 — and **28.9% reach none at all**. `rdex`'s nineteen shims take that
-//!   to 30.6%; the top 640 names by depth reach 62.4%. Across almost the whole
+//!   6.58 — and **28.9% reach none at all**. `rdex`'s shim set took that to
+//!   30.6% at nineteen, 36.6% at eighty-six and **38.8% at a hundred and
+//!   twenty-six**; the top 640 names by depth reach 62.4%. Across almost the whole
 //!   curve the *median gap is one*: the typical uncovered function is short by
 //!   exactly one API, and which one varies.
 //! * **Raw site count is the wrong ranking and fails loudly here**: the top
