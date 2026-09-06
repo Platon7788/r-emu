@@ -107,6 +107,16 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // none of them, so unset there every comparison in the dump path would skip
     // and the gate would still be green.
     ("RDEX_REQUIRE_MINIDUMP_ORACLE", "1"),
+    // `rdex/tests/pe_process_host_oracle.rs`'s gate — Stage 5.6. The **fifth**
+    // Windows-only entry (the minidump one above landed in the same batch and
+    // also calls itself the fourth; this one is later), and it needs its own name rather than sharing the one
+    // above because it asks the host for a *different* mapping: an executable
+    // one, via `DONT_RESOLVE_DLL_REFERENCES`, which is the only reference that
+    // carries per-section page protections. A host that could serve the
+    // image-resource comparison and not this one would otherwise skip the page
+    // rights silently, and page rights are the half of 5.6 that
+    // `RDEX_REQUIRE_PE_LOAD_ORACLE` explicitly cannot cover.
+    ("RDEX_REQUIRE_PE_PROCESS_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

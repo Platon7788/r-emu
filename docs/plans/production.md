@@ -1170,7 +1170,20 @@ finish line; Stage 6 is titled "the 32-bit process layer" and its seven tasks ar
 layer — architecture, address space, TEB, thread contexts, ABI, trampoline, oracle. **Loading a
 PE32 image is in neither**, and it is not free work that falls out of the two.
 
-- [ ] **X6. PE32 loading, as its own item, because it is not Stage 5 with a different constant.**
+- [~] **X6. PE32 loading, as its own item, because it is not Stage 5 with a different constant.**
+  **Two of its bullets are now answered by execution rather than by design.** The genericity
+  question is settled: `PeProcess` is generic over *nothing* — the width is a value (`ThunkWidth`)
+  living at the one instruction where it is load-bearing, the store into an IAT slot, where `encode`
+  refuses an address that does not fit. A type parameter would not have reached that store, which is
+  where X6's overwrite bullet is born. And the oracle question is settled **and split**: measured,
+  `LOAD_LIBRARY_AS_IMAGE_RESOURCE` **does** map a 32-bit SysWOW64 image from this 64-bit process with
+  its layout intact and **relocated** (`0x10000000` to about `0x70000000`, a delta that moves all
+  four bytes of every `HIGHLOW`), so the byte-and-relocation half of 5.6's method transfers and now
+  runs; but `DONT_RESOLVE_DLL_REFERENCES` refuses a 32-bit image with `ERROR_BAD_EXE_FORMAT` (193),
+  so the **page-rights half does not**. Both halves are assertions in
+  `rdex/tests/pe_process_host_oracle.rs`, so the day either changes it arrives as a red test rather
+  than as a stale sentence here.
+
   What actually differs, each of them a silent wrongness rather than a compile error:
   - **The optional header is a different structure.** `IMAGE_NT_OPTIONAL_HDR32_MAGIC` (`0x10B`)
     against `0x20B`; `ImageBase`, `SizeOfStackReserve` and the data-directory-adjacent fields are

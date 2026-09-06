@@ -1,0 +1,1558 @@
+//! Stage 5.6: [`rdex::PeProcess`] against a **real, executable** Windows load of
+//! the same file — bytes, page rights, and the exact set of bytes import
+//! binding changes.
+//!
+//! # What `pe_image_host_oracle.rs` already proves, measured rather than assumed
+//!
+//! That file exists and is not rebuilt here. Re-run on this host it reports
+//! **4,210,688 bytes and 12,595 applied relocations** compared against the
+//! Windows loader across four system DLLs, with fourteen bytes excluded as
+//! `fothk` hotpatch thunks. Its reference is
+//! `LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE`, and it covers
+//! section placement, the `.bss` zero fill, the raw-data clipping rule, the
+//! header copy, the `ImageBase` rewrite, and every base relocation in the file.
+//!
+//! Its own header lists three things it cannot prove. This file closes two of
+//! them and states plainly why the third stays open.
+//!
+//! # What 5.6 adds, and why each addition needed a different reference
+//!
+//! **1. Page rights.** An image-resource mapping is created `SEC_IMAGE_NO_EXECUTE`.
+//! Measured on this host: `VirtualQuery` reports the *whole* view — headers,
+//! `.text`, `.rdata`, `.data`, `.reloc` alike — as one `PAGE_READONLY` region.
+//! So it can answer no question about rights at all, and
+//! [`the_image_resource_reference_still_cannot_answer_a_question_about_page_rights`]
+//! asserts that rather than leaving it as prose that could quietly stop being
+//! true.
+//!
+//! The reference that *can* answer it is `LOAD_LIBRARY_AS_DATAFILE`'s opposite:
+//! **`DONT_RESOLVE_DLL_REFERENCES`**, which is an ordinary executable image
+//! mapping — real per-section protections — with no `DllMain` and no dependent
+//! DLLs. Two facts about it were measured before it was chosen, because both
+//! were guesses that could have gone either way:
+//!
+//! - Its IAT is **not snapped**. The loader does not walk the import descriptors
+//!   under this flag, so the slots still hold the hint/name RVAs the file wrote.
+//!   That is what makes the bisection below possible.
+//! - Beyond that it writes **exactly eight bytes** the image-resource mapping
+//!   does not: the `/GS` security cookie. No CFG fixup, no `.data` initialiser,
+//!   nothing else — see [`Exclusions`], which is where that measurement lives.
+//!   So the rights cost eight excluded bytes per image and no more.
+//!
+//! A methodological note that belongs here rather than in a report, because the
+//! same trap is one line away from anyone extending this file. The first
+//! measurement of the second point said the two mappings were *identical* over
+//! 4,210,688 bytes. It was **vacuous**:
+//! `LoadLibraryExW(DATAFILE | IMAGE_RESOURCE)` on a DLL that
+//! `DONT_RESOLVE_DLL_REFERENCES` has already loaded hands back **that module**,
+//! and masking the handle's tag bits off compared a view against itself. The
+//! cookie surfaced only because the oracle went red on a byte the measurement
+//! said could not differ. That is why [`map_executable`] asserts the module was
+//! not already loaded and that the handle is untagged, and why
+//! [`map_image_resource`] asserts that its handle *is* tagged.
+//!
+//! **2. [`PeProcess`], not [`PeImage`].** The comparison is against the memory
+//! `PeProcess::create_memory` hands out — the relocated, owned image behind the
+//! page table an engine would run against — so what is checked is
+//! `is_mapped`/`permissions`/`read` on the thing a guest sees, not a flat
+//! `Vec<u8>` a guest never touches. That is where
+//! `characteristics_to_permission` becomes observable: `IMAGE_SCN_MEM_EXECUTE`
+//! is checked against what the host actually put in the page table for the same
+//! section, rather than against the documented table it was derived from.
+//!
+//! **3. The synthetic TEB is not comparable, and that is the honest answer.**
+//! The OS creates no TEB for a mapped image — a TEB belongs to a thread, and no
+//! thread was created here. `PeProcess`'s TEB at `DEFAULT_SYNTHETIC_TEB_BASE` is
+//! invented, [`ProcessTrait::teb_is_synthetic`] says so, and there is nothing on
+//! the host side to compare it against. This oracle therefore compares the image
+//! span and **states** that the TEB span is outside its reach;
+//! [`the_synthetic_teb_is_outside_what_any_host_mapping_can_answer`] pins the one
+//! thing that *is* checkable — that the TEB does not overlap the image, so no
+//! byte of the comparison below is one the TEB invented.
+//!
+//! # The IAT, bisected rather than blanketed
+//!
+//! The plan says the IAT must be excluded from the byte comparison because the
+//! OS bound it to real `kernel32` addresses and we bound it to INT3
+//! trampolines. On this host, with this reference, **that is only half true and
+//! the difference matters**: the reference does *not* bind the IAT, so before
+//! [`FunctionExecutor::bind_pe_imports`] runs there is nothing to exclude and
+//! [`every_mapped_byte_and_every_page_right_match_a_real_windows_load`] compares
+//! the import address table byte for byte along with everything else, excluding
+//! nothing there — the region the plan calls the most likely to be wrong is the
+//! one that gets compared rather than erased.
+//!
+//! The exclusion is then established the other way round, which is strictly
+//! stronger than an exclusion:
+//! [`binding_the_imports_changes_exactly_the_import_address_table`] binds, diffs
+//! against the same host mapping, and requires that **every** byte that now
+//! differs lies inside a slot [`ImportBinding`] says it wrote, and that **every**
+//! slot it says it wrote really did change. So the region that a blanket
+//! exclusion would have erased is measured to the byte instead — nothing wider
+//! than the evidence, which is the lesson the `FXSAVE` erasure window on this
+//! branch taught.
+//!
+//! `HOST_PATCHED_SECTIONS` from the sibling oracle is carried for the same
+//! reason it exists there, and the same bound applies: an exclusion whose share
+//! of the comparison grows is an exclusion that is hiding something. The two
+//! exclusions this file adds of its own — the `/GS` cookie and the delay-load
+//! IAT's page rights — are on [`Exclusions`], with the measurement behind each
+//! and, in both cases, an assertion that they actually fire.
+//!
+//! # Import binding still needs its own gate, and this is what is missing
+//!
+//! `rdex/tests/pe_imports_test.rs` has ten cases. **All ten build their image
+//! with `pe_fixture`**, so the reader is checked against a table this repository
+//! wrote. They are a good gate on the *writing* half — which table is written,
+//! that the lookup table is left alone, idempotence, the width refusal, the
+//! ordering against `install_windows_environment` — and none of that has an OS
+//! analogue, because no Windows loader writes an INT3 trampoline.
+//!
+//! What they were not is any gate at all on the *reading* half over linker
+//! output. [`the_import_slots_we_read_agree_with_the_linkers_own_iat_directory`]
+//! adds one: `IMAGE_DIRECTORY_ENTRY_IAT` is emitted by the linker and is not
+//! derived from the descriptor walk [`read_pe_imports`] performs, so requiring
+//! every slot we found to fall inside it — and to cover it densely at the width
+//! we chose — is an independent statement over hundreds of real imports. A
+//! binder that used the wrong thunk width covers half the directory and fails
+//! it.
+//!
+//! **What is still missing, stated rather than papered over.** The obvious
+//! stronger check — that each slot the OS bound holds
+//! `GetProcAddress(GetModuleHandleW(library), name)` — was built and measured,
+//! and it is **contaminated by API sets**: of `kernel32.dll`'s 1,273 named
+//! imports, 1,212 match and **61 do not**, every one of them an
+//! `api-ms-win-core-*` name where the loader resolved the set to `kernelbase`
+//! for its own importer while `GetModuleHandleW` resolves it to `kernel32`.
+//! Both answers are correct; they are answers to different questions. An oracle
+//! carrying 61 unexplainable exclusions is worse than no oracle, so it is not
+//! here, and the gap it would have covered — *that the name we read is the name
+//! the OS resolves* — is recorded as open rather than pretended shut.
+//!
+//! # Host requirements
+//!
+//! **Windows on x86-64.** `RDEX_REQUIRE_PE_PROCESS_ORACLE=1` turns the skip into
+//! a failure, and `cargo xtask gate` sets it.
+//!
+//! # `unsafe`
+//!
+//! `rdex/src` is `#![deny(unsafe_code)]` and this changes nothing about that.
+//! `tests/` is a separate crate and is deliberately exempt: asking the host's
+//! own loader to map an image and reading what it produced is the entire point.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// How many tests here skipped for want of a Windows x86-64 host.
+static ORACLE_SKIPPED: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg_attr(all(windows, target_arch = "x86_64"), allow(dead_code))]
+fn host_can_run_the_oracle() -> bool {
+    oracle_check(
+        cfg!(all(windows, target_arch = "x86_64")),
+        std::env::var("RDEX_REQUIRE_PE_PROCESS_ORACLE").as_deref() == Ok("1"),
+    )
+}
+
+/// The decision behind [`host_can_run_the_oracle`], taking both inputs as
+/// arguments so the strict-mode panic can be exercised on a host that genuinely
+/// is Windows. Same shape as `RDEX_REQUIRE_PE_LOAD_ORACLE`'s.
+fn oracle_check(host_is_windows_x86_64: bool, strict: bool) -> bool {
+    if host_is_windows_x86_64 {
+        return true;
+    }
+    ORACLE_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    if strict {
+        panic!(
+            "RDEX_REQUIRE_PE_PROCESS_ORACLE=1 but this host is not Windows on x86-64: the \
+             PeProcess comparisons in this test did not run, so it verified nothing"
+        );
+    }
+    eprintln!(
+        "skipping: this host is not Windows on x86-64, so its loader cannot be asked to map a PE \
+         as the reference for rdex::PeProcess"
+    );
+    false
+}
+
+#[test]
+fn strict_mode_panics_on_skip() {
+    let before = ORACLE_SKIPPED.load(Ordering::Relaxed);
+    let result = std::panic::catch_unwind(|| oracle_check(false, true));
+    assert!(result.is_err(), "strict mode must panic on a skip");
+    assert!(
+        ORACLE_SKIPPED.load(Ordering::Relaxed) > before,
+        "a strict-mode skip must still be counted before it panics"
+    );
+}
+
+#[test]
+fn lenient_mode_skips_quietly() {
+    assert!(!oracle_check(false, false));
+}
+
+#[test]
+fn a_windows_host_short_circuits_before_the_strict_check() {
+    assert!(oracle_check(true, true));
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+#[test]
+fn the_pe_process_oracle_needs_a_windows_x86_64_host() {
+    assert!(
+        !host_can_run_the_oracle(),
+        "this build is not Windows on x86-64, so the gate must refuse"
+    );
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod oracle {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, MutexGuard};
+
+    use rdex::pe_image::RelocationKind;
+    use rdex::pe_imports::read_pe_imports;
+    use rdex::{FunctionExecutor, PeImage, PeProcess, ProcessTrait, protection_to_permission};
+    use remu64::Permission;
+    use remu64::memory::MemoryTrait as _;
+
+    /// The page size everything here walks at. `PeProcess` maps through
+    /// [`remu64::DEFAULT_PAGE_SIZE`] and Windows' own granularity for
+    /// protections is the same 4 KiB, so one walk answers both.
+    const PAGE: u64 = remu64::DEFAULT_PAGE_SIZE;
+
+    /// **Every host call in this file takes this first.**
+    ///
+    /// `cargo test` runs the cases in one binary on parallel threads, and
+    /// `LoadLibraryExW` mutates *this process's* module list and address space.
+    /// Two cases loading the same DLL at once would each see the other's module
+    /// and the "this DLL is not already loaded" precondition below — which is
+    /// what makes the reference an unbound one — would fail for a reason that
+    /// has nothing to do with the loader under test. The hazard note in
+    /// `rdex/tests/winapi_host_oracle.rs` is the same one, and it cost this
+    /// branch a merge.
+    static HOST_LOADER: Mutex<()> = Mutex::new(());
+
+    /// Take [`HOST_LOADER`], ignoring poisoning: a sibling case that panicked
+    /// while holding it has already failed the run, and blocking every other
+    /// case behind its corpse would replace one failure with four.
+    fn host_loader_lock() -> MutexGuard<'static, ()> {
+        HOST_LOADER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Sections the *host* rewrites after mapping, which are therefore not a
+    /// statement about this loader. Carried from `pe_image_host_oracle.rs`,
+    /// where the `wintrust.dll` measurement behind it is written down.
+    const HOST_PATCHED_SECTIONS: &[&str] = &["fothk"];
+
+    /// The modules compared, as `(path, module name)`.
+    ///
+    /// Real, shipped, x64, relocatable, carrying tens of thousands of
+    /// relocations between them, and — the load-bearing condition —
+    /// **not already loaded into this test process**, so
+    /// `DONT_RESOLVE_DLL_REFERENCES` produces a fresh mapping with an unbound
+    /// IAT rather than handing back a module whose imports the loader already
+    /// snapped.
+    ///
+    /// Three of the four are the sibling oracle's; `esent.dll` stands in for its
+    /// `dbghelp.dll` deliberately. `dbghelp` is what the Rust standard library
+    /// loads to symbolize a panic backtrace, so a developer running with
+    /// `RUST_BACKTRACE=1` would find it already in the module list — a flake
+    /// that depends on an environment variable, which is the worst kind.
+    /// `esent.dll` is larger, is loaded by nothing in a test process, and adds
+    /// about 5 MB to the comparison.
+    const REFERENCE_MODULES: &[(&str, &str)] = &[
+        ("C:\\Windows\\System32\\wintrust.dll", "wintrust.dll"),
+        ("C:\\Windows\\System32\\netapi32.dll", "netapi32.dll"),
+        ("C:\\Windows\\System32\\winhttp.dll", "winhttp.dll"),
+        ("C:\\Windows\\System32\\esent.dll", "esent.dll"),
+    ];
+
+    /// 32-bit images, for the X6 experiment. Same names where possible, so the
+    /// PE32 answer and the PE32+ answer are about comparable files.
+    const WOW64_MODULES: &[(&str, &str)] = &[
+        ("C:\\Windows\\SysWOW64\\wintrust.dll", "wintrust.dll"),
+        ("C:\\Windows\\SysWOW64\\netapi32.dll", "netapi32.dll"),
+        ("C:\\Windows\\SysWOW64\\winhttp.dll", "winhttp.dll"),
+    ];
+
+    #[allow(non_snake_case)]
+    mod win32 {
+        pub type Handle = *mut core::ffi::c_void;
+
+        #[repr(C)]
+        #[derive(Default, Clone, Copy)]
+        pub struct MemoryBasicInformation {
+            pub base_address: u64,
+            pub allocation_base: u64,
+            pub allocation_protect: u32,
+            pub partition_id: u16,
+            pub _pad: u16,
+            pub region_size: usize,
+            pub state: u32,
+            pub protect: u32,
+            pub kind: u32,
+            pub _pad2: u32,
+        }
+
+        unsafe extern "system" {
+            pub fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
+            pub fn FreeLibrary(module: Handle) -> i32;
+            pub fn GetModuleHandleW(name: *const u16) -> Handle;
+            pub fn GetLastError() -> u32;
+            pub fn VirtualQuery(
+                address: *const u8,
+                info: *mut MemoryBasicInformation,
+                len: usize,
+            ) -> usize;
+        }
+    }
+
+    const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x0000_0001;
+    const LOAD_LIBRARY_AS_DATAFILE: u32 = 0x0000_0002;
+    const LOAD_LIBRARY_AS_IMAGE_RESOURCE: u32 = 0x0000_0020;
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_IMAGE: u32 = 0x0100_0000;
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_READONLY: u32 = 0x02;
+    const PAGE_GUARD: u32 = 0x100;
+    /// `ERROR_BAD_EXE_FORMAT`. The X6 answer turns on this specific value.
+    const ERROR_BAD_EXE_FORMAT: u32 = 193;
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// A module the host has mapped for this test, unmapped when dropped.
+    struct HostImage {
+        view: u64,
+        handle: win32::Handle,
+    }
+
+    impl Drop for HostImage {
+        fn drop(&mut self) {
+            // SAFETY: `handle` came from `LoadLibraryExW` and is released once,
+            // here. Released in `Drop` so a failing assertion in the middle of a
+            // comparison does not leave the module mapped for the next case.
+            unsafe {
+                win32::FreeLibrary(self.handle);
+            }
+        }
+    }
+
+    /// The host's **executable** mapping of `path`: real per-section
+    /// protections, no `DllMain`, no dependent DLLs, and — measured — an
+    /// unbound IAT.
+    ///
+    /// Every way this can quietly produce a reference that is not the one
+    /// intended is turned into a panic, because the plan's named failure mode is
+    /// exactly that: a `LoadLibraryExW` that did not do what the test believes
+    /// looks green.
+    fn map_executable(path: &str, module: &str) -> HostImage {
+        // SAFETY: `wide` NUL-terminates; the call only reads the name.
+        let already = unsafe { win32::GetModuleHandleW(wide(module).as_ptr()) };
+        assert!(
+            already.is_null(),
+            "`{module}` is already loaded into this test process (at {:#x}), so \
+             DONT_RESOLVE_DLL_REFERENCES would hand back that module rather than mapping the file. \
+             Such a module has had its imports snapped to real addresses, which is a different \
+             reference entirely — see the header of this file",
+            already as u64
+        );
+
+        // SAFETY: `wide` NUL-terminates and the flag is a documented one; the
+        // returned handle is freed by `HostImage::drop`.
+        let handle = unsafe {
+            win32::LoadLibraryExW(
+                wide(path).as_ptr(),
+                core::ptr::null_mut(),
+                DONT_RESOLVE_DLL_REFERENCES,
+            )
+        };
+        assert!(
+            !handle.is_null(),
+            "the host refused to map `{path}` as an executable image (GetLastError = {}); this \
+             oracle's reference is that mapping, so there is nothing to compare against",
+            // SAFETY: reading the calling thread's last error.
+            unsafe { win32::GetLastError() }
+        );
+        let image = HostImage {
+            view: handle as u64,
+            handle,
+        };
+        assert_eq!(
+            image.view & 0xf,
+            0,
+            "`{path}` came back as a *tagged* handle ({:#x}). The low bits mean the mapping is a \
+             datafile or image-resource view, which has no per-section protections at all — the \
+             one thing this file exists to compare",
+            image.view
+        );
+
+        let info = region_at(image.view);
+        assert_eq!(
+            info.kind, MEM_IMAGE,
+            "`{path}` was mapped with type {:#x} rather than MEM_IMAGE ({MEM_IMAGE:#x}); a \
+             non-image mapping is laid out by file offset, not by RVA",
+            info.kind
+        );
+        assert_eq!(
+            host_u16(image.view),
+            0x5a4d,
+            "the host mapped something that does not start with MZ"
+        );
+        let nt = image.view + u64::from(host_u32(image.view + 0x3c));
+        assert_eq!(host_u32(nt), 0x0000_4550, "the host mapped a non-PE image");
+        image
+    }
+
+    /// The host's **image-resource** mapping of `path` — the sibling oracle's
+    /// reference, used here only to assert what it cannot answer, and to answer
+    /// the X6 question for a 32-bit image, which is the only mapping that will
+    /// take one.
+    fn map_image_resource(path: &str) -> HostImage {
+        // SAFETY: as `map_executable`.
+        let handle = unsafe {
+            win32::LoadLibraryExW(
+                wide(path).as_ptr(),
+                core::ptr::null_mut(),
+                LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+            )
+        };
+        assert!(
+            !handle.is_null(),
+            "the host refused to map `{path}` as an image resource (GetLastError = {})",
+            // SAFETY: reading the calling thread's last error.
+            unsafe { win32::GetLastError() }
+        );
+        let raw = handle as u64;
+        assert_eq!(
+            raw & 0xf,
+            2,
+            "`{path}` came back as an ordinary module handle ({raw:#x}) rather than a tagged \
+             image-resource mapping"
+        );
+        HostImage {
+            view: raw & !0xfu64,
+            handle,
+        }
+    }
+
+    fn region_at(address: u64) -> win32::MemoryBasicInformation {
+        let mut info = win32::MemoryBasicInformation::default();
+        // SAFETY: `VirtualQuery` reads the page tables and never dereferences
+        // the address.
+        let written = unsafe {
+            win32::VirtualQuery(
+                address as *const u8,
+                &mut info,
+                core::mem::size_of::<win32::MemoryBasicInformation>(),
+            )
+        };
+        assert!(
+            written > 0,
+            "VirtualQuery refused {address:#x}, which is inside a view the host just mapped"
+        );
+        assert!(
+            info.region_size >= PAGE as usize,
+            "VirtualQuery reported a {:#x}-byte region at {address:#x}, which would not advance a \
+             page-by-page walk",
+            info.region_size
+        );
+        info
+    }
+
+    fn readable(info: &win32::MemoryBasicInformation) -> bool {
+        info.state == MEM_COMMIT
+            && info.protect & PAGE_NOACCESS == 0
+            && info.protect & PAGE_GUARD == 0
+    }
+
+    fn host_u16(address: u64) -> u16 {
+        // SAFETY: every caller stays inside a view the host loader mapped.
+        unsafe { core::ptr::read_unaligned(address as *const u16) }
+    }
+
+    fn host_u32(address: u64) -> u32 {
+        // SAFETY: as `host_u16`.
+        unsafe { core::ptr::read_unaligned(address as *const u32) }
+    }
+
+    /// One page of the host's mapping, copied out.
+    fn host_page(address: u64) -> [u8; PAGE as usize] {
+        let mut page = [0u8; PAGE as usize];
+        // SAFETY: the caller checked the page is committed and readable, and a
+        // page never straddles a region boundary.
+        let bytes = unsafe { core::slice::from_raw_parts(address as *const u8, PAGE as usize) };
+        page.copy_from_slice(bytes);
+        page
+    }
+
+    /// `SizeOfImage` out of the host's mapped optional header.
+    fn mapped_size_of_image(view: u64) -> u64 {
+        let nt = view + u64::from(host_u32(view + 0x3c));
+        u64::from(host_u32(nt + 0x18 + 0x38))
+    }
+
+    /// Which section an RVA fell in, for a difference report.
+    fn section_name_at(image: &PeImage, rva: u64) -> String {
+        image
+            .sections()
+            .iter()
+            .find(|section| u64::from(section.rva) <= rva && rva < u64::from(section.end_rva()))
+            .map(|section| section.name.clone())
+            .unwrap_or_else(|| "the headers or a gap between sections".to_string())
+    }
+
+    /// Whether `rva` belongs to no section at all — the address space an image
+    /// declares and nothing claims, which `PeImage::map_into` deliberately
+    /// leaves unmapped so a guest that touches it faults naming the address.
+    fn is_a_gap(image: &PeImage, rva: u64) -> bool {
+        let in_headers = image
+            .sections()
+            .iter()
+            .map(|section| u64::from(section.rva))
+            .min()
+            .is_some_and(|first| rva < first);
+        !in_headers
+            && !image
+                .sections()
+                .iter()
+                .any(|section| u64::from(section.rva) <= rva && rva < u64::from(section.end_rva()))
+    }
+
+    /// The two things a *real* Windows load does to an image that the file
+    /// cannot supply, measured on this host and bounded to exactly what differs.
+    ///
+    /// Neither of these exists for the image-resource mapping
+    /// `pe_image_host_oracle.rs` compares against, which is why that file needs
+    /// neither. They are the price of a reference that carries page rights, and
+    /// the price is 8 bytes and one page per image.
+    struct Exclusions {
+        /// The eight bytes of `__security_cookie`, at the RVA the image's own
+        /// load config names.
+        ///
+        /// **Measured, not assumed.** All four reference modules ship the same
+        /// placeholder `0x0000_2B99_2DDF_A232` in the file, and every executable
+        /// load writes a fresh 48-bit random value over it — the byte at
+        /// `wintrust.dll`'s RVA `0x76380` read `0xc9`, `0x14` and `0x3b` on
+        /// three consecutive runs. A static loader cannot and should not invent
+        /// one; `PeImage` carries the file's placeholder through, which is
+        /// self-consistent for a guest that stores and then checks it.
+        ///
+        /// The range comes from `IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG` rather than
+        /// from where the difference was seen, so it is the image's own
+        /// statement of where its cookie is, and an image that moved it would
+        /// move the exclusion with it.
+        cookie: core::ops::Range<u64>,
+        /// Spans the host maps **stricter** than the section characteristics
+        /// ask, because they hold a delay-load import address table.
+        ///
+        /// **Bisected across 30 System32 DLLs and 220 sections: this is the
+        /// only disagreement that exists.** All 26 of the modules that have a
+        /// `.didat` show it — `Characteristics` `0xc0000040`, so the loader's
+        /// own table says `PAGE_READWRITE`, and the host maps it
+        /// `PAGE_READONLY` — and in all 26 the section holds an
+        /// `IMAGE_DELAYLOAD_DESCRIPTOR`'s import-address-table or
+        /// module-handle RVA. Every other writable section, `.data` included,
+        /// agrees exactly. So the rule is keyed on the delay-load directory
+        /// here, not on the name `.didat`, and a section that stopped holding a
+        /// delay IAT would stop being forgiven.
+        ///
+        /// This is a real divergence between
+        /// `rdex::characteristics_to_permission` and the Windows loader, not a
+        /// measurement artefact: the loader hardens the delay IAT and unprotects
+        /// it only while snapping a delay import. It is recorded here rather
+        /// than fixed because the fix is not in that function — it is a pure
+        /// function of `Characteristics`, and this rule is not — and Stage 5's
+        /// non-goals put delay-load out of scope. See the task report.
+        delay_load_protected: Vec<core::ops::Range<u64>>,
+    }
+
+    impl Exclusions {
+        /// `IMAGE_DIRECTORY_ENTRY_LOADCONFIG`.
+        const LOAD_CONFIG: usize = 10;
+        /// `IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT`.
+        const DELAY_IMPORT: usize = 13;
+        /// `SecurityCookie`'s offset in a PE32+ `IMAGE_LOAD_CONFIG_DIRECTORY64`.
+        const SECURITY_COOKIE_OFFSET: usize = 0x58;
+        /// Bytes of one `IMAGE_DELAYLOAD_DESCRIPTOR`.
+        const DELAY_DESCRIPTOR: usize = 32;
+
+        /// Derive both from the image itself. Every way this could quietly come
+        /// back empty — and therefore exclude nothing while looking like it
+        /// excluded the right thing — is a panic.
+        fn measure(image: &PeImage, path: &str) -> Self {
+            assert!(
+                image.is_64_bit(),
+                "`{path}`: the load config is read at its PE32+ offsets here"
+            );
+            let (config_rva, config_size) = image
+                .data_directory(Self::LOAD_CONFIG)
+                .unwrap_or_else(|| panic!("`{path}` declares no load config directory"));
+            assert!(
+                config_size as usize >= Self::SECURITY_COOKIE_OFFSET + 8,
+                "`{path}`'s load config is {config_size:#x} bytes, too small to hold SecurityCookie"
+            );
+            let at = config_rva as usize + Self::SECURITY_COOKIE_OFFSET;
+            let cookie_va = u64::from_le_bytes(image.image()[at..at + 8].try_into().unwrap());
+            assert_ne!(
+                cookie_va, 0,
+                "`{path}` declares no SecurityCookie, so the byte the host randomises could not be \
+                 located and the exclusion below would silently cover nothing"
+            );
+            let cookie_rva = cookie_va.checked_sub(image.base()).unwrap_or_else(|| {
+                panic!(
+                    "`{path}`: SecurityCookie {cookie_va:#x} is below the image base {:#x}",
+                    image.base()
+                )
+            });
+            assert!(
+                cookie_rva + 8 <= image.size_of_image(),
+                "`{path}`: SecurityCookie at RVA {cookie_rva:#x} is outside the image"
+            );
+
+            let mut delay_load_protected = Vec::new();
+            if let Some((delay_rva, delay_size)) = image.data_directory(Self::DELAY_IMPORT) {
+                let bytes = image.image();
+                let mut offset = delay_rva as usize;
+                let end = (delay_rva as usize + delay_size as usize).min(bytes.len());
+                while offset + Self::DELAY_DESCRIPTOR <= end {
+                    let field = |at: usize| {
+                        u32::from_le_bytes(bytes[offset + at..offset + at + 4].try_into().unwrap())
+                    };
+                    // `DllNameRVA` is zero in the terminating descriptor.
+                    if field(4) == 0 {
+                        break;
+                    }
+                    for target in [field(8), field(12), field(20), field(24)] {
+                        if target == 0 {
+                            continue;
+                        }
+                        if let Some(section) = image
+                            .sections()
+                            .iter()
+                            .find(|section| section.rva <= target && target < section.end_rva())
+                        {
+                            let span = u64::from(section.rva)..u64::from(section.end_rva());
+                            if !delay_load_protected.contains(&span) {
+                                delay_load_protected.push(span);
+                            }
+                        }
+                    }
+                    offset += Self::DELAY_DESCRIPTOR;
+                }
+            }
+
+            // Nothing may be excluded on trust. The eight bytes are skipped in
+            // the byte comparison, so what is *in* them is pinned here instead:
+            // no base relocation touches them, which means our side of the
+            // window holds the file's bytes verbatim and the window can contain
+            // exactly one thing — the placeholder the linker wrote against the
+            // random value the loader wrote. An exclusion whose contents are
+            // never checked is a blind spot however narrow it is.
+            let untouched = image.relocations().iter().all(|site| {
+                let width = match site.kind {
+                    RelocationKind::Absolute => 0,
+                    RelocationKind::HighLow => 4,
+                    RelocationKind::Dir64 => 8,
+                };
+                let start = u64::from(site.rva);
+                start + width <= cookie_rva || start >= cookie_rva + 8
+            });
+            assert!(
+                untouched,
+                "`{path}`: a base relocation lands inside the eight bytes at the /GS cookie (RVA \
+                 {cookie_rva:#x}), so excluding them would also excuse a relocation error"
+            );
+
+            Exclusions {
+                cookie: cookie_rva..cookie_rva + 8,
+                delay_load_protected,
+            }
+        }
+    }
+
+    /// A counted difference: how many, where the first one was, and what the two
+    /// sides said there.
+    #[derive(Clone, Copy)]
+    struct Difference {
+        count: u64,
+        first_rva: u64,
+        host: u8,
+        ours: u8,
+    }
+
+    impl std::fmt::Debug for Difference {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "{} byte(s), first at RVA {:#x} (host {:#04x}, ours {:#04x})",
+                self.count, self.first_rva, self.host, self.ours
+            )
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. Bytes and page rights, against a real executable load
+    // -----------------------------------------------------------------------
+
+    /// **The comparison.** `PeProcess`'s address space against the host's, at the
+    /// base the host chose, byte for byte and page right for page right.
+    ///
+    /// Three things are excluded and nothing else: `HOST_PATCHED_SECTIONS`, and
+    /// the two on [`Exclusions`] — eight bytes of `/GS` cookie and the page
+    /// rights of a delay-load import address table. Each of the three is a
+    /// measured host behaviour with the measurement written next to it, each is
+    /// derived from the image's own directories rather than from where a
+    /// difference happened to appear, and each is asserted to have fired.
+    ///
+    /// **The import address table is not among them.**
+    /// `DONT_RESOLVE_DLL_REFERENCES` leaves it unbound, and `PeProcess` does not
+    /// bind it either — `bind_pe_imports` is a separate call on
+    /// `FunctionExecutor`, which is the next case's subject. So at this point in
+    /// the pipeline the plan's most-likely-wrong region is compared rather than
+    /// erased.
+    #[test]
+    fn every_mapped_byte_and_every_page_right_match_a_real_windows_load() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let _guard = host_loader_lock();
+
+        let mut compared_bytes = 0u64;
+        let mut compared_pages = 0u64;
+        let mut patched_bytes = 0u64;
+        let mut gap_pages = 0u64;
+        let mut total_cookie_bytes = 0u64;
+        let mut total_delay_load_pages = 0u64;
+        // Counted per right, because a permission oracle that never saw an
+        // executable page has not checked the one mapping that is a judgement
+        // call — and the way to know is to check the count, not the word "ok".
+        let mut rights_seen: BTreeMap<String, u64> = BTreeMap::new();
+
+        for (path, module) in REFERENCE_MODULES {
+            let file = std::fs::read(path)
+                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let host = map_executable(path, module);
+            let base = host.view;
+            let size = mapped_size_of_image(base);
+
+            let process = PeProcess::from_bytes_at(module, &file, base).unwrap_or_else(|error| {
+                panic!(
+                    "`{path}` is a shipped system DLL and PeProcess refused it at the base the \
+                     host chose ({base:#x}): {error:#}"
+                )
+            });
+            assert_eq!(
+                process.image().size_of_image(),
+                size,
+                "`{path}`: the host reserved {size:#x} bytes for this image and PeProcess produced \
+                 {:#x}",
+                process.image().size_of_image()
+            );
+            assert_eq!(
+                process.base(),
+                base,
+                "`{path}`: PeProcess was asked for {base:#x} and mapped itself at {:#x}",
+                process.base()
+            );
+            // The header rewrite that building the sibling oracle discovered,
+            // now checked against an *executable* load rather than an
+            // image-resource one: position-independent code reads this field to
+            // find itself.
+            let (field, width) = process.image().image_base_field();
+            let ours = &process.image().image()[field..field + width];
+            // SAFETY: `field` is inside the mapped header, which the host
+            // committed.
+            let theirs =
+                unsafe { core::slice::from_raw_parts((base + field as u64) as *const u8, width) };
+            assert_eq!(
+                ours, theirs,
+                "`{path}`: OptionalHeader.ImageBase in the mapped header disagrees with the host's"
+            );
+
+            let memory = process
+                .create_memory()
+                .unwrap_or_else(|error| panic!("`{path}`: create_memory failed: {error:#}"));
+            let exclusions = Exclusions::measure(process.image(), path);
+
+            let mut byte_differences: BTreeMap<String, Difference> = BTreeMap::new();
+            let mut right_differences: BTreeMap<String, (u64, u64, String, String)> =
+                BTreeMap::new();
+            let mut cookie_bytes_forgiven = 0u64;
+            let mut delay_load_pages_forgiven = 0u64;
+
+            let mut address = base;
+            let end = base + size;
+            while address < end {
+                let info = region_at(address);
+                let region_end = (address + info.region_size as u64).min(end);
+                let host_readable = readable(&info);
+                let host_committed = info.state == MEM_COMMIT;
+                let host_rights = host_committed.then(|| protection_to_permission(info.protect));
+
+                let mut page = address;
+                while page < region_end {
+                    let rva = page - base;
+                    let our_rights = memory.is_mapped(page).then(|| {
+                        memory
+                            .permissions(page)
+                            .expect("a mapped page has permissions")
+                    });
+
+                    match (host_rights, our_rights) {
+                        (Some(host_rights), Some(our_rights)) => {
+                            *rights_seen.entry(format!("{host_rights:?}")).or_default() += 1;
+                            // `Permission` is a `bitflags` type with no
+                            // `PartialEq`; compare the bits, which is the whole
+                            // of it.
+                            if host_rights.bits() != our_rights.bits() {
+                                // The one measured divergence, forgiven only in
+                                // the exact shape it was measured in: a page of
+                                // a section that holds a delay-load import
+                                // address table, and only where the *host* is
+                                // the stricter of the two. A host that suddenly
+                                // allowed more than the section table asks is
+                                // not this, and is not forgiven.
+                                let delay_protected = exclusions
+                                    .delay_load_protected
+                                    .iter()
+                                    .any(|span| span.contains(&rva))
+                                    && host_rights.bits() == Permission::READ.bits()
+                                    && our_rights.bits()
+                                        == (Permission::READ | Permission::WRITE).bits();
+                                if delay_protected {
+                                    delay_load_pages_forgiven += 1;
+                                } else {
+                                    let entry = right_differences
+                                        .entry(section_name_at(process.image(), rva))
+                                        .or_insert((
+                                            0,
+                                            rva,
+                                            format!("{host_rights:?}"),
+                                            format!("{our_rights:?}"),
+                                        ));
+                                    entry.0 += 1;
+                                }
+                            }
+                            compared_pages += 1;
+                        }
+                        (Some(host_rights), None) => {
+                            // The host commits the whole reservation; we map
+                            // only what a section claims. That is deliberate,
+                            // and the assertion is that it happens *only*
+                            // there.
+                            assert!(
+                                is_a_gap(process.image(), rva),
+                                "`{path}`: the host committed RVA {rva:#x} as {host_rights:?} and \
+                                 PeProcess mapped nothing there, but that RVA is inside a section. \
+                                 Unmapped address space is only correct in the gaps between them"
+                            );
+                            gap_pages += 1;
+                        }
+                        (None, Some(our_rights)) => panic!(
+                            "`{path}`: PeProcess mapped RVA {rva:#x} as {our_rights:?} and the \
+                             host committed nothing there (state {:#x})",
+                            info.state
+                        ),
+                        (None, None) => {}
+                    }
+
+                    if host_readable && memory.is_mapped(page) {
+                        let theirs = host_page(page);
+                        let mut ours = [0u8; PAGE as usize];
+                        memory.read(page, &mut ours).unwrap_or_else(|error| {
+                            panic!("`{path}`: reading our own mapping at {page:#x}: {error:#}")
+                        });
+                        for (offset, (host_byte, our_byte)) in
+                            theirs.iter().zip(ours.iter()).enumerate()
+                        {
+                            if host_byte == our_byte {
+                                continue;
+                            }
+                            let at = rva + offset as u64;
+                            if exclusions.cookie.contains(&at) {
+                                cookie_bytes_forgiven += 1;
+                                continue;
+                            }
+                            let entry = byte_differences
+                                .entry(section_name_at(process.image(), at))
+                                .or_insert(Difference {
+                                    count: 0,
+                                    first_rva: at,
+                                    host: *host_byte,
+                                    ours: *our_byte,
+                                });
+                            entry.count += 1;
+                        }
+                        compared_bytes += PAGE;
+                    }
+                    page += PAGE;
+                }
+                address += info.region_size as u64;
+            }
+
+            // Both categories are reported in one failure rather than one
+            // assertion short-circuiting the other. A rights difference and a
+            // byte difference in the same image are two findings, and stopping
+            // at the first hides the second until it is fixed — which is how a
+            // second finding gets attributed to the fix for the first.
+            let unexpected: Vec<_> = byte_differences
+                .iter()
+                .filter(|(name, _)| !HOST_PATCHED_SECTIONS.contains(&name.as_str()))
+                .collect();
+            assert!(
+                right_differences.is_empty() && unexpected.is_empty(),
+                "`{path}`, mapped at {base:#x}, disagrees with a real Windows load.\n  page \
+                 rights, as (pages, first RVA, host, ours): {right_differences:?}\n  bytes, by \
+                 section: {unexpected:?}"
+            );
+            for (name, difference) in &byte_differences {
+                eprintln!(
+                    "  {path}: `{name}` differs — {difference:?} — a host-applied hotpatch, not a \
+                     mapping difference"
+                );
+                patched_bytes += difference.count;
+            }
+
+            // Both exclusions have to have *fired*. An exclusion that covers
+            // nothing looks exactly like a correct comparison until the day the
+            // thing it was hiding moves into it.
+            assert!(
+                cookie_bytes_forgiven > 0,
+                "`{path}`: the eight bytes at the /GS cookie (RVA {:#x}) are excluded from this \
+                 comparison and not one of them differed. Either the host stopped initialising \
+                 `__security_cookie` on an executable load — in which case the exclusion should go \
+                 — or the cookie is not where the load config says it is",
+                exclusions.cookie.start
+            );
+            let forgivable: u64 = exclusions
+                .delay_load_protected
+                .iter()
+                .map(|span| (span.end - span.start) / PAGE)
+                .sum();
+            assert!(
+                delay_load_pages_forgiven <= forgivable,
+                "`{path}`: {delay_load_pages_forgiven} page(s) were forgiven as delay-load \
+                 hardening but only {forgivable} page(s) belong to a section holding a delay-load \
+                 import address table"
+            );
+            total_cookie_bytes += cookie_bytes_forgiven;
+            total_delay_load_pages += delay_load_pages_forgiven;
+        }
+
+        assert!(
+            total_delay_load_pages > 0,
+            "not one page was forgiven as delay-load hardening across {} modules. That exclusion \
+             was measured over 30 System32 DLLs and holds for all 26 that carry a `.didat`; if it \
+             now covers nothing, either the reference set lost its delay-load images or the host \
+             stopped hardening them, and the paragraph on `Exclusions::delay_load_protected` is \
+             out of date either way",
+            REFERENCE_MODULES.len()
+        );
+
+        assert!(
+            compared_bytes > 4 * 1024 * 1024,
+            "only {compared_bytes} bytes were compared, which would make this test vacuous"
+        );
+        assert!(
+            compared_pages > 1024,
+            "only {compared_pages} pages had their rights compared"
+        );
+        for right in [
+            Permission::READ,
+            Permission::READ | Permission::WRITE,
+            Permission::READ | Permission::EXEC,
+        ] {
+            let key = format!("{right:?}");
+            let seen = rights_seen.get(&key).copied().unwrap_or(0);
+            assert!(
+                seen > 0,
+                "not one page came back {key} across {} modules. A page-rights oracle that never \
+                 saw this right has not checked it — the counts were {rights_seen:?}",
+                REFERENCE_MODULES.len()
+            );
+        }
+        assert!(
+            patched_bytes * 1000 < compared_bytes,
+            "{patched_bytes} of {compared_bytes} bytes were excluded as host hotpatches. That is \
+             too large a share to be thunk rewrites, and an exclusion that grows is an exclusion \
+             that is hiding something"
+        );
+        eprintln!(
+            "pe-process oracle: {compared_bytes} bytes and {compared_pages} page rights compared \
+             against a real Windows load across {} modules. Excluded: {patched_bytes} byte(s) as \
+             host hotpatches and {total_cookie_bytes} as the randomised /GS cookie; \
+             {total_delay_load_pages} page right(s) as delay-load hardening. {gap_pages} page(s) \
+             left unmapped in inter-section gaps. Rights seen: {rights_seen:?}",
+            REFERENCE_MODULES.len()
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. The IAT exclusion, bisected
+    // -----------------------------------------------------------------------
+
+    /// Binding the imports changes **exactly** the slots `ImportBinding` says it
+    /// wrote — no other byte of the image moves, and no slot it claims is left
+    /// unchanged.
+    ///
+    /// This is the plan's "the IAT must be excluded from the byte comparison"
+    /// turned inside out. Excluding a range asserts nothing about it; measuring
+    /// the range asserts everything. A binder that walked the *lookup* table, or
+    /// wrote 8 bytes into a 4-byte slot and spilled into its neighbour, or
+    /// wrote the same trampoline over an unrelated `.data` pointer, changes the
+    /// difference set and is caught here — none of which a blanket exclusion of
+    /// `IMAGE_DIRECTORY_ENTRY_IAT` would notice.
+    #[test]
+    fn binding_the_imports_changes_exactly_the_import_address_table() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let _guard = host_loader_lock();
+
+        let mut bound_total = 0usize;
+        let mut changed_bytes_total = 0u64;
+
+        for (path, module) in REFERENCE_MODULES {
+            let file = std::fs::read(path)
+                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let host = map_executable(path, module);
+            let base = host.view;
+            let size = mapped_size_of_image(base);
+
+            let process = PeProcess::from_bytes_at(module, &file, base)
+                .unwrap_or_else(|error| panic!("`{path}` was refused at {base:#x}: {error:#}"));
+            // The same two host-side writes the previous case measured. The
+            // cookie is the only one that touches bytes, and it is 8 of them.
+            let exclusions = Exclusions::measure(process.image(), path);
+            let mut executor = FunctionExecutor::new(&process)
+                .unwrap_or_else(|error| panic!("`{path}`: FunctionExecutor::new: {error:#}"));
+            executor
+                .install_windows_environment()
+                .unwrap_or_else(|error| panic!("`{path}`: install_windows_environment: {error:#}"));
+            let binding = executor
+                .bind_pe_imports(process.image())
+                .unwrap_or_else(|error| panic!("`{path}`: bind_pe_imports: {error:#}"));
+            assert!(
+                binding.len() > 20,
+                "`{path}` bound only {} import(s); a real system DLL imports far more, and a \
+                 comparison over a handful of slots says nothing about the width",
+                binding.len()
+            );
+            bound_total += binding.len();
+
+            // Every byte a bound slot owns. `PeProcess` refuses PE32, so every
+            // slot here is 8 bytes wide — and that is asserted rather than
+            // assumed, because the whole X6 bug class is a width that is wrong
+            // by four.
+            let mut owned_by_a_slot: BTreeMap<u64, &str> = BTreeMap::new();
+            for entry in binding.entries() {
+                assert_eq!(
+                    entry.iat_address,
+                    base + u64::from(entry.import.iat_rva),
+                    "`{path}`: the bound slot address must be the base plus the IAT RVA"
+                );
+                for byte in 0..8u64 {
+                    owned_by_a_slot.insert(entry.iat_address - base + byte, entry.name.as_str());
+                }
+            }
+
+            let memory = &executor.vm_context.engine.memory;
+            let mut changed: BTreeMap<u64, ()> = BTreeMap::new();
+            let mut stray: BTreeMap<String, Difference> = BTreeMap::new();
+
+            let mut address = base;
+            let end = base + size;
+            while address < end {
+                let info = region_at(address);
+                let region_end = (address + info.region_size as u64).min(end);
+                if readable(&info) {
+                    let mut page = address;
+                    while page < region_end {
+                        if memory.is_mapped(page) {
+                            let theirs = host_page(page);
+                            let mut ours = [0u8; PAGE as usize];
+                            memory.read(page, &mut ours).unwrap_or_else(|error| {
+                                panic!("`{path}`: reading our mapping at {page:#x}: {error:#}")
+                            });
+                            let rva = page - base;
+                            for (offset, (host_byte, our_byte)) in
+                                theirs.iter().zip(ours.iter()).enumerate()
+                            {
+                                if host_byte == our_byte {
+                                    continue;
+                                }
+                                let at = rva + offset as u64;
+                                if owned_by_a_slot.contains_key(&at) {
+                                    changed.insert(at, ());
+                                    continue;
+                                }
+                                if exclusions.cookie.contains(&at) {
+                                    continue;
+                                }
+                                let section = section_name_at(process.image(), at);
+                                if HOST_PATCHED_SECTIONS.contains(&section.as_str()) {
+                                    continue;
+                                }
+                                let entry = stray.entry(section).or_insert(Difference {
+                                    count: 0,
+                                    first_rva: at,
+                                    host: *host_byte,
+                                    ours: *our_byte,
+                                });
+                                entry.count += 1;
+                            }
+                        }
+                        page += PAGE;
+                    }
+                }
+                address += info.region_size as u64;
+            }
+
+            assert!(
+                stray.is_empty(),
+                "`{path}`: binding the imports changed {} byte(s) that no bound IAT slot owns: \
+                 {stray:?}. The exclusion this oracle makes is exactly the slots ImportBinding \
+                 reports, and anything outside them is a write nobody asked for",
+                stray.values().map(|d| d.count).sum::<u64>()
+            );
+
+            // ...and the other direction: a slot the binder claims it wrote must
+            // actually differ from the file's value. A binder that reported a
+            // slot and wrote nowhere would otherwise pass the check above by
+            // changing nothing at all.
+            for entry in binding.entries() {
+                let rva = entry.iat_address - base;
+                let touched = (0..8u64).any(|byte| changed.contains_key(&(rva + byte)));
+                assert!(
+                    touched,
+                    "`{path}`: `{}`'s slot at RVA {rva:#x} was reported bound to {:#x} and yet not \
+                     one of its eight bytes differs from what the host's unbound mapping holds \
+                     there",
+                    entry.name, entry.trampoline
+                );
+            }
+            changed_bytes_total += changed.len() as u64;
+        }
+
+        assert!(
+            bound_total > 500,
+            "only {bound_total} imports were bound across the whole reference set"
+        );
+        eprintln!(
+            "pe-process oracle: {bound_total} imports bound across {} modules; {changed_bytes_total} \
+             byte(s) differ from a real Windows load afterwards and every one of them lies inside a \
+             slot ImportBinding names",
+            REFERENCE_MODULES.len()
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. The import slots, against the linker's own IAT directory
+    // -----------------------------------------------------------------------
+
+    /// `read_pe_imports` finds slots inside `IMAGE_DIRECTORY_ENTRY_IAT`, and
+    /// covers it at the width it chose.
+    ///
+    /// The directory is emitted by the linker and is not derived from the
+    /// descriptor walk, so it is a genuinely independent statement — and the one
+    /// `pe_imports_test.rs` cannot make, because a fixture's directory is
+    /// written by the same code that reads it. Over four real DLLs this is
+    /// several hundred imports of linker output.
+    ///
+    /// A reader using the wrong thunk width lands half its slots outside the
+    /// directory or covers half of it; either fails.
+    #[test]
+    fn the_import_slots_we_read_agree_with_the_linkers_own_iat_directory() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+
+        /// `IMAGE_DIRECTORY_ENTRY_IAT`.
+        const IAT_DIRECTORY: usize = 12;
+
+        let mut total = 0usize;
+        for (path, _) in REFERENCE_MODULES {
+            let file = std::fs::read(path)
+                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let image = PeImage::load(&file)
+                .unwrap_or_else(|error| panic!("`{path}` was refused: {error:#}"));
+            let imports = read_pe_imports(&image)
+                .unwrap_or_else(|error| panic!("`{path}`: read_pe_imports: {error:#}"));
+            assert!(
+                !imports.is_empty(),
+                "`{path}` read as importing nothing, so it gates nothing"
+            );
+            let (directory_rva, directory_size) = image
+                .data_directory(IAT_DIRECTORY)
+                .unwrap_or_else(|| panic!("`{path}` declares no IAT data directory"));
+
+            let mut slots = std::collections::BTreeSet::new();
+            for import in &imports {
+                let start = u64::from(import.iat_rva);
+                assert!(
+                    start >= u64::from(directory_rva)
+                        && start + 8 <= u64::from(directory_rva) + u64::from(directory_size),
+                    "`{path}`: `{}` was read as owning the slot at RVA {start:#x}, which is \
+                     outside the linker's own IAT directory {directory_rva:#x}..{:#x}",
+                    import.trampoline_name(),
+                    directory_rva + directory_size
+                );
+                assert!(
+                    start.is_multiple_of(8),
+                    "`{path}`: `{}`'s slot at RVA {start:#x} is not 8-byte aligned, so it is not a \
+                     PE32+ thunk",
+                    import.trampoline_name()
+                );
+                assert!(
+                    slots.insert(start),
+                    "`{path}`: two imports were read as owning the slot at RVA {start:#x}"
+                );
+            }
+
+            // Density. The directory holds every slot plus one NUL terminator
+            // per descriptor, so slots*8 must be most of it — a 4-byte reader
+            // finds half.
+            let covered = slots.len() as u64 * 8;
+            let declared = u64::from(directory_size);
+            assert!(
+                covered * 4 >= declared * 3,
+                "`{path}`: the linker declares a {declared:#x}-byte IAT and read_pe_imports \
+                 accounted for {covered:#x} of it across {} imports. A reader using the wrong \
+                 thunk width covers about half",
+                imports.len()
+            );
+            assert!(
+                covered <= declared,
+                "`{path}`: read_pe_imports accounted for {covered:#x} bytes of a {declared:#x}-byte \
+                 IAT directory"
+            );
+            total += imports.len();
+        }
+        assert!(
+            total > 500,
+            "only {total} imports were checked against a linker-emitted IAT directory"
+        );
+        eprintln!(
+            "pe-process oracle: {total} real imports checked against IMAGE_DIRECTORY_ENTRY_IAT"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. What the reference cannot answer, asserted rather than described
+    // -----------------------------------------------------------------------
+
+    /// The sibling oracle's header says an image-resource mapping cannot answer
+    /// a question about page rights. This is that claim as an assertion.
+    ///
+    /// Measured: the whole view — headers, `.text`, `.rdata`, `.data`, `.reloc`
+    /// alike — is one `PAGE_READONLY` region, because the section is created
+    /// `SEC_IMAGE_NO_EXECUTE`. If a future Windows changed that, the sentence in
+    /// `pe_image_host_oracle.rs` would silently become false; here it fails.
+    #[test]
+    fn the_image_resource_reference_still_cannot_answer_a_question_about_page_rights() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let _guard = host_loader_lock();
+
+        let mut executable_sections = 0usize;
+        for (path, _) in REFERENCE_MODULES {
+            let file = std::fs::read(path)
+                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let image = PeImage::load(&file)
+                .unwrap_or_else(|error| panic!("`{path}` was refused: {error:#}"));
+            let host = map_image_resource(path);
+
+            for section in image.sections() {
+                let info = region_at(host.view + u64::from(section.rva));
+                assert_eq!(
+                    info.protect & 0xff,
+                    PAGE_READONLY,
+                    "`{path}`: an image-resource mapping reported {:#x} for section `{}`. This \
+                     file and `pe_image_host_oracle.rs` both say such a mapping reports \
+                     PAGE_READONLY throughout and is therefore useless for page rights; if that \
+                     changed, both files' headers are now wrong",
+                    info.protect,
+                    section.name
+                );
+                if section.permission.contains(Permission::EXEC) {
+                    executable_sections += 1;
+                }
+            }
+        }
+        assert!(
+            executable_sections > 0,
+            "no executable section was examined, so this says nothing about the interesting case"
+        );
+    }
+
+    /// The synthetic TEB has no counterpart on the host, and the one thing that
+    /// *is* checkable about it is checked.
+    ///
+    /// A TEB belongs to a thread. `LoadLibraryExW` creates no thread, so there is
+    /// no host TEB for this image and no comparison to make — the field values,
+    /// the placement, the size are all this crate's invention and
+    /// `ProcessTrait::teb_is_synthetic` is the record of that.
+    ///
+    /// What can be asserted is that the invention did not contaminate the
+    /// comparison above: the TEB span must be disjoint from the image span, so
+    /// every byte and every page right compared against the host belongs to the
+    /// image and not to a page this crate made up.
+    #[test]
+    fn the_synthetic_teb_is_outside_what_any_host_mapping_can_answer() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let _guard = host_loader_lock();
+
+        for (path, module) in REFERENCE_MODULES {
+            let file = std::fs::read(path)
+                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let host = map_executable(path, module);
+            let process = PeProcess::from_bytes_at(module, &file, host.view)
+                .unwrap_or_else(|error| panic!("`{path}` was refused: {error:#}"));
+
+            assert!(
+                process.teb_is_synthetic(),
+                "`{path}`: a PE has no TEB in it, so PeProcess's must report itself synthetic"
+            );
+            assert!(
+                !process.protections_are_synthetic(),
+                "`{path}`: the page rights come from the section table through the same PAGE_* \
+                 table the host uses, and this oracle just compared them against the host, so they \
+                 are not synthetic"
+            );
+
+            let image_span = process.base()..process.base() + process.image().size_of_image();
+            let ranges = ProcessTrait::captured_ranges(&process);
+            assert_eq!(
+                ranges.len(),
+                2,
+                "`{path}`: PeProcess owns the image and the TEB and nothing else, but reported \
+                 {ranges:?}"
+            );
+            assert_eq!(
+                ranges[0],
+                (image_span.start, image_span.end),
+                "`{path}`: the first captured range must be the whole image span, gaps included"
+            );
+            let (teb_start, teb_end) = ranges[1];
+            assert!(
+                teb_end <= image_span.start || teb_start >= image_span.end,
+                "`{path}`: the synthetic TEB at {teb_start:#x}..{teb_end:#x} overlaps the image at \
+                 {:#x}..{:#x}, which would mean bytes this crate invented were compared against \
+                 the host as if they came from the file",
+                image_span.start,
+                image_span.end
+            );
+            // And the host has nothing there, which is the whole point.
+            let info = region_at(teb_start);
+            assert_ne!(
+                info.state, MEM_COMMIT,
+                "`{path}`: something is mapped at the synthetic TEB base {teb_start:#x} in this \
+                 process. That is not a correctness failure of the loader, but it means the TEB \
+                 band and the host's address space are not disjoint here and the placement should \
+                 be revisited"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. X6: can a 64-bit process get a hardware reference for a 32-bit image?
+    // -----------------------------------------------------------------------
+
+    /// **X6, settled by execution.** `LOAD_LIBRARY_AS_IMAGE_RESOURCE` *does* map
+    /// a 32-bit `SysWOW64` image from this 64-bit process, with its layout and
+    /// its base relocations intact — so the byte-and-relocation half of 5.6
+    /// transfers to the PE32 cell unchanged, and this case is that half, running.
+    ///
+    /// The measurement that made this worth running rather than reasoning about:
+    /// the images come back relocated by a **large** delta (preferred base
+    /// `0x1000_0000`, mapped base around `0x7000_0000`), so every `HIGHLOW` site
+    /// moves in all four bytes. A synthetic PE32 fixture cannot buy that.
+    ///
+    /// What does **not** transfer is in the sibling case below.
+    #[test]
+    fn a_thirty_two_bit_image_is_mapped_and_relocated_by_this_sixty_four_bit_host() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let _guard = host_loader_lock();
+
+        let mut compared_bytes = 0u64;
+        let mut high_low_sites = 0usize;
+        for (path, _) in WOW64_MODULES {
+            let file = std::fs::read(path)
+                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let host = map_image_resource(path);
+            let view = host.view;
+
+            assert_eq!(
+                host_u16(view + u64::from(host_u32(view + 0x3c)) + 4),
+                0x014c,
+                "`{path}` is meant to be an i386 image"
+            );
+            let nt = view + u64::from(host_u32(view + 0x3c));
+            assert_eq!(
+                host_u16(nt + 0x18),
+                0x010b,
+                "`{path}` is meant to carry a PE32 optional header"
+            );
+            // PE32 keeps ImageBase at optional-header offset 28, four bytes wide.
+            let mapped_base = u64::from(host_u32(nt + 0x18 + 28));
+            let size = u64::from(host_u32(nt + 0x18 + 0x38));
+
+            let preferred = PeImage::load(&file)
+                .unwrap_or_else(|error| panic!("`{path}` was refused: {error:#}"));
+            assert_ne!(
+                mapped_base,
+                preferred.preferred_base(),
+                "`{path}` came back mapped at its preferred base, so this case would prove nothing \
+                 about 32-bit relocation"
+            );
+
+            let ours = PeImage::load_at(&file, mapped_base).unwrap_or_else(|error| {
+                panic!("`{path}` was refused at the host's base {mapped_base:#x}: {error:#}")
+            });
+            assert_eq!(
+                ours.size_of_image(),
+                size,
+                "`{path}`: SizeOfImage disagrees"
+            );
+
+            let applied: Vec<_> = ours
+                .relocations()
+                .iter()
+                .filter(|site| site.kind != RelocationKind::Absolute)
+                .collect();
+            assert!(
+                applied
+                    .iter()
+                    .all(|site| site.kind == RelocationKind::HighLow),
+                "`{path}` is a 32-bit image, so every applicable relocation must be HIGHLOW"
+            );
+            assert!(
+                applied.len() > 100,
+                "`{path}` produced only {} applicable relocations",
+                applied.len()
+            );
+            high_low_sites += applied.len();
+
+            let mut differences: BTreeMap<String, Difference> = BTreeMap::new();
+            let mut address = view;
+            let end = view + size;
+            while address < end {
+                let info = region_at(address);
+                let region_end = (address + info.region_size as u64).min(end);
+                if readable(&info) {
+                    let rva = address - view;
+                    let length = (region_end - address) as usize;
+                    // SAFETY: the region is committed and readable and `length`
+                    // stays inside it.
+                    let theirs =
+                        unsafe { core::slice::from_raw_parts(address as *const u8, length) };
+                    let mine = &ours.image()[rva as usize..rva as usize + length];
+                    for (offset, (host_byte, our_byte)) in theirs.iter().zip(mine).enumerate() {
+                        if host_byte == our_byte {
+                            continue;
+                        }
+                        let at = rva + offset as u64;
+                        let entry =
+                            differences
+                                .entry(section_name_at(&ours, at))
+                                .or_insert(Difference {
+                                    count: 0,
+                                    first_rva: at,
+                                    host: *host_byte,
+                                    ours: *our_byte,
+                                });
+                        entry.count += 1;
+                    }
+                    compared_bytes += length as u64;
+                }
+                address += info.region_size as u64;
+            }
+
+            let unexpected: Vec<_> = differences
+                .iter()
+                .filter(|(name, _)| !HOST_PATCHED_SECTIONS.contains(&name.as_str()))
+                .collect();
+            assert!(
+                unexpected.is_empty(),
+                "`{path}`, a 32-bit image mapped at {mapped_base:#x} (delta {:#x}), differs from \
+                 the Windows loader's mapping: {unexpected:?}",
+                mapped_base.wrapping_sub(preferred.preferred_base())
+            );
+        }
+
+        assert!(
+            compared_bytes > 1024 * 1024,
+            "only {compared_bytes} bytes of 32-bit image were compared"
+        );
+        assert!(
+            high_low_sites > 5_000,
+            "only {high_low_sites} HIGHLOW sites stood behind the 32-bit comparison"
+        );
+        eprintln!(
+            "X6: {compared_bytes} bytes and {high_low_sites} HIGHLOW relocations of 32-bit images \
+             compared against the Windows loader from this 64-bit process"
+        );
+    }
+
+    /// **X6, the other half, and it is a refusal.** The reference that carries
+    /// page rights — an executable mapping — will not take a 32-bit image from a
+    /// 64-bit process at all: `LoadLibraryExW` returns `NULL` with
+    /// `ERROR_BAD_EXE_FORMAT`.
+    ///
+    /// So the PE32 cell's page-rights claim cannot be hardware-checked by this
+    /// method, and that is a structural break of exactly the kind Stage 6.7
+    /// already records for the 32-bit ABI, arriving in the loader instead. It is
+    /// asserted here rather than written down, so that if some future Windows
+    /// starts accepting it, the plan finds out from a red test rather than from
+    /// nobody.
+    #[test]
+    fn a_thirty_two_bit_image_cannot_be_mapped_executable_from_this_host() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let _guard = host_loader_lock();
+
+        for (path, _) in WOW64_MODULES {
+            // SAFETY: `wide` NUL-terminates; a non-null return is freed below.
+            let handle = unsafe {
+                win32::LoadLibraryExW(
+                    wide(path).as_ptr(),
+                    core::ptr::null_mut(),
+                    DONT_RESOLVE_DLL_REFERENCES,
+                )
+            };
+            // SAFETY: reading the calling thread's last error.
+            let error = unsafe { win32::GetLastError() };
+            if !handle.is_null() {
+                // SAFETY: `handle` came from `LoadLibraryExW`.
+                unsafe {
+                    win32::FreeLibrary(handle);
+                }
+                panic!(
+                    "this 64-bit process mapped the 32-bit image `{path}` as an executable module. \
+                     That contradicts what X6 was told here and makes a page-rights oracle for \
+                     PE32 possible — which is good news, and this test is how the plan is supposed \
+                     to hear it"
+                );
+            }
+            assert_eq!(
+                error, ERROR_BAD_EXE_FORMAT,
+                "`{path}` was refused with GetLastError {error} rather than ERROR_BAD_EXE_FORMAT \
+                 ({ERROR_BAD_EXE_FORMAT}); the refusal is meant to be about the machine type"
+            );
+        }
+        eprintln!(
+            "X6: an executable mapping of a 32-bit image is refused with ERROR_BAD_EXE_FORMAT, so \
+             the page-rights half of this oracle does not transfer to the PE32 cell"
+        );
+    }
+}
