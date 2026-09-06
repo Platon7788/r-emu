@@ -106,6 +106,18 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // `VirtualQuery` and the host's own module list. A Linux runner can call
     // none of them, so unset there every comparison in the dump path would skip
     // and the gate would still be green.
+    //
+    // **It gates two files, not one**: `rdex/tests/peb_cross_format_oracle.rs`
+    // reads the same variable for the dump half of the X8 comparison, where a
+    // skip loses the whole point of the file — one input format checked out of
+    // two. Naming only the first file here is how the second one's skip becomes
+    // invisible to whoever is reading this list to decide what the gate proves.
+    //
+    // On *this* host both readers are `#[cfg_attr(.., allow(dead_code))]` and so
+    // inert, which is deliberate and is now sound: the module-level `#[cfg]` has
+    // already decided, and each comparison module's `const COMPILED` tie makes
+    // its compilation a build-time proof, which is stronger than a runtime
+    // variable. The variable is what covers the *other* hosts.
     ("RDEX_REQUIRE_MINIDUMP_ORACLE", "1"),
     // `rdex/tests/pe_process_host_oracle.rs`'s gate — Stage 5.6. The **fifth**
     // Windows-only entry (the minidump one above landed in the same batch and
@@ -1325,6 +1337,35 @@ fn describe(step: &Step) -> String {
 /// negative. Anything that does not fit — and anything that would truncate to
 /// `0` and be read as success — becomes `1`. The gate's contract is "non-zero
 /// on failure", and that must survive the narrowing.
+/// Whether this exit code is one *Windows* produced for the process rather than
+/// one the process chose for itself — in which case nothing ran, and the step
+/// measured nothing.
+///
+/// Exact rather than a guess: every `NTSTATUS` failure has its top two bits set,
+/// so the range `0xC000_0000..=0xFFFF_FFFF` cannot collide with a cargo or
+/// libtest exit code, which are small positive integers.
+///
+/// **This is the failure this project has actually been bitten by.** With the
+/// temp drive nearly full, Windows could not start a process at all: a mutation
+/// run scored 192 of its 197 mutants `unviable` and reported `caught=3 missed=0`,
+/// passing every check it had. Nothing was measured, and it looked nothing like
+/// a failure. A gate that prints `exited with -1073741502` invites the same
+/// reading, so it says which condition this is instead.
+fn os_refused_to_start_it(code: i32) -> Option<&'static str> {
+    match code as u32 {
+        0xC000_0142 => Some(
+            "STATUS_DLL_INIT_FAILED — Windows could not initialise the process. \
+             The usual cause here is a nearly-full drive behind TMP/TEMP",
+        ),
+        0xC000_0135 => Some("STATUS_DLL_NOT_FOUND — a DLL the process needs is missing"),
+        0xC000_0017 => Some("STATUS_NO_MEMORY — the process could not be given memory"),
+        other if other >= 0xC000_0000 => Some(
+            "an NTSTATUS failure — the OS terminated the process rather than the process exiting",
+        ),
+        _ => None,
+    }
+}
+
 fn exit_code_byte(code: i32) -> u8 {
     match u8::try_from(code) {
         Ok(0) => 1,
@@ -1448,6 +1489,20 @@ fn run_gate() -> ExitCode {
 
         if !status.success() {
             let code = status.code().unwrap_or(1);
+            if let Some(what) = os_refused_to_start_it(code) {
+                return fail(
+                    step.name,
+                    &format!(
+                        "`{line}` exited with {code:#010x}: {what}.\n\n\
+                         **Nothing was measured.** This is not a failing test and not a \
+                         code defect — the process did not start, so the step proved \
+                         nothing either way. Do not read it as a red gate; fix the host \
+                         condition and run it again. Point TMP and TEMP at a drive with \
+                         room, then re-run `{line}`."
+                    ),
+                    exit_code_byte(code),
+                );
+            }
             return fail(
                 step.name,
                 &format!(
@@ -2177,5 +2232,36 @@ reason: unobservable — b is what a already is
         // A child that says 0 is never routed here, but if it were, the gate's
         // contract still holds.
         assert_eq!(exit_code_byte(0), 1);
+    }
+
+    /// The codes a *test* produces must never be read as "the OS refused to
+    /// start it", and the code the OS produces must never be read as a test
+    /// result. Both directions, because only the second is the defect that bit
+    /// this project and only the first would break every ordinary red gate.
+    #[test]
+    fn a_process_the_os_refused_to_start_is_not_a_failing_test() {
+        // The one actually observed here: a mutation run whose 192 unstartable
+        // mutants were scored `unviable` and reported clean.
+        let dll_init = os_refused_to_start_it(0xC000_0142u32 as i32)
+            .expect("STATUS_DLL_INIT_FAILED must be recognised");
+        assert!(
+            dll_init.contains("TMP/TEMP"),
+            "the message must name the host condition to fix, got: {dll_init}"
+        );
+        assert!(os_refused_to_start_it(0xC000_0135u32 as i32).is_some());
+        assert!(os_refused_to_start_it(0xC000_0017u32 as i32).is_some());
+        // Any other NTSTATUS failure is still the OS terminating the process.
+        assert!(os_refused_to_start_it(0xC000_0409u32 as i32).is_some());
+
+        // And the ordinary exits a failing gate produces are left alone, or the
+        // gate would start calling real red runs "nothing was measured" -- the
+        // over-eager direction, which is worse than the gap it closes.
+        assert!(os_refused_to_start_it(1).is_none());
+        assert!(
+            os_refused_to_start_it(101).is_none(),
+            "libtest's failure code"
+        );
+        assert!(os_refused_to_start_it(0).is_none());
+        assert!(os_refused_to_start_it(0x3FFF_FFFF).is_none());
     }
 }
