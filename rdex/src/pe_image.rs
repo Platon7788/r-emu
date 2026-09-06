@@ -1,0 +1,1026 @@
+//! Mapping a PE file from disk the way the Windows loader maps it: sections at
+//! their virtual addresses, `.bss` zero-filled, base relocations applied.
+//!
+//! This is the file half of Phase 2. `rdex` could already run a function out of
+//! a minidump, where something else — the real loader — had already done all of
+//! this and the dump merely recorded the result. Nothing in the workspace could
+//! take a `.exe` off disk and produce the same address space, and
+//! [`PeImage`] is that step.
+//!
+//! # What it produces
+//!
+//! One flat buffer of `SizeOfImage` bytes holding the image exactly as it would
+//! appear in a process, plus the section table reduced to `(rva, size,
+//! permission)`. [`PeImage::map_into`] then hands that to any
+//! [`MemoryTrait`], one mapping per section with that section's rights.
+//!
+//! Building the flat buffer first, and relocating *in it*, is deliberate. It
+//! makes "the same image at two different bases" a `Vec` comparison, which is
+//! how `tests/pe_image_test.rs` checks that a rebase moves every relocated site
+//! by exactly the delta and touches nothing else — a check that needs no
+//! oracle, no host and no emulator.
+//!
+//! # Why `object` and not the reader this workspace already has
+//!
+//! `remu64-coverage/src/pe.rs` is a hand-rolled PE reader that already resolves
+//! sections, the image base and all sixteen data directories at both widths.
+//! It is not reused here, and the reason is written in its own module docs:
+//! *"Everything here is deliberately lenient: a section table that runs off the
+//! end of the file stops early rather than erroring, and an RVA that resolves
+//! outside any section's raw data yields `None`."* That is the right contract
+//! for sweeping a corpus of trusted system binaries, where a byte range nobody
+//! can resolve contributes nothing to a percentage and must not abort the run.
+//!
+//! It is the wrong contract for a loader. A loader is handed files by an
+//! analyst, which means it is handed *hostile* files, and every one of those
+//! lenient answers becomes a silent one here: a section table that stops early
+//! is an image with pieces missing, and an RVA that resolves nowhere is a
+//! relocation applied to the wrong bytes. Making that parser strict would fork
+//! it into two contracts inside one function — and `remu64-coverage` is a
+//! `publish = false` crate, so `rdex` cannot depend on it in any case.
+//!
+//! So there are two PE parsers in this workspace on purpose, with opposite
+//! requirements, and this comment is the record of that decision. `object` is
+//! the third-party one because it is bounds-checked throughout, fuzzed, and
+//! costs exactly one crate: `--no-default-features` with `read_core`, `pe` and
+//! `std` resolves to `object -> memchr 2.8.3`, and `memchr 2.8.3` was already
+//! in the workspace lock before this module existed.
+//!
+//! What `object` does **not** do is decide anything. Every judgement below —
+//! which relocation types are honoured, what a section's characteristics mean
+//! in terms of page rights, what is refused outright — is this module's, and
+//! that is where the bugs in a loader live.
+//!
+//! # Divergence from Windows, stated up front
+//!
+//! Nothing here loads dependent DLLs, runs `DllMain`, runs TLS callbacks,
+//! builds a PEB, or binds imports; import binding is
+//! `bind_pe_imports` in a later step, because the emulated Windows
+//! environment does not exist at load time. A .NET image is refused rather
+//! than mapped, because its entry point is not machine code. `IMAGE_SCN_MEM_SHARED`
+//! is ignored: there is one process here, so a shared section and a private one
+//! behave identically.
+
+use anyhow::{Context, Result, anyhow, bail};
+use minidump::format::MemoryProtection;
+use object::LittleEndian as LE;
+use object::pe;
+use object::read::pe::{ImageNtHeaders, ImageOptionalHeader};
+use remu64::Permission;
+use remu64::memory::MemoryTrait;
+
+use crate::minidump_memory::protection_to_permission;
+
+/// `IMAGE_FILE_MACHINE_AMD64`.
+pub const MACHINE_AMD64: u16 = 0x8664;
+/// `IMAGE_FILE_MACHINE_I386`.
+pub const MACHINE_I386: u16 = 0x14c;
+
+/// The largest `SizeOfImage` this loader will allocate for.
+///
+/// A PE's `SizeOfImage` is a `u32` the file chooses, and allocating it before
+/// checking anything is how a 4 GiB `Vec` gets requested by a 2 KiB file. The
+/// cap is generous — the largest image in `remu64-coverage`'s sample is
+/// `mshtml.dll` at about 25 MiB — and the refusal names the number, so a
+/// legitimate image that outgrows it can be diagnosed in one line rather than
+/// by an allocator abort.
+pub const MAX_IMAGE_SIZE: u64 = 1 << 30;
+
+/// One section as it was mapped.
+#[derive(Clone, Debug)]
+pub struct MappedSection {
+    /// The 8-byte name with its NUL padding stripped. Long names (`/4`) are
+    /// left as written: they index a COFF string table that a linked image
+    /// does not carry.
+    pub name: String,
+    /// Where the section starts, relative to the image base.
+    pub rva: u32,
+    /// Bytes of address space the section owns, rounded up to
+    /// `SectionAlignment`. This is the extent that gets mapped, and it is what
+    /// `VirtualSize` grows into when a section is `.bss`.
+    pub mapped_size: u32,
+    /// `VirtualSize` as the file declares it, before rounding.
+    pub virtual_size: u32,
+    /// Bytes actually copied out of the file. Anything between this and
+    /// [`mapped_size`](Self::mapped_size) is the zero fill.
+    pub raw_size: u32,
+    /// `Characteristics`, unmodified.
+    pub characteristics: u32,
+    /// The rights [`characteristics_to_permission`] derived from them.
+    pub permission: Permission,
+}
+
+impl MappedSection {
+    /// One past the last RVA the section owns.
+    pub fn end_rva(&self) -> u32 {
+        self.rva + self.mapped_size
+    }
+}
+
+/// The kinds of base relocation this loader applies.
+///
+/// Deliberately three variants and no `Other`. See
+/// [`PeImage::relocate`] for why a fourth would be a bug rather than a
+/// feature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelocationKind {
+    /// `IMAGE_REL_BASED_ABSOLUTE`. A no-op by definition — the padding that
+    /// rounds a relocation block out to four bytes.
+    Absolute,
+    /// `IMAGE_REL_BASED_HIGHLOW`: a 32-bit address in the image.
+    HighLow,
+    /// `IMAGE_REL_BASED_DIR64`: a 64-bit address in the image.
+    Dir64,
+}
+
+/// One relocation the loader walked, recorded so that a rebase can be checked
+/// site by site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelocationSite {
+    pub rva: u32,
+    pub kind: RelocationKind,
+}
+
+/// A PE file mapped into a flat image, at a chosen base.
+#[derive(Clone, Debug)]
+pub struct PeImage {
+    base: u64,
+    preferred_base: u64,
+    machine: u16,
+    entry_point_rva: u32,
+    size_of_headers: u32,
+    section_alignment: u32,
+    file_characteristics: u16,
+    /// Where `OptionalHeader.ImageBase` sits in the mapped image, and how wide
+    /// it is. See [`PeImage::rewrite_mapped_image_base`].
+    image_base_field: (usize, usize),
+    image: Vec<u8>,
+    sections: Vec<MappedSection>,
+    directories: Vec<(u32, u32)>,
+    relocations: Vec<RelocationSite>,
+}
+
+impl PeImage {
+    /// Map `file` at the base the image asks for.
+    ///
+    /// **The preferred base is the default deliberately.** An analyst reading
+    /// this image in a disassembler is looking at preferred-base addresses, and
+    /// an emulator that silently relocated would print addresses that match
+    /// nothing on their screen. Moving the image is [`load_at`](Self::load_at),
+    /// which is an explicit request.
+    pub fn load(file: &[u8]) -> Result<Self> {
+        Self::load_inner(file, None)
+    }
+
+    /// Map `file` at `base`, applying base relocations for the difference from
+    /// its preferred base.
+    ///
+    /// Fails, rather than mapping something wrong, if the image cannot be
+    /// moved: an image whose relocations were stripped, or which has no
+    /// relocation directory, is only correct where it asked to be.
+    pub fn load_at(file: &[u8], base: u64) -> Result<Self> {
+        Self::load_inner(file, Some(base))
+    }
+
+    fn load_inner(file: &[u8], base: Option<u64>) -> Result<Self> {
+        let magic = object::read::pe::optional_header_magic(file)
+            .map_err(|error| anyhow!("this file is not a PE image: {}", error))?;
+        match magic {
+            pe::IMAGE_NT_OPTIONAL_HDR32_MAGIC => {
+                Self::load_typed::<pe::ImageNtHeaders32>(file, base)
+            }
+            pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC => {
+                Self::load_typed::<pe::ImageNtHeaders64>(file, base)
+            }
+            other => bail!(
+                "unsupported PE optional-header magic {other:#06x}: this loader maps PE32 \
+                 ({:#06x}) and PE32+ ({:#06x}) images only, and {other:#06x} is neither — a ROM \
+                 image or a corrupted header",
+                pe::IMAGE_NT_OPTIONAL_HDR32_MAGIC,
+                pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+            ),
+        }
+    }
+
+    fn load_typed<Nt: ImageNtHeaders>(file: &[u8], requested_base: Option<u64>) -> Result<Self> {
+        let dos = pe::ImageDosHeader::parse(file)
+            .map_err(|error| anyhow!("this file has no usable DOS header: {}", error))?;
+        let mut offset = u64::from(dos.nt_headers_offset());
+        let (nt, directories) = Nt::parse(file, &mut offset)
+            .map_err(|error| anyhow!("this file has no usable PE headers: {}", error))?;
+        let section_table = nt
+            .sections(file, offset)
+            .map_err(|error| anyhow!("this file has no usable section table: {}", error))?;
+
+        let optional = nt.optional_header();
+        let file_header = nt.file_header();
+        let machine = file_header.machine.get(LE).0;
+        let file_characteristics = file_header.characteristics.get(LE).0;
+
+        check_machine(machine, nt.is_type_64())?;
+        check_not_managed(&directories)?;
+
+        let preferred_base = optional.image_base();
+        let base = requested_base.unwrap_or(preferred_base);
+        let size_of_image = u64::from(optional.size_of_image());
+        let size_of_headers = optional.size_of_headers();
+        let section_alignment = optional.section_alignment();
+
+        if size_of_image == 0 || size_of_image > MAX_IMAGE_SIZE {
+            bail!(
+                "this image declares SizeOfImage = {size_of_image:#x}, which this loader will not \
+                 allocate (the limit is {MAX_IMAGE_SIZE:#x}). Either the header is corrupt or the \
+                 image is larger than anything this was built for; raise MAX_IMAGE_SIZE only \
+                 after checking it is the second."
+            );
+        }
+        if u64::from(size_of_headers) > size_of_image {
+            bail!(
+                "this image declares SizeOfHeaders = {size_of_headers:#x} inside a SizeOfImage of \
+                 {size_of_image:#x}: the headers do not fit in the image they describe"
+            );
+        }
+        if size_of_headers as usize > file.len() {
+            bail!(
+                "this image declares SizeOfHeaders = {size_of_headers:#x} but the file is only \
+                 {:#x} bytes: it is truncated",
+                file.len()
+            );
+        }
+        // Every section gets its own mapping, and a mapping is page-granular.
+        // An image built with a sub-page SectionAlignment is mapped raw by
+        // Windows, with one protection for the whole thing, and pretending
+        // otherwise here would hand out rights no page really has.
+        let page = remu64::DEFAULT_PAGE_SIZE as u32;
+        if section_alignment < page || !section_alignment.is_power_of_two() {
+            bail!(
+                "this image declares SectionAlignment = {section_alignment:#x}. This loader needs \
+                 a power-of-two alignment of at least the emulator's page size ({page:#x}), \
+                 because each section is mapped with its own page rights; an image packed below \
+                 that granularity would need every section to share one protection, which is a \
+                 different loader"
+            );
+        }
+
+        let mut image = vec![0u8; size_of_image as usize];
+        image[..size_of_headers as usize].copy_from_slice(&file[..size_of_headers as usize]);
+
+        let mut sections = Vec::with_capacity(section_table.len());
+        for (index, header) in section_table.iter().enumerate() {
+            let name = String::from_utf8_lossy(&header.name)
+                .trim_end_matches('\0')
+                .to_string();
+            let label = if name.is_empty() {
+                format!("section {index}")
+            } else {
+                format!("section `{name}`")
+            };
+
+            let rva = header.virtual_address.get(LE);
+            let virtual_size = header.virtual_size.get(LE);
+            let raw_size = header.size_of_raw_data.get(LE);
+            let raw_ptr = header.pointer_to_raw_data.get(LE);
+            let characteristics = header.characteristics.get(LE).0;
+
+            // A section with no VirtualSize occupies its raw data. That is what
+            // an object-file-style section table means by zero, and several
+            // linkers still emit it.
+            let declared = if virtual_size == 0 {
+                raw_size
+            } else {
+                virtual_size
+            };
+            let mapped_size = declared
+                .checked_next_multiple_of(section_alignment)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "{label} declares a virtual size of {declared:#x}, which does not fit in \
+                         the image once rounded to SectionAlignment {section_alignment:#x}"
+                    )
+                })?;
+            let end = u64::from(rva) + u64::from(mapped_size);
+            if end > size_of_image {
+                bail!(
+                    "{label} runs from {rva:#x} to {end:#x}, past the SizeOfImage of \
+                     {size_of_image:#x} this image declares. A section outside the image is an \
+                     image whose header and section table disagree"
+                );
+            }
+            if !rva.is_multiple_of(section_alignment) {
+                bail!(
+                    "{label} starts at RVA {rva:#x}, which is not a multiple of SectionAlignment \
+                     {section_alignment:#x}. Sections that do not start on an alignment boundary \
+                     cannot be given independent page rights"
+                );
+            }
+
+            // Copy what the file holds, clipped to the address space the
+            // section owns. `SizeOfRawData` is rounded up to `FileAlignment`
+            // and routinely exceeds `VirtualSize` by a few hundred bytes; a
+            // *hostile* one can exceed it by megabytes and would otherwise
+            // overwrite whatever section comes next.
+            let copy_len = raw_size.min(mapped_size) as usize;
+            if copy_len > 0 {
+                let start = raw_ptr as usize;
+                let stop = start.checked_add(copy_len).ok_or_else(|| {
+                    anyhow!(
+                        "{label} declares raw data at file offset {raw_ptr:#x} for {copy_len:#x} \
+                         bytes, which overflows a file offset"
+                    )
+                })?;
+                if stop > file.len() {
+                    bail!(
+                        "{label} declares {copy_len:#x} bytes of raw data at file offset \
+                         {raw_ptr:#x}, but the file is only {:#x} bytes: it is truncated, or the \
+                         section table points outside it",
+                        file.len()
+                    );
+                }
+                let at = rva as usize;
+                image[at..at + copy_len].copy_from_slice(&file[start..stop]);
+            }
+            // Everything from `copy_len` to `mapped_size` stays as the buffer
+            // was allocated, which is zero. That is the `.bss` fill, and it is
+            // by construction rather than by a second pass, so it cannot be
+            // forgotten for one section and done for another.
+
+            sections.push(MappedSection {
+                name,
+                rva,
+                mapped_size,
+                virtual_size,
+                raw_size,
+                characteristics,
+                permission: characteristics_to_permission(characteristics),
+            });
+        }
+
+        check_no_overlap(&sections, size_of_headers)?;
+
+        let mut loaded = PeImage {
+            base,
+            preferred_base,
+            machine,
+            entry_point_rva: optional.address_of_entry_point(),
+            size_of_headers,
+            section_alignment,
+            file_characteristics,
+            // The optional header follows the 4-byte PE signature and the
+            // 20-byte COFF header; `ImageBase` is at +24 in a PE32+ optional
+            // header and at +28, four bytes wide, in a PE32 one.
+            image_base_field: {
+                let optional_at = dos.nt_headers_offset() as usize + 4 + 20;
+                if nt.is_type_64() {
+                    (optional_at + 24, 8)
+                } else {
+                    (optional_at + 28, 4)
+                }
+            },
+            image,
+            sections,
+            directories: directories
+                .iter()
+                .map(|dir| (dir.virtual_address.get(LE), dir.size.get(LE)))
+                .collect(),
+            relocations: Vec::new(),
+        };
+        loaded.relocate(file, &directories, &section_table)?;
+        loaded.rewrite_mapped_image_base()?;
+        Ok(loaded)
+    }
+
+    /// Put the base the image was actually mapped at into the mapped copy of
+    /// `OptionalHeader.ImageBase`.
+    ///
+    /// **This is what Windows does, and it was found by comparing against it.**
+    /// `LoadLibraryExW` with `LOAD_LIBRARY_AS_IMAGE_RESOURCE` on a DLL this
+    /// process has not loaded hands back a view whose header says
+    /// `ImageBase = 0x7ff8_85de_0000` where the file on disk says
+    /// `0x1_8000_0000` — the loader rewrites the field as part of relocating
+    /// the image, so a module's own header agrees with where it ended up.
+    ///
+    /// It matters beyond fidelity. Guest code reads this field: position-
+    /// independent shellcode and packers recover their own base from it, and
+    /// [`crate::pe_symbolizer`] parses these same headers back out of guest
+    /// memory. A stale `ImageBase` in a relocated image is a wrong answer to
+    /// "where am I", handed out by the one structure that is supposed to know.
+    ///
+    /// The header lives at RVA 0 and is copied verbatim, so this is the only
+    /// byte range in the mapped image that differs from the file for a reason
+    /// other than a base relocation.
+    fn rewrite_mapped_image_base(&mut self) -> Result<()> {
+        if self.base == self.preferred_base {
+            return Ok(());
+        }
+        let (at, width) = self.image_base_field;
+        if at + width > self.size_of_headers as usize {
+            bail!(
+                "this image's OptionalHeader.ImageBase would sit at file offset {at:#x}, outside \
+                 the {:#x} bytes of headers it declares: the DOS header's e_lfanew and \
+                 SizeOfHeaders disagree",
+                self.size_of_headers
+            );
+        }
+        match width {
+            8 => self.image[at..at + 8].copy_from_slice(&self.base.to_le_bytes()),
+            _ => {
+                let narrowed = u32::try_from(self.base).map_err(|_| {
+                    anyhow!(
+                        "a 32-bit image cannot be mapped at {:#x}: the address does not fit in \
+                         the 32-bit OptionalHeader.ImageBase, and a guest reading its own header \
+                         would be told a truncated one",
+                        self.base
+                    )
+                })?;
+                self.image[at..at + 4].copy_from_slice(&narrowed.to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    /// Walk the base relocation directory, applying each entry.
+    ///
+    /// # Why the walk happens even when the delta is zero
+    ///
+    /// Loading at the preferred base makes every write a no-op, but not the
+    /// *validation*. An image carrying a relocation type this loader cannot
+    /// apply is refused whether or not it is being moved, so the refusal does
+    /// not depend on which base a caller happened to choose — otherwise the
+    /// first rebase of a file that had loaded fine a hundred times would be the
+    /// one that discovered it.
+    ///
+    /// # Why an unknown type is an error and never a skip
+    ///
+    /// A skipped relocation is a pointer left at its unrelocated value. Nothing
+    /// notices at load time; the guest reads it thousands of instructions later
+    /// and jumps, or dereferences, into whatever now lives at that address. The
+    /// symptom appears arbitrarily far from the cause and looks like an
+    /// emulator bug. `IMAGE_REL_BASED_HIGH`, `LOW` and `HIGHADJ` are refused
+    /// for that reason even though they are architecturally defined —
+    /// `HIGHADJ` in particular consumes a *second* table entry as its addend,
+    /// so a loader that quietly ignored it would misread every relocation after
+    /// it in the block.
+    fn relocate(
+        &mut self,
+        file: &[u8],
+        directories: &object::read::pe::DataDirectories<'_>,
+        sections: &object::read::pe::SectionTable<'_>,
+    ) -> Result<()> {
+        let delta = self.base.wrapping_sub(self.preferred_base);
+        let blocks = directories
+            .relocation_blocks(file, sections)
+            .map_err(|error| {
+                anyhow!(
+                    "this image's base relocation directory could not be read: {}. An image whose \
+                     .reloc directory is unreadable cannot be relocated, and mapping it anyway \
+                     would leave every pointer in it wrong",
+                    error
+                )
+            })?;
+
+        let Some(mut blocks) = blocks else {
+            if delta != 0 {
+                bail!(
+                    "this image has no base relocation directory, so it can only be mapped at its \
+                     preferred base {:#x}; {:#x} was asked for. Load it at the preferred base, or \
+                     use an image that carries relocations",
+                    self.preferred_base,
+                    self.base
+                );
+            }
+            return Ok(());
+        };
+
+        if delta != 0 && self.relocations_are_stripped() {
+            bail!(
+                "this image's file header sets IMAGE_FILE_RELOCS_STRIPPED, so it can only be \
+                 mapped at its preferred base {:#x}; {:#x} was asked for",
+                self.preferred_base,
+                self.base
+            );
+        }
+
+        let image_size = self.image.len() as u64;
+        while let Some(block) = blocks.next().map_err(|error| {
+            anyhow!(
+                "this image's base relocation table is malformed: {}. The blocks are a chain, so \
+                 nothing after the bad one can be trusted either",
+                error
+            )
+        })? {
+            let page_rva = block.virtual_address();
+            for relocation in block {
+                let rva = relocation.virtual_address;
+                let kind = match relocation.typ {
+                    pe::IMAGE_REL_BASED_ABSOLUTE => RelocationKind::Absolute,
+                    pe::IMAGE_REL_BASED_HIGHLOW => RelocationKind::HighLow,
+                    pe::IMAGE_REL_BASED_DIR64 => RelocationKind::Dir64,
+                    other => bail!(
+                        "unsupported base relocation type {} ({}) at RVA {rva:#x}, in the \
+                         relocation block for page {page_rva:#x}. This loader applies ABSOLUTE, \
+                         HIGHLOW and DIR64 and refuses everything else rather than skipping it: a \
+                         skipped relocation is a pointer left pointing at the image's preferred \
+                         base, and it surfaces thousands of instructions later with nothing \
+                         connecting it to the load",
+                        other.0,
+                        relocation_type_name(other.0),
+                    ),
+                };
+
+                let width = match kind {
+                    RelocationKind::Absolute => 0,
+                    RelocationKind::HighLow => 4,
+                    RelocationKind::Dir64 => 8,
+                };
+                if u64::from(rva) + width > image_size {
+                    bail!(
+                        "a {} relocation in the block for page {page_rva:#x} targets RVA \
+                         {rva:#x}, which is outside this image's {image_size:#x} bytes. The \
+                         relocation table and the section table disagree about how big the image \
+                         is",
+                        relocation_type_name(relocation.typ.0),
+                    );
+                }
+
+                if delta != 0 {
+                    let at = rva as usize;
+                    match kind {
+                        RelocationKind::Absolute => {}
+                        RelocationKind::HighLow => {
+                            let old = u32::from_le_bytes(
+                                self.image[at..at + 4].try_into().expect("4 bytes"),
+                            );
+                            let new = old.wrapping_add(delta as u32);
+                            self.image[at..at + 4].copy_from_slice(&new.to_le_bytes());
+                        }
+                        RelocationKind::Dir64 => {
+                            let old = u64::from_le_bytes(
+                                self.image[at..at + 8].try_into().expect("8 bytes"),
+                            );
+                            let new = old.wrapping_add(delta);
+                            self.image[at..at + 8].copy_from_slice(&new.to_le_bytes());
+                        }
+                    }
+                }
+
+                self.relocations.push(RelocationSite { rva, kind });
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Map the image into `memory`: the headers read-only, then one mapping per
+    /// section with that section's rights.
+    ///
+    /// The bytes go in through [`MemoryTrait::write_code`], which bypasses the
+    /// permission check — a `.text` section is mapped without `WRITE`, and it
+    /// still has to be written once, at load.
+    ///
+    /// Address space the image declares but no section claims is left
+    /// **unmapped**. A guest that touches it faults naming the address, which
+    /// is a finding; zero-filling it would answer a question this loader cannot
+    /// answer.
+    pub fn map_into<const PS: u64, M: MemoryTrait<PS>>(&self, memory: &mut M) -> Result<()> {
+        // The headers really are mapped in a real process — `pe_symbolizer`
+        // reads the export directory back out of guest memory, and
+        // `GetModuleHandle` semantics depend on the `MZ` being there.
+        let header_span = self
+            .sections
+            .iter()
+            .map(|section| section.rva)
+            .min()
+            .unwrap_or_else(|| round_up_u32(self.size_of_headers, self.section_alignment));
+        if header_span > 0 {
+            self.map_span(memory, 0, header_span, Permission::READ, "the PE headers")?;
+        }
+
+        for section in &self.sections {
+            let label = format!("section `{}`", section.name);
+            self.map_span(
+                memory,
+                section.rva,
+                section.mapped_size,
+                section.permission,
+                &label,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn map_span<const PS: u64, M: MemoryTrait<PS>>(
+        &self,
+        memory: &mut M,
+        rva: u32,
+        size: u32,
+        permission: Permission,
+        label: &str,
+    ) -> Result<()> {
+        let address = self.base + u64::from(rva);
+        let size = (u64::from(size)).next_multiple_of(PS) as usize;
+        memory
+            .map(address, size, permission)
+            .with_context(|| format!("mapping {label} at {address:#x} for {size:#x} bytes"))?;
+        let end = (rva as usize + size).min(self.image.len());
+        memory
+            .write_code(address, &self.image[rva as usize..end])
+            .with_context(|| format!("writing {label} at {address:#x}"))?;
+        Ok(())
+    }
+
+    /// The base this image was mapped at.
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// The base the image asked for.
+    pub fn preferred_base(&self) -> u64 {
+        self.preferred_base
+    }
+
+    /// `base - preferred_base`, the amount every relocated site moved.
+    pub fn relocation_delta(&self) -> u64 {
+        self.base.wrapping_sub(self.preferred_base)
+    }
+
+    /// `IMAGE_FILE_MACHINE_*` from the file header.
+    pub fn machine(&self) -> u16 {
+        self.machine
+    }
+
+    /// Whether this is a 64-bit image.
+    pub fn is_64_bit(&self) -> bool {
+        self.machine == MACHINE_AMD64
+    }
+
+    /// The entry point as an absolute address, or `None` for an image that
+    /// declares none.
+    ///
+    /// Zero is "no entry point", never "the image base": a DLL with no
+    /// `DllMain` writes zero there, and treating that as an address would hand
+    /// a caller the `MZ` header to execute.
+    pub fn entry_point(&self) -> Option<u64> {
+        (self.entry_point_rva != 0).then(|| self.base + u64::from(self.entry_point_rva))
+    }
+
+    /// Bytes of address space the image occupies — its `SizeOfImage`.
+    pub fn size_of_image(&self) -> u64 {
+        self.image.len() as u64
+    }
+
+    /// The mapped image, RVA-indexed.
+    pub fn image(&self) -> &[u8] {
+        &self.image
+    }
+
+    /// Where `OptionalHeader.ImageBase` sits in the mapped image, as
+    /// `(rva, width)`.
+    ///
+    /// Public because it is the one range of a relocated image that differs
+    /// from the file for a reason that is not a base relocation — see
+    /// [`rewrite_mapped_image_base`](Self::rewrite_mapped_image_base) — and a
+    /// test comparing two bases has to know that.
+    pub fn image_base_field(&self) -> (usize, usize) {
+        self.image_base_field
+    }
+
+    /// The section table, in file order.
+    pub fn sections(&self) -> &[MappedSection] {
+        &self.sections
+    }
+
+    /// Data directory `index` as `(rva, size)`, or `None` when the image
+    /// declares fewer directories or leaves the slot empty.
+    pub fn data_directory(&self, index: usize) -> Option<(u32, u32)> {
+        match self.directories.get(index) {
+            Some(&(rva, size)) if rva != 0 && size != 0 => Some((rva, size)),
+            _ => None,
+        }
+    }
+
+    /// Every relocation site the loader walked, including the `ABSOLUTE`
+    /// padding entries.
+    ///
+    /// Recorded so a rebase can be checked against them: load the same file at
+    /// two bases, and every byte that differs must belong to one of these and
+    /// differ by exactly the delta. That check needs no oracle, and it is the
+    /// one this component most needs, because a wrong relocation is invisible
+    /// until it is fatal.
+    pub fn relocations(&self) -> &[RelocationSite] {
+        &self.relocations
+    }
+
+    /// Whether the file header says the relocations were stripped.
+    pub fn relocations_are_stripped(&self) -> bool {
+        self.file_characteristics & pe::IMAGE_FILE_RELOCS_STRIPPED.0 != 0
+    }
+
+    /// Whether this image carries base relocations, and can therefore be moved.
+    pub fn is_relocatable(&self) -> bool {
+        !self.relocations_are_stripped()
+            && self
+                .data_directory(pe::IMAGE_DIRECTORY_ENTRY_BASERELOC)
+                .is_some()
+    }
+}
+
+/// The page rights a section's `Characteristics` describe.
+///
+/// # `IMAGE_SCN_MEM_EXECUTE` without `IMAGE_SCN_MEM_READ` is `READ | EXEC`
+///
+/// Not a concession, and not this emulator being lenient. The Windows loader
+/// maps such a section `PAGE_EXECUTE`, and on x86-64 `PAGE_EXECUTE` *is*
+/// readable: paging has no execute-only bit without EPT/MBEC. The same fact is
+/// already recorded one layer down in
+/// [`protection_to_permission`](crate::minidump_memory::protection_to_permission),
+/// which is why this function goes through the `PAGE_*` table rather than
+/// mapping the three characteristic bits onto the three permission bits
+/// directly: there is then exactly one place in the crate that decides what
+/// `PAGE_EXECUTE` means, and it is the one measured against the host in
+/// `rdex/tests/winapi_host_oracle.rs`.
+///
+/// A write-only section is the same story in the other direction: Windows maps
+/// it `PAGE_WRITECOPY`, which is readable too.
+pub fn characteristics_to_permission(characteristics: u32) -> Permission {
+    protection_to_permission(characteristics_to_protection(characteristics))
+}
+
+/// The `PAGE_*` constant the Windows loader derives from a section's
+/// `Characteristics`. This is the loader's own eight-way table, and the
+/// `WRITECOPY` entries are what it really uses for a writable section of a
+/// mapped image.
+pub fn characteristics_to_protection(characteristics: u32) -> u32 {
+    let exec = characteristics & pe::IMAGE_SCN_MEM_EXECUTE.0 != 0;
+    let read = characteristics & pe::IMAGE_SCN_MEM_READ.0 != 0;
+    let write = characteristics & pe::IMAGE_SCN_MEM_WRITE.0 != 0;
+    match (exec, read, write) {
+        (false, false, false) => MemoryProtection::PAGE_NOACCESS.bits(),
+        (false, false, true) => MemoryProtection::PAGE_WRITECOPY.bits(),
+        (false, true, false) => MemoryProtection::PAGE_READONLY.bits(),
+        (false, true, true) => MemoryProtection::PAGE_READWRITE.bits(),
+        (true, false, false) => MemoryProtection::PAGE_EXECUTE.bits(),
+        (true, false, true) => MemoryProtection::PAGE_EXECUTE_WRITECOPY.bits(),
+        (true, true, false) => MemoryProtection::PAGE_EXECUTE_READ.bits(),
+        (true, true, true) => MemoryProtection::PAGE_EXECUTE_READWRITE.bits(),
+    }
+}
+
+/// The name of a base relocation type, for an error message that has to be
+/// actionable.
+///
+/// Several numbers mean different things on different machines; where that is
+/// so, the alternatives are both named rather than one of them being guessed
+/// from the image's `Machine` field, because an image carrying one of these at
+/// all is already outside what this loader handles.
+fn relocation_type_name(typ: u16) -> &'static str {
+    match typ {
+        0 => "IMAGE_REL_BASED_ABSOLUTE",
+        1 => "IMAGE_REL_BASED_HIGH",
+        2 => "IMAGE_REL_BASED_LOW",
+        3 => "IMAGE_REL_BASED_HIGHLOW",
+        4 => "IMAGE_REL_BASED_HIGHADJ (consumes a second table entry as its addend)",
+        5 => "IMAGE_REL_BASED_MIPS_JMPADDR / ARM_MOV32 / RISCV_HIGH20",
+        7 => "IMAGE_REL_BASED_THUMB_MOV32 / RISCV_LOW12I",
+        8 => "IMAGE_REL_BASED_RISCV_LOW12S / LOONGARCH32_MARK_LA",
+        9 => "IMAGE_REL_BASED_MIPS_JMPADDR16 / IA64_IMM64",
+        10 => "IMAGE_REL_BASED_DIR64",
+        _ => "an unnamed type",
+    }
+}
+
+/// Refuse a machine this loader cannot map, and refuse a `Machine` that
+/// disagrees with the optional header's width.
+///
+/// The disagreement matters on its own: an image claiming `I386` in a PE32+
+/// header is not a 32-bit image with a typo, it is an image whose two
+/// statements about its own architecture do not match, and every later decision
+/// — which relocation type is expected, which ABI to call it with — would be
+/// made from whichever field was read first.
+fn check_machine(machine: u16, header_is_64_bit: bool) -> Result<()> {
+    let expected_64_bit = match machine {
+        MACHINE_AMD64 => true,
+        MACHINE_I386 => false,
+        other => bail!(
+            "this image is for machine {other:#06x}, and this loader maps x86-64 \
+             ({MACHINE_AMD64:#06x}) and x86 ({MACHINE_I386:#06x}) images only. There is no \
+             emulator behind any other architecture here, so mapping it would produce an address \
+             space nothing could run"
+        ),
+    };
+    if expected_64_bit != header_is_64_bit {
+        bail!(
+            "this image's file header says machine {machine:#06x} but its optional header is a \
+             {}-bit one. The two disagree about the image's architecture, and a loader that \
+             picked one of them would be guessing",
+            if header_is_64_bit { 64 } else { 32 }
+        );
+    }
+    Ok(())
+}
+
+/// Refuse a .NET image.
+///
+/// The COM descriptor directory means the entry point is a CLI token rather
+/// than machine code, and the image's real behaviour lives in metadata this
+/// emulator has no reader for. Mapping it would succeed and then execute the
+/// x86 stub that only exists to hand control to the runtime.
+fn check_not_managed(directories: &object::read::pe::DataDirectories<'_>) -> Result<()> {
+    if let Some(dir) = directories.get(pe::IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR)
+        && dir.virtual_address.get(LE) != 0
+    {
+        bail!(
+            "this is a .NET/CLI image: its COM descriptor directory is at RVA {:#x}. Its code is \
+             IL held in metadata, not the machine code this emulator runs, so it is refused \
+             rather than mapped",
+            dir.virtual_address.get(LE)
+        );
+    }
+    Ok(())
+}
+
+/// Refuse an image whose sections overlap each other or the headers.
+///
+/// Overlapping sections make the mapped bytes depend on the order the loader
+/// happened to copy them in, and the two sections normally carry different page
+/// rights — so "which permission does this page have" has no answer either.
+/// Packers produce these; so do hand-built images meant to confuse a parser.
+fn check_no_overlap(sections: &[MappedSection], size_of_headers: u32) -> Result<()> {
+    let mut ordered: Vec<&MappedSection> = sections.iter().collect();
+    ordered.sort_by_key(|section| section.rva);
+    let mut previous: Option<&MappedSection> = None;
+    for section in ordered {
+        if section.rva < size_of_headers {
+            bail!(
+                "section `{}` starts at RVA {:#x}, inside the {size_of_headers:#x} bytes of \
+                 headers. A section that overlaps the headers would overwrite the very table it \
+                 was read from",
+                section.name,
+                section.rva
+            );
+        }
+        if let Some(previous) = previous
+            && section.rva < previous.end_rva()
+        {
+            bail!(
+                "sections `{}` ({:#x}..{:#x}) and `{}` ({:#x}..{:#x}) overlap. Which bytes and \
+                 which page rights the overlap ends up with would depend only on the order they \
+                 were copied in",
+                previous.name,
+                previous.rva,
+                previous.end_rva(),
+                section.name,
+                section.rva,
+                section.end_rva()
+            );
+        }
+        previous = Some(section);
+    }
+    Ok(())
+}
+
+fn round_up_u32(value: u32, alignment: u32) -> u32 {
+    value.next_multiple_of(alignment)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `IMAGE_SCN_MEM_EXECUTE` alone is `READ | EXEC`, and the reason is a fact
+    /// about x86-64 paging rather than a convenience — see
+    /// [`characteristics_to_permission`].
+    #[test]
+    fn an_execute_only_section_is_readable() {
+        let permission = characteristics_to_permission(pe::IMAGE_SCN_MEM_EXECUTE.0);
+        assert!(permission.contains(Permission::EXEC));
+        assert!(
+            permission.contains(Permission::READ),
+            "PAGE_EXECUTE is readable on x86-64, so an execute-only section must be too; \
+             otherwise the section is unfetchable in this emulator"
+        );
+        assert!(!permission.contains(Permission::WRITE));
+    }
+
+    /// A write-only section is `PAGE_WRITECOPY` on Windows, which is readable.
+    #[test]
+    fn a_write_only_section_is_readable() {
+        let permission = characteristics_to_permission(pe::IMAGE_SCN_MEM_WRITE.0);
+        assert!(permission.contains(Permission::READ));
+        assert!(permission.contains(Permission::WRITE));
+        assert!(!permission.contains(Permission::EXEC));
+    }
+
+    /// The ordinary three, so the table is pinned at the values every real
+    /// image uses.
+    #[test]
+    fn the_usual_sections_get_the_usual_rights() {
+        let text =
+            characteristics_to_permission((pe::IMAGE_SCN_MEM_EXECUTE | pe::IMAGE_SCN_MEM_READ).0);
+        assert_eq!(text.bits(), (Permission::READ | Permission::EXEC).bits());
+
+        let rdata = characteristics_to_permission(pe::IMAGE_SCN_MEM_READ.0);
+        assert_eq!(rdata.bits(), Permission::READ.bits());
+
+        let data =
+            characteristics_to_permission((pe::IMAGE_SCN_MEM_READ | pe::IMAGE_SCN_MEM_WRITE).0);
+        assert_eq!(data.bits(), (Permission::READ | Permission::WRITE).bits());
+    }
+
+    /// A section with none of the three access bits gets no access, rather than
+    /// a default that would let a guest read bytes the image said it may not.
+    #[test]
+    fn a_section_with_no_access_bits_is_inaccessible() {
+        assert_eq!(
+            characteristics_to_permission(pe::IMAGE_SCN_CNT_INITIALIZED_DATA.0).bits(),
+            Permission::NONE.bits()
+        );
+    }
+
+    /// The cache and content flags carry no rights and must not add any.
+    #[test]
+    fn the_content_flags_do_not_grant_rights() {
+        let noisy = (pe::IMAGE_SCN_MEM_READ
+            | pe::IMAGE_SCN_CNT_CODE
+            | pe::IMAGE_SCN_CNT_INITIALIZED_DATA
+            | pe::IMAGE_SCN_CNT_UNINITIALIZED_DATA
+            | pe::IMAGE_SCN_MEM_SHARED
+            | pe::IMAGE_SCN_MEM_DISCARDABLE)
+            .0;
+        assert_eq!(
+            characteristics_to_permission(noisy).bits(),
+            Permission::READ.bits()
+        );
+    }
+
+    #[test]
+    fn a_machine_this_emulator_cannot_run_is_refused_by_number() {
+        let error = check_machine(0xaa64, true).expect_err("ARM64 has no emulator here");
+        assert!(
+            error.to_string().contains("0xaa64"),
+            "the refusal must name the machine, but said: {error}"
+        );
+    }
+
+    /// The two architecture statements in a PE must agree; picking one would be
+    /// guessing.
+    #[test]
+    fn a_machine_that_disagrees_with_the_optional_header_width_is_refused() {
+        assert!(check_machine(MACHINE_AMD64, false).is_err());
+        assert!(check_machine(MACHINE_I386, true).is_err());
+        assert!(check_machine(MACHINE_AMD64, true).is_ok());
+        assert!(check_machine(MACHINE_I386, false).is_ok());
+    }
+
+    fn section(name: &str, rva: u32, mapped_size: u32) -> MappedSection {
+        MappedSection {
+            name: name.to_string(),
+            rva,
+            mapped_size,
+            virtual_size: mapped_size,
+            raw_size: mapped_size,
+            characteristics: pe::IMAGE_SCN_MEM_READ.0,
+            permission: Permission::READ,
+        }
+    }
+
+    #[test]
+    fn overlapping_sections_are_refused_naming_both() {
+        let sections = vec![
+            section(".text", 0x1000, 0x2000),
+            section(".data", 0x2000, 0x1000),
+        ];
+        let error = check_no_overlap(&sections, 0x400).expect_err("these sections overlap");
+        let message = error.to_string();
+        assert!(
+            message.contains(".text") && message.contains(".data"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_section_inside_the_headers_is_refused() {
+        let sections = vec![section(".text", 0x200, 0x1000)];
+        let error = check_no_overlap(&sections, 0x400).expect_err("this section eats the headers");
+        assert!(error.to_string().contains(".text"), "{error}");
+    }
+
+    #[test]
+    fn sections_that_merely_touch_are_accepted() {
+        let sections = vec![
+            section(".text", 0x1000, 0x1000),
+            section(".data", 0x2000, 0x1000),
+        ];
+        assert!(check_no_overlap(&sections, 0x400).is_ok());
+    }
+
+    /// Every type this loader applies has a name, and so do the ones it
+    /// refuses — an error saying only "type 4" is an error a reader has to go
+    /// and look up.
+    #[test]
+    fn the_relocation_types_are_named() {
+        assert_eq!(relocation_type_name(3), "IMAGE_REL_BASED_HIGHLOW");
+        assert_eq!(relocation_type_name(10), "IMAGE_REL_BASED_DIR64");
+        assert!(relocation_type_name(4).contains("HIGHADJ"));
+        assert_eq!(relocation_type_name(0xfff), "an unnamed type");
+    }
+}

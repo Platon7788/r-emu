@@ -22,8 +22,7 @@ use iced_x86::IcedError;
 use iced_x86::code_asm::*;
 use rdex::process_trait::VmMemory;
 use rdex::winapi::memory::{PAGE_READONLY, PAGE_READWRITE};
-use rdex::winapi::trampoline::TRAMPOLINE_REGION_SIZE;
-use rdex::winapi::{TEB_LAST_ERROR_OFFSET, TEB_TLS_SLOTS_OFFSET, TRAMPOLINE_STRIDE};
+use rdex::winapi::{DEFAULT_TRAMPOLINE_SLOTS, TEB_LAST_ERROR_OFFSET, TEB_TLS_SLOTS_OFFSET};
 use rdex::{
     ApiCall, FunctionExecutor, ModuleInfo, ProcessArchitecture, ProcessTrait, WindowsEnvironment,
 };
@@ -42,9 +41,12 @@ const UNCAPTURED: u64 = 0x3_0000_0000;
 /// The TEB [`BareProcess`] reports.
 const TEB: u64 = 0x7fff_0000_0000;
 
-/// How many APIs the trampoline page has room for. Derived, not guessed, so it
-/// tracks the page size and stride rather than pinning today's numbers.
-const TRAMPOLINE_SLOTS: u64 = TRAMPOLINE_REGION_SIZE as u64 / TRAMPOLINE_STRIDE;
+/// How many slots the exhaustion fixture below asks for. Deliberately small —
+/// the default table holds [`DEFAULT_TRAMPOLINE_SLOTS`] imports and filling it
+/// to prove the refusal would be four thousand `String`s to make one point.
+/// The capacity is read back from the table rather than assumed, because the
+/// region rounds up to a whole page.
+const SMALL_TRAMPOLINE_TABLE: usize = 1;
 
 /// How much of the TEB the fixture backs with real pages.
 ///
@@ -1477,10 +1479,39 @@ fn an_ordinary_int3_outside_the_trampoline_page_is_still_a_no_op() {
 /// nowhere to go. `Trampolines::install` is idempotent, so the environment's
 /// own later call to it is a harmless no-op and the run reaches the
 /// registration step exactly as it would in the failing case this guards.
+/// The largest distinct-import count in `remu64-coverage/samples/`, measured
+/// with `cargo run --release -p remu64-coverage -- --imports`: `shell32.dll`,
+/// which imports 2916 functions. 62 of the 101 sample binaries exceed the 256
+/// slots this table used to have, and the median is 331 — so the old capacity
+/// was not a corner case, it was the common case.
+const LARGEST_SAMPLED_IMPORT_COUNT: usize = 2916;
+
+/// The default table has to fit a real binary, or Phase 2 cannot load one.
+///
+/// This is the number that motivated making the region a parameter, so it is
+/// pinned here rather than left to the constant's doc comment: a later change
+/// that shrinks the default back below a real program's import count fails
+/// here instead of failing inside somebody's load.
+#[test]
+fn the_default_trampoline_table_fits_the_largest_binary_in_the_sample() {
+    let environment = WindowsEnvironment::new(TEB);
+    let capacity = environment.state().trampolines.capacity();
+    assert_eq!(
+        capacity, DEFAULT_TRAMPOLINE_SLOTS,
+        "the default table must be the documented size"
+    );
+    assert!(
+        capacity > LARGEST_SAMPLED_IMPORT_COUNT,
+        "the default table holds {capacity} imports, but the largest binary in the coverage \
+         sample imports {LARGEST_SAMPLED_IMPORT_COUNT} — loading it would run out of slots"
+    );
+}
+
 #[test]
 fn a_failure_registering_the_defaults_leaves_the_environment_uninstalled() {
     let mut executor = FunctionExecutor::new(&PROCESS).unwrap();
-    let mut environment = WindowsEnvironment::new(TEB);
+    let mut environment =
+        WindowsEnvironment::new(TEB).with_trampoline_slots(SMALL_TRAMPOLINE_TABLE);
 
     // Claim the page first, then take every slot in it.
     environment
@@ -1488,7 +1519,8 @@ fn a_failure_registering_the_defaults_leaves_the_environment_uninstalled() {
         .trampolines
         .install(&mut executor.vm_context.engine)
         .unwrap();
-    for index in 0..TRAMPOLINE_SLOTS {
+    let capacity = environment.state().trampolines.capacity();
+    for index in 0..capacity {
         environment
             .state_mut()
             .trampolines

@@ -4,9 +4,13 @@
 //!
 //! An emulated import has to be a real address, because the guest does real
 //! things with it: stores it in an import thunk, hands it to `GetProcAddress`,
-//! compares it against null, `call`s it through a register. So we reserve a page
-//! of guest address space, give each registered API a 16-byte slot in it, and
-//! make the slot *trap* when executed.
+//! compares it against null, `call`s it through a register. So we reserve a
+//! region of guest address space, give each registered API a 16-byte slot in
+//! it, and make the slot *trap* when executed.
+//!
+//! The region is sized by the caller and defaults to
+//! [`DEFAULT_TRAMPOLINE_SLOTS`], whose doc comment carries the measurement that
+//! chose the number.
 //!
 //! The trap byte is `0xCC` — `INT3` — and the choice is forced by remu64's hook
 //! contract rather than by taste:
@@ -48,9 +52,35 @@ use crate::syscall::GuestEngine;
 /// of the page can be rejected rather than silently mapped to the wrong API.
 pub const TRAMPOLINE_STRIDE: u64 = 16;
 
-/// Size of the reserved region, and therefore
-/// `TRAMPOLINE_REGION_SIZE / TRAMPOLINE_STRIDE` = 256 emulated imports.
-pub const TRAMPOLINE_REGION_SIZE: usize = 0x1000;
+/// How many emulated imports a table holds unless the caller says otherwise.
+///
+/// **This was 256** — one page at [`TRAMPOLINE_STRIDE`] bytes a slot — and 256
+/// is not enough for a real program. Measured over the 101 shipped binaries in
+/// `remu64-coverage/samples/` (`cargo run --release -p remu64-coverage --
+/// --imports`, which reports each binary's distinct imported functions):
+///
+/// | distinct imports | binaries |
+/// |---|---|
+/// | > 256 | **62 of 101** |
+/// | > 512 | 28 |
+/// | > 1024 | 10 |
+/// | > 2048 | 2 |
+/// | > 4096 | **0** |
+///
+/// The median binary imports 331 functions and the largest, `shell32.dll`,
+/// imports 2916 — 11.4× the old capacity. Nothing in the sample exceeds 4096,
+/// so this default covers every one of them with room left for the emulated
+/// APIs the environment registers on its own behalf, and the failure it
+/// replaces was not subtle: [`Trampolines::reserve`] refuses, so *loading* a
+/// program with 300 imports failed outright.
+///
+/// 4096 slots is 64 KiB of guest address space — sixteen pages of `INT3`,
+/// which costs nothing next to the images being emulated.
+pub const DEFAULT_TRAMPOLINE_SLOTS: usize = 4096;
+
+/// Size of the region [`DEFAULT_TRAMPOLINE_SLOTS`] slots need.
+pub const DEFAULT_TRAMPOLINE_REGION_SIZE: usize =
+    DEFAULT_TRAMPOLINE_SLOTS * TRAMPOLINE_STRIDE as usize;
 
 /// Where the trampoline page goes if the caller does not choose.
 ///
@@ -71,6 +101,10 @@ const TRAP_OPCODE: u8 = 0xCC;
 /// The reserved page and the name that owns each slot in it.
 pub struct Trampolines {
     base: u64,
+    /// Bytes of address space the region occupies. A whole number of pages,
+    /// because [`MemoryTrait::map`] asserts that rather than returning an
+    /// error.
+    region_size: usize,
     installed: bool,
     /// Slot index to the name registered there, in registration order.
     slots: Vec<String>,
@@ -82,11 +116,27 @@ pub struct Trampolines {
 }
 
 impl Trampolines {
-    /// A table that has not been installed yet. No address is valid until
+    /// A table that has not been installed yet, with room for
+    /// [`DEFAULT_TRAMPOLINE_SLOTS`] imports. No address is valid until
     /// [`install`](Self::install) has fixed the base.
     pub fn new(base: u64) -> Self {
+        Self::with_slots(base, DEFAULT_TRAMPOLINE_SLOTS)
+    }
+
+    /// A table sized for at least `slots` imports.
+    ///
+    /// The region is rounded **up** to a whole page, so the capacity this
+    /// reports can exceed `slots`; [`capacity`](Self::capacity) is the number
+    /// that is true. `slots == 0` is rounded up to one page as well rather than
+    /// producing a zero-sized mapping, which [`MemoryTrait::map`] asserts on —
+    /// a table with no slots is useless but it is not a crash.
+    pub fn with_slots(base: u64, slots: usize) -> Self {
+        let bytes = slots.saturating_mul(TRAMPOLINE_STRIDE as usize);
+        let page = remu64::DEFAULT_PAGE_SIZE as usize;
+        let region_size = bytes.next_multiple_of(page).max(page);
         Self {
             base,
+            region_size,
             installed: false,
             slots: Vec::new(),
             by_name: HashMap::new(),
@@ -116,27 +166,28 @@ impl Trampolines {
                 .memory
                 .map(
                     candidate,
-                    TRAMPOLINE_REGION_SIZE,
+                    self.region_size,
                     Permission::READ | Permission::EXEC,
                 )
                 .is_ok()
             {
                 engine
                     .memory
-                    .write_code(candidate, &[TRAP_OPCODE; TRAMPOLINE_REGION_SIZE])?;
+                    .write_code(candidate, &vec![TRAP_OPCODE; self.region_size])?;
                 self.base = candidate;
                 self.installed = true;
                 return Ok(());
             }
-            candidate += TRAMPOLINE_REGION_SIZE as u64;
+            candidate += self.region_size as u64;
         }
 
         Err(EmulatorError::HookError(format!(
-            "could not reserve an API trampoline page: every candidate from {:#x} to {:#x} is \
-             already mapped. Choose an unused range with \
+            "could not reserve an API trampoline region of {:#x} bytes: every candidate from \
+             {:#x} to {:#x} is already mapped. Choose an unused range with \
              WindowsEnvironment::with_trampoline_base.",
+            self.region_size,
             self.base,
-            candidate - TRAMPOLINE_REGION_SIZE as u64
+            candidate - self.region_size as u64
         )))
     }
 
@@ -152,7 +203,29 @@ impl Trampolines {
 
     /// One past the last address of the reserved region.
     pub fn end(&self) -> u64 {
-        self.base + TRAMPOLINE_REGION_SIZE as u64
+        self.base + self.region_size as u64
+    }
+
+    /// Bytes of guest address space the region occupies.
+    pub fn region_size(&self) -> usize {
+        self.region_size
+    }
+
+    /// How many emulated imports this table can hold. Derived from the region
+    /// size, never assumed, so a caller filling the table cannot pin a number
+    /// that the region size has moved out from under.
+    pub fn capacity(&self) -> usize {
+        self.region_size / TRAMPOLINE_STRIDE as usize
+    }
+
+    /// How many slots are taken.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Whether no import has been registered yet.
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
     }
 
     /// Whether `address` falls in the reserved region at all — slot-aligned or
@@ -180,11 +253,12 @@ impl Trampolines {
         }
 
         let index = self.slots.len();
-        if (index as u64 + 1) * TRAMPOLINE_STRIDE > TRAMPOLINE_REGION_SIZE as u64 {
+        if index >= self.capacity() {
             return Err(EmulatorError::HookError(format!(
-                "out of API trampoline slots ({} of {}) while registering `{}`",
+                "out of API trampoline slots ({} of {}) while registering `{}`. Ask for more with \
+                 WindowsEnvironment::with_trampoline_slots.",
                 index,
-                TRAMPOLINE_REGION_SIZE as u64 / TRAMPOLINE_STRIDE,
+                self.capacity(),
                 name
             )));
         }
@@ -234,5 +308,68 @@ impl Trampolines {
 
     fn address_of_slot(&self, index: usize) -> u64 {
         self.base + index as u64 * TRAMPOLINE_STRIDE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: u64 = 0x0000_7FFE_0000_0000;
+    const PAGE: usize = remu64::DEFAULT_PAGE_SIZE as usize;
+
+    /// The default is the measured one, and it is a whole number of pages.
+    #[test]
+    fn the_default_table_holds_the_documented_number_of_imports() {
+        let table = Trampolines::new(BASE);
+        assert_eq!(table.capacity(), DEFAULT_TRAMPOLINE_SLOTS);
+        assert_eq!(table.region_size(), DEFAULT_TRAMPOLINE_REGION_SIZE);
+        assert_eq!(table.region_size() % PAGE, 0);
+        assert_eq!(table.end() - table.base(), table.region_size() as u64);
+    }
+
+    /// The region has to be a whole number of pages because
+    /// [`MemoryTrait::map`] *asserts* that rather than returning an error — an
+    /// unaligned size would abort the process from inside `install`.
+    #[test]
+    fn an_odd_slot_count_is_rounded_up_to_a_whole_page() {
+        for slots in [0usize, 1, 3, 100, 257, 4097] {
+            let table = Trampolines::with_slots(BASE, slots);
+            assert_eq!(
+                table.region_size() % PAGE,
+                0,
+                "{slots} slots produced a region of {:#x} bytes, which `map` would assert on",
+                table.region_size()
+            );
+            assert!(
+                table.capacity() >= slots.max(1),
+                "{slots} slots must not round *down*, but the capacity is {}",
+                table.capacity()
+            );
+        }
+    }
+
+    /// 256 was the old capacity and 62 of the 101 sample binaries need more
+    /// than that; the point of the parameter is that the new default is bigger.
+    #[test]
+    fn the_default_is_larger_than_the_single_page_it_replaced() {
+        assert!(
+            Trampolines::new(BASE).capacity() > PAGE / TRAMPOLINE_STRIDE as usize,
+            "the default table must hold more than the one page it used to be"
+        );
+    }
+
+    /// Reserving before `install` is refused, so no address is handed out that
+    /// a later probe could move.
+    #[test]
+    fn a_reservation_before_install_is_refused_by_name() {
+        let error = Trampolines::new(BASE)
+            .reserve("HeapAlloc")
+            .expect_err("no slot exists before the region is mapped")
+            .to_string();
+        assert!(
+            error.contains("HeapAlloc"),
+            "the refusal must name the import, but said: {error}"
+        );
     }
 }

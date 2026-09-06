@@ -91,6 +91,14 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // Linux runner cannot call. Unset there, every export comparison would skip
     // and the gate would still be green.
     ("RDEX_REQUIRE_PE_SYMBOLIZER_ORACLE", "1"),
+    // `rdex/tests/pe_image_host_oracle.rs`'s gate, Windows-only for the third
+    // time and for the third variant of the same reason: its reference is this
+    // host's *memory manager*, asked to map a PE as an image with
+    // `LOAD_LIBRARY_AS_IMAGE_RESOURCE`, which is the only implementation of
+    // section mapping and base relocation available to compare against. Unset
+    // on a Linux runner, every byte comparison would skip and the gate would
+    // still be green.
+    ("RDEX_REQUIRE_PE_LOAD_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

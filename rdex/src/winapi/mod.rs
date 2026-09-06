@@ -55,7 +55,10 @@ pub use heap::{
 };
 pub use last_error::TEB_LAST_ERROR_OFFSET;
 pub use tls::{TEB_TLS_SLOTS_OFFSET, TLS_MINIMUM_AVAILABLE, TlsSlots};
-pub use trampoline::{DEFAULT_TRAMPOLINE_BASE, TRAMPOLINE_STRIDE, Trampolines};
+pub use trampoline::{
+    DEFAULT_TRAMPOLINE_BASE, DEFAULT_TRAMPOLINE_REGION_SIZE, DEFAULT_TRAMPOLINE_SLOTS,
+    TRAMPOLINE_STRIDE, Trampolines,
+};
 pub use virtual_memory::{
     ALLOCATION_GRANULARITY, DEFAULT_VIRTUAL_BASE, MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_PRIVATE,
     MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION_SIZE, VirtualRegions,
@@ -442,8 +445,24 @@ impl WindowsEnvironment {
     /// process inside `install` instead of being reported here.
     pub fn with_trampoline_base(mut self, base: u64) -> Result<Self> {
         check_page_aligned("trampoline base", base)?;
-        self.state.trampolines = Trampolines::new(base);
+        let slots = self.state.trampolines.capacity();
+        self.state.trampolines = Trampolines::with_slots(base, slots);
         Ok(self)
+    }
+
+    /// Size the trampoline region for at least `slots` emulated imports,
+    /// instead of [`DEFAULT_TRAMPOLINE_SLOTS`]. Only meaningful before
+    /// [`install`](Self::install).
+    ///
+    /// A PE loaded from disk needs one slot per distinct import — see
+    /// [`DEFAULT_TRAMPOLINE_SLOTS`] for what real binaries ask for — and the
+    /// default is sized from that measurement, so this is for an image that
+    /// exceeds even it. The region is rounded up to a whole page, so the
+    /// capacity may be larger than the request; nothing is ever rounded down.
+    pub fn with_trampoline_slots(mut self, slots: usize) -> Self {
+        let base = self.state.trampolines.base();
+        self.state.trampolines = Trampolines::with_slots(base, slots);
+        self
     }
 
     /// Put the heap somewhere other than [`DEFAULT_HEAP_BASE`], or give it a

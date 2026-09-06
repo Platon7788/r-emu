@@ -301,19 +301,44 @@ at ~2000× the cost.
 Deliverable: `rdex` executes functions out of a **PE file** as well as out of a dump, x64
 first, with a hardware oracle behind the loader. No 32-bit work is needed for any of it.
 
-- [ ] **5.1 Grow the trampoline region.** `TRAMPOLINE_REGION_SIZE / TRAMPOLINE_STRIDE` is
+- [x] **5.1 Grow the trampoline region.** `TRAMPOLINE_REGION_SIZE / TRAMPOLINE_STRIDE` is
   **256 slots** today; a real EXE importing kernel32 + user32 + msvcrt exceeds that routinely.
   Make it a parameter defaulting to ~4096 slots. This gates everything after it.
-- [ ] **5.2 PE parsing, section mapping, `characteristics_to_permission`.** Add `object`
+  **Done, and the overrun was measured rather than asserted** (`cargo run --release -p
+  remu64-coverage -- --imports`, 101 binaries): **62 of 101 exceed 256**, 28 exceed 512, 10
+  exceed 1024, 2 exceed 2048 and **none exceeds 4096**. The median binary imports 331 distinct
+  functions and the largest, `shell32.dll`, imports **2916** — 11.4x the old capacity. So 256
+  was not a corner case, it was the common case, and 4096 covers the whole sample.
+  `Trampolines::with_slots` / `WindowsEnvironment::with_trampoline_slots` are the parameter;
+  the region rounds up to a whole page and `capacity()` reports the truth.
+- [x] **5.2 PE parsing, section mapping, `characteristics_to_permission`.** Add `object`
   (`default-features = false, features = ["read_core", "pe", "std"]`) — verified to need no new
   transitive crates beyond `memchr`, which the lock already carries. `IMAGE_SCN_MEM_EXECUTE`
   without `MEM_READ` maps to **`READ | EXEC`**: it is the same trap `PAGE_EXECUTE` was, and the
   Windows loader itself maps such a section `PAGE_EXECUTE_READ`, so this is not a concession.
   `.bss` zero-fill where `VirtualSize > SizeOfRawData`.
-- [ ] **5.3 Base relocations.** Preferred base by default (an analyst's disassembler shows
+  **Done as `rdex/src/pe_image.rs`.** The dependency question was re-taken with the third option
+  on the table and `object` still won; the reason, and the fact that `remu64-coverage/src/pe.rs`
+  stays where it is with the opposite contract, is written into that module's header rather than
+  left in a report. Verified fact 11 was re-measured and holds exactly: `cargo tree` shows
+  `object 0.40.0 -> memchr 2.8.3` and nothing else, and the lock already carried that memchr.
+  `characteristics_to_permission` routes the three characteristic bits through the *Windows
+  section-to-`PAGE_*` table* and then through `protection_to_permission`, so "PAGE_EXECUTE is
+  readable on x86-64" is decided in exactly one place in the crate — the one already measured
+  against the host.
+- [x] **5.3 Base relocations.** Preferred base by default (an analyst's disassembler shows
   preferred-base addresses). `ABSOLUTE`/`HIGHLOW`/`DIR64`; **any other type is an error naming
   it**, never a skip — a skipped relocation is a wrong pointer that surfaces thousands of
   instructions later with nothing connecting the two.
+  **Done, and the walk runs even when the delta is zero**, so an image carrying an unapplicable
+  type is refused at its preferred base too rather than at whichever caller first moved it.
+  Two checks stand behind it and neither needed 5.6: the same file loaded at two bases, with
+  every *differing byte* required to lie inside a recorded relocation site and every site
+  required to have moved by exactly the delta; and `rdex/tests/pe_image_host_oracle.rs`, which
+  runs the same comparison over real system DLLs. **A finding from building that oracle:** the
+  Windows loader rewrites `OptionalHeader.ImageBase` in the *mapped* header when it relocates an
+  image, and `PeImage` now does the same — without it a relocated image's own header
+  disagreed with where it was, which is what position-independent code reads to find itself.
 - [ ] **5.4 `PeProcess`, a second `ProcessTrait`.** Owned `OwnedMemory` image with relocations
   applied *before* the memory is handed out — **not** in the CoW overlay, because
   `reset_for_reuse` resets the overlay to the base and would silently return an unrelocated

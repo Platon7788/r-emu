@@ -15,6 +15,7 @@ pub mod executor;
 pub mod fastcall;
 pub mod minidump_loader;
 pub mod minidump_memory;
+pub mod pe_image;
 pub mod pe_symbolizer;
 pub mod process_trait;
 pub mod stack_manager;
@@ -31,6 +32,9 @@ pub use executor::FunctionExecutor;
 pub use fastcall::{ArgumentType, CallingConvention, FName, FString, MarshalledCall, ReturnKind};
 pub use minidump_loader::MinidumpLoader;
 pub use minidump_memory::{MinidumpMemory, protection_to_permission};
+pub use pe_image::{
+    MappedSection, PeImage, RelocationKind, RelocationSite, characteristics_to_permission,
+};
 pub use process_trait::{MemoryRegion, ModuleInfo, ProcessArchitecture, ProcessTrait};
 pub use stack_manager::StackManager;
 pub use syscall::{CallAbi, GuestEngine, NtStatus, SyscallDispatcher};

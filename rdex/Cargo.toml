@@ -15,6 +15,17 @@ iced-x86 = "1.21"
 clap = { version = "4.6", features = ["derive"] }
 colored = "3.1"
 pdb = { git = "https://github.com/trumank/pdb", version = "0.8.0" }
+# The PE *loader* (`pe_image.rs`) parses hostile files off disk, which is a
+# different job from `remu64-coverage/src/pe.rs`'s deliberately lenient sweep of
+# a trusted corpus — see that module's "Why `object` and not the reader this
+# workspace already has" section. Measured cost: one crate. `--no-default-features`
+# with these three features resolves to `object -> memchr 2.8.3`, and `memchr
+# 2.8.3` is already in the workspace lock.
+object = { version = "0.40", default-features = false, features = [
+    "read_core",
+    "pe",
+    "std",
+] }
 
 [dev-dependencies]
 # The Win64 ABI test hand-assembles the callee it calls. Same crate rdex
