@@ -246,6 +246,26 @@ const MUTANTS_SCOPE: &[MutantsTarget] = &[
         because: "carries the VMOVD/VMOVQ handler, whose whole correctness is one \
                   accessor choice and one zero-extension width",
     },
+    MutantsTarget {
+        path: "remu64/src/cpu.rs",
+        slug: "cpu",
+        because: "holds `try_write_xmm` and `try_write_xmm_legacy`, the pair that is one \
+                  identifier apart and decides whether bits 255:128 are zeroed or \
+                  preserved for *every* vector instruction at once. \
+                  tests/differential/legacy_sse_wide.rs exists because that distinction \
+                  was got wrong across ~135 call sites and nothing noticed; a mutation \
+                  inside the accessors themselves is the same bug one level lower, where \
+                  no per-instruction case can see it",
+    },
+    MutantsTarget {
+        path: "remu64/src/memory.rs",
+        slug: "memory",
+        because: "the workspace's other default-deny decision, and evex.rs is in this \
+                  scope precisely because default-deny decisions fail *open* and \
+                  silently: a mutated permission check or region split admits an access \
+                  that should have faulted, and every test that was not asking about \
+                  permissions still passes",
+    },
 ];
 
 /// The fixed part of the `cargo mutants` invocation, with the argument for
@@ -743,6 +763,141 @@ fn read_counts(dir: &Path) -> Result<(Counts, Vec<String>), String> {
     Ok((counts, missed))
 }
 
+// ---------------------------------------------------------------------------
+// "Did this run actually happen?" — the check that `unviable` is a measurement
+// ---------------------------------------------------------------------------
+//
+// [`Counts`] above argues at length that an `unviable` mutant must not be
+// folded into `caught`, because a mutant that did not compile is one no test
+// ever ran against. That argument has a hole, and a run on 2026-09-06 fell
+// straight through it.
+//
+// The host's system drive filled to 635 MB free. Windows could then no longer
+// start a process, so **192 consecutive mutants failed with
+// `STATUS_DLL_INIT_FAILED` (-1073741502) before `rustc` was reached**.
+// cargo-mutants correctly reported "the build did not succeed", which it scores
+// as `unviable` — the only category it has for that. The outcome files then
+// said `caught=3 missed=0 unviable=193`, which *adds up*, contains no survivor
+// the record does not name, and would have made `cargo xtask mutants` print
+// `ok: every survivor is one the record names and argues for`.
+//
+// A green verdict over 192 mutants that were never compiled is precisely this
+// project's fourth rule — a test that cannot fail — reappearing inside the
+// machine built to enforce it. So the distinction `Counts` draws needs one more
+// notch:
+//
+//   * `caught`   — it compiled, a test ran, the test failed. Measured.
+//   * `missed`   — it compiled, every test ran, all passed. Measured.
+//   * `unviable` — it was compiled and **rejected**. Measured, differently.
+//   * *nothing at all* — the compiler never ran. **Not a measurement**, and
+//     not a category cargo-mutants has, so this is where it has to be caught.
+//
+// The evidence is in the per-mutant logs, which cargo-mutants ends with
+// `*** result: {Exit:?}` for each phase. Its `Exit` enum is `Success`,
+// `Failure(i32)`, `Timeout`, `Signalled(i32)` and `Other`, so the rule below
+// reads off it directly rather than pattern-matching on prose.
+
+/// cargo's exit status when it ran to completion and something *underneath* it
+/// failed — a compile error, or a failing test.
+///
+/// This is the one failing code that means the measurement happened. Every
+/// other one means cargo, or the toolchain under it, never got far enough to
+/// judge anything.
+const CARGO_RAN_AND_JUDGED: &str = "101";
+
+/// Whether one `*** result:` value means the tool it names **never ran**.
+///
+/// `Timeout` is deliberately *not* a never-ran: it is cargo-mutants' own
+/// outcome for a mutant that built and then hung, which is a real measurement
+/// and is counted in its own column. `Signalled(..)` and `Other` are, because
+/// neither is a verdict about the mutant.
+fn phase_never_ran(status: &str) -> bool {
+    match status.trim() {
+        "Success" | "Timeout" => false,
+        other => match other
+            .strip_prefix("Failure(")
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            Some(code) => code.trim() != CARGO_RAN_AND_JUDGED,
+            // `Signalled(9)`, `Other`, and anything a future cargo-mutants
+            // adds. Unknown is treated as never-ran on purpose: the safe
+            // default for a gate is to refuse and be told, not to pass.
+            None => true,
+        },
+    }
+}
+
+/// The first phase in one mutant's log whose tool never ran, if any.
+fn log_never_ran(log: &str) -> Option<&str> {
+    log.lines()
+        .filter_map(|line| line.trim().strip_prefix("*** result: "))
+        .find(|status| phase_never_ran(status))
+}
+
+/// Every log in a finished run whose cargo never ran, as `(log file, status)`.
+///
+/// Reads the whole `log/` directory rather than only the logs of mutants scored
+/// `unviable`, because the mutant-to-filename mapping is cargo-mutants' own
+/// business and guessing it is how a check like this quietly stops matching. A
+/// launch failure anywhere in the run is worth refusing over regardless of
+/// which column it landed in — including in `baseline.log`.
+fn runs_that_never_happened(log_dir: &Path) -> Result<Vec<(String, String)>, String> {
+    let entries = std::fs::read_dir(log_dir).map_err(|err| {
+        format!(
+            "could not read {}: {err}\nWithout the per-mutant logs there is no way to \
+             tell a mutant that was compiled and rejected from one the compiler never \
+             ran on, so the run cannot be adjudicated.",
+            log_dir.display()
+        )
+    })?;
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("reading {}: {err}", log_dir.display()))?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("log") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|err| format!("could not read {}: {err}", path.display()))?;
+        if let Some(status) = log_never_ran(&text) {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            found.push((name, status.to_string()));
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// The message for a run that did not happen. Separate from the IO above so the
+/// wording — which is the whole point of the check — is testable.
+fn never_ran_failure(path: &str, never: &[(String, String)]) -> String {
+    let mut detail = format!(
+        "{path}: {} of this run's phases never ran at all.\n\n",
+        never.len()
+    );
+    for (name, status) in never.iter().take(5) {
+        detail.push_str(&format!("  {name}: *** result: {status}\n"));
+    }
+    if never.len() > 5 {
+        detail.push_str(&format!("  ... and {} more\n", never.len() - 5));
+    }
+    detail.push_str(
+        "\nThese are not `unviable` mutants. An unviable mutant was compiled and \
+         rejected; these were never compiled, because cargo — or the toolchain under \
+         it — could not be started. cargo-mutants has no column for that, so it scores \
+         them `unviable`, the counts add up, no survivor appears, and this command \
+         would otherwise print `ok` over mutants nothing was ever run against. That is \
+         a test that cannot fail, which is the one defect this whole record exists to \
+         find.\n\nThe run is void. Fix the host — on Windows, exit -1073741502 is \
+         STATUS_DLL_INIT_FAILED, which a full system drive produces because the \
+         pagefile cannot grow — and measure it again. Do not record it.",
+    );
+    detail
+}
+
 /// A block a human can paste into the record, for a file that has none yet.
 fn suggest_block(path: &str, counts: &Counts, missed: &[String]) -> String {
     let mut out = format!(
@@ -879,6 +1034,22 @@ fn run_mutants(args: &[String]) -> ExitCode {
         }
 
         let dir = outcome_dir(&out_dir);
+
+        // Before any count is believed: did this run happen? A host that cannot
+        // start a process scores every mutant `unviable`, which adds up and
+        // names no survivor. See `runs_that_never_happened`.
+        match runs_that_never_happened(&dir.join("log")) {
+            Ok(never) if !never.is_empty() => {
+                failures.push(never_ran_failure(target.path, &never));
+                continue;
+            }
+            Ok(_) => {}
+            Err(why) => {
+                failures.push(format!("{}: {why}", target.path));
+                continue;
+            }
+        }
+
         let (counts, missed) = match read_counts(&dir) {
             Ok(pair) => pair,
             Err(why) => {
@@ -1585,6 +1756,70 @@ mod tests {
                 .into_iter()
                 .map(String::from)
                 .collect::<BTreeSet<String>>()
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // "Did this run actually happen?"
+    //
+    // The regression these pin is a real void run: the host's system drive
+    // filled, Windows stopped being able to start a process, and 192 mutants
+    // were scored `unviable` having never reached `rustc`. The counts added
+    // up and no survivor appeared, so the command said `ok`.
+    // -----------------------------------------------------------------
+
+    /// The exact status the void run wrote 192 times, and the ones that must
+    /// keep passing beside it.
+    #[test]
+    fn a_phase_that_could_not_start_is_not_a_measurement() {
+        // STATUS_DLL_INIT_FAILED: the process could not be created at all.
+        assert!(phase_never_ran("Failure(-1073741502)"));
+        // cargo ran and judged: a compile error, or a failing test.
+        assert!(!phase_never_ran("Failure(101)"));
+        assert!(!phase_never_ran("Success"));
+        // A mutant that built and then hung is a real outcome with its own
+        // column, not a run that never happened.
+        assert!(!phase_never_ran("Timeout"));
+        // Anything else, including whatever a future cargo-mutants adds:
+        // refuse and be told, rather than pass.
+        assert!(phase_never_ran("Failure(1)"));
+        assert!(phase_never_ran("Signalled(9)"));
+        assert!(phase_never_ran("Other"));
+        assert!(phase_never_ran("SomethingNew(3)"));
+    }
+
+    /// A log carries one `*** result:` per phase, so the check has to look at
+    /// all of them: a build that never started is followed by no test at all.
+    #[test]
+    fn a_log_is_read_phase_by_phase() {
+        let healthy = "*** cargo test --no-run\n*** result: Success\n\
+                       *** cargo test\n*** result: Failure(101)\n";
+        assert_eq!(log_never_ran(healthy), None);
+
+        let void = "*** remu64/src/x.rs:1:1: replace foo with 0\n\
+                    *** cargo test --no-run\n*** result: Failure(-1073741502)\n";
+        assert_eq!(log_never_ran(void), Some("Failure(-1073741502)"));
+
+        // Nothing to say about a log with no result line yet — the run is
+        // still going, and `read_counts` is what reports an unfinished run.
+        assert_eq!(log_never_ran("*** cargo test --no-run\n"), None);
+    }
+
+    /// The message has to say the run is void and must not be recorded,
+    /// because the failure mode is that somebody records it.
+    #[test]
+    fn the_never_ran_message_refuses_the_run_rather_than_reporting_a_count() {
+        let never = vec![(
+            "data_transfer.rs_line_996_col_17.log".to_string(),
+            "Failure(-1073741502)".to_string(),
+        )];
+        let message = never_ran_failure("remu64/src/engine/instructions/data_transfer.rs", &never);
+        assert!(message.contains("never ran"), "{message}");
+        assert!(message.contains("not `unviable`"), "{message}");
+        assert!(message.contains("Do not record it"), "{message}");
+        assert!(
+            message.contains("data_transfer.rs_line_996_col_17.log"),
+            "{message}"
         );
     }
 

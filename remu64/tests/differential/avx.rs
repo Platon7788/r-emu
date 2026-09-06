@@ -202,10 +202,14 @@ static AVX_SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 
 /// Whether this machine can run the encodings below at all.
 ///
-/// A VEX.256 instruction on a pre-AVX host raises #UD inside the stub, which
-/// takes the process down rather than failing a test — the same hazard as a
-/// faulting DIV. Checking is cheap and makes the suite portable to a machine
-/// that has none.
+/// A VEX.256 instruction on a pre-AVX host raises #UD inside the stub.
+/// Checking is cheap and makes the suite portable to a machine that has none.
+///
+/// This used to say the #UD *takes the process down*, and since `veh.rs` it
+/// does not: the fault net catches it and the case fails by name. The gate is
+/// still right, and for a better reason than the crash — a row whose encoding
+/// the host cannot execute has no hardware answer to compare against, so
+/// running it would turn a missing feature into a manufactured divergence.
 pub(crate) fn host_has_avx() -> bool {
     avx_check(
         std::arch::is_x86_feature_detected!("avx"),

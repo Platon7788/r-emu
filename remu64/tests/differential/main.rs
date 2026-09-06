@@ -291,13 +291,31 @@
 //!   `Mode16` stays out of reach by this route, and that was measured: a scan
 //!   of every RPL=3 GDT selector found no user-reachable 16-bit code segment.
 //! - **Faulting instructions**, meaning the ones whose whole behaviour is to
-//!   leave the stub the hard way: INT3 and `INT imm8`, UD2, SYSCALL's mode
-//!   transfer, INTO with OF set, and IRET through a frame the harness never
-//!   builds. remu64's side is no better — it reports IRET and a set-OF INTO as
-//!   `FaultsInUserMode` whatever the frame holds — so the comparison has no
-//!   second half either. Hand-written instead, and this is which file covers
-//!   what: `interrupt_test.rs` (INT3, `INT imm8`, SYSCALL), `ud2_test.rs`
-//!   (UD2), `user_mode_fault_test.rs` (IRET, INTO in both OF states, port I/O).
+//!   leave the stub the hard way. This bullet used to say that all of them are
+//!   out of reach because a fault inside the stub takes the test process down;
+//!   that was true of the harness and it is not true any more. `veh.rs`
+//!   installs a vectored exception handler that runs before the process dies,
+//!   names the exception and resumes at a recovery pad, and `faults.rs` is the
+//!   roster built on it. **UD2 and all three IRET widths are covered**: both
+//!   engines refuse them, which is the comparison.
+//!
+//!   Three are still out of reach and for two different reasons, which is why
+//!   `oracle.rs` now carries two exemptions where it carried one. INT3,
+//!   `INT imm8` and SYSCALL are caught by the net perfectly well — the
+//!   obstacle is that **remu64 delegates an interrupt to a hook and
+//!   continues**, deliberately, so the comparison would be red on every draw
+//!   for a design decision. INTO is the only row whose reason is still the
+//!   harness: it is a CODE32 encoding and the net is armed around the 64-bit
+//!   stub. Hand-written for those: `interrupt_test.rs` (INT3, `INT imm8`,
+//!   SYSCALL) and `user_mode_fault_test.rs` (INTO in both OF states, port
+//!   I/O). `ud2_test.rs` and `user_mode_fault_test.rs`'s `Iretd` case are now
+//!   the *fallback* for rows the oracle covers rather than the only coverage
+//!   they have.
+//!
+//!   The net is armed around **every** stub call, not only the declared
+//!   faulting ones, so an unexpected fault anywhere in this suite is now a
+//!   named failure — case, iteration, seed, exception code and byte offset —
+//!   instead of a dead process carrying every other test's result with it.
 //!
 //!   **DIV and IDIV are not in that class**, though they were listed in it
 //!   until the P1.12 review. #DE is avoidable rather than inherent: the harness
@@ -570,6 +588,7 @@ mod clmul;
 mod counters32;
 mod decode;
 mod evex_forms;
+mod faults;
 mod final_forms;
 mod floats;
 mod fma;
@@ -586,6 +605,7 @@ mod stack32;
 mod state;
 mod strings;
 mod transfers;
+mod veh;
 mod vex_vector_forms;
 mod x87;
 mod xsave;
@@ -1127,9 +1147,13 @@ pub struct Vsib {
 /// generated fits in `width` bits; for `IDIV` the high half is discarded
 /// entirely in favour of a sign extension, so the dividend is a `width`-bit
 /// signed value and the `2 * width`-bit dividends the instruction can also take
-/// are not reached. Those are the inputs whose answer is `#DE`, and the stub
-/// runs in-process, so `#DE` kills the test process rather than failing a case —
-/// **that half stays exempt in prose while the arithmetic itself stops being**.
+/// are not reached. Those are the inputs whose answer is `#DE`, and
+/// **that half stays uncovered while the arithmetic itself stops being**.
+/// This paragraph used to give the reason as *the stub runs in-process, so
+/// `#DE` kills the test process rather than failing a case*, and `veh.rs` has
+/// made that false: the fault net catches a `#DE` and would report it by name.
+/// What is left is a choice rather than a limit — a `.faulting()` `DIV` case is
+/// writable now, and nobody has written one.
 /// remu64's own `#DE` path is covered hand-written, by
 /// `remu64/tests/mul_div_test.rs`'s `test_div_by_zero`.
 ///
@@ -1539,6 +1563,14 @@ pub struct Case {
     /// This case is a `DIV` or `IDIV`, and its operands are constrained after
     /// the draw so that `#DE` cannot happen. See [`DivPlan`].
     pub divide: Option<DivPlan>,
+    /// **This case is expected to fault on both engines**, and what is compared
+    /// is the pair of refusals rather than a pair of states. See
+    /// [`Case::faulting`] and `faults.rs`.
+    pub faults: bool,
+    /// Windows of the drawn scratch stack this case **zeroes** after the draw
+    /// and before either engine sees them, as `(offset from the entry RSP,
+    /// width in bytes)`. See [`Case::zeroing`].
+    pub zeroed: Vec<(i32, usize)>,
 }
 
 impl Case {
@@ -1574,7 +1606,80 @@ impl Case {
             masked: None,
             bounded_lanes: false,
             divide: None,
+            faults: false,
+            zeroed: Vec::new(),
         }
+    }
+
+    /// Zero `width` bytes of the drawn scratch stack at `offset` from the entry
+    /// RSP, after the draw and before either engine is handed it.
+    ///
+    /// The fourth post-draw constraint, and the same shape as the other three
+    /// — [`Case::cl_max`], [`Case::implicit_pointer`] and [`DivPlan`]: the
+    /// harness narrows what was drawn *once*, in one place, and hands the
+    /// narrowed thing to both engines, so the constraint cannot make them
+    /// disagree about their input.
+    ///
+    /// It exists so a case can be a **single instruction** and still control a
+    /// structure that instruction reads out of memory. `faults.rs`'s `IRET`
+    /// cases need a null CS in the frame; expressing that as a `mov` in front
+    /// of the `IRET` works and is what they did first, but it makes the `IRET`
+    /// row *sequence-only* coverage in the census — scaffolding rather than a
+    /// case's own subject — over a preamble that is not part of the thing being
+    /// tested. As a constraint the blob is the instruction and nothing else.
+    ///
+    /// Zeroing rather than planting an arbitrary value, because that is what
+    /// the one caller needs and a wider knob would be an invitation to smuggle
+    /// input shaping into a place the report cannot see. `describe_input` does
+    /// not print the stack.
+    pub fn zeroing(mut self, offset: i32, width: usize) -> Self {
+        assert!(
+            (STACK_OFF as i32 + offset) >= STACK_LO as i32
+                && (STACK_OFF as i32 + offset) as usize + width <= STACK_HI,
+            "a zeroed window must be inside the compared stack window"
+        );
+        self.zeroed.push((offset, width));
+        self
+    }
+
+    /// A case whose subject **must fault on both engines**, and whose
+    /// comparison is that pair of refusals.
+    ///
+    /// It exists because a fault inside the stub no longer takes the process
+    /// down: `veh.rs` installs a vectored handler that names the exception and
+    /// resumes at the stub's recovery pad, so "the hardware refused this
+    /// encoding" is now a value the harness can hold beside remu64's `Err`.
+    /// Before that it was a crash, which is why the seven encodings this
+    /// unlocks spent so long behind an exemption whose reason was about the
+    /// harness rather than about them.
+    ///
+    /// **The declaration is checked in both directions**, in `finish`: a case
+    /// that declares `.faulting()` and whose draws did not all fault is a case
+    /// whose subject is not what its name says, and a case that faulted
+    /// without declaring it is a failure — the net reports, it does not
+    /// forgive. There is no arm in which a fault is quietly ignored.
+    ///
+    /// The subject has to fault **architecturally**, not merely usually. That
+    /// is `DivPlan`'s rule read backwards: `faults.rs`'s `IRET` cases plant a
+    /// null CS in the frame rather than trusting the drawn stack noise to be
+    /// an invalid selector, for exactly the reason `DivPlan` shapes a divisor
+    /// rather than hoping it is non-zero.
+    pub fn faulting(mut self) -> Self {
+        // The net is armed by `NativeOracle::run` and by nothing else, so a
+        // Mode32 faulting case would never see the hardware's half — it would
+        // report "remu64 refused and the host did not" on every draw, and the
+        // reason would be invisible in the message. Refusing here is the
+        // `Case::cl_max` rule: a builder that silently does nothing in one mode
+        // is worse than one that will not compile the case at all.
+        assert!(
+            !self.mode32,
+            "{}: a Mode32 case cannot be `.faulting()`. See oracle.rs's \
+             'faults inside the 32-bit excursion' exemption for what would have \
+             to change first.",
+            self.name
+        );
+        self.faults = true;
+        self
     }
 
     /// A case that runs in 32-bit mode on both engines: `EngineMode::Mode32` on
@@ -2225,6 +2330,9 @@ pub struct Harness {
     /// what has to be reached is a set of mask *shapes*: every element enabled,
     /// every element disabled, and a mixture. See [`MaskTally`].
     mask_reach: Vec<MaskTally>,
+    /// And for the faulting cases, where what has to be reached is the fault
+    /// itself — on **both** engines, on **every** draw. See [`FaultTally`].
+    fault_reach: Vec<FaultTally>,
 }
 
 struct BranchTally {
@@ -2232,6 +2340,91 @@ struct BranchTally {
     taken: usize,
     not_taken: usize,
     constant: bool,
+}
+
+/// What a `.faulting()` case's draws actually did — on **both** sides, and at
+/// **one** place.
+///
+/// The per-draw check in `fault_divergence` already fails a draw on which one
+/// engine refused and the other did not, so a tally that only counted refusals
+/// could never fail while the run was otherwise green — a check that cannot
+/// fail is worse than no check, because it reads like one. What this holds
+/// that the per-draw check cannot is the pair `(exception code, offset)`:
+///
+/// * every draw runs **the same stub bytes**, so a case that faults for the
+///   reason it claims faults at the same byte with the same code on every
+///   draw. More than one pair means the case is faulting for more than one
+///   reason and only one of them is the one in its name;
+/// * and when they do differ the message names every pair, so a case whose
+///   blob has a preamble can be read against the disassembly to see *which*
+///   instruction refused. The `XRSTOR` case is nine stores and an `XRSTOR64`,
+///   and "it faulted" is otherwise equally consistent with a store to an
+///   address the case got wrong.
+///
+/// The refusal counts are kept anyway, because when they *are* unequal the
+/// message needs to say which side fell short: "the host stopped faulting" and
+/// "remu64 stopped refusing" are opposite findings.
+struct FaultTally {
+    name: String,
+    draws: usize,
+    host_faulted: usize,
+    remu_refused: usize,
+    /// The distinct `(exception code, offset into the stub)` pairs the host
+    /// produced. One is the only healthy answer.
+    host_faults: std::collections::BTreeSet<(u32, u64)>,
+}
+
+/// The verdict for a draw the fault net had something to say about — the
+/// faulting cases' comparison, and the report for an *un*declared fault.
+///
+/// **This is deliberately not part of [`compare`], and must not become part of
+/// it.** `compare` pits two captured states against each other; a stub that
+/// faulted has no captured state, so there is nothing for it to be handed. The
+/// two functions answer different questions about different evidence and the
+/// one thing that would make either of them worse is merging them.
+fn fault_divergence(
+    case: &Case,
+    host: Option<veh::HostFault>,
+    remu: Option<&remu64::EmulatorError>,
+) -> Option<String> {
+    match (case.faults, host, remu) {
+        // The undeclared fault: the case is not about faulting, and the
+        // hardware faulted anyway. Before the net this was the process dying
+        // with no case name, no iteration and no other test's result; it is a
+        // failure either way, and the only thing that changed is that it is
+        // now a legible one.
+        (false, Some(f), _) => Some(format!(
+            "  the hardware faulted at +{:#x} of the stub with {:#010x} — {} — \
+             which this case did not declare. If that is what the encoding \
+             does, say so with `Case::faulting`; if it is not, the input that \
+             produced it is the finding.\n  remu64 {}",
+            f.offset,
+            f.code,
+            f.name(),
+            match remu {
+                Some(e) => format!("refused it too: {e:?}"),
+                None => "completed the instruction".to_string(),
+            }
+        )),
+        (false, None, _) => None,
+        // The declared case: both refused, which is the comparison.
+        (true, Some(_), Some(_)) => None,
+        (true, Some(f), None) => Some(format!(
+            "  the hardware refused this encoding — {:#010x}, {} — and remu64 \
+             executed it and returned a state",
+            f.code,
+            f.name()
+        )),
+        (true, None, Some(e)) => Some(format!(
+            "  the hardware executed this encoding and remu64 refused it: {e:?}"
+        )),
+        (true, None, None) => Some(
+            "  neither engine refused this encoding, and the case declares that \
+             both must. A `.faulting()` case whose subject is conditional on \
+             the draw is not a faulting case."
+                .to_string(),
+        ),
+    }
 }
 
 struct PackedTally {
@@ -2700,6 +2893,7 @@ impl Harness {
             predicate_reach: Vec::new(),
             fma_reach: Vec::new(),
             mask_reach: Vec::new(),
+            fault_reach: Vec::new(),
         }
     }
 
@@ -2867,6 +3061,14 @@ impl Harness {
             for chunk in stack.chunks_mut(8) {
                 chunk.copy_from_slice(&rng.next_u64().to_le_bytes()[..chunk.len()]);
             }
+            // The one post-draw constraint that shapes *memory* rather than a
+            // register. Applied in both modes for the reason `Case::divides` is:
+            // a builder that silently did nothing in one of them is the defect
+            // `Case::cl_max` refuses loudly. See [`Case::zeroing`].
+            for &(offset, width) in &case.zeroed {
+                let at = (STACK_OFF as i32 + offset) as usize - STACK_LO;
+                stack[at..at + width].fill(0);
+            }
 
             // A string case's pointers, count and buffer contents are part of
             // its input, exactly as at address size 64 — and the same
@@ -3019,6 +3221,13 @@ impl Harness {
             all_disabled: false,
             mixed: false,
         });
+        let mut faulting = case.faults.then(|| FaultTally {
+            name: case.name.clone(),
+            draws: 0,
+            host_faulted: 0,
+            remu_refused: 0,
+            host_faults: std::collections::BTreeSet::new(),
+        });
 
         // Allocated once, refilled per draw — see the same hoist in
         // `run_mode32_case`. The contents must be fresh every iteration; the
@@ -3072,6 +3281,14 @@ impl Harness {
             for chunk in stack.chunks_mut(8) {
                 chunk.copy_from_slice(&rng.next_u64().to_le_bytes()[..chunk.len()]);
             }
+            // The one post-draw constraint that shapes *memory* rather than a
+            // register. Applied in both modes for the reason `Case::divides` is:
+            // a builder that silently did nothing in one of them is the defect
+            // `Case::cl_max` refuses loudly. See [`Case::zeroing`].
+            for &(offset, width) in &case.zeroed {
+                let at = (STACK_OFF as i32 + offset) as usize - STACK_LO;
+                stack[at..at + width].fill(0);
+            }
 
             // An x87 case reads its operands from the scratch page, so the
             // generated pair is planted there — as part of the same buffer both
@@ -3099,6 +3316,43 @@ impl Harness {
             }
 
             let (native, native_stack) = self.oracle.run(&input, &stack);
+
+            // The fault net, before anything reads `native`. A stub that
+            // faulted never reached its capture, so the output block still
+            // holds the previous draw's answers and every tally and comparison
+            // below it would be reading a ghost. See `veh.rs`.
+            let host_fault = self.oracle.last_fault();
+            if case.faults || host_fault.is_some() {
+                let refusal = remu::run(&case.insn, &input, data_base, &stack, case.wide).err();
+                if let Some(t) = &mut faulting {
+                    t.draws += 1;
+                    t.remu_refused += usize::from(refusal.is_some());
+                    if let Some(f) = host_fault {
+                        t.host_faulted += 1;
+                        t.host_faults.insert((f.code, f.offset));
+                    }
+                }
+                match fault_divergence(case, host_fault, refusal.as_ref()) {
+                    Some(line) if !reported => {
+                        reported = true;
+                        self.failures.push(format!(
+                            "{} ({}) at iter {iter} [seed {:#x}]\n{}{line}",
+                            case.name,
+                            disasm(case),
+                            self.seed,
+                            describe_input(case, &input),
+                        ));
+                    }
+                    Some(_) => {}
+                    // Two refusals that agree is a comparison, and is counted
+                    // as one: `finish` asserts the suite ran some, and a
+                    // roster of faulting cases contributing nothing to that
+                    // number would be a roster the harness cannot see.
+                    None => self.comparisons += 1,
+                }
+                continue;
+            }
+
             if let Some(t) = &mut strings {
                 let count = t.plan.count_of(&input);
                 let walked = count > 0;
@@ -3210,6 +3464,9 @@ impl Harness {
         if let Some(t) = masked {
             self.mask_reach.push(t);
         }
+        if let Some(t) = faulting {
+            self.fault_reach.push(t);
+        }
     }
 
     pub fn finish(self) {
@@ -3222,6 +3479,51 @@ impl Harness {
             );
         }
         assert!(self.comparisons > 0, "harness ran no comparisons");
+
+        // The faulting cases' coverage check, and the one that would be
+        // easiest to do without: a `.faulting()` case whose subject faulted on
+        // *some* draws still agrees with remu64 on the rest, so the run goes
+        // green while the case tests nothing on most of its iterations. The
+        // requirement is every draw on both engines, and the message says
+        // which side fell short — because "the host stopped faulting" and
+        // "remu64 stopped refusing" are opposite findings and a single count
+        // cannot tell them apart.
+        let mut partial = Vec::new();
+        for t in &self.fault_reach {
+            if t.host_faulted != t.draws {
+                partial.push(format!(
+                    "  {}: the hardware faulted on {} of {} draws, so the rest \
+                     compared two engines that both did nothing",
+                    t.name, t.host_faulted, t.draws
+                ));
+            }
+            if t.remu_refused != t.draws {
+                partial.push(format!(
+                    "  {}: remu64 refused on {} of {} draws",
+                    t.name, t.remu_refused, t.draws
+                ));
+            }
+            if t.host_faults.len() > 1 {
+                partial.push(format!(
+                    "  {}: the hardware refused this blob in {} different ways \
+                     across its draws — {} — so at most one of them is the \
+                     refusal the case is named for",
+                    t.name,
+                    t.host_faults.len(),
+                    t.host_faults
+                        .iter()
+                        .map(|(code, off)| format!("{code:#010x} at +{off:#x}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+        assert!(
+            partial.is_empty(),
+            "\n{} faulting case(s) did not fault on every draw:\n{}\n",
+            partial.len(),
+            partial.join("\n")
+        );
 
         // A branch case that only ever goes one way agrees with the hardware
         // whatever remu64 does with the condition, so it proves nothing. Some

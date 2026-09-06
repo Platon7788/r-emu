@@ -34,8 +34,13 @@
 //! # The obstacle was the host gate, and it is built here
 //!
 //! An EVEX.128/256 encoding raises `#UD` on a host without the AVX-512 features
-//! it names, and a `#UD` inside the oracle stub takes the process down rather
-//! than failing a case. So the gate comes first — see [`host_has`] and
+//! it names. This paragraph used to add *and a `#UD` inside the oracle stub
+//! takes the process down rather than failing a case*, which `veh.rs` has since
+//! made false — the fault net catches it and the case fails by name. The gate
+//! is still right and its real reason is the stronger one: a row the host
+//! cannot execute has no hardware answer to compare against, so running it
+//! would turn a missing feature into a manufactured divergence. So the gate
+//! comes first — see [`host_has`] and
 //! [`feature_check`], which are `avx.rs`'s `avx_check` and
 //! `tests/vpxorq_test.rs`'s `avx512f_check` one step generalised: the same
 //! present / strict / skip trio, with the feature named rather than baked in.
@@ -414,7 +419,9 @@ fn required_features(code: Code) -> Vec<HostFeature> {
                 "{code:?} needs CPUID feature {other:?}, which this file has no \
                  host check for. Add one — do not widen an existing check and do \
                  not run the row: an EVEX encoding whose feature the host lacks \
-                 raises #UD inside the stub and takes the process down."
+                 raises #UD inside the stub, and while veh.rs now turns that \
+                 into a named failure rather than a dead process, a row the \
+                 host cannot execute has no hardware answer to compare with."
             ),
         })
         .collect();

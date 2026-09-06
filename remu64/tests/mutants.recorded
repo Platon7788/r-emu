@@ -40,11 +40,31 @@
 #   cargo mutants --copy-target=false --test-workspace=false --timeout 900 -j 4
 #                 --file <path> --output target/mutants/<slug>
 #
-# with REMU64_REQUIRE_AVX=1, RDEX_REQUIRE_WIN64_ORACLE=1 and
-# REMU64_REQUIRE_MODE32=1 in the environment, so that the differential oracle
-# skipping on an incapable host is a loud failure rather than a green run that
-# compared nothing. Every mutant is therefore scored by a suite in which the
-# oracle really executed.
+# with every variable in xtask's `ORACLE_STRICT_ENV` set in the environment, so
+# that an oracle skipping on an incapable host is a loud failure rather than a
+# green run that compared nothing. Every mutant is therefore scored by a suite
+# in which the oracles really executed. (That list is named here rather than
+# copied out: it began as three variables and is now twenty-two, and a copy of
+# it in this file would have been wrong within a week of being written.)
+#
+# AND: THE RUN ITSELF HAS TO HAVE HAPPENED
+#
+# `unviable` is only meaningful if the mutant was compiled and *rejected*. On
+# 2026-09-06 a run of data_transfer.rs met a host whose system drive had filled
+# to 635 MB free; Windows could no longer start a process, and 192 consecutive
+# mutants failed with STATUS_DLL_INIT_FAILED before `rustc` was reached.
+# cargo-mutants has no column for "never compiled", so it scored them
+# `unviable`. The outcome files then read caught=3 missed=0 unviable=193 --
+# which adds up, names no survivor, and would have made this command print
+# `ok`. Three mutants of a hundred and ninety-seven, reported as a clean sweep.
+#
+# `cargo xtask mutants` now reads the per-mutant logs and refuses any run in
+# which a phase never started, naming it. See `runs_that_never_happened`. The
+# rule is exact rather than heuristic: cargo exits 0 when it ran and everything
+# passed and 101 when it ran and something under it failed, so any *other*
+# terminal status -- and `Signalled`, and `Other` -- means nothing was measured.
+# `Timeout` is deliberately not one of them: that mutant built and then hung,
+# which is a real outcome with its own column.
 #
 # FORMAT
 #
@@ -91,5 +111,23 @@ reason: NOT A GAP, the mutation is a no-op. `OPMASK | ZEROING | BROADCAST` are 1
 survivor: remu64/src/engine/evex.rs:243:72: replace | with ^ in modelled_features
 reason: NOT A GAP, the same no-op at the second `|` of the same expression, for the same reason: disjoint single-bit flags make XOR and OR the same value.
 
-not-measured: remu64/src/engine/instructions/packed_misc.rs -- not yet run to completion; a started run reached 587 mutants to test, unmutated baseline 89s build + 104s test, so the full sweep is several hours at -j 4
-not-measured: remu64/src/engine/instructions/data_transfer.rs -- not yet run
+# The costs below are measured, not estimated. The mutant counts come from
+# `cargo mutants --list`, which is seconds rather than hours. The per-mutant
+# wall clock comes from the void 2026-09-06 run described in the header: three
+# mutants of data_transfer.rs did build and test before the host's drive filled,
+# and their phase durations are in that run's outcomes.json. A per-mutant cost
+# is a property of the workspace and the host, not of which file is mutated --
+# every mutant rebuilds the same thing -- so one measured figure prices every
+# file below, and will price the next one added to the scope.
+#
+# What makes a mutant here cost what it does: Cargo.toml sets
+# `[profile.dev.package.remu64] opt-level = 3`, and Cargo cannot say "the lib
+# but not its tests", so a mutant rebuilds the library *and* ~100 integration
+# test binaries at -C opt-level=3 -C debuginfo=2. That trade is right for the
+# suite -- its runtime went 15.6s to 1.7s -- and it is also the whole reason a
+# sweep of one file is measured in hours.
+
+not-measured: remu64/src/engine/instructions/packed_misc.rs -- 587 mutants (cargo mutants --list, 2026-09-06). At the per-mutant wall clock measured below for data_transfer.rs on this host, that is 33 h at -j 4 at the best rate observed and 72 h at the mean. The earlier note here quoted an 89s build + 104s test baseline from an idle machine; the same baseline on 2026-09-06 measured 1199s build + 169s test, so "several hours" was right for the machine that said it and is not right for this one
+not-measured: remu64/src/engine/instructions/data_transfer.rs -- 197 mutants (cargo mutants --list, 2026-09-06). Attempted 2026-09-06 and the run was VOID, not merely incomplete: the host's system drive filled to 635 MB free, so 192 of the 197 failed with STATUS_DLL_INIT_FAILED before rustc ran and were scored `unviable` without being compiled. Three mutants really were measured (all caught) and cost 807s, 2233s and 2235s of build+test wall clock each; the unmutated baseline cost 1199s build + 169s test. So the file is 11 h at -j 4 at the fastest of those and 24 h at their mean. Not retried: the brief for that work says to stop and report on a full disk rather than retry, and deleting anything on that drive was out of scope
+not-measured: remu64/src/cpu.rs -- 529 mutants (cargo mutants --list, 2026-09-06); never run. 30 h at -j 4 at the best per-mutant rate measured above, 65 h at the mean
+not-measured: remu64/src/memory.rs -- 390 mutants (cargo mutants --list, 2026-09-06); never run. 22 h at -j 4 at the best per-mutant rate measured above, 48 h at the mean

@@ -33,9 +33,18 @@
 //!
 //! ## Out of scope for this oracle
 //!
-//! - Instructions that fault (DIV by zero, #UD): a fault inside the stub takes
-//!   the whole test process down, so faulting cases must be excluded by the
-//!   generator rather than caught.
+//! - ~~Instructions that fault~~ — **this bullet was wrong and is kept in the
+//!   past tense because of how long it was believed.** It said that a fault
+//!   inside the stub takes the whole test process down, so faulting cases must
+//!   be excluded by the generator rather than caught, and seven census rows
+//!   sat behind it. [`super::veh`] catches the exception before the process
+//!   dies, names it, and resumes at [`NativeOracle::recovery_stub`]; `run`
+//!   arms that net around every stub call and reports what it caught through
+//!   [`NativeOracle::last_fault`]. A faulting case is now expressible
+//!   (`faults.rs`) and an *un*expected fault is a named failure rather than a
+//!   dead process. What is still excluded by the generator is only the case a
+//!   constraint can shape out of existence — `DivPlan`'s `#DE` — and that is a
+//!   choice about what is worth comparing rather than a limit.
 //! - Anything legal only outside 64-bit mode (AAA/AAS/DAA/DAS/AAM/AAD, and the
 //!   32-bit forms of PUSHA/POPA/BOUND). See `main.rs` for what this leaves
 //!   uncovered.
@@ -87,9 +96,17 @@
 //!   to a register — is what makes the difference irrelevant, and it is followed
 //!   here for the same reason.
 //!
-//! The fault contract is unchanged: a #GP or a #UD inside the excursion takes
-//! the process down rather than failing a test, which is why the far jump is
-//! only ever attempted on a host whose descriptor has already been read.
+//! The fault contract is unchanged **here, and only here**: a #GP or a #UD
+//! inside the excursion takes the process down rather than failing a test,
+//! which is why the far jump is only ever attempted on a host whose descriptor
+//! has already been read. [`super::veh`]'s net is armed by
+//! [`NativeOracle::run`] and by nothing else, for two reasons that would both
+//! have to be answered to extend it: resuming from a compatibility-mode fault
+//! means repairing `CS` as well as `RIP` in the `CONTEXT` and re-entering the
+//! 64-bit trampoline, and the excursion's private stack has even less room
+//! below it for the exception dispatch than the 64-bit stub's did before
+//! [`DISPATCH_HEADROOM`] was added. That is what keeps `INTO` exempt, and the
+//! exemption says so in those words.
 
 use iced_x86::Code;
 use iced_x86::code_asm::*;
@@ -97,6 +114,7 @@ use std::ffi::c_void;
 
 use super::mode32::COMPAT32_CS;
 use super::state::{RFLAGS_BASE, STATE_FLAGS, X86State};
+use super::veh::HostFault;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -152,10 +170,35 @@ const LOW_SEARCH_START: usize = 0x2000_0000;
 const LOW_SEARCH_END: usize = 0x8000_0000;
 const ALLOC_GRANULARITY: usize = 0x1_0000;
 
+/// Committed bytes reserved **below** the data page for Windows' exception
+/// dispatch to land in, and the measurement that fixes the number.
+///
+/// The stub runs on the scratch stack — `data + STACK_OFF` — because that is
+/// the stack both engines compare. When an instruction inside the stub faults,
+/// the kernel builds the user-mode dispatch frame *on that stack*: a `CONTEXT`,
+/// an `EXCEPTION_RECORD`, and then `RtlDispatchException` walking the vectored
+/// handler list, all below `STACK_OFF`'s 3 KiB of page. It does not fit.
+///
+/// Measured rather than guessed, with a standalone probe that faulted on a
+/// two-page `VirtualAlloc` region exactly like this one: **the handler's own
+/// frame sits 4,272 bytes below the stub's RSP**, so the dispatch had already
+/// walked 1.2 KiB past the bottom of the allocation before this file's handler
+/// was reached. Without headroom that write is to unmapped memory, the
+/// dispatch faults while dispatching, and the process dies carrying the
+/// *original* exception code — which is exactly what "the stub dies" looked
+/// like, and is why the first attempt at catching a `UD2` in this harness
+/// still died with `STATUS_ILLEGAL_INSTRUCTION` even with the handler
+/// installed and working.
+///
+/// 64 KiB is fifteen times the measured depth and one allocation granule, so
+/// the data page stays granularity-aligned and every offset below is unchanged.
+/// The headroom is never read or written by either engine; it exists so that a
+/// fault has somewhere to be reported *from*.
+const DISPATCH_HEADROOM: usize = 0x1_0000;
+
 // Offsets within the data page.
 const OFF_IN: i32 = 0x000;
 const OFF_OUT: i32 = 0x100;
-const OFF_HOST: i32 = 0x200;
 const OFF_SCRATCH: i32 = 0x280;
 const OFF_RFLAGS: i32 = 0x80;
 
@@ -184,6 +227,24 @@ const OFF_YMM_OUT: i32 = 0x1600;
 /// upper halves of every YMM are volatile. Saving and restoring all 256 bits of
 /// YMM6-YMM15 covers the requirement without needing to distinguish.
 const OFF_HOST_YMM: i32 = 0x1800;
+
+/// The host's callee-saved GPRs and its RSP, and the **only** save area that
+/// has to survive a fault — which is why it is up here in the second page
+/// rather than at `0x200` where it used to live.
+///
+/// [`DISPATCH_HEADROOM`] says what the exception dispatch does to the memory
+/// below the stub's RSP: it overwrites roughly 4 KiB of it, which at
+/// `STACK_OFF = 0xC00` is the whole of the first page. `OFF_IN` and `OFF_OUT`
+/// are in that range and do not care — the input has already been loaded by
+/// the time anything can fault, and a stub that faulted has no output to keep.
+/// This block does care: `NativeOracle::recovery_stub` reads the host's RSP and
+/// its callee-saved registers back out of it *after* the dispatch has run, and
+/// reading a dispatch frame instead would return to nowhere with seven
+/// corrupted registers.
+///
+/// Above `OFF_HOST_YMM` and below `OFF_COMPAT_STACK`, both pinned by the
+/// compile-time assertion at the bottom of this file.
+const OFF_HOST: i32 = 0x1940;
 
 /// The private stack a compatibility-mode excursion runs its *own* control flow
 /// on, and the one thing `Mode32Oracle` needs from the data page that
@@ -227,7 +288,24 @@ pub struct NativeOracle {
     code_used: usize,
     /// Whether the compiled stub transfers 256 bits per vector register.
     wide: bool,
+    /// What the host did instead of finishing the last [`NativeOracle::run`],
+    /// if it did not finish. See [`super::veh`].
+    fault: Option<HostFault>,
 }
+
+/// Where [`NativeOracle::recovery_stub`] is placed in the code page.
+///
+/// Far above anything the stub assembles to — the widest of them is under 900
+/// bytes and `compile` asserts the gap rather than trusting it — and at a
+/// fixed offset because the vectored handler has to know the address before
+/// the blob that might need it has faulted.
+///
+/// **Nothing jumps here.** The main blob is byte-for-byte what it was before
+/// the pad existed; the pad is reached only by the exception handler writing
+/// `Rip`, so a case that never faults executes exactly the instructions it
+/// always did. That property is why the pad is a separate blob at a fixed
+/// offset instead of a label inside the stub.
+const OFF_RECOVERY: usize = 0xC00;
 
 /// Reserve and commit `size` bytes at the first free allocation-granularity
 /// base in the low window, or panic saying which page could not be placed and
@@ -236,11 +314,16 @@ pub struct NativeOracle {
 /// Every caller needs the address to fit in 32 bits, so the fit is asserted
 /// here rather than at each call site: `LOW_SEARCH_END` already guarantees it,
 /// and the assertion is what keeps that true if the window is ever widened.
-fn alloc_low(size: usize, protect: u32, what: &str, why: &str) -> *mut u8 {
+fn alloc_low(size: usize, headroom: usize, protect: u32, what: &str, why: &str) -> *mut u8 {
     let p = (LOW_SEARCH_START..LOW_SEARCH_END)
         .step_by(ALLOC_GRANULARITY)
         .map(|base| unsafe {
-            VirtualAlloc(base as *mut c_void, size, MEM_COMMIT_RESERVE, protect) as *mut u8
+            VirtualAlloc(
+                base as *mut c_void,
+                headroom + size,
+                MEM_COMMIT_RESERVE,
+                protect,
+            ) as *mut u8
         })
         .find(|p| !p.is_null())
         .unwrap_or_else(|| {
@@ -250,17 +333,25 @@ fn alloc_low(size: usize, protect: u32, what: &str, why: &str) -> *mut u8 {
             )
         });
     assert!(
-        (p as u64) + size as u64 <= u32::MAX as u64,
+        (p as u64) + (headroom + size) as u64 <= u32::MAX as u64,
         "{what} at {:#x} does not fit below 4 GiB",
         p as u64
     );
-    p
+    assert!(
+        headroom.is_multiple_of(ALLOC_GRANULARITY),
+        "headroom must keep the returned base allocation-granularity aligned"
+    );
+    // The caller's page starts *above* the headroom, so every offset it names
+    // is unchanged and the headroom is only ever reached by growing down out
+    // of the scratch stack. See [`DISPATCH_HEADROOM`].
+    unsafe { p.add(headroom) }
 }
 
 impl NativeOracle {
     pub fn new() -> Self {
         let data = alloc_low(
             DATA_SIZE,
+            DISPATCH_HEADROOM,
             PAGE_READWRITE,
             "data page",
             "the address-size-32 string cases cannot address a buffer above it",
@@ -269,6 +360,7 @@ impl NativeOracle {
         // One page of code is far more than any single-instruction stub needs.
         let code = alloc_low(
             PAGE_SIZE,
+            0,
             PAGE_EXECUTE_READWRITE,
             "code page",
             "a stub that returns from compatibility mode does so through a `retf` \
@@ -280,7 +372,19 @@ impl NativeOracle {
             code,
             code_used: 0,
             wide: false,
+            fault: None,
         }
+    }
+
+    /// What the host did instead of finishing the last [`Self::run`] — `None`
+    /// on the overwhelmingly common path where it finished.
+    ///
+    /// The caller must consult this **before** reading the state `run`
+    /// returned: a stub that faulted never reached its capture, so the output
+    /// block holds the previous iteration's answers and comparing them would
+    /// be comparing a ghost.
+    pub fn last_fault(&self) -> Option<HostFault> {
+        self.fault
     }
 
     pub fn data_base(&self) -> u64 {
@@ -456,13 +560,84 @@ impl NativeOracle {
         a.ret()?;
 
         let bytes = a.assemble(self.code as u64)?;
-        assert!(bytes.len() <= PAGE_SIZE, "stub overflowed its code page");
+        assert!(
+            bytes.len() <= OFF_RECOVERY,
+            "the stub is {} bytes and would run into the recovery pad at {OFF_RECOVERY:#x}",
+            bytes.len()
+        );
+        let recovery = self.recovery_stub(self.code as u64 + OFF_RECOVERY as u64, wide)?;
+        assert!(
+            OFF_RECOVERY + recovery.len() <= PAGE_SIZE,
+            "the recovery pad overflowed the code page"
+        );
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.code, bytes.len());
-            FlushInstructionCache(GetCurrentProcess(), self.code as *const c_void, bytes.len());
+            std::ptr::copy_nonoverlapping(
+                recovery.as_ptr(),
+                self.code.add(OFF_RECOVERY),
+                recovery.len(),
+            );
+            FlushInstructionCache(GetCurrentProcess(), self.code as *const c_void, PAGE_SIZE);
         }
         self.code_used = bytes.len();
         Ok(())
+    }
+
+    /// The stub's epilogue without the capture: where the vectored handler
+    /// resumes a run the hardware refused to finish.
+    ///
+    /// Instruction for instruction the tail of [`Self::compile`], from the
+    /// point at which the host stack comes back, and for exactly the same
+    /// reasons — which is why it is worth reading the two side by side. What
+    /// it deliberately omits is everything between the instruction under test
+    /// and that point: the output block, the vector capture, the MXCSR store
+    /// and the `PUSHFQ`. A stub that faulted has no result, and writing one
+    /// would be manufacturing the answer the fault is the absence of.
+    ///
+    /// It touches nothing but memory the prologue itself wrote, so it cannot
+    /// fault; [`super::veh`]'s header says what would happen if that were
+    /// wrong and why the handler disarms rather than finding out twice.
+    fn recovery_stub(&self, at: u64, wide: bool) -> Result<Vec<u8>, IcedError> {
+        let base = self.data as u64;
+        let mut a = CodeAssembler::new(64)?;
+        let xmms: [AsmRegisterXmm; 16] = [
+            xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13,
+            xmm14, xmm15,
+        ];
+        let ymms: [AsmRegisterYmm; 16] = [
+            ymm0, ymm1, ymm2, ymm3, ymm4, ymm5, ymm6, ymm7, ymm8, ymm9, ymm10, ymm11, ymm12, ymm13,
+            ymm14, ymm15,
+        ];
+
+        a.mov(rbx, base + OFF_HOST as u64)?;
+        a.mov(rsp, qword_ptr(rbx + HOST_RSP))?;
+        // The input state may have left DF set; Rust's ABI assumes it clear.
+        a.cld()?;
+        a.mov(rbp, qword_ptr(rbx + HOST_RBP))?;
+        a.mov(rsi, qword_ptr(rbx + HOST_RSI))?;
+        a.mov(rdi, qword_ptr(rbx + HOST_RDI))?;
+        a.mov(r12, qword_ptr(rbx + HOST_R12))?;
+        a.mov(r13, qword_ptr(rbx + HOST_R13))?;
+        a.mov(r14, qword_ptr(rbx + HOST_R14))?;
+        a.mov(r15, qword_ptr(rbx + HOST_R15))?;
+        a.mov(rbx, qword_ptr(rbx + HOST_RBX))?;
+
+        a.mov(rcx, base + OFF_HOST_MXCSR as u64)?;
+        a.ldmxcsr(dword_ptr(rcx))?;
+
+        if wide {
+            a.mov(rcx, base + OFF_HOST_YMM as u64)?;
+            for (slot, y) in ymms[HOST_XMM_FIRST..].iter().enumerate() {
+                a.vmovups(*y, ymmword_ptr(rcx + (slot as i32) * 32))?;
+            }
+        } else {
+            a.mov(rcx, base + OFF_HOST_XMM as u64)?;
+            for (slot, x) in xmms[HOST_XMM_FIRST..].iter().enumerate() {
+                a.movaps(*x, xmmword_ptr(rcx + (slot as i32) * 16))?;
+            }
+        }
+        a.ret()?;
+        a.assemble(at)
     }
 
     /// Run the compiled stub against `state` over `stack` and report what the
@@ -502,8 +677,19 @@ impl NativeOracle {
                 STACK_HI - STACK_LO,
             );
 
+            // The fault net, armed around every stub call rather than only the
+            // ones expected to fault. An unexpected fault used to take this
+            // process down with it, taking every other test's result along;
+            // now it comes back as a value the harness can name. See
+            // [`super::veh`] for what that costs and what it refuses to catch.
+            super::veh::arm(
+                self.code as u64,
+                self.code as u64 + PAGE_SIZE as u64,
+                self.code as u64 + OFF_RECOVERY as u64,
+            );
             let stub: extern "C" fn() = std::mem::transmute(self.code);
             stub();
+            self.fault = super::veh::disarm();
 
             let out_ptr = self.data.offset(OFF_OUT as isize) as *const u64;
             let mut out = X86State::zeroed();
@@ -574,6 +760,7 @@ impl Mode32Oracle {
     pub fn new() -> Self {
         let data = alloc_low(
             DATA_SIZE,
+            0,
             PAGE_READWRITE,
             "data page",
             "a 32-bit body can only name an address that fits in 32 bits — its \
@@ -581,6 +768,7 @@ impl Mode32Oracle {
         );
         let code = alloc_low(
             MODE32_CODE_SIZE,
+            0,
             PAGE_EXECUTE_READWRITE,
             "code region",
             "the excursion returns through a `retf` that pops a 32-bit offset, \
@@ -1047,7 +1235,17 @@ impl HostSelectors {
 const _: () = {
     // The highest byte any transfer area occupies: the 256-bit host-save block,
     // ten registers of thirty-two bytes.
-    const HIGHEST_TRANSFER_BYTE: i32 = OFF_HOST_YMM + 10 * 32;
+    const HIGHEST_TRANSFER_BYTE: i32 = OFF_HOST + 0x48;
+    assert!(
+        OFF_HOST >= OFF_HOST_YMM + 10 * 32,
+        "the host-save block must sit above every transfer area"
+    );
+    assert!(
+        OFF_HOST as usize >= PAGE_SIZE,
+        "the host-save block must be above the stub's stack, or the exception \
+         dispatch a fault runs writes over it before the recovery pad can read \
+         it -- see DISPATCH_HEADROOM"
+    );
 
     assert!(
         OFF_COMPAT_STACK as usize >= PAGE_SIZE,
@@ -1105,22 +1303,43 @@ const _: () = {
 /// `remu64/tests/mul_div_test.rs`'s `test_div_by_zero`.
 pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[
     crate::census::Exemption {
-        label: "faults inside the stub",
-        reason: "the stub is executed in-process, so an exception it raises \
-                 kills the test process instead of failing a case: INT3's and \
-                 INT imm8's software interrupt, UD2's #UD, INTO's #OF, IRET's \
-                 return through a frame the harness never builds, and \
-                 SYSCALL's mode transfer. remu64's own side is no better: it \
-                 refuses IRET, and INTO with OF set, as FaultsInUserMode \
-                 whatever the frame holds, so the comparison has no second \
-                 half either. Hand-written instead: interrupt_test.rs (INT3, \
-                 INT imm8, SYSCALL), ud2_test.rs (UD2), user_mode_fault_test.rs \
-                 (INTO in both OF states, port I/O, and `Iretd` only — the \
-                 other IRET widths have nothing, which is why the rows are \
-                 named rather than the family). DIV and IDIV are \
-                 NOT here -- see this item's doc comment. See main.rs, \
-                 'Faulting instructions'.",
-        covers: faults_inside_the_stub,
+        label: "remu64 delegates the interrupt to a hook",
+        reason: "INT3, INT imm8 and SYSCALL are not uncomparable because of the \
+                 harness -- that reason was measured and it is gone. The \
+                 vectored handler in veh.rs catches all three inside the stub \
+                 and resumes: measured on this host, int3 arrives as 0x80000003 \
+                 and int 0x40 as 0xC0000005, while SYSCALL does not fault at all \
+                 because it is a legal user-mode instruction that enters the \
+                 kernel. What has no second half is remu64's side, and by \
+                 design: execute_int, execute_int3 and execute_syscall call \
+                 HookManager::on_interrupt and return Ok, which is how a \
+                 minidump trace emulates a syscall, and this harness installs no \
+                 hook. A case would be red on every draw for a design decision \
+                 rather than a defect, and would be silenced by whoever hit it \
+                 next -- the RDTSC argument, one instruction class along. UD2 \
+                 and the three IRET widths were exempt on the old sentence and \
+                 are covered now; see faults.rs. Hand-written for these three: \
+                 interrupt_test.rs. See this item's doc comment.",
+        covers: delegated_to_an_interrupt_hook,
+    },
+    crate::census::Exemption {
+        label: "faults inside the 32-bit excursion",
+        reason: "INTO is a CODE32-only encoding -- the opcode is invalid in \
+                 64-bit mode -- and remu64 refuses it as FaultsInUserMode when \
+                 OF is set, so the comparison has both halves and only the \
+                 hardware's is out of reach. veh.rs's fault net is armed around \
+                 NativeOracle::run and nothing else: a fault inside the \
+                 compatibility-mode excursion would have to be resumed by a \
+                 handler that repairs CS as well as RIP and re-enters the 64-bit \
+                 trampoline, which is unwritten rather than impossible, and the \
+                 excursion's stack has no room for the dispatch either (see \
+                 DISPATCH_HEADROOM). This is the one row of the old 'faults \
+                 inside the stub' exemption whose reason is still about the \
+                 harness, which is why it is its own entry rather than a \
+                 sentence inside somebody else's. Hand-written instead: \
+                 user_mode_fault_test.rs, INTO in both OF states. See this \
+                 item's doc comment.",
+        covers: faults_inside_the_excursion,
     },
     crate::census::Exemption {
         label: "host state remu64 deliberately does not model",
@@ -1162,36 +1381,45 @@ pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[
     },
 ];
 
-/// The encodings whose whole behaviour is to leave the stub the hard way.
+/// The encodings that leave the stub the hard way and **still** have no case,
+/// now that the harness can catch the ones that do.
 ///
-/// A list rather than a predicate, and that is the point: each name is a
-/// decision, and a list this short is auditable where a pattern over mnemonics
-/// would quietly grow. **Eight names**, which at the last measurement was seven
-/// `Executes` rows at CODE64 (`Into` is not encodable there) and seven at
-/// CODE32 (`Iretq` is not encodable there) — the name count and the row count
-/// are different numbers and an earlier revision of this comment conflated
-/// them.
+/// This used to be one list of eight names under one sentence -- *the stub is
+/// executed in-process, so an exception it raises kills the test process
+/// instead of failing a case* -- and that sentence has been measured and is
+/// false. [`super::veh`] catches an exception inside the stub, names it and
+/// resumes; `UD2` and the three `IRET` widths are covered by `faults.rs` and
+/// have left both lists. What remains is two facts that were hiding inside
+/// one sentence, and they are opposite to each other in the way `SLDT`/`SMSW`
+/// turned out to be opposite to `SGDT`/`SIDT`:
 ///
-/// It is a `const` slice rather than a `matches!` body so that
+/// * [`DELEGATED_TO_AN_INTERRUPT_HOOK`] -- the hardware refuses (or, for
+///   `SYSCALL`, does something considerably worse than refuse) and **remu64
+///   does not**, deliberately. Nothing about the harness is in the way.
+/// * [`FAULTS_INSIDE_THE_EXCURSION`] -- both engines refuse, and the harness
+///   still cannot see the hardware's half, because the fault net is armed
+///   around the 64-bit stub and `INTO` exists only at CODE32.
+///
+/// Both are `const` slices rather than `matches!` bodies so that
 /// `census::tests::every_faulting_encoding_named_is_a_live_row` can walk the
-/// entries themselves. `no_exemption_is_dead` cannot: it iterates *rules*, so a
-/// name that stops matching any `Executes` row hides behind its seven
-/// neighbours. `Code::Int1` did exactly that — `NoArm` in both bitnesses,
-/// exempting nothing, and passing — until the entry-level test above found it
-/// and it was dropped.
-pub(crate) const FAULTS_INSIDE_THE_STUB: &[Code] = &[
-    Code::Int3,
-    Code::Int_imm8,
-    Code::Into,
-    Code::Iretw,
-    Code::Iretd,
-    Code::Iretq,
-    Code::Ud2,
-    Code::Syscall,
-];
+/// entries themselves. `no_exemption_is_dead` cannot: it iterates *rules*, so
+/// a name that stops matching any `Executes` row hides behind its neighbours.
+/// `Code::Int1` did exactly that -- `NoArm` in both bitnesses, exempting
+/// nothing, and passing -- until the entry-level test found it and it was
+/// dropped.
+pub(crate) const DELEGATED_TO_AN_INTERRUPT_HOOK: &[Code] =
+    &[Code::Int3, Code::Int_imm8, Code::Syscall];
 
-fn faults_inside_the_stub(code: Code) -> bool {
-    FAULTS_INSIDE_THE_STUB.contains(&code)
+/// `INTO`, and only `INTO`: the last row whose reason is still the harness.
+/// See [`DELEGATED_TO_AN_INTERRUPT_HOOK`] for why the two are separate lists.
+pub(crate) const FAULTS_INSIDE_THE_EXCURSION: &[Code] = &[Code::Into];
+
+fn delegated_to_an_interrupt_hook(code: Code) -> bool {
+    DELEGATED_TO_AN_INTERRUPT_HOOK.contains(&code)
+}
+
+fn faults_inside_the_excursion(code: Code) -> bool {
+    FAULTS_INSIDE_THE_EXCURSION.contains(&code)
 }
 
 /// The encodings whose correct answer is that the two engines disagree, **on

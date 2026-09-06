@@ -1225,6 +1225,33 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///   `xsavec64 rfbm=5; xrstor64 rfbm=7` is that case and it is what
     ///   separated the two formats: with the standard rule applied to both,
     ///   remu64 answered `0x1FA0` where the hardware answered `0x1F80`.
+    ///
+    /// # The reserved bits are a `#GP`, not a mask
+    ///
+    /// The SDM's XRSTOR exception list says `#GP(0)` *"if attempting to write
+    /// any reserved bits of MXCSR with 1"*, and this handler used to
+    /// `& MXCSR_MASK` instead — quietly accepting an image no processor
+    /// accepts. That was not a theoretical difference: it is how P1.15 found
+    /// this instruction's rule in the first place. Its first oracle run died
+    /// with an access violation because the stub restored an image whose +24
+    /// was still scratch-page noise, and the fault was the hardware refusing
+    /// exactly the word remu64 was masking. See `differential/xsave.rs`, which
+    /// plants `XS_PLANTED_MXCSR` at +24 for that reason, and
+    /// `differential/faults.rs`, whose `the_xrstor_reserved_mxcsr_word` puts
+    /// the two answers side by side.
+    ///
+    /// **`LDMXCSR` and `FXRSTOR` deliberately still mask**, and the asymmetry
+    /// is a decision rather than an oversight: `tests/mxcsr_test.rs`'s
+    /// `ldmxcsr_drops_the_reserved_upper_bits` and `mxcsr_mask_test.rs`'s
+    /// `the_reported_mask_is_the_set_of_bits_a_guest_can_load` pin that
+    /// behaviour on the argument that a functional emulator has no reason to
+    /// fault a benign image. What distinguishes `XRSTOR` is that the
+    /// divergence here has been *measured* against silicon rather than
+    /// reasoned about, and that an XSAVE image is a structure a guest hands the
+    /// instruction rather than a word it chose — a malformed one is exactly
+    /// what a guest wants told about. Whether the other two should follow is
+    /// a decision for whoever revisits `mxcsr_test.rs`, not something this
+    /// handler may make on their behalf.
     fn xrstor_mxcsr(
         &mut self,
         addr: u64,
@@ -1245,7 +1272,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             return Ok(());
         }
         let mxcsr = self.read_memory_32(addr + 24)?;
-        self.engine.cpu.mxcsr = mxcsr & MXCSR_MASK;
+        if mxcsr & !MXCSR_MASK != 0 {
+            return Err(EmulatorError::FaultsInUserMode(format!(
+                "XRSTOR of an image whose MXCSR = {mxcsr:#010x} sets bits outside \
+                 MXCSR_MASK = {MXCSR_MASK:#010x}, which this processor reports as \
+                 unimplemented (#GP)"
+            )));
+        }
+        self.engine.cpu.mxcsr = mxcsr;
         Ok(())
     }
 

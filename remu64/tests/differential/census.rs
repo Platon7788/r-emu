@@ -1010,7 +1010,19 @@ fn first_missing_feature() -> Option<&'static str> {
 /// ceiling below by one — which is the only way this floor and that ceiling
 /// move together in the same direction, and it is why 2,277 + 132 is again the
 /// whole claimed set. Six covered, one exempt, seven rows.
-const CODE64_COVERED_FLOOR: usize = 2277;
+///
+/// **2,281 after P1.16**, and this is the third time the floor and the ceiling
+/// below have moved together. Like the first of the three — the segment reads —
+/// they move in *opposite* directions, rows leaving an exemption and becoming
+/// covered, rather than P1.15's split of a family. What is new is the reason:
+/// the first two exemptions were falsified about the *instructions*, and this
+/// one was falsified about the **harness**. `UD2`
+/// and the three `IRET` widths were four of the seven `CODE64` rows of the
+/// `faults inside the stub` exemption, whose reason was that an exception
+/// raised by the stub kills the test process. `veh.rs` catches it instead and
+/// `faults.rs` runs the four; the covered floor moves by four and the exempt
+/// ceiling by the same four.
+const CODE64_COVERED_FLOOR: usize = 2281;
 
 /// The part of [`CODE64_COVERED_FLOOR`] that does **not** depend on AVX-512, and
 /// therefore holds on every host this suite runs on.
@@ -1044,7 +1056,11 @@ const CODE64_COVERED_FLOOR: usize = 2277;
 /// in `first_missing_feature` rather than one of the four that gate only the
 /// EVEX roster. Measured the same way as the 1,771: the floor was raised and
 /// the assertion at the bottom of this file reported the count back.
-const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1777;
+///
+/// 1,781 after `faults.rs`'s four. `UD2` and the three `IRET` widths are legacy
+/// one- and two-byte encodings; none of them is EVEX and none needs any host
+/// feature at all, so both floors move by the same four.
+const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1781;
 
 /// The same for `CODE32`, which only a Mode32 case can reach.
 ///
@@ -1147,7 +1163,29 @@ const CODE32_COVERED_FLOOR: usize = 345;
 /// the second time this ceiling and that floor have moved together, and both
 /// times for the same reason — a wave that decided each row of a family
 /// separately instead of writing one sentence over all of them.
-const CODE64_EXEMPT_CEILING: usize = 132;
+///
+/// **128 after P1.16, and the four rows are `UD2`, `IRETW`, `IRETD` and
+/// `IRETQ`** (`faults.rs`). They were four of the seven `CODE64` rows of the
+/// `faults inside the stub` exemption, and that exemption's reason —
+/// *the stub is executed in-process, so an exception it raises kills the test
+/// process instead of failing a case* — was a statement about the harness that
+/// nobody had tried to falsify. A vectored exception handler (`veh.rs`)
+/// falsifies it: it catches the exception, names it, and resumes at a recovery
+/// pad, so "the hardware refused this encoding" is a value a case can compare
+/// against remu64's `Err`. The covered floor above moved by exactly those
+/// four.
+///
+/// **The remaining three did not move, and their reason is now a different
+/// one.** `INT3`, `INT imm8` and `SYSCALL` are caught by the same handler —
+/// measured, `0x80000003` and `0xC0000005`, with `SYSCALL` not faulting at all
+/// — and remain uncomparable because *remu64 delegates interrupts to a hook
+/// and continues*, which is a design decision rather than a missing case.
+/// `INTO` is the one row whose reason is still the harness, and it is now its
+/// own exemption saying exactly that: the net is armed around the 64-bit stub
+/// and `INTO` exists only at CODE32. One sentence covering three different
+/// facts is what this ceiling's `SLDT`/`SMSW` entry above already had to be
+/// split for, and this is the same repair.
+const CODE64_EXEMPT_CEILING: usize = 128;
 
 /// The same ceiling for `CODE32`, and it is not decoration.
 ///
@@ -1188,7 +1226,16 @@ const CODE64_EXEMPT_CEILING: usize = 132;
 /// a case that is merely unwritten belongs. What changed for them is only
 /// their reason - their CODE64 twins are covered now, so the residue calls
 /// them `twin-scaffolding-only` rather than `twin-not-a-subject`.
-const CODE32_EXEMPT_CEILING: usize = 130;
+///
+/// **127 after P1.16**, and the three that left are the CODE32 rows of the
+/// four `faults.rs` covers: `Ud2`, `Iretw` and `Iretd`. Not four — `Iretq` is
+/// not encodable at CODE32 — which is the same name-count-versus-row-count
+/// distinction the old `FAULTS_INSIDE_THE_STUB` comment had to be corrected
+/// for. The three are **gap-list rows** here rather than covered ones: the
+/// fault net is armed around `NativeOracle::run` and no Mode32 case can reach
+/// it, so their CODE64 twins are covered and these are merely unwritten, which
+/// is exactly what the gap list is for.
+const CODE32_EXEMPT_CEILING: usize = 127;
 
 /// What the gap list is, and the two things a planner must not read into it.
 ///
@@ -1205,7 +1252,7 @@ const GAP_LIST_HEADER: &str = "\
 # remu64 oracle gap list: Executes rows with no differential case behind them.
 #
 # THE CODE64 HALF IS EMPTY. Every Executes row at CODE64 is either
-# oracle-covered or carries a named exemption -- 2,277 and 132 of 2,409. If a
+# oracle-covered or carries a named exemption -- 2,281 and 128 of 2,409. If a
 # CODE64 line appears below, it is a new encoding that started dispatching
 # without a case, and it is the whole reason this list is still generated.
 #
@@ -1215,7 +1262,14 @@ const GAP_LIST_HEADER: &str = "\
 # instructions that dispatch, seven XSAVE-family rows appeared here with no
 # case behind them, and P1.15 covered six of them and exempted XGETBV.
 #
-# The rest of the list is CODE32. It is 1,786 rows, and **218 of them are the
+# P1.16 moved four rows from the second number to the first without the total
+# changing: UD2 and the three IRET widths were exempt on the sentence 'a fault
+# inside the stub kills the test process', and veh.rs's vectored handler makes
+# that sentence false. Three of the four CODE32 twins moved the other way, out
+# of the exemption and into the residue below, because the fault net is armed
+# around the 64-bit stub only.
+#
+# The rest of the list is CODE32. It is 1,789 rows, and **221 of them are the
 # work** -- the other 1,568 are TWIN-COVERED and are listed separately at the
 # bottom, under their own heading, so that nobody sizes the work off a list that
 # includes them.
@@ -1340,7 +1394,16 @@ const GAP_LIST_HEADER: &str = "\
 /// `Pushfw` and `Wait` in `final_forms.rs`) became a case's own subject, which
 /// closes a `CODE64` solo row and its `CODE32` twin row at the same time. The
 /// covered floor above does not move with them: they were already covered.
-const CODE64_SOLO_FLOOR: usize = 2058;
+/// **2,062 after P1.16**, and all four of `faults.rs`'s rows are solo — which
+/// is what [`Case::zeroing`](crate::Case::zeroing) was added for. The three
+/// `IRET` cases need a null CS in the frame they pop, and the obvious way to
+/// put one there is a `mov` in front of the `IRET`; that works, and it makes
+/// all three sequence-only rows over a store that is part of the *input*
+/// rather than part of the subject. As a post-draw constraint on the drawn
+/// stack — the same shape as `Case::implicit_pointer` and `DivPlan` — the
+/// blob is the instruction and this floor moves with the covered one instead
+/// of lagging it.
+const CODE64_SOLO_FLOOR: usize = 2062;
 
 /// The CODE32 counterpart of [`CODE64_SOLO_FLOOR`].
 ///
@@ -2315,16 +2378,21 @@ thread 'x' panicked at CODE64 Nothing
     #[test]
     fn every_faulting_encoding_named_is_a_live_row() {
         let executes = executing_codes();
-        let dead: Vec<String> = crate::oracle::FAULTS_INSIDE_THE_STUB
+        // Both of the list-shaped predicates, because splitting one list
+        // into two is exactly the move that would let a name slip out from
+        // under this test while the code still compiles.
+        let dead: Vec<String> = crate::oracle::DELEGATED_TO_AN_INTERRUPT_HOOK
             .iter()
+            .chain(crate::oracle::FAULTS_INSIDE_THE_EXCURSION)
             .filter(|c| !executes.contains(c))
             .map(|c| format!("{c:?}"))
             .collect();
         assert!(
             dead.is_empty(),
-            "these names in oracle.rs's FAULTS_INSIDE_THE_STUB exempt no row \
-             that isa_surface.expected calls Executes, in either bitness, so \
-             they are decisions only in appearance and belong deleted: {dead:?}"
+            "these names in oracle.rs's list-shaped fault exemptions exempt no \
+             row that isa_surface.expected calls Executes, in either bitness, \
+             so they are decisions only in appearance and belong deleted: \
+             {dead:?}"
         );
     }
 

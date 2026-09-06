@@ -791,6 +791,100 @@ fn xrstor_refuses_a_malformed_header() {
     );
 }
 
+/// An image whose MXCSR word sets a bit `MXCSR_MASK` reports as unimplemented
+/// is **refused**, at both formats and from either request bit.
+///
+/// This is the SDM's `#GP(0)` *"if attempting to write any reserved bits of
+/// MXCSR with 1"*, and it is the one refusal in this file that was found by
+/// hardware rather than by reading: P1.15's first differential run of the
+/// XSAVE roster died with an access violation because its stub restored an
+/// image whose +24 was still scratch-page noise, and the access violation
+/// *was* this `#GP`. remu64 masked the word instead and returned `Ok`, so the
+/// two engines disagreed about the one thing the crash had already proved.
+///
+/// Four arms, because the handler has four ways in and masking in any one of
+/// them would be the same defect: standard format reached through `RFBM[1]`
+/// and through `RFBM[2]` (MXCSR is not component 1's — it moves when either
+/// vector component is asked for), and the compacted format, which reaches
+/// the load only when the image actually carries component 1. The fifth path,
+/// a compacted image *without* component 1, must still be `Ok`: it installs
+/// the initial configuration and never reads the bytes at all, so a handler
+/// that refused there would be faulting on an image it never looked at.
+///
+/// `LDMXCSR` and `FXRSTOR` deliberately still mask — see
+/// `tests/mxcsr_test.rs` — so this is not a general rule about MXCSR loads in
+/// this engine, and stating it as one would be wrong.
+#[test]
+fn xrstor_refuses_an_image_whose_mxcsr_sets_a_reserved_bit() {
+    // Bit 16 is the first reserved one; `mxcsr_mask_test.rs` measured this
+    // host's MXCSR_MASK as 0x0000_FFFF and pins the constant to it.
+    const RESERVED_BIT_SET: u32 = 0x0001_1F80;
+
+    for (what, mask, prepare) in [
+        (
+            "standard format, RFBM[1]",
+            2u64,
+            None::<fn(&mut Engine<remu64::OwnedMemory>)>,
+        ),
+        ("standard format, RFBM[2]", 4, None),
+        (
+            "compacted format carrying component 1",
+            2,
+            Some(
+                (|engine: &mut Engine<remu64::OwnedMemory>| {
+                    engine
+                        .memory
+                        .write(AREA + 512, &0x0000_0000_0000_0002u64.to_le_bytes())
+                        .unwrap();
+                    engine
+                        .memory
+                        .write(AREA + 520, &0x8000_0000_0000_0002u64.to_le_bytes())
+                        .unwrap();
+                }) as fn(&mut Engine<remu64::OwnedMemory>),
+            ),
+        ),
+    ] {
+        let mut engine = engine();
+        engine
+            .memory
+            .write(AREA + 24, &RESERVED_BIT_SET.to_le_bytes())
+            .unwrap();
+        if let Some(prepare) = prepare {
+            prepare(&mut engine);
+        }
+        request(&mut engine, mask);
+        let err = run_expecting_error(&mut engine, &assemble(|a| a.xrstor64(ptr(rsi))));
+        let text = err.to_string();
+        assert!(
+            text.contains("MXCSR") && text.contains("0x00011f80"),
+            "{what}: the refusal must name the word it refused: {text}"
+        );
+        assert_eq!(
+            engine.cpu.mxcsr, 0x0000_1F80,
+            "{what}: a refused restore must not have installed the masked word"
+        );
+    }
+
+    // The path that must *not* fault: a compacted image that does not carry
+    // component 1 never reads +24, so the poisoned word is irrelevant to it.
+    let mut engine = engine();
+    engine
+        .memory
+        .write(AREA + 24, &RESERVED_BIT_SET.to_le_bytes())
+        .unwrap();
+    engine
+        .memory
+        .write(AREA + 520, &0x8000_0000_0000_0000u64.to_le_bytes())
+        .unwrap();
+    request(&mut engine, 2);
+    run(&mut engine, &assemble(|a| a.xrstor64(ptr(rsi))), 1);
+    assert_eq!(
+        engine.cpu.mxcsr, 0x0000_1F80,
+        "a compacted image without component 1 installs the initial \
+         configuration and never looks at the image's MXCSR"
+    );
+}
+
 // ------------------------------------------- the standard and compacted pair
 
 /// `XSAVE` and `XSAVEC` differ in the header and agree everywhere else at this
