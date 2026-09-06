@@ -252,6 +252,16 @@ const MIS_16: i32 = X87_SRC_A + 8;
 /// width — or applied 16 to it — is green everywhere else and red here.
 const MIS_32: i32 = X87_SRC_A + 16;
 
+/// Thirty-two bytes past a sixty-four-byte boundary: `X87_SRC_A + 32`, so
+/// `data_base + 0x520` — **32-byte aligned and not 64-byte aligned**.
+///
+/// The XSAVE family's own separator. `XSAVE`, `XSAVEC` and `XRSTOR` require 64
+/// and every vector form in this file requires at most 32, so this is the one
+/// address at which the two rules disagree: a check that gave the state-save
+/// family the 32 its widest neighbour uses is green at [`MIS_16`] and
+/// [`MIS_32`] and red only here.
+const MIS_64: i32 = X87_SRC_A + 32;
+
 /// The rule this file measured, before any of it was implemented, and the
 /// three answers it would have been easy to assume and be wrong about.
 ///
@@ -317,8 +327,26 @@ fn the_misaligned_slots_are_misaligned_by_the_right_amount() {
         "MIS_32 at {at32:#x} must be illegal at 256 bits, or the width half of \
          the rule is untested"
     );
-    // Both slots, at the widest access any case below makes through them.
-    for (what, at, width) in [("MIS_16", at16, 16u64), ("MIS_32", at32, 32)] {
+    let at64 = (STACK_OFF as i64 + MIS_64 as i64) as u64;
+    assert_eq!(
+        at64 % 32,
+        0,
+        "MIS_64 at {at64:#x} must be legal at every vector width, or the XSAVE \
+         rows below would be green with 32 compiled in where the family needs \
+         64"
+    );
+    assert_ne!(
+        at64 % 64,
+        0,
+        "MIS_64 at {at64:#x} must be illegal to the XSAVE family, which is the \
+         only thing those rows measure"
+    );
+    // Every slot, at the widest access any case below makes through it.
+    for (what, at, width) in [
+        ("MIS_16", at16, 16u64),
+        ("MIS_32", at32, 32),
+        ("MIS_64", at64, 32),
+    ] {
         assert!(
             at >= STACK_LO as u64 && at + width <= STACK_HI as u64,
             "{what} addresses [{at:#x}, {:#x}), which is not inside the \
@@ -344,6 +372,8 @@ fn the_misaligned_slots_are_misaligned_by_the_right_amount() {
 /// | direction | what pins it |
 /// | --- | --- |
 /// | the `A` and `NT` forms **refuse** a misaligned operand | this roster and [`the_vex_aligned_moves_refuse_a_misaligned_operand`] |
+/// | every **other** legacy form with a 128-bit operand refuses one | [`the_type_2_forms_beyond_the_move_family_refuse_a_misaligned_operand`] |
+/// | the **VEX twin** of one of those accepts one | [`the_type_4_forms_accept_a_misaligned_operand`] |
 /// | the `U` forms **accept** one | `final_forms.rs`'s `MEM_UNALIGNED` rows and `vex_vector_forms.rs`'s `UNALIGNED_SRC`/`UNALIGNED_DST` rows |
 /// | the `A` forms **accept** a merely 16-byte-aligned one | `final_forms.rs`'s `MEM_HALF` rows and `vex_vector_forms.rs`'s `MIN_ALIGNED_*` rows — new, because every aligned slot in this suite was 32-byte aligned and an over-strict 32-byte check would have sailed through all of them |
 /// | `MOVNTI` accepts any address | `packed.rs`'s two `movnti` rows |
@@ -543,6 +573,287 @@ fn vex_alignment_cases() -> Vec<Case> {
     ]
 }
 
+/// The rest of exception type 2: the 163 legacy encodings that are **not** in
+/// the move family and refuse a misaligned operand exactly as it does, plus
+/// the four `FXSAVE`/`FXRSTOR` forms and the six `XSAVE` ones, represented
+/// here by one row per handler file.
+///
+/// # Why representatives, and where the population is covered instead
+///
+/// The move family is eleven mnemonics and can be enumerated in a roster. The
+/// rest of type 2 is 163 legacy encodings and ten state-save ones, and the
+/// type-4 forms they must *not* be confused with are another 807 — a roster of
+/// that size is neither writable nor readable, and a roster of
+/// *representatives* cannot say which of the 980 it left out. So the population is covered by execution in
+/// `tests/alignment_rule.rs`, which asks the host and remu64 the same question
+/// for all 1,026 encodings at five displacements and compares the two answers
+/// as an equality.
+///
+/// These rows are what the *differential harness* carries, and they earn their
+/// place by being a different measurement rather than a smaller one: they run
+/// inside a stub, over drawn state, with the fault compared through the same
+/// [`veh`](crate::veh) net every other case here uses. One per handler file,
+/// because the check they exercise is a single choke point
+/// (`calculate_memory_address`) and the thing that could bypass it is a family
+/// whose handler computes an address some other way.
+///
+/// `XSAVE` and `XRSTOR` address [`MIS_64`] rather than [`MIS_16`], because 64
+/// is their requirement and an address that is merely misaligned would be
+/// refused by a wrong constant too. They are the only rows here with a
+/// preamble: `EDX:EAX` is the request mask, and zeroing it leaves the
+/// alignment as the one thing that can still refuse the instruction — the same
+/// shaping the `IRET` rows do with a null CS, for the same reason.
+#[test]
+fn the_type_2_forms_beyond_the_move_family_refuse_a_misaligned_operand() {
+    run(vec![
+        // sse_arithmetic.rs
+        Case::new(
+            "addps xmm,m128 misaligned",
+            asm(|a| a.addps(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        Case::new(
+            "divpd xmm,m128 misaligned",
+            asm(|a| a.divpd(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        Case::new(
+            "sqrtps xmm,m128 misaligned",
+            asm(|a| a.sqrtps(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        Case::new(
+            "haddps xmm,m128 misaligned",
+            asm(|a| a.haddps(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        // sse_logical.rs
+        Case::new(
+            "andnps xmm,m128 misaligned",
+            asm(|a| a.andnps(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        Case::new(
+            "orpd xmm,m128 misaligned",
+            asm(|a| a.orpd(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        // packed_integer.rs
+        Case::new(
+            "paddb xmm,m128 misaligned",
+            asm(|a| a.paddb(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        Case::new(
+            "pmuludq xmm,m128 misaligned",
+            asm(|a| a.pmuludq(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        Case::new(
+            "psadbw xmm,m128 misaligned",
+            asm(|a| a.psadbw(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        // packed_shuffle.rs
+        Case::new(
+            "pshufd xmm,m128,imm8 misaligned",
+            asm(|a| a.pshufd(xmm0, xmmword_ptr(rsp + MIS_16), 0x1Bu32)),
+        )
+        .faulting(),
+        Case::new(
+            "punpcklbw xmm,m128 misaligned",
+            asm(|a| a.punpcklbw(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        Case::new(
+            "palignr xmm,m128,imm8 misaligned",
+            asm(|a| a.palignr(xmm0, xmmword_ptr(rsp + MIS_16), 3u32)),
+        )
+        .faulting(),
+        // packed_misc.rs
+        Case::new(
+            "ptest xmm,m128 misaligned",
+            asm(|a| a.ptest(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        Case::new(
+            "pmaxud xmm,m128 misaligned",
+            asm(|a| a.pmaxud(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        Case::new(
+            "mpsadbw xmm,m128,imm8 misaligned",
+            asm(|a| a.mpsadbw(xmm0, xmmword_ptr(rsp + MIS_16), 0x38u32)),
+        )
+        .faulting(),
+        // sse_conversion.rs / packed_conversion.rs
+        Case::new(
+            "cvtps2dq xmm,m128 misaligned",
+            asm(|a| a.cvtps2dq(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        Case::new(
+            "cvtpd2ps xmm,m128 misaligned",
+            asm(|a| a.cvtpd2ps(xmm0, xmmword_ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        // comparison.rs
+        Case::new(
+            "cmpps xmm,m128,imm8 misaligned",
+            asm(|a| a.cmpps(xmm0, xmmword_ptr(rsp + MIS_16), 0u32)),
+        )
+        .faulting(),
+        // x87.rs — a 512-byte region, and 16 is still the requirement.
+        Case::new(
+            "fxsave m512byte misaligned",
+            asm(|a| a.fxsave(ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        Case::new(
+            "fxrstor m512byte misaligned",
+            asm(|a| a.fxrstor(ptr(rsp + MIS_16))),
+        )
+        .faulting(),
+        // system.rs — 64, at an address every vector rule above accepts.
+        Case::new(
+            "xsave (32-byte aligned, RFBM 0)",
+            asm(|a| {
+                a.xor(eax, eax)?;
+                a.xor(edx, edx)?;
+                a.xsave(ptr(rsp + MIS_64))
+            }),
+        )
+        .faulting(),
+        Case::new(
+            "xrstor (32-byte aligned, RFBM 0)",
+            asm(|a| {
+                a.xor(eax, eax)?;
+                a.xor(edx, edx)?;
+                a.xrstor(ptr(rsp + MIS_64))
+            }),
+        )
+        .faulting(),
+    ]);
+}
+
+/// The other direction, and the one an over-eager check breaks: encodings that
+/// take a 128- or 256-bit memory operand and **do not** fault on a misaligned
+/// one.
+///
+/// # Why these carry more weight than the faulting rows
+///
+/// A `#GP` remu64 fails to raise is a wrong answer that looks right. A `#GP` it
+/// raises where the hardware does not is worse: it is indistinguishable from a
+/// real fault, and it halts a guest that was working. The rows above are
+/// satisfied by an engine that refuses *everything*; these are what say it does
+/// not.
+///
+/// Every row here addresses [`MIS_16`], which is misaligned at 16 **and** at
+/// 32, so the 256-bit rows are refused by a wrong check at either width.
+///
+/// The legacy rows are the interesting half. `MASKMOVDQU` writes through a
+/// 16-byte operand and does not fault; `PCMPISTRI` and `PCMPISTRM` take an
+/// explicit `m128` and do not either. All three sit inside the same 16-byte
+/// legacy population as `PADDB`, so a rule that said "legacy plus 128 bits
+/// means aligned" would be wrong about exactly them — which is why
+/// `Engine::required_operand_alignment` carries a list rather than a rule about
+/// names, and why the list was measured.
+///
+/// `MASKMOVDQU`'s destination is `DS:[RDI]`, so its row is the one with a
+/// preamble; the `lea` is scaffolding and the case is a sequence, which the
+/// census counts as such.
+#[test]
+fn the_type_4_forms_accept_a_misaligned_operand() {
+    run(vec![
+        Case::new(
+            "pcmpistri xmm,m128,imm8 misaligned",
+            asm(|a| a.pcmpistri(xmm0, xmmword_ptr(rsp + MIS_16), 0u32)),
+        ),
+        Case::new(
+            "pcmpistrm xmm,m128,imm8 misaligned",
+            asm(|a| a.pcmpistrm(xmm0, xmmword_ptr(rsp + MIS_16), 0u32)),
+        ),
+        Case::new(
+            "maskmovdqu xmm,xmm through a misaligned DS:[RDI]",
+            asm(|a| {
+                a.lea(rdi, qword_ptr(rsp + MIS_16))?;
+                a.maskmovdqu(xmm0, xmm1)
+            }),
+        ),
+    ]);
+}
+
+/// The same direction at the VEX encodings, which is where the split lives.
+///
+/// `ADDPS xmm, m128` refuses a misaligned operand and `VADDPS xmm, xmm, m128`
+/// does not. The two rosters above and this one are the same address, the same
+/// harness and the opposite answer, which is the whole of what type 2 and type
+/// 4 mean here — and an implementation that routed "reads a 128-bit memory
+/// operand" through one check would leave both faulting rosters green and
+/// every row of this one red.
+///
+/// Gated on AVX for the reason [`the_vex_aligned_moves_refuse_a_misaligned_operand`]
+/// gives; the rows are built by [`vex_unaligned_cases`] so the floor can count
+/// them on a host that cannot run them. Every row is AVX1, so no second gate is
+/// needed — a 256-bit *integer* row would want AVX2 and there is deliberately
+/// none here.
+#[test]
+fn the_type_4_forms_accept_a_misaligned_operand_at_vex() {
+    if !host_has_avx() {
+        return;
+    }
+    run(vex_unaligned_cases());
+}
+
+/// The VEX rows of the negative direction, built separately so
+/// [`the_alignment_roster_has_not_shrunk`] can count them anywhere.
+fn vex_unaligned_cases() -> Vec<Case> {
+    vec![
+        // --- VEX.128, at an address their legacy twins refuse.
+        Case::new(
+            "vaddps xmm,xmm,m128 misaligned",
+            asm(|a| a.vaddps(xmm0, xmm0, xmmword_ptr(rsp + MIS_16))),
+        ),
+        Case::new(
+            "vpand xmm,xmm,m128 misaligned",
+            asm(|a| a.vpand(xmm0, xmm0, xmmword_ptr(rsp + MIS_16))),
+        ),
+        Case::new(
+            "vpshufd xmm,m128,imm8 misaligned",
+            asm(|a| a.vpshufd(xmm0, xmmword_ptr(rsp + MIS_16), 0x1Bu32)),
+        ),
+        Case::new(
+            "vptest xmm,m128 misaligned",
+            asm(|a| a.vptest(xmm0, xmmword_ptr(rsp + MIS_16))),
+        ),
+        Case::new(
+            "vpalignr xmm,xmm,m128,imm8 misaligned",
+            asm(|a| a.vpalignr(xmm0, xmm0, xmmword_ptr(rsp + MIS_16), 3u32)),
+        ),
+        Case::new(
+            "vcvtps2dq xmm,m128 misaligned",
+            asm(|a| a.vcvtps2dq(xmm0, xmmword_ptr(rsp + MIS_16))),
+        ),
+        // --- VEX.256, at an address that is misaligned at both widths.
+        Case::new(
+            "vaddps ymm,ymm,m256 misaligned",
+            asm(|a| a.vaddps(ymm0, ymm0, ymmword_ptr(rsp + MIS_16))),
+        ),
+        Case::new(
+            "vandps ymm,ymm,m256 misaligned",
+            asm(|a| a.vandps(ymm0, ymm0, ymmword_ptr(rsp + MIS_16))),
+        ),
+        Case::new(
+            "vshufps ymm,ymm,m256,imm8 misaligned",
+            asm(|a| a.vshufps(ymm0, ymm0, ymmword_ptr(rsp + MIS_16), 0x1Bu32)),
+        ),
+        Case::new(
+            "vcvtdq2ps ymm,m256 misaligned",
+            asm(|a| a.vcvtdq2ps(ymm0, ymmword_ptr(rsp + MIS_16))),
+        ),
+    ]
+}
+
 /// The floor: how many alignment cases this roster carries, and what each
 /// width contributes.
 ///
@@ -574,5 +885,18 @@ fn the_alignment_roster_has_not_shrunk() {
         vex.iter().all(|c| c.faults),
         "every row in this roster is a refusal on both engines, or it is not \
          part of this roster"
+    );
+
+    // The negative direction's own floor. It is a separate number and not
+    // "the rest" on purpose: a change that made the check fire on everything
+    // leaves every count above satisfied and empties exactly this one.
+    let unaligned = vex_unaligned_cases();
+    let (u256, u128): (Vec<_>, Vec<_>) = unaligned.iter().partition(|c| c.name.contains("ymm"));
+    assert_eq!(u128.len(), 6, "the VEX.128 rows that must not fault");
+    assert_eq!(u256.len(), 4, "the VEX.256 rows that must not fault");
+    assert!(
+        unaligned.iter().all(|c| !c.faults),
+        "a row in the negative roster is marked faulting, which makes it a \
+         member of the other one and leaves this direction untested"
     );
 }

@@ -168,6 +168,46 @@ fn cmpxchg16b_reports_the_destination_in_rdx_rax_on_mismatch() {
     assert_eq!(engine.memory.read_u64(DATA).unwrap(), OLD);
 }
 
+/// `CMPXCHG16B` refuses a misaligned operand with `UnalignedMemoryAccess`, and
+/// that variant is the point of the test.
+///
+/// The engine grew a general alignment rule —
+/// `Engine::required_operand_alignment`, which refuses a misaligned 128-bit
+/// legacy operand with `FaultsInUserMode` — and `CMPXCHG16B` is **excluded**
+/// from it, deliberately: it had its own refusal first, and changing the error
+/// variant a published path returns for an unrelated instruction is not that
+/// rule's to make.
+///
+/// Nothing observed the exclusion until this test. Removing the one line that
+/// spells it left every test in the workspace green while the instruction's
+/// answer changed, which makes it a decision no reviewer could see being
+/// undone. So the variant is asserted here rather than the refusal: any
+/// alignment rule refuses this address, and only the exclusion answers it with
+/// *this* variant.
+#[test]
+fn cmpxchg16b_refuses_a_misaligned_operand_with_its_own_error() {
+    let mut engine = engine(EngineMode::Mode64);
+    // Eight past a sixteen-byte boundary: refused by a 16-byte requirement and
+    // accepted by every weaker one, the same choice `differential/faults.rs`
+    // makes and for the same reason.
+    engine.reg_write(Register::RSI, DATA + 8);
+
+    engine
+        .memory
+        .write(CODE, &[0x48, 0x0F, 0xC7, 0x0E])
+        .unwrap();
+    match engine.emu_start(CODE, 0, 0, 1) {
+        Err(remu64::EmulatorError::UnalignedMemoryAccess(at)) => {
+            assert_eq!(at, DATA + 8, "the address it names is the operand's");
+        }
+        other => panic!(
+            "CMPXCHG16B must refuse a misaligned operand with \
+             UnalignedMemoryAccess, which is what its exclusion from the \
+             general alignment rule is for; got {other:?}"
+        ),
+    }
+}
+
 // ------------------------------------------------------- descriptor stores
 
 #[test]

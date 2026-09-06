@@ -11,7 +11,9 @@ use crate::cpu::{CpuState, Flags, Register};
 use crate::error::{AccessKind, EmulatorError, Result};
 use crate::hooks::{FaultOutcome, HookAction, HookManager, NoHooks, PortInOutcome};
 use crate::memory::{MemoryTrait, Permission};
-use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register as IcedRegister};
+use iced_x86::{
+    Decoder, DecoderOptions, EncodingKind, Instruction, Mnemonic, OpKind, Register as IcedRegister,
+};
 
 /// The processor mode the engine decodes and executes in.
 ///
@@ -2600,13 +2602,225 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(addr)
     }
 
+    /// The alignment this encoding requires of its own memory operand's
+    /// address, or `None` where it permits any — **the type-2 / type-4 split,
+    /// measured per encoding rather than read off a table.**
+    ///
+    /// # What was measured, how, and what the denominator was
+    ///
+    /// The population is not a list somebody wrote down: it is every `Code`
+    /// that `tests/isa_surface.expected` records as `CODE64 ... Executes` —
+    /// the encodings remu64 *claims and runs* — whose memory shape carries a
+    /// 128- or 256-bit memory operand, plus the ten state-save encodings whose
+    /// operand is a region rather than a vector. There are **1,026** of them.
+    /// A probe built each one mechanically from iced's own `OpCodeInfo`,
+    /// assembled it with its memory base pointing into a 64-byte-aligned page,
+    /// and ran it on the host under a vectored exception handler of the kind
+    /// `tests/differential/veh.rs` installs, at displacements 0, 1, 4, 8, 16,
+    /// 32 (and 64, 128 for the state-save forms). Every one of the 1,026
+    /// answered — no `#UD`, no unbuildable form, no encoding that faulted at
+    /// displacement 0 and could therefore not be classified.
+    ///
+    /// **The measurement is not a one-off.** `tests/alignment_rule.rs` is that
+    /// probe, kept: it rebuilds the population, asks the host and this function
+    /// the same question at five displacements, and compares the two answers as
+    /// an equality — so a change here that disagrees with silicon in either
+    /// direction fails a test rather than a review.
+    ///
+    /// ```text
+    ///   legacy, 16-byte operand         173 fault at 1, 4, 8   not at 0, 16
+    ///   legacy, 16-byte, the 14 below    14 fault nowhere
+    ///   VEX.128 vmova*/vmovnt*           10 fault at 1, 4, 8   not at 0, 16
+    ///   VEX.256 vmova*/vmovnt*           10 fault at 1,4,8,16  not at 0, 32
+    ///   EVEX.128 vmova*/vmovnt*           8 fault at 1, 4, 8   not at 0, 16
+    ///   EVEX.256 vmova*/vmovnt*           8 fault at 1,4,8,16  not at 0, 32
+    ///   every other VEX/EVEX form       793 fault nowhere
+    ///   fxsave/fxrstor (m512byte)         4 fault at 1, 4, 8   not at 0, 16
+    ///   xsave/xrstor/xsavec               6 fault at 1..32     not at 0, 64
+    ///  ------------------------------------------------------------------
+    ///                                  1026   219 refuse, 807 do not
+    /// ```
+    ///
+    /// So **807 of the 1,026 must not fault**, and that is the half of the
+    /// rule this function is most easily got wrong about. A `#GP` remu64 fails
+    /// to raise is a wrong answer that looks right; a `#GP` it raises where
+    /// the hardware does not is *worse*, because it is indistinguishable from
+    /// a real fault and it halts a guest that was working. Which is why the
+    /// legacy arm's exception list and the VEX arm's inclusion list are both
+    /// written as the measurement found them, and why
+    /// `tests/differential/faults.rs` carries cases in **both** directions
+    /// with a floor under each.
+    ///
+    /// # The split itself
+    ///
+    /// A legacy SSE instruction and its VEX twin do not have the same rule.
+    /// `ADDPS xmm, m128` is SDM exception type 2 and refuses a misaligned
+    /// operand; `VADDPS xmm, xmm, m128` is type 4 and does not. The only VEX
+    /// and EVEX encodings that refuse one are the **aligned moves** —
+    /// `VMOVAPS`, `VMOVAPD`, `VMOVDQA`, `VMOVDQA32`, `VMOVDQA64` and the four
+    /// non-temporal forms — and they refuse on the *whole operand's* width,
+    /// 16 at VEX.128 and 32 at VEX.256, not per element.
+    ///
+    /// `VMOVDQA32`/`VMOVDQA64` are EVEX-only and every EVEX spelling of them is
+    /// refused by `engine/evex.rs`'s guard before a handler sees it, so those
+    /// two arms are **unreachable today and were not part of the population
+    /// measured above** — `tests/alignment_rule.rs`'s
+    /// `the_population_is_taken_from_the_surface_file` is what says so out
+    /// loud. They are listed on the strength of the measurement task 57
+    /// recorded (`tests/differential/faults.rs`'s table: an EVEX aligned move
+    /// obeys the VEX rule of its own width, and a masked one faults only when
+    /// the opmask is non-zero), so that the wave which lifts the guard finds
+    /// the answer here rather than rediscovering it — not on the strength of
+    /// anything this task ran.
+    ///
+    /// # Why the refusal is `FaultsInUserMode` and not `UnalignedMemoryAccess`
+    ///
+    /// Both variants exist, and `execute_cmpxchg16b` already answers the
+    /// architecturally identical condition — a 16-byte memory operand that is
+    /// not 16-byte aligned — with `UnalignedMemoryAccess(addr)`. The caller of
+    /// this function uses [`EmulatorError::FaultsInUserMode`] instead, for the
+    /// reason that variant was introduced with: it is the engine's one way of
+    /// saying *the guest ran something that faults on real hardware at the
+    /// privilege level this engine models*, which is a statement about the
+    /// trace rather than about remu64's coverage. That is what makes it the
+    /// same class of answer `execute_iret` and `INTO` give — and, unlike
+    /// `UnsupportedInstruction`, `step` deliberately does **not** offer it to
+    /// `on_invalid`, because a hook cannot repair it by emulating the
+    /// instruction itself. It also carries a string, so the message can name
+    /// the mnemonic *and* the alignment the encoding required;
+    /// `UnalignedMemoryAccess(u64)` carries only an address, from which a
+    /// reader cannot tell a 16-byte `MOVAPS` from a 32-byte `VMOVAPS`.
+    ///
+    /// # The two encodings this deliberately does not speak for
+    ///
+    /// * **`CMPXCHG16B`** faults on a misaligned operand — measured, with the
+    ///   rest — and remu64 already refuses it in `misc.rs`, with
+    ///   `UnalignedMemoryAccess(addr)`. Changing the error variant a published
+    ///   path returns for an unrelated instruction is not this family's to
+    ///   make, so it is excluded here and keeps its own.
+    /// * **`XSAVEOPT`, `XSAVES` and `XRSTORS`** have no dispatch arm at all
+    ///   (`isa_surface.expected` does not record them as executing), so they
+    ///   were outside the population and are not claimed here. A wave that
+    ///   adds one has to measure it.
+    fn required_operand_alignment(inst: &Instruction) -> Option<u64> {
+        match inst.mnemonic() {
+            // The state-save family, whose operand is one region rather than a
+            // vector and whose requirement therefore does not come from a
+            // width. Measured: 16 for the FXSAVE pair, 64 for the XSAVE ones.
+            Mnemonic::Fxsave | Mnemonic::Fxsave64 | Mnemonic::Fxrstor | Mnemonic::Fxrstor64 => {
+                return Some(16);
+            }
+            Mnemonic::Xsave
+            | Mnemonic::Xsave64
+            | Mnemonic::Xrstor
+            | Mnemonic::Xrstor64
+            | Mnemonic::Xsavec
+            | Mnemonic::Xsavec64 => return Some(64),
+            // Refuses on its own path, with its own error variant. See above.
+            Mnemonic::Cmpxchg16b => return None,
+            _ => {}
+        }
+
+        // Everything below is keyed on the *operand's* width, which is iced's
+        // answer for this encoding and not a guess from the mnemonic: a form
+        // whose memory operand is 8 bytes (`MOVLPS`, `MOVDDUP`, `PMOVZXBW`)
+        // never reaches an arm here, whatever family it belongs to.
+        let width = inst.memory_size().size() as u64;
+        if !matches!(width, 16 | 32) {
+            return None;
+        }
+
+        match inst.encoding() {
+            // Exception type 2 by default, and the fourteen encodings that are
+            // type 4 instead. Measured, and seven of the fourteen are the
+            // reason this is a list rather than a rule about names: the `U`
+            // moves and `LDDQU` are the expected half, while `MASKMOVDQU`
+            // writes through a 16-byte operand and does not fault, and the six
+            // `PCMPxSTRx` encodings take an explicit `m128` and do not either.
+            //
+            // **`MASKMOVDQU`'s arm is not reachable today, and that is worth
+            // knowing before someone trusts it.** Its destination is the
+            // implicit `DS:(E)DI`, so `execute_maskmovdqu` takes the address
+            // from `implicit_di_pointer` and never calls
+            // `calculate_memory_address` — the only caller of this function.
+            // Deleting the arm therefore changes nothing observable, which was
+            // checked by deleting it: `alignment_rule.rs` stays green, because
+            // remu64 agrees with the host here by never asking rather than by
+            // this list. The arm stays because the host's answer for that
+            // encoding *is* "does not fault", so it is the right entry the day
+            // the handler is routed through the choke point like every other —
+            // but the six `PCMPxSTRx` rows are what this list is currently
+            // load-bearing for, and removing them turns the test red naming
+            // each one.
+            EncodingKind::Legacy => match inst.mnemonic() {
+                Mnemonic::Movups
+                | Mnemonic::Movupd
+                | Mnemonic::Movdqu
+                | Mnemonic::Lddqu
+                | Mnemonic::Maskmovdqu
+                | Mnemonic::Pcmpestrm
+                | Mnemonic::Pcmpestrm64
+                | Mnemonic::Pcmpestri
+                | Mnemonic::Pcmpestri64
+                | Mnemonic::Pcmpistrm
+                | Mnemonic::Pcmpistri => None,
+                _ => Some(16),
+            },
+            // Exception type 4 by default — the whole reason this function is
+            // a split and not a width check — and the aligned moves, which
+            // require the full vector length.
+            EncodingKind::VEX | EncodingKind::EVEX => match inst.mnemonic() {
+                Mnemonic::Vmovaps
+                | Mnemonic::Vmovapd
+                | Mnemonic::Vmovdqa
+                | Mnemonic::Vmovdqa32
+                | Mnemonic::Vmovdqa64
+                | Mnemonic::Vmovntps
+                | Mnemonic::Vmovntpd
+                | Mnemonic::Vmovntdq
+                | Mnemonic::Vmovntdqa => Some(width),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Compute a memory operand's effective address, and refuse it if the
+    /// encoding requires an alignment the address does not have.
+    ///
+    /// **The check is here, and not at the hundred-odd handlers that read a
+    /// vector operand, because there is nothing per-handler about it.** The
+    /// rule is a property of the *encoding* -- see
+    /// [`required_operand_alignment`](Self::required_operand_alignment) -- and
+    /// every path in the engine that touches a 128- or 256-bit memory operand
+    /// reaches it through this function, so one place is both sufficient and
+    /// the only place where a form that must **not** fault cannot be
+    /// forgotten. The alternative was 81 near-identical
+    /// `let addr = ...; read_memory_128` sites each deciding for itself, which
+    /// is exactly the shape that produces an over-eager `#GP` on the VEX twin
+    /// of an instruction somebody fixed.
+    ///
+    /// It runs **before** the address is handed back, so it runs before any
+    /// read and before the first half of a two-part 256-bit store: a `#GP`
+    /// means the instruction did not happen, and a half-written destination is
+    /// not that.
     fn calculate_memory_address(&mut self, inst: &Instruction, operand_idx: u32) -> Result<u64> {
         if inst.op_kind(operand_idx) != OpKind::Memory {
             return Err(EmulatorError::UnsupportedInstruction(
                 "Expected memory operand for LEA".to_string(),
             ));
         }
-        self.effective_address(inst, operand_idx)
+        let addr = self.effective_address(inst, operand_idx)?;
+        if let Some(align) = Self::required_operand_alignment(inst)
+            && addr & (align - 1) != 0
+        {
+            return Err(EmulatorError::FaultsInUserMode(format!(
+                "{:?}: memory operand {addr:#x} is not {align}-byte aligned, \
+                 which raises #GP(0)",
+                inst.mnemonic()
+            )));
+        }
+        Ok(addr)
     }
 
     fn update_flags_arithmetic_iced(

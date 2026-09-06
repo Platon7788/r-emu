@@ -1436,7 +1436,16 @@ const GAP_LIST_HEADER: &str = "\
 /// stack — the same shape as `Case::implicit_pointer` and `DivPlan` — the
 /// blob is the instruction and this floor moves with the covered one instead
 /// of lagging it.
-const CODE64_SOLO_FLOOR: usize = 2062;
+///
+/// **2,064 after task 61**, and the two rows are the same shape one family
+/// along: `Fxsave_m512byte` and `Fxrstor_m512byte` were covered only inside
+/// `x87.rs`'s `fxsave; fninit; fxrstor; fxsave` round trip, which is
+/// scaffolding coverage of a state-save pair whose subject is the round trip
+/// rather than either instruction. `faults.rs`'s two alignment rows are each
+/// one instruction over an address the hardware refuses, so both rows became a
+/// case's own subject. The covered floor again does not move: they were
+/// already covered.
+const CODE64_SOLO_FLOOR: usize = 2064;
 
 /// The CODE32 counterpart of [`CODE64_SOLO_FLOOR`].
 ///
@@ -1488,7 +1497,12 @@ const CODE32_SOLO_FLOOR: usize = 282;
 /// being true the row is back in the gap list the same run — the `CODE64` case
 /// disappearing takes its bytes with it, and a handler that gains a mode
 /// dependence diverges in the probe.
-const CODE32_TWIN_FLOOR: usize = 1568;
+///
+/// 1,570 after task 61: the two `CODE64` rows that became solo subjects
+/// (`Fxsave_m512byte`, `Fxrstor_m512byte` — see [`CODE64_SOLO_FLOOR`]) carry
+/// their `CODE32` twins with them, because twin-coverage is computed from the
+/// bytes a `CODE64` case recorded as its own subject.
+const CODE32_TWIN_FLOOR: usize = 1570;
 
 /// The part of [`CODE32_TWIN_FLOOR`] that does not depend on AVX-512, and so
 /// holds on every host this suite runs on.
@@ -1499,7 +1513,13 @@ const CODE32_TWIN_FLOOR: usize = 1568;
 /// EVEX twins along with the EVEX cases, and a single number over the whole set
 /// could only ever be as strong as the weakest host. Every non-EVEX twin's
 /// bytes come from a case that needs no AVX-512 bit at all.
-const CODE32_TWIN_FLOOR_ANY_HOST: usize = 1088;
+///
+/// 1,090 after task 61, and the two rows it gains belong here rather than only
+/// in the strict number: `FXSAVE` and `FXRSTOR` are baseline on every x86-64
+/// processor — no CPUID gate in this suite covers them, and `faults.rs`'s two
+/// alignment rows are ungated for that reason — so a host missing every
+/// AVX-512 bit still records their bytes.
+const CODE32_TWIN_FLOOR_ANY_HOST: usize = 1090;
 
 /// The floor on twin-covered rows whose probe reached [`Regime::Boundary`] —
 /// the ones for which the address-size mask was **exercised** rather than

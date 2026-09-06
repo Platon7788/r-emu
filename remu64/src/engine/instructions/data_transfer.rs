@@ -219,55 +219,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    /// The `#GP(0)` the aligned packed moves raise when their memory operand
-    /// is not aligned to the width of the operand, and the address when it is.
-    ///
-    /// # Why `FaultsInUserMode` and not `UnalignedMemoryAccess`
-    ///
-    /// Both variants exist, and `execute_cmpxchg16b` already answers the
-    /// architecturally identical condition — a 16-byte memory operand that is
-    /// not 16-byte aligned — with `UnalignedMemoryAccess(addr)`. This family
-    /// uses [`EmulatorError::FaultsInUserMode`] instead, for the reason that
-    /// variant was introduced with: it is the engine's one way of saying *the
-    /// guest ran something that faults on real hardware at the privilege level
-    /// this engine models*, which is a statement about the trace rather than
-    /// about remu64's coverage. That is what makes it the same class of answer
-    /// `execute_iret` and `INTO` give — and, unlike `UnsupportedInstruction`,
-    /// `step` deliberately does **not** offer it to `on_invalid`, because a
-    /// hook cannot repair it by emulating the instruction itself. It also
-    /// carries a string, so the message can name the mnemonic *and* the
-    /// alignment the encoding required; `UnalignedMemoryAccess(u64)` carries
-    /// only an address, from which a reader cannot tell a 16-byte `MOVAPS`
-    /// from a 32-byte `VMOVAPS`.
-    ///
-    /// `CMPXCHG16B` is left as it is: changing the variant a published error
-    /// path returns for an unrelated instruction is not this family's to make,
-    /// and its 16 is not in doubt.
-    ///
-    /// # What the check is, measured rather than assumed
-    ///
-    /// `align` is the full width of the memory operand — 16 for the legacy and
-    /// VEX.128 forms, 32 for VEX.256 — and the fault is on the *operand's*
-    /// address, not per element. That was established by execution, not from
-    /// the SDM: see `tests/differential/faults.rs`'s
-    /// `the_aligned_packed_moves`, whose cases are the host's answer.
-    fn require_operand_alignment(
-        &mut self,
-        inst: &Instruction,
-        operand_idx: u32,
-        what: &str,
-        align: u64,
-    ) -> Result<u64> {
-        let addr = self.calculate_memory_address(inst, operand_idx)?;
-        if addr & (align - 1) != 0 {
-            return Err(EmulatorError::FaultsInUserMode(format!(
-                "{what}: memory operand {addr:#x} is not {align}-byte aligned, \
-                 which raises #GP(0)"
-            )));
-        }
-        Ok(addr)
-    }
-
     /// The whole of the VEX register/memory move family, at either vector
     /// length and in all three directions.
     ///
@@ -277,9 +228,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// hardware in the ways [`sse_move_128`](Self::sse_move_128) sets out for
     /// their legacy twins — a float/integer domain tag that decides a bypass
     /// penalty, and a non-temporal hint that has nothing to change in one flat
-    /// memory with no cache and no second observer — and in one thing this
-    /// function does model: the aligned forms `#GP(0)` on a memory operand
-    /// that is not aligned to the vector length, which `aligned` selects.
+    /// memory with no cache and no second observer — and in one thing the
+    /// engine does model, though no longer here: the aligned forms `#GP(0)` on
+    /// a memory operand that is not aligned to the vector length.
     /// `LDDQU` is architecturally `MOVDQU` outright.
     ///
     /// What is **not** shared with the legacy twins is the one thing that
@@ -292,7 +243,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// # The alignment requirement, and the two encodings it does not reach
     ///
     /// 16 bytes at VEX.128, 32 at VEX.256 — both measured on the host rather
-    /// than read off a table, by `tests/differential/faults.rs`. An **EVEX**
+    /// than read off a table, by `tests/differential/faults.rs`. **The check
+    /// itself is not in this function and never was a property of it**: it is
+    /// `Engine::required_operand_alignment`, consulted by
+    /// `calculate_memory_address`, which is what makes the same rule reach the
+    /// other thousand-odd encodings that take a vector memory operand instead
+    /// of only the eleven here. An **EVEX**
     /// encoding of one of these mnemonics arrives here too, and the plain
     /// unmasked EVEX.128/256 forms obey exactly the same rule, which was
     /// measured alongside the VEX ones. The two EVEX forms this does *not*
@@ -308,7 +264,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///   `is_256` being false would produce here. Also refused by the guard —
     ///   for the far larger reason that this function moves 128 or 256 bits and
     ///   a ZMM operand is 512.
-    fn vex_move(&mut self, inst: &Instruction, what: &str, aligned: bool) -> Result<()> {
+    fn vex_move(&mut self, inst: &Instruction, what: &str) -> Result<()> {
         // The vector length comes from whichever operand is a register; a
         // memory operand's size agrees with it, but only one of the two is
         // always present.
@@ -317,10 +273,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             (_, OpKind::Register) => inst.op_register(1).is_ymm(),
             _ => false,
         };
-        // A register-to-register form has no memory operand to be misaligned,
-        // so the requirement is only ever consulted on the two arms below.
-        let align = if is_256 { 32 } else { 16 };
-
         match (inst.op_kind(0), inst.op_kind(1)) {
             (OpKind::Register, OpKind::Register) => {
                 let dst_reg = self.convert_register(inst.op_register(0))?;
@@ -335,9 +287,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
             (OpKind::Register, OpKind::Memory) => {
                 let dst_reg = self.convert_register(inst.op_register(0))?;
-                if aligned {
-                    self.require_operand_alignment(inst, 1, what, align)?;
-                }
                 if is_256 {
                     let value = self.read_ymm_memory(inst, 1)?;
                     self.engine.cpu.try_write_ymm(dst_reg, value)
@@ -349,12 +298,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
             (OpKind::Memory, OpKind::Register) => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                // Before the first of the two 128-bit halves a 256-bit store
-                // writes: a `#GP` means the instruction did not happen, and a
+                // The `#GP` an aligned form raises lands before the first of
+                // the two 128-bit halves a 256-bit store writes, because
+                // `write_ymm_memory` computes the address before it writes
+                // anything: a `#GP` means the instruction did not happen, and a
                 // half-written destination is not that.
-                if aligned {
-                    self.require_operand_alignment(inst, 0, what, align)?;
-                }
                 if is_256 {
                     let value = self.engine.cpu.try_read_ymm(src_reg)?;
                     self.write_ymm_memory(inst, 0, value)
@@ -371,40 +319,40 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     pub(crate) fn execute_vmovdqu(&mut self, inst: &Instruction) -> Result<()> {
-        self.vex_move(inst, "VMOVDQU", false)
+        self.vex_move(inst, "VMOVDQU")
     }
 
     pub(crate) fn execute_vmovdqa(&mut self, inst: &Instruction) -> Result<()> {
-        self.vex_move(inst, "VMOVDQA", true)
+        self.vex_move(inst, "VMOVDQA")
     }
 
     pub(crate) fn execute_vmovups(&mut self, inst: &Instruction) -> Result<()> {
-        self.vex_move(inst, "VMOVUPS", false)
+        self.vex_move(inst, "VMOVUPS")
     }
 
     pub(crate) fn execute_vmovaps(&mut self, inst: &Instruction) -> Result<()> {
-        self.vex_move(inst, "VMOVAPS", true)
+        self.vex_move(inst, "VMOVAPS")
     }
 
     /// `VLDDQU xmm1, m128` / `VLDDQU ymm1, m256` — architecturally `VMOVDQU`.
     pub(crate) fn execute_vlddqu(&mut self, inst: &Instruction) -> Result<()> {
-        self.vex_move(inst, "VLDDQU", false)
+        self.vex_move(inst, "VLDDQU")
     }
 
     pub(crate) fn execute_vmovntps(&mut self, inst: &Instruction) -> Result<()> {
-        self.vex_move(inst, "VMOVNTPS", true)
+        self.vex_move(inst, "VMOVNTPS")
     }
 
     pub(crate) fn execute_vmovntpd(&mut self, inst: &Instruction) -> Result<()> {
-        self.vex_move(inst, "VMOVNTPD", true)
+        self.vex_move(inst, "VMOVNTPD")
     }
 
     pub(crate) fn execute_vmovntdq(&mut self, inst: &Instruction) -> Result<()> {
-        self.vex_move(inst, "VMOVNTDQ", true)
+        self.vex_move(inst, "VMOVNTDQ")
     }
 
     pub(crate) fn execute_vmovntdqa(&mut self, inst: &Instruction) -> Result<()> {
-        self.vex_move(inst, "VMOVNTDQA", true)
+        self.vex_move(inst, "VMOVNTDQA")
     }
 
     /// The whole of the 128-bit SSE register/memory move family: load, store,
@@ -412,12 +360,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///
     /// `MOVAPS`, `MOVUPS`, `MOVAPD`, `MOVUPD`, `MOVDQA` and `MOVDQU` were four
     /// byte-for-byte copies of this function. They differ on real hardware in
-    /// exactly two ways. One this function models, told which it is by
-    /// `aligned`: the `A` forms raise `#GP(0)` on a memory operand that is not
-    /// 16-byte aligned and the `U` forms do not. The other it does not and
-    /// cannot: the float/integer domain tag that decides a bypass-forwarding
-    /// penalty is a timing property of a pipeline this emulator does not
-    /// simulate.
+    /// exactly two ways. One the engine models, though not in this function:
+    /// the `A` forms raise `#GP(0)` on a memory operand that is not 16-byte
+    /// aligned and the `U` forms do not, which
+    /// `Engine::required_operand_alignment` decides for every encoding at
+    /// once rather than for these six. The other it does not and cannot: the
+    /// float/integer domain tag that decides a bypass-forwarding penalty is a
+    /// timing property of a pipeline this emulator does not simulate.
     ///
     /// So the family closes over the non-temporal and streaming members too,
     /// and for the same reason rather than by analogy:
@@ -445,7 +394,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// reach are unreachable rather than wrong; `what` names the mnemonic the
     /// program actually contained if a decode ever produces an operand pair
     /// nothing in this family has.
-    fn sse_move_128(&mut self, inst: &Instruction, what: &str, aligned: bool) -> Result<()> {
+    fn sse_move_128(&mut self, inst: &Instruction, what: &str) -> Result<()> {
         match (inst.op_kind(0), inst.op_kind(1)) {
             (OpKind::Register, OpKind::Register) => {
                 // No memory operand, so no alignment to require: `movaps xmm0,
@@ -457,21 +406,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
             (OpKind::Register, OpKind::Memory) => {
                 let dst_reg = self.convert_register(inst.op_register(0))?;
-                let addr = if aligned {
-                    self.require_operand_alignment(inst, 1, what, 16)?
-                } else {
-                    self.calculate_memory_address(inst, 1)?
-                };
+                let addr = self.calculate_memory_address(inst, 1)?;
                 let src_value = self.read_memory_128(addr)?;
                 self.engine.cpu.try_write_xmm_legacy(dst_reg, src_value)
             }
             (OpKind::Memory, OpKind::Register) => {
                 let src_reg = self.convert_register(inst.op_register(1))?;
-                let addr = if aligned {
-                    self.require_operand_alignment(inst, 0, what, 16)?
-                } else {
-                    self.calculate_memory_address(inst, 0)?
-                };
+                let addr = self.calculate_memory_address(inst, 0)?;
                 let src_value = self.engine.cpu.try_read_xmm(src_reg)?;
                 self.write_memory_128(addr, src_value)
             }
@@ -485,47 +426,47 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     pub(crate) fn execute_movups(&mut self, inst: &Instruction) -> Result<()> {
         // MOVUPS: Move Unaligned Packed Single-Precision Floating-Point Values
-        self.sse_move_128(inst, "MOVUPS", false)
+        self.sse_move_128(inst, "MOVUPS")
     }
 
     pub(crate) fn execute_movaps(&mut self, inst: &Instruction) -> Result<()> {
         // MOVAPS: Move Aligned Packed Single-Precision Floating-Point Values
-        self.sse_move_128(inst, "MOVAPS", true)
+        self.sse_move_128(inst, "MOVAPS")
     }
 
     pub(crate) fn execute_movdqu(&mut self, inst: &Instruction) -> Result<()> {
         // MOVDQU: Move Unaligned Packed Integer Values
-        self.sse_move_128(inst, "MOVDQU", false)
+        self.sse_move_128(inst, "MOVDQU")
     }
 
     pub(crate) fn execute_movdqa(&mut self, inst: &Instruction) -> Result<()> {
         // MOVDQA: Move Aligned Packed Integer Values
-        self.sse_move_128(inst, "MOVDQA", true)
+        self.sse_move_128(inst, "MOVDQA")
     }
 
     pub(crate) fn execute_lddqu(&mut self, inst: &Instruction) -> Result<()> {
         // LDDQU xmm1, m128 — see `sse_move_128`: architecturally MOVDQU.
-        self.sse_move_128(inst, "LDDQU", false)
+        self.sse_move_128(inst, "LDDQU")
     }
 
     pub(crate) fn execute_movntps(&mut self, inst: &Instruction) -> Result<()> {
         // MOVNTPS m128, xmm1 — a MOVAPS store carrying a non-temporal hint.
-        self.sse_move_128(inst, "MOVNTPS", true)
+        self.sse_move_128(inst, "MOVNTPS")
     }
 
     pub(crate) fn execute_movntpd(&mut self, inst: &Instruction) -> Result<()> {
         // MOVNTPD m128, xmm1 — a MOVAPD store carrying a non-temporal hint.
-        self.sse_move_128(inst, "MOVNTPD", true)
+        self.sse_move_128(inst, "MOVNTPD")
     }
 
     pub(crate) fn execute_movntdq(&mut self, inst: &Instruction) -> Result<()> {
         // MOVNTDQ m128, xmm1 — a MOVDQA store carrying a non-temporal hint.
-        self.sse_move_128(inst, "MOVNTDQ", true)
+        self.sse_move_128(inst, "MOVNTDQ")
     }
 
     pub(crate) fn execute_movntdqa(&mut self, inst: &Instruction) -> Result<()> {
         // MOVNTDQA xmm1, m128 — a MOVDQA load carrying a non-temporal hint.
-        self.sse_move_128(inst, "MOVNTDQA", true)
+        self.sse_move_128(inst, "MOVNTDQA")
     }
 
     /// `MOVNTI m32/m64, r32/r64` — the general-purpose member of the same
