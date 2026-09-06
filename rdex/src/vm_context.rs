@@ -165,6 +165,38 @@ impl VMContext {
         entry_rsp
     }
 
+    /// Carve a `size`-byte call frame off the stack and leave ESP where a
+    /// 32-bit callee expects to find it on entry.
+    ///
+    /// The 32-bit sibling of [`reserve_call_frame`](Self::reserve_call_frame),
+    /// and a sibling rather than a parameterisation for the reason
+    /// [`crate::win32_call`] gives: the Win64 path is the one with a hardware
+    /// oracle behind it and is not worth risking to save a branch.
+    ///
+    /// The invariant is different at 32 bits. There is no shadow space and the
+    /// slots are four bytes, so what matters is that the **argument area**
+    /// starts 16-byte aligned: `(entry_esp + 4) % 16 == 0`, the return address
+    /// occupying the four bytes below it. That is what a compiler-generated
+    /// caller keeping the stack aligned for SSE produces, and it satisfies the
+    /// 4-byte minimum the platform actually requires. ESP is rounded *down*, so
+    /// the frame is never smaller than `size`.
+    pub fn reserve_call_frame32(&mut self, size: u64) -> u64 {
+        let raw = self.engine.reg_read(Register::RSP) - size;
+        let entry_esp = ((raw - 12) & !15) + 12;
+        self.engine.reg_write(Register::RSP, entry_esp);
+        entry_esp
+    }
+
+    /// Write a 32-bit value at an absolute address without moving ESP.
+    ///
+    /// The 32-bit counterpart of [`write_u64_at`](Self::write_u64_at). Writing
+    /// eight bytes into a 32-bit frame would overwrite the slot above — the
+    /// next argument, or the return address.
+    pub fn write_u32_at(&mut self, address: u64, value: u32) -> Result<()> {
+        self.engine.memory.write(address, &value.to_le_bytes())?;
+        Ok(())
+    }
+
     /// Write a 64-bit value at an absolute address without moving RSP.
     ///
     /// This is how a frame carved by

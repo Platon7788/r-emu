@@ -79,7 +79,7 @@ fn every_trampoline_slot_of_a_32_bit_layout_fits_a_pe32_import_slot() {
         let address = environment
             .state_mut()
             .trampolines
-            .reserve(&format!("Api{index}"))
+            .reserve(&format!("Api{index}"), None)
             .unwrap();
         ThunkWidth::Bits32.encode(address).unwrap_or_else(|error| {
             panic!("slot {index} at {address:#x} cannot be stored in a PE32 IAT slot: {error}")

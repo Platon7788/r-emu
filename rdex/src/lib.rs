@@ -28,6 +28,7 @@ pub mod syscall;
 pub mod thread_context;
 pub mod tracer;
 pub mod vm_context;
+pub mod win32_call;
 pub mod winapi;
 pub mod zero_fill;
 
@@ -36,7 +37,7 @@ pub use address_space::{
     TYPICAL_IMAGE_BASE_32,
 };
 pub use execution_controller::{ExecutionController, ExecutionHooks};
-pub use executor::FunctionExecutor;
+pub use executor::{FunctionExecutor, Win32CallOutcome};
 pub use fastcall::{ArgumentType, CallingConvention, FName, FString, MarshalledCall, ReturnKind};
 pub use minidump_loader::{MinidumpLoader, Wow64View};
 pub use minidump_memory::{MinidumpMemory, protection_to_permission};
@@ -53,6 +54,9 @@ pub use stack_manager::StackManager;
 pub use syscall::{CallAbi, GuestEngine, NtStatus, SyscallDispatcher};
 pub use thread_context::{ThreadContext, apply_thread_context};
 pub use vm_context::VMContext;
+pub use win32_call::{
+    Abi, MarshalledWin32Call, Win32Argument, return_kind_for_aggregate, setup_win32_call,
+};
 pub use winapi::{ApiCall, ApiHandler, TebLayout, WinEnvState, WindowsEnvironment};
 pub use zero_fill::ZeroPageFiller;
 

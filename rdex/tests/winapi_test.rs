@@ -22,7 +22,7 @@ use iced_x86::IcedError;
 use iced_x86::code_asm::*;
 use rdex::process_trait::VmMemory;
 use rdex::winapi::memory::{PAGE_READONLY, PAGE_READWRITE};
-use rdex::winapi::{DEFAULT_TRAMPOLINE_SLOTS, TebLayout};
+use rdex::winapi::{DEFAULT_TRAMPOLINE_SLOTS, ShimAbi, TebLayout};
 
 /// The x64 TEB shape, which is what every fixture in this file builds.
 ///
@@ -731,7 +731,11 @@ fn a_bound_syscall_reads_its_first_argument_from_r10_not_rcx() {
     {
         let environment = executor.windows_environment().unwrap();
         environment
-            .register("NtTestService", |call: &mut ApiCall<'_>| call.arg(0))
+            .register(
+                "NtTestService",
+                ShimAbi::stdcall(1),
+                |call: &mut ApiCall<'_>| call.arg(0),
+            )
             .unwrap();
         environment.bind_syscall(0x99, "NtTestService").unwrap();
     }
@@ -1534,14 +1538,14 @@ fn a_failure_registering_the_defaults_leaves_the_environment_uninstalled() {
         environment
             .state_mut()
             .trampolines
-            .reserve(&format!("dummy{index}"))
+            .reserve(&format!("dummy{index}"), None)
             .unwrap();
     }
     assert!(
         environment
             .state_mut()
             .trampolines
-            .reserve("one-too-many")
+            .reserve("one-too-many", None)
             .is_err(),
         "the fixture is only meaningful if the table is genuinely full"
     );

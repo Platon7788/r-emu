@@ -350,17 +350,23 @@ at *either* width — and two of its cells are open:
 
 | | minidumps | PE images |
 | --- | --- | --- |
-| **x64** | **works.** `MinidumpLoader` + `CowMemory` over a read-only dump; the Win64 ABI is hardware-verified by its own oracle | **not built.** Nothing in the workspace maps sections, applies relocations or binds imports |
-| **x86** | **refused by name.** `MinidumpLoader` bails on any `processor_architecture` but `AMD64` rather than answering wrongly | **not built** |
+| **x64** | **works.** `MinidumpLoader` + `CowMemory` over a read-only dump; the Win64 ABI is hardware-verified by its own oracle | **works.** `PeProcess` maps sections, applies relocations and binds imports, and `pe_process_host_oracle.rs` requires **every mapped byte and every page right** to match a real Windows load |
+| **x86** | **loads.** Architecture is an honest read (`INTEL`/`IA32_ON_WIN64`), contexts are read at 32-bit widths, and `wow64_host_oracle.rs` checks the 32-bit TEB against a real 32-bit process. **Not yet shown end to end**: no test runs a function out of a 32-bit dump | **refused by name.** `PeProcess::from_bytes` rejects a PE32 image rather than binding it 8 bytes wide (item **X6**) |
 
-Two consequences a user should know before reaching for `rdex`:
+What a user should know before reaching for `rdex`:
 
-- **`rdex` loads dumps, not PE files.** `pe_symbolizer` reads symbols out of memory something
-  else already mapped, and it is PE32+ only. There is no PE loader.
-- **The 32-bit process layer does not exist yet.** Every `rdex` address-space constant is above
-  4 GiB, the TEB offsets are the x64 layout, and `get_architecture()` has no callers. When the
-  32-bit ABI does land it will be **hand-verified**, while the Win64 ABI is **hardware-verified**
-  — and those are not the same claim until its own oracle (Stage 6.7) is written.
+- **The 32-bit ABI is hardware-verified**, like the Win64 one: Stage 6.7's oracle
+  (`rdex/tests/win32_abi_oracle.rs`) cross-compiles an `i686-pc-windows-msvc` fixture, runs its
+  compiler-emitted callees under `remu64` in `Mode32` and again on this CPU through a
+  compatibility-mode excursion, and requires the two to agree — and it checks every emulated
+  import's `__stdcall` argument count against the `_Name@N` decoration in the Windows SDK's own
+  x86 import libraries. **One convention is not covered**: `Abi::Thiscall32` is implemented and
+  its rules were measured by hand against `cl.exe`, but `extern "thiscall"` is unstable on the
+  pinned toolchain, so no test executes it.
+- **`pe_symbolizer` is PE32+ only**, and separate from the loader: it reads symbols out of memory
+  something else already mapped, and refuses anything whose optional header is not `0x20b`
+  (`"Not PE_64BIT"`). Loading a PE32 image is item **X6**; symbolizing one is not covered by it.
+- **The two remaining gaps are the x86/PE cell and the 32-bit end-to-end run**, not the ABI.
 
 Both are planned in full, in the order the measurements suggest: see
 [docs/plans/production.md](docs/plans/production.md)'s queue.

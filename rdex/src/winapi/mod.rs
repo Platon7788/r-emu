@@ -89,6 +89,7 @@ pub mod loader;
 pub mod local_heap;
 pub mod memory;
 pub mod ntstatus;
+pub mod shim_abi;
 pub mod sync;
 pub mod teb;
 pub mod tls;
@@ -114,6 +115,7 @@ pub use heap::{
     DEFAULT_HEAP_BASE, DEFAULT_HEAP_SIZE, HEAP_REALLOC_IN_PLACE_ONLY, HEAP_ZERO_MEMORY,
     HeapAllocator,
 };
+pub use shim_abi::ShimAbi;
 pub use sync::{CRITICAL_SECTION_SIZE, DEBUG_INFO_NOT_PRESENT, LOCK_COUNT_HELD, LOCK_COUNT_UNHELD};
 pub use teb::TebLayout;
 pub use tls::{TLS_MINIMUM_AVAILABLE, TlsSlots};
@@ -715,14 +717,49 @@ impl WindowsEnvironment {
     /// Registering a name that already has one replaces the implementation and
     /// keeps the address, so a caller can override a default without
     /// invalidating a pointer the guest already holds.
+    /// # `abi` is not optional, and that is the point
+    ///
+    /// A Win32 API is `__stdcall`: the callee pops its own arguments, and
+    /// [`service_trampoline`](Self::service_trampoline) has to do that pop by
+    /// hand because the trampoline page holds one `INT3` byte and not a
+    /// `ret imm16` carrying the number. So the count is a **parameter of
+    /// registration**, written down beside the handler whose signature it came
+    /// from, with no default to fall back on. A registration that did not carry
+    /// it would leave a 32-bit guest's ESP wrong by `4 * argc` from that call
+    /// onwards, and nothing in the return value would show it.
+    ///
+    /// See [`shim_abi`] for where the numbers come from and how they are
+    /// checked against the host's own import libraries.
     pub fn register(
         &mut self,
         name: &str,
+        abi: ShimAbi,
         handler: impl FnMut(&mut ApiCall<'_>) -> Result<u64> + 'static,
     ) -> Result<u64> {
-        let address = self.state.trampolines.reserve(name)?;
+        let address = self.state.trampolines.reserve(name, Some(abi))?;
         self.handlers.insert(name.to_uppercase(), Box::new(handler));
         Ok(address)
+    }
+
+    /// Every implemented API and the callee stack discipline it was registered
+    /// with, sorted by name.
+    ///
+    /// This exists so the argument counts can be *asked for* rather than
+    /// transcribed: `rdex/tests/win32_abi_oracle.rs` generates its
+    /// `i686-pc-windows-msvc` link probe from exactly this list, so what the
+    /// host checks is what the crate registered and not a second copy of it
+    /// that can drift. Same argument as
+    /// [`implemented_names`](Self::implemented_names), one column wider.
+    pub fn registered_abis(&self) -> Vec<(&str, ShimAbi)> {
+        let mut rows: Vec<(&str, ShimAbi)> = self
+            .state
+            .trampolines
+            .entries()
+            .filter(|(name, _)| self.is_implemented(name))
+            .filter_map(|(name, abi)| abi.map(|abi| (name, abi)))
+            .collect();
+        rows.sort_unstable_by(|left, right| left.0.cmp(right.0));
+        rows
     }
 
     /// Give `name` a trampoline address but no implementation.
@@ -733,8 +770,12 @@ impl WindowsEnvironment {
     /// path it would take on Windows — and the failure arrives at the moment of
     /// the *call*, naming the API. Failing at resolve time instead would send
     /// the guest down its error path and hide what it actually wanted.
+    /// No [`ShimAbi`] is recorded, and none is needed: the failure happens at
+    /// the moment of the call, in [`invoke`](Self::invoke), before any stack
+    /// arithmetic. An import this layer cannot service has no stack discipline
+    /// to honour because it never returns to the guest at all.
     pub fn declare(&mut self, name: &str) -> Result<u64> {
-        self.state.trampolines.reserve(name)
+        self.state.trampolines.reserve(name, None)
     }
 
     /// The trampoline address of `name`, if it has been registered or declared.
@@ -858,27 +899,70 @@ impl WindowsEnvironment {
     /// analysis result that changes when the garbage changes is not worth
     /// having. Determinism wins.
     ///
-    /// ## This is Win64-shaped, and Stage 6.1 did not change it
+    /// ## Three things here are the guest's architecture, not this file's
     ///
-    /// Recorded rather than left to be found: the return address is read as
-    /// **8 bytes** and RSP moves up by **8**, and the handler's arguments are
-    /// read with [`CallAbi::Fastcall`]. All three are wrong for a 32-bit guest,
-    /// and the third is wrong in a way no return value shows — a Win32 API is
-    /// `stdcall`, so the *callee* pops its arguments, and a trampoline that
-    /// pops nothing leaves the guest's ESP short by `4 * argc` with the
-    /// corruption surfacing far from its cause. That needs the registration to
-    /// carry an argument count, which is Stage 6.6's item and not something
-    /// this one could smuggle in: `AddressSpaceLayout` decides *where* the
-    /// trampolines are, and 6.6 decides what happens when one is called.
+    /// The return address is **pointer-width**, the stack pointer moves by that
+    /// same width, and the arguments are read with the register table the
+    /// guest's own convention uses. All three used to be the 64-bit answer
+    /// unconditionally, and all three are wrong for a 32-bit guest:
+    ///
+    /// - An 8-byte read at `[ESP]` takes the return address **and the first
+    ///   argument**, and returns to the two glued together.
+    /// - `ESP + 8` leaves the stack four bytes past where it belongs.
+    /// - [`CallAbi::Fastcall`] reads RCX/RDX/R8/R9, which a 32-bit caller never
+    ///   wrote — every argument would be whatever those registers happened to
+    ///   hold.
+    ///
+    /// ## And the fourth: the callee pops
+    ///
+    /// A Win32 API is `__stdcall`, so the *callee* pops its own arguments, and
+    /// there is no `ret imm16` here to do it — the trampoline page is one
+    /// `INT3` byte. The count comes from the slot's [`ShimAbi`], which
+    /// [`register`](Self::register) required at registration time. A trampoline
+    /// that pops nothing leaves the guest's ESP wrong by `4 * argc` with the
+    /// corruption surfacing far from its cause, and **no return value can show
+    /// it** — which is why the check that this is right is an ESP comparison
+    /// (`rdex/tests/win32_abi_test.rs`) and not a returned number.
+    ///
+    /// A slot with no [`ShimAbi`] is a *declared* import, and `invoke` below
+    /// fails naming it before this function reaches the pop.
     fn service_trampoline(&mut self, engine: &mut GuestEngine, site: u64) -> Result<()> {
         let name = self.state.trampolines.name_at(site)?.to_string();
-        let entry_rsp = engine.try_reg_read(Register::RSP)?;
-        let return_address = engine.memory.read_u64(entry_rsp)?;
+        let shim_abi = self.state.trampolines.abi_at(site)?;
 
-        let value = self.invoke(engine, &name, CallAbi::Fastcall, entry_rsp)?;
+        // **One `match` for all four**, not four matches on the same value: a
+        // 32-bit return address read beside a 64-bit stack adjustment is a
+        // combination that runs to completion and returns to the wrong place,
+        // and separate branches are how the two get to disagree.
+        let (pointer_bytes, call_abi, return_register, callee_pops) =
+            match self.layout.architecture() {
+                ProcessArchitecture::X86 => (4u64, CallAbi::Stdcall32, Register::EAX, true),
+                // ARM64 cannot reach here: `AddressSpaceLayout::for_architecture`
+                // refuses it, so no environment can hold such a layout.
+                ProcessArchitecture::X64 | ProcessArchitecture::Arm64 => {
+                    (8u64, CallAbi::Fastcall, Register::RAX, false)
+                }
+            };
 
-        engine.try_reg_write(Register::RAX, value)?;
-        engine.try_reg_write(Register::RSP, entry_rsp + 8)?;
+        let entry_sp = engine.try_reg_read(Register::RSP)?;
+        let return_address = match pointer_bytes {
+            4 => u64::from(engine.memory.read_u32(entry_sp)?),
+            _ => engine.memory.read_u64(entry_sp)?,
+        };
+
+        let value = self.invoke(engine, &name, call_abi, entry_sp)?;
+
+        // The callee's pop, which only a callee-pop convention has. Win64 has
+        // none, so this is zero for a 64-bit guest however many arguments the
+        // API takes. A slot with no `ShimAbi` is a *declared* import, and
+        // `invoke` above has already failed naming it.
+        let callee_pop = match shim_abi {
+            Some(abi) if callee_pops => abi.callee_pop_bytes(),
+            _ => 0,
+        };
+
+        engine.try_reg_write(return_register, value)?;
+        engine.try_reg_write(Register::RSP, entry_sp + pointer_bytes + callee_pop)?;
         engine.try_reg_write(Register::RIP, return_address)?;
         Ok(())
     }
@@ -916,138 +1000,302 @@ impl WindowsEnvironment {
     }
 
     /// Register everything [`install`](Self::install) provides out of the box.
+    ///
+    /// # The second argument is the callee's stack discipline
+    ///
+    /// Every row below carries a [`ShimAbi`], and it is a **number a 32-bit
+    /// guest's ESP depends on**, not documentation: `ShimAbi::stdcall(3)` means
+    /// the trampoline pops twelve bytes on the way out, because a Win32 API is
+    /// `__stdcall` and there is no `ret imm16` in a page of `INT3` to do it.
+    ///
+    /// Each count is the API's declared argument count, read from the same
+    /// signature the handler beside it was written from — and **every one of
+    /// them is checked against the host**. A 32-bit `__stdcall` symbol is
+    /// decorated `_Name@N` with `N` the argument area in bytes, and
+    /// `rdex/tests/win32_abi_oracle.rs` compares all of these against the
+    /// decoration in the Windows SDK's own x86 import libraries, asking this
+    /// environment for the list rather than keeping a copy of it.
+    ///
+    /// The `__cdecl` rows carry no count on purpose; see [`shim_abi`].
     fn register_defaults(&mut self) -> Result<()> {
-        self.register("GetProcessHeap", heap_api::get_process_heap)?;
-        self.register("RtlAllocateHeap", heap_api::allocate)?;
-        self.register("HeapAlloc", heap_api::allocate)?;
-        self.register("RtlFreeHeap", heap_api::free)?;
-        self.register("HeapFree", heap_api::free)?;
-        self.register("HeapSize", heap_api::size)?;
-        self.register("RtlReAllocateHeap", heap_api::reallocate)?;
-        self.register("HeapReAlloc", heap_api::reallocate)?;
+        self.register(
+            "GetProcessHeap",
+            ShimAbi::stdcall(0),
+            heap_api::get_process_heap,
+        )?;
+        self.register("RtlAllocateHeap", ShimAbi::stdcall(3), heap_api::allocate)?;
+        self.register("HeapAlloc", ShimAbi::stdcall(3), heap_api::allocate)?;
+        self.register("RtlFreeHeap", ShimAbi::stdcall(3), heap_api::free)?;
+        self.register("HeapFree", ShimAbi::stdcall(3), heap_api::free)?;
+        self.register("HeapSize", ShimAbi::stdcall(3), heap_api::size)?;
+        self.register(
+            "RtlReAllocateHeap",
+            ShimAbi::stdcall(4),
+            heap_api::reallocate,
+        )?;
+        self.register("HeapReAlloc", ShimAbi::stdcall(4), heap_api::reallocate)?;
 
-        self.register("LoadLibraryA", loader::load_library_a)?;
-        self.register("LoadLibraryW", loader::load_library_w)?;
-        self.register("LoadLibraryExA", loader::load_library_ex_a)?;
-        self.register("LoadLibraryExW", loader::load_library_ex_w)?;
-        self.register("FreeLibrary", loader::free_library)?;
-        self.register("GetModuleHandleA", loader::get_module_handle_a)?;
-        self.register("GetModuleHandleW", loader::get_module_handle_w)?;
-        self.register("GetModuleHandleExA", loader::get_module_handle_ex_a)?;
-        self.register("GetModuleHandleExW", loader::get_module_handle_ex_w)?;
-        self.register("GetProcAddress", loader::get_proc_address)?;
+        self.register("LoadLibraryA", ShimAbi::stdcall(1), loader::load_library_a)?;
+        self.register("LoadLibraryW", ShimAbi::stdcall(1), loader::load_library_w)?;
+        self.register(
+            "LoadLibraryExA",
+            ShimAbi::stdcall(3),
+            loader::load_library_ex_a,
+        )?;
+        self.register(
+            "LoadLibraryExW",
+            ShimAbi::stdcall(3),
+            loader::load_library_ex_w,
+        )?;
+        self.register("FreeLibrary", ShimAbi::stdcall(1), loader::free_library)?;
+        self.register(
+            "GetModuleHandleA",
+            ShimAbi::stdcall(1),
+            loader::get_module_handle_a,
+        )?;
+        self.register(
+            "GetModuleHandleW",
+            ShimAbi::stdcall(1),
+            loader::get_module_handle_w,
+        )?;
+        self.register(
+            "GetModuleHandleExA",
+            ShimAbi::stdcall(3),
+            loader::get_module_handle_ex_a,
+        )?;
+        self.register(
+            "GetModuleHandleExW",
+            ShimAbi::stdcall(3),
+            loader::get_module_handle_ex_w,
+        )?;
+        self.register(
+            "GetProcAddress",
+            ShimAbi::stdcall(2),
+            loader::get_proc_address,
+        )?;
 
-        self.register("NtProtectVirtualMemory", memory::nt_protect_virtual_memory)?;
-        self.register("VirtualProtect", memory::virtual_protect)?;
-        self.register("VirtualAlloc", virtual_memory::virtual_alloc)?;
-        self.register("VirtualFree", virtual_memory::virtual_free)?;
-        self.register("VirtualQuery", virtual_memory::virtual_query)?;
+        self.register(
+            "NtProtectVirtualMemory",
+            ShimAbi::stdcall(5),
+            memory::nt_protect_virtual_memory,
+        )?;
+        self.register(
+            "VirtualProtect",
+            ShimAbi::stdcall(4),
+            memory::virtual_protect,
+        )?;
+        self.register(
+            "VirtualAlloc",
+            ShimAbi::stdcall(4),
+            virtual_memory::virtual_alloc,
+        )?;
+        self.register(
+            "VirtualFree",
+            ShimAbi::stdcall(3),
+            virtual_memory::virtual_free,
+        )?;
+        self.register(
+            "VirtualQuery",
+            ShimAbi::stdcall(3),
+            virtual_memory::virtual_query,
+        )?;
 
-        self.register("TlsAlloc", tls_api::alloc)?;
-        self.register("TlsFree", tls_api::free)?;
-        self.register("TlsGetValue", tls_api::get_value)?;
-        self.register("TlsSetValue", tls_api::set_value)?;
+        self.register("TlsAlloc", ShimAbi::stdcall(0), tls_api::alloc)?;
+        self.register("TlsFree", ShimAbi::stdcall(1), tls_api::free)?;
+        self.register("TlsGetValue", ShimAbi::stdcall(1), tls_api::get_value)?;
+        self.register("TlsSetValue", ShimAbi::stdcall(2), tls_api::set_value)?;
 
-        self.register("FlsAlloc", fls::alloc)?;
-        self.register("FlsFree", fls::free)?;
-        self.register("FlsGetValue", fls::get_value)?;
-        self.register("FlsSetValue", fls::set_value)?;
+        self.register("FlsAlloc", ShimAbi::stdcall(1), fls::alloc)?;
+        self.register("FlsFree", ShimAbi::stdcall(1), fls::free)?;
+        self.register("FlsGetValue", ShimAbi::stdcall(1), fls::get_value)?;
+        self.register("FlsSetValue", ShimAbi::stdcall(2), fls::set_value)?;
 
-        self.register("GetLastError", last_error_api::get)?;
-        self.register("SetLastError", last_error_api::set)?;
+        self.register("GetLastError", ShimAbi::stdcall(0), last_error_api::get)?;
+        self.register("SetLastError", ShimAbi::stdcall(1), last_error_api::set)?;
         // `ntdll`'s own pair, and the same TEB field. `RtlSetLastWin32Error`
         // is the highest-value single missing name in the depth ranking after
         // `SetLastError` itself: **1,114 entry points reach it at depth 0**,
         // second only to `SetLastError`, from twelve binaries.
-        self.register("RtlSetLastWin32Error", last_error_api::set)?;
-        self.register("RtlGetLastWin32Error", last_error_api::get)?;
+        self.register(
+            "RtlSetLastWin32Error",
+            ShimAbi::stdcall(1),
+            last_error_api::set,
+        )?;
+        self.register(
+            "RtlGetLastWin32Error",
+            ShimAbi::stdcall(0),
+            last_error_api::get,
+        )?;
         self.register(
             "RtlNtStatusToDosError",
+            ShimAbi::stdcall(1),
             ntstatus::rtl_nt_status_to_dos_error,
         )?;
 
         self.register(
             "InitializeCriticalSection",
+            ShimAbi::stdcall(1),
             sync::initialize_critical_section,
         )?;
         self.register(
             "InitializeCriticalSectionEx",
+            ShimAbi::stdcall(3),
             sync::initialize_critical_section_ex,
         )?;
         self.register(
             "InitializeCriticalSectionAndSpinCount",
+            ShimAbi::stdcall(2),
             sync::initialize_critical_section_and_spin_count,
         )?;
         self.register(
             "SetCriticalSectionSpinCount",
+            ShimAbi::stdcall(2),
             sync::set_critical_section_spin_count,
         )?;
-        self.register("EnterCriticalSection", sync::enter_critical_section)?;
-        self.register("LeaveCriticalSection", sync::leave_critical_section)?;
-        self.register("TryEnterCriticalSection", sync::try_enter_critical_section)?;
-        self.register("DeleteCriticalSection", sync::delete_critical_section)?;
+        self.register(
+            "EnterCriticalSection",
+            ShimAbi::stdcall(1),
+            sync::enter_critical_section,
+        )?;
+        self.register(
+            "LeaveCriticalSection",
+            ShimAbi::stdcall(1),
+            sync::leave_critical_section,
+        )?;
+        self.register(
+            "TryEnterCriticalSection",
+            ShimAbi::stdcall(1),
+            sync::try_enter_critical_section,
+        )?;
+        self.register(
+            "DeleteCriticalSection",
+            ShimAbi::stdcall(1),
+            sync::delete_critical_section,
+        )?;
         self.register(
             "RtlInitializeCriticalSection",
+            ShimAbi::stdcall(1),
             sync::rtl_initialize_critical_section,
         )?;
         self.register(
             "RtlInitializeCriticalSectionEx",
+            ShimAbi::stdcall(3),
             sync::rtl_initialize_critical_section_ex,
         )?;
         self.register(
             "RtlInitializeCriticalSectionAndSpinCount",
+            ShimAbi::stdcall(2),
             sync::rtl_initialize_critical_section_and_spin_count,
         )?;
-        self.register("RtlEnterCriticalSection", sync::rtl_enter_critical_section)?;
-        self.register("RtlLeaveCriticalSection", sync::rtl_leave_critical_section)?;
+        self.register(
+            "RtlEnterCriticalSection",
+            ShimAbi::stdcall(1),
+            sync::rtl_enter_critical_section,
+        )?;
+        self.register(
+            "RtlLeaveCriticalSection",
+            ShimAbi::stdcall(1),
+            sync::rtl_leave_critical_section,
+        )?;
         self.register(
             "RtlTryEnterCriticalSection",
+            ShimAbi::stdcall(1),
             sync::rtl_try_enter_critical_section,
         )?;
         self.register(
             "RtlDeleteCriticalSection",
+            ShimAbi::stdcall(1),
             sync::rtl_delete_critical_section,
         )?;
 
-        self.register("InitializeSRWLock", sync::initialize_srw_lock)?;
-        self.register("AcquireSRWLockExclusive", sync::acquire_srw_lock_exclusive)?;
-        self.register("ReleaseSRWLockExclusive", sync::release_srw_lock_exclusive)?;
+        self.register(
+            "InitializeSRWLock",
+            ShimAbi::stdcall(1),
+            sync::initialize_srw_lock,
+        )?;
+        self.register(
+            "AcquireSRWLockExclusive",
+            ShimAbi::stdcall(1),
+            sync::acquire_srw_lock_exclusive,
+        )?;
+        self.register(
+            "ReleaseSRWLockExclusive",
+            ShimAbi::stdcall(1),
+            sync::release_srw_lock_exclusive,
+        )?;
         self.register(
             "TryAcquireSRWLockExclusive",
+            ShimAbi::stdcall(1),
             sync::try_acquire_srw_lock_exclusive,
         )?;
-        self.register("AcquireSRWLockShared", sync::acquire_srw_lock_shared)?;
-        self.register("ReleaseSRWLockShared", sync::release_srw_lock_shared)?;
-        self.register("TryAcquireSRWLockShared", sync::try_acquire_srw_lock_shared)?;
-        self.register("RtlInitializeSRWLock", sync::initialize_srw_lock)?;
+        self.register(
+            "AcquireSRWLockShared",
+            ShimAbi::stdcall(1),
+            sync::acquire_srw_lock_shared,
+        )?;
+        self.register(
+            "ReleaseSRWLockShared",
+            ShimAbi::stdcall(1),
+            sync::release_srw_lock_shared,
+        )?;
+        self.register(
+            "TryAcquireSRWLockShared",
+            ShimAbi::stdcall(1),
+            sync::try_acquire_srw_lock_shared,
+        )?;
+        self.register(
+            "RtlInitializeSRWLock",
+            ShimAbi::stdcall(1),
+            sync::initialize_srw_lock,
+        )?;
         self.register(
             "RtlAcquireSRWLockExclusive",
+            ShimAbi::stdcall(1),
             sync::acquire_srw_lock_exclusive,
         )?;
         self.register(
             "RtlReleaseSRWLockExclusive",
+            ShimAbi::stdcall(1),
             sync::release_srw_lock_exclusive,
         )?;
         self.register(
             "RtlTryAcquireSRWLockExclusive",
+            ShimAbi::stdcall(1),
             sync::try_acquire_srw_lock_exclusive,
         )?;
-        self.register("RtlAcquireSRWLockShared", sync::acquire_srw_lock_shared)?;
-        self.register("RtlReleaseSRWLockShared", sync::release_srw_lock_shared)?;
+        self.register(
+            "RtlAcquireSRWLockShared",
+            ShimAbi::stdcall(1),
+            sync::acquire_srw_lock_shared,
+        )?;
+        self.register(
+            "RtlReleaseSRWLockShared",
+            ShimAbi::stdcall(1),
+            sync::release_srw_lock_shared,
+        )?;
         self.register(
             "RtlTryAcquireSRWLockShared",
+            ShimAbi::stdcall(1),
             sync::try_acquire_srw_lock_shared,
         )?;
-        self.register("InitializeSListHead", sync::initialize_slist_head)?;
-        self.register("RtlInitializeSListHead", sync::initialize_slist_head)?;
+        self.register(
+            "InitializeSListHead",
+            ShimAbi::stdcall(1),
+            sync::initialize_slist_head,
+        )?;
+        self.register(
+            "RtlInitializeSListHead",
+            ShimAbi::stdcall(1),
+            sync::initialize_slist_head,
+        )?;
 
-        self.register("memset", crt::memset)?;
-        self.register("memcpy", crt::memcpy)?;
-        self.register("memmove", crt::memmove)?;
-        self.register("memcmp", crt::memcmp)?;
-        self.register("memcpy_s", crt::memcpy_s)?;
-        self.register("wcscmp", crt::wcscmp)?;
-        self.register("memchr", crt::memchr)?;
+        self.register("memset", ShimAbi::Cdecl, crt::memset)?;
+        self.register("memcpy", ShimAbi::Cdecl, crt::memcpy)?;
+        self.register("memmove", ShimAbi::Cdecl, crt::memmove)?;
+        self.register("memcmp", ShimAbi::Cdecl, crt::memcmp)?;
+        self.register("memcpy_s", ShimAbi::Cdecl, crt::memcpy_s)?;
+        self.register("wcscmp", ShimAbi::Cdecl, crt::wcscmp)?;
+        self.register("memchr", ShimAbi::Cdecl, crt::memchr)?;
 
         // The CRT allocator, over the same heap `HeapAlloc` uses — which is
         // what the host does: `HeapSize(GetProcessHeap(), 0, malloc(24))`
@@ -1058,73 +1306,128 @@ impl WindowsEnvironment {
         // but the same function, and they rank as high as the plain names:
         // `_o_malloc` is reached by 989 entry points against `malloc`'s 868,
         // because a statically-linked CRT imports the `_o_` half.
-        self.register("malloc", crt::malloc)?;
-        self.register("_o_malloc", crt::malloc)?;
-        self.register("calloc", crt::calloc)?;
-        self.register("_o_calloc", crt::calloc)?;
-        self.register("realloc", crt::realloc)?;
-        self.register("_o_realloc", crt::realloc)?;
-        self.register("free", crt::free)?;
-        self.register("_o_free", crt::free)?;
-        self.register("_callnewh", crt::callnewh)?;
-        self.register("_o__callnewh", crt::callnewh)?;
+        self.register("malloc", ShimAbi::Cdecl, crt::malloc)?;
+        self.register("_o_malloc", ShimAbi::Cdecl, crt::malloc)?;
+        self.register("calloc", ShimAbi::Cdecl, crt::calloc)?;
+        self.register("_o_calloc", ShimAbi::Cdecl, crt::calloc)?;
+        self.register("realloc", ShimAbi::Cdecl, crt::realloc)?;
+        self.register("_o_realloc", ShimAbi::Cdecl, crt::realloc)?;
+        self.register("free", ShimAbi::Cdecl, crt::free)?;
+        self.register("_o_free", ShimAbi::Cdecl, crt::free)?;
+        self.register("_callnewh", ShimAbi::Cdecl, crt::callnewh)?;
+        self.register("_o__callnewh", ShimAbi::Cdecl, crt::callnewh)?;
 
-        self.register("_lock_locales", crt::lock_locales)?;
-        self.register("_unlock_locales", crt::lock_locales)?;
+        self.register("_lock_locales", ShimAbi::Cdecl, crt::lock_locales)?;
+        self.register("_unlock_locales", ShimAbi::Cdecl, crt::lock_locales)?;
 
-        self.register("strlen", crt::strlen)?;
-        self.register("wcslen", crt::wcslen)?;
-        self.register("strcmp", crt::strcmp)?;
-        self.register("strncmp", crt::strncmp)?;
-        self.register("wcsncmp", crt::wcsncmp)?;
-        self.register("_stricmp", crt::stricmp)?;
-        self.register("_strnicmp", crt::strnicmp)?;
-        self.register("_wcsicmp", crt::wcsicmp)?;
-        self.register("_wcsnicmp", crt::wcsnicmp)?;
-        self.register("strchr", crt::strchr)?;
-        self.register("strrchr", crt::strrchr)?;
-        self.register("wcschr", crt::wcschr)?;
-        self.register("wcsrchr", crt::wcsrchr)?;
-        self.register("strstr", crt::strstr)?;
-        self.register("wcsstr", crt::wcsstr)?;
+        self.register("strlen", ShimAbi::Cdecl, crt::strlen)?;
+        self.register("wcslen", ShimAbi::Cdecl, crt::wcslen)?;
+        self.register("strcmp", ShimAbi::Cdecl, crt::strcmp)?;
+        self.register("strncmp", ShimAbi::Cdecl, crt::strncmp)?;
+        self.register("wcsncmp", ShimAbi::Cdecl, crt::wcsncmp)?;
+        self.register("_stricmp", ShimAbi::Cdecl, crt::stricmp)?;
+        self.register("_strnicmp", ShimAbi::Cdecl, crt::strnicmp)?;
+        self.register("_wcsicmp", ShimAbi::Cdecl, crt::wcsicmp)?;
+        self.register("_wcsnicmp", ShimAbi::Cdecl, crt::wcsnicmp)?;
+        self.register("strchr", ShimAbi::Cdecl, crt::strchr)?;
+        self.register("strrchr", ShimAbi::Cdecl, crt::strrchr)?;
+        self.register("wcschr", ShimAbi::Cdecl, crt::wcschr)?;
+        self.register("wcsrchr", ShimAbi::Cdecl, crt::wcsrchr)?;
+        self.register("strstr", ShimAbi::Cdecl, crt::strstr)?;
+        self.register("wcsstr", ShimAbi::Cdecl, crt::wcsstr)?;
 
-        self.register("LocalAlloc", local_heap::local_alloc)?;
-        self.register("LocalFree", local_heap::local_free)?;
-        self.register("LocalSize", local_heap::local_size)?;
-        self.register("LocalReAlloc", local_heap::local_realloc)?;
-        self.register("GlobalAlloc", local_heap::global_alloc)?;
-        self.register("GlobalFree", local_heap::global_free)?;
-        self.register("GlobalSize", local_heap::global_size)?;
-        self.register("GlobalReAlloc", local_heap::global_realloc)?;
+        self.register("LocalAlloc", ShimAbi::stdcall(2), local_heap::local_alloc)?;
+        self.register("LocalFree", ShimAbi::stdcall(1), local_heap::local_free)?;
+        self.register("LocalSize", ShimAbi::stdcall(1), local_heap::local_size)?;
+        self.register(
+            "LocalReAlloc",
+            ShimAbi::stdcall(3),
+            local_heap::local_realloc,
+        )?;
+        self.register("GlobalAlloc", ShimAbi::stdcall(2), local_heap::global_alloc)?;
+        self.register("GlobalFree", ShimAbi::stdcall(1), local_heap::global_free)?;
+        self.register("GlobalSize", ShimAbi::stdcall(1), local_heap::global_size)?;
+        self.register(
+            "GlobalReAlloc",
+            ShimAbi::stdcall(3),
+            local_heap::global_realloc,
+        )?;
 
-        self.register("OutputDebugStringA", environment::output_debug_string)?;
-        self.register("OutputDebugStringW", environment::output_debug_string)?;
+        self.register(
+            "OutputDebugStringA",
+            ShimAbi::stdcall(1),
+            environment::output_debug_string,
+        )?;
+        self.register(
+            "OutputDebugStringW",
+            ShimAbi::stdcall(1),
+            environment::output_debug_string,
+        )?;
 
-        self.register("GetCurrentProcess", environment::get_current_process)?;
-        self.register("GetCurrentThread", environment::get_current_thread)?;
-        self.register("GetCurrentProcessId", environment::get_current_process_id)?;
-        self.register("GetCurrentThreadId", environment::get_current_thread_id)?;
-        self.register("IsThreadAFiber", environment::is_thread_a_fiber)?;
-        self.register("IsDebuggerPresent", environment::is_debugger_present)?;
+        self.register(
+            "GetCurrentProcess",
+            ShimAbi::stdcall(0),
+            environment::get_current_process,
+        )?;
+        self.register(
+            "GetCurrentThread",
+            ShimAbi::stdcall(0),
+            environment::get_current_thread,
+        )?;
+        self.register(
+            "GetCurrentProcessId",
+            ShimAbi::stdcall(0),
+            environment::get_current_process_id,
+        )?;
+        self.register(
+            "GetCurrentThreadId",
+            ShimAbi::stdcall(0),
+            environment::get_current_thread_id,
+        )?;
+        self.register(
+            "IsThreadAFiber",
+            ShimAbi::stdcall(0),
+            environment::is_thread_a_fiber,
+        )?;
+        self.register(
+            "IsDebuggerPresent",
+            ShimAbi::stdcall(0),
+            environment::is_debugger_present,
+        )?;
         self.register(
             "IsProcessorFeaturePresent",
+            ShimAbi::stdcall(1),
             environment::is_processor_feature_present,
         )?;
-        self.register("GetSystemInfo", environment::get_system_info)?;
+        self.register(
+            "GetSystemInfo",
+            ShimAbi::stdcall(1),
+            environment::get_system_info,
+        )?;
 
-        self.register("QueryPerformanceCounter", clock::query_performance_counter)?;
+        self.register(
+            "QueryPerformanceCounter",
+            ShimAbi::stdcall(1),
+            clock::query_performance_counter,
+        )?;
         self.register(
             "QueryPerformanceFrequency",
+            ShimAbi::stdcall(1),
             clock::query_performance_frequency,
         )?;
         self.register(
             "GetSystemTimeAsFileTime",
+            ShimAbi::stdcall(1),
             clock::get_system_time_as_file_time,
         )?;
-        self.register("GetTickCount", clock::get_tick_count)?;
-        self.register("GetTickCount64", clock::get_tick_count_64)?;
-        self.register("Sleep", clock::sleep_api)?;
-        self.register("SleepEx", clock::sleep_ex)?;
+        self.register("GetTickCount", ShimAbi::stdcall(0), clock::get_tick_count)?;
+        self.register(
+            "GetTickCount64",
+            ShimAbi::stdcall(0),
+            clock::get_tick_count_64,
+        )?;
+        self.register("Sleep", ShimAbi::stdcall(1), clock::sleep_api)?;
+        self.register("SleepEx", ShimAbi::stdcall(2), clock::sleep_ex)?;
 
         Ok(())
     }

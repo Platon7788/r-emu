@@ -127,6 +127,18 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // out of a live field either way. That is the skip this name exists to
     // turn into a failure.
     ("RDEX_REQUIRE_WOW64_ORACLE", "1"),
+    // `rdex/tests/win32_abi_oracle.rs`'s gate — Stage 6.5, 6.6 and 6.7. The
+    // seventh Windows-only entry, and it needs **three** things `cfg!(windows)`
+    // cannot see, which is why its skip message names which one is missing:
+    // the Windows SDK's x86 import libraries (the only record of the
+    // `_Name@N` decoration the 92 `__stdcall` argument counts are checked
+    // against), the `i686-pc-windows-msvc` target (there is otherwise no
+    // compiler-emitted 32-bit code to compare placement with), and a 32-bit
+    // user code segment at selector `0x23` (without it the native half of the
+    // comparison cannot be executed at all). Unset, a host missing any of the
+    // three would leave the 32-bit ABI measured against nothing while the file
+    // reported `ok` — which is the exact claim this stage exists to retire.
+    ("RDEX_REQUIRE_WIN32_ABI_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

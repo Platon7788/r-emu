@@ -78,14 +78,45 @@ pub enum CallAbi {
     Fastcall,
     /// The NT system-service convention: R10, RDX, R8, R9.
     Syscall,
+    /// 32-bit `__stdcall`: **no** argument registers at all, and 4-byte slots
+    /// starting at `[ESP+4]`, immediately above a 4-byte return address.
+    ///
+    /// What an emulated import is called with in a 32-bit guest. The register
+    /// bank being empty is the whole of it: reading argument zero out of ECX
+    /// here would read a register the caller never wrote, and the value would
+    /// look like an argument rather than like an error.
+    Stdcall32,
 }
 
 impl CallAbi {
-    /// The four integer argument registers, indexed by argument *position*.
-    pub fn integer_registers(self) -> &'static [Register; 4] {
+    /// The integer argument registers, indexed by argument *position*.
+    ///
+    /// Empty for [`Stdcall32`](Self::Stdcall32), which is not a degenerate case
+    /// but the convention itself: every 32-bit `__stdcall` argument is on the
+    /// stack.
+    pub fn integer_registers(self) -> &'static [Register] {
         match self {
             CallAbi::Fastcall => &CallingConvention::INTEGER_REGISTERS,
             CallAbi::Syscall => &SYSCALL_REGISTERS,
+            CallAbi::Stdcall32 => &[],
+        }
+    }
+
+    /// Offset from the callee's entry stack pointer to argument `index`'s
+    /// stack slot, for an argument that has one.
+    ///
+    /// Two different layouts, and the difference is every byte of it: Win64
+    /// gives argument four its slot at `[RSP+0x28]` — above an 8-byte return
+    /// address and a 32-byte shadow space, at an 8-byte stride — while a
+    /// 32-bit `__stdcall` puts argument zero at `[ESP+4]` at a 4-byte stride
+    /// and has no shadow space at all.
+    fn stack_offset(self, index: usize) -> u64 {
+        match self {
+            CallAbi::Fastcall | CallAbi::Syscall => {
+                CallingConvention::FIRST_STACK_ARG_OFFSET
+                    + 8 * (index - CallingConvention::INTEGER_REGISTERS.len()) as u64
+            }
+            CallAbi::Stdcall32 => 4 + 4 * index as u64,
         }
     }
 }
@@ -106,9 +137,14 @@ pub fn integer_argument(
     match abi.integer_registers().get(index) {
         Some(&register) => engine.try_reg_read(register),
         None => {
-            let offset = CallingConvention::FIRST_STACK_ARG_OFFSET
-                + 8 * (index - CallingConvention::INTEGER_REGISTERS.len()) as u64;
-            engine.memory.read_u64(entry_rsp + offset)
+            let address = entry_rsp + abi.stack_offset(index);
+            match abi {
+                // A 32-bit slot is four bytes and is read as four: an 8-byte
+                // read here would return this argument glued to the next one,
+                // and for the last argument would read past the frame.
+                CallAbi::Stdcall32 => Ok(u64::from(engine.memory.read_u32(address)?)),
+                CallAbi::Fastcall | CallAbi::Syscall => engine.memory.read_u64(address),
+            }
         }
     }
 }

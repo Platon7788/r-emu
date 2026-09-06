@@ -108,10 +108,13 @@ the authority.
     directory *outside* the repo uses the default toolchain, which does not have the target, and
     fails with "the `i686-pc-windows-msvc` target may not be installed". The correct statement is
     "installed for the pinned toolchain this repo uses", not "installed globally".
-    **Consequence: Stage 6.7 is not blocked, and never was blocked on tooling.** What stays true
-    is the other half — until 6.7 is written the 32-bit ABI is hand-verified while the Win64 ABI
-    is hardware-verified, and those are not the same claim. Only the *reason* 6.7 is open
-    changed: it has not been written.
+    **Consequence: Stage 6.7 is not blocked, and never was blocked on tooling.**
+    ~~What stays true is the other half — until 6.7 is written the 32-bit ABI is hand-verified
+    while the Win64 ABI is hardware-verified.~~ **Closed 2026-09-06.** 6.7 is written
+    (`rdex/tests/win32_abi_oracle.rs`) and both halves of the 32-bit ABI now have a host
+    reference: the *placement* against compiler-emitted 32-bit code run on this CPU through a
+    compatibility-mode excursion, and the *argument counts* against the `_Name@N` decoration in
+    the Windows SDK's x86 import libraries. The 32-bit ABI is hardware-verified.
 11. **`object 0.40.0` costs exactly one crate.** Resolved and built against the pinned 1.98.0
     toolchain with `--no-default-features --features read_core,pe,std`; `cargo tree` shows
     `object → memchr 2.8.3` and nothing else, and `memchr 2.8.3` is **already in the
@@ -384,12 +387,12 @@ dispatch, and dispatch remains a non-goal.
 
 # Stage 6 — the 32-bit process layer
 
-- [ ] **6.1 Make architecture a fact the crate reads.** `get_architecture()` becomes an honest
+- [x] **6.1 Make architecture a fact the crate reads.** Done in `4b585d9`. `get_architecture()` becomes an honest
   read of the dump's system-info stream / the PE's optional-header magic × `FileHeader.Machine`
   (disagreement is an error, not a preference), and becomes the value everything branches on.
   Nothing else in this stage can be done first, because there is currently no correct answer to
   branch on.
-- [ ] **6.2 Architecture-aware `VMContext` + an `AddressSpaceLayout`.** `Mode32` + `set_fs_base`
+- [x] **6.2 Architecture-aware `VMContext` + an `AddressSpaceLayout`.** Done in `4b585d9`. `Mode32` + `set_fs_base`
   for X86 — **the first caller and first test `set_fs_base` has ever had** — versus `Mode64` +
   `set_gs_base` for X64. Every address-space constant (stack, heap, trampoline) becomes part of
   a layout chosen by architecture; the 32-bit band sits below `SharedUserData` at `0x7FFE0000`
@@ -417,7 +420,28 @@ dispatch, and dispatch remains a non-goal.
   it must. ~~Closes 3B.2's mutants as a side effect.~~ **False, checked:** 3B.2's mutants are in
   `remu64`'s own FXSAVE/XSAVE implementation, and nothing in this stage touches `remu64/src`;
   `rdex::thread_context::read_fxsave` shares no code with the engine.
-- [ ] **6.5 Outbound marshalling: `Abi::{Cdecl32, Stdcall32, Thiscall32, Fastcall32}`.** A
+- [x] **6.5 Outbound marshalling: `Abi::{Cdecl32, Stdcall32, Thiscall32, Fastcall32}`.** Done,
+  in `rdex/src/win32_call.rs` — a sibling of `setup_fastcall`, whose body is unchanged except
+  for one arm that **refuses** the two new `ReturnKind`s by name. `Win32Argument` is its own
+  enum with a `TryFrom<ArgumentType>` that refuses `FName`/`FString` rather than converting
+  them, and refuses a value too wide for a 4-byte slot rather than truncating it.
+  `FunctionExecutor::execute_win32_function` enforces
+  `esp_after == entry_esp + 4 + expected_callee_pop` on **every** 32-bit call, so the free
+  independent check is not a test's option but the path's own gate.
+  **One item on this list was wrong and the oracle found it:** the hidden return pointer does
+  **not** sit in a different place in each convention. It is the first stack slot in all four —
+  `rustc` and `cl.exe` 14.52 agree, both for `__fastcall` (declared arguments keep ECX/EDX and
+  the callee's `ret 4` pops the pointer's slot alone) and for `__thiscall` (`this` keeps ECX).
+  What differs between the four is only *who pops that slot*. See the block comment in
+  `setup_win32_call`.
+  **One of the four is implemented but unexecuted by any test:** `extern "thiscall"` is unstable
+  on the pinned 1.98.0 toolchain, so no fixture can be emitted for `Abi::Thiscall32`. Its rules
+  (`this` in ECX, hidden pointer in the first stack slot, callee pops the stack part) were
+  measured by hand against `cl.exe` 14.52 and recorded in `win32_call.rs` — which is the same
+  standing 6.3's out-parameter widths have, and it is **hand-verified, not hardware-verified**.
+  Closing it needs either a stable `thiscall` or a `cl.exe`-built fixture, and until then the
+  "the 32-bit ABI is hardware-verified" sentence carries this exception.
+  ~~A
   sibling of `setup_fastcall`, not a generalization of it — the Win64 path is the only one with
   a hardware oracle behind it, and rewriting it to be "generic" for the sake of an unproven
   path puts proven code at risk. The details that are each a live bug otherwise: 4-byte slots
@@ -427,18 +451,51 @@ dispatch, and dispatch remains a non-goal.
   (ST(0)), which Win64 must **reject** rather than silently mishandle; aggregates are passed
   **by value, copied inline**, so `FName`/`FString` are the wrong marshalling and must be
   refused rather than auto-converted; and the hidden return pointer sits in a different place
-  in each of the four conventions.
+  in each of the four conventions.~~
   *(a free independent check: under a callee-pop convention the callee's own `ret imm16`
   encodes **its** view of the argument-area size. Assert `esp_after == entry_esp + 4 +
   expected_callee_pop` and a caller/callee disagreement is caught by the machine rather than by
   a hand-written expectation. Win64 cannot provide this.)*
-- [ ] **6.6 Inbound: the 32-bit trampoline.** `service_trampoline` reads a 4-byte return
-  address, adds 4 — **and pops the callee's arguments**, because a Win32 API is stdcall and the
-  trampoline table has no idea how many arguments an API takes. Registration must carry it.
-  A trampoline that pops nothing leaves the guest's ESP wrong by `4 * argc`, and the corruption
-  surfaces far from its cause.
-  *(gate: the ESP check, not the return value — a wrong pop is invisible in the return value.)*
-- [ ] **6.7 The 32-bit ABI oracle.** The Win64 oracle's method cannot transfer: a 64-bit test
+- [x] **6.6 Inbound: the 32-bit trampoline.** Done. `service_trampoline` now takes all four of
+  its 32-bit-dependent decisions from the guest's architecture — a **4-byte** return address, a
+  4-byte move of ESP, `CallAbi::Stdcall32` (an empty register bank and 4-byte slots from
+  `[ESP+4]`, not RCX/RDX/R8/R9), EAX rather than RAX for the result — **and it pops the
+  callee's arguments**.
+  The count is a **required parameter of `register`**, not a lookup with a default:
+  `register(name, ShimAbi, handler)`, written beside the handler whose signature it came from.
+  `ShimAbi::Stdcall { argc }` pops `4 * argc`; `ShimAbi::Cdecl` pops nothing and carries no
+  count, because under `__cdecl` there is no count that can be wrong and an unchecked number
+  beside checked ones is worse than none. All 126 registrations are checked against the host —
+  see 6.7.
+  *(gate: the ESP check, not the return value. `rdex/tests/win32_abi_test.rs` measures the drift
+  **from inside the guest** — the body records ESP, calls the import, and reports the
+  difference — for every arity the shim set contains, and a handler deliberately registered one
+  argument short must leave the guest exactly four bytes down.)*
+- [x] **6.7 The 32-bit ABI oracle.** Done, in `rdex/tests/win32_abi_oracle.rs`, and the design
+  below is the one that was built — no child process, no IPC. Two halves, because the two
+  claims have different kinds of answer:
+  - **Placement**, against compiler-emitted 32-bit code: `rdex/tests/win32_fixture/callee32.rs`
+    is cross-compiled by one `rustc` invocation (~0.6 s, no cargo, no dependency), mapped by
+    `PeImage` — Stage 5's own loader — at one address in **both** worlds, and ten callees are
+    run twice: under `remu64` in `Mode32` through the real `execute_win32_function` path, and on
+    this CPU through a compatibility-mode excursion in which a compiler-emitted *driver* in the
+    same image places the arguments. The nine cover four integers, an interleaved `double`, a
+    `float`, the `__fastcall` cursor and its integer-only twin, an `__int64` return in EDX:EAX,
+    a `double` return in ST(0), and a 16-byte aggregate return under two conventions. Each also
+    compares `expected_callee_pop` against the immediate the **compiler** put on the callee's
+    own `ret`.
+    *(`PeProcess` is not used: it refuses a PE32 image on purpose until X6. What the plan asks
+    for is the bytes, and `PeImage` gives them.)*
+  - **The argument counts**, against Microsoft's own decoration: a 32-bit `__stdcall` symbol is
+    `_Name@N` with `N` the argument area **in bytes**, and the Windows SDK's x86 import
+    libraries carry what Microsoft compiled. The test asks a live `WindowsEnvironment` for
+    `registered_abis()` — nothing is transcribed — and checks all of it: **92 `__stdcall`
+    counts and 34 `__cdecl` classifications confirmed against 1,390 import libraries, 0
+    unresolved.** Ratchets both ways: zero-cap on `__stdcall` names whose decoration could not
+    be found, floors under both confirmed counts.
+  `RDEX_REQUIRE_WIN32_ABI_ORACLE=1` turns each of its three possible skips into a failure
+  naming which capability is missing, and `cargo xtask gate` sets it.
+  ~~The Win64 oracle's method cannot transfer: a 64-bit test
   binary contains no 32-bit compiler-emitted code to lift, and `extern "stdcall"` on x86-64 is
   an alias for the C ABI. **The design proposed here is better than a child process and IPC:**
   cross-compile a small `i686-pc-windows-msvc` fixture crate once, then **lift its callee bytes
@@ -452,7 +509,8 @@ dispatch, and dispatch remains a non-goal.
   toolchain and links and runs a 32-bit executable, so nothing blocks this step; it is simply
   unwritten, and should be scheduled like any other task. What stands unchanged: until it lands,
   the tree must state that the 32-bit ABI is hand-verified while the Win64 ABI is
-  hardware-verified, and that these are not the same claim.)*
+  hardware-verified, and that these are not the same claim.)~~*
+  **Landed 2026-09-06: the 32-bit ABI is hardware-verified, and the tree says so.**
 
 ---
 

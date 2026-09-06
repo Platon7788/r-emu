@@ -1,0 +1,601 @@
+//! The 32-bit call boundary, in both directions, with the **guest** as judge.
+//!
+//! Two halves, and one shared claim: at 32 bits the stack pointer is part of
+//! the answer, and it is the part no return value can show.
+//!
+//! - **Inbound** (Stage 6.6) — a 32-bit guest `call`s an emulated import. The
+//!   trampoline has to read a **4-byte** return address, move ESP by four, and
+//!   then **pop the callee's arguments**, because a Win32 API is `__stdcall`
+//!   and the callee pops. Every test below measures that from inside the guest:
+//!   the body records ESP, makes the call, and reports the difference. A
+//!   trampoline that pops nothing returns a perfectly good value and leaves the
+//!   guest four bytes per argument out.
+//! - **Outbound** (Stage 6.5) — this crate calls a 32-bit function. The callee's
+//!   own `ret imm16` carries the *compiler's* view of how big the argument area
+//!   is, so `esp_after == entry_esp + 4 + expected_callee_pop` is an
+//!   independent check on the marshalling rather than a restatement of it. Win64
+//!   has no callee-pop convention and can offer nothing like it.
+//!
+//! The hardware-referenced half of all this is `win32_abi_oracle.rs`, which
+//! takes the argument counts and the placement to the host. This file is the
+//! part that needs no `i686` toolchain: it runs on any host `remu64` runs on,
+//! because both sides of it are the emulator.
+
+use anyhow::Result;
+use iced_x86::IcedError;
+use iced_x86::code_asm::*;
+use rdex::process_trait::VmMemory;
+use rdex::win32_call::{Abi, Win32Argument};
+use rdex::winapi::ShimAbi;
+use rdex::{ApiCall, FunctionExecutor, ModuleInfo, ProcessArchitecture, ProcessTrait, ReturnKind};
+use remu64::Permission;
+use remu64::memory::{MemoryTrait as _, OwnedMemory};
+
+/// Where each test's hand-assembled 32-bit body is mapped. Inside the 32-bit
+/// address space and clear of every band the layout reserves.
+const CODE: u64 = 0x0060_0000;
+/// The TEB the fixture process reports, which is where the 32-bit layout puts
+/// one.
+const TEB: u64 = 0x7020_0000;
+const TEB_SIZE: usize = 0x2000;
+
+/// A 32-bit process with no modules and no memory of its own.
+///
+/// The architecture is the *only* thing that makes this fixture 32-bit:
+/// everything downstream — `Mode32`, `set_fs_base`, the address-space bands,
+/// the TEB shape, the 4-byte return address — is chosen from it. That is Stage
+/// 6.1's whole point, and this file is a test of it as much as of the ABI.
+struct Bare32;
+
+impl ProcessTrait for Bare32 {
+    fn get_module_by_name(&self, _name: &str) -> Option<ModuleInfo> {
+        None
+    }
+    fn get_module_base_address(&self, _name: &str) -> Option<u64> {
+        None
+    }
+    fn list_modules(&self) -> Vec<ModuleInfo> {
+        Vec::new()
+    }
+    fn find_module_for_address(&self, _address: u64) -> Option<(String, u64, u64)> {
+        None
+    }
+    fn create_memory(&self) -> Result<VmMemory> {
+        Ok(std::rc::Rc::new(OwnedMemory::new()))
+    }
+    fn get_teb_address(&self) -> Result<u64> {
+        Ok(TEB)
+    }
+    fn get_architecture(&self) -> ProcessArchitecture {
+        ProcessArchitecture::X86
+    }
+}
+
+static PROCESS: Bare32 = Bare32;
+
+fn executor() -> FunctionExecutor<'static> {
+    let mut executor = FunctionExecutor::new(&PROCESS).unwrap();
+    executor.install_windows_environment().unwrap();
+
+    let memory = &mut executor.vm_context.engine.memory;
+    memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    memory
+        .map(TEB, TEB_SIZE, Permission::READ | Permission::WRITE)
+        .unwrap();
+    executor
+}
+
+/// Assemble at **bitness 32**, which is the bitness the guest decodes at.
+fn assemble32(build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>) -> Vec<u8> {
+    let mut assembler = CodeAssembler::new(32).unwrap();
+    build(&mut assembler).unwrap();
+    assembler.assemble(CODE).unwrap()
+}
+
+/// The trampoline address of a registered API, which is what the guest `call`s.
+fn trampoline(executor: &mut FunctionExecutor<'_>, name: &str) -> u64 {
+    executor
+        .windows_environment()
+        .unwrap()
+        .trampoline(name)
+        .unwrap_or_else(|| panic!("`{name}` should be registered"))
+}
+
+/// A guest body that pushes `args` right to left, calls `target`, and returns
+/// **how far ESP failed to come back** — zero when the call is balanced.
+///
+/// This is the measurement the whole inbound half rests on, and it is taken
+/// from inside the guest on purpose: the alternative is for the test to compute
+/// where ESP ought to be, which is the same arithmetic the trampoline does and
+/// so no check at all.
+fn body_measuring_stack_drift(target: u64, args: &[u32]) -> Vec<u8> {
+    assemble32(|a| {
+        a.mov(esi, esp)?;
+        for &argument in args.iter().rev() {
+            a.push(argument as i32)?;
+        }
+        a.call(target)?;
+        // ESI - ESP is what the call cost the stack: 0 when the callee popped
+        // exactly its own arguments, positive when it popped too few. ESP is
+        // then *restored* from ESI before returning, so a body that measures a
+        // wrong pop still returns cleanly and reports the number. Without that
+        // the drift eats this function's own return address and the test sees a
+        // fetch at some unmapped address instead of the measurement — which is
+        // the real failure mode, faithfully, and is exactly the "surfaces far
+        // from its cause" this whole item is about. It is just not a readable
+        // measurement.
+        a.mov(ecx, esp)?;
+        a.mov(esp, esi)?;
+        a.sub(esi, ecx)?;
+        a.mov(eax, esi)?;
+        a.ret()
+    })
+}
+
+/// Replace `name`'s handler with one that does nothing, **keeping the callee
+/// stack discipline the crate registered it with**.
+///
+/// The measurements below push zeroes, and a real handler handed a null
+/// `SRWLOCK*` or a null `const char*` fails the run before ESP can be looked
+/// at. What is under test is the pop, not the shim, so the shim is replaced —
+/// but the [`ShimAbi`] is read back out of the environment rather than written
+/// here, so the count being measured is still the one `register_defaults`
+/// chose. Writing `ShimAbi::stdcall(1)` at the call site instead would make
+/// these tests a comparison of this file with itself.
+fn with_trivial_handler(executor: &mut FunctionExecutor<'_>, name: &str) -> ShimAbi {
+    let environment = executor.windows_environment().unwrap();
+    let abi = environment
+        .registered_abis()
+        .into_iter()
+        .find(|(registered, _)| registered.eq_ignore_ascii_case(name))
+        .unwrap_or_else(|| panic!("`{name}` is not registered"))
+        .1;
+    environment
+        .register(name, abi, |_call: &mut ApiCall<'_>| Ok(0))
+        .unwrap();
+    abi
+}
+
+/// Run `body` at [`CODE`] as a zero-argument `__cdecl` function and hand back
+/// the whole outcome.
+fn run(executor: &mut FunctionExecutor<'_>, body: &[u8]) -> Result<rdex::Win32CallOutcome> {
+    executor.vm_context.engine.memory.write(CODE, body)?;
+    executor.execute_win32_function(CODE, Abi::Cdecl32, vec![], ReturnKind::InRegister)
+}
+
+// ---------------------------------------------------------------------------
+// Inbound: the trampoline pops the callee's arguments.
+// ---------------------------------------------------------------------------
+
+/// `Sleep(DWORD)` is `__stdcall` with one argument, so the callee pops four
+/// bytes. A trampoline that pops nothing leaves ESP four bytes low.
+#[test]
+fn a_32_bit_trampoline_pops_a_one_argument_stdcall_shim() {
+    let mut executor = executor();
+    let target = trampoline(&mut executor, "Sleep");
+    let body = body_measuring_stack_drift(target, &[0]);
+
+    let outcome = run(&mut executor, &body).unwrap();
+    assert_eq!(
+        outcome.eax, 0,
+        "Sleep is __stdcall(1), so the callee pops its own 4 bytes and the guest's ESP must come \
+         back exactly where it was — it is {} bytes short",
+        outcome.eax
+    );
+}
+
+/// The same claim across the whole shape of the shim set: zero, one, two,
+/// three, four and five arguments, each name taken from the environment's own
+/// registration so the count under test is the one the crate registered.
+#[test]
+fn the_pop_matches_the_registered_count_for_every_arity() {
+    let mut survey = executor();
+    let arities: Vec<(String, u8)> = survey
+        .windows_environment()
+        .unwrap()
+        .registered_abis()
+        .into_iter()
+        .filter_map(|(name, abi)| abi.argc().map(|argc| (name.to_string(), argc)))
+        .collect();
+
+    // A ratchet, not decoration: if this list ever came back empty — a filter
+    // that matched nothing, a registration path that stopped recording the ABI
+    // — every assertion below would vacuously pass.
+    assert!(
+        arities.len() >= 90,
+        "the environment registers 92 __stdcall shims; only {} came back with a count",
+        arities.len()
+    );
+    let mut seen: Vec<u8> = arities.iter().map(|(_, argc)| *argc).collect();
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(
+        seen,
+        vec![0, 1, 2, 3, 4, 5],
+        "every arity from zero to five must be exercised, or the pop is only checked at the \
+         widths that happen to be common"
+    );
+
+    // One name per distinct arity is enough: the pop is `4 * argc` and the
+    // handler is irrelevant to it, so running all 92 would repeat the same six
+    // measurements fifteen times over.
+    for arity in 0..=5u8 {
+        let (name, argc) = arities
+            .iter()
+            .find(|(_, candidate)| *candidate == arity)
+            .expect("every arity was just asserted to be present");
+        let mut executor = executor();
+        with_trivial_handler(&mut executor, name);
+        let target = trampoline(&mut executor, name);
+        let args = vec![0u32; *argc as usize];
+        let body = body_measuring_stack_drift(target, &args);
+
+        let outcome = run(&mut executor, &body)
+            .unwrap_or_else(|error| panic!("calling `{name}` with {argc} arguments: {error}"));
+        assert_eq!(
+            outcome.eax, 0,
+            "`{name}` is __stdcall({argc}), so the guest's ESP must come back where it was; it \
+             is {} bytes short",
+            outcome.eax
+        );
+    }
+}
+
+/// The mutation, injected through the public API rather than by editing the
+/// source: register a handler under a name with **one argument too few** and
+/// watch the guest's stack come back wrong by exactly four bytes.
+///
+/// This is what makes the tests above a check rather than a coincidence. If
+/// `service_trampoline` popped nothing — or popped a constant — this case would
+/// agree with the correct one and both would be green.
+#[test]
+fn a_count_one_too_small_leaves_the_guest_four_bytes_short() {
+    let mut executor = executor();
+    executor
+        .windows_environment()
+        .unwrap()
+        // The real `Sleep` is `__stdcall(1)`. Registered as taking none, the
+        // trampoline pops none.
+        .register("Sleep", ShimAbi::stdcall(0), |_call: &mut ApiCall<'_>| {
+            Ok(0)
+        })
+        .unwrap();
+
+    let target = trampoline(&mut executor, "Sleep");
+    let body = body_measuring_stack_drift(target, &[0x1234]);
+    let outcome = run(&mut executor, &body).unwrap();
+
+    assert_eq!(
+        outcome.eax, 4,
+        "a __stdcall shim registered with one argument too few must leave the guest's ESP short \
+         by exactly one 4-byte slot — otherwise the pop is not being taken from the registration \
+         at all"
+    );
+}
+
+/// `__cdecl` pops nothing, and the *caller* cleans up. A trampoline that popped
+/// `4 * argc` for a CRT function would take the guest's stack with it.
+#[test]
+fn a_cdecl_shim_pops_nothing_and_the_guest_cleans_up() {
+    let mut executor = executor();
+    assert_eq!(
+        with_trivial_handler(&mut executor, "strlen"),
+        ShimAbi::Cdecl,
+        "the convention under test is the one `register_defaults` chose for `strlen`, not one \
+         this test picked"
+    );
+    let target = trampoline(&mut executor, "strlen");
+    // The guest pushes one argument, calls, and cleans up itself — which is
+    // what a `__cdecl` call site compiles to.
+    let body = assemble32(|a| {
+        a.mov(esi, esp)?;
+        a.push(0)?;
+        a.call(target)?;
+        a.add(esp, 4)?;
+        a.sub(esi, esp)?;
+        a.mov(eax, esi)?;
+        a.ret()
+    });
+
+    let outcome = run(&mut executor, &body).unwrap();
+    assert_eq!(
+        outcome.eax, 0,
+        "`strlen` is __cdecl: the trampoline must pop nothing, because the guest's own `add esp, \
+         4` is the pop"
+    );
+}
+
+/// The arguments themselves: a 32-bit shim reads them from 4-byte stack slots
+/// starting at `[ESP+4]`, not from ECX/RDX/R8/R9, which a 32-bit caller never
+/// wrote.
+#[test]
+fn a_32_bit_shim_reads_its_arguments_from_the_stack_in_order() {
+    let mut executor = executor();
+    executor
+        .windows_environment()
+        .unwrap()
+        .register(
+            "VirtualAlloc",
+            ShimAbi::stdcall(4),
+            |call: &mut ApiCall<'_>| {
+                // Each argument is mixed by a distinct odd constant, so a
+                // permutation of the four is a different answer rather than
+                // the same sum.
+                let mut mixed = 0u32;
+                for index in 0..4 {
+                    mixed = mixed.wrapping_add((call.arg_u32(index)?).wrapping_mul(
+                        0x9E37_79B1u32.wrapping_add((index as u32).wrapping_mul(0x2545_F491)),
+                    ));
+                }
+                Ok(u64::from(mixed))
+            },
+        )
+        .unwrap();
+
+    let arguments = [0x1111_1111u32, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+    let expected = arguments
+        .iter()
+        .enumerate()
+        .fold(0u32, |accumulator, (index, &value)| {
+            accumulator.wrapping_add(value.wrapping_mul(
+                0x9E37_79B1u32.wrapping_add((index as u32).wrapping_mul(0x2545_F491)),
+            ))
+        });
+
+    let target = trampoline(&mut executor, "VirtualAlloc");
+    let body = body_measuring_stack_drift(target, &arguments);
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write(CODE, &body)
+        .unwrap();
+
+    // The drift body reports ESP drift in EAX, so run a body that reports the
+    // API's own answer instead.
+    let body = assemble32(|a| {
+        for &argument in arguments.iter().rev() {
+            a.push(argument as i32)?;
+        }
+        a.call(target)?;
+        a.ret()
+    });
+    let outcome = run(&mut executor, &body).unwrap();
+    assert_eq!(
+        outcome.eax, expected,
+        "the four arguments must reach the handler in order from [ESP+4] upwards"
+    );
+}
+
+/// The return address is read as **four** bytes.
+///
+/// Read as eight, it would be the return address glued to the first argument,
+/// and control would go somewhere neither the guest nor this test named. The
+/// guest proves it arrived: the instruction after the `call` sets a sentinel
+/// that only executes if the trampoline returned to the right place.
+#[test]
+fn the_trampoline_returns_to_a_four_byte_return_address() {
+    let mut executor = executor();
+    let target = trampoline(&mut executor, "GetLastError");
+    let body = assemble32(|a| {
+        // A first argument whose high bits would be unmistakable in a return
+        // address if eight bytes were read at [ESP].
+        a.push(0x7FFF_FFFFu32 as i32)?;
+        a.call(target)?;
+        a.add(esp, 4)?;
+        a.mov(eax, 0xC0DEu32)?;
+        a.ret()
+    });
+
+    let outcome = run(&mut executor, &body).unwrap();
+    assert_eq!(
+        outcome.eax, 0xC0DE,
+        "execution must resume at the instruction after the `call`"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Outbound: the callee's own `ret imm16` is the second opinion.
+// ---------------------------------------------------------------------------
+
+/// A `__stdcall` callee that agrees with the marshaller: three arguments, and a
+/// `ret 12` in its own bytes.
+#[test]
+fn a_stdcall_callee_that_pops_its_own_arguments_satisfies_the_esp_check() {
+    let mut executor = executor();
+    let body = assemble32(|a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.add(eax, dword_ptr(esp + 8))?;
+        a.add(eax, dword_ptr(esp + 12))?;
+        a.ret_1(12u32)
+    });
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write(CODE, &body)
+        .unwrap();
+
+    let outcome = executor
+        .execute_win32_function(
+            CODE,
+            Abi::Stdcall32,
+            vec![
+                Win32Argument::Integer(1),
+                Win32Argument::Integer(2),
+                Win32Argument::Integer(4),
+            ],
+            ReturnKind::InRegister,
+        )
+        .unwrap();
+
+    assert_eq!(
+        outcome.eax, 7,
+        "the callee reads [ESP+4], [ESP+8], [ESP+12]"
+    );
+    assert_eq!(outcome.marshalled.expected_callee_pop, 12);
+    assert_eq!(
+        outcome.esp_after,
+        outcome.entry_esp + 4 + 12,
+        "the callee's `ret 12` and this call's frame must agree"
+    );
+}
+
+/// And the disagreement, which is the case the check exists for: the same
+/// callee, called as though it took **two** arguments. The return value is
+/// still a perfectly plausible number — the callee reads three slots either way
+/// — and only ESP shows the fault.
+#[test]
+fn a_callee_that_pops_more_than_the_frame_holds_is_caught_by_esp_alone() {
+    let mut executor = executor();
+    let body = assemble32(|a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.ret_1(12u32)
+    });
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write(CODE, &body)
+        .unwrap();
+
+    let error = executor
+        .execute_win32_function(
+            CODE,
+            Abi::Stdcall32,
+            vec![Win32Argument::Integer(1), Win32Argument::Integer(2)],
+            ReturnKind::InRegister,
+        )
+        .expect_err("a callee whose `ret 12` outruns an 8-byte argument area must be refused")
+        .to_string();
+
+    assert!(
+        error.contains("difference is 4"),
+        "the refusal must say by how much, because the amount is the diagnosis: {error}"
+    );
+}
+
+/// `__cdecl`: the callee's `ret` carries no immediate, so ESP comes back four
+/// bytes up whatever the argument count. Registering the same callee as
+/// `Stdcall32` would expect a pop that never happens.
+#[test]
+fn a_cdecl_callee_pops_nothing_and_the_check_expects_nothing() {
+    let mut executor = executor();
+    let body = assemble32(|a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.ret()
+    });
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write(CODE, &body)
+        .unwrap();
+
+    let outcome = executor
+        .execute_win32_function(
+            CODE,
+            Abi::Cdecl32,
+            vec![Win32Argument::Integer(0x99), Win32Argument::Integer(0)],
+            ReturnKind::InRegister,
+        )
+        .unwrap();
+
+    assert_eq!(outcome.eax, 0x99);
+    assert_eq!(outcome.marshalled.expected_callee_pop, 0);
+    assert_eq!(outcome.esp_after, outcome.entry_esp + 4);
+
+    // The same bytes called as `__stdcall` would be a disagreement, and the
+    // check has to see it: this is the pair that proves the expectation is
+    // taken from the convention rather than from the callee.
+    let error = executor
+        .execute_win32_function(
+            CODE,
+            Abi::Stdcall32,
+            vec![Win32Argument::Integer(0x99), Win32Argument::Integer(0)],
+            ReturnKind::InRegister,
+        )
+        .expect_err("a `ret` with no immediate cannot satisfy a __stdcall frame")
+        .to_string();
+    assert!(error.contains("difference is -8"), "{error}");
+}
+
+/// The whole point of the pair: a `double` occupies **two** slots, and a callee
+/// compiled to pop twelve bytes disagrees with a marshaller that gave it eight.
+/// The return value is unaffected either way.
+#[test]
+fn a_double_given_one_slot_is_caught_by_the_ret_immediate() {
+    let mut executor = executor();
+    // `f(int, double)` under __stdcall: 4 + 8 = 12 bytes, so `ret 12`.
+    let body = assemble32(|a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.ret_1(12u32)
+    });
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write(CODE, &body)
+        .unwrap();
+
+    let right = executor
+        .execute_win32_function(
+            CODE,
+            Abi::Stdcall32,
+            vec![Win32Argument::Integer(3), Win32Argument::Double(1.5)],
+            ReturnKind::InRegister,
+        )
+        .expect("a double takes two slots, which is what the callee's `ret 12` expects");
+    assert_eq!(right.marshalled.argument_bytes, 12);
+
+    // The mutation: the same value passed as a single 4-byte slot, which is
+    // what treating a `double` as an `f32` — or as one register — would do.
+    let error = executor
+        .execute_win32_function(
+            CODE,
+            Abi::Stdcall32,
+            vec![Win32Argument::Integer(3), Win32Argument::Float(1.5)],
+            ReturnKind::InRegister,
+        )
+        .expect_err("eight bytes of argument area cannot satisfy a `ret 12`")
+        .to_string();
+    assert!(error.contains("difference is 4"), "{error}");
+}
+
+/// The 32-bit path refuses a 64-bit guest by name rather than building a frame
+/// nothing will read correctly.
+#[test]
+fn the_32_bit_call_path_refuses_a_64_bit_guest() {
+    struct Bare64;
+    impl ProcessTrait for Bare64 {
+        fn get_module_by_name(&self, _name: &str) -> Option<ModuleInfo> {
+            None
+        }
+        fn get_module_base_address(&self, _name: &str) -> Option<u64> {
+            None
+        }
+        fn list_modules(&self) -> Vec<ModuleInfo> {
+            Vec::new()
+        }
+        fn find_module_for_address(&self, _address: u64) -> Option<(String, u64, u64)> {
+            None
+        }
+        fn create_memory(&self) -> Result<VmMemory> {
+            Ok(std::rc::Rc::new(OwnedMemory::new()))
+        }
+        fn get_teb_address(&self) -> Result<u64> {
+            Ok(0x7fff_0000_0000)
+        }
+        fn get_architecture(&self) -> ProcessArchitecture {
+            ProcessArchitecture::X64
+        }
+    }
+
+    let process = Bare64;
+    let mut executor = FunctionExecutor::new(&process).unwrap();
+    let error = executor
+        .execute_win32_function(0x1000, Abi::Stdcall32, vec![], ReturnKind::InRegister)
+        .expect_err("a 64-bit guest has no callee-pop convention")
+        .to_string();
+    assert!(error.contains("X64"), "{error}");
+}

@@ -824,8 +824,11 @@ fact the crate reads — it has *zero* callers today), then 6.2/6.3 together (no
 the address space and the TEB layout are both right), then the ABI.
 
 6.7 is where the i686 fixture lands, and it is what makes the 32-bit ABI claim as strong as the
-64-bit one. **Until it does, the tree must say the 32-bit ABI is hand-verified while the Win64
-ABI is hardware-verified. They are not the same claim.**
+64-bit one. ~~**Until it does, the tree must say the 32-bit ABI is hand-verified while the Win64
+ABI is hardware-verified. They are not the same claim.**~~ **Landed 2026-09-06**
+(`rdex/tests/win32_abi_oracle.rs`): the placement is compared against compiler-emitted 32-bit
+code run on this CPU through the Mode32 excursion, and the argument counts against the SDK's own
+`_Name@N` decoration. The 32-bit ABI is hardware-verified, and the two claims are now the same.
 
 **6.7 is not blocked on anything.** It was written down as awaiting a user decision because it
 needs `rustup target add i686-pc-windows-msvc`; that target is already installed for this repo's
@@ -1141,10 +1144,16 @@ distinct cases, with a floor under each. What has *not* changed is the shape: th
   where "32-bit" stops meaning instructions: architecture as a fact the crate reads (6.1 has *zero*
   callers today), the address space and the 32-bit TEB layout together (6.2/6.3 — nothing runs
   until both are right), then the Win32 ABI, and 6.7's i686 fixture, which is what makes the
-  32-bit ABI claim as strong as the 64-bit one. **Until 6.7 lands the tree must say the 32-bit ABI
-  is hand-verified while the Win64 ABI is hardware-verified. They are not the same claim.** 6.7
-  itself is **not blocked** — the i686 target is installed for the pinned toolchain (Phase 3 and
-  "Build targets" above); it has simply not been written.
+  32-bit ABI claim as strong as the 64-bit one. ~~**Until 6.7 lands the tree must say the 32-bit
+  ABI is hand-verified while the Win64 ABI is hardware-verified. They are not the same claim.**
+  6.7 itself is **not blocked** — the i686 target is installed for the pinned toolchain (Phase 3
+  and "Build targets" above); it has simply not been written.~~
+  **6.5, 6.6 and 6.7 landed 2026-09-06**, so the ABI half of this item is closed and the 32-bit
+  ABI is hardware-verified — `rdex/tests/win32_abi_oracle.rs`, gated by
+  `RDEX_REQUIRE_WIN32_ABI_ORACLE`. **All seven of Stage 6's tasks have now landed** — 6.1 and
+  6.2 in `4b585d9` (row 11), 6.3 and 6.4 earlier this session, 6.5–6.7 in this wave — so this
+  row's own parenthetical about `get_architecture` having *zero callers* is stale, and so is the
+  unticked box on 6.1/6.2 in the Stage 6 list, which nobody went back to.
 - [x] **X5 — done, with P5.5.** `EngineMode::Mode16` is documented as flat-model-only, on the enum
   variant and in `remu64/src/lib.rs`. The three facts were re-verified, and the fourth that decides
   it — loading a segment register writes the selector and not the base, and no base is added to a
@@ -1619,8 +1628,8 @@ the two disagree, the items are right and this is stale.
 | 12 | **Stage 6.3 + 6.4 + X7** TEB layout, 32-bit thread contexts, the WoW64 dump | where the crate's silent wrongness is concentrated; X7 rides with 6.3 because it is the same failure one layer out |
 | 13 | **X8 / 7A.3** the synthetic PEB | **done.** `rdex/src/peb.rs`, the band from `AddressSpaceLayout::peb()`, and a refusal in `on_mem_read` for every field not modelled. The field set is a **measurement** — `remu64-coverage --peb` over the same 101-binary sample — not a transcription: eight modelled with reasons, `Ldr` and `ProcessParameters` refused on purpose despite ranking high. `rdex/tests/peb_cross_format_oracle.rs` runs the same fourteen bytes from a PE and from a `MiniDumpWriteDump` dump of the live test process and requires each to answer its own image base. The `FS:[0]` sub-case landed with it. **Written against a tree without 6.3's `TebLayout`**, so `crate::peb::teb_link` is the seam to fold into it at merge — the doc on `TebLink` says how, and a test reading the deleted `winapi::TEB_PEB_OFFSET` makes the merge loud |
 | 14 | **X6** PE32 loading | needs 6.1 and 6.2 in front of it, and does *not* need the ABI half — loading an image and calling into it are separable, so the loader gets gated before the ABI does |
-| 15 | **Stage 6.5 + 6.6** the 32-bit ABI, outbound and inbound | |
-| 16 | **Stage 6.7** the 32-bit ABI oracle | ~~blocked on a decision only the user can take: it needs `rustup target add i686-pc-windows-msvc`, which mutates the toolchain~~ — **falsified 2026-09-05: nothing blocks it.** `i686-pc-windows-msvc` is already installed for the pinned 1.98.0 toolchain and links and runs a 32-bit exe (PE machine `0x14c`); this row and the "Build targets" section at the top of this file had disagreed for some time and the section was the right one. The item is unwritten, not blocked. Until it lands the tree must still say the 32-bit ABI is hand-verified while the Win64 ABI is hardware-verified, and that these are not the same claim — that half stands, only the reason changed |
+| 15 | **Stage 6.5 + 6.6** the 32-bit ABI, outbound and inbound | **done 2026-09-06.** 6.5 is `rdex/src/win32_call.rs`, a *sibling* of `setup_fastcall` rather than a generalisation of it, and `execute_win32_function` enforces `esp_after == entry_esp + 4 + expected_callee_pop` on every 32-bit call — the free independent check Win64 cannot offer, made the path's own gate rather than a test's option. 6.6 makes the argument count a **required parameter of `register`**: all four of `service_trampoline`'s width decisions now come from the architecture, and the callee's arguments are popped. **One plan claim was falsified by the oracle**: the hidden return pointer is the first stack slot in *all four* conventions, not a different place in each — `rustc` and `cl.exe` 14.52 agree |
+| 16 | **Stage 6.7** the 32-bit ABI oracle | ~~blocked on a decision only the user can take: it needs `rustup target add i686-pc-windows-msvc`, which mutates the toolchain~~ — **falsified 2026-09-05: nothing blocks it.** `i686-pc-windows-msvc` is already installed for the pinned 1.98.0 toolchain and links and runs a 32-bit exe (PE machine `0x14c`); this row and the "Build targets" section at the top of this file had disagreed for some time and the section was the right one. ~~The item is unwritten, not blocked.~~ **Written 2026-09-06** — `rdex/tests/win32_abi_oracle.rs`, no child process and no IPC: nine compiler-emitted callees lifted with `PeImage` and run twice, once under `remu64` in `Mode32` and once on this CPU through the Mode32 excursion, plus all 126 registrations checked against the SDK's `_Name@N` decoration (92 `__stdcall` counts and 34 `__cdecl`, against 1,390 import libraries, 0 unresolved). **The 32-bit ABI is hardware-verified**, and the tree no longer says otherwise |
 | 17 | — | **all four cells of the 2×2**, at the oracle strength each has earned |
 | 18 | **P5.6** the publish/pin decision, **P5.2** `#![warn(missing_docs)]`, **P5.4** the TUI, **P4.1/P4.2** the decode cache and `convert_register` | product and performance work, none of it blocking a correctness claim |
 

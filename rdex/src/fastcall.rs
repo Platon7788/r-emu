@@ -1,5 +1,5 @@
 use crate::vm_context::VMContext;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use remu64::{Engine, Register, memory::MemoryTrait};
 
 #[derive(Debug, Clone, Copy)]
@@ -54,6 +54,25 @@ pub enum ReturnKind {
     /// whose address is passed in RCX ahead of every declared argument. The
     /// callee returns that same address in RAX.
     ViaHiddenPointer { size: usize },
+    /// The value comes back in the **EDX:EAX** pair — the low half in EAX and
+    /// the high half in EDX.
+    ///
+    /// A 32-bit-only shape: it is how every one of the four 32-bit conventions
+    /// returns an `__int64`, and how MSVC returns an 8-byte aggregate at 32
+    /// bits. **Win64 rejects it** — see
+    /// [`setup_fastcall`](CallingConvention::setup_fastcall) — because there
+    /// the same value comes back whole in RAX, and quietly accepting the
+    /// variant would mean reading a high half out of a register the callee
+    /// never wrote.
+    InRegisterPair,
+    /// The value comes back on the **x87 stack**, in ST(0).
+    ///
+    /// The other 32-bit-only shape: 32-bit MSVC returns every `float` and
+    /// `double` in ST(0), because it has no SSE return register. **Win64
+    /// rejects it** for the mirror-image reason: there a floating-point return
+    /// is in XMM0 and the x87 stack is empty, so a caller told to read ST(0)
+    /// would read an unused register whose tag word says it holds nothing.
+    OnFpuStack,
 }
 
 impl ReturnKind {
@@ -248,6 +267,20 @@ impl CallingConvention {
                 slots.push(ArgumentSlot::Int(addr));
                 Some(addr)
             }
+            // The two 32-bit-only return shapes are **refused here**, not
+            // mapped onto the nearest Win64 one. Both have a Win64 spelling
+            // that looks close enough to accept — an `__int64` does come back
+            // in RAX, and a `double` does come back — and accepting either
+            // would leave the caller reading a high half or an x87 register
+            // the callee never wrote. See `crate::win32_call`, which is where
+            // a call with one of these belongs.
+            ReturnKind::InRegisterPair | ReturnKind::OnFpuStack => bail!(
+                "{:?} is a 32-bit return convention and has no Win64 meaning: Win64 returns an \
+                 __int64 whole in RAX and a floating-point value in XMM0, with the x87 stack \
+                 empty. Marshal this call with rdex::win32_call::setup_win32_call, which is the \
+                 32-bit path, rather than through setup_fastcall",
+                return_kind
+            ),
         };
 
         for arg in args.into_iter() {

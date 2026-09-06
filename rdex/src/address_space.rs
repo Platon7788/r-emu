@@ -65,6 +65,15 @@ pub const TYPICAL_IMAGE_BASE_32: u64 = 0x0040_0000;
 /// pointer can hold on the hardware this emulator models.
 pub const MAX_USER_ADDRESS_64: u64 = 0x0000_7FFF_FFFF_FFFF;
 
+/// Where a call made by this crate returns to in a 64-bit guest: the
+/// non-canonical address `FunctionExecutor` has used since before this layout
+/// existed. See [`AddressSpaceLayout::return_sentinel`].
+pub const RETURN_SENTINEL_64: u64 = 0xFFFF_8000_0000_0000;
+
+/// The same sentinel for a 32-bit guest: the last page a 32-bit pointer can
+/// name, well above [`SHARED_USER_DATA_32`] and so above every band.
+pub const RETURN_SENTINEL_32: u64 = 0xFFFF_F000;
+
 /// Highest address a 32-bit pointer can hold at all. The 32-bit layout is held
 /// to [`SHARED_USER_DATA_32`], which is far stricter; this is the constant the
 /// *truncation* argument is actually about, and both are asserted.
@@ -382,6 +391,38 @@ impl AddressSpaceLayout {
     /// The band `VirtualAlloc(NULL, …)` searches for room.
     pub fn virtual_alloc(&self) -> Band {
         self.virtual_alloc
+    }
+
+    /// The address a call this crate makes "returns to".
+    ///
+    /// [`FunctionExecutor`](crate::FunctionExecutor) writes this into the
+    /// callee's return-address slot and stops the run when execution reaches
+    /// it. Nothing is ever mapped there: it is a sentinel, and reaching it is
+    /// how the run ends rather than an address any instruction is fetched from.
+    ///
+    /// It is part of the layout because it is the one synthesised address whose
+    /// width the guest itself has to hold. A 32-bit callee's `ret` pops **four
+    /// bytes**, so the 64-bit sentinel arrives at EIP as its own truncated low
+    /// half — `0x0000_0000` — which is not the stop address, and the run
+    /// carries on executing whatever is mapped at zero instead of finishing.
+    /// That is the same truncation argument the bands above are built on, one
+    /// address further out.
+    ///
+    /// The 32-bit value sits above [`SHARED_USER_DATA_32`] and so above every
+    /// band, in the last page a 32-bit pointer can name; the 64-bit value is
+    /// the non-canonical constant `execute_function` has always used.
+    pub fn return_sentinel(&self) -> u64 {
+        match self.architecture {
+            ProcessArchitecture::X64 => RETURN_SENTINEL_64,
+            ProcessArchitecture::X86 => RETURN_SENTINEL_32,
+            // Unreachable: `for_architecture` refuses ARM64, so no layout with
+            // that architecture can exist. Kept as an arm of its own rather
+            // than folded into the 64-bit one so that a fourth architecture is
+            // a compile error here and not a silent 64-bit sentinel.
+            ProcessArchitecture::Arm64 => {
+                unreachable!("AddressSpaceLayout::for_architecture refuses ARM64")
+            }
+        }
     }
 
     /// Check every invariant that makes this a usable address space.

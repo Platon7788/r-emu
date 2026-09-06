@@ -1,14 +1,80 @@
 use crate::execution_controller::{ExecutionController, ExecutionHooks};
 use crate::fastcall::{ArgumentType, CallingConvention, FString, ReturnKind};
-use crate::process_trait::ProcessTrait;
+use crate::process_trait::{ProcessArchitecture, ProcessTrait};
 use crate::symbolizer::Symbolizer;
 use crate::tracer::InstructionTracer;
 use crate::vm_context::VMContext;
+use crate::win32_call::{Abi, MarshalledWin32Call, SLOT, Win32Argument, setup_win32_call};
 use crate::winapi::WindowsEnvironment;
 use crate::zero_fill::ZeroPageFiller;
 use anyhow::{Context, Result, anyhow};
 use remu64::Register;
 use remu64::memory::MemoryTrait as _;
+
+/// What a 32-bit call left behind, captured the instant the callee returned.
+///
+/// The three return registers are read *before* anything else touches the
+/// engine, because which one holds the answer is a property of the callee's
+/// return type and not something the executor can know: EAX for a value up to
+/// 32 bits, the EDX:EAX pair for an `__int64` or an 8-byte aggregate, and ST(0)
+/// for every `float` and `double` — 32-bit MSVC has no SSE return register.
+/// Reading the wrong one is a plausible number rather than an error, so all
+/// three are handed back and the caller says which its callee promised.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Win32CallOutcome {
+    /// ESP as the callee saw it on entry.
+    pub entry_esp: u64,
+    /// ESP once the callee's `ret` had executed.
+    pub esp_after: u64,
+    /// EAX: the whole answer for a callee returning up to 32 bits, and the low
+    /// half of one returning 64.
+    pub eax: u32,
+    /// EDX: the high half of a [`ReturnKind::InRegisterPair`] return, and
+    /// meaningless for any other return type — a `__stdcall` callee is free to
+    /// leave whatever it likes here.
+    pub edx: u32,
+    /// ST(0) narrowed to an `f64`: the answer for a
+    /// [`ReturnKind::OnFpuStack`] return.
+    pub st0: f64,
+    /// The frame this call was built from, including
+    /// [`MarshalledWin32Call::expected_callee_pop`].
+    pub marshalled: MarshalledWin32Call,
+}
+
+impl Win32CallOutcome {
+    /// The 64-bit value a callee returning an `__int64` left in EDX:EAX.
+    pub fn return_pair(&self) -> u64 {
+        u64::from(self.eax) | u64::from(self.edx) << 32
+    }
+
+    /// Fail unless ESP moved by exactly the return address plus whatever the
+    /// convention says the callee pops.
+    ///
+    /// See [`FunctionExecutor::execute_win32_function`] for why this is the
+    /// gate. The error names both numbers and the difference, because the
+    /// difference is the diagnosis: a multiple of four is an argument-count
+    /// disagreement, and four itself is usually a `double` given one slot.
+    fn check_stack_discipline(&self, abi: Abi) -> Result<()> {
+        let expected = self.entry_esp + SLOT + self.marshalled.expected_callee_pop;
+        if self.esp_after == expected {
+            return Ok(());
+        }
+        Err(anyhow!(
+            "{abi:?}: the callee left ESP at {:#x} but this call's frame requires {:#x} — entry \
+             ESP {:#x}, plus {SLOT} bytes of return address, plus the {} bytes of argument area \
+             the callee was expected to pop. The difference is {} bytes. Under a callee-pop \
+             convention the `ret imm16` in the callee's own bytes is the *compiler's* view of \
+             the argument-area size, so a disagreement here means this call marshalled a \
+             different number of bytes than the callee was compiled to read — which no return \
+             value can show, and which leaves the guest's stack pointer wrong from here on",
+            self.esp_after,
+            expected,
+            self.entry_esp,
+            self.marshalled.expected_callee_pop,
+            self.esp_after as i64 - expected as i64,
+        ))
+    }
+}
 
 pub struct FunctionExecutor<'a> {
     pub vm_context: VMContext,
@@ -290,7 +356,12 @@ impl<'a> FunctionExecutor<'a> {
         args: Vec<ArgumentType>,
         return_kind: ReturnKind,
     ) -> Result<()> {
-        let return_address = 0xFFFF800000000000u64;
+        // The sentinel's *width* is the guest's, not this file's: a 32-bit
+        // callee's `ret` pops four bytes, so a 64-bit constant would arrive at
+        // EIP as its own truncated low half and the run would never stop where
+        // it was told to. See `AddressSpaceLayout::return_sentinel`, which for
+        // an x64 guest is the same constant this line used to hold.
+        let return_address = self.vm_context.layout.return_sentinel();
 
         let marshalled = CallingConvention::setup_fastcall(
             &mut self.vm_context,
@@ -333,6 +404,87 @@ impl<'a> FunctionExecutor<'a> {
         }
 
         Ok(())
+    }
+
+    /// Call `function_address` under one of the four 32-bit conventions, with
+    /// `args` marshalled by [`setup_win32_call`].
+    ///
+    /// The 32-bit sibling of
+    /// [`execute_function_with_return`](Self::execute_function_with_return),
+    /// and a sibling for the reason [`crate::win32_call`] gives at length.
+    ///
+    /// # The ESP check is the gate
+    ///
+    /// This refuses a call whose ESP did not move by exactly
+    /// `4 + expected_callee_pop`, and that refusal is the point of the method
+    /// rather than a safety net around it. Three of the four conventions are
+    /// **callee-pop**: the callee's own `ret imm16` carries the compiler's
+    /// statement of how big the argument area is, fixed when the callee was
+    /// compiled and owing nothing to this marshaller. If the two disagree — a
+    /// slot too many, a `double` given one slot instead of two, an aggregate
+    /// not padded — the *return value is unaffected* and the damage is a guest
+    /// ESP wrong by the difference, with the corruption surfacing far from its
+    /// cause. Nothing else in a call's result can see that, so it is checked
+    /// here, once, for every 32-bit call this crate makes.
+    pub fn execute_win32_function(
+        &mut self,
+        function_address: u64,
+        abi: Abi,
+        args: Vec<Win32Argument>,
+        return_kind: ReturnKind,
+    ) -> Result<Win32CallOutcome> {
+        if self.vm_context.architecture() != ProcessArchitecture::X86 {
+            return Err(anyhow!(
+                "execute_win32_function is the 32-bit path, but this executor's guest is {:?}: a \
+                 4-byte return address and a callee-pop `ret imm16` are not what a 64-bit callee \
+                 does. Use execute_function_with_return",
+                self.vm_context.architecture()
+            ));
+        }
+
+        let return_address = self.vm_context.layout.return_sentinel();
+        let marshalled =
+            setup_win32_call(&mut self.vm_context, abi, args, return_address, return_kind)?;
+
+        // A 32-bit call marshals nothing by reference, so any FString
+        // addresses left over from an earlier call on this executor are stale
+        // and must not read back as this call's outputs.
+        self.fstring_addresses.clear();
+        self.return_slot = match (marshalled.return_slot, return_kind) {
+            (Some(address), ReturnKind::ViaHiddenPointer { size }) => Some((address, size)),
+            _ => None,
+        };
+        self.vm_context
+            .engine
+            .reg_write(Register::RIP, function_address);
+
+        let symbolizer: Option<&mut dyn Symbolizer> = match &mut self.symbolizer {
+            Some(symbolizer) => Some(symbolizer.as_mut()),
+            None => None,
+        };
+        let mut hooks = ExecutionHooks::new(self.process, &mut self.tracer, symbolizer)
+            .with_zero_fill(&mut self.zero_fill);
+        if let Some(environment) = self.environment.as_mut() {
+            hooks = hooks.with_environment(environment);
+        }
+
+        ExecutionController::execute_with_hooks(
+            &mut self.vm_context.engine,
+            function_address,
+            return_address,
+            &mut hooks,
+        )?;
+
+        let outcome = Win32CallOutcome {
+            entry_esp: marshalled.entry_esp,
+            esp_after: self.vm_context.engine.reg_read(Register::ESP),
+            eax: self.vm_context.engine.reg_read(Register::EAX) as u32,
+            edx: self.vm_context.engine.reg_read(Register::EDX) as u32,
+            st0: self.vm_context.engine.cpu.fpu.read_st_f64(0),
+            marshalled,
+        };
+        outcome.check_stack_discipline(abi)?;
+        Ok(outcome)
     }
 
     pub fn get_return_value(&self) -> u64 {

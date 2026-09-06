@@ -44,6 +44,7 @@ use remu64::memory::MemoryTrait;
 use remu64::{EmulatorError, Permission, Result};
 
 use crate::syscall::GuestEngine;
+use crate::winapi::ShimAbi;
 
 /// Bytes of address space each emulated import owns.
 ///
@@ -98,6 +99,19 @@ const INSTALL_PROBE_ATTEMPTS: u64 = 256;
 /// The `INT3` opcode. See the module docs for why this and nothing else.
 const TRAP_OPCODE: u8 = 0xCC;
 
+/// One slot: the API that owns it, and what its callee's stack discipline is.
+///
+/// The ABI is `Option` because a slot can exist without an implementation —
+/// that is [`Trampolines::declare`](Trampolines), the import a guest may
+/// resolve but may not call. Calling one fails naming the API before any stack
+/// arithmetic happens, so there is no pop to get right and nothing to invent.
+struct Slot {
+    name: String,
+    /// How many bytes this API's callee pops in a 32-bit guest, or `None` for
+    /// a declared-but-unimplemented import. See [`ShimAbi`].
+    abi: Option<ShimAbi>,
+}
+
 /// The reserved page and the name that owns each slot in it.
 pub struct Trampolines {
     base: u64,
@@ -106,8 +120,8 @@ pub struct Trampolines {
     /// error.
     region_size: usize,
     installed: bool,
-    /// Slot index to the name registered there, in registration order.
-    slots: Vec<String>,
+    /// Slot index to what is registered there, in registration order.
+    slots: Vec<Slot>,
     /// Upper-cased name to slot index. Windows exports are case-sensitive, but
     /// the names reaching us come from a mix of guest strings and Rust string
     /// literals, and a case mismatch between the two is a debugging tarpit
@@ -239,7 +253,14 @@ impl Trampolines {
     /// Idempotent: asking twice for the same name returns the same address, so
     /// a guest that resolves an import repeatedly sees a stable pointer, as it
     /// would on Windows.
-    pub fn reserve(&mut self, name: &str) -> Result<u64> {
+    ///
+    /// `abi` is what the *callee* does to the stack — `None` for a declared
+    /// import with no implementation. A second reservation of the same name
+    /// **upgrades** `None` to a known ABI but never overwrites a known one with
+    /// `None`, so declaring an import and then registering a handler for it
+    /// leaves the slot knowing how much to pop, and the reverse order does not
+    /// forget.
+    pub fn reserve(&mut self, name: &str, abi: Option<ShimAbi>) -> Result<u64> {
         if !self.installed {
             return Err(EmulatorError::HookError(format!(
                 "cannot reserve a trampoline for `{}` before the trampoline page is installed",
@@ -249,6 +270,9 @@ impl Trampolines {
 
         let key = name.to_uppercase();
         if let Some(&index) = self.by_name.get(&key) {
+            if let Some(abi) = abi {
+                self.slots[index].abi = Some(abi);
+            }
             return Ok(self.address_of_slot(index));
         }
 
@@ -263,9 +287,22 @@ impl Trampolines {
             )));
         }
 
-        self.slots.push(name.to_string());
+        self.slots.push(Slot {
+            name: name.to_string(),
+            abi,
+        });
         self.by_name.insert(key, index);
         Ok(self.address_of_slot(index))
+    }
+
+    /// The callee stack discipline registered at `address`, if the slot has an
+    /// implementation.
+    ///
+    /// Fails for the same reasons [`name_at`](Self::name_at) does, and the same
+    /// way: an address inside the region that is not the start of a registered
+    /// slot is a guest that jumped into the middle of an emulated import.
+    pub fn abi_at(&self, address: u64) -> Result<Option<ShimAbi>> {
+        self.slot_at(address).map(|slot| slot.abi)
     }
 
     /// The address `name` was given, if it has one.
@@ -282,6 +319,12 @@ impl Trampolines {
     /// the trampoline page, and guessing which API it meant would invent a call
     /// that never happened.
     pub fn name_at(&self, address: u64) -> Result<&str> {
+        self.slot_at(address).map(|slot| slot.name.as_str())
+    }
+
+    /// The slot at `address`, or the refusal [`name_at`](Self::name_at)
+    /// documents.
+    fn slot_at(&self, address: u64) -> Result<&Slot> {
         let offset = address - self.base;
         if !offset.is_multiple_of(TRAMPOLINE_STRIDE) {
             return Err(EmulatorError::HookError(format!(
@@ -292,7 +335,7 @@ impl Trampolines {
         }
 
         let index = (offset / TRAMPOLINE_STRIDE) as usize;
-        self.slots.get(index).map(String::as_str).ok_or_else(|| {
+        self.slots.get(index).ok_or_else(|| {
             EmulatorError::HookError(format!(
                 "call to an unregistered API trampoline at {:#x} (slot {}); no Windows API is \
                  bound to that address",
@@ -303,7 +346,13 @@ impl Trampolines {
 
     /// Every registered name, in registration order.
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.slots.iter().map(String::as_str)
+        self.slots.iter().map(|slot| slot.name.as_str())
+    }
+
+    /// Every registered name with the callee stack discipline recorded for it,
+    /// in registration order. `None` for a declared-but-unimplemented import.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, Option<ShimAbi>)> {
+        self.slots.iter().map(|slot| (slot.name.as_str(), slot.abi))
     }
 
     fn address_of_slot(&self, index: usize) -> u64 {
@@ -364,7 +413,7 @@ mod tests {
     #[test]
     fn a_reservation_before_install_is_refused_by_name() {
         let error = Trampolines::new(BASE)
-            .reserve("HeapAlloc")
+            .reserve("HeapAlloc", Some(ShimAbi::stdcall(3)))
             .expect_err("no slot exists before the region is mapped")
             .to_string();
         assert!(
