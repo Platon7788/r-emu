@@ -99,6 +99,14 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // on a Linux runner, every byte comparison would skip and the gate would
     // still be green.
     ("RDEX_REQUIRE_PE_LOAD_ORACLE", "1"),
+    // `rdex/tests/minidump_host_oracle.rs`'s gate, Windows-only for the fourth
+    // time and the fourth variant of the same reason: its reference is
+    // `MiniDumpWriteDump` on this live process — the only writer there is of the
+    // format the whole `dumps: yes` claim rests on — plus `GetThreadContext`,
+    // `VirtualQuery` and the host's own module list. A Linux runner can call
+    // none of them, so unset there every comparison in the dump path would skip
+    // and the gate would still be green.
+    ("RDEX_REQUIRE_MINIDUMP_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

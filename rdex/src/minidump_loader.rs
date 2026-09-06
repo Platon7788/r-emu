@@ -44,6 +44,130 @@ pub struct MinidumpLoader<'a> {
     memory_regions: HashMap<u64, (u64, usize)>, // (base_address, size)
 }
 
+/// Read stream `S` out of `dump`, distinguishing **absent** from **corrupt**.
+///
+/// `Minidump::get_stream` answers `Err` for both, and the difference is the
+/// whole of what separates "this dump does not carry thread contexts" from
+/// "this dump's thread list is damaged and nothing here can read it". Every
+/// query in this file used to collapse the two — `if let Ok(..) else
+/// Vec::new()`, `Err(_) => Vec::new()`, `get_memory()`'s `Option` — and a dump
+/// truncated anywhere past its stream directory therefore loaded successfully
+/// and reported a process with no modules, no threads and no captured memory.
+///
+/// `StreamNotFound` is the one error that means absent. Everything else is a
+/// refusal that names the stream.
+fn stream_or_absent<'a, S: minidump::MinidumpStream<'a>>(
+    dump: &'a MmapMinidump,
+    what: &str,
+) -> Result<Option<S>> {
+    match dump.get_stream::<S>() {
+        Ok(stream) => Ok(Some(stream)),
+        Err(minidump::Error::StreamNotFound) => Ok(None),
+        Err(error) => bail!(
+            "minidump's {what} stream is present but could not be read ({error}); refusing \
+             to report a dump whose {what} would silently be empty"
+        ),
+    }
+}
+
+/// Refuse a dump whose stream directory points past the end of the file.
+///
+/// A minidump's header and stream directory fit in the first few hundred bytes,
+/// so a file cut anywhere after them still parses as a `Minidump`: the damage
+/// only shows up as streams that cannot be read, or — worse — as streams that
+/// can be read but hold a fraction of what the writer put there. This is the
+/// cheap, decisive check the format makes available, and it is what tells a
+/// short file apart from a small dump.
+///
+/// A zero-length stream is skipped: `Unused` directory entries carry a zero size
+/// and an RVA no writer promises anything about.
+///
+/// What this does **not** catch: a `MemoryListStream` whose *descriptors* fit
+/// but whose per-descriptor byte ranges do not, since those RVAs are not stream
+/// directory entries. Such a dump loses memory ranges quietly, and the
+/// `minidump` crate offers no way to count what it dropped.
+fn check_streams_are_within_the_file(
+    dump: &MmapMinidump,
+    file_size: u64,
+    path: &Path,
+) -> Result<()> {
+    for directory in dump.all_streams() {
+        let size = u64::from(directory.location.data_size);
+        if size == 0 {
+            continue;
+        }
+        let end = u64::from(directory.location.rva) + size;
+        if end > file_size {
+            bail!(
+                "minidump {path:?} is truncated: its stream directory declares stream type \
+                 {} ending at byte {end}, but the file is {file_size} bytes",
+                directory.stream_type
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The last `/`- or `\`-separated component of `path`, or all of it.
+fn file_name_of(path: &str) -> &str {
+    path.rsplit_once(['/', '\\'])
+        .map(|(_, name)| name)
+        .unwrap_or(path)
+}
+
+/// Whether a module whose dump entry reads `code_file` is the one `query` names.
+///
+/// The rule is `GetModuleHandleW`'s, deliberately: `query` matches the module's
+/// **file name** case-insensitively, or its full path case-insensitively, and a
+/// `query` carrying no extension and no path separator also matches the file
+/// name with `.dll` appended — so `"ntdll"`, `"ntdll.dll"`, `"NTDLL.DLL"` and
+/// `"C:\Windows\System32\ntdll.dll"` all find `ntdll`.
+///
+/// # What this replaced, and why
+///
+/// This used to be `code_file.to_lowercase().contains(&name.to_lowercase())` —
+/// a *substring of the full path*. `rdex/tests/minidump_host_oracle.rs` asks
+/// this host's own loader about every probe it tries, one-way: a name
+/// `GetModuleHandleW` refuses must not resolve here either. Under the substring
+/// rule it resolved a great many of them, and to a real module's base with
+/// nothing in the answer to say so:
+///
+/// | query | `GetModuleHandleW` | old rule |
+/// |---|---|---|
+/// | `"CRUNTIME140.dll"` | NULL | `VCRUNTIME140.dll` |
+/// | `"ernel32.dll"` | NULL | `kernel32.dll` |
+/// | `"System32"` | NULL | the first system module in the list |
+/// | `"dll"`, `"d"`, `"."` | NULL | whichever module came first |
+///
+/// A misspelling, a truncation, or the name of a *directory* the path happens
+/// to pass through therefore came back as a module base — and every symbol,
+/// offset and conclusion drawn from it is then about the wrong image. That is
+/// the direction that costs an analysis its answer rather than costing it a
+/// lookup, so the rule is now the one the platform uses.
+///
+/// The comparison is ASCII-case-insensitive where Windows is Unicode-case-
+/// insensitive. For a non-ASCII module name that makes this *stricter* than the
+/// platform — a miss rather than a wrong hit — which is the safe direction, and
+/// every Windows system module is ASCII.
+fn module_name_matches(code_file: &str, query: &str) -> bool {
+    if query.is_empty() {
+        return false;
+    }
+    if code_file.eq_ignore_ascii_case(query) {
+        return true;
+    }
+    let file_name = file_name_of(code_file);
+    if file_name.eq_ignore_ascii_case(query) {
+        return true;
+    }
+    // The default extension applies only to a bare name: a query that already
+    // carries an extension, or that is a path, gets no `.dll` appended.
+    if query.contains(['/', '\\']) || query.contains('.') {
+        return false;
+    }
+    file_name.eq_ignore_ascii_case(&format!("{query}.dll"))
+}
+
 impl<'a> MinidumpLoader<'a> {
     /// Open the minidump at `path` and take ownership of the mapping.
     ///
@@ -60,25 +184,52 @@ impl<'a> MinidumpLoader<'a> {
     /// The signature is unchanged: `MinidumpLoader<'static>` is still what you
     /// get, since a loader that owns its mapping borrows nothing.
     pub fn load<P: AsRef<Path>>(path: P) -> Result<MinidumpLoader<'static>> {
+        let path = path.as_ref();
         let dump = Arc::new(
-            MmapMinidump::read_path(&path)
-                .with_context(|| format!("Failed to read minidump file: {:?}", path.as_ref()))?,
+            MmapMinidump::read_path(path)
+                .with_context(|| format!("Failed to read minidump file: {path:?}"))?,
         );
+        let file_size = std::fs::metadata(path)
+            .with_context(|| format!("Failed to stat minidump file: {path:?}"))?
+            .len();
+        check_streams_are_within_the_file(&dump, file_size, path)?;
         MinidumpLoader::from_handle(DumpHandle::Owned(dump))
     }
 
     /// Build a loader over a mapping the caller owns and will outlive it with.
+    ///
+    /// Unlike [`load`](Self::load) this cannot check the dump's streams against
+    /// the length of the file they came from: the caller owns the mapping and
+    /// the `minidump` crate exposes no way to ask a `Minidump` how many bytes it
+    /// is over. The per-stream checks in [`from_handle`](Self::from_handle)
+    /// still apply, so a stream that fails to parse is still a refusal; what is
+    /// not caught here is a file cut in a place where every stream this loader
+    /// reads still happens to parse.
     pub fn from_minidump(dump: &'a MmapMinidump) -> Result<MinidumpLoader<'a>> {
         MinidumpLoader::from_handle(DumpHandle::Borrowed(dump))
     }
 
     fn from_handle(handle: DumpHandle<'a>) -> Result<MinidumpLoader<'a>> {
         let dump = handle.get();
-        let modules = if let Ok(module_list) = dump.get_stream::<MinidumpModuleList>() {
-            module_list.iter().cloned().collect()
-        } else {
-            Vec::new()
+
+        // Absent is fine; unparsable is not. See `stream_or_absent`.
+        let modules = match stream_or_absent::<MinidumpModuleList>(dump, "module list")? {
+            Some(module_list) => module_list.iter().cloned().collect(),
+            None => Vec::new(),
         };
+
+        // Nothing below reads these here, but every later query does, through
+        // signatures with no error channel: `thread_ids` returns a bare `Vec`,
+        // `captured_ranges` returns a bare `Vec`, and `MinidumpMemory::new` is
+        // infallible on purpose. Each of them therefore has to render "this
+        // stream is corrupt" as "this dump has none of that", which is the
+        // dangerous direction — an empty `captured_ranges` is exactly what
+        // `ZeroPageFiller` reads as "nothing is captured, invent freely". The
+        // one place that *can* refuse is here, once, at load.
+        stream_or_absent::<MinidumpThreadList>(dump, "thread list")?;
+        stream_or_absent::<MinidumpMemoryList>(dump, "memory list")?;
+        stream_or_absent::<MinidumpMemory64List>(dump, "64-bit memory list")?;
+        stream_or_absent::<MinidumpMemoryInfoList>(dump, "memory info list")?;
 
         let mut memory_regions = HashMap::new();
         if let Some(memory_list) = dump.get_memory() {
@@ -98,11 +249,17 @@ impl<'a> MinidumpLoader<'a> {
         })
     }
 
+    /// The module `name` refers to, by the rule Windows' own loader uses.
+    ///
+    /// See [`module_name_matches`] for the rule and for what it replaced.
+    /// The first module in the dump's order wins, which matters only when a
+    /// process has two images with the same file name loaded from different
+    /// directories; `GetModuleHandleW` resolves that the same way, by load
+    /// order.
     pub fn get_module_by_name(&self, name: &str) -> Option<&MinidumpModule> {
-        self.modules.iter().find(|module| {
-            let code_file = module.code_file();
-            code_file.to_lowercase().contains(&name.to_lowercase())
-        })
+        self.modules
+            .iter()
+            .find(|module| module_name_matches(&module.code_file(), name))
     }
 
     pub fn get_module_base_address(&self, name: &str) -> Option<u64> {
@@ -136,13 +293,9 @@ impl<'a> MinidumpLoader<'a> {
             let size = module.size();
             if address >= base && address < base + size {
                 let name = module.code_file();
-                // Extract just the filename from the full path (handle both Unix and Windows separators)
-                let filename = name
-                    .rsplit_once(['/', '\\'])
-                    .map(|(_, name)| name)
-                    .unwrap_or(&*name)
-                    .to_string();
-                Some((filename, base, address - base))
+                // Just the file name: the dump records a full path, and a caller
+                // labelling a trace wants the image, not the directory.
+                Some((file_name_of(&name).to_string(), base, address - base))
             } else {
                 None
             }
@@ -235,6 +388,12 @@ impl<'a> MinidumpLoader<'a> {
     /// The identifiers of every thread in the dump, in the order the dump
     /// stored them. The first is the one
     /// [`main_thread_context`](Self::main_thread_context) uses.
+    ///
+    /// Empty means the dump carries no `ThreadListStream` — not that the stream
+    /// could not be read. That distinction is only true because
+    /// [`from_handle`](Self::from_handle) already refused a dump whose thread
+    /// list fails to parse; this signature has no error channel and could not
+    /// have told the caller either way.
     pub fn thread_ids(&self) -> Vec<u32> {
         match self.dump.get().get_stream::<MinidumpThreadList>() {
             Ok(thread_list) => thread_list
@@ -242,6 +401,7 @@ impl<'a> MinidumpLoader<'a> {
                 .iter()
                 .map(|thread| thread.raw.thread_id)
                 .collect(),
+            // Unreachable for a corrupt stream: the constructor rejected that.
             Err(_) => Vec::new(),
         }
     }
@@ -418,5 +578,92 @@ where
     }
     fn get_architecture(&self) -> ProcessArchitecture {
         <MinidumpLoader<'a> as ProcessTrait>::get_architecture(*self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Windows dump records the full path; a caller names the image.
+    #[test]
+    fn a_module_is_found_by_its_file_name_in_any_case() {
+        const PATH: &str = r"C:\Windows\System32\kernel32.dll";
+        assert!(module_name_matches(PATH, "kernel32.dll"));
+        assert!(module_name_matches(PATH, "KERNEL32.DLL"));
+        assert!(module_name_matches(PATH, "Kernel32.Dll"));
+        assert!(module_name_matches(PATH, PATH));
+        assert!(module_name_matches(PATH, &PATH.to_uppercase()));
+    }
+
+    /// `GetModuleHandleW` appends `.dll` to a bare name, and so does this.
+    #[test]
+    fn a_bare_name_gets_the_default_extension() {
+        const PATH: &str = r"C:\Windows\System32\ntdll.dll";
+        assert!(module_name_matches(PATH, "ntdll"));
+        assert!(module_name_matches(PATH, "NTDLL"));
+        // Only a bare name. A query that already has an extension is taken at
+        // its word, and one carrying a path separator is a path.
+        assert!(!module_name_matches(PATH, "ntdll.exe"));
+        assert!(!module_name_matches(PATH, r"System32\ntdll"));
+        assert!(!module_name_matches(
+            r"C:\Windows\System32\ntdll.exe",
+            "ntdll"
+        ));
+    }
+
+    /// The regression this rule exists for. Every one of these resolved to a
+    /// real module under the substring-of-the-full-path rule it replaced, and
+    /// `GetModuleHandleW` refuses every one of them — see
+    /// `rdex/tests/minidump_host_oracle.rs`.
+    #[test]
+    fn a_name_that_is_merely_part_of_a_path_resolves_to_nothing() {
+        const PATH: &str = r"C:\Windows\System32\VCRUNTIME140.dll";
+        for query in [
+            "CRUNTIME140.dll", // one character bitten off the front
+            "RUNTIME140",
+            "VCRUNTIME140.dl", // one bitten off the back
+            "System32",        // a directory the path passes through
+            "Windows",
+            "dll", // the extension alone
+            "d",
+            ".",
+            r"\",
+            "",
+        ] {
+            assert!(
+                !module_name_matches(PATH, query),
+                "{query:?} is not a name for {PATH}"
+            );
+        }
+    }
+
+    /// Two images with the same file name in different directories are told
+    /// apart by their full paths, and each still answers to the shared name.
+    #[test]
+    fn the_full_path_distinguishes_two_images_with_one_file_name() {
+        const SYSTEM: &str = r"C:\Windows\System32\version.dll";
+        const LOCAL: &str = r"C:\app\version.dll";
+        assert!(module_name_matches(SYSTEM, SYSTEM));
+        assert!(!module_name_matches(SYSTEM, LOCAL));
+        assert!(!module_name_matches(LOCAL, SYSTEM));
+        assert!(module_name_matches(SYSTEM, "version.dll"));
+        assert!(module_name_matches(LOCAL, "version.dll"));
+    }
+
+    /// A dump written on a machine that recorded no directory at all.
+    #[test]
+    fn a_bare_code_file_still_matches_its_own_name() {
+        assert!(module_name_matches("libc.so.6", "libc.so.6"));
+        assert!(module_name_matches("ntdll.dll", "ntdll"));
+        assert!(!module_name_matches("ntdll.dll", "dll"));
+    }
+
+    #[test]
+    fn a_file_name_is_the_last_component_under_either_separator() {
+        assert_eq!(file_name_of(r"C:\Windows\System32\ntdll.dll"), "ntdll.dll");
+        assert_eq!(file_name_of("/usr/lib/libc.so.6"), "libc.so.6");
+        assert_eq!(file_name_of("ntdll.dll"), "ntdll.dll");
+        assert_eq!(file_name_of(r"C:\Windows\"), "");
     }
 }
