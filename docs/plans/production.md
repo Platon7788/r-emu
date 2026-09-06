@@ -1744,11 +1744,15 @@ and it may well lengthen that worklist, which is the point.
 
 | after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
 | --- | --- | --- | --- | --- | --- | --- |
-| today | **hardware for 2277 of 2409 encodings, and the other 132 carry a named "a case cannot be written" argument — the CODE64 gap list is empty** (85.6% of *shipped-binary* encodings execute — a different denominator) | **hardware where the modes differ** (X1 done: the stack width, `PUSHA`/`POPA`, the counter branches, BCD, the decode divergences, the strings); dispatched-only elsewhere | hardware | — | yes | no |
+| today (2026-09-06, after 6.5–6.7) | **hardware for 2283 of 2409 encodings, and the other 126 carry a named "a case cannot be written" argument — the CODE64 gap list is empty** (the shipped-binary percentage is a *different denominator* and comes from `cargo xtask coverage`, not from here) | **hardware where the modes differ** (X1 done: the stack width, `PUSHA`/`POPA`, the counter branches, BCD, the decode divergences, the strings); dispatched-only elsewhere | hardware | **hardware** (6.7) | yes | **x64, hardware-checked**; x86 refused by name (**X6**) |
 | Phase 1 | hardware, **complete** | unchanged — Phase 1 is a 64-bit phase | hardware | — | yes | no |
 | Phase 2 | complete | as X1 left it | hardware | — | yes | **x64, hardware-checked**; x86 not loadable |
 | Phase 3 / X4 | complete | as X1 left it | hardware | **hardware** (6.7) | yes | x64 hardware-checked; x86 only after **X6** |
 | X6 + X7 | complete | as X1 left it | hardware | hardware | **both widths** | **both widths** — x86's oracle strength is X6's open question, not assumed |
+
+**"Today" has caught up with the `Phase 3 / X4` row**, and the only cell still separating them is
+X6's — a PE32 image is refused by name rather than loaded. That row is the forecast; this one is a
+measurement, and the two now differ in exactly one place.
 
 **The 32-bit column said "hardware" at every row before this measurement.** It was reading across
 from the expectation file, which proves a dispatch arm exists — not that the arm is right in
