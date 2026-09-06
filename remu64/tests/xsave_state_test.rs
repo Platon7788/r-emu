@@ -466,26 +466,77 @@ fn component_two_is_written_at_576_in_register_order() {
     }
 }
 
-/// A request for component 2 alone must not write the legacy region, and a
-/// request for components 0 and 1 must not write the extended one — the same
-/// component-mask rule the x87/SSE pair above is held to, across the header
-/// this time.
+/// A request for component 2 alone must not write the legacy region **except
+/// for MXCSR and MXCSR_MASK**, and a request for components 0 and 1 must not
+/// write the extended one — the same component-mask rule the x87/SSE pair
+/// above is held to, across the header this time.
+///
+/// # The exception, which used to be an assertion that it did not exist
+///
+/// This test read `image[0..512] == [0xA5; 512]` — "component 2 must not
+/// touch the legacy region" — and the hardware disagrees. MXCSR is not a
+/// state component: it decides how both SSE and AVX results are rounded, and
+/// `XSAVE` writes it and MXCSR_MASK if `RFBM[1] = 1` **or** `RFBM[2] = 1`. So
+/// eight bytes of the legacy region belong to a component-2 request after all,
+/// and the assertion here is now those eight bytes rather than their absence.
+///
+/// It was not corrected by reading the handler. `differential/xsave.rs`'s
+/// `xsave64 rfbm=4` case ran this exact request on silicon, over a planted
+/// `0x1FA0` at +24, and reported the hardware overwriting it; the handler was
+/// wrong and is fixed. What this test adds beyond that case is the **contrast
+/// with `XSAVEC`**, checked below on the same image: the compacted form treats
+/// MXCSR as part of component 1's footprint and leaves those same eight bytes
+/// alone for the same request mask. Two rules, one assertion each, side by
+/// side — which is the thing a round trip cannot show.
 #[test]
 fn component_two_and_the_legacy_region_do_not_write_over_each_other() {
     let mut only_two = engine();
     seed_distinctive_fpu_state(&mut only_two);
     seed_distinctive_ymm_state(&mut only_two);
+    only_two.cpu.mxcsr = 0x1FA0;
     only_two.memory.write(AREA, &[0xA5; 832]).unwrap();
 
     request(&mut only_two, 4);
     run(&mut only_two, &assemble(|a| a.xsave64(ptr(rsi))), 1);
     let image = read_area(&only_two, 832);
     assert_eq!(
+        image[0..24],
+        [0xA5; 24],
+        "component 2 must not touch component 0's half of the legacy region"
+    );
+    assert_eq!(
+        &image[24..32],
+        // MXCSR, then the MXCSR_MASK `mxcsr_mask_test.rs` establishes.
+        &[0xA0, 0x1F, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00],
+        "but MXCSR is not a state component: XSAVE writes it and its mask for \
+         a request naming component 1 or component 2"
+    );
+    assert_eq!(
+        image[32..512],
+        [0xA5; 480],
+        "and nothing else of the legacy region"
+    );
+    assert_ne!(image[576..592], [0xA5; 16], "component 2 was saved");
+
+    // The compacted form's answer to the same request, which is the opposite
+    // one: there MXCSR travels with component 1 and component 1 was not asked
+    // for. See `differential/xsave.rs`'s `xsavec64 rfbm=4`.
+    let mut compacted = engine();
+    seed_distinctive_fpu_state(&mut compacted);
+    seed_distinctive_ymm_state(&mut compacted);
+    compacted.cpu.mxcsr = 0x1FA0;
+    compacted.memory.write(AREA, &[0xA5; 832]).unwrap();
+
+    request(&mut compacted, 4);
+    run(&mut compacted, &assemble(|a| a.xsavec64(ptr(rsi))), 1);
+    let image = read_area(&compacted, 832);
+    assert_eq!(
         image[0..512],
         [0xA5; 512],
-        "component 2 must not touch the legacy region"
+        "XSAVEC of component 2 alone touches no part of the legacy region, \
+         MXCSR included"
     );
-    assert_ne!(image[576..592], [0xA5; 16], "but it was saved");
+    assert_ne!(image[576..592], [0xA5; 16], "component 2 was still saved");
 
     let mut fresh = engine();
     seed_distinctive_fpu_state(&mut fresh);

@@ -2572,7 +2572,11 @@ fn erase_env_but_keep_fip(a: &mut CodeAssembler, at: i32, wide: bool) -> Result<
 
 /// Blank an environment image's address fields *and* its FIP — for the images
 /// no case planted, whose FIP is each engine's own code address.
-fn erase_env_and_fip(a: &mut CodeAssembler, at: i32, wide: bool) -> Result<(), IcedError> {
+pub(crate) fn erase_env_and_fip(
+    a: &mut CodeAssembler,
+    at: i32,
+    wide: bool,
+) -> Result<(), IcedError> {
     erase_env_but_keep_fip(a, at, wide)?;
     if wide {
         a.mov(dword_ptr(rsp + at + 12), 0i32)
@@ -2591,7 +2595,7 @@ fn erase_env_and_fip(a: &mut CodeAssembler, at: i32, wide: bool) -> Result<(), I
 /// zero. remu64 stores the word as given, in `FLDCW`, `FLDENV`, `FRSTOR` and
 /// `FXRSTOR` alike; the gap list in this file's preamble records that, and these
 /// cases stay on the values where the two agree.
-const CW_LOADABLE: i32 = 0x0F7F;
+pub(crate) const CW_LOADABLE: i32 = 0x0F7F;
 
 /// A status word a case may plant: TOP in bits 11-13 and C3/C1 set, with the
 /// exception-summary bit 7 and the busy bit 15 clear.
@@ -2606,7 +2610,12 @@ const fn planted_status(top: i32) -> i32 {
 /// Push all eight registers, alternating the two generated operands, so an
 /// `FNSAVE` image has no slot whose contents came from whatever the host's FPU
 /// held before the stub ran.
-fn fill_the_stack(a: &mut CodeAssembler) -> Result<(), IcedError> {
+///
+/// `pub(crate)` because `xsave.rs` builds state component 0 the same way and
+/// for the same reason: one filler, so the two rosters cannot drift into
+/// filling the stack differently and blaming the difference on the
+/// instruction under test.
+pub(crate) fn fill_the_stack(a: &mut CodeAssembler) -> Result<(), IcedError> {
     for i in 0..8 {
         let src = if i % 2 == 0 { X87_SRC_A } else { X87_SRC_B };
         a.fld(qword_ptr(rsp + src))?;

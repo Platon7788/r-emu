@@ -588,6 +588,7 @@ mod strings;
 mod transfers;
 mod vex_vector_forms;
 mod x87;
+mod xsave;
 
 use std::collections::{BTreeMap, HashSet};
 

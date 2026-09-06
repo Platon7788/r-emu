@@ -899,6 +899,7 @@ fn exemptions() -> Vec<&'static Exemption> {
         .chain(crate::avx::ORACLE_EXEMPTIONS)
         .chain(crate::final_forms::ORACLE_EXEMPTIONS)
         .chain(crate::x87::ORACLE_EXEMPTIONS)
+        .chain(crate::xsave::ORACLE_EXEMPTIONS)
         .collect()
 }
 
@@ -988,18 +989,28 @@ fn first_missing_feature() -> Option<&'static str> {
 /// and `final_forms.rs`'s `the_segment_reads` is what runs them.
 ///
 /// **And 2,271 still, over a claimed set that grew to 2,409 — so the partition
-/// no longer holds and the gap list is no longer empty.** P1.14 set
+/// no longer held and the gap list was no longer empty.** P1.14 set
 /// `CPUID.(01H):ECX` bit 26 and `CPUID.(0DH,1):EAX` bit 1, which brought the
 /// XSAVE family in at once: `Xsave_mem`, `Xsave64_mem`, `Xsavec_mem`,
 /// `Xsavec64_mem`, `Xrstor_mem`, `Xrstor64_mem` and `Xgetbv` are seven
-/// `Executes` rows with no case behind them. **This floor is deliberately not
-/// raised for that** — it is a floor on rows *covered*, and nothing was
-/// covered; raising it would be inventing coverage, and lowering it would be
-/// the thing a floor exists to prevent. What the seven rows do instead is
-/// appear in the gap list, which is where an unwritten case belongs, and the
-/// alternative — leaving a CPUID bit clear over four instructions that
-/// dispatch — is the dishonesty the bit exists to prevent.
-const CODE64_COVERED_FLOOR: usize = 2271;
+/// `Executes` rows that arrived with no case behind them. **This floor was
+/// deliberately not raised for that** — it is a floor on rows *covered*, and
+/// nothing was covered; raising it would have been inventing coverage, and
+/// lowering it would be the thing a floor exists to prevent. What the seven
+/// rows did instead is appear in the gap list, which is where an unwritten
+/// case belongs, and the alternative — leaving a CPUID bit clear over four
+/// instructions that dispatch — is the dishonesty the bit exists to prevent.
+///
+/// **2,277, and the CODE64 gap list is empty again.** P1.15 wrote six of those
+/// seven: `xsave.rs` runs `XSAVE`, `XSAVE64`, `XSAVEC`, `XSAVEC64`, `XRSTOR`
+/// and `XRSTOR64` through the save/destroy/restore/save round trip that makes
+/// an 832-byte image comparable, with the erasure bisected down to `FIP[31:0]`
+/// and the request mask varied across the save, the restore and the second
+/// save. The seventh, `Xgetbv`, is an exemption in the same file and moves the
+/// ceiling below by one — which is the only way this floor and that ceiling
+/// move together in the same direction, and it is why 2,277 + 132 is again the
+/// whole claimed set. Six covered, one exempt, seven rows.
+const CODE64_COVERED_FLOOR: usize = 2277;
 
 /// The part of [`CODE64_COVERED_FLOOR`] that does **not** depend on AVX-512, and
 /// therefore holds on every host this suite runs on.
@@ -1026,7 +1037,14 @@ const CODE64_COVERED_FLOOR: usize = 2271;
 /// not EVEX either and are gated on nothing at all. Measured, not derived: the
 /// floor was set to an impossible number on purpose and the assertion at the
 /// bottom of this file reported the count back as 1,771.
-const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1771;
+///
+/// 1,777 after `xsave.rs`'s six. None of them is an EVEX encoding and none
+/// needs an AVX-512 bit — what those cases do need is AVX, for the `.wide()`
+/// transfer that seeds all sixteen upper halves, and `avx` is the first name
+/// in `first_missing_feature` rather than one of the four that gate only the
+/// EVEX roster. Measured the same way as the 1,771: the floor was raised and
+/// the assertion at the bottom of this file reported the count back.
+const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1777;
 
 /// The same for `CODE32`, which only a Mode32 case can reach.
 ///
@@ -1115,7 +1133,21 @@ const CODE32_COVERED_FLOOR: usize = 345;
 /// `FNCLEX`, `FNINIT`, `FDECSTP`, `FINCSTP`, `FNSTENV m14byte`, `FXSAVE` and
 /// `FXRSTOR` were prose on `x87.rs`'s "Not covered" list rather than
 /// exemptions. All nine are covered now; none of them was ever counted here.
-const CODE64_EXEMPT_CEILING: usize = 131;
+///
+/// **132 after P1.15, and the one row is `XGETBV`** (`xsave.rs`). It is the
+/// seventh of the rows `CPUID.(01H):ECX` bit 26 brought in, and the only one
+/// of the seven that is here rather than covered: `XGETBV` returns `XCR0`,
+/// which neither engine computes — this host's OS enabled `0xFF` and remu64
+/// answers the invented `0x7` of the components it holds. That is
+/// `SLDT`/`SMSW` one register along, and the exemption says so, including why
+/// the obvious escape (`xgetbv; and eax, 7`, green on any host with AVX)
+/// is the same defect rather than a case. **One row, not the family**: the
+/// other six are oracle-covered in the file the exemption lives in, and the
+/// covered floor above moved by exactly those six in the same commit. That is
+/// the second time this ceiling and that floor have moved together, and both
+/// times for the same reason — a wave that decided each row of a family
+/// separately instead of writing one sentence over all of them.
+const CODE64_EXEMPT_CEILING: usize = 132;
 
 /// The same ceiling for `CODE32`, and it is not decoration.
 ///
@@ -1145,7 +1177,18 @@ const CODE64_EXEMPT_CEILING: usize = 131;
 /// unwritten belongs in the gap list, and the CODE32 count in
 /// [`GAP_LIST_HEADER`] moved from 1,824 to 1,838 to say so. Both numbers are
 /// measured from the census's own report on this tree.
-const CODE32_EXEMPT_CEILING: usize = 129;
+///
+/// **130 after P1.15's `XGETBV` exemption.** An exemption is a predicate over
+/// `Code` and applies at both bitnesses, and `Xgetbv` is an `Executes` row in
+/// both, so exempting it in 64-bit mode and not in 32-bit would not be a
+/// decision anybody made. The reason - `XCR0` is a constant on both sides and
+/// not the same one - is bitness-independent in every word of it. The family's
+/// other three CODE32 rows (`Xsave_mem`, `Xrstor_mem`, `Xsavec_mem`) are **not**
+/// exempt and did not move this number: they are gap-list rows, which is where
+/// a case that is merely unwritten belongs. What changed for them is only
+/// their reason - their CODE64 twins are covered now, so the residue calls
+/// them `twin-scaffolding-only` rather than `twin-not-a-subject`.
+const CODE32_EXEMPT_CEILING: usize = 130;
 
 /// What the gap list is, and the two things a planner must not read into it.
 ///
@@ -1162,12 +1205,17 @@ const GAP_LIST_HEADER: &str = "\
 # remu64 oracle gap list: Executes rows with no differential case behind them.
 #
 # THE CODE64 HALF IS EMPTY. Every Executes row at CODE64 is either
-# oracle-covered or carries a named exemption -- 2,271 and 131 of 2,402 -- and
-# has been since the final gap wave. If a CODE64 line appears below, it is a
-# new encoding that started dispatching without a case, and it is the whole
-# reason this list is still generated.
+# oracle-covered or carries a named exemption -- 2,277 and 132 of 2,409. If a
+# CODE64 line appears below, it is a new encoding that started dispatching
+# without a case, and it is the whole reason this list is still generated.
 #
-# The rest of the list is CODE32. It is 1,783 rows, and **215 of them are the
+# It has been empty twice, and the gap between the two is the mechanism
+# working rather than the list coming undone. The final gap wave emptied it at
+# 2,271 and 131 of 2,402; P1.14 then set CPUID.(01H):ECX bit 26 over four
+# instructions that dispatch, seven XSAVE-family rows appeared here with no
+# case behind them, and P1.15 covered six of them and exempted XGETBV.
+#
+# The rest of the list is CODE32. It is 1,786 rows, and **218 of them are the
 # work** -- the other 1,568 are TWIN-COVERED and are listed separately at the
 # bottom, under their own heading, so that nobody sizes the work off a list that
 # includes them.

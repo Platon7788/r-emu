@@ -32,6 +32,38 @@ pub(crate) const X_COMPONENT_SSE: u64 = 1 << 1;
 /// State component 2: bits 255:128 of YMM0-YMM15, in the extended region.
 pub(crate) const X_COMPONENT_YMM_HI128: u64 = 1 << 2;
 
+/// The request-mask bits that make MXCSR and MXCSR_MASK part of the transfer
+/// **for `XSAVE` and `XRSTOR`** — and not for `XSAVEC`, which is the point of
+/// the paragraph below.
+///
+/// **MXCSR is not a state component**, which is the whole reason this has a
+/// name of its own. It sits in the legacy region at +24 and decides how both
+/// SSE and AVX results are rounded, so `XSAVE` gives it to the *pair*: it
+/// writes MXCSR and MXCSR_MASK if `RFBM[1] = 1` **or** `RFBM[2] = 1`, and
+/// `XRSTOR` takes it from the image under the same condition and regardless
+/// of `XSTATE_BV[1]` — there is no "MXCSR is initial" bit for it to consult.
+///
+/// **`XSAVEC` does not follow that rule, and this host was asked rather than
+/// assumed.** With the handlers sharing one condition, `xsave.rs`'s `xsavec64
+/// rfbm=5` case — components 0 and 2, no component 1 — came back
+/// `13 byte(s) differ ... first at 0x718: hardware=0xa0 remu64=0x80`, which is
+/// +24 of the image: the hardware left the planted `0x1FA0` standing and
+/// remu64 had overwritten it. In the compacted format MXCSR belongs to
+/// component 1's footprint and is written only when component 1 is, so
+/// `execute_xsavec` conditions on [`X_COMPONENT_SSE`] alone. The same file's
+/// `xsave64 rfbm=4` and `xsavec64 rfbm=4` cases are the standing pair that
+/// keeps the two rules apart: identical masks, identical sequences, and
+/// opposite answers at +24.
+///
+/// Every one of these was a live bug when this roster was written; see
+/// [`ExecutionContext::xsave_store_mxcsr`] for the save half and
+/// [`ExecutionContext::xrstor_init_component_1`] for the restore half.
+const MXCSR_IS_ASKED_FOR: u64 = X_COMPONENT_SSE | X_COMPONENT_YMM_HI128;
+
+/// MXCSR's initial configuration (SDM Vol. 1 Table 13-1): every exception
+/// masked, round to nearest, no flush-to-zero and no denormals-are-zero.
+const MXCSR_INITIAL: u32 = 0x1F80;
+
 /// `XSTATE_BV`, the first eight bytes of the 64-byte XSAVE header.
 const XSTATE_BV_OFFSET: u64 = 512;
 /// `XCOMP_BV`, the next eight.
@@ -959,7 +991,33 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         )
     }
 
-    /// Component 1 (SSE): MXCSR and MXCSR_MASK at 24/28, XMM0-XMM15 from 160.
+    /// MXCSR and MXCSR_MASK, at 24 and 28 of the legacy region.
+    ///
+    /// **Not part of component 1**, which is why the callers condition it
+    /// themselves instead of it living inside
+    /// [`Self::xsave_store_component_1`]: MXCSR governs how *both* SSE and AVX
+    /// instructions round, and the condition is not the same one for the two
+    /// save formats. [`Self::execute_xsave`] writes it under
+    /// [`MXCSR_IS_ASKED_FOR`] — either vector component — and
+    /// [`Self::execute_xsavec`] under [`X_COMPONENT_SSE`] alone.
+    ///
+    /// Both conditions were measured on this host by the differential oracle
+    /// rather than read off the page, and `xsave.rs` holds the standing pair
+    /// that keeps them apart: `xsave64 rfbm=4` plants `0x1FA0` at +24 and the
+    /// hardware overwrites it with the live MXCSR for a mask naming component
+    /// 2 alone, while `xsavec64 rfbm=4` runs the identical sequence and the
+    /// hardware leaves the planted word exactly where it was. See
+    /// [`MXCSR_IS_ASKED_FOR`] for the divergence that separated them.
+    fn xsave_store_mxcsr(&mut self, addr: u64) -> Result<()> {
+        let mxcsr = self.engine.cpu.mxcsr;
+        self.write_memory_sized(addr + 24, mxcsr as u64, 4)?;
+        // The same constant FXSAVE writes to the same four bytes of the same
+        // layout; see `MXCSR_MASK`, which was settled by executing FXSAVE.
+        self.write_memory_sized(addr + 28, MXCSR_MASK as u64, 4)
+    }
+
+    /// Component 1 (SSE): XMM0-XMM15 from 160. MXCSR is
+    /// [`Self::xsave_store_mxcsr`]'s, for the reason given there.
     ///
     /// This writes the **low 128 bits only**. Bits 255:128 of the same
     /// sixteen registers are component 2, 256 bytes away at
@@ -967,11 +1025,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// component 2 must get exactly the low halves — which is also why
     /// `XRSTOR`'s component 1 uses the legacy XMM write.
     fn xsave_store_component_1(&mut self, addr: u64) -> Result<()> {
-        let mxcsr = self.engine.cpu.mxcsr;
-        self.write_memory_sized(addr + 24, mxcsr as u64, 4)?;
-        // The same constant FXSAVE writes to the same four bytes of the same
-        // layout; see `MXCSR_MASK`, which was settled by executing FXSAVE.
-        self.write_memory_sized(addr + 28, MXCSR_MASK as u64, 4)?;
         for (i, xmm_reg) in XMM_REGISTERS.into_iter().enumerate() {
             let xmm_value = self.engine.cpu.try_read_xmm(xmm_reg)?;
             self.write_memory_128(addr + 160 + (i as u64 * 16), xmm_value)?;
@@ -1048,54 +1101,67 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// The consequence a reader needs: a clear bit in an image remu64 produced
     /// means "you did not ask for it", never "it happened to be initial".
     ///
-    /// # The differential oracle does not cover this family yet, and what it
-    /// would take
+    /// # The differential oracle covers this family, and what that cost
     ///
-    /// **This is costed work not done, not an impossibility, and saying so is
-    /// the point of the paragraph.** Setting `CPUID.(01H):ECX` bit 26 brought
-    /// seven `CODE64` rows into `isa_surface.expected`'s claimed set with no
-    /// case behind any of them, which is the first time since P1.12 that the
-    /// `CODE64` gap list has not been empty. That is the honest cost of the
-    /// bit, and the gap list is where it is recorded.
+    /// **It did not, and the paragraph this replaces said so and costed the
+    /// work.** Setting `CPUID.(01H):ECX` bit 26 brought seven `CODE64` rows
+    /// into `isa_surface.expected`'s claimed set with no case behind any of
+    /// them, the first time since P1.12 that the `CODE64` gap list was not
+    /// empty. `differential/xsave.rs` is the six that were writable, and the
+    /// gap list is empty again.
     ///
-    /// `differential/x87.rs`'s `the_legacy_save_area` already does the hard
-    /// half for `FXSAVE`/`FXRSTOR`: a `fill; save; erase; fninit; restore;
-    /// save; erase` round trip whose sequence *builds* the state it saves, so
-    /// nothing has to cross the oracle boundary, and whose erasures are
-    /// bisected rather than assumed. Three of the four fields that look
-    /// incomparable are already handled there — FIP[31:0] is erased (FOP,
-    /// FDP and FDS turned out to be comparable and are compared), the ST slots
-    /// are exact because the sequence loads them from drawn `m64fp` values,
-    /// and `MXCSR_MASK` is compared rather than erased, which is what makes
-    /// that case agree with `tests/mxcsr_mask_test.rs` instead of restating
-    /// it.
+    /// The shape is `x87.rs`'s `the_legacy_save_area` one layout wider: `fill;
+    /// save; erase; destroy; restore; save; erase`, a sequence that *builds*
+    /// the state it saves so nothing crosses the oracle boundary, with the
+    /// erasure bisected rather than assumed. Measured there, and it is one
+    /// field: with nothing erased, `FIP[31:0]` at +8 of each image is the only
+    /// thing in either 832-byte image that differs. FOP, `FIP[63:32]`, FDP,
+    /// FDS, the reserved tail at 416..512, all 64 header bytes and all 256
+    /// bytes of component 2 are compared on every draw.
     ///
-    /// What is left is genuinely this family's own, and it is two things:
+    /// Two things about that roster are worth knowing from here, because they
+    /// are facts about *this handler* rather than about its tests:
     ///
-    /// * **`XSTATE_BV`.** The host computes it from *its* `XINUSE`, and this
-    ///   engine reports `XINUSE` as all-ones (above). A case would have to
-    ///   write a known value into the field between the save and the restore —
-    ///   which also makes the restore well-defined — and would need the same
-    ///   bisection discipline to establish that nothing else in the header
-    ///   diverges. The sixteen XMM and sixteen YMM slots also have to be *set*
-    ///   by the sequence rather than inherited, since the oracle seeds only
-    ///   the drawn pair and the rest of the host's register file is whatever
-    ///   its stub was handed.
-    /// * **`XGETBV` is the one that cannot be written.** The host's `XCR0` is
-    ///   whatever its OS enabled — `0xFF` on this machine — and remu64's is an
-    ///   invented `0x7` (see [`XCR0`]). A case would pin remu64's constant to
-    ///   this host's, which is exactly what the `SLDT`/`SMSW` exemption in
-    ///   `differential/census.rs` refuses. That row wants a named exemption,
-    ///   not a case.
+    /// * **`XSTATE_BV` is compared, not erased**, which is only possible
+    ///   because the cases stay out of the one region where `XINUSE` makes the
+    ///   two engines legitimately differ. The host tracks `XINUSE` and this
+    ///   engine reports all-ones (above), and the difference is visible the
+    ///   moment a component is put into its *initial configuration*: the host
+    ///   then reports it as not in use, and `XSAVEC` drops it from the image
+    ///   entirely. So no case asks a second save for a component its restore
+    ///   has just initialised, and `xsave.rs`'s `Trip::blob` asserts that
+    ///   rather than remembering it. Such a component is observed in the
+    ///   registers and in an `FNSTENV` image instead.
+    /// * **The request mask is varied across the save, the restore and the
+    ///   second save.** A roster that asked for all three components
+    ///   everywhere would make `RFBM` and `RFBM | 4` the same number, and a
+    ///   handler that ignored the mask would survive it. Injected, that is not
+    ///   hypothetical: this function writing `old_bv | XCR0` instead of
+    ///   `old_bv | rfbm` leaves the flat-seven roster **green** and turns six
+    ///   varied-mask cases red.
     ///
-    /// What the host *is* used for here already is the part that is a fact
-    /// rather than a comparison: the offsets, the sizes and which header bytes
-    /// the instructions write are measured from silicon in
+    /// * **`XGETBV` is the one that cannot be written**, and it is the seventh
+    ///   row. The host's `XCR0` is whatever its OS enabled — `0xFF` on this
+    ///   machine — and remu64's is an invented `0x7` (see [`XCR0`]). A case
+    ///   would pin remu64's constant to this host's, which is exactly what the
+    ///   `SLDT`/`SMSW` exemption refuses. It carries a named exemption in
+    ///   `differential/xsave.rs`, beside the six that are covered.
+    ///
+    /// What the host is *also* used for, and separately, is the part that is a
+    /// fact rather than a comparison: the offsets, the sizes and which header
+    /// bytes the instructions write are measured from silicon in
     /// `tests/xsave_area_test.rs`, the same way `MXCSR_MASK` was settled, and
-    /// the semantics are covered end to end in `tests/xsave_state_test.rs`.
+    /// the semantics are covered component by component in
+    /// `tests/xsave_state_test.rs`.
     pub(crate) fn execute_xsave(&mut self, inst: &Instruction) -> Result<()> {
         let addr = self.xsave_area_address(inst, "XSAVE")?;
         let rfbm = self.xsave_request_mask();
+        // The standard form's MXCSR rule: either vector component asks for it.
+        // See [`MXCSR_IS_ASKED_FOR`], and note that `XSAVEC` below does *not*
+        // share it.
+        if rfbm & MXCSR_IS_ASKED_FOR != 0 {
+            self.xsave_store_mxcsr(addr)?;
+        }
         self.xsave_store_components(addr, rfbm)?;
 
         let old_bv = self.read_memory_64(addr + XSTATE_BV_OFFSET)?;
@@ -1122,10 +1188,64 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_xsavec(&mut self, inst: &Instruction) -> Result<()> {
         let addr = self.xsave_area_address(inst, "XSAVEC")?;
         let rfbm = self.xsave_request_mask();
+        // **Component 1 alone**, which is where the compacted form parts
+        // company with the standard one -- see [`MXCSR_IS_ASKED_FOR`], where
+        // the measurement that separates them is recorded.
+        if rfbm & X_COMPONENT_SSE != 0 {
+            self.xsave_store_mxcsr(addr)?;
+        }
         self.xsave_store_components(addr, rfbm)?;
 
         self.write_memory_sized(addr + XSTATE_BV_OFFSET, rfbm, 8)?;
         self.write_memory_sized(addr + XCOMP_BV_OFFSET, XCOMP_BV_COMPACTED | rfbm, 8)?;
+        Ok(())
+    }
+
+    /// MXCSR, whose rule is not component 1's and is not the same one in the
+    /// two image formats.
+    ///
+    /// Both arms were measured on this host by the differential oracle, with
+    /// three distinguishable values in play at once: `xsave.rs` plants
+    /// `0x1FA0` at +24 of the image, leaves the live MXCSR at `0x1F90` across
+    /// the destroy step, and the harness installs `0x1F80`. So the word the
+    /// sequence stores afterwards says which of "loaded from the image",
+    /// "left alone" and "set to the initial configuration" happened, rather
+    /// than leaving two of the three looking alike.
+    ///
+    /// * **Standard format**: loaded from +24 whenever `RFBM[1] = 1` **or**
+    ///   `RFBM[2] = 1`, and *regardless of `XSTATE_BV[1]`*. `xsave.rs`'s
+    ///   `xsave64 rfbm=1; xrstor64 rfbm=7` is the case: the image carries
+    ///   component 0 only, so `XSTATE_BV[1]` is clear, and the hardware still
+    ///   comes back with the image's `0x1FA0` rather than with `0x1F80`.
+    /// * **Compacted format**: MXCSR belongs to component 1's footprint, the
+    ///   same way [`Self::execute_xsavec`] writes it only for component 1. So
+    ///   `RFBM[2]` alone does not touch it, and a component-1 request over an
+    ///   image that does not carry component 1 installs the initial
+    ///   configuration rather than reading the bytes. `xsave.rs`'s
+    ///   `xsavec64 rfbm=5; xrstor64 rfbm=7` is that case and it is what
+    ///   separated the two formats: with the standard rule applied to both,
+    ///   remu64 answered `0x1FA0` where the hardware answered `0x1F80`.
+    fn xrstor_mxcsr(
+        &mut self,
+        addr: u64,
+        rfbm: u64,
+        xstate_bv: u64,
+        compacted: bool,
+    ) -> Result<()> {
+        let asked = if compacted {
+            rfbm & X_COMPONENT_SSE
+        } else {
+            rfbm & MXCSR_IS_ASKED_FOR
+        };
+        if asked == 0 {
+            return Ok(());
+        }
+        if compacted && xstate_bv & X_COMPONENT_SSE == 0 {
+            self.engine.cpu.mxcsr = MXCSR_INITIAL;
+            return Ok(());
+        }
+        let mxcsr = self.read_memory_32(addr + 24)?;
+        self.engine.cpu.mxcsr = mxcsr & MXCSR_MASK;
         Ok(())
     }
 
@@ -1136,8 +1256,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// upper ones, and restoring one must not disturb the other. When both are
     /// requested, component 2's restore below supplies the upper halves.
     fn xrstor_load_component_1(&mut self, addr: u64) -> Result<()> {
-        let mxcsr = self.read_memory_32(addr + 24)?;
-        self.engine.cpu.mxcsr = mxcsr & MXCSR_MASK;
         for (i, xmm_reg) in XMM_REGISTERS.into_iter().enumerate() {
             let xmm_value = self.read_memory_128(addr + 160 + (i as u64 * 16))?;
             self.engine.cpu.try_write_xmm_legacy(xmm_reg, xmm_value)?;
@@ -1145,11 +1263,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    /// The SSE component's initial configuration (SDM Vol. 1 Table 13-1):
-    /// MXCSR `0x1F80` and every XMM register zero — again through the legacy
-    /// write, so component 2 is untouched.
+    /// The SSE component's initial configuration: every XMM register zero —
+    /// again through the legacy write, so component 2 is untouched.
+    ///
+    /// **MXCSR is not reset here**, and that is the half of this handler the
+    /// oracle corrected. Whether MXCSR is loaded, initialised or left alone
+    /// does not follow component 1's `XSTATE_BV` bit at all in a
+    /// standard-format image, and follows it for a different reason in a
+    /// compacted one, so the whole question lives in [`Self::xrstor_mxcsr`]
+    /// with the measurements that settled it. The handler this replaced
+    /// installed `0x1F80` from here, and the hardware answered with the
+    /// image's word.
     fn xrstor_init_component_1(&mut self) -> Result<()> {
-        self.engine.cpu.mxcsr = 0x1F80;
         for xmm_reg in XMM_REGISTERS {
             self.engine.cpu.try_write_xmm_legacy(xmm_reg, 0)?;
         }
@@ -1280,6 +1405,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 self.initialize_x87_state();
             }
         }
+
+        // MXCSR before either vector component, and outside both of their
+        // `if`s: it is not component 1's, and which of the two formats this
+        // image is in changes the rule. See [`Self::xrstor_mxcsr`].
+        self.xrstor_mxcsr(addr, rfbm, xstate_bv, compacted)?;
 
         if rfbm & X_COMPONENT_SSE != 0 {
             if xstate_bv & X_COMPONENT_SSE != 0 {

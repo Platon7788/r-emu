@@ -132,9 +132,14 @@ with the oracle. Ordered by real-world hit probability (from the coverage audit)
   `FNSAVE`/`FRSTOR`, `FBLD`/`FBSTP` and the five 287-era leftovers.
   `grep -cE "^CODE64 F.* NoArm" remu64/tests/isa_surface.expected` answers **0** (and so does
   the `CODE32` form), which is the shape this entry should have carried from the start.
-  **`FXSAVE`/`FXRSTOR` round-trip x87 and MXCSR; `XSAVE`/`XRSTOR` are a separate open item** —
-  `production.md` P1.14, because setting `CPUID.(01H):ECX` bit 26 pulls the whole family into
-  the claimed set at once and needs an `XCR0` model.
+  **`FXSAVE`/`FXRSTOR` round-trip x87 and MXCSR; `XSAVE`/`XRSTOR` were a separate open item**
+  — `production.md` P1.14, because setting `CPUID.(01H):ECX` bit 26 pulls the whole family
+  into the claimed set at once and needs an `XCR0` model. **Both are closed**: P1.14 built the
+  model and set the bit, and P1.15 wrote the oracle cases (`differential/xsave.rs`), which
+  found three more MXCSR bugs — `XSAVE` writes MXCSR when either vector component is
+  requested and remu64 wrote it only for component 1; `XSAVEC` does *not* follow that rule and
+  remu64 had made it share one; and `XRSTOR` of a standard image loads MXCSR from the bytes
+  even when `XSTATE_BV[1]` is clear, where remu64 installed the initial `0x1F80`.
   **Recorded rather than fixed**, and still open: reserved control/status-word bits are
   unmasked on load and `xsave_state_test.rs` *pins that wrong answer*; `FDP` is unmodelled;
   `FBSTP`'s `IE` is modelled but not oracle-gated. And an accuracy limit the oracle found at

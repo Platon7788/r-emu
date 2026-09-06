@@ -623,7 +623,13 @@ measurement, not a claim.
   `census.rs`'s floor comment, in `differential/main.rs`'s snapshot, in both READMEs and in
   `dual-architecture.md`, because a number left standing after it stopped being true is the
   defect this tree spends the most effort removing.
-- [ ] **P1.15 the XSAVE family's oracle cases — costed here, not started.** Six of P1.14's seven
+- [x] **P1.15 the XSAVE family's oracle cases — done.** `differential/xsave.rs`: sixteen cases
+  over four tests cover `XSAVE`, `XSAVE64`, `XSAVEC`, `XSAVEC64`, `XRSTOR` and `XRSTOR64`, and
+  `XGETBV` carries the named exemption beside them. **CODE64: 2,277 covered / 0 uncovered / 132
+  exempt of 2,409** — the gap list is empty again. What the item guessed at and what the host
+  actually said are set out under "How it came out" at the end of this entry; the costing below
+  is left standing because two of its three predictions were wrong in instructive ways.
+  Six of P1.14's seven
   gap rows are writable; the seventh is not, and the difference is the whole item.
   **`differential/x87.rs`'s `the_legacy_save_area` is the shape**: `fill; save; erase; fninit;
   restore; save; erase`, a sequence that *builds* the state it saves so nothing crosses the
@@ -644,6 +650,59 @@ measurement, not a claim.
   constant to this host's, which is exactly what the `SLDT`/`SMSW` exemption already refuses.
   Whoever takes this should write that exemption *first*, so the gap list shrinks to six before
   a line of oracle code is written and the two halves cannot be confused.
+
+  **How it came out.** The `XGETBV` half was right and was written that way. Of the three
+  "what is this family's own" predictions, one was right, one was unnecessary, and one was
+  wrong in a way that mattered.
+
+  * **Right: the header has to be well-formed.** `XCOMP_BV` and the 48 reserved bytes are
+    zeroed before every `XRSTOR`, and not zeroing them is a `#GP` on both engines.
+  * **Unnecessary: "all sixteen XMM and YMM registers have to be *set* by the sequence".**
+    They are set already — by the harness. A `.wide()` case has `gen_state` draw all sixteen
+    XMM values *and* all sixteen upper halves, and both engines are seeded with them, so
+    component 1 and component 2 are drawn data on both sides with no instruction in the blob.
+    The slot map also fitted: 832 + 832 + 512 bytes of noise inside a 0xC00-byte window.
+  * **Wrong, and it is the interesting one: "`XSTATE_BV` has to be normalised between the save
+    and the restore".** Normalising it would have thrown away the one header field most worth
+    comparing — the previous wave's mutation gate survived precisely because nothing varied
+    `RFBM` — and it is not necessary. The host's `XINUSE` and remu64's all-ones agree on every
+    component that is **not** in its initial configuration, so the rule is to keep the cases
+    inside that region rather than to erase the field: no second save may name a component its
+    restore has just initialised, asserted in `Trip::blob`, with such a component observed in
+    the register comparison and in an `FNSTENV` image instead. `XSTATE_BV` is compared on every
+    draw, and injecting `old_bv | XCR0` for `old_bv | rfbm` leaves the flat-`rfbm=7` roster
+    **green** while turning six varied-mask cases red — which is the same survivor the previous
+    wave's gate caught, reproduced deliberately.
+
+  **And the erasure was one field, not four.** Bisected the way the `FXSAVE` review demanded:
+  with nothing erased, `FIP[31:0]` at +8 of each image is the only difference in either
+  832-byte image. FOP, `FIP[63:32]`, FDP, FDS, the reserved and software-available tail at
+  416..512, all 64 header bytes and all 256 bytes of component 2 are compared.
+
+  **Three live engine bugs, all one misreading.** MXCSR is not state component 1's, and the
+  rule that moves it is different for each of the three instructions:
+  `XSAVE` writes MXCSR and MXCSR_MASK if `RFBM[1] = 1` **or** `RFBM[2] = 1` (remu64 wrote them
+  from inside component 1's arm); `XSAVEC` does **not** share that rule and writes them only
+  for component 1 (remu64 had made the two share one condition); and `XRSTOR` of a
+  *standard-format* image loads MXCSR from +24 whenever either vector component is requested
+  and **regardless of `XSTATE_BV[1]`**, where remu64 installed component 1's initial `0x1F80`
+  — while `XRSTOR` of a *compacted* image does follow `XSTATE_BV[1]`, which is a fourth
+  distinct rule and is why the two formats now have separate arms. All four were established
+  by executing on this host, with three distinguishable MXCSR values in play at once so that
+  "loaded", "left alone" and "initialised" are three different answers rather than two.
+
+  A fifth defect is recorded rather than fixed, because the oracle cannot see it: `XRSTOR`
+  `#GP`s when the image's MXCSR sets a reserved bit and either vector component is requested,
+  and remu64 masks instead — the same choice `FXRSTOR` already makes. A fault inside the stub
+  kills the test process, so this is not a case; it is the reason the first run of the roster
+  died with an access violation instead of reporting anything.
+
+  **One hand-written assertion was falsified by silicon**, which is P1.15's *other* item (the
+  audit further up this file) arriving on its own: `xsave_state_test.rs`'s
+  `component_two_and_the_legacy_region_do_not_write_over_each_other` asserted that a
+  component-2 request writes no part of the legacy region. It writes eight bytes of it. The
+  assertion is now those eight bytes, plus the `XSAVEC` contrast that the oracle round trip
+  cannot show.
 
   **`docs/ROADMAP.md` 3C.8 went with it**, since it is the same bug one level up: the basic maximum
   leaf came down from `0x16` to `0x0D` and the extended one from `0x80000008` to `0x80000004` —
@@ -1412,6 +1471,19 @@ That makes the item below smaller than it looked, and it also makes its method t
   instead of correcting the assertion**: a hand-written pin is a last resort for what the oracle
   cannot reach, not a substitute for asking.
 
+  **One instance has already arrived on its own, and it is worth reading as a worked example.**
+  The XSAVE wave (the *other* P1.15, in the queue at row 4a) wrote oracle cases for a family
+  that had only hand-written tests, and one of those tests turned out to assert the opposite of
+  what the hardware does: `xsave_state_test.rs`'s
+  `component_two_and_the_legacy_region_do_not_write_over_each_other` held that a component-2
+  request writes no part of the legacy region, and it writes MXCSR and MXCSR_MASK. The
+  correction went the way the two rules above ask — the differential case
+  (`differential/xsave.rs`'s `xsave64 rfbm=4`) answered first and the assertion followed — and
+  what the hand-written test kept afterwards is the part the oracle cannot show: the
+  side-by-side contrast with `XSAVEC`, which does not write those eight bytes for the same
+  request mask. That is the shape this item should expect: not "delete the assertion", but
+  "let hardware decide it, and keep whatever the round trip cannot see".
+
 ## The queue, in execution order
 
 The items above are grouped by *kind* — phases, the 32-bit axis, the 2×2. That is the right way to
@@ -1428,7 +1500,7 @@ the two disagree, the items are right and this is stale.
 | 3 | **X2, X3, P1.13, P5.5/X5, and the CODE32 rule** — the decisions wave | **done.** Five "decide in writing" items, answered by measurement rather than by argument, and one of the measurements changed the shape of the other four. **X3 first, because it was load-bearing:** `BOUND`/`LES`/`LDS` are data, and so is essentially all of the rest of the 32-bit tail — 99.3% of its sites are bytes an anchored decode never touches, 23.33% of all linearly-swept 32-bit instructions are starts under an export-anchored decode against 0.73% of the tail's 53,642 sites, a ~32x over-count, with the mechanism being jump tables inside `.text` rather than a desynchronised decoder. That discount then decided two more items by removing their premise: **X2**'s five descriptor queries drop from 605 sites in 13-16 of 43 binaries to **one** anchored site, and **P1.13**'s MMX from 6,856 to **one**, 91% of it a single blob in `WindowsCodecs.dll` at up to 61% MMX-per-page. Both are therefore refused/documented rather than built, and the refusals stay in the fall-through arm — an explicit refusing arm would classify as `Executes` and make the tree look *more* covered. **P5.5/X5** documents `Mode16` as flat-model-only, on the fact `dual-architecture.md` 4B.8 had already diagnosed and this item did not carry: loading a segment register writes the selector and not the base, so `DS:[BX]` resolves to `BX`. 4B.8 is closed with it. **X9** is designed and costed rather than implemented: the twin relation is string equality on the same `Code` (2,101 of 2,257 rows), mode-independence is a mode-equivalence probe rather than an assertion, `EngineMode` is read in exactly three places in the engine (only two of them live), and the residue is **110 rows with no twin at all — precisely X1's categories — plus ten that touch the stack**, so 120 to 275 depending on whether a scaffolding-only twin counts. One wave, not four. Every limitation is now stated where a user of the crate meets it (`remu64/src/lib.rs`, `cpu.rs`, `engine.rs`) rather than only here |
 | 3b | **X9 implemented** — the twin-coverage classification plus its own floor, and the real cases for the residue | **added 2026-09-05: this row was missing.** Row 3 closed X9's *design*; nothing in the queue then dispatched the wave that builds it, so the largest open correctness number in the tree (1,838 uncovered `CODE32` rows) had no position in the execution order. One wave — the mode-equivalence probe, the census classification with a separate floor, and 120–275 real cases depending on how a scaffolding-only twin is judged |
 | 4 | **P1.14** `XSAVE`/`XRSTOR` | **done.** Component 2 implemented rather than refused, leaf `0x0D` answered from the same constants the handlers write with, `CPUID.(01H):ECX` bit 26 set, and eleven encodings entered the claimed set as `Executes`. `docs/ROADMAP.md` 3C.8 went with it: both max-leaf ceilings came down to the highest leaf that answers. Four facts were settled by executing on this host — component 2's offset and size, and which header bytes `XSAVE` and `XSAVEC` actually write, which found a live bug (`XSAVEC64` was zeroing 48 reserved bytes no such instruction touches) |
-| 4a | **P1.15** the XSAVE family's oracle cases | row 4 emptied its own CODE64 gap list into seven rows and said so. Six are writable on `the_legacy_save_area`'s shape; `XGETBV` wants a named exemption instead, and writing that first is what keeps the two halves distinct. **This is what stands between row 5 and the words it uses** |
+| 4a | **P1.15** the XSAVE family's oracle cases | **done. The CODE64 gap list is empty again: 2,277 covered / 0 uncovered / 132 exempt of 2,409.** Six rows covered by `differential/xsave.rs` — sixteen cases over four tests, on `the_legacy_save_area`'s shape one layout wider — and `XGETBV` exempt in the same file, which is what kept the two halves distinct. The erasure was **bisected to one field**: with nothing erased, `FIP[31:0]` at +8 is the only byte range in either 832-byte image that differs, so FOP, `FIP[63:32]`, FDP, FDS, the 416..512 tail, the whole header and all of component 2 are compared. **Three live engine bugs**, all about MXCSR not being a state component: `XSAVE` writes it when *either* vector component is requested (remu64 wrote it for component 1 only); `XSAVEC` does **not** share that rule and writes it only for component 1 (remu64 had made them share); and `XRSTOR` of a standard-format image loads it from the bytes even when `XSTATE_BV[1]` is clear, where remu64 installed the initial `0x1F80`. A fourth defect surfaced as a crash before it could be a divergence — `XRSTOR` `#GP`s on a reserved-bit MXCSR whenever either vector component is asked for, which killed the stub over an image whose +24 was still scratch noise. One hand-written assertion was **falsified by silicon and corrected**: `xsave_state_test.rs`'s "component 2 must not touch the legacy region", which is exactly the shape P1.15's second item (the hand-written-assertion audit, further up this file) predicts |
 | 5 | — | **Phase 1 complete**: the 64-bit ISA claim becomes "hardware, complete" |
 | 6 | **Stage 5 wave A** — 5.1 trampoline sizing, 5.2 PE parse + section mapping, 5.3 relocations | **the dependency question is smaller than this row assumed, and it was checked rather than assumed.** `remu64-coverage/src/pe.rs` is already a hand-rolled PE reader that resolves sections, the image base and the data directories, **and it already handles PE32 and PE32+ at their differing offsets** (`0x10b`: base at opt+28, directories at opt+96; `0x20b`: opt+24 and opt+112), with a unit test for each. **X10 extended it further (2026-09-06)**: the entry point, all sixteen data directories rather than only the exception directory, and `is_exec_rva`/`max_rva`/`cstr_at_rva`; and `remu64-coverage/src/imports.rs` now parses the **import, delay-load and export directories** at both widths, with tests. So more of Stage 5's parsing surface than this row assumed is written and tested already — what is still genuinely new is relocations and mapping into a live address space. Its doc comment argues *against* `object`/`goblin` on the grounds that a coverage number must not be blamable on a third parser's opinion about a malformed image. So the choice is three ways, not two — adopt `object`, extend this parser, or a third crate — and the argument does **not** transfer unexamined, because it was made for a read-only corpus sweep and Stage 5 needs relocations, imports and mapping into a live address space, which is the real new surface |
 | 7 | **the X6 genericity decision**, taken *before* 5.4 is written | one design question, cheap now and expensive later: what type is `PeProcess` generic over, given PE32's different optional header. **Partly pre-answered by row 6's finding**: `pe.rs` handles the two magics by resolving both layouts into one flat struct with a `bitness` field, rather than by a generic. That is one of the two candidate answers, already written and already tested in this tree — so X6 is now "is the flat-struct-plus-bitness shape enough once relocations, imports and a TEB are involved, or does `PeProcess` need the type parameter", which is a sharper question than the row was carrying |
