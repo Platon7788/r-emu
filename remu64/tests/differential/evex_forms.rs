@@ -803,6 +803,273 @@ fn evex_256_forms_needing_vpclmulqdq_and_vl() {
 }
 
 // ---------------------------------------------------------------------------
+// The second operand shape of the twenty shift-by-immediate encodings
+// ---------------------------------------------------------------------------
+
+/// The twenty EVEX shift-by-imm8 encodings, whose **memory** source shape is a
+/// second row apiece.
+///
+/// Every other row in this file resolves its `r/m` slot to a register, which is
+/// the convention `isa_surface.rs`'s canonical build uses and which the module
+/// docs above are explicit about. `tests/isa_surface.rs`'s SHAPE section then
+/// measured the other shape of all 3,009 dual-shaped `CODE64` encodings and
+/// found these twenty — and only these twenty, out of the whole EVEX surface —
+/// refusing it: `execute_vex_shift` and `execute_vex_byte_shift` read the
+/// source with `convert_register(inst.op_register(1))`, which is
+/// `Register::None` when operand 1 is memory, so every one of them returned
+/// `UnsupportedInstruction("Unsupported register: None")`.
+///
+/// **EVEX is the only encoding that can reach it.** The legacy and VEX
+/// shift-by-immediate forms put their *destination* in `r/m` (`mod=11` only)
+/// and the source in `vvvv`, so a memory source is unencodable there; the EVEX
+/// forms move the destination to `vvvv` and spell the source `xmm2/m128`. That
+/// is why this list is exactly the EVEX ones and why the register rows above
+/// could not have caught it.
+///
+/// The handler is fixed (`instructions/avx2_integer.rs`'s `read_vector_source`)
+/// and these rows are what makes the fix mean something: same twenty `Code`s,
+/// built with the `r/m` slot as `[rsp+X87_SRC_A]` instead of `XMM1`, hardware on
+/// one side and remu64 on the other. Without them the fix would be checked by
+/// `isa_surface.expected` saying "a handler ran", which is precisely the claim
+/// the module docs above spend a paragraph refusing to accept as coverage.
+const MEM_SOURCE_ROSTER: &[Code] = &[
+    Code::EVEX_Vpsllw_xmm_k1z_xmmm128_imm8,
+    Code::EVEX_Vpsllw_ymm_k1z_ymmm256_imm8,
+    Code::EVEX_Vpsraw_xmm_k1z_xmmm128_imm8,
+    Code::EVEX_Vpsraw_ymm_k1z_ymmm256_imm8,
+    Code::EVEX_Vpsrlw_xmm_k1z_xmmm128_imm8,
+    Code::EVEX_Vpsrlw_ymm_k1z_ymmm256_imm8,
+    Code::EVEX_Vpslldq_xmm_xmmm128_imm8,
+    Code::EVEX_Vpslldq_ymm_ymmm256_imm8,
+    Code::EVEX_Vpsrldq_xmm_xmmm128_imm8,
+    Code::EVEX_Vpsrldq_ymm_ymmm256_imm8,
+    Code::EVEX_Vpslld_xmm_k1z_xmmm128b32_imm8,
+    Code::EVEX_Vpslld_ymm_k1z_ymmm256b32_imm8,
+    Code::EVEX_Vpsrad_xmm_k1z_xmmm128b32_imm8,
+    Code::EVEX_Vpsrad_ymm_k1z_ymmm256b32_imm8,
+    Code::EVEX_Vpsrld_xmm_k1z_xmmm128b32_imm8,
+    Code::EVEX_Vpsrld_ymm_k1z_ymmm256b32_imm8,
+    Code::EVEX_Vpsllq_xmm_k1z_xmmm128b64_imm8,
+    Code::EVEX_Vpsllq_ymm_k1z_ymmm256b64_imm8,
+    Code::EVEX_Vpsrlq_xmm_k1z_xmmm128b64_imm8,
+    Code::EVEX_Vpsrlq_ymm_k1z_ymmm256b64_imm8,
+];
+
+/// Build `code` with its `xmm/ymm_or_mem` slot resolved to memory rather than to
+/// a register — [`build`]'s one deliberate difference.
+///
+/// The address is `[rsp+X87_SRC_A]`, the same load slot `build` gives a `mem`
+/// operand, for the same reason: a drawn base register names an address neither
+/// engine has mapped, which on the hardware side is an access violation inside
+/// the stub rather than a comparison. `X87_SRC_A` is 32-byte aligned, so the
+/// `m256` rows are aligned too even though none of these encodings requires it.
+///
+/// The panic on a `Code` with no dual-shaped slot is the check that keeps
+/// [`MEM_SOURCE_ROSTER`] honest: an entry that has no second shape would
+/// otherwise silently produce a duplicate of its register row.
+fn build_mem_source(code: Code) -> Instruction {
+    let mut inst = build(code);
+    let mut moved = 0;
+    for (index, &kind) in code.op_code().op_kinds().iter().enumerate() {
+        if matches!(kind, K::xmm_or_mem | K::ymm_or_mem) {
+            let i = index as u32;
+            inst.set_op_kind(i, OpKind::Memory);
+            inst.set_memory_base(Register::RSP);
+            inst.set_memory_index(Register::None);
+            inst.set_memory_index_scale(1);
+            inst.set_memory_displ_size(1);
+            inst.set_memory_displacement64(X87_SRC_A as i64 as u64);
+            moved += 1;
+        }
+    }
+    assert_eq!(
+        moved, 1,
+        "{code:?} has {moved} dual-shaped vector slots, not one — it does not \
+         belong in MEM_SOURCE_ROSTER, whose whole claim is that each of its \
+         rows has exactly one `r/m` slot to move into memory"
+    );
+    inst
+}
+
+/// The memory-shape roster: one [`Form`] per row of [`MEM_SOURCE_ROSTER`].
+///
+/// The name is `"evex mem "` plus the `Code`'s debug name, so it can never
+/// collide with the `"evex "` names [`roster`] builds — which matters because
+/// `seed_for` derives a case's entire RNG stream from its name, and two cases
+/// sharing a name are one case run twice.
+fn mem_source_roster() -> Vec<Form> {
+    MEM_SOURCE_ROSTER
+        .iter()
+        .map(|&code| {
+            let inst = build_mem_source(code);
+            Form {
+                bytes: encode(&[inst]),
+                name: format!(
+                    "evex mem {}",
+                    format!("{code:?}").strip_prefix("EVEX_").unwrap_or("?")
+                ),
+                codes: vec![code],
+            }
+        })
+        .collect()
+}
+
+/// The memory-shape rows needing exactly `want`, of the given width.
+fn mem_slice_of(want: &[HostFeature], ymm: bool) -> Vec<Form> {
+    mem_source_roster()
+        .into_iter()
+        .filter(|f| required_features(f.codes[0]) == want && is_wide_form(f.codes[0]) == ymm)
+        .collect()
+}
+
+/// Gate on every feature the slice needs, then run it — [`run_slice`]'s twin for
+/// the memory shape.
+///
+/// `.from_memory()` on top of `.wide()` is the one difference from `run_slice`
+/// and it is not cosmetic. Without it the bytes at `X87_SRC_A` are the uniform
+/// per-iteration stack noise, and a shift is exactly the operation that noise
+/// tests least: `state.rs`'s `Int` generator draws an all-zero or all-ones
+/// register a quarter of the time and fills from `lane_edge`'s table on half of
+/// the rest, which is where a shift's sign bits, its saturating counts and its
+/// lane boundaries actually live. `Case::from_memory` plants that drawn value at
+/// `X87_SRC_A`, so the memory shape reads the same distribution the register
+/// shape does. The `m256` rows read 32 bytes from there and only the low 16 are
+/// the planted draw; the high 16 are the drawn stack noise, which is still input
+/// both engines are handed identically.
+fn run_mem_slice(want: &[HostFeature], ymm: bool) {
+    let forms = mem_slice_of(want, ymm);
+    assert!(
+        !forms.is_empty(),
+        "no memory-shape row needs exactly {:?} at ymm={ymm}, so this test runs \
+         nothing. Either MEM_SOURCE_ROSTER changed or the split did; do not \
+         leave a test whose body is empty.",
+        want.iter().map(|f| f.name).collect::<Vec<_>>()
+    );
+    if !crate::avx::host_has_avx() {
+        return;
+    }
+    for &f in want {
+        if !host_has(f) {
+            return;
+        }
+    }
+    let cases = forms
+        .into_iter()
+        .map(|f| Case::new(f.name, f.bytes).wide().from_memory())
+        .collect();
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// `VPSLLD`/`VPSRLD`/`VPSRAD`/`VPSLLQ`/`VPSRLQ` by imm8, source in memory.
+#[test]
+fn evex_128_shift_by_imm8_from_memory_needing_avx512f_and_vl() {
+    run_mem_slice(&[AVX512F, AVX512VL], false);
+}
+
+#[test]
+fn evex_256_shift_by_imm8_from_memory_needing_avx512f_and_vl() {
+    run_mem_slice(&[AVX512F, AVX512VL], true);
+}
+
+/// `VPSLLW`/`VPSRLW`/`VPSRAW` and the `VPSLLDQ`/`VPSRLDQ` byte shifts, whose
+/// word-granular and byte-granular forms are `AVX512BW`'s half of the ISA.
+#[test]
+fn evex_128_shift_by_imm8_from_memory_needing_avx512bw_and_vl() {
+    run_mem_slice(&[AVX512BW, AVX512VL], false);
+}
+
+#[test]
+fn evex_256_shift_by_imm8_from_memory_needing_avx512bw_and_vl() {
+    run_mem_slice(&[AVX512BW, AVX512VL], true);
+}
+
+/// The four memory-shape slices between them run all twenty rows, once.
+///
+/// Same argument as [`the_thirteen_capability_slices_partition_the_roster`]: a
+/// row whose feature set or width classification shifted would otherwise stop
+/// being run by anything at all, silently.
+#[test]
+fn the_four_memory_shape_slices_partition_the_memory_roster() {
+    const SLICES: &[(&[HostFeature], bool)] = &[
+        (&[AVX512F, AVX512VL], false),
+        (&[AVX512F, AVX512VL], true),
+        (&[AVX512BW, AVX512VL], false),
+        (&[AVX512BW, AVX512VL], true),
+    ];
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (want, ymm) in SLICES {
+        for f in mem_slice_of(want, *ymm) {
+            assert!(seen.insert(f.name.clone()), "{} ran in two slices", f.name);
+        }
+    }
+    assert_eq!(
+        seen.len(),
+        MEM_SOURCE_ROSTER.len(),
+        "the memory-shape slices run {} rows and the roster has {}",
+        seen.len(),
+        MEM_SOURCE_ROSTER.len()
+    );
+}
+
+/// Every memory-shape row really does address memory, and names a `Code` the
+/// register roster already covers.
+///
+/// The first half is the whole point: a row that quietly built the register
+/// shape again would be a duplicate wearing a different name, green and
+/// worthless — this file's own founding failure mode, one level down. The
+/// second half keeps this list a *second shape* of the 500 rather than a way to
+/// smuggle in encodings the census does not claim.
+#[test]
+fn every_memory_shape_row_addresses_memory() {
+    let register_rows: BTreeSet<Code> = ROSTER.iter().copied().collect();
+    for &code in MEM_SOURCE_ROSTER {
+        assert!(
+            register_rows.contains(&code),
+            "{code:?} is a memory-shape row for an encoding the register roster \
+             does not cover"
+        );
+    }
+    for form in mem_source_roster() {
+        let mut decoder = Decoder::with_ip(
+            64,
+            &form.bytes,
+            crate::remu::CODE_BASE,
+            DecoderOptions::NONE,
+        );
+        let inst = decoder.decode();
+        assert_eq!(inst.code(), form.codes[0], "{} decodes wrong", form.name);
+        assert_eq!(
+            inst.encoding(),
+            EncodingKind::EVEX,
+            "{} is not EVEX",
+            form.name
+        );
+        assert!(
+            (0..inst.op_count()).any(|i| inst.op_kind(i) == OpKind::Memory),
+            "{} names no memory operand, so it is the register shape under \
+             another name",
+            form.name
+        );
+        assert!(
+            !inst.is_broadcast(),
+            "{} carries EVEX.b, which the guard refuses — the b32/b64 rows must \
+             be built as plain 128/256-bit loads",
+            form.name
+        );
+        assert_eq!(
+            inst.len(),
+            form.bytes.len(),
+            "{} assembled to more than one instruction",
+            form.name
+        );
+    }
+    assert_eq!(mem_source_roster().len(), 20);
+}
+
+// ---------------------------------------------------------------------------
 // The self-checks that make the rest of this file mean anything
 // ---------------------------------------------------------------------------
 
@@ -1058,7 +1325,7 @@ fn the_roster_is_exactly_the_five_hundred_evex_rows_the_census_names() {
 #[test]
 fn every_case_name_is_unique() {
     let mut seen = BTreeSet::new();
-    for form in roster() {
+    for form in roster().into_iter().chain(mem_source_roster()) {
         assert!(
             seen.insert(form.name.clone()),
             "duplicate case name {:?} — two cases with one name share an RNG \
@@ -1066,7 +1333,7 @@ fn every_case_name_is_unique() {
             form.name
         );
     }
-    assert_eq!(seen.len(), ROSTER.len());
+    assert_eq!(seen.len(), ROSTER.len() + MEM_SOURCE_ROSTER.len());
 }
 
 /// The 500, in the order `isa_surface.expected` lists them.

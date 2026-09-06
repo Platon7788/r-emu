@@ -689,3 +689,369 @@ fn the_pinned_bytes_are_the_evex_forms_they_claim_to_be() {
     assert_eq!(assemble(|a| a.vaddss(xmm0, xmm1, xmm2.rn_sae())), ER_VADDSS);
     assert_eq!(assemble(|a| a.vcomiss(xmm0, xmm1.sae())), SAE_VCOMISS);
 }
+
+// ---------------------------------------------------------------------------
+// The second operand shape: an EVEX shift-by-immediate whose source is memory
+// ---------------------------------------------------------------------------
+//
+// `tests/isa_surface.rs`'s SHAPE section built every claimed dual-shaped
+// encoding a second time with its `r/m` slot as memory and found twenty EVEX
+// shift-by-immediate encodings refusing it: `execute_vex_shift` and
+// `execute_vex_byte_shift` read the source with
+// `convert_register(inst.op_register(1))`, which is `Register::None` for a
+// memory operand. EVEX is the only encoding that can reach it — the legacy and
+// VEX shift-by-imm8 forms put their *destination* in `r/m` and the source in
+// `vvvv`, so `VEX_Vpsrlw_xmm_xmm_imm8` has no memory shape to have a bug in.
+//
+// The handler now reads that slot through `read_vector_source`, and the memory
+// form is compared against hardware by `differential/evex_forms.rs`'s
+// `MEM_SOURCE_ROSTER`. Those rows need an AVX-512VL/BW host, and this file's
+// whole reason for existing is that some EVEX claims have to be checkable on a
+// host that has neither — so the check here is the same equivalence the guard
+// itself rests on, one operand shape further along: for each of the twenty,
+//
+//     EVEX <dst>, [rax], imm  ==  EVEX <dst>, <src>, imm  ==  VEX <dst>, <src>, imm
+//
+// with the same bits in memory and in the register. The VEX register form on the
+// right is compared against silicon by `differential/avx.rs`'s `vpsrlw`,
+// `vpslldq` and siblings, so agreeing with it is not a claim about remu64 alone.
+
+use iced_x86::{Code, Encoder, OpKind, Register as IcedReg};
+
+// The memory-shape source is planted at [`DATA_BASE`], the same page the
+// broadcast section above addresses and for the same reason: away from the code.
+
+/// The twenty encodings, each with the VEX register form of the same operation
+/// and whether it is 256-bit.
+///
+/// Written out rather than derived: this is a *record* of the twenty rows the
+/// SHAPE section named, and pairing each with its VEX sibling is a claim about
+/// which two encodings compute the same thing that no predicate over iced's
+/// tables makes for you.
+const SHIFT_SHAPES: &[(Code, Code, bool)] = &[
+    (
+        Code::EVEX_Vpsllw_xmm_k1z_xmmm128_imm8,
+        Code::VEX_Vpsllw_xmm_xmm_imm8,
+        false,
+    ),
+    (
+        Code::EVEX_Vpsllw_ymm_k1z_ymmm256_imm8,
+        Code::VEX_Vpsllw_ymm_ymm_imm8,
+        true,
+    ),
+    (
+        Code::EVEX_Vpsraw_xmm_k1z_xmmm128_imm8,
+        Code::VEX_Vpsraw_xmm_xmm_imm8,
+        false,
+    ),
+    (
+        Code::EVEX_Vpsraw_ymm_k1z_ymmm256_imm8,
+        Code::VEX_Vpsraw_ymm_ymm_imm8,
+        true,
+    ),
+    (
+        Code::EVEX_Vpsrlw_xmm_k1z_xmmm128_imm8,
+        Code::VEX_Vpsrlw_xmm_xmm_imm8,
+        false,
+    ),
+    (
+        Code::EVEX_Vpsrlw_ymm_k1z_ymmm256_imm8,
+        Code::VEX_Vpsrlw_ymm_ymm_imm8,
+        true,
+    ),
+    (
+        Code::EVEX_Vpslld_xmm_k1z_xmmm128b32_imm8,
+        Code::VEX_Vpslld_xmm_xmm_imm8,
+        false,
+    ),
+    (
+        Code::EVEX_Vpslld_ymm_k1z_ymmm256b32_imm8,
+        Code::VEX_Vpslld_ymm_ymm_imm8,
+        true,
+    ),
+    (
+        Code::EVEX_Vpsrad_xmm_k1z_xmmm128b32_imm8,
+        Code::VEX_Vpsrad_xmm_xmm_imm8,
+        false,
+    ),
+    (
+        Code::EVEX_Vpsrad_ymm_k1z_ymmm256b32_imm8,
+        Code::VEX_Vpsrad_ymm_ymm_imm8,
+        true,
+    ),
+    (
+        Code::EVEX_Vpsrld_xmm_k1z_xmmm128b32_imm8,
+        Code::VEX_Vpsrld_xmm_xmm_imm8,
+        false,
+    ),
+    (
+        Code::EVEX_Vpsrld_ymm_k1z_ymmm256b32_imm8,
+        Code::VEX_Vpsrld_ymm_ymm_imm8,
+        true,
+    ),
+    (
+        Code::EVEX_Vpsllq_xmm_k1z_xmmm128b64_imm8,
+        Code::VEX_Vpsllq_xmm_xmm_imm8,
+        false,
+    ),
+    (
+        Code::EVEX_Vpsllq_ymm_k1z_ymmm256b64_imm8,
+        Code::VEX_Vpsllq_ymm_ymm_imm8,
+        true,
+    ),
+    (
+        Code::EVEX_Vpsrlq_xmm_k1z_xmmm128b64_imm8,
+        Code::VEX_Vpsrlq_xmm_xmm_imm8,
+        false,
+    ),
+    (
+        Code::EVEX_Vpsrlq_ymm_k1z_ymmm256b64_imm8,
+        Code::VEX_Vpsrlq_ymm_ymm_imm8,
+        true,
+    ),
+    (
+        Code::EVEX_Vpslldq_xmm_xmmm128_imm8,
+        Code::VEX_Vpslldq_xmm_xmm_imm8,
+        false,
+    ),
+    (
+        Code::EVEX_Vpslldq_ymm_ymmm256_imm8,
+        Code::VEX_Vpslldq_ymm_ymm_imm8,
+        true,
+    ),
+    (
+        Code::EVEX_Vpsrldq_xmm_xmmm128_imm8,
+        Code::VEX_Vpsrldq_xmm_xmm_imm8,
+        false,
+    ),
+    (
+        Code::EVEX_Vpsrldq_ymm_ymmm256_imm8,
+        Code::VEX_Vpsrldq_ymm_ymm_imm8,
+        true,
+    ),
+];
+
+/// Which shape of the source operand to build.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SrcShape {
+    /// `XMM1`/`YMM1`, the shape everything before this fix could reach.
+    Reg,
+    /// `[rax]`, pointing at [`DATA_BASE`].
+    Mem,
+}
+
+/// Assemble one shift-by-imm8: destination `XMM0`/`YMM0` in `vvvv`, the source
+/// in the `r/m` slot as `shape` says, the count as imm8.
+///
+/// Built from the `Code` through `Encoder` rather than through `CodeAssembler`
+/// for the reason the section above
+/// [`the_pinned_bytes_are_the_evex_forms_they_claim_to_be`] gives: an assembler
+/// asked for a shift by immediate emits the VEX form, and an EVEX row that came
+/// out VEX would test the register path twice.
+fn shift_bytes(code: Code, wide: bool, shape: SrcShape, imm: u8) -> Vec<u8> {
+    let mut inst = Instruction::default();
+    inst.set_code(code);
+    inst.set_op_kind(0, OpKind::Register);
+    inst.set_op_register(0, if wide { IcedReg::YMM0 } else { IcedReg::XMM0 });
+    match shape {
+        SrcShape::Reg => {
+            inst.set_op_kind(1, OpKind::Register);
+            inst.set_op_register(1, if wide { IcedReg::YMM1 } else { IcedReg::XMM1 });
+        }
+        SrcShape::Mem => {
+            inst.set_op_kind(1, OpKind::Memory);
+            inst.set_memory_base(IcedReg::RAX);
+            inst.set_memory_index(IcedReg::None);
+            inst.set_memory_index_scale(1);
+            inst.set_memory_displ_size(0);
+            inst.set_memory_displacement64(0);
+        }
+    }
+    inst.set_op_kind(2, OpKind::Immediate8);
+    inst.set_immediate8(imm);
+
+    let mut encoder = Encoder::new(64);
+    encoder
+        .encode(&inst, CODE_BASE)
+        .unwrap_or_else(|e| panic!("encoding {code:?} {shape:?}: {e}"));
+    encoder.take_buffer()
+}
+
+/// Run one of those with `src` in `YMM1`, in `[rax]`, and in both.
+///
+/// Both places every time, so the register shape and the memory shape are handed
+/// state that differs in nothing at all — the instruction under test is the only
+/// thing that decides which of the two it reads.
+fn run_shift(code: &[u8], src: [u128; 2]) -> (Result<(), EmulatorError>, [u128; 2]) {
+    let mut engine = Engine::new(EngineMode::Mode64);
+    engine
+        .memory
+        .map(CODE_BASE, 0x1000, Permission::ALL)
+        .unwrap();
+    engine
+        .memory
+        .map(DATA_BASE, 0x1000, Permission::ALL)
+        .unwrap();
+    engine.memory.write(CODE_BASE, code).unwrap();
+    engine
+        .memory
+        .write(DATA_BASE, &src[0].to_le_bytes())
+        .unwrap();
+    engine
+        .memory
+        .write(DATA_BASE + 16, &src[1].to_le_bytes())
+        .unwrap();
+
+    engine
+        .cpu
+        .try_write_ymm(Register::YMM0, [POISON, POISON])
+        .unwrap();
+    engine.cpu.try_write_ymm(Register::YMM1, src).unwrap();
+    engine.reg_write(Register::RAX, DATA_BASE);
+
+    let r = engine.emu_start(CODE_BASE, CODE_BASE + code.len() as u64, 0, 0);
+    let out = engine.cpu.try_read_ymm(Register::YMM0).unwrap();
+    (r, out)
+}
+
+/// The source vectors the sweep below uses.
+///
+/// Chosen so that every shift in the family moves something visible: a value
+/// whose every lane has its top bit set (so `VPSRAW`/`VPSRAD` differ from
+/// `VPSRLW`/`VPSRLD`), one with a single bit per lane, one whose bytes are all
+/// distinct (so a byte shift that moved the wrong distance is not hidden by
+/// repetition), all-ones, and one value in the low half only (so a 256-bit form
+/// that leaked across the 128-bit lane boundary — which no shift in this family
+/// may do — shows up as the high half gaining bits).
+const SHIFT_SOURCES: &[[u128; 2]] = &[
+    [
+        0x8000_8001_8002_8003_8004_8005_8006_8007,
+        0xF000_0F00_00F0_000F_1234_5678_9ABC_DEF0,
+    ],
+    [
+        0x0001_0002_0004_0008_0010_0020_0040_0080,
+        0x0100_0200_0400_0800_1000_2000_4000_8000,
+    ],
+    [
+        0x000F_0E0D_0C0B_0A09_0807_0605_0403_0201,
+        0x1F1E_1D1C_1B1A_1918_1716_1514_1312_1110,
+    ],
+    [u128::MAX, u128::MAX],
+    [0xDEAD_BEEF_FEED_FACE_0BAD_C0DE_1337_D00D, 0],
+];
+
+/// The counts. `0` is the identity, the middle ones are inside every lane width
+/// in the family, and `16`, `17`, `63`, `64` and `255` are at or past the
+/// saturation point of at least one member — a byte shift zeroes its lane at
+/// 16, a word shift at 16, a dword shift at 32, a quadword shift at 64.
+const SHIFT_COUNTS: &[u8] = &[0, 1, 3, 7, 8, 15, 16, 17, 31, 32, 63, 64, 255];
+
+/// A memory source computes what the register source computes, for all twenty.
+///
+/// This is the fix for the SHAPE section's forty `Runs -> Refuses` lines, stated
+/// as the equivalence rather than as "it no longer errors": an arm that read the
+/// wrong width from memory, or computed the address wrong, or dropped the upper
+/// 128 bits would all still stop returning `UnsupportedInstruction` and would
+/// all still be wrong.
+#[test]
+fn an_evex_shift_by_immediate_reads_its_memory_source() {
+    let mut failures = Vec::new();
+    for &(evex, vex, wide) in SHIFT_SHAPES {
+        for &src in SHIFT_SOURCES {
+            for &imm in SHIFT_COUNTS {
+                let mem = shift_bytes(evex, wide, SrcShape::Mem, imm);
+                let reg = shift_bytes(evex, wide, SrcShape::Reg, imm);
+                let sibling = shift_bytes(vex, wide, SrcShape::Reg, imm);
+
+                let (r_mem, out_mem) = run_shift(&mem, src);
+                if let Err(e) = r_mem {
+                    failures.push(format!("  {evex:?} imm={imm}: memory shape refused: {e}"));
+                    continue;
+                }
+                let (r_reg, out_reg) = run_shift(&reg, src);
+                r_reg.expect("the register shape has always worked");
+                let (r_vex, out_vex) = run_shift(&sibling, src);
+                r_vex.expect("the VEX sibling must still run");
+
+                // A 128-bit form must leave the upper half zeroed, which is what
+                // makes comparing all 256 bits meaningful rather than comparing
+                // two copies of the same untouched poison.
+                if !wide && out_mem[1] != 0 {
+                    failures.push(format!(
+                        "  {evex:?} imm={imm}: the 128-bit memory shape left \
+                         {:#034x} in bits 255:128 instead of zeroing them",
+                        out_mem[1]
+                    ));
+                }
+                if out_mem != out_reg {
+                    failures.push(format!(
+                        "  {evex:?} imm={imm} src={src:#034x?}: memory shape gave \
+                         {out_mem:#034x?}, register shape gave {out_reg:#034x?}"
+                    ));
+                }
+                if out_mem != out_vex {
+                    failures.push(format!(
+                        "  {evex:?} imm={imm} src={src:#034x?}: memory shape gave \
+                         {out_mem:#034x?}, {vex:?} gave {out_vex:#034x?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "\n{} shift shape disagreement(s):\n{}\n",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// The sweep above really does run a memory operand, and really does run EVEX.
+///
+/// Without this, `shift_bytes` quietly building the register shape for both arms
+/// would make every comparison above trivially true — the identical failure mode
+/// `differential/evex_forms.rs` guards against with
+/// `every_memory_shape_row_addresses_memory`, and the reason that file's own
+/// assembly check exists.
+#[test]
+fn the_shift_shape_sweep_builds_the_encodings_it_names() {
+    assert_eq!(
+        SHIFT_SHAPES.len(),
+        20,
+        "the SHAPE section named twenty encodings"
+    );
+    for &(evex, vex, wide) in SHIFT_SHAPES {
+        for (shape, want_mem) in [(SrcShape::Reg, false), (SrcShape::Mem, true)] {
+            let bytes = shift_bytes(evex, wide, shape, 3);
+            assert_eq!(
+                bytes.first(),
+                Some(&0x62),
+                "{evex:?} {shape:?} does not begin with the EVEX prefix"
+            );
+            let inst = evex_carrying(&bytes);
+            assert_eq!(inst.code(), evex, "{evex:?} {shape:?} decodes wrong");
+            let has_mem = (0..inst.op_count()).any(|i| inst.op_kind(i) == OpKind::Memory);
+            assert_eq!(
+                has_mem, want_mem,
+                "{evex:?} {shape:?} addresses memory: {has_mem}"
+            );
+            assert!(
+                !inst.has_op_mask()
+                    && !inst.zeroing_masking()
+                    && !inst.is_broadcast()
+                    && inst.rounding_control() == RoundingControl::None,
+                "{evex:?} {shape:?} carries an EVEX feature the guard refuses, so \
+                 this sweep would be measuring the refusal and not the shift"
+            );
+        }
+        let sibling = shift_bytes(vex, wide, SrcShape::Reg, 3);
+        let mut decoder = Decoder::with_ip(64, &sibling, CODE_BASE, DecoderOptions::NONE);
+        let inst = decoder.decode();
+        assert_eq!(inst.code(), vex, "the VEX sibling decodes wrong");
+        assert_eq!(
+            inst.encoding(),
+            EncodingKind::VEX,
+            "{vex:?} must be the VEX encoding, not a second EVEX one"
+        );
+    }
+}

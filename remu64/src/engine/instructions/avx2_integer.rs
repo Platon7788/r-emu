@@ -1240,11 +1240,58 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
+    /// Read one full-width vector source operand — register **or memory** — at
+    /// `operand_idx`, in the width `is_256bit` names. At 128 bits the high half
+    /// of the returned pair is zero and callers must ignore it.
+    ///
+    /// This exists because the source slot of a shift-by-immediate is not
+    /// always a register. The legacy and VEX encodings of `VPSRLW xmm, xmm,
+    /// imm8` put their *destination* in `r/m` and the source in `vvvv`, so a
+    /// memory source is unencodable and reading it with `op_register` is
+    /// harmless. The **EVEX** encodings move the destination to `vvvv` and
+    /// spell the source `xmm2/m128` — twenty encodings across xmm and ymm — and
+    /// for those `inst.op_register(1)` is `Register::None`, which
+    /// `convert_register` refuses. That refusal was every EVEX shift-by-imm8
+    /// with a memory source returning `UnsupportedInstruction`, recorded as
+    /// forty `Runs -> Refuses` lines in `tests/isa_surface.rs`'s SHAPE section
+    /// before it was fixed here.
+    fn read_vector_source(
+        &mut self,
+        inst: &Instruction,
+        operand_idx: u32,
+        mnemonic: &str,
+        is_256bit: bool,
+    ) -> Result<[u128; 2]> {
+        match inst.op_kind(operand_idx) {
+            OpKind::Register => {
+                let reg = self.convert_register(inst.op_register(operand_idx))?;
+                if is_256bit {
+                    self.engine.cpu.try_read_ymm(reg)
+                } else {
+                    Ok([self.engine.cpu.try_read_xmm(reg)?, 0])
+                }
+            }
+            OpKind::Memory => {
+                if is_256bit {
+                    self.read_ymm_memory(inst, operand_idx)
+                } else {
+                    let addr = self.calculate_memory_address(inst, operand_idx)?;
+                    Ok([self.read_memory_128(addr)?, 0])
+                }
+            }
+            kind => Err(EmulatorError::UnsupportedInstruction(format!(
+                "Unsupported {mnemonic} source operand type: {kind:?}"
+            ))),
+        }
+    }
+
     /// The VEX plumbing for a scalar-count packed shift: `dst = op0`,
-    /// `src1 = op1`, and a *scalar* count at `op2` (imm8 or xmm/m128) rather
-    /// than [`execute_vex_binop`]'s full-width `src2` — the same count
+    /// `src1 = op1/m128/m256`, and a *scalar* count at `op2` (imm8 or xmm/m128)
+    /// rather than [`execute_vex_binop`]'s full-width `src2` — the same count
     /// applies to both 128-bit halves at VEX.256, per
-    /// [`read_vex_shift_count`]'s doc comment.
+    /// [`read_vex_shift_count`]'s doc comment. The source is read through
+    /// [`read_vector_source`](Self::read_vector_source) because the EVEX
+    /// shift-by-immediate encodings allow it to be memory.
     fn execute_vex_shift(
         &mut self,
         inst: &Instruction,
@@ -1259,16 +1306,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let is_256bit = inst.op_register(0).is_ymm();
         let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src1_reg = self.convert_register(inst.op_register(1))?;
+        let src1 = self.read_vector_source(inst, 1, mnemonic, is_256bit)?;
         let count = self.read_vex_shift_count(inst, mnemonic)?;
 
         if is_256bit {
-            let src1 = self.engine.cpu.try_read_ymm(src1_reg)?;
             let result = [op(src1[0], count), op(src1[1], count)];
             self.engine.cpu.try_write_ymm(dst_reg, result)?;
         } else {
-            let src1 = self.engine.cpu.try_read_xmm(src1_reg)?;
-            let result = op(src1, count);
+            let result = op(src1[0], count);
             self.engine.cpu.try_write_xmm(dst_reg, result)?;
         }
 
@@ -1302,8 +1347,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     // -- Byte shift of each 128-bit lane, by imm8 bytes ------------------------
 
-    /// The VEX plumbing for VPSLLDQ/VPSRLDQ: `dst = op0`, `src = op1`, a byte
-    /// count at imm8 `op2`. Unlike the scalar element shifts above, this one
+    /// The VEX plumbing for VPSLLDQ/VPSRLDQ: `dst = op0`, `src = op1/m128/m256`
+    /// (see [`read_vector_source`](Self::read_vector_source) for why the source
+    /// can be memory), a byte count at imm8 `op2`.
+    ///
+    /// Unlike the scalar element shifts above, this one
     /// is not a per-element operation at all — it shifts the entire 128-bit
     /// lane by whole bytes, zero-filling — and at VEX.256 that shift is
     /// applied to *each* 128-bit half independently (never sliding a byte
@@ -1325,7 +1373,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let is_256bit = inst.op_register(0).is_ymm();
         let dst_reg = self.convert_register(inst.op_register(0))?;
-        let src1_reg = self.convert_register(inst.op_register(1))?;
+        // The count is validated before the source is read so that an operand
+        // form this handler refuses is refused without a memory access — and so
+        // without firing a read hook — first.
         let shift_bytes = match inst.op_kind(2) {
             OpKind::Immediate8 => inst.immediate8() as u32,
             kind => {
@@ -1334,6 +1384,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 )));
             }
         };
+        let src1 = self.read_vector_source(inst, 1, mnemonic, is_256bit)?;
 
         let op = |half: u128| -> u128 {
             if shift_bytes >= 16 {
@@ -1346,12 +1397,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         };
 
         if is_256bit {
-            let src1 = self.engine.cpu.try_read_ymm(src1_reg)?;
             let result = [op(src1[0]), op(src1[1])];
             self.engine.cpu.try_write_ymm(dst_reg, result)?;
         } else {
-            let src1 = self.engine.cpu.try_read_xmm(src1_reg)?;
-            self.engine.cpu.try_write_xmm(dst_reg, op(src1))?;
+            self.engine.cpu.try_write_xmm(dst_reg, op(src1[0]))?;
         }
 
         Ok(())

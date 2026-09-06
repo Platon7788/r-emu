@@ -134,8 +134,9 @@
 //! *A difference, not a column.* A second classification on every line would
 //! add 5,808 lines to a 7,520-line file in order to say "the same" 5,755 times,
 //! and the file's whole value is that a human can diff it. So a `SHAPE` line
-//! appears only where the two shapes **differ** — 53 lines as this is written,
-//! and the file itself is the number that stays current — and the
+//! appears only where the two shapes **differ** — 53 lines when the section
+//! landed, 13 once the twenty EVEX shift-by-immediate encodings below were
+//! fixed, and the file itself is the number that stays current — and the
 //! `SHAPECOUNT` lines pin the denominator so the section cannot shrink to
 //! nothing and read as good news. Both directions still fail loudly: a memory
 //! form that starts refusing adds a line, one that starts working removes one.
@@ -145,22 +146,35 @@
 //! word — and `PEXTRW m16` was in the *second* of those, so a `SHAPE` section
 //! written in this file's four classes would have recorded `Executes ->
 //! Executes` for it and shown nothing at all. [`ShapeOutcome`] separates them.
-//! That is what the forty `EVEX_Vps{r,l}{l,a}{w,d,q}` and `VPS{L,R}LDQ`
-//! shift-by-immediate lines below are — twenty encodings at each bitness —
-//! whose memory *source* form reaches `execute_vex_shift`, which reads the
-//! source with `convert_register(inst.op_register(1))` and gets
-//! `Register::None`. Only EVEX can reach it: the legacy and VEX
-//! shift-by-immediate forms encode their *destination* in `r/m`, and only the
-//! EVEX ones move it to `vvvv` and allow `xmm2/m128` as the source.
+//!
+//! **It found a second live one immediately.** Forty of the section's first 53
+//! lines were `EVEX_Vps{r,l}{l,a}{w,d,q}` and `VPS{L,R}LDQ` reading
+//! `Runs -> Refuses` — twenty encodings at each bitness — whose memory *source*
+//! form reached `execute_vex_shift`, which read the source with
+//! `convert_register(inst.op_register(1))` and got `Register::None`. Only EVEX
+//! could reach it: the legacy and VEX shift-by-immediate forms encode their
+//! *destination* in `r/m`, and only the EVEX ones move it to `vvvv` and allow
+//! `xmm2/m128` as the source. Those forty lines are gone because the handler
+//! now reads that slot through `avx2_integer.rs`'s `read_vector_source`; what
+//! keeps them gone is `differential/evex_forms.rs`'s `MEM_SOURCE_ROSTER`
+//! against hardware and `evex_guard_test.rs`'s
+//! `an_evex_shift_by_immediate_reads_its_memory_source` against the VEX
+//! sibling, because a line disappearing from this file only says a handler
+//! stopped refusing — never that it started being right.
 //!
 //! **What it still cannot see**, stated so it is not read as more than it is:
 //!
 //! * *A wrong answer.* `Runs -> Runs` means both shapes reached a handler that
 //!   did not refuse, not that either computed the right thing. Correctness is
-//!   the differential oracle's job, and the oracle currently runs both shapes
-//!   of only ~100 of the 3,009 dual-shaped `CODE64` encodings — so the answer
-//!   of most memory forms is still unmeasured by anything. This section closes
-//!   the *dispatch* half of that gap and not the answer half.
+//!   the differential oracle's job, and the oracle runs both shapes of ~120 of
+//!   the 3,009 dual-shaped `CODE64` encodings — ~100 when the section landed,
+//!   plus the twenty EVEX shift-by-immediate rows above, and only on a host
+//!   with AVX-512VL — so the answer of most memory forms is still unmeasured by
+//!   the oracle. This section closes the *dispatch* half of that gap and not
+//!   the answer half. `tests/shape_equivalence.rs` is the instrument that
+//!   attacks the answer half without a host: for a dual-shaped encoding whose
+//!   `r/m` slot is a pure source, the two shapes fed identical bits must reach
+//!   identical state, and remu64 is its own reference for that.
 //! * *Two refusals with different words.* The comparison is on the outcome, not
 //!   on the message, so a shape refused for one reason and the other shape
 //!   refused for a different one is silent. Measured: the only encodings in

@@ -3994,26 +3994,6 @@ SHAPE64 Reservednop_rm32_r32_0F18 NoArm -> Unbuildable [round trip]
 SHAPE64 Reservednop_rm64_r64_0F18 NoArm -> Unbuildable [round trip]
 SHAPE64 Reservednop_rm32_r32_0F1C NoArm -> Unbuildable [round trip]
 SHAPE64 Reservednop_rm64_r64_0F1C NoArm -> Unbuildable [round trip]
-SHAPE64 EVEX_Vpsrlw_xmm_k1z_xmmm128_imm8 Runs -> Refuses
-SHAPE64 EVEX_Vpsrlw_ymm_k1z_ymmm256_imm8 Runs -> Refuses
-SHAPE64 EVEX_Vpsraw_xmm_k1z_xmmm128_imm8 Runs -> Refuses
-SHAPE64 EVEX_Vpsraw_ymm_k1z_ymmm256_imm8 Runs -> Refuses
-SHAPE64 EVEX_Vpsllw_xmm_k1z_xmmm128_imm8 Runs -> Refuses
-SHAPE64 EVEX_Vpsllw_ymm_k1z_ymmm256_imm8 Runs -> Refuses
-SHAPE64 EVEX_Vpsrld_xmm_k1z_xmmm128b32_imm8 Runs -> Refuses
-SHAPE64 EVEX_Vpsrld_ymm_k1z_ymmm256b32_imm8 Runs -> Refuses
-SHAPE64 EVEX_Vpsrad_xmm_k1z_xmmm128b32_imm8 Runs -> Refuses
-SHAPE64 EVEX_Vpsrad_ymm_k1z_ymmm256b32_imm8 Runs -> Refuses
-SHAPE64 EVEX_Vpslld_xmm_k1z_xmmm128b32_imm8 Runs -> Refuses
-SHAPE64 EVEX_Vpslld_ymm_k1z_ymmm256b32_imm8 Runs -> Refuses
-SHAPE64 EVEX_Vpsrlq_xmm_k1z_xmmm128b64_imm8 Runs -> Refuses
-SHAPE64 EVEX_Vpsrlq_ymm_k1z_ymmm256b64_imm8 Runs -> Refuses
-SHAPE64 EVEX_Vpsrldq_xmm_xmmm128_imm8 Runs -> Refuses
-SHAPE64 EVEX_Vpsrldq_ymm_ymmm256_imm8 Runs -> Refuses
-SHAPE64 EVEX_Vpsllq_xmm_k1z_xmmm128b64_imm8 Runs -> Refuses
-SHAPE64 EVEX_Vpsllq_ymm_k1z_ymmm256b64_imm8 Runs -> Refuses
-SHAPE64 EVEX_Vpslldq_xmm_xmmm128_imm8 Runs -> Refuses
-SHAPE64 EVEX_Vpslldq_ymm_ymmm256_imm8 Runs -> Refuses
 CODE32 Add_rm8_r8 Executes
 CODE32 Add_rm16_r16 Executes
 CODE32 Add_rm32_r32 Executes
@@ -7585,23 +7565,3 @@ SHAPE32 Reservednop_rm32_r32_0F0D NoArm -> Unbuildable [round trip]
 SHAPE32 Reservednop_rm16_r16_0F18 NoArm -> Unbuildable [round trip]
 SHAPE32 Reservednop_rm32_r32_0F18 NoArm -> Unbuildable [round trip]
 SHAPE32 Reservednop_rm32_r32_0F1C NoArm -> Unbuildable [round trip]
-SHAPE32 EVEX_Vpsrlw_xmm_k1z_xmmm128_imm8 Runs -> Refuses
-SHAPE32 EVEX_Vpsrlw_ymm_k1z_ymmm256_imm8 Runs -> Refuses
-SHAPE32 EVEX_Vpsraw_xmm_k1z_xmmm128_imm8 Runs -> Refuses
-SHAPE32 EVEX_Vpsraw_ymm_k1z_ymmm256_imm8 Runs -> Refuses
-SHAPE32 EVEX_Vpsllw_xmm_k1z_xmmm128_imm8 Runs -> Refuses
-SHAPE32 EVEX_Vpsllw_ymm_k1z_ymmm256_imm8 Runs -> Refuses
-SHAPE32 EVEX_Vpsrld_xmm_k1z_xmmm128b32_imm8 Runs -> Refuses
-SHAPE32 EVEX_Vpsrld_ymm_k1z_ymmm256b32_imm8 Runs -> Refuses
-SHAPE32 EVEX_Vpsrad_xmm_k1z_xmmm128b32_imm8 Runs -> Refuses
-SHAPE32 EVEX_Vpsrad_ymm_k1z_ymmm256b32_imm8 Runs -> Refuses
-SHAPE32 EVEX_Vpslld_xmm_k1z_xmmm128b32_imm8 Runs -> Refuses
-SHAPE32 EVEX_Vpslld_ymm_k1z_ymmm256b32_imm8 Runs -> Refuses
-SHAPE32 EVEX_Vpsrlq_xmm_k1z_xmmm128b64_imm8 Runs -> Refuses
-SHAPE32 EVEX_Vpsrlq_ymm_k1z_ymmm256b64_imm8 Runs -> Refuses
-SHAPE32 EVEX_Vpsrldq_xmm_xmmm128_imm8 Runs -> Refuses
-SHAPE32 EVEX_Vpsrldq_ymm_ymmm256_imm8 Runs -> Refuses
-SHAPE32 EVEX_Vpsllq_xmm_k1z_xmmm128b64_imm8 Runs -> Refuses
-SHAPE32 EVEX_Vpsllq_ymm_k1z_ymmm256b64_imm8 Runs -> Refuses
-SHAPE32 EVEX_Vpslldq_xmm_xmmm128_imm8 Runs -> Refuses
-SHAPE32 EVEX_Vpslldq_ymm_ymmm256_imm8 Runs -> Refuses
