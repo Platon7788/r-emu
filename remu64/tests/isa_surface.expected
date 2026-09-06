@@ -164,8 +164,8 @@ FEATURE WAITPKG unclaimed [CPUID.(00000007H,0):ECX bit 5 clear]
 FEATURE WIDE_KL unclaimed [unmapped]
 FEATURE X64 claimed [baseline]
 FEATURE XOP unclaimed [unmapped]
-FEATURE XSAVE unclaimed [CPUID.(00000001H):ECX bit 26 clear]
-FEATURE XSAVEC unclaimed [unmapped]
+FEATURE XSAVE claimed [CPUID.(00000001H):ECX bit 26 set]
+FEATURE XSAVEC claimed [CPUID.(0000000DH,1):EAX bit 1 set]
 FEATURE XSAVEOPT unclaimed [unmapped]
 CODE64 Add_rm8_r8 Executes
 CODE64 Add_rm16_r16 Executes
@@ -828,6 +828,7 @@ CODE64 Sidt_m1664 Executes
 CODE64 Smsw_rm16 Executes
 CODE64 Smsw_r32m16 Executes
 CODE64 Smsw_r64m16 Executes
+CODE64 Xgetbv Executes
 CODE64 Rdtscp Executes
 CODE64 Lar_r16_rm16 NoArm
 CODE64 Lar_r32_r32m16 NoArm
@@ -1810,6 +1811,10 @@ CODE64 Ldmxcsr_m32 Executes
 CODE64 VEX_Vldmxcsr_m32 Executes
 CODE64 Stmxcsr_m32 Executes
 CODE64 VEX_Vstmxcsr_m32 Executes
+CODE64 Xsave_mem Executes
+CODE64 Xsave64_mem Executes
+CODE64 Xrstor_mem Executes
+CODE64 Xrstor64_mem Executes
 CODE64 Clflush_m8 Executes
 CODE64 Clflushopt_m8 Executes
 CODE64 Lfence Executes
@@ -1954,6 +1959,8 @@ CODE64 EVEX_Vshufpd_ymm_k1z_ymm_ymmm256b64_imm8 Executes
 CODE64 EVEX_Vshufpd_zmm_k1z_zmm_zmmm512b64_imm8 RefusedByGuard [a 512-bit ZMM operand]
 CODE64 Cmpxchg8b_m64 Executes
 CODE64 Cmpxchg16b_m128 Executes
+CODE64 Xsavec_mem Executes
+CODE64 Xsavec64_mem Executes
 CODE64 Bswap_r16 Executes
 CODE64 Bswap_r32 Executes
 CODE64 Bswap_r64 Executes
@@ -4550,6 +4557,7 @@ CODE32 Sidt_m1632_16 Executes
 CODE32 Sidt_m1632 Executes
 CODE32 Smsw_rm16 Executes
 CODE32 Smsw_r32m16 Executes
+CODE32 Xgetbv Executes
 CODE32 Rdtscp Executes
 CODE32 Lar_r16_rm16 NoArm
 CODE32 Lar_r32_r32m16 NoArm
@@ -5458,6 +5466,8 @@ CODE32 Ldmxcsr_m32 Executes
 CODE32 VEX_Vldmxcsr_m32 Executes
 CODE32 Stmxcsr_m32 Executes
 CODE32 VEX_Vstmxcsr_m32 Executes
+CODE32 Xsave_mem Executes
+CODE32 Xrstor_mem Executes
 CODE32 Clflush_m8 Executes
 CODE32 Clflushopt_m8 Executes
 CODE32 Lfence Executes
@@ -5570,6 +5580,7 @@ CODE32 EVEX_Vshufpd_xmm_k1z_xmm_xmmm128b64_imm8 Executes
 CODE32 EVEX_Vshufpd_ymm_k1z_ymm_ymmm256b64_imm8 Executes
 CODE32 EVEX_Vshufpd_zmm_k1z_zmm_zmmm512b64_imm8 RefusedByGuard [a 512-bit ZMM operand]
 CODE32 Cmpxchg8b_m64 Executes
+CODE32 Xsavec_mem Executes
 CODE32 Bswap_r16 Executes
 CODE32 Bswap_r32 Executes
 CODE32 Addsubpd_xmm_xmmm128 Executes

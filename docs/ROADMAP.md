@@ -411,14 +411,14 @@ rather than rushed. They are small, and they are in the code the decode cache wi
   implying it had reproduced someone else's exercise. Anyone wanting a runnable fixture has the
   supported path: the minidump builder in `rdex/tests/minidump_context_test.rs`.
 
-### 3C — The SSE/SSE2 holes, measured (2026-09-02) — ~~**the production blocker**~~ **closed except 3C.8**
+### 3C — The SSE/SSE2 holes, measured (2026-09-02) — ~~**the production blocker**~~ **closed**
 
-> **Status 2026-09-05: 3C.1 through 3C.7 are all closed** — the wave records below are kept
+> **Status 2026-09-06: 3C.1 through 3C.8 are all closed** — the wave records below are kept
 > because each carries a finding that outlived it (the SDM's `HADDPS` pseudocode being wrong
 > about NaN order; `MPSADBW`'s roster running the two `imm8` values on which its bug was
-> invisible; `MOVSD xmm,xmm` merging where the load form zeroes). **3C.8 is the only open item
-> in this section**, and `production.md`'s queue now carries it beside P1.14, where CPUID leaf
-> `0x0D` makes it load-bearing.
+> invisible; `MOVSD xmm,xmm` merging where the load form zeroes). **3C.8 went with P1.14**,
+> which is where CPUID leaf `0x0D` became load-bearing; see its entry below for the decision
+> and the reason.
 
 **When this was written it was the most consequential thing found since Stage 2 closed, and it
 contradicted a claim this file makes.** Stage 1 records SSE4.1 and SSE4.2 as *complete* and
@@ -565,10 +565,26 @@ here — and each re-probed afterwards so the count is measured, not asserted:
   emulation is a no-op — a *hint* that halts the run is worse than the CPUID ambiguity behind it
   (Intel reads the bit as `PREFETCHW` alone, AMD as both, and our vendor string is neither); all
   eleven `Prefetch*_m8` rows `Executes`. Re-checked 2026-09-05 against `isa_surface.expected`.
-- `[ ]` **3C.8 max-leaf overclaim.** Leaf 0 reports a maximum standard leaf of `0x16` while
-  leaves 3-6 and 8-0x16 answer zeros; `0x80000000` reports `0x80000008` while `0x80000005`-`8`
-  do the same. Not feature bits, so outside the no-false-advertising rule as written, but the
-  same species — and leaf `0x0D` becomes load-bearing the moment `XSAVE` is re-advertised.
+- `[x]` **3C.8 max-leaf overclaim — closed with P1.14, by lowering both ceilings.** Leaf 0
+  reported a maximum standard leaf of `0x16` while leaves 3-6 and 8-`0x16` answered zeros;
+  `0x80000000` reported `0x80000008` while `0x80000005`-`8` did the same. Not feature bits, so
+  outside the no-false-advertising rule as written, but the same species — and leaf `0x0D`
+  became load-bearing the moment `XSAVE` was re-advertised.
+  **The decision, and why it went this way rather than answering the leaves.** The basic
+  maximum is now `0x0D` and the extended maximum `0x80000004`, each the highest leaf that
+  actually answers something. Answering the rest would mean inventing a cache hierarchy, a
+  topology and a base frequency for a processor that does not exist — the `SLDT`/`SMSW`
+  problem again, and at a scale where "invented but declared" stops being a small note. The
+  ceiling is the one number a guest reads to decide *which leaves to ask about at all*, so
+  lowering it is the smallest change that makes every remaining answer true.
+  **What is left answering zero below the ceiling is answering it in the SDM's own "nothing
+  here" encoding**, which is why lowering further would be wrong: leaf 2's all-zero
+  descriptors, leaf 4 with `EAX[4:0] = 0` ("no more cache levels"), leaf 5 (no MONITOR/MWAIT
+  — and `CPUID.(01H):ECX` bit 3 is clear to match), leaf 6 (no thermal/power management) and
+  leaf `0x0B` (no topology levels enumerated) all mean "there is nothing here". The two that
+  did **not** have such an encoding were the two that moved: leaf `0x0D`, where zero meant
+  "allocate a 0-byte save area", now answered in full; and `0x80000008`, where zero claims the
+  processor has zero physical and zero linear address bits, now out of range.
 
 ### 3B — The performance work itself
 

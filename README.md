@@ -326,19 +326,24 @@ because conflating them has caused a wrong claim here before:
 | the census | every encoding `isa_surface.expected` says the engine *claims and executes* | is there an oracle case behind this encoding? |
 | `cargo xtask coverage` | every distinct encoding that actually appears in 101 shipped binaries | does the engine run the code people ship? |
 
-At the time of writing the census answers **CODE64: 2271 covered / 0 uncovered / 131 named
-exemptions of 2402**, and **CODE32: 290 / 1838 / 129 of 2257**. An "exemption" always means *no
+At the time of writing the census answers **CODE64: 2271 covered / 7 uncovered / 131 named
+exemptions of 2409**, and **CODE32: 290 / 1842 / 129 of 2261**. An "exemption" always means *no
 case can be written and here is the argument* — 80-bit x87 memory operands, faults that would
 kill the test process, host state remu64 deliberately does not model — never "this is fine".
+"Uncovered" means the opposite: a case that could be written and has not been. The seven at
+`CODE64` are the XSAVE family, which entered the claimed set the day `CPUID.(01H):ECX` bit 26
+was set over handlers that dispatch.
 
 ## What remu64 does not do
 
 Written here rather than only in a plan, because a limitation recorded where nobody meets it is
 one nobody finds. The engine's own crate docs (`remu64/src/lib.rs`, "What this emulator does not
-model") carry the three absences that are decisions rather than gaps: **MMX** and the
-**descriptor queries** halt the guest with `UnsupportedInstruction`, and **`Mode16`** is
-flat-model-only and does *not* halt — it returns `Ok(())` and reads the wrong address, which is
-why it carries the loudest warning of the three. AVX-512 is refused per feature, as above.
+model") carry the four absences that are decisions rather than gaps: **MMX** and the
+**descriptor queries** halt the guest with `UnsupportedInstruction`; **extended processor state
+beyond x87/SSE/AVX** is refused by `XRSTOR` rather than half-restored, and `XCR0` is an openly
+invented constant; and **`Mode16`** is flat-model-only and does *not* halt — it returns `Ok(())`
+and reads the wrong address, which is why it carries the loudest warning of the four. AVX-512 is
+refused per feature, as above.
 
 Beyond the engine, the deliverable is a 2×2 — run a function out of a minidump *or* a PE file,
 at *either* width — and two of its cells are open:

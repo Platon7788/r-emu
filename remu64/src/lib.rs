@@ -16,15 +16,17 @@
 //!
 //! # What this emulator does not model
 //!
-//! Three things are absent by decision rather than by accident. **Two of the
-//! three fail loudly and the third does not**, and the difference is the most
-//! important thing on this page. MMX and the descriptor queries halt the guest
-//! with [`EmulatorError::UnsupportedInstruction`], so a caller sees the absence
-//! instead of a wrong answer. `Mode16` returns `Ok(())` and reads the wrong
-//! address — which is exactly why it carries the loudest warning of the three,
-//! and why it is spelled out below rather than merely listed. They are here at
-//! all because a limitation recorded only in a plan file is one the next reader
-//! does not find.
+//! Four things are absent by decision rather than by accident. **Three of the
+//! four fail loudly and the fourth does not**, and the difference is the most
+//! important thing on this page. MMX, the descriptor queries and the extended
+//! state this engine does not hold all halt the guest — with
+//! [`EmulatorError::UnsupportedInstruction`] or, for a malformed or
+//! over-ambitious XSAVE image, [`EmulatorError::FaultsInUserMode`] — so a
+//! caller sees the absence instead of a wrong answer. `Mode16` returns `Ok(())`
+//! and reads the wrong address — which is exactly why it carries the loudest
+//! warning of the four, and why it is spelled out below rather than merely
+//! listed. They are here at all because a limitation recorded only in a plan
+//! file is one the next reader does not find.
 //!
 //! **MMX.** There is no `MM` register file. [`CpuState`] holds no `MM` state,
 //! `CPUID.(01H):EDX` bit 23 is clear — executed, not asserted — and every
@@ -59,6 +61,22 @@
 //! being no table rather than impersonating some particular host. They read a
 //! register rather than query a table, and nothing about their answers is
 //! claimed beyond being settable.
+//!
+//! **Extended processor state beyond x87, SSE and AVX.** `XSAVE`, `XSAVE64`,
+//! `XSAVEC`, `XSAVEC64`, `XRSTOR`, `XRSTOR64` and `XGETBV` all execute, over
+//! state components 0 (x87), 1 (SSE) and 2 (`YMM_Hi128`) — the three this
+//! engine actually holds. `XCR0` is **a fixed invented constant, `0x7`**, not
+//! the host's: `XSETBV` is CPL-0 and has no dispatch arm, so no guest can
+//! change it, and `XGETBV` and `CPUID` leaf `0x0D` report that same constant
+//! rather than impersonating whatever the machine underneath happened to
+//! enable. A request for any other component is masked out of the save — the
+//! header then truthfully says it is not present — and an `XRSTOR` handed an
+//! image whose header *claims* one is refused with
+//! [`EmulatorError::FaultsInUserMode`], which is the `#GP` real hardware
+//! raises, rather than being restored three components' worth and called done.
+//! `XSAVEOPT`, `XSAVES` and `XRSTORS` have no arm and no CPUID bit;
+//! `FIP`/`FDP`/`FOP` are saved as zero, because the engine tracks no x87
+//! instruction or data pointer.
 //!
 //! **Real-mode segmentation.** [`EngineMode::Mode16`] decodes 16-bit code with a
 //! 2-byte stack slot and 16-bit addresses, on a **flat address space**. Loading

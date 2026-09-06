@@ -545,7 +545,7 @@ this table**; the census prints both, floored, on every run.
 | after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
 | --- | --- | --- | --- | --- | --- | --- |
 | before Stage 4 | hardware | author's own tests | hardware | — | yes | no |
-| **now (Stage 4A complete)** | **hardware, complete** — the `CODE64` gap list is empty; the remainder carry a written "no case can be written" argument | **hardware where the modes differ** — the BCD adjusts, INC/DEC-vs-REX, ARPL-vs-MOVSXD, absolute-disp32-vs-RIP-relative, SALC, the string address-size fallback, the 4-byte stack slot, PUSHA/POPA and the counter branches. **Dispatched-and-asserted elsewhere**, which is most of it | hardware | — | yes, x64 only | no |
+| **now (Stage 4A complete)** | **hardware for 2271 of 2409 `CODE64` encodings** — 131 carry a written "no case can be written" argument, and the `CODE64` gap list, empty when this row was written, now holds P1.14's seven XSAVE-family rows | **hardware where the modes differ** — the BCD adjusts, INC/DEC-vs-REX, ARPL-vs-MOVSXD, absolute-disp32-vs-RIP-relative, SALC, the string address-size fallback, the 4-byte stack slot, PUSHA/POPA and the counter branches. **Dispatched-and-asserted elsewhere**, which is most of it | hardware | — | yes, x64 only | no |
 | Stage 4 | hardware, complete | as above, plus 4B's semantics | hardware | — | yes, x64 only | no |
 | X9 | hardware, complete | **hardware, or a checked twin-coverage classification that is counted separately and never called covered** | hardware | — | yes, x64 only | no |
 | Stage 5 | hardware, complete | as X9 left it | hardware | — | yes, x64 only | **yes, x64, hardware-checked** |

@@ -393,12 +393,13 @@ measurement, not a claim.
   legacy form, and all six VEX encodings plus the two REX.W ones were missing. The `64` forms are
   a separate `iced` mnemonic, which is why the existing arm never caught them - P1.11's lesson,
   arriving again.
-  **`XSAVE`/`XRSTOR`/`XSETBV` was cut from this item and is now P1.14.** It is not a singleton
-  with a sibling already in the tree: `isa_surface.expected` records
-  `FEATURE XSAVE unclaimed [CPUID.(00000001H):ECX bit 26 clear]`, and that bit is clear *by
-  decision*. Implementing means flipping it, which pulls the whole family into the claimed set,
-  and it needs an `XCR0` model and the `XSTATE_BV` layout; `XSETBV` is ring-0 and outside the
-  claimed set regardless.
+  **`XSAVE`/`XRSTOR`/`XSETBV` was cut from this item and became P1.14, since closed.** It was not
+  a singleton with a sibling already in the tree: `isa_surface.expected` recorded
+  `FEATURE XSAVE unclaimed [CPUID.(00000001H):ECX bit 26 clear]`, and that bit was clear *by
+  decision*. Implementing meant flipping it, which pulled the whole family into the claimed set,
+  and it needed an `XCR0` model and the `XSTATE_BV` layout; `XSETBV` is ring-0 and outside the
+  claimed set regardless. The bit is now set and eleven encodings entered the claimed set as
+  `Executes`; see P1.14 below.
   **Measured after, with `cargo xtask coverage`** - the command M3 built, which is the point of
   having built it:
 
@@ -538,13 +539,13 @@ measurement, not a claim.
   against one measured site in 32.3 M instructions of shipped 32-bit Windows code.
   **Where a user meets the limitation**: `remu64/src/lib.rs`, "What this emulator does not model" -
   not this file.
-- [ ] **P1.14 `XSAVE`/`XRSTOR`/`XSETBV` - split out of P1.7, because it is a decision and not a
-  handler.** `CPUID.(01H):ECX` bit 26 is clear on purpose: the CPUID-honesty work cleared SEP, MSR
-  and XSAVE so that no bit advertises what does not dispatch. Implementing means setting it, which
-  by M1's design pulls the whole family into the claimed set at once, and needs an `XCR0` model
-  and the `XSTATE_BV` header layout. `XSETBV` is ring-0, so it is outside the claimed set by the
-  "not privileged" predicate whatever else is decided. `FXSAVE`/`FXRSTOR` already execute, and
-  `XSAVEC64`/`XRSTOR64` have arms.
+- [x] **P1.14 `XSAVE`/`XRSTOR`/`XSETBV` - done, and the bit is set.** `CPUID.(01H):ECX` bit 26 was
+  clear on purpose: the CPUID-honesty work cleared SEP, MSR and XSAVE so that no bit advertises
+  what does not dispatch. Implementing meant setting it, which by M1's design pulls the whole
+  family into the claimed set at once, and needed an `XCR0` model and the `XSTATE_BV` header
+  layout. `XSETBV` is ring-0, so it is outside the claimed set by the "not privileged" predicate
+  whatever else is decided. `FXSAVE`/`FXRSTOR` already executed, and `XSAVEC64`/`XRSTOR64` had
+  arms.
   **The plain-bug half is done.** It was recorded as "a hard-coded `0x037F` control word" and was
   larger: every field of component 0 was a constant and `ST0`-`ST7` were not written at all, while
   `XRSTOR64` called the restore "mostly a no-op" — so a guest that saved and restored around a
@@ -554,11 +555,100 @@ measurement, not a claim.
   component 0 is two writes around them, not one across. And MXCSR_MASK itself, which the two
   handlers disagreed about, was settled by executing `FXSAVE` on this CPU — `0x0000_FFFF`, so
   `FXSAVE`'s `0xFFFF_FFFF` was the wrong one — and is now a single constant.
-  **What remains here, both measured rather than assumed:** component 2 (`YMM_Hi128`) is
-  **dropped rather than refused** in both directions — `EDX:EAX=7` returns `Ok` with
-  `XSTATE_BV=0x3`, so the header claims YMM was in its initial state; and `CPUID` leaf `0x0D`
-  answers zeros at subleaves 0, 1 and 2, so a guest that sizes its buffer from it gets a 0-byte
-  allocation and 576 bytes written over it. Both are the "refuse rather than guess" rule, unmet.
+  **What remained, both measured rather than assumed, and both now closed:** component 2
+  (`YMM_Hi128`) was **dropped rather than refused** in both directions — `EDX:EAX=7` returned `Ok`
+  with `XSTATE_BV=0x3`, so the header claimed YMM was in its initial state; and `CPUID` leaf `0x0D`
+  answered zeros at subleaves 0, 1 and 2, so a guest that sized its buffer from it got a 0-byte
+  allocation and 576 bytes written over it. Both were the "refuse rather than guess" rule, unmet.
+
+  **Component 2 was implemented, not refused**, because remu64 holds YMM state and the AVX family
+  is hardware-verified — refusing is for what the engine cannot model, and that was not this. It
+  is 256 bytes at offset 576 holding bits 255:128 of YMM0-YMM15; `XRSTOR`'s component 1 keeps the
+  *legacy* XMM write so the two halves of one register file stay separately requestable.
+
+  **The `XINUSE` decision, which a guest reads the header to make.** `XSTATE_BV` is not a copy of
+  the request mask: a component in its initial configuration may be omitted and its bit then reads
+  0. remu64 reports **`XINUSE` as all-ones** — every requested component is written and its bit is
+  set, even when the state *is* the initial configuration. That is architecturally permitted (the
+  SDM is explicit that `XINUSE[i]` may be 1 for an initial component), it is the safe direction,
+  and it is what this host does for component 0: measured, an `FNINIT` immediately followed by
+  `XSAVE64` still came back with bit 0 **set**. So a clear bit in a remu64-produced header means
+  "you did not ask for it", never "it happened to be initial".
+
+  **Four things were settled by executing on this host rather than by reading the manual**, which
+  is what `tests/xsave_area_test.rs` now re-measures on every run: `CPUID.(0DH,2)` answers
+  `EAX = 0x100`, `EBX = 0x240`, so component 2 is 256 bytes at 576; `XSAVE` **merges** into
+  `XSTATE_BV` — `(OLD AND NOT RFBM) OR (XINUSE AND RFBM)` — and writes **no other header byte**,
+  neither `XCOMP_BV` nor the 48 reserved ones; `XSAVEC` writes both bitmaps and, likewise, none of
+  the 48. That last one was a live bug: this engine's `XSAVEC64` zeroed those 48 bytes of a guest's
+  buffer, and only running a real `XSAVEC64` over a filled buffer showed it.
+
+  **The formats were established before either arm was touched**, because conflating them is the
+  likeliest way to introduce a new silent wrong answer while fixing an old one. At this `XCR0` they
+  coincide: compaction packs the extended components named in `XCOMP_BV` from 576 upwards,
+  components 0 and 1 live in the legacy region and take no room there, and component 2 is therefore
+  always first and never padded (`CPUID.(0DH,2):ECX` bit 1 reads 0). One offset serves `XSAVE`,
+  `XSAVEC` and `XRSTOR`; `xsave_and_xsavec_agree_outside_the_header_bitmaps` asserts it rather than
+  assuming it.
+
+  **`XCR0` is a fixed invented `0x7`, and every reader of it reads the one constant** — `XGETBV`,
+  leaf `0x0D`, and the RFBM masking in all three save/restore handlers. It is invented in the
+  `SLDT`/`SMSW` sense and said to be: the host's `XGETBV` answers `0xFF` here, and reporting that
+  would promise components this engine does not hold. It is a *constant* because nothing can change
+  it — `XSETBV` is CPL-0 and has no arm — and the limitation is stated in `remu64/src/lib.rs`,
+  where a user of the crate meets it, rather than only here.
+
+  **What is refused, loudly, is everything else in a header.** `XRSTOR` `#GP`s on an `XSTATE_BV` or
+  compacted `XCOMP_BV` naming a component outside `XCR0` (an AVX-512 image, say), on an
+  `XSTATE_BV` the compacted image left no room for, on a non-zero `XCOMP_BV` in a standard-format
+  image, and on non-zero reserved header bytes. The last two are reachable rather than theoretical
+  precisely *because* neither save instruction writes those bytes.
+
+  **The bit was then set, after enumerating what it promises**: `XSAVE`, `XSAVE64`, `XRSTOR`,
+  `XRSTOR64` and `XGETBV` all dispatch; `XSETBV` is the fifth and is CPL-0, outside the claimed set
+  by the same predicate that exempts `SYSRET`. A second bit went with it — `CPUID.(0DH,1):EAX`
+  bit 1, XSAVEC — because `XRSTOR`'s acceptance of a compacted image is conditioned on exactly that
+  bit, and this engine has produced and consumed compacted images since long before the leaf
+  answered; leaving it clear would have said, one level up, that the pair cannot work. `XSAVEOPT`
+  and `XSAVES` stay clear and have no arm. `isa_surface.expected` moved by 13 lines: two `FEATURE`
+  rows flip to `claimed`, and **eleven encodings enter the claimed set, all eleven `Executes`** —
+  no new `NoArm`, `RefusedByGuard` or `DecoderRejects` at either bitness.
+
+  **The one thing it left open, stated rather than buried: the `CODE64` gap list is no longer
+  empty.** The census moved from 2271/0/131 of 2402 to **2271/7/131 of 2409**, and CODE32 from
+  290/1838/129 of 2257 to **290/1842/129 of 2261**. The seven are `Xsave_mem`, `Xsave64_mem`,
+  `Xsavec_mem`, `Xsavec64_mem`, `Xrstor_mem`, `Xrstor64_mem` and `Xgetbv`. That is the price of
+  the bit and it was paid deliberately: the alternative was a clear bit over four instructions
+  that dispatch, which is the dishonesty the bit exists to prevent. It is recorded here, in
+  `census.rs`'s floor comment, in `differential/main.rs`'s snapshot, in both READMEs and in
+  `dual-architecture.md`, because a number left standing after it stopped being true is the
+  defect this tree spends the most effort removing.
+- [ ] **P1.15 the XSAVE family's oracle cases — costed here, not started.** Six of P1.14's seven
+  gap rows are writable; the seventh is not, and the difference is the whole item.
+  **`differential/x87.rs`'s `the_legacy_save_area` is the shape**: `fill; save; erase; fninit;
+  restore; save; erase`, a sequence that *builds* the state it saves so nothing crosses the
+  oracle boundary, with erasures bisected rather than assumed. It already proves three of the
+  four fields that look incomparable are not — FIP[31:0] is erased and FOP/FDP/FDS are
+  *compared*, the ST slots are exact because the sequence loads drawn `m64fp` values, and
+  MXCSR_MASK is compared rather than erased.
+  **What is this family's own**, and what the item actually costs: `XSTATE_BV` has to be
+  normalised between the save and the restore, because the host computes it from *its* `XINUSE`
+  and remu64 reports `XINUSE` as all-ones; the header's `XCOMP_BV` and 48 reserved bytes have to
+  be zeroed before the `XRSTOR` or **both** engines `#GP` — which is a fact about the format
+  rather than an inconvenience; and all sixteen XMM and YMM registers have to be *set* by the
+  sequence, since the oracle seeds only the drawn pair and the rest of the host stub's register
+  file is whatever it was handed. Two 832-byte images will not fit where two 512-byte ones do,
+  so the slot map needs checking before anything is written.
+  **`XGETBV` is the row that wants an exemption instead**: the host's `XCR0` is whatever its OS
+  enabled — `0xFF` on this machine — and remu64's is an invented `0x7`. A case would pin remu64's
+  constant to this host's, which is exactly what the `SLDT`/`SMSW` exemption already refuses.
+  Whoever takes this should write that exemption *first*, so the gap list shrinks to six before
+  a line of oracle code is written and the two halves cannot be confused.
+
+  **`docs/ROADMAP.md` 3C.8 went with it**, since it is the same bug one level up: the basic maximum
+  leaf came down from `0x16` to `0x0D` and the extended one from `0x80000008` to `0x80000004` —
+  each the highest that answers anything. See the ROADMAP entry for why lowering beat answering,
+  and for the list of leaves whose zero *is* the SDM's "nothing here" encoding.
 
 **Moved:** P1.3's 33 remaining x87 encodings are **no longer Phase 1**; they belong immediately
 before Phase 3. They appear in **28-38 of 43 `SysWOW64` binaries** (the integer family,
@@ -793,8 +883,9 @@ distinct cases, with a floor under each. What has *not* changed is the shape: th
   what `counters32.rs` separates is ECX from **CX**), and `Leavew`/`Enterw` decode identically in
   64-bit mode leaving only an unreachable stack-pointer wrap. Both rejections were re-proved by the
   reviewer's own mutations rather than accepted.
-- [ ] **X9. Decide what the 1,838 uncovered `CODE32` rows are owed** — a rule, not 1,838 cases.
-  With the CODE64 gap list closed at 2271/0/131, the census's remaining number is the 32-bit one,
+- [ ] **X9. Decide what the 1,842 uncovered `CODE32` rows are owed** — a rule, not 1,842 cases.
+  (1,838 when this was written; P1.14's four 32-bit XSAVE rows are the difference.)
+  With the CODE64 gap list down to P1.14's seven rows, the census's remaining number is the 32-bit one,
   and taking it literally would be a mistake: the great majority of those rows reach a handler that
   is **mode-independent**, whose CODE64 twin is already oracle-covered, and a second case for it
   would draw different bytes to exercise identical code. Six waves have each taken the twins that
@@ -1119,10 +1210,11 @@ the two disagree, the items are right and this is stale.
 | --- | --- | --- |
 | 1 | **X1** Mode32 coverage as a derived number, then the cases where the modes differ | **done** — `census.rs`, two floors |
 | 2 | **P1.12** what "complete" means, as a *mechanism* | **done, and it did what it was moved up to do** — it found the rest of Phase 1 instead of assuming it. See the measurement below; it changes rows 3 and 4 |
-| 2a | **the 233** — close the gap list the census produced, broadest batch first | **done. The CODE64 gap list is empty**: 2271 covered / 0 uncovered / 131 exempt, every `Executes` row at that bitness accounted for. Six waves, cut from the measurement rather than from a roster nobody re-read. Ten engine bugs and one unimplemented instruction found on the way. The 1,838 remaining CODE32 rows are row 3's problem, not this one's — see below |
+| 2a | **the 233** — close the gap list the census produced, broadest batch first | **done. The CODE64 gap list was emptied**: 2271 covered / 0 uncovered / 131 exempt, every `Executes` row at that bitness accounted for. Six waves, cut from the measurement rather than from a roster nobody re-read. Ten engine bugs and one unimplemented instruction found on the way. The 1,838 remaining CODE32 rows are row 3's problem, not this one's — see below. **It did not stay empty**: row 4's P1.14 set `CPUID.(01H):ECX` bit 26 and brought seven uncovered XSAVE-family rows in with it (CODE32: 1,838 → 1,842), which is the measurement working rather than this row coming undone |
 | 3 | **X2, X3, P1.13, P5.5/X5, and the CODE32 rule** — the decisions wave | **done.** Five "decide in writing" items, answered by measurement rather than by argument, and one of the measurements changed the shape of the other four. **X3 first, because it was load-bearing:** `BOUND`/`LES`/`LDS` are data, and so is essentially all of the rest of the 32-bit tail — 99.3% of its sites are bytes an anchored decode never touches, 23.33% of all linearly-swept 32-bit instructions are starts under an export-anchored decode against 0.73% of the tail's 53,642 sites, a ~32x over-count, with the mechanism being jump tables inside `.text` rather than a desynchronised decoder. That discount then decided two more items by removing their premise: **X2**'s five descriptor queries drop from 605 sites in 13-16 of 43 binaries to **one** anchored site, and **P1.13**'s MMX from 6,856 to **one**, 91% of it a single blob in `WindowsCodecs.dll` at up to 61% MMX-per-page. Both are therefore refused/documented rather than built, and the refusals stay in the fall-through arm — an explicit refusing arm would classify as `Executes` and make the tree look *more* covered. **P5.5/X5** documents `Mode16` as flat-model-only, on the fact `dual-architecture.md` 4B.8 had already diagnosed and this item did not carry: loading a segment register writes the selector and not the base, so `DS:[BX]` resolves to `BX`. 4B.8 is closed with it. **X9** is designed and costed rather than implemented: the twin relation is string equality on the same `Code` (2,101 of 2,257 rows), mode-independence is a mode-equivalence probe rather than an assertion, `EngineMode` is read in exactly three places in the engine (only two of them live), and the residue is **110 rows with no twin at all — precisely X1's categories — plus ten that touch the stack**, so 120 to 275 depending on whether a scaffolding-only twin counts. One wave, not four. Every limitation is now stated where a user of the crate meets it (`remu64/src/lib.rs`, `cpu.rs`, `engine.rs`) rather than only here |
 | 3b | **X9 implemented** — the twin-coverage classification plus its own floor, and the real cases for the residue | **added 2026-09-05: this row was missing.** Row 3 closed X9's *design*; nothing in the queue then dispatched the wave that builds it, so the largest open correctness number in the tree (1,838 uncovered `CODE32` rows) had no position in the execution order. One wave — the mode-equivalence probe, the census classification with a separate floor, and 120–275 real cases depending on how a scaffolding-only twin is judged |
-| 4 | **P1.14** `XSAVE`/`XRSTOR` | the last Phase 1 item that is a handler as well as a decision; needs `XCR0` and the `XSTATE_BV` layout. **Take `docs/ROADMAP.md` 3C.8 with it** — leaf 0 claims a maximum standard leaf of `0x16` while leaves 3-6 and 8-`0x16` answer zeros, and leaf `0x0D` is exactly the one that becomes load-bearing the moment `XSAVE` is advertised (verified 2026-09-05: `system.rs:28` still returns `0x16`, `:228` still returns `0x80000008`) |
+| 4 | **P1.14** `XSAVE`/`XRSTOR` | **done.** Component 2 implemented rather than refused, leaf `0x0D` answered from the same constants the handlers write with, `CPUID.(01H):ECX` bit 26 set, and eleven encodings entered the claimed set as `Executes`. `docs/ROADMAP.md` 3C.8 went with it: both max-leaf ceilings came down to the highest leaf that answers. Four facts were settled by executing on this host — component 2's offset and size, and which header bytes `XSAVE` and `XSAVEC` actually write, which found a live bug (`XSAVEC64` was zeroing 48 reserved bytes no such instruction touches) |
+| 4a | **P1.15** the XSAVE family's oracle cases | row 4 emptied its own CODE64 gap list into seven rows and said so. Six are writable on `the_legacy_save_area`'s shape; `XGETBV` wants a named exemption instead, and writing that first is what keeps the two halves distinct. **This is what stands between row 5 and the words it uses** |
 | 5 | — | **Phase 1 complete**: the 64-bit ISA claim becomes "hardware, complete" |
 | 6 | **Stage 5 wave A** — 5.1 trampoline sizing, 5.2 PE parse + section mapping, 5.3 relocations | **the dependency question is smaller than this row assumed, and it was checked rather than assumed.** `remu64-coverage/src/pe.rs` is already a 431-line hand-rolled PE reader that resolves sections, the image base and the data directories, **and it already handles PE32 and PE32+ at their differing offsets** (`0x10b`: base at opt+28, directories at opt+96; `0x20b`: opt+24 and opt+112), with a unit test for each. Its doc comment argues *against* `object`/`goblin` on the grounds that a coverage number must not be blamable on a third parser's opinion about a malformed image. So the choice is three ways, not two — adopt `object`, extend this parser, or a third crate — and the argument does **not** transfer unexamined, because it was made for a read-only corpus sweep and Stage 5 needs relocations, imports and mapping into a live address space, which is the real new surface |
 | 7 | **the X6 genericity decision**, taken *before* 5.4 is written | one design question, cheap now and expensive later: what type is `PeProcess` generic over, given PE32's different optional header. **Partly pre-answered by row 6's finding**: `pe.rs` handles the two magics by resolving both layouts into one flat struct with a `bitness` field, rather than by a generic. That is one of the two candidate answers, already written and already tested in this tree — so X6 is now "is the flat-struct-plus-bitness shape enough once relocations, imports and a TEB are involved, or does `PeProcess` need the type parameter", which is a sharper question than the row was carrying |
@@ -1144,11 +1236,21 @@ Over `isa_surface.expected`'s claimed set:
 
 | | CODE64 | CODE32 |
 | --- | --- | --- |
-| `Executes` rows | 2402 | 2257 |
+| `Executes` rows | 2402 → **2409** | 2257 → **2261** |
 | oracle-covered | **2271** | **290** |
-| **not covered** | **0** | **1838** |
+| **not covered** | 0 → **7** | 1838 → **1842** |
 | named exemption | 131 | 129 |
 | covered but not `Executes` | **0** | **0** |
+
+The second number in each moved column is P1.14's, and it is the honest cost of setting
+`CPUID.(01H):ECX` bit 26: the XSAVE family entered the claimed set as eleven `Executes` rows with
+no oracle case behind any of them. **The `CODE64` gap list was empty for one phase and is now seven
+rows** — `Xsave_mem`, `Xsave64_mem`, `Xsavec_mem`, `Xsavec64_mem`, `Xrstor_mem`, `Xrstor64_mem` and
+`Xgetbv`. The alternative was a clear bit over four instructions that dispatch, which is the
+dishonesty the bit exists to prevent. What a case would have to erase, and why that is costed work
+rather than an impossibility, is written at `execute_xsave` in
+`remu64/src/engine/instructions/system.rs`; `XGETBV` alone is genuinely uncomparable, since the
+host's `XCR0` is its OS's and remu64's is an invented constant.
 
 **These numbers were 541 and 609 for one commit, and the correction is the more
 useful half of this item.** The largest exemption removed 500 EVEX rows on a reason that described
@@ -1236,7 +1338,7 @@ and it may well lengthen that worklist, which is the point.
 
 | after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
 | --- | --- | --- | --- | --- | --- | --- |
-| today | **hardware for 2271 of 2402 encodings, and the other 131 carry a named "a case cannot be written" argument** — the CODE64 gap list is empty (85.6% of *shipped-binary* encodings execute — a different denominator) | **hardware where the modes differ** (X1 done: the stack width, `PUSHA`/`POPA`, the counter branches, BCD, the decode divergences, the strings); dispatched-only elsewhere | hardware | — | yes | no |
+| today | **hardware for 2271 of 2409 encodings; 131 carry a named "a case cannot be written" argument and 7 are P1.14's XSAVE family, dispatching with no case yet** (85.6% of *shipped-binary* encodings execute — a different denominator) | **hardware where the modes differ** (X1 done: the stack width, `PUSHA`/`POPA`, the counter branches, BCD, the decode divergences, the strings); dispatched-only elsewhere | hardware | — | yes | no |
 | Phase 1 | hardware, **complete** | unchanged — Phase 1 is a 64-bit phase | hardware | — | yes | no |
 | Phase 2 | complete | as X1 left it | hardware | — | yes | **x64, hardware-checked**; x86 not loadable |
 | Phase 3 / X4 | complete | as X1 left it | hardware | **hardware** (6.7) | yes | x64 hardware-checked; x86 only after **X6** |

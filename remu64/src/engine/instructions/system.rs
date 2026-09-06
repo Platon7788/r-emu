@@ -5,6 +5,97 @@ use crate::memory::MemoryTrait;
 use crate::{HookManager, Register};
 use iced_x86::{Instruction, OpKind, Register as IcedRegister};
 
+/// `XCR0` as this engine models it: x87 (bit 0), SSE (bit 1) and `YMM_Hi128`
+/// (bit 2) — state components 0, 1 and 2, which are exactly the ones remu64
+/// holds and exactly the ones `CPUID.(01H):ECX` advertises (SSE, AVX; no
+/// AVX-512, and `evex.rs` refuses a 512-bit operand before dispatch).
+///
+/// **It is an invented constant, not the host's, and nothing here claims
+/// otherwise.** `XGETBV` on the machine this was written on answers `0xFF` —
+/// that OS has enabled AVX-512 and MPX state as well — and reporting the
+/// host's value would promise components this engine does not hold. It is a
+/// *constant* because nothing can change it: `XSETBV` is CPL-0 and has no
+/// dispatch arm, so no guest can write `XCR0`.
+///
+/// Every reader of it is here: `XGETBV`, `CPUID` leaf `0x0D`, and the RFBM
+/// masking in `XSAVE`/`XSAVEC`/`XRSTOR`. That single source is what makes the
+/// three agree — the area size leaf `0x0D` reports is the size the handlers
+/// write, because both are derived from this one value rather than written
+/// down twice.
+pub(crate) const XCR0: u64 = X_COMPONENT_X87 | X_COMPONENT_SSE | X_COMPONENT_YMM_HI128;
+
+/// State component 0: the x87 FPU state, in the legacy region.
+pub(crate) const X_COMPONENT_X87: u64 = 1 << 0;
+/// State component 1: MXCSR and the low 128 bits of XMM0-XMM15, also in the
+/// legacy region.
+pub(crate) const X_COMPONENT_SSE: u64 = 1 << 1;
+/// State component 2: bits 255:128 of YMM0-YMM15, in the extended region.
+pub(crate) const X_COMPONENT_YMM_HI128: u64 = 1 << 2;
+
+/// `XSTATE_BV`, the first eight bytes of the 64-byte XSAVE header.
+const XSTATE_BV_OFFSET: u64 = 512;
+/// `XCOMP_BV`, the next eight.
+const XCOMP_BV_OFFSET: u64 = 520;
+/// Bit 63 of `XCOMP_BV`: this image is in the compacted format.
+const XCOMP_BV_COMPACTED: u64 = 1 << 63;
+/// The 48 reserved bytes that close the header — which **no instruction in
+/// this family writes**; see [`ExecutionContext::execute_xsave`].
+const XSAVE_HEADER_RESERVED_OFFSET: u64 = 528;
+const XSAVE_HEADER_RESERVED_SIZE: usize = 48;
+
+/// Where state component 2 (`YMM_Hi128`) begins, and how long it is.
+///
+/// **Measured, not derived.** `CPUID.(0DH,2)` on this host answers
+/// `EAX = 0x0000_0100` (256 bytes) and `EBX = 0x0000_0240` (offset 576) —
+/// the standard format's fixed position for the first extended component,
+/// immediately after the header. `tests/xsave_area_test.rs` re-measures it
+/// there rather than trusting this comment.
+///
+/// The *compacted* format puts it at 576 too, and that is a fact about this
+/// [`XCR0`] rather than a coincidence to lean on unexamined: compaction packs
+/// the components named in `XCOMP_BV` in ascending order from 576, components
+/// 0 and 1 live in the legacy region and take no room there, and component 2
+/// is therefore always the first extended component and never padded
+/// (`CPUID.(0DH,2):ECX` bit 1, "64-byte aligned", reads 0). So one offset
+/// serves `XSAVE`, `XSAVEC` and `XRSTOR` alike. Adding a component between 2
+/// and the legacy region is impossible; adding one *above* 2 would need its
+/// own offset but would not move this one.
+const YMM_HI128_OFFSET: u64 = 576;
+const YMM_HI128_SIZE: usize = 256;
+
+/// The size of the whole save area for [`XCR0`], in either format: the
+/// 512-byte legacy region, the 64-byte header, and component 2's 256 bytes.
+///
+/// This is what `CPUID.(0DH,0):EBX`/`ECX` and `CPUID.(0DH,1):EBX` report, and
+/// it is computed from the same two numbers the handlers write with — so a
+/// guest that sizes its buffer from `CPUID` and then executes `XSAVE` cannot
+/// have a byte written past the end of it. `tests/xsave_area_test.rs` asserts
+/// exactly that, because "consistent by construction" is a claim that stops
+/// being true the first time someone edits one of the two.
+pub(crate) const XSAVE_AREA_SIZE: u32 = YMM_HI128_OFFSET as u32 + YMM_HI128_SIZE as u32;
+
+/// The sixteen YMM registers in the order state component 2 lays them out —
+/// the same register order, and the same 16-byte stride, that component 1 uses
+/// for their low halves.
+const YMM_REGISTERS: [Register; 16] = [
+    Register::YMM0,
+    Register::YMM1,
+    Register::YMM2,
+    Register::YMM3,
+    Register::YMM4,
+    Register::YMM5,
+    Register::YMM6,
+    Register::YMM7,
+    Register::YMM8,
+    Register::YMM9,
+    Register::YMM10,
+    Register::YMM11,
+    Register::YMM12,
+    Register::YMM13,
+    Register::YMM14,
+    Register::YMM15,
+];
+
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
     pub(crate) fn execute_cpuid(&mut self, _inst: &Instruction) -> Result<()> {
         // CPUID: CPU Identification
@@ -24,8 +115,28 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // vendor ID rather than the previous "AMDEmu64Rust", which
                 // (besides being a joke string) had EDX/ECX swapped
                 // relative to how hardware actually orders the chunks.
+                //
+                // **The maximum was 0x16 and is now 0x0D**, the highest leaf
+                // that answers anything (ROADMAP 3C.8). A guest reads this
+                // number to decide which leaves are worth executing, so
+                // claiming 0x16 over leaves 0x0E-0x16 that all answer zeros
+                // is the same shape as a feature bit over a missing handler:
+                // it invites software to trust a zero. Leaf 0x0D is exactly
+                // the leaf that became load-bearing the moment XSAVE was
+                // advertised, and lowering the ceiling to it is the smallest
+                // claim that is wholly true.
+                //
+                // The leaves at or below 0x0D that still answer zeros do so
+                // *in the encoding the SDM gives zero*: leaf 2 all-zero
+                // descriptors, leaf 4 with EAX[4:0]=0 ("no more cache
+                // levels"), leaf 5 (no MONITOR/MWAIT — and CPUID.1:ECX bit 3
+                // is clear to match), leaf 6 (no thermal/power management),
+                // leaf 0x0B (no topology levels enumerated). Those are "there
+                // is nothing here", not "here is a wrong number". Leaf 0x0D
+                // was the one where zero meant "allocate zero bytes", and it
+                // is answered below.
                 (
-                    0x16,       // Maximum supported standard level
+                    0x0D,       // Maximum supported standard level
                     0x756d6552, // "Remu"
                     0x726f7461, // "ator"
                     0x6c756d45, // "Emul"
@@ -60,15 +171,25 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // to survive being executed, and every bit cleared here has
                 // to *stay* unimplemented until someone turns it back on.
                 //
-                // ECX — cleared relative to a real CPU's word:
-                //   bit 26 XSAVE — XSAVE/XRSTOR have no dispatch arm. Only
-                //     XGETBV (which OSXSAVE, bit 27, is what actually
-                //     promises), XSAVEC64 and XRSTOR64 do, and leaf 0x0D —
-                //     which is how software sizes the save area — answers
-                //     zeros, so a believer would XSAVE into a 0-byte buffer.
-                //     Turn it back on with XSAVE/XRSTOR *and* leaf 0x0D.
-                // Left set: SSE3, PCLMULQDQ, SSSE3, FMA, CMPXCHG16B, SSE4.1,
-                // SSE4.2, POPCNT, AES, OSXSAVE and AVX.
+                // ECX — nothing is cleared here any more. Left set: SSE3,
+                // PCLMULQDQ, SSSE3, FMA, CMPXCHG16B, SSE4.1, SSE4.2, POPCNT,
+                // AES, XSAVE, OSXSAVE and AVX.
+                //
+                //   bit 26 XSAVE — set by P1.14, and it was clear for two
+                //     concrete reasons that both had to go first. `XSAVE`,
+                //     `XSAVE64`, `XRSTOR` and `XRSTOR64` had no dispatch arm
+                //     (only `XGETBV`, which is OSXSAVE's promise, and
+                //     `XSAVEC64`/`XRSTOR64`); and leaf 0x0D — the *only*
+                //     architecturally sanctioned way for software to size the
+                //     save area — answered zeros, so a believer allocated
+                //     0 bytes and had 576 written over it. All four now
+                //     dispatch, and leaf 0x0D answers below with sizes
+                //     derived from the same constants the handlers write
+                //     with. `XSETBV` is the fifth instruction this bit
+                //     promises and it is CPL-0, so it cannot appear in a
+                //     user-mode trace and is out of the claimed set by the
+                //     same "not privileged" rule that exempts SYSRET; XCR0 is
+                //     therefore fixed and unwritable (see `XCR0`).
                 //
                 //   bit 25 AES — set by P1.8b, the last piece of P1.8, and not
                 //     before all six of its instructions dispatched:
@@ -126,7 +247,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 (
                     0x000906EA,    // Version info
                     0x00040800,    // Brand/Cache info
-                    0x1A983203,    // ECX
+                    0x1E983203,    // ECX
                     0xBF6BF3DFu32, // EDX
                 )
             }
@@ -222,10 +343,96 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     0x00000000, // Extended features EDX
                 )
             }
+            // Processor Extended State Enumeration.
+            //
+            // This whole leaf answered zeros until P1.14, while
+            // CPUID.(01H):ECX bit 26 was clear — which was consistent, and
+            // was the reason the bit had to stay clear. It is the only
+            // architecturally sanctioned way for software to size an XSAVE
+            // area: `EBX` here is the number a guest passes to its allocator
+            // before executing XSAVE, so a zero is not a missing answer, it
+            // is a 0-byte buffer with 832 bytes written over it.
+            //
+            // Every number below is derived from `XCR0` and the component
+            // constants the handlers themselves use, so the leaf cannot
+            // promise a component the handlers drop or a size they exceed —
+            // which is the defect one level down that made this item exist.
+            0x0D if sub_function == 0 => {
+                // EDX:EAX — the components XCR0 may enable, i.e. the ones
+                // this engine implements: x87, SSE, YMM_Hi128.
+                // EBX — the save-area size for the components currently
+                // enabled in XCR0; ECX — the size for every component
+                // supported whether enabled or not. XCR0 is fixed here (no
+                // XSETBV), so the two are the same number.
+                (
+                    XCR0 as u32,
+                    XSAVE_AREA_SIZE,
+                    XSAVE_AREA_SIZE,
+                    (XCR0 >> 32) as u32,
+                )
+            }
+            0x0D if sub_function == 1 => {
+                // EAX bit 0 XSAVEOPT, bit 1 XSAVEC, bit 2 XGETBV with ECX=1,
+                // bit 3 XSAVES/XRSTORS.
+                //
+                // Only XSAVEC is claimed, and it is claimed because both its
+                // encodings dispatch — and because XRSTOR's acceptance of a
+                // compacted image is conditioned on exactly this bit
+                // ("#GP if XCOMP_BV[63] = 1 and CPUID.(0DH,1):EAX.XSAVEC =
+                // 0"). `XSAVEC64` has produced compacted images in this
+                // engine since long before this leaf answered, and
+                // `XRSTOR64` has consumed them; leaving the bit clear would
+                // have said, one level up, that the pair cannot work.
+                //
+                // XSAVEOPT is not claimed: it saves only components whose
+                // XINUSE bit is set, and this engine reports XINUSE as
+                // all-ones (see `execute_xsave`), so an XSAVEOPT here would
+                // be an XSAVE with a different name — which is legal, but
+                // there is no arm for it and this file does not advertise
+                // what does not dispatch. XSAVES/XRSTORS are supervisor
+                // instructions over IA32_XSS, which this engine has no model
+                // for; ECX and EDX, the supervisor component bitmap, are
+                // zero to match.
+                //
+                // EBX is the size of the *compacted* area for the enabled
+                // components. At this XCR0 the compacted and standard layouts
+                // coincide (see `YMM_HI128_OFFSET`), so it is the same size
+                // again — and it being the same is a measured property of
+                // this component set, not an assumption: leaf 0x0D subleaf 1
+                // EBX on the host answers 0x0A00 against subleaf 0's 0x0A80,
+                // because *that* CPU has components the compaction actually
+                // squeezes.
+                (0b10, XSAVE_AREA_SIZE, 0, 0)
+            }
+            0x0D if sub_function == 2 => {
+                // EAX size, EBX offset, ECX bit 0 = "used by XSAVES only"
+                // (0: this is user state), bit 1 = "must be 64-byte aligned
+                // in a compacted area" (0), EDX reserved.
+                //
+                // Measured on this host, which answers exactly this pair:
+                // CPUID.(0DH,2) EAX = 0x0000_0100, EBX = 0x0000_0240.
+                (YMM_HI128_SIZE as u32, YMM_HI128_OFFSET as u32, 0, 0)
+            }
+            // Subleaves 3 and up fall through to zeros, and zero is the right
+            // answer rather than a gap: subleaf n describes component n, XCR0
+            // above names no component past 2, and the SDM's rule for a
+            // component a processor does not support is that its subleaf
+            // returns zero in all four registers.
+
             // Extended CPUID Information
             0x80000000 => {
-                // Maximum extended function supported
-                (0x80000008u32, 0, 0, 0)
+                // Maximum extended function supported.
+                //
+                // **Was 0x80000008 and is now 0x80000004**, for the same
+                // reason the basic maximum came down to 0x0D: 0x80000004 is
+                // the last leaf that answers anything (the third quarter of
+                // the brand string). 0x80000005 and 0x80000006 answering zero
+                // would be readable as "no L1/L2 cache information", but
+                // 0x80000008 returning zero says the processor has **zero
+                // physical and zero linear address bits**, which is not a
+                // "not enumerated" encoding — it is a wrong number, and
+                // allocators and address-canonicalisation checks read it.
+                (0x80000004u32, 0, 0, 0)
             }
             // Extended Processor Info and Feature Bits
             0x80000001 => {
@@ -294,9 +501,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///
     /// ECX selects the XCR; only XCR0 (ECX=0) is architecturally defined here,
     /// so any other index is the real #GP a real CPU raises for an
-    /// unsupported/reserved index, not a made-up answer. XCR0 itself is fixed
-    /// at x87 | SSE | AVX (bits 0-2), matching the AVX support CPUID.1:ECX
-    /// advertises: an OS that had enabled AVX state would report exactly this.
+    /// unsupported/reserved index, not a made-up answer. The value itself is
+    /// the [`XCR0`] constant — the same one `CPUID` leaf `0x0D` enumerates and
+    /// the XSAVE family masks its request against, so what a guest is told
+    /// here, what it is told to allocate, and what the handlers write cannot
+    /// disagree.
     pub(crate) fn execute_xgetbv(&mut self, _inst: &Instruction) -> Result<()> {
         let xcr = self.engine.cpu.read_reg(Register::RCX) as u32;
         if xcr != 0 {
@@ -305,8 +514,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             )));
         }
 
-        // x87 (bit 0) | SSE (bit 1) | AVX (bit 2)
-        let xcr0: u64 = 0x7;
+        let xcr0: u64 = XCR0;
         let rax =
             (self.engine.cpu.read_reg(Register::RAX) & 0xFFFFFFFF00000000) | (xcr0 & 0xFFFFFFFF);
         let rdx = (self.engine.cpu.read_reg(Register::RDX) & 0xFFFFFFFF00000000) | (xcr0 >> 32);
@@ -706,240 +914,389 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    /// XSAVEC64: save the state components EDX:EAX asks for, in the compacted
-    /// format. Components 0 (x87) and 1 (SSE) live in the **legacy region**,
-    /// the first 512 bytes, which is laid out identically in the standard and
-    /// the compacted forms — compaction only rearranges the extended region
-    /// from offset 576 on, which this engine writes nothing into. So the
-    /// offsets below are `FXSAVE`'s, and are right for `XSAVEC` too.
+    /// The request mask an XSAVE-family instruction acts on: `EDX:EAX`
+    /// narrowed to the components [`XCR0`] enables (`RFBM` in the SDM's
+    /// pseudo-code).
     ///
-    /// # Why the differential oracle does not cover this
-    ///
-    /// The oracle runs the same encoding on the host and compares registers,
-    /// flags and the scratch-stack window, and a 576-byte area does fit in
-    /// that window — but four fields of the image cannot agree, by
-    /// construction rather than by accident:
-    ///
-    /// * **XSTATE_BV and XCOMP_BV** are computed on the host from XCR0 and
-    ///   XINUSE. This engine models neither: it reports every component it was
-    ///   asked for as present, where the host reports `RFBM & XINUSE` and
-    ///   masks RFBM by XCR0 first.
-    /// * **FIP/FDP/FOP** are the host's real x87 instruction and data
-    ///   pointers, inside the oracle's own JIT stub. This engine tracks none
-    ///   of the three and writes zeros.
-    /// * **MXCSR_MASK** is whatever the executing processor reports; this
-    ///   engine writes a fixed constant, measured on one host (see
-    ///   [`MXCSR_MASK`]), which another processor is entitled to disagree with.
-    /// * **The ST slots** are 80-bit on the host and `f64` here — exact for a
-    ///   value loaded by `FLD m64fp`, not for one the FPU computed (see
-    ///   `FpuState::st_regs`).
-    ///
-    /// Masking all four out would leave an oracle case that agrees precisely
-    /// where this engine already fabricates. `tests/xsave_state_test.rs`
-    /// covers both directions hand-written instead, against `FpuState` and the
-    /// bytes `FXSAVE` writes. Real coverage here needs an XCR0/XINUSE model —
-    /// P1.14 — not another test.
-    pub(crate) fn execute_xsavec64(&mut self, inst: &Instruction) -> Result<()> {
-        match inst.op_kind(0) {
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 0)?;
-
-                // Read the request mask from EDX:EAX
-                let eax = self.engine.cpu.read_reg(Register::RAX) as u32;
-                let edx = self.engine.cpu.read_reg(Register::RDX) as u32;
-                let requested_features = ((edx as u64) << 32) | (eax as u64);
-
-                // XSAVE area layout:
-                // Bytes 0-1: FCW (FPU Control Word)
-                // Bytes 2-3: FSW (FPU Status Word)
-                // Byte 4: FTW (FPU Tag Word - abridged)
-                // Byte 5: Reserved
-                // Bytes 6-7: FOP (FPU Opcode)
-                // Bytes 8-15: FPU IP (Instruction Pointer)
-                // Bytes 16-23: FPU DP (Data Pointer)
-                // Bytes 24-27: MXCSR
-                // Bytes 28-31: MXCSR_MASK
-                // Bytes 32-159: ST0-ST7 / MM0-MM7 (x87/MMX registers, 16 bytes each)
-                // Bytes 160-415: XMM0-XMM15 (16 bytes each)
-                // Bytes 416-511: Reserved
-                // Bytes 512-519: XSTATE_BV (which state components are present)
-                // Bytes 520-527: XCOMP_BV (compaction vector, bit 63 = compaction mode)
-                // Bytes 528-575: Reserved header space
-
-                // For XSAVEC, the compaction bit (bit 63 of XCOMP_BV) is always set
-                // State components requested via EDX:EAX are saved
-
-                // Track which components we actually save
-                let mut xstate_bv: u64 = 0;
-
-                // Component 0: x87 FPU state — FCW/FSW/FTW/FOP/FIP/FDP at
-                // 0-23 and the eight ST slots at 32-159.
-                //
-                // These are the bytes FXSAVE writes there, produced by the
-                // same code (`store_x87_legacy_state`), because they are one
-                // layout and two implementations of one layout drift: this
-                // handler used to hold the second one, and wrote a constant
-                // 0x037F control word, a zero status word, a tag byte saying
-                // "all empty" whatever the stack held, and no ST registers at
-                // all.
-                if requested_features & 1 != 0 {
-                    let mut image = [0u8; 512];
-                    self.store_x87_legacy_state(&mut image);
-
-                    // Two writes rather than one: the eight bytes between the
-                    // ranges are MXCSR and MXCSR_MASK, which belong to
-                    // component 1. A request for component 0 alone must not
-                    // touch them — that is the whole point of a component
-                    // mask, and it is what a naive "just call FXSAVE" would
-                    // get wrong.
-                    self.mem_write_with_hooks(addr, &image[X87_LEGACY_CONTROL_AREA])?;
-                    self.mem_write_with_hooks(
-                        addr + X87_LEGACY_REGISTER_AREA.start as u64,
-                        &image[X87_LEGACY_REGISTER_AREA],
-                    )?;
-
-                    xstate_bv |= 1;
-                }
-
-                // Component 1: SSE state (MXCSR and XMM registers)
-                if requested_features & 2 != 0 {
-                    // Save the live MXCSR at offset 24.
-                    let mxcsr = self.engine.cpu.mxcsr;
-                    self.write_memory_sized(addr + 24, mxcsr as u64, 4)?;
-
-                    // Save MXCSR_MASK at offset 28 — the same constant
-                    // FXSAVE writes to the same four bytes of the same layout.
-                    // It used to be a second literal here, and it disagreed.
-                    self.write_memory_sized(addr + 28, MXCSR_MASK as u64, 4)?;
-
-                    // Save XMM0-XMM15 at offsets 160-415 (16 bytes each)
-                    for (i, xmm_reg) in XMM_REGISTERS.into_iter().enumerate() {
-                        let xmm_value = self.engine.cpu.try_read_xmm(xmm_reg)?;
-                        let xmm_addr = addr + 160 + (i as u64 * 16);
-                        self.write_memory_128(xmm_addr, xmm_value)?;
-                    }
-
-                    xstate_bv |= 2;
-                }
-
-                // Component 2 (YMM_Hi128) and above are neither saved nor
-                // refused: a request for one is dropped, and the header then
-                // says that component was in its initial state. That is a
-                // claim this engine cannot back — the upper halves of the YMM
-                // registers are real state here — and it is left standing
-                // only because fixing it means modelling XCR0 and the
-                // compacted extended region (P1.14), not because it is right.
-
-                // Write XSAVE header (bytes 512-575)
-                // XSTATE_BV at offset 512 (8 bytes) - indicates which components are present
-                self.write_memory_sized(addr + 512, xstate_bv, 8)?;
-
-                // XCOMP_BV at offset 520 (8 bytes) - compaction vector
-                // Bit 63 = 1 indicates compacted format (XSAVEC)
-                // Lower bits indicate which components are in the compacted area
-                let xcomp_bv: u64 = (1u64 << 63) | xstate_bv;
-                self.write_memory_sized(addr + 520, xcomp_bv, 8)?;
-
-                // Reserved bytes 528-575 should be cleared
-                for i in 0..6 {
-                    self.write_memory_sized(addr + 528 + (i * 8), 0, 8)?;
-                }
-
-                Ok(())
-            }
-            _ => Err(EmulatorError::UnsupportedInstruction(
-                "XSAVEC64 requires memory operand".to_string(),
-            )),
-        }
+    /// Masking rather than faulting is the architectural behaviour, and it is
+    /// the honest one: a guest that asks for AVX-512 state gets a header
+    /// saying components 5, 6 and 7 are **not present**, rather than 1,600
+    /// bytes of invention or an error for a request hardware answers happily.
+    fn xsave_request_mask(&mut self) -> u64 {
+        let eax = self.engine.cpu.read_reg(Register::RAX) as u32;
+        let edx = self.engine.cpu.read_reg(Register::RDX) as u32;
+        (((edx as u64) << 32) | eax as u64) & XCR0
     }
 
-    pub(crate) fn execute_xrstor64(&mut self, inst: &Instruction) -> Result<()> {
-        // XRSTOR64: Restore Processor Extended States (64-bit)
-        // Restores state components specified by EDX:EAX from memory
-        // Format: XRSTOR64 mem
-
-        match inst.op_kind(0) {
-            OpKind::Memory => {
-                let addr = self.calculate_memory_address(inst, 0)?;
-
-                // Read the request mask from EDX:EAX
-                let eax = self.engine.cpu.read_reg(Register::RAX) as u32;
-                let edx = self.engine.cpu.read_reg(Register::RDX) as u32;
-                let requested_features = ((edx as u64) << 32) | (eax as u64);
-
-                // Read XSTATE_BV from header to see which components are actually present
-                let xstate_bv = self.read_memory_64(addr + 512)?;
-
-                // Component 0: x87 FPU state.
-                //
-                // This used to be an empty block whose comment said the engine
-                // "doesn't track full x87 state". It does — `CpuState::fpu` —
-                // so the block silently threw away everything XSAVEC64 had
-                // saved, and a guest that saved and restored around a call
-                // lost its whole FPU stack with no error to show for it.
-                if requested_features & 1 != 0 {
-                    if xstate_bv & 1 != 0 {
-                        // Only the two ranges component 0 owns: the eight
-                        // bytes skipped between them are MXCSR and
-                        // MXCSR_MASK, which an x87-only restore must not read
-                        // and must not apply.
-                        let mut image = [0u8; 512];
-                        self.mem_read_with_hooks(addr, &mut image[X87_LEGACY_CONTROL_AREA])?;
-                        self.mem_read_with_hooks(
-                            addr + X87_LEGACY_REGISTER_AREA.start as u64,
-                            &mut image[X87_LEGACY_REGISTER_AREA],
-                        )?;
-                        self.load_x87_legacy_state(&image);
-                    } else {
-                        // Requested, but the header says the component is not
-                        // in the image: per the SDM the component is loaded
-                        // with its initial configuration, not left alone.
-                        // Real images take this path — XSAVEC clears the
-                        // XSTATE_BV bit of any component that was already in
-                        // its initial state.
-                        self.initialize_x87_state();
-                    }
-                }
-
-                // Component 1: SSE state (MXCSR and XMM registers)
-                //
-                // This only ever restores component 1 (the legacy XMM save
-                // area) — component 2 (AVX/YMM_Hi128) isn't modeled here. Per
-                // the SDM, XRSTOR leaves YMM_Hi128 unmodified when component 2
-                // isn't part of the restore, so component 1 alone must use
-                // the preserving (legacy) XMM write, exactly like FXRSTOR.
-                if requested_features & 2 != 0 {
-                    if xstate_bv & 2 != 0 {
-                        // Restore MXCSR from offset 24 (defined bits only).
-                        let mxcsr = self.read_memory_32(addr + 24)?;
-                        self.engine.cpu.mxcsr = mxcsr & MXCSR_MASK;
-
-                        // Restore XMM0-XMM15 from offsets 160-415 (16 bytes each)
-                        for (i, xmm_reg) in XMM_REGISTERS.into_iter().enumerate() {
-                            let xmm_addr = addr + 160 + (i as u64 * 16);
-                            let xmm_value = self.read_memory_128(xmm_addr)?;
-                            self.engine.cpu.try_write_xmm_legacy(xmm_reg, xmm_value)?;
-                        }
-                    } else {
-                        // The same initial-configuration rule as component 0:
-                        // MXCSR back to 0x1F80 and every XMM register zeroed,
-                        // through the legacy write so YMM_Hi128 is untouched.
-                        self.engine.cpu.mxcsr = 0x1F80;
-                        for xmm_reg in XMM_REGISTERS {
-                            self.engine.cpu.try_write_xmm_legacy(xmm_reg, 0)?;
-                        }
-                    }
-                }
-
-                // Component 2 and above: a request for one is dropped rather
-                // than refused, the mirror of the same gap in XSAVEC64. See
-                // the note there.
-
-                Ok(())
-            }
-            _ => Err(EmulatorError::UnsupportedInstruction(
-                "XRSTOR64 requires memory operand".to_string(),
-            )),
+    /// The memory operand every member of the family takes, named so the error
+    /// says which instruction wanted it.
+    fn xsave_area_address(&mut self, inst: &Instruction, name: &str) -> Result<u64> {
+        if inst.op_count() != 1 || inst.op_kind(0) != OpKind::Memory {
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{name} requires memory operand"
+            )));
         }
+        self.calculate_memory_address(inst, 0)
+    }
+
+    /// Component 0 (x87) into the legacy region: bytes 0-23 and 32-159, and
+    /// only those.
+    ///
+    /// Two writes rather than one, because the eight bytes between the ranges
+    /// are MXCSR and MXCSR_MASK and they belong to **component 1**. A request
+    /// for component 0 alone must not touch them — that is the whole point of
+    /// a component mask, and it is what a naive "just call FXSAVE" gets wrong.
+    /// The bytes themselves come from `store_x87_legacy_state`, the same
+    /// function `FXSAVE` uses: one layout, one implementation, because two
+    /// implementations of one layout drift apart and this pair already had.
+    fn xsave_store_component_0(&mut self, addr: u64) -> Result<()> {
+        let mut image = [0u8; 512];
+        self.store_x87_legacy_state(&mut image);
+        self.mem_write_with_hooks(addr, &image[X87_LEGACY_CONTROL_AREA])?;
+        self.mem_write_with_hooks(
+            addr + X87_LEGACY_REGISTER_AREA.start as u64,
+            &image[X87_LEGACY_REGISTER_AREA],
+        )
+    }
+
+    /// Component 1 (SSE): MXCSR and MXCSR_MASK at 24/28, XMM0-XMM15 from 160.
+    ///
+    /// This writes the **low 128 bits only**. Bits 255:128 of the same
+    /// sixteen registers are component 2, 256 bytes away at
+    /// [`YMM_HI128_OFFSET`], and a guest that requests component 1 without
+    /// component 2 must get exactly the low halves — which is also why
+    /// `XRSTOR`'s component 1 uses the legacy XMM write.
+    fn xsave_store_component_1(&mut self, addr: u64) -> Result<()> {
+        let mxcsr = self.engine.cpu.mxcsr;
+        self.write_memory_sized(addr + 24, mxcsr as u64, 4)?;
+        // The same constant FXSAVE writes to the same four bytes of the same
+        // layout; see `MXCSR_MASK`, which was settled by executing FXSAVE.
+        self.write_memory_sized(addr + 28, MXCSR_MASK as u64, 4)?;
+        for (i, xmm_reg) in XMM_REGISTERS.into_iter().enumerate() {
+            let xmm_value = self.engine.cpu.try_read_xmm(xmm_reg)?;
+            self.write_memory_128(addr + 160 + (i as u64 * 16), xmm_value)?;
+        }
+        Ok(())
+    }
+
+    /// Component 2 (`YMM_Hi128`): bits 255:128 of YMM0-YMM15, sixteen bytes
+    /// each, at [`YMM_HI128_OFFSET`].
+    ///
+    /// One contiguous 256-byte write, so a memory hook sees the component the
+    /// way the instruction writes it rather than as sixteen unrelated stores.
+    fn xsave_store_component_2(&mut self, addr: u64) -> Result<()> {
+        let mut image = [0u8; YMM_HI128_SIZE];
+        for (i, ymm_reg) in YMM_REGISTERS.into_iter().enumerate() {
+            let high = self.engine.cpu.try_read_ymm(ymm_reg)?[1];
+            image[i * 16..i * 16 + 16].copy_from_slice(&high.to_le_bytes());
+        }
+        self.mem_write_with_hooks(addr + YMM_HI128_OFFSET, &image)
+    }
+
+    /// Every component `rfbm` asks for, at the offsets both formats agree on.
+    ///
+    /// See [`YMM_HI128_OFFSET`] for why "both formats agree" is a fact about
+    /// this `XCR0` rather than a convenient assumption.
+    fn xsave_store_components(&mut self, addr: u64, rfbm: u64) -> Result<()> {
+        if rfbm & X_COMPONENT_X87 != 0 {
+            self.xsave_store_component_0(addr)?;
+        }
+        if rfbm & X_COMPONENT_SSE != 0 {
+            self.xsave_store_component_1(addr)?;
+        }
+        if rfbm & X_COMPONENT_YMM_HI128 != 0 {
+            self.xsave_store_component_2(addr)?;
+        }
+        Ok(())
+    }
+
+    /// XSAVE / XSAVE64: save the components `EDX:EAX` asks for, in the
+    /// **standard** format, and record in `XSTATE_BV` exactly what was
+    /// written.
+    ///
+    /// XSAVE64 differs from XSAVE only in the width of the FIP/FDP fields of
+    /// the legacy region, which this engine writes as zero either way — the
+    /// same reason `FXSAVE` and `FXSAVE64` share a handler.
+    ///
+    /// # What this writes, and what it deliberately does not
+    ///
+    /// The SDM's pseudo-code is
+    /// `XSTATE_BV ← (OLD_BV AND NOT RFBM) OR (XINUSE AND RFBM)`, and **nothing
+    /// else in the header is written at all** — not `XCOMP_BV`, not the 48
+    /// reserved bytes at 528. That was measured rather than read: a real
+    /// `XSAVE64` with `RFBM = 3` over a header filled with `0xA5` left
+    /// `XCOMP_BV` and all 48 reserved bytes at `0xA5`, and turned an
+    /// `XSTATE_BV` of `0xA5A5_A5A5_A5A5_A5A5` into `…A5A7` — the merge, not an
+    /// overwrite. This handler does the same, which is why a guest that means
+    /// to produce a standard-format image must zero the header first, exactly
+    /// as it must on silicon.
+    ///
+    /// # `XINUSE`: this engine reports every component in use
+    ///
+    /// `XINUSE[i]` is the processor's tracking of whether component `i` has
+    /// left its initial configuration; a component whose bit is 0 may be
+    /// omitted from the image, and `XSTATE_BV[i]` then reads 0. **remu64 does
+    /// not track it and reports `XINUSE` as all-ones**: every requested
+    /// component is written and its bit is set. That is architecturally
+    /// permitted — the SDM is explicit that `XINUSE[i]` may be 1 even when the
+    /// component is in its initial configuration — and it is the safe
+    /// direction, because the header then never claims a component is initial
+    /// when the bytes were simply not written. It is also what this host does
+    /// for component 0: measured, a `FNINIT` immediately followed by `XSAVE64`
+    /// still came back with `XSTATE_BV` bit 0 **set**.
+    ///
+    /// The consequence a reader needs: a clear bit in an image remu64 produced
+    /// means "you did not ask for it", never "it happened to be initial".
+    ///
+    /// # The differential oracle does not cover this family yet, and what it
+    /// would take
+    ///
+    /// **This is costed work not done, not an impossibility, and saying so is
+    /// the point of the paragraph.** Setting `CPUID.(01H):ECX` bit 26 brought
+    /// seven `CODE64` rows into `isa_surface.expected`'s claimed set with no
+    /// case behind any of them, which is the first time since P1.12 that the
+    /// `CODE64` gap list has not been empty. That is the honest cost of the
+    /// bit, and the gap list is where it is recorded.
+    ///
+    /// `differential/x87.rs`'s `the_legacy_save_area` already does the hard
+    /// half for `FXSAVE`/`FXRSTOR`: a `fill; save; erase; fninit; restore;
+    /// save; erase` round trip whose sequence *builds* the state it saves, so
+    /// nothing has to cross the oracle boundary, and whose erasures are
+    /// bisected rather than assumed. Three of the four fields that look
+    /// incomparable are already handled there — FIP[31:0] is erased (FOP,
+    /// FDP and FDS turned out to be comparable and are compared), the ST slots
+    /// are exact because the sequence loads them from drawn `m64fp` values,
+    /// and `MXCSR_MASK` is compared rather than erased, which is what makes
+    /// that case agree with `tests/mxcsr_mask_test.rs` instead of restating
+    /// it.
+    ///
+    /// What is left is genuinely this family's own, and it is two things:
+    ///
+    /// * **`XSTATE_BV`.** The host computes it from *its* `XINUSE`, and this
+    ///   engine reports `XINUSE` as all-ones (above). A case would have to
+    ///   write a known value into the field between the save and the restore —
+    ///   which also makes the restore well-defined — and would need the same
+    ///   bisection discipline to establish that nothing else in the header
+    ///   diverges. The sixteen XMM and sixteen YMM slots also have to be *set*
+    ///   by the sequence rather than inherited, since the oracle seeds only
+    ///   the drawn pair and the rest of the host's register file is whatever
+    ///   its stub was handed.
+    /// * **`XGETBV` is the one that cannot be written.** The host's `XCR0` is
+    ///   whatever its OS enabled — `0xFF` on this machine — and remu64's is an
+    ///   invented `0x7` (see [`XCR0`]). A case would pin remu64's constant to
+    ///   this host's, which is exactly what the `SLDT`/`SMSW` exemption in
+    ///   `differential/census.rs` refuses. That row wants a named exemption,
+    ///   not a case.
+    ///
+    /// What the host *is* used for here already is the part that is a fact
+    /// rather than a comparison: the offsets, the sizes and which header bytes
+    /// the instructions write are measured from silicon in
+    /// `tests/xsave_area_test.rs`, the same way `MXCSR_MASK` was settled, and
+    /// the semantics are covered end to end in `tests/xsave_state_test.rs`.
+    pub(crate) fn execute_xsave(&mut self, inst: &Instruction) -> Result<()> {
+        let addr = self.xsave_area_address(inst, "XSAVE")?;
+        let rfbm = self.xsave_request_mask();
+        self.xsave_store_components(addr, rfbm)?;
+
+        let old_bv = self.read_memory_64(addr + XSTATE_BV_OFFSET)?;
+        // (OLD_BV AND NOT RFBM) OR (XINUSE AND RFBM), with XINUSE all-ones.
+        self.write_memory_sized(addr + XSTATE_BV_OFFSET, old_bv | rfbm, 8)?;
+        Ok(())
+    }
+
+    /// XSAVEC / XSAVEC64: the same components in the **compacted** format.
+    ///
+    /// The compacted format differs from the standard one in the header, not
+    /// in where these three components sit: `XCOMP_BV` bit 63 is set and its
+    /// low bits name the components the extended region has room for, while
+    /// `XSTATE_BV` is written outright rather than merged. Both were measured
+    /// on this host — a real `XSAVEC64` with `RFBM = 7` wrote
+    /// `XSTATE_BV = 0x7` and `XCOMP_BV = 0x8000_0000_0000_0007` over a header
+    /// filled with `0xA5` and, like `XSAVE`, **left all 48 reserved bytes at
+    /// `0xA5`**. This handler used to zero those 48 bytes, which is 48 bytes
+    /// of a guest's buffer the instruction does not touch.
+    ///
+    /// `XSAVEC` also drops components that are in their initial configuration
+    /// (`TO_BE_SAVED ← RFBM AND XINUSE`); as for `XSAVE` above, remu64's
+    /// `XINUSE` is all-ones, so `TO_BE_SAVED` is `RFBM`.
+    pub(crate) fn execute_xsavec(&mut self, inst: &Instruction) -> Result<()> {
+        let addr = self.xsave_area_address(inst, "XSAVEC")?;
+        let rfbm = self.xsave_request_mask();
+        self.xsave_store_components(addr, rfbm)?;
+
+        self.write_memory_sized(addr + XSTATE_BV_OFFSET, rfbm, 8)?;
+        self.write_memory_sized(addr + XCOMP_BV_OFFSET, XCOMP_BV_COMPACTED | rfbm, 8)?;
+        Ok(())
+    }
+
+    /// Component 1 (SSE) out of the legacy region.
+    ///
+    /// The XMM writes go through the **legacy** path, which leaves bits
+    /// 255:128 alone: component 1 is the low halves and component 2 is the
+    /// upper ones, and restoring one must not disturb the other. When both are
+    /// requested, component 2's restore below supplies the upper halves.
+    fn xrstor_load_component_1(&mut self, addr: u64) -> Result<()> {
+        let mxcsr = self.read_memory_32(addr + 24)?;
+        self.engine.cpu.mxcsr = mxcsr & MXCSR_MASK;
+        for (i, xmm_reg) in XMM_REGISTERS.into_iter().enumerate() {
+            let xmm_value = self.read_memory_128(addr + 160 + (i as u64 * 16))?;
+            self.engine.cpu.try_write_xmm_legacy(xmm_reg, xmm_value)?;
+        }
+        Ok(())
+    }
+
+    /// The SSE component's initial configuration (SDM Vol. 1 Table 13-1):
+    /// MXCSR `0x1F80` and every XMM register zero — again through the legacy
+    /// write, so component 2 is untouched.
+    fn xrstor_init_component_1(&mut self) -> Result<()> {
+        self.engine.cpu.mxcsr = 0x1F80;
+        for xmm_reg in XMM_REGISTERS {
+            self.engine.cpu.try_write_xmm_legacy(xmm_reg, 0)?;
+        }
+        Ok(())
+    }
+
+    /// Component 2 (`YMM_Hi128`) back into bits 255:128 of YMM0-YMM15.
+    fn xrstor_load_component_2(&mut self, addr: u64) -> Result<()> {
+        let mut image = [0u8; YMM_HI128_SIZE];
+        self.mem_read_with_hooks(addr + YMM_HI128_OFFSET, &mut image)?;
+        for (i, ymm_reg) in YMM_REGISTERS.into_iter().enumerate() {
+            let high = u128::from_le_bytes(
+                image[i * 16..i * 16 + 16]
+                    .try_into()
+                    .expect("sixteen bytes"),
+            );
+            let mut value = self.engine.cpu.try_read_ymm(ymm_reg)?;
+            value[1] = high;
+            self.engine.cpu.try_write_ymm(ymm_reg, value)?;
+        }
+        Ok(())
+    }
+
+    /// The AVX component's initial configuration: bits 255:128 of every YMM
+    /// register **zeroed**, the low halves left alone.
+    ///
+    /// Not "left as they were". A component whose RFBM bit is set and whose
+    /// XSTATE_BV bit is clear is loaded with its initial configuration, and
+    /// getting that backwards is invisible until a guest depends on it: an
+    /// image saved by a program that had not used AVX carries a clear bit 2,
+    /// and a restore that skipped it would leave whatever the *interrupting*
+    /// code had put in the upper halves.
+    fn xrstor_init_component_2(&mut self) -> Result<()> {
+        for ymm_reg in YMM_REGISTERS {
+            let mut value = self.engine.cpu.try_read_ymm(ymm_reg)?;
+            value[1] = 0;
+            self.engine.cpu.try_write_ymm(ymm_reg, value)?;
+        }
+        Ok(())
+    }
+
+    /// XRSTOR / XRSTOR64: restore the components `EDX:EAX` asks for from an
+    /// image in either format.
+    ///
+    /// # The two rules that make the format safe
+    ///
+    /// * **A component requested with its `XSTATE_BV` bit clear is loaded with
+    ///   its initial configuration**, not skipped. Real images take that path
+    ///   routinely, because `XSAVEC` clears the bit of any component that was
+    ///   already initial.
+    /// * **A component not requested is not touched at all**, whatever the
+    ///   header says.
+    ///
+    /// # The refusals
+    ///
+    /// Every one of these is a `#GP` on silicon, and every one of them is a
+    /// case where continuing would mean loading registers out of bytes whose
+    /// meaning this engine does not know. They are the loud half of the
+    /// bargain the rest of this file makes: components 0, 1 and 2 are
+    /// implemented, and an image that describes anything else is refused
+    /// rather than half-applied.
+    ///
+    /// * `XSTATE_BV` naming a component outside [`XCR0`] — e.g. an AVX-512
+    ///   image handed to an engine that holds no AVX-512 state.
+    /// * a compacted `XCOMP_BV` naming a component outside [`XCR0`], which
+    ///   would also move every following component's offset.
+    /// * `XSTATE_BV` naming a component the compacted image has no room for
+    ///   (`XSTATE_BV AND NOT XCOMP_BV`).
+    /// * a standard-format image (`XCOMP_BV[63] = 0`) whose `XCOMP_BV` is not
+    ///   zero, and any image whose 48 reserved header bytes are not zero.
+    ///   Both are the SDM's "bytes 63:8 of the header must be zero" and both
+    ///   are reachable: neither `XSAVE` nor `XSAVEC` writes those bytes (see
+    ///   [`Self::execute_xsave`]), so an image built in a buffer that was
+    ///   never zeroed is malformed on silicon too.
+    pub(crate) fn execute_xrstor(&mut self, inst: &Instruction) -> Result<()> {
+        let addr = self.xsave_area_address(inst, "XRSTOR")?;
+        let rfbm = self.xsave_request_mask();
+
+        let xstate_bv = self.read_memory_64(addr + XSTATE_BV_OFFSET)?;
+        let xcomp_bv = self.read_memory_64(addr + XCOMP_BV_OFFSET)?;
+        let compacted = xcomp_bv & XCOMP_BV_COMPACTED != 0;
+
+        let mut reserved = [0u8; XSAVE_HEADER_RESERVED_SIZE];
+        self.mem_read_with_hooks(addr + XSAVE_HEADER_RESERVED_OFFSET, &mut reserved)?;
+        if reserved.iter().any(|&b| b != 0) {
+            return Err(EmulatorError::FaultsInUserMode(
+                "XRSTOR with a non-zero reserved field in the XSAVE header (#GP)".to_string(),
+            ));
+        }
+        if !compacted && xcomp_bv != 0 {
+            return Err(EmulatorError::FaultsInUserMode(format!(
+                "XRSTOR with XCOMP_BV = {xcomp_bv:#018x} in a standard-format image, which \
+                 requires zero (#GP)"
+            )));
+        }
+        if compacted && (xcomp_bv & !XCOMP_BV_COMPACTED) & !XCR0 != 0 {
+            return Err(EmulatorError::FaultsInUserMode(format!(
+                "XRSTOR of a compacted image whose XCOMP_BV = {xcomp_bv:#018x} names state \
+                 components outside XCR0 = {XCR0:#x}, which this engine does not model (#GP)"
+            )));
+        }
+        if xstate_bv & !XCR0 != 0 {
+            return Err(EmulatorError::FaultsInUserMode(format!(
+                "XRSTOR of an image whose XSTATE_BV = {xstate_bv:#018x} names state components \
+                 outside XCR0 = {XCR0:#x}, which this engine does not model (#GP)"
+            )));
+        }
+        if compacted && xstate_bv & !xcomp_bv != 0 {
+            return Err(EmulatorError::FaultsInUserMode(format!(
+                "XRSTOR of a compacted image whose XSTATE_BV = {xstate_bv:#018x} names a \
+                 component XCOMP_BV = {xcomp_bv:#018x} left no room for (#GP)"
+            )));
+        }
+
+        if rfbm & X_COMPONENT_X87 != 0 {
+            if xstate_bv & X_COMPONENT_X87 != 0 {
+                // Only the two ranges component 0 owns: the eight bytes
+                // skipped between them are MXCSR and MXCSR_MASK, which an
+                // x87-only restore must not read and must not apply.
+                let mut image = [0u8; 512];
+                self.mem_read_with_hooks(addr, &mut image[X87_LEGACY_CONTROL_AREA])?;
+                self.mem_read_with_hooks(
+                    addr + X87_LEGACY_REGISTER_AREA.start as u64,
+                    &mut image[X87_LEGACY_REGISTER_AREA],
+                )?;
+                self.load_x87_legacy_state(&image);
+            } else {
+                self.initialize_x87_state();
+            }
+        }
+
+        if rfbm & X_COMPONENT_SSE != 0 {
+            if xstate_bv & X_COMPONENT_SSE != 0 {
+                self.xrstor_load_component_1(addr)?;
+            } else {
+                self.xrstor_init_component_1()?;
+            }
+        }
+
+        if rfbm & X_COMPONENT_YMM_HI128 != 0 {
+            if xstate_bv & X_COMPONENT_YMM_HI128 != 0 {
+                self.xrstor_load_component_2(addr)?;
+            } else {
+                self.xrstor_init_component_2()?;
+            }
+        }
+
+        Ok(())
     }
 }

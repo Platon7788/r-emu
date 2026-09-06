@@ -74,6 +74,9 @@ use remu64::{EmulatorError, Engine, EngineMode, Permission, Register, memory::Me
 /// Which of CPUID's four output registers a bit lives in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Reg {
+    /// Only leaf 0x0D subleaf 1 puts a feature *bitmap* in EAX; everywhere
+    /// else this file looks, EAX is a maximum-leaf or version word.
+    Eax,
     Ebx,
     Ecx,
     Edx,
@@ -112,7 +115,6 @@ struct Row {
 const DELIBERATELY_CLEARED: &[(u32, Reg, u32)] = &[
     (0x1, Reg::Edx, 5),  // MSR: RDMSR/WRMSR
     (0x1, Reg::Edx, 11), // SEP: SYSENTER/SYSEXIT
-    (0x1, Reg::Ecx, 26), // XSAVE: XSAVE/XRSTOR
     (0x1, Reg::Edx, 23), // MMX
     (0x7, Reg::Ebx, 0),  // FSGSBASE
     (0x7, Reg::Ebx, 18), // RDSEED
@@ -832,9 +834,13 @@ fn table() -> Vec<Row> {
                 }),
             ]),
         },
-        // Cleared. XSAVE/XRSTOR have no dispatch arm (only XGETBV, XSAVEC64 and
-        // XRSTOR64 do), and leaf 0x0D — how software sizes the save area —
-        // answers zeros, so a believer would XSAVE into a 0-byte buffer.
+        // Set by P1.14, and only once all four user-mode instructions it
+        // promises dispatched *and* leaf 0x0D answered honestly — the leaf is
+        // the only architecturally sanctioned way to size the save area, and
+        // while it answered zeros a believer allocated 0 bytes and had 832
+        // written over it. The fifth instruction the bit promises, XSETBV, is
+        // CPL-0 and cannot appear in a user-mode trace, which is why it is not
+        // probed — the same rule that exempts SYSRET below.
         Row {
             leaf: 1,
             subleaf: 0,
@@ -843,7 +849,26 @@ fn table() -> Vec<Row> {
             feature: "XSAVE",
             promise: Instructions(&[
                 ("xsave [rax]", |a| a.xsave(ptr(rax))),
+                ("xsave64 [rax]", |a| a.xsave64(ptr(rax))),
                 ("xrstor [rax]", |a| a.xrstor(ptr(rax))),
+                ("xrstor64 [rax]", |a| a.xrstor64(ptr(rax))),
+            ]),
+        },
+        // The XSAVE family's own feature word. Only XSAVEC is claimed: it is
+        // what conditions XRSTOR's acceptance of a compacted image ("#GP if
+        // XCOMP_BV[63] = 1 and CPUID.(0DH,1):EAX.XSAVEC = 0"), and this
+        // engine has produced and consumed compacted images since before the
+        // leaf answered at all. XSAVEOPT (bit 0) and XSAVES (bit 3) are left
+        // clear and have no arm.
+        Row {
+            leaf: 0x0D,
+            subleaf: 1,
+            reg: Reg::Eax,
+            bit: 1,
+            feature: "XSAVEC",
+            promise: Instructions(&[
+                ("xsavec [rax]", |a| a.xsavec(ptr(rax))),
+                ("xsavec64 [rax]", |a| a.xsavec64(ptr(rax))),
             ]),
         },
         // OSXSAVE's user-mode promise is XGETBV. XSETBV is CPL0-only and
@@ -1229,8 +1254,9 @@ fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
 }
 
 fn word(leaf: u32, subleaf: u32, reg: Reg) -> u32 {
-    let (_, b, c, d) = cpuid(leaf, subleaf);
+    let (a, b, c, d) = cpuid(leaf, subleaf);
     match reg {
+        Reg::Eax => a,
         Reg::Ebx => b,
         Reg::Ecx => c,
         Reg::Edx => d,
@@ -1344,6 +1370,11 @@ fn advertised_bits_dispatch_what_they_promise() {
     let words: &[(u32, u32, &[Reg])] = &[
         (1, 0, &[Reg::Ecx, Reg::Edx]),
         (7, 0, &[Reg::Ebx, Reg::Ecx, Reg::Edx]),
+        // Leaf 0x0D subleaf 1 EAX is the XSAVE family's own feature word —
+        // XSAVEOPT, XSAVEC, XGETBV(ECX=1), XSAVES — and it promises
+        // instructions exactly as leaf 1 does. Its other three registers are
+        // sizes and a supervisor-component bitmap, not opcode promises.
+        (0x0D, 1, &[Reg::Eax]),
         (0x8000_0001, 0, &[Reg::Ecx, Reg::Edx]),
     ];
     for (leaf, subleaf, regs) in words.iter().copied() {

@@ -1,5 +1,36 @@
-//! Regression tests for `XSAVEC64` / `XRSTOR64`, the two members of the XSAVE
-//! family this engine dispatches at all.
+//! Regression tests for the XSAVE family: `XSAVE`/`XSAVE64`,
+//! `XSAVEC`/`XSAVEC64` and `XRSTOR`/`XRSTOR64`.
+//!
+//! Its *shape* — where each component sits, how big the area is, and which
+//! header bytes each instruction writes — is measured against this host in
+//! `tests/xsave_area_test.rs`. This file is about what the components mean.
+//!
+//! # Component 2, and the difference between omitted and dropped
+//!
+//! `YMM_Hi128` used to be **dropped rather than refused**: a request for it
+//! returned `Ok` with `XSTATE_BV = 0x3`, a header that says the component was
+//! in its initial configuration. A guest that saved around a call, did AVX
+//! work and restored got its YMM upper halves silently zeroed *and* a header
+//! saying that was correct — the worst class of answer this project
+//! recognises, a plausible wrong one in place of a loud refusal.
+//!
+//! The tests below have to separate three outcomes that a careless assertion
+//! cannot tell apart:
+//!
+//! * the component was **saved** — bytes written, `XSTATE_BV` bit set;
+//! * the component was **omitted because it was initial** — no bytes, bit
+//!   clear, which a restore then turns back into the initial configuration;
+//! * the component was **dropped** — no bytes, bit clear, and the register
+//!   contents lost.
+//!
+//! The second and third produce an identical image, so no test over the bytes
+//! alone can distinguish them. What distinguishes them here is that remu64
+//! never takes the second path: it reports `XINUSE` as all-ones, so every
+//! requested component is written and every requested bit is set, *including
+//! when the state is exactly the initial configuration*. That is what
+//! [`xsave_sets_component_twos_bit_even_when_the_upper_halves_are_zero`] pins,
+//! and it is why a clear bit in an image remu64 produced can only mean "you
+//! did not ask for it".
 //!
 //! The x87 component used to be fabricated in both directions: `XSAVEC64`
 //! wrote a constant `0x037F` control word, a zero status word, a tag byte
@@ -17,16 +48,22 @@
 //!   +6..+24, MXCSR and MXCSR_MASK at +24/+28, the eight `ST(i)` slots at +32
 //!   (16-byte stride, 80-bit extended in the low ten bytes) and XMM0-XMM15 at
 //!   +160.
+//! * **Component 2 is the extended region's first and only tenant here**: 256
+//!   bytes at offset 576 holding bits 255:128 of YMM0-YMM15, sixteen bytes
+//!   each. Its low halves are component 1's, 416 bytes earlier — one register
+//!   file, split across two separately requestable components, which is why
+//!   `XRSTOR`'s component 1 uses the *legacy* XMM write.
 //! * **The components are separately requestable** through EDX:EAX. Component
-//!   0 owns bytes 0-23 and 32-159; component 1 owns bytes 24-31 and 160-415.
-//!   Saving one must not write the other's bytes, and restoring one must not
-//!   disturb the other's registers.
+//!   0 owns bytes 0-23 and 32-159; component 1 owns bytes 24-31 and 160-415;
+//!   component 2 owns 576-831. Saving one must not write another's bytes, and
+//!   restoring one must not disturb another's registers.
 //! * **`XRSTOR` initializes rather than skips.** For a component whose RFBM
 //!   bit is set but whose XSTATE_BV bit is clear, the component is loaded with
 //!   its *initial configuration* — for x87 that is FCW `0x037F`, FSW 0, tag
 //!   word `0xFFFF`, TOP 0 and zeroed registers; for SSE, MXCSR `0x1F80` and
-//!   zeroed XMM registers. Leaving the old state in place is not the same
-//!   thing.
+//!   zeroed XMM registers; for `YMM_Hi128`, bits 255:128 of every YMM register
+//!   zeroed with the low halves untouched. Leaving the old state in place is
+//!   not the same thing.
 //!
 //! Every value seeded below is one the fabricating code could not have
 //! produced: a control word that is not `0x037F`, a status word that is not
@@ -322,4 +359,443 @@ fn xrstor64_initializes_a_component_whose_xstate_bv_bit_is_clear() {
     assert_eq!(engine.cpu.fpu.st_regs, [0.0; 8]);
     assert_eq!(engine.cpu.mxcsr, 0x1F80, "SSE initial MXCSR");
     assert_eq!(engine.xmm_read(Register::XMM1), 0);
+}
+
+// ------------------------------------------------ component 2: YMM_Hi128
+
+/// Sixteen distinguishable upper halves — one per YMM register, so a handler
+/// that writes the right bytes to the wrong slot is caught as surely as one
+/// that writes nothing.
+const YMM_REGS: [Register; 16] = [
+    Register::YMM0,
+    Register::YMM1,
+    Register::YMM2,
+    Register::YMM3,
+    Register::YMM4,
+    Register::YMM5,
+    Register::YMM6,
+    Register::YMM7,
+    Register::YMM8,
+    Register::YMM9,
+    Register::YMM10,
+    Register::YMM11,
+    Register::YMM12,
+    Register::YMM13,
+    Register::YMM14,
+    Register::YMM15,
+];
+
+/// The value seeded into YMM`i`: distinct per register in both halves, and in
+/// no way derivable from the register number by an off-by-one that a
+/// wrong-offset save would produce (`0x11` apart, not `1`).
+fn seeded_ymm(i: usize) -> [u128; 2] {
+    let low = 0x1000_0000_0000_0000_0000_0000_0000_0000u128 + (i as u128 * 0x11);
+    let high = 0xC0FF_EE00_0000_0000_0000_0000_0000_0000u128 + (i as u128 * 0x11);
+    [low, high]
+}
+
+fn seed_distinctive_ymm_state(engine: &mut Engine<remu64::OwnedMemory>) {
+    for (i, reg) in YMM_REGS.into_iter().enumerate() {
+        engine.ymm_write(reg, seeded_ymm(i));
+    }
+}
+
+fn clobber_ymm_state(engine: &mut Engine<remu64::OwnedMemory>) {
+    for reg in YMM_REGS {
+        engine.ymm_write(reg, [u128::MAX, u128::MAX]);
+    }
+}
+
+/// Where component 2 begins in both formats. Written as a literal rather than
+/// imported, for the same reason `mxcsr_mask_test.rs` writes `MXCSR_MASK` out:
+/// importing it would make the assertion agree with whatever `src/` said.
+/// `tests/xsave_area_test.rs` is where the number is checked against silicon.
+const YMM_HI128_AT: u64 = 576;
+
+/// **The defect this item exists for.** Save the live YMM state, destroy it,
+/// restore it, and get it back.
+///
+/// Against the implementation that dropped component 2 this fails twice over:
+/// the upper halves come back as whatever the clobber left, and the header
+/// claimed they were initial while it happened.
+#[test]
+fn xsave_xrstor_round_trips_the_ymm_upper_halves() {
+    let mut engine = engine();
+    seed_distinctive_ymm_state(&mut engine);
+
+    request(&mut engine, 7);
+    run(&mut engine, &assemble(|a| a.xsave64(ptr(rsi))), 1);
+
+    clobber_ymm_state(&mut engine);
+
+    request(&mut engine, 7);
+    run(&mut engine, &assemble(|a| a.xrstor64(ptr(rsi))), 1);
+
+    for (i, reg) in YMM_REGS.into_iter().enumerate() {
+        assert_eq!(
+            engine.ymm_read(reg),
+            seeded_ymm(i),
+            "YMM{i} did not survive the round trip"
+        );
+    }
+}
+
+/// The bytes go where the layout says, in register order, at a 16-byte stride
+/// from offset 576 — not at some other offset that happens to round-trip
+/// because the save and the restore agree with each other.
+///
+/// A save and a restore that share a wrong offset are indistinguishable from a
+/// correct pair by any round-trip test. This is the assertion that separates
+/// them, and it is why the offset above is a literal.
+#[test]
+fn component_two_is_written_at_576_in_register_order() {
+    let mut engine = engine();
+    seed_distinctive_ymm_state(&mut engine);
+
+    request(&mut engine, 4); // component 2 alone
+    run(&mut engine, &assemble(|a| a.xsave64(ptr(rsi))), 1);
+
+    let image = read_area(&engine, 832);
+    for i in 0..16usize {
+        let at = YMM_HI128_AT as usize + i * 16;
+        assert_eq!(
+            u128::from_le_bytes(image[at..at + 16].try_into().unwrap()),
+            seeded_ymm(i)[1],
+            "YMM{i}'s upper half belongs at offset {at}"
+        );
+    }
+}
+
+/// A request for component 2 alone must not write the legacy region, and a
+/// request for components 0 and 1 must not write the extended one — the same
+/// component-mask rule the x87/SSE pair above is held to, across the header
+/// this time.
+#[test]
+fn component_two_and_the_legacy_region_do_not_write_over_each_other() {
+    let mut only_two = engine();
+    seed_distinctive_fpu_state(&mut only_two);
+    seed_distinctive_ymm_state(&mut only_two);
+    only_two.memory.write(AREA, &[0xA5; 832]).unwrap();
+
+    request(&mut only_two, 4);
+    run(&mut only_two, &assemble(|a| a.xsave64(ptr(rsi))), 1);
+    let image = read_area(&only_two, 832);
+    assert_eq!(
+        image[0..512],
+        [0xA5; 512],
+        "component 2 must not touch the legacy region"
+    );
+    assert_ne!(image[576..592], [0xA5; 16], "but it was saved");
+
+    let mut fresh = engine();
+    seed_distinctive_fpu_state(&mut fresh);
+    seed_distinctive_ymm_state(&mut fresh);
+    fresh.memory.write(AREA, &[0xA5; 832]).unwrap();
+
+    request(&mut fresh, 3);
+    run(&mut fresh, &assemble(|a| a.xsave64(ptr(rsi))), 1);
+    let image = read_area(&fresh, 832);
+    assert_eq!(
+        image[576..832],
+        [0xA5; 256],
+        "components 0 and 1 must not touch the extended region"
+    );
+    assert_ne!(&image[0..2], &[0xA5, 0xA5], "but they were saved");
+}
+
+/// **Omitted-because-initial versus dropped.** remu64 reports `XINUSE` as
+/// all-ones, so a requested component is written and its bit is set even when
+/// its state is exactly the initial configuration.
+///
+/// The two outcomes produce the same image on hardware, so this is not a claim
+/// about the architecture — it is a claim about *this* engine, and it is what
+/// makes a clear bit in a remu64-produced header mean one thing only: "you did
+/// not ask for it." Against the dropping implementation, bit 2 was clear here
+/// while YMM state existed and was lost.
+#[test]
+fn xsave_sets_component_twos_bit_even_when_the_upper_halves_are_zero() {
+    let mut engine = engine();
+    for reg in YMM_REGS {
+        engine.ymm_write(reg, [u128::MAX, 0]); // low half live, upper initial
+    }
+    engine.memory.write(AREA, &[0xA5; 832]).unwrap();
+
+    request(&mut engine, 7);
+    run(&mut engine, &assemble(|a| a.xsavec64(ptr(rsi))), 1);
+
+    let image = read_area(&engine, 832);
+    let xstate_bv = u64::from_le_bytes(image[512..520].try_into().unwrap());
+    assert_eq!(
+        xstate_bv & 4,
+        4,
+        "component 2 was requested, so its bit is set whatever the register contents"
+    );
+    assert_eq!(
+        image[576..832],
+        [0u8; 256],
+        "and the bytes were written — all zero, because that is what the registers held"
+    );
+}
+
+/// **The header must report exactly the components that were written — no
+/// more.** A bit set over bytes nobody wrote is the original defect with its
+/// sign flipped: the guest is told to trust 256 bytes of whatever the buffer
+/// held.
+///
+/// This test exists because the mutation that sets bit 2 unconditionally in
+/// `execute_xsave` **survived** the suite as first written. Every test then
+/// asked for all three components, so `RFBM | 4` and `RFBM` were the same
+/// number everywhere and the lie had nowhere to show. The case that catches it
+/// is the one nothing else did: a request that *excludes* a component, with the
+/// header read back.
+#[test]
+fn xsave_reports_exactly_the_components_it_wrote_and_no_more() {
+    let mut without_two = engine();
+    seed_distinctive_fpu_state(&mut without_two);
+    seed_distinctive_ymm_state(&mut without_two);
+    without_two.memory.write(AREA, &[0u8; 832]).unwrap();
+
+    request(&mut without_two, 3); // components 0 and 1; not 2
+    run(&mut without_two, &assemble(|a| a.xsave64(ptr(rsi))), 1);
+
+    let image = read_area(&without_two, 832);
+    let xstate_bv = u64::from_le_bytes(image[512..520].try_into().unwrap());
+    assert_eq!(
+        xstate_bv, 3,
+        "component 2 was not requested and not written, so its bit must be clear — a set bit \
+         here tells the guest to trust bytes nobody wrote"
+    );
+    assert_eq!(
+        image[576..832],
+        [0u8; 256],
+        "and the bytes really were not written"
+    );
+
+    // The same for a request of component 2 alone: bits 0 and 1 stay clear.
+    let mut only_two = engine();
+    seed_distinctive_fpu_state(&mut only_two);
+    seed_distinctive_ymm_state(&mut only_two);
+    only_two.memory.write(AREA, &[0u8; 832]).unwrap();
+
+    request(&mut only_two, 4);
+    run(&mut only_two, &assemble(|a| a.xsavec64(ptr(rsi))), 1);
+
+    let image = read_area(&only_two, 832);
+    assert_eq!(
+        u64::from_le_bytes(image[512..520].try_into().unwrap()),
+        4,
+        "XSAVEC's XSTATE_BV is the request mask, and the request was component 2 alone"
+    );
+    assert_eq!(
+        u64::from_le_bytes(image[520..528].try_into().unwrap()),
+        (1u64 << 63) | 4,
+        "and XCOMP_BV names the same single component"
+    );
+}
+
+/// The mirror rule, and the one that is invisible until a guest depends on it:
+/// a component requested with its `XSTATE_BV` bit clear is loaded with its
+/// **initial configuration**, not left alone.
+///
+/// The low halves must survive, because they are component 1's.
+#[test]
+fn xrstor_initializes_component_two_when_its_xstate_bv_bit_is_clear() {
+    let mut engine = engine();
+    seed_distinctive_ymm_state(&mut engine);
+
+    // Save components 0 and 1 only, so the header's bit 2 is clear over an
+    // extended region full of values that must not be loaded.
+    engine
+        .memory
+        .write(AREA + YMM_HI128_AT, &[0x5A; 256])
+        .unwrap();
+    request(&mut engine, 3);
+    run(&mut engine, &assemble(|a| a.xsavec64(ptr(rsi))), 1);
+
+    // Now ask for all three back.
+    request(&mut engine, 7);
+    run(&mut engine, &assemble(|a| a.xrstor64(ptr(rsi))), 1);
+
+    for (i, reg) in YMM_REGS.into_iter().enumerate() {
+        let value = engine.ymm_read(reg);
+        assert_eq!(
+            value[1], 0,
+            "YMM{i}'s upper half must be initialized, not left as it was and not loaded from \
+             the 0x5A bytes the image happened to contain"
+        );
+        assert_eq!(
+            value[0],
+            seeded_ymm(i)[0],
+            "YMM{i}'s low half is component 1's and it was restored, not zeroed"
+        );
+    }
+}
+
+/// A restore of component 1 alone leaves the upper halves exactly as the guest
+/// left them — the legacy XMM write, the same rule `FXRSTOR` follows.
+#[test]
+fn xrstor_component_one_alone_preserves_the_ymm_upper_halves() {
+    let mut engine = engine();
+    seed_distinctive_ymm_state(&mut engine);
+
+    request(&mut engine, 7);
+    run(&mut engine, &assemble(|a| a.xsave64(ptr(rsi))), 1);
+
+    clobber_ymm_state(&mut engine);
+
+    request(&mut engine, 2); // SSE only
+    run(&mut engine, &assemble(|a| a.xrstor64(ptr(rsi))), 1);
+
+    for (i, reg) in YMM_REGS.into_iter().enumerate() {
+        let value = engine.ymm_read(reg);
+        assert_eq!(value[0], seeded_ymm(i)[0], "YMM{i}'s low half came back");
+        assert_eq!(
+            value[1],
+            u128::MAX,
+            "YMM{i}'s upper half is component 2's and was not requested"
+        );
+    }
+}
+
+// ------------------------------------------------------- the loud refusals
+
+fn run_expecting_error(
+    engine: &mut Engine<remu64::OwnedMemory>,
+    code: &[u8],
+) -> remu64::EmulatorError {
+    engine.memory.write(CODE, code).unwrap();
+    engine
+        .emu_start(CODE, 0, 0, 1)
+        .expect_err("this image must be refused, not half-applied")
+}
+
+/// An image whose `XSTATE_BV` names a component this engine does not hold — an
+/// AVX-512 image, say — is **refused**, not half-applied.
+///
+/// This is the other half of the bargain the file makes. Components 0, 1 and 2
+/// are implemented because remu64 holds that state and gets it right; anything
+/// else in a header is bytes whose meaning the engine does not know, and
+/// restoring the three it recognises out of an image that describes eight
+/// would be the same plausible-wrong-answer defect one layer along.
+#[test]
+fn xrstor_refuses_an_image_naming_a_component_this_engine_does_not_hold() {
+    let mut engine = engine();
+    engine
+        .memory
+        .write(AREA + 512, &0x0000_0000_0000_00E7u64.to_le_bytes())
+        .unwrap();
+    request(&mut engine, 7);
+    let err = run_expecting_error(&mut engine, &assemble(|a| a.xrstor64(ptr(rsi))));
+    let text = err.to_string();
+    assert!(
+        text.contains("XSTATE_BV") && text.contains("XCR0"),
+        "the refusal must name what it refused and why, not just fail: {text}"
+    );
+}
+
+/// A standard-format image (`XCOMP_BV` bit 63 clear) whose `XCOMP_BV` is not
+/// zero is malformed, and so is one whose 48 reserved header bytes are not.
+///
+/// Both are reachable rather than theoretical: neither `XSAVE` nor `XSAVEC`
+/// writes those bytes, so an image built in a buffer that was never zeroed
+/// carries whatever was there — and that is precisely why silicon `#GP`s on it
+/// instead of guessing.
+#[test]
+fn xrstor_refuses_a_malformed_header() {
+    let mut stray_xcomp_bv = engine();
+    stray_xcomp_bv
+        .memory
+        .write(AREA + 520, &1u64.to_le_bytes())
+        .unwrap();
+    request(&mut stray_xcomp_bv, 7);
+    let err = run_expecting_error(&mut stray_xcomp_bv, &assemble(|a| a.xrstor64(ptr(rsi))));
+    assert!(
+        err.to_string().contains("XCOMP_BV"),
+        "a non-zero XCOMP_BV in a standard-format image must be named: {err}"
+    );
+
+    let mut fresh = engine();
+    fresh.memory.write(AREA + 528, &[0x01; 48]).unwrap();
+    request(&mut fresh, 7);
+    let err = run_expecting_error(&mut fresh, &assemble(|a| a.xrstor64(ptr(rsi))));
+    assert!(
+        err.to_string().contains("reserved"),
+        "a non-zero reserved field must be named: {err}"
+    );
+}
+
+// ------------------------------------------- the standard and compacted pair
+
+/// `XSAVE` and `XSAVEC` differ in the header and agree everywhere else at this
+/// XCR0 — the components are at the same offsets, so an image from either can
+/// be restored by the same `XRSTOR`.
+///
+/// Conflating the two formats is the likeliest way to introduce a new silent
+/// wrong answer while fixing an old one, so the claim is asserted rather than
+/// assumed: the 832 bytes match outside the 16-byte header window the two
+/// instructions genuinely disagree about.
+#[test]
+fn xsave_and_xsavec_agree_outside_the_header_bitmaps() {
+    let mut engine = engine();
+    seed_distinctive_fpu_state(&mut engine);
+    seed_distinctive_ymm_state(&mut engine);
+
+    request(&mut engine, 7);
+    run(&mut engine, &assemble(|a| a.xsave64(ptr(rsi))), 1);
+    let standard = read_area(&engine, 832);
+
+    engine.memory.write(AREA, &[0u8; 832]).unwrap();
+    request(&mut engine, 7);
+    run(&mut engine, &assemble(|a| a.xsavec64(ptr(rsi))), 1);
+    let compacted = read_area(&engine, 832);
+
+    assert_eq!(standard[0..512], compacted[0..512], "the legacy region");
+    assert_eq!(
+        standard[576..832],
+        compacted[576..832],
+        "component 2, at the same offset in both formats because it is the first extended \
+         component and XCR0 has none below it"
+    );
+    assert_eq!(
+        u64::from_le_bytes(standard[512..520].try_into().unwrap()),
+        u64::from_le_bytes(compacted[512..520].try_into().unwrap()),
+        "and XSTATE_BV agrees too, over a header that started zeroed"
+    );
+    assert_eq!(
+        u64::from_le_bytes(compacted[520..528].try_into().unwrap()),
+        (1u64 << 63) | 7,
+        "only XCOMP_BV differs: XSAVE leaves it alone, XSAVEC marks the format"
+    );
+}
+
+/// The 32-bit-addressing encodings dispatch to the same handlers. `XSAVE64`
+/// differs from `XSAVE` only in the width of the legacy region's FIP/FDP
+/// fields, which this engine writes as zero either way.
+#[test]
+fn the_non_rex_w_encodings_produce_the_same_image() {
+    let mut engine = engine();
+    seed_distinctive_fpu_state(&mut engine);
+    seed_distinctive_ymm_state(&mut engine);
+
+    request(&mut engine, 7);
+    run(&mut engine, &assemble(|a| a.xsave64(ptr(rsi))), 1);
+    let wide = read_area(&engine, 832);
+
+    engine.memory.write(AREA, &[0u8; 832]).unwrap();
+    request(&mut engine, 7);
+    run(&mut engine, &assemble(|a| a.xsave(ptr(rsi))), 1);
+    let narrow = read_area(&engine, 832);
+
+    assert_eq!(wide, narrow);
+
+    clobber_ymm_state(&mut engine);
+    request(&mut engine, 7);
+    run(&mut engine, &assemble(|a| a.xrstor(ptr(rsi))), 1);
+    for (i, reg) in YMM_REGS.into_iter().enumerate() {
+        assert_eq!(
+            engine.ymm_read(reg),
+            seeded_ymm(i),
+            "XRSTOR restores what XSAVE wrote, YMM{i}"
+        );
+    }
 }

@@ -34,9 +34,10 @@ const FPU_SW_C3: u16 = 1 << 14;
 ///
 /// The gap between the two (24-31, MXCSR and MXCSR_MASK) and everything from
 /// 160 (the XMM slots) belong to the **SSE state component**, component 1.
-/// `FXSAVE` writes the whole image and so never has to name the split;
-/// `XSAVEC64`/`XRSTOR64` take a component mask in EDX:EAX and must, which is
-/// why these are constants rather than literals inside one handler.
+/// `FXSAVE` writes the whole image and so never has to name the split; the
+/// XSAVE family — `XSAVE`, `XSAVEC` and `XRSTOR`, in both their widths — takes
+/// a component mask in EDX:EAX and must, which is why these are constants
+/// rather than literals inside one handler.
 pub(crate) const X87_LEGACY_CONTROL_AREA: std::ops::Range<usize> = 0..24;
 /// The eight ST slots — see [`X87_LEGACY_CONTROL_AREA`].
 pub(crate) const X87_LEGACY_REGISTER_AREA: std::ops::Range<usize> = 32..160;
@@ -54,7 +55,7 @@ pub(crate) const X87_LEGACY_REGISTER_AREA: std::ops::Range<usize> = 32..160;
 ///
 /// It lives here, next to the rest of the legacy-image layout, because it is
 /// one field of one layout and it is written from two places — `FXSAVE` and
-/// `XSAVEC64`'s component-1 save. Those two used to hold two different
+/// the XSAVE family's component-1 save. Those two used to hold two different
 /// constants, `0xFFFF_FFFF` and `0x0000_FFFF`, for the same four bytes at the
 /// same offset; the first was wrong, and the reason it could be wrong for as
 /// long as it was is that nothing tied the two together. The same lesson as
@@ -62,7 +63,7 @@ pub(crate) const X87_LEGACY_REGISTER_AREA: std::ops::Range<usize> = 32..160;
 /// disagreed.
 ///
 /// It is also the mask the engine applies when *loading* MXCSR — from
-/// `LDMXCSR`, `FXRSTOR` or `XRSTOR64` — which is what makes the reported value
+/// `LDMXCSR`, `FXRSTOR` or `XRSTOR` — which is what makes the reported value
 /// true rather than decorative: a bit this constant says is unimplemented is a
 /// bit no guest can set.
 pub(crate) const MXCSR_MASK: u32 = 0x0000_FFFF;

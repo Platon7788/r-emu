@@ -203,11 +203,15 @@ const SCRATCH_MID: u64 = SCRATCH + 0x8000;
 
 /// Which CPUID output register a feature bit lives in.
 ///
-/// No `Eax`: every feature word remu64's `execute_cpuid` answers is an EBX, ECX
-/// or EDX one. A family advertised in an EAX word — CPUID.(07H,1):EAX carries
-/// `AVX_VNNI`, for instance — needs the variant added here along with the leaf.
+/// `Eax` exists for one leaf: CPUID.(0DH,1):EAX, the XSAVE family's own
+/// variant word (XSAVEOPT, XSAVEC, XGETBV(ECX=1), XSAVES). Every other feature
+/// word remu64's `execute_cpuid` answers is an EBX, ECX or EDX one — a family
+/// advertised in some further EAX word, CPUID.(07H,1):EAX's `AVX_VNNI` for
+/// instance, needs its leaf adding to [`Advertised::measure`], not a new
+/// variant here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Word {
+    Eax,
     Ebx,
     Ecx,
     Edx,
@@ -216,6 +220,7 @@ enum Word {
 impl Word {
     fn name(self) -> &'static str {
         match self {
+            Word::Eax => "EAX",
             Word::Ebx => "EBX",
             Word::Ecx => "ECX",
             Word::Edx => "EDX",
@@ -309,6 +314,18 @@ fn source_of(feature: CpuidFeature) -> Source {
         F::POPCNT => bit(1, Word::Ecx, 23),
         F::AES => bit(1, Word::Ecx, 25),
         F::XSAVE => bit(1, Word::Ecx, 26),
+        // The one feature this file maps outside leaves 1, 7 and 0x80000001:
+        // the XSAVE family enumerates its own variants in
+        // CPUID.(0DH,1):EAX — XSAVEOPT at bit 0, XSAVEC at bit 1, XSAVES at
+        // bit 3 — and that word is a feature bitmap in exactly the sense the
+        // others are. XSAVEOPT and XSAVES stay `Unmapped`, which is the
+        // correct answer for them either way: remu64 dispatches neither.
+        F::XSAVEC => Source::Bit {
+            leaf: 0x0D,
+            subleaf: 1,
+            word: Word::Eax,
+            bit: 1,
+        },
         F::AVX => bit(1, Word::Ecx, 28),
         F::F16C => bit(1, Word::Ecx, 29),
         F::RDRAND => bit(1, Word::Ecx, 30),
@@ -367,17 +384,18 @@ struct Advertised {
 impl Advertised {
     fn measure() -> Self {
         let mut words = BTreeMap::new();
-        for (leaf, subleaf) in [(1u32, 0u32), (7, 0), (0x8000_0001, 0)] {
+        for (leaf, subleaf) in [(1u32, 0u32), (7, 0), (0x0D, 1), (0x8000_0001, 0)] {
             words.insert((leaf, subleaf), cpuid(leaf, subleaf));
         }
         Advertised { words }
     }
 
     fn has(&self, leaf: u32, subleaf: u32, word: Word, bit: u32) -> bool {
-        let Some(&(_, b, c, d)) = self.words.get(&(leaf, subleaf)) else {
+        let Some(&(a, b, c, d)) = self.words.get(&(leaf, subleaf)) else {
             panic!("CPUID leaf {leaf:#x} subleaf {subleaf} was never measured");
         };
         let value = match word {
+            Word::Eax => a,
             Word::Ebx => b,
             Word::Ecx => c,
             Word::Edx => d,

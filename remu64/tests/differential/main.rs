@@ -185,11 +185,22 @@
 //! every case executes — taken at [`Harness::run_all`], from the bytes the case
 //! is about to hand both engines, so a roster nobody registered anywhere is
 //! still counted — and partitions `tests/isa_surface.expected`'s `Executes` set
-//! against it. Currently: of **2,402** `Code` variants that dispatch at
+//! against it. Currently: of **2,409** `Code` variants that dispatch at
 //! `CODE64`, **2,271** have an oracle case behind them, **131** carry a named
-//! exemption, and **none** do not — the `CODE64` gap list is empty, which is
-//! P1.12's definition of complete for that bitness. At `CODE32` it is 290
-//! covered, 129 exempt and **1,838** not, which is what Phase 1 has left.
+//! exemption, and **7** do not. At `CODE32` it is 290 covered, 129 exempt and
+//! **1,842** not, which is what Phase 1 has left.
+//!
+//! **The `CODE64` gap list was empty and is not any more, and that is the
+//! honest cost of P1.14 rather than a regression.** Setting `CPUID.(01H):ECX`
+//! bit 26 and `CPUID.(0DH,1):EAX` bit 1 moved the whole XSAVE family into the
+//! claimed set at once — `XSAVE`, `XSAVE64`, `XSAVEC`, `XSAVEC64`, `XRSTOR`,
+//! `XRSTOR64` and `XGETBV` at `CODE64`, four of them at `CODE32` — and no case
+//! covers them yet. The alternative was to leave a bit clear over four
+//! instructions that dispatch, which is the dishonesty the bit exists to
+//! prevent; a growing gap list is the measurement doing its job. See
+//! `execute_xsave`'s doc comment in `engine/instructions/system.rs` for what a
+//! case would have to erase and why that is costed work rather than an
+//! impossibility.
 //! Nothing this suite executes is missing from the `Executes` set, in either
 //! bitness.
 //!
@@ -428,28 +439,33 @@
 //!   its own `OpCodeInfo` operand kinds, executed it in the engine and looked
 //!   for the dispatch table's one fall-through arm. Over the general-purpose
 //!   integer, `CMOV`, string, `BMI1`/`BMI2`, `POPCNT`/`LZCNT`, cache, `XSAVE`
-//!   and system families in 64-bit mode: **843 encodings probed, 732 dispatch,
-//!   111 do not.**
+//!   and system families in 64-bit mode: **843 encodings probed, 736 dispatch,
+//!   107 do not.**
 //!
 //!   **Where that number comes from, because a hand-carried count beside a
 //!   generated artefact is this project's most-repeated defect.** It is the
 //!   P1.5 probe's, adjusted for what has been closed since, and it is carried
 //!   by hand because it *cannot* be re-taken from `tests/isa_surface.expected`:
 //!   that file records only the **claimed** universe, so `MOVBE`,
-//!   `RDRAND`/`RDSEED`, `CLWB` and the `XSAVE` family are absent from it
-//!   entirely rather than listed as `NoArm`, and it carries no family tag to
-//!   select the probe's subset by. (`RESERVEDNOP` was named here too and is
+//!   `RDRAND`/`RDSEED` and `CLWB` are absent from it entirely rather than
+//!   listed as `NoArm`, and it carries no family tag to select the probe's
+//!   subset by. The `XSAVE` family was named here for the same reason until
+//!   P1.14 set `CPUID.(01H):ECX` bit 26; seven of its rows are now *in* the
+//!   file, which is why the adjustment below is re-takeable and the others
+//!   still are not. (`RESERVEDNOP` was named here too and is
 //!   the exception that the whole-branch review caught: it *is* in the file,
 //!   27 rows of it — `grep -cE '^CODE64 .*Reservednop'` — 24 `NoArm` and 3
 //!   `DecoderRejects`. The paragraph's conclusion survives on the other four;
 //!   one of its five supporting facts did not, in a paragraph written
 //!   expressly to establish provenance.) Re-taking it means re-running the
-//!   P1.5 probe, not grepping. The most recent adjustment is **P1.9**, which
-//!   moved `ADCX`/`ADOX`'s four encodings out of the list below and took the
-//!   figure from 728/115 to 732/111 — and *that* much is re-takeable in one
-//!   line: `grep -cE '^CODE64 Ad(c|o)x_.* Executes' remu64/tests/isa_surface.expected`
-//!   answers 4. Whoever closes the next entry below should subtract the same
-//!   way and say so here.
+//!   P1.5 probe, not grepping. The most recent adjustment is **P1.14**, which
+//!   moved `XSAVE`, `XSAVE64`, `XRSTOR` and `XSAVEC` out of the list below and
+//!   took the figure from 732/111 to 736/107 — re-takeable in one line:
+//!   `grep -cE '^CODE64 (Xsave_mem|Xsave64_mem|Xrstor_mem|Xsavec_mem) Executes' remu64/tests/isa_surface.expected`
+//!   answers 4. Before it, **P1.9** moved `ADCX`/`ADOX`'s four encodings out
+//!   and took it from 728/115 to 732/111, by
+//!   `grep -cE '^CODE64 Ad(c|o)x_.* Executes'` on the same file. Whoever closes
+//!   the next entry below should subtract the same way and say so here.
 //!
 //!   By name, and split by whether user-mode code can reach them:
 //!
@@ -457,9 +473,16 @@
 //!     encodings — GCC/Clang emit it for byte swaps at `-march=haswell`);
 //!     `RDRAND`/`RDSEED` (6); `CLWB` (1);
 //!     `UD0`/`UD1` (6 — `UD2` dispatches, its two siblings do not);
-//!     `XSAVE`/`XSAVE64`/`XRSTOR`/`XSAVEC`/`XSAVEOPT`/`XSAVEOPT64`/`XSAVES`/
-//!     `XSAVES64`/`XRSTORS`/`XRSTORS64`/`XSETBV` (11 — note the asymmetry:
-//!     `XSAVEC64`, `XRSTOR64` and `XGETBV` *do* dispatch); and `RESERVEDNOP`
+//!     `XSAVEOPT`/`XSAVEOPT64`/`XSAVES`/`XSAVES64`/`XRSTORS`/`XRSTORS64`/
+//!     `XSETBV` (7 — this was 11 until P1.14 gave `XSAVE`, `XSAVE64`, `XRSTOR`
+//!     and `XSAVEC` arms alongside the `XSAVEC64`, `XRSTOR64` and `XGETBV`
+//!     that already had them. Of the seven that remain, the two `XSAVEOPT`
+//!     widths would be an `XSAVE` under another name here, since this engine
+//!     reports `XINUSE` as all-ones; `XSAVES`/`XSAVES64`/`XRSTORS`/`XRSTORS64`
+//!     are supervisor instructions over `IA32_XSS`, which this engine has no
+//!     model for; and `XSETBV` is CPL-0. None has a CPUID bit set, and
+//!     `cpuid_honesty_test.rs` holds `CPUID.(0DH,1):EAX` to that); and
+//!     `RESERVEDNOP`
 //!     (27 — the `0F 0D` and `0F 18`–`0F 1F` multi-byte-NOP encodings other
 //!     than the canonical `0F 1F /0`, which does dispatch as `Mnemonic::Nop`.
 //!     No compiler emits these; obfuscators do).

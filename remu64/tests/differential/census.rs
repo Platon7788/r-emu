@@ -985,8 +985,20 @@ fn first_missing_feature() -> Option<&'static str> {
 /// exemption because its reason was measurably false for them, and were covered
 /// instead. They are the read direction of the segment registers -- `PUSH FS`,
 /// `PUSH GS` at both widths and `MOV r/m, Sreg` at all three operand sizes --
-/// and `final_forms.rs`'s `the_segment_reads` is what runs them. The partition
-/// still holds: 2,271 + 131 = 2,402.
+/// and `final_forms.rs`'s `the_segment_reads` is what runs them.
+///
+/// **And 2,271 still, over a claimed set that grew to 2,409 — so the partition
+/// no longer holds and the gap list is no longer empty.** P1.14 set
+/// `CPUID.(01H):ECX` bit 26 and `CPUID.(0DH,1):EAX` bit 1, which brought the
+/// XSAVE family in at once: `Xsave_mem`, `Xsave64_mem`, `Xsavec_mem`,
+/// `Xsavec64_mem`, `Xrstor_mem`, `Xrstor64_mem` and `Xgetbv` are seven
+/// `Executes` rows with no case behind them. **This floor is deliberately not
+/// raised for that** — it is a floor on rows *covered*, and nothing was
+/// covered; raising it would be inventing coverage, and lowering it would be
+/// the thing a floor exists to prevent. What the seven rows do instead is
+/// appear in the gap list, which is where an unwritten case belongs, and the
+/// alternative — leaving a CPUID bit clear over four instructions that
+/// dispatch — is the dishonesty the bit exists to prevent.
 const CODE64_COVERED_FLOOR: usize = 2271;
 
 /// The part of [`CODE64_COVERED_FLOOR`] that does **not** depend on AVX-512, and

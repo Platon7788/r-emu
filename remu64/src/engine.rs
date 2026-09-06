@@ -2368,8 +2368,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Cmpxchg16b => self.execute_cmpxchg16b(inst),
             Mnemonic::Endbr64 => self.execute_endbr64(inst),
             Mnemonic::Kmovd => self.execute_kmovd(inst),
-            Mnemonic::Xsavec64 => self.execute_xsavec64(inst),
-            Mnemonic::Xrstor64 => self.execute_xrstor64(inst),
+            // The XSAVE family. `XSAVE64`/`XRSTOR64` differ from `XSAVE`/
+            // `XRSTOR` only in the width of the legacy region's FIP/FDP
+            // fields, which this engine writes as zero either way — the same
+            // reason `Fxsave` and `Fxsave64` share an arm above.
+            Mnemonic::Xsave | Mnemonic::Xsave64 => self.execute_xsave(inst),
+            Mnemonic::Xsavec | Mnemonic::Xsavec64 => self.execute_xsavec(inst),
+            Mnemonic::Xrstor | Mnemonic::Xrstor64 => self.execute_xrstor(inst),
             _ => Err(EmulatorError::UnsupportedInstruction(format!(
                 "{:?}",
                 inst.mnemonic()
