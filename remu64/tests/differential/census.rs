@@ -248,7 +248,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
@@ -2260,9 +2260,30 @@ struct HandWritten {
     names: BTreeSet<String>,
     /// How many sibling binaries were run.
     binaries: usize,
+    /// How many distinct rows **each** binary executed on its own.
+    ///
+    /// The merged `rows` above cannot answer the question the ceiling below
+    /// asks — "is one of these a whole-population sweep?" — because a sweep and
+    /// a hundred hand-written tests look identical in a total.
+    per_binary: BTreeMap<String, usize>,
     /// Test targets with no built binary. Must be empty: a missing binary is
     /// an un-measured population, not an empty one.
     missing: Vec<String>,
+    /// Test targets whose built binary is **older than its own source**, or
+    /// older than the library it links. Must be empty for the same reason
+    /// `missing` must: a stale binary describes a tree that no longer exists.
+    ///
+    /// Found, not feared. `cargo test -p remu64 --test differential` builds
+    /// *this* target and nothing else, so a sibling edited and reverted an hour
+    /// earlier still has yesterday's executable on disk, and this section
+    /// happily re-runs it. That is exactly what happened while this field was
+    /// being written: one sibling was left built from an injected source, and
+    /// the reported number moved from 1,052 executed encodings to 1,051 and
+    /// pushed `unchecked_any_bitness_total` from 1,509 to 1,510 — over its
+    /// ceiling, which is the only reason anyone noticed. With a ceiling one
+    /// higher, a number taken over a tree that no longer exists would have been
+    /// reported as the tree's own.
+    stale: Vec<String>,
     /// Binaries that produced no libtest result line, so they did not run.
     /// Must be empty, for the reason [`census_run`] gives about its own child.
     silent: Vec<String>,
@@ -2365,6 +2386,81 @@ const EXE_EXTENSION: Option<&str> = Some("exe");
 #[cfg(not(windows))]
 const EXE_EXTENSION: Option<&str> = None;
 
+/// The newest modification time anywhere under `dir`, recursively.
+///
+/// Used to date the library every sibling test binary links: a binary older
+/// than `remu64/src/` was not built from this tree, whatever its own source
+/// says.
+fn newest_mtime_under(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut newest: Option<std::time::SystemTime> = None;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return newest;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let when = if path.is_dir() {
+            newest_mtime_under(&path)
+        } else {
+            entry.metadata().and_then(|m| m.modified()).ok()
+        };
+        if let Some(when) = when
+            && newest.is_none_or(|best| when > best)
+        {
+            newest = Some(when);
+        }
+    }
+    newest
+}
+
+/// The test targets whose executable predates the source it was built from.
+///
+/// The rule is per target rather than "newer than the newest file in the
+/// crate", because cargo legitimately does not relink `foo_test` when
+/// `bar_test.rs` changes. What it never does is leave `foo_test`'s executable
+/// older than `foo_test.rs` — or older than the library both link — while
+/// claiming to have built it.
+fn stale_sibling_binaries(found: &BTreeMap<String, PathBuf>) -> Vec<String> {
+    let crate_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let lib = newest_mtime_under(&crate_root.join("src"));
+    let tests = crate_root.join("tests");
+    let mut stale = Vec::new();
+    for (stem, exe) in found {
+        let Ok(built) = std::fs::metadata(exe).and_then(|m| m.modified()) else {
+            // Unreadable metadata is not evidence of freshness.
+            stale.push(stem.clone());
+            continue;
+        };
+        let source = std::fs::metadata(tests.join(format!("{stem}.rs")))
+            .and_then(|m| m.modified())
+            .ok();
+        if [lib, source]
+            .into_iter()
+            .flatten()
+            .any(|input| input > built)
+        {
+            stale.push(stem.clone());
+        }
+    }
+    stale
+}
+
+/// The `"<TAG> <Code>"` rows in one instruction-census file's text.
+///
+/// Split out of [`hand_written_census`] when the read moved inside the loop:
+/// the same parse now runs once per binary rather than once for all of them,
+/// and it is a named function so the unit tests below can hold it to the two
+/// properties that make it a count of encodings rather than of lines.
+fn census_rows(text: &str) -> BTreeSet<String> {
+    text.lines()
+        .filter_map(|line| {
+            line.trim_end()
+                .strip_prefix(remu64::insn_census::INSN_MARKER)
+        })
+        .filter_map(|rest| rest.trim().split_once(TAB_CH).map(|(row, _)| row.trim()))
+        .map(str::to_string)
+        .collect()
+}
+
 /// Re-run every hand-written test binary with the engine's instruction census
 /// pointed at one file, and read back what they executed.
 ///
@@ -2375,12 +2471,20 @@ fn hand_written_census() -> &'static HandWritten {
     RUN.get_or_init(|| {
         let stems = hand_written_targets();
         let (found, missing) = newest_sibling_binaries(&stems);
-
-        let path = std::env::temp_dir().join(format!("remu64-handwritten-{}.txt", process::id()));
-        let _ = std::fs::remove_file(&path);
+        let stale = stale_sibling_binaries(&found);
 
         let mut silent = Vec::new();
+        let mut rows: BTreeSet<String> = BTreeSet::new();
+        let mut per_binary: BTreeMap<String, usize> = BTreeMap::new();
         for (stem, exe) in &found {
+            // One file per binary rather than one shared file appended to by a
+            // hundred processes. The ceiling below needs to know *which* binary
+            // executed what, and a shared file cannot say; giving each its own
+            // also removes the question of what a failed `remove_file` between
+            // two children would have done to the count.
+            let path = std::env::temp_dir()
+                .join(format!("remu64-handwritten-{}-{stem}.txt", process::id()));
+            let _ = std::fs::remove_file(&path);
             let run = Command::new(exe)
                 .env(remu64::insn_census::INSN_CENSUS_ENV, &path)
                 // Belt and braces: none of these binaries is this one, but a
@@ -2400,19 +2504,16 @@ fn hand_written_census() -> &'static HandWritten {
                 }
                 Err(_) => silent.push(stem.clone()),
             }
+            // The attribution is the whole of the ceiling below: a
+            // whole-population sweep is not distinguishable from a hundred
+            // hand-written tests in a single merged number, and it is exactly
+            // what that number must not silently absorb.
+            let mine = census_rows(&std::fs::read_to_string(&path).unwrap_or_default());
+            let _ = std::fs::remove_file(&path);
+            per_binary.insert(stem.clone(), mine.len());
+            rows.extend(mine);
         }
 
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let _ = std::fs::remove_file(&path);
-        let rows: BTreeSet<String> = text
-            .lines()
-            .filter_map(|line| {
-                line.trim_end()
-                    .strip_prefix(remu64::insn_census::INSN_MARKER)
-            })
-            .filter_map(|rest| rest.trim().split_once(TAB_CH).map(|(row, _)| row.trim()))
-            .map(str::to_string)
-            .collect();
         let names = rows
             .iter()
             .filter_map(|row| row.split_once(' ').map(|(_, n)| n.to_string()))
@@ -2421,7 +2522,9 @@ fn hand_written_census() -> &'static HandWritten {
             rows,
             names,
             binaries: found.len(),
+            per_binary,
             missing,
+            stale,
             silent,
         }
     })
@@ -2442,6 +2545,39 @@ const HAND_WRITTEN_BINARY_FLOOR: usize = 100;
 /// binaries being hollowed out, which is the same pair of floors, for the same
 /// reason, as [`MODE32_FLOOR`] and [`MODE32_CASE_FLOOR`].
 const HAND_WRITTEN_ROW_FLOOR: usize = 1000;
+
+/// The ceiling on how many distinct encodings any **one** hand-written test
+/// binary may execute.
+///
+/// This is the guard on the *denominator* of the number below, and it is the
+/// half [`the_binaries_argued_out_of_the_count_are_exactly_these_four`] cannot
+/// cover. That test pins the four sweeps that are argued out **by name**; it
+/// says nothing about a *fifth* sweep appearing under a name nobody has argued
+/// about, and [`hand_written_targets`] takes everything not on the list, so a
+/// new whole-population sweep is silently counted as a hand-written check of
+/// every row it touches.
+///
+/// Measured rather than argued, and by the same injection that established the
+/// hazard: adding one whole-population sweep to the hand-written set takes
+/// "rows nothing checks" from **1,973 to 0** and "at any bitness" from 1,509 to
+/// 0, with **every** existing ratchet still green — the two ceilings are upper
+/// bounds and 0 is under them, the binary floor *rises* (106 → 107) because a
+/// sweep is a binary, and the row floor rises with it (1,052 → 7,348). That is
+/// defect 5 of this project's own audit, one step removed: the list was pinned,
+/// the population it is a list *of* was not.
+///
+/// A ceiling per binary rather than on the total, because a sweep and a hundred
+/// hand-written tests are indistinguishable in a total. It is the shape that
+/// tells them apart, and the two are an order of magnitude apart: the four
+/// argued-out sweeps execute 7,273 / 6,834 / 3,293 / 1,027 rows each, while the
+/// busiest genuinely hand-written binary in the crate is `mmx_refusal_test` at
+/// **247**, then `cpuid_honesty_test` at 201, then a drop to 54 and a long tail
+/// of tens. **500** is where the ceiling sits: twice the busiest real test, so
+/// ordinary growth does not cry wolf, and half the *smallest* of the four
+/// sweeps, so anything that walks the claimed set walks into it. Both halves of
+/// that gap are measured, and the assertion prints the offending binary and its
+/// count so a legitimate raise has the number in front of it.
+const HAND_WRITTEN_PER_BINARY_CEILING: usize = 500;
 
 /// The ceiling on rows in the oracle's own three populations that **no**
 /// hand-written test executes at their own bitness.
@@ -2603,15 +2739,16 @@ fn the_population_nothing_checks() {
 
     let hand = hand_written_census();
     let strict = std::env::var_os(REQUIRE_HANDWRITTEN_CENSUS).is_some();
-    if !hand.missing.is_empty() && !strict {
+    if (!hand.missing.is_empty() || !hand.stale.is_empty()) && !strict {
         report(&format!(
             "\nthe population nothing checks: NOT MEASURED — {} of this \
-             crate's test binaries are not built, so nothing was re-run and \
-             no number is reported. Run `cargo test -p remu64` (or the whole \
-             workspace) rather than `--test differential` alone; \
-             {REQUIRE_HANDWRITTEN_CENSUS}=1 makes this a failure, and \
-             `cargo xtask gate` sets it.\n",
-            hand.missing.len()
+             crate's test binaries are not built and {} are older than the \
+             source they were built from, so no number is reported. Run \
+             `cargo test -p remu64` (or the whole workspace) rather than \
+             `--test differential` alone; {REQUIRE_HANDWRITTEN_CENSUS}=1 makes \
+             this a failure, and `cargo xtask gate` sets it.\n",
+            hand.missing.len(),
+            hand.stale.len()
         ));
         return;
     }
@@ -2620,6 +2757,13 @@ fn the_population_nothing_checks() {
         "{REQUIRE_HANDWRITTEN_CENSUS} is set, so a test target with no built \
          binary is a failure rather than a smaller population: {:?}",
         hand.missing
+    );
+    assert!(
+        hand.stale.is_empty(),
+        "{REQUIRE_HANDWRITTEN_CENSUS} is set, and these test binaries are older \
+         than the source they were built from, so the number below would be \
+         taken over a tree that no longer exists: {:?}",
+        hand.stale
     );
     assert!(
         hand.silent.is_empty(),
@@ -2642,6 +2786,28 @@ fn the_population_nothing_checks() {
          the floor of {HAND_WRITTEN_ROW_FLOOR}. The binary floor catches the \
          runner breaking; this one catches the tests being hollowed out.",
         hand.rows.len()
+    );
+    // The third of the trio, and the one that guards the *denominator*. The two
+    // floors above catch the hand-written set shrinking; this catches it
+    // swallowing a whole-population sweep, which is the direction that makes
+    // the number below flattering rather than alarming.
+    let busiest: Vec<String> = hand
+        .per_binary
+        .iter()
+        .filter(|(_, n)| **n > HAND_WRITTEN_PER_BINARY_CEILING)
+        .map(|(stem, n)| format!("  {stem}: {n} distinct encodings"))
+        .collect();
+    assert!(
+        busiest.is_empty(),
+        "these hand-written test binaries each execute more than \
+         {HAND_WRITTEN_PER_BINARY_CEILING} distinct encodings, which is the \
+         shape of a whole-population sweep rather than of a test somebody wrote \
+         about an instruction. Counting one as a hand-written check makes every \
+         row it touches stop being 'checked by nothing' without anybody \
+         deciding that. Either argue it out in NOT_A_HAND_WRITTEN_CHECK (and \
+         update `the_binaries_argued_out_of_the_count_are_exactly_these_four` \
+         in the same change), or raise this ceiling with the reason:\n{}",
+        busiest.join("\n")
     );
 
     let run = census_run();

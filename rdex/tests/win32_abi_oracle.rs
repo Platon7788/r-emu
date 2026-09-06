@@ -147,6 +147,18 @@ fn the_win32_abi_oracle_needs_a_windows_x86_64_host() {
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod counts {
+    /// Nothing reads this. It is what ties this module's `#[cfg]` to the
+    /// gate that claims these comparisons are running: the `const _` at the
+    /// end of the file names this path under the gate's own condition, so
+    /// a host the gate says can run the oracle whose comparisons are
+    /// nonetheless not compiled is a named build error rather than a binary
+    /// that reports `ok` having compared nothing.
+    ///
+    /// Measured, not feared: adding one false term to this module's
+    /// `#[cfg]` took this file from its full comparison count down to the
+    /// three `oracle_check` unit tests, and it still reported `ok` with all
+    /// twenty-seven strict-mode variables set.
+    pub(super) const COMPILED: () = ();
     use super::{oracle_check, strict};
     use rdex::winapi::ShimAbi;
     use rdex::{ProcessArchitecture, WindowsEnvironment};
@@ -510,6 +522,18 @@ mod counts {
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod placement {
+    /// Nothing reads this. It is what ties this module's `#[cfg]` to the
+    /// gate that claims these comparisons are running: the `const _` at the
+    /// end of the file names this path under the gate's own condition, so
+    /// a host the gate says can run the oracle whose comparisons are
+    /// nonetheless not compiled is a named build error rather than a binary
+    /// that reports `ok` having compared nothing.
+    ///
+    /// Measured, not feared: adding one false term to this module's
+    /// `#[cfg]` took this file from its full comparison count down to the
+    /// three `oracle_check` unit tests, and it still reported `ok` with all
+    /// twenty-seven strict-mode variables set.
+    pub(super) const COMPILED: () = ();
     use super::{oracle_check, strict};
     use iced_x86::code_asm::*;
     use rdex::win32_call::{Abi, Win32Argument};
@@ -1692,3 +1716,10 @@ mod placement {
         );
     }
 }
+
+// The comparisons this file's gate claims are running must actually be
+// compiled. The condition below is the gate's own, so the two cannot drift:
+// if a comparison module's `#[cfg]` stops matching it, the path named here
+// does not resolve and the build says which one by name.
+#[cfg(all(windows, target_arch = "x86_64"))]
+const _: &[()] = &[counts::COMPILED, placement::COMPILED];

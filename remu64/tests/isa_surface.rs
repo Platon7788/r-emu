@@ -1472,6 +1472,17 @@ fn guard_message_shape() {
     }
 }
 
+/// The floor on how many rows a regeneration may write.
+///
+/// **7,507 as this lands** — 3,787 `CODE64`, 3,564 `CODE32`, 139 `FEATURE` and
+/// 17 shape rows — so 7,000 is a floor with room under it for a deliberate
+/// contraction of the claimed set, and far above the number a broken
+/// measurement would produce. It is a floor
+/// on the *bless*, not on the comparison: the comparison is already protected
+/// by the file it compares against, and it is only the write that can replace
+/// that file with a smaller truth than the one it had.
+const BLESS_FLOOR: usize = 7000;
+
 /// The file, in both directions.
 #[test]
 fn isa_surface_matches_the_expectation_file() {
@@ -1479,6 +1490,29 @@ fn isa_surface_matches_the_expectation_file() {
     let lines = measure();
 
     if std::env::var_os("REMU64_ISA_SURFACE_BLESS").is_some() {
+        // The floor on what may be written, and it is here rather than beside
+        // the comparison because this is the one path that *replaces* the
+        // authority instead of being checked against it.
+        //
+        // Everything downstream reads this file as the claimed set — this
+        // test's own comparison, `tests/differential/census.rs`'s three
+        // populations, `tests/shape_equivalence.rs`'s sweep. A bless that
+        // measured nothing writes an empty file, and the very next run compares
+        // empty against empty and reports `ok`; so does the census, whose
+        // populations are then all zero and whose ceilings are upper bounds. A
+        // regeneration is the only moment at which "measured nothing" cannot be
+        // caught by anything else, because the thing that would have caught it
+        // is what is being overwritten.
+        assert!(
+            lines.len() >= BLESS_FLOOR,
+            "refusing to regenerate {}: this run measured only {} rows, below \
+             the floor of {BLESS_FLOOR}. The file is the authority every other \
+             instrument reads, and a bless is the one write nothing else \
+             checks. If the claimed set really did shrink this far, lower the \
+             floor in the same commit and say why.",
+            path.display(),
+            lines.len()
+        );
         let mut out = String::from(HEADER);
         for line in &lines {
             out.push_str(line);
