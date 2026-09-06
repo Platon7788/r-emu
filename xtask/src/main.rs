@@ -139,6 +139,20 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // three would leave the 32-bit ABI measured against nothing while the file
     // reported `ok` — which is the exact claim this stage exists to retire.
     ("RDEX_REQUIRE_WIN32_ABI_ORACLE", "1"),
+    // `rdex/tests/win32_join_oracle.rs`'s gate — Task 62, the *join* between
+    // the two entries above it: a 32-bit function run out of a PE file and out
+    // of a minidump, against a real 32-bit thread. The eighth Windows-only
+    // entry, and it needs three things `cfg!(windows)` cannot see, none of
+    // which is the same set as the entry above: the `i686-pc-windows-msvc`
+    // target (the reference is a fixture cross-compiled at test time), the
+    // ability to **start a WoW64 child process** (the reference is that
+    // process, because a compatibility-mode excursion inside this 64-bit one
+    // cannot read `FS` — measured), and a `dbghelp` that writes a
+    // **full-memory** dump (a `MiniDumpNormal` one carries no code, so every
+    // dump comparison fails at the callee's entry). Unset, a host missing any
+    // of the three would leave "runs 32-bit code out of a file or a dump" an
+    // inference from two proven halves again, while the file reported `ok`.
+    ("RDEX_REQUIRE_WIN32_JOIN_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

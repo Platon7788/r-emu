@@ -1649,7 +1649,8 @@ the two disagree, the items are right and this is stale.
 | 14 | **X6** PE32 loading | **done.** The refusal in `PeProcess::from_bytes` is lifted and every band a 32-bit process uses comes from `AddressSpaceLayout::for_architecture(X86)`; the TLS directory is parsed at the image's own width and its callbacks exposed without being run. The deliverable is the comparison, not the lift: **60,829,696 bytes of 41 SysWOW64 images, all relocated, 1,084,349 `HIGHLOW` sites**, matched against `LOAD_LIBRARY_AS_IMAGE_RESOURCE` through `PeProcess`, over `deep32.list` read from the file that defines it. Plus 15,154 real 32-bit imports checked against their own linkers' `IMAGE_DIRECTORY_ENTRY_IAT`, and 19 real TLS directories that all read differently at the wrong width. **Page rights are not hardware-checked at 32 bits and the claim table says so** — `DONT_RESOLVE_DLL_REFERENCES` refuses a 32-bit image, asserted rather than described. Loading only: **running** a 32-bit function is row 15's |
 | 15 | **Stage 6.5 + 6.6** the 32-bit ABI, outbound and inbound | **done 2026-09-06.** 6.5 is `rdex/src/win32_call.rs`, a *sibling* of `setup_fastcall` rather than a generalisation of it, and `execute_win32_function` enforces `esp_after == entry_esp + 4 + expected_callee_pop` on every 32-bit call — the free independent check Win64 cannot offer, made the path's own gate rather than a test's option. 6.6 makes the argument count a **required parameter of `register`**: all four of `service_trampoline`'s width decisions now come from the architecture, and the callee's arguments are popped. **One plan claim was falsified by the oracle**: the hidden return pointer is the first stack slot in *all four* conventions, not a different place in each — `rustc` and `cl.exe` 14.52 agree |
 | 16 | **Stage 6.7** the 32-bit ABI oracle | ~~blocked on a decision only the user can take: it needs `rustup target add i686-pc-windows-msvc`, which mutates the toolchain~~ — **falsified 2026-09-05: nothing blocks it.** `i686-pc-windows-msvc` is already installed for the pinned 1.98.0 toolchain and links and runs a 32-bit exe (PE machine `0x14c`); this row and the "Build targets" section at the top of this file had disagreed for some time and the section was the right one. ~~The item is unwritten, not blocked.~~ **Written 2026-09-06** — `rdex/tests/win32_abi_oracle.rs`, no child process and no IPC: nine compiler-emitted callees lifted with `PeImage` and run twice, once under `remu64` in `Mode32` and once on this CPU through the Mode32 excursion, plus all 126 registrations checked against the SDK's `_Name@N` decoration (92 `__stdcall` counts and 34 `__cdecl`, against 1,390 import libraries, 0 unresolved). **The 32-bit ABI is hardware-verified**, and the tree no longer says otherwise |
-| 17 | — | **all four cells of the 2×2**, at the oracle strength each has earned |
+| 17 | **Task 62** the join: run a 32-bit function out of a PE **and** out of a dump | **done.** `rdex/tests/win32_join_oracle.rs` plus `rdex/tests/win32_fixture/join32.rs`. One 32-bit fixture, run three ways: natively as a real WoW64 process (the reference — it prints its own answers, nothing is written down in the test), out of the PE through `PeProcess`, and out of a **full-memory** dump of that same process through `MinidumpLoader`. Seven agreeing comparisons, each naming its seam, with a floor under the count, a floor under the seam set, and a **zero cap on the could-not-run bucket**. Six mutations measured, one of them — the `FS` base taken from the layout band instead of `get_teb_address` — caught by **nothing else in the tree**. The reference could not be the ABI oracle's compatibility-mode excursion: measured here, a native x64 thread's `KGDT64_R3_CMTEB` (`0x53`) does not describe a readable 32-bit TEB, and `mov eax, fs:[0x18]` inside the excursion access-violates |
+| 17b | — | **all four cells of the 2×2 load and run**, at the oracle strength each has earned |
 | 18 | **P5.6** the publish/pin decision, **P5.2** `#![warn(missing_docs)]`, **P5.4** the TUI, **P4.1/P4.2** the decode cache and `convert_register` | product and performance work, none of it blocking a correctness claim |
 
 ### What P1.12 measured, and why it changes the two rows after it
@@ -1763,7 +1764,7 @@ and it may well lengthen that worklist, which is the point.
 
 | after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
 | --- | --- | --- | --- | --- | --- | --- |
-| today (2026-09-06, after 6.5–6.7) | **hardware for 2283 of 2409 encodings, and the other 126 carry a named "a case cannot be written" argument — the CODE64 gap list is empty** (the shipped-binary percentage is a *different denominator* and comes from `cargo xtask coverage`, not from here) | **hardware where the modes differ** (X1 done: the stack width, `PUSHA`/`POPA`, the counter branches, BCD, the decode divergences, the strings); dispatched-only elsewhere | hardware | **hardware** (6.7) | yes | **both widths load.** x64: every mapped byte *and* every page right against a real Windows load. x86: bytes and relocations against `LOAD_LIBRARY_AS_IMAGE_RESOURCE`, **page rights not** — the reference refuses a 32-bit image |
+| today (2026-09-06, after 6.5–6.7, X6, X7 and the Task 62 join) | **hardware for 2283 of 2409 encodings, and the other 126 carry a named "a case cannot be written" argument — the CODE64 gap list is empty** (the shipped-binary percentage is a *different denominator* and comes from `cargo xtask coverage`, not from here) | **hardware where the modes differ** (X1 done: the stack width, `PUSHA`/`POPA`, the counter branches, BCD, the decode divergences, the strings); dispatched-only elsewhere | hardware | **hardware** (6.7) | **both widths load and run** — x86 by `win32_join_oracle.rs`, out of a **full-memory** dump of a live WoW64 process, against that process's own answers | **both widths load and run.** x64: every mapped byte *and* every page right against a real Windows load. x86: bytes and relocations against `LOAD_LIBRARY_AS_IMAGE_RESOURCE`, **page rights not** — the reference refuses a 32-bit image; and four functions run out of the file through `PeProcess`, across its synthetic TEB/PEB, its import trampolines and a relocated base |
 | Phase 1 | hardware, **complete** | unchanged — Phase 1 is a 64-bit phase | hardware | — | yes | no |
 | Phase 2 | complete | as X1 left it | hardware | — | yes | **x64, hardware-checked**; x86 not loadable |
 | Phase 3 / X4 | complete | as X1 left it | hardware | **hardware** (6.7) | yes | x64 hardware-checked; x86 loadable, and see the row below for how strongly |
@@ -1780,10 +1781,45 @@ so a Windows that starts accepting such a mapping arrives here as a red test rat
 noticing.
 
 **"Today" has caught up with the last forecast row.** X6 landed on 2026-09-06, so every cell of
-the 2×2 loads, and the rows below this one are no longer ahead of it. What the forecast never
-claimed, and still must not be read into the table: **loading a 32-bit image and calling a 32-bit
-function are proven separately, and no test yet does both at once.** "Runs 32-bit code out of a
-file" is an inference from two proven halves until one does.
+the 2×2 loads, and the rows below this one are no longer ahead of it.
+
+**And Task 62 closed the join, so the inference is now a measurement.**
+`rdex/tests/win32_join_oracle.rs` cross-compiles one 32-bit fixture, runs it as a **real WoW64
+process** — which is where the expected answers come from, printed by the fixture itself, never
+written down in the test — and then runs the same functions out of the **PE file** through
+`PeProcess` and out of a **full-memory minidump of that very process** through `MinidumpLoader`.
+Seven comparisons, all agreeing, each naming the seam its answer depends on:
+
+| cell | rows | seams crossed |
+| --- | --- | --- |
+| PE, at the base `PeProcess` chose | `arithmetic`, `loader_world`, `calls_import` | the image mapped and page-protected by the loader; the synthetic **TEB** and **PEB** it builds and `VMContext` points `FS` at (`NtTib.Self` two ways, `PEB` two ways, `ProcessHeap`, `ImageBaseAddress`, `NtTib.ExceptionList`); the **import trampolines** `bind_pe_imports` writes into the image's own IAT, from the 32-bit band at `0x7040_0000` |
+| PE, deliberately **relocated** off the preferred base | `loader_world` | the above, plus `HIGHLOW` relocation and **the base the loader published in the PEB being the base it mapped at**. At the preferred base those two numbers are equal and the difference is invisible, which is the whole reason this row exists — the mutation that makes `SyntheticPeb` publish `preferred_base()` leaves every other row green and turns only this one red |
+| minidump | `arithmetic`, `loader_world`, `calls_import` | the dump's own captured **TEB** and **PEB**, reached through the `FS` base `MinidumpLoader::get_teb_address` reported; an indirect call through the dumped image's already-bound IAT into the dumped `kernel32`'s real code. No page is invented: `enable_zero_fill` is **off** and `synthesized_pages()` is asserted empty |
+
+**What the join does not cover, stated so it is not read into the table.** The fixture exercises
+`Abi::Stdcall32` with four integer arguments and nothing else; the argument-shape matrix
+(`double`, `float`, by-value aggregates, `__int64` and struct returns, `__cdecl`, `__fastcall`) is
+still `win32_abi_oracle.rs`'s, and **that oracle still does not use `PeProcess`** — the two files
+cover different halves of the same square and neither subsumes the other. The x86 PE cell's **page
+rights are still not hardware-checked**, for the reason the paragraph above gives. And the dump
+cell needs `MiniDumpWithFullMemory`: a `MiniDumpNormal` dump of the same process is 14,839 bytes
+and carries no code, so every call out of one fails at the callee's entry — measured, and stated in
+the file.
+
+**Measured by breaking it.** Seven mutations were injected into `rdex/src` and reverted from a
+preserved copy. Six turned the oracle red and one is provably unobservable: making
+`SyntheticPeb` publish the preferred base (only the relocated row, by exactly `0x0F0F_0F0F`);
+taking the 32-bit trampoline band from the x64 layout (`validate` refuses it, everything red);
+filling a 32-bit TEB at the **x64** field offsets (both PE world rows, by exactly `0x1111_1111`,
+with the arithmetic and import rows staying green); dropping the 32-bit `NtTib.ExceptionList`
+terminator (by exactly `0x8888_8888`); leaving one import's IAT slot unwritten (the import row
+lands in the **could-not-run** bucket the ratchet caps at zero). The unobservable one is
+`PeProcess::write_pointer`'s 4-byte arm replaced by `write_u64` — green everywhere, exactly as
+that function's own doc comment says it must be, because every value it stores fits and the extra
+bytes are zeroes over zeroes. **One of the seven is caught by nothing else in the tree**: taking the
+`FS` base from the layout's TEB band instead of the process's own `get_teb_address`, which is
+identical for a `PeProcess` and wrong for a dump. Every other `rdex` test binary stayed green;
+only the dump cell noticed. That is the measurement of how much of this was previously unmeasured.
 
 **The 32-bit column said "hardware" at every row before this measurement.** It was reading across
 from the expectation file, which proves a dispatch arm exists — not that the arm is right in

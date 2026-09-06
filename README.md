@@ -61,12 +61,21 @@ calls `memcpy`), and it does so behind a small, hackable, trait-based API.
 - **Ergonomic hooks.** Instrumentation is a Rust trait (`HookManager`), not a C callback.
 - **Verified against hardware.** A differential-fuzzing oracle runs the *same* encoded
   instruction on remu64 and on the host CPU and compares registers, flags and memory. For
-  64-bit mode this is now closed: of the 2,402 encodings the engine claims and executes,
-  **2,271 are oracle-covered, none is uncovered, and the remaining 131 carry a written "no case
-  can be written" argument.** 32-bit mode is checked the same way — by far-jumping the host into a
-  compatibility-mode code segment — but only **290 of its 2,257** encodings have a case so far,
-  concentrated where the modes genuinely differ. Both figures are printed by the suite itself;
-  see [Coverage, in the engine's own words](#coverage-in-the-engines-own-words).
+  64-bit mode this is closed: **every encoding the engine claims and executes is either
+  oracle-covered or carries a written "no case can be written" argument — the gap list is empty.**
+  32-bit mode is checked the same way — by far-jumping the host into a compatibility-mode code
+  segment — but only a minority of its encodings have a case so far, concentrated where the modes
+  genuinely differ.
+
+  **The counts are deliberately not written here.** They move with every wave, and a number copied
+  into a document is the thing this project has been bitten by; take them from the tool:
+
+  ```bash
+  cargo test -p remu64 --test differential census -- --nocapture
+  ```
+
+  which prints both modes with a floor under every figure. See
+  [Coverage, in the engine's own words](#coverage-in-the-engines-own-words).
 - **Coverage is a checked fact, not a claim.** `remu64/tests/isa_surface.expected` records how the
   engine answers **every** encoding in the claimed instruction set, in both modes — 7,340 rows.
   Implement something and the file must change in the same commit; regress and it fails the same
@@ -120,7 +129,7 @@ flowchart TB
 | Crate | Role |
 |-------|------|
 | [`remu64`](remu64) | The engine: CPU state, memory traits, hooks, and instruction semantics split by family under `src/engine/instructions/`. |
-| [`rdex`](rdex) | Minidump loader + utilities to call functions inside a dump (PE/PDB symbolization). x86-64 dumps only — a 32-bit dump is refused by name, not answered wrongly. |
+| [`rdex`](rdex) | Minidump loader + PE loader + utilities to call functions inside either, at both widths. What is still refused by name rather than answered wrongly is the **64-bit view of a WoW64 process** (it carries no 32-bit register state at all) and PE32 symbolization. |
 | [`remu64-tui`](remu64-tui) | Terminal UI for stepping traces and inspecting CPU/memory at any point in time. |
 | [`remu64-protocol`](remu64-protocol) | Small binary protocol for remote memory access. |
 | [`remu64-coverage`](remu64-coverage) | Disassembles real shipped binaries and executes every distinct encoding in the engine. Not published; run it through `cargo xtask coverage`. |
@@ -326,13 +335,15 @@ because conflating them has caused a wrong claim here before:
 | the census | every encoding `isa_surface.expected` says the engine *claims and executes* | is there an oracle case behind this encoding? |
 | `cargo xtask coverage` | every distinct encoding that actually appears in 101 shipped binaries | does the engine run the code people ship? |
 
-At the time of writing the census answers **CODE64: 2271 covered / 7 uncovered / 131 named
-exemptions of 2409**, and **CODE32: 290 / 1842 / 129 of 2261**. An "exemption" always means *no
-case can be written and here is the argument* — 80-bit x87 memory operands, faults that would
-kill the test process, host state remu64 deliberately does not model — never "this is fine".
-"Uncovered" means the opposite: a case that could be written and has not been. The seven at
-`CODE64` are the XSAVE family, which entered the claimed set the day `CPUID.(01H):ECX` bit 26
-was set over handlers that dispatch.
+On **2026-09-06** the census answered **CODE64: 2283 covered / 0 uncovered / 126 named exemptions
+of 2409**, and **CODE32: 345 / 1791 / 125 of 2261**. That snapshot is carried here only to say
+what shape the answer has; it moves with every wave, and the command above is the authority.
+
+An "exemption" always means *no case can be written and here is the argument* — MMX operands the
+engine has no register file for, `XGETBV` reading an `XCR0` that is a different constant on each
+side, host state remu64 deliberately does not model — never "this is fine". "Uncovered" means the
+opposite: a case that could be written and has not been. **At `CODE64` there are none**; the seven
+that were the XSAVE family were closed, and the 32-bit column is where the remaining work is.
 
 ## What remu64 does not do
 
@@ -346,13 +357,14 @@ and reads the wrong address, which is why it carries the loudest warning of the 
 refused per feature, as above.
 
 Beyond the engine, the deliverable is a 2×2 — run a function out of a minidump *or* a PE file,
-at *either* width. **All four cells now load**, at the oracle strength each has earned — which is
-not the same strength, and the table says which is which rather than rounding up:
+at *either* width. **All four cells now load, and all four run**, at the oracle strength each has
+earned — which is not the same strength, and the table says which is which rather than rounding
+up:
 
 | | minidumps | PE images |
 | --- | --- | --- |
 | **x64** | **works.** `MinidumpLoader` + `CowMemory` over a read-only dump; the Win64 ABI is hardware-verified by its own oracle | **works.** `PeProcess` maps sections, applies relocations and binds imports, and `pe_process_host_oracle.rs` requires **every mapped byte and every page right** to match a real Windows load |
-| **x86** | **loads.** Architecture is an honest read (`INTEL`/`IA32_ON_WIN64`), contexts are read at 32-bit widths, and `wow64_host_oracle.rs` checks the 32-bit TEB against a real 32-bit process. **Not yet shown end to end**: no test runs a function out of a 32-bit dump | **loads, and the bytes are hardware-checked.** 60,829,696 bytes of 41 SysWOW64 images, all relocated (1,084,349 `HIGHLOW` sites), matched against `LOAD_LIBRARY_AS_IMAGE_RESOURCE`. **Page rights are not** — `DONT_RESOLVE_DLL_REFERENCES` refuses a 32-bit image, so the reference the x64 cell uses does not exist here |
+| **x86** | **loads, and runs.** Architecture is an honest read (`INTEL`/`IA32_ON_WIN64`), contexts are read at 32-bit widths, and `wow64_host_oracle.rs` checks the 32-bit TEB against a real 32-bit process. `win32_join_oracle.rs` then **runs three functions out of a full-memory dump of a live WoW64 process and requires the answers that process itself produced** — including one that walks the dump's captured TEB and PEB through `FS`. **A `MiniDumpNormal` dump will not do**: it carries no code | **loads, and runs.** 60,829,696 bytes of 41 SysWOW64 images, all relocated (1,084,349 `HIGHLOW` sites), matched against `LOAD_LIBRARY_AS_IMAGE_RESOURCE`; and `win32_join_oracle.rs` calls four functions out of a PE through `PeProcess` — across its synthetic TEB and PEB, its import trampolines, and a deliberately relocated base — against a real 32-bit thread's own answers. **Page rights are still not hardware-checked** — `DONT_RESOLVE_DLL_REFERENCES` refuses a 32-bit image, so the reference the x64 cell uses does not exist here |
 
 What a user should know before reaching for `rdex`:
 
@@ -367,10 +379,23 @@ What a user should know before reaching for `rdex`:
 - **`pe_symbolizer` is PE32+ only**, and separate from the loader: it reads symbols out of memory
   something else already mapped, and refuses anything whose optional header is not `0x20b`
   (`"Not PE_64BIT"`). Loading a PE32 image is item **X6**; symbolizing one is not covered by it.
-- **What is left is the end-to-end run, not any one piece of it.** Loading a 32-bit image and
-  calling a 32-bit function are both hardware-checked, separately; no test yet does both at once,
-  out of a PE or out of a dump. Until one does, "runs 32-bit code out of a file" is an inference
-  from two proven halves rather than a measurement.
+- **The end-to-end 32-bit run is now measured, not inferred.** `rdex/tests/win32_join_oracle.rs`
+  cross-compiles a 32-bit fixture, runs it as a **real WoW64 process** so its answers come from
+  this CPU, and then runs the *same* functions two more ways: out of the **PE file** through
+  `PeProcess`, and out of a **full-memory minidump of that very process** through
+  `MinidumpLoader`. Seven comparisons, all agreeing, and each one names the seam it crosses —
+  the base `PeProcess` chose (checked with the image deliberately relocated, so
+  `PEB.ImageBaseAddress` and the preferred base are different numbers), the synthetic TEB and PEB
+  it builds and points `FS` at, the import trampolines `bind_pe_imports` writes into the image's
+  own IAT, and on the dump side the captured TEB and PEB and the dump's own bound imports. A row
+  that could not run at all is capped at zero, so a harness that skipped everything cannot be
+  green.
+- **What that run does *not* cover.** The join fixture is one program with three callees, so it
+  exercises `Abi::Stdcall32` with four integer arguments and nothing else — the argument-shape
+  matrix (`double`, `float`, by-value aggregates, `__int64` and struct returns, `__cdecl` and
+  `__fastcall`) is `win32_abi_oracle.rs`'s, and that oracle still bypasses `PeProcess`. The dump
+  cell needs `MiniDumpWithFullMemory`: a `MiniDumpNormal` dump carries no code, and every call
+  out of one fails at the callee's entry.
 
 All of these are planned in full, in the order the measurements suggest: see
 [docs/plans/production.md](docs/plans/production.md)'s queue.
