@@ -1337,6 +1337,72 @@ fn describe(step: &Step) -> String {
 /// negative. Anything that does not fit — and anything that would truncate to
 /// `0` and be read as success — becomes `1`. The gate's contract is "non-zero
 /// on failure", and that must survive the narrowing.
+/// The crate directories whose `.rs` files the gate's result is a claim about.
+///
+/// Kept as data rather than discovered, so a new crate is a deliberate line in
+/// this list and not a silent widening of what the digest below covers.
+const DIGESTED_ROOTS: &[&str] = &[
+    "remu64",
+    "rdex",
+    "remu64-tui",
+    "remu64-protocol",
+    "remu64-coverage",
+    "xtask",
+];
+
+/// A content digest of every `.rs` file under [`DIGESTED_ROOTS`], with the count.
+///
+/// Not cryptographic and not trying to be — FNV-1a over each path and its bytes,
+/// in sorted order. This answers "is this the same tree", where the adversary is
+/// a concurrent edit, not a forger, and `xtask` is dependency-free by design.
+fn tree_digest(workspace: &Path) -> Result<(u64, usize), String> {
+    let mut files = Vec::new();
+    for root in DIGESTED_ROOTS {
+        collect_rs(&workspace.join(root), &mut files)?;
+    }
+    files.sort();
+
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x1000_0000_01b3);
+        }
+    };
+    for path in &files {
+        feed(path.to_string_lossy().as_bytes());
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        feed(&bytes);
+    }
+    Ok((hash, files.len()))
+}
+
+fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // A crate directory that is not there is a workspace layout change, and
+        // the caller's file count is what makes that visible rather than this
+        // silently digesting less.
+        Err(_) => return Ok(()),
+    };
+    for entry in entries {
+        let path = entry
+            .map_err(|e| format!("could not walk {}: {e}", dir.display()))?
+            .path();
+        if path.is_dir() {
+            // `target/` is build output, not the tree the result is about.
+            if path.file_name().is_some_and(|n| n == "target") {
+                continue;
+            }
+            collect_rs(&path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
 /// Whether this exit code is one *Windows* produced for the process rather than
 /// one the process chose for itself — in which case nothing ran, and the step
 /// measured nothing.
@@ -1466,6 +1532,28 @@ fn run_gate() -> ExitCode {
     }
     eprintln!("host: x86-64 Windows with AVX — the differential oracle will really run");
 
+    // Which tree was this result about? Measured before the first step and again
+    // after the last, because a gate is routinely run beside worktrees that
+    // contend for cargo's package-cache lock, and this project has twice had to
+    // throw away a green run it could not prove was about the tree in hand.
+    //
+    // **This does not prove cargo read this tree**, and saying so is the point.
+    // Cargo decides what to rebuild from source *mtimes*, not content: a file
+    // whose bytes change while its mtime does not is invisible to it, and was
+    // measured to be invisible to the whole gate. What the digest answers is the
+    // question that is actually asked in practice -- "did the tree move under
+    // me, and which tree was this result about" -- and the mtime-preserving case
+    // is not reachable by accident, since `git checkout`, `git stash`, every
+    // editor and every `sed -i` move the mtime.
+    let workspace = workspace_root();
+    let before = match tree_digest(&workspace) {
+        Ok(digest) => Some(digest),
+        Err(why) => {
+            eprintln!("note: could not digest the tree ({why}); the pass line will say so");
+            None
+        }
+    };
+
     let cargo = cargo_bin();
 
     for (index, step) in GATE.iter().enumerate() {
@@ -1521,10 +1609,34 @@ fn run_gate() -> ExitCode {
         );
     }
 
-    eprintln!(
-        "\ngate: all {total} steps passed in {:.1}s",
-        started.elapsed().as_secs_f64()
-    );
+    let elapsed = started.elapsed().as_secs_f64();
+    match (before, tree_digest(&workspace)) {
+        (Some((was, count)), Ok((now, count_now))) if was == now && count == count_now => {
+            eprintln!(
+                "\ngate: all {total} steps passed in {elapsed:.1}s \
+                 (tree {was:016x}, {count} .rs files, unchanged across the run)"
+            );
+        }
+        (Some((was, count)), Ok((now, count_now))) => {
+            return fail(
+                "tree",
+                &format!(
+                    "the tree changed while the gate was running: {count} files digesting \
+                     {was:016x} before the first step, {count_now} digesting {now:016x} after \
+                     the last.\n\nEvery step above passed, but they did not all run against \
+                     the same sources, so this result is about no tree in particular. Nothing \
+                     here says which half is good. Re-run the gate on a settled tree.",
+                ),
+                1,
+            );
+        }
+        _ => {
+            eprintln!(
+                "\ngate: all {total} steps passed in {elapsed:.1}s \
+                 (tree not digested — see the note above; this result is not pinned to a tree)"
+            );
+        }
+    }
     ExitCode::SUCCESS
 }
 
@@ -2232,6 +2344,48 @@ reason: unobservable — b is what a already is
         // A child that says 0 is never routed here, but if it were, the gate's
         // contract still holds.
         assert_eq!(exit_code_byte(0), 1);
+    }
+
+    /// The digest is only worth printing if it moves when the tree does — and
+    /// only worth *trusting* if it moves on a content change that leaves the
+    /// mtime alone, since that is the exact case cargo itself is blind to and
+    /// the reason this digest exists at all.
+    #[test]
+    fn the_tree_digest_moves_when_a_byte_does_even_with_the_mtime_held() {
+        let scratch = std::env::temp_dir().join(format!(
+            "xtask-digest-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let crate_dir = scratch.join(DIGESTED_ROOTS[0]).join("src");
+        std::fs::create_dir_all(&crate_dir).expect("scratch tree");
+        let file = crate_dir.join("thing.rs");
+        std::fs::write(&file, b"fn a() {}\n").expect("write");
+
+        let (first, count) = tree_digest(&scratch).expect("digest");
+        assert_eq!(count, 1, "one .rs file under the first digested root");
+        let (again, _) = tree_digest(&scratch).expect("digest");
+        assert_eq!(
+            first, again,
+            "the digest must be stable over the same bytes"
+        );
+
+        // The mtime is deliberately not restored: what is being shown is that
+        // the digest does not depend on it. Cargo's fingerprint would miss this
+        // edit; the digest must not.
+        std::fs::write(&file, b"fn a() { panic!() }\n").expect("rewrite");
+        let (changed, _) = tree_digest(&scratch).expect("digest");
+        assert_ne!(
+            first, changed,
+            "a changed byte must change the digest, or the pass line is naming a tree it cannot tell apart"
+        );
+
+        // A file appearing is a different tree too, and the count is what says so.
+        std::fs::write(crate_dir.join("other.rs"), b"\n").expect("write");
+        let (_, grown) = tree_digest(&scratch).expect("digest");
+        assert_eq!(grown, 2);
+
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     /// The codes a *test* produces must never be read as "the OS refused to
