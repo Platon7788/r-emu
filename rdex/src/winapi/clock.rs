@@ -1,0 +1,203 @@
+//! Every clock this environment has, and all of them are the same clock.
+//!
+//! `QueryPerformanceCounter` is imported by 88 of the 101 binaries in the
+//! coverage sample, `GetSystemTimeAsFileTime` by 88, `GetTickCount` by 52,
+//! `QueryPerformanceFrequency` by 42 and `GetTickCount64` by 35. They are also
+//! the place where it is easiest to be *plausibly* wrong, so the rule is
+//! stated once, here:
+//!
+//! # They answer from [`CpuState::tsc`], never from the host clock
+//!
+//! `remu64/src/cpu.rs` already argued this for `RDTSC` and the argument
+//! transfers without modification: the TSC is *"deliberately a counter rather
+//! than the host clock. Emulation has to be reproducible to be useful — a
+//! trace that reads the TSC and branches on it otherwise takes a different
+//! path run to run, and the same input stops producing the same output."*
+//!
+//! Reading the host clock here would break that in two directions at once.
+//! A trace would stop reproducing — the same dump, the same entry point, a
+//! different path. And an anti-analysis timing check would be handed a **real
+//! wall-clock delta measured across an emulator running thousands of times
+//! slower than silicon**, which is precisely the signal it is looking for. The
+//! deterministic counter is not a compromise against fidelity; it is the more
+//! honest of the two answers.
+//!
+//! Each call advances the TSC by `TSC_TICKS_PER_READ` exactly as `RDTSC` does,
+//! and for the same stated reason — *"nonzero so back-to-back reads strictly
+//! increase (code that spins until the TSC changes must terminate), and small
+//! so the elapsed time a timing check infers stays well under any 'am I being
+//! single-stepped' threshold."* A `QueryPerformanceCounter` that answered the
+//! same number twice would hang a spin loop the real one terminates.
+//!
+//! That is one place this is *stricter* than the host: two back-to-back
+//! `QueryPerformanceCounter` calls on the probe machine returned the **same**
+//! value, because its counter ticks at 10 MHz and the pair took under 100 ns.
+//! Strictly increasing is a superset of what the host guarantees, so nothing
+//! written for the host breaks on it.
+//!
+//! # One tick is 100 nanoseconds, so the four clocks cannot disagree
+//!
+//! [`TICKS_PER_SECOND`] is what `QueryPerformanceFrequency` reports and it is
+//! also the *definition* of a TSC tick for everything here: the performance
+//! counter **is** the TSC, `GetTickCount64` is the TSC divided by 10,000, and
+//! `GetSystemTimeAsFileTime` is [`EMULATED_EPOCH_FILETIME`] plus the TSC —
+//! FILETIME being a count of 100 ns units, the same unit. A guest that
+//! computes elapsed milliseconds from `QPC`/`QPF` and again from
+//! `GetTickCount` gets the same number, which on a real machine it also does
+//! and which a set of independently invented clocks would not give it.
+//!
+//! 10 MHz is also what this project's Windows host reports for
+//! `QueryPerformanceFrequency`, measured — the modern default, since Windows
+//! stopped exposing the raw TSC frequency.
+//!
+//! # The epoch is a fixed instant, and it is in the past
+//!
+//! [`EMULATED_EPOCH_FILETIME`] is 2020-01-01T00:00:00Z. It has to be *some*
+//! real instant: code that converts the FILETIME to a year, or subtracts it
+//! from a timestamp compiled into the binary, gets a sane answer rather than
+//! 1601. It has to be a *constant*, or the run stops reproducing. And being in
+//! the past means a guest computing "now minus my build date" gets a
+//! non-negative number. The oracle converts it with the host's own
+//! `FileTimeToSystemTime` and checks all three claims against the host's clock
+//! rather than against this comment.
+
+use remu64::Result;
+use remu64::cpu::TSC_TICKS_PER_READ;
+
+use crate::syscall::GuestEngine;
+
+/// `QueryPerformanceFrequency`'s answer, and the tick rate every clock here is
+/// defined in terms of: one tick is 100 nanoseconds.
+pub const TICKS_PER_SECOND: u64 = 10_000_000;
+
+/// Ticks per millisecond, for `GetTickCount`.
+pub const TICKS_PER_MILLISECOND: u64 = TICKS_PER_SECOND / 1_000;
+
+/// 2020-01-01T00:00:00Z as a FILETIME — 100-nanosecond units since
+/// 1601-01-01T00:00:00Z.
+///
+/// 153,036 days × 86,400 seconds × 10,000,000: 134,774 days from 1601 to the
+/// Unix epoch, plus 18,262 from there to 2020.
+pub const EMULATED_EPOCH_FILETIME: u64 = 132_223_104_000_000_000;
+
+/// Read the emulated time-stamp counter and advance it, exactly as `RDTSC`
+/// does.
+///
+/// Every function in this module goes through here, so "a clock was read" and
+/// "the counter moved" are the same event and cannot come apart.
+pub fn read_and_advance(engine: &mut GuestEngine) -> u64 {
+    let now = engine.cpu.tsc;
+    engine.cpu.tsc = now.wrapping_add(TSC_TICKS_PER_READ);
+    now
+}
+
+/// `BOOL QueryPerformanceCounter(LARGE_INTEGER *lpPerformanceCount)`.
+pub fn performance_counter(engine: &mut GuestEngine) -> u64 {
+    read_and_advance(engine)
+}
+
+/// `FILETIME` for the emulated now.
+pub fn system_time_as_file_time(engine: &mut GuestEngine) -> u64 {
+    EMULATED_EPOCH_FILETIME.wrapping_add(read_and_advance(engine))
+}
+
+/// `ULONGLONG GetTickCount64(void)` — milliseconds since the emulated boot.
+pub fn tick_count(engine: &mut GuestEngine) -> u64 {
+    read_and_advance(engine) / TICKS_PER_MILLISECOND
+}
+
+/// Write a `LARGE_INTEGER` out-parameter, which is where both `QueryPerformance*`
+/// functions put their answer.
+pub fn write_large_integer(engine: &mut GuestEngine, address: u64, value: u64) -> Result<()> {
+    use remu64::memory::MemoryTrait;
+    engine.memory.write_u64(address, value)
+}
+
+// ---------------------------------------------------------------------------
+// The handlers.
+// ---------------------------------------------------------------------------
+
+use super::ApiCall;
+
+/// `BOOL QueryPerformanceCounter(LARGE_INTEGER *lpPerformanceCount)`.
+pub fn query_performance_counter(call: &mut ApiCall<'_>) -> Result<u64> {
+    let out = call.arg(0)?;
+    let now = performance_counter(call.engine());
+    write_large_integer(call.engine(), out, now)?;
+    Ok(1)
+}
+
+/// `BOOL QueryPerformanceFrequency(LARGE_INTEGER *lpFrequency)`.
+///
+/// Never fails, which is also true of the real one on any machine that can run
+/// x64 Windows: the "returns FALSE if the hardware has no counter" clause is
+/// about pre-Vista hardware.
+pub fn query_performance_frequency(call: &mut ApiCall<'_>) -> Result<u64> {
+    let out = call.arg(0)?;
+    write_large_integer(call.engine(), out, TICKS_PER_SECOND)?;
+    Ok(1)
+}
+
+/// `void GetSystemTimeAsFileTime(LPFILETIME lpSystemTimeAsFileTime)`.
+pub fn get_system_time_as_file_time(call: &mut ApiCall<'_>) -> Result<u64> {
+    let out = call.arg(0)?;
+    let now = system_time_as_file_time(call.engine());
+    write_large_integer(call.engine(), out, now)?;
+    Ok(0)
+}
+
+/// `DWORD GetTickCount(void)` — the 32-bit form, which wraps every 49.7 days
+/// exactly as the real one does.
+pub fn get_tick_count(call: &mut ApiCall<'_>) -> Result<u64> {
+    Ok(tick_count(call.engine()) & 0xFFFF_FFFF)
+}
+
+/// `ULONGLONG GetTickCount64(void)`.
+pub fn get_tick_count_64(call: &mut ApiCall<'_>) -> Result<u64> {
+    Ok(tick_count(call.engine()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_four_clocks_are_the_same_clock() {
+        // One second of ticks has to read as one second everywhere.
+        let one_second = TICKS_PER_SECOND;
+        assert_eq!(one_second / TICKS_PER_MILLISECOND, 1_000);
+        assert_eq!(
+            EMULATED_EPOCH_FILETIME + one_second - EMULATED_EPOCH_FILETIME,
+            10_000_000
+        );
+    }
+
+    #[test]
+    fn the_epoch_is_the_instant_its_arithmetic_says_it_is() {
+        const DAYS_1601_TO_1970: u64 = 134_774;
+        const DAYS_1970_TO_2020: u64 = 18_262;
+        assert_eq!(
+            EMULATED_EPOCH_FILETIME,
+            (DAYS_1601_TO_1970 + DAYS_1970_TO_2020) * 86_400 * TICKS_PER_SECOND
+        );
+    }
+
+    #[test]
+    fn a_read_advances_the_counter_by_exactly_what_rdtsc_advances_it_by() {
+        const {
+            assert!(
+                TSC_TICKS_PER_READ > 0,
+                "a zero step would hang any guest that spins until the clock changes"
+            )
+        };
+        // And the step is the *same* step, rather than a second constant that
+        // could drift: a guest cannot tell a clock read from an RDTSC.
+        let mut engine = GuestEngine::new_memory(
+            remu64::EngineMode::Mode64,
+            remu64::memory::CowMemory::new(std::rc::Rc::new(remu64::memory::OwnedMemory::new())),
+        );
+        let first = read_and_advance(&mut engine);
+        let second = read_and_advance(&mut engine);
+        assert_eq!(second - first, TSC_TICKS_PER_READ);
+    }
+}

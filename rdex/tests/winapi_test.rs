@@ -1564,3 +1564,37 @@ fn a_failure_registering_the_defaults_leaves_the_environment_uninstalled() {
         .to_string();
     assert!(second.contains("out of API trampoline slots"), "{}", second);
 }
+
+/// The shim set, printed so the coverage command line can be pasted rather
+/// than transcribed.
+///
+/// `cargo run --release -p remu64-coverage -- --imports --have <this list>`
+/// reports the fraction of the sample's 43,371 entry points that never reach a
+/// Windows API this environment does not implement. That number is the point
+/// of the shim backlog, and the one way it goes quietly wrong is a hand-copied
+/// list — so the list comes out of the environment itself.
+///
+/// Run with `--nocapture` to read it.
+#[test]
+fn the_registered_shim_set_is_printed_for_the_coverage_command_line() {
+    let mut executor = executor();
+    let environment = executor.windows_environment().unwrap();
+    let names = environment.implemented_names();
+
+    assert!(
+        names.len() >= 60,
+        "the default set has shrunk to {}; if that is deliberate, re-run \
+         `remu64-coverage --imports --have` and move the number in docs/plans/production.md \
+         with it",
+        names.len()
+    );
+    for name in &names {
+        assert!(
+            environment.trampoline(name).is_some(),
+            "`{name}` is implemented but has no trampoline slot, so no guest can reach it"
+        );
+    }
+
+    eprintln!("{} shims registered by default:", names.len());
+    eprintln!("{}", names.join(","));
+}

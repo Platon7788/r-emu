@@ -13,20 +13,85 @@
 //! ## Divergence from Windows
 //!
 //! - The returned `HMODULE` is the module's base address, which is what a real
-//!   `HMODULE` is, so arithmetic on it works. But no reference count is kept
-//!   and `FreeLibrary` is not implemented: a module cannot be unloaded because
-//!   it was never loaded.
+//!   `HMODULE` is, so arithmetic on it works. But no reference count is kept:
+//!   [`free_library`] cannot unload a module that was never loaded, and
+//!   [`get_module_handle_ex_w`]'s `GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT`
+//!   changes nothing because there is nothing to change.
 //! - `LoadLibraryA` on a module the dump does not contain **fails the run**
 //!   rather than returning `NULL` with `ERROR_MOD_NOT_FOUND`. Returning null
 //!   would be faithful, and would also be the exact failure this whole task
 //!   exists to eliminate: the guest would take its error path and produce a
 //!   confidently wrong answer whose real cause — "the dump does not contain
 //!   this DLL" — appears nowhere. `GetModuleHandleA`, whose *documented* purpose
-//!   includes probing for a module that may be absent, returns null instead.
+//!   includes probing for a module that may be absent, returns null instead —
+//!   and sets `ERROR_MOD_NOT_FOUND`, which the host does and this shim did not
+//!   until the failure codes below were measured.
+//!
+//! # `LoadLibraryEx`, and why it really is a wrapper
+//!
+//! The tree implemented the *rarer* of the pair: 84 of the 101 binaries in the
+//! coverage sample import `LoadLibraryExW` and 29 import `LoadLibraryW`. The
+//! plan's judgement was that the `Ex` form is effectively a wrapper here, and
+//! the host confirmed it in the one place it looked like it might not be:
+//! `LoadLibraryExW(L"kernel32.dll", NULL, LOAD_LIBRARY_AS_DATAFILE)` on a
+//! module that is **already loaded** returns the ordinary mapped base, not a
+//! datafile handle with the low bit set. Every module this layer can resolve
+//! is already loaded by construction — it came out of a dump — so the datafile
+//! path is unreachable rather than ignored. The search-path flags select
+//! between directories this layer does not have.
+//!
+//! `hFile` is the one argument that is not ignorable: the host answers `NULL`
+//! with `ERROR_INVALID_PARAMETER` for any non-null value, and so does this.
+//!
+//! # `GetModuleHandleEx` is not a wrapper
+//!
+//! It returns `BOOL` through an out-parameter, and
+//! `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` turns it into a *reverse* lookup —
+//! which module owns this address? — that the CRT's own startup uses. So it
+//! gets a real handler and a module→range walk over
+//! [`ModuleInfo::base_address`](crate::ModuleInfo) and
+//! [`size`](crate::ModuleInfo::size), and the failure paths were measured one
+//! by one:
+//!
+//! | call | result | `GetLastError` |
+//! |------|--------|----------------|
+//! | a module that is not there | `FALSE`, `*out = NULL` | `ERROR_MOD_NOT_FOUND` |
+//! | `phModule == NULL` | `FALSE`, nothing written | `ERROR_INVALID_PARAMETER` |
+//! | `FROM_ADDRESS` with a null address | `FALSE`, `*out = NULL` | `ERROR_INVALID_PARAMETER` |
+//! | `FROM_ADDRESS` outside every module | `FALSE`, `*out = NULL` | `ERROR_MOD_NOT_FOUND` |
+//! | any flag bit outside `0x7` | `FALSE`, `*out = NULL` | `ERROR_INVALID_PARAMETER` |
+//!
+//! The `*out = NULL` on failure is the load-bearing half. A caller that checks
+//! the out-parameter instead of the return value — and plenty do — reads a
+//! stale stack slot if the shim leaves it alone, which is the same class of
+//! bug as answering with the wrong base.
 
+use remu64::memory::MemoryTrait;
 use remu64::{EmulatorError, Result};
 
 use super::ApiCall;
+
+/// `ERROR_MOD_NOT_FOUND`, what the host reports for every module lookup that
+/// finds nothing — including `FreeLibrary` of a handle it never issued.
+pub const ERROR_MOD_NOT_FOUND: u32 = 126;
+
+/// `ERROR_INVALID_PARAMETER`, for the argument-shape failures above.
+pub const ERROR_INVALID_PARAMETER: u32 = 87;
+
+/// `GET_MODULE_HANDLE_EX_FLAG_PIN`.
+pub const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x0000_0001;
+
+/// `GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT`.
+pub const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+
+/// `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS`.
+pub const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+
+/// The only bits `GetModuleHandleEx` accepts. Measured: `0x80000000` alongside
+/// a valid flag is `FALSE` + `ERROR_INVALID_PARAMETER`.
+const GET_MODULE_HANDLE_EX_FLAGS: u32 = GET_MODULE_HANDLE_EX_FLAG_PIN
+    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
+    | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS;
 
 /// `HMODULE LoadLibraryA(LPCSTR lpLibFileName)`.
 pub fn load_library_a(call: &mut ApiCall<'_>) -> Result<u64> {
@@ -42,6 +107,67 @@ pub fn load_library_w(call: &mut ApiCall<'_>) -> Result<u64> {
     resolve_required(call, &name)
 }
 
+/// `HMODULE LoadLibraryExA(LPCSTR lpLibFileName, HANDLE hFile, DWORD dwFlags)`.
+pub fn load_library_ex_a(call: &mut ApiCall<'_>) -> Result<u64> {
+    if let Some(refusal) = check_load_library_ex_file(call)? {
+        return Ok(refusal);
+    }
+    let pointer = call.arg(0)?;
+    let name = call.read_c_string(pointer)?;
+    resolve_required(call, &name)
+}
+
+/// `HMODULE LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags)`.
+pub fn load_library_ex_w(call: &mut ApiCall<'_>) -> Result<u64> {
+    if let Some(refusal) = check_load_library_ex_file(call)? {
+        return Ok(refusal);
+    }
+    let pointer = call.arg(0)?;
+    let name = call.read_wide_string(pointer)?;
+    resolve_required(call, &name)
+}
+
+/// The one `LoadLibraryEx` argument that is not ignorable.
+///
+/// `hFile` is documented as reserved and must be `NULL`; the host answers
+/// `NULL` + `ERROR_INVALID_PARAMETER` for anything else, measured. `Some(0)`
+/// here means "return NULL now", `None` means carry on.
+fn check_load_library_ex_file(call: &mut ApiCall<'_>) -> Result<Option<u64>> {
+    if call.arg(1)? == 0 {
+        return Ok(None);
+    }
+    call.set_last_error(ERROR_INVALID_PARAMETER)?;
+    Ok(Some(0))
+}
+
+/// `BOOL FreeLibrary(HMODULE hLibModule)`.
+///
+/// Nothing is unloaded, because nothing was loaded: the module is in the dump
+/// at the address the dump recorded, and unmapping it would destroy memory the
+/// rest of the run needs. A handle this environment recognises therefore gets
+/// `TRUE` — which is also what a real `FreeLibrary` returns while a reference
+/// remains, so a guest cannot tell the two apart — and a handle it does not
+/// gets `FALSE` with `ERROR_MOD_NOT_FOUND`, measured for both `NULL` and a
+/// made-up value.
+///
+/// The refusal is the half that matters. 80 binaries call this, and a shim
+/// that returned `TRUE` for any pointer at all would tell a guest it had
+/// released something that was never there.
+pub fn free_library(call: &mut ApiCall<'_>) -> Result<u64> {
+    let handle = call.arg(0)?;
+    if handle != 0
+        && call
+            .state()
+            .modules
+            .iter()
+            .any(|module| module.base_address == handle)
+    {
+        return Ok(1);
+    }
+    call.set_last_error(ERROR_MOD_NOT_FOUND)?;
+    Ok(0)
+}
+
 /// `HMODULE GetModuleHandleA(LPCSTR lpModuleName)`.
 ///
 /// A null name asks for the main executable, which is the first module in a
@@ -52,7 +178,7 @@ pub fn get_module_handle_a(call: &mut ApiCall<'_>) -> Result<u64> {
         return Ok(main_module(call));
     }
     let name = call.read_c_string(pointer)?;
-    Ok(resolve_optional(call, &name))
+    resolve_reporting_absence(call, &name)
 }
 
 /// `HMODULE GetModuleHandleW(LPCWSTR lpModuleName)`.
@@ -62,7 +188,85 @@ pub fn get_module_handle_w(call: &mut ApiCall<'_>) -> Result<u64> {
         return Ok(main_module(call));
     }
     let name = call.read_wide_string(pointer)?;
-    Ok(resolve_optional(call, &name))
+    resolve_reporting_absence(call, &name)
+}
+
+/// `BOOL GetModuleHandleExA(DWORD dwFlags, LPCSTR lpModuleName, HMODULE *phModule)`.
+pub fn get_module_handle_ex_a(call: &mut ApiCall<'_>) -> Result<u64> {
+    get_module_handle_ex(call, false)
+}
+
+/// `BOOL GetModuleHandleExW(DWORD dwFlags, LPCWSTR lpModuleName, HMODULE *phModule)`.
+pub fn get_module_handle_ex_w(call: &mut ApiCall<'_>) -> Result<u64> {
+    get_module_handle_ex(call, true)
+}
+
+/// Both widths of `GetModuleHandleEx`, since only the string read differs.
+fn get_module_handle_ex(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
+    let flags = call.arg_u32(0)?;
+    let name_or_address = call.arg(1)?;
+    let out = call.arg(2)?;
+
+    // Measured first, because the host checks it first: a null out-parameter
+    // fails without writing anything, so there is nothing to null out.
+    if out == 0 {
+        call.set_last_error(ERROR_INVALID_PARAMETER)?;
+        return Ok(0);
+    }
+
+    let fail = |call: &mut ApiCall<'_>, code: u32| -> Result<u64> {
+        call.engine().memory.write_u64(out, 0)?;
+        call.set_last_error(code)?;
+        Ok(0)
+    };
+
+    if flags & !GET_MODULE_HANDLE_EX_FLAGS != 0 {
+        return fail(call, ERROR_INVALID_PARAMETER);
+    }
+
+    let base = if flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS != 0 {
+        if name_or_address == 0 {
+            return fail(call, ERROR_INVALID_PARAMETER);
+        }
+        module_containing(call, name_or_address)
+    } else if name_or_address == 0 {
+        Some(main_module(call))
+    } else {
+        let name = if wide {
+            call.read_wide_string(name_or_address)?
+        } else {
+            call.read_c_string(name_or_address)?
+        };
+        call.state()
+            .find_module(&name)
+            .map(|module| module.base_address)
+    };
+
+    match base {
+        Some(base) => {
+            call.engine().memory.write_u64(out, base)?;
+            Ok(1)
+        }
+        None => fail(call, ERROR_MOD_NOT_FOUND),
+    }
+}
+
+/// The module whose mapped range contains `address` — the reverse lookup
+/// `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` asks for.
+///
+/// A module the dump recorded with a zero `size` can only match at its exact
+/// base, which is a narrower answer than Windows would give and the safe
+/// direction: it fails to find a module rather than claiming an address
+/// belongs to one whose extent nobody wrote down.
+fn module_containing(call: &ApiCall<'_>, address: u64) -> Option<u64> {
+    call.state()
+        .modules
+        .iter()
+        .find(|module| {
+            address == module.base_address
+                || (address > module.base_address && address - module.base_address < module.size)
+        })
+        .map(|module| module.base_address)
 }
 
 /// `FARPROC GetProcAddress(HMODULE hModule, LPCSTR lpProcName)`.
@@ -137,10 +341,21 @@ fn resolve_required(call: &mut ApiCall<'_>, name: &str) -> Result<u64> {
     }
 }
 
-/// Look up a module, reporting absence as `NULL` the way `GetModuleHandle`
-/// documents.
-fn resolve_optional(call: &mut ApiCall<'_>, name: &str) -> u64 {
-    call.state()
-        .find_module(name)
-        .map_or(0, |module| module.base_address)
+/// Look up a module, reporting absence as `NULL` **with
+/// `ERROR_MOD_NOT_FOUND`** the way `GetModuleHandle` does.
+///
+/// The last-error half was missing. `GetModuleHandleW` is documented as
+/// returning `NULL` on failure and nothing else, so the shim returned nothing
+/// else — but the host sets `ERROR_MOD_NOT_FOUND`, measured, and code that
+/// probes for an optional module routinely reads it to tell "not loaded" from
+/// "you passed me something malformed". A stale last error there is a wrong
+/// answer arriving through the side door.
+fn resolve_reporting_absence(call: &mut ApiCall<'_>, name: &str) -> Result<u64> {
+    match call.state().find_module(name) {
+        Some(module) => Ok(module.base_address),
+        None => {
+            call.set_last_error(ERROR_MOD_NOT_FOUND)?;
+            Ok(0)
+        }
+    }
 }

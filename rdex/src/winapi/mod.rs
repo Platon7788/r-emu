@@ -32,10 +32,16 @@
 //! import or touches TLS produces the *right answer*, not that a hostile program
 //! cannot tell it is being emulated.
 
+pub mod clock;
+pub mod crt;
+pub mod environment;
+pub mod fls;
 pub mod heap;
 pub mod last_error;
 pub mod loader;
 pub mod memory;
+pub mod ntstatus;
+pub mod sync;
 pub mod tls;
 pub mod trampoline;
 pub mod virtual_memory;
@@ -49,11 +55,18 @@ use remu64::{EmulatorError, Register, Result};
 use crate::process_trait::{ModuleInfo, ProcessTrait};
 use crate::syscall::{CallAbi, GuestEngine, SyscallDispatcher, float_argument, integer_argument};
 
+pub use clock::{EMULATED_EPOCH_FILETIME, TICKS_PER_SECOND};
+pub use environment::{
+    CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, FEATURES, SYSTEM_INFO_SIZE, TEB_PEB_OFFSET,
+    TEB_UNIQUE_PROCESS_OFFSET, TEB_UNIQUE_THREAD_OFFSET,
+};
+pub use fls::{FLS_OUT_OF_INDEXES, FlsSlots};
 pub use heap::{
     DEFAULT_HEAP_BASE, DEFAULT_HEAP_SIZE, HEAP_REALLOC_IN_PLACE_ONLY, HEAP_ZERO_MEMORY,
     HeapAllocator,
 };
 pub use last_error::TEB_LAST_ERROR_OFFSET;
+pub use sync::{CRITICAL_SECTION_SIZE, DEBUG_INFO_NOT_PRESENT, LOCK_COUNT_HELD, LOCK_COUNT_UNHELD};
 pub use tls::{TEB_TLS_SLOTS_OFFSET, TLS_MINIMUM_AVAILABLE, TlsSlots};
 pub use trampoline::{
     DEFAULT_TRAMPOLINE_BASE, DEFAULT_TRAMPOLINE_REGION_SIZE, DEFAULT_TRAMPOLINE_SLOTS,
@@ -130,6 +143,9 @@ pub struct WinEnvState {
     pub heap: HeapAllocator,
     /// Which `TlsAlloc` indices are taken. The values live in the TEB.
     pub tls: TlsSlots,
+    /// Fibre-local storage. Unlike TLS, the *values* live here rather than in
+    /// guest memory — see [`fls`] for the argument.
+    pub fls: FlsSlots,
     /// Base of the thread environment block. `VMContext::new` has already
     /// pointed GS at it, so `gs:[0x68]` and `&teb[0x68]` are the same byte.
     pub teb: u64,
@@ -336,6 +352,19 @@ impl<'a> ApiCall<'a> {
         self.state.teb
     }
 
+    /// Write `TEB.LastErrorValue`, which is what a handler taking a documented
+    /// failure path has to do before it returns.
+    ///
+    /// It is a method rather than each handler reaching for
+    /// [`last_error::set`] because the failure *code* is half of what a shim
+    /// gets wrong: a guest that reads `GetLastError` after a `NULL` branches
+    /// on `ERROR_MOD_NOT_FOUND` differently from `ERROR_INVALID_PARAMETER`,
+    /// and differently again from whatever the previous call left there.
+    pub fn set_last_error(&mut self, code: u32) -> Result<()> {
+        let teb = self.state.teb;
+        last_error::set(self.engine, teb, code)
+    }
+
     /// A failure that names this API, for a handler that cannot answer.
     pub fn fail(&self, detail: impl std::fmt::Display) -> EmulatorError {
         EmulatorError::HookError(format!("{}: {}", self.name, detail))
@@ -415,6 +444,7 @@ impl WindowsEnvironment {
                 trampolines: Trampolines::new(DEFAULT_TRAMPOLINE_BASE),
                 heap: HeapAllocator::default(),
                 tls: TlsSlots::new(),
+                fls: FlsSlots::new(),
                 teb,
                 modules: Vec::new(),
                 virtual_memory: VirtualRegions::new(),
@@ -555,6 +585,30 @@ impl WindowsEnvironment {
     /// Whether `name` has an implementation, as opposed to only a slot.
     pub fn is_implemented(&self, name: &str) -> bool {
         self.handlers.contains_key(&name.to_uppercase())
+    }
+
+    /// Every API that has an implementation, sorted, as it was spelled when it
+    /// was registered.
+    ///
+    /// This exists so the shim set can be *asked for* rather than transcribed.
+    /// `remu64-coverage --imports --have <list>` reports what fraction of the
+    /// sample's entry points never meet a missing API, and the one way that
+    /// number goes quietly wrong is a hand-copied list — which is why the plan
+    /// item that produced these shims says to re-run the tool rather than
+    /// re-argue the ranking. `rdex/tests/winapi_test.rs` prints exactly this,
+    /// comma-joined, so the command line can be pasted from a test run.
+    ///
+    /// [`declare`](Self::declare)d names are excluded: a slot with no handler
+    /// is the opposite of coverage.
+    pub fn implemented_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .state
+            .trampolines
+            .names()
+            .filter(|name| self.is_implemented(name))
+            .collect();
+        names.sort_unstable();
+        names
     }
 
     /// Route system-call number `number` to the API registered as `name`, whose
@@ -701,8 +755,13 @@ impl WindowsEnvironment {
 
         self.register("LoadLibraryA", loader::load_library_a)?;
         self.register("LoadLibraryW", loader::load_library_w)?;
+        self.register("LoadLibraryExA", loader::load_library_ex_a)?;
+        self.register("LoadLibraryExW", loader::load_library_ex_w)?;
+        self.register("FreeLibrary", loader::free_library)?;
         self.register("GetModuleHandleA", loader::get_module_handle_a)?;
         self.register("GetModuleHandleW", loader::get_module_handle_w)?;
+        self.register("GetModuleHandleExA", loader::get_module_handle_ex_a)?;
+        self.register("GetModuleHandleExW", loader::get_module_handle_ex_w)?;
         self.register("GetProcAddress", loader::get_proc_address)?;
 
         self.register("NtProtectVirtualMemory", memory::nt_protect_virtual_memory)?;
@@ -716,8 +775,129 @@ impl WindowsEnvironment {
         self.register("TlsGetValue", tls_api::get_value)?;
         self.register("TlsSetValue", tls_api::set_value)?;
 
+        self.register("FlsAlloc", fls::alloc)?;
+        self.register("FlsFree", fls::free)?;
+        self.register("FlsGetValue", fls::get_value)?;
+        self.register("FlsSetValue", fls::set_value)?;
+
         self.register("GetLastError", last_error_api::get)?;
         self.register("SetLastError", last_error_api::set)?;
+        // `ntdll`'s own pair, and the same TEB field. `RtlSetLastWin32Error`
+        // is the highest-value single missing name in the depth ranking after
+        // `SetLastError` itself: **1,114 entry points reach it at depth 0**,
+        // second only to `SetLastError`, from twelve binaries.
+        self.register("RtlSetLastWin32Error", last_error_api::set)?;
+        self.register("RtlGetLastWin32Error", last_error_api::get)?;
+        self.register(
+            "RtlNtStatusToDosError",
+            ntstatus::rtl_nt_status_to_dos_error,
+        )?;
+
+        self.register(
+            "InitializeCriticalSection",
+            sync::initialize_critical_section,
+        )?;
+        self.register(
+            "InitializeCriticalSectionEx",
+            sync::initialize_critical_section_ex,
+        )?;
+        self.register(
+            "InitializeCriticalSectionAndSpinCount",
+            sync::initialize_critical_section_and_spin_count,
+        )?;
+        self.register(
+            "SetCriticalSectionSpinCount",
+            sync::set_critical_section_spin_count,
+        )?;
+        self.register("EnterCriticalSection", sync::enter_critical_section)?;
+        self.register("LeaveCriticalSection", sync::leave_critical_section)?;
+        self.register("TryEnterCriticalSection", sync::try_enter_critical_section)?;
+        self.register("DeleteCriticalSection", sync::delete_critical_section)?;
+        self.register(
+            "RtlInitializeCriticalSection",
+            sync::rtl_initialize_critical_section,
+        )?;
+        self.register(
+            "RtlInitializeCriticalSectionEx",
+            sync::rtl_initialize_critical_section_ex,
+        )?;
+        self.register(
+            "RtlInitializeCriticalSectionAndSpinCount",
+            sync::rtl_initialize_critical_section_and_spin_count,
+        )?;
+        self.register("RtlEnterCriticalSection", sync::rtl_enter_critical_section)?;
+        self.register("RtlLeaveCriticalSection", sync::rtl_leave_critical_section)?;
+        self.register(
+            "RtlTryEnterCriticalSection",
+            sync::rtl_try_enter_critical_section,
+        )?;
+        self.register(
+            "RtlDeleteCriticalSection",
+            sync::rtl_delete_critical_section,
+        )?;
+
+        self.register("InitializeSRWLock", sync::initialize_srw_lock)?;
+        self.register("AcquireSRWLockExclusive", sync::acquire_srw_lock_exclusive)?;
+        self.register("ReleaseSRWLockExclusive", sync::release_srw_lock_exclusive)?;
+        self.register(
+            "TryAcquireSRWLockExclusive",
+            sync::try_acquire_srw_lock_exclusive,
+        )?;
+        self.register("AcquireSRWLockShared", sync::acquire_srw_lock_shared)?;
+        self.register("ReleaseSRWLockShared", sync::release_srw_lock_shared)?;
+        self.register("TryAcquireSRWLockShared", sync::try_acquire_srw_lock_shared)?;
+        self.register("RtlInitializeSRWLock", sync::initialize_srw_lock)?;
+        self.register(
+            "RtlAcquireSRWLockExclusive",
+            sync::acquire_srw_lock_exclusive,
+        )?;
+        self.register(
+            "RtlReleaseSRWLockExclusive",
+            sync::release_srw_lock_exclusive,
+        )?;
+        self.register(
+            "RtlTryAcquireSRWLockExclusive",
+            sync::try_acquire_srw_lock_exclusive,
+        )?;
+        self.register("RtlAcquireSRWLockShared", sync::acquire_srw_lock_shared)?;
+        self.register("RtlReleaseSRWLockShared", sync::release_srw_lock_shared)?;
+        self.register(
+            "RtlTryAcquireSRWLockShared",
+            sync::try_acquire_srw_lock_shared,
+        )?;
+        self.register("InitializeSListHead", sync::initialize_slist_head)?;
+        self.register("RtlInitializeSListHead", sync::initialize_slist_head)?;
+
+        self.register("memset", crt::memset)?;
+        self.register("memcpy", crt::memcpy)?;
+        self.register("memmove", crt::memmove)?;
+        self.register("memcmp", crt::memcmp)?;
+        self.register("memcpy_s", crt::memcpy_s)?;
+        self.register("wcscmp", crt::wcscmp)?;
+
+        self.register("GetCurrentProcess", environment::get_current_process)?;
+        self.register("GetCurrentThread", environment::get_current_thread)?;
+        self.register("GetCurrentProcessId", environment::get_current_process_id)?;
+        self.register("GetCurrentThreadId", environment::get_current_thread_id)?;
+        self.register("IsThreadAFiber", environment::is_thread_a_fiber)?;
+        self.register("IsDebuggerPresent", environment::is_debugger_present)?;
+        self.register(
+            "IsProcessorFeaturePresent",
+            environment::is_processor_feature_present,
+        )?;
+        self.register("GetSystemInfo", environment::get_system_info)?;
+
+        self.register("QueryPerformanceCounter", clock::query_performance_counter)?;
+        self.register(
+            "QueryPerformanceFrequency",
+            clock::query_performance_frequency,
+        )?;
+        self.register(
+            "GetSystemTimeAsFileTime",
+            clock::get_system_time_as_file_time,
+        )?;
+        self.register("GetTickCount", clock::get_tick_count)?;
+        self.register("GetTickCount64", clock::get_tick_count_64)?;
 
         Ok(())
     }

@@ -190,11 +190,18 @@ mod oracle {
         PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY,
         PAGE_READWRITE,
     };
+    use rdex::winapi::ntstatus;
     use rdex::winapi::tls::slot_address;
-    use rdex::winapi::{HEAP_ZERO_MEMORY, TEB_LAST_ERROR_OFFSET, TEB_TLS_SLOTS_OFFSET};
+    use rdex::winapi::{
+        CRITICAL_SECTION_SIZE, DEBUG_INFO_NOT_PRESENT, EMULATED_EPOCH_FILETIME, FEATURES,
+        HEAP_ZERO_MEMORY, LOCK_COUNT_HELD, LOCK_COUNT_UNHELD, SYSTEM_INFO_SIZE,
+        TEB_LAST_ERROR_OFFSET, TEB_PEB_OFFSET, TEB_TLS_SLOTS_OFFSET, TEB_UNIQUE_PROCESS_OFFSET,
+        TEB_UNIQUE_THREAD_OFFSET, TICKS_PER_SECOND,
+    };
     use rdex::{ArgumentType, FunctionExecutor, ModuleInfo, ProcessArchitecture, ProcessTrait};
     use remu64::Permission;
     use remu64::memory::{MemoryTrait as _, OwnedMemory};
+    use std::sync::atomic::Ordering;
 
     // -----------------------------------------------------------------------
     // The reference: this host's kernel32.
@@ -207,6 +214,70 @@ mod oracle {
     #[allow(non_snake_case)]
     mod win32 {
         pub type Handle = *mut core::ffi::c_void;
+
+        /// `SYSTEM_INFO`, 48 bytes on x64.
+        #[repr(C)]
+        #[derive(Default, Debug)]
+        pub struct SystemInfo {
+            pub processor_architecture: u16,
+            pub reserved: u16,
+            pub page_size: u32,
+            pub min_app_addr: u64,
+            pub max_app_addr: u64,
+            pub active_processor_mask: u64,
+            pub number_of_processors: u32,
+            pub processor_type: u32,
+            pub allocation_granularity: u32,
+            pub processor_level: u16,
+            pub processor_revision: u16,
+        }
+
+        /// `SYSTEMTIME`, which is how a `FILETIME` is turned back into a date
+        /// the test can read.
+        #[repr(C)]
+        #[derive(Default, Debug)]
+        pub struct SystemTime {
+            pub year: u16,
+            pub month: u16,
+            pub day_of_week: u16,
+            pub day: u16,
+            pub hour: u16,
+            pub minute: u16,
+            pub second: u16,
+            pub milliseconds: u16,
+        }
+
+        /// `RTL_CRITICAL_SECTION`, declared here so the host's `ntdll` writes
+        /// into a structure the test can read field by field.
+        #[repr(C)]
+        #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct CriticalSection {
+            pub debug_info: u64,
+            pub lock_count: i32,
+            pub recursion_count: i32,
+            pub owning_thread: u64,
+            pub lock_semaphore: u64,
+            pub spin_count: u64,
+        }
+
+        impl CriticalSection {
+            /// The fields a single-threaded emulator can and must reproduce.
+            ///
+            /// `OwningThread` is compared separately, because the two sides
+            /// are different threads and only the *pattern* — zero or this
+            /// thread — can agree. `SpinCount` is host policy: `kernel32`
+            /// substitutes a default that is a function of the processor
+            /// count, so it gets its own cases rather than a blanket
+            /// comparison.
+            pub fn comparable(&self) -> (u64, i32, i32, u64) {
+                (
+                    self.debug_info,
+                    self.lock_count,
+                    self.recursion_count,
+                    self.lock_semaphore,
+                )
+            }
+        }
 
         #[repr(C)]
         #[derive(Default)]
@@ -252,6 +323,56 @@ mod oracle {
             pub fn TlsFree(index: u32) -> i32;
             pub fn TlsGetValue(index: u32) -> *mut u8;
             pub fn TlsSetValue(index: u32, value: *mut u8) -> i32;
+
+            // The surface X10's shims added, all of it resolved through the
+            // ordinary import table because these are kernel32 exports. The
+            // `Rtl*` forms are not — see `ntdll_export`.
+            pub fn GetModuleHandleExW(flags: u32, name: *const u16, out: *mut Handle) -> i32;
+            pub fn FreeLibrary(module: Handle) -> i32;
+            pub fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
+
+            pub fn InitializeCriticalSection(section: *mut CriticalSection);
+            pub fn InitializeCriticalSectionEx(
+                section: *mut CriticalSection,
+                spin: u32,
+                flags: u32,
+            ) -> i32;
+            pub fn InitializeCriticalSectionAndSpinCount(
+                section: *mut CriticalSection,
+                spin: u32,
+            ) -> i32;
+            pub fn SetCriticalSectionSpinCount(section: *mut CriticalSection, spin: u32) -> u32;
+            pub fn EnterCriticalSection(section: *mut CriticalSection);
+            pub fn LeaveCriticalSection(section: *mut CriticalSection);
+            pub fn TryEnterCriticalSection(section: *mut CriticalSection) -> i32;
+            pub fn DeleteCriticalSection(section: *mut CriticalSection);
+
+            pub fn InitializeSRWLock(lock: *mut u64);
+            pub fn AcquireSRWLockExclusive(lock: *mut u64);
+            pub fn ReleaseSRWLockExclusive(lock: *mut u64);
+            pub fn TryAcquireSRWLockExclusive(lock: *mut u64) -> u8;
+            pub fn AcquireSRWLockShared(lock: *mut u64);
+            pub fn ReleaseSRWLockShared(lock: *mut u64);
+            pub fn TryAcquireSRWLockShared(lock: *mut u64) -> u8;
+            pub fn InitializeSListHead(head: *mut u8);
+
+            pub fn FlsAlloc(callback: *mut core::ffi::c_void) -> u32;
+            pub fn FlsFree(index: u32) -> i32;
+            pub fn FlsGetValue(index: u32) -> *mut u8;
+            pub fn FlsSetValue(index: u32, value: *mut u8) -> i32;
+
+            pub fn GetCurrentProcess() -> Handle;
+            pub fn GetCurrentThread() -> Handle;
+            pub fn GetCurrentProcessId() -> u32;
+            pub fn GetCurrentThreadId() -> u32;
+            pub fn IsThreadAFiber() -> i32;
+            pub fn IsDebuggerPresent() -> i32;
+            pub fn IsProcessorFeaturePresent(feature: u32) -> i32;
+            pub fn GetSystemInfo(info: *mut SystemInfo);
+
+            pub fn QueryPerformanceCounter(value: *mut i64) -> i32;
+            pub fn GetSystemTimeAsFileTime(value: *mut u64);
+            pub fn FileTimeToSystemTime(file_time: *const u64, system: *mut SystemTime) -> i32;
         }
     }
 
@@ -4198,5 +4319,2598 @@ mod oracle {
             64,
             "and the real block must be untouched by every refused call"
         );
+    }
+
+    // =======================================================================
+    // The reference, part two: the functions the shims added by X10 need.
+    // =======================================================================
+
+    /// The host's CRT, for the `memset`/`memcpy`/`memcmp` block.
+    ///
+    /// The signatures are spelled with `c_void` exactly as the standard
+    /// library expects them, because `rustc` warns on a "suspicious
+    /// definition" of a runtime symbol it links itself and the gate runs
+    /// clippy with `-D warnings`.
+    #[allow(non_snake_case)]
+    mod crt {
+        use core::ffi::c_void;
+
+        /// The invalid-parameter callback `memcpy_s` reaches on a constraint
+        /// violation: `(expression, function, file, line, reserved)`.
+        pub type InvalidParameterHandler =
+            extern "C" fn(*const u16, *const u16, *const u16, u32, usize);
+
+        unsafe extern "C" {
+            pub fn memset(destination: *mut c_void, value: i32, count: usize) -> *mut c_void;
+            pub fn memcpy(
+                destination: *mut c_void,
+                source: *const c_void,
+                count: usize,
+            ) -> *mut c_void;
+            pub fn memmove(
+                destination: *mut c_void,
+                source: *const c_void,
+                count: usize,
+            ) -> *mut c_void;
+            pub fn memcmp(left: *const c_void, right: *const c_void, count: usize) -> i32;
+            pub fn wcscmp(left: *const u16, right: *const u16) -> i32;
+            pub fn memcpy_s(
+                destination: *mut u8,
+                destination_size: usize,
+                source: *const u8,
+                count: usize,
+            ) -> i32;
+            /// Installs a handler for *this thread only*, which matters: the
+            /// default one ends the process, and `libtest` runs these cases on
+            /// parallel threads that must not be affected.
+            pub fn _set_thread_local_invalid_parameter_handler(
+                handler: Option<InvalidParameterHandler>,
+            ) -> usize;
+        }
+    }
+
+    /// A constraint-violation handler that returns, so `memcpy_s`'s failure
+    /// path can be *observed* rather than only fatal.
+    extern "C" fn swallow_invalid_parameter(
+        _expression: *const u16,
+        _function: *const u16,
+        _file: *const u16,
+        _line: u32,
+        _reserved: usize,
+    ) {
+    }
+
+    /// A function out of `ntdll`, by name.
+    ///
+    /// The `Rtl*` forms are not in any import library this test links, and
+    /// they are the half of the surface whose *return convention* is being
+    /// measured, so they are resolved the way a guest resolves them.
+    fn ntdll_export(name: &std::ffi::CStr) -> *mut u8 {
+        // SAFETY: `ntdll` is mapped in every Windows process and the name is
+        // NUL-terminated by construction.
+        unsafe {
+            let ntdll = win32::GetModuleHandleW(wide("ntdll.dll").as_ptr());
+            assert!(!ntdll.is_null(), "every Windows process has ntdll mapped");
+            let address = win32::GetProcAddress(ntdll, name.as_ptr() as *const u8);
+            assert!(
+                !address.is_null(),
+                "this host's ntdll does not export {name:?}, so it cannot be the reference"
+            );
+            address
+        }
+    }
+
+    // =======================================================================
+    // Critical sections
+    //
+    // Why these cases exist: a lock shim must not be a no-op. Three things a
+    // guest can see break if it is, and all three are compared here against
+    // what the real ntdll does to a real structure.
+    // =======================================================================
+
+    /// The `LPCRITICAL_SECTION` the guest cases operate on.
+    const CRITICAL_SECTION: u64 = DATA + 0x200;
+
+    /// A thread id written into the fixture TEB, so `OwningThread` is a value
+    /// that can be told apart from "unowned" — which a zeroed TEB's implicit
+    /// zero could not be.
+    const GUEST_THREAD_ID: u64 = 0x51D3;
+
+    /// The process id the fixture TEB carries.
+    const GUEST_PROCESS_ID: u64 = 0x7A11;
+
+    /// A thread id that is emphatically not this run's, for the "the dump
+    /// captured it held" cases.
+    const FOREIGN_THREAD_ID: u64 = 0xBEEF;
+
+    fn read_critical_section(
+        executor: &FunctionExecutor<'_>,
+        address: u64,
+    ) -> win32::CriticalSection {
+        win32::CriticalSection {
+            debug_info: guest_u64(executor, address),
+            lock_count: guest_u32(executor, address + 0x08) as i32,
+            recursion_count: guest_u32(executor, address + 0x0c) as i32,
+            owning_thread: guest_u64(executor, address + 0x10),
+            lock_semaphore: guest_u64(executor, address + 0x18),
+            spin_count: guest_u64(executor, address + 0x20),
+        }
+    }
+
+    fn write_critical_section(
+        executor: &mut FunctionExecutor<'_>,
+        address: u64,
+        fields: win32::CriticalSection,
+    ) {
+        let memory = &mut executor.vm_context.engine.memory;
+        memory.write_u64(address, fields.debug_info).unwrap();
+        memory
+            .write_u32(address + 0x08, fields.lock_count as u32)
+            .unwrap();
+        memory
+            .write_u32(address + 0x0c, fields.recursion_count as u32)
+            .unwrap();
+        memory
+            .write_u64(address + 0x10, fields.owning_thread)
+            .unwrap();
+        memory
+            .write_u64(address + 0x18, fields.lock_semaphore)
+            .unwrap();
+        memory.write_u64(address + 0x20, fields.spin_count).unwrap();
+    }
+
+    /// A section the dump captured while another thread held it — the one
+    /// state a single-threaded emulator can meet and cannot create.
+    fn held_by_another_thread() -> win32::CriticalSection {
+        win32::CriticalSection {
+            debug_info: DEBUG_INFO_NOT_PRESENT,
+            lock_count: LOCK_COUNT_HELD,
+            recursion_count: 1,
+            owning_thread: FOREIGN_THREAD_ID,
+            lock_semaphore: 0,
+            spin_count: 0,
+        }
+    }
+
+    /// An executor whose TEB carries [`GUEST_THREAD_ID`], which is what the
+    /// lock shims write into `OwningThread`.
+    fn executor_with_thread_id() -> FunctionExecutor<'static> {
+        let mut executor = executor();
+        let memory = &mut executor.vm_context.engine.memory;
+        memory
+            .write_u64(TEB + TEB_UNIQUE_THREAD_OFFSET, GUEST_THREAD_ID)
+            .unwrap();
+        memory
+            .write_u64(TEB + TEB_UNIQUE_PROCESS_OFFSET, GUEST_PROCESS_ID)
+            .unwrap();
+        executor
+    }
+
+    /// Call a one-argument lock API and read the structure back.
+    fn lock_call(
+        executor: &mut FunctionExecutor<'_>,
+        name: &str,
+        address: u64,
+    ) -> (u64, win32::CriticalSection) {
+        let returned = call_api(executor, name, vec![ArgumentType::Pointer(address)])
+            .unwrap_or_else(|error| panic!("`{name}` failed on the emulated side: {error}"));
+        (returned, read_critical_section(executor, address))
+    }
+
+    #[test]
+    fn the_critical_section_fields_move_the_way_the_hosts_do() {
+        let mut host = win32::CriticalSection::default();
+        // SAFETY: the structure is this frame's, every acquire below is
+        // released, and it is deleted before the frame ends.
+        let host_steps: Vec<(&str, win32::CriticalSection)> = unsafe {
+            win32::InitializeCriticalSection(&mut host);
+            let initialise = host;
+            win32::EnterCriticalSection(&mut host);
+            let enter = host;
+            win32::EnterCriticalSection(&mut host);
+            let enter_again = host;
+            win32::LeaveCriticalSection(&mut host);
+            let leave = host;
+            win32::LeaveCriticalSection(&mut host);
+            let leave_again = host;
+            win32::DeleteCriticalSection(&mut host);
+            let delete = host;
+            vec![
+                ("initialise", initialise),
+                ("enter", enter),
+                ("enter again", enter_again),
+                ("leave", leave),
+                ("leave again", leave_again),
+                ("delete", delete),
+            ]
+        };
+
+        let mut executor = executor_with_thread_id();
+        let names = [
+            "InitializeCriticalSection",
+            "EnterCriticalSection",
+            "EnterCriticalSection",
+            "LeaveCriticalSection",
+            "LeaveCriticalSection",
+            "DeleteCriticalSection",
+        ];
+        for (name, (label, host_fields)) in names.iter().zip(host_steps.iter()) {
+            let (_, guest) = lock_call(&mut executor, name, CRITICAL_SECTION);
+            assert_eq!(
+                host_fields.comparable(),
+                guest.comparable(),
+                "after `{label}` the host has {host_fields:?} and the shim has {guest:?}; \
+                 DebugInfo/LockCount/RecursionCount/LockSemaphore are fields a guest reads and \
+                 none of them is host policy"
+            );
+            assert_eq!(
+                host_fields.owning_thread == 0,
+                guest.owning_thread == 0,
+                "after `{label}` the two disagree about whether the section has an owner"
+            );
+            if guest.owning_thread != 0 {
+                assert_eq!(
+                    guest.owning_thread, GUEST_THREAD_ID,
+                    "after `{label}` the shim must name the thread its TEB does"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_unheld_and_held_lock_counts_are_the_hosts_own_two_values() {
+        // Stated on their own because these are the numbers a guest that
+        // inspects a lock actually reads — and because the plan that asked for
+        // this module said `DebugInfo` would be NULL. It is -1. The host wins.
+        let mut host = win32::CriticalSection::default();
+        // SAFETY: this frame's structure, acquired and released in place.
+        unsafe {
+            win32::InitializeCriticalSection(&mut host);
+        }
+        assert_eq!(host.lock_count, LOCK_COUNT_UNHELD);
+        assert_eq!(
+            host.debug_info, DEBUG_INFO_NOT_PRESENT,
+            "modern ntdll writes RTL_CRITICAL_SECTION_DEBUG_NOT_PRESENT rather than allocating \
+             a debug structure"
+        );
+        // SAFETY: as above.
+        unsafe {
+            win32::EnterCriticalSection(&mut host);
+        }
+        assert_eq!(
+            host.lock_count, LOCK_COUNT_HELD,
+            "held with no waiter, which with one thread is the only way it is ever held"
+        );
+        // SAFETY: as above.
+        unsafe {
+            win32::LeaveCriticalSection(&mut host);
+            win32::DeleteCriticalSection(&mut host);
+        }
+        assert_eq!(
+            size_of::<win32::CriticalSection>() as u64,
+            CRITICAL_SECTION_SIZE
+        );
+    }
+
+    #[test]
+    fn try_enter_answers_what_the_host_answers_including_for_a_lock_another_thread_holds() {
+        // The host half needs a second thread, because the answer that matters
+        // — FALSE for a section somebody else holds — is unreachable from one.
+        let section: &'static mut win32::CriticalSection = Box::leak(Box::default());
+        // SAFETY: initialised here and deleted after the helper thread joins.
+        unsafe { win32::InitializeCriticalSection(section) };
+        let address = section as *mut win32::CriticalSection as usize;
+
+        // SAFETY: three calls on a section this thread owns for the duration,
+        // balanced by the two releases below.
+        let (unowned, recursive) = unsafe {
+            let unowned = win32::TryEnterCriticalSection(address as *mut _);
+            let recursive = win32::TryEnterCriticalSection(address as *mut _);
+            win32::LeaveCriticalSection(address as *mut _);
+            win32::LeaveCriticalSection(address as *mut _);
+            (unowned, recursive)
+        };
+
+        let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let owner = {
+            let held = held.clone();
+            let release = release.clone();
+            std::thread::spawn(move || {
+                // SAFETY: the section is leaked, so it outlives this thread,
+                // and the main thread joins before deleting it.
+                unsafe { win32::EnterCriticalSection(address as *mut _) };
+                held.store(true, Ordering::Release);
+                while !release.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                // SAFETY: releasing exactly what this thread acquired.
+                unsafe { win32::LeaveCriticalSection(address as *mut _) };
+            })
+        };
+        while !held.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // SAFETY: a non-blocking probe of a section another thread holds.
+        let contended = unsafe { win32::TryEnterCriticalSection(address as *mut _) };
+        release.store(true, Ordering::Release);
+        owner.join().unwrap();
+        // SAFETY: nobody holds it and no other thread refers to it now.
+        unsafe { win32::DeleteCriticalSection(address as *mut _) };
+
+        assert_eq!(unowned, 1, "the host takes a section nobody holds");
+        assert_eq!(recursive, 1, "and re-takes one it already holds");
+        assert_eq!(
+            contended, 0,
+            "and refuses one another thread holds — the answer a no-op shim has to invent, and \
+             the reason TryEnterCriticalSection cannot be one"
+        );
+
+        let mut executor = executor_with_thread_id();
+        lock_call(&mut executor, "InitializeCriticalSection", CRITICAL_SECTION);
+
+        let (answer, fields) =
+            lock_call(&mut executor, "TryEnterCriticalSection", CRITICAL_SECTION);
+        assert_eq!(answer, unowned as u64, "nobody holds it");
+        assert_eq!(fields.recursion_count, 1);
+        let (answer, fields) =
+            lock_call(&mut executor, "TryEnterCriticalSection", CRITICAL_SECTION);
+        assert_eq!(answer, recursive as u64, "this thread already holds it");
+        assert_eq!(fields.recursion_count, 2);
+        lock_call(&mut executor, "LeaveCriticalSection", CRITICAL_SECTION);
+        lock_call(&mut executor, "LeaveCriticalSection", CRITICAL_SECTION);
+
+        write_critical_section(&mut executor, CRITICAL_SECTION, held_by_another_thread());
+        let (answer, fields) =
+            lock_call(&mut executor, "TryEnterCriticalSection", CRITICAL_SECTION);
+        assert_eq!(
+            answer, contended as u64,
+            "a section the dump captured held by another thread must answer FALSE as the host \
+             does; TRUE here walks the guest into a region it does not own"
+        );
+        assert_eq!(
+            fields,
+            held_by_another_thread(),
+            "and a refused TryEnter must leave the structure exactly as it found it"
+        );
+    }
+
+    #[test]
+    fn entering_a_lock_another_thread_holds_ends_the_run_rather_than_taking_it() {
+        // No host comparison is possible: on Windows this call blocks forever,
+        // and "blocks forever" is not a value a test can read back. The
+        // divergence is deliberate and its direction is the point — an error
+        // naming the owner, never a silent acquisition.
+        let mut executor = executor_with_thread_id();
+        write_critical_section(&mut executor, CRITICAL_SECTION, held_by_another_thread());
+        let error = call_api(
+            &mut executor,
+            "EnterCriticalSection",
+            vec![ArgumentType::Pointer(CRITICAL_SECTION)],
+        )
+        .expect_err("a section another thread holds cannot be entered by the only thread there is")
+        .to_string();
+        assert!(
+            error.contains(&format!("{FOREIGN_THREAD_ID:#x}")),
+            "the refusal must name the owner, but said: {error}"
+        );
+        assert_eq!(
+            read_critical_section(&executor, CRITICAL_SECTION),
+            held_by_another_thread(),
+            "and must not have taken it on the way out"
+        );
+    }
+
+    #[test]
+    fn leaving_a_lock_this_thread_does_not_hold_is_refused_where_windows_is_undefined() {
+        let mut executor = executor_with_thread_id();
+        lock_call(&mut executor, "InitializeCriticalSection", CRITICAL_SECTION);
+        let error = call_api(
+            &mut executor,
+            "LeaveCriticalSection",
+            vec![ArgumentType::Pointer(CRITICAL_SECTION)],
+        )
+        .expect_err("leaving an unheld section has no correct answer to copy")
+        .to_string();
+        assert!(
+            error.contains("does not hold"),
+            "the refusal must say what was wrong, but said: {error}"
+        );
+    }
+
+    #[test]
+    fn the_initialisers_return_and_store_what_the_host_returns_and_stores() {
+        // SAFETY: each structure is this frame's and is deleted before the
+        // block ends.
+        let (spin_return, after_spin_init, previous_spin, after_set_spin, ex_return, after_ex) = unsafe {
+            let mut with_spin = win32::CriticalSection::default();
+            let spin_return = win32::InitializeCriticalSectionAndSpinCount(&mut with_spin, 2000);
+            let after_spin_init = with_spin;
+            let previous = win32::SetCriticalSectionSpinCount(&mut with_spin, 4000);
+            let after_set = with_spin;
+            win32::DeleteCriticalSection(&mut with_spin);
+
+            let mut with_flags = win32::CriticalSection::default();
+            let ex_return = win32::InitializeCriticalSectionEx(&mut with_flags, 1234, 0x0100_0000);
+            let after_ex = with_flags;
+            win32::DeleteCriticalSection(&mut with_flags);
+            (
+                spin_return,
+                after_spin_init,
+                previous,
+                after_set,
+                ex_return,
+                after_ex,
+            )
+        };
+
+        assert_eq!(spin_return, 1, "the host reports success");
+        assert_eq!(ex_return, 1, "and so does its ...Ex form");
+        assert_eq!(
+            after_spin_init.spin_count, 2000,
+            "a non-zero spin count is stored unaltered"
+        );
+        assert_eq!(
+            after_ex.spin_count,
+            0x0100_0000 | 1234,
+            "and the caller's flags occupy the top eight bits"
+        );
+        assert_eq!(
+            previous_spin, 2000,
+            "SetCriticalSectionSpinCount reports the previous count without the flag bits"
+        );
+        assert_eq!(
+            after_set_spin.spin_count, 4000,
+            "and stores the new one, keeping them"
+        );
+
+        let mut executor = executor_with_thread_id();
+        let returned = call_api(
+            &mut executor,
+            "InitializeCriticalSectionAndSpinCount",
+            vec![
+                ArgumentType::Pointer(CRITICAL_SECTION),
+                ArgumentType::Integer(2000),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            returned, spin_return as u64,
+            "43 binaries branch on this BOOL; a handler that left RAX alone would send them down \
+             an initialisation-failed path on whatever the caller had there"
+        );
+        assert_eq!(
+            read_critical_section(&executor, CRITICAL_SECTION).spin_count,
+            after_spin_init.spin_count
+        );
+
+        let previous = call_api(
+            &mut executor,
+            "SetCriticalSectionSpinCount",
+            vec![
+                ArgumentType::Pointer(CRITICAL_SECTION),
+                ArgumentType::Integer(4000),
+            ],
+        )
+        .unwrap();
+        assert_eq!(previous, u64::from(previous_spin));
+        assert_eq!(
+            read_critical_section(&executor, CRITICAL_SECTION).spin_count,
+            after_set_spin.spin_count
+        );
+
+        let returned = call_api(
+            &mut executor,
+            "InitializeCriticalSectionEx",
+            vec![
+                ArgumentType::Pointer(CRITICAL_SECTION),
+                ArgumentType::Integer(1234),
+                ArgumentType::Integer(0x0100_0000),
+            ],
+        )
+        .unwrap();
+        assert_eq!(returned, ex_return as u64);
+        assert_eq!(
+            read_critical_section(&executor, CRITICAL_SECTION).spin_count,
+            after_ex.spin_count,
+            "the flags/count split is measured, not assumed"
+        );
+    }
+
+    #[test]
+    fn a_deleted_section_is_zeroed_and_can_be_initialised_again() {
+        // 82 binaries call DeleteCriticalSection and pair it with a
+        // re-Initialize, which is why a no-op is wrong: the structure would
+        // keep whatever the dump left in it.
+        // SAFETY: this frame's structure throughout.
+        let (deleted, reinitialised) = unsafe {
+            let mut section = win32::CriticalSection::default();
+            win32::InitializeCriticalSection(&mut section);
+            win32::EnterCriticalSection(&mut section);
+            win32::LeaveCriticalSection(&mut section);
+            win32::DeleteCriticalSection(&mut section);
+            let deleted = section;
+            win32::InitializeCriticalSection(&mut section);
+            let reinitialised = section;
+            win32::DeleteCriticalSection(&mut section);
+            (deleted, reinitialised)
+        };
+        assert_eq!(
+            deleted,
+            win32::CriticalSection::default(),
+            "the host zeroes every field"
+        );
+
+        let mut executor = executor_with_thread_id();
+        write_critical_section(
+            &mut executor,
+            CRITICAL_SECTION,
+            win32::CriticalSection {
+                debug_info: 0xDEAD,
+                lock_count: 7,
+                recursion_count: 9,
+                owning_thread: FOREIGN_THREAD_ID,
+                lock_semaphore: 0xBEEF,
+                spin_count: 0xFEED,
+            },
+        );
+        lock_call(&mut executor, "DeleteCriticalSection", CRITICAL_SECTION);
+        assert_eq!(
+            read_critical_section(&executor, CRITICAL_SECTION),
+            win32::CriticalSection::default(),
+            "and so must the shim, over whatever the dump had there"
+        );
+        let (_, after) = lock_call(&mut executor, "InitializeCriticalSection", CRITICAL_SECTION);
+        assert_eq!(
+            after.comparable(),
+            reinitialised.comparable(),
+            "and a re-initialise must work on the zeroed structure"
+        );
+    }
+
+    #[test]
+    fn the_rtl_lock_forms_return_status_success_where_the_kernel32_forms_return_true() {
+        // The collision this pins: STATUS_SUCCESS is 0 and TRUE is 1, and both
+        // conventions appear on the same structure. A guest writing
+        // `if (RtlEnterCriticalSection(cs))` reads the opposite of a guest
+        // writing `if (InitializeCriticalSectionEx(...))`.
+        type Unary = extern "system" fn(*mut win32::CriticalSection) -> u32;
+        type Binary = extern "system" fn(*mut win32::CriticalSection, u32) -> u32;
+
+        // SAFETY: the documented signatures, resolved by name from ntdll.
+        let (init, enter, leave, delete, try_enter, init_spin) = unsafe {
+            (
+                std::mem::transmute::<*mut u8, Unary>(ntdll_export(
+                    c"RtlInitializeCriticalSection",
+                )),
+                std::mem::transmute::<*mut u8, Unary>(ntdll_export(c"RtlEnterCriticalSection")),
+                std::mem::transmute::<*mut u8, Unary>(ntdll_export(c"RtlLeaveCriticalSection")),
+                std::mem::transmute::<*mut u8, Unary>(ntdll_export(c"RtlDeleteCriticalSection")),
+                std::mem::transmute::<*mut u8, Unary>(ntdll_export(c"RtlTryEnterCriticalSection")),
+                std::mem::transmute::<*mut u8, Binary>(ntdll_export(
+                    c"RtlInitializeCriticalSectionAndSpinCount",
+                )),
+            )
+        };
+
+        let mut section = win32::CriticalSection::default();
+        let host_init = init(&mut section);
+        let host_enter = enter(&mut section);
+        let host_try = try_enter(&mut section);
+        let host_leave = leave(&mut section);
+        leave(&mut section);
+        leave(&mut section);
+        let host_delete = delete(&mut section);
+        let mut second = win32::CriticalSection::default();
+        let host_init_spin = init_spin(&mut second, 2000);
+        delete(&mut second);
+
+        assert_eq!(host_init, 0, "RtlInitializeCriticalSection is an NTSTATUS");
+        assert_eq!(host_enter, 0);
+        assert_eq!(host_leave, 0);
+        assert_eq!(host_delete, 0);
+        assert_eq!(host_init_spin, 0);
+        assert_eq!(
+            host_try, 1,
+            "RtlTryEnterCriticalSection is the one form that really is a BOOLEAN"
+        );
+
+        let mut executor = executor_with_thread_id();
+        for (name, expected) in [
+            ("RtlInitializeCriticalSection", host_init),
+            ("RtlEnterCriticalSection", host_enter),
+            ("RtlTryEnterCriticalSection", host_try),
+            ("RtlLeaveCriticalSection", host_leave),
+            ("RtlLeaveCriticalSection", host_leave),
+            ("RtlDeleteCriticalSection", host_delete),
+        ] {
+            let (answer, _) = lock_call(&mut executor, name, CRITICAL_SECTION);
+            assert_eq!(
+                answer,
+                u64::from(expected),
+                "`{name}` must return what ntdll's own returns"
+            );
+        }
+        let answer = call_api(
+            &mut executor,
+            "RtlInitializeCriticalSectionAndSpinCount",
+            vec![
+                ArgumentType::Pointer(CRITICAL_SECTION),
+                ArgumentType::Integer(2000),
+            ],
+        )
+        .unwrap();
+        assert_eq!(answer, u64::from(host_init_spin));
+    }
+
+    // =======================================================================
+    // SRW locks
+    // =======================================================================
+
+    /// The `SRWLOCK` word the guest cases operate on.
+    const SRW_LOCK: u64 = DATA + 0x280;
+
+    #[test]
+    fn the_srw_word_takes_the_values_the_host_writes_into_it() {
+        let mut host = 0xdead_beefu64;
+        // SAFETY: the word is this frame's and every acquire is released.
+        let host_words = unsafe {
+            let mut words = Vec::new();
+            win32::InitializeSRWLock(&mut host);
+            words.push(("initialise", host));
+            win32::AcquireSRWLockExclusive(&mut host);
+            words.push(("acquire exclusive", host));
+            win32::ReleaseSRWLockExclusive(&mut host);
+            words.push(("release exclusive", host));
+            win32::AcquireSRWLockShared(&mut host);
+            words.push(("acquire shared", host));
+            win32::AcquireSRWLockShared(&mut host);
+            words.push(("acquire shared again", host));
+            win32::AcquireSRWLockShared(&mut host);
+            words.push(("acquire shared a third time", host));
+            win32::ReleaseSRWLockShared(&mut host);
+            words.push(("release shared", host));
+            win32::ReleaseSRWLockShared(&mut host);
+            words.push(("release shared again", host));
+            win32::ReleaseSRWLockShared(&mut host);
+            words.push(("release the last shared", host));
+            words
+        };
+
+        let mut executor = executor();
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write_u64(SRW_LOCK, 0xdead_beef)
+            .unwrap();
+        let names = [
+            "InitializeSRWLock",
+            "AcquireSRWLockExclusive",
+            "ReleaseSRWLockExclusive",
+            "AcquireSRWLockShared",
+            "AcquireSRWLockShared",
+            "AcquireSRWLockShared",
+            "ReleaseSRWLockShared",
+            "ReleaseSRWLockShared",
+            "ReleaseSRWLockShared",
+        ];
+        for (name, (label, expected)) in names.iter().zip(host_words.iter()) {
+            call_api(&mut executor, name, vec![ArgumentType::Pointer(SRW_LOCK)])
+                .unwrap_or_else(|error| panic!("`{name}` failed on the emulated side: {error}"));
+            let word = guest_u64(&executor, SRW_LOCK);
+            assert_eq!(
+                word, *expected,
+                "after `{label}` the host's SRWLOCK word is {expected:#x} and the shim's is \
+                 {word:#x}. It is one pointer-sized field a guest can read directly, so the \
+                 encoding is not an implementation detail"
+            );
+        }
+    }
+
+    #[test]
+    fn the_try_acquire_forms_answer_what_the_host_answers_in_every_state_it_can_reach() {
+        let mut host = 0u64;
+        // SAFETY: each acquisition is released before the block ends.
+        let host_answers = unsafe {
+            win32::InitializeSRWLock(&mut host);
+            let exclusive_when_free = win32::TryAcquireSRWLockExclusive(&mut host);
+            let exclusive_when_held = win32::TryAcquireSRWLockExclusive(&mut host);
+            let shared_when_exclusive = win32::TryAcquireSRWLockShared(&mut host);
+            win32::ReleaseSRWLockExclusive(&mut host);
+            let shared_when_free = win32::TryAcquireSRWLockShared(&mut host);
+            let shared_when_shared = win32::TryAcquireSRWLockShared(&mut host);
+            let exclusive_when_shared = win32::TryAcquireSRWLockExclusive(&mut host);
+            win32::ReleaseSRWLockShared(&mut host);
+            win32::ReleaseSRWLockShared(&mut host);
+            [
+                ("TryAcquireSRWLockExclusive", exclusive_when_free, "free"),
+                (
+                    "TryAcquireSRWLockExclusive",
+                    exclusive_when_held,
+                    "held exclusively",
+                ),
+                (
+                    "TryAcquireSRWLockShared",
+                    shared_when_exclusive,
+                    "held exclusively",
+                ),
+                ("ReleaseSRWLockExclusive", 0, "held exclusively"),
+                ("TryAcquireSRWLockShared", shared_when_free, "free"),
+                ("TryAcquireSRWLockShared", shared_when_shared, "held shared"),
+                (
+                    "TryAcquireSRWLockExclusive",
+                    exclusive_when_shared,
+                    "held shared",
+                ),
+            ]
+        };
+
+        let mut executor = executor();
+        call_api(
+            &mut executor,
+            "InitializeSRWLock",
+            vec![ArgumentType::Pointer(SRW_LOCK)],
+        )
+        .unwrap();
+        for (name, expected, state) in host_answers {
+            let answer = call_api(&mut executor, name, vec![ArgumentType::Pointer(SRW_LOCK)])
+                .unwrap_or_else(|error| panic!("`{name}` failed on the emulated side: {error}"));
+            if name.starts_with("Try") {
+                assert_eq!(
+                    answer,
+                    u64::from(expected),
+                    "`{name}` on a lock that is {state}: the host answers {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_srw_word_this_environment_cannot_have_produced_is_refused_rather_than_decoded() {
+        // ntdll parks a wait-block pointer in the word while threads queue. A
+        // dump can contain one; nothing here can, and guessing which reader
+        // count it encodes would be a fabrication.
+        let mut executor = executor();
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write_u64(SRW_LOCK, 0x1234_5678_9abc_def0)
+            .unwrap();
+        let error = call_api(
+            &mut executor,
+            "TryAcquireSRWLockShared",
+            vec![ArgumentType::Pointer(SRW_LOCK)],
+        )
+        .expect_err("a wait-block word has no reader count to report")
+        .to_string();
+        assert!(
+            error.contains("wait-block"),
+            "the refusal must say what the word is, but said: {error}"
+        );
+    }
+
+    #[test]
+    fn initialize_slist_head_leaves_the_sixteen_bytes_the_host_leaves() {
+        let mut host = [0xAAu8; 16];
+        // SAFETY: a 16-byte buffer this frame owns, which the call only writes.
+        unsafe { win32::InitializeSListHead(host.as_mut_ptr()) };
+
+        let mut executor = executor();
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write(SRW_LOCK, &[0xAAu8; 16])
+            .unwrap();
+        call_api(
+            &mut executor,
+            "InitializeSListHead",
+            vec![ArgumentType::Pointer(SRW_LOCK)],
+        )
+        .unwrap();
+        let mut guest = [0u8; 16];
+        executor
+            .vm_context
+            .engine
+            .memory
+            .read(SRW_LOCK, &mut guest)
+            .unwrap();
+        assert_eq!(
+            guest, host,
+            "the empty SLIST_HEADER encoding is what the host writes, byte for byte — and it is \
+             the only part of the SList family shipped, because the packed head pointer the \
+             interlocked operations need is undocumented"
+        );
+    }
+
+    // =======================================================================
+    // Fibre-local storage
+    // =======================================================================
+
+    /// An FLS index far above anything a CRT has claimed and still inside the
+    /// range the host accepts, so writing it cannot disturb this test
+    /// process's own state.
+    ///
+    /// The first version of this constant was 60,000, chosen because a probe
+    /// that stopped at index 305 had concluded the host performed no range
+    /// check at all. The case below failed on its first run. That is the
+    /// method working, and the reason it is worth the trouble.
+    const SPARE_FLS_INDEX: u32 = 4_000;
+
+    /// Call an FLS shim and report `(returned, last error)` — the pair the
+    /// host's answer is, since half of what these functions communicate is in
+    /// the error code.
+    fn guest_fls(
+        executor: &mut FunctionExecutor<'_>,
+        name: &str,
+        args: Vec<ArgumentType>,
+    ) -> (u64, u32) {
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write_u32(TEB + TEB_LAST_ERROR_OFFSET, LAST_ERROR_SENTINEL)
+            .unwrap();
+        let returned = call_api(executor, name, args)
+            .unwrap_or_else(|error| panic!("`{name}` failed on the emulated side: {error}"));
+        (returned, guest_u32(executor, TEB + TEB_LAST_ERROR_OFFSET))
+    }
+
+    /// The same, for the host: set the sentinel, call, read both back.
+    fn host_with_last_error(call: impl FnOnce() -> u64) -> (u64, u32) {
+        // SAFETY: the sentinel write and the error read go through the
+        // documented API and touch only this thread's TEB field.
+        unsafe {
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let returned = call();
+            (returned, win32::GetLastError())
+        }
+    }
+
+    #[test]
+    fn fls_refuses_index_zero_with_the_error_the_host_sets_and_accepts_every_other() {
+        // Index 0 being invalid is not in the documentation; it was measured.
+        // So was the absence of any upper bound.
+        // SAFETY: every call below is a documented FLS entry point; the
+        // indices touched are 0 (rejected) and one far above any the CRT of
+        // this process has claimed.
+        let host_get_zero = host_with_last_error(|| unsafe { win32::FlsGetValue(0) } as u64);
+        let host_set_zero =
+            host_with_last_error(|| unsafe { win32::FlsSetValue(0, 7 as *mut u8) } as u64);
+        let host_free_zero = host_with_last_error(|| unsafe { win32::FlsFree(0) } as u64);
+        let host_set_spare = host_with_last_error(|| unsafe {
+            win32::FlsSetValue(SPARE_FLS_INDEX, 0x1234_5678 as *mut u8)
+        } as u64);
+        let host_get_spare =
+            host_with_last_error(|| unsafe { win32::FlsGetValue(SPARE_FLS_INDEX) } as u64);
+        let host_free_spare =
+            host_with_last_error(|| unsafe { win32::FlsFree(SPARE_FLS_INDEX) } as u64);
+
+        assert_eq!(
+            host_get_zero,
+            (0, 87),
+            "the host rejects FLS index 0 with ERROR_INVALID_PARAMETER"
+        );
+        assert_eq!(host_set_zero, (0, 87));
+        assert_eq!(host_free_zero, (0, 87));
+        assert_eq!(
+            host_set_spare.0, 1,
+            "and accepts an index far above the SDK's FLS_MAXIMUM_AVAILABLE of 128, which is not \
+             the bound it enforces"
+        );
+        assert_eq!(
+            host_set_spare.1, LAST_ERROR_SENTINEL,
+            "FlsSetValue leaves the last error alone on success"
+        );
+        assert_eq!(
+            host_get_spare,
+            (0x1234_5678, 0),
+            "while FlsGetValue writes ERROR_SUCCESS on the path that succeeded — the two are \
+             different, and both were measured"
+        );
+        assert_eq!(
+            host_free_spare,
+            (0, 87),
+            "and FlsFree is the one call that consults the allocation bitmap"
+        );
+
+        let mut executor = executor();
+        assert_eq!(
+            guest_fls(&mut executor, "FlsGetValue", vec![ArgumentType::Integer(0)]),
+            host_get_zero
+        );
+        assert_eq!(
+            guest_fls(
+                &mut executor,
+                "FlsSetValue",
+                vec![ArgumentType::Integer(0), ArgumentType::Integer(7)]
+            ),
+            host_set_zero
+        );
+        assert_eq!(
+            guest_fls(&mut executor, "FlsFree", vec![ArgumentType::Integer(0)]),
+            host_free_zero
+        );
+        assert_eq!(
+            guest_fls(
+                &mut executor,
+                "FlsSetValue",
+                vec![
+                    ArgumentType::Integer(u64::from(SPARE_FLS_INDEX)),
+                    ArgumentType::Integer(0x1234_5678)
+                ]
+            ),
+            host_set_spare
+        );
+        assert_eq!(
+            guest_fls(
+                &mut executor,
+                "FlsGetValue",
+                vec![ArgumentType::Integer(u64::from(SPARE_FLS_INDEX))]
+            ),
+            host_get_spare
+        );
+        assert_eq!(
+            guest_fls(
+                &mut executor,
+                "FlsFree",
+                vec![ArgumentType::Integer(u64::from(SPARE_FLS_INDEX))]
+            ),
+            host_free_spare
+        );
+    }
+
+    #[test]
+    fn the_fls_index_ceiling_is_bisected_on_the_host_rather_than_read_out_of_a_header() {
+        // The SDK declares FLS_MAXIMUM_AVAILABLE as 128 and ntdll enforces
+        // something else entirely. Rather than pick either, the boundary is
+        // found on this host, this run, by the same bisection that found it in
+        // the first place — so a Windows build that moves it says so.
+        let accepted = |index: u32| {
+            // SAFETY: a read of an FLS slot; out of range it merely reports
+            // ERROR_INVALID_PARAMETER.
+            unsafe {
+                win32::SetLastError(LAST_ERROR_SENTINEL);
+                let _ = win32::FlsGetValue(index);
+                win32::GetLastError() != 87
+            }
+        };
+        let mut low = 1u32;
+        let mut high = 1u32 << 20;
+        assert!(accepted(low), "index 1 must be usable");
+        assert!(!accepted(high), "a million indices cannot all be usable");
+        while high - low > 1 {
+            let middle = low + (high - low) / 2;
+            if accepted(middle) {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        assert_eq!(
+            high,
+            rdex::winapi::fls::FLS_MAXIMUM_AVAILABLE,
+            "this host accepts FLS indices up to {low} and rejects {high}; the shim's ceiling is \
+             {}",
+            rdex::winapi::fls::FLS_MAXIMUM_AVAILABLE
+        );
+
+        // And the shim agrees on both sides of it, through the trampoline.
+        let mut executor = executor();
+        for (index, expected) in [(low, false), (high, true), (high + 1, true)] {
+            let (_, error) = guest_fls(
+                &mut executor,
+                "FlsGetValue",
+                vec![ArgumentType::Integer(u64::from(index))],
+            );
+            assert_eq!(
+                error == 87,
+                expected,
+                "FlsGetValue({index}) — the host {} it",
+                if expected { "rejects" } else { "accepts" }
+            );
+        }
+    }
+
+    #[test]
+    fn an_allocated_fls_slot_frees_once_and_refuses_the_second_time_as_the_host_does() {
+        // SAFETY: the index came from this process's own FlsAlloc and is
+        // freed here; nothing else refers to it.
+        let allocated =
+            host_with_last_error(|| unsafe { u64::from(win32::FlsAlloc(core::ptr::null_mut())) });
+        assert_ne!(
+            allocated.0, 0xFFFF_FFFF,
+            "this process cannot allocate an FLS index, so it cannot be the reference"
+        );
+        let index = allocated.0 as u32;
+        let host_first = host_with_last_error(|| unsafe { win32::FlsFree(index) } as u64);
+        let host_second = host_with_last_error(|| unsafe { win32::FlsFree(index) } as u64);
+        let host_after = host_with_last_error(|| unsafe { win32::FlsGetValue(index) } as u64);
+        assert_eq!(host_first, (1, LAST_ERROR_SENTINEL));
+        assert_eq!(host_second, (0, 87));
+        assert_eq!(
+            host_after.1, 0,
+            "a freed index still reads — only FlsFree consults the bitmap"
+        );
+
+        let mut executor = executor();
+        let (guest_index, _) = guest_fls(&mut executor, "FlsAlloc", vec![ArgumentType::Integer(0)]);
+        assert_ne!(guest_index, 0xFFFF_FFFF);
+        assert_ne!(
+            guest_index, 0,
+            "FlsAlloc must never hand out the index the accessors reject"
+        );
+        // *Which* index an allocator picks is policy — the host's first is 5
+        // in a CRT process because the CRT took 1-4 — and is not compared, the
+        // same call this file already makes about TlsAlloc.
+        assert_eq!(
+            guest_fls(
+                &mut executor,
+                "FlsFree",
+                vec![ArgumentType::Integer(guest_index)]
+            ),
+            host_first
+        );
+        assert_eq!(
+            guest_fls(
+                &mut executor,
+                "FlsFree",
+                vec![ArgumentType::Integer(guest_index)]
+            ),
+            host_second
+        );
+        assert_eq!(
+            guest_fls(
+                &mut executor,
+                "FlsGetValue",
+                vec![ArgumentType::Integer(guest_index)]
+            )
+            .1,
+            host_after.1
+        );
+    }
+
+    #[test]
+    fn freeing_a_slot_whose_destructor_cannot_be_run_ends_the_run() {
+        // Windows calls the FlsAlloc callback from inside FlsFree for every
+        // fibre whose slot is non-NULL. This environment cannot re-enter guest
+        // code from an API handler, so it says so rather than skipping a
+        // function the guest registered and believes ran.
+        let mut executor = executor();
+        let (index, _) = guest_fls(
+            &mut executor,
+            "FlsAlloc",
+            vec![ArgumentType::Integer(0x1_4000_1000)],
+        );
+        guest_fls(
+            &mut executor,
+            "FlsSetValue",
+            vec![
+                ArgumentType::Integer(index),
+                ArgumentType::Integer(0xDEAD_BEEF),
+            ],
+        );
+        let error = call_api(&mut executor, "FlsFree", vec![ArgumentType::Integer(index)])
+            .expect_err("a destructor that cannot be run must not be silently skipped")
+            .to_string();
+        assert!(
+            error.contains("0x140001000"),
+            "the refusal must name the callback, but said: {error}"
+        );
+    }
+
+    // =======================================================================
+    // NTSTATUS translation and the two last-error names
+    // =======================================================================
+
+    /// This host's `RtlNtStatusToDosError`.
+    fn host_nt_status_to_dos_error(status: u32) -> u32 {
+        // SAFETY: a pure function of its argument, with the documented
+        // signature.
+        let translate: extern "system" fn(u32) -> u32 = unsafe {
+            std::mem::transmute::<*mut u8, extern "system" fn(u32) -> u32>(ntdll_export(
+                c"RtlNtStatusToDosError",
+            ))
+        };
+        translate(status)
+    }
+
+    #[test]
+    fn every_row_of_the_shipped_status_table_is_what_this_hosts_ntdll_answers() {
+        // The table was produced by sweeping a live ntdll. This walks it back
+        // row by row, so a Windows build that disagrees names the status and
+        // both answers rather than leaving the file quietly wrong.
+        let mut disagreements = Vec::new();
+        for &(status, expected) in ntstatus::TABLE.iter() {
+            let actual = host_nt_status_to_dos_error(status);
+            if actual != expected {
+                disagreements.push((status, expected, actual));
+            }
+        }
+        assert!(
+            disagreements.is_empty(),
+            "{} of {} shipped rows disagree with this host's ntdll; the first five are \
+             (status, shipped, host) {:x?}",
+            disagreements.len(),
+            ntstatus::TABLE.len(),
+            &disagreements[..disagreements.len().min(5)]
+        );
+    }
+
+    #[test]
+    fn the_status_shim_is_never_confidently_wrong_and_reports_how_much_it_does_not_know() {
+        // One-way, over far more of the status space than the table was swept
+        // over: either the shim agrees with ntdll exactly, or it answers
+        // ERROR_MR_MID_NOT_FOUND — ntdll's own "I have no row for this". It
+        // may never answer some third thing.
+        let mut agreed = 0usize;
+        let mut unknown_to_the_shim = 0usize;
+        for high in [0x0000u32, 0x4000, 0x8000, 0xC000, 0xC001, 0xC002, 0xC004] {
+            for low in 0..0x400u32 {
+                let status = (high << 16) | low;
+                let host = host_nt_status_to_dos_error(status);
+                let shim = ntstatus::to_dos_error(status);
+                if shim == host {
+                    agreed += 1;
+                } else {
+                    assert_eq!(
+                        shim,
+                        ntstatus::ERROR_MR_MID_NOT_FOUND,
+                        "{status:#010x}: ntdll says {host} and the shim says {shim}, which is \
+                         neither agreement nor the documented 'no mapping' answer"
+                    );
+                    unknown_to_the_shim += 1;
+                }
+            }
+        }
+        assert!(
+            agreed >= ntstatus::TABLE.len(),
+            "the sweep agreed on {agreed} statuses, fewer than the {} rows the table ships, so \
+             the table is not being consulted",
+            ntstatus::TABLE.len()
+        );
+        eprintln!(
+            "RtlNtStatusToDosError: agreed with ntdll on {agreed} statuses; {unknown_to_the_shim} \
+             more are mapped by ntdll and answered ERROR_MR_MID_NOT_FOUND here — the gap the \
+             swept ranges leave, closed by widening COVERED_RANGES"
+        );
+    }
+
+    #[test]
+    fn the_status_shim_answers_through_the_trampoline_what_the_table_says() {
+        let mut executor = executor();
+        for status in [
+            0x0000_0000u32,
+            0x0000_0103,
+            0xC000_0005,
+            0xC000_0135,
+            0xDEAD_BEEF,
+        ] {
+            let answer = call_api(
+                &mut executor,
+                "RtlNtStatusToDosError",
+                vec![ArgumentType::Integer(u64::from(status))],
+            )
+            .unwrap();
+            assert_eq!(
+                answer,
+                u64::from(host_nt_status_to_dos_error(status))
+                    .min(u64::from(ntstatus::to_dos_error(status))),
+                "the guest-visible answer for {status:#010x}"
+            );
+            assert_eq!(answer, u64::from(ntstatus::to_dos_error(status)));
+        }
+    }
+
+    #[test]
+    fn the_two_last_error_names_are_the_same_teb_field() {
+        // `RtlSetLastWin32Error` is ntdll's own SetLastError, and 1,114 entry
+        // points reach it at depth 0 — second only to SetLastError itself.
+        type Setter = extern "system" fn(u32);
+        type Getter = extern "system" fn() -> u32;
+        // SAFETY: the documented signatures, resolved by name from ntdll.
+        let (rtl_set, rtl_get): (Setter, Getter) = unsafe {
+            (
+                std::mem::transmute::<*mut u8, Setter>(ntdll_export(c"RtlSetLastWin32Error")),
+                std::mem::transmute::<*mut u8, Getter>(ntdll_export(c"RtlGetLastWin32Error")),
+            )
+        };
+        // SAFETY: this thread's own last-error field, through documented APIs.
+        unsafe {
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            assert_eq!(rtl_get(), LAST_ERROR_SENTINEL, "one field, two readers");
+            rtl_set(0x1234);
+            assert_eq!(win32::GetLastError(), 0x1234, "one field, two writers");
+        }
+
+        let mut executor = executor();
+        call_api(
+            &mut executor,
+            "RtlSetLastWin32Error",
+            vec![ArgumentType::Integer(0x1234)],
+        )
+        .unwrap();
+        assert_eq!(
+            guest_u32(&executor, TEB + TEB_LAST_ERROR_OFFSET),
+            0x1234,
+            "the shim must write the TEB field rather than a private one, because a great deal \
+             of code reads gs:[0x68] inline"
+        );
+        assert_eq!(
+            call_api(&mut executor, "GetLastError", vec![]).unwrap(),
+            0x1234
+        );
+        call_api(
+            &mut executor,
+            "SetLastError",
+            vec![ArgumentType::Integer(u64::from(LAST_ERROR_SENTINEL))],
+        )
+        .unwrap();
+        assert_eq!(
+            call_api(&mut executor, "RtlGetLastWin32Error", vec![]).unwrap(),
+            u64::from(LAST_ERROR_SENTINEL)
+        );
+    }
+
+    // =======================================================================
+    // The CRT memory and string block
+    // =======================================================================
+
+    /// Where the CRT cases put their buffers, clear of everything else the
+    /// fixture maps.
+    const BUFFER_A: u64 = PROTECT + 0x1000;
+    const BUFFER_B: u64 = PROTECT + 0x1100;
+
+    #[test]
+    fn memset_memcpy_and_memmove_move_the_bytes_the_host_moves_and_return_the_destination() {
+        let seed: Vec<u8> = (0..64u8).collect();
+        let mut executor = executor();
+
+        // memset
+        let mut host = seed.clone();
+        // SAFETY: 40 bytes inside a 64-byte buffer this frame owns.
+        let host_return = unsafe { crt::memset(host.as_mut_ptr().cast(), 0xAB, 40) };
+        assert_eq!(
+            host_return,
+            host.as_mut_ptr().cast(),
+            "the host's memset returns its destination"
+        );
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write(BUFFER_A, &seed)
+            .unwrap();
+        let returned = call_api(
+            &mut executor,
+            "memset",
+            vec![
+                ArgumentType::Pointer(BUFFER_A),
+                ArgumentType::Integer(0xAB),
+                ArgumentType::Integer(40),
+            ],
+        )
+        .unwrap();
+        assert_eq!(returned, BUFFER_A);
+        assert_eq!(guest_bytes(&executor, BUFFER_A, 64), host);
+
+        // memcpy, two disjoint windows of the same buffer
+        let mut host = seed.clone();
+        // SAFETY: source and destination are disjoint 16-byte windows.
+        let host_return =
+            unsafe { crt::memcpy(host.as_mut_ptr().cast(), host.as_ptr().add(32).cast(), 16) };
+        assert_eq!(host_return, host.as_mut_ptr().cast());
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write(BUFFER_A, &seed)
+            .unwrap();
+        let returned = call_api(
+            &mut executor,
+            "memcpy",
+            vec![
+                ArgumentType::Pointer(BUFFER_A),
+                ArgumentType::Pointer(BUFFER_A + 32),
+                ArgumentType::Integer(16),
+            ],
+        )
+        .unwrap();
+        assert_eq!(returned, BUFFER_A);
+        assert_eq!(guest_bytes(&executor, BUFFER_A, 64), host);
+
+        // memmove, overlapping upwards — the direction a forward copy gets
+        // wrong, and the reason memmove is not memcpy.
+        let mut host = seed.clone();
+        // SAFETY: both windows are inside the buffer and memmove is defined
+        // for overlap.
+        let host_return =
+            unsafe { crt::memmove(host.as_mut_ptr().add(8).cast(), host.as_ptr().cast(), 32) };
+        assert_eq!(host_return, unsafe { host.as_mut_ptr().add(8).cast() });
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write(BUFFER_A, &seed)
+            .unwrap();
+        let returned = call_api(
+            &mut executor,
+            "memmove",
+            vec![
+                ArgumentType::Pointer(BUFFER_A + 8),
+                ArgumentType::Pointer(BUFFER_A),
+                ArgumentType::Integer(32),
+            ],
+        )
+        .unwrap();
+        assert_eq!(returned, BUFFER_A + 8);
+        assert_eq!(
+            guest_bytes(&executor, BUFFER_A, 64),
+            host,
+            "an overlapping move upwards has to copy high addresses first"
+        );
+
+        // memmove, overlapping downwards
+        let mut host = seed.clone();
+        // SAFETY: as above.
+        unsafe { crt::memmove(host.as_mut_ptr().cast(), host.as_ptr().add(8).cast(), 32) };
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write(BUFFER_A, &seed)
+            .unwrap();
+        call_api(
+            &mut executor,
+            "memmove",
+            vec![
+                ArgumentType::Pointer(BUFFER_A),
+                ArgumentType::Pointer(BUFFER_A + 8),
+                ArgumentType::Integer(32),
+            ],
+        )
+        .unwrap();
+        assert_eq!(guest_bytes(&executor, BUFFER_A, 64), host);
+    }
+
+    #[test]
+    fn memcmp_and_wcscmp_normalise_the_way_this_hosts_ucrt_does() {
+        // The C standard permits any sign-correct value; this UCRT returns
+        // -1/0/1 and compares unsigned. Both were measured rather than
+        // assumed, and both are visible to a guest that stores the result.
+        let byte_cases: [(&[u8], &[u8]); 6] = [
+            (b"abc", b"abd"),
+            (b"abd", b"abc"),
+            (b"abc", b"abc"),
+            (&[0x80], &[0x01]),
+            (&[0x01], &[0x80]),
+            (&[], &[]),
+        ];
+        let mut executor = executor();
+        for (left, right) in byte_cases {
+            let count = left.len();
+            // SAFETY: both slices are at least `count` bytes long.
+            let host = unsafe { crt::memcmp(left.as_ptr().cast(), right.as_ptr().cast(), count) };
+            executor
+                .vm_context
+                .engine
+                .memory
+                .write(BUFFER_A, left)
+                .unwrap();
+            executor
+                .vm_context
+                .engine
+                .memory
+                .write(BUFFER_B, right)
+                .unwrap();
+            let guest = call_api(
+                &mut executor,
+                "memcmp",
+                vec![
+                    ArgumentType::Pointer(BUFFER_A),
+                    ArgumentType::Pointer(BUFFER_B),
+                    ArgumentType::Integer(count as u64),
+                ],
+            )
+            .unwrap() as i64;
+            assert_eq!(
+                guest,
+                i64::from(host),
+                "memcmp({left:02x?}, {right:02x?}, {count})"
+            );
+        }
+
+        for (left, right) in [
+            ("abc", "abd"),
+            ("abd", "abc"),
+            ("abc", "abc"),
+            ("ab", "abc"),
+            ("abc", "ab"),
+            ("Abc", "abc"),
+            ("", ""),
+        ] {
+            // SAFETY: both are NUL-terminated by `wide`.
+            let host = unsafe { crt::wcscmp(wide(left).as_ptr(), wide(right).as_ptr()) };
+            write_wide(&mut executor, BUFFER_A, left);
+            write_wide(&mut executor, BUFFER_B, right);
+            let guest = call_api(
+                &mut executor,
+                "wcscmp",
+                vec![
+                    ArgumentType::Pointer(BUFFER_A),
+                    ArgumentType::Pointer(BUFFER_B),
+                ],
+            )
+            .unwrap() as i64;
+            assert_eq!(guest, i64::from(host), "wcscmp({left:?}, {right:?})");
+        }
+
+        // The unsigned half, which a signed comparison of `wchar_t` gets
+        // backwards: 0xFFFF sorts *above* 0x0001.
+        // SAFETY: both arrays are NUL-terminated.
+        let host = unsafe { crt::wcscmp([0xFFFFu16, 0].as_ptr(), [0x0001u16, 0].as_ptr()) };
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write(BUFFER_A, &[0xFF, 0xFF, 0x00, 0x00])
+            .unwrap();
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write(BUFFER_B, &[0x01, 0x00, 0x00, 0x00])
+            .unwrap();
+        let guest = call_api(
+            &mut executor,
+            "wcscmp",
+            vec![
+                ArgumentType::Pointer(BUFFER_A),
+                ArgumentType::Pointer(BUFFER_B),
+            ],
+        )
+        .unwrap() as i64;
+        assert_eq!(
+            guest,
+            i64::from(host),
+            "wcscmp compares code units unsigned"
+        );
+    }
+
+    #[test]
+    fn memcpy_s_answers_and_zeroes_the_way_the_host_does() {
+        // The host's constraint-violation path had to be *unlocked* to be
+        // measured at all: with the default invalid-parameter handler the
+        // probe process died on the first bad call, so a thread-local handler
+        // that returns is installed for the duration. That is what makes this
+        // comparison possible, and it is why the shipped shim returns a code
+        // rather than trying to emulate an abort.
+        let source: [u8; 4] = [1, 2, 3, 4];
+        let cases: [(&str, u64, u64); 4] = [
+            ("destination big enough", 8, 4),
+            ("destination too small", 2, 4),
+            ("count zero", 8, 0),
+            ("destination much too small", 1, 4),
+        ];
+
+        // SAFETY: the handler is installed on this thread only and does
+        // nothing but return; it is removed below.
+        unsafe {
+            crt::_set_thread_local_invalid_parameter_handler(Some(swallow_invalid_parameter))
+        };
+        let mut host_results = Vec::new();
+        for (label, destination_size, count) in cases {
+            let mut destination = [0xEEu8; 8];
+            // SAFETY: `destination` is 8 bytes and `destination_size` never
+            // exceeds that; the handler above keeps a violation from ending
+            // the process.
+            let code = unsafe {
+                crt::memcpy_s(
+                    destination.as_mut_ptr(),
+                    destination_size as usize,
+                    source.as_ptr(),
+                    count as usize,
+                )
+            };
+            host_results.push((label, code, destination));
+        }
+        // SAFETY: as above; a null source is a constraint violation, not a
+        // dereference.
+        let host_null_source = unsafe {
+            let mut destination = [0xEEu8; 8];
+            let code = crt::memcpy_s(destination.as_mut_ptr(), 8, core::ptr::null(), 4);
+            (code, destination)
+        };
+        // SAFETY: as above; a null destination writes nothing.
+        let host_null_destination =
+            unsafe { crt::memcpy_s(core::ptr::null_mut(), 8, source.as_ptr(), 4) };
+        // SAFETY: removing the handler this thread installed.
+        unsafe { crt::_set_thread_local_invalid_parameter_handler(None) };
+
+        assert_eq!(host_results[0].1, 0, "the host's success path returns 0");
+        assert_ne!(
+            host_results[1].1, 0,
+            "and its too-small path returns an errno_t, which is the answer being copied"
+        );
+
+        let mut executor = executor();
+        for ((label, host_code, host_destination), (_, destination_size, count)) in
+            host_results.iter().zip(cases.iter())
+        {
+            executor
+                .vm_context
+                .engine
+                .memory
+                .write(BUFFER_A, &[0xEEu8; 8])
+                .unwrap();
+            executor
+                .vm_context
+                .engine
+                .memory
+                .write(BUFFER_B, &source)
+                .unwrap();
+            let code = call_api(
+                &mut executor,
+                "memcpy_s",
+                vec![
+                    ArgumentType::Pointer(BUFFER_A),
+                    ArgumentType::Integer(*destination_size),
+                    ArgumentType::Pointer(BUFFER_B),
+                    ArgumentType::Integer(*count),
+                ],
+            )
+            .unwrap();
+            assert_eq!(code as i32, *host_code, "memcpy_s: {label}");
+            assert_eq!(
+                guest_bytes(&executor, BUFFER_A, 8),
+                host_destination.to_vec(),
+                "memcpy_s: {label} — the destination bytes, including the zeroing a violation \
+                 does before it returns"
+            );
+        }
+
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write(BUFFER_A, &[0xEEu8; 8])
+            .unwrap();
+        let code = call_api(
+            &mut executor,
+            "memcpy_s",
+            vec![
+                ArgumentType::Pointer(BUFFER_A),
+                ArgumentType::Integer(8),
+                ArgumentType::Pointer(0),
+                ArgumentType::Integer(4),
+            ],
+        )
+        .unwrap();
+        assert_eq!(code as i32, host_null_source.0, "memcpy_s: null source");
+        assert_eq!(
+            guest_bytes(&executor, BUFFER_A, 8),
+            host_null_source.1.to_vec(),
+            "a null source still zeroes the whole destination buffer"
+        );
+
+        let code = call_api(
+            &mut executor,
+            "memcpy_s",
+            vec![
+                ArgumentType::Pointer(0),
+                ArgumentType::Integer(8),
+                ArgumentType::Pointer(BUFFER_B),
+                ArgumentType::Integer(4),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            code as i32, host_null_destination,
+            "memcpy_s: a null destination, which has nothing to zero"
+        );
+    }
+
+    // =======================================================================
+    // Identity and feature probes
+    // =======================================================================
+
+    /// Every offset in the host's TEB holding `value`, rather than insisting
+    /// on exactly one.
+    ///
+    /// [`find_u64_in_host_teb`] asserts uniqueness, which is right for a
+    /// sentinel the test just wrote and wrong for a thread id: that is a real
+    /// value the kernel may keep in more than one place. What is pinned here
+    /// is that the offset the shim reads is *among* them.
+    fn offsets_of_u64_in_host_teb(value: u64) -> Vec<usize> {
+        (0..TEB_SEARCH_BYTES)
+            .step_by(8)
+            .filter(|&offset| host_teb_u64(offset) == value)
+            .collect()
+    }
+
+    #[test]
+    fn the_identity_shims_read_the_teb_fields_the_host_keeps_those_values_in() {
+        // The same technique as the LastErrorValue and TlsSlots searches: ask
+        // the host what its answer is, then find that answer in its own TEB.
+        // SAFETY: two pure reads of this thread's identity.
+        let (thread, process) = unsafe {
+            (
+                u64::from(win32::GetCurrentThreadId()),
+                u64::from(win32::GetCurrentProcessId()),
+            )
+        };
+        let thread_offsets = offsets_of_u64_in_host_teb(thread);
+        let process_offsets = offsets_of_u64_in_host_teb(process);
+        assert!(
+            thread_offsets.contains(&(TEB_UNIQUE_THREAD_OFFSET as usize)),
+            "GetCurrentThreadId returned {thread:#x} and the TEB holds it at {thread_offsets:x?}, \
+             which does not include the offset the shim reads ({TEB_UNIQUE_THREAD_OFFSET:#x})"
+        );
+        assert!(
+            process_offsets.contains(&(TEB_UNIQUE_PROCESS_OFFSET as usize)),
+            "GetCurrentProcessId returned {process:#x} and the TEB holds it at \
+             {process_offsets:x?}, which does not include {TEB_UNIQUE_PROCESS_OFFSET:#x}"
+        );
+
+        // And the shim reads that field rather than a counter of its own, so a
+        // dump-backed run reports the *dumped* thread — the one that wrote
+        // every structure in the dump.
+        let mut executor = executor_with_thread_id();
+        assert_eq!(
+            call_api(&mut executor, "GetCurrentThreadId", vec![]).unwrap(),
+            GUEST_THREAD_ID
+        );
+        assert_eq!(
+            call_api(&mut executor, "GetCurrentProcessId", vec![]).unwrap(),
+            GUEST_PROCESS_ID
+        );
+    }
+
+    #[test]
+    fn the_process_and_thread_pseudo_handles_are_the_hosts_two_sentinels() {
+        // SAFETY: both return a constant and touch nothing.
+        let (process, thread) = unsafe {
+            (
+                win32::GetCurrentProcess() as u64,
+                win32::GetCurrentThread() as u64,
+            )
+        };
+        let mut executor = executor();
+        assert_eq!(
+            call_api(&mut executor, "GetCurrentProcess", vec![]).unwrap(),
+            process,
+            "the pseudo-handle is a sentinel every handle-taking API special-cases, so the same \
+             value is the only right answer rather than a stand-in"
+        );
+        assert_eq!(
+            call_api(&mut executor, "GetCurrentThread", vec![]).unwrap(),
+            thread
+        );
+    }
+
+    #[test]
+    fn is_debugger_present_reads_the_peb_byte_the_host_reads() {
+        // The offset of `ProcessEnvironmentBlock` is pinned against the
+        // kernel's own answer rather than a header: NtQueryInformationProcess
+        // reports the PEB base, and it has to be the pointer at TEB+0x60.
+        #[repr(C)]
+        #[derive(Default)]
+        struct ProcessBasicInformation {
+            exit_status: u32,
+            _pad: u32,
+            peb_base_address: u64,
+            affinity_mask: u64,
+            base_priority: u32,
+            _pad2: u32,
+            unique_process_id: u64,
+            inherited_from: u64,
+        }
+        type Query = extern "system" fn(*mut core::ffi::c_void, u32, *mut u8, u32, *mut u32) -> u32;
+        // SAFETY: the documented signature; the buffer below is sized for the
+        // information class being asked for.
+        let query: Query = unsafe {
+            std::mem::transmute::<*mut u8, Query>(ntdll_export(c"NtQueryInformationProcess"))
+        };
+        let mut information = ProcessBasicInformation::default();
+        let mut written = 0u32;
+        let status = query(
+            usize::MAX as *mut core::ffi::c_void,
+            0,
+            &mut information as *mut _ as *mut u8,
+            size_of::<ProcessBasicInformation>() as u32,
+            &mut written,
+        );
+        assert_eq!(
+            status, 0,
+            "NtQueryInformationProcess(ProcessBasicInformation) failed, so the PEB offset cannot \
+             be pinned"
+        );
+        assert_ne!(information.unique_process_id, 0);
+        assert_eq!(
+            host_teb_u64(TEB_PEB_OFFSET as usize),
+            information.peb_base_address,
+            "the kernel's PEB base and the pointer at TEB+{TEB_PEB_OFFSET:#x} must be the same \
+             address; that is what pins the offset the shim reads"
+        );
+
+        // SAFETY: the PEB is mapped for the life of the process; this reads
+        // one byte of it.
+        let host_byte = unsafe {
+            core::ptr::read_unaligned((information.peb_base_address as usize + 2) as *const u8)
+        };
+        // SAFETY: a pure read.
+        let host_answer = unsafe { win32::IsDebuggerPresent() };
+        assert_eq!(
+            host_answer != 0,
+            host_byte != 0,
+            "the host's own IsDebuggerPresent and the byte at PEB+2 must agree"
+        );
+
+        // The emulated side, both ways round — a fixture with no debugger
+        // attached can only ever demonstrate one of them.
+        let mut executor = executor();
+        assert_eq!(
+            call_api(&mut executor, "IsDebuggerPresent", vec![]).unwrap(),
+            0,
+            "a TEB with no PEB pointer means there is nothing debugging this"
+        );
+        const GUEST_PEB: u64 = TEB + 0x1800;
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write_u64(TEB + TEB_PEB_OFFSET, GUEST_PEB)
+            .unwrap();
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write_u8(GUEST_PEB + 2, 0)
+            .unwrap();
+        assert_eq!(
+            call_api(&mut executor, "IsDebuggerPresent", vec![]).unwrap(),
+            0
+        );
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write_u8(GUEST_PEB + 2, 1)
+            .unwrap();
+        assert_eq!(
+            call_api(&mut executor, "IsDebuggerPresent", vec![]).unwrap(),
+            1,
+            "a dump taken under a debugger must report one, because the guest's own inline read \
+             of the same byte would"
+        );
+    }
+
+    #[test]
+    fn is_thread_a_fiber_agrees_with_the_host_for_a_thread_that_is_not_one() {
+        // The claim being checked is narrow, and stated as such: there is no
+        // fibre support here, so no thread can be one, and FALSE is a fact
+        // rather than a stub. The host's ordinary thread agrees.
+        // SAFETY: a pure read of a TEB flag.
+        let host = unsafe { win32::IsThreadAFiber() };
+        assert_eq!(host, 0, "this test thread was never converted to a fibre");
+        let mut executor = executor();
+        assert_eq!(
+            call_api(&mut executor, "IsThreadAFiber", vec![]).unwrap(),
+            host as u64
+        );
+    }
+
+    /// Run `CPUID` **inside the emulator** for one leaf and sub-leaf.
+    ///
+    /// This is the reference for `IsProcessorFeaturePresent`, and it has to be
+    /// the emulated processor rather than this host's: the shim's whole claim
+    /// is that it reports what remu64 dispatches.
+    fn emulated_cpuid(executor: &mut FunctionExecutor<'_>, leaf: u32, sub_leaf: u32) -> [u32; 4] {
+        let body = assemble(|a| {
+            a.push(rbx)?;
+            a.mov(r11, DATA + 0x300)?;
+            a.mov(eax, leaf)?;
+            a.mov(ecx, sub_leaf)?;
+            a.cpuid()?;
+            a.mov(dword_ptr(r11), eax)?;
+            a.mov(dword_ptr(r11 + 4), ebx)?;
+            a.mov(dword_ptr(r11 + 8), ecx)?;
+            a.mov(dword_ptr(r11 + 12), edx)?;
+            a.pop(rbx)?;
+            a.ret()
+        });
+        run(executor, &body, vec![]).unwrap();
+        [
+            guest_u32(executor, DATA + 0x300),
+            guest_u32(executor, DATA + 0x304),
+            guest_u32(executor, DATA + 0x308),
+            guest_u32(executor, DATA + 0x30c),
+        ]
+    }
+
+    #[test]
+    fn every_feature_the_shim_claims_is_a_bit_the_emulated_cpuid_actually_sets() {
+        // The rule `engine/instructions/system.rs` states for CPUID — "a bit
+        // that promises an *instruction* stays clear until the Mnemonic match
+        // dispatches it" — is the same promise wearing a different name here,
+        // so the two have to say the same thing. The reference is CPUID
+        // executed by the emulator, not by this host.
+        let mut executor = executor();
+        let mut checked = 0usize;
+        for feature in FEATURES {
+            let Some((leaf, sub_leaf, register, bit)) = feature.cpuid else {
+                continue;
+            };
+            let words = emulated_cpuid(&mut executor, leaf, sub_leaf);
+            let set = words[register] & (1u32 << bit) != 0;
+            assert_eq!(
+                feature.present,
+                set,
+                "{} (PF_{}) is reported as {} but CPUID.{leaf:#x}:{}[{bit}] is {set} in the \
+                 emulator",
+                feature.name,
+                feature.id,
+                feature.present,
+                ["EAX", "EBX", "ECX", "EDX"][register],
+            );
+            checked += 1;
+        }
+        assert!(
+            checked >= 20,
+            "only {checked} of the roster's rows name a CPUID bit, which is too few for this to \
+             be checking anything"
+        );
+    }
+
+    #[test]
+    fn the_shim_never_claims_a_processor_feature_this_host_does_not_have() {
+        // One-way, and the direction is the safe one: claiming *less* than the
+        // silicon sends a guest down a slower path it also has, while claiming
+        // more sends it into an instruction that faults. The rows where the
+        // host has something the emulator does not — MMX above all, which
+        // remu64 does not dispatch — are printed rather than failed.
+        let mut executor = executor();
+        let mut fewer = Vec::new();
+        for feature in FEATURES {
+            // SAFETY: a pure query.
+            let host = unsafe { win32::IsProcessorFeaturePresent(feature.id) } != 0;
+            let shim = call_api(
+                &mut executor,
+                "IsProcessorFeaturePresent",
+                vec![ArgumentType::Integer(u64::from(feature.id))],
+            )
+            .unwrap()
+                != 0;
+            assert_eq!(
+                shim, feature.present,
+                "the shim must answer what its own roster says for {}",
+                feature.name
+            );
+            assert!(
+                !(shim && !host),
+                "{} (PF_{}) is claimed by the emulator and absent on this host — the dangerous \
+                 direction, where a guest that believes it executes an instruction nothing can \
+                 run",
+                feature.name,
+                feature.id
+            );
+            if host && !shim {
+                fewer.push(feature.name);
+            }
+        }
+        eprintln!(
+            "IsProcessorFeaturePresent: {} features this host has that the emulator does not \
+             claim: {fewer:?}",
+            fewer.len()
+        );
+
+        // And a number nobody has heard of is FALSE on both sides.
+        // SAFETY: a pure query.
+        let host_unknown = unsafe { win32::IsProcessorFeaturePresent(0xFFFF) };
+        assert_eq!(host_unknown, 0);
+        assert_eq!(
+            call_api(
+                &mut executor,
+                "IsProcessorFeaturePresent",
+                vec![ArgumentType::Integer(0xFFFF)]
+            )
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn the_system_info_fields_that_describe_the_architecture_match_the_hosts() {
+        let mut host = win32::SystemInfo::default();
+        // SAFETY: the structure is this frame's and correctly sized.
+        unsafe { win32::GetSystemInfo(&mut host) };
+
+        let mut executor = executor();
+        let at = DATA + 0x400;
+        call_api(
+            &mut executor,
+            "GetSystemInfo",
+            vec![ArgumentType::Pointer(at)],
+        )
+        .unwrap();
+        let architecture = executor.vm_context.engine.memory.read_u16(at).unwrap();
+        assert_eq!(architecture, host.processor_architecture);
+        assert_eq!(guest_u32(&executor, at + 0x04), host.page_size);
+        assert_eq!(guest_u64(&executor, at + 0x08), host.min_app_addr);
+        assert_eq!(guest_u64(&executor, at + 0x10), host.max_app_addr);
+        assert_eq!(guest_u32(&executor, at + 0x24), host.processor_type);
+        assert_eq!(guest_u32(&executor, at + 0x28), host.allocation_granularity);
+
+        // The two fields that deliberately disagree, and why.
+        assert_eq!(
+            guest_u32(&executor, at + 0x20),
+            1,
+            "this environment executes one instruction stream, and telling a guest there are {} \
+             processors sends it into a thread pool it cannot have",
+            host.number_of_processors
+        );
+        assert_eq!(guest_u64(&executor, at + 0x18), 1);
+        assert_eq!(SYSTEM_INFO_SIZE as usize, size_of::<win32::SystemInfo>());
+    }
+
+    // =======================================================================
+    // The clocks
+    // =======================================================================
+
+    /// Read the emulated `QueryPerformanceCounter` once.
+    fn guest_performance_counter(executor: &mut FunctionExecutor<'_>) -> u64 {
+        let ok = call_api(
+            executor,
+            "QueryPerformanceCounter",
+            vec![ArgumentType::Pointer(DATA + 0x500)],
+        )
+        .unwrap();
+        assert_eq!(ok, 1, "QueryPerformanceCounter reports success");
+        guest_u64(executor, DATA + 0x500)
+    }
+
+    /// This host's performance counter, for the comparison that shows the
+    /// emulated one is *not* it.
+    fn host_performance_counter() -> i64 {
+        let mut value = 0i64;
+        // SAFETY: an 8-byte out-parameter this frame owns.
+        unsafe { win32::QueryPerformanceCounter(&mut value) };
+        value
+    }
+
+    #[test]
+    fn the_clocks_answer_from_the_emulated_counter_and_not_from_this_hosts_clock() {
+        // The claim, and the only way to check it: make the *host's* clock
+        // move a lot between two emulated reads and show the emulated one did
+        // not follow. The step it does take is the one RDTSC takes, which is
+        // what keeps a spin-until-the-clock-changes loop terminating.
+        let mut executor = executor();
+        let first = guest_performance_counter(&mut executor);
+        let host_before = host_performance_counter();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let host_after = host_performance_counter();
+        let second = guest_performance_counter(&mut executor);
+
+        assert!(
+            host_after > host_before,
+            "the host's counter did not move across a 40 ms sleep, so this comparison would \
+             prove nothing"
+        );
+        assert_eq!(
+            second - first,
+            remu64::cpu::TSC_TICKS_PER_READ,
+            "two emulated reads with a 40 ms host sleep between them must differ by exactly one \
+             read's worth of ticks — the host's counter moved by {}, and a shim reading the host \
+             clock would have moved with it",
+            host_after - host_before
+        );
+        assert!(
+            second > first,
+            "and they must still differ, or a guest spinning until the clock changes never \
+             terminates"
+        );
+    }
+
+    #[test]
+    fn the_four_emulated_clocks_agree_with_each_other() {
+        // A real machine's QPC, GetTickCount64 and FILETIME all measure the
+        // same seconds. Four independently invented clocks would not, and a
+        // guest that cross-checks two of them would find the emulator out.
+        let mut executor = executor();
+        let ok = call_api(
+            &mut executor,
+            "QueryPerformanceFrequency",
+            vec![ArgumentType::Pointer(DATA + 0x500)],
+        )
+        .unwrap();
+        assert_eq!(ok, 1);
+        let frequency = guest_u64(&executor, DATA + 0x500);
+        assert_eq!(frequency, TICKS_PER_SECOND);
+
+        let counter_before = guest_performance_counter(&mut executor);
+        let tick_before = call_api(&mut executor, "GetTickCount64", vec![]).unwrap();
+        call_api(
+            &mut executor,
+            "GetSystemTimeAsFileTime",
+            vec![ArgumentType::Pointer(DATA + 0x508)],
+        )
+        .unwrap();
+        let file_time_before = guest_u64(&executor, DATA + 0x508);
+
+        // Advance the emulated counter by a whole second's worth of ticks and
+        // watch all three read one second later.
+        executor.vm_context.engine.cpu.tsc += frequency;
+
+        let counter_after = guest_performance_counter(&mut executor);
+        let tick_after = call_api(&mut executor, "GetTickCount64", vec![]).unwrap();
+        call_api(
+            &mut executor,
+            "GetSystemTimeAsFileTime",
+            vec![ArgumentType::Pointer(DATA + 0x508)],
+        )
+        .unwrap();
+        let file_time_after = guest_u64(&executor, DATA + 0x508);
+
+        assert_eq!(
+            (counter_after - counter_before) / frequency,
+            1,
+            "QPC over QPF measured the second"
+        );
+        assert_eq!(
+            (tick_after - tick_before) / 1_000,
+            1,
+            "and so did GetTickCount64, in milliseconds"
+        );
+        assert_eq!(
+            (file_time_after - file_time_before) / 10_000_000,
+            1,
+            "and so did the FILETIME, in 100-nanosecond units"
+        );
+
+        // GetTickCount is that same clock truncated, which is what makes its
+        // 49.7-day wrap the real one's wrap.
+        let wide_ticks = call_api(&mut executor, "GetTickCount64", vec![]).unwrap();
+        let narrow_ticks = call_api(&mut executor, "GetTickCount", vec![]).unwrap();
+        assert!(narrow_ticks <= 0xFFFF_FFFF);
+        assert_eq!(narrow_ticks, wide_ticks & 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn the_emulated_epoch_is_a_real_instant_in_the_past_by_the_hosts_own_conversion() {
+        // FILETIME arithmetic is easy to get wrong by a factor of ten or by
+        // 369 years, so the constant is handed to the host's own converter
+        // rather than checked against a comment.
+        let mut executor = executor();
+        call_api(
+            &mut executor,
+            "GetSystemTimeAsFileTime",
+            vec![ArgumentType::Pointer(DATA + 0x508)],
+        )
+        .unwrap();
+        let emulated = guest_u64(&executor, DATA + 0x508);
+        assert_eq!(
+            emulated, EMULATED_EPOCH_FILETIME,
+            "a fresh engine's counter is zero, so the first read is the epoch itself"
+        );
+
+        let mut host_now = 0u64;
+        // SAFETY: an 8-byte out-parameter this frame owns.
+        unsafe { win32::GetSystemTimeAsFileTime(&mut host_now) };
+        assert!(
+            emulated < host_now,
+            "the emulated clock reads {emulated:#x} and this host reads {host_now:#x}; an \
+             emulated 'now' in the future makes a guest's 'now minus my build date' negative"
+        );
+
+        let mut emulated_time = win32::SystemTime::default();
+        let mut host_time = win32::SystemTime::default();
+        // SAFETY: both structures are this frame's and correctly sized.
+        unsafe {
+            assert_ne!(
+                win32::FileTimeToSystemTime(&emulated, &mut emulated_time),
+                0,
+                "the emulated FILETIME is not a value the host can convert, so it is not an \
+                 instant at all"
+            );
+            assert_ne!(win32::FileTimeToSystemTime(&host_now, &mut host_time), 0);
+        }
+        assert!(
+            (2000..=host_time.year).contains(&emulated_time.year),
+            "the emulated epoch converts to year {}, which is not a plausible past instant \
+             (this host says {})",
+            emulated_time.year,
+            host_time.year
+        );
+        eprintln!(
+            "the emulated epoch is {:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z; this host reads {:04}",
+            emulated_time.year,
+            emulated_time.month,
+            emulated_time.day,
+            emulated_time.hour,
+            emulated_time.minute,
+            emulated_time.second,
+            host_time.year
+        );
+    }
+
+    // =======================================================================
+    // The loader: LoadLibraryEx, FreeLibrary, GetModuleHandleEx
+    // =======================================================================
+
+    /// Where a `GetModuleHandleEx` out-parameter goes, pre-filled with a
+    /// sentinel so "wrote NULL" and "wrote nothing" are different observations.
+    const MODULE_OUT: u64 = DATA + 0x600;
+    const MODULE_OUT_SENTINEL: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+
+    /// Ask the host's `GetModuleHandleExW` about `name`, and report
+    /// `(returned, out-parameter, last error)`.
+    fn host_module_handle_ex(flags: u32, name: &str) -> (i32, u64, u32) {
+        let mut out: win32::Handle = MODULE_OUT_SENTINEL as win32::Handle;
+        // SAFETY: `name` is NUL-terminated by `wide` and `out` is this frame's.
+        unsafe {
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let returned = win32::GetModuleHandleExW(flags, wide(name).as_ptr(), &mut out);
+            let error = win32::GetLastError();
+            // A successful call without UNCHANGED_REFCOUNT took a reference.
+            if returned != 0 && flags & 0x2 == 0 {
+                win32::FreeLibrary(out);
+            }
+            (returned, out as u64, error)
+        }
+    }
+
+    /// The same question of the shim, through the trampoline.
+    fn guest_module_handle_ex(
+        executor: &mut FunctionExecutor<'_>,
+        flags: u32,
+        name: &str,
+    ) -> (u64, u64, u32) {
+        write_wide(executor, DATA, name);
+        guest_module_handle_ex_raw(executor, flags, DATA)
+    }
+
+    /// As above, but with the second argument passed through unchanged — which
+    /// is what `FROM_ADDRESS` needs, since there it is an address rather than
+    /// a string.
+    fn guest_module_handle_ex_raw(
+        executor: &mut FunctionExecutor<'_>,
+        flags: u32,
+        name_or_address: u64,
+    ) -> (u64, u64, u32) {
+        let memory = &mut executor.vm_context.engine.memory;
+        memory.write_u64(MODULE_OUT, MODULE_OUT_SENTINEL).unwrap();
+        memory
+            .write_u32(TEB + TEB_LAST_ERROR_OFFSET, LAST_ERROR_SENTINEL)
+            .unwrap();
+        let returned = call_api(
+            executor,
+            "GetModuleHandleExW",
+            vec![
+                ArgumentType::Integer(u64::from(flags)),
+                ArgumentType::Integer(name_or_address),
+                ArgumentType::Pointer(MODULE_OUT),
+            ],
+        )
+        .unwrap();
+        (
+            returned,
+            guest_u64(executor, MODULE_OUT),
+            guest_u32(executor, TEB + TEB_LAST_ERROR_OFFSET),
+        )
+    }
+
+    /// `GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT`, which every case below
+    /// passes so the host does not take a reference it has to give back.
+    const UNCHANGED_REFCOUNT: u32 = 0x2;
+    const FROM_ADDRESS: u32 = 0x4;
+
+    #[test]
+    fn get_module_handle_ex_matches_the_host_verdict_and_error_for_every_probe_name() {
+        let mut executor = executor_with_host_modules();
+        for name in MODULE_PROBES {
+            let (host_return, host_out, host_error) =
+                host_module_handle_ex(UNCHANGED_REFCOUNT, name);
+            let (guest_return, guest_out, guest_error) =
+                guest_module_handle_ex(&mut executor, UNCHANGED_REFCOUNT, name);
+
+            if NEEDS_A_SEARCH_PATH.contains(name) {
+                // The emulated list has no DLL search order, so it answers
+                // NULL where the host resolves. One-way only, and in the safe
+                // direction.
+                assert_eq!(
+                    guest_return, 0,
+                    "`{name}` needs a search path the shim does not have, so it must fail rather \
+                     than resolve"
+                );
+                continue;
+            }
+
+            assert_eq!(
+                guest_return != 0,
+                host_return != 0,
+                "`{name}`: the host {} and the shim {}",
+                if host_return != 0 {
+                    "resolves it"
+                } else {
+                    "does not"
+                },
+                if guest_return != 0 {
+                    "does"
+                } else {
+                    "does not"
+                }
+            );
+            if host_return != 0 {
+                assert_eq!(
+                    guest_out, host_out,
+                    "`{name}` resolves to different base addresses"
+                );
+                assert_eq!(
+                    guest_error, LAST_ERROR_SENTINEL,
+                    "`{name}` succeeded, so the last error must be untouched, as the host leaves \
+                     it"
+                );
+            } else {
+                assert_eq!(
+                    guest_out, 0,
+                    "`{name}` failed, so the out-parameter must be NULL — a caller that checks \
+                     it rather than the return value reads a stale stack slot otherwise"
+                );
+                assert_eq!(host_out, 0, "and the host nulls it too");
+                assert_eq!(
+                    guest_error, host_error,
+                    "`{name}` failed on both sides, but with different GetLastError codes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn get_module_handle_ex_refuses_the_argument_shapes_the_host_refuses() {
+        let mut executor = executor_with_host_modules();
+
+        // A null out-parameter: FALSE, ERROR_INVALID_PARAMETER, nothing
+        // written — checked first because the host checks it first.
+        // SAFETY: `wide` NUL-terminates and a null out-parameter is the case
+        // under test.
+        let (host_return, host_error) = unsafe {
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let returned = win32::GetModuleHandleExW(
+                UNCHANGED_REFCOUNT,
+                wide("kernel32.dll").as_ptr(),
+                core::ptr::null_mut(),
+            );
+            (returned, win32::GetLastError())
+        };
+        assert_eq!((host_return, host_error), (0, 87));
+        write_wide(&mut executor, DATA, "kernel32.dll");
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write_u32(TEB + TEB_LAST_ERROR_OFFSET, LAST_ERROR_SENTINEL)
+            .unwrap();
+        let returned = call_api(
+            &mut executor,
+            "GetModuleHandleExW",
+            vec![
+                ArgumentType::Integer(u64::from(UNCHANGED_REFCOUNT)),
+                ArgumentType::Pointer(DATA),
+                ArgumentType::Pointer(0),
+            ],
+        )
+        .unwrap();
+        assert_eq!(returned, host_return as u64);
+        assert_eq!(
+            guest_u32(&executor, TEB + TEB_LAST_ERROR_OFFSET),
+            host_error
+        );
+
+        // A flag bit outside the documented three.
+        let host = host_module_handle_ex(0x8000_0000 | UNCHANGED_REFCOUNT, "kernel32.dll");
+        assert_eq!(
+            (host.0, host.1, host.2),
+            (0, 0, 87),
+            "the host validates dwFlags rather than ignoring what it does not know"
+        );
+        let guest = guest_module_handle_ex(
+            &mut executor,
+            0x8000_0000 | UNCHANGED_REFCOUNT,
+            "kernel32.dll",
+        );
+        assert_eq!(guest, (host.0 as u64, host.1, host.2));
+
+        // FROM_ADDRESS with a null address is ERROR_INVALID_PARAMETER, not
+        // ERROR_MOD_NOT_FOUND — the two are different branches for a caller.
+        let host = host_module_handle_ex(UNCHANGED_REFCOUNT | FROM_ADDRESS, "");
+        // An empty wide string is a pointer to a lone NUL, not NULL, so the
+        // host case is built by hand instead.
+        let _ = host;
+        // SAFETY: a null address with FROM_ADDRESS is the case under test.
+        let (host_return, host_out, host_error) = unsafe {
+            let mut out: win32::Handle = MODULE_OUT_SENTINEL as win32::Handle;
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let returned = win32::GetModuleHandleExW(
+                UNCHANGED_REFCOUNT | FROM_ADDRESS,
+                core::ptr::null(),
+                &mut out,
+            );
+            (returned, out as u64, win32::GetLastError())
+        };
+        assert_eq!((host_return, host_out, host_error), (0, 0, 87));
+        assert_eq!(
+            guest_module_handle_ex_raw(&mut executor, UNCHANGED_REFCOUNT | FROM_ADDRESS, 0),
+            (0, 0, 87)
+        );
+    }
+
+    #[test]
+    fn from_address_finds_the_module_that_owns_an_address_and_refuses_one_that_is_free() {
+        // The reverse lookup is the reason GetModuleHandleEx is not a wrapper
+        // around GetModuleHandle, and the CRT's own startup uses it.
+        let kernel32 = host_module_handle("kernel32.dll");
+        assert_ne!(kernel32, 0);
+        let inside = kernel32 + 0x1000;
+
+        // SAFETY: the address is inside a mapped image and is never
+        // dereferenced.
+        let (host_return, host_out, _) = unsafe {
+            let mut out: win32::Handle = MODULE_OUT_SENTINEL as win32::Handle;
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let returned = win32::GetModuleHandleExW(
+                UNCHANGED_REFCOUNT | FROM_ADDRESS,
+                inside as *const u16,
+                &mut out,
+            );
+            (returned, out as u64, win32::GetLastError())
+        };
+        assert_eq!(host_return, 1, "an address inside kernel32 resolves to it");
+        assert_eq!(host_out, kernel32);
+
+        let mut executor = executor_with_host_modules();
+        assert_eq!(
+            guest_module_handle_ex_raw(&mut executor, UNCHANGED_REFCOUNT | FROM_ADDRESS, inside),
+            (1, kernel32, LAST_ERROR_SENTINEL)
+        );
+
+        // An address in nothing at all. Taken from the probe band rather than
+        // computed from a module's extent, for the reason `a_free_granule`
+        // documents: this binary's cases share one address space.
+        let free = a_free_granule();
+        // SAFETY: the address is queried, never dereferenced.
+        let (host_return, host_out, host_error) = unsafe {
+            let mut out: win32::Handle = MODULE_OUT_SENTINEL as win32::Handle;
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let returned = win32::GetModuleHandleExW(
+                UNCHANGED_REFCOUNT | FROM_ADDRESS,
+                free as *const u16,
+                &mut out,
+            );
+            (returned, out as u64, win32::GetLastError())
+        };
+        assert_eq!(
+            (host_return, host_out, host_error),
+            (0, 0, 126),
+            "an address in no module is ERROR_MOD_NOT_FOUND with the out-parameter nulled"
+        );
+        assert_eq!(
+            guest_module_handle_ex_raw(&mut executor, UNCHANGED_REFCOUNT | FROM_ADDRESS, free),
+            (0, 0, 126)
+        );
+    }
+
+    #[test]
+    fn free_library_refuses_the_handles_the_host_refuses() {
+        // SAFETY: neither handle is one this process holds, so neither call
+        // can unload anything.
+        let (null_return, null_error) = unsafe {
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let returned = win32::FreeLibrary(core::ptr::null_mut());
+            (returned, win32::GetLastError())
+        };
+        // SAFETY: as above; 0x1234 is not a module base.
+        let (bogus_return, bogus_error) = unsafe {
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let returned = win32::FreeLibrary(0x1234 as win32::Handle);
+            (returned, win32::GetLastError())
+        };
+        assert_eq!((null_return, null_error), (0, 126));
+        assert_eq!((bogus_return, bogus_error), (0, 126));
+
+        let mut executor = executor_with_host_modules();
+        for (label, handle, expected) in [
+            ("NULL", 0u64, (null_return as u64, null_error)),
+            (
+                "a made-up pointer",
+                0x1234,
+                (bogus_return as u64, bogus_error),
+            ),
+        ] {
+            executor
+                .vm_context
+                .engine
+                .memory
+                .write_u32(TEB + TEB_LAST_ERROR_OFFSET, LAST_ERROR_SENTINEL)
+                .unwrap();
+            let returned = call_api(
+                &mut executor,
+                "FreeLibrary",
+                vec![ArgumentType::Pointer(handle)],
+            )
+            .unwrap();
+            assert_eq!(
+                (returned, guest_u32(&executor, TEB + TEB_LAST_ERROR_OFFSET)),
+                expected,
+                "FreeLibrary({label}) must fail the way the host's does — a TRUE for any pointer \
+                 tells the guest it released something that was never there"
+            );
+        }
+
+        // And a handle the environment does know: TRUE, which is also what the
+        // host returns while a reference remains.
+        // SAFETY: this takes a reference and immediately gives it back.
+        let host_held = unsafe {
+            let module = win32::GetModuleHandleW(wide("kernel32.dll").as_ptr());
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let mut out: win32::Handle = core::ptr::null_mut();
+            // Take a reference of our own so the FreeLibrary below cannot be
+            // the last one.
+            assert_ne!(
+                win32::GetModuleHandleExW(0, wide("kernel32.dll").as_ptr(), &mut out),
+                0
+            );
+            let returned = win32::FreeLibrary(module);
+            (returned, win32::GetLastError())
+        };
+        assert_eq!(host_held, (1i32, LAST_ERROR_SENTINEL));
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write_u32(TEB + TEB_LAST_ERROR_OFFSET, LAST_ERROR_SENTINEL)
+            .unwrap();
+        let returned = call_api(
+            &mut executor,
+            "FreeLibrary",
+            vec![ArgumentType::Pointer(host_module_handle("kernel32.dll"))],
+        )
+        .unwrap();
+        assert_eq!(
+            (returned, guest_u32(&executor, TEB + TEB_LAST_ERROR_OFFSET)),
+            (host_held.0 as u64, host_held.1)
+        );
+    }
+
+    #[test]
+    fn load_library_ex_is_the_wrapper_the_measurement_said_it_was() {
+        // 84 of the 101 binaries in the coverage sample import LoadLibraryExW
+        // and 29 import LoadLibraryW; the tree implemented the rarer one. The
+        // one flag that looked like it might not be ignorable is checked
+        // against the host rather than reasoned about.
+        let kernel32 = host_module_handle("kernel32.dll");
+        for (label, flags) in [
+            ("no flags", 0u32),
+            ("DONT_RESOLVE_DLL_REFERENCES", 0x1),
+            ("LOAD_LIBRARY_AS_DATAFILE", 0x2),
+            ("LOAD_WITH_ALTERED_SEARCH_PATH", 0x8),
+            ("LOAD_LIBRARY_AS_IMAGE_RESOURCE", 0x20),
+            ("LOAD_LIBRARY_SEARCH_SYSTEM32", 0x800),
+        ] {
+            // SAFETY: `wide` NUL-terminates; any reference taken is released.
+            let handle = unsafe {
+                let handle = win32::LoadLibraryExW(
+                    wide("kernel32.dll").as_ptr(),
+                    core::ptr::null_mut(),
+                    flags,
+                );
+                if !handle.is_null() {
+                    win32::FreeLibrary(((handle as u64) & !0xfu64) as win32::Handle);
+                }
+                handle as u64
+            };
+            assert_eq!(
+                handle, kernel32,
+                "with {label}, the host hands back the ordinary mapped base for a module that is \
+                 already loaded — which every module this layer can resolve is, by construction"
+            );
+        }
+
+        let mut executor = executor_with_host_modules();
+        write_wide(&mut executor, DATA, "kernel32.dll");
+        for flags in [0u64, 0x1, 0x2, 0x8, 0x20, 0x800] {
+            let handle = call_api(
+                &mut executor,
+                "LoadLibraryExW",
+                vec![
+                    ArgumentType::Pointer(DATA),
+                    ArgumentType::Pointer(0),
+                    ArgumentType::Integer(flags),
+                ],
+            )
+            .unwrap();
+            assert_eq!(handle, kernel32, "with dwFlags = {flags:#x}");
+        }
+
+        // `hFile` is the one argument that is not ignorable.
+        // SAFETY: a non-null reserved handle is the case under test; the call
+        // fails without touching it.
+        let (host_handle, host_error) = unsafe {
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let handle =
+                win32::LoadLibraryExW(wide("kernel32.dll").as_ptr(), 0x1234 as win32::Handle, 0);
+            (handle as u64, win32::GetLastError())
+        };
+        assert_eq!((host_handle, host_error), (0, 87));
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write_u32(TEB + TEB_LAST_ERROR_OFFSET, LAST_ERROR_SENTINEL)
+            .unwrap();
+        let handle = call_api(
+            &mut executor,
+            "LoadLibraryExW",
+            vec![
+                ArgumentType::Pointer(DATA),
+                ArgumentType::Pointer(0x1234),
+                ArgumentType::Integer(0),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            (handle, guest_u32(&executor, TEB + TEB_LAST_ERROR_OFFSET)),
+            (host_handle, host_error)
+        );
+    }
+
+    #[test]
+    fn get_module_handle_sets_the_error_the_host_sets_when_it_finds_nothing() {
+        // The half that was missing: `GetModuleHandleW` is documented as
+        // returning NULL and nothing else, so the shim returned nothing else.
+        // The host sets ERROR_MOD_NOT_FOUND, and code that probes for an
+        // optional module reads it to tell "not loaded" from "you handed me
+        // something malformed".
+        // SAFETY: `wide` NUL-terminates.
+        let (host_handle, host_error) = unsafe {
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let handle = win32::GetModuleHandleW(wide("definitely-not-loaded.dll").as_ptr());
+            (handle as u64, win32::GetLastError())
+        };
+        assert_eq!((host_handle, host_error), (0, 126));
+        // SAFETY: as above; a successful lookup must leave the error alone.
+        let (found, unchanged) = unsafe {
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let handle = win32::GetModuleHandleW(wide("kernel32.dll").as_ptr());
+            (handle as u64, win32::GetLastError())
+        };
+        assert_ne!(found, 0);
+        assert_eq!(unchanged, LAST_ERROR_SENTINEL);
+
+        let mut executor = executor_with_host_modules();
+        for (name, expected) in [
+            ("definitely-not-loaded.dll", (host_handle, host_error)),
+            ("kernel32.dll", (found, unchanged)),
+        ] {
+            write_wide(&mut executor, DATA, name);
+            executor
+                .vm_context
+                .engine
+                .memory
+                .write_u32(TEB + TEB_LAST_ERROR_OFFSET, LAST_ERROR_SENTINEL)
+                .unwrap();
+            let handle = call_api(
+                &mut executor,
+                "GetModuleHandleW",
+                vec![ArgumentType::Pointer(DATA)],
+            )
+            .unwrap();
+            assert_eq!(
+                (handle, guest_u32(&executor, TEB + TEB_LAST_ERROR_OFFSET)),
+                expected,
+                "GetModuleHandleW({name:?})"
+            );
+        }
     }
 }

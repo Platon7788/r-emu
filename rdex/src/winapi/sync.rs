@@ -1,0 +1,655 @@
+//! Critical sections and SRW locks, maintained as *structures* rather than
+//! stubbed as no-ops.
+//!
+//! # Why these cannot be no-ops
+//!
+//! A single-threaded emulator can never contend, so the tempting shim is
+//! `Enter`/`Leave` doing nothing at all. Three measured things break if it
+//! does, and every one of them is the dangerous direction — the guest carries
+//! on believing something the structure does not say:
+//!
+//! * `TryEnterCriticalSection` **returns a value derived from the structure**.
+//!   A no-op has to invent a return, and inventing `TRUE` for a section a dump
+//!   captured *held by another thread* walks the guest into a critical region
+//!   it does not own.
+//! * `InitializeCriticalSectionEx` and `InitializeCriticalSectionAndSpinCount`
+//!   **return `BOOL`**, so a no-op that leaves RAX alone sends the caller down
+//!   its initialisation-failed path on whatever happened to be in the register.
+//! * `DeleteCriticalSection` is routinely paired with a re-`Initialize`, and a
+//!   structure that is never written keeps whatever the dump had in it — a
+//!   `RecursionCount` from another thread, an `OwningThread` that is not this
+//!   one.
+//!
+//! And a guest can read all six `RTL_CRITICAL_SECTION` fields directly; the
+//! CRT does exactly that. So the fields are maintained in **guest memory**,
+//! for the same reason TLS values live in the TEB: the inline path and the
+//! call path must not disagree.
+//!
+//! # The layout, and what "never block" means here
+//!
+//! `RTL_CRITICAL_SECTION` is 40 bytes on x64:
+//!
+//! | offset | field            | width |
+//! |--------|------------------|-------|
+//! | `0x00` | `DebugInfo`      | 8     |
+//! | `0x08` | `LockCount`      | 4     |
+//! | `0x0c` | `RecursionCount` | 4     |
+//! | `0x10` | `OwningThread`   | 8     |
+//! | `0x18` | `LockSemaphore`  | 8     |
+//! | `0x20` | `SpinCount`      | 8     |
+//!
+//! Every value below was **measured on a live Windows host** by
+//! `rdex/tests/winapi_host_oracle.rs`, not read out of a header, and in one
+//! place the measurement contradicted the plan that asked for this module:
+//! `DebugInfo` after `InitializeCriticalSection` is **`-1`**, not `NULL`.
+//! Modern `ntdll` writes `RTL_CRITICAL_SECTION_DEBUG_NOT_PRESENT` rather than
+//! allocating a debug structure. The host won, as it always does here.
+//!
+//! *Unheld* is `LockCount == -1`, `RecursionCount == 0`, `OwningThread == 0`.
+//! *Held* is `LockCount == -2` with `RecursionCount` the nesting depth and
+//! `OwningThread` the current thread id. `LockCount` stays `-2` however deep
+//! the nesting goes, because the extra bits count *waiters* and there is
+//! exactly one thread here, so there are none. That is the whole reason this
+//! module never blocks: contention is not merely unlikely, it is
+//! unrepresentable.
+//!
+//! What *is* representable is a section a dump captured while **another**
+//! thread held it. `Enter` there would block forever on Windows, so this
+//! module fails the run naming the owner, and `TryEnter` answers `FALSE` — the
+//! same answer Windows gives, and the one the guest's own contended path is
+//! written for.
+//!
+//! # `SpinCount`, and the one field deliberately not modelled
+//!
+//! `SetCriticalSectionSpinCount` and the `…AndSpinCount`/`…Ex` initialisers
+//! store the caller's spin count in the low 24 bits and the caller's flags in
+//! the top 8, which is measured and reproduced exactly. `kernel32`'s
+//! `InitializeCriticalSection`, and `…Ex` with a spin count of *zero*,
+//! additionally substitute a default (`0x2000` flag, spin 2000 on the probe
+//! host) — and that substitution is a function of the host's **processor
+//! count**: a uniprocessor Windows stores zero, because spinning for a lock no
+//! other processor can release is pure waste. This emulator has one logical
+//! processor by construction, so zero is stored and the divergence is named
+//! here rather than reproduced. The oracle pins the non-zero cases against the
+//! host and leaves the substituted default unpinned, next to the other
+//! host-policy answers it refuses to pin.
+//!
+//! # SRW locks
+//!
+//! One pointer-sized word, and the encoding is measured rather than assumed:
+//! `0` free, `1` held exclusive, `(readers << 4) | 1` held shared — verified
+//! against `ntdll` up to twenty readers. `TryAcquire…` answers from that word;
+//! the blocking forms fail loudly rather than deadlocking, for the same reason
+//! `EnterCriticalSection` does.
+
+use remu64::memory::MemoryTrait;
+use remu64::{EmulatorError, Result};
+
+use crate::syscall::GuestEngine;
+
+/// `sizeof(RTL_CRITICAL_SECTION)` on x64.
+pub const CRITICAL_SECTION_SIZE: u64 = 0x28;
+
+/// `RTL_CRITICAL_SECTION_DEBUG_NOT_PRESENT` — what a live `ntdll` writes into
+/// `DebugInfo` when it does not allocate a debug structure. Measured; it is
+/// *not* `NULL`.
+pub const DEBUG_INFO_NOT_PRESENT: u64 = u64::MAX;
+
+/// `LockCount` of a section nobody holds.
+pub const LOCK_COUNT_UNHELD: i32 = -1;
+
+/// `LockCount` of a section held with no thread waiting — which, with one
+/// thread, is the only way it is ever held.
+pub const LOCK_COUNT_HELD: i32 = -2;
+
+const OFFSET_DEBUG_INFO: u64 = 0x00;
+const OFFSET_LOCK_COUNT: u64 = 0x08;
+const OFFSET_RECURSION_COUNT: u64 = 0x0c;
+const OFFSET_OWNING_THREAD: u64 = 0x10;
+const OFFSET_LOCK_SEMAPHORE: u64 = 0x18;
+const OFFSET_SPIN_COUNT: u64 = 0x20;
+
+/// The bits of `SpinCount` that hold the count itself; the top eight are
+/// flags. Measured: `InitializeCriticalSectionEx(cs, 1234, 0x01000000)` stores
+/// `0x010004d2`, and `SetCriticalSectionSpinCount` returns `0x000004d2`.
+const SPIN_COUNT_MASK: u64 = 0x00ff_ffff;
+
+/// A view of one `RTL_CRITICAL_SECTION` in guest memory.
+///
+/// Deliberately not cached anywhere: the guest may write these fields itself,
+/// and a host-side copy would be the thing that disagrees.
+#[derive(Debug, Clone, Copy)]
+pub struct CriticalSection {
+    address: u64,
+}
+
+impl CriticalSection {
+    pub fn at(address: u64) -> Self {
+        Self { address }
+    }
+
+    /// Write the whole structure as `Initialize…` leaves it.
+    pub fn initialize(&self, engine: &mut GuestEngine, spin_count: u64) -> Result<()> {
+        engine
+            .memory
+            .write_u64(self.address + OFFSET_DEBUG_INFO, DEBUG_INFO_NOT_PRESENT)?;
+        engine
+            .memory
+            .write_u32(self.address + OFFSET_LOCK_COUNT, LOCK_COUNT_UNHELD as u32)?;
+        engine
+            .memory
+            .write_u32(self.address + OFFSET_RECURSION_COUNT, 0)?;
+        engine
+            .memory
+            .write_u64(self.address + OFFSET_OWNING_THREAD, 0)?;
+        engine
+            .memory
+            .write_u64(self.address + OFFSET_LOCK_SEMAPHORE, 0)?;
+        engine
+            .memory
+            .write_u64(self.address + OFFSET_SPIN_COUNT, spin_count)?;
+        Ok(())
+    }
+
+    /// Zero all six fields, which is what `DeleteCriticalSection` leaves
+    /// behind — measured, and the reason a delete/re-initialise pair works.
+    pub fn delete(&self, engine: &mut GuestEngine) -> Result<()> {
+        engine
+            .memory
+            .write_u64(self.address + OFFSET_DEBUG_INFO, 0)?;
+        engine
+            .memory
+            .write_u32(self.address + OFFSET_LOCK_COUNT, 0)?;
+        engine
+            .memory
+            .write_u32(self.address + OFFSET_RECURSION_COUNT, 0)?;
+        engine
+            .memory
+            .write_u64(self.address + OFFSET_OWNING_THREAD, 0)?;
+        engine
+            .memory
+            .write_u64(self.address + OFFSET_LOCK_SEMAPHORE, 0)?;
+        engine
+            .memory
+            .write_u64(self.address + OFFSET_SPIN_COUNT, 0)?;
+        Ok(())
+    }
+
+    pub fn recursion_count(&self, engine: &GuestEngine) -> Result<i32> {
+        Ok(engine
+            .memory
+            .read_u32(self.address + OFFSET_RECURSION_COUNT)? as i32)
+    }
+
+    pub fn owning_thread(&self, engine: &GuestEngine) -> Result<u64> {
+        engine.memory.read_u64(self.address + OFFSET_OWNING_THREAD)
+    }
+
+    pub fn spin_count(&self, engine: &GuestEngine) -> Result<u64> {
+        engine.memory.read_u64(self.address + OFFSET_SPIN_COUNT)
+    }
+
+    /// Store a new spin count keeping the flag bits, and hand back the
+    /// previous count *without* them — which is what
+    /// `SetCriticalSectionSpinCount` returns.
+    pub fn set_spin_count(&self, engine: &mut GuestEngine, requested: u32) -> Result<u32> {
+        let current = self.spin_count(engine)?;
+        let flags = current & !SPIN_COUNT_MASK;
+        engine.memory.write_u64(
+            self.address + OFFSET_SPIN_COUNT,
+            flags | (u64::from(requested) & SPIN_COUNT_MASK),
+        )?;
+        Ok((current & SPIN_COUNT_MASK) as u32)
+    }
+
+    /// Who holds this section, if anyone.
+    ///
+    /// `RecursionCount` rather than `OwningThread` is the held flag, and that
+    /// is not a stylistic choice: a thread id of zero is perfectly possible —
+    /// a fixture TEB is zeroed, and so is a dump that did not capture
+    /// `ClientId` — and keying on `OwningThread == current` would then read an
+    /// *unheld* section as one this thread already owns and skip the
+    /// acquisition entirely.
+    fn holder(&self, engine: &GuestEngine) -> Result<Option<u64>> {
+        if self.recursion_count(engine)? <= 0 {
+            return Ok(None);
+        }
+        Ok(Some(self.owning_thread(engine)?))
+    }
+
+    /// Take the section for `thread`, or say why it cannot be taken.
+    ///
+    /// `Ok(true)` acquired (possibly recursively), `Ok(false)` held by someone
+    /// else. The blocking `Enter` turns the second into an error; `TryEnter`
+    /// turns it into `FALSE`.
+    pub fn try_acquire(&self, engine: &mut GuestEngine, thread: u64) -> Result<bool> {
+        match self.holder(engine)? {
+            Some(owner) if owner != thread => return Ok(false),
+            Some(_) => {
+                let depth = self.recursion_count(engine)?;
+                engine.memory.write_u32(
+                    self.address + OFFSET_RECURSION_COUNT,
+                    depth.wrapping_add(1) as u32,
+                )?;
+                return Ok(true);
+            }
+            None => {}
+        }
+        engine
+            .memory
+            .write_u32(self.address + OFFSET_LOCK_COUNT, LOCK_COUNT_HELD as u32)?;
+        engine
+            .memory
+            .write_u32(self.address + OFFSET_RECURSION_COUNT, 1)?;
+        engine
+            .memory
+            .write_u64(self.address + OFFSET_OWNING_THREAD, thread)?;
+        Ok(true)
+    }
+
+    /// Give the section back one level.
+    ///
+    /// `Ok(false)` means `thread` was not holding it, which the caller reports
+    /// rather than papering over: on Windows leaving a section you do not own
+    /// corrupts it, so there is no faithful answer to copy.
+    pub fn release(&self, engine: &mut GuestEngine, thread: u64) -> Result<bool> {
+        match self.holder(engine)? {
+            None => return Ok(false),
+            Some(owner) if owner != thread => return Ok(false),
+            Some(_) => {}
+        }
+        let depth = self.recursion_count(engine)? - 1;
+        engine
+            .memory
+            .write_u32(self.address + OFFSET_RECURSION_COUNT, depth as u32)?;
+        if depth == 0 {
+            engine
+                .memory
+                .write_u32(self.address + OFFSET_LOCK_COUNT, LOCK_COUNT_UNHELD as u32)?;
+            engine
+                .memory
+                .write_u64(self.address + OFFSET_OWNING_THREAD, 0)?;
+        }
+        Ok(true)
+    }
+}
+
+/// What an `SRWLOCK`'s single word says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SrwState {
+    Free,
+    Exclusive,
+    /// Held by `readers` shared owners.
+    Shared(u64),
+}
+
+/// The measured encoding: `0` free, `1` exclusive, `(readers << 4) | 1`
+/// shared.
+///
+/// Any other word — the low bit clear with high bits set — is not a state this
+/// module can produce, and is reported rather than guessed at. A dump can
+/// contain one: `ntdll`'s contended path stores a *wait-block pointer* there
+/// with the low bits as flags, and a guess about which reader count that
+/// encodes would be a fabrication.
+pub fn srw_state(word: u64) -> Option<SrwState> {
+    match word {
+        0 => Some(SrwState::Free),
+        1 => Some(SrwState::Exclusive),
+        _ if word & 1 == 1 && word & 0b1110 == 0 => Some(SrwState::Shared(word >> 4)),
+        _ => None,
+    }
+}
+
+/// The word for a lock held by `readers` shared owners.
+pub fn srw_shared_word(readers: u64) -> u64 {
+    (readers << 4) | 1
+}
+
+/// Read an `SRWLOCK` and decode it, naming the word if it decodes to nothing.
+pub fn read_srw(engine: &GuestEngine, address: u64) -> Result<SrwState> {
+    let word = engine.memory.read_u64(address)?;
+    srw_state(word).ok_or_else(|| {
+        EmulatorError::HookError(format!(
+            "the SRWLOCK at {:#x} holds {:#x}, which is neither free (0), exclusive (1) nor \
+             shared ((readers << 4) | 1). ntdll stores a wait-block pointer there while threads \
+             are queued, and this environment has one thread, so that word did not come from \
+             here — it came out of the dump, and what it means for the guest cannot be guessed",
+            address, word
+        ))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The handlers.
+// ---------------------------------------------------------------------------
+
+use super::{ApiCall, environment};
+
+/// The thread id this run reports, which is what `OwningThread` is written
+/// with. Out of the TEB — see [`environment`] for why not a counter.
+fn current_thread(call: &mut ApiCall<'_>) -> Result<u64> {
+    let teb = call.teb();
+    environment::current_thread_id(call.engine_ref(), teb)
+}
+
+/// `void InitializeCriticalSection(LPCRITICAL_SECTION)`.
+pub fn initialize_critical_section(call: &mut ApiCall<'_>) -> Result<u64> {
+    let address = call.arg(0)?;
+    CriticalSection::at(address).initialize(call.engine(), 0)?;
+    Ok(0)
+}
+
+/// `BOOL InitializeCriticalSectionAndSpinCount(LPCRITICAL_SECTION, DWORD)`.
+///
+/// The `BOOL` is the point: 43 binaries call this and take an
+/// initialisation-failed path on a zero, so a handler that left RAX alone
+/// would send them down it on whatever the caller happened to have there.
+pub fn initialize_critical_section_and_spin_count(call: &mut ApiCall<'_>) -> Result<u64> {
+    let address = call.arg(0)?;
+    let spin = call.arg_u32(1)?;
+    CriticalSection::at(address).initialize(call.engine(), u64::from(spin) & SPIN_COUNT_MASK)?;
+    Ok(1)
+}
+
+/// `BOOL InitializeCriticalSectionEx(LPCRITICAL_SECTION, DWORD SpinCount, DWORD Flags)`.
+///
+/// 60 binaries call it against 79 import tables that name it — the largest
+/// table-versus-callers gap in the top thirty of the depth ranking, and the
+/// reason the plan warns against ranking this one by 79.
+pub fn initialize_critical_section_ex(call: &mut ApiCall<'_>) -> Result<u64> {
+    let address = call.arg(0)?;
+    let spin = call.arg_u32(1)?;
+    let flags = call.arg_u32(2)?;
+    let stored = (u64::from(flags) & !SPIN_COUNT_MASK) | (u64::from(spin) & SPIN_COUNT_MASK);
+    CriticalSection::at(address).initialize(call.engine(), stored)?;
+    Ok(1)
+}
+
+/// `DWORD SetCriticalSectionSpinCount(LPCRITICAL_SECTION, DWORD)`.
+pub fn set_critical_section_spin_count(call: &mut ApiCall<'_>) -> Result<u64> {
+    let address = call.arg(0)?;
+    let spin = call.arg_u32(1)?;
+    let previous = CriticalSection::at(address).set_spin_count(call.engine(), spin)?;
+    Ok(u64::from(previous))
+}
+
+/// `void EnterCriticalSection(LPCRITICAL_SECTION)`.
+///
+/// A section another thread holds cannot be waited for — there is no other
+/// thread to release it — so rather than block forever or take it anyway, this
+/// ends the run naming the owner. Taking it anyway is the dangerous direction:
+/// the guest would walk into a region the dump says is occupied.
+pub fn enter_critical_section(call: &mut ApiCall<'_>) -> Result<u64> {
+    let address = call.arg(0)?;
+    let thread = current_thread(call)?;
+    let section = CriticalSection::at(address);
+    if section.try_acquire(call.engine(), thread)? {
+        return Ok(0);
+    }
+    let owner = section.owning_thread(call.engine_ref())?;
+    Err(call.fail(format!(
+        "the critical section at {:#x} is held by thread {:#x} and this run is thread {:#x}. On \
+         Windows this call would block until that thread released it; this environment has one \
+         thread, so it never would. The structure came out of the dump held.",
+        address, owner, thread
+    )))
+}
+
+/// `void LeaveCriticalSection(LPCRITICAL_SECTION)`.
+///
+/// Leaving a section this thread does not hold is undefined on Windows — it
+/// decrements a count nobody incremented and the next acquisition corrupts —
+/// so there is no host answer to copy and this refuses instead, the same call
+/// the oracle already makes for `HeapFree` of a foreign pointer.
+pub fn leave_critical_section(call: &mut ApiCall<'_>) -> Result<u64> {
+    let address = call.arg(0)?;
+    let thread = current_thread(call)?;
+    let section = CriticalSection::at(address);
+    if section.release(call.engine(), thread)? {
+        return Ok(0);
+    }
+    let depth = section.recursion_count(call.engine_ref())?;
+    let owner = section.owning_thread(call.engine_ref())?;
+    Err(call.fail(format!(
+        "thread {:#x} left the critical section at {:#x}, which it does not hold \
+         (RecursionCount = {}, OwningThread = {:#x}). Windows does not check this and corrupts \
+         the structure; there is no answer to copy",
+        thread, address, depth, owner
+    )))
+}
+
+/// `BOOL TryEnterCriticalSection(LPCRITICAL_SECTION)`.
+pub fn try_enter_critical_section(call: &mut ApiCall<'_>) -> Result<u64> {
+    let address = call.arg(0)?;
+    let thread = current_thread(call)?;
+    Ok(CriticalSection::at(address).try_acquire(call.engine(), thread)? as u64)
+}
+
+/// `void DeleteCriticalSection(LPCRITICAL_SECTION)`.
+pub fn delete_critical_section(call: &mut ApiCall<'_>) -> Result<u64> {
+    let address = call.arg(0)?;
+    CriticalSection::at(address).delete(call.engine())?;
+    Ok(0)
+}
+
+/// `NTSTATUS RtlInitializeCriticalSection(PRTL_CRITICAL_SECTION)`.
+///
+/// The `Rtl` forms return `STATUS_SUCCESS` — **zero** — where the `kernel32`
+/// forms return `TRUE`. Measured, because the two conventions collide exactly
+/// here: a caller that writes `if (RtlEnterCriticalSection(cs))` reads the
+/// opposite of what a caller of `InitializeCriticalSectionEx` reads, and
+/// returning `1` from these would be a lie in the shape of a success.
+pub fn rtl_initialize_critical_section(call: &mut ApiCall<'_>) -> Result<u64> {
+    initialize_critical_section(call)
+}
+
+/// `NTSTATUS RtlInitializeCriticalSectionEx(PRTL_CRITICAL_SECTION, ULONG, ULONG)`.
+pub fn rtl_initialize_critical_section_ex(call: &mut ApiCall<'_>) -> Result<u64> {
+    initialize_critical_section_ex(call)?;
+    Ok(0)
+}
+
+/// `NTSTATUS RtlInitializeCriticalSectionAndSpinCount(PRTL_CRITICAL_SECTION, ULONG)`.
+pub fn rtl_initialize_critical_section_and_spin_count(call: &mut ApiCall<'_>) -> Result<u64> {
+    initialize_critical_section_and_spin_count(call)?;
+    Ok(0)
+}
+
+/// `NTSTATUS RtlEnterCriticalSection(PRTL_CRITICAL_SECTION)`.
+pub fn rtl_enter_critical_section(call: &mut ApiCall<'_>) -> Result<u64> {
+    enter_critical_section(call)
+}
+
+/// `NTSTATUS RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION)`.
+pub fn rtl_leave_critical_section(call: &mut ApiCall<'_>) -> Result<u64> {
+    leave_critical_section(call)
+}
+
+/// `NTSTATUS RtlDeleteCriticalSection(PRTL_CRITICAL_SECTION)`.
+pub fn rtl_delete_critical_section(call: &mut ApiCall<'_>) -> Result<u64> {
+    delete_critical_section(call)
+}
+
+/// `BOOLEAN RtlTryEnterCriticalSection(PRTL_CRITICAL_SECTION)` — the one `Rtl`
+/// form that really does return a boolean. Measured: `1`, not `0`, on success.
+pub fn rtl_try_enter_critical_section(call: &mut ApiCall<'_>) -> Result<u64> {
+    try_enter_critical_section(call)
+}
+
+/// `void InitializeSRWLock(PSRWLOCK)`.
+pub fn initialize_srw_lock(call: &mut ApiCall<'_>) -> Result<u64> {
+    let address = call.arg(0)?;
+    call.engine().memory.write_u64(address, 0)?;
+    Ok(0)
+}
+
+/// `void AcquireSRWLockExclusive(PSRWLOCK)`.
+pub fn acquire_srw_lock_exclusive(call: &mut ApiCall<'_>) -> Result<u64> {
+    let address = call.arg(0)?;
+    match read_srw(call.engine_ref(), address)? {
+        SrwState::Free => {
+            call.engine().memory.write_u64(address, 1)?;
+            Ok(0)
+        }
+        held => Err(call.fail(format!(
+            "the SRW lock at {:#x} is already held ({:?}) and this environment has one thread, \
+             so nothing will ever release it. On Windows this call blocks; here it would be a \
+             deadlock reported as a hang",
+            address, held
+        ))),
+    }
+}
+
+/// `BOOLEAN TryAcquireSRWLockExclusive(PSRWLOCK)`.
+pub fn try_acquire_srw_lock_exclusive(call: &mut ApiCall<'_>) -> Result<u64> {
+    let address = call.arg(0)?;
+    match read_srw(call.engine_ref(), address)? {
+        SrwState::Free => {
+            call.engine().memory.write_u64(address, 1)?;
+            Ok(1)
+        }
+        _ => Ok(0),
+    }
+}
+
+/// `void ReleaseSRWLockExclusive(PSRWLOCK)`.
+pub fn release_srw_lock_exclusive(call: &mut ApiCall<'_>) -> Result<u64> {
+    let address = call.arg(0)?;
+    match read_srw(call.engine_ref(), address)? {
+        SrwState::Exclusive => {
+            call.engine().memory.write_u64(address, 0)?;
+            Ok(0)
+        }
+        other => Err(call.fail(format!(
+            "the SRW lock at {:#x} is {:?}, not held exclusively, so this release does not \
+             match an acquire. Windows does not check and leaves the word wrong",
+            address, other
+        ))),
+    }
+}
+
+/// `void AcquireSRWLockShared(PSRWLOCK)`.
+pub fn acquire_srw_lock_shared(call: &mut ApiCall<'_>) -> Result<u64> {
+    let address = call.arg(0)?;
+    match read_srw(call.engine_ref(), address)? {
+        SrwState::Free => {
+            call.engine()
+                .memory
+                .write_u64(address, srw_shared_word(1))?;
+            Ok(0)
+        }
+        SrwState::Shared(readers) => {
+            call.engine()
+                .memory
+                .write_u64(address, srw_shared_word(readers + 1))?;
+            Ok(0)
+        }
+        SrwState::Exclusive => Err(call.fail(format!(
+            "the SRW lock at {:#x} is held exclusively and this environment has one thread, so \
+             nothing will ever release it. On Windows this call blocks",
+            address
+        ))),
+    }
+}
+
+/// `BOOLEAN TryAcquireSRWLockShared(PSRWLOCK)`.
+pub fn try_acquire_srw_lock_shared(call: &mut ApiCall<'_>) -> Result<u64> {
+    let address = call.arg(0)?;
+    match read_srw(call.engine_ref(), address)? {
+        SrwState::Free => {
+            call.engine()
+                .memory
+                .write_u64(address, srw_shared_word(1))?;
+            Ok(1)
+        }
+        SrwState::Shared(readers) => {
+            call.engine()
+                .memory
+                .write_u64(address, srw_shared_word(readers + 1))?;
+            Ok(1)
+        }
+        SrwState::Exclusive => Ok(0),
+    }
+}
+
+/// `void ReleaseSRWLockShared(PSRWLOCK)`.
+pub fn release_srw_lock_shared(call: &mut ApiCall<'_>) -> Result<u64> {
+    let address = call.arg(0)?;
+    match read_srw(call.engine_ref(), address)? {
+        SrwState::Shared(readers) if readers > 0 => {
+            let word = if readers == 1 {
+                0
+            } else {
+                srw_shared_word(readers - 1)
+            };
+            call.engine().memory.write_u64(address, word)?;
+            Ok(0)
+        }
+        other => Err(call.fail(format!(
+            "the SRW lock at {:#x} is {:?}, so this shared release does not match an acquire",
+            address, other
+        ))),
+    }
+}
+
+/// `void InitializeSListHead(PSLIST_HEADER)`.
+///
+/// Sixteen zeroed bytes, which is exactly what the host's
+/// `InitializeSListHead` leaves behind — measured, byte for byte.
+///
+/// **The rest of the SList family is deliberately absent**, and the reason is
+/// the same one the plan gives for refusing the x64 unwinder: a stub there is
+/// worse than nothing. On x64 the `SLIST_HEADER` is a packed 16-byte structure
+/// with the head pointer compressed into a bitfield alongside a depth and a
+/// sequence number, and the packing is not documented. `InterlockedPopEntrySList`
+/// returning the wrong pointer — or `NULL` for a list that is not empty — hands
+/// the guest an object graph that is silently wrong, which is worse than a run
+/// that stops at an unimplemented import naming itself. Zeroing sixteen bytes
+/// needs none of that: the empty encoding is all-zero at every width, and it is
+/// what 58 binaries actually call.
+pub fn initialize_slist_head(call: &mut ApiCall<'_>) -> Result<u64> {
+    let address = call.arg(0)?;
+    call.engine().memory.write_u64(address, 0)?;
+    call.engine().memory.write_u64(address + 8, 0)?;
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn srw_words_decode_the_way_the_host_encodes_them() {
+        assert_eq!(srw_state(0), Some(SrwState::Free));
+        assert_eq!(srw_state(1), Some(SrwState::Exclusive));
+        assert_eq!(srw_state(0x11), Some(SrwState::Shared(1)));
+        assert_eq!(srw_state(0x21), Some(SrwState::Shared(2)));
+        assert_eq!(srw_state(0x141), Some(SrwState::Shared(20)));
+        for readers in 1..64u64 {
+            assert_eq!(
+                srw_state(srw_shared_word(readers)),
+                Some(SrwState::Shared(readers))
+            );
+        }
+    }
+
+    #[test]
+    fn a_word_this_module_cannot_produce_is_refused_rather_than_decoded() {
+        // Low bit clear with something above it: a wait-block pointer.
+        assert_eq!(srw_state(0x1234_5678_0000_0000), None);
+        assert_eq!(srw_state(2), None);
+        // The three flag bits above the low one are ntdll's, not a count.
+        assert_eq!(srw_state(0b0011), None);
+        assert_eq!(srw_state(0b0101), None);
+        assert_eq!(srw_state(0b1001), None);
+    }
+
+    #[test]
+    fn the_spin_count_mask_splits_where_the_host_splits_it() {
+        // Measured: Ex(1234, 0x01000000) stores 0x010004d2 and
+        // SetCriticalSectionSpinCount then reports 0x4d2.
+        let stored = 0x0100_04d2u64;
+        assert_eq!(stored & SPIN_COUNT_MASK, 1234);
+        assert_eq!(stored & !SPIN_COUNT_MASK, 0x0100_0000);
+    }
+}

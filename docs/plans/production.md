@@ -1140,8 +1140,15 @@ taken at a second width. The point of writing it down now is that **5.4's "which
 question is invisible from inside an x64-only reading of Stage 5.
 
 - [ ] **X10. The Windows API shim backlog is ordered by *depth*, and the ordering is now a
-  measurement rather than whatever the next example needed.** `rdex` has **19** shims
-  (`grep -c 'self.register("' rdex/src/winapi/mod.rs`). The reading that ranks that against the
+  measurement rather than whatever the next example needed.** `rdex` has **86** shims, up
+  from 24 when this item was written (the count is printed by
+  `cargo test -p rdex --test winapi_test -- --nocapture`'s
+  `the_registered_shim_set_is_printed_for_the_coverage_command_line`, so the `--have` list is never
+  hand-copied — the first list built by hand *was* wrong, a regex having missed every multi-line
+  registration, 69 of 86). **Measured after the Tier 0 + Tier 1 wave: 15,862 of 43,371 entry points
+  covered, 36.6%, against 28.9% with nothing implemented and 30.7% at 24 shims — +5.9 points, and
+  0.3 under this item's own projection for the tier. The median gap is still 1 at every row**, which
+  is the number saying the backlog cannot be finished by one wave. The reading that ranks that against the
   ~6,400 distinct functions the sample imports is wrong, and so is the reading that ranks by call
   sites: **rank by how many entry points *reach* a function within three calls.**
 
