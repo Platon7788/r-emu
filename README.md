@@ -346,7 +346,8 @@ and reads the wrong address, which is why it carries the loudest warning of the 
 refused per feature, as above.
 
 Beyond the engine, the deliverable is a 2×2 — run a function out of a minidump *or* a PE file,
-at *either* width — and two of its cells are open:
+at *either* width. Both x64 cells are closed and hardware-checked; both x86 cells are open, one
+by a refusal and one by a gap in what has been demonstrated:
 
 | | minidumps | PE images |
 | --- | --- | --- |
@@ -368,7 +369,7 @@ What a user should know before reaching for `rdex`:
   (`"Not PE_64BIT"`). Loading a PE32 image is item **X6**; symbolizing one is not covered by it.
 - **The two remaining gaps are the x86/PE cell and the 32-bit end-to-end run**, not the ABI.
 
-Both are planned in full, in the order the measurements suggest: see
+All of these are planned in full, in the order the measurements suggest: see
 [docs/plans/production.md](docs/plans/production.md)'s queue.
 
 ## Roadmap
