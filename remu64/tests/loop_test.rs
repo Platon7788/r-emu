@@ -132,8 +132,14 @@ fn test_loopne_condition_met() {
     assert_eq!(engine.reg_read(Register::RCX), 2); // 5 - 3 = 2 iterations left
 }
 
+/// **A count of one, not a count of zero** — the name said zero for as long as
+/// this test existed and the body has always said `mov rcx, 1` in its own
+/// comment. The genuine zero-count corner is
+/// [`loop_with_a_zero_count_wraps_instead_of_falling_through`] below; it cannot
+/// share this shape, because the architectural answer there is an unbounded
+/// loop.
 #[test]
-fn test_loop_zero_count() {
+fn test_loop_with_a_count_of_one_runs_the_body_once() {
     let mut engine = Engine::new(EngineMode::Mode64);
 
     // Map memory
@@ -171,6 +177,63 @@ fn test_loop_zero_count() {
     assert_eq!(engine.reg_read(Register::RCX), 0);
 }
 
+/// The corner the test above was named for and never reached: **`LOOP` with the
+/// counter already zero**.
+///
+/// The SDM's order is decrement *then* test — `Count <- Count - 1; IF Count != 0
+/// … THEN branch` — so a zero count wraps to `0xFFFF_FFFF_FFFF_FFFF` and the
+/// branch is **taken**, not skipped. An implementation that tested before
+/// decrementing, or that special-cased zero to fall through, is the plausible
+/// wrong answer, and it is invisible to any test that starts from a positive
+/// count.
+///
+/// The architectural consequence is 2^64 iterations, so this steps exactly
+/// twice — the `mov` and one `LOOP` — and reads the two facts that separate the
+/// rules: where RIP went, and what RCX holds.
+#[test]
+fn loop_with_a_zero_count_wraps_instead_of_falling_through() {
+    let mut engine = Engine::new(EngineMode::Mode64);
+    engine
+        .memory
+        .map(
+            0x1000,
+            0x1000,
+            Permission::READ | Permission::WRITE | Permission::EXEC,
+        )
+        .unwrap();
+
+    // 0x1000: 48 c7 c1 00 00 00 00   mov rcx, 0
+    // 0x1007: e2 fe                  loop 0x1007   (rel8 = -2, onto itself)
+    let code = vec![
+        0x48, 0xC7, 0xC1, 0x00, 0x00, 0x00, 0x00, //
+        0xE2, 0xFE, //
+    ];
+    engine.memory.write(0x1000, &code).unwrap();
+    // LOOP writes no flags at all — the SDM's "Flags Affected: None" — and the
+    // wrap above is exactly where an implementation that reached for a
+    // subtraction helper would leave CF, ZF and SF behind. Nothing else in this
+    // file asserted that, so a seeded CF rides along.
+    engine.cpu.rflags.insert(Flags::CF);
+    let before = engine.flags_read().bits();
+    engine.emu_start(0x1000, 0, 0, 2).unwrap();
+
+    assert_eq!(
+        engine.reg_read(Register::RCX),
+        u64::MAX,
+        "LOOP decrements before it tests, so a zero count wraps"
+    );
+    assert_eq!(
+        engine.reg_read(Register::RIP),
+        0x1007,
+        "and the wrapped count is nonzero, so the branch is taken"
+    );
+    assert_eq!(
+        engine.flags_read().bits(),
+        before,
+        "LOOP writes no flags, and a wrapping decrement is where one would leak"
+    );
+}
+
 #[test]
 fn test_loope_early_exit() {
     let mut engine = Engine::new(EngineMode::Mode64);
@@ -198,7 +261,13 @@ fn test_loope_early_exit() {
         0x48, 0xC7, 0xC0, 0x00, 0x00, 0x00, 0x00, // mov rax, 0
         0x48, 0xFF, 0xC0, // inc rax
         0x48, 0x31, 0xDB, // xor rbx, rbx (sets ZF)
-        0xE1, 0xF9, // loope -7 (back to inc rax)
+        // `inc rax` (3) + `xor rbx, rbx` (3) + this instruction (2) is 8 bytes
+        // back, not 7. It was -7 until P1.15 counted the layout out: the branch
+        // landed one byte inside `48 FF C0` and the second iteration executed
+        // `FF C0` = `inc eax` instead. Both assertions below still held —
+        // `inc eax` on 1 gives 2 with the same zero extension — so the test
+        // passed while silently testing a different instruction.
+        0xE1, 0xF8, // loope -8 (back to inc rax)
         0x90, // nop
     ];
 

@@ -1,8 +1,11 @@
 //! Regression tests for the x87 instructions whose effect is on the FPU's
 //! control/status/tag state or its memory image, rather than a comparable
 //! `ST` value — see `tests/differential/x87.rs`'s module doc for why
-//! `FNINIT`, `FNCLEX`, `FDECSTP`, `FINCSTP`, `FFREE` and `FXSAVE` are
-//! hand-written here instead of run through the oracle.
+//! `FNCLEX` is hand-written here instead of run through the oracle. The other
+//! five that sentence used to name -- `FNINIT`, `FDECSTP`, `FINCSTP`, `FFREE`
+//! and `FXSAVE` -- have since been covered there as well, and that module doc
+//! now says so in the past tense; this file is a second opinion on them rather
+//! than the only one.
 //!
 //! Also covers the two changes that only show up through `FpuState` directly
 //! rather than through a value on the stack: `FIST`/`FISTP` now round by the
@@ -14,9 +17,13 @@
 //!
 //! * Intel SDM Vol. 2 "FINIT/FNINIT": resets FCW to 0x037F, FSW to 0, the tag
 //!   word to 0xFFFF (every register empty) and TOP to 0.
-//! * Intel SDM Vol. 2 "FCLEX/FNCLEX": clears the six exception flags, the
-//!   exception-summary flag and the stack-fault flag — status word bits 0-7 —
-//!   and leaves TOP and the condition codes alone.
+//! * Intel SDM Vol. 2 "FCLEX/FNCLEX": `FPUStatusWord[0:7] <- 0` *and*
+//!   `FPUStatusWord[15] <- 0` — the six exception flags, the exception-summary
+//!   flag, the stack-fault flag **and the busy bit B**, which is nine bits and
+//!   not eight. This entry said "bits 0-7" while the test below asserted the
+//!   busy bit as well; the busy bit is the half that was once wrong in the
+//!   engine, so leaving it out of the reference sentence is how it got there.
+//!   TOP and the condition codes are left alone.
 //! * Intel SDM Vol. 2 "FINCSTP/FDECSTP": step TOP by one, mod 8, "does not
 //!   affect the tag for the previous top-of-stack register" or the value in
 //!   any register — no data movement at all, only the pointer.
@@ -61,7 +68,11 @@ fn run(engine: &mut Engine<remu64::OwnedMemory>, code: &[u8], count: usize) {
 fn fninit_resets_control_status_tag_and_top() {
     let mut engine = engine();
     // Dirty every piece of state fninit is responsible for resetting first,
-    // so a handler that only clears some of them still fails.
+    // so a handler that only clears some of them still fails. The control word
+    // was *not* dirtied until P1.15: a fresh engine already reports 0x037F, so
+    // the FCW assertion below could not fail and a handler that never touched
+    // the control word passed it.
+    engine.cpu.fpu.control_word = 0x0F7F;
     engine.cpu.fpu.status_word = 0xFFFF;
     let code = assemble(|a| {
         a.fld1()?; // pushes: TOP moves off 0, a tag becomes non-empty.
@@ -136,11 +147,19 @@ fn ffree_marks_the_register_empty_without_changing_its_value() {
         1.0,
         "ffree must not change the register's value"
     );
-    let physical = engine.cpu.fpu.st_index(1);
+    // TOP is 6 after the two pushes, so ST(1) is physical register 7. Written
+    // out rather than fetched from `st_index`: computing the expected index
+    // with the implementation's own ST->physical mapping makes a systematically
+    // wrong mapping invisible here, which is the one thing this assertion is
+    // for.
     assert_eq!(
-        (engine.cpu.fpu.tag_word >> (physical * 2)) & 0b11,
+        engine.cpu.fpu.top, 6,
+        "two pushes from TOP=0 leave TOP at 6"
+    );
+    assert_eq!(
+        (engine.cpu.fpu.tag_word >> (7 * 2)) & 0b11,
         0b11,
-        "ffree must mark the physical register's tag empty"
+        "ffree must mark physical register 7 -- ST(1) at TOP=6 -- empty"
     );
 }
 
@@ -305,7 +324,7 @@ fn fxsave_fxrstor_round_trips_the_x87_stack_control_and_tag_words() {
     assert_eq!(
         engine.cpu.fpu.status_word & 0x3800,
         0,
-        "TOP must be split out of the stored status word, not left in it"
+        "TOP is held in `fpu.top`, not in FSW[13:11], so the restore must split          it out of the stored word rather than leave it there. This is a claim          about this engine's representation and not about the architecture,          where FSW[13:11] *is* TOP -- see          `fnstsw_reports_the_top_a_restore_installed` below for the          guest-visible half, which is the one the SDM fixes."
     );
     assert_eq!(engine.cpu.fpu.read_st(0), 1.5);
     assert!(
@@ -316,6 +335,59 @@ fn fxsave_fxrstor_round_trips_the_x87_stack_control_and_tag_words() {
     assert_eq!(
         engine.cpu.fpu.tag_word, saved_tag,
         "the abridged byte says only empty/not-empty; the two-bit tags are          rebuilt from the values, which must reproduce the saved word"
+    );
+}
+
+/// **The guest-visible half of the restore's TOP handling**, and the reason it
+/// needs its own test.
+///
+/// This engine keeps TOP in `FpuState::top` rather than in FSW bits 13:11, so
+/// the round-trip test above can only assert the *split* — an internal fact.
+/// Architecturally FSW[13:11] **is** TOP, `FXRSTOR` loads FSW from offset +2 of
+/// the image, and `FNSTSW AX` hands the whole word back. So a guest that
+/// restores a context and then reads the status word must see the restored TOP
+/// in those three bits, and nothing else in the tree checks that: the
+/// differential oracle's legacy-save-area sequence fills all eight registers,
+/// which leaves TOP at 0 and makes a lost TOP indistinguishable from a kept
+/// one, and every other x87 case here reaches TOP through pushes rather than
+/// through a restore.
+///
+/// The image is hand-built so the value is not one this engine could arrive at
+/// by accident: TOP = 5 with a nonzero condition-code field beside it, into an
+/// engine whose TOP is 2 before the restore.
+#[test]
+fn fnstsw_reports_the_top_a_restore_installed() {
+    let mut engine = engine();
+    engine.reg_write(Register::RBX, DATA + 0x200);
+
+    // FCW default; FSW = TOP(5) << 11 | C0 | C3, i.e. 0x2800 | 0x4001.
+    const RESTORED_FSW: u16 = (5 << 11) | 0x4000 | 0x0001;
+    let mut image = [0u8; 512];
+    image[0..2].copy_from_slice(&0x037Fu16.to_le_bytes());
+    image[2..4].copy_from_slice(&RESTORED_FSW.to_le_bytes());
+    image[4] = 0b0000_0000; // every register empty
+    engine.memory.write(DATA + 0x200, &image).unwrap();
+
+    engine.cpu.fpu.top = 2;
+    engine.reg_write(Register::RAX, 0xFFFF_FFFF_FFFF_FFFF);
+
+    // fxrstor [rbx] ; fnstsw ax
+    let code = assemble(|a| {
+        a.fxrstor(ptr(rbx))?;
+        a.fnstsw(ax)
+    });
+    run(&mut engine, &code, 2);
+
+    let sw = engine.reg_read(Register::AX) as u16;
+    assert_eq!(
+        (sw >> 11) & 0b111,
+        5,
+        "FSW[13:11] is TOP, and FXRSTOR loaded 5 into it; FNSTSW must report it"
+    );
+    assert_eq!(
+        sw & 0x4001,
+        0x4001,
+        "and the condition codes beside it must survive the same trip"
     );
 }
 

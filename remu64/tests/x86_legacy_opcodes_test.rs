@@ -201,9 +201,14 @@ fn lahf_sahf_round_trip_preserves_the_low_flag_byte() {
 #[test]
 fn jecxz_jumps_when_ecx_is_zero() {
     let mut engine = engine(EngineMode::Mode32);
-    // 0x1000: e3 02        jecxz 0x1004
-    // 0x1002: b8 ...       mov eax, 1   (skipped)
-    // 0x1004: b8 ...       mov eax, 2
+    // The byte vector below is shared by the three tests that follow, and this
+    // is the only place it is decoded. It read `e3 02 … 0x1004` until P1.15
+    // counted it out; the bytes were right and the comment was wrong, and
+    // 0x1004 lands in the middle of the first `mov`.
+    //
+    //   0x1000: e3 05              jecxz 0x1007   (rel8 = +5 from next_ip 0x1002)
+    //   0x1002: b8 01 00 00 00     mov eax, 1     (skipped when taken)
+    //   0x1007: b8 02 00 00 00     mov eax, 2
     engine
         .memory
         .write(
@@ -285,11 +290,21 @@ fn jrcxz_tests_the_full_rcx_in_64bit_mode() {
 
 // ---------------------------------------------------------------- CLI/STI
 
+/// **IF has to be cleared first or this test cannot fail.** A fresh engine
+/// starts at EFLAGS `0x202` — `auxiliary_flag_test.rs` pins that — and `0x200`
+/// *is* IF, so the original version of this test asserted a bit that was
+/// already set before `STI` ran. A `STI` handler that did nothing at all passed
+/// it. The `CLI` first is what makes the assertion mean something.
 #[test]
 fn sti_sets_the_interrupt_flag() {
     let mut e = engine(EngineMode::Mode32);
-    e.memory.write(CODE, &[0xFB]).unwrap(); // sti
+    e.memory.write(CODE, &[0xFA, 0xFB]).unwrap(); // cli ; sti
     e.emu_start(CODE, 0, 0, 1).unwrap();
+    assert!(
+        !e.flags_read().contains(Flags::IF),
+        "sanity: the cli must have cleared IF, or the sti below proves nothing"
+    );
+    e.emu_start(CODE + 1, 0, 0, 1).unwrap();
     assert!(e.flags_read().contains(Flags::IF));
 }
 

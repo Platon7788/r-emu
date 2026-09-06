@@ -9,16 +9,37 @@
 //! real, unambiguous bug: the old implementation derived the frame-pointer
 //! width purely from `EngineMode`, so it never noticed the prefix at all.
 //!
-//! A hand-verified unit test is used rather than a differential one for the
-//! same practical reason `loop_test.rs` gives for LOOP/LOOPE/LOOPNE: nothing
-//! in `tests/differential` runs the generic register harness with a
-//! `66h`-prefixed stack-frame instruction, and building that plumbing would
-//! touch shared infrastructure far out of proportion to this one bug.
+//! **And the prefix does not govern the same thing in both instructions**,
+//! which is the correction this file carries. `ENTER`'s frame-pointer push and
+//! store are operand-sized, so `66h` makes them 2 bytes and BP. `LEAVE`'s
+//! `(E/R)SP <- (E/R)BP` transfer is **stack-address**-sized and the `66h`
+//! prefix does not touch it; only its pop is operand-sized. This file asserted
+//! one width for both for as long as it existed, and `execute_leave` did the
+//! same, so the test and the implementation agreed with each other and with
+//! neither the manual nor the machine. P1.15 settled it by executing `66 C9`
+//! on the host; the LEAVE test below carries the measurement.
+//!
+//! There *is* a differential case for `leavew` (`final_forms.rs`) and it
+//! structurally cannot separate the two rules: the harness points RBP at a
+//! fixed offset from the entry RSP inside a single 64 KiB-aligned region, so a
+//! 16-bit and a 64-bit copy give the same answer on every draw, and the input
+//! that separates them sends one behaviour to an address the other never
+//! touches — an access violation inside the JIT stub. That is the same wall the
+//! oracle's "faults inside the stub" exemption names, and it is why this pair
+//! is hand-written. The tests below are shaped so the wrong answer is a *value*
+//! rather than a fault, which the oracle could not have arranged.
 
 use remu64::{Engine, EngineMode, OwnedMemory, Permission, Register, memory::MemoryTrait as _};
 
 const CODE_BASE: u64 = 0x1000;
 const STACK_BASE: u64 = 0x7000;
+/// Two more pages, **deliberately in different 64 KiB blocks from each other
+/// and from the stack**, so that "copied the whole register" and "copied the
+/// low 16 bits" name two different mapped addresses rather than one. Without
+/// that separation the LEAVE test below cannot fail, which is exactly the
+/// position the differential oracle's `leavew` case is in.
+const FRAME_BASE: u64 = 0x2_0000;
+const DECOY_BASE: u64 = 0x1_0000;
 
 fn new_engine() -> Engine<OwnedMemory> {
     let mut engine = Engine::new(EngineMode::Mode64);
@@ -29,6 +50,14 @@ fn new_engine() -> Engine<OwnedMemory> {
     engine
         .memory
         .map(STACK_BASE, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    engine
+        .memory
+        .map(FRAME_BASE, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    engine
+        .memory
+        .map(DECOY_BASE, 0x1000, Permission::READ | Permission::WRITE)
         .unwrap();
     engine
 }
@@ -77,26 +106,61 @@ fn enter_with_operand_size_prefix_uses_a_2_byte_bp_slot() {
     );
 }
 
-/// The LEAVE half of the same rule: `66h leave` must copy BP into SP (not
-/// RBP into RSP) and pop only 2 bytes back into BP, leaving RBP's upper 48
-/// bits exactly as they were. RSP starts unpoisoned here — the LEAVE-in-
-/// 64-bit-mode-with-66h combination genuinely does address memory with the
-/// *full* RSP after only its low 16 bits were updated (there is no 64-bit-mode
-/// analogue of a 16-bit stack segment to wrap it), so poisoning RSP's upper
-/// bits here would just point the implicit pop at a different, correct-but-
-/// confusing address rather than demonstrating anything about this bug; RBP's
-/// poison alone already exercises the width-preserving write this bug is
-/// about.
+/// The LEAVE half, and it is **not** the same rule — which is what this test
+/// used to get wrong, in the same direction the implementation did.
+///
+/// `LEAVE` has two widths, not one:
+///
+/// ```text
+/// IF StackAddressSize = 32 THEN ESP <- EBP;
+///   ELSE IF StackAddressSize = 64 THEN RSP <- RBP;
+///   ELSE (* 16 *) SP <- BP; FI;
+/// IF OperandSize = 32 THEN EBP <- Pop();
+///   ELSE IF OperandSize = 64 THEN RBP <- Pop();
+///   ELSE (* 16 *) BP <- Pop(); FI;
+/// ```
+///
+/// The transfer follows the **stack-address size**, which in 64-bit mode is 64
+/// whatever prefix is on the instruction; only the pop follows the `66h`
+/// operand size. So `66 C9` here copies the *whole* of RBP into RSP and then
+/// pops two bytes into BP.
+///
+/// **This was settled by executing `66 C9` on the host**, not by reading the
+/// pseudocode a second time: RBP was pointed at a heap frame, RSP's low 16 bits
+/// were poisoned so that a 16-bit `SP <- BP` and a 64-bit `RSP <- RBP` name
+/// different addresses, and the machine answered
+///
+/// ```text
+/// frame_ptr = 0x00000255c987c890
+/// rsp_after = 0x00000255c987c892   <- frame_ptr + 2: the full-width copy
+/// rbp_after = 0x00000255c987abcd   <- BP only: the 2-byte pop
+/// ```
+///
+/// The 16-bit copy would have left the real stack's upper 48 bits in RSP.
+///
+/// The differential oracle *has* a `leavew` case and cannot reach this: it
+/// points RBP at a fixed offset from the entry RSP inside one 64 KiB-aligned
+/// data region, so the two rules agree on every draw. See
+/// `tests/differential/final_forms.rs`, which now says so beside the case.
 #[test]
-fn leave_with_operand_size_prefix_uses_a_2_byte_bp_slot() {
+fn leave_copies_the_whole_frame_pointer_and_pops_only_two_bytes() {
     let mut engine = new_engine();
-    // RBP's low 16 bits point at a 2-byte slot holding the value LEAVE must
-    // pop back into BP; the upper 48 bits are poison that must survive.
-    engine.reg_write(Register::RBP, 0xFFFF_FFFF_FFFF_0000 | 0x77FE);
-    engine.reg_write(Register::RSP, 0x1111); // must be overwritten by BP, not RBP
+    // The real frame, at 0x2_07FE. RBP's upper bits are not poison: the
+    // transfer must copy them, so they have to name mapped memory.
+    let frame = FRAME_BASE + 0x7FE;
+    engine.reg_write(Register::RBP, frame);
+    // RSP sits in a *different* 64 KiB block, and that block is mapped too —
+    // so a 16-bit `SP <- BP` would not fault, it would quietly read the wrong
+    // frame. The wrong answer has to be a value, not an error, or this test
+    // would pass for the wrong reason the day the decoy page went away.
+    engine.reg_write(Register::RSP, DECOY_BASE + 0x7111);
     engine
         .memory
-        .write(0x77FE, &0xABCDu16.to_le_bytes())
+        .write(frame, &0xABCDu16.to_le_bytes())
+        .unwrap();
+    engine
+        .memory
+        .write(DECOY_BASE + 0x7FE, &0x1234u16.to_le_bytes())
         .unwrap();
 
     // 66 c9  =  leavew
@@ -109,14 +173,15 @@ fn leave_with_operand_size_prefix_uses_a_2_byte_bp_slot() {
 
     assert_eq!(
         engine.reg_read(Register::RBP),
-        0xFFFF_FFFF_FFFF_0000 | 0xABCD,
-        "LEAVE's 16-bit form must pop into BP only, preserving RBP's upper bits"
+        (frame & !0xFFFF) | 0xABCD,
+        "LEAVE's pop is the operand-sized half: BP only, RBP's upper bits kept. \
+         0x1234 in the low half would mean the transfer took only 16 bits and \
+         the pop read the decoy page"
     );
-    // RSP = old BP (0x77FE) + 2 (the pop). RSP started unpoisoned, so this is
-    // an exact value, not just a low-16-bits check.
     assert_eq!(
         engine.reg_read(Register::RSP),
-        0x7800,
-        "LEAVE's 16-bit form must set SP to BP, then pop must advance it by 2"
+        FRAME_BASE + 0x800,
+        "RSP <- RBP at the full stack-address size, then +2 for the pop; a \
+         16-bit SP <- BP would have left RSP in the decoy block"
     );
 }

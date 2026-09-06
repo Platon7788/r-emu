@@ -1314,6 +1314,21 @@ fn stack_forms() -> Vec<Form> {
                 .pointing(RBP, MEM_D),
             Code::Leaveq,
         ),
+        // **This case covers the row and cannot cover one of its two rules**,
+        // which is worth saying beside it rather than leaving to be
+        // rediscovered. `LEAVE` copies `(E/R)SP <- (E/R)BP` at the
+        // **stack-address** size and pops at the **operand** size, and remu64
+        // used one width for both — a shipped bug this case was green through
+        // for its whole life. `pointing` puts RBP at a fixed offset from the
+        // entry RSP inside a data region `VirtualAlloc` hands back 64 KiB
+        // aligned, so RSP and RBP agree on every bit above bit 15 and a 16-bit
+        // and a 64-bit copy give the same answer on every draw. Separating them
+        // needs RBP and RSP in different 64 KiB blocks, which sends the wrong
+        // behaviour to an address the stub has not mapped — an access violation
+        // that takes the test process down, the same wall `oracle.rs`'s "faults
+        // inside the stub" exemption names. So the rule is pinned by hand, in
+        // `tests/enter_leave_operand_size_test.rs`, where the wrong answer can
+        // be arranged to be a value instead of a fault.
         form(
             Case::new("leavew", vec![0x66, 0xC9])
                 .defined(ALL)

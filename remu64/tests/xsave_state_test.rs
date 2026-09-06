@@ -54,16 +54,32 @@
 //!   file, split across two separately requestable components, which is why
 //!   `XRSTOR`'s component 1 uses the *legacy* XMM write.
 //! * **The components are separately requestable** through EDX:EAX. Component
-//!   0 owns bytes 0-23 and 32-159; component 1 owns bytes 24-31 and 160-415;
-//!   component 2 owns 576-831. Saving one must not write another's bytes, and
-//!   restoring one must not disturb another's registers.
+//!   0 owns bytes 0-23 and 32-159; component 1 owns 160-415; component 2 owns
+//!   576-831. Saving one must not write another's bytes, and restoring one
+//!   must not disturb another's registers.
+//! * **MXCSR and MXCSR_MASK, bytes 24-31, belong to no component**, and this
+//!   entry gave them to component 1 until P1.15 — a sentence the file's own
+//!   `component_two_and_the_legacy_region_do_not_write_over_each_other`
+//!   contradicts, since that test is the one that measured a component-2
+//!   request writing those eight bytes. The rules are three, one per
+//!   instruction: `XSAVE` writes them when `RFBM[1] = 1` **or** `RFBM[2] = 1`;
+//!   `XSAVEC` writes them only for component 1; and `XRSTOR` of a
+//!   *standard-format* image loads MXCSR from +24 whenever either vector
+//!   component is requested, regardless of `XSTATE_BV[1]`, while `XRSTOR` of a
+//!   *compacted* image does follow `XSTATE_BV[1]`.
 //! * **`XRSTOR` initializes rather than skips.** For a component whose RFBM
 //!   bit is set but whose XSTATE_BV bit is clear, the component is loaded with
 //!   its *initial configuration* — for x87 that is FCW `0x037F`, FSW 0, tag
-//!   word `0xFFFF`, TOP 0 and zeroed registers; for SSE, MXCSR `0x1F80` and
-//!   zeroed XMM registers; for `YMM_Hi128`, bits 255:128 of every YMM register
-//!   zeroed with the low halves untouched. Leaving the old state in place is
-//!   not the same thing.
+//!   word `0xFFFF`, TOP 0 and zeroed registers; for SSE, zeroed XMM registers;
+//!   for `YMM_Hi128`, bits 255:128 of every YMM register zeroed with the low
+//!   halves untouched. Leaving the old state in place is not the same thing.
+//!   **MXCSR is the exception, and this entry used to fold it in.** `0x1F80` is
+//!   the initial value only for a *compacted* image whose `XSTATE_BV[1]` is
+//!   clear; from a *standard-format* image MXCSR is loaded from offset +24
+//!   whichever way `XSTATE_BV[1]` sits, because MXCSR is not component 1's.
+//!   `xrstor64_initializes_a_component_whose_xstate_bv_bit_is_clear` builds a
+//!   compacted header on purpose, so its `0x1F80` is right; the standard-format
+//!   MXCSR path is not asserted in this file.
 //!
 //! Every value seeded below is one the fabricating code could not have
 //! produced: a control word that is not `0x037F`, a status word that is not

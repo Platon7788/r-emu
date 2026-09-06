@@ -156,7 +156,22 @@ fn test_syscall() {
     let expected_return = base + code.len() as u64 - 1; // Points to the nop after syscall
     assert_eq!(rcx, expected_return);
 
-    // R11 should contain RFLAGS (even if all flags are clear, bit 1 is always set)
+    // The SDM's SYSCALL is two register writes, not one: `RCX <- RIP` above and
+    // `R11 <- RFLAGS`. This file stated the second as a bare comment and
+    // asserted nothing, and SYSCALL is in the differential oracle's "faults
+    // inside the stub" exemption, so nothing anywhere checked it. P1.15 turned
+    // the sentence into an assertion.
+    assert_eq!(
+        engine.reg_read(Register::R11),
+        engine.flags_read().bits(),
+        "SYSCALL must copy RFLAGS into R11"
+    );
+    assert_ne!(
+        engine.reg_read(Register::R11),
+        0,
+        "and RFLAGS is never zero -- bit 1 is hardwired to 1 -- so a handler \
+         that left R11 alone cannot pass the comparison above by accident"
+    );
 }
 
 #[test]

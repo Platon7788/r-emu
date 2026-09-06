@@ -109,9 +109,27 @@ fn af_does_not_carry_over_between_instructions() {
     );
 }
 
+/// **The one assertion in this file about a flag the SDM does not define.**
+///
+/// `AND`/`OR`/`XOR`/`TEST` clear CF and OF and set SF, ZF and PF from the
+/// result; *"the state of the AF flag is undefined"*. So this pins a choice
+/// rather than a rule, and the choice was checked against the machine rather
+/// than assumed — P1.15 ran all three on this host with AF seeded to 1 first,
+/// which is the only shape that distinguishes "cleared" from "left alone":
+///
+/// ```text
+/// and  (AF seeded 1): CF=0 PF=1 AF=0 ZF=0 SF=0 OF=0
+/// or   (AF seeded 1): CF=0 PF=1 AF=0 ZF=0 SF=1 OF=0
+/// test (AF seeded 1): CF=0 PF=1 AF=0 ZF=0 SF=0 OF=0
+/// ```
+///
+/// remu64 agrees with the silicon, and the differential oracle is right to say
+/// nothing (`alu_forms.rs` leaves AF out of `defined` for this family). If a
+/// future change makes this fail, that is a decision about an undefined flag to
+/// be argued, not a regression to be reverted.
 #[test]
 fn logical_ops_clear_af() {
-    // Set AF, then AND — hardware clears AF for the logical ops.
+    // add al,1 with al=0x0F sets AF; the AND that follows must clear it.
     let flags = run(&[0x04, 0x01, 0x24, 0xFF], 2, |e| {
         e.reg_write(Register::RAX, 0x0F)
     });

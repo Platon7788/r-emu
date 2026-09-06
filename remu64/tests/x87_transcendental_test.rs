@@ -27,7 +27,10 @@
 //!
 //! * `F2XM1`: ST(0) := 2^ST(0) − 1. No stack motion.
 //! * `FYL2X`: ST(1) := ST(1) * log2(ST(0)), then pop — result in the new ST(0).
-//! * `FYL2XP1`: ST(1) := ST(1) * log2(ST(0) + 1), then pop.
+//! * `FYL2XP1`: ST(1) := ST(1) * log2(ST(0) + 1), then pop. **ST(0) is
+//!   restricted** to about `-(1 - sqrt(2)/2) .. (sqrt(2) - 1)`; outside that
+//!   the SDM says the result is undefined, so an argument outside it pins an
+//!   implementation rather than testing one.
 //! * `FPATAN`: ST(1) := atan2(ST(1), ST(0)), then pop.
 //! * `FSIN`/`FCOS`: replace ST(0) with sin/cos when `|ST(0)| < 2^63` (C2
 //!   cleared); otherwise leave ST(0) unchanged and set C2 ("source out of
@@ -135,10 +138,26 @@ fn fyl2x_computes_y_log2_x_and_pops() {
 
 // -------------------------------------------------------------------- fyl2xp1
 
+/// **Every argument here is inside `FYL2XP1`'s architectural domain**, which is
+/// the correction P1.15 made to this test.
+///
+/// The SDM restricts ST(0) to roughly `-(1 - sqrt(2)/2) .. (sqrt(2) - 1)` —
+/// about `-0.2929 .. 0.4142` — and says in as many words that outside it *the
+/// result is undefined*. This roster ran `x = 7.0` and `x = -0.5`, both far
+/// outside, and asserted the mathematically correct 9.0 and -5.0 for them. Those
+/// are perfectly good numbers and the architecture does not promise them, so the
+/// assertions pinned whatever this implementation happened to compute — the
+/// undefined-result class this whole audit is about, arriving through an input
+/// rather than through a flag.
+///
+/// The near-zero case is kept for the reason it was added, with one caveat
+/// written down: `assert_close`'s tolerance is `1e-12 * max(|expect|, 1)`, so
+/// at `x = 1e-9` it is an *absolute* 1e-12 and a naive `log2(1.0 + x)` — which
+/// errs by about 3e-16 there — passes it too. The case documents the intent; it
+/// does not discriminate.
 #[test]
 fn fyl2xp1_computes_y_log2_x_plus_one_and_pops() {
-    // Includes a value very near zero, where ln_1p earns its keep.
-    for (y, x) in [(3.0f64, 7.0f64), (2.0, 1e-9), (5.0, -0.5), (1.0, 0.0)] {
+    for (y, x) in [(3.0f64, 0.4f64), (2.0, 1e-9), (5.0, -0.25), (1.0, 0.0)] {
         let mut e = engine();
         let mut code = load_two(&mut e, y, x);
         code.extend_from_slice(&assemble(|a| a.fyl2xp1()));
@@ -174,6 +193,10 @@ fn fsin_computes_sine_and_clears_c2() {
         let mut e = engine();
         let mut code = load_one(&mut e, x);
         code.extend_from_slice(&assemble(|a| a.fsin()));
+        // C2 is dirtied first, or 'clears C2' cannot fail: a fresh engine's
+        // status word is already zero, so a handler that never touches C2
+        // passes an unseeded assertion.
+        e.cpu.fpu.status_word |= FPU_SW_C2;
         run(&mut e, &code, 2);
 
         assert_eq!(e.cpu.fpu.top, 7, "fsin does not move the stack");
@@ -219,6 +242,10 @@ fn fcos_computes_cosine_and_clears_c2() {
         let mut e = engine();
         let mut code = load_one(&mut e, x);
         code.extend_from_slice(&assemble(|a| a.fcos()));
+        // C2 is dirtied first, or 'clears C2' cannot fail: a fresh engine's
+        // status word is already zero, so a handler that never touches C2
+        // passes an unseeded assertion.
+        e.cpu.fpu.status_word |= FPU_SW_C2;
         run(&mut e, &code, 2);
 
         assert_eq!(e.cpu.fpu.top, 7);
@@ -239,6 +266,10 @@ fn fsincos_pushes_cos_over_sin_and_clears_c2() {
         let mut e = engine();
         let mut code = load_one(&mut e, x);
         code.extend_from_slice(&assemble(|a| a.fsincos()));
+        // C2 is dirtied first, or 'clears C2' cannot fail: a fresh engine's
+        // status word is already zero, so a handler that never touches C2
+        // passes an unseeded assertion.
+        e.cpu.fpu.status_word |= FPU_SW_C2;
         run(&mut e, &code, 2);
 
         // fld -> TOP 7; fsincos pushes -> TOP 6. ST(0)=cos, ST(1)=sin.
@@ -274,6 +305,10 @@ fn fptan_pushes_one_over_tan_and_clears_c2() {
         let mut e = engine();
         let mut code = load_one(&mut e, x);
         code.extend_from_slice(&assemble(|a| a.fptan()));
+        // C2 is dirtied first, or 'clears C2' cannot fail: a fresh engine's
+        // status word is already zero, so a handler that never touches C2
+        // passes an unseeded assertion.
+        e.cpu.fpu.status_word |= FPU_SW_C2;
         run(&mut e, &code, 2);
 
         // fld -> TOP 7; fptan pushes 1.0 -> TOP 6. ST(0)=1.0, ST(1)=tan.

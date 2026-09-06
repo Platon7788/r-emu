@@ -183,9 +183,21 @@ fn test_andn_alternating_bits() {
     assert!(!engine.cpu.rflags.contains(remu64::Flags::ZF));
     assert!(engine.cpu.rflags.contains(remu64::Flags::SF)); // Negative
 
-    // Verify parity flag (even number of bits in low byte)
-    // 0xAA = 10101010 = 4 ones = even parity
-    assert!(engine.cpu.rflags.contains(remu64::Flags::PF));
+    // There was a PF assertion here, and it asserted the opposite of what
+    // hardware does. The SDM's ANDN: "SF and ZF are updated based on the
+    // result. OF and CF flags are cleared. **AF and PF flags are undefined.**"
+    // The assertion read the result's low byte (0xAA, four set bits, even
+    // parity) and demanded PF — a parity rule the architecture does not give
+    // this instruction. Executed on the host, with PF seeded both ways:
+    //
+    //   andn(0x55555555, 0xAAAAAAAA) PF seeded 0 -> 0xaaaaaaaa  PF=0
+    //   andn(0x55555555, 0xAAAAAAAA) PF seeded 1 -> 0xaaaaaaaa  PF=0
+    //
+    // The silicon clears PF regardless of the result's parity. Nothing is
+    // asserted in its place: `Case::defined` in `differential/bmi_forms.rs`
+    // already leaves AF and PF out of the comparison for this family, which is
+    // the right treatment of an undefined flag, and pinning remu64's answer
+    // here would only re-create the defect one value along.
 }
 
 #[test]

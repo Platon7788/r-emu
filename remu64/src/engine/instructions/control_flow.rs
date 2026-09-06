@@ -534,19 +534,44 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
+    /// `LEAVE` — tear the frame down, at the **two different widths** the SDM
+    /// gives it.
+    ///
+    /// This is the one instruction in the pair whose halves do not share a
+    /// width, and reading `enter_leave_width` as if they did was a shipped bug:
+    ///
+    /// ```text
+    /// IF StackAddressSize = 32 THEN ESP <- EBP;
+    ///   ELSE IF StackAddressSize = 64 THEN RSP <- RBP;
+    ///   ELSE (* 16 *) SP <- BP; FI;
+    /// IF OperandSize = 32 THEN EBP <- Pop();
+    ///   ELSE IF OperandSize = 64 THEN RBP <- Pop();
+    ///   ELSE (* 16 *) BP <- Pop(); FI;
+    /// ```
+    ///
+    /// The transfer follows the **stack-address size** — the engine mode, i.e.
+    /// `stack_width` — and only the pop follows the `66h`-selected operand size.
+    /// So `66 C9` in 64-bit mode copies the *whole* of RBP into RSP and then
+    /// pops two bytes into BP, leaving RBP's upper 48 bits standing. Measured on
+    /// hardware rather than reasoned: with RBP pointed at a frame far from the
+    /// stack and RSP's low 16 bits poisoned so the two rules disagree, `leavew`
+    /// lands RSP on RBP's full 64-bit value. `ENTER` is not like this — its
+    /// frame-pointer store *is* operand-sized, which is why `execute_enter`
+    /// above uses `slot` for it and why the asymmetry is worth stating twice.
+    ///
+    /// The differential oracle has a `leavew` case and structurally cannot
+    /// catch this; see `tests/differential/final_forms.rs`.
     pub(crate) fn execute_leave(&mut self, inst: &Instruction) -> Result<()> {
-        // LEAVE: Destroy stack frame before returning
-        // Equivalent to: (E/R)SP = (E/R)BP; POP (E/R)BP, both at the `66h`
-        // operand-selected width.
         let slot = enter_leave_width(inst);
         let sp_width = self.engine.stack_width();
 
-        // Set (E/R)SP to (E/R)BP.
-        let rbp_value = mask_to_width(self.engine.cpu.read_reg(Register::RBP), slot);
-        self.write_frame_reg(Register::RSP, rbp_value, slot);
+        // (E/R)SP <- (E/R)BP, at the stack-address size.
+        let rbp_value = mask_to_width(self.engine.cpu.read_reg(Register::RBP), sp_width);
+        self.write_frame_reg(Register::RSP, rbp_value, sp_width);
 
-        // Pop (E/R)BP from the address (E/R)SP now holds — read through the
-        // full register since only the low `slot` bytes of it just changed.
+        // Pop (E/R)BP from the address (E/R)SP now holds, `slot` bytes wide —
+        // this is the half the `66h` prefix governs, so a `leavew` writes BP
+        // and leaves the rest of RBP alone.
         let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
         let old_rbp = self.read_memory_sized(sp, slot)?;
         self.write_frame_reg(Register::RBP, old_rbp, slot);

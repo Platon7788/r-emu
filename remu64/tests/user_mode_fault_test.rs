@@ -121,11 +121,44 @@ fn into_only_traps_when_the_overflow_flag_is_set() {
 /// The distinction this variant exists to draw: an instruction remu64 simply
 /// has not implemented must still report `UnsupportedInstruction`, or the new
 /// variant would mean nothing.
+///
+/// **It used to probe `0F 3A 0F C1 04` and call it "palignr — SSSE3, not in
+/// remu64's roster".** `PALIGNR` has been in the roster for a long time:
+/// `isa_surface.expected` records `Palignr_xmm_xmmm128_imm8`, both VEX forms
+/// and the 128/256-bit EVEX forms as `Executes`. Those bytes carry no `66h`, so
+/// they are the **MM** encoding, and what refused them was the MM operand —
+/// which `mmx_refusal_test.rs` already sweeps in both operand shapes at both
+/// bitnesses, and whose header names this very assertion as the one incidental
+/// MMX row it caught. So the test measured MMX refusal twice and the contrast
+/// it is named for not at all.
+///
+/// It now probes a row `isa_surface.expected` calls `NoArm` — a genuinely
+/// undispatched, ordinary, user-mode 32-bit instruction — and **asserts the
+/// decode** rather than describing it, so the day `BOUND` gains an arm this
+/// fails at the `Code` check with a name to grep for instead of quietly
+/// measuring something else.
 #[test]
 fn an_unimplemented_instruction_is_still_reported_as_unsupported() {
-    // 0F 3A 0F     palignr — SSSE3, not in remu64's roster.
+    use iced_x86::{Code, Decoder, DecoderOptions};
+
+    // 62 4D 00     bound ecx, qword ptr [ebp+0]  -- Bound_r32_m3232.
+    // EBP is used as the base so the ModRM byte cannot be mistaken for a
+    // register form, which is what would turn `62` into an EVEX prefix.
+    let bytes = [0x62u8, 0x4D, 0x00];
+    let mut decoder = Decoder::with_ip(32, &bytes, CODE, DecoderOptions::NONE);
+    let decoded = decoder.decode();
+    assert_eq!(
+        decoded.code(),
+        Code::Bound_r32_m3232,
+        "the probe must be the instruction this test claims it is"
+    );
+    assert_eq!(decoded.len(), bytes.len(), "and nothing else after it");
+
     let mut e = engine(EngineMode::Mode32);
-    match run_one(&mut e, &[0x0F, 0x3A, 0x0F, 0xC1, 0x04]) {
+    // Point the frame register at mapped memory, so a refusal cannot be an
+    // unmapped-memory error wearing a disguise.
+    e.reg_write(Register::RBP, 0x7000);
+    match run_one(&mut e, &bytes) {
         Err(remu64::EmulatorError::UnsupportedInstruction(_)) => {}
         other => panic!("expected UnsupportedInstruction, got {other:?}"),
     }

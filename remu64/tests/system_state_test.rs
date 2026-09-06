@@ -15,8 +15,21 @@
 //!   flag written — notably CF is *not*.
 //! * `SGDT`/`SIDT`: store a pseudo-descriptor of a 2-byte limit followed by
 //!   the base, 4 bytes wide in 32-bit mode and 8 in 64-bit.
-//! * `SLDT`/`SMSW` with a register destination zero-extend to the operand
-//!   size; with a memory destination they write exactly 16 bits.
+//! * `SLDT` with a register destination zero-extends: the SDM says the
+//!   high-order 16 bits of a 32-bit register "are cleared for the Pentium 4,
+//!   Intel Xeon, and P6 family processors" and undefined only on the 386/486.
+//! * `SMSW` with a register destination does **not**. Its upper 16 bits are
+//!   architecturally undefined, and on P6-family and later they are filled from
+//!   the upper 16 bits of CR0 — which is why the test below expects the whole
+//!   of `0x8005_0033` back and not `0x0033`. This entry read "`SLDT`/`SMSW` …
+//!   zero-extend to the operand size" until P1.15, which is a rule the file's
+//!   own test contradicted. Measured on this host:
+//!
+//!   ```text
+//!   smsw r32 = 0x0000000080050033   (upper 16 bits = 0x8005, from CR0)
+//!   sldt r32 = 0x0000000000000000
+//!   ```
+//! * With a memory destination both write exactly 16 bits.
 
 use remu64::{Engine, EngineMode, Flags, Permission, Register, memory::MemoryTrait as _};
 

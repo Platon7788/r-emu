@@ -72,14 +72,24 @@
 //! # What is deliberately not here
 //!
 //! - **`Leavew` and `Enterw_imm16_imm8`** — the `66`-prefixed 16-bit frame
-//!   forms. They are on the candidate list and they do not belong: `66 C9`
-//!   decodes as `Leavew` in *64-bit* mode too, and remu64 picks the slot width
-//!   from the `Code` variant (`enter_leave_width`), not from the engine mode.
-//!   The only thing that differs between the modes for those two encodings is
-//!   the width the stack pointer *wraps* at, and this oracle cannot reach a
-//!   wrap: the excursion pins ESP to the middle of a scratch page, so no draw
-//!   can bring it near 0 or 4 GiB. A case for them would run the same code
-//!   through the same values and agree for free. `Pushaw`/`Popaw` are here
+//!   forms. They are on the candidate list and they do not belong, but **the
+//!   reason this note used to give was wrong, and it was wrong in the way P1.15
+//!   exists to catch**. It read: "remu64 picks the slot width from the `Code`
+//!   variant (`enter_leave_width`), not from the engine mode. The only thing
+//!   that differs between the modes for those two encodings is the width the
+//!   stack pointer *wraps* at." That is a description of the implementation
+//!   offered as a reason not to test it, and the implementation was wrong:
+//!   `LEAVE`'s `(E/R)SP <- (E/R)BP` transfer follows the **stack-address**
+//!   size, so it differs between the modes by more than a wrap, and remu64 was
+//!   using the operand size for it. See `execute_leave` and
+//!   `tests/enter_leave_operand_size_test.rs`.
+//!
+//!   The *conclusion* survives on its own footing: this oracle points EBP at a
+//!   fixed offset from the entry ESP inside one 64 KiB-aligned scratch region,
+//!   so a 16-bit and a 32-bit copy land on the same address on every draw, and
+//!   the input that separates them faults inside the stub. A case here would
+//!   run the same code through the same values and agree for free.
+//!   `Pushaw`/`Popaw` are here
 //!   precisely because they are *not* in that position — they have no 64-bit
 //!   encoding at all, and their 2-byte slots reach a register-write path
 //!   (`write_reg_sized` below four bytes) that preserves the upper half of each

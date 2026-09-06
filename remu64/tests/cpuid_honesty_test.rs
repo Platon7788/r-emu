@@ -339,8 +339,13 @@ fn table() -> Vec<Row> {
                 ("movntq [rax], mm0", |a| a.movntq(ptr(rax), mm0)),
             ]),
         },
-        // Gap: FXRSTOR64 (the REX.W form) has no dispatch arm, though FXSAVE,
-        // FXSAVE64 and FXRSTOR do. A variant hole, not a feature hole.
+        // P1.15: this line named a gap that `isa_surface.expected` says is
+        // closed. Rewritten to point at the generated file instead of
+        // repeating it, because a hand-carried gap list beside a generated
+        // artefact is this tree's most-repeated defect and this one had gone
+        // stale in six places at once.
+        // All four of FXSAVE, FXSAVE64, FXRSTOR and FXRSTOR64 dispatch.
+        // `isa_surface.expected` is the authority; grep it for `Fxrstor64`.
         Row {
             leaf: 1,
             subleaf: 0,
@@ -352,8 +357,14 @@ fn table() -> Vec<Row> {
                 ("fxrstor [rax]", |a| a.fxrstor(ptr(rax))),
             ]),
         },
-        // Partial family — see the module note. Missing: SQRTPS/SQRTSS,
-        // MAXPS/MINPS, ANDNPS, RCPPS, RSQRTPS, MOVMSKPS, MOVNTPS.
+        // P1.15: this line named a gap that `isa_surface.expected` says is
+        // closed. Rewritten to point at the generated file instead of
+        // repeating it, because a hand-carried gap list beside a generated
+        // artefact is this tree's most-repeated defect and this one had gone
+        // stale in six places at once.
+        // The nine this named -- SQRTPS/SQRTSS, MAXPS/MINPS, ANDNPS, RCPPS,
+        // RSQRTPS, MOVMSKPS, MOVNTPS -- all Execute now. What SSE still lacks
+        // is the MMX-interop half the module note lists, and only that.
         Row {
             leaf: 1,
             subleaf: 0,
@@ -367,8 +378,15 @@ fn table() -> Vec<Row> {
                 ("ldmxcsr [rax]", |a| a.ldmxcsr(dword_ptr(rax))),
             ]),
         },
-        // Partial family — missing ADDPD/MULPD/SUBPD/DIVPD, SQRTPD,
-        // COMISD/UCOMISD, ANDPD/XORPD, MOVHPD/MOVLPD, CVTPD2DQ.
+        // P1.15: this line named a gap that `isa_surface.expected` says is
+        // closed. Rewritten to point at the generated file instead of
+        // repeating it, because a hand-carried gap list beside a generated
+        // artefact is this tree's most-repeated defect and this one had gone
+        // stale in six places at once.
+        // Every one this named -- ADDPD/MULPD/SUBPD/DIVPD, SQRTPD,
+        // COMISD/UCOMISD, ANDPD/XORPD, MOVHPD/MOVLPD, CVTPD2DQ -- Executes.
+        // SSE2's remaining hole is the MMX-interop conversions, per the
+        // module note.
         Row {
             leaf: 1,
             subleaf: 0,
@@ -728,8 +746,13 @@ fn table() -> Vec<Row> {
             feature: "CMPXCHG16B",
             promise: Instructions(&[("cmpxchg16b [rax]", |a| a.cmpxchg16b(xmmword_ptr(rax)))]),
         },
-        // Partial family — MOVNTDQA has no dispatch arm; everything else in
-        // SSE4.1 does.
+        // P1.15: this line named a gap that `isa_surface.expected` says is
+        // closed. Rewritten to point at the generated file instead of
+        // repeating it, because a hand-carried gap list beside a generated
+        // artefact is this tree's most-repeated defect and this one had gone
+        // stale in six places at once.
+        // `Movntdqa_xmm_m128` Executes. The SSE4.1 rows this file still
+        // classifies as absent are named in the module note, not here.
         Row {
             leaf: 1,
             subleaf: 0,
@@ -881,8 +904,14 @@ fn table() -> Vec<Row> {
             feature: "OSXSAVE (XGETBV)",
             promise: Instructions(&[("xgetbv", |a| a.xgetbv())]),
         },
-        // Partial family — missing VEXTRACTF128, VPERM2F128, the VEX scalar
-        // forms (VADDSD/VADDSS/VMOVSS/VMOVSD), VROUND*, VBLEND*, VCVT*.
+        // P1.15: this line named a gap that `isa_surface.expected` says is
+        // closed. Rewritten to point at the generated file instead of
+        // repeating it, because a hand-carried gap list beside a generated
+        // artefact is this tree's most-repeated defect and this one had gone
+        // stale in six places at once.
+        // VEXTRACTF128, VPERM2F128, VADDSD/VADDSS, VMOVSS/VMOVSD, VROUNDPS,
+        // VBLENDPS and VCVTPS2PD all Execute. AVX's remaining hole is
+        // VPERMILPS/PD and VTESTPS/PD, per the module note.
         Row {
             leaf: 1,
             subleaf: 0,
@@ -937,8 +966,13 @@ fn table() -> Vec<Row> {
                 ("tzcnt eax, ecx", |a| a.tzcnt(eax, ecx)),
             ]),
         },
-        // Partial family — missing the VEX.256 forms of PMOVSX/PMOVZX, PHADD,
-        // PMADDWD/VPMADDUBSW and MPSADBW.
+        // P1.15: this line named a gap that `isa_surface.expected` says is
+        // closed. Rewritten to point at the generated file instead of
+        // repeating it, because a hand-carried gap list beside a generated
+        // artefact is this tree's most-repeated defect and this one had gone
+        // stale in six places at once.
+        // The VEX.256 forms this named -- VPMOVSXBW, VPHADDW, VPMADDWD,
+        // VPMADDUBSW and VMPSADBW on ymm -- all Execute.
         Row {
             leaf: 7,
             subleaf: 0,
@@ -1472,4 +1506,45 @@ fn deliberately_cleared_bits_stay_cleared_until_their_instructions_land() {
             landed
         );
     }
+}
+
+/// **Every leaf the table reads has to be inside the maximum `CPUID` reports**,
+/// or none of the rows above means anything.
+///
+/// The SDM's rule for an input above the maximum is not "return zeros": the
+/// processor returns *the highest basic leaf's* data. So if the maximum ever
+/// came down past leaf 7 or leaf `0x0D`, `word(7, 0, Ebx)` would go on
+/// returning a perfectly plausible 32-bit number — a different leaf's — and
+/// every row over it would keep passing while measuring the wrong register.
+/// That is the failure this file is least able to notice from the inside, and
+/// until P1.15 nothing checked it. `docs/ROADMAP.md` 3C.8 lowered both maxima,
+/// which is exactly the kind of change that could have walked past a row.
+///
+/// The bound is derived from the table rather than written down, so a row added
+/// over a new leaf carries its own requirement.
+#[test]
+fn every_leaf_the_table_reads_is_within_the_reported_maximum() {
+    let basic_max = cpuid(0, 0).0;
+    let extended_max = cpuid(0x8000_0000, 0).0;
+
+    for row in table() {
+        let (max, which) = if row.leaf >= 0x8000_0000 {
+            (extended_max, "CPUID.(80000000H):EAX")
+        } else {
+            (basic_max, "CPUID.(0):EAX")
+        };
+        assert!(
+            row.leaf <= max,
+            "the table reads leaf {:#x} for {}, but {which} reports a maximum of {max:#x}; \
+             above the maximum a processor answers with the highest leaf's data, so this row \
+             would be measuring a different register and still passing",
+            row.leaf,
+            row.feature
+        );
+    }
+
+    assert!(
+        extended_max >= 0x8000_0000,
+        "the extended maximum must at least name itself"
+    );
 }

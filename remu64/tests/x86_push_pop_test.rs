@@ -216,9 +216,14 @@ fn push_then_pop_round_trips_in_32bit_mode() {
 /// POPFQ's "keep the bits above this width" term kept *every* current bit, so
 /// the result was `current | popped` and no flag could ever be cleared.
 ///
-/// Only the 64-bit forms were affected — the 32- and 16-bit ones shift by less
-/// than 64 — which is why the two widths are tested side by side here. Both
-/// sites now go through `width_mask`, which guards the full width.
+/// Only the 64-bit forms were affected — a narrower form shifts by less than 64
+/// — which is why two widths are tested side by side here. The narrow one is
+/// **`PUSHFW`**, not `PUSHFD`: in 64-bit mode `PUSHF`/`POPF` default to a
+/// 64-bit operand size and a 32-bit form is not encodable at all, so `66 9C`
+/// is `PUSHFW` and pushes two bytes. This comment and the label in the table
+/// below both said "the 32-bit form" until P1.15; the width assertion was
+/// right, the name was not, and a reader could have gone looking for a 32-bit
+/// path that does not exist here.
 ///
 /// Reported from an x64 VMProtect trace, where handlers bracket their work in
 /// `pushfq ... popfq` to keep the guest's flags intact.
@@ -229,10 +234,10 @@ fn pushfq_pushes_the_live_flags_and_popfq_can_clear_them() {
     // Bit 1 is hardwired to 1 and IF is what any user-mode thread runs with.
     const BASE: u64 = 0x202;
 
-    // PUSHFQ must write the flags, not zero. The 32-bit form is the control.
+    // PUSHFQ must write the flags, not zero. The 16-bit form is the control.
     for (name, code, width) in [
         ("pushfq", vec![0x9Cu8], 8usize),
-        ("pushfd", vec![0x66, 0x9C], 2),
+        ("pushfw", vec![0x66, 0x9C], 2),
     ] {
         let mut e = engine(EngineMode::Mode64);
         e.reg_write(Register::RFLAGS, BASE | ZF | CF);
