@@ -406,6 +406,13 @@ where
     fn protections_are_synthetic(&self) -> bool {
         <MinidumpLoader<'a> as ProcessTrait>::protections_are_synthetic(*self)
     }
+    // Forwarded rather than left to the trait default, even though both are
+    // `false` today: a delegating impl that answers on its own behalf is a
+    // second copy of the fact, and the day the owner's answer changes this one
+    // silently would not.
+    fn teb_is_synthetic(&self) -> bool {
+        <MinidumpLoader<'a> as ProcessTrait>::teb_is_synthetic(*self)
+    }
     fn guessed_protection_regions(&self) -> Vec<(u64, usize)> {
         <MinidumpLoader<'a> as ProcessTrait>::guessed_protection_regions(*self)
     }

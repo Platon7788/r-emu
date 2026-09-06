@@ -202,7 +202,16 @@ impl WinEnvState {
 /// A dump that records bare leaf names rather than full paths (some writers do)
 /// keeps the old behaviour, because there is no recorded directory to compare
 /// against and refusing every path lookup would be worse than accepting one.
-fn module_name_matches(requested: &str, recorded: &str) -> bool {
+///
+/// **Public because a second process source now needs the same rule.**
+/// [`PeProcess::get_module_by_name`](crate::PeProcess) answers for a module
+/// that came off disk rather than out of a dump, and if it matched names its
+/// own way the two sources would disagree about whether
+/// `GetModuleHandleW(L"foo")` finds `foo.dll` — which is the shape of bug the
+/// dual-architecture plan's 2×2 exists to prevent. There is one rule, it is the
+/// one measured against the host in `rdex/tests/winapi_host_oracle.rs`, and it
+/// lives here.
+pub fn module_name_matches(requested: &str, recorded: &str) -> bool {
     if module_leaf(requested) != module_leaf(recorded) {
         return false;
     }

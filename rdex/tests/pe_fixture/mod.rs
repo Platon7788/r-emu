@@ -1,0 +1,582 @@
+//! The smallest PE that can prove a loader ran something.
+//!
+//! `pe_image_test.rs` already has a builder, and it is the right one for what it
+//! does: corrupt one header field at a time and check the refusal. This is a
+//! different job — build a *well-formed* image with an import directory, at
+//! either width, whose section RVAs are fixed constants so that the machine code
+//! in it can be hand-assembled against them before the file exists.
+//!
+//! Everything here is deliberately fixed rather than computed: `.text` is always
+//! at [`TEXT_RVA`], the import data always at [`RDATA_RVA`], and so on. A
+//! fixture whose layout moved would make every hand-written `call [rip+disp32]`
+//! in the tests wrong in a way that looks like an emulator bug.
+//!
+//! Shared by `pe_process_test.rs` and `pe_imports_test.rs`, which is why it is
+//! a directory module rather than a second copy.
+
+#![allow(dead_code)]
+
+/// Section alignment: remu64's page size, the smallest `PeImage` accepts.
+pub const SECTION_ALIGNMENT: u32 = 0x1000;
+/// File alignment, as MSVC emits it.
+pub const FILE_ALIGNMENT: u32 = 0x200;
+/// Where the headers stop.
+pub const SIZE_OF_HEADERS: u32 = 0x400;
+
+/// Where executable code goes in every fixture below.
+pub const TEXT_RVA: u32 = 0x1000;
+/// Where the import directory, its thunk tables and its strings go.
+pub const RDATA_RVA: u32 = 0x2000;
+/// Where a writable global goes — the one a base relocation moves.
+pub const DATA_RVA: u32 = 0x3000;
+/// Where the relocation block goes.
+pub const RELOC_RVA: u32 = 0x4000;
+/// One past the last section.
+pub const SIZE_OF_IMAGE: u32 = 0x5000;
+
+/// The preferred base of every 64-bit fixture. A typical MSVC `/DYNAMICBASE`
+/// EXE base, so it looks like something an analyst would recognise.
+pub const PREFERRED_BASE_64: u64 = 0x0001_4000_0000;
+/// The preferred base of every 32-bit fixture.
+pub const PREFERRED_BASE_32: u64 = 0x1000_0000;
+
+pub const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
+pub const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040;
+pub const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+pub const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
+pub const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+
+pub const IMAGE_REL_BASED_ABSOLUTE: u16 = 0;
+pub const IMAGE_REL_BASED_HIGHLOW: u16 = 3;
+pub const IMAGE_REL_BASED_DIR64: u16 = 10;
+
+pub const DIRECTORY_IMPORT: usize = 1;
+pub const DIRECTORY_BASERELOC: usize = 5;
+
+pub const MACHINE_AMD64: u16 = 0x8664;
+pub const MACHINE_I386: u16 = 0x14c;
+
+/// What one import names.
+#[derive(Clone, Debug)]
+pub enum Wanted {
+    /// Imported by name.
+    Name(&'static str),
+    /// Imported by ordinal, which carries no name at all.
+    Ordinal(u16),
+}
+
+/// One library and everything the image imports from it.
+#[derive(Clone, Debug)]
+pub struct Library {
+    pub name: &'static str,
+    pub wants: Vec<Wanted>,
+}
+
+impl Library {
+    pub fn new(name: &'static str, wants: &[Wanted]) -> Self {
+        Library {
+            name,
+            wants: wants.to_vec(),
+        }
+    }
+}
+
+/// A laid-out import directory: the bytes, where the directory starts, and
+/// which RVA each import's IAT slot landed at.
+///
+/// The IAT RVAs are the whole reason this is a separate step. Code that calls an
+/// import does it with `call qword ptr [rip+disp32]`, and the displacement has
+/// to be computed against the slot's RVA — which means the import layout has to
+/// exist before the code does, and both before the file does.
+pub struct ImportBlob {
+    /// RVA the blob is placed at.
+    pub rva: u32,
+    /// RVA of the descriptor array, which is what data directory 1 points at.
+    pub directory_rva: u32,
+    /// Size the data directory declares.
+    pub directory_size: u32,
+    /// How many libraries the descriptor array holds, before its null
+    /// terminator.
+    pub libraries: usize,
+    pub bytes: Vec<u8>,
+    /// `(library, what was wanted, IAT slot RVA)` in the order they were asked
+    /// for.
+    pub slots: Vec<(&'static str, Wanted, u32)>,
+}
+
+impl ImportBlob {
+    /// The IAT slot RVA of the named import.
+    pub fn slot_of(&self, name: &str) -> u32 {
+        self.slots
+            .iter()
+            .find(|(_, wanted, _)| matches!(wanted, Wanted::Name(n) if *n == name))
+            .map(|(_, _, rva)| *rva)
+            .unwrap_or_else(|| panic!("this fixture does not import `{name}`"))
+    }
+
+    /// The same blob with every descriptor's `OriginalFirstThunk` nulled, so the
+    /// names can only be read out of `FirstThunk`.
+    ///
+    /// Several linkers emit this, and every hand-built image does, so the
+    /// fallback is a common shape rather than a corner.
+    pub fn without_lookup_tables(&self) -> ImportBlob {
+        let mut bytes = self.bytes.clone();
+        for index in 0..self.libraries {
+            let at = index * 20;
+            bytes[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+        }
+        ImportBlob {
+            rva: self.rva,
+            directory_rva: self.directory_rva,
+            directory_size: self.directory_size,
+            libraries: self.libraries,
+            bytes,
+            slots: self.slots.clone(),
+        }
+    }
+
+    /// RVA of the first import lookup table, which the fixture places
+    /// immediately after the descriptor array.
+    pub fn lookup_table_rva(&self) -> u32 {
+        self.rva + 20 * (self.libraries as u32 + 1)
+    }
+
+    /// The IAT slot RVA of the import of `library` by ordinal `ordinal`.
+    pub fn ordinal_slot_of(&self, library: &str, ordinal: u16) -> u32 {
+        self.slots
+            .iter()
+            .find(|(lib, wanted, _)| {
+                *lib == library && matches!(wanted, Wanted::Ordinal(n) if *n == ordinal)
+            })
+            .map(|(_, _, rva)| *rva)
+            .unwrap_or_else(|| panic!("this fixture does not import {library}#{ordinal}"))
+    }
+}
+
+/// Lay out an import directory at `rva`, with `thunk_bytes`-wide thunks.
+///
+/// The order is descriptors, then one import lookup table and one import
+/// address table per library, then the hint/name entries, then the library name
+/// strings — which is roughly what a linker emits and, more to the point, keeps
+/// every forward reference resolvable in one pass because the sizes of the
+/// earlier parts are known from the counts alone.
+///
+/// **Both thunk tables are written**, `OriginalFirstThunk` and `FirstThunk`,
+/// with identical contents. That is what a linked image looks like before the
+/// loader touches it, and it is what makes "the names come out of one table and
+/// the addresses go into the other" observable: after binding, the two disagree,
+/// and a binder that wrote to the wrong one leaves them agreeing.
+pub fn build_import_blob(rva: u32, thunk_bytes: u32, libraries: &[Library]) -> ImportBlob {
+    let descriptor_size = 20u32;
+    let descriptors_len = descriptor_size * (libraries.len() as u32 + 1);
+
+    // Every thunk list is null-terminated, so a library with n imports needs
+    // n + 1 entries in each of its two tables.
+    let mut cursor = rva + descriptors_len;
+    let mut ilt_rvas = Vec::new();
+    let mut iat_rvas = Vec::new();
+    for library in libraries {
+        let entries = library.wants.len() as u32 + 1;
+        ilt_rvas.push(cursor);
+        cursor += entries * thunk_bytes;
+    }
+    for library in libraries {
+        let entries = library.wants.len() as u32 + 1;
+        iat_rvas.push(cursor);
+        cursor += entries * thunk_bytes;
+    }
+
+    // The hint/name entries: a u16 hint, the name, a NUL, padded to even.
+    let mut hint_name_rvas: Vec<Vec<u32>> = Vec::new();
+    let mut hint_name_bytes = Vec::new();
+    let hint_name_base = cursor;
+    for library in libraries {
+        let mut per_library = Vec::new();
+        for wanted in &library.wants {
+            match wanted {
+                Wanted::Ordinal(_) => per_library.push(0),
+                Wanted::Name(name) => {
+                    per_library.push(hint_name_base + hint_name_bytes.len() as u32);
+                    hint_name_bytes.extend_from_slice(&0u16.to_le_bytes());
+                    hint_name_bytes.extend_from_slice(name.as_bytes());
+                    hint_name_bytes.push(0);
+                    if !hint_name_bytes.len().is_multiple_of(2) {
+                        hint_name_bytes.push(0);
+                    }
+                }
+            }
+        }
+        hint_name_rvas.push(per_library);
+    }
+    cursor += hint_name_bytes.len() as u32;
+
+    // The library name strings.
+    let mut library_name_rvas = Vec::new();
+    let mut library_name_bytes = Vec::new();
+    let library_name_base = cursor;
+    for library in libraries {
+        library_name_rvas.push(library_name_base + library_name_bytes.len() as u32);
+        library_name_bytes.extend_from_slice(library.name.as_bytes());
+        library_name_bytes.push(0);
+    }
+    cursor += library_name_bytes.len() as u32;
+
+    let total = (cursor - rva) as usize;
+    let mut bytes = vec![0u8; total];
+    let put = |bytes: &mut Vec<u8>, at: u32, value: &[u8]| {
+        let at = (at - rva) as usize;
+        bytes[at..at + value.len()].copy_from_slice(value);
+    };
+
+    for index in 0..libraries.len() {
+        let descriptor = rva + descriptor_size * index as u32;
+        put(&mut bytes, descriptor, &ilt_rvas[index].to_le_bytes());
+        // TimeDateStamp and ForwarderChain stay zero: a non-zero TimeDateStamp
+        // is what marks an image as *bound*, and a bound image is precisely the
+        // thing this loader must ignore and rewrite.
+        put(
+            &mut bytes,
+            descriptor + 12,
+            &library_name_rvas[index].to_le_bytes(),
+        );
+        put(&mut bytes, descriptor + 16, &iat_rvas[index].to_le_bytes());
+    }
+
+    let ordinal_flag: u64 = if thunk_bytes == 8 { 1 << 63 } else { 1 << 31 };
+    let mut slots = Vec::new();
+    for (index, library) in libraries.iter().enumerate() {
+        for (entry, wanted) in library.wants.iter().enumerate() {
+            let value: u64 = match wanted {
+                Wanted::Ordinal(ordinal) => ordinal_flag | u64::from(*ordinal),
+                Wanted::Name(_) => u64::from(hint_name_rvas[index][entry]),
+            };
+            let encoded = value.to_le_bytes();
+            let offset = entry as u32 * thunk_bytes;
+            let slice = &encoded[..thunk_bytes as usize];
+            put(&mut bytes, ilt_rvas[index] + offset, slice);
+            put(&mut bytes, iat_rvas[index] + offset, slice);
+            slots.push((library.name, wanted.clone(), iat_rvas[index] + offset));
+        }
+    }
+
+    put(&mut bytes, hint_name_base, &hint_name_bytes);
+    put(&mut bytes, library_name_base, &library_name_bytes);
+
+    ImportBlob {
+        rva,
+        directory_rva: rva,
+        directory_size: descriptors_len,
+        libraries: libraries.len(),
+        bytes,
+        slots,
+    }
+}
+
+/// One section as the builder will place it.
+pub struct Section {
+    pub name: &'static str,
+    pub rva: u32,
+    pub characteristics: u32,
+    pub data: Vec<u8>,
+    /// `VirtualSize`; zero means "as big as the data".
+    pub virtual_size: u32,
+}
+
+impl Section {
+    pub fn new(name: &'static str, rva: u32, characteristics: u32, data: Vec<u8>) -> Self {
+        Section {
+            name,
+            rva,
+            characteristics,
+            data,
+            virtual_size: 0,
+        }
+    }
+
+    pub fn text(data: Vec<u8>) -> Self {
+        Section::new(
+            ".text",
+            TEXT_RVA,
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+            data,
+        )
+    }
+
+    /// The section imports live in, mapped **read-only** — which is where a real
+    /// image puts them and which is why binding has to write through
+    /// `write_code` rather than through a permission-respecting write.
+    pub fn rdata(data: Vec<u8>) -> Self {
+        Section::new(
+            ".rdata",
+            RDATA_RVA,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            data,
+        )
+    }
+
+    pub fn data(data: Vec<u8>) -> Self {
+        Section::new(
+            ".data",
+            DATA_RVA,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+            data,
+        )
+    }
+}
+
+/// A well-formed PE assembled from sections at fixed RVAs.
+pub struct Fixture {
+    pub machine: u16,
+    pub image_base: u64,
+    pub entry_point: u32,
+    pub sections: Vec<Section>,
+    /// `(index, rva, size)` data directories.
+    pub directories: Vec<(usize, u32, u32)>,
+}
+
+impl Fixture {
+    pub fn x64() -> Self {
+        Fixture {
+            machine: MACHINE_AMD64,
+            image_base: PREFERRED_BASE_64,
+            entry_point: 0,
+            sections: Vec::new(),
+            directories: Vec::new(),
+        }
+    }
+
+    pub fn x86() -> Self {
+        Fixture {
+            machine: MACHINE_I386,
+            image_base: PREFERRED_BASE_32,
+            ..Fixture::x64()
+        }
+    }
+
+    fn is_64_bit(&self) -> bool {
+        self.machine == MACHINE_AMD64
+    }
+
+    pub fn section(mut self, section: Section) -> Self {
+        self.sections.push(section);
+        self
+    }
+
+    pub fn imports(mut self, blob: &ImportBlob) -> Self {
+        self.sections.push(Section::rdata(blob.bytes.clone()));
+        self.directories
+            .push((DIRECTORY_IMPORT, blob.directory_rva, blob.directory_size));
+        self
+    }
+
+    /// Add a `.reloc` section holding one block for `page_rva` with the given
+    /// `(type, offset)` entries.
+    pub fn reloc_block(mut self, page_rva: u32, entries: &[(u16, u16)]) -> Self {
+        let mut block = Vec::new();
+        let size_of_block = 8 + 2 * entries.len() as u32;
+        block.extend_from_slice(&page_rva.to_le_bytes());
+        block.extend_from_slice(&size_of_block.to_le_bytes());
+        for (typ, offset) in entries {
+            block.extend_from_slice(&((typ << 12) | (offset & 0xfff)).to_le_bytes());
+        }
+        let size = block.len() as u32;
+        self.sections.push(Section::new(
+            ".reloc",
+            RELOC_RVA,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            block,
+        ));
+        self.directories
+            .push((DIRECTORY_BASERELOC, RELOC_RVA, size));
+        self
+    }
+
+    pub fn build(&self) -> Vec<u8> {
+        let dos_size = 0x40usize;
+        let pe_offset = dos_size;
+        let coff = pe_offset + 4;
+        let optional = coff + 20;
+        let number_of_rva_and_sizes = 16usize;
+        let optional_size = if self.is_64_bit() {
+            112 + 8 * number_of_rva_and_sizes
+        } else {
+            96 + 8 * number_of_rva_and_sizes
+        };
+        let section_table = optional + optional_size;
+        assert!(
+            section_table + self.sections.len() * 40 <= SIZE_OF_HEADERS as usize,
+            "the fixture's headers do not fit in SizeOfHeaders"
+        );
+
+        let mut raw_ptr = SIZE_OF_HEADERS;
+        let mut placed = Vec::new();
+        for section in &self.sections {
+            let raw_size = (section.data.len() as u32).next_multiple_of(FILE_ALIGNMENT);
+            placed.push((raw_ptr, raw_size));
+            raw_ptr += raw_size;
+        }
+
+        let mut file = vec![0u8; raw_ptr as usize];
+        file[0] = b'M';
+        file[1] = b'Z';
+        write32(&mut file, 0x3c, pe_offset as u32);
+        file[pe_offset..pe_offset + 4].copy_from_slice(b"PE\0\0");
+
+        write16(&mut file, coff, self.machine);
+        write16(&mut file, coff + 2, self.sections.len() as u16);
+        write16(&mut file, coff + 16, optional_size as u16);
+
+        write16(
+            &mut file,
+            optional,
+            if self.is_64_bit() { 0x20b } else { 0x10b },
+        );
+        write32(&mut file, optional + 16, self.entry_point);
+        let directory_offset = if self.is_64_bit() {
+            write64(&mut file, optional + 24, self.image_base);
+            optional + 112
+        } else {
+            write32(&mut file, optional + 28, self.image_base as u32);
+            optional + 96
+        };
+        write32(&mut file, optional + 32, SECTION_ALIGNMENT);
+        write32(&mut file, optional + 36, FILE_ALIGNMENT);
+        write32(&mut file, optional + 56, SIZE_OF_IMAGE);
+        write32(&mut file, optional + 60, SIZE_OF_HEADERS);
+        write32(
+            &mut file,
+            directory_offset - 4,
+            number_of_rva_and_sizes as u32,
+        );
+
+        for (index, section) in self.sections.iter().enumerate() {
+            let (raw, raw_size) = placed[index];
+            let header = section_table + index * 40;
+            let name = section.name.as_bytes();
+            file[header..header + name.len()].copy_from_slice(name);
+            let virtual_size = if section.virtual_size == 0 {
+                section.data.len() as u32
+            } else {
+                section.virtual_size
+            };
+            write32(&mut file, header + 8, virtual_size);
+            write32(&mut file, header + 12, section.rva);
+            write32(&mut file, header + 16, raw_size);
+            write32(&mut file, header + 20, raw);
+            write32(&mut file, header + 36, section.characteristics);
+            let at = raw as usize;
+            file[at..at + section.data.len()].copy_from_slice(&section.data);
+        }
+
+        for &(index, rva, size) in &self.directories {
+            let entry = directory_offset + index * 8;
+            write32(&mut file, entry, rva);
+            write32(&mut file, entry + 4, size);
+        }
+
+        file
+    }
+}
+
+pub fn write16(buffer: &mut [u8], at: usize, value: u16) {
+    buffer[at..at + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+pub fn write32(buffer: &mut [u8], at: usize, value: u32) {
+    buffer[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+pub fn write64(buffer: &mut [u8], at: usize, value: u64) {
+    buffer[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+// ---------------------------------------------------------------------------
+// The handful of x86-64 instructions the fixtures need
+// ---------------------------------------------------------------------------
+
+/// A tiny assembler that tracks the RVA it is emitting at, so a RIP-relative
+/// displacement can be computed against the *next* instruction without the test
+/// counting bytes by hand. Counting them by hand is how a fixture ends up
+/// calling one slot short of the one it meant, which looks exactly like the bug
+/// these tests are hunting.
+pub struct Asm {
+    pub rva: u32,
+    pub bytes: Vec<u8>,
+}
+
+impl Asm {
+    /// Start emitting at `rva`.
+    pub fn at(rva: u32) -> Self {
+        Asm {
+            rva,
+            bytes: Vec::new(),
+        }
+    }
+
+    fn emit(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    /// RVA of the next byte that will be emitted.
+    fn here(&self) -> u32 {
+        self.rva + self.bytes.len() as u32
+    }
+
+    /// Emit `opcode` followed by a RIP-relative `disp32` that resolves to
+    /// `target_rva`.
+    fn rip_relative(&mut self, opcode: &[u8], target_rva: u32) {
+        let next = self.here() + opcode.len() as u32 + 4;
+        let displacement = (target_rva as i64) - (next as i64);
+        let displacement = i32::try_from(displacement)
+            .expect("a fixture's RIP-relative displacement must fit in 32 bits");
+        self.emit(opcode);
+        self.emit(&displacement.to_le_bytes());
+    }
+
+    /// `sub rsp, imm8`
+    pub fn sub_rsp(&mut self, amount: u8) -> &mut Self {
+        self.emit(&[0x48, 0x83, 0xEC, amount]);
+        self
+    }
+
+    /// `add rsp, imm8`
+    pub fn add_rsp(&mut self, amount: u8) -> &mut Self {
+        self.emit(&[0x48, 0x83, 0xC4, amount]);
+        self
+    }
+
+    /// `call qword ptr [rip + (target_rva - next)]` — exactly what a compiler
+    /// emits for a call through an import address table entry.
+    pub fn call_indirect(&mut self, target_rva: u32) -> &mut Self {
+        self.rip_relative(&[0xFF, 0x15], target_rva);
+        self
+    }
+
+    /// `mov rcx, qword ptr [rip + (target_rva - next)]`
+    pub fn mov_rcx_from(&mut self, target_rva: u32) -> &mut Self {
+        self.rip_relative(&[0x48, 0x8B, 0x0D], target_rva);
+        self
+    }
+
+    /// `add rax, rcx`
+    pub fn add_rax_rcx(&mut self) -> &mut Self {
+        self.emit(&[0x48, 0x01, 0xC8]);
+        self
+    }
+
+    /// `xor eax, eax`
+    pub fn zero_eax(&mut self) -> &mut Self {
+        self.emit(&[0x31, 0xC0]);
+        self
+    }
+
+    /// `ret`
+    pub fn ret(&mut self) -> &mut Self {
+        self.emit(&[0xC3]);
+        self
+    }
+
+    pub fn finish(&self) -> Vec<u8> {
+        self.bytes.clone()
+    }
+}

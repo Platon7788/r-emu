@@ -141,6 +141,14 @@ impl<'a> FunctionExecutor<'a> {
         self.process.protections_are_synthetic()
     }
 
+    /// Whether the TEB behind this executor was built rather than captured —
+    /// see [`ProcessTrait::teb_is_synthetic`]. `true` for a process loaded from
+    /// a PE file, where the `ClientId` is invented, the PEB pointer is null and
+    /// the stack bounds are zero.
+    pub fn teb_is_synthetic(&self) -> bool {
+        self.process.teb_is_synthetic()
+    }
+
     /// The individual `(base_address, size)` ranges whose permission was
     /// guessed — see [`ProcessTrait::guessed_protection_regions`].
     pub fn guessed_protection_regions(&self) -> Vec<(u64, usize)> {

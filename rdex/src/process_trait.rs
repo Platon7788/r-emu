@@ -67,6 +67,27 @@ pub trait ProcessTrait {
         false
     }
 
+    /// Whether the TEB this source reports was **built** rather than captured.
+    ///
+    /// A dump records a TEB a real thread really had: its `ClientId` is the id
+    /// the process ran under, its PEB pointer reaches the process's own PEB,
+    /// its stack bounds are the ones the thread was using. A PE file records
+    /// none of that, so [`PeProcess`](crate::PeProcess) invents one — and a
+    /// caller that reads a conclusion out of a TEB needs to know which kind it
+    /// is holding.
+    ///
+    /// It is a trait method rather than a doc comment on the implementor
+    /// because "recorded as synthetic" has to be something a caller can *ask*.
+    /// A [`FunctionExecutor`](crate::FunctionExecutor) holds
+    /// `&dyn ProcessTrait` and nothing else, so a fact stated only on the
+    /// concrete type is a fact no consumer can reach.
+    ///
+    /// Defaults to `false`, which is the honest answer for the source that had
+    /// one all along.
+    fn teb_is_synthetic(&self) -> bool {
+        false
+    }
+
     /// Individual `(base_address, size)` ranges whose permission was guessed,
     /// for a source whose protections are otherwise real.
     ///

@@ -1,0 +1,604 @@
+//! Running a function out of a PE file: `PeProcess`, its synthetic TEB, and the
+//! end-to-end path this wave exists to deliver.
+//!
+//! # What the end-to-end case shows, and what it does not
+//!
+//! [`a_function_in_a_pe_calls_an_import_and_returns_the_right_answer`] loads a
+//! hand-built PE **at a base it did not ask for**, installs the emulated Windows
+//! environment, binds the image's imports to trampolines, calls a function
+//! inside the image, and checks the value it returns. That value is the sum of
+//! two things chosen so that neither can be right by accident:
+//!
+//! - `GetCurrentThreadId()`, called through the import address table, which is
+//!   only correct if the IAT slot was bound, if the trampoline trapped, and if
+//!   the shim read the *synthetic* TEB this process built; and
+//! - a global holding an absolute address, which is only correct if the DIR64
+//!   base relocation moved it by the load delta.
+//!
+//! **What it does not show.** It is one hand-built image, so it proves the
+//! mechanism and not that any real binary loads: no CRT, no `DllMain`, no TLS
+//! callback, no dependent DLL, no PEB, no exception handling — the Stage 5
+//! non-goals, all of them still true. It says nothing about whether the image
+//! this loader produces matches the one Windows would produce; that is 5.6's
+//! oracle and it is the next wave. And it is 64-bit only: 32-bit images are
+//! refused by name, which [`a_pe32_image_is_refused_rather_than_run_as_64_bit`]
+//! checks.
+
+mod pe_fixture;
+
+use pe_fixture::*;
+use rdex::{FunctionExecutor, PeImage, PeProcess, ProcessTrait};
+use remu64::Permission;
+use remu64::memory::MemoryTrait as _;
+
+/// Where the function that calls a shimmed import starts.
+const SUM_RVA: u32 = TEXT_RVA;
+/// Where the function that calls an import with no shim starts. Far enough
+/// along that the first function's bytes cannot run into it.
+const UNSHIMMED_RVA: u32 = TEXT_RVA + 0x40;
+
+/// The absolute address the fixture's global holds *before* relocation: the
+/// image's own `.text`, at its preferred base. After a load at base `B` a
+/// correct loader leaves `B + TEXT_RVA` there.
+const GLOBAL_AT_PREFERRED_BASE: u64 = PREFERRED_BASE_64 + TEXT_RVA as u64;
+
+/// An import the environment implements, and one it does not — the second being
+/// the common case for a real binary.
+fn libraries() -> Vec<Library> {
+    vec![Library::new(
+        "KERNEL32.dll",
+        &[
+            Wanted::Name("GetCurrentThreadId"),
+            Wanted::Name("SomeApiNobodyHasWritten"),
+        ],
+    )]
+}
+
+/// The fixture: two functions, an import directory, a relocated global.
+///
+/// ```text
+/// sum():                       unshimmed():
+///   sub  rsp, 0x28               sub  rsp, 0x28
+///   call [GetCurrentThreadId]    call [SomeApiNobodyHasWritten]
+///   mov  rcx, [global]           add  rsp, 0x28
+///   add  rax, rcx                ret
+///   add  rsp, 0x28
+///   ret
+/// ```
+fn fixture() -> (Vec<u8>, ImportBlob) {
+    let blob = build_import_blob(RDATA_RVA, 8, &libraries());
+
+    let mut sum = Asm::at(SUM_RVA);
+    sum.sub_rsp(0x28)
+        .call_indirect(blob.slot_of("GetCurrentThreadId"))
+        .mov_rcx_from(DATA_RVA)
+        .add_rax_rcx()
+        .add_rsp(0x28)
+        .ret();
+    let mut text = sum.finish();
+    assert!(
+        text.len() <= (UNSHIMMED_RVA - TEXT_RVA) as usize,
+        "the first function has grown into the second"
+    );
+    text.resize((UNSHIMMED_RVA - TEXT_RVA) as usize, 0xCC);
+
+    let mut unshimmed = Asm::at(UNSHIMMED_RVA);
+    unshimmed
+        .sub_rsp(0x28)
+        .call_indirect(blob.slot_of("SomeApiNobodyHasWritten"))
+        .add_rsp(0x28)
+        .ret();
+    text.extend_from_slice(&unshimmed.finish());
+
+    let file = Fixture::x64()
+        .section(Section::text(text))
+        .imports(&blob)
+        .section(Section::data(
+            GLOBAL_AT_PREFERRED_BASE.to_le_bytes().to_vec(),
+        ))
+        .reloc_block(
+            DATA_RVA,
+            &[(IMAGE_REL_BASED_DIR64, 0), (IMAGE_REL_BASED_ABSOLUTE, 0)],
+        )
+        .build();
+    (file, blob)
+}
+
+/// A base the fixture did not ask for, so every case below runs with a non-zero
+/// relocation delta. A test that only ever loaded at the preferred base would
+/// pass with the relocation code deleted.
+const MOVED_BASE: u64 = 0x0001_8000_0000;
+
+fn moved_process() -> PeProcess {
+    let (file, _) = fixture();
+    let process = PeProcess::from_bytes_at("fixture.dll", &file, MOVED_BASE)
+        .expect("this fixture is well formed and carries relocations");
+    assert_ne!(
+        process.image().relocation_delta(),
+        0,
+        "these cases are only meaningful with the image moved"
+    );
+    process
+}
+
+// ---------------------------------------------------------------------------
+// The address space
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_sections_are_mapped_at_their_rvas_with_the_rights_the_section_table_asked_for() {
+    let process = moved_process();
+    let memory = process.create_memory().unwrap();
+    let base = process.base();
+
+    assert_eq!(
+        memory
+            .permissions(base + u64::from(TEXT_RVA))
+            .unwrap()
+            .bits(),
+        (Permission::READ | Permission::EXEC).bits()
+    );
+    assert_eq!(
+        memory
+            .permissions(base + u64::from(RDATA_RVA))
+            .unwrap()
+            .bits(),
+        Permission::READ.bits()
+    );
+    assert_eq!(
+        memory
+            .permissions(base + u64::from(DATA_RVA))
+            .unwrap()
+            .bits(),
+        (Permission::READ | Permission::WRITE).bits()
+    );
+    assert_eq!(
+        memory.permissions(base).unwrap().bits(),
+        Permission::READ.bits(),
+        "the headers are mapped read-only: `GetModuleHandle` semantics and the export-directory \
+         reader both expect to find the `MZ` in guest memory"
+    );
+
+    assert!(
+        !process.protections_are_synthetic(),
+        "a PE's page rights come from its section characteristics, so they are recorded rather \
+         than guessed — collapsing that into a dump's missing-memory-info case would tell an \
+         analyst their conclusions are worthless when they are not"
+    );
+}
+
+/// The load-bearing clause, asserted at the sharpest available point: the
+/// relocated value is in the memory `PeProcess` hands out, **before any engine
+/// exists**.
+///
+/// A loader that relocated through the engine — into the copy-on-write overlay —
+/// would pass every check that runs an engine, and fail this one. It would also
+/// fail silently on the first `reset_for_reuse`, which is what
+/// [`the_answer_survives_reset_for_reuse`] covers from the other end.
+#[test]
+fn the_relocated_global_is_in_the_memory_the_process_hands_out() {
+    let process = moved_process();
+    let memory = process.create_memory().unwrap();
+
+    assert_eq!(
+        memory
+            .read_u64(process.base() + u64::from(DATA_RVA))
+            .unwrap(),
+        MOVED_BASE + u64::from(TEXT_RVA),
+        "the DIR64 relocation must have moved the global by the load delta, in the owned image \
+         and not in an overlay that `reset_for_reuse` throws away"
+    );
+}
+
+/// The same image at its preferred base leaves the global exactly as the file
+/// wrote it — so the case above is testing the relocation and not the fixture.
+#[test]
+fn the_same_image_at_its_preferred_base_leaves_the_global_alone() {
+    let (file, _) = fixture();
+    let process = PeProcess::from_bytes("fixture.dll", &file).unwrap();
+    assert_eq!(process.base(), PREFERRED_BASE_64);
+    assert_eq!(process.image().relocation_delta(), 0);
+
+    let memory = process.create_memory().unwrap();
+    assert_eq!(
+        memory
+            .read_u64(process.base() + u64::from(DATA_RVA))
+            .unwrap(),
+        GLOBAL_AT_PREFERRED_BASE
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The synthetic TEB
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_teb_is_built_and_says_so() {
+    let process = moved_process();
+    assert!(
+        process.teb_is_synthetic(),
+        "a caller holding only `&dyn ProcessTrait` has to be able to ask, or `recorded as \
+         synthetic` is just a comment"
+    );
+
+    let memory = process.create_memory().unwrap();
+    let teb = process.get_teb_address().unwrap();
+
+    assert_eq!(
+        memory.read_u64(teb + 0x30).unwrap(),
+        teb,
+        "TEB.NtTib.Self must point at the TEB: `mov rax, gs:[0x30]` is how code finds itself"
+    );
+    assert_eq!(
+        memory.read_u64(teb + 0x48).unwrap(),
+        rdex::pe_process::DEFAULT_SYNTHETIC_THREAD_ID,
+        "ClientId.UniqueThread is what both `GetCurrentThreadId` and an inlined `gs:[0x48]` read"
+    );
+    assert_eq!(
+        memory.read_u64(teb + 0x40).unwrap(),
+        rdex::pe_process::DEFAULT_SYNTHETIC_PROCESS_ID
+    );
+    assert_eq!(
+        memory.read_u64(teb + 0x60).unwrap(),
+        0,
+        "there is no PEB (production item X8), and zero is the honest encoding of that — a made-up \
+         non-null pointer would fault somewhere unrelated"
+    );
+    assert_eq!(
+        memory.read_u64(teb + 0x08).unwrap(),
+        0,
+        "NtTib.StackBase is left at zero: the stack is mapped by FunctionExecutor, a layer this \
+         type does not know about, so filling it would mean guessing an extent"
+    );
+}
+
+#[test]
+fn a_dump_backed_process_still_reports_its_teb_as_real() {
+    // The default on the trait is what a source with a captured TEB answers, and
+    // `PeProcess` is the only implementation that overrides it. Asserting the
+    // default here is what stops the override from being copied into the wrong
+    // place later.
+    struct Captured;
+    impl ProcessTrait for Captured {
+        fn get_module_by_name(&self, _: &str) -> Option<rdex::ModuleInfo> {
+            None
+        }
+        fn get_module_base_address(&self, _: &str) -> Option<u64> {
+            None
+        }
+        fn list_modules(&self) -> Vec<rdex::ModuleInfo> {
+            Vec::new()
+        }
+        fn find_module_for_address(&self, _: u64) -> Option<(String, u64, u64)> {
+            None
+        }
+        fn create_memory(&self) -> anyhow::Result<rdex::process_trait::VmMemory> {
+            Ok(std::rc::Rc::new(remu64::memory::OwnedMemory::new()))
+        }
+        fn get_teb_address(&self) -> anyhow::Result<u64> {
+            Ok(0x1000)
+        }
+        fn get_architecture(&self) -> rdex::ProcessArchitecture {
+            rdex::ProcessArchitecture::X64
+        }
+    }
+    assert!(!Captured.teb_is_synthetic());
+}
+
+// ---------------------------------------------------------------------------
+// captured_ranges
+// ---------------------------------------------------------------------------
+
+/// The whole image span, gaps included, plus the TEB.
+///
+/// The empty default means "nothing is protected" to the zero-page filler, which
+/// would then answer any fault inside the image with an invented page — erasing
+/// exactly the finding `PeImage` arranged to produce by leaving unclaimed
+/// address space unmapped.
+#[test]
+fn captured_ranges_covers_the_whole_image_and_the_teb() {
+    let process = moved_process();
+    let ranges = ProcessTrait::captured_ranges(&process);
+
+    let base = process.base();
+    let size = process.image().size_of_image();
+    assert!(
+        ranges.contains(&(base, base + size)),
+        "the image span must be reported whole: {ranges:x?}"
+    );
+
+    let teb = process.get_teb_address().unwrap();
+    assert!(
+        ranges.iter().any(|&(start, end)| start == teb && end > teb),
+        "the synthetic TEB is memory this process really owns: {ranges:x?}"
+    );
+}
+
+/// And the consequence, run rather than asserted: a read of address space the
+/// image declares and no section claims is **refused** by the zero-page filler
+/// and fails the run, instead of quietly reading invented zeroes.
+#[test]
+fn the_zero_filler_declines_a_gap_the_image_declares_but_no_section_claims() {
+    // Only `.text`, so everything from 0x2000 to SizeOfImage is declared and
+    // unmapped.
+    let unclaimed = 0x3000u32;
+    let mut code = Asm::at(TEXT_RVA);
+    code.mov_rcx_from(unclaimed).ret();
+    let file = Fixture::x64().section(Section::text(code.finish())).build();
+
+    let process = PeProcess::from_bytes("gappy.dll", &file).unwrap();
+    let mut executor = FunctionExecutor::new(&process).unwrap();
+    executor.enable_zero_fill_from_process();
+
+    let base = process.base();
+    let error = executor
+        .execute_function(base + u64::from(TEXT_RVA), Vec::new())
+        .expect_err("the gap must not be answered with an invented page");
+
+    assert!(
+        !executor.declined_pages().is_empty(),
+        "the filler must record that it refused, but declined: {:?}, synthesized: {:?} ({error})",
+        executor.declined_pages(),
+        executor.synthesized_pages()
+    );
+    assert!(
+        executor.synthesized_pages().is_empty(),
+        "nothing inside the image may be invented"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The module list
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_module_list_holds_exactly_this_image_under_the_name_it_was_given() {
+    let process = moved_process();
+    let modules = process.list_modules();
+    assert_eq!(modules.len(), 1, "Stage 5 loads no dependent DLLs");
+    assert_eq!(modules[0].name, "fixture.dll");
+    assert_eq!(modules[0].base_address, MOVED_BASE);
+    assert_eq!(modules[0].size, process.image().size_of_image());
+
+    // The same name rule the dump path uses, which is the one measured against
+    // the host: a missing `.dll` is tolerated, a trailing dot is not.
+    assert!(process.get_module_by_name("fixture").is_some());
+    assert!(process.get_module_by_name("FIXTURE.DLL").is_some());
+    assert!(process.get_module_by_name("fixture.").is_none());
+    assert!(process.get_module_by_name("kernel32.dll").is_none());
+
+    assert_eq!(
+        process.find_module_for_address(MOVED_BASE + 0x1234),
+        Some(("fixture.dll".to_string(), MOVED_BASE, 0x1234))
+    );
+    assert_eq!(process.find_module_for_address(0x1000), None);
+}
+
+// ---------------------------------------------------------------------------
+// The end-to-end case
+// ---------------------------------------------------------------------------
+
+/// Set up the whole path: load moved, install the environment, bind imports.
+fn ready(process: &PeProcess) -> FunctionExecutor<'_> {
+    let mut executor = FunctionExecutor::new(process).expect("the process maps");
+    executor
+        .install_windows_environment()
+        .expect("the environment installs");
+    executor
+        .bind_pe_imports(process.image())
+        .expect("every import gets a trampoline");
+    executor
+}
+
+/// The value the fixture's `sum()` must return.
+fn expected(process: &PeProcess) -> u64 {
+    rdex::pe_process::DEFAULT_SYNTHETIC_THREAD_ID + process.base() + u64::from(TEXT_RVA)
+}
+
+#[test]
+fn a_function_in_a_pe_calls_an_import_and_returns_the_right_answer() {
+    let process = moved_process();
+    let mut executor = ready(&process);
+
+    executor
+        .execute_function(process.base() + u64::from(SUM_RVA), Vec::new())
+        .expect("the call runs to its return address");
+
+    assert_eq!(
+        executor.get_return_value(),
+        expected(&process),
+        "the return value is GetCurrentThreadId() — read through a bound IAT slot, an INT3 \
+         trampoline and the synthetic TEB — plus a global a DIR64 relocation moved by the load \
+         delta. Neither half can be right by accident."
+    );
+}
+
+/// The gate on "relocations are applied before the memory is handed out".
+///
+/// `reset_for_reuse` resets the copy-on-write overlay to the base and drops the
+/// environment. Run the same function again after re-installing and re-binding:
+/// the answer has to be identical. It is not, if the relocations were in the
+/// overlay — the global goes back to its preferred-base value and the sum is
+/// short by exactly the load delta, with nothing faulting and nothing logged.
+#[test]
+fn the_answer_survives_reset_for_reuse() {
+    let process = moved_process();
+    let mut executor = ready(&process);
+    let entry = process.base() + u64::from(SUM_RVA);
+
+    executor.execute_function(entry, Vec::new()).unwrap();
+    let first = executor.get_return_value();
+    assert_eq!(first, expected(&process));
+
+    executor.reset_for_reuse().expect("the overlay resets");
+
+    // Checked here, *before* re-binding, and that ordering is the point. A
+    // loader that relocated through the engine could only have done it at some
+    // setup step, and re-running that step would put the value back — so an
+    // assertion made after re-binding would be satisfied by the bug. The moment
+    // the overlay has just been discarded is the only moment that distinguishes
+    // "the relocated image is the base" from "something writes it in every
+    // time".
+    assert_eq!(
+        executor
+            .vm_context
+            .engine
+            .memory
+            .read_u64(process.base() + u64::from(DATA_RVA))
+            .unwrap(),
+        MOVED_BASE + u64::from(TEXT_RVA),
+        "with the overlay discarded, the engine reads straight through to the CoW base — which \
+         must already hold the relocated global"
+    );
+
+    executor.install_windows_environment().unwrap();
+    executor.bind_pe_imports(process.image()).unwrap();
+
+    executor.execute_function(entry, Vec::new()).unwrap();
+    assert_eq!(
+        executor.get_return_value(),
+        first,
+        "the relocated image is the CoW *base*, so a reset cannot lose it; an answer short by \
+         the load delta ({:#x}) means the relocations went into the overlay",
+        process.image().relocation_delta()
+    );
+}
+
+/// The other side of that asymmetry, documented in `pe_imports` and pinned here:
+/// the bound IAT **does not** survive a reset, because it is written through the
+/// engine and there is no way for it not to be — the trampoline addresses do not
+/// exist until the environment is installed.
+///
+/// The state after a reset is consistent rather than half-bound: no trampolines,
+/// and no IAT pointing at any.
+#[test]
+fn the_bound_import_address_table_does_not_survive_reset_for_reuse() {
+    let process = moved_process();
+    let mut executor = ready(&process);
+    let (_, blob) = fixture();
+    let slot = process.base() + u64::from(blob.slot_of("GetCurrentThreadId"));
+
+    let bound = executor.vm_context.engine.memory.read_u64(slot).unwrap();
+    assert!(
+        bound >= rdex::winapi::DEFAULT_TRAMPOLINE_BASE,
+        "the slot must hold a trampoline address after binding, but holds {bound:#x}"
+    );
+
+    executor.reset_for_reuse().unwrap();
+
+    let after = executor.vm_context.engine.memory.read_u64(slot).unwrap();
+    assert!(
+        after < u64::from(SIZE_OF_IMAGE),
+        "after a reset the slot must hold what the *file* put there — a hint/name RVA inside a \
+         {SIZE_OF_IMAGE:#x}-byte image — rather than a stale trampoline address, so a call \
+         through it lands on an unmapped low address and stops. It holds {after:#x}"
+    );
+}
+
+/// The common case: 86 shims cover 36.6% of sampled entry points, so most
+/// imports have no handler. The load succeeds anyway, and the failure arrives at
+/// the **call site naming the API** — not at resolve time, where it would send
+/// the guest down its own error path.
+#[test]
+fn calling_an_import_with_no_shim_fails_at_the_call_site_naming_the_api() {
+    let process = moved_process();
+    let mut executor = ready(&process);
+
+    let error = executor
+        .execute_function(process.base() + u64::from(UNSHIMMED_RVA), Vec::new())
+        .expect_err("there is no handler behind this import")
+        .to_string();
+
+    assert!(
+        error.contains("SomeApiNobodyHasWritten"),
+        "the failure must name the API the guest actually wanted, but said: {error}"
+    );
+    assert!(
+        error.contains("unimplemented"),
+        "and must say what kind of failure it is, but said: {error}"
+    );
+}
+
+/// The same run, from the other direction: the slot the guest would have checked
+/// for null is not null. A null one is what makes a guest take its fallback path
+/// and produce a confidently wrong answer whose cause appears nowhere.
+#[test]
+fn an_import_with_no_shim_still_resolves_to_a_real_non_null_pointer() {
+    let process = moved_process();
+    let executor = ready(&process);
+    let (_, blob) = fixture();
+
+    let slot = process.base() + u64::from(blob.slot_of("SomeApiNobodyHasWritten"));
+    let value = executor.vm_context.engine.memory.read_u64(slot).unwrap();
+    assert_ne!(value, 0);
+    assert_eq!(
+        executor
+            .vm_context
+            .engine
+            .memory
+            .permissions(value)
+            .unwrap()
+            .bits(),
+        (Permission::READ | Permission::EXEC).bits(),
+        "and it must point at something executable, because the guest may call it"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Refusals
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_pe32_image_is_refused_rather_than_run_as_64_bit() {
+    let blob = build_import_blob(RDATA_RVA, 4, &libraries());
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let file = Fixture::x86()
+        .section(Section::text(code.finish()))
+        .imports(&blob)
+        .build();
+
+    // The image itself loads: `PeImage` reads both widths, which is what makes
+    // the import-width half of X6 testable today.
+    PeImage::load(&file).expect("PeImage maps PE32");
+
+    let error = PeProcess::from_bytes("thirty-two.dll", &file)
+        .err()
+        .expect("the process layer is 64-bit throughout")
+        .to_string();
+    assert!(
+        error.contains("X6"),
+        "the refusal must point at where 32-bit loading is scheduled, but said: {error}"
+    );
+    assert!(
+        error.contains("Mode64"),
+        "and must say what would go wrong, but said: {error}"
+    );
+}
+
+#[test]
+fn a_teb_placed_inside_the_image_is_refused_naming_both() {
+    let (file, _) = fixture();
+    let process = PeProcess::from_bytes("fixture.dll", &file).unwrap();
+    let inside = process.base() + u64::from(DATA_RVA);
+
+    let error = process
+        .with_teb_base(inside)
+        .err()
+        .expect("a TEB inside the image would shadow a section")
+        .to_string();
+    assert!(error.contains("fixture.dll"), "{error}");
+    assert!(error.contains("with_teb_base"), "{error}");
+}
+
+#[test]
+fn an_unaligned_teb_base_is_refused_here_rather_than_asserted_inside_map() {
+    let (file, _) = fixture();
+    let process = PeProcess::from_bytes("fixture.dll", &file).unwrap();
+    let error = process
+        .with_teb_base(0x0000_7FFD_0000_0001)
+        .err()
+        .expect("MemoryTrait::map asserts alignment rather than reporting it")
+        .to_string();
+    assert!(error.contains("page-aligned"), "{error}");
+}

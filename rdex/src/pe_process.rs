@@ -1,0 +1,578 @@
+//! A [`ProcessTrait`] whose process is a PE file on disk rather than a dump of
+//! one that already ran.
+//!
+//! [`crate::PeImage`] produces the address space; this produces the *process*:
+//! a memory backing an [`Engine`](remu64::Engine) can run against, a module
+//! list, and a thread environment block. It is the second implementation of
+//! [`ProcessTrait`], and the first one that had to invent anything.
+//!
+//! # Relocations are applied before the memory is handed out
+//!
+//! [`PeImage`] relocates into its own flat buffer, and [`create_memory`] copies
+//! that buffer into a fresh [`OwnedMemory`]. The engine then wraps that in a
+//! [`CowMemory`](remu64::memory::CowMemory), so every guest write lands in the
+//! overlay and the relocated image is the *base*.
+//!
+//! That ordering is not an implementation detail, it is the whole reason this
+//! type exists rather than "map a PE into the executor's engine after the fact".
+//! [`FunctionExecutor::reset_for_reuse`](crate::FunctionExecutor::reset_for_reuse)
+//! resets the overlay to the base, so anything written through the engine is
+//! gone on the next run. An image relocated *there* would come back
+//! unrelocated: every absolute pointer in it pointing at the preferred base,
+//! nothing faulting at load, and the wrongness surfacing thousands of
+//! instructions later as a jump into whatever now lives at that address. That is
+//! the silent-wrong-answer class this project exists to remove, and
+//! `rdex/tests/pe_process_test.rs` pins it by running the same function twice
+//! across a `reset_for_reuse` and requiring the same answer.
+//!
+//! The IAT is deliberately on the *other* side of that line — see
+//! [`crate::pe_imports`] for why, and why the asymmetry is safe.
+//!
+//! # No second `unsafe` block
+//!
+//! `rdex` is `#![deny(unsafe_code)]` with exactly one `#[allow]`ed block, the
+//! mmap keepalive in [`crate::minidump_memory`]. That block exists because a
+//! dump's bytes are borrowed from a mapping the loader does not own outright.
+//! A PE image's bytes are *ours*: `PeImage` owns a `Vec<u8>`, `OwnedMemory` owns
+//! its regions, and the `Rc<dyn MemoryTrait>` this hands out owns everything it
+//! can be asked about. Nothing here needs a lifetime it cannot prove, so nothing
+//! here needs an escape hatch.
+//!
+//! # What is invented, and how a caller finds out
+//!
+//! A dump records a TEB that a real thread really had. A file records none, so
+//! this builds one — and says so through
+//! [`ProcessTrait::teb_is_synthetic`], which exists because a doc comment is
+//! not a record. Everything invented is listed on
+//! [`PeProcess::teb_is_synthetic`] rather than scattered.
+//!
+//! Page *protections*, by contrast, are not invented: they come from each
+//! section's `Characteristics` through the Windows section-to-`PAGE_*` table in
+//! [`characteristics_to_permission`](crate::characteristics_to_permission), so
+//! [`ProcessTrait::protections_are_synthetic`] stays `false` here. That is a
+//! real difference from a dump that lost its memory-info stream, and collapsing
+//! the two would tell an analyst their conclusions about page rights are
+//! worthless when they are not.
+//!
+//! # Non-goals, inherited from Stage 5 and restated because they bite here
+//!
+//! No dependent DLL is loaded, so the module list holds exactly one module: this
+//! image. No `DllMain`, no TLS callback and no CRT init runs. **There is no
+//! PEB** — `TEB.ProcessEnvironmentBlock` is zero, which is the honest encoding
+//! of "there is nothing there" and is what
+//! [`environment::being_debugged`](crate::winapi::environment) already reads as
+//! "no debugger". A guest function that reaches `GS:[0x60]` for the loader list
+//! or the process heap gets zero and faults on the dereference, naming the
+//! address. That is production plan item **X8**, which records that the same
+//! function reached from a dump and from a PE disagree here, and it is not
+//! fixed by this wave.
+
+use std::path::Path;
+use std::rc::Rc;
+
+use anyhow::{Context, Result, bail};
+use remu64::Permission;
+use remu64::memory::{MemoryTrait, OwnedMemory};
+
+use crate::pe_image::{MACHINE_AMD64, MACHINE_I386, PeImage};
+use crate::process_trait::{ModuleInfo, ProcessArchitecture, ProcessTrait, VmMemory};
+use crate::winapi::{TEB_PEB_OFFSET, TEB_UNIQUE_PROCESS_OFFSET, TEB_UNIQUE_THREAD_OFFSET};
+
+/// `TEB.NtTib.Self` on x64 — the TEB's own address, stored inside itself.
+///
+/// Set because guest code reads it. `mov rax, gs:[0x30]` is the standard
+/// inlined "where is my TEB", emitted by the CRT and by anything that then does
+/// its own field arithmetic instead of calling `NtCurrentTeb()`. Leaving it zero
+/// would give such code a null base and a fault at a nonsense address, with
+/// nothing pointing back at the TEB as the cause.
+pub const TEB_SELF_OFFSET: u64 = 0x30;
+
+/// Where the synthetic TEB goes unless the caller moves it.
+///
+/// Chosen to sit in the one gap the emulated environment's own bands leave. In
+/// ascending order those are: `VirtualAlloc`'s placement band from
+/// [`DEFAULT_VIRTUAL_BASE`](crate::winapi::DEFAULT_VIRTUAL_BASE)
+/// (`0x7FF0_0000_0000`) upwards, the process heap at
+/// [`DEFAULT_HEAP_BASE`](crate::winapi::DEFAULT_HEAP_BASE)
+/// (`0x7FFC_0000_0000`), the API trampolines at
+/// [`DEFAULT_TRAMPOLINE_BASE`](crate::winapi::DEFAULT_TRAMPOLINE_BASE)
+/// (`0x7FFE_0000_0000`) and the executor's stack, which ends at
+/// `0x7FFF_F000_0000`. `0x7FFD_0000_0000` is between the heap and the
+/// trampolines and is also where a real x64 process keeps its TEBs, so guest
+/// code that sanity-checks the value against `lpMaximumApplicationAddress` is
+/// satisfied.
+pub const DEFAULT_SYNTHETIC_TEB_BASE: u64 = 0x0000_7FFD_0000_0000;
+
+/// How much address space the synthetic TEB owns.
+///
+/// The highest field this environment writes is the TLS slot array at
+/// [`TEB_TLS_SLOTS_OFFSET`](crate::winapi::TEB_TLS_SLOTS_OFFSET) (`0x1480`) for
+/// [`TLS_MINIMUM_AVAILABLE`](crate::winapi::TLS_MINIMUM_AVAILABLE) 8-byte slots,
+/// ending at `0x1680`; a real x64 TEB is about `0x1838`. Two pages covers both,
+/// so a guest reading a TEB field this layer does not model reads a mapped zero
+/// rather than faulting at an address that looks like a bug in the emulator.
+pub const SYNTHETIC_TEB_SIZE: u64 = 0x2000;
+
+/// The `ClientId.UniqueProcess` a synthetic TEB reports.
+///
+/// Invented, and a multiple of four because every Windows process and thread id
+/// is — code that sanity-checks one for alignment exists, and there is no reason
+/// to fail it. `GetCurrentProcessId` answers with this, and so does a guest that
+/// inlines the same TEB read, because both go through the TEB (see
+/// [`crate::winapi::environment`]).
+pub const DEFAULT_SYNTHETIC_PROCESS_ID: u64 = 0x1000;
+
+/// The `ClientId.UniqueThread` a synthetic TEB reports. Invented, four-aligned,
+/// and deliberately not equal to the process id: a process and thread id that
+/// happened to match would let a mix-up between the two go unnoticed.
+pub const DEFAULT_SYNTHETIC_THREAD_ID: u64 = 0x1004;
+
+/// A PE file, mapped, relocated and given just enough of a process to run a
+/// function out of.
+///
+/// # The X6 genericity decision: `PeProcess` is **not** generic, and the width
+/// is a value
+///
+/// Production plan item **X6** requires this be settled before the type is
+/// written rather than after, because "what is the rest of the crate generic
+/// over" is cheap now and expensive later. Two candidate answers were already in
+/// the tree: `remu64-coverage/src/pe.rs` resolves both optional-header magics
+/// into one flat struct with a `bitness` field, and `object` exposes the two
+/// widths through the generic `ImageNtHeaders` trait.
+///
+/// **The answer taken here is the flat one, and the type parameter is refused
+/// at three levels for three different reasons.**
+///
+/// 1. **`ProcessTrait` is `dyn`-safe and used as `&dyn ProcessTrait`.**
+///    [`FunctionExecutor`](crate::FunctionExecutor) holds
+///    `&'a dyn ProcessTrait` and every consumer downstream of it sees the trait
+///    object. A `PeProcess<Nt>` would have its parameter erased at the first
+///    coercion, so the parameter could not reach any decision a caller makes —
+///    it would exist only to be discarded, while forcing every construction site
+///    to name a type it does not otherwise care about.
+/// 2. **[`PeImage`] already collapsed the split one layer down.** 5.2 dispatches
+///    `load_typed::<Nt>` once, at parse time, and stores flat fields —
+///    `machine`, `image_base_field: (offset, width)`, a `Vec<(rva, size)>` of
+///    directories. Re-introducing the parameter one layer *up* would mean two
+///    representations of the same fact that have to agree, and the failure mode
+///    of two facts that must agree is that one day they do not.
+/// 3. **A type parameter here would not prevent the bug X6 is actually about.**
+///    X6's sharpest bullet is that a binder written for PE32+ writes an 8-byte
+///    address into a 4-byte IAT slot and *silently overwrites the next import*,
+///    so the guest calls the wrong API with the right arguments. That bug is
+///    born at exactly one instruction: the store into the slot. A parameter on
+///    `PeProcess` does not reach that store; a **width carried as a value into
+///    the store, with a checked narrowing**, does — and it can be tested today,
+///    on a machine with no 32-bit support anywhere else in the crate.
+///
+/// So the genericity lives where it is load-bearing and nowhere else:
+/// [`ThunkWidth`](crate::pe_imports::ThunkWidth) in [`crate::pe_imports`],
+/// derived from the image's own optional-header magic, dispatching a `match`
+/// into `object`'s already-generic thunk reader and sizing the IAT store.
+///
+/// ## Which of X6's bullets this shape handles, and which it defers
+///
+/// | X6 bullet | this wave |
+/// |---|---|
+/// | the optional header is a different structure | **handled** — `PeImage` reads both magics and stores flat fields; `PeProcess` reads those fields and never a header layout |
+/// | import tables are 4 bytes wide, ordinal flag is bit 31 | **handled and gated** — [`ThunkWidth`](crate::pe_imports::ThunkWidth) sizes the walk *and* the store; `rdex/tests/pe_imports_test.rs` parses a PE32 fixture's imports and requires the 4-byte answer |
+/// | every trampoline address must fit in 32 bits | **half** — the *check* exists and refuses by name at the store (see [`crate::pe_imports`]); the *placement* of a sub-4-GiB trampoline band is Stage 6.2's address-space layout and does not exist yet, so today a PE32 image would be refused by that check rather than bound |
+/// | the relocation type is `HIGHLOW`, not `DIR64` | already done by 5.3 |
+/// | `LoadLibraryExW` cannot be the oracle for a 32-bit image | untouched; that is 5.6/X6's question, not this wave's |
+/// | the TLS directory and load-config are 32-bit structures | **deferred** — nothing here parses either at any width |
+///
+/// And the load itself is refused: [`PeProcess::from_bytes`] rejects a PE32
+/// image naming X6 and naming what is missing, rather than mapping it and
+/// running it in `Mode64`. A 32-bit image executed as 64-bit code decodes to
+/// something, which is the worst available outcome.
+pub struct PeProcess {
+    image: PeImage,
+    name: String,
+    path: Option<String>,
+    teb: u64,
+    teb_size: u64,
+    process_id: u64,
+    thread_id: u64,
+}
+
+impl PeProcess {
+    /// Read the PE at `path` and map it at its preferred base.
+    ///
+    /// The module name is the file's own name, because that is what
+    /// `GetModuleHandleW(L"foo.dll")` will be asked for.
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Self::open_at_inner(path.as_ref(), None)
+    }
+
+    /// Read the PE at `path` and map it at `base`, applying base relocations for
+    /// the move.
+    pub fn open_at<P: AsRef<Path>>(path: P, base: u64) -> Result<Self> {
+        Self::open_at_inner(path.as_ref(), Some(base))
+    }
+
+    fn open_at_inner(path: &Path, base: Option<u64>) -> Result<Self> {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("reading the PE image at {}", path.display()))?;
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let mut process = Self::from_bytes_inner(&name, &bytes, base)
+            .with_context(|| format!("loading the PE image at {}", path.display()))?;
+        process.path = Some(path.display().to_string());
+        Ok(process)
+    }
+
+    /// Map an image already in memory, under the module name `name`.
+    ///
+    /// This is the form a fixture uses, and the form a caller that got its bytes
+    /// from somewhere other than the filesystem uses. `name` is what the module
+    /// list reports and therefore what `GetModuleHandle` matches against.
+    pub fn from_bytes(name: &str, file: &[u8]) -> Result<Self> {
+        Self::from_bytes_inner(name, file, None)
+    }
+
+    /// Map an image already in memory at `base`, applying base relocations.
+    pub fn from_bytes_at(name: &str, file: &[u8], base: u64) -> Result<Self> {
+        Self::from_bytes_inner(name, file, Some(base))
+    }
+
+    fn from_bytes_inner(name: &str, file: &[u8], base: Option<u64>) -> Result<Self> {
+        let image = match base {
+            Some(base) => PeImage::load_at(file, base)?,
+            None => PeImage::load(file)?,
+        };
+
+        // Refused rather than mapped. See the X6 table on this type: everything
+        // downstream of here — the engine's `Mode64`, the TEB field offsets in
+        // `winapi/`, the trampoline band above 4 GiB, the Win64 marshalling —
+        // is 64-bit, and none of it fails loudly when handed a 32-bit image. It
+        // decodes 32-bit code as 64-bit and produces an answer.
+        if image.machine() != MACHINE_AMD64 {
+            bail!(
+                "`{name}` is a machine {:#06x} image, and PeProcess runs x86-64 ({MACHINE_AMD64:#06x}) \
+                 only. A PE32 ({MACHINE_I386:#06x}) image is refused rather than mapped: this \
+                 process layer would run it in Mode64, read its TEB at the x64 offsets, and place \
+                 its import trampolines above 4 GiB, and not one of those three would report an \
+                 error — see production plan item X6, which is where 32-bit loading is scheduled \
+                 and which needs Stage 6.1 and 6.2 in front of it",
+                image.machine()
+            );
+        }
+
+        let process = PeProcess {
+            image,
+            name: name.to_string(),
+            path: None,
+            teb: DEFAULT_SYNTHETIC_TEB_BASE,
+            teb_size: SYNTHETIC_TEB_SIZE,
+            process_id: DEFAULT_SYNTHETIC_PROCESS_ID,
+            thread_id: DEFAULT_SYNTHETIC_THREAD_ID,
+        };
+        process.check_teb_clears_the_image()?;
+        Ok(process)
+    }
+
+    /// Put the synthetic TEB somewhere other than
+    /// [`DEFAULT_SYNTHETIC_TEB_BASE`].
+    ///
+    /// The escape hatch for an image whose preferred base happens to sit on the
+    /// default. `base` must be page-aligned, because
+    /// [`MemoryTrait::map`] *asserts* alignment rather than returning an error,
+    /// and an unaligned value would abort the process inside `create_memory`
+    /// instead of being reported here.
+    pub fn with_teb_base(mut self, base: u64) -> Result<Self> {
+        if !base.is_multiple_of(remu64::DEFAULT_PAGE_SIZE) {
+            bail!(
+                "the synthetic TEB base {base:#x} is not page-aligned ({:#x}); MemoryTrait::map \
+                 asserts alignment rather than reporting it, so this is refused here instead of \
+                 aborting the process later",
+                remu64::DEFAULT_PAGE_SIZE
+            );
+        }
+        self.teb = base;
+        self.check_teb_clears_the_image()?;
+        Ok(self)
+    }
+
+    /// Report a different `ClientId` than
+    /// [`DEFAULT_SYNTHETIC_PROCESS_ID`]/[`DEFAULT_SYNTHETIC_THREAD_ID`].
+    ///
+    /// Both are invented either way; this exists so a caller reproducing a
+    /// specific run can make `GetCurrentThreadId` agree with a structure it
+    /// brought from somewhere else.
+    pub fn with_client_id(mut self, process_id: u64, thread_id: u64) -> Self {
+        self.process_id = process_id;
+        self.thread_id = thread_id;
+        self
+    }
+
+    /// The mapped, relocated image.
+    pub fn image(&self) -> &PeImage {
+        &self.image
+    }
+
+    /// The base the image was mapped at.
+    pub fn base(&self) -> u64 {
+        self.image.base()
+    }
+
+    /// The image's entry point as an absolute address, or `None` for an image
+    /// that declares none. Nothing runs it — Stage 5's non-goals — so this is
+    /// for a caller that wants to run it deliberately.
+    pub fn entry_point(&self) -> Option<u64> {
+        self.image.entry_point()
+    }
+
+    /// The name this image is known by in the module list.
+    pub fn module_name(&self) -> &str {
+        &self.name
+    }
+
+    /// Where the synthetic TEB was placed.
+    pub fn teb(&self) -> u64 {
+        self.teb
+    }
+
+    /// **Always `true`.** This TEB was built by
+    /// [`create_memory`](ProcessTrait::create_memory), not captured from a
+    /// thread that existed, and a caller must not read a conclusion out of it
+    /// that it would read out of a dump's.
+    ///
+    /// What is real in it: `ClientId.UniqueProcess` and `ClientId.UniqueThread`
+    /// are the invented ids this process reports consistently through both the
+    /// `GetCurrentThreadId` shim and a guest's own inlined `gs:[0x48]`, so the
+    /// two agree; `NtTib.Self` points at the TEB. Everything the emulated
+    /// environment writes later — `LastErrorValue`, the TLS slots — is real in
+    /// the sense that this run put it there.
+    ///
+    /// What is **not** there, and reads back as zero:
+    ///
+    /// - `ProcessEnvironmentBlock`. There is no PEB (production item X8). A
+    ///   guest reaching `GS:[0x60]` for the loader list, the process heap or
+    ///   `BeingDebugged` gets zero and faults on the dereference.
+    /// - `NtTib.StackBase` and `NtTib.StackLimit`. The stack is mapped by
+    ///   [`FunctionExecutor`](crate::FunctionExecutor), which is a layer this
+    ///   type does not know about, so filling these would mean guessing an
+    ///   extent. Code that bounds-checks a pointer against them — a stack probe,
+    ///   an `alloca` guard — sees `0..0`.
+    /// - `ThreadLocalStoragePointer`, and everything the PE's own TLS directory
+    ///   would populate. Stage 5 does not run TLS callbacks or allocate a TLS
+    ///   block.
+    pub fn teb_is_synthetic(&self) -> bool {
+        true
+    }
+
+    /// The `(start, end)` spans this process really owns: the whole image, and
+    /// the synthetic TEB.
+    ///
+    /// The image span is reported **whole**, including the gaps between
+    /// sections that [`PeImage::map_into`] deliberately leaves unmapped. That is
+    /// the point of reporting it. Those gaps are address space the image
+    /// declares and no section claims, and `pe_image` leaves them unmapped so a
+    /// guest that touches one faults naming the address — a finding. The
+    /// zero-page filler's whole job is to answer such faults with an invented
+    /// page, so if this span stopped at each section boundary the filler would
+    /// quietly erase exactly the finding the loader arranged to produce.
+    pub fn captured_ranges(&self) -> Vec<(u64, u64)> {
+        vec![
+            (self.base(), self.base() + self.image.size_of_image()),
+            (self.teb, self.teb + self.teb_size),
+        ]
+    }
+
+    /// Refuse a TEB placement that lands inside the image.
+    ///
+    /// `OwnedMemory::map` would refuse the overlap on its own, but from inside
+    /// `create_memory`, whose error says only that two ranges collide. Checked
+    /// here, the message can say which two and offer
+    /// [`with_teb_base`](Self::with_teb_base).
+    fn check_teb_clears_the_image(&self) -> Result<()> {
+        let image_end = self.base() + self.image.size_of_image();
+        if self.teb < image_end && self.base() < self.teb + self.teb_size {
+            bail!(
+                "the synthetic TEB at {:#x}..{:#x} overlaps `{}`, which is mapped at {:#x}..{:#x}. \
+                 Move it with PeProcess::with_teb_base",
+                self.teb,
+                self.teb + self.teb_size,
+                self.name,
+                self.base(),
+                image_end
+            );
+        }
+        Ok(())
+    }
+
+    /// Build the process's address space: the relocated image, then the TEB.
+    fn build_memory(&self) -> Result<OwnedMemory> {
+        let mut memory = OwnedMemory::new();
+        self.image
+            .map_into(&mut memory)
+            .with_context(|| format!("mapping `{}` at {:#x}", self.name, self.base()))?;
+
+        memory
+            .map(
+                self.teb,
+                self.teb_size as usize,
+                Permission::READ | Permission::WRITE,
+            )
+            .with_context(|| {
+                format!(
+                    "mapping the synthetic TEB at {:#x} for {:#x} bytes",
+                    self.teb, self.teb_size
+                )
+            })?;
+
+        // A freshly mapped region is zeroed, so only the non-zero fields are
+        // written. `ProcessEnvironmentBlock` is deliberately not among them:
+        // zero is the honest encoding of "there is no PEB", and it is what
+        // `winapi::environment::being_debugged` already reads as "nothing is
+        // debugging this".
+        memory.write_u64(self.teb + TEB_SELF_OFFSET, self.teb)?;
+        memory.write_u64(self.teb + TEB_UNIQUE_PROCESS_OFFSET, self.process_id)?;
+        memory.write_u64(self.teb + TEB_UNIQUE_THREAD_OFFSET, self.thread_id)?;
+        debug_assert_eq!(
+            memory.read_u64(self.teb + TEB_PEB_OFFSET).unwrap_or(1),
+            0,
+            "a mapped region is zeroed, so the PEB pointer is already the null this documents"
+        );
+
+        Ok(memory)
+    }
+
+    fn module_info(&self) -> ModuleInfo {
+        ModuleInfo {
+            name: self.name.clone(),
+            base_address: self.base(),
+            size: self.image.size_of_image(),
+            path: self.path.clone(),
+        }
+    }
+}
+
+impl ProcessTrait for PeProcess {
+    fn get_module_by_name(&self, name: &str) -> Option<ModuleInfo> {
+        crate::winapi::module_name_matches(name, &self.name).then(|| self.module_info())
+    }
+
+    fn get_module_base_address(&self, name: &str) -> Option<u64> {
+        self.get_module_by_name(name)
+            .map(|module| module.base_address)
+    }
+
+    /// Exactly one module: this image.
+    ///
+    /// Stage 5 loads no dependent DLLs, so there is no `kernel32` in here to
+    /// find. That is the reason import binding gives *every* import a
+    /// trampoline rather than resolving any of them against a module list —
+    /// there is no module list to resolve against, and inventing one would be
+    /// worse than the trampoline, which at least fails at the call site naming
+    /// the API.
+    fn list_modules(&self) -> Vec<ModuleInfo> {
+        vec![self.module_info()]
+    }
+
+    fn find_module_for_address(&self, address: u64) -> Option<(String, u64, u64)> {
+        let base = self.base();
+        (address >= base && address < base + self.image.size_of_image())
+            .then(|| (self.name.clone(), base, address - base))
+    }
+
+    fn create_memory(&self) -> Result<VmMemory> {
+        Ok(Rc::new(self.build_memory()?))
+    }
+
+    fn get_teb_address(&self) -> Result<u64> {
+        Ok(self.teb)
+    }
+
+    /// See [`PeProcess::captured_ranges`] — overridden because the empty
+    /// default means "nothing is protected" to the zero-page filler.
+    fn captured_ranges(&self) -> Vec<(u64, u64)> {
+        PeProcess::captured_ranges(self)
+    }
+
+    /// **`false`**, and that is a real answer rather than an unexamined
+    /// default. Every page's rights come from its section's `Characteristics`
+    /// through the same `PAGE_*` table the Windows loader uses; nothing here is
+    /// a guess, so a conclusion drawn about what a page was allowed to do is
+    /// worth something.
+    fn protections_are_synthetic(&self) -> bool {
+        false
+    }
+
+    fn teb_is_synthetic(&self) -> bool {
+        PeProcess::teb_is_synthetic(self)
+    }
+
+    /// Read off the image's own `Machine`, which is what production item 6.1
+    /// asks `get_architecture` to become.
+    ///
+    /// The `X86` arm is unreachable today because [`PeProcess::from_bytes`]
+    /// refuses a PE32 image; it is written anyway so that when X6 lifts that
+    /// refusal this function does not have to be found and fixed as well. A
+    /// hard-coded `X64` here would be a second statement of the image's
+    /// architecture that could disagree with the first.
+    fn get_architecture(&self) -> ProcessArchitecture {
+        match self.image.machine() {
+            MACHINE_I386 => ProcessArchitecture::X86,
+            _ => ProcessArchitecture::X64,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bands the emulated environment places things in, and the TEB's gap
+    /// between them. A future move of any band has to move the TEB too, and
+    /// this is what says so.
+    #[test]
+    fn the_synthetic_teb_sits_in_the_gap_between_the_heap_and_the_trampolines() {
+        use crate::winapi::{DEFAULT_HEAP_BASE, DEFAULT_HEAP_SIZE, DEFAULT_TRAMPOLINE_BASE};
+
+        // `const` blocks, so a band that moves is a *compile* error rather than
+        // a test failure: whoever moves the heap or the trampolines finds out
+        // while they are still editing.
+        const {
+            assert!(
+                DEFAULT_SYNTHETIC_TEB_BASE >= DEFAULT_HEAP_BASE + DEFAULT_HEAP_SIZE,
+                "the synthetic TEB must start above the process heap"
+            );
+        }
+        const {
+            assert!(
+                DEFAULT_SYNTHETIC_TEB_BASE + SYNTHETIC_TEB_SIZE <= DEFAULT_TRAMPOLINE_BASE,
+                "the synthetic TEB must end below the API trampoline region"
+            );
+        }
+        assert!(
+            DEFAULT_SYNTHETIC_TEB_BASE.is_multiple_of(remu64::DEFAULT_PAGE_SIZE),
+            "MemoryTrait::map asserts page alignment"
+        );
+    }
+
+    /// The TEB has to be big enough for the highest field this environment
+    /// writes, which is the last TLS slot.
+    #[test]
+    fn the_synthetic_teb_covers_the_tls_slot_array() {
+        use crate::winapi::{TEB_TLS_SLOTS_OFFSET, TLS_MINIMUM_AVAILABLE};
+
+        let last_slot_end = TEB_TLS_SLOTS_OFFSET + 8 * u64::from(TLS_MINIMUM_AVAILABLE);
+        assert!(
+            SYNTHETIC_TEB_SIZE >= last_slot_end,
+            "the TEB is {SYNTHETIC_TEB_SIZE:#x} bytes but TlsSetValue writes up to \
+             {last_slot_end:#x}"
+        );
+    }
+
+    /// A process and thread id that were equal would let a mix-up between the
+    /// two read as correct.
+    #[test]
+    fn the_invented_client_id_halves_differ_and_are_four_aligned() {
+        assert_ne!(DEFAULT_SYNTHETIC_PROCESS_ID, DEFAULT_SYNTHETIC_THREAD_ID);
+        assert_eq!(DEFAULT_SYNTHETIC_PROCESS_ID % 4, 0);
+        assert_eq!(DEFAULT_SYNTHETIC_THREAD_ID % 4, 0);
+    }
+}
