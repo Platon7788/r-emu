@@ -50,6 +50,14 @@ const MIN_SPLIT_REMAINDER: u64 = 32;
 /// `HEAP_ZERO_MEMORY` — the only `RtlAllocateHeap` flag this allocator honours.
 pub const HEAP_ZERO_MEMORY: u64 = 0x0000_0008;
 
+/// `HEAP_REALLOC_IN_PLACE_ONLY` — "fail rather than move me".
+///
+/// A caller that passes it is holding interior pointers into the block and has
+/// no way to fix them up, so a reallocation that moved the block would leave
+/// every one of them dangling. Honouring the flag by *failing* is therefore not
+/// a limitation; it is the whole contract.
+pub const HEAP_REALLOC_IN_PLACE_ONLY: u64 = 0x0000_0010;
+
 /// How many page-sized steps [`HeapAllocator::install`] will take looking for
 /// free address space before giving up.
 const INSTALL_PROBE_ATTEMPTS: u64 = 64;
@@ -258,6 +266,99 @@ impl HeapAllocator {
         }
 
         Ok(Some(address))
+    }
+
+    /// Resize the block at `address`, moving it if it has to grow past what it
+    /// occupies.
+    ///
+    /// `Ok(None)` is the NULL `HeapReAlloc` returns when it cannot honour the
+    /// request, and it comes with a guarantee the real function also gives:
+    /// **the original block is untouched and still live.** A guest whose
+    /// `realloc` fails keeps using the pointer it already had, and an allocator
+    /// that freed the old block on the way to failing would hand it a dangling
+    /// one.
+    ///
+    /// # What "in place" means here
+    ///
+    /// This allocator can only satisfy `HEAP_REALLOC_IN_PLACE_ONLY` when the
+    /// new request still fits in the bytes the block already occupies — it has
+    /// no coalescing free list, so it cannot absorb the neighbour the way the
+    /// NT heap can. It therefore **fails some in-place grows Windows services**.
+    /// That is the failing direction: the guest takes its own
+    /// out-of-memory path, which is a path it has, rather than being handed a
+    /// block that moved when it said it must not.
+    ///
+    /// # Zeroing
+    ///
+    /// `HEAP_ZERO_MEMORY` clears from the **old request** to the new one, which
+    /// is what the host was measured to do — not from the old *committed* size,
+    /// which would leave the rounding tail of the old block visible in a
+    /// zero-initialised buffer.
+    pub fn reallocate(
+        &mut self,
+        engine: &mut GuestEngine,
+        address: u64,
+        bytes: u64,
+        zero: bool,
+        in_place_only: bool,
+    ) -> Result<Option<u64>> {
+        let Some(block) = self.live.get(&address).copied() else {
+            return Ok(None);
+        };
+
+        // Same rounding, and the same overflow refusal, as `allocate`.
+        let Some(want) = bytes.max(1).checked_next_multiple_of(HEAP_GRANULARITY) else {
+            return Ok(None);
+        };
+
+        if want <= block.committed {
+            // It fits where it is. Give the tail back if there is enough of it
+            // to be worth tracking, exactly as the splitter does on the way in.
+            let remainder = block.committed - want;
+            let committed = if remainder >= MIN_SPLIT_REMAINDER {
+                self.free.push((address + want, remainder));
+                want
+            } else {
+                block.committed
+            };
+            if zero && bytes > block.requested {
+                engine.memory.write(
+                    address + block.requested,
+                    &vec![0u8; (bytes - block.requested) as usize],
+                )?;
+            }
+            self.live.insert(
+                address,
+                Block {
+                    requested: bytes,
+                    committed,
+                },
+            );
+            return Ok(Some(address));
+        }
+
+        if in_place_only {
+            return Ok(None);
+        }
+
+        // Allocate first, copy, and only then free: a failure at any point
+        // before the free leaves the guest exactly where it was.
+        let Some(moved) = self.allocate(engine, bytes, false)? else {
+            return Ok(None);
+        };
+        let carried = block.requested.min(bytes);
+        if carried > 0 {
+            let mut contents = vec![0u8; carried as usize];
+            engine.memory.read(address, &mut contents)?;
+            engine.memory.write(moved, &contents)?;
+        }
+        if zero && bytes > carried {
+            engine
+                .memory
+                .write(moved + carried, &vec![0u8; (bytes - carried) as usize])?;
+        }
+        self.free(address);
+        Ok(Some(moved))
     }
 
     /// Return a block. `false` means the guest freed something this heap never
@@ -569,6 +670,74 @@ mod tests {
         let mut bytes = [0xFFu8; 32];
         engine.memory.read(reused, &mut bytes).unwrap();
         assert_eq!(bytes, [0u8; 32], "HEAP_ZERO_MEMORY must clear the payload");
+    }
+
+    /// The bookkeeping half of a shrink, which the host oracle cannot see.
+    ///
+    /// `rdex/tests/winapi_host_oracle.rs` compares what a guest observes —
+    /// the pointer, `HeapSize`, the contents. It cannot observe whether the
+    /// bytes a shrink gave up went back on the free list, because the real
+    /// heap's free list is not observable either. Recording only the request
+    /// there would leak the tail on every realloc, so it is checked here the
+    /// only way it can be: by asking for the tail back.
+    #[test]
+    fn a_shrink_returns_the_tail_to_the_free_list() {
+        let mut engine = engine();
+        let mut heap = heap(&mut engine, 0x1000);
+
+        let block = heap.allocate(&mut engine, 256, false).unwrap().unwrap();
+        let shrunk = heap
+            .reallocate(&mut engine, block, 20, false, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(shrunk, block, "20 bytes still fit where 256 were");
+        assert_eq!(
+            heap.block_size(shrunk),
+            Some(20),
+            "HeapSize answers the request, not the granularity rounding"
+        );
+        assert_eq!(
+            heap.committed_size(shrunk),
+            Some(32),
+            "and the block itself keeps only the rounded-up request"
+        );
+
+        // The 224 bytes it gave up must be usable again, at the address they
+        // were given up from.
+        let tail = heap.allocate(&mut engine, 224, false).unwrap().unwrap();
+        assert_eq!(
+            tail,
+            block + 32,
+            "the tail of a shrunk block must go back on the free list rather than leak"
+        );
+    }
+
+    /// The other half: a grow that has to move must not free the old block
+    /// before the new one exists.
+    #[test]
+    fn a_failed_grow_leaves_the_original_block_live() {
+        let mut engine = engine();
+        let mut heap = heap(&mut engine, 0x1000);
+
+        let block = heap.allocate(&mut engine, 64, false).unwrap().unwrap();
+        engine.memory.write(block, &[0xAA; 64]).unwrap();
+
+        assert_eq!(
+            heap.reallocate(&mut engine, block, 0x1_0000, false, false)
+                .unwrap(),
+            None,
+            "a request larger than the region cannot be honoured"
+        );
+        assert!(
+            heap.is_live(block),
+            "and the guest keeps the pointer it already had — freeing it on the way to \
+             failing would hand back a dangling one"
+        );
+        assert_eq!(heap.block_size(block), Some(64));
+
+        let mut bytes = [0u8; 64];
+        engine.memory.read(block, &mut bytes).unwrap();
+        assert_eq!(bytes, [0xAA; 64], "with its contents untouched");
     }
 
     #[test]

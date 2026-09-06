@@ -82,9 +82,18 @@ pub struct PeSymbolizer {
     symbol_cache: SymbolCache,       // Point symbols (exports, imports, data)
     pdb_info_cache: HashMap<u64, Option<PdbInfo>>, // base_address -> PdbInfo
     procedure_buckets: RangeBuckets, // Function/procedure ranges
+    forwarders: ForwarderCache,      // Exports that live in another module
 }
 
 type SymbolCache = HashMap<u64, SymbolInfo>;
+
+/// `(module base, export name)` to the `"MODULE.Symbol"` string the export
+/// table carries for a forwarded export.
+///
+/// Keyed by base as well as by name because two loaded modules may forward the
+/// same name to different places, and a bare name would let the second parse
+/// silently answer for the first.
+type ForwarderCache = HashMap<(u64, String), String>;
 
 impl Symbolizer for PeSymbolizer {
     fn resolve_address(
@@ -111,6 +120,7 @@ impl Symbolizer for PeSymbolizer {
                     &mut self.symbol_cache,
                     &mut self.pdb_info_cache,
                     &mut self.procedure_buckets,
+                    &mut self.forwarders,
                     &module.name,
                     module.base_address,
                     memory,
@@ -192,7 +202,30 @@ impl PeSymbolizer {
             symbol_cache: HashMap::new(),
             pdb_info_cache: HashMap::new(),
             procedure_buckets: RangeBuckets::default(),
+            forwarders: HashMap::new(),
         }
+    }
+
+    /// Where a forwarded export of the module based at `base_address` really
+    /// lives, as the `"MODULE.Symbol"` string its export table carries — or
+    /// `"MODULE.#ordinal"`, which the format also allows.
+    ///
+    /// A forwarded export has no code in its own module at all: its slot in
+    /// `AddressOfFunctions` holds an RVA *inside the export directory*, and
+    /// what is there is that string. Most of `kernel32`'s export table is this
+    /// shape. Resolving it is the loader's job, and this is the only thing the
+    /// export table can tell a caller that wants to do it.
+    ///
+    /// `None` for an export that is not forwarded, for a module that has not
+    /// been analysed yet, and for a name the module does not export.
+    /// Analysis is lazy — it happens on the first
+    /// [`resolve_address`](Symbolizer::resolve_address) that lands in the
+    /// module — so a caller that has not resolved anything yet gets `None`
+    /// rather than an answer.
+    pub fn forwarder(&self, base_address: u64, name: &str) -> Option<&str> {
+        self.forwarders
+            .get(&(base_address, name.to_string()))
+            .map(String::as_str)
     }
 
     pub fn resolve_symbol_with_offset(&self, address: u64) -> Option<ResolvedSymbol<'_>> {
@@ -210,10 +243,12 @@ impl PeSymbolizer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_module(
     cache: &mut SymbolCache,
     pdb_cache: &mut HashMap<u64, Option<PdbInfo>>,
     procedure_buckets: &mut RangeBuckets,
+    forwarders: &mut ForwarderCache,
     module_name: &str,
     base_address: u64,
     memory: &dyn MemoryTrait,
@@ -242,7 +277,7 @@ fn analyze_module(
     let data_dir_offset = opt_header_offset + 0x70;
 
     // Parse import table
-    if let Some(import_dir) = get_data_directory(memory, data_dir_offset, 1)? {
+    if let Some((import_dir, _)) = get_data_directory(memory, data_dir_offset, 1)? {
         parse_import_table(
             cache,
             memory,
@@ -252,18 +287,20 @@ fn analyze_module(
     }
 
     // Parse export table
-    if let Some(export_dir) = get_data_directory(memory, data_dir_offset, 0)? {
+    if let Some((export_dir, export_size)) = get_data_directory(memory, data_dir_offset, 0)? {
         parse_export_table(
             cache,
+            forwarders,
             memory,
-            base_address + export_dir as u64,
+            export_dir,
+            export_size,
             base_address,
             module_name,
         )?;
     }
 
     // Parse debug directory (data directory entry 6)
-    let pdb_info = if let Some(debug_dir) = get_data_directory(memory, data_dir_offset, 6)? {
+    let pdb_info = if let Some((debug_dir, _)) = get_data_directory(memory, data_dir_offset, 6)? {
         parse_debug_directory(memory, base_address + debug_dir as u64, base_address)?
     } else {
         None
@@ -285,11 +322,21 @@ fn analyze_module(
     Ok(())
 }
 
+/// Data directory `index` as `(virtual_address, size)`, or `None` when the
+/// image has no such directory.
+///
+/// The size is returned as well as the address because the export directory's
+/// *extent* is load-bearing: an `AddressOfFunctions` entry pointing inside
+/// `[virtual_address, virtual_address + size)` is a forwarder string rather
+/// than code, and that range is the only way to tell. This used to discard the
+/// size, which is why every forwarded export was recorded as a function at the
+/// address of its own name string — see
+/// `rdex/tests/pe_symbolizer_host_oracle.rs`.
 fn get_data_directory(
     memory: &dyn MemoryTrait,
     data_dir_base: u64,
     index: u32,
-) -> Result<Option<u32>> {
+) -> Result<Option<(u32, u32)>> {
     let offset = data_dir_base + (index * 8) as u64;
     let virtual_address = memory.read_u32(offset)?;
     let size = memory.read_u32(offset + 4)?;
@@ -298,7 +345,7 @@ fn get_data_directory(
         return Ok(None);
     }
 
-    Ok(Some(virtual_address))
+    Ok(Some((virtual_address, size)))
 }
 
 fn parse_import_table(
@@ -384,13 +431,41 @@ fn parse_import_address_table(
     Ok(())
 }
 
+/// Read the export directory into `cache` (address to name) and `forwarders`
+/// (name to `"MODULE.Symbol"`).
+///
+/// # The three parallel arrays
+///
+/// `AddressOfNames` is sorted by string and `AddressOfNameOrdinals` runs
+/// parallel to it, holding the index into `AddressOfFunctions` for each name.
+/// `AddressOfFunctions` is indexed by *ordinal minus `Base`*, never by name
+/// position. Indexing it by name position is right for entry zero and wrong
+/// afterwards, which is exactly the mistake a one-export fixture cannot see;
+/// `rdex/tests/pe_symbolizer_host_oracle.rs` compares thousands of real
+/// exports against this host's own `GetProcAddress` instead.
+///
+/// # Forwarders
+///
+/// A function RVA inside the export directory itself is not code. It is the
+/// string `"NTDLL.RtlAllocateHeap"`, and the loader resolves the export in
+/// that other module. Most of `kernel32`'s export table is this shape. Such an
+/// entry is recorded in `forwarders` and **not** in `cache`: putting it in
+/// `cache` would name a run of ASCII as a function, which is wrong in the way
+/// that looks right — the name is real, the address is real, and nothing ever
+/// executes there.
 fn parse_export_table(
     cache: &mut SymbolCache,
+    forwarders: &mut ForwarderCache,
     memory: &dyn MemoryTrait,
-    export_table_address: u64,
+    export_directory_rva: u32,
+    export_directory_size: u32,
     base_address: u64,
     module_name: &str,
 ) -> Result<()> {
+    let export_table_address = base_address + export_directory_rva as u64;
+    let forwarded =
+        export_directory_rva as u64..export_directory_rva as u64 + export_directory_size as u64;
+
     let base_ordinal = memory.read_u32(export_table_address + 16)?;
     let number_of_functions = memory.read_u32(export_table_address + 20)?;
     let number_of_names = memory.read_u32(export_table_address + 24)?;
@@ -417,13 +492,20 @@ fn parse_export_table(
             if function_rva != 0 {
                 let function_address = base_address + function_rva as u64;
 
-                cache.insert(
-                    function_address,
-                    SymbolInfo {
-                        name: Some(function_name),
-                        module: module_name.to_string(),
-                    },
-                );
+                if forwarded.contains(&(function_rva as u64)) {
+                    forwarders.insert(
+                        (base_address, function_name),
+                        read_cstring(memory, function_address)?,
+                    );
+                } else {
+                    cache.insert(
+                        function_address,
+                        SymbolInfo {
+                            name: Some(function_name),
+                            module: module_name.to_string(),
+                        },
+                    );
+                }
             }
         }
     }
@@ -434,13 +516,21 @@ fn parse_export_table(
 
         if function_rva != 0 {
             let function_address = base_address + function_rva as u64;
+            let ordinal = base_ordinal + ordinal_index;
 
-            cache.entry(function_address).or_insert_with(|| {
-                let ordinal = base_ordinal + ordinal_index;
-                SymbolInfo {
-                    name: Some(format!("#{}", ordinal)),
-                    module: module_name.to_string(),
-                }
+            if forwarded.contains(&(function_rva as u64)) {
+                // A forwarded export that also has a name is already recorded
+                // under it; this records the one that has only an ordinal, so
+                // `#123` is still resolvable to the module it really lives in.
+                forwarders
+                    .entry((base_address, format!("#{}", ordinal)))
+                    .or_insert(read_cstring(memory, function_address)?);
+                continue;
+            }
+
+            cache.entry(function_address).or_insert_with(|| SymbolInfo {
+                name: Some(format!("#{}", ordinal)),
+                module: module_name.to_string(),
             });
         }
     }

@@ -38,6 +38,7 @@ pub mod loader;
 pub mod memory;
 pub mod tls;
 pub mod trampoline;
+pub mod virtual_memory;
 
 use std::collections::HashMap;
 
@@ -48,10 +49,17 @@ use remu64::{EmulatorError, Register, Result};
 use crate::process_trait::{ModuleInfo, ProcessTrait};
 use crate::syscall::{CallAbi, GuestEngine, SyscallDispatcher, float_argument, integer_argument};
 
-pub use heap::{DEFAULT_HEAP_BASE, DEFAULT_HEAP_SIZE, HEAP_ZERO_MEMORY, HeapAllocator};
+pub use heap::{
+    DEFAULT_HEAP_BASE, DEFAULT_HEAP_SIZE, HEAP_REALLOC_IN_PLACE_ONLY, HEAP_ZERO_MEMORY,
+    HeapAllocator,
+};
 pub use last_error::TEB_LAST_ERROR_OFFSET;
 pub use tls::{TEB_TLS_SLOTS_OFFSET, TLS_MINIMUM_AVAILABLE, TlsSlots};
 pub use trampoline::{DEFAULT_TRAMPOLINE_BASE, TRAMPOLINE_STRIDE, Trampolines};
+pub use virtual_memory::{
+    ALLOCATION_GRANULARITY, DEFAULT_VIRTUAL_BASE, MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_PRIVATE,
+    MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION_SIZE, VirtualRegions,
+};
 
 /// The interrupt number remu64 reports for `SYSCALL`.
 ///
@@ -125,6 +133,10 @@ pub struct WinEnvState {
     /// The dump's module list, snapshotted at construction so a handler does
     /// not have to borrow the process.
     pub modules: Vec<ModuleInfo>,
+    /// Which address ranges `VirtualAlloc` has reserved. The engine's memory
+    /// knows what is *mapped*; only this knows what is *reserved*, which is the
+    /// difference between a page that faults and a page that does not exist.
+    pub virtual_memory: VirtualRegions,
 }
 
 impl WinEnvState {
@@ -402,6 +414,7 @@ impl WindowsEnvironment {
                 tls: TlsSlots::new(),
                 teb,
                 modules: Vec::new(),
+                virtual_memory: VirtualRegions::new(),
             },
             handlers: HashMap::new(),
             syscalls: HashMap::new(),
@@ -664,6 +677,8 @@ impl WindowsEnvironment {
         self.register("RtlFreeHeap", heap_api::free)?;
         self.register("HeapFree", heap_api::free)?;
         self.register("HeapSize", heap_api::size)?;
+        self.register("RtlReAllocateHeap", heap_api::reallocate)?;
+        self.register("HeapReAlloc", heap_api::reallocate)?;
 
         self.register("LoadLibraryA", loader::load_library_a)?;
         self.register("LoadLibraryW", loader::load_library_w)?;
@@ -673,6 +688,9 @@ impl WindowsEnvironment {
 
         self.register("NtProtectVirtualMemory", memory::nt_protect_virtual_memory)?;
         self.register("VirtualProtect", memory::virtual_protect)?;
+        self.register("VirtualAlloc", virtual_memory::virtual_alloc)?;
+        self.register("VirtualFree", virtual_memory::virtual_free)?;
+        self.register("VirtualQuery", virtual_memory::virtual_query)?;
 
         self.register("TlsAlloc", tls_api::alloc)?;
         self.register("TlsFree", tls_api::free)?;
@@ -710,7 +728,7 @@ impl SyscallDispatcher for WindowsEnvironment {
 /// `GetProcessHeap`, `RtlAllocateHeap`/`HeapAlloc`, `RtlFreeHeap`/`HeapFree`,
 /// `HeapSize`.
 mod heap_api {
-    use super::{ApiCall, HEAP_ZERO_MEMORY};
+    use super::{ApiCall, HEAP_REALLOC_IN_PLACE_ONLY, HEAP_ZERO_MEMORY};
     use remu64::Result;
 
     /// `HANDLE GetProcessHeap(void)` — the base of the mapped heap region.
@@ -778,6 +796,53 @@ mod heap_api {
                 address
             )))
         }
+    }
+
+    /// `LPVOID HeapReAlloc(HANDLE hHeap, DWORD dwFlags, LPVOID lpMem,
+    /// SIZE_T dwBytes)`, which is also `RtlReAllocateHeap`'s signature.
+    ///
+    /// A NULL `lpMem` answers NULL, which is what the host does — measured, and
+    /// it is *not* the C `realloc` convention where NULL means "allocate". A
+    /// shim that allocated there would hand a guest a block it never asked for
+    /// and would never free.
+    ///
+    /// A pointer this heap never handed out fails loudly, for the same reason
+    /// [`free`] does: on Windows it is heap corruption rather than a documented
+    /// failure, so there is no answer to return. The probe that measured this
+    /// family crashed the moment it tried it, which is the behaviour being
+    /// diverged from.
+    ///
+    /// `GetLastError` is not maintained here, as nothing else in this heap
+    /// maintains it; the host sets `ERROR_NOT_ENOUGH_MEMORY` on a failure and
+    /// this does not. It is recorded in `rdex/tests/winapi_host_oracle.rs` as
+    /// not compared rather than quietly diverged.
+    pub fn reallocate(call: &mut ApiCall<'_>) -> Result<u64> {
+        let handle = call.arg(0)?;
+        let flags = call.arg(1)?;
+        let address = call.arg(2)?;
+        let size = call.arg(3)?;
+
+        check_handle(call, handle)?;
+
+        if address == 0 {
+            return Ok(0);
+        }
+        if !call.state().heap.is_live(address) {
+            return Err(call.fail(format!(
+                "{:#x} is not a live block of this heap, so there is nothing to reallocate — a \
+                 pointer from somewhere else, an interior pointer, or one that has already \
+                 been freed",
+                address
+            )));
+        }
+
+        let zero = flags & HEAP_ZERO_MEMORY != 0;
+        let in_place_only = flags & HEAP_REALLOC_IN_PLACE_ONLY != 0;
+        let (engine, state) = call.split();
+        Ok(state
+            .heap
+            .reallocate(engine, address, size, zero, in_place_only)?
+            .unwrap_or(0))
     }
 
     /// `SIZE_T HeapSize(HANDLE hHeap, DWORD dwFlags, LPCVOID lpMem)`.

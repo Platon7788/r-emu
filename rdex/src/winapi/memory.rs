@@ -75,6 +75,24 @@ pub fn permission_to_protection(permission: Permission) -> u32 {
     }
 }
 
+/// The rights `protection` grants, or `None` for a value this layer refuses.
+///
+/// [`protection_to_permission`] collapses everything it does not recognise to
+/// `NONE`, which makes an unknown constant indistinguishable from a deliberate
+/// `PAGE_NOACCESS` — and a page that traps on every access is not what a caller
+/// asking for `PAGE_WRITECOPY` or `PAGE_GUARD | PAGE_READWRITE` meant. Both the
+/// protection change below and [`virtual_alloc`](super::virtual_memory::virtual_alloc)
+/// refuse rather than guess, and they refuse the same set because they share
+/// this function.
+pub fn page_permission(protection: u32) -> Option<Permission> {
+    let permission = protection_to_permission(protection);
+    if permission.is_empty() && protection != PAGE_NOACCESS {
+        None
+    } else {
+        Some(permission)
+    }
+}
+
 /// `NTSTATUS NtProtectVirtualMemory(HANDLE ProcessHandle, PVOID *BaseAddress,
 /// PSIZE_T RegionSize, ULONG NewProtect, PULONG OldProtect)`
 ///
@@ -154,13 +172,12 @@ fn protect(
         return Ok(Err(STATUS_INVALID_PARAMETER));
     }
 
-    let permission = protection_to_permission(new_protect);
-    if permission.is_empty() && new_protect != PAGE_NOACCESS {
-        // `protection_to_permission` collapses everything it does not know to
-        // `NONE`, so an unrecognised constant would otherwise silently become a
-        // page that traps on every access.
+    // `protection_to_permission` collapses everything it does not know to
+    // `NONE`, so an unrecognised constant would otherwise silently become a
+    // page that traps on every access. See [`page_permission`].
+    let Some(permission) = page_permission(new_protect) else {
         return Ok(Err(STATUS_INVALID_PAGE_PROTECTION));
-    }
+    };
 
     let base = address & !(PAGE_SIZE - 1);
     // Both steps are checked. `address` and `size` are guest values — Win32

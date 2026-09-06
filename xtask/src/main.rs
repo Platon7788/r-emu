@@ -85,6 +85,12 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // guarantee. Unset, a Linux CI runner would skip every winapi comparison
     // and still report a green gate.
     ("RDEX_REQUIRE_WINAPI_ORACLE", "1"),
+    // `rdex/tests/pe_symbolizer_host_oracle.rs`'s gate, and a Windows-only one
+    // for the same reason as the entry above: its reference is this host's own
+    // *loader* — `GetProcAddress` over thousands of real exports — which a
+    // Linux runner cannot call. Unset there, every export comparison would skip
+    // and the gate would still be green.
+    ("RDEX_REQUIRE_PE_SYMBOLIZER_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

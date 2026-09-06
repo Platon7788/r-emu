@@ -228,6 +228,7 @@ mod oracle {
             pub fn HeapAlloc(heap: Handle, flags: u32, bytes: usize) -> *mut u8;
             pub fn HeapFree(heap: Handle, flags: u32, block: *mut u8) -> i32;
             pub fn HeapSize(heap: Handle, flags: u32, block: *const u8) -> usize;
+            pub fn HeapReAlloc(heap: Handle, flags: u32, block: *mut u8, bytes: usize) -> *mut u8;
             pub fn GetLastError() -> u32;
             pub fn SetLastError(code: u32);
             pub fn VirtualAlloc(address: *mut u8, bytes: usize, kind: u32, protect: u32)
@@ -256,7 +257,19 @@ mod oracle {
 
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_RESERVE: u32 = 0x2000;
+    const MEM_DECOMMIT: u32 = 0x4000;
     const MEM_RELEASE: u32 = 0x8000;
+    const MEM_FREE: u32 = 0x1_0000;
+    const MEM_PRIVATE: u32 = 0x2_0000;
+
+    /// A last-error value neither side has any reason to produce, written
+    /// before every call below.
+    ///
+    /// Without it "the call left the last error alone" and "the call set it to
+    /// zero" are the same observation, and they are not the same behaviour: a
+    /// guest that calls `SetLastError(0)` itself and then reads the value after
+    /// a call it expects to succeed branches on the difference.
+    const LAST_ERROR_SENTINEL: u32 = 0x0000_D00D;
 
     /// This process's own TEB, which is where the host keeps the values the
     /// TLS and last-error shims model. `gs:[0x30]` is the TEB's `Self`
@@ -2168,6 +2181,2022 @@ mod oracle {
         assert!(
             error.contains("expansion"),
             "the refusal must name the expansion array, but said: {error}"
+        );
+    }
+
+    // =======================================================================
+    // Reserving, committing and querying address space
+    // =======================================================================
+
+    /// `MEMORY_BASIC_INFORMATION` as the comparison actually uses it: every
+    /// address expressed as an **offset from the allocation's own base**, so
+    /// the host's pointer and the guest's emulated address can be the same
+    /// value.
+    ///
+    /// `AllocationBase` is `None` rather than an offset when it is null, which
+    /// is what a free region reports and is not the same thing as an offset of
+    /// zero.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Region {
+        base_offset: i64,
+        allocation_base_offset: Option<i64>,
+        allocation_protect: u32,
+        size: u64,
+        state: u32,
+        protect: u32,
+        kind: u32,
+    }
+
+    /// The host's `VirtualQuery`, as a [`Region`] relative to `origin`, plus
+    /// the return value and the last error.
+    fn host_region(origin: *const u8, address: *const u8) -> (usize, u32, Region) {
+        let mut info = win32::MemoryBasicInformation::default();
+        // SAFETY: `info` is the full structure and `VirtualQuery` only reads
+        // the page tables; `address` is never dereferenced.
+        let (written, error) = unsafe {
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let written = win32::VirtualQuery(
+                address,
+                &mut info,
+                size_of::<win32::MemoryBasicInformation>(),
+            );
+            (written, win32::GetLastError())
+        };
+        let origin = origin as i64;
+        (
+            written,
+            error,
+            Region {
+                base_offset: info.base_address as i64 - origin,
+                allocation_base_offset: (info.allocation_base != 0)
+                    .then(|| info.allocation_base as i64 - origin),
+                allocation_protect: info.allocation_protect,
+                size: info.region_size as u64,
+                state: info.state,
+                protect: info.protect,
+                kind: info.kind,
+            },
+        )
+    }
+
+    /// The shim's `VirtualQuery`, through the trampoline, as the same
+    /// [`Region`].
+    ///
+    /// The out-parameter is written into the fixture's [`DATA`] page and read
+    /// back from guest memory, exactly as compiled code would read it.
+    fn guest_region(
+        executor: &mut FunctionExecutor<'_>,
+        origin: u64,
+        address: u64,
+    ) -> (u64, u32, Region) {
+        guest_set_last_error(executor, LAST_ERROR_SENTINEL);
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write(DATA, &[0xCC; 48])
+            .unwrap();
+        let written = call_api(
+            executor,
+            "VirtualQuery",
+            vec![
+                ArgumentType::Pointer(address),
+                ArgumentType::Pointer(DATA),
+                ArgumentType::Integer(48),
+            ],
+        )
+        .unwrap();
+        let error = guest_last_error(executor);
+        let allocation_base = guest_u64(executor, DATA + 0x08);
+        let origin = origin as i64;
+        (
+            written,
+            error,
+            Region {
+                base_offset: guest_u64(executor, DATA) as i64 - origin,
+                allocation_base_offset: (allocation_base != 0)
+                    .then(|| allocation_base as i64 - origin),
+                allocation_protect: guest_u32(executor, DATA + 0x10),
+                size: guest_u64(executor, DATA + 0x18),
+                state: guest_u32(executor, DATA + 0x20),
+                protect: guest_u32(executor, DATA + 0x24),
+                kind: guest_u32(executor, DATA + 0x28),
+            },
+        )
+    }
+
+    fn guest_set_last_error(executor: &mut FunctionExecutor<'_>, value: u32) {
+        call_api(
+            executor,
+            "SetLastError",
+            vec![ArgumentType::Integer(u64::from(value))],
+        )
+        .unwrap();
+    }
+
+    fn guest_last_error(executor: &mut FunctionExecutor<'_>) -> u32 {
+        call_api(executor, "GetLastError", vec![]).unwrap() as u32
+    }
+
+    /// `VirtualAlloc` on the host: the address it returned and the last error
+    /// afterwards.
+    fn host_alloc(address: *mut u8, size: usize, kind: u32, protect: u32) -> (u64, u32) {
+        // SAFETY: `VirtualAlloc` writes nothing through `address`; every
+        // reservation this file makes is released by its own case.
+        unsafe {
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let result = win32::VirtualAlloc(address, size, kind, protect);
+            (result as u64, win32::GetLastError())
+        }
+    }
+
+    fn host_free(address: *mut u8, size: usize, kind: u32) -> (i32, u32) {
+        // SAFETY: as [`host_alloc`].
+        unsafe {
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let result = win32::VirtualFree(address, size, kind);
+            (result, win32::GetLastError())
+        }
+    }
+
+    fn guest_alloc(
+        executor: &mut FunctionExecutor<'_>,
+        address: u64,
+        size: u64,
+        kind: u32,
+        protect: u32,
+    ) -> (u64, u32) {
+        guest_set_last_error(executor, LAST_ERROR_SENTINEL);
+        let result = call_api(
+            executor,
+            "VirtualAlloc",
+            vec![
+                ArgumentType::Pointer(address),
+                ArgumentType::Integer(size),
+                ArgumentType::Integer(u64::from(kind)),
+                ArgumentType::Integer(u64::from(protect)),
+            ],
+        )
+        .unwrap();
+        (result, guest_last_error(executor))
+    }
+
+    fn guest_free(
+        executor: &mut FunctionExecutor<'_>,
+        address: u64,
+        size: u64,
+        kind: u32,
+    ) -> (u64, u32) {
+        guest_set_last_error(executor, LAST_ERROR_SENTINEL);
+        let result = call_api(
+            executor,
+            "VirtualFree",
+            vec![
+                ArgumentType::Pointer(address),
+                ArgumentType::Integer(size),
+                ArgumentType::Integer(u64::from(kind)),
+            ],
+        )
+        .unwrap();
+        (result, guest_last_error(executor))
+    }
+
+    /// A host reservation released when the guard drops, so a failing assertion
+    /// in the middle of a case does not leak address space for the rest of the
+    /// binary.
+    struct HostReservation(*mut u8);
+
+    impl Drop for HostReservation {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: this is the base this guard was constructed with, and
+                // nothing else releases it.
+                unsafe { win32::VirtualFree(self.0, 0, MEM_RELEASE) };
+            }
+        }
+    }
+
+    fn host_reserve(size: usize) -> HostReservation {
+        let (base, error) = host_alloc(core::ptr::null_mut(), size, MEM_RESERVE, PAGE_READWRITE);
+        assert_ne!(
+            base, 0,
+            "the host refused to reserve {size:#x} bytes: {error}"
+        );
+        HostReservation(base as *mut u8)
+    }
+
+    /// The reservation granularity this host really uses, measured rather than
+    /// looked up: hold several reservations at once and OR their bases
+    /// together, exactly as the heap-alignment case does. A bit that no base
+    /// ever set is a bit every base has clear.
+    ///
+    /// Held simultaneously on purpose — reserving and releasing in a loop hands
+    /// the same address back every time, which measures nothing.
+    ///
+    /// Memoised, because [`a_free_granule`] asks for it and every reservation
+    /// this makes is address space contended for by the sixteen other cases
+    /// running beside it.
+    fn host_measured_allocation_granularity() -> u64 {
+        static GRANULARITY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *GRANULARITY.get_or_init(|| {
+            let held: Vec<HostReservation> = (0..16).map(|_| host_reserve(1)).collect();
+            let merged = held
+                .iter()
+                .fold(0u64, |merged, held| merged | held.0 as u64);
+            // The OR has a zero in every bit position no base ever used, so the
+            // lowest bit it *does* set is the alignment every base met.
+            1u64 << merged.trailing_zeros()
+        })
+    }
+
+    /// The commit granularity, measured the same way: reserve one byte and ask
+    /// the host how big the region it made is. Memoised for the same reason.
+    fn host_measured_page_size() -> u64 {
+        static PAGE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *PAGE.get_or_init(|| {
+            let held = host_reserve(1);
+            let (written, _, region) = host_region(held.0, held.0);
+            assert_eq!(written, 48);
+            region.size
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Raw addresses, and the address-space race that made them necessary
+    // -----------------------------------------------------------------------
+
+    /// The band of address space this file probes *raw* addresses in — ones
+    /// that have to be free, or have to be outside every reservation, rather
+    /// than being inside a reservation the case itself holds.
+    ///
+    /// # Why a band rather than "reserve something and give it back"
+    ///
+    /// Every test in this binary shares one process address space and `libtest`
+    /// runs them on parallel threads. The first version of these cases
+    /// established a free address by reserving at NULL and releasing again,
+    /// then probing the address it had just handed back — and that is a race,
+    /// because the released address goes straight back into the pool that every
+    /// other case's `VirtualAlloc(NULL, …)` is drawing from. One case held such
+    /// an address across eleven rows of *emulation* before probing it, and the
+    /// probe then found another case's reservation sitting there. It failed
+    /// about one run in three. See the report.
+    ///
+    /// # Why this band is quiet, measured rather than assumed
+    ///
+    /// The NULL-hint allocator works bottom-up. Hammered with 3200 reservations
+    /// across eight threads, it never placed one above `0x290_b044_0000` — about
+    /// 2.6 TB — so the whole contended region is four orders of magnitude below
+    /// here. This process's images sit at the other end, just under
+    /// `lpMaximumApplicationAddress` (~140 TB). `VirtualQuery` at 64 TiB reports
+    /// a single `MEM_FREE` run of about 64 TB. Nothing this binary does and
+    /// nothing the loader has done is in here, and an explicit hint in it
+    /// behaves exactly as one anywhere else: a reserve lands on the hint, a
+    /// commit of an unreserved address is `ERROR_INVALID_ADDRESS`, and a hint of
+    /// `granule + page` still rounds down to the granule.
+    const PROBE_BAND: u64 = 0x0000_4000_0000_0000;
+
+    /// Hands out a distinct granule of [`PROBE_BAND`] per call, so two cases on
+    /// two `libtest` threads cannot pick the same one even by accident.
+    static NEXT_PROBE_GRANULE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// The size of the `MEM_FREE` run starting at `address`, or `None` when the
+    /// address is not free.
+    fn host_free_run(address: u64) -> Option<u64> {
+        let mut info = win32::MemoryBasicInformation::default();
+        // SAFETY: `VirtualQuery` only reads the page tables; `address` is never
+        // dereferenced.
+        let written = unsafe {
+            win32::VirtualQuery(
+                address as *const u8,
+                &mut info,
+                size_of::<win32::MemoryBasicInformation>(),
+            )
+        };
+        assert_eq!(
+            written, 48,
+            "VirtualQuery refused {address:#x}, which is supposed to be a legal user address"
+        );
+        (info.state == MEM_FREE).then_some(info.region_size as u64)
+    }
+
+    /// A granule-aligned address in [`PROBE_BAND`] that `VirtualQuery` says is
+    /// free, **now**, with at least a whole granule of room after it.
+    ///
+    /// Every case that needs a raw address rather than one inside its own
+    /// reservation gets it from here, and calls this as late as it can — the
+    /// query that establishes the address should be the call immediately before
+    /// the one that depends on it.
+    fn a_free_granule() -> u64 {
+        let granularity = host_measured_allocation_granularity();
+        for _ in 0..64 {
+            let index = NEXT_PROBE_GRANULE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = PROBE_BAND + index * granularity;
+            if host_free_run(candidate).is_some_and(|run| run >= granularity) {
+                return candidate;
+            }
+        }
+        panic!(
+            "64 consecutive granules from {PROBE_BAND:#x} are not free, which contradicts the \
+             measurement this band was chosen on; report it rather than moving the band"
+        );
+    }
+
+    #[test]
+    fn a_reservation_is_granule_aligned_and_page_sized_on_both_sides() {
+        let granularity = host_measured_allocation_granularity();
+        let page = host_measured_page_size();
+        assert!(
+            granularity > page && granularity.is_power_of_two() && page.is_power_of_two(),
+            "this host measured a {granularity:#x} reservation granularity and a {page:#x} \
+             page; the two-granularity rule everything below rests on needs them to be \
+             different powers of two, so report this rather than relaxing it"
+        );
+
+        let mut executor = executor();
+        let (base, error) = guest_alloc(&mut executor, 0, 1, MEM_RESERVE, PAGE_READWRITE);
+        assert_ne!(
+            base, 0,
+            "the shim refused a one-byte reservation the host services (last error {error:#x})"
+        );
+        assert_eq!(
+            base % granularity,
+            0,
+            "the host aligns every reservation base to {granularity:#x} and the shim answered \
+             {base:#x}. A guest that masks its own pointer down to the granule to find the \
+             allocation base — which is how a great deal of real code finds a module or an \
+             arena header — lands somewhere else entirely"
+        );
+
+        let (written, _, region) = guest_region(&mut executor, base, base);
+        assert_eq!(written, 48);
+        assert_eq!(
+            region.size, page,
+            "the host rounds a reservation's *size* up to a page and its *base* down to a \
+             granule; a one-byte reservation is {page:#x} bytes, not {granularity:#x}. The \
+             shim reported {:#x}, so the rest of the granule is not free space a guest can \
+             reserve",
+            region.size
+        );
+    }
+
+    /// A reservation *hint* is rounded **down to the granule**, while the end
+    /// of the range is rounded **up to the page** — so reserving one page one
+    /// page above a granule boundary reserves two.
+    ///
+    /// Added because the mutation gate found it missing: rounding the hint down
+    /// to a page instead of to a granule passed every other case in this file.
+    /// It is the difference between a reservation Windows would have made and
+    /// one it would not, and a guest that hints at an address it computed from
+    /// its own layout gets a base 0xF000 away from the one it would get on
+    /// Windows.
+    #[test]
+    fn a_reservation_hint_is_rounded_down_to_the_granule_on_both_sides() {
+        let granularity = host_measured_allocation_granularity();
+        let page = host_measured_page_size();
+
+        // A free granule, taken from the quiet band and never reserved first.
+        // The obvious spelling — reserve two granules at NULL, release them,
+        // then hint one page into the address you were just given — is a race
+        // against every sibling case's `VirtualAlloc(NULL, …)`; here the hinted
+        // reservation below *is* the first claim on the granule, so there is no
+        // window between establishing it and using it.
+        let free_granule = a_free_granule();
+        let (host_base, error) = host_alloc(
+            (free_granule + page) as *mut u8,
+            page as usize,
+            MEM_RESERVE,
+            PAGE_READWRITE,
+        );
+        assert_ne!(
+            host_base, 0,
+            "the host refused the hinted reservation: {error}"
+        );
+        let held = HostReservation(host_base as *mut u8);
+        assert_eq!(
+            host_base, free_granule,
+            "the host must round the hint down to the granule, or this case is measuring something else"
+        );
+        let (_, _, host) = host_region(held.0, held.0);
+
+        let mut executor = executor();
+        // The same shape in the guest: take a two-granule reservation, give it
+        // back, and hint one page into it.
+        let (scratch, _) = guest_alloc(
+            &mut executor,
+            0,
+            2 * granularity,
+            MEM_RESERVE,
+            PAGE_READWRITE,
+        );
+        assert_ne!(scratch, 0);
+        assert_eq!(guest_free(&mut executor, scratch, 0, MEM_RELEASE).0, 1);
+
+        let (guest_base, guest_error) = guest_alloc(
+            &mut executor,
+            scratch + page,
+            page,
+            MEM_RESERVE,
+            PAGE_READWRITE,
+        );
+        assert_eq!(
+            guest_base,
+            scratch,
+            "the host answers a hint of {:#x} with the granule below it, {scratch:#x}; the shim answered \
+  {guest_base:#x} (last error {guest_error:#x}). A shim that rounds the hint to a page reserves a \
+  range Windows would never have chosen, and the guest's own idea of where its arena starts is \
+  wrong from the first byte",
+            scratch + page
+        );
+
+        let (_, _, guest) = guest_region(&mut executor, guest_base, guest_base);
+        assert_eq!(
+            guest.size, host.size,
+            "the host reserves {:#x} bytes for a one-page request one page above the granule — from the \
+  granule to the end of the hinted range, not one page",
+            host.size
+        );
+        assert_eq!(guest.size, 2 * page, "which is two pages here");
+    }
+
+    /// A reserved page is described as reserved, carries protection 0 rather
+    /// than the protection it was reserved with, and is not accessible.
+    #[test]
+    fn a_reserved_page_is_inaccessible_and_reports_protection_zero_on_both_sides() {
+        let held = host_reserve(0x2000);
+        let (written, error, host) = host_region(held.0, held.0);
+        assert_eq!((written, error), (48, LAST_ERROR_SENTINEL));
+        assert_eq!(
+            (host.state, host.protect),
+            (MEM_RESERVE, 0),
+            "the host's own reserved page is the reference for what the shim must report"
+        );
+
+        let mut executor = executor();
+        let (base, _) = guest_alloc(&mut executor, 0, 0x2000, MEM_RESERVE, PAGE_READWRITE);
+        assert_ne!(base, 0);
+        let (written, error, guest) = guest_region(&mut executor, base, base);
+        assert_eq!((written, error), (48, LAST_ERROR_SENTINEL));
+        assert_eq!(
+            guest,
+            Region {
+                base_offset: 0,
+                allocation_base_offset: Some(0),
+                allocation_protect: PAGE_READWRITE,
+                size: host.size,
+                state: MEM_RESERVE,
+                protect: 0,
+                kind: MEM_PRIVATE,
+            },
+            "the host describes its reserved page as {host:?}. A reserved page whose Protect \
+             comes back as PAGE_READWRITE instead of 0 is indistinguishable from a committed \
+             one, and a guest that walks its address space committing what is reserved and \
+             skipping what is committed does the opposite of what it meant"
+        );
+
+        // And it really is inaccessible: the *reason* Protect is 0 is that
+        // nothing is mapped there yet.
+        let body = assemble(|a| {
+            a.mov(rax, base)?;
+            a.mov(rax, qword_ptr(rax))?;
+            a.ret()
+        });
+        run(&mut executor, &body, vec![]).expect_err(
+            "a read of a reserved-but-uncommitted page must fault. A shim that reserved by \
+             mapping readable zero pages would let a guest read memory Windows raises on, and \
+             the guest would take the branch it takes when its own allocation succeeded",
+        );
+    }
+
+    /// Committing rounds the *base* down to a page — not to a granule — and the
+    /// end up to a page, and leaves the rest of the reservation reserved.
+    #[test]
+    fn a_commit_covers_the_pages_its_range_touches_on_both_sides() {
+        let page = host_measured_page_size();
+        let held = host_reserve(0x11000);
+        let base = held.0;
+
+        // One byte, one page in plus one: two pages of the range, but the
+        // commit starts at the page boundary below the address.
+        // SAFETY: the range is inside the reservation this case made.
+        let (committed, _) = host_alloc(unsafe { base.add(0x5001) }, 1, MEM_COMMIT, PAGE_READWRITE);
+        assert_eq!(
+            committed,
+            base as u64 + 0x5000,
+            "the host rounds a commit base down to a page"
+        );
+        let (_, _, host_committed) = host_region(base, committed as *const u8);
+        // SAFETY: still inside the reservation.
+        let (_, _, host_after) = host_region(base, unsafe { base.add(0x6000) });
+
+        let mut executor = executor();
+        let (guest_base, _) = guest_alloc(&mut executor, 0, 0x11000, MEM_RESERVE, PAGE_READWRITE);
+        assert_ne!(guest_base, 0);
+        let (guest_committed, error) = guest_alloc(
+            &mut executor,
+            guest_base + 0x5001,
+            1,
+            MEM_COMMIT,
+            PAGE_READWRITE,
+        );
+        assert_eq!(
+            guest_committed,
+            guest_base + 0x5000,
+            "the host answers a commit of one byte at +0x5001 with +0x5000; the shim answered \
+             {guest_committed:#x} (last error {error:#x}). A guest that stores the returned \
+             pointer and writes from it starts writing at the wrong place"
+        );
+
+        let (_, _, guest_committed_region) =
+            guest_region(&mut executor, guest_base, guest_committed);
+        assert_eq!(
+            guest_committed_region,
+            Region {
+                base_offset: 0x5000,
+                allocation_base_offset: Some(0),
+                allocation_protect: PAGE_READWRITE,
+                size: page,
+                state: MEM_COMMIT,
+                protect: PAGE_READWRITE,
+                kind: MEM_PRIVATE,
+            },
+            "the host reports {host_committed:?} for the same page"
+        );
+
+        let (_, _, guest_after) = guest_region(&mut executor, guest_base, guest_base + 0x6000);
+        assert_eq!(
+            (guest_after.state, guest_after.protect),
+            (host_after.state, host_after.protect),
+            "the page after the commit is still reserved on the host ({host_after:?}); a shim \
+             that committed the whole reservation instead would hand a guest memory Windows \
+             would have faulted on"
+        );
+        assert_eq!(
+            guest_after.size, host_after.size,
+            "and the reserved run after it runs to the end of the reservation on both sides"
+        );
+    }
+
+    /// Adjacent pages coalesce into one region when their state and protection
+    /// agree, and split when they do not — and `BaseAddress` is the **queried**
+    /// page, not the start of the run.
+    ///
+    /// This is the trap the brief named. A shim that reported per-page regions
+    /// gives a guest walking its own address space a different walk; a shim
+    /// that reported the *run's* start gives it a different one again, and that
+    /// one is easier to write and looks more correct.
+    #[test]
+    fn regions_coalesce_by_state_and_protection_and_are_measured_from_the_queried_page() {
+        let page = host_measured_page_size();
+        let held = host_reserve(0x11000);
+        let base = held.0;
+
+        // Four pages read/write, then one read-only, so both the coalescing and
+        // the split are in one picture.
+        // SAFETY: every range below is inside the reservation this case made.
+        unsafe {
+            assert_ne!(
+                host_alloc(base.add(0x4000), 0x4000, MEM_COMMIT, PAGE_READWRITE).0,
+                0
+            );
+            assert_ne!(
+                host_alloc(base.add(0x8000), 0x1000, MEM_COMMIT, PAGE_READONLY).0,
+                0
+            );
+        }
+        // SAFETY: as above.
+        let (_, _, host_run) = host_region(base, unsafe { base.add(0x4000) });
+        // SAFETY: as above.
+        let (_, _, host_middle) = host_region(base, unsafe { base.add(0x5000) });
+
+        assert_eq!(
+            host_run.size,
+            4 * page,
+            "the four read/write pages must be one region on the host, or this case is not \
+             measuring coalescing"
+        );
+        assert_eq!(
+            (host_middle.base_offset, host_middle.size),
+            (0x5000, 3 * page),
+            "the host answers a query in the middle of a run with the *queried* page and the \
+             distance from it to the end of the run"
+        );
+
+        let mut executor = executor();
+        let (guest_base, _) = guest_alloc(&mut executor, 0, 0x11000, MEM_RESERVE, PAGE_READWRITE);
+        assert_ne!(guest_base, 0);
+        assert_ne!(
+            guest_alloc(
+                &mut executor,
+                guest_base + 0x4000,
+                0x4000,
+                MEM_COMMIT,
+                PAGE_READWRITE
+            )
+            .0,
+            0
+        );
+        assert_ne!(
+            guest_alloc(
+                &mut executor,
+                guest_base + 0x8000,
+                0x1000,
+                MEM_COMMIT,
+                PAGE_READONLY
+            )
+            .0,
+            0
+        );
+
+        let (_, _, guest_run) = guest_region(&mut executor, guest_base, guest_base + 0x4000);
+        assert_eq!(
+            guest_run, host_run,
+            "the host makes the four identically-protected pages one region of {:#x} bytes. A \
+             shim that reports each page separately makes a guest's walk of its own address \
+             space four steps where Windows takes one, and a guest that sizes a copy from \
+             RegionSize copies a quarter of what it meant to",
+            host_run.size
+        );
+
+        let (_, _, guest_middle) = guest_region(&mut executor, guest_base, guest_base + 0x5000);
+        assert_eq!(
+            guest_middle, host_middle,
+            "queried one page into the run, the host answers BaseAddress = the queried page \
+             and RegionSize = {:#x}, not the run's start and its whole length. A shim that \
+             reports the run's start hands back an address *below* the one the guest asked \
+             about, and a walk that advances by BaseAddress + RegionSize never terminates",
+            host_middle.size
+        );
+
+        // The read-only page must not have been swallowed into the run.
+        // SAFETY: inside the reservation.
+        let (_, _, host_split) = host_region(base, unsafe { base.add(0x8000) });
+        let (_, _, guest_split) = guest_region(&mut executor, guest_base, guest_base + 0x8000);
+        assert_eq!(
+            guest_split, host_split,
+            "a page with a different protection starts a new region on the host"
+        );
+    }
+
+    /// Re-committing a page that is already committed succeeds and **changes**
+    /// its protection, which is not the obvious reading of the documentation.
+    #[test]
+    fn recommitting_a_page_changes_its_protection_on_both_sides() {
+        let held = host_reserve(0x2000);
+        let base = held.0;
+        assert_ne!(host_alloc(base, 0x1000, MEM_COMMIT, PAGE_READWRITE).0, 0);
+        let (again, host_error) = host_alloc(base, 0x1000, MEM_COMMIT, PAGE_READONLY);
+        assert_eq!(
+            (again, host_error),
+            (base as u64, LAST_ERROR_SENTINEL),
+            "the host services a second MEM_COMMIT of the same page"
+        );
+        let (_, _, host_after) = host_region(base, base);
+
+        let mut executor = executor();
+        let (guest_base, _) = guest_alloc(&mut executor, 0, 0x2000, MEM_RESERVE, PAGE_READWRITE);
+        assert_ne!(guest_base, 0);
+        assert_ne!(
+            guest_alloc(
+                &mut executor,
+                guest_base,
+                0x1000,
+                MEM_COMMIT,
+                PAGE_READWRITE
+            )
+            .0,
+            0
+        );
+        let (guest_again, guest_error) =
+            guest_alloc(&mut executor, guest_base, 0x1000, MEM_COMMIT, PAGE_READONLY);
+        assert_eq!(
+            (guest_again, guest_error),
+            (guest_base, LAST_ERROR_SENTINEL),
+            "the host answers a re-commit with the same base and no error; a shim that failed \
+             it would break every guest that commits a page it may already have committed, \
+             which is how most arena allocators are written"
+        );
+
+        let (_, _, guest_after) = guest_region(&mut executor, guest_base, guest_base);
+        assert_eq!(
+            guest_after.protect, host_after.protect,
+            "the host's re-commit *changed* the protection to {:#x}. A shim that treats a \
+             re-commit as a no-op leaves the page writable where Windows made it read-only, \
+             and a guest testing its own write-protection sees the write succeed",
+            host_after.protect
+        );
+    }
+
+    /// `MEM_DECOMMIT` returns a page to reserved, leaves the reservation, and
+    /// makes the page inaccessible again.
+    #[test]
+    fn decommitting_returns_the_page_to_reserved_on_both_sides() {
+        let held = host_reserve(0x3000);
+        let base = held.0;
+        // SAFETY: inside the reservation this case made.
+        unsafe {
+            assert_ne!(host_alloc(base, 0x3000, MEM_COMMIT, PAGE_READWRITE).0, 0);
+            assert_eq!(host_free(base.add(0x1000), 0x1000, MEM_DECOMMIT).0, 1);
+        }
+        // SAFETY: as above.
+        let (_, _, host_gap) = host_region(base, unsafe { base.add(0x1000) });
+        assert_eq!(
+            (host_gap.state, host_gap.protect),
+            (MEM_RESERVE, 0),
+            "a decommitted page is reserved again on the host, not free"
+        );
+
+        let mut executor = executor();
+        let (guest_base, _) = guest_alloc(&mut executor, 0, 0x3000, MEM_RESERVE, PAGE_READWRITE);
+        assert_ne!(guest_base, 0);
+        assert_ne!(
+            guest_alloc(
+                &mut executor,
+                guest_base,
+                0x3000,
+                MEM_COMMIT,
+                PAGE_READWRITE
+            )
+            .0,
+            0
+        );
+        let (freed, error) = guest_free(&mut executor, guest_base + 0x1000, 0x1000, MEM_DECOMMIT);
+        assert_eq!(
+            (freed, error),
+            (1, LAST_ERROR_SENTINEL),
+            "the host services this decommit and leaves the last error alone"
+        );
+
+        let (_, _, guest_gap) = guest_region(&mut executor, guest_base, guest_base + 0x1000);
+        assert_eq!(
+            guest_gap, host_gap,
+            "the host reports {host_gap:?}. A decommitted page that still reads as MEM_COMMIT \
+             tells a guest its memory is live when Windows would already have faulted on it; a \
+             decommitted page that reads as MEM_FREE tells it the *reservation* is gone, and \
+             it hands the address space to something else"
+        );
+
+        // The reservation survived: the page can be committed again.
+        assert_ne!(
+            guest_alloc(
+                &mut executor,
+                guest_base + 0x1000,
+                0x1000,
+                MEM_COMMIT,
+                PAGE_READWRITE
+            )
+            .0,
+            0,
+            "MEM_DECOMMIT must leave the reservation, so a re-commit inside it succeeds"
+        );
+    }
+
+    /// `MEM_RELEASE`'s two rules, which are the classic thing to get wrong:
+    /// the size must be zero and the address must be the exact base.
+    #[test]
+    fn release_requires_size_zero_and_the_exact_base_on_both_sides() {
+        let mut executor = executor();
+        let (guest_base, _) = guest_alloc(&mut executor, 0, 0x3000, MEM_RESERVE, PAGE_READWRITE);
+        assert_ne!(guest_base, 0);
+
+        // Each row is (what the call gets wrong, host offset, size).
+        let refusals: &[(&str, u64, u64)] = &[
+            ("a non-zero size", 0, 0x1000),
+            ("an address inside the reservation", 0x1000, 0),
+        ];
+
+        for &(what, offset, size) in refusals {
+            let held = host_reserve(0x3000);
+            // SAFETY: the offset stays inside the reservation just made.
+            let (host_result, host_error) = host_free(
+                unsafe { held.0.add(offset as usize) },
+                size as usize,
+                MEM_RELEASE,
+            );
+            assert_eq!(
+                host_result, 0,
+                "the host is supposed to refuse a release with {what}; it did not, so this row \
+                 is measuring the wrong thing"
+            );
+
+            let (guest_result, guest_error) =
+                guest_free(&mut executor, guest_base + offset, size, MEM_RELEASE);
+            assert_eq!(
+                (guest_result, guest_error),
+                (0, host_error),
+                "the host refuses a release with {what} and sets last error {host_error}; the \
+                 shim answered {guest_result} with {guest_error}. A release that succeeds where \
+                 Windows refuses hands the guest's own live allocation back to the allocator, \
+                 and the next reservation quietly aliases it"
+            );
+        }
+
+        // Addresses no reservation covers at all, including null. The first two
+        // are the same number on both sides; the third has to be chosen per side
+        // — a legal address that is free *there* — because the two address
+        // spaces are laid out differently and the host's is shared with every
+        // other case in this binary.
+        let probes: [(u64, u64); 3] = [
+            (0, 0),
+            (0x1000, 0x1000),
+            (a_free_granule(), guest_base + 0x3000),
+        ];
+        for (host_address, guest_address) in probes {
+            let (host_result, host_error) = host_free(host_address as *mut u8, 0, MEM_RELEASE);
+            assert_eq!(
+                host_result, 0,
+                "the host must refuse releasing {host_address:#x}"
+            );
+            let (guest_result, guest_error) =
+                guest_free(&mut executor, guest_address, 0, MEM_RELEASE);
+            assert_eq!(
+                (guest_result, guest_error),
+                (0, host_error),
+                "releasing {guest_address:#x}, which no reservation covers, is {host_error} on \
+                 the host"
+            );
+        }
+
+        // And the correct call succeeds and frees the space.
+        let (released, error) = guest_free(&mut executor, guest_base, 0, MEM_RELEASE);
+        assert_eq!(
+            (released, error),
+            (1, LAST_ERROR_SENTINEL),
+            "a release of the exact base with size 0 succeeds and leaves the last error alone"
+        );
+        let (_, _, after) = guest_region(&mut executor, guest_base, guest_base);
+        assert_eq!(
+            (after.state, after.allocation_base_offset),
+            (MEM_FREE, None),
+            "released address space reads as MEM_FREE with a null AllocationBase, which is what \
+             the host reports for space it has never handed out"
+        );
+    }
+
+    /// `MEM_DECOMMIT` with size 0 means "the whole reservation" — but only from
+    /// the reservation's base. From anywhere else it fails.
+    #[test]
+    fn a_zero_size_decommit_works_only_from_the_reservation_base_on_both_sides() {
+        let held = host_reserve(0x3000);
+        let base = held.0;
+        assert_ne!(host_alloc(base, 0x3000, MEM_COMMIT, PAGE_READWRITE).0, 0);
+        // SAFETY: forming an address inside the reservation this case made; it
+        // is never dereferenced.
+        let (interior, interior_error) = host_free(unsafe { base.add(0x1000) }, 0, MEM_DECOMMIT);
+        assert_eq!(
+            interior, 0,
+            "the host refuses a zero-size decommit off the base"
+        );
+        let (whole, whole_error) = host_free(base, 0, MEM_DECOMMIT);
+        assert_eq!(whole, 1, "and services one at the base");
+        // SAFETY: as above.
+        let (_, _, host_tail) = host_region(base, unsafe { base.add(0x2000) });
+        assert_eq!(
+            host_tail.state, MEM_RESERVE,
+            "a zero-size decommit from the base decommits the whole reservation"
+        );
+
+        let mut executor = executor();
+        let (guest_base, _) = guest_alloc(&mut executor, 0, 0x3000, MEM_RESERVE, PAGE_READWRITE);
+        assert_ne!(guest_base, 0);
+        assert_ne!(
+            guest_alloc(
+                &mut executor,
+                guest_base,
+                0x3000,
+                MEM_COMMIT,
+                PAGE_READWRITE
+            )
+            .0,
+            0
+        );
+
+        assert_eq!(
+            guest_free(&mut executor, guest_base + 0x1000, 0, MEM_DECOMMIT),
+            (0, interior_error),
+            "a zero-size decommit from an interior address is {interior_error} on the host. A \
+             shim that read size 0 as \"the rest of the reservation\" from anywhere would \
+             decommit pages Windows leaves committed, and the guest faults on memory it still \
+             owns"
+        );
+        assert_eq!(
+            guest_free(&mut executor, guest_base, 0, MEM_DECOMMIT),
+            (1, whole_error),
+            "and one from the base succeeds"
+        );
+        let (_, _, guest_tail) = guest_region(&mut executor, guest_base, guest_base + 0x2000);
+        assert_eq!(
+            guest_tail.state, host_tail.state,
+            "the whole reservation is decommitted on the host, not only its first page"
+        );
+    }
+
+    /// The calls Windows refuses, refused here too, with the same code — the
+    /// direction that matters.
+    #[test]
+    fn the_allocations_the_host_refuses_are_refused_here_with_the_same_code() {
+        let mut executor = executor();
+        let guest_held = {
+            let (base, _) = guest_alloc(&mut executor, 0, 0x2000, MEM_RESERVE, PAGE_READWRITE);
+            assert_ne!(base, 0);
+            base
+        };
+        let host_held = host_reserve(0x2000);
+
+        // Where a row's `lpAddress` points. The three cases carry *different*
+        // error codes on the host, which is the whole reason they are separate
+        // rows: an address below `lpMinimumApplicationAddress` is a malformed
+        // request, while a perfectly legal address that is merely not reserved
+        // is a different failure with a different code.
+        enum At {
+            /// The same numeric address in both address spaces.
+            Both(u64),
+            /// An offset into the live reservation each side holds.
+            Reservation(u64),
+            /// A legal address that is free on both sides.
+            FreeButLegal,
+        }
+        struct Refusal {
+            what: &'static str,
+            at: At,
+            size: u64,
+            kind: u32,
+            protect: u32,
+        }
+        let refusals = [
+            Refusal {
+                what: "a zero size",
+                at: At::Both(0),
+                size: 0,
+                kind: MEM_RESERVE,
+                protect: PAGE_READWRITE,
+            },
+            Refusal {
+                what: "a zero size with MEM_COMMIT",
+                at: At::Both(0),
+                size: 0,
+                kind: MEM_COMMIT,
+                protect: PAGE_READWRITE,
+            },
+            Refusal {
+                what: "no allocation type at all",
+                at: At::Both(0),
+                size: 0x1000,
+                kind: 0,
+                protect: PAGE_READWRITE,
+            },
+            Refusal {
+                what: "a zero protection",
+                at: At::Both(0),
+                size: 0x1000,
+                kind: MEM_COMMIT | MEM_RESERVE,
+                protect: 0,
+            },
+            Refusal {
+                what: "a protection value that is not a PAGE_* constant",
+                at: At::Both(0),
+                size: 0x1000,
+                kind: MEM_COMMIT | MEM_RESERVE,
+                protect: 0x99,
+            },
+            Refusal {
+                what: "a size that cannot fit in the address space",
+                at: At::Both(0),
+                size: u64::MAX,
+                kind: MEM_COMMIT | MEM_RESERVE,
+                protect: PAGE_READWRITE,
+            },
+            Refusal {
+                what: "a hint below the lowest address a process may allocate at",
+                at: At::Both(0x1000),
+                size: 0x1000,
+                kind: MEM_RESERVE,
+                protect: PAGE_READWRITE,
+            },
+            Refusal {
+                what: "a commit at a hint below the lowest allocatable address",
+                at: At::Both(0x1000),
+                size: 0x1000,
+                kind: MEM_COMMIT,
+                protect: PAGE_READWRITE,
+            },
+            Refusal {
+                what: "a hint in kernel space",
+                at: At::Both(0x0000_8000_0000_0000),
+                size: 0x1000,
+                kind: MEM_RESERVE,
+                protect: PAGE_READWRITE,
+            },
+            Refusal {
+                what: "a commit of a legal address that is in no reservation",
+                at: At::FreeButLegal,
+                size: 0x1000,
+                kind: MEM_COMMIT,
+                protect: PAGE_READWRITE,
+            },
+            Refusal {
+                what: "a commit that runs off the end of its reservation",
+                at: At::Reservation(0x1000),
+                size: 0x2000,
+                kind: MEM_COMMIT,
+                protect: PAGE_READWRITE,
+            },
+            Refusal {
+                what: "a reservation over a live reservation",
+                at: At::Reservation(0),
+                size: 0x1000,
+                kind: MEM_RESERVE,
+                protect: PAGE_READWRITE,
+            },
+        ];
+
+        // The guest's own address space is per-executor and single-threaded, so
+        // a corner the fixture never maps stays free for as long as the case
+        // wants it. The *host's* does not, which is why its side of this row is
+        // chosen inside the loop rather than here — see below.
+        let guest_free_but_legal = 0x0000_0004_0000_0000u64;
+
+        for refusal in refusals {
+            let host_address = match refusal.at {
+                At::Both(address) => address as *mut u8,
+                // SAFETY: forming an address inside the live reservation; it is
+                // not dereferenced.
+                At::Reservation(offset) => unsafe { host_held.0.add(offset as usize) },
+                // Chosen *here*, one call before the probe, and from the quiet
+                // band rather than from the pool every other case is drawing
+                // on. Hoisting this out of the loop is what made the case flaky:
+                // eleven rows of emulation ran between establishing the address
+                // and probing it, and a sibling case reserved it in the gap.
+                At::FreeButLegal => a_free_granule() as *mut u8,
+            };
+            let (host_result, host_error) = host_alloc(
+                host_address,
+                refusal.size as usize,
+                refusal.kind,
+                refusal.protect,
+            );
+            if host_result != 0 {
+                // The row is about to fail, but not before putting the address
+                // space back: a refusal that unexpectedly succeeded has taken or
+                // committed memory inside whatever is really there, and leaving
+                // it would turn one honest failure into a second, stranger one
+                // in whichever sibling case owns that range.
+                let undo = if refusal.kind & MEM_RESERVE != 0 {
+                    (0, MEM_RELEASE)
+                } else {
+                    (refusal.size as usize, MEM_DECOMMIT)
+                };
+                host_free(host_result as *mut u8, undo.0, undo.1);
+            }
+            assert_eq!(
+                host_result, 0,
+                "the host is supposed to refuse {}; it returned {host_result:#x}, so this row \
+                 measures nothing",
+                refusal.what
+            );
+            assert_ne!(
+                host_error, LAST_ERROR_SENTINEL,
+                "the host left the last error untouched while refusing {}, so comparing the codes would compare \
+  the sentinel against itself",
+                refusal.what
+            );
+
+            let guest_address = match refusal.at {
+                At::Both(address) => address,
+                At::Reservation(offset) => guest_held + offset,
+                At::FreeButLegal => guest_free_but_legal,
+            };
+            let (guest_result, guest_error) = guest_alloc(
+                &mut executor,
+                guest_address,
+                refusal.size,
+                refusal.kind,
+                refusal.protect,
+            );
+            assert_eq!(
+                (guest_result, guest_error),
+                (0, host_error),
+                "the host refuses {} with last error {host_error}, and the shim answered \
+                 {guest_result:#x} with {guest_error}. An allocation that succeeds where \
+                 Windows fails is the dangerous direction: the guest writes to memory it does \
+                 not own on Windows, and every conclusion after that is about a program that \
+                 could not have run",
+                refusal.what
+            );
+        }
+    }
+
+    /// The allocation types this layer does not model are refused, and this
+    /// records that as the **deliberate divergence** it is rather than as
+    /// agreement.
+    ///
+    /// `MEM_PHYSICAL`, `MEM_TOP_DOWN`, `MEM_WRITE_WATCH` and `MEM_RESET` are
+    /// not all refused by the host — measured, and `MEM_PHYSICAL |
+    /// MEM_RESERVE` in particular *succeeds* on this machine and hands back an
+    /// AWE region. The emulator has one kind of page and cannot model any of
+    /// them, so the two things it could do are both wrong and one of them is
+    /// dangerous: dropping the flag hands a guest ordinary memory it then
+    /// treats as an AWE window or as write-watched, and it gets no notification
+    /// it is waiting on. Failing costs the run and names itself, which is the
+    /// direction this layer takes everywhere.
+    ///
+    /// Written as a loop over what the host actually does, so if a future
+    /// Windows starts refusing one of these the case reports the change instead
+    /// of quietly agreeing for a new reason.
+    #[test]
+    fn allocation_types_this_layer_cannot_model_are_refused_whatever_the_host_does() {
+        const MEM_RESET: u32 = 0x0008_0000;
+        const MEM_TOP_DOWN: u32 = 0x0010_0000;
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        const MEM_PHYSICAL: u32 = 0x0040_0000;
+
+        let mut executor = executor();
+        let mut accepted_by_the_host = 0usize;
+
+        for (name, kind) in [
+            ("MEM_PHYSICAL", MEM_RESERVE | MEM_PHYSICAL),
+            ("MEM_TOP_DOWN", MEM_RESERVE | MEM_TOP_DOWN),
+            ("MEM_WRITE_WATCH", MEM_RESERVE | MEM_WRITE_WATCH),
+            ("MEM_RESET", MEM_COMMIT | MEM_RESERVE | MEM_RESET),
+        ] {
+            let (host_result, host_error) =
+                host_alloc(core::ptr::null_mut(), 0x10000, kind, PAGE_READWRITE);
+            if host_result != 0 {
+                accepted_by_the_host += 1;
+                assert_eq!(
+                    host_free(host_result as *mut u8, 0, MEM_RELEASE).0,
+                    1,
+                    "the probe must not leak the {name} region it just made"
+                );
+            }
+
+            let (guest_result, guest_error) =
+                guest_alloc(&mut executor, 0, 0x10000, kind, PAGE_READWRITE);
+            assert_eq!(
+                guest_result, 0,
+                "the shim answered {guest_result:#x} for {name}. It cannot model the flag, so the only honest \
+  answer is a refusal: ordinary memory handed back as an AWE window or a write-watched region is \
+  memory whose whole point is behaviour this emulator does not have"
+            );
+            assert_ne!(
+                guest_error, LAST_ERROR_SENTINEL,
+                "a refusal must set a last error, or a guest that checks GetLastError after a NULL sees whatever \
+  it wrote there itself"
+            );
+            eprintln!(
+                "{name}: host {} (error {host_error}), shim refuses with {guest_error}",
+                if host_result == 0 {
+                    "refuses"
+                } else {
+                    "accepts"
+                }
+            );
+        }
+
+        assert!(
+            accepted_by_the_host > 0,
+            "this host refused every unmodelled allocation type, so the divergence this case documents did \
+  not actually happen here — say so rather than claiming a divergence that is really agreement"
+        );
+    }
+
+    /// `VirtualFree` takes exactly one of `MEM_RELEASE` and `MEM_DECOMMIT`.
+    /// Neither and both are both errors, and a guest that computed its flags
+    /// wrongly gets one of them.
+    #[test]
+    fn a_free_type_that_is_not_exactly_one_of_the_two_fails_on_both_sides() {
+        let mut executor = executor();
+        let (guest_base, _) = guest_alloc(&mut executor, 0, 0x1000, MEM_RESERVE, PAGE_READWRITE);
+        assert_ne!(guest_base, 0);
+
+        for &kind in &[0u32, MEM_RELEASE | MEM_DECOMMIT, MEM_COMMIT] {
+            let held = host_reserve(0x1000);
+            let (host_result, host_error) = host_free(held.0, 0, kind);
+            assert_eq!(
+                host_result, 0,
+                "the host must refuse dwFreeType {kind:#x} or this row measures nothing"
+            );
+            assert_ne!(
+                host_error, LAST_ERROR_SENTINEL,
+                "the host left the last error untouched while refusing dwFreeType {kind:#x}, so comparing the \
+  codes would compare the sentinel against itself"
+            );
+            let (guest_result, guest_error) = guest_free(&mut executor, guest_base, 0, kind);
+            assert_eq!(
+                (guest_result, guest_error),
+                (0, host_error),
+                "dwFreeType {kind:#x} is {host_error} on the host. A shim that guessed which \
+                 half of MEM_RELEASE|MEM_DECOMMIT was meant would free address space the guest \
+                 still believes it holds"
+            );
+        }
+    }
+
+    /// `VirtualQuery` refuses any buffer shorter than the whole structure, and
+    /// answers with the structure's size rather than the caller's length.
+    #[test]
+    fn virtual_query_refuses_a_short_buffer_on_both_sides() {
+        let held = host_reserve(0x1000);
+        let mut executor = executor();
+        let (guest_base, _) = guest_alloc(&mut executor, 0, 0x1000, MEM_RESERVE, PAGE_READWRITE);
+        assert_ne!(guest_base, 0);
+
+        for length in [0u64, 8, 24, 47, 48, 64] {
+            let mut info = win32::MemoryBasicInformation::default();
+            // SAFETY: `info` is the full 48 bytes whatever `length` claims;
+            // a length larger than the structure is the case being measured and
+            // the host writes at most the structure.
+            let (host_written, host_error) = unsafe {
+                win32::SetLastError(LAST_ERROR_SENTINEL);
+                let written = win32::VirtualQuery(held.0, &mut info, length as usize);
+                (written as u64, win32::GetLastError())
+            };
+
+            guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+            let guest_written = call_api(
+                &mut executor,
+                "VirtualQuery",
+                vec![
+                    ArgumentType::Pointer(guest_base),
+                    ArgumentType::Pointer(DATA),
+                    ArgumentType::Integer(length),
+                ],
+            )
+            .unwrap();
+            let guest_error = guest_last_error(&mut executor);
+
+            assert_eq!(
+                (guest_written, guest_error),
+                (host_written, host_error),
+                "VirtualQuery with dwLength {length} returns {host_written} on the host with \
+                 last error {host_error}. A shim that filled in a short buffer would write \
+                 past the end of a guest's structure; one that returned the caller's length \
+                 instead of the structure's would make a guest that steps by the return value \
+                 read the wrong field next"
+            );
+        }
+    }
+
+    /// Address space that has been released is handed out again, so a guest
+    /// that reserves, releases and reserves the same size gets the same base.
+    ///
+    /// Not a policy detail this file could leave unpinned: a shim that never
+    /// reused address space would drift away from the host's addresses on any
+    /// guest with an allocation loop, and would eventually answer NULL where
+    /// Windows still has room.
+    #[test]
+    fn released_address_space_is_reused_on_both_sides() {
+        // This one *has* to use the NULL hint, because the NULL allocator's
+        // reuse policy is the thing being observed — the quiet band cannot help
+        // here. So it retries instead: a sibling case's `VirtualAlloc(NULL, …)`
+        // landing between the release and the second reserve makes the host
+        // choose a different base, and that is contention rather than an answer.
+        // Eight attempts, and if none of them sees a reuse the case says so
+        // rather than passing quietly.
+        let mut observed = None;
+        for _ in 0..8 {
+            let (first, _) =
+                host_alloc(core::ptr::null_mut(), 0x10000, MEM_RESERVE, PAGE_READWRITE);
+            assert_ne!(first, 0);
+            assert_eq!(host_free(first as *mut u8, 0, MEM_RELEASE).0, 1);
+            let (second, _) =
+                host_alloc(core::ptr::null_mut(), 0x10000, MEM_RESERVE, PAGE_READWRITE);
+            assert_eq!(host_free(second as *mut u8, 0, MEM_RELEASE).0, 1);
+            if first == second {
+                observed = Some(first);
+                break;
+            }
+        }
+        let Some(reused) = observed else {
+            eprintln!(
+                "this host did not hand the same base back after a release in eight attempts, \
+                 so address-space reuse could not be compared on this machine"
+            );
+            return;
+        };
+        let _ = reused;
+
+        let mut executor = executor();
+        let (guest_first, _) = guest_alloc(&mut executor, 0, 0x10000, MEM_RESERVE, PAGE_READWRITE);
+        assert_ne!(guest_first, 0);
+        assert_eq!(guest_free(&mut executor, guest_first, 0, MEM_RELEASE).0, 1);
+        let (guest_second, _) = guest_alloc(&mut executor, 0, 0x10000, MEM_RESERVE, PAGE_READWRITE);
+        assert_eq!(
+            guest_second, guest_first,
+            "the host hands the same base back after a release; the shim moved on to \
+             {guest_second:#x}. A shim whose address space only ever grows runs a guest with an \
+             allocation loop out of room where Windows would not"
+        );
+    }
+
+    /// `AllocationProtect` is the protection the *reservation* was made with,
+    /// and it does not follow a committed page's own protection.
+    ///
+    /// A guest that reads `AllocationProtect` to decide whether a whole region
+    /// was ever executable — which is exactly what a self-checking or
+    /// anti-analysis routine does — gets a different answer from a shim that
+    /// reports the page's current protection there.
+    #[test]
+    fn the_allocation_protect_is_the_reservations_not_the_pages_on_both_sides() {
+        let (base, error) = host_alloc(
+            core::ptr::null_mut(),
+            0x2000,
+            MEM_RESERVE,
+            PAGE_EXECUTE_READ,
+        );
+        assert_ne!(
+            base, 0,
+            "the host refused an executable reservation: {error}"
+        );
+        let held = HostReservation(base as *mut u8);
+        assert_ne!(host_alloc(held.0, 0x1000, MEM_COMMIT, PAGE_READWRITE).0, 0);
+        let (_, _, host_committed) = host_region(held.0, held.0);
+        // SAFETY: as above.
+        let (_, _, host_reserved) = host_region(held.0, unsafe { held.0.add(0x1000) });
+        assert_eq!(
+            (host_committed.allocation_protect, host_committed.protect),
+            (PAGE_EXECUTE_READ, PAGE_READWRITE),
+            "the host keeps the reservation's protection in AllocationProtect while the page's \
+             own protection changes, or this case is measuring the wrong field"
+        );
+
+        let mut executor = executor();
+        let (guest_base, _) = guest_alloc(&mut executor, 0, 0x2000, MEM_RESERVE, PAGE_EXECUTE_READ);
+        assert_ne!(guest_base, 0);
+        assert_ne!(
+            guest_alloc(
+                &mut executor,
+                guest_base,
+                0x1000,
+                MEM_COMMIT,
+                PAGE_READWRITE
+            )
+            .0,
+            0
+        );
+
+        let (_, _, guest_committed) = guest_region(&mut executor, guest_base, guest_base);
+        assert_eq!(
+            guest_committed, host_committed,
+            "the host reports {host_committed:?} for the committed page"
+        );
+        let (_, _, guest_reserved) = guest_region(&mut executor, guest_base, guest_base + 0x1000);
+        assert_eq!(
+            guest_reserved, host_reserved,
+            "and {host_reserved:?} for the page that is still only reserved — where Protect is \
+             0 but AllocationProtect is still the reservation's"
+        );
+    }
+
+    // =======================================================================
+    // HeapReAlloc
+    // =======================================================================
+
+    /// `HEAP_REALLOC_IN_PLACE_ONLY`.
+    const HEAP_IN_PLACE_ONLY: u32 = 0x10;
+
+    fn guest_heap(executor: &mut FunctionExecutor<'_>) -> u64 {
+        call_api(executor, "GetProcessHeap", vec![]).unwrap()
+    }
+
+    fn guest_heap_alloc(
+        executor: &mut FunctionExecutor<'_>,
+        heap: u64,
+        flags: u32,
+        size: u64,
+    ) -> u64 {
+        call_api(
+            executor,
+            "HeapAlloc",
+            vec![
+                ArgumentType::Pointer(heap),
+                ArgumentType::Integer(u64::from(flags)),
+                ArgumentType::Integer(size),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn guest_heap_size(executor: &mut FunctionExecutor<'_>, heap: u64, block: u64) -> u64 {
+        call_api(
+            executor,
+            "HeapSize",
+            vec![
+                ArgumentType::Pointer(heap),
+                ArgumentType::Integer(0),
+                ArgumentType::Pointer(block),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn guest_heap_realloc(
+        executor: &mut FunctionExecutor<'_>,
+        heap: u64,
+        flags: u32,
+        block: u64,
+        size: u64,
+    ) -> u64 {
+        call_api(
+            executor,
+            "HeapReAlloc",
+            vec![
+                ArgumentType::Pointer(heap),
+                ArgumentType::Integer(u64::from(flags)),
+                ArgumentType::Pointer(block),
+                ArgumentType::Integer(size),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// Every byte of guest memory in `[address, address + length)` equals
+    /// `expected`, reported by the *first* byte that does not.
+    ///
+    /// An `assert_eq!` over the two vectors would be the obvious spelling and
+    /// prints four kilobytes of `[0, 0, 0, ...]` on a failure, which buries the
+    /// message that says what the failure means.
+    fn assert_guest_bytes(
+        executor: &FunctionExecutor<'_>,
+        address: u64,
+        length: usize,
+        expected: u8,
+        what: &str,
+    ) {
+        let bytes = guest_bytes(executor, address, length);
+        if let Some(offset) = bytes.iter().position(|&byte| byte != expected) {
+            panic!(
+                "{what}\n(byte {offset} of the {length} at {address:#x} is {:#04x}, expected \
+                 {expected:#04x})",
+                bytes[offset]
+            );
+        }
+    }
+
+    fn guest_bytes(executor: &FunctionExecutor<'_>, address: u64, length: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; length];
+        executor
+            .vm_context
+            .engine
+            .memory
+            .read(address, &mut bytes)
+            .unwrap();
+        bytes
+    }
+
+    /// A live host block filled with `fill`, released when the guard drops.
+    struct HostBlock(*mut u8);
+
+    impl Drop for HostBlock {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: the block came from this process's heap and nothing
+                // else frees it.
+                unsafe { win32::HeapFree(win32::GetProcessHeap(), 0, self.0) };
+            }
+        }
+    }
+
+    fn host_block(size: usize, fill: u8) -> HostBlock {
+        // SAFETY: the block is the size just asked for, and the fill stays
+        // inside it.
+        unsafe {
+            let block = win32::HeapAlloc(win32::GetProcessHeap(), 0, size);
+            assert!(!block.is_null(), "the host heap refused {size} bytes");
+            core::ptr::write_bytes(block, fill, size);
+            HostBlock(block)
+        }
+    }
+
+    /// `HeapReAlloc` on the host, as `(result, HeapSize of whichever block is
+    /// live afterwards)`.
+    fn host_realloc(block: *mut u8, flags: u32, size: usize) -> *mut u8 {
+        // SAFETY: `block` is a live block of the process heap.
+        unsafe { win32::HeapReAlloc(win32::GetProcessHeap(), flags, block, size) }
+    }
+
+    fn host_size(block: *const u8) -> usize {
+        // SAFETY: `block` is a live block of the process heap.
+        unsafe { win32::HeapSize(win32::GetProcessHeap(), 0, block) }
+    }
+
+    /// A grown block reports the new size and still holds what was in it.
+    ///
+    /// The size is the interesting half: the last wave measured that `HeapSize`
+    /// answers the *request* to the byte rather than a usable size, and a
+    /// reallocation has to keep that true or the two functions disagree about
+    /// the same block.
+    #[test]
+    fn a_grown_block_reports_the_new_size_and_keeps_its_contents_on_both_sides() {
+        for &(from, to) in &[(16usize, 64usize), (1, 4096), (100, 101), (4096, 4097)] {
+            let block = host_block(from, 0xAB);
+            let grown = host_realloc(block.0, 0, to);
+            assert!(!grown.is_null(), "the host refused to grow {from} to {to}");
+            let held = HostBlock(grown);
+            core::mem::forget(block); // `grown` owns the allocation now.
+            let host_reported = host_size(held.0);
+            // SAFETY: `held` is `to` bytes and the read stays inside it.
+            let host_kept = unsafe { core::slice::from_raw_parts(held.0, from) };
+            assert!(
+                host_kept.iter().all(|&byte| byte == 0xAB),
+                "the host must preserve the old contents, or this case is measuring the wrong \
+                 thing"
+            );
+
+            let mut executor = executor();
+            let heap = guest_heap(&mut executor);
+            let block = guest_heap_alloc(&mut executor, heap, 0, from as u64);
+            assert_ne!(block, 0);
+            executor
+                .vm_context
+                .engine
+                .memory
+                .write(block, &vec![0xABu8; from])
+                .unwrap();
+
+            let grown = guest_heap_realloc(&mut executor, heap, 0, block, to as u64);
+            assert_ne!(
+                grown, 0,
+                "the host grows {from} bytes to {to}; the shim answered NULL, so a guest that \
+                 grows a buffer takes its out-of-memory path where Windows does not"
+            );
+            assert_eq!(
+                guest_heap_size(&mut executor, heap, grown),
+                host_reported as u64,
+                "after growing {from} to {to} the host's HeapSize answers {host_reported}. A \
+                 guest that sizes a copy or a loop from HeapSize after a realloc walks a \
+                 different number of bytes here than it would on Windows"
+            );
+            assert_guest_bytes(
+                &executor,
+                grown,
+                from,
+                0xAB,
+                "the bytes that were in the block must survive the move. A realloc that loses \
+                 them corrupts the guest's own data silently — the pointer is valid and the \
+                 contents are not",
+            );
+        }
+    }
+
+    /// `HEAP_ZERO_MEMORY` clears from the **old request** to the new one.
+    ///
+    /// From the old request, not from the old block's rounded-up extent: the
+    /// bytes between the two are the previous owner's, and leaving them would
+    /// make a zero-initialised buffer's contents depend on the allocator's
+    /// rounding.
+    #[test]
+    fn heap_zero_memory_clears_the_grown_tail_on_both_sides() {
+        const FROM: usize = 20;
+        const TO: usize = 4096;
+
+        let block = host_block(FROM, 0xAB);
+        let grown = host_realloc(block.0, HEAP_ZERO_MEMORY as u32, TO);
+        assert!(!grown.is_null());
+        let held = HostBlock(grown);
+        core::mem::forget(block);
+        // SAFETY: `held` is `TO` bytes and the read stays inside it.
+        let host_tail = unsafe { core::slice::from_raw_parts(held.0.add(FROM), TO - FROM) };
+        assert!(
+            host_tail.iter().all(|&byte| byte == 0),
+            "the host must zero everything past the old request, or this case is measuring \
+             nothing"
+        );
+
+        let mut executor = executor();
+        let heap = guest_heap(&mut executor);
+        // Dirty the heap first, so a zeroed tail is a fact about the flag
+        // rather than about a fresh region that happened to be zero.
+        let scratch = guest_heap_alloc(&mut executor, heap, 0, 0x8000);
+        assert_ne!(scratch, 0);
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write(scratch, &vec![0x5Au8; 0x8000])
+            .unwrap();
+        call_api(
+            &mut executor,
+            "HeapFree",
+            vec![
+                ArgumentType::Pointer(heap),
+                ArgumentType::Integer(0),
+                ArgumentType::Pointer(scratch),
+            ],
+        )
+        .unwrap();
+
+        let block = guest_heap_alloc(&mut executor, heap, 0, FROM as u64);
+        assert_ne!(block, 0);
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write(block, &[0xABu8; FROM])
+            .unwrap();
+
+        let grown = guest_heap_realloc(
+            &mut executor,
+            heap,
+            HEAP_ZERO_MEMORY as u32,
+            block,
+            TO as u64,
+        );
+        assert_ne!(grown, 0);
+        assert_guest_bytes(
+            &executor,
+            grown,
+            FROM,
+            0xAB,
+            "HEAP_ZERO_MEMORY must not clear the part that was already there",
+        );
+        assert_guest_bytes(
+            &executor,
+            grown + FROM as u64,
+            TO - FROM,
+            0,
+            "the host zeroes every byte past the old request. A guest that reads the tail of a \
+             HEAP_ZERO_MEMORY realloc gets whatever the previous owner left instead of the \
+             zeroes Windows guarantees, and a length or a pointer read out of it is garbage",
+        );
+    }
+
+    /// A shrink keeps the contents that fit and reports the smaller size.
+    ///
+    /// Whether the block *moves* is allocator policy — the host was measured
+    /// keeping it in place, and this reports rather than pins that, for the
+    /// same reason the file does not pin which free block a reuse comes from.
+    ///
+    /// `TO` is deliberately **not** a multiple of the heap's 16-byte
+    /// granularity. It was 16 first, and the mutation gate walked straight
+    /// through a shim that reported the rounded-up extent instead of the
+    /// request, because for 16 the two are the same number. `HeapSize` answers
+    /// the request to the byte — measured by
+    /// [`heap_size_reports_the_requested_size_exactly_as_the_host_does`] — and
+    /// only a request that rounds up can tell the two apart.
+    #[test]
+    fn a_shrunk_block_reports_the_smaller_size_on_both_sides() {
+        const FROM: usize = 1024;
+        const TO: usize = 20;
+
+        let block = host_block(FROM, 0xAB);
+        let shrunk = host_realloc(block.0, 0, TO);
+        assert!(!shrunk.is_null(), "the host refused to shrink");
+        let held = HostBlock(shrunk);
+        let moved_on_the_host = shrunk != block.0;
+        core::mem::forget(block);
+        let host_reported = host_size(held.0);
+
+        let mut executor = executor();
+        let heap = guest_heap(&mut executor);
+        let block = guest_heap_alloc(&mut executor, heap, 0, FROM as u64);
+        assert_ne!(block, 0);
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write(block, &[0xABu8; FROM])
+            .unwrap();
+
+        let shrunk = guest_heap_realloc(&mut executor, heap, 0, block, TO as u64);
+        assert_ne!(shrunk, 0, "the host services this shrink");
+        assert_eq!(
+            guest_heap_size(&mut executor, heap, shrunk),
+            host_reported as u64,
+            "after shrinking {FROM} to {TO} the host's HeapSize answers {host_reported}"
+        );
+        assert_guest_bytes(
+            &executor,
+            shrunk,
+            TO,
+            0xAB,
+            "the bytes that still fit must still be there",
+        );
+        eprintln!(
+            "shrink {FROM} -> {TO}: the host {} the block, the shim {} it (policy, not pinned)",
+            if moved_on_the_host { "moved" } else { "kept" },
+            if shrunk != block { "moved" } else { "kept" }
+        );
+    }
+
+    /// `HEAP_REALLOC_IN_PLACE_ONLY` must **fail** rather than move, and the
+    /// original block must survive the failure.
+    ///
+    /// This is the flag's entire point: the caller is holding interior pointers
+    /// it cannot fix up. A shim that moved the block anyway would leave every
+    /// one of them pointing into freed memory, and the guest would keep using
+    /// them — the most expensive kind of wrong, because nothing reports it.
+    #[test]
+    fn an_in_place_only_grow_that_cannot_fit_fails_and_leaves_the_block_alone_on_both_sides() {
+        const FROM: usize = 256;
+        const TO: usize = 1 << 20;
+
+        let held = host_block(FROM, 0xAB);
+        let refused = host_realloc(held.0, HEAP_IN_PLACE_ONLY, TO);
+        assert!(
+            refused.is_null(),
+            "the host serviced a {TO}-byte in-place grow of a {FROM}-byte block, so this case \
+             is measuring the wrong thing"
+        );
+        assert_eq!(
+            host_size(held.0),
+            FROM,
+            "the host must leave the original block live and its size unchanged after refusing"
+        );
+
+        let mut executor = executor();
+        let heap = guest_heap(&mut executor);
+        let block = guest_heap_alloc(&mut executor, heap, 0, FROM as u64);
+        assert_ne!(block, 0);
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write(block, &[0xABu8; FROM])
+            .unwrap();
+
+        let refused = guest_heap_realloc(&mut executor, heap, HEAP_IN_PLACE_ONLY, block, TO as u64);
+        assert_eq!(
+            refused, 0,
+            "HEAP_REALLOC_IN_PLACE_ONLY means the caller cannot survive a move, and the shim \
+             answered {refused:#x}. Every interior pointer the guest is holding now points into \
+             a block that has been freed"
+        );
+        assert_eq!(
+            guest_heap_size(&mut executor, heap, block),
+            FROM as u64,
+            "the original block must still be live and still be its old size after a refused \
+             in-place grow, or the guest is left holding a pointer to nothing"
+        );
+        assert_guest_bytes(
+            &executor,
+            block,
+            FROM,
+            0xAB,
+            "and its contents must be untouched",
+        );
+    }
+
+    /// What `HEAP_REALLOC_IN_PLACE_ONLY` guarantees, separated from what is
+    /// merely this host's allocator policy.
+    ///
+    /// # The measurement, which was not what the brief predicted
+    ///
+    /// *Which* in-place reallocations Windows services is **not** a property of
+    /// the request. It is a property of which allocator is serving the block.
+    /// Measured on this host:
+    ///
+    /// | block | in place | |
+    /// |---|---|---|
+    /// | 32 -> 32 (same size) | **fails**, `ERROR_NOT_ENOUGH_MEMORY` | |
+    /// | 32 -> 16 (a shrink) | **fails** | |
+    /// | 20 -> 21 | fails | |
+    /// | 1000 -> 5096 | succeeds | |
+    /// | 1 MiB -> 1 MiB + 16 | succeeds | |
+    ///
+    /// Small blocks come from the Low-Fragmentation Heap, whose buckets are
+    /// fixed, so it refuses *every* in-place resize — including one that does
+    /// not change the size at all. Larger blocks come from the backend and
+    /// resize freely. Whether the LFH is even active for a bucket depends on
+    /// the process's own allocation history, so the same call is not guaranteed
+    /// to give the same answer twice.
+    ///
+    /// # What is pinned, therefore
+    ///
+    /// Not "succeeds where the host succeeds" — that would pin a fact about
+    /// this machine's LFH state, exactly as pinning which free block a reuse
+    /// comes out of would. What a guest actually depends on, and what is
+    /// checked:
+    ///
+    /// - if the shim answers non-NULL, the pointer is **unchanged**. That is
+    ///   the flag's entire contract, and a shim that moved the block would
+    ///   leave every interior pointer the caller is holding dangling.
+    /// - if the shim answers NULL, the original block is still live at its old
+    ///   size with its old contents.
+    ///
+    /// This allocator has no coalescing free list, so it can only grow a block
+    /// inside the bytes it already occupies. It therefore refuses some
+    /// reallocations the backend heap would service — the failing direction,
+    /// where the guest takes its own out-of-memory path.
+    #[test]
+    fn an_in_place_only_realloc_never_moves_the_block_on_either_side() {
+        let mut host_serviced = 0usize;
+        let mut shim_serviced = 0usize;
+
+        for &(from, to) in &[
+            (20usize, 30usize),
+            (32, 32),
+            (32, 16),
+            (256, 512),
+            (1000, 1024),
+            (1000, 2000),
+            (4000, 4016),
+        ] {
+            let held = host_block(from, 0xAB);
+            let host_result = host_realloc(held.0, HEAP_IN_PLACE_ONLY, to);
+            if host_result.is_null() {
+                assert_eq!(
+                    host_size(held.0),
+                    from,
+                    "the host must leave a block alone when it refuses an in-place resize"
+                );
+            } else {
+                host_serviced += 1;
+                assert_eq!(
+                    host_result, held.0,
+                    "HEAP_REALLOC_IN_PLACE_ONLY moved the block on the host, which would mean the flag does not do \
+  what this whole case rests on"
+                );
+                assert_eq!(
+                    host_size(held.0),
+                    to,
+                    "and an in-place resize the host services reports the new request"
+                );
+            }
+
+            let mut executor = executor();
+            let heap = guest_heap(&mut executor);
+            let block = guest_heap_alloc(&mut executor, heap, 0, from as u64);
+            assert_ne!(block, 0);
+            executor
+                .vm_context
+                .engine
+                .memory
+                .write(block, &vec![0xABu8; from])
+                .unwrap();
+            let guest_result =
+                guest_heap_realloc(&mut executor, heap, HEAP_IN_PLACE_ONLY, block, to as u64);
+
+            if guest_result == 0 {
+                assert_eq!(
+                    guest_heap_size(&mut executor, heap, block),
+                    from as u64,
+                    "a refused in-place resize of {from} to {to} must leave the block live at its old size; a guest \
+  whose realloc fails goes on using the pointer it already had"
+                );
+                assert_guest_bytes(&executor, block, from, 0xAB, "and its contents untouched");
+            } else {
+                shim_serviced += 1;
+                assert_eq!(
+                    guest_result, block,
+                    "the caller passed HEAP_REALLOC_IN_PLACE_ONLY because it cannot survive a move, and the shim \
+  moved the block at {block:#x} to {guest_result:#x}. Every interior pointer the guest is holding \
+  now points into memory that has been freed, and nothing will report it"
+                );
+                assert_eq!(
+                    guest_heap_size(&mut executor, heap, guest_result),
+                    to as u64,
+                    "an in-place resize that succeeds still reports the new request, exactly as one that moved would"
+                );
+                assert_guest_bytes(
+                    &executor,
+                    guest_result,
+                    from.min(to),
+                    0xAB,
+                    "and keeps what fits",
+                );
+            }
+        }
+
+        eprintln!(
+            "HEAP_REALLOC_IN_PLACE_ONLY: the host serviced {host_serviced} of the rows above and the shim \
+  {shim_serviced}. Which rows those are is the host's LFH policy and is deliberately not pinned; \
+  see this case's doc comment"
+        );
+    }
+
+    /// `HeapReAlloc` of a NULL pointer is NULL, not an allocation.
+    ///
+    /// C's `realloc(NULL, n)` allocates; `HeapReAlloc` does not, and the
+    /// difference matters because a guest compiled from C calls the C one
+    /// through a CRT that checks for NULL first. A shim that allocated here
+    /// would hand back a block the guest's own bookkeeping never learns about.
+    #[test]
+    fn reallocating_a_null_pointer_is_null_on_both_sides() {
+        // SAFETY: `HeapReAlloc` is documented for a null `lpMem` and returns
+        // without touching it.
+        let host_result =
+            unsafe { win32::HeapReAlloc(win32::GetProcessHeap(), 0, core::ptr::null_mut(), 16) };
+        assert!(
+            host_result.is_null(),
+            "the host allocated for a null lpMem, so this case is measuring the wrong thing"
+        );
+
+        let mut executor = executor();
+        let heap = guest_heap(&mut executor);
+        assert_eq!(
+            guest_heap_realloc(&mut executor, heap, 0, 0, 16),
+            0,
+            "HeapReAlloc(NULL) is NULL on the host. A shim that treated it as C's realloc would \
+             hand the guest a block nothing in it is tracking, and the leak would be invisible"
+        );
+    }
+
+    /// A request that cannot be honoured answers NULL and leaves the block
+    /// alone — the same guarantee as the in-place case, by a different route.
+    #[test]
+    fn an_impossible_realloc_is_null_and_leaves_the_block_alone_on_both_sides() {
+        let held = host_block(64, 0xAB);
+        let refused = host_realloc(held.0, 0, usize::MAX);
+        assert!(refused.is_null(), "the host must refuse a SIZE_MAX realloc");
+        assert_eq!(host_size(held.0), 64, "and leave the original alone");
+
+        let mut executor = executor();
+        let heap = guest_heap(&mut executor);
+        let block = guest_heap_alloc(&mut executor, heap, 0, 64);
+        assert_ne!(block, 0);
+
+        for size in [u64::MAX, u64::MAX - 14, 0x10_0000_0000] {
+            assert_eq!(
+                guest_heap_realloc(&mut executor, heap, 0, block, size),
+                0,
+                "a {size:#x}-byte realloc cannot be honoured and must answer NULL rather than \
+                 wrap the rounding into a valid-looking pointer"
+            );
+            assert_eq!(
+                guest_heap_size(&mut executor, heap, block),
+                64,
+                "and the original block must still be live at its old size after each refusal"
+            );
+        }
+    }
+
+    /// A reallocation to zero bytes still hands back a live block, which
+    /// `HeapSize` then reports as zero.
+    #[test]
+    fn a_realloc_to_zero_gets_a_live_block_of_size_zero_on_both_sides() {
+        let block = host_block(64, 0xAB);
+        let shrunk = host_realloc(block.0, 0, 0);
+        assert!(
+            !shrunk.is_null(),
+            "the host must not answer NULL for a zero-byte realloc — NULL is its failure value \
+             and this is not a failure"
+        );
+        let held = HostBlock(shrunk);
+        core::mem::forget(block);
+        let host_reported = host_size(held.0);
+
+        let mut executor = executor();
+        let heap = guest_heap(&mut executor);
+        let block = guest_heap_alloc(&mut executor, heap, 0, 64);
+        assert_ne!(block, 0);
+        let shrunk = guest_heap_realloc(&mut executor, heap, 0, block, 0);
+        assert_ne!(
+            shrunk, 0,
+            "a zero-byte realloc is not a failure on the host, and a guest that checks the \
+             result for NULL would take its error path over a request that succeeded"
+        );
+        assert_eq!(
+            guest_heap_size(&mut executor, heap, shrunk),
+            host_reported as u64,
+            "the host reports {host_reported} for the zero-byte block"
+        );
+    }
+
+    /// The deliberate divergence, in the same voice as
+    /// [`the_shim_refuses_where_windows_would_be_undefined`].
+    ///
+    /// `HeapReAlloc` of a pointer the heap never handed out is undefined
+    /// behaviour on Windows, not a documented failure: the probe written to
+    /// measure this family **crashed the process** the moment it tried an
+    /// interior pointer. There is therefore no host answer to compare against,
+    /// and the shim's loud refusal is checked as a divergence instead.
+    #[test]
+    fn the_shim_refuses_a_realloc_of_a_pointer_the_heap_never_handed_out() {
+        let mut executor = executor();
+        let heap = guest_heap(&mut executor);
+        let block = guest_heap_alloc(&mut executor, heap, 0, 64);
+        assert_ne!(block, 0);
+
+        for (what, address) in [
+            ("an interior pointer", block + 8),
+            ("an address from nowhere", 0xdead_beef),
+            ("the heap handle itself", heap),
+        ] {
+            let error = call_api(
+                &mut executor,
+                "HeapReAlloc",
+                vec![
+                    ArgumentType::Pointer(heap),
+                    ArgumentType::Integer(0),
+                    ArgumentType::Pointer(address),
+                    ArgumentType::Integer(128),
+                ],
+            )
+            .expect_err(
+                "reallocating a pointer this heap never handed out must end the run: on \
+                 Windows it corrupts the heap or raises, so there is no answer to return",
+            )
+            .to_string();
+            assert!(
+                error.contains("not a live block"),
+                "the refusal for {what} must say what was wrong, but said: {error}"
+            );
+        }
+
+        assert_eq!(
+            guest_heap_size(&mut executor, heap, block),
+            64,
+            "and the real block must be untouched by every refused call"
         );
     }
 }
