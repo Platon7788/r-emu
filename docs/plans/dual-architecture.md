@@ -342,19 +342,19 @@ first, with a hardware oracle behind the loader. No 32-bit work is needed for an
   Windows loader rewrites `OptionalHeader.ImageBase` in the *mapped* header when it relocates an
   image, and `PeImage` now does the same — without it a relocated image's own header
   disagreed with where it was, which is what position-independent code reads to find itself.
-- [ ] **5.4 `PeProcess`, a second `ProcessTrait`.** Owned `OwnedMemory` image with relocations
+- [x] **5.4 `PeProcess`, a second `ProcessTrait`.** Done in `ba2744b`. Owned `OwnedMemory` image with relocations
   applied *before* the memory is handed out — **not** in the CoW overlay, because
   `reset_for_reuse` resets the overlay to the base and would silently return an unrelocated
   image. Requires **no second `unsafe` block**: unlike the dump path, a PE image's bytes are
   ours to own. Synthetic TEB, recorded as synthetic. `captured_ranges` overridden, because the
   empty default means "nothing is protected" to the zero-filler.
-- [ ] **5.5 Import binding to the INT3 trampolines.** `bind_pe_imports()` after
+- [x] **5.5 Import binding to the INT3 trampolines.** Done in `ba2744b`. `bind_pe_imports()` after
   `install_windows_environment` — the environment does not exist at load time, so this cannot
   happen in `PeProcess::open`. Every import gets a trampoline, including unimplemented ones
   (via `declare`), so the load succeeds and the failure happens at the **call site** naming the
   API. A null IAT slot would make the guest take an error path and produce a confidently wrong
   answer whose cause appears nowhere — the same argument `loader.rs:19-25` already makes.
-- [ ] **5.6 The PE-load oracle.** `LoadLibraryExW` the same fixture and compare the OS's mapped
+- [x] **5.6 The PE-load oracle.** Done in `8fe78b0`. `LoadLibraryExW` the same fixture and compare the OS's mapped
   image against `PeProcess` — bytes, and page permissions via `VirtualQuery`. Windows-gated
   skip + `RDEX_REQUIRE_PE_ORACLE=1`.
   *(what it does **not** prove: it compares the loaded image, not the run. The IAT is the one
