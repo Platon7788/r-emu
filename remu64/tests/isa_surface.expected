@@ -25,6 +25,36 @@
 #     NoArm              -- the dispatch match's single fall-through arm.
 #     DecoderRejects [w] -- could not be built, encoded or round-tripped.
 #
+#     One operand shape each: the canonical build resolves every `r/m` slot to
+#     a register. The SHAPE lines below are the other half.
+#
+# SHAPECOUNT64/SHAPECOUNT32 dual-shaped|both-shapes-probed <n>
+#     How many claimed encodings have a second operand shape at all (an operand
+#     kind in iced's `*_or_mem` block), and how many of those were successfully
+#     built, encoded and round-tripped in *both* shapes. The SHAPE section below
+#     lists only differences, so these two lines are its denominator; without
+#     them the section could shrink to nothing and read as good news.
+#
+# SHAPE64/SHAPE32 <Code> <with a register> -> <with memory>
+#     One line per encoding whose *second* operand shape -- the same encoding
+#     with its `r/m` slot as [rax]/[eax] -- does something different from the
+#     canonical one. Silence means the two shapes behave alike.
+#
+#     Runs              -- a handler ran (to the end, or to a fault or a divide
+#                          by zero, which depend on the data and not on whether
+#                          the shape is modelled).
+#     Refuses           -- a handler ran and returned an UnsupportedInstruction
+#                          of its own. `PEXTRW m16, xmm, imm8` was in this class
+#                          for its entire life while its CODE line said
+#                          `Executes`, which is why this vocabulary is one
+#                          distinction finer than the one above.
+#     RefusedByGuard    -- engine/evex.rs's guard refused it (the CODE line
+#                          above carries the feature list).
+#     NoArm             -- the dispatch match's fall-through arm.
+#     Unbuildable [w]   -- this shape could not be built, encoded or
+#                          round-tripped; usually the memory form of those bytes
+#                          is a different `Code` entirely.
+#
 # Adding a dispatch arm, removing one, or changing a guard's reason all move
 # lines here, and the test fails until this file moves with them in the same
 # commit. That is the whole point of it.
@@ -3954,6 +3984,36 @@ CODE64 EVEX_Vsubph_ymm_k1z_ymm_ymmm256b16 NoArm
 CODE64 EVEX_Vsubph_zmm_k1z_zmm_zmmm512b16_er RefusedByGuard [a 512-bit ZMM operand]
 CODE64 EVEX_Vsubsh_xmm_k1z_xmm_xmmm16_er NoArm
 CODE64 EVEX_Vucomish_xmm_xmmm16_sae NoArm
+SHAPECOUNT64 dual-shaped 3009
+SHAPECOUNT64 both-shapes-probed 2996
+SHAPE64 Reservednop_rm16_r16_0F0D NoArm -> Unbuildable [round trip]
+SHAPE64 Reservednop_rm32_r32_0F0D NoArm -> Unbuildable [round trip]
+SHAPE64 Reservednop_rm64_r64_0F0D NoArm -> Unbuildable [round trip]
+SHAPE64 Reservednop_rm16_r16_0F18 NoArm -> Unbuildable [round trip]
+SHAPE64 Reservednop_rm32_r32_0F18 NoArm -> Unbuildable [round trip]
+SHAPE64 Reservednop_rm64_r64_0F18 NoArm -> Unbuildable [round trip]
+SHAPE64 Reservednop_rm32_r32_0F1C NoArm -> Unbuildable [round trip]
+SHAPE64 Reservednop_rm64_r64_0F1C NoArm -> Unbuildable [round trip]
+SHAPE64 EVEX_Vpsrlw_xmm_k1z_xmmm128_imm8 Runs -> Refuses
+SHAPE64 EVEX_Vpsrlw_ymm_k1z_ymmm256_imm8 Runs -> Refuses
+SHAPE64 EVEX_Vpsraw_xmm_k1z_xmmm128_imm8 Runs -> Refuses
+SHAPE64 EVEX_Vpsraw_ymm_k1z_ymmm256_imm8 Runs -> Refuses
+SHAPE64 EVEX_Vpsllw_xmm_k1z_xmmm128_imm8 Runs -> Refuses
+SHAPE64 EVEX_Vpsllw_ymm_k1z_ymmm256_imm8 Runs -> Refuses
+SHAPE64 EVEX_Vpsrld_xmm_k1z_xmmm128b32_imm8 Runs -> Refuses
+SHAPE64 EVEX_Vpsrld_ymm_k1z_ymmm256b32_imm8 Runs -> Refuses
+SHAPE64 EVEX_Vpsrad_xmm_k1z_xmmm128b32_imm8 Runs -> Refuses
+SHAPE64 EVEX_Vpsrad_ymm_k1z_ymmm256b32_imm8 Runs -> Refuses
+SHAPE64 EVEX_Vpslld_xmm_k1z_xmmm128b32_imm8 Runs -> Refuses
+SHAPE64 EVEX_Vpslld_ymm_k1z_ymmm256b32_imm8 Runs -> Refuses
+SHAPE64 EVEX_Vpsrlq_xmm_k1z_xmmm128b64_imm8 Runs -> Refuses
+SHAPE64 EVEX_Vpsrlq_ymm_k1z_ymmm256b64_imm8 Runs -> Refuses
+SHAPE64 EVEX_Vpsrldq_xmm_xmmm128_imm8 Runs -> Refuses
+SHAPE64 EVEX_Vpsrldq_ymm_ymmm256_imm8 Runs -> Refuses
+SHAPE64 EVEX_Vpsllq_xmm_k1z_xmmm128b64_imm8 Runs -> Refuses
+SHAPE64 EVEX_Vpsllq_ymm_k1z_ymmm256b64_imm8 Runs -> Refuses
+SHAPE64 EVEX_Vpslldq_xmm_xmmm128_imm8 Runs -> Refuses
+SHAPE64 EVEX_Vpslldq_ymm_ymmm256_imm8 Runs -> Refuses
 CODE32 Add_rm8_r8 Executes
 CODE32 Add_rm16_r16 Executes
 CODE32 Add_rm32_r32 Executes
@@ -7518,3 +7578,30 @@ CODE32 EVEX_Vsubph_ymm_k1z_ymm_ymmm256b16 NoArm
 CODE32 EVEX_Vsubph_zmm_k1z_zmm_zmmm512b16_er RefusedByGuard [a 512-bit ZMM operand]
 CODE32 EVEX_Vsubsh_xmm_k1z_xmm_xmmm16_er NoArm
 CODE32 EVEX_Vucomish_xmm_xmmm16_sae NoArm
+SHAPECOUNT32 dual-shaped 2799
+SHAPECOUNT32 both-shapes-probed 2792
+SHAPE32 Reservednop_rm16_r16_0F0D NoArm -> Unbuildable [round trip]
+SHAPE32 Reservednop_rm32_r32_0F0D NoArm -> Unbuildable [round trip]
+SHAPE32 Reservednop_rm16_r16_0F18 NoArm -> Unbuildable [round trip]
+SHAPE32 Reservednop_rm32_r32_0F18 NoArm -> Unbuildable [round trip]
+SHAPE32 Reservednop_rm32_r32_0F1C NoArm -> Unbuildable [round trip]
+SHAPE32 EVEX_Vpsrlw_xmm_k1z_xmmm128_imm8 Runs -> Refuses
+SHAPE32 EVEX_Vpsrlw_ymm_k1z_ymmm256_imm8 Runs -> Refuses
+SHAPE32 EVEX_Vpsraw_xmm_k1z_xmmm128_imm8 Runs -> Refuses
+SHAPE32 EVEX_Vpsraw_ymm_k1z_ymmm256_imm8 Runs -> Refuses
+SHAPE32 EVEX_Vpsllw_xmm_k1z_xmmm128_imm8 Runs -> Refuses
+SHAPE32 EVEX_Vpsllw_ymm_k1z_ymmm256_imm8 Runs -> Refuses
+SHAPE32 EVEX_Vpsrld_xmm_k1z_xmmm128b32_imm8 Runs -> Refuses
+SHAPE32 EVEX_Vpsrld_ymm_k1z_ymmm256b32_imm8 Runs -> Refuses
+SHAPE32 EVEX_Vpsrad_xmm_k1z_xmmm128b32_imm8 Runs -> Refuses
+SHAPE32 EVEX_Vpsrad_ymm_k1z_ymmm256b32_imm8 Runs -> Refuses
+SHAPE32 EVEX_Vpslld_xmm_k1z_xmmm128b32_imm8 Runs -> Refuses
+SHAPE32 EVEX_Vpslld_ymm_k1z_ymmm256b32_imm8 Runs -> Refuses
+SHAPE32 EVEX_Vpsrlq_xmm_k1z_xmmm128b64_imm8 Runs -> Refuses
+SHAPE32 EVEX_Vpsrlq_ymm_k1z_ymmm256b64_imm8 Runs -> Refuses
+SHAPE32 EVEX_Vpsrldq_xmm_xmmm128_imm8 Runs -> Refuses
+SHAPE32 EVEX_Vpsrldq_ymm_ymmm256_imm8 Runs -> Refuses
+SHAPE32 EVEX_Vpsllq_xmm_k1z_xmmm128b64_imm8 Runs -> Refuses
+SHAPE32 EVEX_Vpsllq_ymm_k1z_ymmm256b64_imm8 Runs -> Refuses
+SHAPE32 EVEX_Vpslldq_xmm_xmmm128_imm8 Runs -> Refuses
+SHAPE32 EVEX_Vpslldq_ymm_ymmm256_imm8 Runs -> Refuses

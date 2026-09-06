@@ -135,10 +135,13 @@ bitflags! {
         const ROUNDING = 1 << 3;
         /// Suppress-all-exceptions, without embedded rounding.
         const SAE = 1 << 4;
-        /// A 512-bit ZMM operand. remu64 has no ZMM register file at all, so
-        /// there is nothing to model; this is checked here rather than left to
-        /// `convert_register` so that the refusal is deliberate and named
-        /// instead of a side effect of a lookup table not having an entry.
+        /// A 512-bit operand: a ZMM register, a ZMM VSIB index, or 512 bits of
+        /// *memory* — the width, not the name, because the third of those names
+        /// no ZMM anywhere and was the hole `carried_features` documents.
+        /// remu64 has no ZMM register file at all, so there is nothing to
+        /// model; this is checked here rather than left to `convert_register`
+        /// so that the refusal is deliberate and named instead of a side effect
+        /// of a lookup table not having an entry.
         const ZMM = 1 << 5;
         /// An explicit `k0`-`k7` operand — an EVEX compare writing its result
         /// to a mask register (`vpcmpeqd k1, xmm2, xmm3`) rather than to the
@@ -214,10 +217,31 @@ fn carried_features(inst: &Instruction) -> EvexFeature {
                     f |= EvexFeature::MASK_OPERAND;
                 }
             }
-            // A VSIB gather or scatter can carry a ZMM index even when every
-            // explicit operand is 128- or 256-bit.
-            OpKind::Memory if inst.memory_index().is_zmm() => {
-                f |= EvexFeature::ZMM;
+            OpKind::Memory => {
+                // A VSIB gather or scatter can carry a ZMM index even when
+                // every explicit operand is 128- or 256-bit.
+                if inst.memory_index().is_zmm() {
+                    f |= EvexFeature::ZMM;
+                }
+                // A 512-bit *memory* operand names no ZMM register, and reading
+                // this off the register operands alone let three encodings
+                // through: `VCVTPD2PS ymm, m512`, `VCVTPD2DQ ymm, m512` and
+                // `VCVTTPD2DQ ymm, m512` are `zmm/m512 -> ymm` down-converts,
+                // so in their *memory* form every register named is a YMM. They
+                // reached `convert_packed`, whose width comes from
+                // `memory_size().size() == 32`, which is false here — so it
+                // converted the low four doubles of a 512-bit source instead of
+                // all eight and wrote half a result. The register form of the
+                // same three encodings has always been refused; this is the
+                // same refusal, arrived at from the operand's width rather than
+                // from its name. Found by probing the second operand shape of
+                // every dual-shaped encoding (`tests/isa_surface.rs`'s SHAPE
+                // section); a broadcast form is unaffected, since iced reports
+                // its memory size as the broadcast *element* and `BROADCAST`
+                // refuses it anyway.
+                if inst.memory_size().size() == 64 {
+                    f |= EvexFeature::ZMM;
+                }
             }
             _ => {}
         }
@@ -425,6 +449,46 @@ mod tests {
         assert!(carried_features(&inst).contains(EvexFeature::ZMM));
         let err = guard(&inst).unwrap_err().to_string();
         assert!(err.contains("ZMM"), "error must name the width: {err}");
+    }
+
+    /// The same refusal when the 512 bits are in **memory** and no operand is
+    /// named `ZMM` at all.
+    ///
+    /// `VCVTPD2PS ymm, zmm/m512` converts eight doubles to eight floats. In its
+    /// register form the source is a ZMM and the test above refuses it; in its
+    /// memory form every register named is a YMM, so reading the width off the
+    /// register operands let it through to `convert_packed`, which sizes the
+    /// conversion from `memory_size().size() == 32` — false for a 512-bit
+    /// operand — and converted four doubles instead of eight. A half-width
+    /// answer, silently, from the one code path this module exists to keep
+    /// closed.
+    ///
+    /// Found by `tests/isa_surface.rs`'s SHAPE section, which builds the second
+    /// operand shape of every dual-shaped encoding; that file recorded this
+    /// encoding as `RefusedByGuard -> Runs` before this arm existed.
+    #[test]
+    fn a_512_bit_memory_operand_is_refused_even_with_no_zmm_register() {
+        // vcvtpd2ps ymm0, zmmword ptr [rax]  (EVEX.512, no mask, no broadcast)
+        let inst = decode(&[0x62, 0xF1, 0xFD, 0x48, 0x5A, 0x00]);
+        assert_eq!(inst.mnemonic(), Mnemonic::Vcvtpd2ps);
+        assert_eq!(inst.op1_kind(), OpKind::Memory);
+        assert_eq!(inst.memory_size().size(), 64);
+        assert!(
+            (0..inst.op_count())
+                .all(|i| inst.op_kind(i) != OpKind::Register || !inst.op_register(i).is_zmm()),
+            "the point of this test is that no *register* here is a ZMM"
+        );
+        assert!(carried_features(&inst).contains(EvexFeature::ZMM));
+        let err = guard(&inst).unwrap_err().to_string();
+        assert!(err.contains("ZMM"), "error must name the width: {err}");
+
+        // The 128- and 256-bit memory forms of the same mnemonic keep running:
+        // this arm must refuse a width, not memory.
+        // vcvtpd2ps xmm0, xmmword ptr [rax]  (EVEX.128)
+        let narrow = decode(&[0x62, 0xF1, 0xFD, 0x08, 0x5A, 0x00]);
+        assert_eq!(narrow.memory_size().size(), 16);
+        assert_eq!(carried_features(&narrow), EvexFeature::empty());
+        assert!(guard(&narrow).is_ok());
     }
 
     /// An EVEX compare writes a **mask register**, not the vector destination

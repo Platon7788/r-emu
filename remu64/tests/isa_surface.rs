@@ -105,7 +105,7 @@
 //! `evex_guard_test.rs` (which checks the guard across the feature dimension a
 //! single canonical build cannot reach).
 //!
-//! ### One shape per `Code`, and the half that is never measured
+//! ### The second shape, and the `SHAPE` section that measures it
 //!
 //! "Registers rather than memory wherever the operand kind allows either" is
 //! the sentence with teeth, so it is worth spelling out. A great many `Code`
@@ -113,31 +113,66 @@
 //! `xmm_or_mem`, `r64_or_mem`, and everything whose `Code` name carries an
 //! `rm32`, `rm64`, `r32m8`, `r32m16`, `r64m16` … . `build` resolves every one
 //! of those to a **register** (`K::r32_or_mem => reg(IcedReg::ECX)` and its
-//! siblings). So for such a `Code`, this file measures one of its two operand
-//! shapes and says nothing at all about the other.
+//! siblings), and for the whole life of this file that was the only shape it
+//! measured.
 //!
-//! **Choosing is unavoidable here, not a shortcut.** The expectation file is
-//! keyed on `Code`, one line each — that key is what makes "implement
-//! something and this file must change in the same commit" a mechanical fact
-//! rather than a convention. Two shapes cannot share one line, and splitting
-//! the key would mean an expectation file that no longer answers the question
-//! this one exists to answer.
-//!
-//! **What it costs, measured rather than imagined.** `PEXTRW m16, xmm, imm8`
+//! **What that cost, measured rather than imagined.** `PEXTRW m16, xmm, imm8`
 //! — the SSE4.1 `66 0F 3A 15` encoding, `Pextrw_r32m16_xmm_imm8` — returned
 //! `UnsupportedInstruction` for its entire life, because `execute_pextrw`'s
 //! match had no memory arm. This file recorded that `Code` as `Executes` the
 //! whole time and was not lying: it had built the *register* shape, which works.
 //! The gap was found in P1.7d only because the differential oracle was pointed
-//! at the memory shape, and it is fixed and gated there now
-//! (`differential/packed.rs`'s `legacy_extract_to_memory`).
+//! at the memory shape, and the fix left `isa_surface.expected` **byte
+//! identical** — the demonstration that this file could not see it.
 //!
-//! So: a green line here means "one canonical shape of this encoding reached a
-//! handler". The other shape, and every answer either shape produces, is the
-//! **differential oracle's** job — it assembles real operand shapes through
-//! `code_asm` and compares against the host. A `Code` with an `rNNmMM` name and
-//! no oracle case is measured in one shape only, and that is the standing
-//! blind spot of this file.
+//! So the `SHAPE64`/`SHAPE32` lines exist. Every claimed `Code` with a dual
+//! operand kind is now built a second time with its `r/m` slot as `[rax]` /
+//! `[eax]`, encoded, round-tripped and executed, exactly like the first.
+//!
+//! **Two things had to be decided, and both are visible in the file.**
+//!
+//! *A difference, not a column.* A second classification on every line would
+//! add 5,808 lines to a 7,520-line file in order to say "the same" 5,755 times,
+//! and the file's whole value is that a human can diff it. So a `SHAPE` line
+//! appears only where the two shapes **differ** — 53 lines as this is written,
+//! and the file itself is the number that stays current — and the
+//! `SHAPECOUNT` lines pin the denominator so the section cannot shrink to
+//! nothing and read as good news. Both directions still fail loudly: a memory
+//! form that starts refusing adds a line, one that starts working removes one.
+//!
+//! *One distinction finer than `Class`.* [`Class::Executes`] folds "a handler
+//! ran" and "a handler refused this operand with an error of its own" into one
+//! word — and `PEXTRW m16` was in the *second* of those, so a `SHAPE` section
+//! written in this file's four classes would have recorded `Executes ->
+//! Executes` for it and shown nothing at all. [`ShapeOutcome`] separates them.
+//! That is what the forty `EVEX_Vps{r,l}{l,a}{w,d,q}` and `VPS{L,R}LDQ`
+//! shift-by-immediate lines below are — twenty encodings at each bitness —
+//! whose memory *source* form reaches `execute_vex_shift`, which reads the
+//! source with `convert_register(inst.op_register(1))` and gets
+//! `Register::None`. Only EVEX can reach it: the legacy and VEX
+//! shift-by-immediate forms encode their *destination* in `r/m`, and only the
+//! EVEX ones move it to `vvvv` and allow `xmm2/m128` as the source.
+//!
+//! **What it still cannot see**, stated so it is not read as more than it is:
+//!
+//! * *A wrong answer.* `Runs -> Runs` means both shapes reached a handler that
+//!   did not refuse, not that either computed the right thing. Correctness is
+//!   the differential oracle's job, and the oracle currently runs both shapes
+//!   of only ~100 of the 3,009 dual-shaped `CODE64` encodings — so the answer
+//!   of most memory forms is still unmeasured by anything. This section closes
+//!   the *dispatch* half of that gap and not the answer half.
+//! * *Two refusals with different words.* The comparison is on the outcome, not
+//!   on the message, so a shape refused for one reason and the other shape
+//!   refused for a different one is silent. Measured: the only encodings in
+//!   that state today are MMX's, whose two shapes name `MM0` and `MM1` in the
+//!   same refusal — noise, not a finding — and MMX is recorded wholesale
+//!   already.
+//! * *A third shape.* An `r/m` slot has more forms than `[rax]` — RIP-relative,
+//!   SIB with an index, a displacement — and a handler that reads the operand
+//!   through the engine's shared address computation cannot tell them apart,
+//!   which is why one memory form is enough here and why the ones that *are*
+//!   different (`decode.rs`, `page_boundary_test.rs`) are tested where the
+//!   difference lives.
 //!
 //! Building from `Code` also sidesteps the trap `docs/plans/production.md`
 //! records against `CodeAssembler`: the assembler silently drops an opmask and
@@ -480,6 +515,21 @@ impl Sweep {
             Sweep::Bits32 => "CODE32",
         }
     }
+    /// The tag the second-shape lines carry, one per mode for the same reason
+    /// the `CODE` lines are: the same bytes are a different encoding at the two
+    /// bitnesses.
+    fn shape_tag(self) -> &'static str {
+        match self {
+            Sweep::Bits64 => "SHAPE64",
+            Sweep::Bits32 => "SHAPE32",
+        }
+    }
+    fn count_tag(self) -> &'static str {
+        match self {
+            Sweep::Bits64 => "SHAPECOUNT64",
+            Sweep::Bits32 => "SHAPECOUNT32",
+        }
+    }
     fn bitness(self) -> u32 {
         match self {
             Sweep::Bits64 => 64,
@@ -542,6 +592,64 @@ fn is_claimed(code: Code, sweep: Sweep, advertised: &Advertised) -> bool {
 // Building one canonical encoding of a Code from its own OpCodeInfo
 // ---------------------------------------------------------------------------
 
+/// Which of an encoding's two operand shapes to build.
+///
+/// Only [`Shape::Reg`] can be built for every `Code`; [`Shape::Mem`] differs
+/// from it exactly for the encodings [`has_dual_shape`] is true of, and is
+/// identical to it for the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// The canonical form: a register wherever the operand kind allows either.
+    Reg,
+    /// The same encoding with its `r/m` slot as `[rax]` / `[eax]` instead.
+    Mem,
+}
+
+impl Shape {
+    fn tag(self) -> &'static str {
+        match self {
+            Shape::Reg => "reg",
+            Shape::Mem => "mem",
+        }
+    }
+}
+
+/// The operand kinds that admit *both* a register and a memory operand.
+///
+/// Taken from iced's own [`OpCodeOperandKind`] — the twelve `*_or_mem` variants
+/// are a contiguous block of that enum — and not from `Code` names. A name-based
+/// rule would have to guess at `rm32`, `r32m16`, `xmmm64`, `mmm32`, `k1m8`,
+/// `bnd_or_mem` and whatever iced spells differently next; the operand-kind
+/// table is the thing iced's encoder itself reads.
+///
+/// Everything else is single-shaped by construction: `mem`, `mem_offs`,
+/// `mem_vsib*`, `sibmem` and the implicit string/`XLAT` operands are memory
+/// only, and `*_reg`, `*_rm`, `*_vvvv`, `*_is4`, `sti_opcode`, the fixed
+/// registers and the immediates are registers or literals only.
+fn dual_shaped(kind: OpCodeOperandKind) -> bool {
+    use OpCodeOperandKind as K;
+    matches!(
+        kind,
+        K::r8_or_mem
+            | K::r16_or_mem
+            | K::r32_or_mem
+            | K::r32_or_mem_mpx
+            | K::r64_or_mem
+            | K::r64_or_mem_mpx
+            | K::mm_or_mem
+            | K::xmm_or_mem
+            | K::ymm_or_mem
+            | K::zmm_or_mem
+            | K::bnd_or_mem_mpx
+            | K::k_or_mem
+    )
+}
+
+/// Whether this `Code` has a second operand shape at all.
+fn has_dual_shape(code: Code) -> bool {
+    code.op_code().op_kinds().iter().copied().any(dual_shaped)
+}
+
 /// Build the plainest legal instance of `code` from `op_kinds()`.
 ///
 /// Returns `None` when this file has no way to express an operand kind — which,
@@ -549,7 +657,7 @@ fn is_claimed(code: Code, sweep: Sweep, advertised: &Advertised) -> bool {
 /// `every_claimed_code_is_buildable` fails if it does. The `Option` exists so a
 /// future iced adding an operand kind produces a named failure rather than a
 /// wrong classification.
-fn build(code: Code, sweep: Sweep) -> Option<Instruction> {
+fn build(code: Code, sweep: Sweep, shape: Shape) -> Option<Instruction> {
     use OpCodeOperandKind as K;
 
     let op = code.op_code();
@@ -578,6 +686,14 @@ fn build(code: Code, sweep: Sweep) -> Option<Instruction> {
 
     for (index, &kind) in op.op_kinds().iter().enumerate() {
         let i = index as u32;
+        // The second shape, and the only place the two builds differ: the one
+        // slot whose operand kind allows either becomes `[rax]` / `[eax]`,
+        // pointing into the same mapped scratch page every other memory operand
+        // here points into.
+        if shape == Shape::Mem && dual_shaped(kind) {
+            set_mem(&mut inst, i, IcedReg::None);
+            continue;
+        }
         let mut reg = |r: IcedReg| {
             inst.set_op_kind(i, OpKind::Register);
             inst.set_op_register(i, r);
@@ -863,6 +979,52 @@ impl fmt::Display for Class {
     }
 }
 
+/// What one operand *shape* of an encoding does, in the one place this file's
+/// four classes are too coarse.
+///
+/// [`Class::Executes`] deliberately folds "the handler ran" and "the handler
+/// refused this operand with an error of its own" into one word, and for the
+/// canonical shape that costs nothing worth a line: the only claimed encodings
+/// it hides are MMX's, whose refusal is P1.13's open decision and is recorded
+/// wholesale already. For the *second* shape it would hide the entire finding —
+/// `PEXTRW m16` refused with a message of its own, and so do the twenty EVEX
+/// shift-by-immediate encodings below. So the shape section separates them:
+/// [`Runs`](ShapeOutcome::Runs) is a handler that ran, and
+/// [`Refuses`](ShapeOutcome::Refuses) is a handler that ran and said no.
+///
+/// The guard's feature list and a `DecoderRejects` reason are *not* repeated
+/// here — the `CODE` line already carries the first, and the second is a fact
+/// about iced's tables — so that a shape line stays one short sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShapeOutcome {
+    /// A handler ran to completion, or to an error that is not a refusal (a
+    /// fault, a divide by zero — outcomes that depend on the data, not on
+    /// whether this shape is modelled).
+    Runs,
+    /// A handler ran and returned an `UnsupportedInstruction` of its own. This
+    /// is the class `PEXTRW m16, xmm, imm8` was in for its whole life.
+    Refuses,
+    /// `engine/evex.rs`'s guard refused it.
+    RefusedByGuard,
+    /// The dispatch match's single fall-through arm.
+    NoArm,
+    /// This shape could not be built, encoded or round-tripped — usually
+    /// because the memory form of these bytes is a *different* `Code`.
+    Unbuildable(&'static str),
+}
+
+impl fmt::Display for ShapeOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ShapeOutcome::Runs => write!(f, "Runs"),
+            ShapeOutcome::Refuses => write!(f, "Refuses"),
+            ShapeOutcome::RefusedByGuard => write!(f, "RefusedByGuard"),
+            ShapeOutcome::NoArm => write!(f, "NoArm"),
+            ShapeOutcome::Unbuildable(why) => write!(f, "Unbuildable [{why}]"),
+        }
+    }
+}
+
 /// The reusable half of the probe: one engine, rewound between encodings.
 ///
 /// A fresh `Engine` per `Code` would be tidier but the sweep is ~5,000
@@ -888,7 +1050,13 @@ impl Probe {
         Probe { engine }
     }
 
-    fn run(&mut self, bytes: &[u8], mnemonic: iced_x86::Mnemonic) -> Class {
+    /// The `UnsupportedInstruction` message this encoding produced, or `None`.
+    ///
+    /// `None` is every other outcome — it ran to the end, or it faulted, or it
+    /// divided by zero — because all of those mean a handler ran, which is the
+    /// only thing this file's [`Class::Executes`] claims. The two callers below
+    /// differ only in how finely they read the `Some` case.
+    fn refusal(&mut self, bytes: &[u8]) -> Option<String> {
         // Wipe the code page so a shorter encoding cannot execute the tail of a
         // longer one if the engine ever ran past the instruction under test.
         self.engine
@@ -919,7 +1087,15 @@ impl Probe {
             .reg_write(Register::RSP, SCRATCH + SCRATCH_LEN as u64 - 0x100);
 
         match self.engine.emu_start(CODE_BASE, 0, 0, 1) {
-            Err(EmulatorError::UnsupportedInstruction(what)) => {
+            Err(EmulatorError::UnsupportedInstruction(what)) => Some(what),
+            _ => None,
+        }
+    }
+
+    fn run(&mut self, bytes: &[u8], mnemonic: iced_x86::Mnemonic) -> Class {
+        match self.refusal(bytes) {
+            None => Class::Executes,
+            Some(what) => {
                 if what == format!("{mnemonic:?}") {
                     // The single fall-through arm of the dispatch match, whose
                     // payload is exactly `format!("{mnemonic:?}")`. No handler
@@ -934,7 +1110,19 @@ impl Probe {
                     Class::Executes
                 }
             }
-            _ => Class::Executes,
+        }
+    }
+
+    /// The same execution, read one distinction finer: a handler's own refusal
+    /// is [`ShapeOutcome::Refuses`] here rather than being folded into
+    /// "a handler ran". See [`ShapeOutcome`] for why the shape section needs
+    /// that and the `CODE` lines do not.
+    fn outcome(&mut self, bytes: &[u8], mnemonic: iced_x86::Mnemonic) -> ShapeOutcome {
+        match self.refusal(bytes) {
+            None => ShapeOutcome::Runs,
+            Some(what) if what == format!("{mnemonic:?}") => ShapeOutcome::NoArm,
+            Some(what) if guard_reason(&what).is_some() => ShapeOutcome::RefusedByGuard,
+            Some(_) => ShapeOutcome::Refuses,
         }
     }
 }
@@ -947,20 +1135,28 @@ fn guard_reason(message: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-/// Build, encode, round-trip and execute one `Code`.
-fn classify(code: Code, sweep: Sweep, probe: &mut Probe) -> Class {
+/// Build, encode and round-trip one shape of one `Code`, or say why not.
+///
+/// Everything up to the point of execution, shared by the `CODE` lines (which
+/// probe [`Shape::Reg`]) and the `SHAPE` lines (which probe both). The `Err` is
+/// the same reason string a [`Class::DecoderRejects`] line records.
+fn encoded(
+    code: Code,
+    sweep: Sweep,
+    shape: Shape,
+) -> Result<(Vec<u8>, iced_x86::Mnemonic), &'static str> {
     let op = code.op_code();
-    let Some(inst) = build(code, sweep) else {
-        return Class::DecoderRejects("unbuildable operand kind");
+    let Some(inst) = build(code, sweep, shape) else {
+        return Err("unbuildable operand kind");
     };
 
     let mut encoder = Encoder::new(sweep.bitness());
     if encoder.encode(&inst, CODE_BASE).is_err() {
-        return Class::DecoderRejects("encode");
+        return Err("encode");
     }
     let bytes = encoder.take_buffer();
     if bytes.is_empty() || bytes.len() > 0x20 {
-        return Class::DecoderRejects("encode");
+        return Err("encode");
     }
 
     // The round trip. Without it a mis-built operand silently probes a
@@ -976,7 +1172,7 @@ fn classify(code: Code, sweep: Sweep, probe: &mut Probe) -> Class {
     while consumed < bytes.len() {
         let inst = decoder.decode();
         if decoder.last_error() != DecoderError::None {
-            return Class::DecoderRejects("decode");
+            return Err("decode");
         }
         consumed += inst.len();
         decoded.push(inst);
@@ -993,16 +1189,33 @@ fn classify(code: Code, sweep: Sweep, probe: &mut Probe) -> Class {
     // failure, because the fact is about iced's tables and not about remu64 —
     // and because `WAIT` having no arm is exactly the bug P1.3 found.
     if op.fwait() && decoded.len() == 2 && decoded[0].mnemonic() == iced_x86::Mnemonic::Wait {
-        return Class::DecoderRejects("FWAIT prefix, decoded as two instructions");
+        return Err("FWAIT prefix, decoded as two instructions");
     }
     if decoded.len() != 1 || consumed != bytes.len() {
-        return Class::DecoderRejects("multiple instructions");
+        return Err("multiple instructions");
     }
     if decoded.last().unwrap().code() != code {
-        return Class::DecoderRejects("round trip");
+        return Err("round trip");
     }
 
-    probe.run(&bytes, decoded[0].mnemonic())
+    let mnemonic = decoded[0].mnemonic();
+    Ok((bytes, mnemonic))
+}
+
+/// Build, encode, round-trip and execute the canonical shape of one `Code`.
+fn classify(code: Code, sweep: Sweep, probe: &mut Probe) -> Class {
+    match encoded(code, sweep, Shape::Reg) {
+        Err(why) => Class::DecoderRejects(why),
+        Ok((bytes, mnemonic)) => probe.run(&bytes, mnemonic),
+    }
+}
+
+/// The same, for either shape, in the finer vocabulary the shape section needs.
+fn shape_outcome(code: Code, sweep: Sweep, shape: Shape, probe: &mut Probe) -> ShapeOutcome {
+    match encoded(code, sweep, shape) {
+        Err(why) => ShapeOutcome::Unbuildable(why),
+        Ok((bytes, mnemonic)) => probe.outcome(&bytes, mnemonic),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1043,6 +1256,36 @@ const HEADER: &str = "\
 #     NoArm              -- the dispatch match's single fall-through arm.
 #     DecoderRejects [w] -- could not be built, encoded or round-tripped.
 #
+#     One operand shape each: the canonical build resolves every `r/m` slot to
+#     a register. The SHAPE lines below are the other half.
+#
+# SHAPECOUNT64/SHAPECOUNT32 dual-shaped|both-shapes-probed <n>
+#     How many claimed encodings have a second operand shape at all (an operand
+#     kind in iced's `*_or_mem` block), and how many of those were successfully
+#     built, encoded and round-tripped in *both* shapes. The SHAPE section below
+#     lists only differences, so these two lines are its denominator; without
+#     them the section could shrink to nothing and read as good news.
+#
+# SHAPE64/SHAPE32 <Code> <with a register> -> <with memory>
+#     One line per encoding whose *second* operand shape -- the same encoding
+#     with its `r/m` slot as [rax]/[eax] -- does something different from the
+#     canonical one. Silence means the two shapes behave alike.
+#
+#     Runs              -- a handler ran (to the end, or to a fault or a divide
+#                          by zero, which depend on the data and not on whether
+#                          the shape is modelled).
+#     Refuses           -- a handler ran and returned an UnsupportedInstruction
+#                          of its own. `PEXTRW m16, xmm, imm8` was in this class
+#                          for its entire life while its CODE line said
+#                          `Executes`, which is why this vocabulary is one
+#                          distinction finer than the one above.
+#     RefusedByGuard    -- engine/evex.rs's guard refused it (the CODE line
+#                          above carries the feature list).
+#     NoArm             -- the dispatch match's fall-through arm.
+#     Unbuildable [w]   -- this shape could not be built, encoded or
+#                          round-tripped; usually the memory form of those bytes
+#                          is a different `Code` entirely.
+#
 # Adding a dispatch arm, removing one, or changing a guard's reason all move
 # lines here, and the test fails until this file moves with them in the same
 # commit. That is the whole point of it.
@@ -1069,13 +1312,47 @@ fn measure() -> Vec<String> {
 
     for sweep in [Sweep::Bits64, Sweep::Bits32] {
         let mut probe = Probe::new(sweep);
+        let mut dual = 0usize;
+        let mut probed = 0usize;
+        let mut shape_lines = Vec::new();
         for code in Code::values() {
             if !is_claimed(code, sweep, &advertised) {
                 continue;
             }
             let class = classify(code, sweep, &mut probe);
             lines.push(format!("{} {code:?} {class}", sweep.tag()));
+
+            if !has_dual_shape(code) {
+                continue;
+            }
+            dual += 1;
+            let with_reg = shape_outcome(code, sweep, Shape::Reg, &mut probe);
+            let with_mem = shape_outcome(code, sweep, Shape::Mem, &mut probe);
+            if !matches!(with_reg, ShapeOutcome::Unbuildable(_))
+                && !matches!(with_mem, ShapeOutcome::Unbuildable(_))
+            {
+                probed += 1;
+            }
+            // Only the differences get a line. See "The second shape" in the
+            // module docs for why this file records a difference rather than a
+            // second full column, and for what that choice cannot see.
+            if with_reg != with_mem {
+                shape_lines.push(format!(
+                    "{} {code:?} {} -> {}",
+                    sweep.shape_tag(),
+                    with_reg,
+                    with_mem
+                ));
+            }
         }
+        // The denominator, pinned. A difference-only section cannot show how
+        // many encodings it looked at, and a denominator that can shrink in
+        // silence is the defect this whole file exists against: these two lines
+        // move when iced's tables change or when the claimed set does, and a
+        // reviewer sees the movement beside the differences it explains.
+        lines.push(format!("{} dual-shaped {dual}", sweep.count_tag()));
+        lines.push(format!("{} both-shapes-probed {probed}", sweep.count_tag()));
+        lines.extend(shape_lines);
     }
 
     lines
@@ -1110,8 +1387,17 @@ fn every_claimed_code_is_buildable() {
     let mut bad = Vec::new();
     for sweep in [Sweep::Bits64, Sweep::Bits32] {
         for code in Code::values() {
-            if is_claimed(code, sweep, &advertised) && build(code, sweep).is_none() {
-                bad.push(format!("{} {code:?}", sweep.tag()));
+            if !is_claimed(code, sweep, &advertised) {
+                continue;
+            }
+            // Both shapes, because `build` has to express the operand kinds of
+            // either. They differ only in the `r/m` slot, so a kind this file
+            // cannot express fails in both -- but asserting it over both is
+            // what keeps that true as the builder changes.
+            for shape in [Shape::Reg, Shape::Mem] {
+                if build(code, sweep, shape).is_none() {
+                    bad.push(format!("{} {code:?} ({})", sweep.tag(), shape.tag()));
+                }
             }
         }
     }
@@ -1133,8 +1419,12 @@ fn every_claimed_code_is_buildable() {
 fn guard_message_shape() {
     // EVEX.512 vaddps zmm0, zmm1, zmm2 -- a ZMM operand, which no handler models.
     let mut probe = Probe::new(Sweep::Bits64);
-    let inst = build(Code::EVEX_Vaddps_zmm_k1z_zmm_zmmm512b32_er, Sweep::Bits64)
-        .expect("the canonical EVEX.512 VADDPS must be buildable");
+    let inst = build(
+        Code::EVEX_Vaddps_zmm_k1z_zmm_zmmm512b32_er,
+        Sweep::Bits64,
+        Shape::Reg,
+    )
+    .expect("the canonical EVEX.512 VADDPS must be buildable");
     let mut encoder = Encoder::new(64);
     encoder.encode(&inst, CODE_BASE).unwrap();
     let bytes = encoder.take_buffer();
