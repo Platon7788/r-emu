@@ -714,28 +714,81 @@ before Phase 3. They appear in **28-38 of 43 `SysWOW64` binaries** (the integer 
 `FLDENV`/`FNSAVE`/`FRSTOR`, `FBLD`/`FBSTP`), so P1.3's note that "none blocks Stage 6.5" was true
 when written and is false for Phase 3.
 
-**And a new x87 item, found by running the oracle hard rather than by reading anything.** A full
-`REMU64_DIFF_ITERS=100000` run - 200 cases, 74 minutes - diverged from the host once, in
-`fdiv m64fp`, at iteration 75,466 of 600,000. The cause is not a bug in a handler: **precision
-control narrows the significand and not the exponent**, so a result below `2^-1022` sits in the
-hardware's 80-bit register as an ordinary normal value and `FSTP m64fp` rounds it a *second* time
-onto the subnormal grid, where remu64's `f64` stack rounded once. The disagreement is one ulp and
-only products and quotients can reach it - measured over 1,000,000 draws per operation: `FMUL` 3,
-`FDIV` 2, and `FADD`/`FSUB`/`FSUBR`/`FSQRT`/`FSCALE` **zero** against hundreds of thousands of
-subnormal results each.
-The oracle now compares those eight bytes under a one-ulp subnormal window, bounded by two tests
-that pin one draw from each precision regime by its exact bytes, so the window cannot become a
-blind spot: a one-ulp bug injected to fire *only* on subnormal quotients - precisely what the
-window tolerates - is still caught by the pinning test.
-**The number that matters for this plan is the other one.** At `0x037F`, the control word the FPU
-powers up in and which real x87 code does not change, this engine is one ulp adrift on **2.18% of
-`FDIV` and 2.47% of `FSQRT` results**. That is the regime nearly every program remu64 runs is in.
-`FpuState::st_regs` now says so instead of "f64 is sufficient for most emulation", and closing it
-means holding the stack in the extended format - a software significand-and-exponent
-implementation of add, subtract, multiply, divide and square root plus the conversions at three
-widths. **A real project, costed and not started, and a decision this plan should make in writing —
-the way Mode16 (P5.5/X5) and MMX (P1.13) now have been: measure what real code actually does, cost
-the alternative, and state the limitation where a user of the crate meets it rather than here.**
+**And a new x87 item, found by running the oracle hard rather than by reading anything — now
+closed.** A full `REMU64_DIFF_ITERS=100000` run - 200 cases, 74 minutes - diverged from the host
+once, in `fdiv m64fp`, at iteration 75,466 of 600,000. The cause was not a bug in a handler:
+**precision control narrows the significand and not the exponent**, so a result below `2^-1022`
+sits in the hardware's 80-bit register as an ordinary normal value and `FSTP m64fp` rounds it a
+*second* time onto the subnormal grid, where remu64's `f64` stack rounded once. One ulp, and over
+1,000,000 draws per operation at `0x027F` only products and quotients reached it: `FMUL` 3,
+`FDIV` 2, and `FADD`/`FSUB`/`FSUBR`/`FSQRT`/`FSCALE` zero.
+
+**The number that mattered was the other one.** At `0x037F` - the control word the FPU powers up
+in, `FNINIT` restores, and real x87 code does not change - the engine was one ulp adrift on
+**2.18% of `FDIV` and 2.47% of `FSQRT` results**, plus `FDIVR` 0.17% and `FMUL` 0.001%. That is
+the regime nearly every program remu64 runs is in, and it was the largest measured correctness
+divergence left in the engine.
+
+**All four are now zero, re-taken at `0x037F` after the change.** `FpuState::st_regs` is
+`[F80; 8]`: the 80-bit extended format, with `remu64::f80` supplying add, subtract, multiply,
+divide and square root over a 64-bit significand under a 15-bit exponent, honoring both the
+precision-control and the rounding-control fields, plus the conversions at all three float widths
+and all three integer widths. Every operation forms its exact result in a 128-bit significand with
+a sticky bit under it and hands that to one rounding routine; the store to `m32fp`/`m64fp` is a
+second, separate rounding, which is the half the `f64` engine had.
+
+What that bought beyond the headline figure:
+
+- **The oracle's one-ulp subnormal window is deleted**, along with the `Case::double_rounded_slot`
+  that opened it. Nothing in `differential/x87.rs` compares an arithmetic result under a tolerance
+  any more.
+- **The two pinning tests inverted.** `subnormal_quotient_double_rounds_on_the_hardware` and
+  `default_precision_control_double_rounds_on_the_hardware` were written to fail the day the stack
+  widened. They did. They are now `..._agrees_with_the_hardware`, same operands, same hardware
+  answers, remu64 matching - and each still writes down the value an `f64` engine would give, so
+  a regression is named rather than merely detected.
+- **The `FLD m80fp` / `FSTP m80fp` census exemption is retired**, taking `CODE64_EXEMPT_CEILING`
+  from 132 to 130 and the covered floor from 2,277 to 2,279. Both rows are oracle-covered by
+  `x87::eighty_bit_memory_operands`, which also exercises the 80-bit encodings no `f64` can widen
+  into. This is the first exemption on that list removed by changing the *engine* rather than by
+  writing a case that had always been possible.
+- **Three new rosters**: `arithmetic_at_the_default_control_word` (PC = 64, the deliverable),
+  `arithmetic_at_single_precision_control` (PC = 24, so the field is tested rather than
+  two-valued), and `arithmetic_honors_the_rounding_control_field` (RC, which the arithmetic
+  previously could not read at all - every result came out of a host instruction under the host's
+  MXCSR). All three green at `REMU64_DIFF_ITERS=100000`, with the whole 49-test x87 file.
+- **`FILD m64int` and `FBLD` stopped rounding.** A 64-bit significand holds every `i64` and every
+  eighteen-digit BCD value exactly; the `f64` stack held neither. The `fbld; fbstp` round-trip
+  case no longer masks its source down to fourteen digits.
+- **The `FLD` constants are the ROM's own 80 bits**, not `std::f64::consts` widened;
+  `constants_match_the_rom` pins all five against the host.
+
+Three divergences the oracle found in the new code, all real and all fixed: the hardware accepts a
+**pseudo-denormal** as an ordinary operand rather than an unsupported one (draw 2); an
+**unsupported operand outranks NaN propagation** - the indefinite wins even against a NaN whose
+payload the propagation rule would have chosen (draw 43); and `FSCALE` with a scale past `i64` took
+the integer indefinite at face value and flushed to zero where the hardware overflows to infinity
+(draw 16 of the *existing* `fscale_and_fxch`, which is the old roster catching the new arithmetic).
+
+**And two blind spots the Rule 3 mutation gate found, both closed by better tests rather than by
+argument.** Deleting the sticky flag from `f80::round_core` survived 100,000 draws of every roster
+in the file, because everywhere the register leaves through an `m64fp` store the second rounding
+sits eleven bits above where a sticky tail lives; `fsqrt; fstp m80fp` at PC = 64 removes that second
+rounding and kills the mutant at draw 8. Deleting division's `residue != 0` is not reachable by
+fuzzing at all - the low 63 bits of the quotient are zero only when `(A << 63) mod B == (B+1)/2`
+with `B` odd, which is a 2^-63 event for a drawn pair and *impossible* from an `m64fp` operand,
+since a double's significand has eleven zero bits at the bottom - so the witness was solved for and
+pinned as `a_quotient_whose_only_tail_is_the_remainder`. A third finding is recorded beside the test
+it constrains: **the RC roster cannot catch a wrong precision width**, because directed rounding is
+idempotent under a second rounding in the same direction and double rounding therefore does not
+happen there at all.
+
+**What is still `f64`, and is documented on `FpuState::st_regs` rather than implied:** the eight
+transcendentals (`std` has no 80-bit `sin`, `exp_m1`, `log2` or `atan2`) and `FPREM`/`FPREM1`. The
+transcendentals were never bit-exact and are compared under `TRANSCENDENTAL_BOUND`; `FPREM`'s
+reduction is exact for every operand pair an `f64` holds, which is every pair reachable from a
+memory load, and loses the low eleven bits of an operand built at 64-bit precision in a register.
+An exact 80-bit long-division remainder is the obvious next item and is not this one.
 
 **A correction to what this file used to say about the oracle.** "EVEX cannot be assembled by the
 current oracle" is wrong twice over. This host executes AVX-512 - `avx512f/vl/bw/dq`, `vaes` and

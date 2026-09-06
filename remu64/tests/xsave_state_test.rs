@@ -143,8 +143,21 @@ fn seed_distinctive_fpu_state(engine: &mut Engine<remu64::OwnedMemory>) -> u16 {
     engine.cpu.fpu.tag_word
 }
 
+/// The pattern [`clobber_fpu_state`] writes into every ST slot: something a
+/// restore cannot arrive at by accident, and — since the register file is the
+/// 80-bit format — ten bytes of it rather than eight.
+///
+/// It used to be `f64::from_bits(0xDEAD_BEEF_DEAD_BEEF)`, and the assertion that
+/// read it back compared `f64` bits. Both had to move together: this value's
+/// exponent is far outside what a double can hold, so narrowing it gives an
+/// infinity and says nothing at all about which ten bytes survived.
+const CLOBBER: remu64::F80 = remu64::F80 {
+    significand: 0xDEAD_BEEF_DEAD_BEEF,
+    sign_exponent: 0xDEAD,
+};
+
 fn clobber_fpu_state(engine: &mut Engine<remu64::OwnedMemory>) {
-    engine.cpu.fpu.st_regs = [f64::from_bits(0xDEAD_BEEF_DEAD_BEEF); 8];
+    engine.cpu.fpu.st_regs = [CLOBBER; 8];
     engine.cpu.fpu.top = 2;
     engine.cpu.fpu.control_word = 0x0000;
     engine.cpu.fpu.status_word = 0x00FF;
@@ -188,9 +201,9 @@ fn xsavec64_xrstor64_round_trips_the_live_x87_state() {
         "FSW must survive, with TOP split back out of bits 11-13"
     );
     assert_eq!(engine.cpu.fpu.top, 5, "TOP travels inside FSW[13:11]");
-    assert_eq!(engine.cpu.fpu.read_st(0), 3.25);
-    assert_eq!(engine.cpu.fpu.read_st(1), -7.5);
-    assert_eq!(engine.cpu.fpu.read_st(2), 1.0e100);
+    assert_eq!(engine.cpu.fpu.read_st_f64(0), 3.25);
+    assert_eq!(engine.cpu.fpu.read_st_f64(1), -7.5);
+    assert_eq!(engine.cpu.fpu.read_st_f64(2), 1.0e100);
     assert_eq!(
         engine.cpu.fpu.tag_word, saved_tag,
         "the abridged tag byte says only empty/not-empty; the two-bit tags are \
@@ -303,9 +316,9 @@ fn xrstor64_component_one_leaves_the_x87_registers_alone() {
     );
     assert_eq!(engine.cpu.fpu.top, 2, "and TOP");
     assert_eq!(
-        engine.cpu.fpu.read_st(0).to_bits(),
-        0xDEAD_BEEF_DEAD_BEEF,
-        "and the register stack"
+        engine.cpu.fpu.read_st(0),
+        CLOBBER,
+        "and the register stack, all eighty bits of it"
     );
 }
 
@@ -372,7 +385,7 @@ fn xrstor64_initializes_a_component_whose_xstate_bv_bit_is_clear() {
     assert_eq!(engine.cpu.fpu.status_word, 0);
     assert_eq!(engine.cpu.fpu.tag_word, 0xFFFF, "every register empty");
     assert_eq!(engine.cpu.fpu.top, 0);
-    assert_eq!(engine.cpu.fpu.st_regs, [0.0; 8]);
+    assert_eq!(engine.cpu.fpu.st_regs, [remu64::F80::ZERO; 8]);
     assert_eq!(engine.cpu.mxcsr, 0x1F80, "SSE initial MXCSR");
     assert_eq!(engine.xmm_read(Register::XMM1), 0);
 }

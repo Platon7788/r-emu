@@ -23,9 +23,13 @@
 //! * Intel SDM Vol. 2 "FSTSW": the stored status word carries TOP in bits
 //!   11-13.
 //!
-//! Precision note: `FpuState` holds f64, not the architectural 80-bit
-//! extended format, so the m80fp tests use values that are exactly
-//! representable in f64 and round-trip losslessly.
+//! Precision note: `FpuState` holds the architectural 80-bit extended format
+//! (`remu64::F80`). Most assertions here read the stack back through
+//! `read_st_f64`, which narrows to a double — a convenience, and sound for these
+//! cases because their values are exactly representable at both widths. The
+//! *eighty-bit* fidelity of the register file is checked where it can be checked
+//! against silicon rather than against a literal: `eighty_bit_memory_operands`
+//! and `constants_match_the_rom` in `tests/differential/x87.rs`.
 
 use remu64::{Engine, EngineMode, Permission, Register, memory::MemoryTrait as _};
 
@@ -64,7 +68,7 @@ fn fld_m32fp_pushes_the_single_precision_value() {
 
     run(&mut engine, &[0xD9, 0x05, 0x00, 0x60, 0x00, 0x00], 1);
 
-    assert_eq!(engine.cpu.fpu.read_st(0), 1.5);
+    assert_eq!(engine.cpu.fpu.read_st_f64(0), 1.5);
     assert_eq!(
         engine.cpu.fpu.top,
         (top_before + 7) & 7,
@@ -83,7 +87,7 @@ fn fld_m64fp_pushes_the_double_precision_value() {
 
     run(&mut engine, &[0xDD, 0x05, 0x00, 0x60, 0x00, 0x00], 1);
 
-    assert_eq!(engine.cpu.fpu.read_st(0), -1234.5);
+    assert_eq!(engine.cpu.fpu.read_st_f64(0), -1234.5);
 }
 
 #[test]
@@ -99,7 +103,7 @@ fn fld_m80fp_decodes_the_extended_precision_format() {
 
     run(&mut engine, &[0xDB, 0x2D, 0x00, 0x60, 0x00, 0x00], 1);
 
-    assert_eq!(engine.cpu.fpu.read_st(0), 1.5);
+    assert_eq!(engine.cpu.fpu.read_st_f64(0), 1.5);
 }
 
 #[test]
@@ -115,7 +119,7 @@ fn fld_m80fp_handles_a_large_exponent_without_overflowing() {
 
     run(&mut engine, &[0xDB, 0x2D, 0x00, 0x60, 0x00, 0x00], 1);
 
-    assert_eq!(engine.cpu.fpu.read_st(0), 2f64.powi(600));
+    assert_eq!(engine.cpu.fpu.read_st_f64(0), 2f64.powi(600));
 }
 
 #[test]
@@ -131,9 +135,13 @@ fn fld_sti_reads_the_source_before_pushing() {
 
     run(&mut engine, &code, 3);
 
-    assert_eq!(engine.cpu.fpu.read_st(0), 1.0, "fld st(1) copies old ST(1)");
-    assert_eq!(engine.cpu.fpu.read_st(1), 2.0);
-    assert_eq!(engine.cpu.fpu.read_st(2), 1.0);
+    assert_eq!(
+        engine.cpu.fpu.read_st_f64(0),
+        1.0,
+        "fld st(1) copies old ST(1)"
+    );
+    assert_eq!(engine.cpu.fpu.read_st_f64(1), 2.0);
+    assert_eq!(engine.cpu.fpu.read_st_f64(2), 1.0);
 }
 
 #[test]
@@ -142,8 +150,8 @@ fn fldz_and_fld1_push_the_constants() {
     let mut engine = engine();
     run(&mut engine, &[0xD9, 0xEE, 0xD9, 0xE8], 2);
 
-    assert_eq!(engine.cpu.fpu.read_st(0), 1.0);
-    assert_eq!(engine.cpu.fpu.read_st(1), 0.0);
+    assert_eq!(engine.cpu.fpu.read_st_f64(0), 1.0);
+    assert_eq!(engine.cpu.fpu.read_st_f64(1), 0.0);
     assert_eq!(engine.cpu.fpu.top, 6, "two pushes from TOP=0 wrap to 6");
 }
 
@@ -173,7 +181,7 @@ fn fst_m64fp_stores_without_popping() {
 
     assert_eq!(f64::from_bits(engine.memory.read_u64(DATA).unwrap()), 1.0);
     assert_eq!(engine.cpu.fpu.top, 7, "fst must not pop");
-    assert_eq!(engine.cpu.fpu.read_st(0), 1.0);
+    assert_eq!(engine.cpu.fpu.read_st_f64(0), 1.0);
 }
 
 #[test]
@@ -221,7 +229,7 @@ fn fstp_sti_copies_then_pops() {
 
     run(&mut engine, &code, 3);
 
-    assert_eq!(engine.cpu.fpu.read_st(0), 2.0);
+    assert_eq!(engine.cpu.fpu.read_st_f64(0), 2.0);
     assert_eq!(
         engine.cpu.fpu.top, 7,
         "two pushes and one pop leave TOP at 7"
@@ -587,7 +595,7 @@ fn fild_sign_extends_its_source() {
         e.memory.write(DATA, &bytes).unwrap();
         // DF 05 <abs32>   fild word [DATA]
         run(&mut e, &[0xDF, 0x05, 0x00, 0x60, 0x00, 0x00], 1);
-        assert_eq!(e.cpu.fpu.read_st(0), expect, "fild m16int of {bytes:?}");
+        assert_eq!(e.cpu.fpu.read_st_f64(0), expect, "fild m16int of {bytes:?}");
     }
 }
 
@@ -707,7 +715,7 @@ fn reversed_arithmetic_swaps_its_operands() {
         let mut code = prologue.to_vec();
         code.extend_from_slice(&[0xD8, modrm]);
         run(&mut e, &code, 3);
-        assert_eq!(e.cpu.fpu.read_st(0), expect, "{name}");
+        assert_eq!(e.cpu.fpu.read_st_f64(0), expect, "{name}");
     }
 }
 
@@ -746,7 +754,7 @@ fn x87_nan_propagation_takes_the_larger_significand() {
             2,
         );
         assert_eq!(
-            e.cpu.fpu.read_st(0).to_bits(),
+            e.cpu.fpu.read_st_f64(0).to_bits(),
             expect,
             "fadd of {top:#018x} and {source:#018x}"
         );
@@ -783,7 +791,7 @@ fn invalid_operations_produce_the_qnan_indefinite() {
                 2,
             );
             assert_eq!(
-                e.cpu.fpu.read_st(0).to_bits(),
+                e.cpu.fpu.read_st_f64(0).to_bits(),
                 INDEFINITE,
                 "invalid operation on {top} and {source}"
             );

@@ -1022,7 +1022,20 @@ fn first_missing_feature() -> Option<&'static str> {
 /// raised by the stub kills the test process. `veh.rs` catches it instead and
 /// `faults.rs` runs the four; the covered floor moves by four and the exempt
 /// ceiling by the same four.
-const CODE64_COVERED_FLOOR: usize = 2281;
+///
+/// **2,279, and the exemption ceiling 130, when the FPU stack widened to eighty
+/// bits.** `FLD m80fp` and `FSTP m80fp` moved from the exemptions to the covered
+/// rows in one change — the second time this floor and that ceiling have moved
+/// together, and the first time in *opposite* directions by the same two rows.
+/// That is the shape to want: the exemption's reason was a property of remu64
+/// (an `f64` register cannot round-trip an 80-bit value), and it came off by
+/// changing remu64 rather than by writing a case that had always been possible.
+///
+/// **2,283 with both landed in the same batch.** The two waves moved this floor for
+/// unrelated reasons -- four rows out of a harness exemption, two out of an
+/// engine-shaped one -- and the sum is what the census measures, not what either
+/// wave predicted alone.
+const CODE64_COVERED_FLOOR: usize = 2283;
 
 /// The part of [`CODE64_COVERED_FLOOR`] that does **not** depend on AVX-512, and
 /// therefore holds on every host this suite runs on.
@@ -1139,10 +1152,18 @@ const CODE32_COVERED_FLOOR: usize = 345;
 ///   it is now two.
 /// * **`BSWAP r16`, 1** (`final_forms.rs`) - the SDM leaves the *result*
 ///   undefined, and `compare` has no `Case::defined` for a register.
-/// * **the 80-bit x87 memory operands, 2** (`x87.rs`) - `FLD m80fp` and
-///   `FSTP m80fp`, whose round trip through an `f64` stack is known to lose
-///   eleven bits of significand. Prose that was already in that file's "Not
-///   covered, and why"; now a row the census subtracts and counts.
+/// * ~~**the 80-bit x87 memory operands, 2** (`x87.rs`)~~ - **retired.**
+///   `FLD m80fp` and `FSTP m80fp` were exempt because their round trip through
+///   an `f64` stack was known to lose eleven bits of significand. The stack is
+///   the 80-bit format itself now, the round trip is a pair of byte copies, and
+///   both rows are covered by `x87::eighty_bit_memory_operands`. `x87.rs`'s
+///   exemption slice is empty.
+///
+///   Worth keeping the entry visible: this is the only exemption on the list so
+///   far that came off by **changing the engine** rather than by writing a case
+///   that had always been possible. An exemption whose reason is a property of
+///   remu64 is a defect with paperwork, and the paperwork is what made it
+///   findable.
 ///
 /// Nothing else moved it, and two things that might have been expected to did
 /// not: `DIV`/`IDIV` were already in the gap list rather than exempt, and
@@ -1150,7 +1171,9 @@ const CODE32_COVERED_FLOOR: usize = 345;
 /// `FXRSTOR` were prose on `x87.rs`'s "Not covered" list rather than
 /// exemptions. All nine are covered now; none of them was ever counted here.
 ///
-/// **132 after P1.15, and the one row is `XGETBV`** (`xsave.rs`). It is the
+/// **132 after P1.15, and the one row is `XGETBV`** (`xsave.rs`), then **130**
+/// when the 80-bit x87 memory forms came off — see the struck-through bullet
+/// above. It is the
 /// seventh of the rows `CPUID.(01H):ECX` bit 26 brought in, and the only one
 /// of the seven that is here rather than covered: `XGETBV` returns `XCR0`,
 /// which neither engine computes — this host's OS enabled `0xFF` and remu64
@@ -1185,7 +1208,14 @@ const CODE32_COVERED_FLOOR: usize = 345;
 /// and `INTO` exists only at CODE32. One sentence covering three different
 /// facts is what this ceiling's `SLDT`/`SMSW` entry above already had to be
 /// split for, and this is the same repair.
-const CODE64_EXEMPT_CEILING: usize = 128;
+///
+/// **126 once the FPU stack widened to eighty bits in the same batch.** `FLD m80fp`
+/// and `FSTP m80fp` came off this list too, and they came off the way this project
+/// most wants an exemption to: the reason was a property of remu64 -- an `f64`
+/// register cannot round-trip an 80-bit value -- and it was removed by changing
+/// remu64, not by writing a case that had always been possible. Four rows falsified
+/// about the harness and two about the engine, in one batch.
+const CODE64_EXEMPT_CEILING: usize = 126;
 
 /// The same ceiling for `CODE32`, and it is not decoration.
 ///
@@ -1235,7 +1265,10 @@ const CODE64_EXEMPT_CEILING: usize = 128;
 /// fault net is armed around `NativeOracle::run` and no Mode32 case can reach
 /// it, so their CODE64 twins are covered and these are merely unwritten, which
 /// is exactly what the gap list is for.
-const CODE32_EXEMPT_CEILING: usize = 127;
+/// **125 once the 80-bit FPU stack retired the two `m80fp` rows here too.** A
+/// ceiling that sits above the measurement is slack an exemption can grow into
+/// unnoticed, so it comes down whenever the measurement does.
+const CODE32_EXEMPT_CEILING: usize = 125;
 
 /// What the gap list is, and the two things a planner must not read into it.
 ///

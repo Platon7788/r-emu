@@ -23,9 +23,11 @@ Every task lists a **Test Gate** — the concrete, automated check that proves t
 done. remu64's core discipline is *correctness proven against real silicon*: the
 differential oracle (`remu64/tests/differential/`) runs the same instruction on remu64
 and on the host CPU and compares state. **A new or changed instruction is not "done"
-until the oracle covers it** (or, where the oracle structurally cannot — 80-bit x87,
+until the oracle covers it** (or, where the oracle structurally cannot —
 faulting instructions — a hand-written test citing the Intel SDM stands in, and that
-limitation is noted).
+limitation is noted). "80-bit x87" used to be on that list of structural exceptions and
+is not any more: the FPU stack is the 80-bit format itself, so `FLD m80fp`/`FSTP m80fp`
+round-trip exactly and are oracle-covered like everything else.
 
 ### Definition of Done (applies to every task)
 
@@ -142,11 +144,11 @@ with the oracle. Ordered by real-world hit probability (from the coverage audit)
   even when `XSTATE_BV[1]` is clear, where remu64 installed the initial `0x1F80`.
   **Recorded rather than fixed**, and still open: reserved control/status-word bits are
   unmasked on load and `xsave_state_test.rs` *pins that wrong answer*; `FDP` is unmodelled;
-  `FBSTP`'s `IE` is modelled but not oracle-gated. And an accuracy limit the oracle found at
-  100k draws, costed and not started — the `f64` FPU stack is one ulp adrift on a measurable
-  fraction of `FDIV` and `FSQRT` results at the default control word, because precision control
-  narrows the significand and not the exponent. The measurement and the figures are in
-  `production.md`'s "a new x87 item"; do not copy them here, re-take them there.
+  `FBSTP`'s `IE` is modelled but not oracle-gated. The accuracy limit the oracle found at
+  100k draws — the `f64` FPU stack one ulp adrift on a measurable fraction of `FDIV` and
+  `FSQRT` results at the default control word — is **closed**: the stack is the hardware's
+  80-bit format now. The measurement, before and after, is in `production.md`'s
+  "a new x87 item"; do not copy the figures here, re-take them there.
 
 ### 1C — SSSE3 + SSE4.1/4.2 integer & misc
 - `[x]` **SSSE3 (complete):** PSHUFB, PALIGNR, PHADDW/D, PHADDSW, PHSUBW/D, PHSUBSW,

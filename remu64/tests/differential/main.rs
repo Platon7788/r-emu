@@ -233,14 +233,21 @@
 //! `SGDT`/`SIDT` (2), `SLDT`/`SMSW` (6, a separate exemption because the fact
 //! is the opposite one), `Bswap_r16` (1) and the two 80-bit x87 memory forms.
 //!
+//! **Those last two came back off it when the FPU stack became 80 bits wide.**
+//! `FLD m80fp` and `FSTP m80fp` were exempt because an `f64` register could not
+//! round-trip an 80-bit value; it is not an `f64` any more, the round trip is a
+//! pair of byte copies, and the rows are covered by
+//! `x87::eighty_bit_memory_operands`. That is the shape an exemption is supposed
+//! to have — a fact about the engine, removed by changing the engine.
+//!
 //! Each bullet below that names a class of encoding no case can be written for
 //! is therefore also an [`Exemption`](census::Exemption), living in the roster
 //! that owns the fact and carrying its reason as a string the census prints.
-//! Seven exist: MMX (`packed.rs`), the instructions that fault inside the stub,
+//! Six exist: MMX (`packed.rs`), the instructions that fault inside the stub,
 //! the ones that read host state remu64 does not model, and the two whose two
-//! answers agree by coincidence (all three `oracle.rs`), segment-register
+//! answers agree by coincidence (all three `oracle.rs`), and segment-register
 //! loads, far transfers and `BSWAP r16`'s undefined result (all three
-//! `final_forms.rs`), and the 80-bit x87 memory operands (`x87.rs`).
+//! `final_forms.rs`). `x87.rs`'s slice is empty.
 //! The rest of this list is prose because it describes how a *case* is built
 //! rather than a property of a `Code`, and a predicate over `Code` cannot see
 //! it.
@@ -932,11 +939,16 @@ const APPROX_RELATIVE_ERROR: f64 = 1.5 * (1.0 / 4096.0);
 /// # Why these cannot be compared bit for bit
 ///
 /// The hardware computes `FSIN`, `FCOS`, `F2XM1`, `FYL2X` and the rest in the
-/// 80-bit extended format and rounds once at the end. remu64 holds its FPU
-/// stack as `f64` (`FpuState::st_regs`) and computes through Rust's `std` math,
-/// so there is no 80-bit intermediate here to round from. The two results are
-/// not the same number and no amount of care will make them one; that is a
-/// property of the stack's width, not of any handler.
+/// 80-bit extended format and rounds once at the end. remu64's *register file*
+/// is that format now, but its transcendentals are not: `std` has no 80-bit
+/// `sin`, `exp_m1`, `log2` or `atan2` to call, so each of these handlers
+/// narrows to `f64`, computes, and widens the answer back. There is still no
+/// 80-bit intermediate to round from. The two results are not the same number
+/// and no amount of care in the handlers will make them one.
+///
+/// What changed with the register file is that this is now a property of these
+/// eight instructions rather than of the whole FPU. Every other arithmetic
+/// instruction in `x87.rs` is compared byte for byte.
 ///
 /// # What is therefore compared, and on what authority
 ///
@@ -1539,10 +1551,6 @@ pub struct Case {
     /// compared under [`TRANSCENDENTAL_BOUND`] rather than byte for byte.
     /// Every other byte of the page stays exact. See [`Case::approximate_slot`].
     pub approx_slots: Vec<ApproxSlot>,
-    /// Scratch slots this case stores an `m64fp` *product or quotient* into,
-    /// where the hardware rounds twice and remu64 rounds once. See
-    /// [`Case::double_rounded_slot`] and [`double_rounding_diff`].
-    pub double_rounded_slots: Vec<i32>,
     /// The `CMP*` predicate this case selects, if it is one of that family.
     /// `finish` requires every family that appears in a run to have appeared
     /// with all eight. See [`predicate_cases`].
@@ -1599,7 +1607,6 @@ impl Case {
             reach: None,
             approx: None,
             approx_slots: Vec::new(),
-            double_rounded_slots: Vec::new(),
             predicate: None,
             mxcsr: MXCSR_DEFAULT,
             fma: None,
@@ -1742,23 +1749,6 @@ impl Case {
             offset,
             compare_value: false,
         });
-        self
-    }
-
-    /// Declare that this case stores an x87 *product or quotient* as an `m64fp`
-    /// at `offset` from the entry RSP, so the one place remu64's `f64` stack
-    /// provably cannot follow the hardware is compared under
-    /// [`double_rounding_diff`] instead of byte for byte.
-    ///
-    /// That place is narrow and it is argued rather than assumed: see
-    /// [`double_rounding_diff`] for which draws it covers, and `x87.rs`'s
-    /// arithmetic preamble for why multiplication and division are the only
-    /// operations that can reach it. As with [`Self::approximate_slot`], only
-    /// those eight bytes leave the exact comparison; the rest of the page,
-    /// including every byte the sequence should not have touched, stays under
-    /// it.
-    pub fn double_rounded_slot(mut self, offset: i32) -> Self {
-        self.double_rounded_slots.push(offset);
         self
     }
 
@@ -4015,58 +4005,6 @@ fn transcendental_diff(hardware: f64, remu: f64, compare_value: bool) -> Option<
     ))
 }
 
-/// The `f64` sign-magnitude mask, and the bit pattern of the smallest normal.
-/// A magnitude at or below the latter is a subnormal or the one normal directly
-/// above the subnormals, which is the boundary a double rounding can straddle.
-const F64_MAGNITUDE: u64 = 0x7fff_ffff_ffff_ffff;
-const F64_MIN_NORMAL_BITS: u64 = 0x0010_0000_0000_0000;
-
-/// An `m64fp` product or quotient, compared under the one divergence remu64's
-/// `f64` FPU stack cannot avoid — and *only* that one.
-///
-/// The hardware computes on an 80-bit stack. Precision control set to double
-/// (`0x027F`, PC = `10b`) makes it round each result to a 53-bit significand,
-/// which is what remu64's `f64` arithmetic already does, so a result that lands
-/// in the `f64` *normal* range is then stored to memory exactly and the two
-/// engines agree bit for bit.
-///
-/// Precision control does not narrow the *exponent* range, which stays 15 bits
-/// whatever PC says. So a result below `2^-1022` sits in a register as a normal
-/// 53-bit value with a small exponent, and `FSTP m64fp` rounds it a *second*
-/// time onto the subnormal grid. remu64 rounds once, straight to the subnormal.
-/// A double rounding differs from a single one by at most one ulp of the final
-/// format, and this is the whole of the difference: same sign, both magnitudes
-/// at or below the smallest normal, adjacent representable values.
-///
-/// Everything outside that — a different sign, a different magnitude in the
-/// normal range, more than one ulp, a NaN or an infinity on either side, `+0.0`
-/// against `-0.0` — is a finding and is reported.
-///
-/// Measured, at `0x027F`, over 1,000,000 draws of the oracle's own generator
-/// per operation: `FMUL` 3, `FDIV` 2, `FDIVR` 0 — every one of them in the
-/// subnormal range and every one of them exactly one ulp. `FADD`, `FSUB` and
-/// `FSUBR` diverged 0 times against 87,402, 94,232 and 94,232 subnormal
-/// results respectively, `FSQRT` 0 against 0, and `FSCALE` 0 against 123,978.
-/// That is why only the products and quotients declare this and the rest stay
-/// byte for byte; `x87.rs`'s arithmetic preamble carries the argument for why
-/// they *cannot* reach it, which is what the measurement confirms.
-fn double_rounding_diff(hardware: f64, remu: f64) -> Option<String> {
-    let (h, r) = (hardware.to_bits(), remu.to_bits());
-    if h == r {
-        return None;
-    }
-    let (hm, rm) = (h & F64_MAGNITUDE, r & F64_MAGNITUDE);
-    let same_sign = h >> 63 == r >> 63;
-    let subnormal_pair = hm <= F64_MIN_NORMAL_BITS && rm <= F64_MIN_NORMAL_BITS;
-    if same_sign && subnormal_pair && hm.abs_diff(rm) == 1 {
-        return None;
-    }
-    Some(format!(
-        "hw={hardware:e} ({h:016x}) remu={remu:e} ({r:016x}): outside the one-ulp \
-         subnormal window the 80-bit stack's second rounding can open"
-    ))
-}
-
 /// Name a witness value, so a branch disagreement reads as one.
 fn branch_side(value: u64) -> String {
     match value {
@@ -4284,21 +4222,6 @@ fn compare(
         if let Some(complaint) =
             transcendental_diff(read(native_stack), read(emulated_stack), slot.compare_value)
         {
-            lines.push(format!("  st  : [{:#x}] {complaint}", STACK_LO + at));
-        }
-        approximated[at..at + 8].fill(true);
-    }
-
-    // And a product or quotient's slot is compared under the one-ulp subnormal
-    // window the hardware's second rounding opens — again, only its bytes.
-    for &offset in &case.double_rounded_slots {
-        let at = (STACK_OFF as i32 + offset) as usize - STACK_LO;
-        let read = |bytes: &[u8]| {
-            f64::from_bits(u64::from_le_bytes(
-                bytes[at..at + 8].try_into().expect("eight bytes"),
-            ))
-        };
-        if let Some(complaint) = double_rounding_diff(read(native_stack), read(emulated_stack)) {
             lines.push(format!("  st  : [{:#x}] {complaint}", STACK_LO + at));
         }
         approximated[at..at + 8].fill(true);

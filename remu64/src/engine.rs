@@ -1,7 +1,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 mod evex;
-mod instructions;
+pub(crate) mod instructions;
 
 use core::cmp::Ordering;
 
@@ -2162,8 +2162,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Aam => self.execute_aam(inst),
             Mnemonic::Aad => self.execute_aad(inst),
             Mnemonic::Fld => self.execute_fld(inst),
-            Mnemonic::Fld1 => self.execute_fld_const(1.0),
-            Mnemonic::Fldz => self.execute_fld_const(0.0),
+            Mnemonic::Fld1 => self.execute_fld_const(crate::f80::F80::ONE),
+            Mnemonic::Fldz => self.execute_fld_const(crate::f80::F80::ZERO),
             // FSTPNCE is the undocumented `DD D8+i` alias of FSTP ST(i); see
             // `execute_fst` for what "no check for exceptions" costs in an
             // engine that masks all six of them.
@@ -2225,11 +2225,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Fsincos => self.execute_fsincos(inst),
             Mnemonic::Fptan => self.execute_fptan(inst),
             Mnemonic::Fpatan => self.execute_fpatan(inst),
-            Mnemonic::Fldpi => self.execute_fld_const(std::f64::consts::PI),
-            Mnemonic::Fldl2e => self.execute_fld_const(std::f64::consts::LOG2_E),
-            Mnemonic::Fldl2t => self.execute_fld_const(std::f64::consts::LOG2_10),
-            Mnemonic::Fldlg2 => self.execute_fld_const(std::f64::consts::LOG10_2),
-            Mnemonic::Fldln2 => self.execute_fld_const(std::f64::consts::LN_2),
+            Mnemonic::Fldpi => self.execute_fld_const(crate::f80::F80::PI),
+            Mnemonic::Fldl2e => self.execute_fld_const(crate::f80::F80::LOG2_E),
+            Mnemonic::Fldl2t => self.execute_fld_const(crate::f80::F80::LOG2_10),
+            Mnemonic::Fldlg2 => self.execute_fld_const(crate::f80::F80::LOG10_2),
+            Mnemonic::Fldln2 => self.execute_fld_const(crate::f80::F80::LN_2),
             Mnemonic::Fxch => self.execute_fxch(inst),
             Mnemonic::Fcmovb
             | Mnemonic::Fcmove

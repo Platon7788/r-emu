@@ -1,12 +1,9 @@
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
+use crate::f80::{self, Class, F80};
 use crate::memory::MemoryTrait;
 use crate::{HookManager, Register};
 use iced_x86::{Code, Instruction};
-
-/// Exponent bias plus the 63 fractional bits below the explicit integer bit,
-/// i.e. the shift between an 80-bit significand and the value it denotes.
-const F80_SCALE_BIAS: i32 = 16383 + 63;
 
 /// Invalid-operation and denormal-operand flags in the x87 status word (Intel
 /// SDM Vol. 1, §8.1.3).
@@ -153,8 +150,10 @@ const ENVIRONMENT_MAX: usize = 28;
 /// That is why `store_x87_legacy_state` is not reused here despite describing
 /// "the same" eight registers: the stride is 10 rather than 16, the environment
 /// in front of it is a different layout at a different length, and there is no
-/// abridged tag byte. Sharing the *encoding* — `f64_to_f80` — is the part the
-/// two genuinely have in common, and that is shared.
+/// abridged tag byte. What the two genuinely have in common is the *encoding*
+/// of a register, and since the register file became `F80` that is
+/// `F80::to_bytes` — a byte copy shared by both, rather than a conversion
+/// either could have got subtly wrong on its own.
 const SAVE_REGISTER_BYTES: usize = 80;
 
 /// The larger of the two save images: [`ENVIRONMENT_32`] plus the eight slots.
@@ -171,48 +170,24 @@ const BCD_INDEFINITE: [u8; 10] = [0, 0, 0, 0, 0, 0, 0, 0xC0, 0xFF, 0xFF];
 
 /// One past the largest magnitude eighteen packed decimal digits can hold.
 ///
-/// Written as the *exclusive* bound because the inclusive one is not
-/// representable: `999_999_999_999_999_999f64` rounds to exactly `1e18`, so a
-/// `<=` test against it would let the first value that does **not** fit through.
-/// `1e18` is exact as an `f64` (2^18 · 5^18, and 5^18 < 2^53), so `< BCD_LIMIT`
-/// is an exact test, and the largest integral `f64` below it —
-/// `999_999_999_999_999_872` — is eighteen digits, which is what the hardware
-/// stores.
-const BCD_LIMIT: f64 = 1e18;
+/// An *integer* bound, and it has to be: `999_999_999_999_999_999` is eighteen
+/// digits and an 80-bit register holds it exactly, where the `f64` this used to
+/// be rounded it up to `1e18` and had to be written as an exclusive `< 1e18`
+/// with a note about the largest representable value below it. The register no
+/// longer rounds, so the test no longer needs the apology.
+const BCD_LIMIT: u64 = 1_000_000_000_000_000_000;
 
 /// The C3/C2/C0 encoding `FCOM` writes for `a` against `b` (Intel SDM Vol. 2,
 /// FCOM): greater is all clear, less is C0, equal is C3, and unordered is all
 /// three — which is what makes `sahf` after `fnstsw ax` land the result on
 /// CF/ZF/PF in the arrangement the integer conditions already read.
-fn compare_condition_codes(a: f64, b: f64) -> u16 {
-    match a.partial_cmp(&b) {
+fn compare_condition_codes(a: F80, b: F80) -> u16 {
+    match a.partial_cmp_ieee(b) {
         Some(std::cmp::Ordering::Greater) => 0,
         Some(std::cmp::Ordering::Less) => FPU_SW_C0,
         Some(std::cmp::Ordering::Equal) => FPU_SW_C3,
         None => FPU_SW_C0 | FPU_SW_C2 | FPU_SW_C3,
     }
-}
-
-/// Widen a single-precision bit pattern to double without quieting a NaN.
-///
-/// `f32 as f64` compiles to CVTSS2SD, which *sets the quiet bit* on a
-/// signalling NaN. That is right for FLD, whose whole job is to quiet one, and
-/// wrong for an arithmetic or compare operand, where the significand decides
-/// which NaN propagates and quieting it first changes the answer. The
-/// non-NaN path is left to the hardware conversion, which is exact.
-fn widen_f32_bits(bits: u32) -> f64 {
-    const EXPONENT: u32 = 0x7F80_0000;
-    const MANTISSA: u32 = 0x007F_FFFF;
-    if bits & EXPONENT == EXPONENT && bits & MANTISSA != 0 {
-        let sign = (bits as u64 & 0x8000_0000) << 32;
-        return f64::from_bits(sign | 0x7FF0_0000_0000_0000 | ((bits & MANTISSA) as u64) << 29);
-    }
-    f32::from_bits(bits) as f64
-}
-
-/// Is this value a signalling NaN, as the FPU stack holds it?
-fn is_signalling(value: f64) -> bool {
-    value.is_nan() && value.to_bits() & (1u64 << 51) == 0
 }
 
 /// The six arithmetic operations x87 provides, in the encoded operand order.
@@ -233,13 +208,14 @@ enum FpuOp {
 /// `ExecutionContext::trig_operand`, which argues the three cases out from the
 /// hardware rather than from the SDM's pseudocode, because the two disagree.
 enum TrigOperand {
-    /// A finite magnitude below 2^63: compute on this value.
+    /// A finite magnitude below 2^63: compute on this value, narrowed to the
+    /// `f64` the `std` math functions take.
     InRange(f64),
     /// A NaN, or an infinity — which is an invalid operand and becomes the
     /// QNaN indefinite. The instruction still writes, and where it pushes it
     /// pushes **this value** rather than the sine or the constant 1.0 it would
     /// otherwise have pushed.
-    Special(f64),
+    Special(F80),
     /// Finite, and at or above 2^63. Nothing is written, nothing is pushed, and
     /// C2 is set.
     OutOfRange,
@@ -269,32 +245,40 @@ enum TrigOperand {
 /// not guess at one; it is what the silicon does, over the tie cases the
 /// generator can reach — which are exactly the sign-inverted pairs, since two
 /// NaNs agreeing on significand and sign are indistinguishable.
-fn x87_binary(first: f64, second: f64, op: impl FnOnce(f64, f64) -> f64) -> f64 {
-    const SIGNIFICAND: u64 = (1u64 << 52) - 1;
-    let quiet = |v: f64| f64::from_bits(v.to_bits() | (1u64 << 51));
-
+fn x87_binary(first: F80, second: F80, op: impl FnOnce(F80, F80) -> F80) -> F80 {
+    // **An unsupported operand outranks NaN propagation, and the order is
+    // measured rather than reasoned.** A pseudo-NaN, pseudo-infinity or unnormal
+    // has no value to compute with and no payload to propagate; the hardware
+    // meets it with the QNaN indefinite even when the *other* operand is a
+    // perfectly good NaN whose payload the propagation rule would otherwise have
+    // chosen. `eighty_bit_memory_operands` found it at draw 43, adding the
+    // unnormal `0x0001_0000_0000_0000_0000` to the all-ones NaN: the hardware
+    // answers the indefinite and an implementation that checked NaNs first
+    // answers the NaN.
+    //
+    // None of this was reachable while the stack was an `f64` — no double widens
+    // into an encoding whose integer bit disagrees with its exponent — so the
+    // whole branch arrived with the 80-bit register file.
+    if first.is_unsupported() || second.is_unsupported() {
+        return F80::INDEFINITE;
+    }
     match (first.is_nan(), second.is_nan()) {
-        (true, true) => {
-            let (a, b) = (
-                first.to_bits() & SIGNIFICAND,
-                second.to_bits() & SIGNIFICAND,
-            );
-            match b.cmp(&a) {
-                std::cmp::Ordering::Greater => quiet(second),
-                std::cmp::Ordering::Less => quiet(first),
-                std::cmp::Ordering::Equal if first.is_sign_positive() => quiet(first),
-                std::cmp::Ordering::Equal => quiet(second),
-            }
-        }
-        (true, false) => quiet(first),
-        (false, true) => quiet(second),
+        (true, true) => match second.significand.cmp(&first.significand) {
+            std::cmp::Ordering::Greater => second.quieted(),
+            std::cmp::Ordering::Less => first.quieted(),
+            std::cmp::Ordering::Equal if !first.is_sign_negative() => first.quieted(),
+            std::cmp::Ordering::Equal => second.quieted(),
+        },
+        (true, false) => first.quieted(),
+        (false, true) => second.quieted(),
         // Neither source is a NaN, so a NaN result can only be an invalid
         // operation — `inf - inf`, `0 * inf`, `0 / 0`, `inf / inf` — whose
-        // answer is the QNaN indefinite rather than whatever the host produced.
+        // answer is the QNaN indefinite rather than whatever the arithmetic
+        // happened to return.
         (false, false) => {
             let result = op(first, second);
             if result.is_nan() {
-                f64::from_bits(0xFFF8_0000_0000_0000)
+                F80::INDEFINITE
             } else {
                 result
             }
@@ -353,149 +337,44 @@ fn ieee_remainder(a: f64, b: f64) -> f64 {
     }
 }
 
-/// Split a finite nonzero `value` into the pair `FXTRACT` produces: its
-/// unbiased base-2 exponent, and the significand in `[1, 2)` that carries the
-/// sign.
-///
-/// Done on the bits rather than through `log2` and a division, because both
-/// halves have to be *exact*: the exponent is an integer the hardware computes
-/// exactly however extreme it is, and the significand is the operand's own
-/// fraction field with a new exponent glued on, so no arithmetic should be
-/// able to perturb either.
-///
-/// The subnormal branch is the one that is easy to get wrong and impossible to
-/// notice: an `f64` subnormal is an ordinary *normal* value in the hardware's
-/// 80-bit register, so its `FXTRACT` exponent is the one its normalized form
-/// has — down to -1074 for the smallest — and not the -1022 its stored
-/// exponent field encodes. Normalizing here is what reproduces that. See
-/// `execute_fxam`, which makes the same point about the same population.
-fn split_exponent(value: f64) -> (f64, f64) {
-    const FRACTION: u64 = (1u64 << 52) - 1;
-    let bits = value.to_bits();
-    let sign = bits & (1u64 << 63);
-    let field = ((bits >> 52) & 0x7FF) as i32;
-    let fraction = bits & FRACTION;
-
-    let (exponent, fraction) = if field == 0 {
-        // Shift the leading one up to the hidden-bit position and pay for it
-        // out of the exponent. `fraction` is nonzero here — a zero operand was
-        // handled before this was called — so it has a leading one to find,
-        // and it occupies only the low 52 bits, so `leading_zeros` is at least
-        // 12 and the shift is at least 1.
-        let shift = fraction.leading_zeros() - 11;
-        (-1022 - shift as i32, (fraction << shift) & FRACTION)
-    } else {
-        (field - 1023, fraction)
-    };
-
-    (
-        exponent as f64,
-        f64::from_bits(sign | (1023u64 << 52) | fraction),
-    )
-}
-
-/// Decode the 80-bit extended-precision format into the f64 the FPU stack holds.
-///
-/// Layout: a 64-bit significand carrying an *explicit* integer bit, then a
-/// 15-bit biased exponent and a sign bit. Significand bits beyond f64's 53 are
-/// rounded away and out-of-range exponents saturate — inherent to storing the
-/// stack as f64, not specific to this conversion.
-fn f80_to_f64(bytes: [u8; 10]) -> f64 {
-    let significand = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-    let sign_exponent = u16::from_le_bytes([bytes[8], bytes[9]]);
-    let sign = if sign_exponent & 0x8000 != 0 {
-        -1.0
-    } else {
-        1.0
-    };
-    let exponent = (sign_exponent & 0x7FFF) as i32;
-
-    if exponent == 0x7FFF {
-        // A maximal exponent is infinity when only the integer bit is set,
-        // and a NaN otherwise.
-        if significand << 1 == 0 {
-            return sign * f64::INFINITY;
-        }
-        // A NaN, and it keeps its sign and its payload. Returning the bare
-        // `f64::NAN` here — which is what this did — throws away both, and
-        // `FNSAVE`/`FRSTOR` is where that shows: the oracle's very first draw
-        // saved a negative quiet NaN and restored a positive one, so a second
-        // `FNSAVE` wrote a sign byte the hardware did not.
-        //
-        // The narrowing is the obvious one. f80 significand bit 62 is the quiet
-        // bit and lands on f64 fraction bit 51, so a right shift of 11 carries
-        // the quiet bit and the 51 payload bits below it across and drops the
-        // low 11. Dropping all of them would leave a zero fraction, which
-        // encodes an infinity rather than a NaN, so a payload that lived only
-        // down there is replaced by the smallest one that survives — lossy, and
-        // reachable only from an 80-bit image this engine did not write, since
-        // every NaN it puts *into* one came from an `f64` and has eleven zeros
-        // at the bottom by construction.
-        let sign_bit = ((sign_exponent & 0x8000) as u64) << 48;
-        let mut fraction = (significand >> 11) & 0x000F_FFFF_FFFF_FFFF;
-        if fraction == 0 {
-            fraction = 1;
-        }
-        return f64::from_bits(sign_bit | 0x7FF0_0000_0000_0000 | fraction);
-    }
-    if significand == 0 {
-        return sign * 0.0;
-    }
-
-    // A zero exponent field denotes the denormal exponent of 1. Apply the
-    // scaling in two halves so an exponent that is large but still
-    // f64-representable does not overflow the intermediate power of two.
-    let scale = if exponent == 0 { 1 } else { exponent } - F80_SCALE_BIAS;
-    let half = scale / 2;
-    sign * (significand as f64) * 2f64.powi(half) * 2f64.powi(scale - half)
-}
-
-/// Encode an f64 into the 80-bit extended-precision format.
-fn f64_to_f80(value: f64) -> [u8; 10] {
-    let bits = value.to_bits();
-    let sign = ((bits >> 63) as u16) << 15;
-    let exponent = ((bits >> 52) & 0x7FF) as i32;
-    let fraction = bits & 0x000F_FFFF_FFFF_FFFF;
-
-    let (biased, significand) = if exponent == 0x7FF {
-        let significand = if fraction == 0 {
-            1u64 << 63
-        } else {
-            (1u64 << 63) | (fraction << 11)
-        };
-        (0x7FFFu16, significand)
-    } else if exponent == 0 && fraction == 0 {
-        (0, 0)
-    } else if exponent == 0 {
-        // f64 denormals are ordinary normals in the wider format: shift the
-        // fraction up until its leading 1 reaches the explicit integer bit and
-        // pay for it out of the exponent.
-        let shift = fraction.leading_zeros() as i32;
-        ((F80_SCALE_BIAS - 1074 - shift) as u16, fraction << shift)
-    } else {
-        (
-            (exponent - 1023 + 16383) as u16,
-            (1u64 << 63) | (fraction << 11),
-        )
-    };
-
-    let mut bytes = [0u8; 10];
-    bytes[..8].copy_from_slice(&significand.to_le_bytes());
-    bytes[8..].copy_from_slice(&(sign | biased).to_le_bytes());
-    bytes
-}
-
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
-    fn read_f80(&mut self, inst: &Instruction) -> Result<f64> {
+    /// `FLD m80fp`: the register format, verbatim.
+    ///
+    /// No conversion, no rounding and no quieting — the SDM's exception table
+    /// for `FLD` excludes the double extended-precision source from the
+    /// invalid-operation row that the `m32fp` and `m64fp` forms are subject to,
+    /// because there is nothing to convert. An unsupported encoding therefore
+    /// loads without complaint and is met by whichever instruction next tries to
+    /// compute with it.
+    fn read_f80(&mut self, inst: &Instruction) -> Result<F80> {
         let addr = self.calculate_memory_address(inst, 0)?;
         let mut bytes = [0u8; 10];
         self.mem_read_with_hooks(addr, &mut bytes)?;
-        Ok(f80_to_f64(bytes))
+        Ok(F80::from_bytes(bytes))
     }
 
-    fn write_f80(&mut self, inst: &Instruction, value: f64) -> Result<()> {
+    /// `FSTP m80fp`: the inverse byte copy. Together with [`Self::read_f80`]
+    /// this is an exact round trip, which is what retired the oracle exemption
+    /// the two 80-bit memory forms used to hold.
+    fn write_f80(&mut self, inst: &Instruction, value: F80) -> Result<()> {
         let addr = self.calculate_memory_address(inst, 0)?;
-        self.mem_write_with_hooks(addr, &f64_to_f80(value))
+        self.mem_write_with_hooks(addr, &value.to_bytes())
+    }
+
+    /// The significand width and rounding direction the control word asks for.
+    ///
+    /// Read together because every arithmetic operation needs both and because
+    /// reading only one is the shape of the bug this whole module was rewritten
+    /// to remove: `FCW[9:8]` chooses 24, 53 or 64 significand bits and
+    /// `FCW[11:10]` chooses the direction, and an implementation that honors the
+    /// direction while pinning the width to 53 is one ulp adrift on 2.18% of
+    /// divisions at the control word the FPU powers up in.
+    fn x87_rounding(&self) -> (u32, super::RoundingMode) {
+        let control_word = self.engine.cpu.fpu.control_word;
+        (
+            f80::precision_from_control_word(control_word),
+            super::RoundingMode::from_x87_control_word(control_word),
+        )
     }
 
     /// Index of the `ST(i)` operand of a register-form x87 instruction.
@@ -547,14 +426,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let bits = self.read_memory_sized(addr, 4)? as u32 as u64;
                 let (bits, denormal) = self.note_load_exceptions(bits, 8, 23);
                 self.record_denormal(denormal);
-                f32::from_bits(bits as u32) as f64
+                F80::from_f32_bits(bits as u32)
             }
             Code::Fld_m64fp => {
                 let addr = self.calculate_memory_address(inst, 0)?;
                 let bits = self.read_memory_sized(addr, 8)?;
                 let (bits, denormal) = self.note_load_exceptions(bits, 11, 52);
                 self.record_denormal(denormal);
-                f64::from_bits(bits)
+                F80::from_f64(f64::from_bits(bits))
             }
             Code::Fld_m80fp => self.read_f80(inst)?,
             // FLD ST(i) resolves its source against the *current* TOP, before
@@ -571,8 +450,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    /// FLD1 / FLDZ: push a constant.
-    pub(crate) fn execute_fld_const(&mut self, value: f64) -> Result<()> {
+    /// FLD1 / FLDZ / FLDPI / FLDL2E / FLDL2T / FLDLG2 / FLDLN2: push a constant.
+    ///
+    /// The five irrational ones are 80-bit constants in the hardware's own ROM,
+    /// so they are given here as the bit patterns the register holds rather than
+    /// as `f64`s widened — which is what an `f64` stack could not do, and what
+    /// makes `FLDPI; FSTP m80fp` give back the eleven low significand bits the
+    /// architecture says it should.
+    pub(crate) fn execute_fld_const(&mut self, value: F80) -> Result<()> {
         self.engine.cpu.fpu.push(value);
         Ok(())
     }
@@ -608,14 +493,38 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
+        // **The store is a second rounding, and it is the one that mattered.** The
+        // register is 64 significand bits wide whatever `m32fp` or `m64fp` can
+        // hold, so narrowing here rounds a value that was already rounded once
+        // when it was computed. Doing it under the control word's direction, on
+        // the register's own bits, is what reproduces the hardware; computing in
+        // an `f64` and copying the bits out reproduced only the second half.
+        let (_, mode) = self.x87_rounding();
+        // **A narrowing store signals invalid operation for two operands the
+        // 80-bit store does not**: a signalling NaN, which it quiets on the way
+        // out, and an unsupported encoding, which has no narrower counterpart at
+        // all and goes out as the destination format's indefinite. `FSTP m80fp`
+        // does neither — at that width there is nothing to convert, so the bytes
+        // pass through and no exception is defined for them.
+        //
+        // Both operands became reachable when the stack stopped being an `f64`:
+        // `FLD m64fp` quiets a signalling NaN on the way in, so before
+        // `FLD m80fp` existed there was no way to get one onto the stack.
+        if matches!(
+            inst.code(),
+            Code::Fst_m32fp | Code::Fstp_m32fp | Code::Fst_m64fp | Code::Fstp_m64fp
+        ) && (value.is_signalling() || value.is_unsupported())
+        {
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
+        }
         match inst.code() {
             Code::Fst_m32fp | Code::Fstp_m32fp => {
                 let addr = self.calculate_memory_address(inst, 0)?;
-                self.write_memory_sized(addr, (value as f32).to_bits() as u64, 4)?;
+                self.write_memory_sized(addr, value.to_ieee_bits(8, 23, mode), 4)?;
             }
             Code::Fst_m64fp | Code::Fstp_m64fp => {
                 let addr = self.calculate_memory_address(inst, 0)?;
-                self.write_memory_sized(addr, value.to_bits(), 8)?;
+                self.write_memory_sized(addr, value.to_ieee_bits(11, 52, mode), 8)?;
             }
             Code::Fstp_m80fp => self.write_f80(inst, value)?,
             // The destination is resolved before the pop, exactly as for FLD.
@@ -633,17 +542,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     /// FILD: push a signed integer from memory onto the FPU stack.
     ///
-    /// The 64-bit form is the one place this engine's `f64` stack shows
-    /// through: the architecture converts to an 80-bit significand, which holds
-    /// every 64-bit integer exactly, and an `f64` holds only 53 bits. Values
-    /// past 2^53 are therefore rounded on the way in. Same root cause as the
-    /// m80fp round trip, and documented in the same place.
+    /// Exact at every width, the 64-bit one included: a 64-bit significand holds
+    /// every `i64`. It did **not** used to be — an `f64` holds 53 bits, so
+    /// `FILD m64int` of anything past `2^53` rounded on the way in, which was
+    /// the same root cause as the `m80fp` round trip and is closed by the same
+    /// change.
     pub(crate) fn execute_fild(&mut self, inst: &Instruction) -> Result<()> {
         let addr = self.calculate_memory_address(inst, 0)?;
         let value = match inst.code() {
-            Code::Fild_m16int => self.read_memory_sized(addr, 2)? as u16 as i16 as f64,
-            Code::Fild_m32int => self.read_memory_sized(addr, 4)? as u32 as i32 as f64,
-            Code::Fild_m64int => self.read_memory_sized(addr, 8)? as i64 as f64,
+            Code::Fild_m16int => {
+                F80::from_i64(self.read_memory_sized(addr, 2)? as u16 as i16 as i64)
+            }
+            Code::Fild_m32int => {
+                F80::from_i64(self.read_memory_sized(addr, 4)? as u32 as i32 as i64)
+            }
+            Code::Fild_m64int => F80::from_i64(self.read_memory_sized(addr, 8)? as i64),
             code => {
                 return Err(EmulatorError::UnsupportedInstruction(format!(
                     "Unsupported FILD encoding: {:?}",
@@ -717,7 +630,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         mode: super::RoundingMode,
     ) -> Result<()> {
         let value = self.engine.cpu.fpu.read_st(0);
-        let (stored, invalid) = super::float_to_int_checked(value, (width * 8) as u32, mode);
+        let (stored, invalid) = value.to_int_checked((width * 8) as u32, mode);
         // The indefinite value is the masked response to that invalid
         // operation — the same pairing FLD makes for a signalling NaN.
         if invalid {
@@ -784,12 +697,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// because every caller has already matched the `Code` and rejected
     /// everything that is not one of these encodings; a size other than 2 or 4
     /// cannot reach here.
-    fn int_source(&mut self, inst: &Instruction) -> Result<f64> {
+    fn int_source(&mut self, inst: &Instruction) -> Result<F80> {
         let addr = self.calculate_memory_address(inst, 0)?;
-        Ok(match inst.memory_size().size() {
-            2 => self.read_memory_sized(addr, 2)? as u16 as i16 as f64,
-            _ => self.read_memory_sized(addr, 4)? as u32 as i32 as f64,
-        })
+        Ok(F80::from_i64(match inst.memory_size().size() {
+            2 => self.read_memory_sized(addr, 2)? as u16 as i16 as i64,
+            _ => self.read_memory_sized(addr, 4)? as u32 as i32 as i64,
+        }))
     }
 
     /// FIADD / FIMUL / FISUB / FISUBR / FIDIV / FIDIVR: combine ST(0) with a
@@ -855,14 +768,15 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else {
             (dst, source)
         };
+        let (precision, mode) = self.x87_rounding();
         let result = x87_binary(a, b, |x, y| match op {
-            FpuOp::Add => x + y,
-            FpuOp::Sub => x - y,
-            FpuOp::Mul => x * y,
-            FpuOp::Div => x / y,
+            FpuOp::Add => f80::add(x, y, precision, mode),
+            FpuOp::Sub => f80::sub(x, y, precision, mode),
+            FpuOp::Mul => f80::mul(x, y, precision, mode),
+            FpuOp::Div => f80::div(x, y, precision, mode),
         });
 
-        if is_signalling(dst) || (!dst.is_nan() && result.is_nan()) {
+        if dst.is_signalling() || dst.is_unsupported() || (!dst.is_nan() && result.is_nan()) {
             self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
         }
 
@@ -907,7 +821,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let codes = compare_condition_codes(top, source);
 
         self.write_condition_codes(codes);
-        if top.is_nan() {
+        if top.is_nan() || top.is_unsupported() {
             self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
         }
 
@@ -929,7 +843,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// every other stack fault in this engine.
     pub(crate) fn execute_ftst(&mut self) -> Result<()> {
         let top = self.engine.cpu.fpu.read_st(0);
-        let codes = compare_condition_codes(top, 0.0);
+        let codes = compare_condition_codes(top, F80::ZERO);
         self.write_condition_codes(codes);
         if top.is_nan() {
             self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
@@ -951,23 +865,26 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///    1  1  0   denormal            1  1  1   (unused)
     /// ```
     ///
-    /// Two of those rows this engine can never produce, both because the stack
-    /// is an `f64` where the hardware's is 80-bit extended:
+    /// Two of those rows this engine could not produce at all while the stack
+    /// was an `f64`, and both are reachable now:
     ///
-    /// * **Unsupported** describes an 80-bit encoding with no `f64`
-    ///   counterpart at all — a pseudo-NaN, pseudo-infinity or unnormal, which
-    ///   is to say a register whose explicit integer bit disagrees with its
-    ///   exponent. No `f64` widens into one.
-    /// * **Denormal** is subtler, and it is the row a careless implementation
-    ///   gets wrong by writing `value.is_subnormal()`. The class describes the
-    ///   *register*, and extended precision's exponent range is so much wider
-    ///   than double's that every finite nonzero `f64` — subnormals
+    /// * **Unsupported** describes an 80-bit encoding with no `f64` counterpart
+    ///   at all — a pseudo-NaN, pseudo-infinity or unnormal, which is to say a
+    ///   register whose explicit integer bit disagrees with its exponent. No
+    ///   `f64` widens into one; `FLD m80fp`, `FRSTOR` and `FXRSTOR` load them
+    ///   verbatim. (A **pseudo**-denormal is not one of these — see
+    ///   [`F80::class`](crate::f80::F80::class) — and reports the denormal row.)
+    /// * **Denormal** is subtler, and it is still the row a careless
+    ///   implementation gets wrong by writing `value.is_subnormal()`. The class
+    ///   describes the *register*, and extended precision's exponent range is so
+    ///   much wider than double's that every finite nonzero `f64` — subnormals
     ///   emphatically included — is an ordinary **normal** number once it is on
-    ///   the stack. `FLD m64fp` of `5e-324` followed by `FXAM` reports normal
-    ///   on the hardware, not denormal. Same argument `FpuState::tag_for`
-    ///   makes for the tag word; the differential suite's draws include the
-    ///   smallest and largest denormals, so an `is_subnormal()` implementation
-    ///   dies on the first one.
+    ///   the stack. `FLD m64fp` of `5e-324` followed by `FXAM` reports normal on
+    ///   the hardware, not denormal, and that has not changed: the row belongs
+    ///   to a register whose *own* exponent field is zero, below `2^-16382`.
+    ///   Same argument `FpuState::tag_for` makes for the tag word; the
+    ///   differential suite's draws include the smallest and largest `f64`
+    ///   denormals, so an `is_subnormal()` implementation dies on the first one.
     ///
     /// Reaching **empty** needs a register the stack has not pushed to, which
     /// no ordinary sequence produces; `FFREE` is how the oracle gets there. The
@@ -982,14 +899,15 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let value = fpu.read_st(0);
         let class = if fpu.tag_of(0) == crate::cpu::FPU_TAG_EMPTY {
             FPU_SW_C3 | FPU_SW_C0
-        } else if value.is_nan() {
-            FPU_SW_C0
-        } else if value.is_infinite() {
-            FPU_SW_C2 | FPU_SW_C0
-        } else if value == 0.0 {
-            FPU_SW_C3
         } else {
-            FPU_SW_C2
+            match value.class() {
+                Class::Nan => FPU_SW_C0,
+                Class::Infinity => FPU_SW_C2 | FPU_SW_C0,
+                Class::Zero => FPU_SW_C3,
+                Class::Normal => FPU_SW_C2,
+                Class::Denormal => FPU_SW_C3 | FPU_SW_C2,
+                Class::Unsupported => 0,
+            }
         };
         let sign = if value.is_sign_negative() {
             FPU_SW_C1
@@ -1026,15 +944,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///   operation signalled if it was signalling.
     pub(crate) fn execute_fxtract(&mut self) -> Result<()> {
         let value = self.engine.cpu.fpu.read_st(0);
-        let (exponent, significand) = if value.is_nan() {
-            let quieted = self.quiet_nan_operand(value);
-            (quieted, quieted)
-        } else if value == 0.0 {
-            (f64::NEG_INFINITY, value)
-        } else if value.is_infinite() {
-            (f64::INFINITY, value)
-        } else {
-            split_exponent(value)
+        let (exponent, significand) = match value.class() {
+            Class::Nan => {
+                let quieted = self.quiet_nan_operand(value);
+                (quieted, quieted)
+            }
+            Class::Unsupported => {
+                self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
+                (F80::INDEFINITE, F80::INDEFINITE)
+            }
+            Class::Zero => (F80::NEG_INFINITY, value),
+            Class::Infinity => (F80::INFINITY, value),
+            Class::Normal | Class::Denormal => value.split_exponent(),
         };
         self.engine.cpu.fpu.write_st(0, exponent);
         self.engine.cpu.fpu.push(significand);
@@ -1043,15 +964,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     /// Read the `ST(i)` operand at `index`, or a 32/64-bit float from memory,
     /// applying the load exception rules a memory operand is subject to.
-    fn fpu_source(&mut self, inst: &Instruction, operand: u32) -> Result<(f64, bool)> {
+    fn fpu_source(&mut self, inst: &Instruction, operand: u32) -> Result<(F80, bool)> {
         if inst.op_kind(operand) == iced_x86::OpKind::Register {
             let value = self
                 .engine
                 .cpu
                 .fpu
                 .read_st(inst.op_register(operand).number() as u8);
-            // A register source is already in the stack's format, where this
-            // engine's f64 has no denormal an 80-bit register would have had.
+            // A register source is already in the stack's format, and the
+            // denormal-operand exception belongs to the *conversion* a memory
+            // operand goes through. A register can now genuinely be denormal —
+            // below `2^-16382`, reachable through `FLD m80fp` and arithmetic
+            // underflow — and DE is still not reported for it, because there was
+            // no conversion. The oracle does not read the status word after
+            // arithmetic (see `FPU_SW_INVALID`), so this is the SDM's rule
+            // rather than a measured one.
             return Ok((value, false));
         }
         // The value is handed back *unquieted*, unlike FLD's. Quieting is what
@@ -1067,12 +994,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             4 => {
                 let bits = self.read_memory_sized(addr, 4)? as u32 as u64;
                 let (_, denormal) = self.note_load_exceptions(bits, 8, 23);
-                (widen_f32_bits(bits as u32), denormal)
+                (F80::from_f32_bits(bits as u32), denormal)
             }
             _ => {
                 let bits = self.read_memory_sized(addr, 8)?;
                 let (_, denormal) = self.note_load_exceptions(bits, 11, 52);
-                (f64::from_bits(bits), denormal)
+                (F80::from_f64(f64::from_bits(bits)), denormal)
             }
         })
     }
@@ -1132,9 +1059,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let top = self.engine.cpu.fpu.read_st(0);
         let codes = compare_condition_codes(top, source);
         let invalid = if quiet_ok {
-            is_signalling(top) || is_signalling(source)
+            top.is_signalling()
+                || source.is_signalling()
+                || top.is_unsupported()
+                || source.is_unsupported()
         } else {
-            top.is_nan() || source.is_nan()
+            top.is_nan() || source.is_nan() || top.is_unsupported() || source.is_unsupported()
         };
         self.write_condition_codes(codes);
         if invalid {
@@ -1177,7 +1107,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             .cpu
             .rflags
             .remove(Flags::ZF | Flags::CF | Flags::PF | Flags::OF | Flags::SF | Flags::AF);
-        match top.partial_cmp(&source) {
+        match top.partial_cmp_ieee(source) {
             Some(std::cmp::Ordering::Greater) => {}
             Some(std::cmp::Ordering::Less) => self.engine.cpu.rflags.insert(Flags::CF),
             Some(std::cmp::Ordering::Equal) => self.engine.cpu.rflags.insert(Flags::ZF),
@@ -1189,9 +1119,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
 
         if if quiet_ok {
-            is_signalling(top) || is_signalling(source)
+            top.is_signalling()
+                || source.is_signalling()
+                || top.is_unsupported()
+                || source.is_unsupported()
         } else {
-            top.is_nan() || source.is_nan()
+            top.is_nan() || source.is_nan() || top.is_unsupported() || source.is_unsupported()
         } {
             self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
         } else {
@@ -1268,19 +1201,26 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else {
             (dst, source)
         };
+        // **Precision control decides the width, and it is the whole defect.**
+        // The hardware computes into a 64-bit significand under a 15-bit
+        // exponent and the store rounds again; `f80::add` and friends do the
+        // first of those two roundings, `execute_fst` the second.
+        let (precision, mode) = self.x87_rounding();
         let result = x87_binary(a, b, |x, y| match op {
-            FpuOp::Add => x + y,
-            FpuOp::Sub => x - y,
-            FpuOp::Mul => x * y,
-            FpuOp::Div => x / y,
+            FpuOp::Add => f80::add(x, y, precision, mode),
+            FpuOp::Sub => f80::sub(x, y, precision, mode),
+            FpuOp::Mul => f80::mul(x, y, precision, mode),
+            FpuOp::Div => f80::div(x, y, precision, mode),
         });
 
         // A *quiet* NaN operand is not an invalid operation — it propagates
         // silently, which is the whole point of quieting. What signals is a
         // signalling operand, or a NaN appearing out of operands that were not
         // NaNs, which can only be `inf - inf`, `0 * inf`, `0 / 0` or `inf / inf`.
-        let invalid = is_signalling(dst)
-            || is_signalling(source)
+        let invalid = dst.is_signalling()
+            || source.is_signalling()
+            || dst.is_unsupported()
+            || source.is_unsupported()
             || (!dst.is_nan() && !source.is_nan() && result.is_nan());
         if invalid {
             self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
@@ -1480,7 +1420,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         for i in 0..8usize {
             let at = layout.len + i * 10;
             let value = self.engine.cpu.fpu.read_st(i as u8);
-            image[at..at + 10].copy_from_slice(&f64_to_f80(value));
+            image[at..at + 10].copy_from_slice(&value.to_bytes());
         }
         self.mem_write_with_hooks(addr, &image[..layout.len + SAVE_REGISTER_BYTES])?;
 
@@ -1520,7 +1460,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         for i in 0..8u8 {
             let at = layout.len + i as usize * 10;
             let bytes: [u8; 10] = image[at..at + 10].try_into().expect("ten bytes");
-            self.engine.cpu.fpu.write_st(i, f80_to_f64(bytes));
+            self.engine.cpu.fpu.write_st(i, F80::from_bytes(bytes));
         }
         self.engine.cpu.fpu.load_tag_word(tag_word);
         Ok(())
@@ -1555,10 +1495,17 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_fbstp(&mut self, inst: &Instruction) -> Result<()> {
         let value = self.engine.cpu.fpu.read_st(0);
         let mode = super::RoundingMode::from_x87_control_word(self.engine.cpu.fpu.control_word);
-        let rounded = mode.round(value);
+        let rounded = value.round_to_integral(mode);
+        // The bound is checked on the *integer*, exactly. An `f64` could not do
+        // that -- eighteen nines round up to `1e18` in it -- so this test used
+        // to be an inexact `< 1e18` with a paragraph explaining which values it
+        // let through by accident. `to_int_checked` reports the magnitude and
+        // whether it fitted, and eighteen digits fit in a `u64` with room.
+        let (magnitude, overflowed) = rounded.to_int_checked(64, super::RoundingMode::Zero);
+        let fits = !overflowed && magnitude.unsigned_abs() < BCD_LIMIT;
 
-        let image = if rounded.is_finite() && rounded.abs() < BCD_LIMIT {
-            let mut remaining = rounded.abs() as u64;
+        let image = if fits {
+            let mut remaining = magnitude.unsigned_abs();
             let mut bytes = [0u8; 10];
             for byte in bytes[..9].iter_mut() {
                 *byte = (remaining % 10) as u8 | (((remaining / 10) % 10) as u8) << 4;
@@ -1604,11 +1551,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// positive and `0xFF` as negative, and stores the sign back as `0x80`.
     ///
     /// The sum cannot overflow: eighteen nibbles of 15 come to
-    /// 1,666,666,666,666,666,665, comfortably inside `u64`. It can, however,
-    /// exceed what an `f64` holds exactly — the hardware's 64-bit significand
-    /// takes every one of those values and this engine's 53 do not, so a value
-    /// above 2^53 is rounded on the way in. Same root cause as `FILD m64int`,
-    /// and recorded in `FpuState::st_regs` with the rest of it.
+    /// 1,666,666,666,666,666,665, comfortably inside `u64` — and inside the
+    /// register's 64-bit significand, so the load is **exact**. It was not while
+    /// the stack was an `f64`: 53 bits do not hold eighteen decimal digits, so
+    /// anything above 2^53 rounded on the way in, the same root cause as
+    /// `FILD m64int` and closed by the same change.
     pub(crate) fn execute_fbld(&mut self, inst: &Instruction) -> Result<()> {
         let addr = self.calculate_memory_address(inst, 0)?;
         let mut bytes = [0u8; 10];
@@ -1618,12 +1565,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         for byte in bytes[..9].iter().rev() {
             digits = digits * 100 + ((byte >> 4) as u64) * 10 + (byte & 0x0F) as u64;
         }
-        let magnitude = digits as f64;
-        let value = if bytes[9] & 0x80 != 0 {
-            -magnitude
-        } else {
-            magnitude
-        };
+        let value = F80::from_u64_with_sign(digits, bytes[9] & 0x80 != 0);
 
         self.engine.cpu.fpu.push(value);
         Ok(())
@@ -1656,11 +1598,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// Quiet a NaN operand, flagging invalid-operation first if it was
     /// signalling. Shared by every unary op below that must propagate a NaN
     /// rather than compute through it.
-    fn quiet_nan_operand(&mut self, value: f64) -> f64 {
-        if is_signalling(value) {
+    fn quiet_nan_operand(&mut self, value: F80) -> F80 {
+        if value.is_signalling() {
             self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
         }
-        f64::from_bits(value.to_bits() | (1u64 << 51))
+        value.quieted()
     }
 
     /// FSQRT: square root of ST(0), replacing it.
@@ -1671,13 +1613,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// module uses.
     pub(crate) fn execute_fsqrt(&mut self, _inst: &Instruction) -> Result<()> {
         let value = self.engine.cpu.fpu.read_st(0);
+        let (precision, mode) = self.x87_rounding();
         let result = if value.is_nan() {
             self.quiet_nan_operand(value)
-        } else if value.is_sign_negative() && value != 0.0 {
+        } else if value.is_unsupported() || (value.is_sign_negative() && !value.is_zero()) {
             self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
-            f64::from_bits(0xFFF8_0000_0000_0000)
+            F80::INDEFINITE
         } else {
-            value.sqrt()
+            f80::sqrt(value, precision, mode)
         };
         self.engine.cpu.fpu.write_st(0, result);
         Ok(())
@@ -1704,9 +1647,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let value = self.engine.cpu.fpu.read_st(0);
         let result = if value.is_nan() {
             self.quiet_nan_operand(value)
+        } else if value.is_unsupported() {
+            self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
+            F80::INDEFINITE
         } else {
             let mode = super::RoundingMode::from_x87_control_word(self.engine.cpu.fpu.control_word);
-            mode.round(value)
+            value.round_to_integral(mode)
         };
         self.engine.cpu.fpu.write_st(0, result);
         Ok(())
@@ -1766,14 +1712,20 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let st0 = self.engine.cpu.fpu.read_st(0);
         let st1 = self.engine.cpu.fpu.read_st(1);
 
-        let result = x87_binary(
-            st0,
-            st1,
-            |a, b| {
-                if ieee { ieee_remainder(a, b) } else { a % b }
-            },
-        );
-        let invalid = is_signalling(st0) || is_signalling(st1);
+        // **The one arithmetic handler still computing in `f64`, and it is
+        // deliberate.** The reduction is exact for any operand pair an `f64`
+        // holds, which is every pair reachable from a memory load; what it
+        // cannot see is the low eleven bits of an operand built at 64-bit
+        // precision in a register. Moving it onto the 80-bit path means an exact
+        // long-division remainder, which is a separate piece of work with its
+        // own oracle rows rather than a line of this one. Recorded on
+        // `FpuState::st_regs` with the transcendentals, which are in the same
+        // position for the same reason.
+        let result = x87_binary(st0, st1, |a, b| {
+            let (a, b) = (a.to_f64(), b.to_f64());
+            F80::from_f64(if ieee { ieee_remainder(a, b) } else { a % b })
+        });
+        let invalid = st0.is_signalling() || st1.is_signalling();
 
         let fpu = &mut self.engine.cpu.fpu;
         fpu.status_word &= !(FPU_SW_C0 | FPU_SW_C1 | FPU_SW_C2 | FPU_SW_C3);
@@ -1781,10 +1733,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             fpu.status_word |= FPU_SW_INVALID;
         }
         if !st0.is_nan() && !st1.is_nan() {
+            let ratio = st0.to_f64() / st1.to_f64();
             let quotient = if ieee {
-                (st0 / st1).round_ties_even()
+                ratio.round_ties_even()
             } else {
-                (st0 / st1).trunc()
+                ratio.trunc()
             };
             if quotient.is_finite() {
                 let bits = quotient.abs() as u64;
@@ -1832,17 +1785,63 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_fscale(&mut self, _inst: &Instruction) -> Result<()> {
         let st0 = self.engine.cpu.fpu.read_st(0);
         let st1 = self.engine.cpu.fpu.read_st(1);
+        let (_, mode) = self.x87_rounding();
         let result = x87_binary(st0, st1, |a, b| {
-            let scale = b.trunc();
-            if (a == 0.0 || !a.is_finite()) && scale.is_finite() {
+            if b.is_infinite() {
+                // A genuinely infinite scale, which is not the same thing as a
+                // huge finite one: two-to-the-minus-infinity is zero and
+                // two-to-the-infinity is an infinity, so the products
+                // `inf * 0` and `0 * inf` appear and are met with the
+                // indefinite, exactly as `inf - inf` is.
+                return if b.is_sign_negative() {
+                    if a.is_infinite() {
+                        F80::INDEFINITE
+                    } else if a.is_sign_negative() {
+                        F80::NEG_ZERO
+                    } else {
+                        F80::ZERO
+                    }
+                } else if a.is_zero() {
+                    F80::INDEFINITE
+                } else if a.is_sign_negative() {
+                    F80::NEG_INFINITY
+                } else {
+                    F80::INFINITY
+                };
+            }
+            // A *finite* scale, however huge, leaves zero and infinity alone:
+            // zero times any power of two is exactly zero, and an infinity has
+            // no finite exponent left to move. Confirmed against the hardware,
+            // whose `FSCALE(-inf, -9.2e18)` is still `-inf`.
+            if a.is_zero() || a.is_infinite() {
                 return a;
             }
-            // `as i32` saturates rather than panicking or wrapping, which is
-            // exactly what turns an out-of-range finite scale, or a genuinely
-            // infinite one, into `powi`'s own infinity or zero.
-            a * 2f64.powi(scale as i32)
+            // Truncation toward zero, and it is not the control word's job: the
+            // SDM defines FSCALE's scale factor as `ST(1)` truncated, whatever
+            // RC says.
+            //
+            // **A scale past `i64` saturates toward its own sign, and must.**
+            // `to_int_checked` answers an out-of-range magnitude with the
+            // integer indefinite — `i64::MIN` — which is a perfectly good
+            // answer to the question it was asked and the *opposite* of the
+            // right one for a huge positive scale. Taking it at face value
+            // turned `FSCALE(1.5e127, 1.5e127)` into a flush to zero where the
+            // hardware overflows to infinity; the oracle found it at draw 16.
+            let (scale, out_of_range) = b
+                .round_to_integral(super::RoundingMode::Zero)
+                .to_int_checked(64, super::RoundingMode::Zero);
+            let scale = if out_of_range {
+                if b.is_sign_negative() {
+                    i64::MIN
+                } else {
+                    i64::MAX
+                }
+            } else {
+                scale
+            };
+            a.scale_by(scale, mode)
         });
-        if is_signalling(st0) || is_signalling(st1) {
+        if st0.is_signalling() || st1.is_signalling() {
             self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
         }
         self.engine.cpu.fpu.write_st(0, result);
@@ -1853,9 +1852,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// same rule `execute_fpu_arith` uses: a quiet NaN operand propagates
     /// silently and does not signal, a signalling one does, and a NaN appearing
     /// out of operands that were not NaNs can only be an invalid operation.
-    fn note_transcendental_invalid(&mut self, first: f64, second: f64, result: f64) {
-        if is_signalling(first)
-            || is_signalling(second)
+    fn note_transcendental_invalid(&mut self, first: F80, second: F80, result: F80) {
+        if first.is_signalling()
+            || second.is_signalling()
             || (!first.is_nan() && !second.is_nan() && result.is_nan())
         {
             self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
@@ -1866,11 +1865,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///
     /// # Precision (shared by every transcendental below)
     ///
-    /// remu64 holds the FPU stack as `f64`, not the architectural 80-bit
-    /// extended format, so a transcendental's *value* cannot be bit-for-bit
-    /// identical to a host x87's — the hardware computes in 80 bits and then
-    /// rounds, and there is no 80-bit intermediate here to round from. These
-    /// handlers are correct `f64` approximations via Rust's `std` math.
+    /// The FPU stack is now the architectural 80-bit format, but **the
+    /// transcendentals still compute in `f64`** and then widen the answer: Rust
+    /// has no 80-bit `exp_m1`, `log2` or `atan2` to call, so a transcendental's
+    /// *value* remains a correct `f64` approximation rather than a bit-for-bit
+    /// match for a host x87 computing at 64 significand bits. What changed with
+    /// the register file is the ordinary arithmetic around them, not this.
+    ///
+    /// It is the same standing limitation as before and is recorded in the same
+    /// place — `FpuState::st_regs` — alongside `FPREM`, which is in this
+    /// position for the same reason.
     ///
     /// The **special-value rows** are a different matter, and are not
     /// approximate at all: every case where the architecture names the result --
@@ -1904,7 +1908,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // `expm1` also carries the signed zero through — `exp2(-0.0) - 1.0`
             // is `+0.0`, and the architecture wants `-0.0` — so this needs no
             // separate zero case.
-            (st0 * std::f64::consts::LN_2).exp_m1()
+            F80::from_f64((st0.to_f64() * std::f64::consts::LN_2).exp_m1())
         };
         self.engine.cpu.fpu.write_st(0, result);
         Ok(())
@@ -1925,7 +1929,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_fyl2x(&mut self, _inst: &Instruction) -> Result<()> {
         let st0 = self.engine.cpu.fpu.read_st(0);
         let st1 = self.engine.cpu.fpu.read_st(1);
-        let result = x87_binary(st0, st1, |x, y| y * x.log2());
+        let result = x87_binary(st0, st1, |x, y| {
+            F80::from_f64(y.to_f64() * x.to_f64().log2())
+        });
         self.note_transcendental_invalid(st0, st1, result);
         // Write into ST(1) — the slot that becomes ST(0) once the pop discards
         // the old top — then pop.
@@ -1941,7 +1947,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_fyl2xp1(&mut self, _inst: &Instruction) -> Result<()> {
         let st0 = self.engine.cpu.fpu.read_st(0);
         let st1 = self.engine.cpu.fpu.read_st(1);
-        let result = x87_binary(st0, st1, |x, y| y * x.ln_1p() / std::f64::consts::LN_2);
+        let result = x87_binary(st0, st1, |x, y| {
+            F80::from_f64(y.to_f64() * x.to_f64().ln_1p() / std::f64::consts::LN_2)
+        });
         self.note_transcendental_invalid(st0, st1, result);
         self.engine.cpu.fpu.write_st(1, result);
         self.engine.cpu.fpu.pop();
@@ -1956,7 +1964,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_fpatan(&mut self, _inst: &Instruction) -> Result<()> {
         let st0 = self.engine.cpu.fpu.read_st(0);
         let st1 = self.engine.cpu.fpu.read_st(1);
-        let result = x87_binary(st0, st1, |x, y| y.atan2(x));
+        let result = x87_binary(st0, st1, |x, y| F80::from_f64(y.to_f64().atan2(x.to_f64())));
         self.note_transcendental_invalid(st0, st1, result);
         self.engine.cpu.fpu.write_st(1, result);
         self.engine.cpu.fpu.pop();
@@ -1986,16 +1994,23 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///   instruction's own description would lead you to write;
     /// * only a **finite** magnitude at or above 2^63 is the "source out of
     ///   range" case, which sets C2, leaves the stack alone and pushes nothing.
-    fn trig_operand(&mut self, value: f64) -> TrigOperand {
+    fn trig_operand(&mut self, value: F80) -> TrigOperand {
         if value.is_nan() {
             return TrigOperand::Special(self.quiet_nan_operand(value));
         }
-        if value.is_infinite() {
+        if value.is_infinite() || value.is_unsupported() {
             self.engine.cpu.fpu.status_word |= FPU_SW_INVALID;
-            return TrigOperand::Special(f64::from_bits(0xFFF8_0000_0000_0000));
+            return TrigOperand::Special(F80::INDEFINITE);
         }
-        if value.abs() < 2f64.powi(63) {
-            TrigOperand::InRange(value)
+        // The range test is on the register, not on a narrowed copy: the bound
+        // is `2^63` exactly and an operand a hair under it must not round up
+        // across the line on its way to an `f64`.
+        if value
+            .abs()
+            .partial_cmp_ieee(F80::new(false, 16383 + 63, 1 << 63))
+            == Some(std::cmp::Ordering::Less)
+        {
+            TrigOperand::InRange(value.to_f64())
         } else {
             TrigOperand::OutOfRange
         }
@@ -2018,7 +2033,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_fsin(&mut self, _inst: &Instruction) -> Result<()> {
         let st0 = self.engine.cpu.fpu.read_st(0);
         match self.trig_operand(st0) {
-            TrigOperand::InRange(value) => self.engine.cpu.fpu.write_st(0, value.sin()),
+            TrigOperand::InRange(value) => {
+                self.engine.cpu.fpu.write_st(0, F80::from_f64(value.sin()))
+            }
             TrigOperand::Special(value) => self.engine.cpu.fpu.write_st(0, value),
             TrigOperand::OutOfRange => {
                 self.set_trig_c2(true);
@@ -2034,7 +2051,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_fcos(&mut self, _inst: &Instruction) -> Result<()> {
         let st0 = self.engine.cpu.fpu.read_st(0);
         match self.trig_operand(st0) {
-            TrigOperand::InRange(value) => self.engine.cpu.fpu.write_st(0, value.cos()),
+            TrigOperand::InRange(value) => {
+                self.engine.cpu.fpu.write_st(0, F80::from_f64(value.cos()))
+            }
             TrigOperand::Special(value) => self.engine.cpu.fpu.write_st(0, value),
             TrigOperand::OutOfRange => {
                 self.set_trig_c2(true);
@@ -2053,8 +2072,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let st0 = self.engine.cpu.fpu.read_st(0);
         match self.trig_operand(st0) {
             TrigOperand::InRange(value) => {
-                self.engine.cpu.fpu.write_st(0, value.sin());
-                self.engine.cpu.fpu.push(value.cos());
+                self.engine.cpu.fpu.write_st(0, F80::from_f64(value.sin()));
+                self.engine.cpu.fpu.push(F80::from_f64(value.cos()));
             }
             TrigOperand::Special(value) => {
                 self.engine.cpu.fpu.write_st(0, value);
@@ -2080,8 +2099,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let st0 = self.engine.cpu.fpu.read_st(0);
         match self.trig_operand(st0) {
             TrigOperand::InRange(value) => {
-                self.engine.cpu.fpu.write_st(0, value.tan());
-                self.engine.cpu.fpu.push(1.0);
+                self.engine.cpu.fpu.write_st(0, F80::from_f64(value.tan()));
+                self.engine.cpu.fpu.push(F80::ONE);
             }
             TrigOperand::Special(value) => {
                 self.engine.cpu.fpu.write_st(0, value);
@@ -2320,7 +2339,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         for i in 0..8usize {
             let off = 32 + i * 16;
-            image[off..off + 10].copy_from_slice(&f64_to_f80(fpu.read_st(i as u8)));
+            image[off..off + 10].copy_from_slice(&fpu.read_st(i as u8).to_bytes());
             // Bytes 10-15 of each slot are the MMX alias's unused padding.
             image[off + 10..off + 16].fill(0);
         }
@@ -2348,7 +2367,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         for i in 0..8u8 {
             let off = 32 + i as usize * 16;
             let bytes: [u8; 10] = image[off..off + 10].try_into().expect("ten bytes");
-            fpu.write_st(i, f80_to_f64(bytes));
+            fpu.write_st(i, F80::from_bytes(bytes));
         }
         for physical in 0..8u16 {
             if (abridged_tag >> physical) & 1 == 0 {
@@ -2365,7 +2384,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// zero, which is why this is not `execute_fninit`.
     pub(crate) fn initialize_x87_state(&mut self) {
         self.reset_x87();
-        self.engine.cpu.fpu.st_regs = [0.0; 8];
+        self.engine.cpu.fpu.st_regs = [F80::ZERO; 8];
     }
 
     /// FXSAVE / FXSAVE64: store x87 FPU, MMX, XMM and MXCSR state to a
@@ -2461,37 +2480,5 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
 
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn f80_round_trips_exactly_representable_values() {
-        for value in [0.0f64, 1.0, -1.5, 2.5, 1e300, -1e-300, f64::MAX, f64::MIN] {
-            assert_eq!(f80_to_f64(f64_to_f80(value)), value, "round trip {value}");
-        }
-    }
-
-    #[test]
-    fn f80_round_trips_denormals_and_infinities() {
-        let denormal = f64::from_bits(1);
-        assert_eq!(f80_to_f64(f64_to_f80(denormal)), denormal);
-        assert_eq!(f80_to_f64(f64_to_f80(f64::INFINITY)), f64::INFINITY);
-        assert_eq!(f80_to_f64(f64_to_f80(f64::NEG_INFINITY)), f64::NEG_INFINITY);
-        assert!(f80_to_f64(f64_to_f80(f64::NAN)).is_nan());
-    }
-
-    #[test]
-    fn f80_encodes_one_point_five_as_the_manual_documents() {
-        // 1.5 -> significand 0xC000_0000_0000_0000, biased exponent 0x3FFF.
-        assert_eq!(f64_to_f80(1.5), [0, 0, 0, 0, 0, 0, 0, 0xC0, 0xFF, 0x3F]);
-    }
-
-    #[test]
-    fn f80_preserves_the_sign_of_negative_zero() {
-        assert!(f80_to_f64(f64_to_f80(-0.0)).is_sign_negative());
     }
 }

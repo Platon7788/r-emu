@@ -143,7 +143,7 @@ fn ffree_marks_the_register_empty_without_changing_its_value() {
     run(&mut engine, &code, 3);
 
     assert_eq!(
-        engine.cpu.fpu.read_st(1),
+        engine.cpu.fpu.read_st_f64(1),
         1.0,
         "ffree must not change the register's value"
     );
@@ -308,7 +308,7 @@ fn fxsave_fxrstor_round_trips_the_x87_stack_control_and_tag_words() {
 
     // Clobber every field the image carries, each to something the restore
     // cannot arrive at by accident.
-    engine.cpu.fpu.st_regs = [f64::from_bits(0xDEAD_BEEF_DEAD_BEEF); 8];
+    engine.cpu.fpu.st_regs = [remu64::F80::from_bytes([0xDE; 10]); 8];
     engine.cpu.fpu.top = 2;
     engine.cpu.fpu.control_word = 0x0000;
     engine.cpu.fpu.status_word = 0x00FF;
@@ -326,12 +326,12 @@ fn fxsave_fxrstor_round_trips_the_x87_stack_control_and_tag_words() {
         0,
         "TOP is held in `fpu.top`, not in FSW[13:11], so the restore must split          it out of the stored word rather than leave it there. This is a claim          about this engine's representation and not about the architecture,          where FSW[13:11] *is* TOP -- see          `fnstsw_reports_the_top_a_restore_installed` below for the          guest-visible half, which is the one the SDM fixes."
     );
-    assert_eq!(engine.cpu.fpu.read_st(0), 1.5);
+    assert_eq!(engine.cpu.fpu.read_st_f64(0), 1.5);
     assert!(
-        engine.cpu.fpu.read_st(1) == 0.0 && engine.cpu.fpu.read_st(1).is_sign_negative(),
+        engine.cpu.fpu.read_st_f64(1) == 0.0 && engine.cpu.fpu.read_st_f64(1).is_sign_negative(),
         "ST(1) must come back as -0.0, sign and all"
     );
-    assert_eq!(engine.cpu.fpu.read_st(2), f64::INFINITY);
+    assert_eq!(engine.cpu.fpu.read_st_f64(2), f64::INFINITY);
     assert_eq!(
         engine.cpu.fpu.tag_word, saved_tag,
         "the abridged byte says only empty/not-empty; the two-bit tags are          rebuilt from the values, which must reproduce the saved word"
@@ -417,7 +417,7 @@ fn fxrstor64_restores_the_same_image_as_fxrstor() {
     run(&mut engine, &assemble(|a| a.fxrstor64(ptr(rbx))), 1);
 
     assert_eq!(engine.cpu.fpu.top, 7);
-    assert_eq!(engine.cpu.fpu.read_st(0), 2.5);
+    assert_eq!(engine.cpu.fpu.read_st_f64(0), 2.5);
     assert_eq!(engine.cpu.mxcsr, 0x1F80);
     assert_eq!(
         engine.xmm_read(Register::XMM3),

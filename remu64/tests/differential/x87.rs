@@ -5,9 +5,11 @@
 //! The oracle's stub transfers GPRs, XMM, MXCSR and RFLAGS, and no FPU state at
 //! all. Adding an FPU transfer would mean saving and restoring the host's 80-bit
 //! stack, its control, status and tag words and its instruction pointer, and
-//! then deciding what to do about the fact that remu64 holds its stack as `f64`
-//! rather than as the 80-bit extended format the hardware uses — so a
-//! transferred register would not survive the round trip in the first place.
+//! then deciding what the stub does about a host whose FPU it has just
+//! clobbered. That was once impossible for a second reason as well — remu64
+//! held its stack as `f64`, so a transferred 80-bit register could not have
+//! survived the trip — and that reason is gone; the cost of the transfer is
+//! not.
 //!
 //! Instead every case here is a *sequence* that builds the stack it needs from
 //! nothing, exactly as `branches.rs` builds the flags it needs. All the two
@@ -106,23 +108,17 @@
 //!
 //! Not covered, and why:
 //!
-//! - **`FLD m80fp` and `FSTP m80fp`.** remu64 holds the FPU stack as `f64`
-//!   (`FpuState::st_regs`), so an 80-bit value does not survive being loaded and
-//!   stored: 11 bits of significand and most of the exponent range are gone. The
-//!   round trip is therefore *known* to diverge, and by design rather than by
-//!   mistake — it is the documented tradeoff in `cpu.rs`. An oracle case for it
-//!   would report the same divergence on every draw and be silenced by whoever
-//!   hit it next, which is the RDTSC argument again. Closing it properly means
-//!   holding the stack in the extended format, which is a change to the emulator
-//!   rather than to its tests. `x87_test.rs` covers the two conversions
-//!   hand-written, to the precision remu64 actually keeps.
-//!
-//!   Since the final gap wave these two are the only entries on this list that
-//!   are also a **counted exemption**: [`ORACLE_EXEMPTIONS`] below states the
-//!   same fact in the form `census.rs` can subtract, so they are two rows a
-//!   reader can see and count rather than a silent absence from a gap list.
-//!   Every other entry here is a limit on what a case *compares*, not on
-//!   whether one exists.
+//! - ~~**`FLD m80fp` and `FSTP m80fp`.**~~ **Covered** — see
+//!   [`eighty_bit_memory_operands`]. These two were this file's only *counted*
+//!   exemption, and the reason was true when it was written: an `f64` register
+//!   cannot hold an 80-bit value, so the round trip was known to diverge and a
+//!   case for it would have reported the same divergence on every draw until
+//!   someone silenced it. The register file is 80 bits now, the round trip is a
+//!   pair of byte copies, and `ORACLE_EXEMPTIONS` below is empty. The entry is
+//!   left here struck through rather than deleted because the *shape* of the
+//!   argument — do not write a case whose only possible verdict is a known
+//!   divergence; fix the engine or count the exemption — is the part worth
+//!   keeping.
 //! - **The status word after arithmetic.** The precision, overflow, underflow
 //!   and zero-divide flags are not modelled — precision alone is set by most
 //!   inexact results, so a case that read FNSTSW after an arithmetic operation
@@ -227,7 +223,9 @@
 //!
 //!   One thing the last 13 found on their way in, which is worth naming
 //!   because `f80_to_f64` was already in production code before this task
-//!   touched it, at three call sites covering five `Code` variants — `FLD
+//!   touched it — the function itself is gone now, replaced by `F80::from_bytes`
+//!   when the stack widened, which is why a grep for it comes up empty — at
+//!   three call sites covering five `Code` variants — `FLD
 //!   m80fp`, `FRSTOR` at both image sizes, and `FXRSTOR` (`FXRSTOR` and
 //!   `FXRSTOR64`) — it returned the bare `f64::NAN` for *every* NaN,
 //!   discarding the sign and the payload. Nothing had noticed: `FLD m80fp` is
@@ -284,39 +282,19 @@ use crate::{
 /// A second destination slot, for the sequences that store twice.
 const X87_DST2: i32 = X87_DST + 0x10;
 
-/// The exemption this file owns: the two 80-bit memory forms.
+/// This file owns no exemption any more.
 ///
-/// It lives here because the reason is a property of remu64's FPU stack, which
-/// is what this file's header argues at length — see the `FLD m80fp` entry in
-/// "Not covered, and why". The entry is prose that a reader finds; this is the
-/// same statement in a form `census.rs` can subtract, so that the two rows are
-/// a decision a reader can count rather than a silent absence from a gap list.
+/// It used to own exactly one, and the one was `FLD m80fp` / `FSTP m80fp`:
+/// remu64 held the FPU stack as an `f64`, so eleven bits of significand and most
+/// of the exponent range were gone by construction and the round trip was
+/// *known* to diverge. That is now false — the stack is the 80-bit format itself
+/// and both instructions are byte copies — so the two rows are covered by
+/// [`eighty_bit_memory_operands`] rather than subtracted here.
 ///
-/// It is deliberately **two rows and not the family**. `FBLD`/`FBSTP` are the
-/// other pair that leaves the register file at eighty bits wide and they are
-/// covered, under a masked source, because their loss is confined to digits an
-/// `f64` cannot hold; `FLD m80fp`'s is not, because the format itself does not
-/// survive the round trip.
-pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[crate::census::Exemption {
-    label: "80-bit x87 memory operands",
-    reason: "remu64 holds the FPU stack as `f64` (`FpuState::st_regs`), so an \
-             80-bit value does not survive being loaded and stored: eleven bits \
-             of significand and most of the exponent range are gone. The round \
-             trip is therefore *known* to diverge, by design rather than by \
-             mistake -- it is the documented tradeoff in cpu.rs -- so a case \
-             for it would report the same divergence on every draw and be \
-             silenced by whoever hit it next, which is the RDTSC argument \
-             again. Closing it means holding the stack in the extended format, \
-             which is a change to the emulator rather than to its tests. \
-             `x87_test.rs` covers the two conversions hand-written, to the \
-             precision remu64 actually keeps. See x87.rs, 'Not covered, and \
-             why'.",
-    covers: is_an_eighty_bit_memory_form,
-}];
-
-fn is_an_eighty_bit_memory_form(code: Code) -> bool {
-    matches!(code, Code::Fld_m80fp | Code::Fstp_m80fp)
-}
+/// The empty slice stays rather than the whole item being deleted, so
+/// `census.rs`'s fold still names this file and a future exemption has an
+/// obvious place to go.
+pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[];
 
 /// Assemble a sequence that addresses the scratch page through RSP.
 ///
@@ -825,56 +803,38 @@ fn constants_and_stack_order() {
 }
 
 // ---------------------------------------------------------------------------
-// Arithmetic.
+// Arithmetic, and it is byte for byte.
 //
-// These need one thing the other cases do not: the *precision control* field of
-// the control word set to double. The hardware computes on an 80-bit stack with
-// a 64-bit significand and remu64 computes in `f64`, so the same addition
-// rounded once at 64 bits and again at 53 on the way to memory is not always
-// the same number as one rounded at 53 directly — classic double rounding.
-// Precision control exists precisely to make the FPU round each result to 53
-// bits as it goes, which is what remu64's `f64` arithmetic already does, so
-// setting it makes the two models agree wherever the *significand* was the only
-// thing between them.
+// **This section used to open with a page arguing for a one-ulp window**, and
+// the window is gone because what it tolerated is gone. The FPU stack is now
+// the hardware's own 80-bit format -- see `FpuState::st_regs` and the `f80`
+// module -- so remu64 rounds where the hardware rounds: once into a significand
+// of whatever width precision control asks for, under a 15-bit exponent, and
+// again in the store. It used to round once, into an `f64`. Nothing in this
+// file compares an arithmetic result under a tolerance any longer. The
+// transcendentals still do, for a reason that is theirs alone and is argued at
+// `TRANSCENDENTAL_BOUND`.
 //
-// It does not close the exponent range, which stays 15 bits whatever PC says,
-// and that is not a footnote — it is the residual divergence, measured:
+// Two control words are exercised and both earn their place:
 //
-// - **Above the top.** A result that overflows `f64` stays finite in a register
-//   and only becomes an infinity at the store, where remu64 produced one
-//   outright. Both paths apply the same threshold to the same 53-bit value, so
-//   this one costs nothing in practice.
-// - **Below the bottom, and this one does cost something.** A result under
-//   `2^-1022` sits in a register as a *normal* 53-bit value with a small
-//   exponent, and `FSTP m64fp` rounds it a second time onto the subnormal grid.
-//   remu64 rounds once, straight to the subnormal. That is a double rounding
-//   PC cannot remove, and the two answers differ by one ulp whenever the first
-//   rounding lands on a halfway point of the second's grid.
+// * **`0x027F`, PC = 53**, through [`use_double_precision`]. This was the only
+//   setting the old engine could be exact at, and every roster here ran at it.
+//   Keeping it is what makes the precision-control field a tested thing rather
+//   than a constant nobody reads: an implementation that pinned the register to
+//   64 bits would pass the `0x037F` roster and fail this one.
+// * **`0x037F`, PC = 64** -- the power-up word, the one `FNINIT` restores, the
+//   one no real x87 program changes -- through
+//   [`arithmetic_at_the_default_control_word`]. That roster is the deliverable
+//   of this change: at this setting the old engine was one ulp adrift on 2.18%
+//   of `FDIV` and 2.47% of `FSQRT` draws, and it is where a regression back to
+//   a 53-bit register would show first and loudest.
 //
-// Only multiplication and division can reach it. If `a ± b` falls in the
-// subnormal range the operation is exact — every representable value down
-// there is a multiple of `2^-1074` and so is their difference — so `FADD`,
-// `FSUB`, `FSUBR` and `FSCALE`'s exact scaling round once on both engines.
-// `FSQRT` of a subnormal is about `2^-537`, comfortably normal, and `FSQRT` of
-// a zero is exact, so it never produces an inexact subnormal at all. Products
-// and quotients have no such protection.
-//
-// Measured rather than asserted, over 1,000,000 draws of this file's own
-// generator per operation at `0x027F`: `FMUL` diverged 3 times and `FDIV` 2,
-// every one of them in the subnormal range and every one of them by exactly one
-// ulp. `FADD`, `FSUB` and `FSUBR` diverged 0 times against 87,402, 94,232 and
-// 94,232 subnormal results drawn; `FSCALE` 0 against 123,978; `FDIVR` 0 against
-// 13,593; `FSQRT` 0 against 0 subnormal results, which is the argument above
-// showing up as a measurement. So the products and quotients declare
-// `double_rounded_slot` and nothing else does — the window is opened exactly
-// where it was proved to be needed, and the rest of the roster stays byte for
-// byte. `subnormal_quotient_double_rounds_on_the_hardware` below pins one such
-// draw so the limit is a checked fact rather than this paragraph.
-//
-// What none of this buys is agreement at the control word real programs
-// actually run under. See that test's sibling,
-// `default_precision_control_double_rounds_on_the_hardware`, and the note on
-// `FpuState::st_regs` in `cpu.rs`, for the rate at PC = 64.
+// The two pinning tests further down name one draw from each regime by its
+// exact bytes. They used to assert that the two engines *disagree*; they now
+// assert that they agree, with the hardware's answer still written out so a
+// host that behaved differently would be reported rather than absorbed. That
+// inversion is the proof the arithmetic moved in the right direction, and their
+// going red again is how the next reader learns it moved back.
 // ---------------------------------------------------------------------------
 
 /// Round to 53-bit significands, all exceptions masked, round-to-nearest.
@@ -886,25 +846,37 @@ fn constants_and_stack_order() {
 /// bits 5:0 mask all six exceptions and RC in bits 11:10 stays at
 /// round-to-nearest-even.
 ///
-/// The name is load-bearing, so it is worth saying what happens if it is wrong.
-/// Neither figure below is measured by a committed test: every roster in this
-/// file runs at PC = 53 through [`use_double_precision`], so both came from a
-/// throwaway counting harness driving these same sequences and this same
-/// generator at the other two control words.
+/// The name is load-bearing, so it is worth saying what it is standing against.
+/// **`0x037F` is now a committed roster of its own** --
+/// [`arithmetic_at_the_default_control_word`] -- so the two settings are tested
+/// side by side rather than one tested and the other described. That was not
+/// true while this comment was first written: the figures for `0x037F` came out
+/// of a throwaway counting harness, because at 53 bits was the only place the
+/// `f64` engine could be exact and so the only place a roster could be green.
 ///
-/// At `0x037F` the hardware rounds every result at 64 bits and the store rounds
-/// again at 53. Over 100,000 draws per operation, `FDIV` diverged on 2.18% of
-/// them, `FSQRT` on 2.47%, `FDIVR` on 0.17% and `FMUL` on 0.001% — all one ulp,
-/// all in the *normal* range, none of them a remu64 bug. At `0x017F`, the
-/// reserved encoding, this host rounds narrower still: three of the six memory
-/// cases diverge instead of one, `fdiv` at draw 50 and `fdivr` at draw 279 —
-/// and `fsub`, which diverged on neither of the other two settings, at draw
-/// 51,735.
+/// The remaining unmeasured setting is `0x017F`, the encoding the SDM reserves.
+/// A throwaway harness at that word saw `fdiv` diverge at draw 50 and `fdivr`
+/// at draw 279 against the old engine -- rates that match `0x037F`'s and not
+/// `0x027F`'s -- which is the evidence behind `f80::precision_from_control_word`
+/// mapping the reserved encoding onto 64 bits. It is evidence, not a roster.
 const CW_DOUBLE_PRECISION: i32 = 0x027F;
+
+/// The control word the FPU powers up in, `FNINIT` restores, and no real x87
+/// program changes: PC = `11b`, a 64-bit significand.
+///
+/// The whole point of [`arithmetic_at_the_default_control_word`] is that this is
+/// not an exotic setting. It is *the* setting.
+const CW_DEFAULT_PRECISION: i32 = 0x037F;
 
 /// Emit the control-word load the arithmetic cases open with.
 fn use_double_precision(a: &mut CodeAssembler) -> Result<(), IcedError> {
-    a.mov(word_ptr(rsp + X87_DST2), CW_DOUBLE_PRECISION)?;
+    load_control_word(a, CW_DOUBLE_PRECISION)
+}
+
+/// Emit an `FLDCW` of `word`, through the scratch page — x87 has no immediate
+/// form, so the constant has to be stored before it can be loaded.
+fn load_control_word(a: &mut CodeAssembler, word: i32) -> Result<(), IcedError> {
+    a.mov(word_ptr(rsp + X87_DST2), word)?;
     a.fldcw(word_ptr(rsp + X87_DST2))
 }
 
@@ -932,9 +904,9 @@ fn arithmetic_against_a_register() {
         arith_case("fadd st(0), st(1)", |a| a.fadd_2(st0, st1)),
         arith_case("fsub st(0), st(1)", |a| a.fsub_2(st0, st1)),
         arith_case("fsubr st(0), st(1)", |a| a.fsubr_2(st0, st1)),
-        arith_case("fmul st(0), st(1)", |a| a.fmul_2(st0, st1)).double_rounded_slot(X87_DST),
-        arith_case("fdiv st(0), st(1)", |a| a.fdiv_2(st0, st1)).double_rounded_slot(X87_DST),
-        arith_case("fdivr st(0), st(1)", |a| a.fdivr_2(st0, st1)).double_rounded_slot(X87_DST),
+        arith_case("fmul st(0), st(1)", |a| a.fmul_2(st0, st1)),
+        arith_case("fdiv st(0), st(1)", |a| a.fdiv_2(st0, st1)),
+        arith_case("fdivr st(0), st(1)", |a| a.fdivr_2(st0, st1)),
     ];
     let mut h = Harness::new();
     h.run_all(cases);
@@ -995,8 +967,7 @@ fn arithmetic_against_memory() {
                 a.fdiv(qword_ptr(rsp + X87_SRC_B))?;
                 a.fstp(qword_ptr(rsp + X87_DST))
             }),
-        )
-        .double_rounded_slot(X87_DST),
+        ),
         Case::x87(
             "fdivr m64fp",
             64,
@@ -1006,8 +977,7 @@ fn arithmetic_against_memory() {
                 a.fdivr(qword_ptr(rsp + X87_SRC_B))?;
                 a.fstp(qword_ptr(rsp + X87_DST))
             }),
-        )
-        .double_rounded_slot(X87_DST),
+        ),
     ];
     let mut h = Harness::new();
     h.run_all(cases);
@@ -1031,9 +1001,197 @@ fn arithmetic_into_a_lower_slot() {
         arith_case("faddp st(1), st(0)", |a| a.faddp(st1, st0)),
         arith_case("fsubp st(1), st(0)", |a| a.fsubp(st1, st0)),
         arith_case("fsubrp st(1), st(0)", |a| a.fsubrp(st1, st0)),
-        arith_case("fmulp st(1), st(0)", |a| a.fmulp(st1, st0)).double_rounded_slot(X87_DST),
-        arith_case("fdivp st(1), st(0)", |a| a.fdivp(st1, st0)).double_rounded_slot(X87_DST),
-        arith_case("fdivrp st(1), st(0)", |a| a.fdivrp(st1, st0)).double_rounded_slot(X87_DST),
+        arith_case("fmulp st(1), st(0)", |a| a.fmulp(st1, st0)),
+        arith_case("fdivp st(1), st(0)", |a| a.fdivp(st1, st0)),
+        arith_case("fdivrp st(1), st(0)", |a| a.fdivrp(st1, st0)),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// `op` applied to the generated pair at the **default** control word, stored
+/// back out for comparison. See [`arithmetic_at_the_default_control_word`].
+fn default_precision_case(
+    name: &str,
+    encode: impl Fn(&mut CodeAssembler) -> Result<(), IcedError> + 'static,
+) -> Case {
+    Case::x87(
+        name.to_string(),
+        64,
+        seq(move |a| {
+            load_control_word(a, CW_DEFAULT_PRECISION)?;
+            a.fld(qword_ptr(rsp + X87_SRC_B))?;
+            a.fld(qword_ptr(rsp + X87_SRC_A))?;
+            encode(a)?;
+            a.fstp(qword_ptr(rsp + X87_DST))
+        }),
+    )
+}
+
+/// **The deliverable roster.** The same six operations and `FSQRT`, at
+/// `0x037F` — the control word the FPU powers up in, `FNINIT` restores, and no
+/// real x87 program changes.
+///
+/// This is the regime nearly every program remu64 runs is in, and it is the one
+/// the engine could not be run in at all until the register file became 80 bits
+/// wide. The measurement it replaces: over 100,000 draws of this file's own
+/// generator at this control word, the `f64` engine diverged from the host on
+/// **2.18% of `FDIV`** and **2.47% of `FSQRT`** results, plus `FDIVR` 0.17% and
+/// `FMUL` 0.001% — every one of them one ulp, and every one of them in the
+/// normal range where no tolerance in this suite applied or could have.
+///
+/// The mechanism, because it is the whole reason this roster exists: precision
+/// control narrows the **significand** and not the exponent, so the hardware
+/// computes at 64 significand bits and `FSTP m64fp` rounds a second time at 53.
+/// An engine computing straight into an `f64` rounds once. There is no
+/// tolerance that repairs that — the two answers are adjacent doubles and both
+/// are plausible — so the only fix is to do the first rounding too, which is
+/// what `remu64::f80` is for.
+///
+/// Byte for byte, like every other roster here. If a future change narrows the
+/// register file back to 53 bits, this is where it dies first: at the default
+/// draw rate above, `fdiv` fails inside the first hundred iterations.
+#[test]
+fn arithmetic_at_the_default_control_word() {
+    let cases = vec![
+        default_precision_case("fadd st(0), st(1) @0x037F", |a| a.fadd_2(st0, st1)),
+        default_precision_case("fsub st(0), st(1) @0x037F", |a| a.fsub_2(st0, st1)),
+        default_precision_case("fsubr st(0), st(1) @0x037F", |a| a.fsubr_2(st0, st1)),
+        default_precision_case("fmul st(0), st(1) @0x037F", |a| a.fmul_2(st0, st1)),
+        default_precision_case("fdiv st(0), st(1) @0x037F", |a| a.fdiv_2(st0, st1)),
+        default_precision_case("fdivr st(0), st(1) @0x037F", |a| a.fdivr_2(st0, st1)),
+        // FSQRT takes one operand, so the second FLD would only get in the way.
+        Case::x87(
+            "fsqrt @0x037F",
+            64,
+            seq(|a| {
+                load_control_word(a, CW_DEFAULT_PRECISION)?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fsqrt()?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+        // And the memory forms, which are the shape real code emits.
+        Case::x87(
+            "fdiv m64fp @0x037F",
+            64,
+            seq(|a| {
+                load_control_word(a, CW_DEFAULT_PRECISION)?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fdiv(qword_ptr(rsp + X87_SRC_B))?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+        Case::x87(
+            "fmul m64fp @0x037F",
+            64,
+            seq(|a| {
+                load_control_word(a, CW_DEFAULT_PRECISION)?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fmul(qword_ptr(rsp + X87_SRC_B))?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// The third precision-control setting: `0x007F`, PC = `00b`, a 24-bit
+/// significand.
+///
+/// Included because a two-point roster cannot tell "reads the PC field" from
+/// "has two branches": an implementation that mapped everything but `10b` onto
+/// 64 bits would pass both rosters above. Twenty-four bits is also the one
+/// setting where the register is *narrower* than the `m64fp` it is stored into,
+/// so the store adds nothing and the result is entirely the register's — which
+/// makes this the sharpest test of the width itself.
+#[test]
+fn arithmetic_at_single_precision_control() {
+    let case = |name: &'static str, encode: fn(&mut CodeAssembler) -> Result<(), IcedError>| {
+        Case::x87(
+            name,
+            64,
+            seq(move |a| {
+                load_control_word(a, 0x007F)?;
+                a.fld(qword_ptr(rsp + X87_SRC_B))?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                encode(a)?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        )
+    };
+    let cases = vec![
+        case("fadd st(0), st(1) @0x007F", |a| a.fadd_2(st0, st1)),
+        case("fsub st(0), st(1) @0x007F", |a| a.fsub_2(st0, st1)),
+        case("fmul st(0), st(1) @0x007F", |a| a.fmul_2(st0, st1)),
+        case("fdiv st(0), st(1) @0x007F", |a| a.fdiv_2(st0, st1)),
+    ];
+    let mut cases = cases;
+    cases.push(Case::x87(
+        "fsqrt @0x007F",
+        64,
+        seq(|a| {
+            load_control_word(a, 0x007F)?;
+            a.fld(qword_ptr(rsp + X87_SRC_A))?;
+            a.fsqrt()?;
+            a.fstp(qword_ptr(rsp + X87_DST))
+        }),
+    ));
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// The rounding-control field, which the arithmetic never used to read at all.
+///
+/// While the stack was an `f64` every arithmetic result came out of a host
+/// instruction running under the *host's* MXCSR, so `FLDCW` of a directed
+/// rounding mode changed `FIST`, `FRNDINT` and `FBSTP` and changed nothing else.
+/// It changes the arithmetic now, because the arithmetic is this engine's own.
+///
+/// One operation is enough to catch a mode that is ignored — division is inexact
+/// on almost every draw — but all four modes have to appear or three of them are
+/// only being asserted to compile.
+///
+/// **What this roster cannot catch, and it is worth saying so beside it:** a
+/// wrong precision *width*. Directed rounding is idempotent under a second
+/// rounding in the same direction — rounding down at 64 bits and then down at 53
+/// gives exactly what rounding down at 53 gives — so double rounding simply does
+/// not happen here, and an engine that pinned its register to 53 bits would pass
+/// every row of this test. That is measured: with
+/// `f80::precision_from_control_word` forced to 53, four tests in this file go
+/// red and this is not one of them. Round-to-nearest is the mode where the two
+/// roundings can disagree, and
+/// [`arithmetic_at_the_default_control_word`] is the roster that covers it.
+#[test]
+fn arithmetic_honors_the_rounding_control_field() {
+    let case = |name: &'static str, control: i32| {
+        Case::x87(
+            name,
+            64,
+            seq(move |a| {
+                load_control_word(a, control)?;
+                a.fld(qword_ptr(rsp + X87_SRC_B))?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fdiv_2(st0, st1)?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        )
+    };
+    let cases = vec![
+        // RC is bits 11:10 of the control word: 00 nearest, 01 down, 10 up,
+        // 11 toward zero, over the default PC = 64.
+        case("fdiv rc=down", 0x077F),
+        case("fdiv rc=up", 0x0B7F),
+        case("fdiv rc=zero", 0x0F7F),
+        // And the same three over PC = 53, where the store's second rounding
+        // has to take the direction too.
+        case("fdiv rc=down pc=53", 0x067F),
+        case("fdiv rc=up pc=53", 0x0A7F),
+        case("fdiv rc=zero pc=53", 0x0E7F),
     ];
     let mut h = Harness::new();
     h.run_all(cases);
@@ -1041,15 +1199,160 @@ fn arithmetic_into_a_lower_slot() {
 }
 
 // ---------------------------------------------------------------------------
-// Where the `f64` stack stops being the hardware — pinned, not described.
+// The 80-bit memory forms, which used to be this file's counted exemption.
 //
-// The two tests below are the only places in this file that assert remu64 and
-// the host *disagree*. Both name their operands, so neither is a fuzz result
-// that has to be re-found; both assert the hardware's answer as well as
-// remu64's, so a host that behaved differently would be reported rather than
-// absorbed; and both fail the day someone widens `FpuState::st_regs` past
-// `f64`, which is the point. A comment saying "remu64's x87 is double
-// precision" goes stale in silence. These do not.
+// `FLD m80fp` and `FSTP m80fp` were exempt for one reason and it was true: an
+// `f64` register cannot hold an 80-bit value, so the round trip was *known* to
+// diverge and a case for it would have reported the same divergence on every
+// draw until someone silenced it. The register holds one now, so the reason is
+// gone and the rows come back.
+//
+// The operands are the raw drawn bytes at [`X87_SRC_A`], which is deliberate:
+// they reach the encodings no `f64` can widen into, and those are exactly the
+// population the old stack could not represent. `FLD`/`FSTP` at this width are
+// pure moves, so the hardware carries any bit pattern through untouched and so
+// must this engine.
+//
+// Two of those encodings decided a rule the SDM states ambiguously, and it took
+// two draws each time:
+//
+// * a **pseudo-denormal** — integer bit set under a zero exponent field — is a
+//   *supported* operand, read exactly as a denormal is. Draw 2. It looks like
+//   the other integer-bit disagreements and it is not one, and the first
+//   implementation here treated it as one.
+// * an **unnormal** is unsupported, and it **outranks NaN propagation**: adding
+//   one to a NaN gives the indefinite, not the NaN. Draw 43.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn eighty_bit_memory_operands() {
+    let cases = vec![
+        // The round trip. Ten bytes in, ten bytes out, no conversion in either
+        // direction on either engine.
+        Case::x87(
+            "fld m80fp; fstp m80fp",
+            64,
+            seq(|a| {
+                a.fld(tbyte_ptr(rsp + X87_SRC_A))?;
+                a.fstp(tbyte_ptr(rsp + X87_DST))
+            }),
+        ),
+        // An 80-bit *result*, which is the half a round trip cannot see: the
+        // product of two doubles at PC = 64 has significand bits below what an
+        // `m64fp` store would keep, and this is where they become visible.
+        Case::x87(
+            "fmul m64fp; fstp m80fp",
+            64,
+            seq(|a| {
+                load_control_word(a, CW_DEFAULT_PRECISION)?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fmul(qword_ptr(rsp + X87_SRC_B))?;
+                a.fstp(tbyte_ptr(rsp + X87_DST))
+            }),
+        ),
+        // And an 80-bit *operand* feeding arithmetic, which is the other half:
+        // the eleven low significand bits of the loaded value have to reach the
+        // adder.
+        Case::x87(
+            "fld m80fp; fadd m64fp; fstp m80fp",
+            64,
+            seq(|a| {
+                load_control_word(a, CW_DEFAULT_PRECISION)?;
+                a.fld(tbyte_ptr(rsp + X87_SRC_A))?;
+                a.fadd(qword_ptr(rsp + X87_SRC_B))?;
+                a.fstp(tbyte_ptr(rsp + X87_DST))
+            }),
+        ),
+        // Narrowing an 80-bit register back down, which is where the two
+        // operands an `f64` stack could never hold have to be *converted* rather
+        // than moved: a signalling NaN, which the store quiets, and an
+        // unsupported encoding, which has no counterpart at this width and
+        // becomes the destination format's indefinite. Both are ordinary draws
+        // here -- a tenth of the raw bit patterns at [`X87_SRC_A`] land on one or
+        // the other.
+        Case::x87(
+            "fld m80fp; fstp m64fp",
+            64,
+            seq(|a| {
+                a.fld(tbyte_ptr(rsp + X87_SRC_A))?;
+                a.fstp(qword_ptr(rsp + X87_DST))
+            }),
+        ),
+        Case::x87(
+            "fld m80fp; fstp m32fp",
+            64,
+            seq(|a| {
+                a.fld(tbyte_ptr(rsp + X87_SRC_A))?;
+                a.fstp(dword_ptr(rsp + X87_DST))
+            }),
+        ),
+        // **A quotient and a square root stored at eighty bits**, which is the
+        // only place either one's *sticky tail* is visible. Everywhere else the
+        // register goes out through an `m64fp` store that rounds a second time
+        // eleven bits above where the tail lives, so a lost sticky bit changes
+        // the stored double only when the 64-bit significand happens to sit on
+        // a 53-bit tie. Measured: with the sticky flag deleted from
+        // `f80::round_core`, every roster in this file stayed green over
+        // 100,000 draws, and these two cases fail on the first hundred. The
+        // square root is the sharper of the two — its significand carries 65
+        // computed bits and 63 zeros, so the flag is the *only* thing under the
+        // round bit.
+        Case::x87(
+            "fsqrt; fstp m80fp @0x037F",
+            64,
+            seq(|a| {
+                load_control_word(a, CW_DEFAULT_PRECISION)?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fsqrt()?;
+                a.fstp(tbyte_ptr(rsp + X87_DST))
+            }),
+        ),
+        Case::x87(
+            "fdiv m64fp; fstp m80fp @0x037F",
+            64,
+            seq(|a| {
+                load_control_word(a, CW_DEFAULT_PRECISION)?;
+                a.fld(qword_ptr(rsp + X87_SRC_A))?;
+                a.fdiv(qword_ptr(rsp + X87_SRC_B))?;
+                a.fstp(tbyte_ptr(rsp + X87_DST))
+            }),
+        ),
+        // `FILD m64int` converts into a 64-bit significand, which holds every
+        // `i64` exactly. It used to round anything past 2^53 on the way in, and
+        // an `m64fp` store could not have shown that either — so the check has
+        // to be at eighty bits too.
+        Case::x87(
+            "fild m64int; fstp m80fp",
+            64,
+            seq(|a| {
+                a.fild(qword_ptr(rsp + X87_SRC_A))?;
+                a.fstp(tbyte_ptr(rsp + X87_DST))
+            }),
+        )
+        .integer_sources(),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// The two draws that used to prove the stack was an `f64` — pinned, not
+// described, and now pinned the other way round.
+//
+// These were the only two places in this file that asserted remu64 and the host
+// *disagree*. They were written to fail the day someone widened
+// `FpuState::st_regs` past `f64`, and that is exactly what happened: both went
+// red, and both are now the same operands with the same hardware answers and
+// remu64 agreeing with them.
+//
+// Everything that made them good tests is kept. Both name their operands, so
+// neither is a fuzz result that has to be re-found. Both write out what the
+// *hardware* answers as a separate assertion, so a host that behaved
+// differently would be reported rather than absorbed into an equality check
+// that passes whenever the two engines agree with each other about the wrong
+// thing. And both still fail the day the register file narrows again — which is
+// the only property that ever mattered about them.
 // ---------------------------------------------------------------------------
 
 /// Run one hand-built x87 sequence on both engines with `a` at [`X87_SRC_A`]
@@ -1081,22 +1384,176 @@ fn both_engines(insn: &[u8], a: u64, b: u64) -> (u64, u64) {
     (read(&native_stack), read(&emulated_stack))
 }
 
+/// The ten bytes each engine stores at [`X87_DST`] after running `insn` with no
+/// operands at all — for a sequence whose whole input is a constant in the FPU's
+/// own ROM.
+fn both_engines_tbyte(insn: &[u8]) -> ([u8; 10], [u8; 10]) {
+    use crate::oracle::{NativeOracle, STACK_HI, STACK_LO, STACK_OFF};
+    use crate::remu;
+    use crate::state::{RSP_INDEX, X86State};
+
+    let mut oracle = NativeOracle::new();
+    oracle.compile(insn, false).expect("JIT the ROM sequence");
+    let data_base = oracle.data_base();
+
+    let mut input = X86State::zeroed();
+    input.gpr[RSP_INDEX] = oracle.stack_pointer();
+    let stack = vec![0u8; STACK_HI - STACK_LO];
+
+    let (_, native_stack) = oracle.run(&input, &stack);
+    let (_, emulated_stack, _) =
+        remu::run(insn, &input, data_base, &stack, false).expect("remu64 runs the ROM sequence");
+    let at = (STACK_OFF as i32 + X87_DST) as usize - STACK_LO;
+    let read = |bytes: &[u8]| -> [u8; 10] { bytes[at..at + 10].try_into().expect("ten") };
+    (read(&native_stack), read(&emulated_stack))
+}
+
+/// The ten bytes each engine stores at [`X87_DST`] after running `insn` with the
+/// 80-bit operands `a` at [`X87_SRC_A`] and `b` at [`X87_SRC_B`].
+fn both_engines_tbyte_pair(insn: &[u8], a: [u8; 10], b: [u8; 10]) -> ([u8; 10], [u8; 10]) {
+    use crate::oracle::{NativeOracle, STACK_HI, STACK_LO, STACK_OFF};
+    use crate::remu;
+    use crate::state::{RSP_INDEX, X86State};
+
+    let mut oracle = NativeOracle::new();
+    oracle
+        .compile(insn, false)
+        .expect("JIT the pinned sequence");
+    let data_base = oracle.data_base();
+
+    let mut input = X86State::zeroed();
+    input.gpr[RSP_INDEX] = oracle.stack_pointer();
+    let mut stack = vec![0u8; STACK_HI - STACK_LO];
+    for (slot, value) in [(X87_SRC_A, a), (X87_SRC_B, b)] {
+        let at = (STACK_OFF as i32 + slot) as usize - STACK_LO;
+        stack[at..at + 10].copy_from_slice(&value);
+    }
+
+    let (_, native_stack) = oracle.run(&input, &stack);
+    let (_, emulated_stack, _) =
+        remu::run(insn, &input, data_base, &stack, false).expect("remu64 runs the pinned sequence");
+    let at = (STACK_OFF as i32 + X87_DST) as usize - STACK_LO;
+    let read = |bytes: &[u8]| -> [u8; 10] { bytes[at..at + 10].try_into().expect("ten") };
+    (read(&native_stack), read(&emulated_stack))
+}
+
+/// A quotient whose **only** information below the round bit is the division
+/// remainder -- and which no amount of fuzzing will ever draw.
+///
+/// `f80::div` forms a 128-bit quotient and carries the remainder beside it as a
+/// sticky flag. Sixty-three of those bits sit below the round bit at PC = 64, so
+/// on almost every operand pair the flag is redundant: the tail is nonzero
+/// anyway and the rounding is the same with it or without. Deleting
+/// `residue != 0` from the call therefore survives **100,000 draws of every
+/// roster in this file** -- that was measured, not assumed.
+///
+/// It is not redundant, and the witness has to be built rather than found. The
+/// low 63 bits of the quotient are zero exactly when the second division step
+/// lands on `2^63`, which needs `(A << 63) mod B == (B + 1) / 2` with `B` **odd**
+/// -- a 2^-63 event for a drawn pair, and a solvable congruence for a chosen one.
+/// `B` odd also means `B` cannot come from an `m64fp` load at all: a double's
+/// significand has eleven zero bits at the bottom. So this needs 80-bit operands
+/// as well as an 80-bit store, and neither existed before this change.
+///
+/// `1.EAAA…AB0 / 1.000…003`, both at exponent zero, gives a 64-bit significand
+/// that is **even** with the round bit set -- so an implementation that lost the
+/// remainder reads it as a tie, rounds to even, and lands one ulp low. The
+/// hardware rounds up.
+#[test]
+fn a_quotient_whose_only_tail_is_the_remainder() {
+    let operand = |significand: u64| {
+        let mut bytes = [0u8; 10];
+        bytes[..8].copy_from_slice(&significand.to_le_bytes());
+        bytes[8..].copy_from_slice(&0x3FFFu16.to_le_bytes());
+        bytes
+    };
+    let insn = seq(|a| {
+        load_control_word(a, CW_DEFAULT_PRECISION)?;
+        a.fld(tbyte_ptr(rsp + X87_SRC_B))?;
+        a.fld(tbyte_ptr(rsp + X87_SRC_A))?;
+        a.fdiv_2(st0, st1)?;
+        a.fstp(tbyte_ptr(rsp + X87_DST))
+    });
+    let (hardware, remu) = both_engines_tbyte_pair(
+        &insn,
+        operand(0xEAAA_AAAA_AAAA_AAB0),
+        operand(0x8000_0000_0000_0003),
+    );
+
+    assert_eq!(
+        hardware,
+        operand(0xEAAA_AAAA_AAAA_AAAB),
+        "the host rounds this quotient up, on the strength of the remainder alone"
+    );
+    assert_eq!(remu, hardware, "and so must remu64");
+    // The answer a lost sticky flag gives: the same significand one ulp lower,
+    // because a round bit over an all-zero tail reads as a tie and the retained
+    // significand is even.
+    assert_ne!(
+        remu,
+        operand(0xEAAA_AAAA_AAAA_AAAA),
+        "...AAAA is what round-to-even gives when the remainder is thrown away"
+    );
+}
+
+/// `FLDPI`, `FLDL2E`, `FLDL2T`, `FLDLG2` and `FLDLN2` against the FPU's own ROM,
+/// **at eighty bits**.
+///
+/// These are the five constants an `f64` stack could not hold and could not have
+/// been checked on: stored as `m64fp` all five agree with `f64`'s nearest
+/// double, so a roster at that width would have passed against a handful of
+/// `std::f64::consts` values — which is exactly what the engine used to push.
+/// Eleven significand bits separate the two, and this is where they show.
+///
+/// `FLD1` and `FLDZ` are here as well. They are exactly representable at any
+/// width and cannot fail; they are the control that says the sequence itself is
+/// sound when one of the other five does fail.
+///
+/// The SDM says the constants are rounded by the RC field. This engine gives the
+/// round-to-nearest value in every mode, so this test names round-to-nearest
+/// rather than sweeping RC — a documented limit, pinned as one.
+#[test]
+fn constants_match_the_rom() {
+    for (name, encode) in [
+        (
+            "fld1",
+            (|a: &mut CodeAssembler| a.fld1()) as fn(&mut CodeAssembler) -> _,
+        ),
+        ("fldz", |a: &mut CodeAssembler| a.fldz()),
+        ("fldpi", |a: &mut CodeAssembler| a.fldpi()),
+        ("fldl2e", |a: &mut CodeAssembler| a.fldl2e()),
+        ("fldl2t", |a: &mut CodeAssembler| a.fldl2t()),
+        ("fldlg2", |a: &mut CodeAssembler| a.fldlg2()),
+        ("fldln2", |a: &mut CodeAssembler| a.fldln2()),
+    ] {
+        let insn = seq(|a| {
+            encode(a)?;
+            a.fstp(tbyte_ptr(rsp + X87_DST))
+        });
+        let (hardware, remu) = both_engines_tbyte(&insn);
+        assert_eq!(
+            remu, hardware,
+            "{name} should store the hardware's own eighty bits, not an f64 widened"
+        );
+    }
+}
+
 /// The draw the 100,000-iteration run found, at the roster's own control word.
 ///
 /// `-0x1.ffffffffffffep-1023 / 2.7516439910684216` — the largest-magnitude
 /// subnormal over a value just over 2.75 — has an exact quotient whose 53-bit
 /// rounding sits exactly on a halfway point of the subnormal grid it then has
-/// to be stored onto. The hardware rounds there twice and lands on `…8c`;
-/// remu64 rounds once and lands on `…8b`. Both are one ulp from each other and
-/// remu64's is the correctly-rounded one — it is the hardware that is carrying
-/// a double rounding, which is exactly what a 53-bit-significand register with
-/// a 15-bit exponent does to a subnormal result.
+/// to be stored onto. **Precision control narrows the significand and not the
+/// exponent**, so at PC = 53 that quotient is an ordinary *normal* value in an
+/// 80-bit register and `FSTP m64fp` rounds it a second time; the hardware lands
+/// on `…8c`. The old engine rounded once, straight into an `f64`, and landed on
+/// `…8b` — the correctly-rounded answer to a question the hardware was not
+/// asking.
 ///
-/// This is the residual `double_rounded_slot` exists for. If it ever stops
-/// holding, the emulator's stack is no longer an `f64` and the window above it
-/// should go with it.
+/// remu64 now rounds twice, because it now has the register to round in. This
+/// test went red on that change and its new value is the evidence.
 #[test]
-fn subnormal_quotient_double_rounds_on_the_hardware() {
+fn subnormal_quotient_agrees_with_the_hardware() {
     let insn = seq(|a| {
         use_double_precision(a)?;
         a.fld(qword_ptr(rsp + X87_SRC_A))?;
@@ -1107,20 +1564,23 @@ fn subnormal_quotient_double_rounds_on_the_hardware() {
 
     assert_eq!(
         hardware, 0x8005_d090_8d82_8e8c,
-        "the host's PC=53 fdiv should double-round this quotient onto the subnormal grid"
+        "the host's PC=53 fdiv double-rounds this quotient onto the subnormal grid"
     );
     assert_eq!(
-        remu, 0x8005_d090_8d82_8e8b,
-        "remu64 should round this quotient once, straight to f64"
+        remu, 0x8005_d090_8d82_8e8c,
+        "and remu64 does the same, because it now has an 80-bit register to do \
+         the first rounding in"
     );
-    // The window `double_rounding_diff` opens, stated as the property it is:
-    // same sign, both in the subnormal range, one ulp apart.
-    assert_eq!(hardware >> 63, remu >> 63, "the sign is not in question");
+    // The value the old engine gave, written down so the assertion above cannot
+    // be satisfied by an engine that has quietly gone back to rounding once.
+    assert_ne!(
+        remu, 0x8005_d090_8d82_8e8b,
+        "0x…8b is the singly-rounded answer an f64 stack gives"
+    );
     assert!(
         (hardware & 0x7fff_ffff_ffff_ffff) < 0x0010_0000_0000_0000,
-        "the whole effect lives below the smallest normal"
+        "and the whole effect still lives below the smallest normal"
     );
-    assert_eq!(hardware.abs_diff(remu), 1, "and it is one ulp, never more");
 }
 
 /// The same instruction at the control word real programs actually use.
@@ -1129,17 +1589,18 @@ fn subnormal_quotient_double_rounds_on_the_hardware() {
 /// `0x037F`, a 64-bit significand, and Windows leaves it there. `2^31` divided
 /// by the double immediately below `2^31` is a little over one; the hardware
 /// rounds that at 64 bits, which lands on exactly `1.0`, and the store to
-/// `m64fp` keeps it. remu64 rounds once at 53 bits and gets the next double up.
+/// `m64fp` keeps it. The old engine rounded once at 53 bits and got the next
+/// double up.
 ///
-/// So this is not an exotic corner. Over 100,000 draws of this file's generator
-/// at `0x037F`, `FDIV` diverged on 2.18% of them, `FSQRT` on 2.47%, `FDIVR` on
-/// 0.17% and `FMUL` on 0.001% — always by one ulp, and in the *normal* range,
-/// where the subnormal window above does not apply and could not help. That is
-/// the honest scope of remu64's x87: exact at PC = 53 outside the subnormals,
-/// one ulp adrift at the setting the hardware boots in. Closing it needs an
-/// 80-bit significand in `FpuState`, not a wider tolerance here.
+/// This was never an exotic corner and that was the point of the test. Over
+/// 100,000 draws of this file's generator at `0x037F`, `FDIV` diverged on 2.18%
+/// of them, `FSQRT` on 2.47%, `FDIVR` on 0.17% and `FMUL` on 0.001% — always by
+/// one ulp, always in the *normal* range where no subnormal window applies or
+/// could have helped. Those four numbers are zero now, and
+/// [`arithmetic_at_the_default_control_word`] is the roster that keeps them
+/// there; this test is the single draw a reader can check by eye.
 #[test]
-fn default_precision_control_double_rounds_on_the_hardware() {
+fn default_precision_control_agrees_with_the_hardware() {
     let insn = seq(|a| {
         a.fld(qword_ptr(rsp + X87_SRC_A))?;
         a.fdiv(qword_ptr(rsp + X87_SRC_B))?;
@@ -1153,12 +1614,18 @@ fn default_precision_control_double_rounds_on_the_hardware() {
         "the host's default PC=64 fdiv rounds this quotient to exactly 1.0"
     );
     assert_eq!(
+        remu, 0x3ff0_0000_0000_0000,
+        "and so does remu64, which is the whole deliverable of the 80-bit stack"
+    );
+    // The value the old engine gave. An engine that rounded once at 53 bits
+    // would land here, and this is what says so out loud.
+    assert_ne!(
         remu, 0x3ff0_0000_0000_0001,
-        "remu64 rounds once at 53 bits and gets the next double above 1.0"
+        "0x…01 is what a 53-bit register gives for this quotient"
     );
     assert!(
         (hardware & 0x7fff_ffff_ffff_ffff) > 0x0010_0000_0000_0000,
-        "and it happens in the normal range, which no subnormal window covers"
+        "and it happens in the normal range, where no subnormal window applies"
     );
 }
 
@@ -2232,19 +2699,16 @@ fn fisttp_ignores_the_rounding_control_field() {
 // Reversal is the classic x87 mistake and the reason the pair runs side by
 // side here.
 //
-// They need the same double-precision control word the float arithmetic needs,
-// and for the same reason: the hardware computes at 64 significand bits and
-// stores at 53, remu64 computes at 53. See that section's preamble.
+// They run at the same PC = 53 control word the float arithmetic uses, and it
+// is now a *choice* rather than a necessity: both engines compute at whatever
+// width the field names, so any of the three settings would be green. Keeping
+// this one keeps the roster comparable with the section above it.
 //
-// And they inherit the same residual, in the same three places. The products
-// and quotients declare [`Case::double_rounded_slot`]; the sums and differences
-// do not, because a sum or difference that lands in the subnormal range is
-// *exact* — every value down there is a multiple of `2^-1074` and so is their
-// difference — so it rounds once on both engines. That is the float section's
-// argument and nothing about an integer source changes it, but it was
-// confirmed rather than assumed: `fidiv m16int` diverged at iteration 5,916 of
-// this file's own generator, one ulp, below `2^-1022`, and `fiadd`, `fisub`
-// and `fisubr` did not diverge at all over the full 100,000-draw run.
+// The residual these used to inherit is gone with the rest of it. `fidiv m16int`
+// used to diverge at iteration 5,916 — one ulp, below `2^-1022`, a subnormal
+// quotient the hardware rounded twice and an `f64` engine rounded once — and
+// that is exactly what the 80-bit register file removed. Byte for byte now, all
+// twelve rows.
 //
 // The integer operand comes out of the low half of the generated
 // floating-point draw at [`X87_SRC_B`], which is exactly the arbitrary bit
@@ -2275,22 +2739,16 @@ fn integer_arithmetic() {
     let cases = vec![
         int_arith_case("fiadd m32int", |a| a.fiadd(dword_ptr(rsp + X87_SRC_B))),
         int_arith_case("fiadd m16int", |a| a.fiadd(word_ptr(rsp + X87_SRC_B))),
-        int_arith_case("fimul m32int", |a| a.fimul(dword_ptr(rsp + X87_SRC_B)))
-            .double_rounded_slot(X87_DST),
-        int_arith_case("fimul m16int", |a| a.fimul(word_ptr(rsp + X87_SRC_B)))
-            .double_rounded_slot(X87_DST),
+        int_arith_case("fimul m32int", |a| a.fimul(dword_ptr(rsp + X87_SRC_B))),
+        int_arith_case("fimul m16int", |a| a.fimul(word_ptr(rsp + X87_SRC_B))),
         int_arith_case("fisub m32int", |a| a.fisub(dword_ptr(rsp + X87_SRC_B))),
         int_arith_case("fisub m16int", |a| a.fisub(word_ptr(rsp + X87_SRC_B))),
         int_arith_case("fisubr m32int", |a| a.fisubr(dword_ptr(rsp + X87_SRC_B))),
         int_arith_case("fisubr m16int", |a| a.fisubr(word_ptr(rsp + X87_SRC_B))),
-        int_arith_case("fidiv m32int", |a| a.fidiv(dword_ptr(rsp + X87_SRC_B)))
-            .double_rounded_slot(X87_DST),
-        int_arith_case("fidiv m16int", |a| a.fidiv(word_ptr(rsp + X87_SRC_B)))
-            .double_rounded_slot(X87_DST),
-        int_arith_case("fidivr m32int", |a| a.fidivr(dword_ptr(rsp + X87_SRC_B)))
-            .double_rounded_slot(X87_DST),
-        int_arith_case("fidivr m16int", |a| a.fidivr(word_ptr(rsp + X87_SRC_B)))
-            .double_rounded_slot(X87_DST),
+        int_arith_case("fidiv m32int", |a| a.fidiv(dword_ptr(rsp + X87_SRC_B))),
+        int_arith_case("fidiv m16int", |a| a.fidiv(word_ptr(rsp + X87_SRC_B))),
+        int_arith_case("fidivr m32int", |a| a.fidivr(dword_ptr(rsp + X87_SRC_B))),
+        int_arith_case("fidivr m16int", |a| a.fidivr(word_ptr(rsp + X87_SRC_B))),
     ];
     let mut h = Harness::new();
     h.run_all(cases);
@@ -2791,17 +3249,18 @@ fn restore_reads_back_what_save_wrote() {
 // NaNs. The pinned cases below name the four separations anyway, so none of them
 // depends on a draw being re-found.
 //
-// # What FBLD cannot be held to, and why the cases are shaped around it
+// # What FBLD used to have to be held short of
 //
-// Eighteen digits reach 1.67e18, and the hardware's 64-bit significand holds
-// every one of those exactly while this engine's 53 bits do not. So
-// `fbld; fbstp` — a round trip that never leaves the register — is exact on the
-// host and lossy here for any value above 2^53. The round-trip cases therefore
-// mask the source down to fourteen digits, whose largest value (1.67e14) is
-// inside `f64`, and the *full*-range case stores through `fstp m64fp` instead,
-// where both engines round the same exact integer to a double exactly once and
-// so must agree. That is the `FpuState::st_regs` tradeoff again, bounded rather
-// than papered over: neither case widens the comparison.
+// Eighteen digits reach 1.67e18, which the hardware's 64-bit significand holds
+// exactly and an `f64`'s 53 bits do not. So `fbld; fbstp` — a round trip that
+// never leaves the register — was exact on the host and lossy here for any value
+// above 2^53, and the round-trip cases masked their source down to fourteen
+// digits to stay inside what an `f64` could carry.
+//
+// **The mask is gone.** The register holds every eighteen-digit value exactly,
+// so the round trip runs at full width against arbitrary drawn nibbles. That is
+// four digits of input this suite was not previously allowed to feed, and it is
+// the second thing the 80-bit register file bought here after `FLD m80fp`.
 // ---------------------------------------------------------------------------
 
 /// Plant an `f64` bit pattern at `at` and load it, for the pinned cases whose
@@ -2938,11 +3397,14 @@ fn packed_decimal_stores() {
 }
 
 /// Zero the two highest digit bytes of the packed decimal at `at`, leaving
-/// fourteen digits — at most 1.67e14, which an `f64` holds exactly.
+/// fourteen digits — at most 1.67e14.
 ///
-/// This is the bound on the round-trip cases, and it is the `f64` stack's
-/// tradeoff rather than a weakened comparison: the *bytes* are still compared
-/// exactly, and the only thing given up is the top four digits of the input.
+/// **Kept, and no longer needed for its original reason.** It existed because an
+/// `f64` register could not hold eighteen digits, so a full-width `fbld; fbstp`
+/// round trip was lossy on this engine and exact on the host; the register holds
+/// them all now and the round-trip cases run unmasked. What it still buys is a
+/// second shape of input beside the arbitrary one — a value whose top four digit
+/// nibbles are known to be zero — which is worth one case rather than none.
 fn mask_to_fourteen_digits(a: &mut CodeAssembler, at: i32) -> Result<(), IcedError> {
     a.mov(word_ptr(rsp + at + 7), 0i32)
 }
@@ -2966,10 +3428,22 @@ fn packed_decimal_loads() {
         ),
         // The round trip back out to packed decimal, which is what proves the
         // *renormalisation*: a source nibble of 0xF has to come back as the two
-        // digits 1 and 5. Fourteen digits, for the reason
-        // `mask_to_fourteen_digits` gives.
+        // digits 1 and 5. **All eighteen digits**, arbitrary nibbles, no mask —
+        // the register holds every value the format can express, so the round
+        // trip is exact on both engines and the comparison is the bytes.
         Case::x87(
             "fbld m80bcd; fbstp m80bcd",
+            64,
+            seq(|a| {
+                a.fbld(tbyte_ptr(rsp + X87_SRC_A))?;
+                a.fbstp(tbyte_ptr(rsp + X87_BCD))
+            }),
+        ),
+        // And the same round trip over a source whose top four digits are zero,
+        // which is a different population rather than a weaker one: it is where
+        // the renormalisation carry has room to run all the way up.
+        Case::x87(
+            "fbld m80bcd; fbstp m80bcd (fourteen digits)",
             64,
             seq(|a| {
                 mask_to_fourteen_digits(a, X87_SRC_A)?;
@@ -3233,13 +3707,9 @@ const X87_FX2: i32 = X87_FX + 0x200;
 /// where it should read eight would pass every case above.
 ///
 /// The precision-control preamble is the same one the rest of this section
-/// uses, and for the same reason: the hardware computes at 64 significand bits
-/// and this engine at 53, so the control word is set to double precision or the
-/// last bits of every quotient differ by construction. The `m32fp` rows keep
-/// their result to a `dword` store, which is why none of them needs
-/// [`Case::double_rounded_slot`] -- the rounding to `f32` on the way out
-/// absorbs the difference the `m64fp` quotients need it for. `FMUL m64fp` does
-/// need it, exactly as its `m64fp` siblings above do.
+/// uses. It is no longer load-bearing — both engines compute at whatever width
+/// the PC field names — and it is kept so these rows stay comparable with the
+/// `m64fp` ones they exist to be contrasted against.
 #[test]
 fn arithmetic_against_memory_at_the_other_width() {
     let cases = vec![
@@ -3257,8 +3727,7 @@ fn arithmetic_against_memory_at_the_other_width() {
                 a.fmul(qword_ptr(rsp + X87_SRC_B))?;
                 a.fstp(qword_ptr(rsp + X87_DST))
             }),
-        )
-        .double_rounded_slot(X87_DST),
+        ),
     ];
     let mut h = Harness::new();
     h.run_all(cases);
@@ -3308,18 +3777,15 @@ fn arithmetic_into_a_register_other_than_st0() {
         arith_case("fmul st(1), st(0)", |a| {
             a.fmul_2(st1, st0)?;
             a.fstp(st0)
-        })
-        .double_rounded_slot(X87_DST),
+        }),
         arith_case("fdiv st(1), st(0)", |a| {
             a.fdiv_2(st1, st0)?;
             a.fstp(st0)
-        })
-        .double_rounded_slot(X87_DST),
+        }),
         arith_case("fdivr st(1), st(0)", |a| {
             a.fdivr_2(st1, st0)?;
             a.fstp(st0)
-        })
-        .double_rounded_slot(X87_DST),
+        }),
     ];
     let mut h = Harness::new();
     h.run_all(cases);

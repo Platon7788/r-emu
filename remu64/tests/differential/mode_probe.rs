@@ -1029,7 +1029,7 @@ mod tests {
             |e| e.cpu.k_regs[2] = 1,
             |e| e.cpu.mxcsr ^= 1 << 13,
             |e| e.reg_write(Register::RFLAGS, 0x203),
-            |e| e.cpu.fpu.st_regs[0] = 1.0,
+            |e| e.cpu.fpu.st_regs[0] = remu64::F80::ONE,
         ] {
             let mut other = build();
             mutate(&mut other);

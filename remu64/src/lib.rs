@@ -96,12 +96,14 @@
 pub mod cpu;
 pub mod engine;
 pub mod error;
+pub mod f80;
 pub mod hooks;
 pub mod memory;
 
 pub use cpu::{CpuState, Flags, Register};
 pub use engine::{Engine, EngineMode};
 pub use error::{AccessKind, EmulatorError, Result};
+pub use f80::{Class, F80};
 pub use hooks::{FaultOutcome, HookAction, HookManager, HookType, PortInOutcome};
 pub use memory::{CowMemory, MemoryRegion, OwnedMemory, Permission};
 

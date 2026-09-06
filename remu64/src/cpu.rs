@@ -1,4 +1,5 @@
 use crate::error::{EmulatorError, Result};
+use crate::f80::{Class, F80};
 use bitflags::bitflags;
 use std::fmt;
 
@@ -418,45 +419,52 @@ pub struct DescriptorTableRegister {
 /// x87 FPU state
 #[derive(Debug, Clone)]
 pub struct FpuState {
-    /// FPU register stack (ST0-ST7), stored as 64-bit doubles.
+    /// FPU register stack (ST0-ST7), in the hardware's own 80-bit double
+    /// extended format.
     ///
-    /// The hardware's stack is 80-bit double extended: a 64-bit significand and
-    /// a 15-bit exponent. This one is an `f64` — 53 and 11 — and the difference
-    /// is not a rounding detail, so here is what it costs, measured against the
-    /// host CPU by `tests/differential/x87.rs` rather than estimated.
+    /// **This used to be an `[f64; 8]`, and that was the largest measured
+    /// correctness divergence in the engine.** The record is worth keeping,
+    /// because the shape of the defect is not obvious and the fix is not a
+    /// tolerance.
     ///
-    /// **With precision control set to double** (control word `0x027F`, PC =
-    /// `10b`), which makes the FPU round every result to 53 bits as it goes,
-    /// this model is *exact* for `FADD`, `FSUB`, `FSUBR`, `FMUL`, `FDIV`,
-    /// `FDIVR`, `FSQRT`, `FRNDINT` and `FSCALE` — with one residual. PC does not
-    /// narrow the exponent range, so a result below `2^-1022` sits in a hardware
-    /// register as a *normal* 53-bit value and `FSTP m64fp` rounds it a second
-    /// time onto the subnormal grid, where this engine rounded once. Over
-    /// 1,000,000 draws per operation that showed up 3 times for `FMUL` and twice
-    /// for `FDIV`, always by one ulp and always below `2^-1022`; addition,
-    /// subtraction, `FSQRT` and `FSCALE` cannot reach it at all, and did not.
+    /// Precision control (`FCW[9:8]`) narrows the *significand* and leaves the
+    /// exponent alone. So the hardware computes at 64, 53 or 24 significand bits
+    /// into a register that still has a 15-bit exponent, and the store to
+    /// `m64fp` rounds a **second** time; an engine computing straight into an
+    /// `f64` rounds once. Two populations diverge by one ulp as a result:
     ///
-    /// **At the control word the FPU actually powers up in and `FNINIT` restores
-    /// — `0x037F`, PC = `11b`, a 64-bit significand — this model is one ulp
-    /// adrift on a measurable fraction of results**, because the hardware rounds
-    /// at 64 bits and then again at 53 in the store while this engine rounds
-    /// once. Over 100,000 draws: `FDIV` 2.18%, `FSQRT` 2.47%, `FDIVR` 0.17%,
-    /// `FMUL` 0.001%, `FADD`/`FSUB`/`FSUBR` none. Real x87 code does not set PC,
-    /// so **that is the regime nearly every program this engine runs is in.**
+    /// * results below `2^-1022` at any precision control, which sit in the
+    ///   register as ordinary normals and are put onto the subnormal grid by the
+    ///   store; and
+    /// * at `0x037F` — PC = `11b`, the control word the FPU powers up in, that
+    ///   `FNINIT` restores and that real x87 code does not change — **2.18% of
+    ///   `FDIV` and 2.47% of `FSQRT` results**, plus `FDIVR` 0.17% and `FMUL`
+    ///   0.001%. That is the regime nearly every program this engine runs is in.
     ///
-    /// And `FLD m80fp`/`FSTP m80fp` cannot round-trip a value at all: 11 bits of
-    /// significand and most of the exponent range are gone by construction.
+    /// Both are now zero, because the arithmetic happens where the hardware's
+    /// does: [`crate::f80`] holds add, subtract, multiply, divide and square
+    /// root over a 64-bit significand, honoring both the precision-control and
+    /// the rounding-control fields, and the narrowing to `m32fp`/`m64fp` is a
+    /// separate, second rounding exactly as the store is. `FLD m80fp` and
+    /// `FSTP m80fp` round-trip bit for bit, which retired the oracle exemption
+    /// those two forms used to hold, and `FILD m64int` no longer rounds integers
+    /// past `2^53`.
     ///
-    /// Closing any of this means holding the stack in the extended format —
-    /// Rust has no `f80`, so a software significand-and-exponent implementation
-    /// of at least add, subtract, multiply, divide and square root, plus the
-    /// load and store conversions at all three widths. It is a real project, not
-    /// a patch. Two tests in `tests/differential/x87.rs` —
-    /// `subnormal_quotient_double_rounds_on_the_hardware` and
-    /// `default_precision_control_double_rounds_on_the_hardware` — pin one draw
-    /// from each regime above, so whoever starts that project is told by a
-    /// failing test rather than by this comment.
-    pub st_regs: [f64; 8],
+    /// What is **not** computed at 80 bits, and is documented rather than
+    /// claimed: the transcendentals (`F2XM1`, `FYL2X`, `FYL2XP1`, `FPATAN`,
+    /// `FSIN`, `FCOS`, `FSINCOS`, `FPTAN`) and `FPREM`/`FPREM1` convert to `f64`,
+    /// compute, and convert back. The transcendentals were never bit-exact
+    /// against the hardware and are compared under a tolerance by the oracle;
+    /// `FPREM`'s reduction is exact for any operand pair an `f64` holds, which is
+    /// every pair reachable from a memory load, and loses the low bits of an
+    /// operand built at 64-bit precision in a register.
+    ///
+    /// Two tests in `tests/differential/x87.rs` —
+    /// `subnormal_quotient_agrees_with_the_hardware` and
+    /// `default_precision_control_agrees_with_the_hardware` — pin one draw from
+    /// each precision regime by its exact bytes, so this stays a checked fact
+    /// rather than a paragraph.
+    pub st_regs: [F80; 8],
     /// Top of stack pointer (0-7), ST(0) = st_regs[top]
     pub top: u8,
     /// FPU control word
@@ -477,7 +485,7 @@ pub struct FpuState {
 impl Default for FpuState {
     fn default() -> Self {
         Self {
-            st_regs: [0.0; 8],
+            st_regs: [F80::ZERO; 8],
             top: 0,
             control_word: 0x037F, // Default: all exceptions masked, round to nearest, 64-bit precision
             status_word: 0,
@@ -509,8 +517,20 @@ impl FpuState {
 
     /// Read ST(i)
     #[inline]
-    pub fn read_st(&self, i: u8) -> f64 {
+    pub fn read_st(&self, i: u8) -> F80 {
         self.st_regs[self.st_index(i)]
+    }
+
+    /// Read ST(i) narrowed to an `f64`, round-to-nearest.
+    ///
+    /// A convenience for callers *outside* the engine — tests, tracers, a host
+    /// that wants a number to print. It is lossy by construction: the register
+    /// is 80 bits wide and this is 64 of them. Nothing in `src/` may use it on a
+    /// path that then writes the value back, which is the whole reason
+    /// [`FpuState::st_regs`] stopped being an `f64` array.
+    #[inline]
+    pub fn read_st_f64(&self, i: u8) -> f64 {
+        self.read_st(i).to_f64()
     }
 
     /// The two-bit tag of ST(i) — [`FPU_TAG_VALID`], [`FPU_TAG_ZERO`],
@@ -528,14 +548,14 @@ impl FpuState {
 
     /// Write ST(i)
     #[inline]
-    pub fn write_st(&mut self, i: u8, value: f64) {
+    pub fn write_st(&mut self, i: u8, value: F80) {
         let idx = self.st_index(i);
         self.st_regs[idx] = value;
         self.set_tag(idx, Self::tag_for(value));
     }
 
     /// Push a value onto the FPU stack (decrements TOP and writes to new ST(0))
-    pub fn push(&mut self, value: f64) {
+    pub fn push(&mut self, value: F80) {
         self.top = (self.top.wrapping_sub(1)) & 7;
         self.st_regs[self.top as usize] = value;
         self.set_tag(self.top as usize, Self::tag_for(value));
@@ -543,22 +563,26 @@ impl FpuState {
 
     /// Tag `FSTENV`/`FNSAVE` report for a slot holding `value`
     /// (Intel SDM Vol. 1 Table 8-1): 00 valid, 01 zero, 10 special
-    /// (NaN, infinity or denormal), 11 empty.
+    /// (NaN, infinity, denormal or an unsupported encoding), 11 empty.
     ///
-    /// The tag describes the *register*, and a register holds an 80-bit
-    /// extended value even though this engine stores it as an `f64`. That
-    /// distinction decides the denormal case, and decides it the other way from
-    /// the obvious reading: extended precision has an exponent range vastly
-    /// wider than double's, so every finite nonzero double — subnormal ones
-    /// included — is an ordinary normal number once it is on the stack, and
-    /// tags as valid. Only NaN and infinity are special here.
-    fn tag_for(value: f64) -> u16 {
-        if value == 0.0 {
-            FPU_TAG_ZERO
-        } else if !value.is_finite() {
-            FPU_TAG_SPECIAL
-        } else {
-            FPU_TAG_VALID
+    /// The tag describes the *register*, in the register's own 80-bit format —
+    /// which is the distinction that decides the denormal row, and decides it
+    /// the other way from the obvious reading. Extended precision's exponent
+    /// range is vastly wider than double's, so every finite nonzero `f64`,
+    /// subnormals emphatically included, is an ordinary **normal** number once
+    /// it is on the stack and tags as valid. `FLD m64fp` of `5e-324` followed by
+    /// `FNSTENV` reports valid on the hardware, not special.
+    ///
+    /// A register that genuinely is denormal — exponent field zero, integer bit
+    /// clear — reaches this engine only through `FLD m80fp`, `FRSTOR`,
+    /// `FXRSTOR` or an arithmetic underflow past `2^-16382`, all of which became
+    /// possible when the stack stopped being an `f64`. It tags special, and so
+    /// does an unsupported encoding.
+    fn tag_for(value: F80) -> u16 {
+        match value.class() {
+            Class::Zero => FPU_TAG_ZERO,
+            Class::Normal => FPU_TAG_VALID,
+            Class::Denormal | Class::Infinity | Class::Nan | Class::Unsupported => FPU_TAG_SPECIAL,
         }
     }
 

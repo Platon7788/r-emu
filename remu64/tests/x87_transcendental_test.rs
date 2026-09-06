@@ -112,7 +112,11 @@ fn f2xm1_computes_two_to_the_x_minus_one() {
         run(&mut e, &code, 2);
 
         assert_eq!(e.cpu.fpu.top, 7, "f2xm1 does not move the stack");
-        assert_close(e.cpu.fpu.read_st(0), x.exp2() - 1.0, &format!("f2xm1({x})"));
+        assert_close(
+            e.cpu.fpu.read_st_f64(0),
+            x.exp2() - 1.0,
+            &format!("f2xm1({x})"),
+        );
     }
 }
 
@@ -129,7 +133,7 @@ fn fyl2x_computes_y_log2_x_and_pops() {
 
         assert_eq!(e.cpu.fpu.top, 7, "fyl2x pops: two pushes then one pop -> 7");
         assert_close(
-            e.cpu.fpu.read_st(0),
+            e.cpu.fpu.read_st_f64(0),
             y * x.log2(),
             &format!("{y}*log2({x})"),
         );
@@ -165,7 +169,11 @@ fn fyl2xp1_computes_y_log2_x_plus_one_and_pops() {
 
         assert_eq!(e.cpu.fpu.top, 7, "fyl2xp1 pops");
         let expect = y * x.ln_1p() / std::f64::consts::LN_2;
-        assert_close(e.cpu.fpu.read_st(0), expect, &format!("{y}*log2({x}+1)"));
+        assert_close(
+            e.cpu.fpu.read_st_f64(0),
+            expect,
+            &format!("{y}*log2({x}+1)"),
+        );
     }
 }
 
@@ -181,7 +189,11 @@ fn fpatan_computes_atan2_and_pops() {
         run(&mut e, &code, 3);
 
         assert_eq!(e.cpu.fpu.top, 7, "fpatan pops");
-        assert_close(e.cpu.fpu.read_st(0), y.atan2(x), &format!("atan2({y},{x})"));
+        assert_close(
+            e.cpu.fpu.read_st_f64(0),
+            y.atan2(x),
+            &format!("atan2({y},{x})"),
+        );
     }
 }
 
@@ -205,7 +217,7 @@ fn fsin_computes_sine_and_clears_c2() {
             0,
             "in-range fsin clears C2"
         );
-        assert_close(e.cpu.fpu.read_st(0), x.sin(), &format!("sin({x})"));
+        assert_close(e.cpu.fpu.read_st_f64(0), x.sin(), &format!("sin({x})"));
     }
 }
 
@@ -224,7 +236,7 @@ fn fsin_out_of_range_sets_c2_and_leaves_the_operand() {
         "out-of-range fsin sets C2"
     );
     assert_eq!(
-        e.cpu.fpu.read_st(0),
+        e.cpu.fpu.read_st_f64(0),
         x,
         "out-of-range fsin leaves ST(0) unchanged"
     );
@@ -254,7 +266,7 @@ fn fcos_computes_cosine_and_clears_c2() {
             0,
             "in-range fcos clears C2"
         );
-        assert_close(e.cpu.fpu.read_st(0), x.cos(), &format!("cos({x})"));
+        assert_close(e.cpu.fpu.read_st_f64(0), x.cos(), &format!("cos({x})"));
     }
 }
 
@@ -279,8 +291,16 @@ fn fsincos_pushes_cos_over_sin_and_clears_c2() {
             0,
             "in-range fsincos clears C2"
         );
-        assert_close(e.cpu.fpu.read_st(0), x.cos(), &format!("fsincos cos({x})"));
-        assert_close(e.cpu.fpu.read_st(1), x.sin(), &format!("fsincos sin({x})"));
+        assert_close(
+            e.cpu.fpu.read_st_f64(0),
+            x.cos(),
+            &format!("fsincos cos({x})"),
+        );
+        assert_close(
+            e.cpu.fpu.read_st_f64(1),
+            x.sin(),
+            &format!("fsincos sin({x})"),
+        );
     }
 }
 
@@ -294,7 +314,11 @@ fn fsincos_out_of_range_sets_c2_and_leaves_the_stack() {
 
     assert_eq!(e.cpu.fpu.status_word & FPU_SW_C2, FPU_SW_C2);
     assert_eq!(e.cpu.fpu.top, 7, "out-of-range fsincos does not push");
-    assert_eq!(e.cpu.fpu.read_st(0), x, "out-of-range fsincos leaves ST(0)");
+    assert_eq!(
+        e.cpu.fpu.read_st_f64(0),
+        x,
+        "out-of-range fsincos leaves ST(0)"
+    );
 }
 
 // ----------------------------------------------------------------------- fptan
@@ -319,11 +343,11 @@ fn fptan_pushes_one_over_tan_and_clears_c2() {
             "in-range fptan clears C2"
         );
         assert_eq!(
-            e.cpu.fpu.read_st(0),
+            e.cpu.fpu.read_st_f64(0),
             1.0,
             "fptan's pushed second result is 1.0"
         );
-        assert_close(e.cpu.fpu.read_st(1), x.tan(), &format!("tan({x})"));
+        assert_close(e.cpu.fpu.read_st_f64(1), x.tan(), &format!("tan({x})"));
     }
 }
 
@@ -337,5 +361,9 @@ fn fptan_out_of_range_sets_c2_and_leaves_the_stack() {
 
     assert_eq!(e.cpu.fpu.status_word & FPU_SW_C2, FPU_SW_C2);
     assert_eq!(e.cpu.fpu.top, 7, "out-of-range fptan does not push");
-    assert_eq!(e.cpu.fpu.read_st(0), x, "out-of-range fptan leaves ST(0)");
+    assert_eq!(
+        e.cpu.fpu.read_st_f64(0),
+        x,
+        "out-of-range fptan leaves ST(0)"
+    );
 }
