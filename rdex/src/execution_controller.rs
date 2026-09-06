@@ -31,6 +31,18 @@ where
     /// the caller turned it on, in which case
     /// [`ZeroPageFiller::synthesized_pages`] records every page it invented.
     pub zero_fill: Option<&'b mut ZeroPageFiller>,
+    /// The account of the **synthetic** PEB, when the process built one.
+    ///
+    /// `None` for a dump, whose PEB is real. `Some` turns
+    /// [`on_mem_read`](HookManager::on_mem_read) into the refusal production
+    /// item **X8** asks for: a guest read of a PEB field this layer does not
+    /// model ends the run naming the field, rather than answering with the
+    /// mapped zero and letting the guest branch on it.
+    ///
+    /// Taken from [`ProcessTrait::synthetic_peb`] in [`Self::new`] rather than
+    /// asked for per read, so the cost on the read path is two comparisons
+    /// against a range for a run that has no synthetic PEB at all.
+    peb: Option<crate::peb::SyntheticPeb>,
     pub instruction_count: u64,
 }
 
@@ -46,6 +58,7 @@ where
         symbolizer: Option<&'b mut dyn Symbolizer>,
     ) -> Self {
         Self {
+            peb: process.synthetic_peb(),
             process,
             tracer,
             symbolizer,
@@ -96,6 +109,45 @@ where
         }
 
         Ok(HookAction::Continue)
+    }
+
+    /// Refuse a read of a synthetic PEB field this layer does not model.
+    ///
+    /// The whole of production item **X8**'s "where a field cannot be filled
+    /// honestly, refuse rather than invent", at the one place it can be
+    /// enforced with field granularity. The PEB's page is mapped — a modelled
+    /// field has to be readable — so an unmapped-memory fault cannot be the
+    /// mechanism; this is.
+    ///
+    /// Three things keep it cheap and keep it honest:
+    ///
+    /// - A run whose process built no PEB (every dump) does nothing at all.
+    /// - A read outside the PEB's page is two comparisons.
+    /// - A read *inside* it is only refused while the unmodelled bytes still
+    ///   hold the mapped zeroes. A field the guest itself wrote reads back what
+    ///   the guest put there, and nothing about that is invented — which is
+    ///   also what makes it safe to leave on across a `__try` prologue or any
+    ///   other guest that scribbles on its own environment block.
+    ///
+    /// Returning `Err` from a hook aborts the run with that error, which is
+    /// what [`crate::winapi::loader`] argues for over a plausible null: the
+    /// failure arrives at the moment of use, naming what was wanted.
+    fn on_mem_read(
+        &mut self,
+        engine: &mut Engine<CowMemory<VmMemory>>,
+        address: u64,
+        size: usize,
+    ) -> remu64::Result<()> {
+        let Some(peb) = self.peb.as_ref() else {
+            return Ok(());
+        };
+        if !peb.contains(address, size) {
+            return Ok(());
+        }
+        match peb.refuse_read(address, size, |at| engine.memory.read_u8(at).ok()) {
+            Some(message) => Err(EmulatorError::HookError(message)),
+            None => Ok(()),
+        }
     }
 
     /// Hand an unmapped-memory fault to the zero-page filler.

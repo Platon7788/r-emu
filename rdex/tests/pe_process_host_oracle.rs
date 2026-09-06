@@ -1290,20 +1290,24 @@ mod oracle {
         );
     }
 
-    /// The synthetic TEB has no counterpart on the host, and the one thing that
-    /// *is* checkable about it is checked.
+    /// The synthetic TEB and PEB have no counterpart on the host, and the one
+    /// thing that *is* checkable about them is checked.
     ///
-    /// A TEB belongs to a thread. `LoadLibraryExW` creates no thread, so there is
-    /// no host TEB for this image and no comparison to make — the field values,
-    /// the placement, the size are all this crate's invention and
-    /// `ProcessTrait::teb_is_synthetic` is the record of that.
+    /// A TEB belongs to a thread and a PEB to a process that ran.
+    /// `LoadLibraryExW` creates neither, so there is no host structure for this
+    /// image and no comparison to make — the field values, the placement, the
+    /// size are all this crate's invention, and `ProcessTrait::teb_is_synthetic`
+    /// and `ProcessTrait::synthetic_peb` are the record of that.
     ///
     /// What can be asserted is that the invention did not contaminate the
-    /// comparison above: the TEB span must be disjoint from the image span, so
-    /// every byte and every page right compared against the host belongs to the
-    /// image and not to a page this crate made up.
+    /// comparison above: every synthetic span must be disjoint from the image
+    /// span, so every byte and every page right compared against the host
+    /// belongs to the image and not to a page this crate made up. Written over
+    /// *all* the invented ranges rather than over the TEB by name, so that
+    /// production item X8 adding a PEB — or anything adding a fourth — is
+    /// covered here without this test having to be found and extended.
     #[test]
-    fn the_synthetic_teb_is_outside_what_any_host_mapping_can_answer() {
+    fn the_synthetic_structures_are_outside_what_any_host_mapping_can_answer() {
         if !super::host_can_run_the_oracle() {
             return;
         }
@@ -1327,36 +1331,55 @@ mod oracle {
                  are not synthetic"
             );
 
+            assert!(
+                process.synthetic_peb().is_some(),
+                "`{path}`: a PE has no PEB in it either, so PeProcess must report the one it \
+                 built (production item X8)"
+            );
+
             let image_span = process.base()..process.base() + process.image().size_of_image();
             let ranges = ProcessTrait::captured_ranges(&process);
             assert_eq!(
                 ranges.len(),
-                2,
-                "`{path}`: PeProcess owns the image and the TEB and nothing else, but reported \
-                 {ranges:?}"
+                3,
+                "`{path}`: PeProcess owns the image, the TEB and the PEB and nothing else, but \
+                 reported {ranges:?}"
             );
             assert_eq!(
                 ranges[0],
                 (image_span.start, image_span.end),
                 "`{path}`: the first captured range must be the whole image span, gaps included"
             );
+
+            for &(start, end) in &ranges[1..] {
+                assert!(
+                    end <= image_span.start || start >= image_span.end,
+                    "`{path}`: a synthetic span at {start:#x}..{end:#x} overlaps the image at \
+                     {:#x}..{:#x}, which would mean bytes this crate invented were compared \
+                     against the host as if they came from the file",
+                    image_span.start,
+                    image_span.end
+                );
+                // And the host has nothing there, which is the whole point.
+                let info = region_at(start);
+                assert_ne!(
+                    info.state, MEM_COMMIT,
+                    "`{path}`: something is mapped at the synthetic span's base {start:#x} in \
+                     this process. That is not a correctness failure of the loader, but it means \
+                     the band and the host's address space are not disjoint here and the \
+                     placement should be revisited"
+                );
+            }
+
+            // The two invented structures must also be disjoint from each
+            // other: a PEB whose first bytes are the tail of a TEB would read
+            // plausibly at every field.
             let (teb_start, teb_end) = ranges[1];
+            let (peb_start, peb_end) = ranges[2];
             assert!(
-                teb_end <= image_span.start || teb_start >= image_span.end,
-                "`{path}`: the synthetic TEB at {teb_start:#x}..{teb_end:#x} overlaps the image at \
-                 {:#x}..{:#x}, which would mean bytes this crate invented were compared against \
-                 the host as if they came from the file",
-                image_span.start,
-                image_span.end
-            );
-            // And the host has nothing there, which is the whole point.
-            let info = region_at(teb_start);
-            assert_ne!(
-                info.state, MEM_COMMIT,
-                "`{path}`: something is mapped at the synthetic TEB base {teb_start:#x} in this \
-                 process. That is not a correctness failure of the loader, but it means the TEB \
-                 band and the host's address space are not disjoint here and the placement should \
-                 be revisited"
+                peb_end <= teb_start || peb_start >= teb_end,
+                "`{path}`: the synthetic PEB at {peb_start:#x}..{peb_end:#x} overlaps the \
+                 synthetic TEB at {teb_start:#x}..{teb_end:#x}"
             );
         }
     }

@@ -17,8 +17,12 @@
 //!
 //! **What it does not show.** It is one hand-built image, so it proves the
 //! mechanism and not that any real binary loads: no CRT, no `DllMain`, no TLS
-//! callback, no dependent DLL, no PEB, no exception handling — the Stage 5
-//! non-goals, all of them still true. It says nothing about whether the image
+//! callback, no dependent DLL, no exception handling — the Stage 5 non-goals,
+//! all of them still true. ("No PEB" used to be on that list and is not any
+//! more: production item **X8** landed one, with eight measured fields modelled
+//! and every other field refused by name. See `rdex/src/peb.rs`, and
+//! `rdex/tests/peb_cross_format_oracle.rs` for the comparison it exists to
+//! make.) It says nothing about whether the image
 //! this loader produces matches the one Windows would produce; that is 5.6's
 //! oracle and it is the next wave. And it is 64-bit only: 32-bit images are
 //! refused by name, which [`a_pe32_image_is_refused_rather_than_run_as_64_bit`]
@@ -238,11 +242,29 @@ fn the_teb_is_built_and_says_so() {
         memory.read_u64(teb + 0x40).unwrap(),
         rdex::pe_process::DEFAULT_SYNTHETIC_PROCESS_ID
     );
+    // Production item **X8** filled this in. It used to be zero, and that zero
+    // was the whole defect: the same function reached from a dump got the
+    // process's real PEB and reached from a PE got a null it faulted on.
+    let peb = process
+        .synthetic_peb()
+        .expect("a PE-loaded process builds a PEB and reports it as built");
     assert_eq!(
         memory.read_u64(teb + 0x60).unwrap(),
+        peb.base(),
+        "TEB.ProcessEnvironmentBlock must name the synthetic PEB: `mov rax, gs:[0x60]` is how \
+         code finds it, and a zero here is the X8 defect"
+    );
+    assert_eq!(
+        memory.read_u64(peb.base() + 0x10).unwrap(),
+        process.base(),
+        "PEB.ImageBaseAddress must be where the image really is — this process was *moved*, so a \
+         value taken from the preferred base rather than the actual one shows up right here"
+    );
+    assert_eq!(
+        memory.read_u64(peb.base() + 0x18).unwrap(),
         0,
-        "there is no PEB (production item X8), and zero is the honest encoding of that — a made-up \
-         non-null pointer would fault somewhere unrelated"
+        "PEB.Ldr is deliberately not modelled, so it stays the mapped zero and a guest read of \
+         it fails naming the field — see rdex/src/peb.rs"
     );
     assert_eq!(
         memory.read_u64(teb + 0x08).unwrap(),
@@ -311,6 +333,18 @@ fn captured_ranges_covers_the_whole_image_and_the_teb() {
     assert!(
         ranges.iter().any(|&(start, end)| start == teb && end > teb),
         "the synthetic TEB is memory this process really owns: {ranges:x?}"
+    );
+
+    // And so is the synthetic PEB. If it were missing here, the zero-page
+    // filler would treat its page as fair game to invent — which would turn
+    // every refusal in `peb.rs` into a page of zeroes answered on the fly, the
+    // exact failure that whole module exists to remove.
+    let peb = process
+        .synthetic_peb()
+        .expect("X8: a PE-loaded process has one");
+    assert!(
+        ranges.contains(&(peb.base(), peb.end())),
+        "the synthetic PEB is memory this process really owns: {ranges:x?}"
     );
 }
 

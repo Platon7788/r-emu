@@ -133,6 +133,7 @@
 
 mod imports;
 mod pe;
+mod peb;
 mod probe;
 mod report;
 
@@ -209,7 +210,7 @@ fn repo_root() -> PathBuf {
 
 fn usage() {
     eprintln!(
-        "usage: cargo xtask coverage [--] [--imports] [PATH | @LISTFILE]...\n\
+        "usage: cargo xtask coverage [--] [--imports | --peb] [PATH | @LISTFILE]...\n\
          \n\
          --imports [--have NAME,NAME,...]\n\
          \n\
@@ -220,6 +221,11 @@ fn usage() {
          its completing. `--have` names the APIs that are already implemented,\n\
          so the run also reports the fraction of entry points that never meet\n\
          one that is not. See `imports.rs`.\n\
+         \n\
+         --peb measures a third question over the same sample: which TEB and\n\
+         PEB fields shipped code actually dereferences, ranked by sites and by\n\
+         binaries. It is what sizes rdex's synthetic PEB — see `peb.rs` and\n\
+         production plan item X8.\n\
          \n\
          With no arguments, measures the checked-in reference sample:\n\
          \x20 remu64-coverage/samples/deep64.list  (x64 System32 + toolchain)\n\
@@ -485,6 +491,130 @@ struct RecallTotals {
     decoy: u64,
     /// `mov reg, [slot]` positions: the size of the uncounted third call form.
     reg_load: u64,
+}
+
+/// TEB/PEB field measurement over the sample. `cargo run -p remu64-coverage -- --peb`.
+///
+/// The question it answers is production item **X8**'s: which PEB fields does
+/// shipped code actually reach, so that a synthetic PEB is sized to what is
+/// read rather than to what the structure contains. See [`peb`].
+fn run_peb(args: &[String]) -> Result<ExitCode, String> {
+    let root = repo_root();
+    let entries = entries_from_args(args, &root)?;
+    if entries.is_empty() {
+        return Err("nothing to measure: the sample is empty".to_string());
+    }
+    let (present, skipped) = resolve(entries)?;
+
+    println!("# remu64 TEB/PEB field measurement");
+    println!("binaries measured : {}", present.len());
+    println!("binaries skipped  : {}", skipped.len());
+    for entry in &skipped {
+        println!("  skipped: {}", entry.raw);
+    }
+    println!();
+
+    let started = Instant::now();
+    let mut per_width: BTreeMap<u32, peb::Tally> = BTreeMap::new();
+    let mut unreadable: Vec<String> = Vec::new();
+
+    for entry in &present {
+        let bytes = match std::fs::read(&entry.path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                unreadable.push(format!("{}: {error}", entry.path.display()));
+                continue;
+            }
+        };
+        match peb::measure_file(&bytes) {
+            Some((bitness, tally, had_bytes)) => {
+                per_width
+                    .entry(bitness)
+                    .or_default()
+                    .absorb(&tally, had_bytes);
+            }
+            None => unreadable.push(format!(
+                "{}: not a PE this tool can parse",
+                entry.path.display()
+            )),
+        }
+    }
+
+    // Unreadable inputs are the "could not measure" bucket, and a measurement
+    // that quietly drops one is the failure this whole crate's absent-path rule
+    // exists to prevent. Report every one, and exit non-zero.
+    if !unreadable.is_empty() {
+        println!("## could not be measured ({})", unreadable.len());
+        for line in &unreadable {
+            println!("  - {line}");
+        }
+        println!();
+    }
+
+    for (bitness, tally) in &per_width {
+        println!("## {bitness}-bit sample");
+        println!("  images                       : {}", tally.images);
+        println!(
+            "  images with no exec bytes    : {}",
+            tally.images_without_executable_bytes
+        );
+        println!(
+            "  images reaching the PEB      : {} ({:.1}%)",
+            tally.images_reaching_the_peb,
+            100.0 * tally.images_reaching_the_peb as f64 / tally.images.max(1) as f64
+        );
+        println!(
+            "  PEB pointer loads            : {}",
+            tally.peb_pointer_loads
+        );
+        println!();
+
+        for (title, fields) in [
+            ("PEB fields, by sites", &tally.peb_fields),
+            ("PEB_LDR_DATA fields, by sites", &tally.ldr_fields),
+            ("TEB fields, by sites", &tally.teb_fields),
+        ] {
+            let mut ranked: Vec<(u64, (usize, usize))> =
+                fields.iter().map(|(k, v)| (*k, *v)).collect();
+            ranked.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+            println!("  ### {title}");
+            if ranked.is_empty() {
+                println!("    (none)");
+            }
+            for (offset, (sites, images)) in ranked.iter().take(24) {
+                let name = peb::peb_field_name(*bitness, *offset).unwrap_or("?");
+                println!("    {offset:#06x}  {sites:>6} sites  {images:>3} images  {name}");
+            }
+            if ranked.len() > 24 {
+                println!("    ... and {} more offsets", ranked.len() - 24);
+            }
+            println!();
+        }
+    }
+
+    println!("measured in {:.1}s", started.elapsed().as_secs_f64());
+
+    // The zero-cap on "could not measure". A binary this tool could not read,
+    // or one whose executable sections produced no bytes to decode, contributes
+    // nothing to the ranking — and a ranking quietly taken over fewer binaries
+    // than its heading claims is the failure this whole crate's absent-path rule
+    // exists to prevent. Both buckets are printed above; here they decide the
+    // exit code.
+    let unmeasurable: usize = per_width
+        .values()
+        .map(|tally| tally.images_without_executable_bytes)
+        .sum();
+    if unreadable.is_empty() && unmeasurable == 0 {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        eprintln!(
+            "\ncoverage: {} binaries could not be read and {unmeasurable} produced no decodable \
+             executable bytes; the ranking above was taken over fewer binaries than its heading \
+             names",
+            unreadable.len()
+        );
+        Ok(ExitCode::FAILURE)
+    }
 }
 
 /// Import call-site measurement over the sample. `cargo xtask coverage --imports`.
@@ -1248,9 +1378,20 @@ fn main() -> ExitCode {
     // Windows APIs shipped code actually calls, and from how deep. It shares
     // the sample-list handling and nothing else.
     let imports_mode = args.iter().any(|a| a == "--imports");
-    let args: Vec<String> = args.into_iter().filter(|a| a != "--imports").collect();
-    let outcome = if imports_mode {
+    // `--peb` measures a third thing over the same sample: which TEB and PEB
+    // fields shipped code dereferences, which is what sizes rdex's synthetic
+    // PEB. See `peb.rs`.
+    let peb_mode = args.iter().any(|a| a == "--peb");
+    let args: Vec<String> = args
+        .into_iter()
+        .filter(|a| a != "--imports" && a != "--peb")
+        .collect();
+    let outcome = if imports_mode && peb_mode {
+        Err("--imports and --peb measure different questions; run them one at a time".to_string())
+    } else if imports_mode {
         run_imports(&args)
+    } else if peb_mode {
+        run_peb(&args)
     } else {
         run(&args)
     };

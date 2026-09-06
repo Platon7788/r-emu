@@ -78,7 +78,25 @@ impl<'a> FunctionExecutor<'a> {
             .as_mut()
             .expect("the environment was just installed");
         environment.install(&mut self.vm_context.engine)?;
-        Ok(environment)
+
+        // `PEB.ProcessHeap` and `GetProcessHeap` have to be one number. The
+        // process filled the field from the address-space layout's heap band
+        // when it built its PEB, which is the right answer for every default
+        // configuration — but `WindowsEnvironment::with_heap_region` can have
+        // moved the heap since, and a stale `ProcessHeap` is worse than none: a
+        // guest that allocates through `GetProcessHeap` and frees through its
+        // own inline PEB read would hand the block to an allocator that does
+        // not own it. So the environment's real handle is republished here,
+        // where both facts are in hand, rather than left to agree by luck.
+        let heap_handle = environment.state().heap.handle();
+        if let Some(peb) = self.process.synthetic_peb() {
+            peb.write_process_heap(&mut self.vm_context.engine.memory, heap_handle)?;
+        }
+
+        Ok(self
+            .environment
+            .as_mut()
+            .expect("the environment was just installed"))
     }
 
     /// The emulated Windows API layer, if one has been installed.
@@ -146,10 +164,22 @@ impl<'a> FunctionExecutor<'a> {
 
     /// Whether the TEB behind this executor was built rather than captured —
     /// see [`ProcessTrait::teb_is_synthetic`]. `true` for a process loaded from
-    /// a PE file, where the `ClientId` is invented, the PEB pointer is null and
-    /// the stack bounds are zero.
+    /// a PE file, where the `ClientId` is invented, the stack bounds are zero,
+    /// and the PEB is the one [`synthetic_peb`](Self::synthetic_peb) describes.
     pub fn teb_is_synthetic(&self) -> bool {
         self.process.teb_is_synthetic()
+    }
+
+    /// The account of the synthetic PEB behind this executor, or `None` when
+    /// the PEB is a real one out of a dump.
+    ///
+    /// `Some` is the *complete* list of what is modelled and what is refused —
+    /// see [`crate::peb`] — so a caller reporting a result that rested on a PEB
+    /// field can say which fields those were. Every field not listed there
+    /// fails the run rather than being read, so there is no third category to
+    /// report.
+    pub fn synthetic_peb(&self) -> Option<crate::peb::SyntheticPeb> {
+        self.process.synthetic_peb()
     }
 
     /// The individual `(base_address, size)` ranges whose permission was

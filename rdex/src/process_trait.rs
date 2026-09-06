@@ -88,6 +88,26 @@ pub trait ProcessTrait {
         false
     }
 
+    /// The **synthetic** PEB this source built, if it had to build one.
+    ///
+    /// `None` is the answer for a dump, and it is not "there is no PEB" — a
+    /// dump's PEB is *real*, captured from a process that ran, and nothing in
+    /// this crate is entitled to an opinion about which of its fields are
+    /// meaningful. `Some` means every field was either chosen here with a
+    /// reason or is not modelled at all, which is what lets
+    /// [`ExecutionHooks`](crate::ExecutionHooks) refuse a read of the second
+    /// kind by name instead of answering it with a mapped zero.
+    ///
+    /// Returned by value rather than by reference because
+    /// [`FunctionExecutor`](crate::FunctionExecutor) holds `&dyn ProcessTrait`
+    /// and needs the answer to outlive a borrow of the process across a run
+    /// that also borrows the engine mutably. [`crate::SyntheticPeb`] is a
+    /// handful of integers; cloning it once per run is not a cost worth a
+    /// lifetime.
+    fn synthetic_peb(&self) -> Option<crate::peb::SyntheticPeb> {
+        None
+    }
+
     /// Individual `(base_address, size)` ranges whose permission was guessed,
     /// for a source whose protections are otherwise real.
     ///

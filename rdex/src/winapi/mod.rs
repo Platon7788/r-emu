@@ -106,7 +106,9 @@ use crate::process_trait::{ModuleInfo, ProcessArchitecture, ProcessTrait};
 use crate::syscall::{CallAbi, GuestEngine, SyscallDispatcher, float_argument, integer_argument};
 
 pub use clock::{EMULATED_EPOCH_FILETIME, TICKS_PER_SECOND};
-pub use environment::{CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, FEATURES, SYSTEM_INFO_SIZE};
+pub use environment::{
+    CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, FEATURES, NUMBER_OF_PROCESSORS, SYSTEM_INFO_SIZE,
+};
 pub use fls::{FLS_OUT_OF_INDEXES, FlsSlots};
 pub use heap::{
     DEFAULT_HEAP_BASE, DEFAULT_HEAP_SIZE, HEAP_REALLOC_IN_PLACE_ONLY, HEAP_ZERO_MEMORY,

@@ -20,6 +20,7 @@ pub mod pe_image;
 pub mod pe_imports;
 pub mod pe_process;
 pub mod pe_symbolizer;
+pub mod peb;
 pub mod process_trait;
 pub mod stack_manager;
 pub mod symbolizer;
@@ -46,6 +47,7 @@ pub use pe_imports::{
     BoundImport, ImportBinding, ImportName, PeImport, ThunkWidth, read_pe_imports,
 };
 pub use pe_process::PeProcess;
+pub use peb::{SYNTHETIC_PEB_SIZE, SyntheticPeb};
 pub use process_trait::{MemoryRegion, ModuleInfo, ProcessArchitecture, ProcessTrait};
 pub use stack_manager::StackManager;
 pub use syscall::{CallAbi, GuestEngine, NtStatus, SyscallDispatcher};

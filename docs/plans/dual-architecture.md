@@ -363,8 +363,22 @@ first, with a hardware oracle behind the loader. No 32-bit work is needed for an
 
 **Non-goals, stated plainly and up front:** no dependent DLLs are loaded; no CRT init, no
 `DllMain`, no TLS callbacks run automatically (they are parsed and exposed, so a caller may run
-one deliberately); no PEB; no SEH/VEH dispatch or unwinding; no delay-load; no .NET/CLI images
-(a non-zero COM descriptor is refused naming it); and this is not a sandbox.
+one deliberately); no SEH/VEH dispatch or unwinding — but see the `FS:[0]` carve-out X8 landed,
+below; no delay-load; no .NET/CLI images (a non-zero COM descriptor is refused naming it); and
+this is not a sandbox.
+
+**"No PEB" was a non-goal here and is no longer true.** Production item **X8** landed
+`rdex/src/peb.rs`: a synthetic PEB behind the synthetic TEB, architecture-aware, with the eight
+fields the 101-binary sample measured as reached (`remu64-coverage --peb`) modelled and a stated
+reason for each, and **every other field refused by name** rather than answered with a zero. It
+had to land here rather than in Stage 7 because without it the *same function* reached from a
+dump and from a PE gave different answers, which is the disagreement the finish-line 2×2 exists
+to prevent. `rdex/tests/peb_cross_format_oracle.rs` is that comparison.
+
+The one exception-handling carve-out that came with it: a 32-bit `__try` **prologue** writes
+`FS:[0]` and its epilogue restores it with no exception involved, so `NtTib.ExceptionList` holds
+`0xFFFFFFFF` at 32 bits (and the zero Windows leaves at 64). That is ordinary entry and exit, not
+dispatch, and dispatch remains a non-goal.
 
 ---
 
@@ -487,9 +501,18 @@ Every claim below was checked against the code before it was written down.
   pair of reads show one specific delta.
 - **`RDRAND`, `RDSEED`, `RDMSR`, `WRMSR`, `RDPMC` are unimplemented** — verified, no dispatch
   arm for any of them.
-- **There is no PEB.** `winapi/` models a TEB and nothing else, so `PEB->BeingDebugged`,
-  `NtGlobalFlag` and the heap flags — the classic packer checks — read synthesized zeroes or
-  fault.
+- ~~**There is no PEB.**~~ **Closed by production item X8** (`rdex/src/peb.rs`). A PE-loaded
+  process now gets a synthetic PEB behind its synthetic TEB, placed by
+  `AddressSpaceLayout::peb()` and read at the guest's own offset (`GS:[0x60]` / `FS:[0x30]`).
+  `BeingDebugged` and `NtGlobalFlag` — the classic packer checks — are **modelled and both
+  zero**, and the reason is in the code: nothing is debugging the guest, and the `0x70` heap
+  flags a debugger's presence sets would be a claim about tail/free checking `winapi/heap.rs`
+  does not do. `ImageBaseAddress`, `ProcessHeap`, `NumberOfProcessors`, `BitField`,
+  `InheritedAddressSpace` and `ReadImageFileExecOptions` are modelled too; the field set was
+  chosen by `remu64-coverage --peb` over the same 101-binary sample, not by transcribing a
+  header. **Everything else — `Ldr`, `ProcessParameters`, the activation-context fields —
+  fails the run naming the field** rather than reading a synthesized zero, which is the half of
+  this gap that mattered most.
 - **No `MemoryTrait` implementation speaks the protocol**, so the emulator cannot run *against*
   an external memory view; and the protocol has no way to ask for permissions or to distinguish
   unmapped from denied (`ProtocolMessage`'s error channel is a bare `String`).
@@ -510,9 +533,28 @@ Every claim below was checked against the code before it was written down.
   sequence rather than host entropy, for the same reproducibility reason the TSC already
   documents. CF must be set on success as the SDM requires, and the CPUID bits stay *off* until
   this lands.
-- [ ] **7A.3 A synthetic PEB** with `BeingDebugged`, `NtGlobalFlag` and the heap flags,
+- [x] **7A.3 A synthetic PEB** with `BeingDebugged`, `NtGlobalFlag` and the heap flags,
   reachable from the TEB at the architecture's offset, values chosen by the consumer and
   recorded as synthetic. Depends on Stage 6.3, which makes the TEB layout architecture-aware.
+
+  **Landed early, as production item X8** (`rdex/src/peb.rs`), because it turned out to be a
+  Phase 2 dependency rather than a Stage 7 nicety: without it the *same function* reached from a
+  dump and from a PE gave different answers. Two departures from the sketch above, both
+  deliberate:
+
+  - **The values are not "chosen by the consumer".** `BeingDebugged` and `NtGlobalFlag` are read
+    by exactly the code this tool exists to analyse, so what they say is a decision about what
+    remu64 pretends to be, not a knob. Both are **zero**, and the argument is in the module doc:
+    nothing is debugging the guest, and the `0x70` heap flags a debugger's presence sets would be
+    a claim about tail/free checking `winapi/heap.rs` does not do. If a consumer-settable variant
+    is ever wanted, it should arrive with a reason for each value, not as a builder method.
+  - **Which fields exist was measured, not listed.** `remu64-coverage --peb` ranks every PEB
+    offset shipped code dereferences over the same 101-binary sample. Eight fields are modelled;
+    everything else — including `Ldr` and `ProcessParameters`, which rank *high* — **fails the run
+    naming the field** rather than reading an invented zero.
+
+  Still open from 7A's own perspective: nothing here is settable, and 7A.1's `on_cpuid`/`on_rdtsc`
+  hooks are unaffected.
 
 ## 7B — A state-delta record, in `remu64`, checked against the engine
 

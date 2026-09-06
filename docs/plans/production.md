@@ -1242,8 +1242,29 @@ PE32 image is in neither**, and it is not free work that falls out of the two.
   is the opt-in for reading those bytes as the x86-64 process they literally describe, and is a
   separate function rather than a flag so the choice appears at the call site.
 
-- [ ] **X8. The synthetic PEB (Stage 7A.3) is a dependency of Phase 2, not a Stage 7 nicety, and
-  the ordering currently says otherwise.** `docs/plans/dual-architecture.md`'s own gap list already
+- [x] **X8. The synthetic PEB (Stage 7A.3) is a dependency of Phase 2, not a Stage 7 nicety, and
+  the ordering currently says otherwise.**
+
+  **Landed.** `rdex/src/peb.rs` builds the PEB, `AddressSpaceLayout::peb()` places it at the
+  guest's own width, and `ExecutionHooks::on_mem_read` refuses a read of a field it does not
+  model, naming the field. The field set was **measured**, not listed:
+  `cargo run --release -p remu64-coverage -- --peb` sweeps the same 101-binary sample and ranks
+  every offset shipped code dereferences off `gs:[0x60]` / `fs:[0x30]`. 40 of 58 x64 binaries and
+  30 of 43 x86 ones reach the PEB at all. Eight fields are modelled with a stated reason
+  (`ProcessHeap`, `ImageBaseAddress`, `BeingDebugged`, `NtGlobalFlag`, `BitField`,
+  `NumberOfProcessors`, `InheritedAddressSpace`, `ReadImageFileExecOptions`); `Ldr` and
+  `ProcessParameters` rank high and are **refused on purpose** — a one-module loader list with no
+  `ntdll` is a path no real process takes, and there is no command line, environment or cwd
+  behind `ProcessParameters`. `BeingDebugged` and `NtGlobalFlag` are both zero and the argument
+  for that is in the code, because what they say is a decision about what remu64 pretends to be.
+
+  The deliverable is `rdex/tests/peb_cross_format_oracle.rs`: the same fourteen bytes
+  (`mov rax, gs:[0x60]; mov rax, [rax+0x10]; ret`) run from a PE fixture — at its preferred base
+  *and* relocated — and from a minidump `MiniDumpWriteDump` wrote of the live test process, each
+  required to answer its own image base, the dump half against the host's own
+  `GetModuleHandleW(NULL)`. The `FS:[0]` sub-case landed with it: `NtTib.ExceptionList` holds
+  `0xFFFFFFFF` at 32 bits, which `--peb` measured as touched at 51,514 sites in 42 of the 43
+  32-bit sample binaries — more than every PEB field put together. `docs/plans/dual-architecture.md`'s own gap list already
   records "**There is no PEB.** `winapi/` models a TEB and nothing else", and 7A.3 is the item that
   fixes it — but Stage 7 is P4.3 here, three phases after PE loading lands.
 
@@ -1593,10 +1614,10 @@ the two disagree, the items are right and this is stale.
 | 8 | **Stage 5 wave B** — 5.4 `PeProcess`, 5.5 import binding | **done (`ba2744b`).** X6's genericity question answered by *refusing* the type parameter: the width is a value (`ThunkWidth`) at the one instruction where it is load-bearing, the IAT store, where `encode` refuses an address that does not fit. A parameter on `PeProcess` would not have reached that store. End to end: a hand-built PE loaded at a base it did not ask for, imports bound, a function called, returning `GetCurrentThreadId()` through a bound slot in a read-only `.rdata` **plus** a DIR64-relocated global |
 | 8a | **X10's Tier 0 + Tier 1 shims**, in depth order | **added 2026-09-06. The measurement is done; the wave that acts on it is this row.** `cargo run -p remu64-coverage -- --imports` ranks by how many entry points *reach* a function within three calls, not by import-table entries and never by raw sites. Today's nineteen shims cover **30.6%** of 43,371 shipped entry points against a **28.9%** floor with nothing implemented; the Tier 0 + Tier 1 eighty reach **36.9%**, and across almost the whole curve the median uncovered function is short by exactly *one* API. **Order within the row: the CRT memory cluster (`memset`/`memcpy`/`memcmp`/`memmove` — cheapest correct shims in the ranking and what this project's own example calls), then `RtlSetLastWin32Error` and `RtlNtStatusToDosError`, then the critical-section/SRW cluster *maintaining the structure rather than as no-ops*, then FLS, then `LoadLibraryExW`/`GetModuleHandleExW`.** It does not block Stage 5 and is not blocked by it: the same shims serve the dump path today. What it *does* interact with is 5.5 — an import-binding design that assumes every named import gets a handler will be wrong for the 63% tail, and the honest shape is the one `winapi/mod.rs` already has: an unimplemented import halts by name |
 | 9 | **Stage 5 wave C** — 5.6 the PE-load oracle, plus the `LOAD_LIBRARY_AS_IMAGE_RESOURCE` experiment X6 needs | **done (`8fe78b0`).** 6,176,768 bytes and 1,508 page rights against a real executable Windows load. The IAT is *not* excluded but compared and then measured, because the reference leaves it unbound. Two exclusions, each bisected: the /GS cookie, and `.didat`'s page rights — the only disagreement across 30 DLLs and 220 sections. **The experiment's answer is split**: `LOAD_LIBRARY_AS_IMAGE_RESOURCE` maps a 32-bit image relocated, so the byte half transfers; `DONT_RESOLVE_DLL_REFERENCES` refuses one, so page rights do not |
-| 10 | — | **Phase 2 complete**: `rdex` runs a function out of a 64-bit PE |
+| 10 | — | **Phase 2 complete**: `rdex` runs a function out of a 64-bit PE. **Read row 13 before quoting that sentence**: until X8 landed it meant "a function that never touches the PEB", and the second half was the whole of X8's argument for moving the item forward |
 | 11 | **Stage 6.1 + 6.2** architecture as a fact, `AddressSpaceLayout` | **done (`4b585d9`).** `MinidumpLoader::get_architecture` had returned `X64` unconditionally; an absent system-info stream is now a refusal rather than a default. `address_space.rs` asserts its invariants over `bands()`, so a sixth band is covered by construction, and the trampoline extent is *derived* from the slot count so growing it cannot push an address over `0xFFFF_FFFF`. **An ordering constraint left at the site**: `apply_thread_context` is a second place deciding which segment holds the TEB, and row 12's commit must add its branch in the same commit or a 32-bit context silently moves the TEB from FS to GS |
 | 12 | **Stage 6.3 + 6.4 + X7** TEB layout, 32-bit thread contexts, the WoW64 dump | where the crate's silent wrongness is concentrated; X7 rides with 6.3 because it is the same failure one layer out |
-| 13 | **X8 / 7A.3** the synthetic PEB | immediately after 6.3, which is what makes the offset architecture-aware. Before this, "runs a function out of a PE" means "one that never touches the PEB" |
+| 13 | **X8 / 7A.3** the synthetic PEB | **done.** `rdex/src/peb.rs`, the band from `AddressSpaceLayout::peb()`, and a refusal in `on_mem_read` for every field not modelled. The field set is a **measurement** — `remu64-coverage --peb` over the same 101-binary sample — not a transcription: eight modelled with reasons, `Ldr` and `ProcessParameters` refused on purpose despite ranking high. `rdex/tests/peb_cross_format_oracle.rs` runs the same fourteen bytes from a PE and from a `MiniDumpWriteDump` dump of the live test process and requires each to answer its own image base. The `FS:[0]` sub-case landed with it. **Written against a tree without 6.3's `TebLayout`**, so `crate::peb::teb_link` is the seam to fold into it at merge — the doc on `TebLink` says how, and a test reading the deleted `winapi::TEB_PEB_OFFSET` makes the merge loud |
 | 14 | **X6** PE32 loading | needs 6.1 and 6.2 in front of it, and does *not* need the ABI half — loading an image and calling into it are separable, so the loader gets gated before the ABI does |
 | 15 | **Stage 6.5 + 6.6** the 32-bit ABI, outbound and inbound | |
 | 16 | **Stage 6.7** the 32-bit ABI oracle | ~~blocked on a decision only the user can take: it needs `rustup target add i686-pc-windows-msvc`, which mutates the toolchain~~ — **falsified 2026-09-05: nothing blocks it.** `i686-pc-windows-msvc` is already installed for the pinned 1.98.0 toolchain and links and runs a 32-bit exe (PE machine `0x14c`); this row and the "Build targets" section at the top of this file had disagreed for some time and the section was the right one. The item is unwritten, not blocked. Until it lands the tree must still say the 32-bit ABI is hand-verified while the Win64 ABI is hardware-verified, and that these are not the same claim — that half stands, only the reason changed |

@@ -96,6 +96,20 @@ pub const PROCESSOR_ARCHITECTURE_AMD64: u16 = 9;
 /// on an x64 host. Measured.
 pub const PROCESSOR_AMD_X8664: u32 = 8664;
 
+/// How many processors this environment claims to have: **one**.
+///
+/// It is a `const` rather than a literal in [`write_system_info`] because two
+/// places now answer the question and they must be the same claim, not two
+/// numbers that happen to agree: `GetSystemInfo`'s `dwNumberOfProcessors`, and
+/// `PEB.NumberOfProcessors`, which [`crate::peb`] fills in for a PE-loaded
+/// process and which a guest reads inline instead of calling.
+///
+/// One, because this environment executes one instruction stream — and because
+/// it is the number `ntdll` consults when it decides whether a critical section
+/// should spin at all. One processor, zero spin, and [`super::sync`] stores
+/// zero; the three answers agree because they are one fact.
+pub const NUMBER_OF_PROCESSORS: u32 = 1;
+
 /// The `TEB.ClientId.UniqueThread` this run's thread reports.
 ///
 /// `ClientId` and `ProcessEnvironmentBlock` are `HANDLE`/`PVOID`-shaped: eight
@@ -124,14 +138,10 @@ pub fn being_debugged(engine: &GuestEngine, layout: &TebLayout, teb: u64) -> Res
 
 /// Fill a `SYSTEM_INFO` at `address`.
 ///
-/// `dwNumberOfProcessors` is **1** and `dwActiveProcessorMask` is **1**, which
-/// is the one field here that deliberately disagrees with any modern host.
-/// This environment executes one instruction stream; saying "16 processors"
-/// would send a guest into a thread pool it cannot have, and — the reason it
-/// matters more than it looks — it is the same number `ntdll` consults when it
-/// decides whether a critical section should spin at all. One processor, zero
-/// spin, and [`sync`](super::sync) stores zero. The two answers agree because
-/// they are the same claim.
+/// `dwNumberOfProcessors` is [`NUMBER_OF_PROCESSORS`] and
+/// `dwActiveProcessorMask` is **1**, which is the one field here that
+/// deliberately disagrees with any modern host. See that constant for why one,
+/// and for the two other places that now answer the same question out of it.
 pub fn write_system_info(engine: &mut GuestEngine, address: u64) -> Result<()> {
     let write_u16 = |engine: &mut GuestEngine, at: u64, v: u16| engine.memory.write_u16(at, v);
     write_u16(engine, address, PROCESSOR_ARCHITECTURE_AMD64)?;
@@ -146,7 +156,9 @@ pub fn write_system_info(engine: &mut GuestEngine, address: u64) -> Result<()> {
         .memory
         .write_u64(address + 0x10, MAXIMUM_APPLICATION_ADDRESS)?;
     engine.memory.write_u64(address + 0x18, 1)?;
-    engine.memory.write_u32(address + 0x20, 1)?;
+    engine
+        .memory
+        .write_u32(address + 0x20, NUMBER_OF_PROCESSORS)?;
     engine
         .memory
         .write_u32(address + 0x24, PROCESSOR_AMD_X8664)?;

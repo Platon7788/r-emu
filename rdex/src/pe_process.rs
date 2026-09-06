@@ -57,15 +57,18 @@
 //! # Non-goals, inherited from Stage 5 and restated because they bite here
 //!
 //! No dependent DLL is loaded, so the module list holds exactly one module: this
-//! image. No `DllMain`, no TLS callback and no CRT init runs. **There is no
-//! PEB** — `TEB.ProcessEnvironmentBlock` is zero, which is the honest encoding
-//! of "there is nothing there" and is what
-//! [`environment::being_debugged`](crate::winapi::environment) already reads as
-//! "no debugger". A guest function that reaches `GS:[0x60]` for the loader list
-//! or the process heap gets zero and faults on the dereference, naming the
-//! address. That is production plan item **X8**, which records that the same
-//! function reached from a dump and from a PE disagree here, and it is not
-//! fixed by this wave.
+//! image. No `DllMain`, no TLS callback and no CRT init runs.
+//!
+//! There **is** a PEB, as of production item **X8**, and there is a precise
+//! account of what is in it: [`crate::peb`] models the eight fields the
+//! 101-binary sample measured as reached and **refuses** the rest by name, so a
+//! guest that reaches `GS:[0x60]` for `ImageBaseAddress`, the process heap or
+//! `BeingDebugged` gets the same answer it would get from a dump of the same
+//! program, and one that reaches for the loader list gets an error saying
+//! `PEB.Ldr` rather than an invented zero. Before X8 this field was null and
+//! the same function either faulted or read zeroes depending only on which
+//! input format the analyst happened to have — the two formats disagreeing
+//! about the same code, which is what the finish-line 2×2 exists to prevent.
 
 use std::path::Path;
 use std::rc::Rc;
@@ -76,6 +79,7 @@ use remu64::memory::{MemoryTrait, OwnedMemory};
 
 use crate::address_space::AddressSpaceLayout;
 use crate::pe_image::{MACHINE_AMD64, MACHINE_I386, PeImage};
+use crate::peb::{EXCEPTION_CHAIN_END, SyntheticPeb};
 use crate::process_trait::{ModuleInfo, ProcessArchitecture, ProcessTrait, VmMemory};
 use crate::winapi::TebLayout;
 
@@ -189,6 +193,7 @@ pub struct PeProcess {
     path: Option<String>,
     teb: u64,
     teb_size: u64,
+    peb: SyntheticPeb,
     process_id: u64,
     thread_id: u64,
 }
@@ -265,11 +270,29 @@ impl PeProcess {
         // the same number the moment X6 lets a PE32 image through, at which
         // point a hardcoded `0x0000_7FFD_0000_0000` would be a truncated
         // pointer rather than a wrong one.
-        let teb_band = AddressSpaceLayout::for_architecture(match image.machine() {
+        let architecture = match image.machine() {
             MACHINE_I386 => ProcessArchitecture::X86,
             _ => ProcessArchitecture::X64,
-        })?
-        .teb();
+        };
+        let layout = AddressSpaceLayout::for_architecture(architecture)?;
+        let teb_band = layout.teb();
+        // X8's PEB takes its placement from the same layout, for the same
+        // reason the TEB does: at 32 bits a band above 4 GiB is not a wrong
+        // address but a truncated one, and `FS:[0x30]` has four bytes to hold
+        // this pointer in.
+        let peb = SyntheticPeb::new(
+            architecture,
+            layout.peb().base,
+            image.base(),
+            // The heap band's base *is* the handle `GetProcessHeap` hands back
+            // (see `HeapAllocator::handle`), so this points at the
+            // environment's one heap rather than inventing a second address
+            // for it. If the caller later moves the heap,
+            // `install_windows_environment` re-publishes the real handle
+            // through `SyntheticPeb::write_process_heap`.
+            layout.heap().base,
+            image.base() != image.preferred_base(),
+        )?;
 
         let process = PeProcess {
             image,
@@ -277,10 +300,11 @@ impl PeProcess {
             path: None,
             teb: teb_band.base,
             teb_size: teb_band.size,
+            peb,
             process_id: DEFAULT_SYNTHETIC_PROCESS_ID,
             thread_id: DEFAULT_SYNTHETIC_THREAD_ID,
         };
-        process.check_teb_clears_the_image()?;
+        process.check_synthetic_bands_clear_the_image()?;
         Ok(process)
     }
 
@@ -302,8 +326,29 @@ impl PeProcess {
             );
         }
         self.teb = base;
-        self.check_teb_clears_the_image()?;
+        self.check_synthetic_bands_clear_the_image()?;
         Ok(self)
+    }
+
+    /// Put the synthetic PEB somewhere other than the layout's own band.
+    ///
+    /// The same escape hatch [`with_teb_base`](Self::with_teb_base) is, for the
+    /// same reason and with the same alignment refusal.
+    pub fn with_peb_base(mut self, base: u64) -> Result<Self> {
+        self.peb = SyntheticPeb::new(
+            self.get_architecture(),
+            base,
+            self.base(),
+            self.peb.process_heap(),
+            self.image.base() != self.image.preferred_base(),
+        )?;
+        self.check_synthetic_bands_clear_the_image()?;
+        Ok(self)
+    }
+
+    /// The PEB this process invented, and the account of what is in it.
+    pub fn peb(&self) -> &SyntheticPeb {
+        &self.peb
     }
 
     /// Report a different `ClientId` than
@@ -368,11 +413,15 @@ impl PeProcess {
     /// environment writes later — `LastErrorValue`, the TLS slots — is real in
     /// the sense that this run put it there.
     ///
+    /// `ProcessEnvironmentBlock` points at a PEB this layer built (production
+    /// item **X8**). It is synthetic in exactly the sense this whole method is:
+    /// [`crate::peb`] models eight fields and states a reason for each, and
+    /// reading any other one **fails the run naming the field** rather than
+    /// answering with an invented zero. `NtTib.ExceptionList` holds the SEH
+    /// chain terminator at 32 bits and the zero Windows leaves at 64.
+    ///
     /// What is **not** there, and reads back as zero:
     ///
-    /// - `ProcessEnvironmentBlock`. There is no PEB (production item X8). A
-    ///   guest reaching `GS:[0x60]` for the loader list, the process heap or
-    ///   `BeingDebugged` gets zero and faults on the dereference.
     /// - `NtTib.StackBase` and `NtTib.StackLimit`. The stack is mapped by
     ///   [`FunctionExecutor`](crate::FunctionExecutor), which is a layer this
     ///   type does not know about, so filling these would mean guessing an
@@ -400,26 +449,53 @@ impl PeProcess {
         vec![
             (self.base(), self.base() + self.image.size_of_image()),
             (self.teb, self.teb + self.teb_size),
+            (self.peb.base(), self.peb.end()),
         ]
     }
 
-    /// Refuse a TEB placement that lands inside the image.
+    /// Refuse a TEB or PEB placement that lands inside the image, or on the
+    /// other one.
     ///
     /// `OwnedMemory::map` would refuse the overlap on its own, but from inside
     /// `create_memory`, whose error says only that two ranges collide. Checked
     /// here, the message can say which two and offer
-    /// [`with_teb_base`](Self::with_teb_base).
-    fn check_teb_clears_the_image(&self) -> Result<()> {
+    /// [`with_teb_base`](Self::with_teb_base) or
+    /// [`with_peb_base`](Self::with_peb_base).
+    fn check_synthetic_bands_clear_the_image(&self) -> Result<()> {
         let image_end = self.base() + self.image.size_of_image();
-        if self.teb < image_end && self.base() < self.teb + self.teb_size {
-            bail!(
-                "the synthetic TEB at {:#x}..{:#x} overlaps `{}`, which is mapped at {:#x}..{:#x}. \
-                 Move it with PeProcess::with_teb_base",
+        for (what, base, end, mover) in [
+            (
+                "TEB",
                 self.teb,
                 self.teb + self.teb_size,
-                self.name,
-                self.base(),
-                image_end
+                "PeProcess::with_teb_base",
+            ),
+            (
+                "PEB",
+                self.peb.base(),
+                self.peb.end(),
+                "PeProcess::with_peb_base",
+            ),
+        ] {
+            if base < image_end && self.base() < end {
+                bail!(
+                    "the synthetic {what} at {base:#x}..{end:#x} overlaps `{}`, which is mapped \
+                     at {:#x}..{image_end:#x}. Move it with {mover}",
+                    self.name,
+                    self.base(),
+                );
+            }
+        }
+        // Two invented structures that overlapped each other would be a PEB
+        // whose first bytes are the tail of a TEB. Every field would still read
+        // plausibly, which is the only reason it is worth checking.
+        if self.peb.base() < self.teb + self.teb_size && self.teb < self.peb.end() {
+            bail!(
+                "the synthetic PEB at {:#x}..{:#x} overlaps the synthetic TEB at {:#x}..{:#x}",
+                self.peb.base(),
+                self.peb.end(),
+                self.teb,
+                self.teb + self.teb_size
             );
         }
         Ok(())
@@ -445,11 +521,31 @@ impl PeProcess {
                 )
             })?;
 
+        memory
+            .map(
+                self.peb.base(),
+                self.peb.size() as usize,
+                Permission::READ | Permission::WRITE,
+            )
+            .with_context(|| {
+                format!(
+                    "mapping the synthetic PEB at {:#x} for {:#x} bytes",
+                    self.peb.base(),
+                    self.peb.size()
+                )
+            })?;
+
         // A freshly mapped region is zeroed, so only the non-zero fields are
-        // written. `ProcessEnvironmentBlock` is deliberately not among them:
-        // zero is the honest encoding of "there is no PEB", and it is what
-        // `winapi::environment::being_debugged` already reads as "nothing is
-        // debugging this".
+        // written — and for the PEB, only the modelled ones. Every other byte
+        // stays zero on purpose: that is what `SyntheticPeb::refuse_read` keys
+        // off to tell "a field this layer answers" from "a zero it made up".
+        //
+        // `ProcessEnvironmentBlock` used to be left zero here, and the comment
+        // that said so called zero "the honest encoding of *there is no PEB*".
+        // It was, until X8 built one. Leaving it zero now would be the two
+        // input formats disagreeing about the same code: the dump path points
+        // this field at the process's real PEB, so a function reaching it would
+        // work from a dump and read invented zeroes from a PE.
         //
         // Every offset comes from the [`TebLayout`] for **this image's**
         // architecture, not from a constant. The `X86` arm is unreachable while
@@ -470,15 +566,67 @@ impl PeProcess {
                 _ => memory.write_u64(address, value)?,
             }
         }
-        debug_assert_eq!(
-            memory.read_u64(teb_layout.peb(self.teb)).unwrap_or(1),
-            0,
-            "a mapped region is zeroed, so the PEB pointer is already the null this documents — \
-             read eight bytes at either width, because what is being checked is that nothing was \
-             written there rather than the field's own size"
-        );
+
+        // `TEB.ProcessEnvironmentBlock`, at the offset *this guest's*
+        // architecture reads it from. This is the field X8 is about.
+        Self::write_pointer(
+            &mut memory,
+            teb_layout.peb(self.teb),
+            self.peb.base(),
+            teb_layout.pointer_bytes(),
+        )?;
+
+        // `NtTib.ExceptionList`, at offset 0 in both architectures -- which
+        // is why it is stated here rather than chosen by `TebLayout`. A
+        // 32-bit `__try` prologue writes this and its epilogue restores it
+        // with **no exception involved**, so it needs a plausible terminator
+        // before the prologue ever reads it; `--peb` measured it touched at
+        // 51,514 sites in 42 of 43 32-bit binaries, more than every PEB field
+        // combined. At 64 bits Windows leaves it zero, because x64 SEH is
+        // table-driven and nothing chains through the TIB, so the honest
+        // value there is the zero the mapping already holds.
+        if self.get_architecture() == ProcessArchitecture::X86 {
+            Self::write_pointer(
+                &mut memory,
+                self.teb,
+                EXCEPTION_CHAIN_END,
+                teb_layout.pointer_bytes(),
+            )?;
+        }
+
+        self.peb.write_into(&mut memory)?;
 
         Ok(memory)
+    }
+
+    /// Store a guest pointer at the guest's own width.
+    ///
+    /// The width is a value rather than a type parameter for exactly the reason
+    /// [`crate::pe_imports::ThunkWidth`] is: an 8-byte store into a 4-byte
+    /// field does not fail, it overwrites the next field. In the TEB the field
+    /// after `ProcessEnvironmentBlock` at 32 bits is `LastErrorValue`, which
+    /// Stage 6.3 measured reading back as `0` — a guest that had just failed
+    /// would find `ERROR_SUCCESS`.
+    fn write_pointer(
+        memory: &mut OwnedMemory,
+        at: u64,
+        value: u64,
+        width: u64,
+    ) -> anyhow::Result<()> {
+        match width {
+            4 => {
+                let narrow = u32::try_from(value).map_err(|_| {
+                    anyhow::anyhow!(
+                        "{value:#x} does not fit the 4-byte pointer field at {at:#x}; storing it \
+                         would truncate rather than fail"
+                    )
+                })?;
+                memory.write_u32(at, narrow)?;
+            }
+            8 => memory.write_u64(at, value)?,
+            other => bail!("no {other}-byte pointer store exists"),
+        }
+        Ok(())
     }
 
     fn module_info(&self) -> ModuleInfo {
@@ -544,6 +692,12 @@ impl ProcessTrait for PeProcess {
 
     fn teb_is_synthetic(&self) -> bool {
         PeProcess::teb_is_synthetic(self)
+    }
+
+    /// The PEB this process invented, so a run can refuse a read of a field it
+    /// does not model instead of answering with a zero.
+    fn synthetic_peb(&self) -> Option<SyntheticPeb> {
+        Some(self.peb.clone())
     }
 
     /// Read off the image's own `Machine`, which is what production item 6.1

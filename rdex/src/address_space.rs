@@ -84,7 +84,12 @@ pub const MAX_USER_ADDRESS_32: u64 = 0xFFFF_FFFF;
 const HEAP_BASE_32: u64 = 0x7000_0000;
 /// 32-bit synthetic-TEB band, 1 MiB above the heap's end.
 const TEB_BASE_32: u64 = 0x7020_0000;
-/// 32-bit trampoline band, 2 MiB above the TEB's end.
+/// 32-bit synthetic-PEB band, 1 MiB above the TEB's end. A band of its own
+/// rather than a tail of the TEB's, because the two are separate structures a
+/// guest reaches by separate routes: `FS:[0x30]` names this one, and a
+/// refusal that says "the PEB" has to be able to tell them apart by address.
+const PEB_BASE_32: u64 = 0x7030_0000;
+/// 32-bit trampoline band, 1 MiB above the PEB's end.
 const TRAMPOLINE_BASE_32: u64 = 0x7040_0000;
 /// Where `VirtualAlloc(NULL, …)` starts looking in a 32-bit guest, ~12 MiB
 /// above the trampolines' end.
@@ -116,6 +121,10 @@ const STACK_SIZE_64: u64 = 0x1000_0000;
 /// The synthetic TEB band, whose base is
 /// [`DEFAULT_SYNTHETIC_TEB_BASE`](crate::pe_process::DEFAULT_SYNTHETIC_TEB_BASE).
 const TEB_SIZE_64: u64 = crate::pe_process::SYNTHETIC_TEB_SIZE;
+/// The 64-bit synthetic-PEB band, 1 MiB above the TEB's base — inside the same
+/// gap between the process heap and the trampolines that the TEB sits in, and
+/// where a real x64 process keeps these structures.
+const PEB_BASE_64: u64 = 0x0000_7FFD_0010_0000;
 /// The `VirtualAlloc` band runs from [`DEFAULT_VIRTUAL_BASE`] up to the heap —
 /// 48 GiB, which is exactly the span the old `PLACEMENT_ATTEMPTS` granule count
 /// covered.
@@ -164,6 +173,7 @@ pub struct AddressSpaceLayout {
     stack: Band,
     heap: Band,
     teb: Band,
+    peb: Band,
     trampolines: Band,
     virtual_alloc: Band,
     trampoline_slots: usize,
@@ -196,6 +206,11 @@ impl AddressSpaceLayout {
                     base: crate::pe_process::DEFAULT_SYNTHETIC_TEB_BASE,
                     size: TEB_SIZE_64,
                 },
+                peb: Band {
+                    name: "synthetic PEB",
+                    base: PEB_BASE_64,
+                    size: crate::peb::SYNTHETIC_PEB_SIZE,
+                },
                 trampolines: Band {
                     name: "import trampolines",
                     base: DEFAULT_TRAMPOLINE_BASE,
@@ -224,6 +239,11 @@ impl AddressSpaceLayout {
                     name: "synthetic TEB",
                     base: TEB_BASE_32,
                     size: crate::pe_process::SYNTHETIC_TEB_SIZE,
+                },
+                peb: Band {
+                    name: "synthetic PEB",
+                    base: PEB_BASE_32,
+                    size: crate::peb::SYNTHETIC_PEB_SIZE,
                 },
                 trampolines: Band {
                     name: "import trampolines",
@@ -291,11 +311,12 @@ impl AddressSpaceLayout {
     ///
     /// The whole-layout invariants are checked over this, so adding a band to
     /// the struct and to this array is all it takes to bring it under them.
-    pub fn bands(&self) -> [Band; 5] {
+    pub fn bands(&self) -> [Band; 6] {
         [
             self.virtual_alloc,
             self.heap,
             self.teb,
+            self.peb,
             self.trampolines,
             self.stack,
         ]
@@ -335,6 +356,17 @@ impl AddressSpaceLayout {
     pub fn teb_fields(&self) -> crate::winapi::TebLayout {
         crate::winapi::TebLayout::for_architecture(self.architecture)
             .expect("a validated layout's architecture is one rdex has a TEB layout for")
+    }
+
+    /// Where the synthetic PEB goes for that same process source.
+    ///
+    /// Production item **X8**: the PEB's *placement* is taken from here rather
+    /// than from a constant beside `PeProcess`, so a 32-bit guest gets a PEB
+    /// pointer it can hold in the four bytes `FS:[0x30]` gives it. A band above
+    /// 4 GiB would not be a wrong answer but a truncated pointer, which is the
+    /// failure this whole module exists to make impossible rather than loud.
+    pub fn peb(&self) -> Band {
+        self.peb
     }
 
     /// The page of `INT3` emulated imports live on.
@@ -615,6 +647,29 @@ mod tests {
             layout.teb().base,
             crate::pe_process::DEFAULT_SYNTHETIC_TEB_BASE
         );
+    }
+
+    /// X8: the PEB is a band like the others, so the whole-layout invariants
+    /// above already cover it — that it is page-aligned, that it overlaps
+    /// nothing, and (the one that matters) that a 32-bit guest can name every
+    /// byte of it. This only pins that it is *in* `bands()`, because a band the
+    /// struct has and the array does not is a band nothing checks.
+    #[test]
+    fn the_synthetic_peb_is_one_of_the_bands_the_invariants_run_over() {
+        for layout in layouts() {
+            let peb = layout.peb();
+            assert!(
+                layout.bands().contains(&peb),
+                "{:?}: the PEB band is not in bands(), so no invariant covers it",
+                layout.architecture()
+            );
+            assert_eq!(peb.size, crate::peb::SYNTHETIC_PEB_SIZE);
+            assert!(
+                peb.base >= layout.teb().end(),
+                "{:?}: the PEB is expected above the TEB it hangs off",
+                layout.architecture()
+            );
+        }
     }
 
     /// ARM64 is a `ProcessArchitecture` a dump can report. It is not one this
