@@ -883,3 +883,247 @@ fn the_same_file_at_the_same_base_is_the_same_image() {
     assert_eq!(first.image(), second.image());
     assert_eq!(first.relocations(), second.relocations());
 }
+
+// ---------------------------------------------------------------------------
+// The TLS directory, at both widths — production item X6's last bullet
+// ---------------------------------------------------------------------------
+
+/// `IMAGE_DIRECTORY_ENTRY_TLS`.
+const DIRECTORY_TLS: usize = 9;
+/// Where the fixtures below put their `.tls` section.
+const TLS_RVA: u32 = 0x1000;
+
+/// An image with a TLS directory and two callbacks, at `pointer` bytes a field.
+///
+/// The layout is deliberately *not* symmetric between the widths: the directory
+/// is 24 bytes at 32 bits and 40 at 64, so the callback array starts at a
+/// different offset in the two files even though it is at the same place
+/// relative to the section. That is what makes a reader that used the wrong
+/// structure land on the wrong bytes rather than on a shifted copy of the right
+/// ones.
+fn image_with_tls(pointer: usize) -> (Vec<u8>, u64) {
+    let (mut builder, base) = if pointer == 8 {
+        (PeBuilder::x64(), 0x1_4000_0000u64)
+    } else {
+        (PeBuilder::x86(), 0x1000_0000u64)
+    };
+    let mut data = vec![0u8; 0x200];
+    let directory = tls_directory_bytes(
+        pointer,
+        base + u64::from(TLS_RVA) + 0x100,
+        base + u64::from(TLS_RVA) + 0x120,
+        base + u64::from(TLS_RVA) + 0x140,
+        base + u64::from(TLS_RVA) + 0x080,
+        0x10,
+        0x0030_0000,
+    );
+    data[..directory.len()].copy_from_slice(&directory);
+    // The callback array at section offset 0x80: two entries and a terminator.
+    for (index, callback) in [
+        base + u64::from(TLS_RVA) + 0x180,
+        base + u64::from(TLS_RVA) + 0x1c0,
+        0,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = 0x80 + index * pointer;
+        match pointer {
+            8 => data[at..at + 8].copy_from_slice(&callback.to_le_bytes()),
+            _ => data[at..at + 4].copy_from_slice(&(callback as u32).to_le_bytes()),
+        }
+    }
+    builder
+        .directories
+        .push((DIRECTORY_TLS, TLS_RVA, if pointer == 8 { 40 } else { 24 }));
+    let file = builder
+        .section(SectionSpec::new(
+            ".tls",
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            data,
+        ))
+        .build();
+    (file, base)
+}
+
+/// One `IMAGE_TLS_DIRECTORY`, written at `pointer` bytes a pointer field.
+fn tls_directory_bytes(
+    pointer: usize,
+    raw_start: u64,
+    raw_end: u64,
+    index: u64,
+    callbacks: u64,
+    zero_fill: u32,
+    characteristics: u32,
+) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for value in [raw_start, raw_end, index, callbacks] {
+        match pointer {
+            8 => bytes.extend_from_slice(&value.to_le_bytes()),
+            _ => bytes.extend_from_slice(&(value as u32).to_le_bytes()),
+        }
+    }
+    bytes.extend_from_slice(&zero_fill.to_le_bytes());
+    bytes.extend_from_slice(&characteristics.to_le_bytes());
+    bytes
+}
+
+/// **X6's last bullet.** The same six fields, read out of two structures of
+/// different sizes, must produce the same six answers.
+///
+/// Stage 5's non-goal is that TLS callbacks are *parsed and exposed* though
+/// never run automatically. Until X6 nothing parsed them at any width, so the
+/// non-goal was describing a capability that did not exist; now it exists, and
+/// this is the case that says it exists at **both** widths rather than at the
+/// one the loader was written on.
+#[test]
+fn a_tls_directory_reads_the_same_six_fields_at_either_width() {
+    for pointer in [4usize, 8] {
+        let (file, base) = image_with_tls(pointer);
+        let image = PeImage::load(&file).expect("this image is well formed");
+        assert_eq!(image.is_64_bit(), pointer == 8);
+        let tls = image
+            .tls_directory()
+            .expect("this image's TLS directory is well formed")
+            .expect("this image declares a TLS directory");
+
+        let at = |offset: u64| base + u64::from(TLS_RVA) + offset;
+        assert_eq!(tls.raw_data_start, at(0x100));
+        assert_eq!(tls.raw_data_end, at(0x120));
+        assert_eq!(tls.index_address, at(0x140));
+        assert_eq!(tls.callbacks_address, at(0x080));
+        assert_eq!(tls.size_of_zero_fill, 0x10);
+        assert_eq!(tls.characteristics, 0x0030_0000);
+        assert_eq!(tls.template_size(), Some(0x20 + 0x10));
+        assert_eq!(
+            tls.callbacks,
+            vec![at(0x180), at(0x1c0)],
+            "{pointer}-byte fields: the callback array is null-terminated and holds two entries"
+        );
+    }
+}
+
+/// An image with no TLS directory reads as having none, rather than as having
+/// one full of zeroes.
+#[test]
+fn an_image_with_no_tls_directory_reads_as_none() {
+    let file = PeBuilder::x64().section(text(0x100)).build();
+    let image = PeImage::load(&file).unwrap();
+    assert!(image.tls_directory().unwrap().is_none());
+}
+
+/// A TLS directory whose declared size cannot hold the structure its own
+/// optional header calls for is refused, naming the size.
+///
+/// This is the failure a wrong-width reader produces from the other direction:
+/// a PE32 image declares 24 bytes, and a reader expecting 40 would take
+/// `AddressOfCallBacks` from whatever follows the directory. Refusing on the
+/// declared size is what turns that into a message.
+#[test]
+fn a_tls_directory_too_small_for_its_own_width_is_refused() {
+    let (mut file, _) = image_with_tls(8);
+    // The directory size lives in the data-directory entry, 4 bytes past its
+    // RVA. Shrink it to a PE32-sized 24 in a PE32+ image.
+    let lfanew = u32::from_le_bytes(file[0x3c..0x40].try_into().unwrap()) as usize;
+    let directory_offset = lfanew + 4 + 20 + 112;
+    write32(&mut file, directory_offset + DIRECTORY_TLS * 8 + 4, 24);
+    let image = PeImage::load(&file).unwrap();
+    let error = format!(
+        "{:#}",
+        image
+            .tls_directory()
+            .expect_err("a 24-byte PE32+ TLS directory cannot hold AddressOfCallBacks")
+    );
+    assert!(
+        error.contains("0x18") && error.contains("64"),
+        "the refusal must name the declared size and the width, but said: {error}"
+    );
+}
+
+/// A callback array holding an address outside the image is refused, rather
+/// than handed to a caller as something to run.
+///
+/// This is the shape a wrong-width read takes when it does not fail outright:
+/// `AddressOfCallBacks` comes out of the bytes that hold the 32-bit structure's
+/// `SizeOfZeroFill`/`Characteristics` tail, the array it points at is whatever
+/// happens to be there, and the entries are plausible-looking numbers. Since
+/// exposing the list exists so a caller may *call* one deliberately, an entry
+/// that names nothing in this image is an error and not a value.
+#[test]
+fn a_tls_callback_outside_the_image_is_refused_naming_it() {
+    let pointer = 4usize;
+    let mut builder = PeBuilder::x86();
+    let base = 0x1000_0000u64;
+    let mut data = vec![0u8; 0x200];
+    let directory = tls_directory_bytes(
+        pointer,
+        base + u64::from(TLS_RVA) + 0x100,
+        base + u64::from(TLS_RVA) + 0x120,
+        base + u64::from(TLS_RVA) + 0x140,
+        base + u64::from(TLS_RVA) + 0x080,
+        0,
+        0,
+    );
+    data[..directory.len()].copy_from_slice(&directory);
+    // One entry, pointing a long way past the end of a 0x2000-byte image.
+    data[0x80..0x84].copy_from_slice(&0x1004_5000u32.to_le_bytes());
+    builder.directories.push((DIRECTORY_TLS, TLS_RVA, 24));
+    let file = builder
+        .section(SectionSpec::new(
+            ".tls",
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            data,
+        ))
+        .build();
+    let image = PeImage::load(&file).unwrap();
+    let error = format!(
+        "{:#}",
+        image
+            .tls_directory()
+            .expect_err("a callback outside the image is not something to expose")
+    );
+    assert!(
+        error.contains("0x10045000"),
+        "the refusal must name the address, but said: {error}"
+    );
+}
+
+/// A callback array the walk cannot reach at all is an error naming where it
+/// ran off, not an empty list.
+#[test]
+fn a_tls_callback_array_that_leaves_the_image_is_refused() {
+    let pointer = 4usize;
+    let mut builder = PeBuilder::x86();
+    let base = 0x1000_0000u64;
+    let mut data = vec![0u8; 0x200];
+    let directory = tls_directory_bytes(
+        pointer,
+        base + u64::from(TLS_RVA) + 0x100,
+        base + u64::from(TLS_RVA) + 0x120,
+        base + u64::from(TLS_RVA) + 0x140,
+        // Past the end of the image the section table describes.
+        base + 0x9000,
+        0,
+        0,
+    );
+    data[..directory.len()].copy_from_slice(&directory);
+    builder.directories.push((DIRECTORY_TLS, TLS_RVA, 24));
+    let file = builder
+        .section(SectionSpec::new(
+            ".tls",
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            data,
+        ))
+        .build();
+    let image = PeImage::load(&file).unwrap();
+    let error = format!(
+        "{:#}",
+        image
+            .tls_directory()
+            .expect_err("an array outside the image cannot be walked")
+    );
+    assert!(
+        error.contains("TLS callback array"),
+        "the refusal must name what ran off, but said: {error}"
+    );
+}

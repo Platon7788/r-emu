@@ -812,10 +812,12 @@ Deliverable at the end of Phase 2: **`rdex` runs a function out of a 64-bit PE f
 loader checked against the OS loader.
 
 **This heading used to end "x64 only, no 32-bit work needed", which was true of the deliverable
-and false as a statement about the finish line.** Loading a PE32 image is planned in neither
-Stage 5 nor Stage 6 and does not fall out of them — see **X6** below for what actually differs
-and why one of its questions (what type `PeProcess` is generic over) is cheap to decide **before**
-5.4 is written and expensive afterwards.
+and false as a statement about the finish line.** Loading a PE32 image was planned in neither
+Stage 5 nor Stage 6 and did not fall out of them; **X6** below is where it was planned and it has
+since landed, with its own oracle and its own — deliberately weaker — claim. The question that
+made it worth writing down before 5.4 rather than after (what type `PeProcess` is generic over)
+was answered by refusing the type parameter, and the width lives as a value at the three places
+it decides anything.
 
 ## Phase 3 — the 32-bit process layer
 
@@ -1179,54 +1181,70 @@ finish line; Stage 6 is titled "the 32-bit process layer" and its seven tasks ar
 layer — architecture, address space, TEB, thread contexts, ABI, trampoline, oracle. **Loading a
 PE32 image is in neither**, and it is not free work that falls out of the two.
 
-- [~] **X6. PE32 loading, as its own item, because it is not Stage 5 with a different constant.**
-  **Two of its bullets are now answered by execution rather than by design.** The genericity
-  question is settled: `PeProcess` is generic over *nothing* — the width is a value (`ThunkWidth`)
-  living at the one instruction where it is load-bearing, the store into an IAT slot, where `encode`
-  refuses an address that does not fit. A type parameter would not have reached that store, which is
-  where X6's overwrite bullet is born. And the oracle question is settled **and split**: measured,
-  `LOAD_LIBRARY_AS_IMAGE_RESOURCE` **does** map a 32-bit SysWOW64 image from this 64-bit process with
-  its layout intact and **relocated** (`0x10000000` to about `0x70000000`, a delta that moves all
-  four bytes of every `HIGHLOW`), so the byte-and-relocation half of 5.6's method transfers and now
-  runs; but `DONT_RESOLVE_DLL_REFERENCES` refuses a 32-bit image with `ERROR_BAD_EXE_FORMAT` (193),
-  so the **page-rights half does not**. Both halves are assertions in
-  `rdex/tests/pe_process_host_oracle.rs`, so the day either changes it arrives as a red test rather
-  than as a stale sentence here.
+- [x] **X6. PE32 loading, as its own item, because it is not Stage 5 with a different constant.**
 
-  What actually differs, each of them a silent wrongness rather than a compile error:
-  - **The optional header is a different structure.** `IMAGE_NT_OPTIONAL_HDR32_MAGIC` (`0x10B`)
-    against `0x20B`; `ImageBase`, `SizeOfStackReserve` and the data-directory-adjacent fields are
-    `u32`, and `SizeOfOptionalHeader` moves the section table. `object` reads both, so this is a
-    question of `PeProcess` choosing at run time rather than of parsing — which means it is a
-    question about **which type the rest of the crate is generic over**, and that is a design
-    decision to take before 5.4 is written, not after.
-  - **The import tables are 4 bytes wide, and the ordinal flag is bit 31.** A binder written for
-    PE32+ writes an 8-byte trampoline address into a 4-byte IAT slot and **silently overwrites the
-    next import**. The guest then calls the wrong API with the right arguments — the exact shape
-    of failure `loader.rs:19-25` argues against, arriving through a different door.
-  - **Every trampoline address must fit in 32 bits.** 5.1 sizes the trampoline region and 6.2
-    places the address-space bands; for PE32 those two items are **one** item, and neither says
-    so today. A trampoline above 4 GiB is not a wrong answer, it is a truncated pointer.
-  - **The relocation type is `HIGHLOW`, not `DIR64`.** 5.3 already names both, so this half is
-    covered — recorded here only so the list is complete rather than suggestive.
-  - **`LoadLibraryExW` cannot be the oracle.** A 64-bit process cannot load a 32-bit image *as an
-    image*, so 5.6's method does not transfer to this cell — the same structural break Stage 6.7
-    already records for the 32-bit ABI, arriving in the loader instead. **Settle it by execution
-    before designing around it**, the way the VAES scope and the Mode32 excursion were settled:
-    the open question is whether `LOAD_LIBRARY_AS_IMAGE_RESOURCE` maps a 32-bit image with its
-    section layout and page protections intact from a 64-bit process. If it does, the byte-and-
-    permission half of 5.6 transfers and only the relocation/import half needs another answer. If
-    it does not, say so and the cell's claim is "hand-verified", not "hardware-checked", until
-    something else fills it. **Do not assume either answer; `LoadLibraryExW` returning `NULL` and
-    being treated as a skip is the failure 5.6 already warns about.**
-  - **The TLS directory and load-config are 32-bit structures**, and the non-goals list in Stage 5
-    (no TLS callbacks run automatically, but they are parsed and exposed) has to mean the 32-bit
-    layout here or it exposes garbage.
+  **Landed.** `PeProcess::from_bytes` no longer refuses a PE32 image; it builds a 32-bit process
+  whose every band comes from `AddressSpaceLayout::for_architecture(X86)`. The deliverable is a
+  comparison and not a feature:
 
-  **Ordering: X6 comes after Stage 5 and needs 6.1 and 6.2 in front of it**, because it has no
-  correct architecture to branch on and no 32-bit band to place a trampoline in until those land.
-  It does *not* need the ABI half of Stage 6 (6.5-6.7) — loading an image and calling into it are
-  separable, and separating them means the loader can be gated before the ABI is.
+  > 60,829,696 bytes of 41 32-bit images (41 of them relocated, 1,084,349 `HIGHLOW` sites)
+  > matched a real Windows mapping through `PeProcess`. 0 pages left unmapped inside a section;
+  > 76 pages past what the file backs, asserted zero on our side and reserved on the host's;
+  > `edgehtml.dll` and `mshtml.dll` refused because the host's own choice of base covers a
+  > synthetic band.
+
+  — `rdex/tests/pe_process_host_oracle.rs`, over the same
+  `remu64-coverage/samples/deep32.list` the coverage sweep uses, read from that file rather than
+  copied into the test.
+
+  **What the cell may claim, exactly.** The PE32 loader's **bytes and relocations are
+  hardware-checked**; its **page rights are not**. `DONT_RESOLVE_DLL_REFERENCES` refuses a 32-bit
+  image from a 64-bit process with `ERROR_BAD_EXE_FORMAT` (193), so the only reference that carries
+  page rights will not take one — the same structural break 6.7 records for the 32-bit ABI,
+  arriving in the loader instead. `LOAD_LIBRARY_AS_IMAGE_RESOURCE` *does* map such an image,
+  relocated (`0x10000000` to `0x0012_0000`–`0x77ac_0000` across the sample, deltas that move all
+  four bytes of every `HIGHLOW`), which is the half that transfers and the half that ran. Both
+  halves are assertions, so the day either changes it arrives as a red test rather than as a stale
+  sentence here.
+
+  Where each bullet ended up:
+  - **The optional header is a different structure.** *Done, by 5.2.* `PeImage::load_inner`
+    dispatches on the magic into `load_typed::<ImageNtHeaders32|64>` and stores flat fields —
+    `image_base_field` is `(+28, 4)` at PE32 and `(+24, 8)` at PE32+, and the mapped header's
+    `ImageBase` is compared against the host's at both widths.
+  - **The import tables are 4 bytes wide, and the ordinal flag is bit 31.** *Done, walk and
+    store.* `ThunkWidth` dispatches `object`'s generic `ImportThunkList::next::<Pe>` and sizes the
+    IAT store. 15,154 real 32-bit imports (255 of them by ordinal) from 42 sample modules are read
+    and checked against each linker's own `IMAGE_DIRECTORY_ENTRY_IAT`: 4-byte aligned, distinct,
+    and the slots plus one terminator per descriptor account for the declared directory to within
+    16 bytes of padding. An 8-byte walk accounts for about half, which is what that check is
+    keyed on.
+  - **Every trampoline address must fit in 32 bits.** *Done.* The placement now comes from the
+    layout for the image's own architecture — the 32-bit trampoline band is `0x7040_0000` with its
+    extent derived from the slot count — so it fits by construction. `ThunkWidth::encode`'s
+    refusal stays as the backstop.
+  - **The relocation type is `HIGHLOW`, not `DIR64`.** *Done by 5.3, confirmed rather than
+    re-implemented.* Every applicable relocation across the 41 compared images is asserted to be
+    `HIGHLOW`, and `rewrite_mapped_image_base` refuses a PE32 image asked for a base above 4 GiB
+    rather than truncating the field a guest reads to find itself.
+  - **`LoadLibraryExW` cannot be the oracle.** *Settled by execution, and split* — see the two
+    paragraphs above.
+  - **The TLS directory and load-config are 32-bit structures.** *Done for TLS.*
+    `PeImage::tls_directory` reads `IMAGE_TLS_DIRECTORY` at the image's own width — 24 bytes
+    against 40 — and exposes the callback array without running it, which is what Stage 5's
+    non-goal promised and what nothing in the tree actually did before. 19 real 32-bit system DLLs
+    carry one; **all 19** give a different `AddressOfCallBacks` when the same bytes are read at the
+    PE32+ layout, so the width is load-bearing rather than decorative. **The load config is parsed
+    nowhere, at any width**, and nothing claims otherwise: its one reader is the `/GS`-cookie
+    exclusion in the x64 oracle, which asserts `is_64_bit()` before using PE32+ offsets.
+
+  **Two things this deliberately does not do.** It does not **run** a 32-bit function — that is
+  Stage 6.5-6.7's ABI work, and `bind_pe_imports` now refuses a cross-width bind naming both sides
+  rather than refusing PE32 by machine. And it does not let a 32-bit image be mapped on top of the
+  layout's own synthetic bands: `PeProcess` refuses that placement naming the overlap, which is why
+  2 of the 43 sample modules are compared as refusals. A real 32-bit guest image is based at
+  `0x0040_0000` or `0x1000_0000`, which is why the bands are at `0x70xx_0000`; only the WoW64
+  image-resource loader's choice of base collides with them.
 
 - [x] **X7. A WoW64 dump is not simply an x86 dump.** Done, and the premise was **falsified by the
   fixture it asked for**. Two dumps of the same real 32-bit process were taken on this host
@@ -1301,11 +1319,12 @@ PE32 image is in neither**, and it is not free work that falls out of the two.
   address-space layout rather than leaving it to be discovered by a guest that corrupts its own
   frame.)*
 
-**What this does not change.** The 64-bit path is unaffected, and nothing above is a reason to
-delay Phase 2: X6 sits behind Stage 5 by construction, because it is Stage 5's design decisions
-taken at a second width. The point of writing it down now is that **5.4's "which type is
-`PeProcess` generic over" is cheap to decide before it is written and expensive after**, and that
-question is invisible from inside an x64-only reading of Stage 5.
+**What this did not change.** The 64-bit path is unaffected. X6 sat behind Stage 5 by
+construction, because it is Stage 5's design decisions taken at a second width — and the reason it
+was worth writing down before 5.4 was that **"which type is `PeProcess` generic over" is cheap to
+decide before it is written and expensive after**. That prediction held: the answer (no type
+parameter, a width value at the IAT store) cost one enum, and lifting the refusal afterwards
+touched no signature.
 
 - [ ] **X10. The Windows API shim backlog is ordered by *depth*, and the ordering is now a
   measurement rather than whatever the next example needed.** `rdex` has **126** shims, up
@@ -1627,7 +1646,7 @@ the two disagree, the items are right and this is stale.
 | 11 | **Stage 6.1 + 6.2** architecture as a fact, `AddressSpaceLayout` | **done (`4b585d9`).** `MinidumpLoader::get_architecture` had returned `X64` unconditionally; an absent system-info stream is now a refusal rather than a default. `address_space.rs` asserts its invariants over `bands()`, so a sixth band is covered by construction, and the trampoline extent is *derived* from the slot count so growing it cannot push an address over `0xFFFF_FFFF`. **An ordering constraint left at the site**: `apply_thread_context` is a second place deciding which segment holds the TEB, and row 12's commit must add its branch in the same commit or a 32-bit context silently moves the TEB from FS to GS |
 | 12 | **Stage 6.3 + 6.4 + X7** TEB layout, 32-bit thread contexts, the WoW64 dump | where the crate's silent wrongness is concentrated; X7 rides with 6.3 because it is the same failure one layer out |
 | 13 | **X8 / 7A.3** the synthetic PEB | **done.** `rdex/src/peb.rs`, the band from `AddressSpaceLayout::peb()`, and a refusal in `on_mem_read` for every field not modelled. The field set is a **measurement** — `remu64-coverage --peb` over the same 101-binary sample — not a transcription: eight modelled with reasons, `Ldr` and `ProcessParameters` refused on purpose despite ranking high. `rdex/tests/peb_cross_format_oracle.rs` runs the same fourteen bytes from a PE and from a `MiniDumpWriteDump` dump of the live test process and requires each to answer its own image base. The `FS:[0]` sub-case landed with it. **Written against a tree without 6.3's `TebLayout`**, so `crate::peb::teb_link` is the seam to fold into it at merge — the doc on `TebLink` says how, and a test reading the deleted `winapi::TEB_PEB_OFFSET` makes the merge loud |
-| 14 | **X6** PE32 loading | needs 6.1 and 6.2 in front of it, and does *not* need the ABI half — loading an image and calling into it are separable, so the loader gets gated before the ABI does |
+| 14 | **X6** PE32 loading | **done.** The refusal in `PeProcess::from_bytes` is lifted and every band a 32-bit process uses comes from `AddressSpaceLayout::for_architecture(X86)`; the TLS directory is parsed at the image's own width and its callbacks exposed without being run. The deliverable is the comparison, not the lift: **60,829,696 bytes of 41 SysWOW64 images, all relocated, 1,084,349 `HIGHLOW` sites**, matched against `LOAD_LIBRARY_AS_IMAGE_RESOURCE` through `PeProcess`, over `deep32.list` read from the file that defines it. Plus 15,154 real 32-bit imports checked against their own linkers' `IMAGE_DIRECTORY_ENTRY_IAT`, and 19 real TLS directories that all read differently at the wrong width. **Page rights are not hardware-checked at 32 bits and the claim table says so** — `DONT_RESOLVE_DLL_REFERENCES` refuses a 32-bit image, asserted rather than described. Loading only: **running** a 32-bit function is row 15's |
 | 15 | **Stage 6.5 + 6.6** the 32-bit ABI, outbound and inbound | **done 2026-09-06.** 6.5 is `rdex/src/win32_call.rs`, a *sibling* of `setup_fastcall` rather than a generalisation of it, and `execute_win32_function` enforces `esp_after == entry_esp + 4 + expected_callee_pop` on every 32-bit call — the free independent check Win64 cannot offer, made the path's own gate rather than a test's option. 6.6 makes the argument count a **required parameter of `register`**: all four of `service_trampoline`'s width decisions now come from the architecture, and the callee's arguments are popped. **One plan claim was falsified by the oracle**: the hidden return pointer is the first stack slot in *all four* conventions, not a different place in each — `rustc` and `cl.exe` 14.52 agree |
 | 16 | **Stage 6.7** the 32-bit ABI oracle | ~~blocked on a decision only the user can take: it needs `rustup target add i686-pc-windows-msvc`, which mutates the toolchain~~ — **falsified 2026-09-05: nothing blocks it.** `i686-pc-windows-msvc` is already installed for the pinned 1.98.0 toolchain and links and runs a 32-bit exe (PE machine `0x14c`); this row and the "Build targets" section at the top of this file had disagreed for some time and the section was the right one. ~~The item is unwritten, not blocked.~~ **Written 2026-09-06** — `rdex/tests/win32_abi_oracle.rs`, no child process and no IPC: nine compiler-emitted callees lifted with `PeImage` and run twice, once under `remu64` in `Mode32` and once on this CPU through the Mode32 excursion, plus all 126 registrations checked against the SDK's `_Name@N` decoration (92 `__stdcall` counts and 34 `__cdecl`, against 1,390 import libraries, 0 unresolved). **The 32-bit ABI is hardware-verified**, and the tree no longer says otherwise |
 | 17 | — | **all four cells of the 2×2**, at the oracle strength each has earned |
@@ -1744,15 +1763,27 @@ and it may well lengthen that worklist, which is the point.
 
 | after | 64-bit ISA | 32-bit ISA | Win64 ABI | Win32 ABI | dumps | PE |
 | --- | --- | --- | --- | --- | --- | --- |
-| today (2026-09-06, after 6.5–6.7) | **hardware for 2283 of 2409 encodings, and the other 126 carry a named "a case cannot be written" argument — the CODE64 gap list is empty** (the shipped-binary percentage is a *different denominator* and comes from `cargo xtask coverage`, not from here) | **hardware where the modes differ** (X1 done: the stack width, `PUSHA`/`POPA`, the counter branches, BCD, the decode divergences, the strings); dispatched-only elsewhere | hardware | **hardware** (6.7) | yes | **x64, hardware-checked**; x86 refused by name (**X6**) |
+| today (2026-09-06, after 6.5–6.7) | **hardware for 2283 of 2409 encodings, and the other 126 carry a named "a case cannot be written" argument — the CODE64 gap list is empty** (the shipped-binary percentage is a *different denominator* and comes from `cargo xtask coverage`, not from here) | **hardware where the modes differ** (X1 done: the stack width, `PUSHA`/`POPA`, the counter branches, BCD, the decode divergences, the strings); dispatched-only elsewhere | hardware | **hardware** (6.7) | yes | **both widths load.** x64: every mapped byte *and* every page right against a real Windows load. x86: bytes and relocations against `LOAD_LIBRARY_AS_IMAGE_RESOURCE`, **page rights not** — the reference refuses a 32-bit image |
 | Phase 1 | hardware, **complete** | unchanged — Phase 1 is a 64-bit phase | hardware | — | yes | no |
 | Phase 2 | complete | as X1 left it | hardware | — | yes | **x64, hardware-checked**; x86 not loadable |
-| Phase 3 / X4 | complete | as X1 left it | hardware | **hardware** (6.7) | yes | x64 hardware-checked; x86 only after **X6** |
-| X6 + X7 | complete | as X1 left it | hardware | hardware | **both widths** | **both widths** — x86's oracle strength is X6's open question, not assumed |
+| Phase 3 / X4 | complete | as X1 left it | hardware | **hardware** (6.7) | yes | x64 hardware-checked; x86 loadable, and see the row below for how strongly |
+| X6 + X7 | complete | as X1 left it | hardware | hardware | **both widths** | **both widths, and they are not the same claim.** x64: bytes **and page rights** hardware-checked. x86: **bytes and relocations hardware-checked** (60,829,696 bytes of 41 SysWOW64 images, 1,084,349 `HIGHLOW` sites, against `LOAD_LIBRARY_AS_IMAGE_RESOURCE`); **page rights are not** — `DONT_RESOLVE_DLL_REFERENCES` refuses a 32-bit image with `ERROR_BAD_EXE_FORMAT`, so no reference on this host carries them. Loading only; **running** a 32-bit function is the Win32 ABI column |
 
-**"Today" has caught up with the `Phase 3 / X4` row**, and the only cell still separating them is
-X6's — a PE32 image is refused by name rather than loaded. That row is the forecast; this one is a
-measurement, and the two now differ in exactly one place.
+**The x86 PE cell is deliberately two claims and not one.** Its page rights come from the same
+`characteristics_to_permission` table the x64 cell verifies against Windows — an argument, and a
+good one, but the x64 cell's `false` for `protections_are_synthetic` is backed by 1,508 page rights
+compared against a real load and the x86 cell's is not. "Derived rather than invented" and "checked
+against Windows" are different claims and this table keeps them apart. The refusal that makes the
+second impossible is an assertion
+(`rdex/tests/pe_process_host_oracle.rs::a_thirty_two_bit_image_cannot_be_mapped_executable_from_this_host`),
+so a Windows that starts accepting such a mapping arrives here as a red test rather than as nobody
+noticing.
+
+**"Today" has caught up with the last forecast row.** X6 landed on 2026-09-06, so every cell of
+the 2×2 loads, and the rows below this one are no longer ahead of it. What the forecast never
+claimed, and still must not be read into the table: **loading a 32-bit image and calling a 32-bit
+function are proven separately, and no test yet does both at once.** "Runs 32-bit code out of a
+file" is an inference from two proven halves until one does.
 
 **The 32-bit column said "hardware" at every row before this measurement.** It was reading across
 from the expectation file, which proves a dispatch arm exists — not that the arm is right in

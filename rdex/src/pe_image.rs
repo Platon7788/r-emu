@@ -689,6 +689,18 @@ impl PeImage {
         &self.sections
     }
 
+    /// `OptionalHeader.SizeOfHeaders` — how many bytes of the file are copied
+    /// verbatim to RVA 0.
+    ///
+    /// Public because it is the boundary between the header bytes the file
+    /// supplies and the zero fill up to the first section, and a comparison
+    /// against a Windows mapping that commits only the file-backed pages has to
+    /// know where that boundary is. See
+    /// `rdex/tests/pe_process_host_oracle.rs`.
+    pub fn size_of_headers(&self) -> u32 {
+        self.size_of_headers
+    }
+
     /// Data directory `index` as `(rva, size)`, or `None` when the image
     /// declares fewer directories or leaves the slot empty.
     pub fn data_directory(&self, index: usize) -> Option<(u32, u32)> {
@@ -721,6 +733,218 @@ impl PeImage {
             && self
                 .data_directory(pe::IMAGE_DIRECTORY_ENTRY_BASERELOC)
                 .is_some()
+    }
+
+    /// The image's TLS directory, **at this image's own pointer width**, or
+    /// `None` for an image that declares none.
+    ///
+    /// # Why this is here at all, and why the width is the whole point
+    ///
+    /// Stage 5's non-goals say no TLS callback runs automatically, *"they are
+    /// parsed and exposed, so a caller may run one deliberately"*. Nothing
+    /// parsed them, at either width, until production item **X6** — and X6's
+    /// last bullet is that `IMAGE_TLS_DIRECTORY` is a **different structure**
+    /// at 32 bits, so the moment a PE32 image is accepted, a reader written
+    /// for the 64-bit shape does not fail. It reads `AddressOfCallBacks` out
+    /// of the four bytes that hold the top half of `EndAddressOfRawData` and
+    /// the bottom half of `AddressOfIndex`, and hands back a plausible pointer
+    /// into the image. That is "exposes garbage" in the exact sense the bullet
+    /// meant, and it is the reason this is `40`/`24` rather than `40`.
+    ///
+    /// | field | PE32+ offset | PE32 offset |
+    /// |---|---|---|
+    /// | `StartAddressOfRawData` | 0, 8 bytes | 0, 4 bytes |
+    /// | `EndAddressOfRawData` | 8 | 4 |
+    /// | `AddressOfIndex` | 16 | 8 |
+    /// | `AddressOfCallBacks` | 24 | 12 |
+    /// | `SizeOfZeroFill` | 32, 4 bytes | 16, 4 bytes |
+    /// | `Characteristics` | 36, 4 bytes | 20, 4 bytes |
+    ///
+    /// # These are virtual addresses, and they are already relocated
+    ///
+    /// Every field above the last two is a **VA**, not an RVA — the one place
+    /// in the PE format where the directory holds absolute addresses — which is
+    /// why an image with a TLS directory always carries base relocations for
+    /// them. This runs after [`relocate`](Self::relocate), so the values read
+    /// here are relative to [`base`](Self::base) and not to
+    /// [`preferred_base`](Self::preferred_base). The conversions below subtract
+    /// `base` for exactly that reason, and refuse a value that does not land
+    /// inside the image rather than returning an RVA computed from the wrong
+    /// origin.
+    ///
+    /// **Nothing runs.** [`TlsDirectory::callbacks`] is a list of addresses a
+    /// caller may `call_function` deliberately; this loader does not, and the
+    /// non-goal is unchanged.
+    pub fn tls_directory(&self) -> Result<Option<TlsDirectory>> {
+        let Some((rva, declared_size)) = self.data_directory(pe::IMAGE_DIRECTORY_ENTRY_TLS) else {
+            return Ok(None);
+        };
+        let pointer = if self.is_64_bit() { 8usize } else { 4 };
+        let needed = pointer * 4 + 8;
+        if u64::from(rva) + needed as u64 > self.size_of_image() {
+            bail!(
+                "this image's TLS directory at RVA {rva:#x} needs {needed:#x} bytes at its \
+                 {}-bit layout and the image is only {:#x} bytes",
+                pointer * 8,
+                self.size_of_image()
+            );
+        }
+        if (declared_size as usize) < needed {
+            bail!(
+                "this image declares a {declared_size:#x}-byte TLS directory, too small for the \
+                 {needed:#x}-byte IMAGE_TLS_DIRECTORY{} its optional header's width calls for. \
+                 Reading it anyway would take AddressOfCallBacks from whatever follows",
+                pointer * 8
+            );
+        }
+
+        let at = rva as usize;
+        let field = |index: usize| -> u64 {
+            let start = at + index * pointer;
+            match pointer {
+                8 => u64::from_le_bytes(self.image[start..start + 8].try_into().expect("8 bytes")),
+                _ => u64::from(u32::from_le_bytes(
+                    self.image[start..start + 4].try_into().expect("4 bytes"),
+                )),
+            }
+        };
+        let tail = at + pointer * 4;
+        let size_of_zero_fill =
+            u32::from_le_bytes(self.image[tail..tail + 4].try_into().expect("4 bytes"));
+        let characteristics =
+            u32::from_le_bytes(self.image[tail + 4..tail + 8].try_into().expect("4 bytes"));
+
+        let callbacks_va = field(3);
+        let callbacks = self.read_tls_callbacks(callbacks_va, pointer)?;
+
+        Ok(Some(TlsDirectory {
+            raw_data_start: field(0),
+            raw_data_end: field(1),
+            index_address: field(2),
+            callbacks_address: callbacks_va,
+            size_of_zero_fill,
+            characteristics,
+            callbacks,
+        }))
+    }
+
+    /// The null-terminated array of callback VAs at `va`, read at `pointer`
+    /// bytes a step.
+    ///
+    /// A **null** `AddressOfCallBacks` is the ordinary case — an image with
+    /// `__declspec(thread)` data and no `TlsCallback` writes zero — and means
+    /// no callbacks, not a malformed directory. A non-null one that does not
+    /// point inside the image is an error, because the alternative is handing a
+    /// caller a list of addresses to call that came from reading the wrong
+    /// bytes.
+    fn read_tls_callbacks(&self, va: u64, pointer: usize) -> Result<Vec<u64>> {
+        if va == 0 {
+            return Ok(Vec::new());
+        }
+        let mut callbacks = Vec::new();
+        let mut cursor = va;
+        loop {
+            let Some(rva) = cursor.checked_sub(self.base).filter(|rva| {
+                rva.checked_add(pointer as u64)
+                    .is_some_and(|end| end <= self.size_of_image())
+            }) else {
+                bail!(
+                    "this image's TLS callback array runs to {cursor:#x}, outside the {:#x} bytes \
+                     mapped at {:#x}. The array is null-terminated and these are virtual \
+                     addresses, so either the terminator is missing or the directory was read at \
+                     the wrong width",
+                    self.size_of_image(),
+                    self.base
+                );
+            };
+            let start = rva as usize;
+            let entry = match pointer {
+                8 => u64::from_le_bytes(self.image[start..start + 8].try_into().expect("8 bytes")),
+                _ => u64::from(u32::from_le_bytes(
+                    self.image[start..start + 4].try_into().expect("4 bytes"),
+                )),
+            };
+            if entry == 0 {
+                return Ok(callbacks);
+            }
+            // Every entry is checked, not just the cursor. The whole point of
+            // exposing this list is that a caller may deliberately *call* one
+            // of these addresses, and an address that is not inside the image
+            // is the "exposes garbage" outcome X6's bullet names — most likely
+            // because the directory was read at the wrong width, since the
+            // 32-bit structure's tail is where the 64-bit one's
+            // `AddressOfCallBacks` lives. Measured over the 19 real 32-bit
+            // system DLLs that carry a TLS directory: every callback is inside
+            // its own image.
+            if entry < self.base || entry >= self.base + self.size_of_image() {
+                bail!(
+                    "this image's TLS callback array at {va:#x} holds {entry:#x}, which is not \
+                     inside the {:#x} bytes mapped at {:#x}. A callback address outside the image \
+                     is not something to hand a caller to run",
+                    self.size_of_image(),
+                    self.base
+                );
+            }
+            // A bound: an image claiming more TLS callbacks than this has a
+            // corrupt array, and walking it to the end of the image to find out
+            // is how a parser becomes a denial of service.
+            if callbacks.len() >= MAX_TLS_CALLBACKS {
+                bail!(
+                    "this image's TLS callback array at {va:#x} has more than \
+                     {MAX_TLS_CALLBACKS} entries without a null terminator"
+                );
+            }
+            callbacks.push(entry);
+            cursor += pointer as u64;
+        }
+    }
+}
+
+/// The most TLS callbacks [`PeImage::tls_directory`] will walk before calling
+/// the array malformed. Real images have one or two; the CRT registers one.
+const MAX_TLS_CALLBACKS: usize = 4096;
+
+/// An image's TLS directory, read at the image's own pointer width.
+///
+/// Every address here is a **virtual address at the base the image was mapped
+/// at**, not an RVA — see [`PeImage::tls_directory`] for why, and for the two
+/// different structures this one type is read out of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsDirectory {
+    /// `StartAddressOfRawData`: where the template for each thread's TLS block
+    /// begins.
+    pub raw_data_start: u64,
+    /// `EndAddressOfRawData`.
+    pub raw_data_end: u64,
+    /// `AddressOfIndex`: where the loader stores the TLS index it assigned.
+    /// Nothing here assigns one — no thread is created — so this is exposed
+    /// rather than written.
+    pub index_address: u64,
+    /// `AddressOfCallBacks`, or `0` for an image with TLS data and no
+    /// callbacks.
+    pub callbacks_address: u64,
+    /// `SizeOfZeroFill`: bytes past the raw template that are zeroed.
+    pub size_of_zero_fill: u32,
+    /// `Characteristics`, whose only defined content is the alignment in bits
+    /// 20-23.
+    pub characteristics: u32,
+    /// Every callback address in the array, in order, with the null terminator
+    /// dropped. **Empty is the common case.** Nothing runs these; Stage 5's
+    /// non-goal is that they are parsed and exposed so a caller can run one
+    /// deliberately.
+    pub callbacks: Vec<u64>,
+}
+
+impl TlsDirectory {
+    /// Bytes of the per-thread TLS template, raw plus zero fill.
+    ///
+    /// `None` when `EndAddressOfRawData` is below `StartAddressOfRawData`,
+    /// which is a malformed directory rather than an empty one — reported as
+    /// an absence here because this is a query and not a load.
+    pub fn template_size(&self) -> Option<u64> {
+        self.raw_data_end
+            .checked_sub(self.raw_data_start)?
+            .checked_add(u64::from(self.size_of_zero_fill))
     }
 }
 

@@ -366,7 +366,9 @@ first, with a hardware oracle behind the loader. No 32-bit work is needed for an
 
 **Non-goals, stated plainly and up front:** no dependent DLLs are loaded; no CRT init, no
 `DllMain`, no TLS callbacks run automatically (they are parsed and exposed, so a caller may run
-one deliberately); no SEH/VEH dispatch or unwinding — but see the `FS:[0]` carve-out X8 landed,
+one deliberately — `PeImage::tls_directory`, at the image's **own** width, since production item
+X6; before X6 nothing parsed them at any width and this clause described a capability that did not
+exist); no SEH/VEH dispatch or unwinding — but see the `FS:[0]` carve-out X8 landed,
 below; no delay-load; no .NET/CLI images (a non-zero COM descriptor is refused naming it); and
 this is not a sandbox.
 
@@ -689,5 +691,5 @@ this table**; the census prints both, floored, on every run.
 | Stage 4 | hardware, complete | as above, plus 4B's semantics | hardware | — | yes, x64 only | no |
 | X9 | hardware, complete | **hardware, or a checked twin-coverage classification that is counted separately and never called covered** | hardware | — | yes, x64 only | no |
 | Stage 5 | hardware, complete | as X9 left it | hardware | — | yes, x64 only | **yes, x64, hardware-checked** |
-| Stage 6.6 | hardware, complete | as X9 left it | hardware | **hand-written** | yes, both widths | yes, x64; x86 only after X6 |
+| Stage 6.6 | hardware, complete | as X9 left it | hardware | **hand-written** | yes, both widths | x64 bytes **and page rights** hardware-checked; **x86 bytes and relocations hardware-checked, page rights not** — production item X6, and the two halves are not one claim |
 | Stage 6.7 | hardware, complete | as X9 left it | hardware | **hardware** | yes, both widths | as above |

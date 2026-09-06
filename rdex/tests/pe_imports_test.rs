@@ -12,16 +12,19 @@
 //!
 //! **The width is X6's silent wrongness.** A binder written for PE32+ writes an
 //! 8-byte address into a 4-byte slot and overwrites the next import, so the
-//! guest calls the wrong API with the right arguments. `PeProcess` refuses PE32
-//! images and will until X6 lands, but `PeImage` reads them today — so the
-//! reading half of the width decision is gated here, at 32 bits, now, rather
-//! than being discovered when the process layer catches up.
+//! guest calls the wrong API with the right arguments. Both halves are gated
+//! here: the *read*, by parsing the same import directory at both widths and
+//! requiring the same names out of 4-byte and 8-byte thunks; and the *store*,
+//! by binding a real PE32 process and reading its neighbour's slot back. Since
+//! X6 the store half runs against an actual 32-bit `PeProcess` whose
+//! trampolines come from the sub-4-GiB band, so it checks the placement as well
+//! as the narrowing.
 
 mod pe_fixture;
 
 use pe_fixture::*;
 use rdex::pe_imports::{ImportName, ThunkWidth, read_pe_imports};
-use rdex::{FunctionExecutor, PeImage, PeProcess};
+use rdex::{AddressSpaceLayout, FunctionExecutor, PeImage, PeProcess, ProcessArchitecture};
 use remu64::memory::MemoryTrait as _;
 
 /// An import this environment implements, one it does not, and one by ordinal —
@@ -345,24 +348,113 @@ fn binding_before_the_environment_exists_is_refused_naming_the_call_that_is_miss
     );
 }
 
-/// A PE32 image handed to a 64-bit executor is refused by name rather than
-/// bound with truncated pointers. See the X6 table on `PeProcess`.
+/// **X6's trampoline bullet, end to end.** A PE32 image bound in a 32-bit
+/// process gets trampoline addresses that fit its four-byte slots — because the
+/// band they come from is below 4 GiB, not because the store truncated them.
+///
+/// The two halves are checked separately on purpose: that every slot holds four
+/// bytes and the fifth is untouched (the *store*), and that every trampoline is
+/// inside the layout's own 32-bit band (the *placement*). A binder could get the
+/// first right and the second wrong by narrowing an address it should have
+/// refused, and that is the bug the bullet is about.
 #[test]
-fn binding_a_pe32_image_is_refused_naming_the_architecture() {
-    let (file64, _) = image_importing_three_kinds(8);
-    let process = PeProcess::from_bytes("fixture.dll", &file64).unwrap();
+fn a_pe32_image_binds_to_trampolines_that_fit_its_four_byte_slots() {
+    let (file, blob) = image_importing_three_kinds(4);
+    let process = PeProcess::from_bytes("thirty-two.dll", &file)
+        .expect("a PE32 image is loaded rather than refused, as of X6");
     let mut executor = FunctionExecutor::new(&process).unwrap();
     executor.install_windows_environment().unwrap();
+    let binding = executor
+        .bind_pe_imports(process.image())
+        .expect("a 32-bit image binds against a 32-bit layout");
 
+    let band = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86)
+        .unwrap()
+        .trampolines();
+    assert_eq!(binding.len(), 3, "three imports, three slots");
+    for entry in binding.entries() {
+        assert!(
+            entry.trampoline >= band.base && entry.trampoline < band.end(),
+            "`{}` was bound to {:#x}, outside the 32-bit trampoline band {:#x}..{:#x}",
+            entry.name,
+            entry.trampoline,
+            band.base,
+            band.end()
+        );
+        assert!(
+            u32::try_from(entry.trampoline).is_ok(),
+            "`{}` was bound to {:#x}, which a 4-byte IAT slot cannot hold",
+            entry.name,
+            entry.trampoline
+        );
+    }
+
+    // The store, read back at the guest's width. The fifth byte of each slot
+    // belongs to the *next* import, so an 8-byte store would show up as the
+    // next slot holding the high half of its neighbour's address instead of its
+    // own trampoline.
+    let memory = &executor.vm_context.engine.memory;
+    for name in ["GetCurrentThreadId", "SomeApiNobodyHasWritten"] {
+        let slot = binding
+            .iat_address_of(name)
+            .unwrap_or_else(|| panic!("`{name}` was not bound"));
+        assert_eq!(
+            u64::from(memory.read_u32(slot).unwrap()),
+            binding.trampoline_of(name).unwrap(),
+            "`{name}`'s slot must hold its own trampoline in four bytes"
+        );
+    }
+    let first = blob.slot_of("GetCurrentThreadId");
+    let second = blob.slot_of("SomeApiNobodyHasWritten");
+    assert_eq!(
+        second - first,
+        4,
+        "this fixture's slots must be adjacent for the spill check below to mean anything"
+    );
+    assert_eq!(
+        u64::from(memory.read_u32(process.base() + u64::from(second)).unwrap()),
+        binding.trampoline_of("SomeApiNobodyHasWritten").unwrap(),
+        "the second slot must hold its own trampoline; an eight-byte store into the first would \
+         have left the high half of that address here"
+    );
+}
+
+/// Binding across widths is refused naming both, rather than half-working.
+///
+/// This used to be "a PE32 image is refused because the executor is 64-bit".
+/// The refusal it became is stronger: what matters is that the image and the
+/// *guest* agree, because the trampolines come from the guest's layout. A PE32+
+/// image bound into a 32-bit guest is the direction nothing else catches —
+/// every address fits, so `ThunkWidth::encode` is happy, and the guest reads
+/// 8-byte slots it will call through 4 bytes at a time.
+#[test]
+fn binding_an_image_of_the_other_width_is_refused_naming_both() {
     let (file32, _) = image_importing_three_kinds(4);
-    let image32 = PeImage::load(&file32).unwrap();
+    let (file64, _) = image_importing_three_kinds(8);
 
+    // A 64-bit guest, handed a 32-bit image.
+    let process64 = PeProcess::from_bytes("sixty-four.dll", &file64).unwrap();
+    let mut executor = FunctionExecutor::new(&process64).unwrap();
+    executor.install_windows_environment().unwrap();
     let error = executor
-        .bind_pe_imports(&image32)
-        .expect_err("a 32-bit image cannot be bound to trampolines above 4 GiB")
+        .bind_pe_imports(&PeImage::load(&file32).unwrap())
+        .expect_err("a 32-bit image cannot be bound against a 64-bit layout")
         .to_string();
     assert!(
-        error.contains("X6"),
-        "the refusal must point at where 32-bit loading is scheduled, but said: {error}"
+        error.contains("X86") && error.contains("X64"),
+        "the refusal must name both sides, but said: {error}"
+    );
+
+    // And the direction that nothing downstream would have caught.
+    let process32 = PeProcess::from_bytes("thirty-two.dll", &file32).unwrap();
+    let mut executor = FunctionExecutor::new(&process32).unwrap();
+    executor.install_windows_environment().unwrap();
+    let error = executor
+        .bind_pe_imports(&PeImage::load(&file64).unwrap())
+        .expect_err("a 64-bit image cannot be bound against a 32-bit layout")
+        .to_string();
+    assert!(
+        error.contains("X86") && error.contains("X64"),
+        "the refusal must name both sides, but said: {error}"
     );
 }

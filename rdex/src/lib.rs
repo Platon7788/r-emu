@@ -42,7 +42,8 @@ pub use fastcall::{ArgumentType, CallingConvention, FName, FString, MarshalledCa
 pub use minidump_loader::{MinidumpLoader, Wow64View};
 pub use minidump_memory::{MinidumpMemory, protection_to_permission};
 pub use pe_image::{
-    MappedSection, PeImage, RelocationKind, RelocationSite, characteristics_to_permission,
+    MappedSection, PeImage, RelocationKind, RelocationSite, TlsDirectory,
+    characteristics_to_permission,
 };
 pub use pe_imports::{
     BoundImport, ImportBinding, ImportName, PeImport, ThunkWidth, read_pe_imports,

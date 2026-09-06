@@ -57,7 +57,27 @@
 //! # Non-goals, inherited from Stage 5 and restated because they bite here
 //!
 //! No dependent DLL is loaded, so the module list holds exactly one module: this
-//! image. No `DllMain`, no TLS callback and no CRT init runs.
+//! image. No `DllMain`, no TLS callback and no CRT init runs — the TLS
+//! *directory* is parsed and its callbacks exposed
+//! ([`PeImage::tls_directory`]), at the image's own width, which is the whole
+//! of what that non-goal promised.
+//!
+//! # Both widths, since production item X6
+//!
+//! This type used to **refuse** a PE32 image, because everything downstream of
+//! it was 64-bit: `Mode64`, the x64 TEB offsets, a trampoline band above 4 GiB.
+//! Stages 6.1, 6.2 and 6.3 removed all three — `VMContext` selects the mode and
+//! the segment from [`ProcessTrait::get_architecture`],
+//! [`AddressSpaceLayout`] carries a 32-bit band whose every byte a 4-byte
+//! pointer can name, and [`TebLayout`] carries the 32-bit field offsets — so
+//! the refusal became the only thing left, and X6 lifted it. The width reaches
+//! this module as a **value** everywhere it matters: the band it maps the TEB
+//! and PEB into, the offsets it writes them at, and the number of bytes each
+//! store writes. There is no type parameter; the argument for that is on
+//! [`PeProcess`] itself.
+//!
+//! What that does *not* buy is running a 32-bit function, which is Stage
+//! 6.5-6.7's ABI work.
 //!
 //! There **is** a PEB, as of production item **X8**, and there is a precise
 //! account of what is in it: [`crate::peb`] models the eight fields the
@@ -172,21 +192,25 @@ pub const DEFAULT_SYNTHETIC_THREAD_ID: u64 = 0x1004;
 /// derived from the image's own optional-header magic, dispatching a `match`
 /// into `object`'s already-generic thunk reader and sizing the IAT store.
 ///
-/// ## Which of X6's bullets this shape handles, and which it defers
+/// ## Where each of X6's bullets stands, now that the PE32 refusal is lifted
 ///
-/// | X6 bullet | this wave |
+/// | X6 bullet | state |
 /// |---|---|
-/// | the optional header is a different structure | **handled** — `PeImage` reads both magics and stores flat fields; `PeProcess` reads those fields and never a header layout |
-/// | import tables are 4 bytes wide, ordinal flag is bit 31 | **handled and gated** — [`ThunkWidth`](crate::pe_imports::ThunkWidth) sizes the walk *and* the store; `rdex/tests/pe_imports_test.rs` parses a PE32 fixture's imports and requires the 4-byte answer |
-/// | every trampoline address must fit in 32 bits | **half** — the *check* exists and refuses by name at the store (see [`crate::pe_imports`]); the *placement* of a sub-4-GiB trampoline band is Stage 6.2's address-space layout and does not exist yet, so today a PE32 image would be refused by that check rather than bound |
-/// | the relocation type is `HIGHLOW`, not `DIR64` | already done by 5.3 |
-/// | `LoadLibraryExW` cannot be the oracle for a 32-bit image | untouched; that is 5.6/X6's question, not this wave's |
-/// | the TLS directory and load-config are 32-bit structures | **deferred** — nothing here parses either at any width |
+/// | the optional header is a different structure | **done** — `PeImage` reads both magics and stores flat fields, `image_base_field` among them (`+28`/4 bytes at PE32, `+24`/8 at PE32+); `PeProcess` reads those fields and never a header layout |
+/// | import tables are 4 bytes wide, ordinal flag is bit 31 | **done, walk and store** — [`ThunkWidth`](crate::pe_imports::ThunkWidth) dispatches `object`'s generic `ImportThunkList::next::<Pe>` *and* sizes the IAT store; `rdex/tests/pe_imports_test.rs` requires the 4-byte answer from a fixture and `rdex/tests/pe_process_host_oracle.rs` cross-checks a real SysWOW64 DLL's slots against the linker's own IAT directory |
+/// | every trampoline address must fit in 32 bits | **done** — the *placement* now comes from [`AddressSpaceLayout`] for **this image's** architecture, whose 32-bit trampoline band is `0x7040_0000` with its extent derived from the slot count; the *check* at the store stays, because a loud backstop for an invariant is not redundant with the invariant |
+/// | the relocation type is `HIGHLOW`, not `DIR64` | **done by 5.3, confirmed not re-implemented** — `PeImage::relocate` applies both and refuses every other type by name, and `rewrite_mapped_image_base` refuses a PE32 image asked for a base above 4 GiB rather than truncating the field a guest reads to find itself |
+/// | `LoadLibraryExW` cannot be the oracle for a 32-bit image | **settled, and split.** `LOAD_LIBRARY_AS_IMAGE_RESOURCE` *does* map a 32-bit SysWOW64 image from this 64-bit process, relocated; `DONT_RESOLVE_DLL_REFERENCES` refuses one with `ERROR_BAD_EXE_FORMAT`. So bytes and relocations are hardware-checked here and **page rights are not**. Both halves are assertions in `rdex/tests/pe_process_host_oracle.rs` |
+/// | the TLS directory and load-config are 32-bit structures | **done for TLS** — [`PeImage::tls_directory`] parses it at the image's own width and exposes the callback list without running it, which is what Stage 5's non-goal actually promised. **The load config is parsed nowhere at any width**, and nothing in the crate claims otherwise; the one reader of it is the `pe_process_host_oracle` `/GS`-cookie exclusion, which asserts `is_64_bit()` before using PE32+ offsets |
 ///
-/// And the load itself is refused: [`PeProcess::from_bytes`] rejects a PE32
-/// image naming X6 and naming what is missing, rather than mapping it and
-/// running it in `Mode64`. A 32-bit image executed as 64-bit code decodes to
-/// something, which is the worst available outcome.
+/// ## What a 32-bit `PeProcess` still cannot do, and whose it is
+///
+/// It **loads**. Running a function out of it is Stage 6.5–6.7's — the 32-bit
+/// calling convention, the trampoline return path, and the i686 fixture that
+/// makes the 32-bit ABI claim as strong as the Win64 one. Nothing in this type
+/// pretends otherwise: [`VMContext`](crate::VMContext) already selects
+/// `Mode32` and `FS` for an `X86` process, so what is missing is the ABI, not
+/// the address space.
 pub struct PeProcess {
     image: PeImage,
     name: String,
@@ -246,34 +270,37 @@ impl PeProcess {
             None => PeImage::load(file)?,
         };
 
-        // Refused rather than mapped. See the X6 table on this type: everything
-        // downstream of here — the engine's `Mode64`, the TEB field offsets in
-        // `winapi/`, the trampoline band above 4 GiB, the Win64 marshalling —
-        // is 64-bit, and none of it fails loudly when handed a 32-bit image. It
-        // decodes 32-bit code as 64-bit and produces an answer.
-        if image.machine() != MACHINE_AMD64 {
-            bail!(
-                "`{name}` is a machine {:#06x} image, and PeProcess runs x86-64 ({MACHINE_AMD64:#06x}) \
-                 only. A PE32 ({MACHINE_I386:#06x}) image is refused rather than mapped: this \
-                 process layer would run it in Mode64, read its TEB at the x64 offsets, and place \
-                 its import trampolines above 4 GiB, and not one of those three would report an \
-                 error — see production plan item X6, which is where 32-bit loading is scheduled \
-                 and which needs Stage 6.1 and 6.2 in front of it",
-                image.machine()
-            );
-        }
+        // Which guest this image is, decided **once**, here, from the image's
+        // own `Machine`. Every other statement of it in this file reads this
+        // one back through [`PeProcess::get_architecture`].
+        //
+        // The `other` arm is not reachable through `PeImage`, whose
+        // `check_machine` already refuses anything but these two *and* refuses
+        // a `Machine` that disagrees with the optional header's width. It is
+        // written as a refusal anyway rather than as a `_ => X64` default,
+        // because that default is precisely how a third machine would become a
+        // 64-bit process that decodes its first instruction into something.
+        let architecture = match image.machine() {
+            MACHINE_AMD64 => ProcessArchitecture::X64,
+            MACHINE_I386 => ProcessArchitecture::X86,
+            other => bail!(
+                "`{name}` is a machine {other:#06x} image. PeProcess builds a process for \
+                 x86-64 ({MACHINE_AMD64:#06x}) and x86 ({MACHINE_I386:#06x}) images, and \
+                 defaulting an unknown machine to either one would hand back a process whose \
+                 first instruction decodes as something"
+            ),
+        };
 
         // The TEB band comes from the layout for the image's own architecture,
-        // not from this module's x64 constant. They are the same number today —
-        // `AddressSpaceLayout` reads `DEFAULT_SYNTHETIC_TEB_BASE` for its x64
-        // band, so this is not a second statement of it — and they stop being
-        // the same number the moment X6 lets a PE32 image through, at which
-        // point a hardcoded `0x0000_7FFD_0000_0000` would be a truncated
-        // pointer rather than a wrong one.
-        let architecture = match image.machine() {
-            MACHINE_I386 => ProcessArchitecture::X86,
-            _ => ProcessArchitecture::X64,
-        };
+        // not from this module's x64 constant. For an x64 image they are the
+        // same number — `AddressSpaceLayout` reads `DEFAULT_SYNTHETIC_TEB_BASE`
+        // for its x64 band, so this is not a second statement of it — and for a
+        // 32-bit image they are not: a hardcoded `0x0000_7FFD_0000_0000` would
+        // be a **truncated** pointer in the four bytes `FS:[0x18]` has to hold
+        // it in, not a wrong one. Stage 6.2 recorded that the first 32-bit
+        // `PeProcess` had to take its TEB from `AddressSpaceLayout::teb()`;
+        // this is that.
+
         let layout = AddressSpaceLayout::for_architecture(architecture)?;
         let teb_band = layout.teb();
         // X8's PEB takes its placement from the same layout, for the same
@@ -309,7 +336,9 @@ impl PeProcess {
     }
 
     /// Put the synthetic TEB somewhere other than
-    /// [`DEFAULT_SYNTHETIC_TEB_BASE`].
+    /// [`AddressSpaceLayout::teb`]'s band for this image's architecture — which
+    /// is [`DEFAULT_SYNTHETIC_TEB_BASE`] for an x64 image and `0x7020_0000` for
+    /// a 32-bit one.
     ///
     /// The escape hatch for an image whose preferred base happens to sit on the
     /// default. `base` must be page-aligned, because
@@ -485,6 +514,23 @@ impl PeProcess {
                     self.base(),
                 );
             }
+            // **The truncation check, at the point the address is chosen.** The
+            // layout's own bands already satisfy this by construction — that is
+            // what `AddressSpaceLayout::validate` is for — but `with_teb_base`
+            // and `with_peb_base` take an address from a caller, and a 32-bit
+            // guest handed a band above 4 GiB does not get a wrong pointer, it
+            // gets a truncated one. `write_pointer` refuses the store as a
+            // backstop; refusing here says which knob to turn instead of
+            // failing inside `create_memory`.
+            let ceiling = self.get_architecture().max_user_address();
+            if end - 1 > ceiling {
+                bail!(
+                    "the synthetic {what} at {base:#x}..{end:#x} reaches past the highest address \
+                     a {}-bit guest can name ({ceiling:#x}), so `{mover}` was given a placement \
+                     this process could only store truncated",
+                    self.get_architecture().pointer_width_bits(),
+                );
+            }
         }
         // Two invented structures that overlapped each other would be a PEB
         // whose first bytes are the tail of a TEB. Every field would still read
@@ -548,12 +594,10 @@ impl PeProcess {
         // work from a dump and read invented zeroes from a PE.
         //
         // Every offset comes from the [`TebLayout`] for **this image's**
-        // architecture, not from a constant. The `X86` arm is unreachable while
-        // `from_bytes` refuses a PE32 image, and it is written this way for the
-        // same reason `get_architecture` below has an `X86` arm: a hardcoded
-        // x64 offset here would be a second statement of the image's
-        // architecture, free to disagree with the first when X6 lifts that
-        // refusal — and the disagreement would be silent, because `+0x30` and
+        // architecture, not from a constant, and since X6 lifted the PE32
+        // refusal both arms are reached. A hardcoded x64 offset here would be a
+        // second statement of the image's architecture, free to disagree with
+        // the first — and the disagreement would be silent, because `+0x30` and
         // `+0x40` name live fields in a 32-bit TEB too.
         let teb_layout = self.teb_layout();
         for (address, value) in [
@@ -603,10 +647,25 @@ impl PeProcess {
     ///
     /// The width is a value rather than a type parameter for exactly the reason
     /// [`crate::pe_imports::ThunkWidth`] is: an 8-byte store into a 4-byte
-    /// field does not fail, it overwrites the next field. In the TEB the field
-    /// after `ProcessEnvironmentBlock` at 32 bits is `LastErrorValue`, which
-    /// Stage 6.3 measured reading back as `0` — a guest that had just failed
-    /// would find `ERROR_SUCCESS`.
+    /// field does not fail, it writes into the next field. In a 32-bit TEB the
+    /// field after `ProcessEnvironmentBlock` is `LastErrorValue`.
+    ///
+    /// **What actually defends against that, measured rather than assumed.**
+    /// X6's mutation run injected exactly this — the 4-byte arm below replaced
+    /// by `write_u64` — and **every test stayed green**. It has to: this runs
+    /// over a freshly mapped, zeroed region, every value it stores fits in four
+    /// bytes because the layout guarantees it, and so the extra four bytes are
+    /// zeroes written over zeroes. The store width alone is *unobservable* once
+    /// the value fits.
+    ///
+    /// So the defence is not the width, it is the **narrowing refusal below**,
+    /// and the invariant it backs up: `AddressSpaceLayout` places both bands
+    /// under the guest's ceiling, `check_synthetic_bands_clear_the_image`
+    /// refuses a caller-supplied band that is not, and this refuses the store.
+    /// Injecting a placement from the x64 layout into a 32-bit process turns
+    /// five tests red *here*, at this `try_from`. That is the chain X6's bullet
+    /// is really about; the width is what makes the refusal possible, not what
+    /// performs it.
     fn write_pointer(
         memory: &mut OwnedMemory,
         at: u64,
@@ -701,13 +760,16 @@ impl ProcessTrait for PeProcess {
     }
 
     /// Read off the image's own `Machine`, which is what production item 6.1
-    /// asks `get_architecture` to become.
+    /// asks `get_architecture` to become — and, since X6, both arms are
+    /// reached. This is the value [`VMContext`](crate::VMContext) turns into
+    /// `Mode32`/`Mode64` and `FS`/`GS`, and the value
+    /// [`WindowsEnvironment::from_process`](crate::winapi::WindowsEnvironment)
+    /// turns into an [`AddressSpaceLayout`], so a `PeProcess` that lied here
+    /// would place a 32-bit guest's trampolines above 4 GiB.
     ///
-    /// The `X86` arm is unreachable today because [`PeProcess::from_bytes`]
-    /// refuses a PE32 image; it is written anyway so that when X6 lifts that
-    /// refusal this function does not have to be found and fixed as well. A
-    /// hard-coded `X64` here would be a second statement of the image's
-    /// architecture that could disagree with the first.
+    /// The `_` arm cannot fire: [`PeProcess::from_bytes`] refuses any machine
+    /// but these two by number, so this is a total match written as a partial
+    /// one, not a default.
     fn get_architecture(&self) -> ProcessArchitecture {
         match self.image.machine() {
             MACHINE_I386 => ProcessArchitecture::X86,

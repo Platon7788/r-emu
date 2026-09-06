@@ -211,7 +211,10 @@ mod oracle {
 
     use rdex::pe_image::RelocationKind;
     use rdex::pe_imports::read_pe_imports;
-    use rdex::{FunctionExecutor, PeImage, PeProcess, ProcessTrait, protection_to_permission};
+    use rdex::{
+        AddressSpaceLayout, FunctionExecutor, PeImage, PeProcess, ProcessArchitecture,
+        ProcessTrait, protection_to_permission,
+    };
     use remu64::Permission;
     use remu64::memory::MemoryTrait as _;
 
@@ -276,6 +279,54 @@ mod oracle {
         ("C:\\Windows\\SysWOW64\\netapi32.dll", "netapi32.dll"),
         ("C:\\Windows\\SysWOW64\\winhttp.dll", "winhttp.dll"),
     ];
+
+    /// The 32-bit sample the plan names, read from the file that defines it
+    /// rather than copied into this one.
+    ///
+    /// `remu64-coverage/samples/deep32.list` is the 43-binary SysWOW64 sample
+    /// `cargo xtask coverage` sweeps, and X6 says to compare against it. Reading
+    /// the same file means the oracle's denominator and the coverage tool's are
+    /// the same set by construction — a copied list is two facts that must
+    /// agree.
+    ///
+    /// Syntax, from the list's own header: `#` comments, and a leading `?` marks
+    /// an entry whose absence is expected on some hosts. A `?` entry that is
+    /// missing is skipped and **counted**; a plain entry that is missing is a
+    /// failure, because a sample that quietly shrinks is how a floor stops
+    /// meaning anything.
+    fn deep32_sample() -> Vec<(String, String, bool)> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../remu64-coverage/samples/deep32.list"
+        );
+        let text = std::fs::read_to_string(path).unwrap_or_else(|error| {
+            panic!("the 32-bit sample list `{path}` is unreadable: {error}")
+        });
+        let entries: Vec<_> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| {
+                let (optional, rest) = match line.strip_prefix('?') {
+                    Some(rest) => (true, rest.trim()),
+                    None => (false, line),
+                };
+                let name = rest
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .expect("a path has a last component")
+                    .to_string();
+                (rest.replace('/', "\\"), name, optional)
+            })
+            .collect();
+        assert!(
+            entries.len() >= 40,
+            "`{path}` yielded only {} entries; X6's comparison is meant to run over the 43-binary \
+             SysWOW64 sample",
+            entries.len()
+        );
+        entries
+    }
 
     #[allow(non_snake_case)]
     mod win32 {
@@ -520,6 +571,47 @@ mod oracle {
                 .sections()
                 .iter()
                 .any(|section| u64::from(section.rva) <= rva && rva < u64::from(section.end_rva()))
+    }
+
+    /// One past the last RVA the **file** supplies a byte for, in the mapped
+    /// span `rva` falls in. Everything from here to the end of that span is
+    /// zero fill.
+    ///
+    /// - In the header span (RVA 0 up to the first section) that is
+    ///   `SizeOfHeaders`, rounded up to a page.
+    /// - In a section it is `max(VirtualSize, SizeOfRawData)` past the
+    ///   section's start, rounded up to a page and clamped to the span — the
+    ///   loader commits whichever of the two reaches further, which is why
+    ///   `kernel32.dll`'s `.data` (`VirtualSize 0x1028`, `SizeOfRawData
+    ///   0x1000`) comes back with two pages committed and not one.
+    ///
+    /// Derived from the image's own section table rather than from where the
+    /// host stopped committing, so an image that moved the boundary moves this
+    /// with it.
+    fn file_backed_end(image: &PeImage, rva: u64) -> u64 {
+        let first = image
+            .sections()
+            .iter()
+            .map(|section| u64::from(section.rva))
+            .min()
+            .unwrap_or(0);
+        if rva < first {
+            return u64::from(image.size_of_headers()).next_multiple_of(PAGE);
+        }
+        for section in image.sections() {
+            let start = u64::from(section.rva);
+            let span = u64::from(section.mapped_size);
+            if rva >= start && rva < start + span {
+                let backed = u64::from(section.virtual_size.max(section.raw_size))
+                    .next_multiple_of(PAGE)
+                    .min(span);
+                return start + backed;
+            }
+        }
+        // An inter-section gap. Nothing is mapped there by `PeProcess`, so no
+        // caller reaches this; answering `rva` makes "the file backs this page"
+        // false rather than accidentally true.
+        rva
     }
 
     /// The two things a *real* Windows load does to an image that the file
@@ -1576,6 +1668,661 @@ mod oracle {
         eprintln!(
             "X6: an executable mapping of a 32-bit image is refused with ERROR_BAD_EXE_FORMAT, so \
              the page-rights half of this oracle does not transfer to the PE32 cell"
+        );
+    }
+
+    /// **X6's import bullet, against real linkers rather than a fixture.** The
+    /// slots `read_pe_imports` reads out of a 32-bit image are 4-byte aligned,
+    /// distinct, and account for nearly all of the IAT directory the linker
+    /// itself declared.
+    ///
+    /// The sibling case
+    /// [`the_import_slots_we_read_agree_with_the_linkers_own_iat_directory`]
+    /// does this at 8 bytes and says a 4-byte reader would find half. This is
+    /// the other side of that sentence, and it is the one the width bullet is
+    /// about: an 8-byte *walk* over a 32-bit thunk table reads every second
+    /// entry, takes each ordinal import's `0x8000_xxxx` for a name RVA, and
+    /// lands on slots the linker never declared. The density assertion catches
+    /// exactly that — a wrong-width reader accounts for about half the
+    /// directory.
+    #[test]
+    fn a_thirty_two_bit_images_import_slots_agree_with_its_linkers_iat_directory() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+
+        /// `IMAGE_DIRECTORY_ENTRY_IAT`.
+        const IAT_DIRECTORY: usize = 12;
+        /// `IMAGE_DIRECTORY_ENTRY_IMPORT`.
+        const IMPORT_DIRECTORY: usize = 1;
+
+        let mut total = 0usize;
+        let mut ordinals = 0usize;
+        let mut checked_modules = 0usize;
+        let mut imports_none = 0usize;
+        let mut without_directory: Vec<String> = Vec::new();
+        let sample = deep32_sample();
+        for (path, _, optional) in &sample {
+            let file = match std::fs::read(path) {
+                Ok(file) => file,
+                Err(_) if *optional => continue,
+                Err(error) => panic!("this host cannot read `{path}`: {error}"),
+            };
+            let image = PeImage::load(&file)
+                .unwrap_or_else(|error| panic!("`{path}` was refused: {error:#}"));
+            assert!(!image.is_64_bit(), "`{path}` is meant to be a 32-bit image");
+            let imports = read_pe_imports(&image)
+                .unwrap_or_else(|error| panic!("`{path}`: read_pe_imports: {error:#}"));
+            // `ntdll.dll` imports nothing — it is the bottom of the dependency
+            // graph. That is the one legitimate way to read as empty, and it is
+            // asserted rather than tolerated: an image that *declares* an
+            // import directory and reads as importing nothing is a walk that
+            // gave up, which is precisely the failure a wrong thunk width
+            // produces on some images.
+            if imports.is_empty() {
+                assert!(
+                    image.data_directory(IMPORT_DIRECTORY).is_none(),
+                    "`{path}` declares an import directory and read as importing nothing"
+                );
+                imports_none += 1;
+                continue;
+            }
+            ordinals += imports
+                .iter()
+                .filter(|import| matches!(import.name, rdex::ImportName::Ordinal(_)))
+                .count();
+
+            // A linker is not obliged to emit this directory, and an image
+            // without one is skipped from the *density* half only — its slots
+            // are still checked for width and distinctness above. Which images
+            // those are is printed, so "skipped" cannot mean "unnoticed".
+            let Some((directory_rva, directory_size)) = image.data_directory(IAT_DIRECTORY) else {
+                without_directory.push(path.clone());
+                total += imports.len();
+                continue;
+            };
+
+            let mut slots = std::collections::BTreeSet::new();
+            for import in &imports {
+                let start = u64::from(import.iat_rva);
+                assert!(
+                    start >= u64::from(directory_rva)
+                        && start + 4 <= u64::from(directory_rva) + u64::from(directory_size),
+                    "`{path}`: `{}` was read as owning the slot at RVA {start:#x}, outside the \
+                     linker's own IAT directory {directory_rva:#x}..{:#x}",
+                    import.trampoline_name(),
+                    directory_rva + directory_size
+                );
+                assert!(
+                    start.is_multiple_of(4),
+                    "`{path}`: `{}`'s slot at RVA {start:#x} is not 4-byte aligned, so it is not a \
+                     PE32 thunk",
+                    import.trampoline_name()
+                );
+                assert!(
+                    slots.insert(start),
+                    "`{path}`: two imports were read as owning the slot at RVA {start:#x}"
+                );
+            }
+
+            // **Density, accounted for exactly rather than by a ratio.** The
+            // directory holds every slot plus one 4-byte NUL terminator per
+            // descriptor, and then whatever alignment padding the linker added.
+            // A ratio would have to be loose enough for `win32u.dll`, whose
+            // four imports and one terminator fill 20 of a declared 24 bytes —
+            // and that slack is exactly where a half-covering reader would
+            // hide. So the terminators are counted instead of estimated.
+            let libraries: std::collections::BTreeSet<&str> = imports
+                .iter()
+                .map(|import| import.library.as_str())
+                .collect();
+            let covered = slots.len() as u64 * 4;
+            let terminators = libraries.len() as u64 * 4;
+            let declared = u64::from(directory_size);
+            assert!(
+                covered + terminators <= declared,
+                "`{path}`: read_pe_imports accounted for {covered:#x} bytes of slots plus \
+                 {terminators:#x} of terminators inside a {declared:#x}-byte IAT directory"
+            );
+            assert!(
+                declared <= covered + terminators + 16,
+                "`{path}`: the linker declares a {declared:#x}-byte IAT; {} imports from {} \
+                 librar(ies) account for {covered:#x} of slots and {terminators:#x} of \
+                 terminators, leaving more than 16 bytes of it unexplained. A reader using the \
+                 8-byte thunk width leaves about half",
+                imports.len(),
+                libraries.len()
+            );
+            total += imports.len();
+            checked_modules += 1;
+        }
+
+        assert!(
+            total > 2_000,
+            "only {total} 32-bit imports were read across the sample"
+        );
+        assert!(
+            checked_modules >= 35,
+            "only {checked_modules} module(s) had their slots checked against a linker-emitted \
+             IAT directory; {imports_none} declared no import directory at all and the ones \
+             without an IAT directory were {without_directory:?}"
+        );
+        // `ntdll.dll` is the one image in this sample that imports nothing, and
+        // it is at the bottom of the dependency graph. A set larger than that
+        // means the walk is giving up on real directories rather than that the
+        // sample changed.
+        assert!(
+            imports_none <= 2,
+            "{imports_none} sample module(s) read as importing nothing at all"
+        );
+        // The ordinal flag is bit 31 at this width, and an image that imported
+        // nothing by ordinal would not exercise it. `ws2_32` and friends do.
+        assert!(
+            ordinals > 0,
+            "not one ordinal import was read across the 32-bit sample, so IMAGE_ORDINAL_FLAG32 \
+             was never the bit that decided anything"
+        );
+        eprintln!(
+            "X6: {total} real 32-bit imports ({ordinals} by ordinal) read from \
+             {checked_modules} modules and checked against IMAGE_DIRECTORY_ENTRY_IAT; \
+             {imports_none} module(s) import nothing at all; {without_directory:?} declare no \
+             IAT directory"
+        );
+    }
+
+    /// **X6's last bullet, against real images.** The TLS directory is read at
+    /// the image's own width, and reading it at the *other* width is shown to
+    /// produce a different answer rather than an error.
+    ///
+    /// That second half is the point. `IMAGE_TLS_DIRECTORY32` is six fields in
+    /// 24 bytes and `IMAGE_TLS_DIRECTORY64` is the same six in 40; a 64-bit
+    /// reader run over a 32-bit directory takes `AddressOfCallBacks` from the
+    /// bytes that hold `SizeOfZeroFill` and `Characteristics`, and the result is
+    /// a *plausible* number, not a fault. So this case reads the same bytes both
+    /// ways and requires the answers to differ — an oracle that only checked the
+    /// right width would pass just as well against a reader that ignored width
+    /// entirely.
+    #[test]
+    fn a_thirty_two_bit_tls_directory_is_read_at_its_own_width() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        /// `IMAGE_DIRECTORY_ENTRY_TLS`.
+        const TLS_DIRECTORY: usize = 9;
+
+        let mut with_tls = 0usize;
+        let mut with_callbacks = 0usize;
+        let mut disagreed = 0usize;
+        let sample = deep32_sample();
+        for (path, _, optional) in &sample {
+            let file = match std::fs::read(path) {
+                Ok(file) => file,
+                Err(_) if *optional => continue,
+                Err(error) => panic!("this host cannot read `{path}`: {error}"),
+            };
+            let image = PeImage::load(&file)
+                .unwrap_or_else(|error| panic!("`{path}` was refused: {error:#}"));
+            let Some(tls) = image
+                .tls_directory()
+                .unwrap_or_else(|error| panic!("`{path}`: tls_directory: {error:#}"))
+            else {
+                assert!(
+                    image.data_directory(TLS_DIRECTORY).is_none(),
+                    "`{path}` declares a TLS directory and tls_directory answered None"
+                );
+                continue;
+            };
+            with_tls += 1;
+
+            // Every address in the directory is a VA at the base the image was
+            // mapped at, and the image is at its preferred base here.
+            let base = image.base();
+            let end = base + image.size_of_image();
+            for (what, address) in [
+                ("StartAddressOfRawData", tls.raw_data_start),
+                ("EndAddressOfRawData", tls.raw_data_end),
+                ("AddressOfIndex", tls.index_address),
+            ] {
+                assert!(
+                    address >= base && address < end,
+                    "`{path}`: TLS {what} is {address:#x}, outside the image at {base:#x}..{end:#x}"
+                );
+                assert!(
+                    u32::try_from(address).is_ok(),
+                    "`{path}`: TLS {what} is {address:#x}, which a 32-bit image cannot hold"
+                );
+            }
+            assert!(
+                tls.template_size().is_some(),
+                "`{path}`: EndAddressOfRawData {:#x} is below StartAddressOfRawData {:#x}",
+                tls.raw_data_end,
+                tls.raw_data_start
+            );
+            for callback in &tls.callbacks {
+                assert!(
+                    *callback >= base && *callback < end,
+                    "`{path}`: a TLS callback at {callback:#x} is outside the image"
+                );
+            }
+            if !tls.callbacks.is_empty() {
+                with_callbacks += 1;
+            }
+
+            // The same bytes, read as if this were a PE32+ image. `field(3)` at
+            // 8 bytes a step lands at directory offset 24, which in the 32-bit
+            // structure is the *tail* — `SizeOfZeroFill` joined to
+            // `Characteristics`. That it differs is what makes the width
+            // load-bearing rather than decorative.
+            let (rva, _) = image
+                .data_directory(TLS_DIRECTORY)
+                .expect("tls_directory answered Some, so the directory exists");
+            let bytes = image.image();
+            let at = rva as usize;
+            if at + 32 + 8 <= bytes.len() {
+                let as_64 =
+                    u64::from_le_bytes(bytes[at + 24..at + 32].try_into().expect("8 bytes"));
+                if as_64 != tls.callbacks_address {
+                    disagreed += 1;
+                }
+            }
+        }
+
+        assert!(
+            with_tls >= 10,
+            "only {with_tls} of the 32-bit sample declare a TLS directory, which would make this \
+             case nearly vacuous"
+        );
+        assert!(
+            with_callbacks > 0,
+            "not one sample image exposed a TLS callback, so the array walk was never exercised"
+        );
+        assert!(
+            disagreed >= with_tls - 1,
+            "only {disagreed} of {with_tls} TLS directories read differently at the wrong width. \
+             If reading a PE32 directory as PE32+ gave the same answer, the width would not be \
+             load-bearing and this case would be proving nothing"
+        );
+        eprintln!(
+            "X6: {with_tls} real 32-bit TLS directories parsed at their own width \
+             ({with_callbacks} with callbacks, none run); {disagreed} of them give a different \
+             AddressOfCallBacks when read at the PE32+ layout"
+        );
+    }
+
+    /// **X6's deliverable.** The address space a 32-bit `PeProcess` builds,
+    /// compared byte for byte against a real Windows mapping of the same file,
+    /// across the whole `deep32.list` sample.
+    ///
+    /// This is the sibling of
+    /// [`every_mapped_byte_and_every_page_right_match_a_real_windows_load`] with
+    /// **one half deliberately missing**, and the missing half is the point of
+    /// the name. That case compares bytes *and* page rights against an
+    /// executable load. This one compares bytes and relocations only, because
+    /// [`a_thirty_two_bit_image_cannot_be_mapped_executable_from_this_host`]
+    /// measures that the reference which carries page rights refuses a 32-bit
+    /// image with `ERROR_BAD_EXE_FORMAT`. So:
+    ///
+    /// - **hardware-checked here:** every mapped byte of a real 32-bit system
+    ///   DLL, at a base it did not ask for, with every `HIGHLOW` site moved by a
+    ///   delta that changes all four bytes;
+    /// - **not checked here, and not claimed anywhere:** the page rights
+    ///   `PeProcess` gives those bytes. They come from the same
+    ///   `characteristics_to_permission` table the 64-bit case verifies against
+    ///   the host, which is an argument and not a measurement.
+    ///
+    /// The `ProcessTrait::protections_are_synthetic` answer is `false` for a
+    /// PE32 image as it is for a PE32+ one, and that stays right: the rights are
+    /// derived from the section table rather than invented. "Derived rather than
+    /// invented" and "checked against Windows" are different claims, and the
+    /// tree must not let the first stand in for the second.
+    ///
+    /// # Why the synthetic bands get moved here, and why that is not a dodge
+    ///
+    /// The host relocates a 32-bit image-resource mapping to a base near
+    /// `0x7000_0000`, which is exactly where `AddressSpaceLayout`'s 32-bit
+    /// synthetic bands live — they are up there because a *real* 32-bit image
+    /// lives at `0x0040_0000` or `0x1000_0000` and stretches upward, which is
+    /// the case the layout is for. So for those modules `PeProcess` refuses the
+    /// placement naming the overlap, and this case takes the documented escape
+    /// hatch. That the refusal fires at all is asserted below rather than
+    /// worked around silently, and
+    /// [`a_thirty_two_bit_process_takes_every_band_from_the_layout`] in
+    /// `pe_process_test.rs` is where the *unmoved* placement is pinned.
+    #[test]
+    fn a_thirty_two_bit_pe_process_matches_a_real_windows_mapping_byte_for_byte() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let _guard = host_loader_lock();
+
+        let sample = deep32_sample();
+        let mut compared_bytes = 0u64;
+        let mut compared_modules = 0usize;
+        let mut high_low_sites = 0usize;
+        let mut relocated_modules = 0usize;
+        let mut gap_pages = 0u64;
+        let mut zero_fill_pages = 0u64;
+        // Modules the *reference* placed on top of a synthetic band, refused by
+        // name. Asserted below to be exactly the set that overlaps, so this
+        // cannot quietly grow into a skip list.
+        let mut refused_for_band_overlap: Vec<String> = Vec::new();
+        // The zero-cap bucket. Every entry that is present on this host and not
+        // compared lands here with a reason; the assertion is that it is empty.
+        // A skip that is merely counted is how an oracle goes quiet.
+        let mut not_measured: Vec<String> = Vec::new();
+        // Counted separately, because a `?` entry absent from this Windows SKU
+        // is an expected absence rather than a failure to measure.
+        let mut optional_absent = 0usize;
+
+        for (path, module, optional) in &sample {
+            let file = match std::fs::read(path) {
+                Ok(file) => file,
+                Err(error) if *optional => {
+                    optional_absent += 1;
+                    eprintln!("  {path}: absent, and the sample marks it optional ({error})");
+                    continue;
+                }
+                Err(error) => panic!("this host cannot read `{path}`: {error}"),
+            };
+
+            let host = map_image_resource(path);
+            let view = host.view;
+            let nt = view + u64::from(host_u32(view + 0x3c));
+            assert_eq!(
+                host_u16(nt + 4),
+                0x014c,
+                "`{path}` is in the 32-bit sample and is not an i386 image"
+            );
+            assert_eq!(
+                host_u16(nt + 0x18),
+                0x010b,
+                "`{path}` is in the 32-bit sample and does not carry a PE32 optional header"
+            );
+            // PE32 keeps ImageBase at optional-header offset 28, four bytes
+            // wide. Reading it at the PE32+ offset 24 would produce the low half
+            // of `BaseOfData` joined to the high half of `ImageBase`, which is
+            // X6's first bullet as a wrong number rather than as a crash.
+            let mapped_base = u64::from(host_u32(nt + 0x18 + 28));
+            let size = mapped_size_of_image(view);
+
+            let preferred = PeImage::load(&file)
+                .unwrap_or_else(|error| panic!("`{path}` was refused: {error:#}"));
+            assert!(
+                !preferred.is_64_bit(),
+                "`{path}`: PeImage read a 32-bit file as 64-bit"
+            );
+
+            // Whether the base *the host chose* covers one of the layout's own
+            // synthetic bands, computed from the layout rather than from a
+            // constant, so a band that moves moves this with it.
+            let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86)
+                .expect("rdex lays out a 32-bit address space");
+            let image_span = mapped_base..mapped_base + size;
+            let covers_a_band = [layout.teb(), layout.peb()]
+                .iter()
+                .any(|band| band.base < image_span.end && image_span.start < band.end());
+
+            let process = match PeProcess::from_bytes_at(module, &file, mapped_base) {
+                Ok(process) => {
+                    assert!(
+                        !covers_a_band,
+                        "`{path}` at {mapped_base:#x}..{:#x} covers the layout's synthetic TEB or \
+                         PEB band and PeProcess mapped it anyway — one of the two would be \
+                         holding image bytes",
+                        image_span.end
+                    );
+                    process
+                }
+                Err(error) => {
+                    // **Not a skip, an asserted outcome.** The host puts the
+                    // two biggest browser DLLs across `0x7020_0000`, which is
+                    // where rdex's 32-bit synthetic TEB goes. That is a
+                    // collision no *guest* would produce — a real 32-bit image
+                    // is based at `0x0040_0000` or `0x1000_0000`, which is why
+                    // the bands are up there in the first place — and it
+                    // belongs to this reference, not to the loader. The
+                    // refusal is the correct answer and is required to name the
+                    // overlap and offer the mover.
+                    let message = format!("{error:#}");
+                    assert!(
+                        covers_a_band,
+                        "`{path}` was refused at the host's base {mapped_base:#x} without \
+                         covering a synthetic band: {message}"
+                    );
+                    assert!(
+                        message.contains("with_teb_base") || message.contains("with_peb_base"),
+                        "`{path}`: the overlap refusal must name the mover, but said: {message}"
+                    );
+                    refused_for_band_overlap.push(module.clone());
+                    // SAFETY: `host.handle` came from `LoadLibraryExW`; the
+                    // guard drops at the end of the loop body otherwise.
+                    drop(host);
+                    continue;
+                }
+            };
+
+            assert_eq!(
+                process.get_architecture(),
+                ProcessArchitecture::X86,
+                "`{path}`: a PE32 image must report a 32-bit process"
+            );
+            assert_eq!(
+                process.image().size_of_image(),
+                size,
+                "`{path}`: the host reserved {size:#x} bytes and PeProcess produced {:#x}",
+                process.image().size_of_image()
+            );
+
+            // The header rewrite, checked against the host at 32 bits: this is
+            // the one range of a relocated image that differs from the file for
+            // a reason other than a base relocation, and at PE32 it is four
+            // bytes at optional-header offset 28 rather than eight at 24.
+            let (field, width) = process.image().image_base_field();
+            assert_eq!(width, 4, "`{path}`: a PE32 ImageBase field is four bytes");
+            let ours = &process.image().image()[field..field + width];
+            // SAFETY: `field` is inside the mapped header, which the host
+            // committed.
+            let theirs =
+                unsafe { core::slice::from_raw_parts((view + field as u64) as *const u8, width) };
+            assert_eq!(
+                ours, theirs,
+                "`{path}`: OptionalHeader.ImageBase in the mapped header disagrees with the host's"
+            );
+
+            let applied: Vec<_> = process
+                .image()
+                .relocations()
+                .iter()
+                .filter(|site| site.kind != RelocationKind::Absolute)
+                .collect();
+            assert!(
+                applied
+                    .iter()
+                    .all(|site| site.kind == RelocationKind::HighLow),
+                "`{path}` is a 32-bit image, so every applicable relocation must be HIGHLOW — a \
+                 DIR64 here would mean the relocation walk read the wrong table"
+            );
+            if mapped_base != preferred.preferred_base() {
+                relocated_modules += 1;
+                assert!(
+                    !applied.is_empty(),
+                    "`{path}` moved from {:#x} to {mapped_base:#x} and applied no relocation",
+                    preferred.preferred_base()
+                );
+            }
+            high_low_sites += applied.len();
+
+            let memory = process
+                .create_memory()
+                .unwrap_or_else(|error| panic!("`{path}`: create_memory failed: {error:#}"));
+
+            let mut differences: BTreeMap<String, Difference> = BTreeMap::new();
+            let mut module_bytes = 0u64;
+            let mut address = view;
+            let end = view + size;
+            while address < end {
+                let info = region_at(address);
+                let region_end = (address + info.region_size as u64).min(end);
+                let host_readable = readable(&info);
+                let mut page = address;
+                while page < region_end {
+                    let rva = page - view;
+                    let ours_page = process.base() + rva;
+                    if !memory.is_mapped(ours_page) {
+                        // The host commits the whole reservation; we map only
+                        // what a section claims. Correct only in the gaps.
+                        assert!(
+                            is_a_gap(process.image(), rva),
+                            "`{path}`: the host committed RVA {rva:#x} and PeProcess mapped \
+                             nothing there, but that RVA is inside a section"
+                        );
+                        gap_pages += 1;
+                        page += PAGE;
+                        continue;
+                    }
+                    if !host_readable {
+                        // **The reference's limit, bisected rather than
+                        // blanketed.** `LOAD_LIBRARY_AS_DATAFILE |
+                        // LOAD_LIBRARY_AS_IMAGE_RESOURCE` commits only the
+                        // pages the *file* backs and leaves the rest of each
+                        // span `MEM_RESERVE` — measured on this host:
+                        // `SysWOW64\kernel32.dll` has `SectionAlignment`
+                        // `0x10000`, so its `.text` is committed for `0x6c000`
+                        // (its `SizeOfRawData`) inside a `0x70000`-byte span,
+                        // and the four pages past it read back as reserved. An
+                        // *executable* load commits the whole `SizeOfImage`,
+                        // which is why the 64-bit case above never meets this.
+                        //
+                        // So a page the host does not commit is not a page this
+                        // comparison failed to make — it is a page the file has
+                        // no bytes for, and the assertion is exactly that: it
+                        // lies past what the section's own numbers reach, and
+                        // ours holds the zero fill. A page inside the
+                        // file-backed extent that the host did not commit goes
+                        // to `not_measured`, which must stay empty.
+                        let backed_end = file_backed_end(process.image(), rva);
+                        if rva < backed_end {
+                            not_measured.push(format!(
+                                "{path} RVA {rva:#x}: the file backs this page (its span reaches \
+                                 {backed_end:#x}) and the host's region is not readable (state \
+                                 {:#x}, protect {:#x})",
+                                info.state, info.protect
+                            ));
+                            page += PAGE;
+                            continue;
+                        }
+                        let mut ours = [0u8; PAGE as usize];
+                        memory.read(ours_page, &mut ours).unwrap_or_else(|error| {
+                            panic!("`{path}`: reading our own mapping at {ours_page:#x}: {error:#}")
+                        });
+                        assert!(
+                            ours.iter().all(|byte| *byte == 0),
+                            "`{path}` RVA {rva:#x} is past the {backed_end:#x} bytes the file \
+                             backs, so it is zero fill, but PeProcess put {:#04x} there",
+                            ours.iter().find(|byte| **byte != 0).copied().unwrap_or(0)
+                        );
+                        zero_fill_pages += 1;
+                        page += PAGE;
+                        continue;
+                    }
+                    let theirs = host_page(page);
+                    let mut ours = [0u8; PAGE as usize];
+                    memory.read(ours_page, &mut ours).unwrap_or_else(|error| {
+                        panic!("`{path}`: reading our own mapping at {ours_page:#x}: {error:#}")
+                    });
+                    for (offset, (host_byte, our_byte)) in
+                        theirs.iter().zip(ours.iter()).enumerate()
+                    {
+                        if host_byte == our_byte {
+                            continue;
+                        }
+                        let at = rva + offset as u64;
+                        let entry = differences
+                            .entry(section_name_at(process.image(), at))
+                            .or_insert(Difference {
+                                count: 0,
+                                first_rva: at,
+                                host: *host_byte,
+                                ours: *our_byte,
+                            });
+                        entry.count += 1;
+                    }
+                    module_bytes += PAGE;
+                    page += PAGE;
+                }
+                address += info.region_size as u64;
+            }
+
+            let unexpected: Vec<_> = differences
+                .iter()
+                .filter(|(name, _)| !HOST_PATCHED_SECTIONS.contains(&name.as_str()))
+                .collect();
+            assert!(
+                unexpected.is_empty(),
+                "`{path}`, a 32-bit image mapped at {mapped_base:#x} (delta {:#x}), differs from \
+                 the Windows loader's mapping: {unexpected:?}",
+                mapped_base.wrapping_sub(preferred.preferred_base())
+            );
+            assert!(
+                module_bytes > 0,
+                "`{path}` contributed no compared bytes at all"
+            );
+            compared_bytes += module_bytes;
+            compared_modules += 1;
+        }
+
+        // The zero-cap ratchet: nothing present was left unmeasured.
+        assert!(
+            not_measured.is_empty(),
+            "{} page(s) of the 32-bit sample could not be compared, which is the bucket this \
+             oracle is not allowed to grow: {not_measured:?}",
+            not_measured.len()
+        );
+        // The floors. Each is well under what this host produces, and each is
+        // about a different way the case could go vacuous: too few modules, too
+        // few bytes, too few relocation sites, or a sample every one of whose
+        // members happened to load at its preferred base.
+        assert!(
+            compared_modules >= 35,
+            "only {compared_modules} of {} sample entries were compared ({optional_absent} absent \
+             and marked optional)",
+            sample.len()
+        );
+        // 48 MiB against the ~58 MiB this host produces from the 41 modules it
+        // compares. The headroom is for a Windows SKU whose SysWOW64 ships
+        // smaller copies of these DLLs, not for the comparison quietly halving.
+        assert!(
+            compared_bytes > 48 * 1024 * 1024,
+            "only {compared_bytes} bytes of 32-bit image were compared against the host"
+        );
+        assert!(
+            high_low_sites > 500_000,
+            "only {high_low_sites} HIGHLOW sites stood behind the comparison"
+        );
+        assert!(
+            relocated_modules >= 30,
+            "only {relocated_modules} module(s) were compared at a base they did not ask for; a \
+             comparison of unrelocated images says nothing about HIGHLOW"
+        );
+        assert!(
+            refused_for_band_overlap.len() <= 3,
+            "{} of {} sample modules were refused because the host's chosen base covers a \
+             synthetic band: {refused_for_band_overlap:?}. Two is what this host produces \
+             (edgehtml and mshtml, the two ~19 MB images the WoW64 loader puts across \
+             0x7020_0000); a set this size means the layout's bands have moved into the \
+             reference's range and the comparison is quietly shrinking",
+            refused_for_band_overlap.len(),
+            sample.len()
+        );
+        eprintln!(
+            "X6: {compared_bytes} bytes of {compared_modules} 32-bit images ({relocated_modules} \
+             of them relocated, {high_low_sites} HIGHLOW sites) matched a real Windows mapping \
+             through PeProcess. {gap_pages} page(s) left unmapped in inter-section gaps; \
+             {zero_fill_pages} page(s) past what the file backs, asserted zero on our side and \
+             reserved on the host's; {optional_absent} optional sample entr(ies) absent; \
+             {refused_for_band_overlap:?} refused because the host's own choice of base covers a \
+             synthetic band. Page rights are NOT compared here and are NOT claimed: \
+             DONT_RESOLVE_DLL_REFERENCES refuses a 32-bit image from this process."
         );
     }
 }

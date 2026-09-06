@@ -346,13 +346,13 @@ and reads the wrong address, which is why it carries the loudest warning of the 
 refused per feature, as above.
 
 Beyond the engine, the deliverable is a 2×2 — run a function out of a minidump *or* a PE file,
-at *either* width. Both x64 cells are closed and hardware-checked; both x86 cells are open, one
-by a refusal and one by a gap in what has been demonstrated:
+at *either* width. **All four cells now load**, at the oracle strength each has earned — which is
+not the same strength, and the table says which is which rather than rounding up:
 
 | | minidumps | PE images |
 | --- | --- | --- |
 | **x64** | **works.** `MinidumpLoader` + `CowMemory` over a read-only dump; the Win64 ABI is hardware-verified by its own oracle | **works.** `PeProcess` maps sections, applies relocations and binds imports, and `pe_process_host_oracle.rs` requires **every mapped byte and every page right** to match a real Windows load |
-| **x86** | **loads.** Architecture is an honest read (`INTEL`/`IA32_ON_WIN64`), contexts are read at 32-bit widths, and `wow64_host_oracle.rs` checks the 32-bit TEB against a real 32-bit process. **Not yet shown end to end**: no test runs a function out of a 32-bit dump | **refused by name.** `PeProcess::from_bytes` rejects a PE32 image rather than binding it 8 bytes wide (item **X6**) |
+| **x86** | **loads.** Architecture is an honest read (`INTEL`/`IA32_ON_WIN64`), contexts are read at 32-bit widths, and `wow64_host_oracle.rs` checks the 32-bit TEB against a real 32-bit process. **Not yet shown end to end**: no test runs a function out of a 32-bit dump | **loads, and the bytes are hardware-checked.** 60,829,696 bytes of 41 SysWOW64 images, all relocated (1,084,349 `HIGHLOW` sites), matched against `LOAD_LIBRARY_AS_IMAGE_RESOURCE`. **Page rights are not** — `DONT_RESOLVE_DLL_REFERENCES` refuses a 32-bit image, so the reference the x64 cell uses does not exist here |
 
 What a user should know before reaching for `rdex`:
 
@@ -367,7 +367,10 @@ What a user should know before reaching for `rdex`:
 - **`pe_symbolizer` is PE32+ only**, and separate from the loader: it reads symbols out of memory
   something else already mapped, and refuses anything whose optional header is not `0x20b`
   (`"Not PE_64BIT"`). Loading a PE32 image is item **X6**; symbolizing one is not covered by it.
-- **The two remaining gaps are the x86/PE cell and the 32-bit end-to-end run**, not the ABI.
+- **What is left is the end-to-end run, not any one piece of it.** Loading a 32-bit image and
+  calling a 32-bit function are both hardware-checked, separately; no test yet does both at once,
+  out of a PE or out of a dump. Until one does, "runs 32-bit code out of a file" is an inference
+  from two proven halves rather than a measurement.
 
 All of these are planned in full, in the order the measurements suggest: see
 [docs/plans/production.md](docs/plans/production.md)'s queue.

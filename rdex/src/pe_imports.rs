@@ -98,7 +98,8 @@ use object::read::pe::{ImageThunkData, ImportTable};
 use remu64::memory::MemoryTrait as _;
 
 use crate::executor::FunctionExecutor;
-use crate::pe_image::{MACHINE_AMD64, PeImage};
+use crate::pe_image::PeImage;
+use crate::process_trait::ProcessArchitecture;
 use crate::winapi::WindowsEnvironment;
 
 /// How wide one entry of an import lookup table, and therefore one IAT slot,
@@ -126,11 +127,15 @@ use crate::winapi::WindowsEnvironment;
 ///    trampoline address may be stored at all.
 ///
 /// Point 3 is the one that fails loudly: [`ThunkWidth::encode`] refuses an
-/// address that does not fit, naming it, rather than truncating. Refusing is
-/// right even though it currently means a PE32 image could not be bound at all
-/// — the trampoline band is above 4 GiB and Stage 6.2 is what moves it — because
-/// "this cannot be bound, here is why" is a finding and a truncated function
-/// pointer is not.
+/// address that does not fit, naming it, rather than truncating. It used to be
+/// the *only* defence, and it meant a PE32 image could not be bound at all,
+/// because the trampoline band was above 4 GiB. Stage 6.2 built the 32-bit band
+/// and X6 made [`PeProcess`](crate::PeProcess) report `X86`, so
+/// [`WindowsEnvironment::from_process`] now places the trampolines at
+/// `0x7040_0000` for a 32-bit guest and every slot fits by construction. **The
+/// refusal stays**, because a loud backstop for an invariant is not redundant
+/// with the invariant — it is what turns a future band that moved into a
+/// message naming the address instead of a guest calling one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThunkWidth {
     /// PE32: 4-byte thunks, ordinal flag at bit 31.
@@ -191,9 +196,10 @@ impl ThunkWidth {
                         "{address:#x} does not fit in a PE32 import address table slot, which is \
                          4 bytes wide. Storing it would write the low half here and leave the \
                          next import's slot holding whatever the file put there, so the guest \
-                         would call an API it never named. The emulated API trampolines are \
-                         placed above 4 GiB; Stage 6.2 has since built the 32-bit band \n                         (`AddressSpaceLayout`), whose trampoline extent is derived from the \n                         slot count so growing it cannot push an address over 0xFFFF_FFFF; what \n                         is left for X6 is choosing that layout here \
-                         together with Stage 6.2's address-space layout"
+                         would call an API it never named. A 32-bit guest's trampolines come from \
+                         `AddressSpaceLayout::for_architecture(X86)`, whose whole band is below \
+                         4 GiB — so an address this high means the environment was built for a \
+                         64-bit layout and this image is not one"
                     )
                 })?;
                 Ok(narrowed.to_le_bytes().to_vec())
@@ -493,13 +499,33 @@ impl FunctionExecutor<'_> {
     /// wherever that image's IAT would be, which is a caller error the type
     /// system here has no way to refuse.
     pub fn bind_pe_imports(&mut self, image: &PeImage) -> Result<ImportBinding> {
-        if image.machine() != MACHINE_AMD64 {
+        // The check that replaced "is this AMD64" when X6 lifted the PE32
+        // refusal, and it is a **stronger** one: the image's width has to agree
+        // with the *guest's*, not with a constant.
+        //
+        // `image` is the caller's, and this function has no way to prove it is
+        // the image the executor's process mapped — the doc comment above says
+        // so. But it can prove the two are the same width, and that is the
+        // failure that matters: a PE32 image bound in an x64 executor takes its
+        // trampolines from the x64 band above 4 GiB, and a PE32+ image bound in
+        // a 32-bit one gets a `Mode32` guest calling through 8-byte slots. The
+        // first is caught again at the store by `ThunkWidth::encode`, loudly;
+        // the second is not caught anywhere else at all.
+        let image_architecture = if image.is_64_bit() {
+            ProcessArchitecture::X64
+        } else {
+            ProcessArchitecture::X86
+        };
+        let guest = self.vm_context.architecture();
+        if image_architecture != guest {
             bail!(
-                "binding imports of a machine {:#06x} image is not supported: this executor runs \
-                 Mode64, so the trampolines come from the x64 layout and sit above 4 GiB. Stage \
-                 6.2 has since built the 32-bit band that answers this; wiring a PeProcess to \
-                 choose that layout is what remains of production plan item X6",
-                image.machine()
+                "this image is machine {:#06x} ({image_architecture:?}) and this executor's guest \
+                 is {guest:?}. Binding across the two would take the trampoline addresses from \
+                 the {guest:?} address-space layout and store them in {}-byte import slots, which \
+                 at best refuses at the first slot and at worst writes a plausible address the \
+                 guest calls",
+                image.machine(),
+                ThunkWidth::of(image).bytes(),
             );
         }
 

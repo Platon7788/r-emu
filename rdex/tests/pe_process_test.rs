@@ -24,14 +24,24 @@
 //! `rdex/tests/peb_cross_format_oracle.rs` for the comparison it exists to
 //! make.) It says nothing about whether the image
 //! this loader produces matches the one Windows would produce; that is 5.6's
-//! oracle and it is the next wave. And it is 64-bit only: 32-bit images are
-//! refused by name, which [`a_pe32_image_is_refused_rather_than_run_as_64_bit`]
-//! checks.
+//! oracle, and `rdex/tests/pe_process_host_oracle.rs` is where it lives — at
+//! both widths, as of X6.
+//!
+//! # The 32-bit cases here are about the *loader*, not about running
+//!
+//! Production item **X6** lifted the PE32 refusal, so
+//! [`a_thirty_two_bit_process_takes_every_band_from_the_layout`] and
+//! [`a_thirty_two_bit_tebs_pointers_are_stored_four_bytes_wide`] pin the two
+//! things Stage 6.2 and X8 handed X6 by name: the synthetic TEB and PEB come
+//! from [`AddressSpaceLayout`] for the image's own architecture, and every
+//! pointer stored into a 32-bit TEB is stored four bytes wide rather than
+//! spilling into the field after it. **Calling** a function in a 32-bit image
+//! is Stage 6.5-6.7's ABI work and is not attempted here.
 
 mod pe_fixture;
 
 use pe_fixture::*;
-use rdex::{FunctionExecutor, PeImage, PeProcess, ProcessTrait};
+use rdex::{AddressSpaceLayout, FunctionExecutor, PeProcess, ProcessArchitecture, ProcessTrait};
 use remu64::Permission;
 use remu64::memory::MemoryTrait as _;
 
@@ -582,31 +592,206 @@ fn an_import_with_no_shim_still_resolves_to_a_real_non_null_pointer() {
 // Refusals
 // ---------------------------------------------------------------------------
 
-#[test]
-fn a_pe32_image_is_refused_rather_than_run_as_64_bit() {
+// ---------------------------------------------------------------------------
+// X6: a 32-bit process, and every band it uses coming from the layout
+// ---------------------------------------------------------------------------
+
+/// A PE32 fixture: one function, an import directory with 4-byte thunks.
+fn pe32_fixture() -> (Vec<u8>, ImportBlob) {
     let blob = build_import_blob(RDATA_RVA, 4, &libraries());
     let mut code = Asm::at(TEXT_RVA);
     code.zero_eax().ret();
     let file = Fixture::x86()
         .section(Section::text(code.finish()))
         .imports(&blob)
+        // A `HIGHLOW` site, so this fixture can be moved and the 32-bit
+        // relocation path is exercised rather than assumed.
+        .section(Section::data(
+            (PREFERRED_BASE_32 as u32 + TEXT_RVA).to_le_bytes().to_vec(),
+        ))
+        .reloc_block(
+            DATA_RVA,
+            &[(IMAGE_REL_BASED_HIGHLOW, 0), (IMAGE_REL_BASED_ABSOLUTE, 0)],
+        )
         .build();
+    (file, blob)
+}
 
-    // The image itself loads: `PeImage` reads both widths, which is what makes
-    // the import-width half of X6 testable today.
-    PeImage::load(&file).expect("PeImage maps PE32");
+/// **X6's hand-off from Stage 6.2, as an assertion.** The first 32-bit
+/// `PeProcess` had to take its TEB from `AddressSpaceLayout::teb()` rather than
+/// from the x64 constant beside it; this is what says it did, and it says it
+/// for every band rather than for the TEB alone.
+///
+/// The numbers are read from the layout, not written down here. A test that
+/// spelled `0x7020_0000` would pass for a `PeProcess` that also spelled
+/// `0x7020_0000`, which is the failure it is supposed to catch.
+#[test]
+fn a_thirty_two_bit_process_takes_every_band_from_the_layout() {
+    let (file, _) = pe32_fixture();
+    let process = PeProcess::from_bytes("thirty-two.dll", &file)
+        .expect("a PE32 image is loaded rather than refused, as of X6");
 
-    let error = PeProcess::from_bytes("thirty-two.dll", &file)
+    assert_eq!(
+        process.get_architecture(),
+        ProcessArchitecture::X86,
+        "a machine 0x14c image is a 32-bit process"
+    );
+
+    let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86).unwrap();
+    assert_eq!(
+        process.teb(),
+        layout.teb().base,
+        "the synthetic TEB must come from the 32-bit layout and not from \
+         DEFAULT_SYNTHETIC_TEB_BASE"
+    );
+    assert_eq!(
+        process.peb().base(),
+        layout.peb().base,
+        "and so must the synthetic PEB — FS:[0x30] has four bytes to hold this pointer in"
+    );
+    // The point of both, stated as the thing that would actually break.
+    for (what, address) in [("TEB", process.teb()), ("PEB", process.peb().base())] {
+        assert!(
+            u32::try_from(address).is_ok(),
+            "the synthetic {what} is at {address:#x}, which does not fit the four bytes a 32-bit \
+             TEB field has for it — it would be truncated, not wrong"
+        );
+    }
+
+    // And the x64 layout still answers with the constant it always did, so this
+    // is a second band rather than a moved one.
+    let x64 = AddressSpaceLayout::for_architecture(ProcessArchitecture::X64).unwrap();
+    assert_eq!(x64.teb().base, rdex::pe_process::DEFAULT_SYNTHETIC_TEB_BASE);
+    assert_ne!(x64.teb().base, layout.teb().base);
+}
+
+/// Every pointer this process writes into a 32-bit TEB lands at the **32-bit**
+/// offset for its field and holds the address it was given.
+///
+/// The offsets are the point. `+0x30` is `ProcessEnvironmentBlock` in a 32-bit
+/// TEB and `ThreadLocalStoragePointer` in a 64-bit one; `+0x60` is the reverse.
+/// A `build_memory` that used the x64 offset here would leave `FS:[0x30]`
+/// reading zero and write the PEB pointer into a field the guest reads for
+/// something else — both plausible, neither an error. Injecting exactly that
+/// turns this case red.
+///
+/// **What this case deliberately does not claim.** It is not a test that the
+/// stores are four bytes wide. X6's mutation run injected an eight-byte store
+/// here and nothing went red, because every value fits in four bytes and the
+/// region is freshly zeroed, so the extra bytes are zeroes over zeroes. The
+/// real defence is the narrowing refusal, which the next case exercises.
+#[test]
+fn a_thirty_two_bit_tebs_pointers_are_stored_four_bytes_wide() {
+    let (file, _) = pe32_fixture();
+    let process = PeProcess::from_bytes("thirty-two.dll", &file).unwrap();
+    let memory = process.create_memory().unwrap();
+    let teb = process.teb();
+    let fields = process.teb_layout();
+    assert_eq!(
+        fields.pointer_bytes(),
+        4,
+        "a 32-bit TEB holds 4-byte pointers"
+    );
+
+    assert_eq!(
+        memory.read_u32(fields.self_pointer(teb)).unwrap() as u64,
+        teb,
+        "NtTib.Self must point at the TEB"
+    );
+    assert_eq!(
+        memory.read_u32(fields.peb(teb)).unwrap() as u64,
+        process.peb().base(),
+        "TEB.ProcessEnvironmentBlock must point at the synthetic PEB"
+    );
+    // `NtTib.ExceptionList` at offset 0: a 32-bit `__try` prologue writes this
+    // and its epilogue restores it with no exception involved, so it needs a
+    // plausible terminator before anything reads it.
+    assert_eq!(
+        memory.read_u32(teb).unwrap(),
+        0xFFFF_FFFF,
+        "NtTib.ExceptionList must hold the SEH chain terminator at 32 bits"
+    );
+
+    // The x64 offsets must read back as the zero the mapping gave them. A
+    // `build_memory` that wrote at 64-bit offsets would leave the fields above
+    // untouched and these non-zero, which is the mirror of the assertions above
+    // and catches the mistake from the other side.
+    for offset in [0x60u64, 0x58] {
+        assert_eq!(
+            memory.read_u32(teb + offset).unwrap(),
+            0,
+            "a 32-bit TEB must have nothing written at the x64 offset {offset:#x}"
+        );
+    }
+}
+
+/// **The refusal that actually defends the 32-bit TEB**, reached through the
+/// only public route that can produce the address: the escape hatch.
+///
+/// `AddressSpaceLayout` places both synthetic bands under the guest's ceiling,
+/// so in ordinary use this cannot fire. `with_teb_base` and `with_peb_base`
+/// take an address from a caller, and a caller who hands a 32-bit process the
+/// x64 band gets a **truncated** pointer rather than a wrong one — the whole
+/// failure `address_space.rs` exists to make impossible. It is refused where the
+/// address is chosen, naming the ceiling, rather than inside `create_memory`.
+#[test]
+fn a_synthetic_band_a_thirty_two_bit_guest_cannot_name_is_refused_where_it_is_chosen() {
+    let (file, _) = pe32_fixture();
+    let above_four_gigabytes = rdex::pe_process::DEFAULT_SYNTHETIC_TEB_BASE;
+
+    for (what, moved) in [
+        ("TEB", {
+            let process = PeProcess::from_bytes("thirty-two.dll", &file).unwrap();
+            process.with_teb_base(above_four_gigabytes)
+        }),
+        ("PEB", {
+            let process = PeProcess::from_bytes("thirty-two.dll", &file).unwrap();
+            process.with_peb_base(above_four_gigabytes)
+        }),
+    ] {
+        let error = moved
+            .err()
+            .unwrap_or_else(|| panic!("a 32-bit guest cannot name the x64 {what} band"))
+            .to_string();
+        assert!(
+            error.contains(&format!("{above_four_gigabytes:#x}")),
+            "the refusal must name the address, but said: {error}"
+        );
+        assert!(
+            error.contains("32-bit"),
+            "and must name the width that cannot hold it, but said: {error}"
+        );
+    }
+
+    // And the same placement is accepted by a 64-bit process, so the refusal is
+    // about the guest's width and not about the number.
+    let (wide, _) = fixture();
+    PeProcess::from_bytes("sixty-four.dll", &wide)
+        .unwrap()
+        .with_teb_base(above_four_gigabytes)
+        .expect("an x64 process can name the x64 TEB band");
+}
+
+/// A machine this crate builds no process for is refused by number rather than
+/// defaulted to either width.
+///
+/// `PeImage::check_machine` refuses it first, so this is the belt behind the
+/// braces — and it is worth having, because the arm it guards used to be
+/// `_ => X64`.
+#[test]
+fn a_machine_that_is_neither_width_is_refused_by_number() {
+    let (mut file, _) = pe32_fixture();
+    // `Machine` is the first field of the COFF header, four bytes past the PE
+    // signature that `e_lfanew` points at.
+    let lfanew = u32::from_le_bytes(file[0x3c..0x40].try_into().unwrap()) as usize;
+    write16(&mut file, lfanew + 4, 0xaa64); // IMAGE_FILE_MACHINE_ARM64
+    let error = PeProcess::from_bytes("arm.dll", &file)
         .err()
-        .expect("the process layer is 64-bit throughout")
+        .expect("rdex builds no process for ARM64")
         .to_string();
     assert!(
-        error.contains("X6"),
-        "the refusal must point at where 32-bit loading is scheduled, but said: {error}"
-    );
-    assert!(
-        error.contains("Mode64"),
-        "and must say what would go wrong, but said: {error}"
+        error.contains("0xaa64"),
+        "the refusal must name the machine, but said: {error}"
     );
 }
 
