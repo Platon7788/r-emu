@@ -233,6 +233,18 @@ pub fn apply_thread_context<M: MemoryTrait<PS>, const PS: u64>(
     engine.cpu.mxcsr = context.mxcsr;
 
     // On x86-64 Windows the TEB is reached through GS, not FS.
+    //
+    // **This is a second place that decides which segment holds the TEB**, and
+    // Stage 6.1 did not route it through `get_architecture` — recorded here
+    // rather than left to be discovered. It cannot be routed yet and the reason
+    // is structural: a [`ThreadContext`] can only be built from an AMD64
+    // `CONTEXT`, because `MinidumpLoader::get_thread_context` refuses every
+    // other processor architecture by name, so there is no 32-bit thread
+    // context in existence for this to be wrong about. Stage 6.4 builds one,
+    // and this line has to gain the branch in the same commit — applying a
+    // 32-bit context would otherwise silently move the guest's TEB from FS
+    // (where `VMContext::new` put it) to GS, and every TEB read afterwards
+    // would resolve against a base of zero.
     engine.set_gs_base(context.teb);
 }
 

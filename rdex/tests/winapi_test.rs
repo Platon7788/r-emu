@@ -1510,8 +1510,9 @@ fn the_default_trampoline_table_fits_the_largest_binary_in_the_sample() {
 #[test]
 fn a_failure_registering_the_defaults_leaves_the_environment_uninstalled() {
     let mut executor = FunctionExecutor::new(&PROCESS).unwrap();
-    let mut environment =
-        WindowsEnvironment::new(TEB).with_trampoline_slots(SMALL_TRAMPOLINE_TABLE);
+    let mut environment = WindowsEnvironment::new(TEB)
+        .with_trampoline_slots(SMALL_TRAMPOLINE_TABLE)
+        .unwrap();
 
     // Claim the page first, then take every slot in it.
     environment

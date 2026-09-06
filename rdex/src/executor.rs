@@ -36,7 +36,10 @@ pub struct FunctionExecutor<'a> {
 impl<'a> FunctionExecutor<'a> {
     pub fn new(process: &'a dyn ProcessTrait) -> Result<Self> {
         let vm_context = VMContext::new(process)?;
-        let stack_base = 0x7fff_f000_0000u64;
+        // The stack's address is the layout's, not a constant here: a 32-bit
+        // guest cannot reach `0x0000_7FFF_F000_0000` at all, and the failure
+        // would be a truncated stack pointer rather than a refusal.
+        let stack_base = vm_context.layout.stack_top();
         let tracer = InstructionTracer::new(false);
 
         let mut executor = FunctionExecutor {
@@ -195,7 +198,7 @@ impl<'a> FunctionExecutor<'a> {
     /// the alignment the ABI specifies at a call site. The page of headroom
     /// above RSP is slack for anything that pokes above the stack pointer.
     fn setup_stack(&mut self) -> Result<()> {
-        let stack_size = 0x10000000;
+        let stack_size = self.vm_context.layout.stack().size;
         self.vm_context.setup_stack(self.stack_base, stack_size)?;
         self.reset_call_stack();
         Ok(())

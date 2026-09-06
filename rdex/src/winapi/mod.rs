@@ -52,7 +52,8 @@ use anyhow::Context;
 use remu64::memory::MemoryTrait;
 use remu64::{EmulatorError, Register, Result};
 
-use crate::process_trait::{ModuleInfo, ProcessTrait};
+use crate::address_space::AddressSpaceLayout;
+use crate::process_trait::{ModuleInfo, ProcessArchitecture, ProcessTrait};
 use crate::syscall::{CallAbi, GuestEngine, SyscallDispatcher, float_argument, integer_argument};
 
 pub use clock::{EMULATED_EPOCH_FILETIME, TICKS_PER_SECOND};
@@ -438,6 +439,10 @@ pub struct WindowsEnvironment {
     /// Upper-cased API name to its implementation. A name can have a
     /// trampoline slot with no entry here — that is a *declared* import, and
     /// calling it is the loud failure in [`Self::declare`].
+    /// The bands this environment's regions live in, chosen by the guest's
+    /// architecture. Defaults to the x64 layout, which is the one the
+    /// module-level `DEFAULT_*` constants describe.
+    layout: AddressSpaceLayout,
     handlers: HashMap<String, ApiHandler>,
     /// Syscall number to the API name bound to it. Empty by default; see
     /// [`crate::syscall`] for why no numbers are guessed.
@@ -458,20 +463,53 @@ impl WindowsEnvironment {
                 modules: Vec::new(),
                 virtual_memory: VirtualRegions::new(),
             },
+            layout: AddressSpaceLayout::for_architecture(ProcessArchitecture::X64)
+                .expect("the x64 layout is validated by rdex's own tests"),
             handlers: HashMap::new(),
             syscalls: HashMap::new(),
             installed: false,
         }
     }
 
-    /// An environment matching `process`: its TEB and its module list.
+    /// An environment whose heap, trampolines and `VirtualAlloc` band come from
+    /// `layout` rather than from this module's 64-bit defaults.
+    ///
+    /// [`new`](Self::new) keeps the defaults, which are the x64 layout's own
+    /// values, so nothing that already built an environment by hand changes
+    /// behaviour. What this adds is the only way to get a **32-bit**
+    /// environment: every default in this crate is above 4 GiB, and a
+    /// trampoline address that a 32-bit import thunk cannot hold is not a wrong
+    /// answer but a truncated pointer.
+    pub fn for_layout(teb: u64, layout: &AddressSpaceLayout) -> Self {
+        let mut environment = Self::new(teb);
+        environment.state.trampolines =
+            Trampolines::with_slots(layout.trampolines().base, layout.trampoline_slots());
+        environment.state.heap = HeapAllocator::new(layout.heap().base, layout.heap().size);
+        environment.state.virtual_memory = VirtualRegions::searching(layout.virtual_alloc());
+        environment.layout = *layout;
+        environment
+    }
+
+    /// An environment matching `process`: its TEB, its module list, and the
+    /// address-space bands its **architecture** calls for.
+    ///
+    /// The layout is derived from `process.get_architecture()`, which before
+    /// Stage 6.1 had no callers at all. That is the whole of what makes a
+    /// 32-bit environment possible: nothing here is a constant that happens to
+    /// work at one width any more.
     pub fn from_process(process: &dyn ProcessTrait) -> anyhow::Result<Self> {
         let teb = process
             .get_teb_address()
             .context("the Windows API layer needs a TEB for GetLastError and TLS")?;
-        let mut environment = Self::new(teb);
+        let layout = AddressSpaceLayout::for_architecture(process.get_architecture())?;
+        let mut environment = Self::for_layout(teb, &layout);
         environment.state.modules = process.list_modules();
         Ok(environment)
+    }
+
+    /// The address-space bands this environment lays its regions out in.
+    pub fn layout(&self) -> &AddressSpaceLayout {
+        &self.layout
     }
 
     /// Put the trampoline page somewhere other than
@@ -484,6 +522,13 @@ impl WindowsEnvironment {
     /// process inside `install` instead of being reported here.
     pub fn with_trampoline_base(mut self, base: u64) -> Result<Self> {
         check_page_aligned("trampoline base", base)?;
+        // Moved in the layout too, so there is one statement of where the band
+        // is rather than two — and so the move is checked against the other
+        // bands and against the guest's pointer width.
+        self.layout = self
+            .layout
+            .with_trampoline_base(base)
+            .map_err(|error| EmulatorError::InvalidArgument(error.to_string()))?;
         let slots = self.state.trampolines.capacity();
         self.state.trampolines = Trampolines::with_slots(base, slots);
         Ok(self)
@@ -498,10 +543,19 @@ impl WindowsEnvironment {
     /// default is sized from that measurement, so this is for an image that
     /// exceeds even it. The region is rounded up to a whole page, so the
     /// capacity may be larger than the request; nothing is ever rounded down.
-    pub fn with_trampoline_slots(mut self, slots: usize) -> Self {
+    pub fn with_trampoline_slots(mut self, slots: usize) -> Result<Self> {
+        // The sizing and the band are one decision, not two: on a 32-bit layout
+        // a region that outgrows its band puts trampoline addresses somewhere a
+        // 4-byte import thunk cannot name. `AddressSpaceLayout` refuses that
+        // here, where the number is chosen, instead of leaving it to the first
+        // thunk that cannot hold its own address.
+        self.layout = self
+            .layout
+            .with_trampoline_slots(slots)
+            .map_err(|error| EmulatorError::InvalidArgument(error.to_string()))?;
         let base = self.state.trampolines.base();
         self.state.trampolines = Trampolines::with_slots(base, slots);
-        self
+        Ok(self)
     }
 
     /// Put the heap somewhere other than [`DEFAULT_HEAP_BASE`], or give it a
@@ -517,6 +571,10 @@ impl WindowsEnvironment {
                 "heap size must not be zero".to_string(),
             ));
         }
+        self.layout = self
+            .layout
+            .with_heap_region(base, size)
+            .map_err(|error| EmulatorError::InvalidArgument(error.to_string()))?;
         self.state.heap = HeapAllocator::new(base, size);
         Ok(self)
     }
@@ -706,6 +764,19 @@ impl WindowsEnvironment {
     /// also make every run depend on the particular garbage chosen, and an
     /// analysis result that changes when the garbage changes is not worth
     /// having. Determinism wins.
+    ///
+    /// ## This is Win64-shaped, and Stage 6.1 did not change it
+    ///
+    /// Recorded rather than left to be found: the return address is read as
+    /// **8 bytes** and RSP moves up by **8**, and the handler's arguments are
+    /// read with [`CallAbi::Fastcall`]. All three are wrong for a 32-bit guest,
+    /// and the third is wrong in a way no return value shows — a Win32 API is
+    /// `stdcall`, so the *callee* pops its arguments, and a trampoline that
+    /// pops nothing leaves the guest's ESP short by `4 * argc` with the
+    /// corruption surfacing far from its cause. That needs the registration to
+    /// carry an argument count, which is Stage 6.6's item and not something
+    /// this one could smuggle in: `AddressSpaceLayout` decides *where* the
+    /// trampolines are, and 6.6 decides what happens when one is called.
     fn service_trampoline(&mut self, engine: &mut GuestEngine, site: u64) -> Result<()> {
         let name = self.state.trampolines.name_at(site)?.to_string();
         let entry_rsp = engine.try_reg_read(Register::RSP)?;

@@ -192,7 +192,7 @@ impl ThunkWidth {
                          4 bytes wide. Storing it would write the low half here and leave the \
                          next import's slot holding whatever the file put there, so the guest \
                          would call an API it never named. The emulated API trampolines are \
-                         placed above 4 GiB; a 32-bit band for them is production plan item X6 \
+                         placed above 4 GiB; Stage 6.2 has since built the 32-bit band \n                         (`AddressSpaceLayout`), whose trampoline extent is derived from the \n                         slot count so growing it cannot push an address over 0xFFFF_FFFF; what \n                         is left for X6 is choosing that layout here \
                          together with Stage 6.2's address-space layout"
                     )
                 })?;
@@ -495,9 +495,10 @@ impl FunctionExecutor<'_> {
     pub fn bind_pe_imports(&mut self, image: &PeImage) -> Result<ImportBinding> {
         if image.machine() != MACHINE_AMD64 {
             bail!(
-                "binding imports of a machine {:#06x} image is not supported: the trampolines this \
-                 would point at are placed above 4 GiB and this executor runs Mode64. See \
-                 production plan item X6",
+                "binding imports of a machine {:#06x} image is not supported: this executor runs \
+                 Mode64, so the trampolines come from the x64 layout and sit above 4 GiB. Stage \
+                 6.2 has since built the 32-bit band that answers this; wiring a PeProcess to \
+                 choose that layout is what remains of production plan item X6",
                 image.machine()
             );
         }

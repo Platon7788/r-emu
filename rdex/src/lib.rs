@@ -10,6 +10,7 @@
 //! cannot use `forbid`, but it can still make each instance argue for itself.
 #![deny(unsafe_code)]
 
+pub mod address_space;
 pub mod execution_controller;
 pub mod executor;
 pub mod fastcall;
@@ -29,6 +30,10 @@ pub mod vm_context;
 pub mod winapi;
 pub mod zero_fill;
 
+pub use address_space::{
+    AddressSpaceLayout, Band, MAX_USER_ADDRESS_32, MAX_USER_ADDRESS_64, SHARED_USER_DATA_32,
+    TYPICAL_IMAGE_BASE_32,
+};
 pub use execution_controller::{ExecutionController, ExecutionHooks};
 pub use executor::FunctionExecutor;
 pub use fastcall::{ArgumentType, CallingConvention, FName, FString, MarshalledCall, ReturnKind};

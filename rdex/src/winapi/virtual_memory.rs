@@ -90,6 +90,7 @@ use remu64::{Permission, Result};
 use super::ApiCall;
 use super::memory::{page_permission, permission_to_protection};
 use crate::syscall::GuestEngine;
+use crate::winapi::heap::DEFAULT_HEAP_BASE;
 
 /// remu64's page size, which is the commit granularity.
 const PAGE: u64 = remu64::DEFAULT_PAGE_SIZE;
@@ -146,11 +147,18 @@ pub const ERROR_INVALID_ADDRESS: u32 = 487;
 /// GiB of room in front of the first of them.
 pub const DEFAULT_VIRTUAL_BASE: u64 = 0x0000_7FF0_0000_0000;
 
-/// How many granules `VirtualAlloc(NULL, …)` will step over looking for room
-/// before answering NULL. 48 GiB of address space, which no dumped function is
-/// going to exhaust; a guest that does gets the documented out-of-memory answer
-/// rather than a silently wrong address.
-const PLACEMENT_ATTEMPTS: u64 = 0xC_0000;
+/// How much address space `VirtualAlloc(NULL, …)` will search before answering
+/// NULL, when nobody has said otherwise: 48 GiB, from [`DEFAULT_VIRTUAL_BASE`]
+/// up to the default heap. No dumped function is going to exhaust that; a guest
+/// that does gets the documented out-of-memory answer rather than a silently
+/// wrong address.
+///
+/// It is a *span* rather than a granule count because the span is what has to
+/// be right: a 32-bit guest's search band is bounded by the stack above it and
+/// by `SharedUserData` above that, and a count of granules chosen for a 64-bit
+/// address space would walk straight through both. See
+/// [`AddressSpaceLayout`](crate::AddressSpaceLayout).
+const DEFAULT_SEARCH_SPAN: u64 = DEFAULT_HEAP_BASE - DEFAULT_VIRTUAL_BASE;
 
 /// How far [`query`] will walk looking for the end of a region. See the
 /// divergence note in the module header: this bounds only the *free* case in
@@ -179,14 +187,43 @@ struct Reservation {
 /// rights; this is the authority on what is *reserved*, which the engine has no
 /// concept of. Keeping the two apart is what lets a reserved-but-uncommitted
 /// page be a fault rather than a silently readable zero page.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct VirtualRegions {
     reservations: BTreeMap<u64, Reservation>,
+    /// Lowest address `VirtualAlloc(NULL, …)` will consider.
+    search_base: u64,
+    /// How far above [`search_base`](Self::search_base) it will look. Together
+    /// these are the band an `AddressSpaceLayout` gives this allocator; the
+    /// default pair is the 64-bit one.
+    search_span: u64,
+}
+
+impl Default for VirtualRegions {
+    fn default() -> Self {
+        Self {
+            reservations: BTreeMap::new(),
+            search_base: DEFAULT_VIRTUAL_BASE,
+            search_span: DEFAULT_SEARCH_SPAN,
+        }
+    }
 }
 
 impl VirtualRegions {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An allocator that searches `band` instead of the 64-bit default.
+    ///
+    /// This is how a 32-bit guest gets a `VirtualAlloc` that stays inside its
+    /// own address space: the default band starts at `0x0000_7FF0_0000_0000`,
+    /// which a 32-bit pointer cannot name at all.
+    pub fn searching(band: crate::address_space::Band) -> Self {
+        Self {
+            reservations: BTreeMap::new(),
+            search_base: band.base,
+            search_span: band.size,
+        }
     }
 
     /// The reservation containing `address`, if any.
@@ -223,14 +260,19 @@ impl VirtualRegions {
 
     /// The lowest granule-aligned base with `size` bytes free after it.
     ///
-    /// The search restarts from [`DEFAULT_VIRTUAL_BASE`] every time rather than
-    /// carrying a bump pointer, so a released reservation's address space is
-    /// reused. That is what the host does — reserve, release and reserve again
-    /// hands back the same base — and it is checked against the host rather
-    /// than assumed.
+    /// The search restarts from [`search_base`](Self::search_base) every time
+    /// rather than carrying a bump pointer, so a released reservation's address
+    /// space is reused. That is what the host does — reserve, release and
+    /// reserve again hands back the same base — and it is checked against the
+    /// host rather than assumed.
+    ///
+    /// The walk stops at the end of the band rather than after a fixed number
+    /// of steps, so a placement is never made outside the space this guest's
+    /// layout gave the allocator.
     fn find_room(&self, engine: &GuestEngine, size: u64) -> Option<u64> {
-        let mut candidate = DEFAULT_VIRTUAL_BASE;
-        for _ in 0..PLACEMENT_ATTEMPTS {
+        let limit = self.search_base.checked_add(self.search_span)?;
+        let mut candidate = self.search_base;
+        while candidate.checked_add(size)? <= limit {
             if self.range_is_free(engine, candidate, size) {
                 return Some(candidate);
             }
@@ -642,5 +684,58 @@ mod tests {
     fn the_free_types_are_distinct_bits() {
         assert_eq!(MEM_RELEASE & MEM_DECOMMIT, 0);
         assert_eq!(MEM_COMMIT & MEM_RESERVE, 0);
+    }
+
+    /// An empty engine, to ask [`VirtualRegions::find_room`] where it would put
+    /// something.
+    fn empty_engine() -> GuestEngine {
+        use remu64::memory::{CowMemory, OwnedMemory};
+        use remu64::{Engine, EngineMode};
+        let backing: crate::process_trait::VmMemory = std::rc::Rc::new(OwnedMemory::new());
+        Engine::new_memory(EngineMode::Mode64, CowMemory::new(backing))
+    }
+
+    /// Stage 6.2: the search band comes from the guest's
+    /// [`AddressSpaceLayout`](crate::AddressSpaceLayout), so a 32-bit guest is
+    /// never handed a pointer it cannot hold.
+    ///
+    /// The default band starts at `0x0000_7FF0_0000_0000`, so without this the
+    /// very first `VirtualAlloc(NULL, …)` in a 32-bit process would answer an
+    /// address 47 bits wide.
+    #[test]
+    fn the_search_band_is_the_one_the_layout_gave_this_allocator() {
+        use crate::address_space::AddressSpaceLayout;
+        use crate::process_trait::ProcessArchitecture;
+
+        let engine = empty_engine();
+
+        let band = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86)
+            .unwrap()
+            .virtual_alloc();
+        let regions = VirtualRegions::searching(band);
+        let placed = regions
+            .find_room(&engine, 0x1000)
+            .expect("an empty engine has room in the band");
+        assert_eq!(placed, band.base, "the search starts at the band's base");
+        assert!(
+            placed <= 0xFFFF_FFFF,
+            "a 32-bit guest cannot hold {placed:#x}"
+        );
+
+        // And the band is a ceiling, not just a floor: an allocation larger
+        // than the whole band is refused rather than placed past its end.
+        assert!(
+            regions.find_room(&engine, band.size + PAGE).is_none(),
+            "a request larger than the band must be answered NULL, not placed above it"
+        );
+    }
+
+    /// The 64-bit default is unchanged: the same base, and the same 48 GiB of
+    /// search span the old fixed granule count covered.
+    #[test]
+    fn the_default_band_is_the_one_rdex_always_searched() {
+        let regions = VirtualRegions::new();
+        assert_eq!(regions.search_base, DEFAULT_VIRTUAL_BASE);
+        assert_eq!(regions.search_span, 0xC_0000 * ALLOCATION_GRANULARITY);
     }
 }

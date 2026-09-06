@@ -42,6 +42,72 @@ pub struct MinidumpLoader<'a> {
     dump: DumpHandle<'a>,
     modules: Vec<MinidumpModule>,
     memory_regions: HashMap<u64, (u64, usize)>, // (base_address, size)
+    /// What the dump's `SystemInfoStream` says the process ran as, read once at
+    /// load. See [`architecture_of`] for why this is not computed on demand and
+    /// why "absent" is a refusal.
+    architecture: ProcessArchitecture,
+}
+
+/// The architecture the dump's `SystemInfoStream` records.
+///
+/// This is the whole of what makes [`ProcessTrait::get_architecture`] an honest
+/// read for a dump. Before it, every implementation in the workspace returned
+/// `X64` unconditionally and `ProcessArchitecture::X86` was dead — so a 32-bit
+/// dump loaded, reported itself as x86-64, and every later decision (decoder
+/// bitness, the segment register the TEB hangs off, which address-space band to
+/// map) was taken on a value nobody had checked.
+///
+/// **An absent system-info stream is an error, not a default.** A dump that
+/// does not say what machine it came from cannot be given a right answer here,
+/// and the wrong answer is not a crash — it is a run that decodes 32-bit code
+/// as 64-bit and produces plausible nonsense.
+///
+/// `PROCESSOR_ARCHITECTURE_IA32_ON_WIN64` is **X86** and not a special case:
+/// that value is what a dump of a WOW64 process carries, its thread contexts
+/// are 32-bit `CONTEXT`s, and it is the single most likely way a 32-bit dump
+/// reaches this crate on a modern machine.
+fn architecture_of(dump: &MmapMinidump) -> Result<ProcessArchitecture> {
+    let system_info =
+        stream_or_absent::<MinidumpSystemInfo>(dump, "system info")?.ok_or_else(|| {
+            anyhow!(
+                "minidump has no system-info stream, so it does not say which architecture the \
+                 process ran as; refusing to guess, because the guess decides the decoder's \
+                 bitness and every synthetic address in the run"
+            )
+        })?;
+
+    architecture_from_raw(system_info.raw.processor_architecture)
+}
+
+/// The `PROCESSOR_ARCHITECTURE_*` value to a [`ProcessArchitecture`], split out
+/// of [`architecture_of`] **so it can be tested without a dump**.
+///
+/// It was not, once. The mapping landed with the doc comment above arguing that
+/// `IA32_ON_WIN64` is X86 and not a special case -- and deleting that arm left
+/// the whole `rdex` suite green, because nothing under `rdex/tests/` so much as
+/// named WoW64. A documented rule with no gate behind it is the defect class
+/// this tree spends its effort removing, so every arm now has one.
+fn architecture_from_raw(raw: u16) -> Result<ProcessArchitecture> {
+    use minidump::format::ProcessorArchitecture as Pa;
+
+    if raw == Pa::PROCESSOR_ARCHITECTURE_AMD64 as u16 {
+        Ok(ProcessArchitecture::X64)
+    } else if raw == Pa::PROCESSOR_ARCHITECTURE_INTEL as u16
+        || raw == Pa::PROCESSOR_ARCHITECTURE_IA32_ON_WIN64 as u16
+    {
+        Ok(ProcessArchitecture::X86)
+    } else if raw == Pa::PROCESSOR_ARCHITECTURE_ARM64 as u16
+        || raw == Pa::PROCESSOR_ARCHITECTURE_ARM64_OLD as u16
+    {
+        Ok(ProcessArchitecture::Arm64)
+    } else {
+        bail!(
+            "minidump's system-info stream reports processor architecture {raw}, which is not \
+             one this crate has a name for; rdex emulates x86 ({}) and x86-64 ({})",
+            Pa::PROCESSOR_ARCHITECTURE_INTEL as u16,
+            Pa::PROCESSOR_ARCHITECTURE_AMD64 as u16
+        )
+    }
 }
 
 /// Read stream `S` out of `dump`, distinguishing **absent** from **corrupt**.
@@ -231,6 +297,11 @@ impl<'a> MinidumpLoader<'a> {
         stream_or_absent::<MinidumpMemory64List>(dump, "64-bit memory list")?;
         stream_or_absent::<MinidumpMemoryInfoList>(dump, "memory info list")?;
 
+        // Read once, here, for the same reason as the streams above: the trait
+        // method that reports it has no error channel, so the one place that
+        // can refuse a dump which cannot answer the question is at load.
+        let architecture = architecture_of(dump)?;
+
         let mut memory_regions = HashMap::new();
         if let Some(memory_list) = dump.get_memory() {
             for region in memory_list.iter() {
@@ -246,6 +317,7 @@ impl<'a> MinidumpLoader<'a> {
             dump: handle,
             modules,
             memory_regions,
+            architecture,
         })
     }
 
@@ -436,12 +508,17 @@ impl<'a> MinidumpLoader<'a> {
                 )
             })?;
 
-        if system_info.raw.processor_architecture
-            != format::ProcessorArchitecture::PROCESSOR_ARCHITECTURE_AMD64 as u16
-        {
+        // Asked of the value read at load rather than re-derived from the raw
+        // field, so there is one statement of "what machine is this dump from"
+        // in this file. `ThreadContext::from_minidump_context` still only
+        // understands the AMD64 `CONTEXT`; a 32-bit one is Stage 6.4's item and
+        // this refusal is what keeps it from being answered wrongly meanwhile.
+        if self.architecture != ProcessArchitecture::X64 {
             bail!(
-                "minidump is not an x86-64 process (processor_architecture = {}); \
-                 rdex cannot emulate it",
+                "minidump is of a {:?} process (processor_architecture = {}), and rdex can only \
+                 parse an x86-64 CONTEXT today; reading it as one would produce a register file \
+                 at the wrong offsets rather than an error",
+                self.architecture,
                 system_info.raw.processor_architecture
             );
         }
@@ -529,8 +606,10 @@ where
     fn guessed_protection_regions(&self) -> Vec<(u64, usize)> {
         MinidumpLoader::guessed_protection_regions(self)
     }
+    /// What the dump's `SystemInfoStream` said, read at load. See
+    /// [`architecture_of`].
     fn get_architecture(&self) -> ProcessArchitecture {
-        ProcessArchitecture::X64
+        self.architecture
     }
 }
 
@@ -583,6 +662,61 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::architecture_from_raw;
+    use minidump::format::ProcessorArchitecture as Pa;
+
+    /// Every arm of [`architecture_from_raw`], including the one that had no
+    /// gate: `IA32_ON_WIN64`.
+    ///
+    /// A WoW64 process is how a 32-bit dump usually arrives -- the writer runs
+    /// 64-bit and records the *emulated* architecture -- so an
+    /// `IA32_ON_WIN64` read as anything but X86 gives the whole run a 64-bit
+    /// decoder over 32-bit code. Deleting that one `||` arm left the entire
+    /// `rdex` suite green before this test existed.
+    #[test]
+    fn every_processor_architecture_maps_to_the_one_this_crate_names() {
+        for (raw, want) in [
+            (
+                Pa::PROCESSOR_ARCHITECTURE_AMD64 as u16,
+                ProcessArchitecture::X64,
+            ),
+            (
+                Pa::PROCESSOR_ARCHITECTURE_INTEL as u16,
+                ProcessArchitecture::X86,
+            ),
+            (
+                Pa::PROCESSOR_ARCHITECTURE_IA32_ON_WIN64 as u16,
+                ProcessArchitecture::X86,
+            ),
+            (
+                Pa::PROCESSOR_ARCHITECTURE_ARM64 as u16,
+                ProcessArchitecture::Arm64,
+            ),
+            (
+                Pa::PROCESSOR_ARCHITECTURE_ARM64_OLD as u16,
+                ProcessArchitecture::Arm64,
+            ),
+        ] {
+            assert_eq!(
+                architecture_from_raw(raw).unwrap(),
+                want,
+                "processor architecture {raw} must map to {want:?}"
+            );
+        }
+    }
+
+    /// And an architecture this crate has no name for is refused by number
+    /// rather than defaulted, because the default decides the decoder's
+    /// bitness and every synthetic address in the run.
+    #[test]
+    fn an_unnamed_processor_architecture_is_refused_by_number() {
+        let err = architecture_from_raw(0x4242).unwrap_err().to_string();
+        assert!(
+            err.contains("16962"),
+            "the refusal must name the value it refused, got: {err}"
+        );
+    }
+
     use super::*;
 
     /// A Windows dump records the full path; a caller names the image.

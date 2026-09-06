@@ -132,6 +132,9 @@ struct DumpSpec {
     /// When false, the `MemoryInfoListStream` is omitted entirely — the case
     /// where a dump carries no protection information at all.
     with_memory_info: bool,
+    /// When true the `SystemInfoStream` is left out of the directory entirely —
+    /// a dump that never says which machine the process ran on.
+    omit_system_info: bool,
     thread_id: u32,
     teb: u64,
     context: [u8; CONTEXT_SIZE],
@@ -193,7 +196,8 @@ fn build_context(rip: u64, stack_pointer: u64, eflags: u32, mxcsr: u32) -> [u8; 
 
 /// Serialize `spec` into a complete minidump file image.
 fn build_minidump(spec: &DumpSpec) -> Vec<u8> {
-    let stream_count: u32 = if spec.with_memory_info { 4 } else { 3 };
+    let stream_count: u32 =
+        2 + u32::from(spec.with_memory_info) + u32::from(!spec.omit_system_info);
 
     // Header (32 bytes) then the directory, then everything else.
     let dir_rva = 32u32;
@@ -295,12 +299,14 @@ fn build_minidump(spec: &DumpSpec) -> Vec<u8> {
     let dir_entry = |ty: u32, size: u32, rva: u32, out: &mut Buf| {
         out.u32(ty).u32(size).u32(rva);
     };
-    dir_entry(
-        SYSTEM_INFO_STREAM,
-        system_info_size,
-        system_info_rva,
-        &mut out,
-    );
+    if !spec.omit_system_info {
+        dir_entry(
+            SYSTEM_INFO_STREAM,
+            system_info_size,
+            system_info_rva,
+            &mut out,
+        );
+    }
     dir_entry(
         THREAD_LIST_STREAM,
         thread_list_size,
@@ -418,6 +424,7 @@ fn standard_spec(arch: u16, with_memory_info: bool) -> DumpSpec {
     DumpSpec {
         arch,
         with_memory_info,
+        omit_system_info: false,
         thread_id: THREAD_ID,
         teb: TEB,
         context: build_context(RIP, RSP, EFLAGS, MXCSR),
@@ -557,8 +564,62 @@ fn a_non_x86_64_dump_is_refused_rather_than_silently_zeroed() {
     let err = loader.get_thread_context(THREAD_ID).unwrap_err();
     let text = err.to_string();
     assert!(
-        text.contains("not an x86-64 process"),
-        "unexpected error: {text}"
+        text.contains("X86") && text.contains("x86-64 CONTEXT"),
+        "the refusal must say which architecture it found and what it can parse,          but said: {text}"
+    );
+}
+
+/// Stage 6.1: `get_architecture` is a read of the dump's system-info stream,
+/// not a constant.
+///
+/// Before this it returned `X64` for every dump ever loaded, so the dump above
+/// — whose `processor_architecture` is `PROCESSOR_ARCHITECTURE_INTEL` — called
+/// itself x86-64 and every decision taken from that was taken on a value nobody
+/// had checked.
+#[test]
+fn the_architecture_comes_out_of_the_dumps_system_info_stream() {
+    let intel = DumpFile::new(
+        "arch-x86",
+        &build_minidump(&standard_spec(ARCH_INTEL, true)),
+    );
+    let amd64 = DumpFile::new(
+        "arch-x64",
+        &build_minidump(&standard_spec(ARCH_AMD64, true)),
+    );
+
+    assert_eq!(
+        MinidumpLoader::load(intel.path())
+            .unwrap()
+            .get_architecture(),
+        rdex::ProcessArchitecture::X86,
+        "a dump whose system-info stream says INTEL is a 32-bit process"
+    );
+    assert_eq!(
+        MinidumpLoader::load(amd64.path())
+            .unwrap()
+            .get_architecture(),
+        rdex::ProcessArchitecture::X64
+    );
+}
+
+/// A dump that does not say what machine it came from is refused at load.
+///
+/// The alternative is a default, and the default would decide the decoder's
+/// bitness and every synthetic address in the run. This is the same argument
+/// the truncated-dump refusal makes one stream over.
+#[test]
+fn a_dump_with_no_system_info_stream_is_refused_rather_than_assumed_to_be_x64() {
+    let mut spec = standard_spec(ARCH_AMD64, true);
+    spec.omit_system_info = true;
+    let file = DumpFile::new("nosysinfo", &build_minidump(&spec));
+
+    let text = match MinidumpLoader::load(file.path()) {
+        Ok(_) => panic!("a dump that does not name its architecture cannot be given a default"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        text.contains("system-info"),
+        "the refusal must name the missing stream, but said: {text}"
     );
 }
 

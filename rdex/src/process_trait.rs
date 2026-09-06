@@ -128,3 +128,33 @@ pub enum ProcessArchitecture {
     X64,
     Arm64,
 }
+
+impl ProcessArchitecture {
+    /// How wide a pointer is in this guest.
+    ///
+    /// `Arm64` answers 64 because that is the truth about the architecture, not
+    /// a claim that rdex can run it — the places that cannot are
+    /// [`AddressSpaceLayout::for_architecture`](crate::AddressSpaceLayout::for_architecture)
+    /// and [`VMContext::new`](crate::VMContext), and both refuse it by name.
+    pub fn pointer_width_bits(self) -> u32 {
+        match self {
+            ProcessArchitecture::X86 => 32,
+            ProcessArchitecture::X64 | ProcessArchitecture::Arm64 => 64,
+        }
+    }
+
+    /// The highest address a user-mode pointer in this guest can hold.
+    ///
+    /// For `X86` that is `0xFFFF_FFFF` — the width limit, which is what the
+    /// truncated-pointer argument is about. For the 64-bit architectures it is
+    /// the top of the low canonical half; an address above it is not a large
+    /// pointer but an unrepresentable one.
+    pub fn max_user_address(self) -> u64 {
+        match self {
+            ProcessArchitecture::X86 => crate::address_space::MAX_USER_ADDRESS_32,
+            ProcessArchitecture::X64 | ProcessArchitecture::Arm64 => {
+                crate::address_space::MAX_USER_ADDRESS_64
+            }
+        }
+    }
+}

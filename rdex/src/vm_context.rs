@@ -1,22 +1,81 @@
-use crate::process_trait::{ProcessTrait, VmMemory};
-use anyhow::Result;
+use crate::address_space::AddressSpaceLayout;
+use crate::process_trait::{ProcessArchitecture, ProcessTrait, VmMemory};
+use anyhow::{Result, bail};
 use remu64::memory::{CowMemory, MemoryTrait};
 use remu64::{Engine, EngineMode, Permission, Register};
 
 pub struct VMContext {
     pub engine: Engine<CowMemory<VmMemory>>,
+    /// The guest's architecture, as its process source reported it, and the
+    /// address-space bands chosen from it. Public because
+    /// [`FunctionExecutor`](crate::FunctionExecutor) and
+    /// [`WindowsEnvironment`](crate::WindowsEnvironment) both lay memory out
+    /// from it, and a second copy of the answer is a second thing that can
+    /// disagree.
+    pub layout: AddressSpaceLayout,
 }
 
 impl VMContext {
+    /// Build an engine for `process`, in the mode and with the segment base its
+    /// architecture calls for.
+    ///
+    /// # Why this branches, and on what
+    ///
+    /// This used to hardcode `Mode64` and `set_gs_base` and never ask.
+    /// `get_architecture` had zero callers anywhere in the workspace, so a
+    /// 32-bit process would have been decoded at bitness 64 and had its TEB
+    /// hung off the wrong segment register — two wrong answers that both run to
+    /// completion. This is the call that makes the architecture a fact the
+    /// crate reads rather than a field nobody looks at.
+    ///
+    /// The two differences are not cosmetic:
+    ///
+    /// - **The mode** picks iced-x86's decoder bitness, which is where almost
+    ///   everything mode-dependent actually happens: `0x40-0x47` is INC/DEC and
+    ///   not REX, `0xC4/0xC5` is LES/LDS and not VEX, `mod=00 rm=101` is an
+    ///   absolute disp32 and not RIP-relative.
+    /// - **The segment** is the whole of how guest code finds its TEB. 32-bit
+    ///   Windows puts it at `FS:[0]` and 64-bit Windows at `GS:[0]`, and remu64
+    ///   adds a segment base only when the instruction carries an explicit
+    ///   prefix — so setting the wrong one does not fault, it reads whatever
+    ///   happens to be at the unprefixed address.
+    ///
+    /// `set_fs_base` had **zero callers and zero tests** before this. See
+    /// `rdex/tests/vm_context_arch_test.rs`, which proves it through a guest
+    /// `mov eax, fs:[..]` rather than through a getter — a setter observed only
+    /// by its own getter has not been shown to reach the CPU at all.
     pub fn new(process: &dyn ProcessTrait) -> Result<Self> {
+        let architecture = process.get_architecture();
+        let layout = AddressSpaceLayout::for_architecture(architecture)?;
+
         let base_memory = process.create_memory()?;
         let cow_memory = CowMemory::new(base_memory);
-        let mut engine = Engine::new_memory(EngineMode::Mode64, cow_memory);
+
+        let mode = match architecture {
+            ProcessArchitecture::X86 => EngineMode::Mode32,
+            ProcessArchitecture::X64 => EngineMode::Mode64,
+            // Unreachable: `for_architecture` above refuses ARM64 first. Kept
+            // as a refusal rather than a `_ =>` arm so that adding a fourth
+            // architecture is a compile error here and not a silent Mode64.
+            ProcessArchitecture::Arm64 => bail!(
+                "rdex cannot build an engine for an ARM64 process: remu64 decodes x86 and x86-64"
+            ),
+        };
+        let mut engine = Engine::new_memory(mode, cow_memory);
 
         let teb_address = process.get_teb_address()?;
-        engine.set_gs_base(teb_address);
+        match architecture {
+            ProcessArchitecture::X86 => engine.set_fs_base(teb_address),
+            ProcessArchitecture::X64 => engine.set_gs_base(teb_address),
+            ProcessArchitecture::Arm64 => unreachable!("refused above"),
+        }
 
-        Ok(VMContext { engine })
+        Ok(VMContext { engine, layout })
+    }
+
+    /// The guest's architecture, as its process source reported it.
+    pub fn architecture(&self) -> ProcessArchitecture {
+        self.layout.architecture()
     }
 
     pub fn setup_stack(&mut self, base: u64, size: u64) -> Result<()> {
