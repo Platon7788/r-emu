@@ -23,7 +23,11 @@
 //!
 //! Both offsets were located by searching a live host's own TEB for the values
 //! its `GetCurrentThreadId` and `GetCurrentProcessId` returned, the same way
-//! the oracle located `LastErrorValue` and `TlsSlots`.
+//! the oracle located `LastErrorValue` and `TlsSlots` — and, on x86, by doing
+//! that inside a real 32-bit process (`rdex/tests/wow64_host_oracle.rs`). They
+//! are not written down here any more: they live in [`TebLayout`], because
+//! `ClientId` is at `+0x40`/`+0x48` in a 64-bit TEB and at `+0x20`/`+0x24` in a
+//! 32-bit one, and both of those hold *something* at the other's offset.
 //!
 //! # The pseudo-handles are constants, and they are the real ones
 //!
@@ -55,20 +59,11 @@
 use remu64::Result;
 use remu64::memory::MemoryTrait;
 
+use super::teb::TebLayout;
 use super::virtual_memory::{
     ALLOCATION_GRANULARITY, MAXIMUM_APPLICATION_ADDRESS, MINIMUM_APPLICATION_ADDRESS,
 };
 use crate::syscall::GuestEngine;
-
-/// `TEB.ClientId.UniqueProcess` on x64 — found by searching a live host's TEB
-/// for what its `GetCurrentProcessId` returned.
-pub const TEB_UNIQUE_PROCESS_OFFSET: u64 = 0x40;
-
-/// `TEB.ClientId.UniqueThread` on x64 — found the same way.
-pub const TEB_UNIQUE_THREAD_OFFSET: u64 = 0x48;
-
-/// `TEB.ProcessEnvironmentBlock` on x64.
-pub const TEB_PEB_OFFSET: u64 = 0x60;
 
 /// `PEB.BeingDebugged`, one byte after `InheritedAddressSpace` and
 /// `ReadImageFileExecOptions`.
@@ -81,6 +76,17 @@ pub const CURRENT_PROCESS_HANDLE: u64 = u64::MAX;
 pub const CURRENT_THREAD_HANDLE: u64 = u64::MAX - 1;
 
 /// `sizeof(SYSTEM_INFO)` on x64.
+///
+/// **Still x64-only, deliberately and with a gate in front of it.** A 32-bit
+/// `SYSTEM_INFO` is `0x24` bytes, because its three pointer fields are half as
+/// wide, so [`write_system_info`] would run twelve bytes past a 32-bit guest's
+/// buffer. That is not reachable today and cannot become reachable by accident:
+/// a guest reaches this handler only through
+/// [`WindowsEnvironment::service_trampoline`](super::WindowsEnvironment), which
+/// reads an 8-byte return address and takes its arguments in the Win64
+/// registers, and is Stage 6.6's item. The out-parameter widths of the whole
+/// handler set belong to that step; Stage 6.3 is the TEB, which a 32-bit guest
+/// reads **inline** through `fs:` without calling anything.
 pub const SYSTEM_INFO_SIZE: u64 = 0x30;
 
 /// `PROCESSOR_ARCHITECTURE_AMD64`.
@@ -91,18 +97,25 @@ pub const PROCESSOR_ARCHITECTURE_AMD64: u16 = 9;
 pub const PROCESSOR_AMD_X8664: u32 = 8664;
 
 /// The `TEB.ClientId.UniqueThread` this run's thread reports.
-pub fn current_thread_id(engine: &GuestEngine, teb: u64) -> Result<u64> {
-    engine.memory.read_u64(teb + TEB_UNIQUE_THREAD_OFFSET)
+///
+/// `ClientId` and `ProcessEnvironmentBlock` are `HANDLE`/`PVOID`-shaped: eight
+/// bytes in a 64-bit TEB and four in a 32-bit one, so they go through
+/// [`teb::read_pointer`](super::teb::read_pointer). Reading eight where there
+/// are four does not fault — it returns this field with the next one in its
+/// high half, which for `ClientId.UniqueProcess` on x86 means the process id
+/// with the thread id above it.
+pub fn current_thread_id(engine: &GuestEngine, layout: &TebLayout, teb: u64) -> Result<u64> {
+    super::teb::read_pointer(engine, layout, layout.client_id_thread(teb))
 }
 
 /// The `TEB.ClientId.UniqueProcess` this run's process reports.
-pub fn current_process_id(engine: &GuestEngine, teb: u64) -> Result<u64> {
-    engine.memory.read_u64(teb + TEB_UNIQUE_PROCESS_OFFSET)
+pub fn current_process_id(engine: &GuestEngine, layout: &TebLayout, teb: u64) -> Result<u64> {
+    super::teb::read_pointer(engine, layout, layout.client_id_process(teb))
 }
 
 /// `PEB.BeingDebugged`, or `false` when the TEB names no PEB.
-pub fn being_debugged(engine: &GuestEngine, teb: u64) -> Result<bool> {
-    let peb = engine.memory.read_u64(teb + TEB_PEB_OFFSET)?;
+pub fn being_debugged(engine: &GuestEngine, layout: &TebLayout, teb: u64) -> Result<bool> {
+    let peb = super::teb::read_pointer(engine, layout, layout.peb(teb))?;
     if peb == 0 {
         return Ok(false);
     }
@@ -387,13 +400,15 @@ pub fn get_current_thread(_call: &mut ApiCall<'_>) -> Result<u64> {
 /// `DWORD GetCurrentProcessId(void)`.
 pub fn get_current_process_id(call: &mut ApiCall<'_>) -> Result<u64> {
     let teb = call.teb();
-    Ok(current_process_id(call.engine_ref(), teb)? & 0xFFFF_FFFF)
+    let layout = call.teb_layout();
+    Ok(current_process_id(call.engine_ref(), &layout, teb)? & 0xFFFF_FFFF)
 }
 
 /// `DWORD GetCurrentThreadId(void)`.
 pub fn get_current_thread_id(call: &mut ApiCall<'_>) -> Result<u64> {
     let teb = call.teb();
-    Ok(current_thread_id(call.engine_ref(), teb)? & 0xFFFF_FFFF)
+    let layout = call.teb_layout();
+    Ok(current_thread_id(call.engine_ref(), &layout, teb)? & 0xFFFF_FFFF)
 }
 
 /// `BOOL IsThreadAFiber(void)` — see the module docs for why `FALSE` is a fact
@@ -405,7 +420,8 @@ pub fn is_thread_a_fiber(_call: &mut ApiCall<'_>) -> Result<u64> {
 /// `BOOL IsDebuggerPresent(void)`.
 pub fn is_debugger_present(call: &mut ApiCall<'_>) -> Result<u64> {
     let teb = call.teb();
-    Ok(being_debugged(call.engine_ref(), teb)? as u64)
+    let layout = call.teb_layout();
+    Ok(being_debugged(call.engine_ref(), &layout, teb)? as u64)
 }
 
 /// `BOOL IsProcessorFeaturePresent(DWORD ProcessorFeature)`.

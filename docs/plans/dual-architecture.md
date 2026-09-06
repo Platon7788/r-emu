@@ -380,14 +380,29 @@ one deliberately); no PEB; no SEH/VEH dispatch or unwinding; no delay-load; no .
   `set_gs_base` for X64. Every address-space constant (stack, heap, trampoline) becomes part of
   a layout chosen by architecture; the 32-bit band sits below `SharedUserData` at `0x7FFE0000`
   and above a typical `0x00400000` image base.
-- [ ] **6.3 TEB layout by architecture.** `TEB_LAST_ERROR_OFFSET` `0x68 → 0x34`,
-  `TEB_TLS_SLOTS_OFFSET` `0x1480 → 0xE10`, stride `8 → 4`, slots `u64 → u32`, and the
-  `PVOID*`/`PSIZE_T` in-out parameters in `winapi/memory.rs`. **This is where the crate's
-  silent wrongness is concentrated:** every one of these runs to completion and returns a
-  plausible number — a `GetLastError` reading `TEB+0x68` on a 32-bit TEB returns a live field,
-  just not that one.
-- [ ] **6.4 32-bit thread contexts** — 8 GPRs, 8 XMMs, the FXSAVE image from
-  `CONTEXT.ExtendedRegisters` rather than `float_save`. Closes 3B.2's mutants as a side effect.
+- [x] **6.3 TEB layout by architecture.** Done. The offsets are a `TebLayout` chosen by
+  `ProcessArchitecture` (`rdex/src/winapi/teb.rs`), reached from `AddressSpaceLayout::teb_fields`
+  so the band and the shape come from one architecture, and the old `TEB_*_OFFSET` constants are
+  gone. **The numbers were measured, not taken from this list:** `rdex/tests/wow64_host_oracle.rs`
+  builds an `i686-pc-windows-msvc` probe, runs it, and has it search its own TEB for sentinels
+  written through the real `SetLastError`/`TlsSetValue`. That confirmed `0x34`, `0xE10`, stride 4,
+  and 64 inline slots — and sharpened this item's own claim: in a 32-bit process, immediately
+  after a sentinel went through `SetLastError`, `TEB+0x68` reads back **zero**. A `GetLastError`
+  at the x64 offset reports `ERROR_SUCCESS` after a failure. `TEB+0x1480` is `MEM_COMMIT` there
+  too, so an 8-strided TLS read succeeds as well.
+  *(What is **not** closed: the out-parameter widths of the handler set — `SYSTEM_INFO`,
+  `MEMORY_BASIC_INFORMATION`, `CRITICAL_SECTION`, `GetModuleHandleExW`'s `HMODULE*`. None is
+  reachable from a 32-bit guest until 6.6 gives the trampoline a 32-bit return address, and each
+  is named in a doc comment or in `.superpowers/sdd/production/task-54-report.md`.
+  `winapi/memory.rs`'s `PVOID*`/`PSIZE_T` **is** fixed, and is the one part of 6.3 that has no
+  test, for the same reason.)*
+- [x] **6.4 32-bit thread contexts** — done: 8 GPRs, 8 XMMs, the FXSAVE image from
+  `CONTEXT.ExtendedRegisters` rather than `float_save`, and `ThreadContext::gprs`/`xmms` hand back
+  only the registers the architecture has rather than eight invented zeroes. The
+  `apply_thread_context` FS/GS branch landed in the same change, as 6.2 recorded at that line that
+  it must. ~~Closes 3B.2's mutants as a side effect.~~ **False, checked:** 3B.2's mutants are in
+  `remu64`'s own FXSAVE/XSAVE implementation, and nothing in this stage touches `remu64/src`;
+  `rdex::thread_context::read_fxsave` shares no code with the engine.
 - [ ] **6.5 Outbound marshalling: `Abi::{Cdecl32, Stdcall32, Thiscall32, Fastcall32}`.** A
   sibling of `setup_fastcall`, not a generalization of it — the Win64 path is the only one with
   a hardware oracle behind it, and rewriting it to be "generic" for the sake of an unproven

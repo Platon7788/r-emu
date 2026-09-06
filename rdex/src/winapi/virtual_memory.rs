@@ -133,6 +133,14 @@ const SUPPORTED_ALLOCATION_TYPES: u32 = MEM_COMMIT | MEM_RESERVE;
 /// `ERROR_BAD_LENGTH` for any smaller buffer — measured, including the
 /// one-byte-short case — and returns this number, never the caller's length,
 /// for any larger one.
+///
+/// **x64 only, like every out-parameter *structure* in this layer**, and for
+/// the reason given on
+/// [`SYSTEM_INFO_SIZE`](super::environment::SYSTEM_INFO_SIZE): the 32-bit
+/// structure is 28 bytes, and the whole handler set is unreachable from a
+/// 32-bit guest until Stage 6.6 gives the trampoline a 32-bit return address
+/// and a stdcall pop. Stage 6.3 made the *TEB* architecture-aware because a
+/// guest reads that inline through `fs:` without calling anything.
 pub const MEMORY_BASIC_INFORMATION_SIZE: u64 = 48;
 
 pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
@@ -369,7 +377,8 @@ fn commit_page(engine: &mut GuestEngine, page: u64, permission: Permission) -> R
 /// value after a call it expects to succeed.
 fn fail_with(call: &mut ApiCall<'_>, code: u32, value: u64) -> Result<u64> {
     let teb = call.teb();
-    super::last_error::set(call.engine(), teb, code)?;
+    let layout = call.teb_layout();
+    super::last_error::set(call.engine(), &layout, teb, code)?;
     Ok(value)
 }
 

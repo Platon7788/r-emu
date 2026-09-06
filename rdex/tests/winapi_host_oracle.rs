@@ -194,10 +194,24 @@ mod oracle {
     use rdex::winapi::tls::slot_address;
     use rdex::winapi::{
         CRITICAL_SECTION_SIZE, DEBUG_INFO_NOT_PRESENT, EMULATED_EPOCH_FILETIME, FEATURES,
-        HEAP_ZERO_MEMORY, LOCK_COUNT_HELD, LOCK_COUNT_UNHELD, SYSTEM_INFO_SIZE,
-        TEB_LAST_ERROR_OFFSET, TEB_PEB_OFFSET, TEB_TLS_SLOTS_OFFSET, TEB_UNIQUE_PROCESS_OFFSET,
-        TEB_UNIQUE_THREAD_OFFSET, TICKS_PER_SECOND,
+        HEAP_ZERO_MEMORY, LOCK_COUNT_HELD, LOCK_COUNT_UNHELD, SYSTEM_INFO_SIZE, TICKS_PER_SECOND,
+        TebLayout,
     };
+
+    /// The x64 TEB shape this file's fixture and this host both have.
+    ///
+    /// Every offset below is **derived from the crate's own layout at compile
+    /// time**, not written down again. Stage 6.3 turned these from `const`s
+    /// into a function of the architecture; a copy here would be free to go on
+    /// agreeing with itself while the shim moved, which is the shape of test
+    /// this file exists to not be. What is still measured, and still the point,
+    /// is that the host puts the field at the offset these resolve to.
+    const HOST_TEB: TebLayout = TebLayout::X64;
+    const TEB_LAST_ERROR_OFFSET: u64 = HOST_TEB.last_error(0);
+    const TEB_TLS_SLOTS_OFFSET: u64 = HOST_TEB.tls_slots(0);
+    const TEB_PEB_OFFSET: u64 = HOST_TEB.peb(0);
+    const TEB_UNIQUE_PROCESS_OFFSET: u64 = HOST_TEB.client_id_process(0);
+    const TEB_UNIQUE_THREAD_OFFSET: u64 = HOST_TEB.client_id_thread(0);
     use rdex::{ArgumentType, FunctionExecutor, ModuleInfo, ProcessArchitecture, ProcessTrait};
     use remu64::Permission;
     use remu64::memory::{MemoryTrait as _, OwnedMemory};
@@ -2112,7 +2126,7 @@ mod oracle {
                  inline and the called paths disagree"
             );
             assert_eq!(
-                slot_address(TEB, first).unwrap(),
+                slot_address(&HOST_TEB, TEB, first).unwrap(),
                 TEB + first_offset as u64,
                 "and rdex's own slot_address must land on the byte the host used for that index"
             );
@@ -2259,7 +2273,10 @@ mod oracle {
             "a written slot must read back the value that was written"
         );
         assert_eq!(
-            guest_u64(&executor, slot_address(TEB, index as u32).unwrap()),
+            guest_u64(
+                &executor,
+                slot_address(&HOST_TEB, TEB, index as u32).unwrap()
+            ),
             host.1,
             "and it must live in the TEB where inlined `mov rax, gs:[0x1480+8*i]` finds it, \
              not in a host-side table only TlsGetValue can see"
@@ -2300,7 +2317,7 @@ mod oracle {
     fn an_expansion_array_index_is_refused_rather_than_read_past_the_inline_array() {
         let index = TLS_MINIMUM_AVAILABLE_U64;
         assert!(
-            slot_address(TEB, index as u32).is_err(),
+            slot_address(&HOST_TEB, TEB, index as u32).is_err(),
             "index {index} is the first of the expansion array; computing an address for it \
              would read {} bytes past the end of TlsSlots",
             8

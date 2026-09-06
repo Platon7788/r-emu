@@ -22,7 +22,16 @@ use iced_x86::IcedError;
 use iced_x86::code_asm::*;
 use rdex::process_trait::VmMemory;
 use rdex::winapi::memory::{PAGE_READONLY, PAGE_READWRITE};
-use rdex::winapi::{DEFAULT_TRAMPOLINE_SLOTS, TEB_LAST_ERROR_OFFSET, TEB_TLS_SLOTS_OFFSET};
+use rdex::winapi::{DEFAULT_TRAMPOLINE_SLOTS, TebLayout};
+
+/// The x64 TEB shape, which is what every fixture in this file builds.
+///
+/// Asked of [`TebLayout`] rather than written down: Stage 6.3 made the offsets
+/// a function of the architecture, and a second copy here would be free to keep
+/// agreeing with itself while the shim moved.
+fn teb_layout() -> TebLayout {
+    TebLayout::for_architecture(ProcessArchitecture::X64).unwrap()
+}
 use rdex::{
     ApiCall, FunctionExecutor, ModuleInfo, ProcessArchitecture, ProcessTrait, WindowsEnvironment,
 };
@@ -301,7 +310,7 @@ fn get_proc_address_returns_a_trampoline_and_calling_it_dispatches() {
         .vm_context
         .engine
         .memory
-        .write_u32(TEB + TEB_LAST_ERROR_OFFSET, 0x1234)
+        .write_u32(teb_layout().last_error(TEB), 0x1234)
         .unwrap();
 
     let body = assemble(|a| {
@@ -498,7 +507,7 @@ fn a_tls_slot_round_trips_through_the_teb_slot_array() {
         "TlsSetValue followed by TlsGetValue on the same index must return the stored value"
     );
     assert_eq!(
-        read_u64(&mut executor, TEB + TEB_TLS_SLOTS_OFFSET + 8 * 7),
+        read_u64(&mut executor, teb_layout().tls_slot(TEB, 7)),
         0xdead_beef_cafe_f00d,
         "the value must live in TEB.TlsSlots[7], so code that inlines gs:[0x1480+8*i] sees the \
          same thing TlsGetValue does"
@@ -557,7 +566,7 @@ fn set_last_error_and_get_last_error_round_trip_through_teb_0x68() {
             .vm_context
             .engine
             .memory
-            .read_u32(TEB + TEB_LAST_ERROR_OFFSET)
+            .read_u32(teb_layout().last_error(TEB))
             .unwrap(),
         0x57,
         "the value must live in TEB.LastErrorValue at TEB+0x68, so code that reads gs:[0x68] \

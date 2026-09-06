@@ -117,6 +117,16 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // rights silently, and page rights are the half of 5.6 that
     // `RDEX_REQUIRE_PE_LOAD_ORACLE` explicitly cannot cover.
     ("RDEX_REQUIRE_PE_PROCESS_ORACLE", "1"),
+    // `rdex/tests/wow64_host_oracle.rs`'s gate — Stage 6.3, 6.4 and X7. The
+    // sixth Windows-only entry, and the first that also needs something
+    // `cfg!(windows)` cannot see: the **`i686-pc-windows-msvc` target**, which
+    // the file compiles a probe with at test time. A Windows host without it
+    // builds nothing, skips all seventeen comparisons, and leaves the 32-bit
+    // TEB offsets, the 32-bit thread context and the WoW64 refusal measured
+    // against nothing at all — every one of which is a number this crate reads
+    // out of a live field either way. That is the skip this name exists to
+    // turn into a failure.
+    ("RDEX_REQUIRE_WOW64_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

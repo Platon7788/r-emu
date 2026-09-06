@@ -329,7 +329,8 @@ use super::{ApiCall, environment};
 /// with. Out of the TEB — see [`environment`] for why not a counter.
 fn current_thread(call: &mut ApiCall<'_>) -> Result<u64> {
     let teb = call.teb();
-    environment::current_thread_id(call.engine_ref(), teb)
+    let layout = call.teb_layout();
+    environment::current_thread_id(call.engine_ref(), &layout, teb)
 }
 
 /// `void InitializeCriticalSection(LPCRITICAL_SECTION)`.

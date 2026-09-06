@@ -90,6 +90,7 @@ pub mod local_heap;
 pub mod memory;
 pub mod ntstatus;
 pub mod sync;
+pub mod teb;
 pub mod tls;
 pub mod trampoline;
 pub mod virtual_memory;
@@ -105,18 +106,15 @@ use crate::process_trait::{ModuleInfo, ProcessArchitecture, ProcessTrait};
 use crate::syscall::{CallAbi, GuestEngine, SyscallDispatcher, float_argument, integer_argument};
 
 pub use clock::{EMULATED_EPOCH_FILETIME, TICKS_PER_SECOND};
-pub use environment::{
-    CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, FEATURES, SYSTEM_INFO_SIZE, TEB_PEB_OFFSET,
-    TEB_UNIQUE_PROCESS_OFFSET, TEB_UNIQUE_THREAD_OFFSET,
-};
+pub use environment::{CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, FEATURES, SYSTEM_INFO_SIZE};
 pub use fls::{FLS_OUT_OF_INDEXES, FlsSlots};
 pub use heap::{
     DEFAULT_HEAP_BASE, DEFAULT_HEAP_SIZE, HEAP_REALLOC_IN_PLACE_ONLY, HEAP_ZERO_MEMORY,
     HeapAllocator,
 };
-pub use last_error::TEB_LAST_ERROR_OFFSET;
 pub use sync::{CRITICAL_SECTION_SIZE, DEBUG_INFO_NOT_PRESENT, LOCK_COUNT_HELD, LOCK_COUNT_UNHELD};
-pub use tls::{TEB_TLS_SLOTS_OFFSET, TLS_MINIMUM_AVAILABLE, TlsSlots};
+pub use teb::TebLayout;
+pub use tls::{TLS_MINIMUM_AVAILABLE, TlsSlots};
 pub use trampoline::{
     DEFAULT_TRAMPOLINE_BASE, DEFAULT_TRAMPOLINE_REGION_SIZE, DEFAULT_TRAMPOLINE_SLOTS,
     TRAMPOLINE_STRIDE, Trampolines,
@@ -196,8 +194,17 @@ pub struct WinEnvState {
     /// guest memory — see [`fls`] for the argument.
     pub fls: FlsSlots,
     /// Base of the thread environment block. `VMContext::new` has already
-    /// pointed GS at it, so `gs:[0x68]` and `&teb[0x68]` are the same byte.
+    /// pointed GS at it — FS, in a 32-bit guest — so `gs:[0x68]` and
+    /// `&teb[0x68]` are the same byte.
     pub teb: u64,
+    /// Where the fields this layer reads sit inside that TEB.
+    ///
+    /// Carried next to the base rather than derived at each use, because the
+    /// two are one fact: a TEB address and the wrong idea of its shape produce
+    /// reads that succeed and return the wrong field. Set from the layout's
+    /// architecture by [`WindowsEnvironment::for_layout`], which is the only
+    /// way a 32-bit environment is built.
+    pub teb_layout: TebLayout,
     /// The dump's module list, snapshotted at construction so a handler does
     /// not have to borrow the process.
     pub modules: Vec<ModuleInfo>,
@@ -410,6 +417,35 @@ impl<'a> ApiCall<'a> {
         self.state.teb
     }
 
+    /// Where the fields this handler may read sit inside that TEB.
+    ///
+    /// A handler that reaches into the TEB takes this rather than an offset
+    /// constant: the same field is at a different byte in a 32-bit TEB, and
+    /// reading the 64-bit offset out of one does not fail — it returns a
+    /// neighbouring live field.
+    pub fn teb_layout(&self) -> TebLayout {
+        self.state.teb_layout
+    }
+
+    /// Read a pointer-shaped value out of guest memory at the guest's own
+    /// width, zero-extended.
+    ///
+    /// This is what an in/out `PVOID*` or `PSIZE_T` parameter needs. Reading
+    /// eight bytes where the guest wrote four returns the next four bytes of
+    /// the guest's own stack in the high half — a plausible enormous size, not
+    /// an error.
+    pub fn read_pointer(&self, address: u64) -> Result<u64> {
+        teb::read_pointer(self.engine, &self.state.teb_layout, address)
+    }
+
+    /// Write a pointer-shaped value into guest memory at the guest's own width.
+    ///
+    /// Writing eight bytes where the guest reserved four overwrites the four
+    /// bytes after it — on a stack frame, the next local or the return address.
+    pub fn write_pointer(&mut self, address: u64, value: u64) -> Result<()> {
+        teb::write_pointer(self.engine, &self.state.teb_layout, address, value)
+    }
+
     /// Write `TEB.LastErrorValue`, which is what a handler taking a documented
     /// failure path has to do before it returns.
     ///
@@ -420,7 +456,8 @@ impl<'a> ApiCall<'a> {
     /// and differently again from whatever the previous call left there.
     pub fn set_last_error(&mut self, code: u32) -> Result<()> {
         let teb = self.state.teb;
-        last_error::set(self.engine, teb, code)
+        let layout = self.state.teb_layout;
+        last_error::set(self.engine, &layout, teb, code)
     }
 
     /// A failure that names this API, for a handler that cannot answer.
@@ -508,6 +545,8 @@ impl WindowsEnvironment {
                 tls: TlsSlots::new(),
                 fls: FlsSlots::new(),
                 teb,
+                teb_layout: TebLayout::for_architecture(ProcessArchitecture::X64)
+                    .expect("x64 is an architecture rdex has a TEB layout for"),
                 modules: Vec::new(),
                 virtual_memory: VirtualRegions::new(),
             },
@@ -534,6 +573,10 @@ impl WindowsEnvironment {
             Trampolines::with_slots(layout.trampolines().base, layout.trampoline_slots());
         environment.state.heap = HeapAllocator::new(layout.heap().base, layout.heap().size);
         environment.state.virtual_memory = VirtualRegions::searching(layout.virtual_alloc());
+        // The TEB's *shape* comes from the same architecture that chose the
+        // band it is mapped in. Taking it from anywhere else would be a second
+        // statement of which guest this is, free to disagree with the first.
+        environment.state.teb_layout = layout.teb_fields();
         environment.layout = *layout;
         environment
     }
@@ -1279,7 +1322,8 @@ mod tls_api {
     pub fn get_value(call: &mut ApiCall<'_>) -> Result<u64> {
         let index = call.arg_u32(0)?;
         let teb = call.teb();
-        tls::get(call.engine(), teb, index)
+        let layout = call.teb_layout();
+        tls::get(call.engine(), &layout, teb, index)
     }
 
     /// `BOOL TlsSetValue(DWORD dwTlsIndex, LPVOID lpTlsValue)`.
@@ -1287,7 +1331,8 @@ mod tls_api {
         let index = call.arg_u32(0)?;
         let value = call.arg(1)?;
         let teb = call.teb();
-        tls::set(call.engine(), teb, index, value)?;
+        let layout = call.teb_layout();
+        tls::set(call.engine(), &layout, teb, index, value)?;
         Ok(1)
     }
 }
@@ -1300,7 +1345,8 @@ mod last_error_api {
     /// `DWORD GetLastError(void)`.
     pub fn get(call: &mut ApiCall<'_>) -> Result<u64> {
         let teb = call.teb();
-        Ok(u64::from(last_error::get(call.engine(), teb)?))
+        let layout = call.teb_layout();
+        Ok(u64::from(last_error::get(call.engine(), &layout, teb)?))
     }
 
     /// `void SetLastError(DWORD dwErrCode)`. Returns 0 because the function
@@ -1308,7 +1354,8 @@ mod last_error_api {
     pub fn set(call: &mut ApiCall<'_>) -> Result<u64> {
         let value = call.arg_u32(0)?;
         let teb = call.teb();
-        last_error::set(call.engine(), teb, value)?;
+        let layout = call.teb_layout();
+        last_error::set(call.engine(), &layout, teb, value)?;
         Ok(0)
     }
 }

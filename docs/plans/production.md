@@ -1219,15 +1219,28 @@ PE32 image is in neither**, and it is not free work that falls out of the two.
   It does *not* need the ABI half of Stage 6 (6.5-6.7) — loading an image and calling into it are
   separable, and separating them means the loader can be gated before the ABI is.
 
-- [ ] **X7. A WoW64 dump is not simply an x86 dump.** Stage 6.1 makes architecture an honest read,
-  which is necessary and not sufficient here. A dump of a 32-bit process taken by a 64-bit tool
-  carries **two** thread-context views — the WoW64 one and the native one — and
-  `MinidumpThread::context` resolves the flavour from the system-info stream, so a loader that
-  fixes only the `processor_architecture` check gets a *plausible* context of the wrong width.
-  That is Stage 6.3's failure mode (every field reads back a live value, just not the one meant)
-  moved one layer out. The item is: decide in writing which view `rdex` presents, refuse the other
-  by name, and gate the choice on a real WoW64 dump rather than on a hand-built one — **a fixture
-  this tree does not have yet, and acquiring it is part of the item.**
+- [x] **X7. A WoW64 dump is not simply an x86 dump.** Done, and the premise was **falsified by the
+  fixture it asked for**. Two dumps of the same real 32-bit process were taken on this host
+  (`rdex/tests/wow64_host_oracle.rs` builds an `i686-pc-windows-msvc` child and dumps it with both
+  writers), and neither carries `PROCESSOR_ARCHITECTURE_IA32_ON_WIN64`:
+
+  | writer | `processor_architecture` | thread contexts | module list |
+  | --- | --- | --- | --- |
+  | 64-bit `dbghelp` | `AMD64` (9) | `CONTEXT_AMD64` | **both worlds**, image and `ntdll` listed twice |
+  | 32-bit `dbghelp` | `INTEL` (0) | `CONTEXT_X86` | SysWOW64 only, paths *redirected* to read `System32` |
+
+  So which view a dump holds is a fact about the **writer**, not about the process, and Stage 6.1's
+  honest read of the system-info stream is necessary and not sufficient in exactly the way this
+  item said — for a different reason than it gave. A 64-bit-written dump contains **no 32-bit
+  register state at all**: its contexts are the 64-bit frame inside `wow64cpu.dll`, and the TEB it
+  records per thread is the 64-bit one (both TEBs are below 4 GiB, so "is it above 4 GiB" is the
+  obvious-looking test and is wrong).
+
+  **Decided in writing:** `rdex` presents the 32-bit view. `MinidumpLoader` reads a `Wow64View`
+  from the module list at load and refuses `NativeOfWow64` by name — naming `wow64cpu.dll`, the
+  doubled image, the missing 32-bit contexts and the fix. `MinidumpLoader::load_native_view_of_wow64`
+  is the opt-in for reading those bytes as the x86-64 process they literally describe, and is a
+  separate function rather than a flag so the choice appears at the call site.
 
 - [ ] **X8. The synthetic PEB (Stage 7A.3) is a dependency of Phase 2, not a Stage 7 nicety, and
   the ordering currently says otherwise.** `docs/plans/dual-architecture.md`'s own gap list already

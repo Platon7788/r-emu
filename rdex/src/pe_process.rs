@@ -74,18 +74,10 @@ use anyhow::{Context, Result, bail};
 use remu64::Permission;
 use remu64::memory::{MemoryTrait, OwnedMemory};
 
+use crate::address_space::AddressSpaceLayout;
 use crate::pe_image::{MACHINE_AMD64, MACHINE_I386, PeImage};
 use crate::process_trait::{ModuleInfo, ProcessArchitecture, ProcessTrait, VmMemory};
-use crate::winapi::{TEB_PEB_OFFSET, TEB_UNIQUE_PROCESS_OFFSET, TEB_UNIQUE_THREAD_OFFSET};
-
-/// `TEB.NtTib.Self` on x64 — the TEB's own address, stored inside itself.
-///
-/// Set because guest code reads it. `mov rax, gs:[0x30]` is the standard
-/// inlined "where is my TEB", emitted by the CRT and by anything that then does
-/// its own field arithmetic instead of calling `NtCurrentTeb()`. Leaving it zero
-/// would give such code a null base and a fault at a nonsense address, with
-/// nothing pointing back at the TEB as the cause.
-pub const TEB_SELF_OFFSET: u64 = 0x30;
+use crate::winapi::TebLayout;
 
 /// Where the synthetic TEB goes unless the caller moves it.
 ///
@@ -105,12 +97,18 @@ pub const DEFAULT_SYNTHETIC_TEB_BASE: u64 = 0x0000_7FFD_0000_0000;
 
 /// How much address space the synthetic TEB owns.
 ///
-/// The highest field this environment writes is the TLS slot array at
-/// [`TEB_TLS_SLOTS_OFFSET`](crate::winapi::TEB_TLS_SLOTS_OFFSET) (`0x1480`) for
+/// The highest field this environment writes is the TLS slot array —
+/// [`TebLayout::highest_field_end`](crate::winapi::TebLayout::highest_field_end),
+/// which for x64 is `0x1480` plus
 /// [`TLS_MINIMUM_AVAILABLE`](crate::winapi::TLS_MINIMUM_AVAILABLE) 8-byte slots,
 /// ending at `0x1680`; a real x64 TEB is about `0x1838`. Two pages covers both,
 /// so a guest reading a TEB field this layer does not model reads a mapped zero
 /// rather than faulting at an address that looks like a bug in the emulator.
+///
+/// The 32-bit band in [`AddressSpaceLayout`] is the same two pages, and the
+/// 32-bit TLS array ends far lower (`0xE10` plus 64 *4-byte* slots); the
+/// assertion in this module's tests is written over the layout so that it
+/// covers both without being told which is which.
 pub const SYNTHETIC_TEB_SIZE: u64 = 0x2000;
 
 /// The `ClientId.UniqueProcess` a synthetic TEB reports.
@@ -260,12 +258,25 @@ impl PeProcess {
             );
         }
 
+        // The TEB band comes from the layout for the image's own architecture,
+        // not from this module's x64 constant. They are the same number today —
+        // `AddressSpaceLayout` reads `DEFAULT_SYNTHETIC_TEB_BASE` for its x64
+        // band, so this is not a second statement of it — and they stop being
+        // the same number the moment X6 lets a PE32 image through, at which
+        // point a hardcoded `0x0000_7FFD_0000_0000` would be a truncated
+        // pointer rather than a wrong one.
+        let teb_band = AddressSpaceLayout::for_architecture(match image.machine() {
+            MACHINE_I386 => ProcessArchitecture::X86,
+            _ => ProcessArchitecture::X64,
+        })?
+        .teb();
+
         let process = PeProcess {
             image,
             name: name.to_string(),
             path: None,
-            teb: DEFAULT_SYNTHETIC_TEB_BASE,
-            teb_size: SYNTHETIC_TEB_SIZE,
+            teb: teb_band.base,
+            teb_size: teb_band.size,
             process_id: DEFAULT_SYNTHETIC_PROCESS_ID,
             thread_id: DEFAULT_SYNTHETIC_THREAD_ID,
         };
@@ -332,6 +343,17 @@ impl PeProcess {
     /// Where the synthetic TEB was placed.
     pub fn teb(&self) -> u64 {
         self.teb
+    }
+
+    /// The shape of that TEB, for **this image's** architecture.
+    ///
+    /// Taken from [`AddressSpaceLayout`], which is also where the band it sits
+    /// in comes from, so the address and the field offsets can only ever
+    /// describe the same guest. See [`build_memory`](Self::build_memory).
+    pub fn teb_layout(&self) -> TebLayout {
+        AddressSpaceLayout::for_architecture(self.get_architecture())
+            .expect("PeProcess refuses any image whose architecture rdex cannot lay out")
+            .teb_fields()
     }
 
     /// **Always `true`.** This TEB was built by
@@ -428,13 +450,32 @@ impl PeProcess {
         // zero is the honest encoding of "there is no PEB", and it is what
         // `winapi::environment::being_debugged` already reads as "nothing is
         // debugging this".
-        memory.write_u64(self.teb + TEB_SELF_OFFSET, self.teb)?;
-        memory.write_u64(self.teb + TEB_UNIQUE_PROCESS_OFFSET, self.process_id)?;
-        memory.write_u64(self.teb + TEB_UNIQUE_THREAD_OFFSET, self.thread_id)?;
+        //
+        // Every offset comes from the [`TebLayout`] for **this image's**
+        // architecture, not from a constant. The `X86` arm is unreachable while
+        // `from_bytes` refuses a PE32 image, and it is written this way for the
+        // same reason `get_architecture` below has an `X86` arm: a hardcoded
+        // x64 offset here would be a second statement of the image's
+        // architecture, free to disagree with the first when X6 lifts that
+        // refusal — and the disagreement would be silent, because `+0x30` and
+        // `+0x40` name live fields in a 32-bit TEB too.
+        let teb_layout = self.teb_layout();
+        for (address, value) in [
+            (teb_layout.self_pointer(self.teb), self.teb),
+            (teb_layout.client_id_process(self.teb), self.process_id),
+            (teb_layout.client_id_thread(self.teb), self.thread_id),
+        ] {
+            match teb_layout.pointer_bytes() {
+                4 => memory.write_u32(address, value as u32)?,
+                _ => memory.write_u64(address, value)?,
+            }
+        }
         debug_assert_eq!(
-            memory.read_u64(self.teb + TEB_PEB_OFFSET).unwrap_or(1),
+            memory.read_u64(teb_layout.peb(self.teb)).unwrap_or(1),
             0,
-            "a mapped region is zeroed, so the PEB pointer is already the null this documents"
+            "a mapped region is zeroed, so the PEB pointer is already the null this documents — \
+             read eight bytes at either width, because what is being checked is that nothing was \
+             written there rather than the field's own size"
         );
 
         Ok(memory)
@@ -557,14 +598,21 @@ mod tests {
     /// writes, which is the last TLS slot.
     #[test]
     fn the_synthetic_teb_covers_the_tls_slot_array() {
-        use crate::winapi::{TEB_TLS_SLOTS_OFFSET, TLS_MINIMUM_AVAILABLE};
-
-        let last_slot_end = TEB_TLS_SLOTS_OFFSET + 8 * u64::from(TLS_MINIMUM_AVAILABLE);
-        assert!(
-            SYNTHETIC_TEB_SIZE >= last_slot_end,
-            "the TEB is {SYNTHETIC_TEB_SIZE:#x} bytes but TlsSetValue writes up to \
-             {last_slot_end:#x}"
-        );
+        // Asked of the layout rather than recomputed from a base and a stride,
+        // so the check covers the 32-bit shape too the moment X6 lets a PE32
+        // image through: `highest_field_end` scales by *that* architecture's
+        // pointer width.
+        for architecture in [ProcessArchitecture::X64, ProcessArchitecture::X86] {
+            let layout = AddressSpaceLayout::for_architecture(architecture).unwrap();
+            let last_slot_end = layout.teb_fields().highest_field_end(layout.teb().base);
+            assert!(
+                layout.teb().end() >= last_slot_end,
+                "the {architecture:?} TEB band is {:#x}..{:#x} but TlsSetValue writes up to \
+                 {last_slot_end:#x}",
+                layout.teb().base,
+                layout.teb().end()
+            );
+        }
     }
 
     /// A process and thread id that were equal would let a mix-up between the

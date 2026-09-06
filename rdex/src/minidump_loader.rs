@@ -46,6 +46,86 @@ pub struct MinidumpLoader<'a> {
     /// load. See [`architecture_of`] for why this is not computed on demand and
     /// why "absent" is a refusal.
     architecture: ProcessArchitecture,
+    /// Which of a WoW64 process's two views this dump carries, read once at
+    /// load from the module list. See [`Wow64View`].
+    wow64_view: Wow64View,
+}
+
+/// Which view of a process a dump presents, when the process was WoW64.
+///
+/// # Why this is not settled by the system-info stream
+///
+/// A WoW64 process has **two** TEBs, two module lists and two register files,
+/// and a dump carries whichever the *writer* could see. Production item X7
+/// expected `PROCESSOR_ARCHITECTURE_IA32_ON_WIN64` to be the marker. It is not:
+/// **measured on this project's host, 2026-09-06**, against a real 32-bit
+/// process (`rdex/tests/wow64_host_oracle.rs` builds and runs one) —
+///
+/// | writer | `processor_architecture` | thread contexts | module list |
+/// |---|---|---|---|
+/// | 64-bit `dbghelp` | `AMD64` (9) | `CONTEXT_AMD64` | **both worlds**, image listed twice |
+/// | 32-bit `dbghelp` | `INTEL` (0) | `CONTEXT_X86` | SysWOW64 only, paths *redirected* to read `System32` |
+///
+/// `IA32_ON_WIN64` appeared in neither. So Stage 6.1's honest read of the
+/// system-info stream is necessary and **not sufficient**: a 64-bit-written
+/// dump of a 32-bit process reports x86-64 and is telling the truth about the
+/// bytes it contains, while being the wrong answer to "what is this process".
+///
+/// # What rdex presents, in writing
+///
+/// **The 32-bit view, and the other is refused by name.** A dump in
+/// [`Wow64View::NativeOfWow64`] carries no 32-bit register state at all — its
+/// thread contexts are the 64-bit frame inside `wow64cpu.dll`, from which the
+/// guest's EIP, ESP and the whole 32-bit register file cannot be recovered — so
+/// "present the 32-bit view" is not something this loader could choose to do
+/// with it. Loading it as an ordinary x86-64 process is what would happen
+/// silently, and it is wrong in the way this crate keeps being bitten by: the
+/// module list answers `ntdll.dll` with the *64-bit* ntdll, the image appears
+/// twice, and every offset computed from either is about the wrong file.
+///
+/// [`MinidumpLoader::load_native_view_of_wow64`] is the documented way in for
+/// someone who wants exactly those bytes — memory inspection of a
+/// 64-bit-written dump is a real use — and it is a different function so that
+/// choosing it is an act rather than a default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wow64View {
+    /// Not a WoW64 process: no WoW64 support DLL is in the module list.
+    Native,
+    /// A WoW64 process dumped by a 32-bit writer. This is the view rdex runs:
+    /// x86 system info, `CONTEXT_X86` per thread, one module world.
+    Emulated32,
+    /// A WoW64 process dumped by a 64-bit writer. Refused by
+    /// [`MinidumpLoader::load`]; see the type docs.
+    NativeOfWow64,
+}
+
+/// The DLLs no process that is not WoW64 has mapped.
+///
+/// `wow64.dll`, `wow64base.dll`, `wow64win.dll` and `wow64con.dll` are the
+/// 64-bit half of the thunking layer and appear only in the 64-bit view;
+/// `wow64cpu.dll` is mapped below 4 GiB and appears in **both**, which is what
+/// makes the 32-bit-written dump identifiable as WoW64 rather than as a dump of
+/// a machine that has no 64-bit mode. All five were read out of the two dumps
+/// this project measured rather than taken from documentation.
+const WOW64_SUPPORT_MODULES: [&str; 5] = [
+    "wow64.dll",
+    "wow64base.dll",
+    "wow64win.dll",
+    "wow64con.dll",
+    "wow64cpu.dll",
+];
+
+/// Which view `modules` describes, given what the system-info stream said.
+fn wow64_view_of(modules: &[MinidumpModule], architecture: ProcessArchitecture) -> Wow64View {
+    let is_wow64 = modules.iter().any(|module| {
+        let leaf = file_name_of(&module.code_file()).to_ascii_lowercase();
+        WOW64_SUPPORT_MODULES.contains(&leaf.as_str())
+    });
+    match (is_wow64, architecture) {
+        (false, _) => Wow64View::Native,
+        (true, ProcessArchitecture::X86) => Wow64View::Emulated32,
+        (true, _) => Wow64View::NativeOfWow64,
+    }
 }
 
 /// The architecture the dump's `SystemInfoStream` records.
@@ -63,9 +143,19 @@ pub struct MinidumpLoader<'a> {
 /// as 64-bit and produces plausible nonsense.
 ///
 /// `PROCESSOR_ARCHITECTURE_IA32_ON_WIN64` is **X86** and not a special case:
-/// that value is what a dump of a WOW64 process carries, its thread contexts
-/// are 32-bit `CONTEXT`s, and it is the single most likely way a 32-bit dump
-/// reaches this crate on a modern machine.
+/// where it appears at all it describes a process whose thread contexts are
+/// 32-bit `CONTEXT`s.
+///
+/// **It is not, however, what a WoW64 dump carries — measured, 2026-09-06.**
+/// This paragraph used to say that it was, and it was the plan's assumption
+/// too. Neither of the two dumps this project took of a real WoW64 process
+/// contains it: a 64-bit writer reports `AMD64` and a 32-bit writer reports
+/// `INTEL`. Which of those two a dump is, is therefore a fact about the
+/// *writer* and not about the process, and the system-info stream cannot
+/// distinguish "32-bit process" from "64-bit process" on its own. See
+/// [`Wow64View`], which is the item that reads the difference out of the module
+/// list, and `rdex/tests/wow64_host_oracle.rs`, which is where both dumps come
+/// from.
 fn architecture_of(dump: &MmapMinidump) -> Result<ProcessArchitecture> {
     let system_info =
         stream_or_absent::<MinidumpSystemInfo>(dump, "system info")?.ok_or_else(|| {
@@ -259,7 +349,7 @@ impl<'a> MinidumpLoader<'a> {
             .with_context(|| format!("Failed to stat minidump file: {path:?}"))?
             .len();
         check_streams_are_within_the_file(&dump, file_size, path)?;
-        MinidumpLoader::from_handle(DumpHandle::Owned(dump))
+        MinidumpLoader::from_handle(DumpHandle::Owned(dump), false)
     }
 
     /// Build a loader over a mapping the caller owns and will outlive it with.
@@ -272,10 +362,49 @@ impl<'a> MinidumpLoader<'a> {
     /// not caught here is a file cut in a place where every stream this loader
     /// reads still happens to parse.
     pub fn from_minidump(dump: &'a MmapMinidump) -> Result<MinidumpLoader<'a>> {
-        MinidumpLoader::from_handle(DumpHandle::Borrowed(dump))
+        MinidumpLoader::from_handle(DumpHandle::Borrowed(dump), false)
     }
 
-    fn from_handle(handle: DumpHandle<'a>) -> Result<MinidumpLoader<'a>> {
+    /// Open a dump that [`load`](Self::load) refuses because it is the **64-bit
+    /// view of a WoW64 process**, and read it as the x86-64 process its bytes
+    /// literally describe.
+    ///
+    /// This is not a "load it anyway" switch for arbitrary refusals: every
+    /// other check still applies, and a dump that is not
+    /// [`Wow64View::NativeOfWow64`] loads through here exactly as it would
+    /// through `load`. What it buys is the memory and module contents of a dump
+    /// taken by the tools most people actually have — Task Manager's *Create
+    /// dump file*, and every 64-bit dump writer — at the cost of accepting that
+    /// the register state is `wow64cpu.dll`'s and not the 32-bit program's.
+    ///
+    /// It is a separate function rather than a flag on `load` so that the
+    /// choice appears at the call site, in the caller's own source, where
+    /// someone reading it can see which view was asked for.
+    pub fn load_native_view_of_wow64<P: AsRef<Path>>(path: P) -> Result<MinidumpLoader<'static>> {
+        let path = path.as_ref();
+        let dump = Arc::new(
+            MmapMinidump::read_path(path)
+                .with_context(|| format!("Failed to read minidump file: {path:?}"))?,
+        );
+        let file_size = std::fs::metadata(path)
+            .with_context(|| format!("Failed to stat minidump file: {path:?}"))?
+            .len();
+        check_streams_are_within_the_file(&dump, file_size, path)?;
+        MinidumpLoader::from_handle(DumpHandle::Owned(dump), true)
+    }
+
+    /// Which of a WoW64 process's two views this dump carries.
+    ///
+    /// [`Wow64View::Native`] for the ordinary case — a process that was not
+    /// WoW64 at all.
+    pub fn wow64_view(&self) -> Wow64View {
+        self.wow64_view
+    }
+
+    fn from_handle(
+        handle: DumpHandle<'a>,
+        allow_native_view_of_wow64: bool,
+    ) -> Result<MinidumpLoader<'a>> {
         let dump = handle.get();
 
         // Absent is fine; unparsable is not. See `stream_or_absent`.
@@ -302,6 +431,24 @@ impl<'a> MinidumpLoader<'a> {
         // can refuse a dump which cannot answer the question is at load.
         let architecture = architecture_of(dump)?;
 
+        // X7. Read here for the same reason as the architecture, and refused
+        // here because every later query — the module list, the thread context,
+        // the address-space layout — would otherwise answer plausibly about the
+        // wrong one of a WoW64 process's two views. See [`Wow64View`].
+        let wow64_view = wow64_view_of(&modules, architecture);
+        if wow64_view == Wow64View::NativeOfWow64 && !allow_native_view_of_wow64 {
+            bail!(
+                "this is a dump of a WoW64 (32-bit) process taken by a 64-bit writer: its \
+                 system-info stream reports x86-64, its thread contexts are the 64-bit frame \
+                 inside wow64cpu.dll rather than the 32-bit register file, and its module list \
+                 holds both worlds with the image itself listed twice. rdex presents the 32-bit \
+                 view of a WoW64 process, and this file contains no 32-bit view to present. \
+                 Re-take the dump with the 32-bit writer under SysWOW64 and every thread will \
+                 carry a CONTEXT_X86, or call MinidumpLoader::load_native_view_of_wow64 to read \
+                 these bytes as the x86-64 process they literally describe"
+            );
+        }
+
         let mut memory_regions = HashMap::new();
         if let Some(memory_list) = dump.get_memory() {
             for region in memory_list.iter() {
@@ -318,6 +465,7 @@ impl<'a> MinidumpLoader<'a> {
             modules,
             memory_regions,
             architecture,
+            wow64_view,
         })
     }
 
@@ -510,14 +658,20 @@ impl<'a> MinidumpLoader<'a> {
 
         // Asked of the value read at load rather than re-derived from the raw
         // field, so there is one statement of "what machine is this dump from"
-        // in this file. `ThreadContext::from_minidump_context` still only
-        // understands the AMD64 `CONTEXT`; a 32-bit one is Stage 6.4's item and
-        // this refusal is what keeps it from being answered wrongly meanwhile.
-        if self.architecture != ProcessArchitecture::X64 {
+        // in this file.
+        //
+        // Stage 6.4 gave `ThreadContext::from_minidump_context` the 32-bit
+        // `CONTEXT`, so `X86` is no longer refused here. What remains refused is
+        // an architecture remu64 cannot execute: the `minidump` crate would hand
+        // back an ARM64 context, and there is nothing honest to do with one.
+        if !matches!(
+            self.architecture,
+            ProcessArchitecture::X64 | ProcessArchitecture::X86
+        ) {
             bail!(
-                "minidump is of a {:?} process (processor_architecture = {}), and rdex can only \
-                 parse an x86-64 CONTEXT today; reading it as one would produce a register file \
-                 at the wrong offsets rather than an error",
+                "minidump is of a {:?} process (processor_architecture = {}), and rdex executes \
+                 x86 and x86-64 only; recovering its register file would produce a thread this \
+                 emulator cannot step",
                 self.architecture,
                 system_info.raw.processor_architecture
             );

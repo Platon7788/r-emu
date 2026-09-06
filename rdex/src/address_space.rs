@@ -323,6 +323,20 @@ impl AddressSpaceLayout {
         self.teb
     }
 
+    /// Where the fields `winapi` reads sit *inside* a TEB of this guest's
+    /// architecture.
+    ///
+    /// The band above says where the TEB is; this says what shape it has, and
+    /// the two come from one architecture on purpose. `TEB.LastErrorValue` is
+    /// at `+0x68` in a 64-bit TEB and `+0x34` in a 32-bit one, and each offset
+    /// names a live field in the other — so a right band with the wrong shape
+    /// reads a real number that is not the one asked for. Stage 6.3 is exactly
+    /// that failure.
+    pub fn teb_fields(&self) -> crate::winapi::TebLayout {
+        crate::winapi::TebLayout::for_architecture(self.architecture)
+            .expect("a validated layout's architecture is one rdex has a TEB layout for")
+    }
+
     /// The page of `INT3` emulated imports live on.
     pub fn trampolines(&self) -> Band {
         self.trampolines

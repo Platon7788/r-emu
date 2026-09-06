@@ -37,7 +37,7 @@ pub use address_space::{
 pub use execution_controller::{ExecutionController, ExecutionHooks};
 pub use executor::FunctionExecutor;
 pub use fastcall::{ArgumentType, CallingConvention, FName, FString, MarshalledCall, ReturnKind};
-pub use minidump_loader::MinidumpLoader;
+pub use minidump_loader::{MinidumpLoader, Wow64View};
 pub use minidump_memory::{MinidumpMemory, protection_to_permission};
 pub use pe_image::{
     MappedSection, PeImage, RelocationKind, RelocationSite, characteristics_to_permission,
@@ -51,7 +51,7 @@ pub use stack_manager::StackManager;
 pub use syscall::{CallAbi, GuestEngine, NtStatus, SyscallDispatcher};
 pub use thread_context::{ThreadContext, apply_thread_context};
 pub use vm_context::VMContext;
-pub use winapi::{ApiCall, ApiHandler, WinEnvState, WindowsEnvironment};
+pub use winapi::{ApiCall, ApiHandler, TebLayout, WinEnvState, WindowsEnvironment};
 pub use zero_fill::ZeroPageFiller;
 
 use anyhow::Result;

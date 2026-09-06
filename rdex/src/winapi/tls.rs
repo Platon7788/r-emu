@@ -1,23 +1,28 @@
 //! Thread-local storage, kept where Windows keeps it.
 //!
 //! The values themselves live in **guest memory**, in the TEB's `TlsSlots`
-//! array at `TEB+0x1480`, not in a host-side table. That matters: a great deal
-//! of real code never calls `TlsGetValue` at all and instead inlines
-//! `mov rax, gs:[0x1480 + 8*index]`, which the CPU emulates directly. If the
-//! values lived on the host those two paths would disagree, and the inlined one
-//! — the one you find in optimised and obfuscated code — would read zeroes.
+//! array — at `TEB+0x1480` on x64 and `TEB+0xE10` on x86 — not in a host-side
+//! table. That matters: a great deal of real code never calls `TlsGetValue` at
+//! all and instead inlines `mov rax, gs:[0x1480 + 8*index]` (or, in a 32-bit
+//! process, `mov eax, fs:[0xE10 + 4*index]`), which the CPU emulates directly.
+//! If the values lived on the host those two paths would disagree, and the
+//! inlined one — the one you find in optimised and obfuscated code — would read
+//! zeroes.
+//!
+//! **Both the base and the stride come from a [`TebLayout`]**, because both
+//! move with the architecture and getting either wrong is silent. A 64-bit read
+//! of a 32-bit slot returns slot `i` with slot `i+1` in its high half; a
+//! 64-bit *stride* over a 32-bit array reads every other slot and walks off the
+//! end of the array at index 32.
 //!
 //! Only the index bookkeeping for `TlsAlloc`/`TlsFree` is host-side, because
 //! that is bookkeeping the kernel does in the PEB's `TlsBitmap` and there is
 //! nothing useful for the guest to read there.
 
-use remu64::memory::MemoryTrait;
 use remu64::{EmulatorError, Result};
 
+use super::teb::TebLayout;
 use crate::syscall::GuestEngine;
-
-/// Offset of `TEB.TlsSlots` on x64.
-pub const TEB_TLS_SLOTS_OFFSET: u64 = 0x1480;
 
 /// `TLS_MINIMUM_AVAILABLE`: the number of slots in `TEB.TlsSlots` itself,
 /// before the expansion array at `TEB.TlsExpansionSlots` is involved.
@@ -70,13 +75,14 @@ impl TlsSlots {
     }
 }
 
-/// Address of slot `index` inside `teb`.
+/// Address of slot `index` inside `teb`, at the stride `layout`'s architecture
+/// uses.
 ///
 /// Indices at or above [`TLS_MINIMUM_AVAILABLE`] live in the array pointed to
 /// by `TEB.TlsExpansionSlots`, which the kernel allocates lazily and which a
 /// dump may or may not have captured. Rather than guess — or, worse, invent a
 /// pointer — those fail loudly naming the index.
-pub fn slot_address(teb: u64, index: u32) -> Result<u64> {
+pub fn slot_address(layout: &TebLayout, teb: u64, index: u32) -> Result<u64> {
     if index >= TLS_MINIMUM_AVAILABLE {
         return Err(EmulatorError::HookError(format!(
             "TLS index {} is in the expansion array (TEB.TlsExpansionSlots), which this \
@@ -84,22 +90,35 @@ pub fn slot_address(teb: u64, index: u32) -> Result<u64> {
             index, TLS_MINIMUM_AVAILABLE
         )));
     }
-    Ok(teb + TEB_TLS_SLOTS_OFFSET + 8 * index as u64)
+    Ok(layout.tls_slot(teb, index))
 }
 
-/// Read a slot straight out of the TEB.
+/// Read a slot straight out of the TEB, at the guest's pointer width.
 ///
 /// A slot that was never written reads as whatever the TEB page holds, which
 /// for a freshly zeroed TEB is `0` — the value Windows guarantees for an
 /// untouched slot. If the TEB page is not mapped this fails rather than
 /// substituting a zero, because "the dump did not capture the TEB" and "the
 /// slot is empty" are different findings.
-pub fn get(engine: &GuestEngine, teb: u64, index: u32) -> Result<u64> {
-    engine.memory.read_u64(slot_address(teb, index)?)
+///
+/// A 32-bit slot is returned zero-extended, which is what the guest's own
+/// `mov eax, fs:[..]` leaves in RAX.
+pub fn get(engine: &GuestEngine, layout: &TebLayout, teb: u64, index: u32) -> Result<u64> {
+    super::teb::read_pointer(engine, layout, slot_address(layout, teb, index)?)
 }
 
-/// Write a slot straight into the TEB.
-pub fn set(engine: &mut GuestEngine, teb: u64, index: u32, value: u64) -> Result<()> {
-    let address = slot_address(teb, index)?;
-    engine.memory.write_u64(address, value)
+/// Write a slot straight into the TEB, at the guest's pointer width.
+///
+/// A 32-bit slot takes the low half of `value`, exactly as the guest's own
+/// `mov fs:[..], eax` would: `TlsSetValue`'s parameter is an `LPVOID`, and a
+/// pointer that does not fit in one has already gone wrong somewhere else.
+pub fn set(
+    engine: &mut GuestEngine,
+    layout: &TebLayout,
+    teb: u64,
+    index: u32,
+    value: u64,
+) -> Result<()> {
+    let address = slot_address(layout, teb, index)?;
+    super::teb::write_pointer(engine, layout, address, value)
 }

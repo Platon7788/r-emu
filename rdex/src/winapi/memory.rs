@@ -99,6 +99,17 @@ pub fn page_permission(protection: u32) -> Option<Permission> {
 /// `BaseAddress` and `RegionSize` are in/out: the kernel rounds the range out
 /// to whole pages and writes the rounded values back, and callers rely on
 /// reading them afterwards. Both are written back here for the same reason.
+///
+/// # Both are pointer-*width*, not eight bytes
+///
+/// `PVOID*` and `PSIZE_T` are four bytes in a 32-bit process. Reading eight
+/// takes the guest's next four bytes as the high half — a `RegionSize` of some
+/// enormous plausible number — and writing eight back overwrites whatever
+/// follows the caller's local. Neither fails; both produce a call that
+/// "succeeded" over a range nobody asked about. So the width comes from the
+/// guest's own architecture through [`ApiCall::read_pointer`] and
+/// [`ApiCall::write_pointer`]. `OldProtect` is a `PULONG` and stays 32 bits at
+/// both widths.
 pub fn nt_protect_virtual_memory(call: &mut ApiCall<'_>) -> Result<u64> {
     let base_pointer = call.arg(1)?;
     let size_pointer = call.arg(2)?;
@@ -109,16 +120,16 @@ pub fn nt_protect_virtual_memory(call: &mut ApiCall<'_>) -> Result<u64> {
         return Ok(u64::from(STATUS_INVALID_PARAMETER));
     }
 
-    let requested_base = call.engine_ref().memory.read_u64(base_pointer)?;
-    let requested_size = call.engine_ref().memory.read_u64(size_pointer)?;
+    let requested_base = call.read_pointer(base_pointer)?;
+    let requested_size = call.read_pointer(size_pointer)?;
 
     let (base, size, old) = match protect(call, requested_base, requested_size, new_protect)? {
         Ok(rounded) => rounded,
         Err(status) => return Ok(u64::from(status)),
     };
 
-    call.engine().memory.write_u64(base_pointer, base)?;
-    call.engine().memory.write_u64(size_pointer, size)?;
+    call.write_pointer(base_pointer, base)?;
+    call.write_pointer(size_pointer, size)?;
     if old_protect_pointer != 0 {
         call.engine()
             .memory

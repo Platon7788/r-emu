@@ -137,12 +137,18 @@ struct DumpSpec {
     omit_system_info: bool,
     thread_id: u32,
     teb: u64,
-    context: [u8; CONTEXT_SIZE],
+    /// The thread's `CONTEXT` blob, byte for byte.
+    ///
+    /// A `Vec` rather than `[u8; CONTEXT_SIZE]` because a `CONTEXT_X86` is 716
+    /// bytes and a `CONTEXT_AMD64` is 1232: the *size* the thread list
+    /// advertises is part of what the parser reads, so a fixture that could
+    /// only be one length could not describe a 32-bit thread at all.
+    context: Vec<u8>,
 }
 
 /// Build a `CONTEXT_AMD64` blob with recognisable values.
-fn build_context(rip: u64, stack_pointer: u64, eflags: u32, mxcsr: u32) -> [u8; CONTEXT_SIZE] {
-    let mut ctx = [0u8; CONTEXT_SIZE];
+fn build_context(rip: u64, stack_pointer: u64, eflags: u32, mxcsr: u32) -> Vec<u8> {
+    let mut ctx = vec![0u8; CONTEXT_SIZE];
     let put32 =
         |c: &mut [u8], off: usize, v: u32| c[off..off + 4].copy_from_slice(&v.to_le_bytes());
     let put64 =
@@ -189,6 +195,73 @@ fn build_context(rip: u64, stack_pointer: u64, eflags: u32, mxcsr: u32) -> [u8; 
     for i in 0..26 {
         let off = CTX_VECTOR_REGISTER + i * 16;
         ctx[off..off + 16].copy_from_slice(&[0xbb; 16]);
+    }
+
+    ctx
+}
+
+/// Size of `CONTEXT_X86`, measured against a real WoW64 dump: the thread list
+/// in one advertises exactly this.
+const CONTEXT_X86_SIZE: usize = 716;
+
+/// `CONTEXT_i386` plus CONTROL, INTEGER, SEGMENTS, FLOATING_POINT,
+/// DEBUG_REGISTERS and EXTENDED_REGISTERS — the value a real WoW64 dump's
+/// threads carry, read out of one rather than assembled from a header.
+const CONTEXT_X86_ALL: u32 = 0x0001_003F;
+
+// Byte offsets within `CONTEXT_X86`: flags, six debug registers, the 112-byte
+// `FLOATING_SAVE_AREA`, six segment registers, then the GPRs.
+const X86_CTX_FLAGS: usize = 0;
+const X86_CTX_FLOAT_SAVE: usize = 28;
+const X86_CTX_EDI: usize = 156;
+const X86_CTX_EIP: usize = 184;
+const X86_CTX_EFLAGS: usize = 192;
+const X86_CTX_ESP: usize = 196;
+const X86_CTX_EXTENDED: usize = 204;
+
+/// Build a `CONTEXT_X86` blob with recognisable values.
+///
+/// The XMM file goes in `extended_registers` and **not** in `float_save`,
+/// which is filled with a different pattern so that a reader that confused the
+/// two is caught rather than accidentally right — Stage 6.4's named defect.
+fn build_context_x86(eip: u32, stack_pointer: u32, eflags: u32, mxcsr: u32) -> Vec<u8> {
+    let mut ctx = vec![0u8; CONTEXT_X86_SIZE];
+    let put32 =
+        |c: &mut [u8], off: usize, v: u32| c[off..off + 4].copy_from_slice(&v.to_le_bytes());
+
+    put32(&mut ctx, X86_CTX_FLAGS, CONTEXT_X86_ALL);
+    put32(&mut ctx, X86_CTX_EIP, eip);
+    put32(&mut ctx, X86_CTX_EFLAGS, eflags);
+    put32(&mut ctx, X86_CTX_ESP, stack_pointer);
+
+    // `CONTEXT_X86` stores the GPRs as EDI, ESI, EBX, EDX, ECX, EAX, EBP —
+    // which is *not* encoding order, and is the reason a reader has to go
+    // through a table rather than copy the struct.
+    for (i, value) in [
+        0xb000_0001u32, // edi
+        0xb000_0002,    // esi
+        0xb000_0003,    // ebx
+        0xb000_0004,    // edx
+        0xb000_0005,    // ecx
+        0xb000_0006,    // eax
+        0xb000_0007,    // ebp
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        put32(&mut ctx, X86_CTX_EDI + i * 4, value);
+    }
+
+    // The x87 save area, filled with something that is nobody's XMM register.
+    for byte in &mut ctx[X86_CTX_FLOAT_SAVE..X86_CTX_FLOAT_SAVE + 112] {
+        *byte = 0xcc;
+    }
+
+    put32(&mut ctx, X86_CTX_EXTENDED + FXSAVE_MXCSR, mxcsr);
+    for i in 0..8 {
+        let value: u128 = 0xf00d_0000_0000_0000_0000_0000_0000_0000 | (i as u128 + 1);
+        let off = X86_CTX_EXTENDED + FXSAVE_XMM + i * 16;
+        ctx[off..off + 16].copy_from_slice(&value.to_le_bytes());
     }
 
     ctx
@@ -242,7 +315,7 @@ fn build_minidump(spec: &DumpSpec) -> Vec<u8> {
         .u32(0)
         .u32(0)
         // thread_context: MINIDUMP_LOCATION_DESCRIPTOR
-        .u32(CONTEXT_SIZE as u32)
+        .u32(spec.context.len() as u32)
         .u32(context_rva);
     let thread_list_size = body.len() - thread_list_rva;
 
@@ -556,16 +629,89 @@ fn process_trait_offers_the_context_through_its_new_method() {
     assert_eq!(via_trait, Some(loader.main_thread_context().unwrap()));
 }
 
+/// A dump whose system info and whose CONTEXT blob disagree is refused.
+///
+/// The fixture says `PROCESSOR_ARCHITECTURE_INTEL` and then hands the thread a
+/// 1232-byte `CONTEXT_AMD64`. The flavour of a CONTEXT is not self-describing —
+/// the system-info stream is the only thing that says which struct the bytes
+/// are — so the parser reads it as a `CONTEXT_X86` and finds it does not fit.
+/// The refusal is what must happen; a register file recovered from a struct of
+/// the wrong shape would be plausible values at every offset.
 #[test]
-fn a_non_x86_64_dump_is_refused_rather_than_silently_zeroed() {
+fn a_dump_whose_context_does_not_match_its_architecture_is_refused() {
     let file = DumpFile::new("x86", &build_minidump(&standard_spec(ARCH_INTEL, true)));
     let loader = MinidumpLoader::load(file.path()).unwrap();
 
     let err = loader.get_thread_context(THREAD_ID).unwrap_err();
     let text = err.to_string();
     assert!(
-        text.contains("X86") && text.contains("x86-64 CONTEXT"),
-        "the refusal must say which architecture it found and what it can parse,          but said: {text}"
+        text.contains("no usable CPU context"),
+        "the refusal must say the context could not be read, but said: {text}"
+    );
+}
+
+/// Stage 6.4, end to end and without a Windows host: an x86 dump carrying a
+/// real-shaped `CONTEXT_X86` produces a 32-bit [`ThreadContext`], and applying
+/// it puts the TEB in **FS**.
+///
+/// `rdex/tests/wow64_host_oracle.rs` does this against a `CONTEXT_X86` Windows
+/// itself wrote, which is the check that matters; this one runs everywhere and
+/// covers the *join* — system info picks the flavour, the flavour picks the
+/// reader, the reader picks the segment.
+#[test]
+fn an_x86_dump_yields_a_32_bit_context_whose_teb_lands_in_fs() {
+    const EIP: u32 = 0x0040_1234;
+    const ESP: u32 = 0x0019_f000;
+    const TEB32: u64 = 0x0011_e000;
+
+    let mut spec = standard_spec(ARCH_INTEL, true);
+    spec.context = build_context_x86(EIP, ESP, EFLAGS, MXCSR);
+    spec.teb = TEB32;
+    let file = DumpFile::new("x86ctx", &build_minidump(&spec));
+    let loader = MinidumpLoader::load(file.path()).unwrap();
+
+    assert_eq!(
+        ProcessTrait::get_architecture(&loader),
+        rdex::ProcessArchitecture::X86
+    );
+
+    let ctx = loader.get_thread_context(THREAD_ID).unwrap();
+    assert_eq!(ctx.architecture(), rdex::ProcessArchitecture::X86);
+    assert_eq!(ctx.rip, u64::from(EIP));
+    assert_eq!(ctx.rsp(), u64::from(ESP));
+    assert_eq!(ctx.teb, TEB32);
+    assert_eq!(
+        ctx.gprs(),
+        // Encoding order: EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI.
+        [
+            0xb000_0006,
+            0xb000_0005,
+            0xb000_0004,
+            0xb000_0003,
+            u64::from(ESP),
+            0xb000_0007,
+            0xb000_0002,
+            0xb000_0001
+        ]
+    );
+    assert_eq!(ctx.xmms().len(), 8);
+    assert_eq!(
+        ctx.xmms()[0],
+        0xf00d_0000_0000_0000_0000_0000_0000_0001,
+        "XMM comes from ExtendedRegisters; the FLOATING_SAVE_AREA is 0xcc-filled"
+    );
+    assert_eq!(ctx.mxcsr, MXCSR);
+
+    let memory = CowMemory::new(ProcessTrait::create_memory(&loader).unwrap());
+    let mut engine = Engine::new_memory(EngineMode::Mode32, memory);
+    apply_thread_context(&mut engine, &ctx);
+    assert_eq!(engine.reg_read(Register::RIP), u64::from(EIP));
+    assert_eq!(engine.reg_read(Register::RAX), 0xb000_0006);
+    assert_eq!(engine.cpu.segments.fs.base, TEB32);
+    assert_eq!(
+        engine.cpu.segments.gs.base, 0,
+        "32-bit Windows puts the TEB on FS, and the x64 line would have put it on GS without \
+         reporting anything"
     );
 }
 
