@@ -300,6 +300,131 @@ fn smsw_to_memory_returns_only_the_low_16_bits_of_cr0() {
     assert_eq!(engine.memory.read_u32(DATA).unwrap(), 0xFFFF_0033);
 }
 
+// --------------------------------------- the 64-bit forms nothing was checking
+//
+// P1.15 measured which of the eleven `SGDT`/`SIDT`/`SLDT`/`SMSW` rows the
+// oracle exempts any hand-written test executes, and found one: `Sgdt_m1664`.
+// Everything above this line is 32-bit, so `Sidt_m1664` and all six `SLDT`
+// and `SMSW` rows had no check of any kind — the census says no oracle case
+// can ever be written for them, and nothing else was looking.
+//
+// The seven tests below are those seven rows, and the expected values come
+// from the SDM's Operation sections rather than from `legacy.rs`:
+//
+// * `SGDT`/`SIDT` in 64-bit mode store the **full 8-byte base** after the
+//   2-byte limit, whatever the operand size.
+// * `SLDT` with a register destination and a 32- or 64-bit operand size
+//   stores `ZeroExtend(LDTR)`; at a 16-bit operand size it writes 16 bits and
+//   the rest of the register keeps what it had, which is the ordinary rule for
+//   a 16-bit register write rather than anything SLDT-specific.
+// * `SMSW` with a register destination stores `CR0` across the whole operand
+//   size — `DEST[31:0] := CR0[31:0]` at 32 and `DEST[63:0] := CR0[63:0]` at 64
+//   — and with a memory destination exactly 16 bits, regardless.
+//
+// The 16-bit forms start from an all-ones register precisely so that
+// "preserved" and "zero-extended" cannot produce the same answer.
+
+#[test]
+fn sidt_stores_an_eight_byte_base_in_64bit_mode() {
+    // 0F 01 0E -> sidt fword ptr [rsi] (Sidt_m1664), the SGDT test above one
+    // register file along. Its absence was the asymmetry P1.15 found: SGDT was
+    // pinned at both bitnesses and SIDT at only one.
+    let mut engine = engine(EngineMode::Mode64);
+    engine.reg_write(Register::RSI, DATA);
+    engine.cpu.idtr.base = 0xFFFF_F800_0010_0000;
+    engine.cpu.idtr.limit = 0x0FFF;
+
+    run(&mut engine, &[0x0F, 0x01, 0x0E], 1);
+
+    assert_eq!(engine.memory.read_u16(DATA).unwrap(), 0x0FFF);
+    assert_eq!(
+        engine.memory.read_u64(DATA + 2).unwrap(),
+        0xFFFF_F800_0010_0000
+    );
+}
+
+#[test]
+fn sldt_to_a_16bit_register_leaves_the_rest_of_it_alone() {
+    // 66 0F 00 C0 -> sldt ax (Sldt_rm16).
+    let mut engine = engine(EngineMode::Mode64);
+    engine.reg_write(Register::RAX, 0xFFFF_FFFF_FFFF_FFFF);
+    engine.cpu.ldtr = 0x0020;
+
+    run(&mut engine, &[0x66, 0x0F, 0x00, 0xC0], 1);
+
+    assert_eq!(
+        engine.reg_read(Register::RAX),
+        0xFFFF_FFFF_FFFF_0020,
+        "a 16-bit operand size writes 16 bits and zero-extends nothing"
+    );
+}
+
+#[test]
+fn sldt_zero_extends_into_a_32bit_register_in_64bit_mode() {
+    // 0F 00 C0 -> sldt eax (Sldt_r32m16). Writing EAX in 64-bit mode clears
+    // RAX[63:32] on top of the SDM's own ZeroExtend.
+    let mut engine = engine(EngineMode::Mode64);
+    engine.reg_write(Register::RAX, 0xFFFF_FFFF_FFFF_FFFF);
+    engine.cpu.ldtr = 0x0020;
+
+    run(&mut engine, &[0x0F, 0x00, 0xC0], 1);
+
+    assert_eq!(engine.reg_read(Register::RAX), 0x0000_0000_0000_0020);
+}
+
+#[test]
+fn sldt_zero_extends_into_a_64bit_register() {
+    // 48 0F 00 C0 -> rex.w sldt rax (Sldt_r64m16).
+    let mut engine = engine(EngineMode::Mode64);
+    engine.reg_write(Register::RAX, 0xFFFF_FFFF_FFFF_FFFF);
+    engine.cpu.ldtr = 0x0020;
+
+    run(&mut engine, &[0x48, 0x0F, 0x00, 0xC0], 1);
+
+    assert_eq!(engine.reg_read(Register::RAX), 0x0000_0000_0000_0020);
+}
+
+#[test]
+fn smsw_to_a_16bit_register_leaves_the_rest_of_it_alone() {
+    // 66 0F 01 E0 -> smsw ax (Smsw_rm16). Unlike the 32-bit form two tests
+    // down, this one takes only CR0[15:0] — the operand size is what decides
+    // how much of CR0 is stored, and 0x8005_0033's upper half is what proves
+    // the difference is real.
+    let mut engine = engine(EngineMode::Mode64);
+    engine.reg_write(Register::RAX, 0xFFFF_FFFF_FFFF_FFFF);
+    engine.cpu.cr0 = 0x8005_0033;
+
+    run(&mut engine, &[0x66, 0x0F, 0x01, 0xE0], 1);
+
+    assert_eq!(engine.reg_read(Register::RAX), 0xFFFF_FFFF_FFFF_0033);
+}
+
+#[test]
+fn smsw_to_a_32bit_register_in_64bit_mode_returns_the_low_32_bits_of_cr0() {
+    // 0F 01 E0 -> smsw eax (Smsw_r32m16).
+    let mut engine = engine(EngineMode::Mode64);
+    engine.reg_write(Register::RAX, 0xFFFF_FFFF_FFFF_FFFF);
+    engine.cpu.cr0 = 0x8005_0033;
+
+    run(&mut engine, &[0x0F, 0x01, 0xE0], 1);
+
+    assert_eq!(engine.reg_read(Register::RAX), 0x0000_0000_8005_0033);
+}
+
+#[test]
+fn smsw_to_a_64bit_register_returns_the_whole_of_cr0() {
+    // 48 0F 01 E0 -> rex.w smsw rax (Smsw_r64m16). CR0[63:32] is zero on any
+    // machine this emulator models, so the bit that separates this from the
+    // 32-bit form is set by hand.
+    let mut engine = engine(EngineMode::Mode64);
+    engine.reg_write(Register::RAX, 0);
+    engine.cpu.cr0 = 0x0000_0001_8005_0033;
+
+    run(&mut engine, &[0x48, 0x0F, 0x01, 0xE0], 1);
+
+    assert_eq!(engine.reg_read(Register::RAX), 0x0000_0001_8005_0033);
+}
+
 #[test]
 fn cr0_defaults_to_a_protected_mode_paging_configuration() {
     // A user-mode thread never sees CR0 with paging off, so the default has to

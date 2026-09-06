@@ -98,6 +98,7 @@ pub mod engine;
 pub mod error;
 pub mod f80;
 pub mod hooks;
+pub mod insn_census;
 pub mod memory;
 
 pub use cpu::{CpuState, Flags, Register};

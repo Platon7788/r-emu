@@ -599,6 +599,13 @@ const STRICT_ENV: &[&str] = &[
     // bit and a virtual machine can mask it while passing AVX through, which is
     // the one configuration where the two `CMPXCHG16B` rows silently vanish.
     "REMU64_REQUIRE_CMPXCHG16B",
+    // `the_population_nothing_checks`'s gate, and the one entry here that is
+    // not about a host capability at all: it turns "the sibling test binaries
+    // were never built, so nothing was re-run" into a failure instead of a
+    // silent no-number. It is carried on the child for the same reason as the
+    // rest — the child steps aside from that test, so setting it there changes
+    // nothing, and leaving it out would make this list disagree with `xtask`'s.
+    REQUIRE_HANDWRITTEN_CENSUS,
 ];
 
 /// What one re-run of this binary produced. Both censuses read the same run.
@@ -1917,6 +1924,21 @@ fn the_oracle_covers_what_it_claims_to() {
             dump.push_str(&format!("SEQUENCE-ONLY {tag} {row}\n"));
         }
     }
+    // The exempt rows, by name and by the rule that captured them.
+    //
+    // The report above prints each exemption's *count* and its reason, and
+    // that was all there was: the rows themselves existed only as a set inside
+    // this function. P1.15 is an audit of exactly those rows — they are the
+    // half of the population where the oracle has said in writing that it
+    // cannot come and help, so a hand-written test is the only thing that can
+    // check them — and an audit needs the names, not the total. Dumped here
+    // rather than into the report for the same reason the gap list is: it is
+    // hundreds of lines and nobody reads that on stderr.
+    for (label, rows) in &exempt_by_rule {
+        for row in rows {
+            dump.push_str(&format!("EXEMPT CODE64 {row}\t[{label}]\n"));
+        }
+    }
     if std::fs::write(&gaps, &dump).is_ok() {
         text.push_str(&format!("  gap list: {}\n", gaps.display()));
     }
@@ -2127,6 +2149,646 @@ fn the_oracle_covers_what_it_claims_to() {
          residue breakdown above says which: a CODE64 case stopped being its \
          encoding's own subject and took its bytes with it, or a handler gained \
          a Mode32 dependence and the probe measured it."
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P1.15: the complement — what checks the rows this oracle does not.
+//
+// Everything above measures the oracle. The exposure is the complement: the
+// rows the oracle does not cover as a case's own subject, where a hand-written
+// test is the only thing that can be checking anything. Until this section
+// existed, how many of those rows had a hand-written test at all was a guess,
+// and the guess was being made about the sharpest set in the tree — the named
+// exemptions, which say in writing that no oracle case can ever come and help.
+//
+// The number is taken the way every other number in this file is: from a run.
+// `remu64::insn_census` records, from inside the engine, every encoding an
+// emulation dispatches; this section re-runs the *sibling test binaries* that
+// `cargo test` has already built, with that recorder pointed at a file, and
+// partitions the census's own three populations against what came back.
+// ---------------------------------------------------------------------------
+
+/// A test binary whose executing an encoding is **not** evidence that anything
+/// checks it, and why.
+///
+/// The type exists for the same reason [`Exemption`] does: a bare list of
+/// excluded binaries beside a generated number is an allowlist, and the whole
+/// value of the number below is that a reader can see what it counted. Every
+/// entry here makes the reported number *larger*, which is the direction that
+/// needs an argument — excluding a binary that really does check something
+/// would overstate the gap.
+///
+/// The shared property is that each of these takes its population from the
+/// `Code` space itself rather than from a decision about an instruction, and
+/// asserts a property computed the same way for every row. That is a real
+/// check and this section says so where it prints the number; it is not a
+/// check of what the instruction *computes*, which is what the rest of the
+/// population is missing.
+struct NotAHandWrittenCheck {
+    /// The test target's name — its file's stem under `remu64/tests/`.
+    binary: &'static str,
+    /// Why executing an encoding here is not a check of it.
+    reason: &'static str,
+}
+
+/// The four binaries that execute encodings without checking any of them
+/// individually.
+///
+/// Measured rather than assumed: on the run that established this section's
+/// numbers, `isa_surface` executed 7,273 rows, `differential` 6,834,
+/// `shape_equivalence` 3,293 and `alignment_rule` 1,027, against 1,023 for
+/// **every other test binary in the crate put together**. Leaving any of the
+/// four in makes the answer to "what does nothing check" identically zero for
+/// its whole population, by construction rather than by evidence.
+const NOT_A_HAND_WRITTEN_CHECK: &[NotAHandWrittenCheck] = &[
+    NotAHandWrittenCheck {
+        binary: "differential",
+        reason: "the oracle itself. Counting it would make every row it covers \
+                 check itself, and the population below is defined as the rows \
+                 it does not cover.",
+    },
+    NotAHandWrittenCheck {
+        binary: "isa_surface",
+        reason: "its population IS the claimed set: it builds every claimed \
+                 encoding from iced's own operand metadata and executes it, so \
+                 every row in the census appears here by construction. What it \
+                 pins is the dispatch class -- Executes / NoArm / \
+                 RefusedByGuard / DecoderRejects -- which its own header says \
+                 is deliberately not a correctness claim. Every row this \
+                 section reports as unchecked is therefore still classified \
+                 there, and that is stated where the number is printed.",
+    },
+    NotAHandWrittenCheck {
+        binary: "shape_equivalence",
+        reason: "the same shape one axis along: its population is every claimed \
+                 encoding with a second operand shape, and what it asserts is \
+                 that the memory shape agrees with the register shape -- a \
+                 relation between two runs of the same encoding, which holds \
+                 just as well when both are wrong.",
+    },
+    NotAHandWrittenCheck {
+        binary: "alignment_rule",
+        reason: "one bit per encoding -- does it raise the alignment #GP -- \
+                 asked of the host and compared. That bit IS hardware-checked, \
+                 and it is the strongest thing many of these rows have; it is \
+                 excluded because it says nothing about what the instruction \
+                 computes, and a population of a thousand rows answering one \
+                 shared question is not a thousand checks. The count of \
+                 population rows it reaches is printed below rather than \
+                 dropped.",
+    },
+];
+
+/// Turn "the sibling test binaries are not built" into a loud failure.
+///
+/// This section can only measure what `cargo test` has already built. Run as
+/// `cargo test -p remu64 --test differential`, cargo builds *this* binary and
+/// nothing else, so the siblings are absent or stale and the honest answer is
+/// "not measured" — which is a skip, and a skip is exactly how a mechanism
+/// stops meaning anything quietly. Setting this variable makes the skip a
+/// failure, and `cargo xtask gate` sets it, on a step that runs
+/// `cargo test --workspace` and therefore has every sibling.
+const REQUIRE_HANDWRITTEN_CENSUS: &str = "REMU64_REQUIRE_HANDWRITTEN_CENSUS";
+
+/// What re-running the sibling test binaries found.
+struct HandWritten {
+    /// `"<TAG> <Code>"` rows, keyed exactly as [`code_rows`] keys the oracle's.
+    rows: BTreeSet<String>,
+    /// The same rows with the bitness dropped — the weaker relation, for the
+    /// second number below.
+    names: BTreeSet<String>,
+    /// How many sibling binaries were run.
+    binaries: usize,
+    /// Test targets with no built binary. Must be empty: a missing binary is
+    /// an un-measured population, not an empty one.
+    missing: Vec<String>,
+    /// Binaries that produced no libtest result line, so they did not run.
+    /// Must be empty, for the reason [`census_run`] gives about its own child.
+    silent: Vec<String>,
+}
+
+/// Every test target under `remu64/tests/`, less the ones
+/// [`NOT_A_HAND_WRITTEN_CHECK`] argues out.
+///
+/// Taken from the directory rather than from a list, so a test file added
+/// tomorrow is measured tomorrow. `tests/differential/` is a directory and so
+/// contributes no `.rs` stem here; it is named in the exclusion list anyway,
+/// because the reason it is not a hand-written check is worth reading beside
+/// the other three.
+fn hand_written_targets() -> Vec<String> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&dir).expect("remu64/tests") {
+        let path = entry.expect("a directory entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if NOT_A_HAND_WRITTEN_CHECK.iter().any(|n| n.binary == stem) {
+            continue;
+        }
+        out.push(stem.to_string());
+    }
+    out.sort();
+    out
+}
+
+/// The newest built binary for each named test target, from the directory this
+/// test binary is itself running out of.
+///
+/// **Newest** rather than "the one binary", because `target/debug/deps`
+/// accumulates one executable per build hash and an old one left behind would
+/// otherwise be run in place of the tree under test — the "a green gate can be
+/// green about a tree that no longer exists" hazard, at the level of a single
+/// file. Cargo rebuilds every target it runs, so the current build is the most
+/// recently written one.
+fn newest_sibling_binaries(stems: &[String]) -> (BTreeMap<String, PathBuf>, Vec<String>) {
+    let deps = std::env::current_exe()
+        .expect("this test binary's own path")
+        .parent()
+        .expect("a test binary lives in target/<profile>/deps")
+        .to_path_buf();
+    let wanted: BTreeSet<&str> = stems.iter().map(String::as_str).collect();
+    let mut best: BTreeMap<String, (std::time::SystemTime, PathBuf)> = BTreeMap::new();
+    if let Ok(entries) = std::fs::read_dir(&deps) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != EXE_EXTENSION {
+                continue;
+            }
+            let Some(file) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            // `<target>-<hash>`, and the hash half must be a hash: without
+            // that, `sse_test` would claim `sse_test_extra-<hash>` too.
+            let Some((stem, hash)) = file.rsplit_once('-') else {
+                continue;
+            };
+            if !wanted.contains(stem)
+                || hash.is_empty()
+                || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                continue;
+            }
+            let Ok(when) = entry.metadata().and_then(|m| m.modified()) else {
+                continue;
+            };
+            let slot = best.entry(stem.to_string());
+            match slot {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert((when, path));
+                }
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    if when > o.get().0 {
+                        o.insert((when, path));
+                    }
+                }
+            }
+        }
+    }
+    let found: BTreeMap<String, PathBuf> = best.into_iter().map(|(k, (_, p))| (k, p)).collect();
+    let missing = stems
+        .iter()
+        .filter(|s| !found.contains_key(*s))
+        .cloned()
+        .collect();
+    (found, missing)
+}
+
+/// The extension a built test binary has on this platform.
+#[cfg(windows)]
+const EXE_EXTENSION: Option<&str> = Some("exe");
+/// The extension a built test binary has on this platform.
+#[cfg(not(windows))]
+const EXE_EXTENSION: Option<&str> = None;
+
+/// Re-run every hand-written test binary with the engine's instruction census
+/// pointed at one file, and read back what they executed.
+///
+/// Cached, because two tests below read it and spawning a hundred processes
+/// twice would be a minute of nothing.
+fn hand_written_census() -> &'static HandWritten {
+    static RUN: OnceLock<HandWritten> = OnceLock::new();
+    RUN.get_or_init(|| {
+        let stems = hand_written_targets();
+        let (found, missing) = newest_sibling_binaries(&stems);
+
+        let path = std::env::temp_dir().join(format!("remu64-handwritten-{}.txt", process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let mut silent = Vec::new();
+        for (stem, exe) in &found {
+            let run = Command::new(exe)
+                .env(remu64::insn_census::INSN_CENSUS_ENV, &path)
+                // Belt and braces: none of these binaries is this one, but a
+                // future one that links this directory must not be able to
+                // recurse into the census.
+                .env(CENSUS_CHILD_ENV, "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output();
+            match run {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if !ran_a_suite(&stdout) && !ran_a_suite(&stderr) {
+                        silent.push(stem.clone());
+                    }
+                }
+                Err(_) => silent.push(stem.clone()),
+            }
+        }
+
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(&path);
+        let rows: BTreeSet<String> = text
+            .lines()
+            .filter_map(|line| {
+                line.trim_end()
+                    .strip_prefix(remu64::insn_census::INSN_MARKER)
+            })
+            .filter_map(|rest| rest.trim().split_once(TAB_CH).map(|(row, _)| row.trim()))
+            .map(str::to_string)
+            .collect();
+        let names = rows
+            .iter()
+            .filter_map(|row| row.split_once(' ').map(|(_, n)| n.to_string()))
+            .collect();
+        HandWritten {
+            rows,
+            names,
+            binaries: found.len(),
+            missing,
+            silent,
+        }
+    })
+}
+
+/// The floor on how many hand-written test binaries this section runs.
+///
+/// 104 at the commit that added it — every `.rs` under `remu64/tests/` less the
+/// three whole-population sweeps. It is a floor and not a pin so that adding a
+/// test file is not a red build; it exists because the whole measurement is
+/// "what did these binaries execute", and a version of it that ran three of
+/// them would answer confidently and mean nothing.
+const HAND_WRITTEN_BINARY_FLOOR: usize = 100;
+
+/// The floor on how many distinct `<TAG> <Code>` rows those binaries execute.
+///
+/// The binary floor above catches the runner breaking; this one catches the
+/// binaries being hollowed out, which is the same pair of floors, for the same
+/// reason, as [`MODE32_FLOOR`] and [`MODE32_CASE_FLOOR`].
+const HAND_WRITTEN_ROW_FLOOR: usize = 1000;
+
+/// The ceiling on rows in the oracle's own three populations that **no**
+/// hand-written test executes at their own bitness.
+///
+/// This is the number P1.15 asked for, and it is a ceiling rather than a floor
+/// because the direction that must not happen quietly is *growth*: a new
+/// encoding that dispatches, gets an exemption or a scaffolding-only case, and
+/// has nothing else looking at it, is exactly the thing this counts.
+///
+/// **2,002 when it was first taken**, of a population of 2,324. The split it
+/// arrived in is the finding, not the total: the 251 named exemptions — the set
+/// that says in writing that no oracle case can ever be written — had **46**
+/// rows with nothing looking at them, 24 of them `CODE64`; the scaffolding-only
+/// rows had 276 of 282; and the uncovered `CODE32` rows 1,736 of 1,791.
+///
+/// P1.15 closed the exemptions: 24 `CODE64` rows and 5 more `CODE32` ones got
+/// hand-written pins (`far_branch_test.rs`, `system_state_test.rs`,
+/// `segment_load_test.rs`, `string_ops_extended_test.rs`), which is why the
+/// number is 1,973 now and why both exempt buckets read zero at the "any
+/// bitness" relation below. The remainder is the other two buckets, and their
+/// fix is oracle work — a scaffolding-only row wants to be a case's own
+/// subject, not a hand-written test.
+const NOTHING_CHECKS_CEILING: usize = 1973;
+
+/// The same ceiling under the weaker relation: the row's `Code` is executed by
+/// no hand-written test at **any** bitness.
+///
+/// Two numbers rather than one because they answer different questions and the
+/// gap between them is itself a finding. `Sldt_r32m16` is checked at `CODE32`
+/// by `system_state_test.rs` and at `CODE64` by nothing — strictly a gap, since
+/// nothing in the tree showed the 64-bit form storing anything; loosely, the
+/// handler had been looked at. The strict number leads because the census's
+/// unit is the row, not the handler.
+///
+/// 1,540 when first taken and 1,509 now. **Every one of the 251 named
+/// exemptions is above this line**: the 17 `CODE32` exempt rows still short of
+/// the strict relation all have a `CODE64` pin of the same `Code`, and the
+/// remainder of this number is the scaffolding-only and uncovered buckets.
+const NOTHING_CHECKS_ANY_BITNESS_CEILING: usize = 1509;
+
+/// The head of the file [`the_population_nothing_checks`] writes.
+const NOTHING_CHECKS_HEADER: &str = "\
+# Rows the differential oracle does not cover as a case's own subject, and
+# which no hand-written test in this crate executes either. Generated by
+# remu64/tests/differential/census.rs::the_population_nothing_checks -- do not
+# hand-edit, and do not treat as a work list without reading the two
+# qualifications below.
+#
+# 'Nothing checks it' means: no test binary under remu64/tests/ executed this
+# encoding, other than the four in NOT_A_HAND_WRITTEN_CHECK -- the oracle
+# itself and the three whole-population sweeps, which execute rows by
+# construction rather than because someone decided the instruction was worth a
+# test. So every row below IS still executed and class-pinned by
+# tests/isa_surface.rs, and many are also asked one hardware question by
+# tests/alignment_rule.rs. What none of them has is a check of what the
+# instruction computes.
+#
+# The bracketed label is the reason the oracle does not cover it:
+#   exempt            a named exemption says no oracle case can be written.
+#                     These are the sharpest rows here: the oracle has said in
+#                     writing that it cannot come and help, so a hand-written
+#                     test is the only thing that could ever check them.
+#   scaffolding-only  a case executes it, but only inside somebody else's blob.
+#                     The fix is usually to make it a case's own subject, which
+#                     is oracle work rather than hand-written work.
+#   uncovered         no case executes it at all. At CODE32 most of these are
+#                     twin-covered (see the gap list) and are X9's work, not
+#                     this list's.
+#
+# A row marked 'the same Code is executed at the other bitness' has a
+# hand-written test for its encoding in the other mode. That is weaker than a
+# check of this row and stronger than nothing, and it is marked rather than
+# filtered so that a reader can choose.
+";
+
+/// How many of the population's rows the four excluded sweeps do reach.
+///
+/// Not a ratchet — it is printed so that "nothing checks it" is never read as
+/// "nothing has ever executed it", which would be false: `isa_surface` executes
+/// and classifies every claimed row by construction.
+fn sweep_note(population: usize) -> String {
+    format!(
+        "  every one of those {population} rows is nonetheless executed and \
+         class-pinned by tests/isa_surface.rs, which is why this number is \
+         about checks of what an instruction computes rather than about \
+         execution. See NOT_A_HAND_WRITTEN_CHECK.\n"
+    )
+}
+
+/// P1.15's number: of the rows this oracle does not cover as a case's own
+/// subject, how many has nothing else in the crate even executed.
+///
+/// The three populations are the census's own, recomputed here from the same
+/// two inputs the report above uses, so there is no list to fall out of step
+/// with: the exempt rows, the covered-only-as-scaffolding rows, and the
+/// uncovered rows. What is new is the second measurement they are partitioned
+/// against.
+/// The exclusion set is the one input to the number above that no ratchet
+/// guards, and dropping one entry makes the answer *flattering* rather than
+/// alarming.
+///
+/// Measured rather than argued: deleting the `isa_surface` entry takes
+/// "executed by no hand-written test" from **1,973 to 0** — the best possible
+/// answer — and every ratchet still passes, because they are the wrong shape
+/// for this failure. The two ceilings are upper bounds and 0 is under them;
+/// the binary floor *rises* (106 → 107) because an exclusion removed is a
+/// binary added; the row floor rises with it (1,052 → 7,348); and the
+/// zero-caps on "no check at all" are satisfied trivially once nothing is
+/// unchecked.
+///
+/// A floor under the headline number is the wrong fix — that number is
+/// supposed to fall as work lands. What must not change quietly is *which
+/// binaries are argued out*, so that is what is pinned: the set, by name. A
+/// wave that wants to add or drop one writes the argument in
+/// [`NOT_A_HAND_WRITTEN_CHECK`] and updates this list in the same change,
+/// which is the same rule every exemption ceiling in this file already carries.
+#[test]
+fn the_binaries_argued_out_of_the_count_are_exactly_these_four() {
+    let mut named: Vec<&str> = NOT_A_HAND_WRITTEN_CHECK.iter().map(|n| n.binary).collect();
+    named.sort_unstable();
+    assert_eq!(
+        named,
+        [
+            "alignment_rule",
+            "differential",
+            "isa_surface",
+            "shape_equivalence"
+        ],
+        "the set of binaries argued out of `the_population_nothing_checks` changed. \
+         Each one removed makes the reported number smaller with no ratchet firing \
+         -- dropping `isa_surface` alone takes it from 1973 to 0 -- so the set is \
+         pinned here and a change to it needs the argument written beside it in \
+         NOT_A_HAND_WRITTEN_CHECK"
+    );
+
+    // Each named binary must still exist, or it is arguing out nothing and the
+    // reason beside it has quietly stopped describing the tree. `differential`
+    // is the directory rather than a `.rs` file, which is why both shapes count.
+    let tests = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    for entry in NOT_A_HAND_WRITTEN_CHECK {
+        let as_file = tests.join(format!("{}.rs", entry.binary));
+        let as_dir = tests.join(entry.binary);
+        assert!(
+            as_file.is_file() || as_dir.is_dir(),
+            "`{}` is argued out of the count but no such test target exists: \
+             neither {} nor {}/",
+            entry.binary,
+            as_file.display(),
+            as_dir.display()
+        );
+    }
+}
+
+#[test]
+fn the_population_nothing_checks() {
+    if std::env::var_os(CENSUS_CHILD_ENV).is_some() {
+        return;
+    }
+
+    let hand = hand_written_census();
+    let strict = std::env::var_os(REQUIRE_HANDWRITTEN_CENSUS).is_some();
+    if !hand.missing.is_empty() && !strict {
+        report(&format!(
+            "\nthe population nothing checks: NOT MEASURED — {} of this \
+             crate's test binaries are not built, so nothing was re-run and \
+             no number is reported. Run `cargo test -p remu64` (or the whole \
+             workspace) rather than `--test differential` alone; \
+             {REQUIRE_HANDWRITTEN_CENSUS}=1 makes this a failure, and \
+             `cargo xtask gate` sets it.\n",
+            hand.missing.len()
+        ));
+        return;
+    }
+    assert!(
+        hand.missing.is_empty(),
+        "{REQUIRE_HANDWRITTEN_CENSUS} is set, so a test target with no built \
+         binary is a failure rather than a smaller population: {:?}",
+        hand.missing
+    );
+    assert!(
+        hand.silent.is_empty(),
+        "these test binaries produced no libtest result line, so they did not \
+         run and the encodings they would have executed are being reported as \
+         checked by nothing: {:?}",
+        hand.silent
+    );
+    assert!(
+        hand.binaries >= HAND_WRITTEN_BINARY_FLOOR,
+        "only {} hand-written test binaries were re-run, below the floor of \
+         {HAND_WRITTEN_BINARY_FLOOR}. The number below is taken from what they \
+         executed, so a runner that finds three of them reports a confident \
+         and meaningless answer.",
+        hand.binaries
+    );
+    assert!(
+        hand.rows.len() >= HAND_WRITTEN_ROW_FLOOR,
+        "the hand-written test binaries executed {} distinct encodings, below \
+         the floor of {HAND_WRITTEN_ROW_FLOOR}. The binary floor catches the \
+         runner breaking; this one catches the tests being hollowed out.",
+        hand.rows.len()
+    );
+
+    let run = census_run();
+    let recorded = code_rows(&run.census);
+    let solo = solo_rows(&run.census);
+    let expected_text =
+        std::fs::read_to_string(expected_path()).expect("reading tests/isa_surface.expected");
+    let surface = expected_surface(&expected_text);
+    let by_name = codes_by_name();
+    let rules = exemptions();
+
+    // The population: every `Executes` row this oracle does not cover as a
+    // case's own subject, split by *why* — which is the split that decides what
+    // a reader should do about it.
+    let mut population: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (key, class) in &surface {
+        if class != "Executes" {
+            continue;
+        }
+        let (tag, name) = key.split_once(' ').unwrap_or(("", ""));
+        let bucket = if !recorded.contains(key) {
+            let exempt = by_name
+                .get(name)
+                .copied()
+                .is_some_and(|c| rules.iter().any(|r| (r.covers)(c)));
+            if exempt { "exempt" } else { "uncovered" }
+        } else if !solo.contains(key) {
+            "scaffolding-only"
+        } else {
+            continue;
+        };
+        population
+            .entry(format!("{tag} {bucket}"))
+            .or_default()
+            .push(key.clone());
+    }
+
+    let mut text = String::from("\nThe population nothing checks (P1.15)\n");
+    let mut dump = String::from(NOTHING_CHECKS_HEADER);
+    let mut unchecked_total = 0usize;
+    let mut unchecked_any_bitness_total = 0usize;
+    let mut population_total = 0usize;
+    // The zero-cap. See the assertion below for why it is over the exemptions
+    // and not over the whole population.
+    let mut exempt_and_unchecked: Vec<String> = Vec::new();
+    for (bucket, rows) in &population {
+        let unchecked: Vec<&String> = rows.iter().filter(|r| !hand.rows.contains(*r)).collect();
+        for row in &unchecked {
+            let elsewhere = row
+                .split_once(' ')
+                .is_some_and(|(_, n)| hand.names.contains(n));
+            let note = if elsewhere {
+                "\t[the same Code is executed at the other bitness]"
+            } else {
+                ""
+            };
+            dump.push_str(&format!("{row}\t[{bucket}]{note}\n"));
+        }
+        let unchecked_any: Vec<&String> = rows
+            .iter()
+            .filter(|r| {
+                r.split_once(' ')
+                    .is_none_or(|(_, n)| !hand.names.contains(n))
+            })
+            .collect();
+        if bucket.ends_with("exempt") {
+            exempt_and_unchecked.extend(unchecked_any.iter().map(|r| (*r).clone()));
+        }
+        let unchecked_any = unchecked_any.len();
+        population_total += rows.len();
+        unchecked_total += unchecked.len();
+        unchecked_any_bitness_total += unchecked_any;
+        text.push_str(&format!(
+            "  {bucket}: {} rows, {} of which no hand-written test executes at \
+             their own bitness ({unchecked_any} at any bitness).\n",
+            rows.len(),
+            unchecked.len()
+        ));
+    }
+    text.push_str(&format!(
+        "  total: {population_total} rows the oracle does not cover as a \
+         case's own subject; {unchecked_total} of them are executed by no \
+         hand-written test in this crate (ceiling {NOTHING_CHECKS_CEILING}), \
+         and {unchecked_any_bitness_total} by none at any bitness (ceiling \
+         {NOTHING_CHECKS_ANY_BITNESS_CEILING}).\n"
+    ));
+    text.push_str(&format!(
+        "  measured by re-running {} hand-written test binaries (floor \
+         {HAND_WRITTEN_BINARY_FLOOR}), which between them executed {} distinct \
+         encodings (floor {HAND_WRITTEN_ROW_FLOOR}).\n",
+        hand.binaries,
+        hand.rows.len()
+    ));
+    text.push_str(&sweep_note(unchecked_total));
+    // The list itself, per-pid and rewritten every run, for the same reason
+    // the gap list is a file: it is two thousand lines and it is the artefact
+    // the next wave works from.
+    let list = std::env::temp_dir().join(format!("remu64-nothing-checks-{}.txt", process::id()));
+    let _ = std::fs::remove_file(&list);
+    if std::fs::write(&list, &dump).is_ok() {
+        text.push_str(&format!("  the rows themselves: {}\n", list.display()));
+    }
+    for skipped in NOT_A_HAND_WRITTEN_CHECK {
+        text.push_str(&format!(
+            "  not counted as a check: {} — {}\n",
+            skipped.binary, skipped.reason
+        ));
+    }
+    report(&text);
+
+    // The zero-cap, and it is deliberately over the **exempt** rows alone.
+    //
+    // A ceiling on the whole population can only catch growth; it cannot say
+    // that any particular row matters more than another, and most of that
+    // population is scaffolding-only or uncovered rows whose right fix is an
+    // oracle case rather than a hand-written test. The exemptions are the
+    // opposite: each one is a written statement that **no oracle case can ever
+    // be written**, so a hand-written test is the only thing that could check
+    // it, and an exemption with nothing behind it is a decision that has
+    // quietly stopped being observed by anything at all. That set was 46 rows
+    // when P1.15 measured it and is empty now, so the honest ratchet is zero
+    // rather than a number — the same shape as the `contradicted` check above,
+    // which is the exemption predicate's other failure mode.
+    assert!(
+        exempt_and_unchecked.is_empty(),
+        "{} rows carry a named exemption — the census's own statement that no \
+         oracle case can ever cover them — and no hand-written test in this \
+         crate executes them at any bitness, so nothing whatsoever checks what \
+         they do. Write the pin (see far_branch_test.rs, system_state_test.rs \
+         and segment_load_test.rs for the four shapes P1.15 wrote) or withdraw \
+         the exemption:\n{}",
+        exempt_and_unchecked.len(),
+        exempt_and_unchecked.join("\n")
+    );
+    assert!(
+        unchecked_total <= NOTHING_CHECKS_CEILING,
+        "{unchecked_total} rows of the population have no hand-written test \
+         executing them at their own bitness, above the ceiling of \
+         {NOTHING_CHECKS_CEILING}. A row entered a population the oracle does \
+         not reach and nothing else looked at it either; either write the \
+         check, or raise this number with the argument for why it may grow."
+    );
+    assert!(
+        unchecked_any_bitness_total <= NOTHING_CHECKS_ANY_BITNESS_CEILING,
+        "{unchecked_any_bitness_total} rows of the population have no \
+         hand-written test executing their encoding at any bitness, above the \
+         ceiling of {NOTHING_CHECKS_ANY_BITNESS_CEILING}."
     );
 }
 

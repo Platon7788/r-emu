@@ -201,6 +201,53 @@ fn test_bswap() {
     assert_eq!(emu.reg_read(Register::RBX), 0xF0DEBC9A78563412);
 }
 
+/// `BSWAP` on a 16-bit register is refused rather than answered, and this is
+/// the only thing in the workspace that says so.
+///
+/// The SDM is explicit — *"when the BSWAP instruction references a 16-bit
+/// register, the result is undefined"* — so there is no right answer to
+/// produce, and `execute_bswap` produces none: it accepts a register size of 4
+/// or 8 and reports `InvalidOperand` for anything else. That is a **decision**,
+/// not an implementation detail, and it is exactly the sort a differential
+/// case cannot make: `differential/final_forms.rs` exempts `Bswap_r16` on the
+/// grounds that a case would compare a refusal against whatever this silicon
+/// happens to leave behind, which is the "follow the SDM rather than the host"
+/// rule.
+///
+/// P1.15 measured what was checking it instead, and the answer was nothing.
+/// `tests/isa_surface.expected` calls the row `Executes` either way — its own
+/// header says that means "a handler ran, to completion or to its own error" —
+/// so changing the refusal into an invented answer moved no number anywhere in
+/// the tree. It moves this one.
+#[test]
+fn bswap_refuses_a_16_bit_register_rather_than_inventing_an_answer() {
+    let mut emu = Engine::new(EngineMode::Mode64);
+    emu.memory
+        .map(
+            0x1000,
+            0x2000,
+            Permission::READ | Permission::WRITE | Permission::EXEC,
+        )
+        .unwrap();
+    emu.reg_write(Register::RAX, 0x1234_5678_9ABC_DEF0);
+
+    // 66 0F C8 -> bswap ax (Bswap_r16).
+    emu.memory.write(0x2000, b"\x66\x0F\xC8").unwrap();
+
+    match emu.emu_start(0x2000, 0, 0, 1) {
+        Err(remu64::EmulatorError::InvalidOperand) => {}
+        other => panic!(
+            "BSWAP r16 has no defined result, so this engine must refuse it \
+             with InvalidOperand rather than answer; got {other:?}"
+        ),
+    }
+    assert_eq!(
+        emu.reg_read(Register::RAX),
+        0x1234_5678_9ABC_DEF0,
+        "a refused instruction writes nothing"
+    );
+}
+
 // TODO fix
 #[test]
 #[ignore]

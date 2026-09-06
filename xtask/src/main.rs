@@ -180,6 +180,16 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // the same reason every other entry here has one: CX16 is a separate CPUID
     // bit, and a virtual machine can mask it while passing AVX through.
     ("REMU64_REQUIRE_CMPXCHG16B", "1"),
+    // `remu64/tests/differential/census.rs`'s `the_population_nothing_checks`
+    // gate — P1.15. The one entry in this list that is not about a host
+    // capability: that test measures what the crate's **other** test binaries
+    // execute by re-running them, so it can only report a number when
+    // `cargo test` has built them. Run as `--test differential` alone they do
+    // not exist, and the honest answer is "not measured" — which is a skip, and
+    // an unset variable makes it a quiet one. The gate's test step runs
+    // `--workspace`, so setting it here costs nothing and makes a runner that
+    // somehow reaches that step without the siblings say so.
+    ("REMU64_REQUIRE_HANDWRITTEN_CENSUS", "1"),
 ];
 
 /// The gate, in order. First failure wins.

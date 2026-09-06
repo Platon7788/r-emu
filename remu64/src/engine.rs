@@ -741,6 +741,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
+        // The single point every instruction this engine executes passes
+        // through, and therefore the only place from which "which encodings
+        // does the hand-written test suite run at all" can be answered by
+        // measurement. Off unless `REMU64_INSN_CENSUS` is set; see
+        // `crate::insn_census`.
+        crate::insn_census::record(inst.code(), bitness);
+
         let hook_action = self.hooks.on_code(self.engine, rip, inst.len())?;
 
         match hook_action {
