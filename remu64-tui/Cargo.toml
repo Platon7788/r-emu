@@ -9,8 +9,8 @@ license.workspace = true
 
 [dependencies]
 # Core library dependencies
-remu64 = { path = "../remu64" }
-remu64-protocol = { path = "../remu64-protocol" }
+remu64 = { version = "0.1.0", path = "../remu64" }
+remu64-protocol = { version = "0.1.0", path = "../remu64-protocol" }
 ratatui = "0.30"
 crossterm = "0.29"
 anyhow = "1.0"
@@ -18,7 +18,7 @@ tracing = "0.1"
 iced-x86 = "1.21"
 
 # Binary-only dependencies
-rdex = { path = "../rdex" }
+rdex = { version = "0.1.0", path = "../rdex" }
 clap = { version = "4.6", features = ["derive"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serde = { version = "1.0", features = ["derive"] }
