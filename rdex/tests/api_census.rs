@@ -37,7 +37,7 @@
 //! | every `pub fn` in `rdex/src` | **457** | not answerable — below |
 //! | the public API surface: `pub fn` reachable from the crate root | **446** | not answerable — below |
 //! | the item names `lib.rs` re-exports | **58** | types and functions mixed; not a unit |
-//! | **registered Windows APIs** | **126** | *this file* |
+//! | **registered Windows APIs** | **141** | *this file* |
 //!
 //! The public-API figure is 457 less the **11** `pub fn`s that sit inside
 //! private inline modules of `winapi/mod.rs` (`heap_api`, `tls_api`,
@@ -66,7 +66,7 @@
 //! defined many times over and every call site matches all of them. A number
 //! that cannot be made much worse is not a measurement of anything.
 //!
-//! The 126 registered APIs are the part of the crate that **carries the
+//! The 141 registered APIs are the part of the crate that **carries the
 //! claims**. `WindowsEnvironment::implemented_names()` is what
 //! `remu64-coverage --imports --have <list>` is driven from, and the fraction
 //! of a real binary corpus's entry points that never meet a missing API is
@@ -75,7 +75,7 @@
 //!
 //! It is also, by a long way, the largest single thing in the crate:
 //! `rdex/src/winapi/**` is **291 of the 643** functions, 45 % of it, and the
-//! 126 names are the surface through which every one of them is reached by a
+//! 141 names are the surface through which every one of them is reached by a
 //! guest. The remainder — the PE loader, the minidump loader, the Win32/Win64
 //! ABI, the PEB — is ranked in this task's report, with the choke point each
 //! one would need, rather than guessed at here.
@@ -649,10 +649,10 @@ fn report(text: &str) {
 
 /// The floor on the population itself.
 ///
-/// **126** when this was written, and the floor sits *exactly* on the
-/// measurement rather than below it. That is deliberate, and it is the one
-/// place this file departs from `winapi_test.rs`'s weaker version of the same
-/// idea (`names.len() >= 60`).
+/// **126** when this was written and **141** after X10's Tier 3, and the floor
+/// sits *exactly* on the measurement rather than below it. That is deliberate,
+/// and it is the one place this file departs from `winapi_test.rs`'s weaker
+/// version of the same idea (`names.len() >= 60`).
 ///
 /// The floor is the guard on the *denominator*, and slack in a denominator
 /// guard is slack in the direction of a flattering answer. With a floor of 120
@@ -662,7 +662,7 @@ fn report(text: &str) {
 /// Removing a shim is removing a claim: it is a row out of the list
 /// `remu64-coverage --imports --have` is driven from. So it is red, and a
 /// deliberate removal moves this number with the reason beside it.
-const POPULATION_FLOOR: usize = 126;
+const POPULATION_FLOOR: usize = 141;
 
 /// The floor on how many sibling test binaries this file re-runs.
 ///
@@ -691,6 +691,11 @@ const BINARY_FLOOR: usize = 19;
 /// the code at all and stronger than a name with no implementation, and it is
 /// the same distinction `remu64`'s census draws when it marks a row whose
 /// `Code` is executed at the other bitness.
+///
+/// **Still 18 at a population of 141.** X10's Tier 3 added fifteen shims and
+/// none of them landed in this bucket, which is the ratchet doing the job it
+/// was built for: a wave that adds names faster than it adds tests moves this
+/// number, and moving it is red rather than a note in a report.
 const NEVER_CALLED_CEILING: usize = 18;
 
 /// The ceiling on registered APIs that no binary **which names them** calls.
@@ -704,6 +709,17 @@ const NEVER_CALLED_CEILING: usize = 18;
 /// **19** when first taken: the eighteen above plus `GetModuleHandleExA`, which
 /// `win32_abi_test.rs` calls without naming because its arity sweep takes one
 /// name per registered argument count out of `registered_abis()`.
+///
+/// **It reads 18 now, and how it got there is the ratchet's best day so far.**
+/// X10's Tier 3 registered `EtwEventEnabled`, which is also `__stdcall(3)` and
+/// sorts ahead of `GetModuleHandleExA` — so the arity sweep started picking it
+/// instead and `GetModuleHandleExA` fell out of the *called* set entirely,
+/// taking [`NEVER_CALLED_CEILING`] from 18 to 19 and turning the build red. The
+/// gap it exposed was real and had been invisible: the sweep measures the pop
+/// and nothing else, so the ANSI string read — the only thing that differs
+/// between `GetModuleHandleExA` and `GetModuleHandleExW` — had no check at all.
+/// `winapi_test.rs` now has one, and the ceiling here stays at 19 with the
+/// measurement one below it rather than being raised to fit.
 const UNNAMED_CEILING: usize = 19;
 
 /// The ceiling on how many APIs any **one** binary calls without naming.

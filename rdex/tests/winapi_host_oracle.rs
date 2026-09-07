@@ -8360,6 +8360,705 @@ mod oracle {
         .unwrap();
         assert_eq!(guest_last_error(&mut executor), LAST_ERROR_SENTINEL);
     }
+
+    // =======================================================================
+    // Event Tracing for Windows, provider side
+    //
+    // Why these cases exist: the ETW shims claim that "no session is
+    // listening" is a *state the host can be in*, and that everything they
+    // return is what a real provider is told in that state. That is a claim
+    // about this machine, so it is checked against this machine — with a
+    // provider GUID generated for the purpose, which no session on any host
+    // has ever enabled.
+    //
+    // The variables here are the ones a shim gets wrong: the status code, the
+    // handle's shape, and **whether `GetLastError` was touched**. All three
+    // are read from the host first and required of the shim afterwards.
+    // =======================================================================
+
+    /// `EVENT_DESCRIPTOR`, 16 bytes, so the host has something real to point
+    /// at where the shims take a `PCEVENT_DESCRIPTOR`.
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct EventDescriptor {
+        id: u16,
+        version: u8,
+        channel: u8,
+        level: u8,
+        opcode: u8,
+        task: u16,
+        keyword: u64,
+    }
+
+    /// A provider GUID no ETW session anywhere has been configured for.
+    ///
+    /// Generated for this file. If some session on some host ever *did* enable
+    /// it, the host's answers below would change and the comparison would fail
+    /// loudly rather than quietly agreeing on the wrong state — which is the
+    /// direction that matters.
+    const UNTRACED_PROVIDER: [u8; 16] = [
+        0x93, 0x1c, 0x7e, 0x5f, 0x20, 0x4a, 0x19, 0x4f, 0x9c, 0x11, 0x77, 0x21, 0x3e, 0x0b, 0x42,
+        0x55,
+    ];
+
+    type EtwRegister = extern "system" fn(*const u8, *const u8, *const u8, *mut u64) -> u32;
+    type EtwUnregister = extern "system" fn(u64) -> u32;
+    type EtwEnabled = extern "system" fn(u64, *const EventDescriptor) -> u8;
+    type EtwWrite = extern "system" fn(u64, *const EventDescriptor, u32, *const u8) -> u32;
+    type EtwWriteTransfer = extern "system" fn(
+        u64,
+        *const EventDescriptor,
+        *const u8,
+        *const u8,
+        u32,
+        *const u8,
+    ) -> u32;
+    type EtwTrace = extern "C" fn(u64, u32, *const u8, u16, usize, usize) -> u32;
+
+    /// The host's ETW provider entry points, resolved from `ntdll` by name.
+    ///
+    /// The same route the critical-section cases take, and for the same
+    /// reason: the return convention is part of what is being measured, so
+    /// resolving them the way a guest does keeps the reference honest about
+    /// which function is being called.
+    struct HostEtw {
+        register: EtwRegister,
+        unregister: EtwUnregister,
+        enabled: EtwEnabled,
+        write: EtwWrite,
+        write_transfer: EtwWriteTransfer,
+        trace_message: EtwTrace,
+    }
+
+    fn host_etw() -> HostEtw {
+        // SAFETY: the documented signatures, resolved by name from ntdll.
+        // `EtwTraceMessage` is variadic and therefore `__cdecl`; the two fixed
+        // `usize` tail arguments below are the terminating pair WPP's own
+        // macros pass.
+        unsafe {
+            HostEtw {
+                register: std::mem::transmute::<*mut u8, EtwRegister>(ntdll_export(
+                    c"EtwEventRegister",
+                )),
+                unregister: std::mem::transmute::<*mut u8, EtwUnregister>(ntdll_export(
+                    c"EtwEventUnregister",
+                )),
+                enabled: std::mem::transmute::<*mut u8, EtwEnabled>(ntdll_export(
+                    c"EtwEventEnabled",
+                )),
+                write: std::mem::transmute::<*mut u8, EtwWrite>(ntdll_export(c"EtwEventWrite")),
+                write_transfer: std::mem::transmute::<*mut u8, EtwWriteTransfer>(ntdll_export(
+                    c"EtwEventWriteTransfer",
+                )),
+                trace_message: std::mem::transmute::<*mut u8, EtwTrace>(ntdll_export(
+                    c"EtwTraceMessage",
+                )),
+            }
+        }
+    }
+
+    /// Put the provider GUID and a descriptor where the guest can point at
+    /// them, and hand back their guest addresses.
+    fn write_etw_fixtures(executor: &mut FunctionExecutor<'_>) -> (u64, u64, u64) {
+        let guid = DATA + 0x100;
+        let descriptor = DATA + 0x120;
+        let out = DATA + 0x140;
+        let memory = &mut executor.vm_context.engine.memory;
+        memory.write(guid, &UNTRACED_PROVIDER).unwrap();
+        memory.write(descriptor, &[0u8; 16]).unwrap();
+        memory.write_u64(out, 0).unwrap();
+        (guid, descriptor, out)
+    }
+
+    /// The whole provider lifecycle, host and shim, with the last error
+    /// watched at every step.
+    ///
+    /// Four claims, none of them written down here: registration succeeds and
+    /// yields a nonzero handle; the provider reports itself **not** enabled; a
+    /// write through the live handle succeeds anyway; and unregistration
+    /// succeeds — and **none of the four touches `GetLastError`**. The last of
+    /// those is the one a plausible shim gets wrong, because setting the error
+    /// to zero on success looks harmless and destroys the code a guest is
+    /// about to read.
+    #[test]
+    fn the_etw_provider_lifecycle_answers_what_the_host_answers_with_no_session() {
+        let etw = host_etw();
+        let descriptor = EventDescriptor {
+            id: 1,
+            level: 4,
+            ..Default::default()
+        };
+
+        // SAFETY: documented signatures; every registration below is released
+        // by this case.
+        let (host_register, host_handle, host_enabled, host_write, host_unregister, host_errors) = unsafe {
+            let mut handle = 0u64;
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let registered = (etw.register)(
+                UNTRACED_PROVIDER.as_ptr(),
+                core::ptr::null(),
+                core::ptr::null(),
+                &mut handle,
+            );
+            let after_register = win32::GetLastError();
+
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let enabled = (etw.enabled)(handle, &descriptor);
+            let after_enabled = win32::GetLastError();
+
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let written = (etw.write_transfer)(
+                handle,
+                &descriptor,
+                core::ptr::null(),
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+            );
+            let after_write = win32::GetLastError();
+
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let unregistered = (etw.unregister)(handle);
+            let after_unregister = win32::GetLastError();
+
+            (
+                registered,
+                handle,
+                enabled,
+                written,
+                unregistered,
+                [after_register, after_enabled, after_write, after_unregister],
+            )
+        };
+
+        assert_ne!(
+            host_handle, 0,
+            "this host's EtwEventRegister must produce a handle for the comparison to mean \
+             anything"
+        );
+
+        let mut executor = executor();
+        let (guid, descriptor_address, out) = write_etw_fixtures(&mut executor);
+
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let guest_register = call_api(
+            &mut executor,
+            "EtwEventRegister",
+            vec![
+                ArgumentType::Pointer(guid),
+                ArgumentType::Pointer(0),
+                ArgumentType::Pointer(0),
+                ArgumentType::Pointer(out),
+            ],
+        )
+        .unwrap() as u32;
+        let after_register = guest_last_error(&mut executor);
+        let guest_handle = guest_u64(&executor, out);
+
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let guest_enabled = call_api(
+            &mut executor,
+            "EtwEventEnabled",
+            vec![
+                ArgumentType::Integer(guest_handle),
+                ArgumentType::Pointer(descriptor_address),
+            ],
+        )
+        .unwrap() as u8;
+        let after_enabled = guest_last_error(&mut executor);
+
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let guest_write = call_api(
+            &mut executor,
+            "EtwEventWriteTransfer",
+            vec![
+                ArgumentType::Integer(guest_handle),
+                ArgumentType::Pointer(descriptor_address),
+                ArgumentType::Pointer(0),
+                ArgumentType::Pointer(0),
+                ArgumentType::Integer(0),
+                ArgumentType::Pointer(0),
+            ],
+        )
+        .unwrap() as u32;
+        let after_write = guest_last_error(&mut executor);
+
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let guest_unregister = call_api(
+            &mut executor,
+            "EtwEventUnregister",
+            vec![ArgumentType::Integer(guest_handle)],
+        )
+        .unwrap() as u32;
+        let after_unregister = guest_last_error(&mut executor);
+
+        assert_eq!(
+            (guest_register, guest_enabled, guest_write, guest_unregister),
+            (host_register, host_enabled, host_write, host_unregister),
+            "register / enabled / write-transfer / unregister must answer what this host's own \
+             ntdll answers for a provider no session has enabled"
+        );
+        assert_eq!(
+            [after_register, after_enabled, after_write, after_unregister],
+            host_errors,
+            "and none of the four may touch GetLastError — the host leaves the sentinel in place, \
+             so a guest reading the error after an event write still reads its own code"
+        );
+        assert_ne!(
+            guest_handle, 0,
+            "the shim must hand back a nonzero REGHANDLE, as the host does"
+        );
+        assert_ne!(
+            guest_handle >> 32,
+            0,
+            "and one with a nonzero high half, as the host's do — a handle that fits in 32 bits \
+             would round-trip a one-slot read in a 32-bit guest and hide the bug that read is for"
+        );
+    }
+
+    /// The failing handle shapes: a write through a handle nothing registered,
+    /// and a second unregistration of one already given back.
+    ///
+    /// The second is the interesting one. The host answers `ERROR_INVALID_HANDLE`
+    /// *and sets the last error to it*, and this case takes both from the host
+    /// rather than naming 6.
+    #[test]
+    fn an_etw_handle_the_host_rejects_the_shim_rejects_the_same_way() {
+        let etw = host_etw();
+        let descriptor = EventDescriptor {
+            id: 1,
+            level: 4,
+            ..Default::default()
+        };
+
+        // SAFETY: documented signatures; the registration made here is
+        // released by the first unregister below.
+        let (host_write_dead, host_first, host_second, host_error_after_second) = unsafe {
+            let write_dead = (etw.write)(0, &descriptor, 0, core::ptr::null());
+            let mut handle = 0u64;
+            (etw.register)(
+                UNTRACED_PROVIDER.as_ptr(),
+                core::ptr::null(),
+                core::ptr::null(),
+                &mut handle,
+            );
+            let first = (etw.unregister)(handle);
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let second = (etw.unregister)(handle);
+            (write_dead, first, second, win32::GetLastError())
+        };
+
+        let mut executor = executor();
+        let (guid, descriptor_address, out) = write_etw_fixtures(&mut executor);
+
+        let guest_write_dead = call_api(
+            &mut executor,
+            "EtwEventWrite",
+            vec![
+                ArgumentType::Integer(0),
+                ArgumentType::Pointer(descriptor_address),
+                ArgumentType::Integer(0),
+                ArgumentType::Pointer(0),
+            ],
+        )
+        .unwrap() as u32;
+
+        call_api(
+            &mut executor,
+            "EtwEventRegister",
+            vec![
+                ArgumentType::Pointer(guid),
+                ArgumentType::Pointer(0),
+                ArgumentType::Pointer(0),
+                ArgumentType::Pointer(out),
+            ],
+        )
+        .unwrap();
+        let handle = guest_u64(&executor, out);
+
+        let guest_first = call_api(
+            &mut executor,
+            "EtwEventUnregister",
+            vec![ArgumentType::Integer(handle)],
+        )
+        .unwrap() as u32;
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let guest_second = call_api(
+            &mut executor,
+            "EtwEventUnregister",
+            vec![ArgumentType::Integer(handle)],
+        )
+        .unwrap() as u32;
+        let guest_error_after_second = guest_last_error(&mut executor);
+
+        assert_eq!(
+            (guest_write_dead, guest_first, guest_second),
+            (host_write_dead, host_first, host_second),
+            "a write through an unregistered handle, and a repeated unregistration, must answer \
+             what the host answers"
+        );
+        assert_eq!(
+            guest_error_after_second, host_error_after_second,
+            "the failing unregistration sets the last error on the host, and must here too — a \
+             guest that reads GetLastError after it gets a stale code otherwise"
+        );
+    }
+
+    /// `EtwEventRegister`'s two null-argument refusals, and the fact the
+    /// out-parameter is **not** written on either.
+    ///
+    /// A shim that zeroed the handle on the failure path would be plausible,
+    /// would pass every "does it return 87" test, and would destroy a live
+    /// registration a guest was holding in that variable.
+    #[test]
+    fn etw_registration_refuses_the_same_null_arguments_the_host_refuses() {
+        const SENTINEL_HANDLE: u64 = 0x0123_4567_89ab_cdef;
+        let etw = host_etw();
+
+        // No `unsafe` here, unlike its siblings: the unsafety was in the
+        // transmute inside `host_etw`, and the resulting `extern "system" fn`
+        // is a safe item to call. Nothing in this case touches `SetLastError`
+        // or a raw pointer, and no registration succeeds, so there is nothing
+        // to release either.
+        let (host_null_guid, host_untouched, host_null_out) = {
+            let mut handle = SENTINEL_HANDLE;
+            let null_guid = (etw.register)(
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+                &mut handle,
+            );
+            let untouched = handle;
+            let null_out = (etw.register)(
+                UNTRACED_PROVIDER.as_ptr(),
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+            );
+            (null_guid, untouched, null_out)
+        };
+
+        let mut executor = executor();
+        let (guid, _, out) = write_etw_fixtures(&mut executor);
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write_u64(out, SENTINEL_HANDLE)
+            .unwrap();
+
+        let guest_null_guid = call_api(
+            &mut executor,
+            "EtwEventRegister",
+            vec![
+                ArgumentType::Pointer(0),
+                ArgumentType::Pointer(0),
+                ArgumentType::Pointer(0),
+                ArgumentType::Pointer(out),
+            ],
+        )
+        .unwrap() as u32;
+        let guest_untouched = guest_u64(&executor, out);
+
+        let guest_null_out = call_api(
+            &mut executor,
+            "EtwEventRegister",
+            vec![
+                ArgumentType::Pointer(guid),
+                ArgumentType::Pointer(0),
+                ArgumentType::Pointer(0),
+                ArgumentType::Pointer(0),
+            ],
+        )
+        .unwrap() as u32;
+
+        assert_eq!(
+            (guest_null_guid, guest_null_out),
+            (host_null_guid, host_null_out),
+            "both null arguments must be refused with the host's own code"
+        );
+        assert_eq!(
+            (guest_untouched, host_untouched),
+            (SENTINEL_HANDLE, SENTINEL_HANDLE),
+            "and the refused registration must leave the out-parameter exactly as it found it, \
+             which is what the host does"
+        );
+    }
+
+    /// `EtwTraceMessage` with the handle a guest in this environment actually
+    /// holds: **zero**.
+    ///
+    /// That is the only half of this call the host can be held to, and saying
+    /// so is the point of the case. A first version compared a nonzero handle
+    /// too, on the strength of one probe answering `ERROR_WMI_INSTANCE_NOT_FOUND`
+    /// where zero answered `ERROR_INVALID_HANDLE` — and this file caught it,
+    /// because with a *different* nonzero handle the host answered
+    /// `ERROR_INVALID_HANDLE` as well and the "two shapes are different
+    /// answers" premise collapsed.
+    ///
+    /// The sweep below is the explanation, and it is asserted rather than
+    /// recounted: a `TRACEHANDLE` is a **logger id**, and small ones index this
+    /// machine's own running trace sessions. The case requires the host to
+    /// disagree with itself across handle values, because that disagreement is
+    /// exactly what makes a nonzero handle host policy — the same bucket
+    /// `PAGE_WRITECOPY` and `TlsAlloc`'s choice of index are already in — and
+    /// what stops a future wave from re-deriving the tidy story.
+    #[test]
+    fn etw_trace_message_answers_the_hosts_own_code_for_the_handle_a_guest_holds() {
+        let etw = host_etw();
+
+        // SAFETY: `EtwTraceMessage` is `__cdecl` variadic; the two `usize` tail
+        // arguments are the terminating pair WPP's own macros pass, and a
+        // logger that is not tracing reads neither.
+        let (host_zero, host_error, host_spread) = unsafe {
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let zero = (etw.trace_message)(0, 0, UNTRACED_PROVIDER.as_ptr(), 1, 0, 0);
+            let error = win32::GetLastError();
+            let mut spread = Vec::new();
+            for handle in [
+                0x0000_0000_0000_0002u64,
+                0x0000_0000_0000_0010,
+                0x0000_0000_1234_5678,
+                0xffff_ffff_ffff_ffff,
+            ] {
+                spread.push((etw.trace_message)(
+                    handle,
+                    0,
+                    UNTRACED_PROVIDER.as_ptr(),
+                    1,
+                    0,
+                    0,
+                ));
+            }
+            (zero, error, spread)
+        };
+
+        let distinct: std::collections::BTreeSet<u32> = host_spread.iter().copied().collect();
+        assert!(
+            distinct.len() > 1,
+            "a nonzero TRACEHANDLE is a logger id into this host's live session table, and the \
+             four probed here answered {host_spread:?}. If they ever all agree, re-derive whether \
+             the emulator should be reproducing that answer — the reason it does not is that this \
+             set is a property of what is tracing on the host"
+        );
+
+        let mut executor = executor();
+        let (guid, _, _) = write_etw_fixtures(&mut executor);
+
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let guest_zero = call_api(
+            &mut executor,
+            "EtwTraceMessage",
+            vec![
+                ArgumentType::Integer(0),
+                ArgumentType::Integer(0),
+                ArgumentType::Pointer(guid),
+                ArgumentType::Integer(1),
+            ],
+        )
+        .unwrap() as u32;
+        let guest_error = guest_last_error(&mut executor);
+
+        assert_eq!(
+            guest_zero, host_zero,
+            "a zero TRACEHANDLE — what a WPP control block holds until a session enables the \
+             provider — must answer the host's own code"
+        );
+        assert_eq!(
+            guest_error, host_error,
+            "and it must not touch the last error, which the host does not"
+        );
+    }
+
+    // =======================================================================
+    // The COM task allocator
+    // =======================================================================
+
+    /// The load-bearing measurement behind [`task_memory`]: on this host the
+    /// COM task allocator **is** the process heap.
+    ///
+    /// `CoTaskMemAlloc` is resolved out of `ole32` by name rather than linked,
+    /// so this file adds no import to reach it. If some future host answered
+    /// differently — a distinct heap, a `HeapSize` that refuses — this case
+    /// fails and the shim needs an allocator of its own, because sharing one
+    /// would let a guest `HeapFree` a task block where Windows corrupts the
+    /// heap.
+    #[test]
+    fn the_hosts_task_allocator_is_its_process_heap_which_is_what_the_shim_assumes() {
+        type CoAlloc = extern "system" fn(usize) -> *mut u8;
+        type CoFree = extern "system" fn(*mut u8);
+        // SAFETY: `ole32` is loaded by name and the two signatures are the
+        // documented ones. The module handle is deliberately not released:
+        // `ole32` stays for the life of the test process either way.
+        let (alloc, free) = unsafe {
+            let ole32 = win32::GetModuleHandleW(wide("ole32.dll").as_ptr());
+            let ole32 = if ole32.is_null() {
+                win32::LoadLibraryExW(wide("ole32.dll").as_ptr(), core::ptr::null_mut(), 0)
+            } else {
+                ole32
+            };
+            assert!(!ole32.is_null(), "this host must be able to load ole32");
+            let alloc = win32::GetProcAddress(ole32, c"CoTaskMemAlloc".as_ptr() as *const u8);
+            let free = win32::GetProcAddress(ole32, c"CoTaskMemFree".as_ptr() as *const u8);
+            assert!(
+                !alloc.is_null() && !free.is_null(),
+                "ole32 must export CoTaskMemAlloc and CoTaskMemFree"
+            );
+            (
+                std::mem::transmute::<*mut u8, CoAlloc>(alloc),
+                std::mem::transmute::<*mut u8, CoFree>(free),
+            )
+        };
+
+        let sizes = [0usize, 1, 8, 15, 100, 4096];
+        let mut host_sizes = Vec::new();
+        for size in sizes {
+            // SAFETY: every block is freed before the next iteration.
+            unsafe {
+                let block = alloc(size);
+                assert!(!block.is_null(), "CoTaskMemAlloc({size}) must succeed");
+                let heap = win32::GetProcessHeap();
+                let reported = win32::HeapSize(heap, 0, block);
+                let valid = win32::HeapValidate(heap, 0, block);
+                assert_ne!(
+                    valid, 0,
+                    "the task block must be a block of the process heap on this host; if it is \
+                     not, `task_memory.rs`'s central assumption is false and the shim needs its \
+                     own allocator"
+                );
+                host_sizes.push(reported);
+                free(block);
+            }
+        }
+
+        let mut executor = executor();
+        let mut guest_sizes = Vec::new();
+        let heap = call_api(&mut executor, "GetProcessHeap", vec![]).unwrap();
+        for size in sizes {
+            let block = call_api(
+                &mut executor,
+                "CoTaskMemAlloc",
+                vec![ArgumentType::Integer(size as u64)],
+            )
+            .unwrap();
+            assert_ne!(block, 0, "CoTaskMemAlloc({size}) must succeed in the guest");
+            assert_eq!(
+                block % 16,
+                0,
+                "and the block must be 16-byte aligned, as every host block was"
+            );
+            let reported = call_api(
+                &mut executor,
+                "HeapSize",
+                vec![
+                    ArgumentType::Pointer(heap),
+                    ArgumentType::Integer(0),
+                    ArgumentType::Pointer(block),
+                ],
+            )
+            .unwrap() as usize;
+            guest_sizes.push(reported);
+            call_api(
+                &mut executor,
+                "CoTaskMemFree",
+                vec![ArgumentType::Pointer(block)],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            guest_sizes, host_sizes,
+            "HeapSize(GetProcessHeap(), 0, CoTaskMemAlloc(n)) must answer here what it answers on \
+             the host, for every size"
+        );
+    }
+
+    /// `CoTaskMemRealloc`'s two edge rules and `CoTaskMemFree(NULL)`, against
+    /// the host.
+    ///
+    /// The rules are C `realloc`'s, not `LocalReAlloc`'s, and that difference
+    /// is measured here rather than reasoned about: `LocalReAlloc(NULL, n)`
+    /// was measured answering `NULL`/`ERROR_INVALID_PARAMETER` on this same
+    /// host, and `CoTaskMemRealloc(NULL, n)` allocates.
+    #[test]
+    fn co_task_mem_realloc_follows_the_hosts_realloc_rules_and_not_local_reallocs() {
+        type CoRealloc = extern "system" fn(*mut u8, usize) -> *mut u8;
+        type CoFree = extern "system" fn(*mut u8);
+        // SAFETY: documented signatures, resolved by name from ole32.
+        let (realloc, free) = unsafe {
+            let ole32 = win32::GetModuleHandleW(wide("ole32.dll").as_ptr());
+            let ole32 = if ole32.is_null() {
+                win32::LoadLibraryExW(wide("ole32.dll").as_ptr(), core::ptr::null_mut(), 0)
+            } else {
+                ole32
+            };
+            assert!(!ole32.is_null(), "this host must be able to load ole32");
+            (
+                std::mem::transmute::<*mut u8, CoRealloc>(win32::GetProcAddress(
+                    ole32,
+                    c"CoTaskMemRealloc".as_ptr() as *const u8,
+                )),
+                std::mem::transmute::<*mut u8, CoFree>(win32::GetProcAddress(
+                    ole32,
+                    c"CoTaskMemFree".as_ptr() as *const u8,
+                )),
+            )
+        };
+
+        // SAFETY: the block realloc'd from NULL is released by the zero-size
+        // realloc that follows it, which is the rule under test.
+        let (host_from_null_is_block, host_at_zero_is_null, host_error_after_null_free) = unsafe {
+            let block = realloc(core::ptr::null_mut(), 32);
+            let from_null = !block.is_null();
+            let shrunk = realloc(block, 0);
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            free(core::ptr::null_mut());
+            (from_null, shrunk.is_null(), win32::GetLastError())
+        };
+        assert!(
+            host_from_null_is_block && host_at_zero_is_null,
+            "the host must follow the C realloc rules for this comparison to be about anything"
+        );
+
+        let mut executor = executor();
+        let from_null = call_api(
+            &mut executor,
+            "CoTaskMemRealloc",
+            vec![ArgumentType::Pointer(0), ArgumentType::Integer(32)],
+        )
+        .unwrap();
+        assert_eq!(
+            from_null != 0,
+            host_from_null_is_block,
+            "CoTaskMemRealloc(NULL, 32) allocates on the host, so it must allocate here — \
+             LocalReAlloc's ERROR_INVALID_PARAMETER rule does not carry across"
+        );
+
+        let at_zero = call_api(
+            &mut executor,
+            "CoTaskMemRealloc",
+            vec![ArgumentType::Pointer(from_null), ArgumentType::Integer(0)],
+        )
+        .unwrap();
+        assert_eq!(
+            at_zero == 0,
+            host_at_zero_is_null,
+            "CoTaskMemRealloc(p, 0) frees and answers NULL on the host, and NULL there is success"
+        );
+
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        call_api(
+            &mut executor,
+            "CoTaskMemFree",
+            vec![ArgumentType::Pointer(0)],
+        )
+        .unwrap();
+        assert_eq!(
+            guest_last_error(&mut executor),
+            host_error_after_null_free,
+            "CoTaskMemFree(NULL) is a no-op that leaves the last error alone on the host"
+        );
+    }
 }
 
 // The comparisons this file's gate claims are running must actually be

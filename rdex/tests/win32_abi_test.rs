@@ -184,9 +184,17 @@ fn a_32_bit_trampoline_pops_a_one_argument_stdcall_shim() {
     );
 }
 
-/// The same claim across the whole shape of the shim set: zero, one, two,
-/// three, four and five arguments, each name taken from the environment's own
+/// The same claim across the whole shape of the shim set: every distinct
+/// registered argument count, each name taken from the environment's own
 /// registration so the count under test is the one the crate registered.
+///
+/// The set of counts is asserted rather than assumed, and it is **not** a
+/// contiguous range: `0, 1, 2, 3, 4, 5, 7`. Six is missing because no shim in
+/// this set takes six slots, and seven arrived with `EventWriteTransfer`, whose
+/// six declared parameters occupy seven slots — a `REGHANDLE` is `ULONGLONG`
+/// and takes two of them at 32 bits. Pinning the list exactly is the point: a
+/// count that silently disappeared would leave the arity it exercised untested,
+/// and a `0..=5` loop would have skipped seven entirely.
 #[test]
 fn the_pop_matches_the_registered_count_for_every_arity() {
     let mut survey = executor();
@@ -202,8 +210,8 @@ fn the_pop_matches_the_registered_count_for_every_arity() {
     // that matched nothing, a registration path that stopped recording the ABI
     // — every assertion below would vacuously pass.
     assert!(
-        arities.len() >= 90,
-        "the environment registers 92 __stdcall shims; only {} came back with a count",
+        arities.len() >= 104,
+        "the environment registers 106 __stdcall shims; only {} came back with a count",
         arities.len()
     );
     let mut seen: Vec<u8> = arities.iter().map(|(_, argc)| *argc).collect();
@@ -211,15 +219,17 @@ fn the_pop_matches_the_registered_count_for_every_arity() {
     seen.dedup();
     assert_eq!(
         seen,
-        vec![0, 1, 2, 3, 4, 5],
-        "every arity from zero to five must be exercised, or the pop is only checked at the \
-         widths that happen to be common"
+        vec![0, 1, 2, 3, 4, 5, 7],
+        "every registered arity must be exercised, or the pop is only checked at the widths that \
+         happen to be common. Seven is `EventWriteTransfer`'s, and it is the one a `0..=5` sweep \
+         would have missed"
     );
 
     // One name per distinct arity is enough: the pop is `4 * argc` and the
-    // handler is irrelevant to it, so running all 92 would repeat the same six
-    // measurements fifteen times over.
-    for arity in 0..=5u8 {
+    // handler is irrelevant to it, so running all 106 would repeat the same
+    // seven measurements fifteen times over. The loop is over the counts that
+    // were just measured, not over a range this file chose.
+    for arity in seen.iter().copied() {
         let (name, argc) = arities
             .iter()
             .find(|(_, candidate)| *candidate == arity)
@@ -598,4 +608,198 @@ fn the_32_bit_call_path_refuses_a_64_bit_guest() {
         .expect_err("a 64-bit guest has no callee-pop convention")
         .to_string();
     assert!(error.contains("X64"), "{error}");
+}
+
+/// A `ULONGLONG` parameter is **two argument slots** in a 32-bit guest, and
+/// this is the case that says so.
+///
+/// `REGHANDLE` is eight bytes at both widths. Every other parameter in this
+/// crate's shim set is pointer-shaped and therefore one slot either way, which
+/// is why `ApiCall::arg` was enough until ETW arrived — and why a handler that
+/// went on using it would be wrong **only at 32 bits**, silently, with the
+/// whole 64-bit suite agreeing with itself.
+///
+/// The guest does what a 32-bit compiler does: it pushes the high dword and
+/// then the low dword, calls `EtwEventRegister` to get a real handle, reads the
+/// eight bytes back out of the out-parameter, and hands them to
+/// `EtwEventUnregister` as two slots. A shim reading one slot sees the low half
+/// alone, does not find it among the live registrations, and answers
+/// `ERROR_INVALID_HANDLE` (6) instead of `ERROR_SUCCESS` — which is exactly
+/// what makes this a check rather than a restatement. It works because
+/// `FIRST_REGISTRATION_HANDLE` deliberately fills **both** halves; a handle
+/// that fitted in 32 bits would round-trip through the broken path perfectly.
+///
+/// The stack is measured at the same time, because the same fact drives the
+/// pop: `EventUnregister` takes one parameter and the host decorates it
+/// `_EventUnregister@8`, so the callee pops eight bytes and the count
+/// registered for it is 2.
+#[test]
+fn a_reghandle_travels_in_two_slots_and_reaches_the_handler_whole() {
+    const DATA: u64 = 0x0070_0000;
+    let mut executor = executor();
+    executor
+        .vm_context
+        .engine
+        .memory
+        .map(DATA, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    // A provider GUID for the registration to read, and a slot for the handle.
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write(DATA, &[0x33u8; 16])
+        .unwrap();
+
+    let register = trampoline(&mut executor, "EtwEventRegister");
+    let unregister = trampoline(&mut executor, "EtwEventUnregister");
+    let out = DATA + 0x20;
+
+    let body = assemble32(|a| {
+        a.mov(esi, esp)?;
+
+        // EtwEventRegister(&guid, NULL, NULL, &out) — four slots, pushed right
+        // to left, and __stdcall so the callee takes them back.
+        a.push(out as i32)?;
+        a.push(0)?;
+        a.push(0)?;
+        a.push(DATA as i32)?;
+        a.call(register)?;
+
+        // EtwEventUnregister(handle) — one parameter, two slots: the high dword
+        // is pushed first so the low dword ends up at the lower address, which
+        // is the order a 32-bit compiler emits.
+        a.mov(ecx, dword_ptr(out as u32 + 4))?;
+        a.push(ecx)?;
+        a.mov(ecx, dword_ptr(out as u32))?;
+        a.push(ecx)?;
+        a.call(unregister)?;
+
+        // Stash the status, then report ESP drift so both facts come out of one
+        // run. ESP is restored from ESI first, as `body_measuring_stack_drift`
+        // does, so a wrong pop still returns a readable measurement.
+        a.mov(edi, eax)?;
+        a.mov(ecx, esp)?;
+        a.mov(esp, esi)?;
+        a.sub(esi, ecx)?;
+        a.mov(ecx, DATA as u32 + 0x40)?;
+        a.mov(dword_ptr(ecx), edi)?;
+        a.mov(eax, esi)?;
+        a.ret()
+    });
+
+    let outcome = run(&mut executor, &body).unwrap();
+    assert_eq!(
+        outcome.eax, 0,
+        "EtwEventRegister is __stdcall(4) and EtwEventUnregister __stdcall(2) — sixteen bytes and \
+         eight — so the guest's ESP must come back where it was; it is {} bytes short",
+        outcome.eax
+    );
+
+    let handle = executor.vm_context.engine.memory.read_u64(out).unwrap();
+    assert_ne!(
+        handle >> 32,
+        0,
+        "the fixture only means anything if the handle has a nonzero high half: a handle that fit \
+         in one slot would round-trip through a one-slot read perfectly"
+    );
+    assert_eq!(
+        executor
+            .vm_context
+            .engine
+            .memory
+            .read_u32(DATA + 0x40)
+            .unwrap(),
+        0,
+        "the handler must see the whole eight-byte REGHANDLE the guest pushed. Reading one slot \
+         gives it the low half, which is not a live registration, and the answer becomes \
+         ERROR_INVALID_HANDLE (6) instead of ERROR_SUCCESS"
+    );
+}
+
+/// The other half of the same fact: a parameter *after* a `ULONGLONG` sits one
+/// slot later in a 32-bit guest than in a 64-bit one.
+///
+/// `EventWriteTransfer`'s descriptor is argument index 1 at 64 bits and index 2
+/// at 32, and `ApiCall::wide_slots` is what the handler asks rather than
+/// writing two numbers down. A handler that indexed it as 1 here would read the
+/// **high half of the handle** as the descriptor pointer — nonzero, so the null
+/// check would pass, and the call would report success while looking at the
+/// wrong thing.
+///
+/// The check the guest can see is the documented one: a null descriptor on a
+/// live handle is `ERROR_INVALID_PARAMETER` (87). Push a real handle and a null
+/// descriptor, and only a handler counting slots correctly finds the null.
+#[test]
+fn a_parameter_after_a_reghandle_is_one_slot_later_at_32_bits() {
+    const DATA: u64 = 0x0070_0000;
+    let mut executor = executor();
+    executor
+        .vm_context
+        .engine
+        .memory
+        .map(DATA, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write(DATA, &[0x44u8; 16])
+        .unwrap();
+
+    let register = trampoline(&mut executor, "EtwEventRegister");
+    let write_transfer = trampoline(&mut executor, "EtwEventWriteTransfer");
+    let out = DATA + 0x20;
+
+    let body = assemble32(|a| {
+        a.mov(esi, esp)?;
+
+        a.push(out as i32)?;
+        a.push(0)?;
+        a.push(0)?;
+        a.push(DATA as i32)?;
+        a.call(register)?;
+
+        // EventWriteTransfer(handle, NULL, NULL, NULL, 0, NULL) — seven slots,
+        // pushed right to left, with the handle's low dword last.
+        a.push(0)?; // UserData
+        a.push(0)?; // UserDataCount
+        a.push(0)?; // RelatedActivityId
+        a.push(0)?; // ActivityId
+        a.push(0)?; // EventDescriptor — the null this case turns on
+        a.mov(ecx, dword_ptr(out as u32 + 4))?;
+        a.push(ecx)?;
+        a.mov(ecx, dword_ptr(out as u32))?;
+        a.push(ecx)?;
+        a.call(write_transfer)?;
+
+        a.mov(edi, eax)?;
+        a.mov(ecx, esp)?;
+        a.mov(esp, esi)?;
+        a.sub(esi, ecx)?;
+        a.mov(ecx, DATA as u32 + 0x40)?;
+        a.mov(dword_ptr(ecx), edi)?;
+        a.mov(eax, esi)?;
+        a.ret()
+    });
+
+    let outcome = run(&mut executor, &body).unwrap();
+    assert_eq!(
+        outcome.eax, 0,
+        "EventWriteTransfer is __stdcall(7) — `_EventWriteTransfer@28` — so twenty-eight bytes \
+         come back; ESP is {} bytes short",
+        outcome.eax
+    );
+    assert_eq!(
+        executor
+            .vm_context
+            .engine
+            .memory
+            .read_u32(DATA + 0x40)
+            .unwrap(),
+        87,
+        "a null EventDescriptor on a live handle is ERROR_INVALID_PARAMETER. A handler that took \
+         the descriptor from slot 1 rather than slot 2 would have read the handle's high half, \
+         found it nonzero, and reported success"
+    );
 }

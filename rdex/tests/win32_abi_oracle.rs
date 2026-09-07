@@ -354,8 +354,8 @@ mod counts {
 
         let shims = registered();
         assert!(
-            shims.len() >= 120,
-            "the environment registers 126 shims but only {} came back with an ABI — a check \
+            shims.len() >= 135,
+            "the environment registers 141 shims but only {} came back with an ABI — a check \
              over an empty list agrees with everything",
             shims.len()
         );
@@ -449,14 +449,14 @@ mod counts {
         // scan that silently indexed nothing would leave `wrong` empty and the
         // whole test green.
         assert!(
-            confirmed_stdcall >= 90,
+            confirmed_stdcall >= 104,
             "only {confirmed_stdcall} __stdcall counts were confirmed against the host; the \
-             crate registers 92"
+             crate registers 106"
         );
         assert!(
-            confirmed_cdecl >= 30,
+            confirmed_cdecl >= 33,
             "only {confirmed_cdecl} __cdecl classifications were confirmed against the host; the \
-             crate registers 34"
+             crate registers 35"
         );
 
         eprintln!(

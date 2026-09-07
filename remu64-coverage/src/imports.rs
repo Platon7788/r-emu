@@ -72,10 +72,19 @@
 //! * **Depth is the ranking that matters.** From 43,371 entry points, the
 //!   median reaches **2** distinct imports within three calls, p90 18, mean
 //!   6.58 — and **28.9% reach none at all**. `rdex`'s shim set took that to
-//!   30.6% at nineteen, 36.6% at eighty-six and **38.8% at a hundred and
-//!   twenty-six**; the top 640 names by depth reach 62.4%. Across almost the whole
-//!   curve the *median gap is one*: the typical uncovered function is short by
-//!   exactly one API, and which one varies.
+//!   30.6% at nineteen, 36.6% at eighty-six, 38.8% at a hundred and
+//!   twenty-six and **39.4% at a hundred and forty-one**; the top 640 names by
+//!   depth reach 62.4%. Across almost the whole curve the *median gap is one*:
+//!   the typical uncovered function is short by exactly one API, and which one
+//!   varies.
+//! * **Rank is a ceiling and the marginal gain is the value**, which this tool
+//!   exists to make cheap to check: one `--have` run per candidate, nineteen
+//!   seconds each over the whole sample. The 126→141 wave measured
+//!   thirty-seven candidate clusters that way and took the fifth-largest,
+//!   because the four above it were refusals. `SetUnhandledExceptionFilter`
+//!   ranks 27th by depth (1,717 entry points) and buys **2**; the whole
+//!   37-name CRT tail buys **23**; the x64 unwinder trio buys **795** and is
+//!   still refused. See `docs/plans/production.md`'s X10 item for the table.
 //! * **Raw site count is the wrong ranking and fails loudly here**: the top
 //!   four rows of the 674,905-site census are Rust runtime symbols imported by
 //!   *two* binaries, above `memset`'s 16,834 sites across 77. That is

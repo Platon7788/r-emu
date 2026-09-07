@@ -1345,14 +1345,15 @@ parameter, a width value at the IAT store) cost one enum, and lifting the refusa
 touched no signature.
 
 - [ ] **X10. The Windows API shim backlog is ordered by *depth*, and the ordering is now a
-  measurement rather than whatever the next example needed.** `rdex` has **126** shims, up
+  measurement rather than whatever the next example needed.** `rdex` has **141** shims, up
   from 24 when this item was written (the count is printed by
   `cargo test -p rdex --test winapi_test -- --nocapture`'s
   `the_registered_shim_set_is_printed_for_the_coverage_command_line`, so the `--have` list is never
   hand-copied — the first list built by hand *was* wrong, a regex having missed every multi-line
   registration, 69 of 86). **Measured after Tier 0 + Tier 1: 15,862 of 43,371 entry points
   covered, 36.6%, against 28.9% with nothing implemented and 30.7% at 24 shims. After Tier 2 (126
-  shims, 122 of them reached): 16,846, **38.8%**. The median gap is still 1 at every row**, which is
+  shims, 122 of them reached): 16,846, 38.8%. After Tier 3 (141 shims, 135 reached): 17,104,
+  **39.4%**. The median gap is still 1 at every row**, which is
   the number saying the backlog cannot be finished by one wave.
 
   **And Tier 2 corrected the method, which matters more than its 2.2 points.** Depth rank is a
@@ -1363,6 +1364,72 @@ touched no signature.
   it would actually unlock, and take the second number. The reading that ranks that against the
   ~6,400 distinct functions the sample imports is wrong, and so is the reading that ranks by call
   sites: **rank by how many entry points *reach* a function within three calls.**
+
+  **Tier 3 applied that method to thirty-seven candidate clusters before writing a line, and the
+  rejections are the result.** Each row below is its own
+  `--imports --have <the 126 + the candidate>` run — nineteen seconds each over the whole sample —
+  against a 16,846 baseline. The *depth rank* column is where the cluster's best member sits in the
+  depth ranking; the *gain* is what implementing the whole cluster measured.
+
+  | cluster | names | best member's depth rank | **measured gain** | outcome |
+  |---|---|---|---|---|
+  | x64 unwinder + `_CxxThrowException` | 8 | **12** (`RtlCaptureContext`) | **+795** | refused — a stub is worse than nothing (see below) |
+  | events + waits | 13 | 94 (`WaitForSingleObject`) | +226 | deferred — needs the kernel object table |
+  | **ETW provider side** | 12 | 55 (`EtwTraceMessage`) | **+199** | **taken** |
+  | `GetStringTypeW`/`A` | 2 | 134 | **+153** | refused — a whole-Unicode classification table, not a shim |
+  | registry | 15 | 29 (`RegCloseKey`) | +153 | deferred — caller-supplied key/value map, when a target needs it |
+  | files | 20 | 83 (`CreateFileW`) | +148 | deferred — object table again |
+  | `MultiByteToWideChar` pair + the code-page probes | 6 | 41 | +121 | refused — code-page tables; see `winapi/mod.rs` |
+  | `Nt*` information classes | 4 | 109 | +75 | deferred — one enormous switch, honest for two classes |
+  | clock/date conversions | 9 | outside the top 160 | +69 | deferred — honest, but 8 per name |
+  | **COM task allocator** | 3 | 108 (`CoTaskMemFree`) | **+58** | **taken** |
+  | `CloseHandle` + `NtClose` | 2 | **18** | +40 | refused — no object table |
+  | the whole remaining CRT tail | 37 | 111 (`wcsncpy_s`) | **+23** | refused — 0.6 entry points per shim |
+  | `Rtl*UnicodeString` family | 11 | **26** | **+14** | refused — reproduces Tier 2's finding |
+  | `GetModuleFileNameW`/`A` | 2 | 93 | **+11** | refused — reproduces Tier 2's finding |
+  | `ApiSetQueryApiSetPresence` | 1 | 45 | +8 | refused — 8 |
+  | `RtlInitUnicodeString` **alone** | 1 | **26** | **+4** | Tier 2 measured 5 on its own baseline |
+  | `ExitProcess`/`RtlExitUserProcess` | 2 | outside the top 160 | +4 | refused — a run outcome, not a return value |
+  | `SetUnhandledExceptionFilter` | 1 | **27** | **+2** | refused — see below |
+
+  Four things in that table are worth more than the 0.6 points the wave bought. **The two Tier 2
+  rejections reproduce**, on a different baseline, to within one entry point — `RtlInitUnicodeString`
+  4 against 5, the `GetModuleFileName` pair 11 against 9 for the wide form alone — so the method is
+  repeatable rather than an anecdote. **`SetUnhandledExceptionFilter` is a new instance of the same
+  shape and a sharper one**: it ranks *27th of 11,238* by depth, it is completely honest to implement
+  (store the pointer, return the previous one, about fifteen lines), and it buys **2**, because the
+  entry points that reach it are blocked on `UnhandledExceptionFilter` as well — a name whose whole
+  contract is to *call* the filter, which no shim can do until a handler can re-enter the emulator.
+  The pair together measure +162 and the second half cannot be written. **And the largest number in
+  the sweep belongs to a refusal**: the unwinder trio plus `_CxxThrowException` measures +795, three
+  times the wave's whole gain, and the plan's argument against stubbing it is unaffected by that
+  being a large number. A ranking would have said the same thing; what the measurement adds is the
+  price of being right.
+
+  **What Tier 3 took, and why those two.** The ETW cluster is the one this file's own
+  `winapi/mod.rs` had already deferred **on cost rather than on principle** — "with no session
+  enabled the host really does return `ERROR_SUCCESS` and discard every write, so there is a correct
+  answer here" — and both halves of the stated cost turned out not to exist. A variadic Win32 entry
+  point is `__cdecl`, so `EtwTraceMessage` has no argument count that can be wrong; and an unenabled
+  provider **does not read the event-descriptor array either**, so decoding it would have been
+  emulating work Windows does not do. The COM task allocator came in beside it because the probe
+  that would have blocked it said the opposite of what was expected: on this host
+  `HeapSize(GetProcessHeap(), 0, CoTaskMemAlloc(n))` answers `n` for every size and `HeapValidate`
+  agrees, so the task allocator **is** the process heap and the three shims are twenty lines over the
+  allocator that already exists.
+
+  **Tier 3's own retraction, which is the reason to keep taking these to the host.** The first
+  `EtwTraceMessage` had two answers: `ERROR_INVALID_HANDLE` for a zero logger handle and
+  `ERROR_WMI_INSTANCE_NOT_FOUND` (4201) for a nonzero one, both measured, and the story — "a stale
+  session is a different fact from a malformed handle" — was tidy. The host oracle killed it within
+  the hour: with `0x1234_5678` the host answers 6, not 4201. A twenty-four-value sweep says why. A
+  `TRACEHANDLE` is a **logger id**, `0x10` answered `ERROR_SUCCESS` because it hit a session actually
+  running on the machine, and `2` and `3` answered `ERROR_ACCESS_DENIED`. The host's answer to a
+  nonzero handle is a fact about *what is tracing on the host right now*, and reproducing 4201 would
+  have been reproducing one bit pattern on one machine on one day — the same shape as the two
+  ranking retractions above. The shim answers `ERROR_INVALID_HANDLE` for every handle, which is what
+  is true of a machine with no sessions, and the oracle case now compares only the zero handle and
+  *asserts that the host disagrees with itself* across the other four.
 
   **How to re-take every number below, when the sample changes:**
   ```bash
@@ -1446,6 +1513,8 @@ touched no signature.
   rdex's nineteen, today         19     30.6%            1
   Tier 0 below                   35     31.7%            1
   Tier 0 + Tier 1 below          80     36.9%            1
+  Tier 2, as shipped            126     38.8%            1
+  Tier 3, as shipped            141     39.4%            1
   top 160 by depth rank         160     47.4%            1
   top 640 by depth rank         640     62.4%            0
   ```

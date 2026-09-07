@@ -1612,3 +1612,711 @@ fn the_registered_shim_set_is_printed_for_the_coverage_command_line() {
     eprintln!("{} shims registered by default:", names.len());
     eprintln!("{}", names.join(","));
 }
+
+// ---------------------------------------------------------------------------
+// Event Tracing for Windows, provider side
+//
+// The reference for every number below is a live Windows host: a throwaway
+// probe called the genuine `ntdll`/`advapi32` entry points with a provider GUID
+// no session has heard of, and `winapi_host_oracle.rs` re-takes the same table
+// at test time. These tests are the *guest's* view of it — that a compiled
+// caller reaching a trampoline gets the answer through the ABI — which is a
+// different claim from "the handler computes it".
+// ---------------------------------------------------------------------------
+
+/// The whole provider lifecycle in one guest function, through `ntdll`'s names.
+///
+/// Registers, asks whether anything is listening, writes an event anyway, and
+/// unregisters — and returns a value that is only correct if all four answered
+/// the way an unenabled provider is answered. A shim that returned zero from
+/// everything would fail here, because the discriminating value is the
+/// **handle**, which the guest checks is nonzero in both halves.
+#[test]
+fn an_etw_provider_registers_writes_and_unregisters_with_nothing_listening() {
+    let mut executor = executor();
+    let register = trampoline(&mut executor, "EtwEventRegister");
+    let enabled = trampoline(&mut executor, "EtwEventEnabled");
+    let write_transfer = trampoline(&mut executor, "EtwEventWriteTransfer");
+    let unregister = trampoline(&mut executor, "EtwEventUnregister");
+
+    // A provider GUID and an EVENT_DESCRIPTOR, where the guest can point at
+    // them. Neither is read by an unenabled provider beyond the null check, but
+    // both are real memory so the null cases below are the only null ones.
+    let guid = DATA;
+    let descriptor = DATA + 0x20;
+    let out = DATA + 0x40;
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write(guid, &[0xa5u8; 16])
+        .unwrap();
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write(descriptor, &[0u8; 16])
+        .unwrap();
+
+    let body = assemble(|a| {
+        a.push(rbx)?;
+        a.push(rdi)?;
+        a.push(rsi)?;
+        a.sub(rsp, 0x40)?;
+
+        // EtwEventRegister(&guid, NULL, NULL, &out)
+        a.mov(rcx, guid)?;
+        a.xor(edx, edx)?;
+        a.xor(r8d, r8d)?;
+        a.mov(r9, out)?;
+        a.mov(rax, register)?;
+        a.call(rax)?;
+        a.mov(esi, eax)?; // the ULONG status
+
+        a.mov(rcx, out)?;
+        a.mov(rbx, qword_ptr(rcx))?; // the REGHANDLE the shim wrote
+
+        // EtwEventEnabled(handle, &descriptor)
+        a.mov(rcx, rbx)?;
+        a.mov(rdx, descriptor)?;
+        a.mov(rax, enabled)?;
+        a.call(rax)?;
+        a.mov(edi, eax)?;
+
+        // EtwEventWriteTransfer(handle, &descriptor, NULL, NULL, 0, NULL)
+        a.mov(rcx, rbx)?;
+        a.mov(rdx, descriptor)?;
+        a.xor(r8d, r8d)?;
+        a.xor(r9d, r9d)?;
+        a.xor(r10d, r10d)?;
+        a.mov(qword_ptr(rsp + 0x20), r10)?;
+        a.mov(qword_ptr(rsp + 0x28), r10)?;
+        a.mov(rax, write_transfer)?;
+        a.call(rax)?;
+        a.or(esi, eax)?; // fold the write's status in
+
+        // EtwEventUnregister(handle)
+        a.mov(rcx, rbx)?;
+        a.mov(rax, unregister)?;
+        a.call(rax)?;
+        a.or(esi, eax)?; // and the unregister's
+
+        // Report: EAX is the folded status (must be 0), and the guest stashes
+        // the handle and the enabled flag for the assertions.
+        a.mov(rcx, DATA + 0x60)?;
+        a.mov(qword_ptr(rcx), rbx)?;
+        a.mov(rcx, DATA + 0x68)?;
+        a.mov(dword_ptr(rcx), edi)?;
+
+        a.mov(eax, esi)?;
+        a.add(rsp, 0x40)?;
+        a.pop(rsi)?;
+        a.pop(rdi)?;
+        a.pop(rbx)?;
+        a.ret()
+    });
+
+    let folded = run(&mut executor, &body).unwrap();
+    assert_eq!(
+        folded, 0,
+        "register, write-transfer and unregister must each answer ERROR_SUCCESS on an unenabled \
+         provider, and their OR must therefore be zero"
+    );
+    let handle = read_u64(&mut executor, DATA + 0x60);
+    assert_ne!(
+        handle, 0,
+        "EtwEventRegister must write a nonzero REGHANDLE through its out-parameter; zero is the \
+         value the host reserves for `no registration`"
+    );
+    assert_ne!(
+        handle >> 32,
+        0,
+        "the handle must fill both halves of a REGHANDLE — the host's look like 0x1a00000161 — so \
+         a 32-bit guest round-tripping it through two argument slots is a real check"
+    );
+    assert_eq!(
+        read_u32(&mut executor, DATA + 0x68),
+        0,
+        "EtwEventEnabled must answer FALSE: nothing is tracing, and a TRUE would send the guest \
+         off to marshal a payload no consumer will ever read"
+    );
+}
+
+/// `advapi32`'s spelling of the same calls, plus the two the `ntdll` half of
+/// this shim set has no counterpart for.
+///
+/// They share their handlers with the `Etw*` names, so what this checks is the
+/// *registration rows* — that these spellings reach those handlers, with those
+/// stack disciplines — which is exactly what `api_census.rs` records an alias
+/// as otherwise having no check of.
+#[test]
+fn the_advapi32_spellings_of_the_etw_provider_calls_answer_the_same_way() {
+    let mut executor = executor();
+    let register = trampoline(&mut executor, "EventRegister");
+    let enabled = trampoline(&mut executor, "EventEnabled");
+    let provider_enabled = trampoline(&mut executor, "EventProviderEnabled");
+    let write = trampoline(&mut executor, "EventWrite");
+    let write_transfer = trampoline(&mut executor, "EventWriteTransfer");
+    let unregister = trampoline(&mut executor, "EventUnregister");
+
+    let guid = DATA;
+    let descriptor = DATA + 0x20;
+    let out = DATA + 0x40;
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write(guid, &[0x5au8; 16])
+        .unwrap();
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write(descriptor, &[0u8; 16])
+        .unwrap();
+
+    let body = assemble(|a| {
+        a.push(rbx)?;
+        a.push(rsi)?;
+        a.sub(rsp, 0x38)?;
+
+        a.mov(rcx, guid)?;
+        a.xor(edx, edx)?;
+        a.xor(r8d, r8d)?;
+        a.mov(r9, out)?;
+        a.mov(rax, register)?;
+        a.call(rax)?;
+        a.mov(esi, eax)?;
+
+        a.mov(rcx, out)?;
+        a.mov(rbx, qword_ptr(rcx))?;
+
+        // EventEnabled(handle, &descriptor) and
+        // EventProviderEnabled(handle, TRACE_LEVEL_INFORMATION, 0) are both
+        // BOOLEAN and both FALSE; ORing them into the status is safe precisely
+        // because FALSE is zero, and a TRUE shows up as a nonzero fold.
+        a.mov(rcx, rbx)?;
+        a.mov(rdx, descriptor)?;
+        a.mov(rax, enabled)?;
+        a.call(rax)?;
+        a.or(esi, eax)?;
+
+        a.mov(rcx, rbx)?;
+        a.mov(edx, 4u32)?;
+        a.xor(r8d, r8d)?;
+        a.mov(rax, provider_enabled)?;
+        a.call(rax)?;
+        a.or(esi, eax)?;
+
+        // EventWrite(handle, &descriptor, 0, NULL)
+        a.mov(rcx, rbx)?;
+        a.mov(rdx, descriptor)?;
+        a.xor(r8d, r8d)?;
+        a.xor(r9d, r9d)?;
+        a.mov(rax, write)?;
+        a.call(rax)?;
+        a.or(esi, eax)?;
+
+        // EventWriteTransfer(handle, &descriptor, NULL, NULL, 0, NULL)
+        a.mov(rcx, rbx)?;
+        a.mov(rdx, descriptor)?;
+        a.xor(r8d, r8d)?;
+        a.xor(r9d, r9d)?;
+        a.xor(r10d, r10d)?;
+        a.mov(qword_ptr(rsp + 0x20), r10)?;
+        a.mov(qword_ptr(rsp + 0x28), r10)?;
+        a.mov(rax, write_transfer)?;
+        a.call(rax)?;
+        a.or(esi, eax)?;
+
+        a.mov(rcx, rbx)?;
+        a.mov(rax, unregister)?;
+        a.call(rax)?;
+        a.or(esi, eax)?;
+
+        a.mov(rcx, DATA + 0x60)?;
+        a.mov(qword_ptr(rcx), rbx)?;
+        a.mov(eax, esi)?;
+        a.add(rsp, 0x38)?;
+        a.pop(rsi)?;
+        a.pop(rbx)?;
+        a.ret()
+    });
+
+    assert_eq!(
+        run(&mut executor, &body).unwrap(),
+        0,
+        "every one of the six advapi32 spellings must answer the way its ntdll counterpart does"
+    );
+    assert_ne!(
+        read_u64(&mut executor, DATA + 0x60),
+        0,
+        "EventRegister must hand back a real REGHANDLE too"
+    );
+}
+
+/// A write through a handle nobody registered is `ERROR_INVALID_HANDLE`, and a
+/// second unregistration of a handle already given back is the same.
+///
+/// Both are measured on the host, and the second is the one worth a test: a
+/// handle is never reused here, so a guest that unregisters twice must be told
+/// the handle is gone rather than landing on somebody else's registration.
+#[test]
+fn an_etw_handle_that_was_never_registered_or_was_given_back_is_an_invalid_handle() {
+    let mut executor = executor();
+    let register = trampoline(&mut executor, "EtwEventRegister");
+    let unregister = trampoline(&mut executor, "EtwEventUnregister");
+    let write = trampoline(&mut executor, "EtwEventWrite");
+
+    let guid = DATA;
+    let descriptor = DATA + 0x20;
+    let out = DATA + 0x40;
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write(guid, &[0x11u8; 16])
+        .unwrap();
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write(descriptor, &[0u8; 16])
+        .unwrap();
+
+    let body = assemble(|a| {
+        a.push(rbx)?;
+        a.push(rdi)?;
+        a.push(rsi)?;
+        a.sub(rsp, 0x40)?;
+
+        // EtwEventWrite(0, &descriptor, 0, NULL) — no registration at all.
+        a.xor(ecx, ecx)?;
+        a.mov(rdx, descriptor)?;
+        a.xor(r8d, r8d)?;
+        a.xor(r9d, r9d)?;
+        a.mov(rax, write)?;
+        a.call(rax)?;
+        a.mov(esi, eax)?;
+
+        // Register, unregister, then unregister again.
+        a.mov(rcx, guid)?;
+        a.xor(edx, edx)?;
+        a.xor(r8d, r8d)?;
+        a.mov(r9, out)?;
+        a.mov(rax, register)?;
+        a.call(rax)?;
+        a.mov(rcx, out)?;
+        a.mov(rbx, qword_ptr(rcx))?;
+
+        a.mov(rcx, rbx)?;
+        a.mov(rax, unregister)?;
+        a.call(rax)?;
+        a.mov(edi, eax)?; // the first one succeeds
+
+        a.mov(rcx, rbx)?;
+        a.mov(rax, unregister)?;
+        a.call(rax)?;
+        // ESI holds the write's status; pack the second unregister above it.
+        a.shl(rax, 32)?;
+        a.or(rsi, rax)?;
+
+        a.mov(rcx, DATA + 0x60)?;
+        a.mov(dword_ptr(rcx), edi)?;
+        a.mov(rax, rsi)?;
+        a.add(rsp, 0x40)?;
+        a.pop(rsi)?;
+        a.pop(rdi)?;
+        a.pop(rbx)?;
+        a.ret()
+    });
+
+    let packed = run(&mut executor, &body).unwrap();
+    // ERROR_INVALID_HANDLE is 6, measured on the host for both of these.
+    assert_eq!(
+        packed & 0xffff_ffff,
+        6,
+        "EtwEventWrite through a handle nothing registered must answer ERROR_INVALID_HANDLE, not \
+         ERROR_SUCCESS: a guest told its event was written when no registration exists has been \
+         lied to about the only thing the call reports"
+    );
+    assert_eq!(
+        packed >> 32,
+        6,
+        "a second EtwEventUnregister of the same handle must answer ERROR_INVALID_HANDLE — the \
+         handle is gone and is never reused"
+    );
+    assert_eq!(
+        read_u32(&mut executor, DATA + 0x60),
+        0,
+        "the first unregistration of a live handle is ERROR_SUCCESS"
+    );
+}
+
+/// `EtwEventRegister` with a null provider GUID, and with a null
+/// out-parameter.
+///
+/// Both are `ERROR_INVALID_PARAMETER` on the host, and in the first case the
+/// out-parameter is **left exactly as the guest had it** — which is why the
+/// guest writes a sentinel there first and this test looks for it afterwards. A
+/// shim that zeroed the handle on the failure path would be plausible and
+/// wrong, and a guest that had a live handle in that variable would lose it.
+#[test]
+fn etw_registration_refuses_a_null_guid_and_a_null_out_parameter() {
+    let mut executor = executor();
+    let register = trampoline(&mut executor, "EtwEventRegister");
+
+    let out = DATA + 0x40;
+    const SENTINEL: u64 = 0x0123_4567_89ab_cdef;
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write_u64(out, SENTINEL)
+        .unwrap();
+
+    let body = assemble(|a| {
+        a.push(rsi)?;
+        a.sub(rsp, 0x30)?;
+
+        // EtwEventRegister(NULL, NULL, NULL, &out)
+        a.xor(ecx, ecx)?;
+        a.xor(edx, edx)?;
+        a.xor(r8d, r8d)?;
+        a.mov(r9, out)?;
+        a.mov(rax, register)?;
+        a.call(rax)?;
+        a.mov(esi, eax)?;
+
+        // EtwEventRegister(&guid, NULL, NULL, NULL)
+        a.mov(rcx, DATA)?;
+        a.xor(edx, edx)?;
+        a.xor(r8d, r8d)?;
+        a.xor(r9d, r9d)?;
+        a.mov(rax, register)?;
+        a.call(rax)?;
+        a.shl(rax, 32)?;
+        a.or(rsi, rax)?;
+
+        a.mov(rax, rsi)?;
+        a.add(rsp, 0x30)?;
+        a.pop(rsi)?;
+        a.ret()
+    });
+
+    let packed = run(&mut executor, &body).unwrap();
+    assert_eq!(
+        packed & 0xffff_ffff,
+        87,
+        "a null provider GUID is ERROR_INVALID_PARAMETER"
+    );
+    assert_eq!(
+        packed >> 32,
+        87,
+        "a null PREGHANDLE is ERROR_INVALID_PARAMETER"
+    );
+    assert_eq!(
+        read_u64(&mut executor, out),
+        SENTINEL,
+        "the failing registration must leave the out-parameter untouched, as the host does; \
+         zeroing it would destroy a handle the guest already held"
+    );
+}
+
+/// `EtwTraceMessage` — WPP's entry point, which never succeeds here.
+///
+/// A zero logger handle is what an unenabled WPP control block holds and
+/// answers `ERROR_INVALID_HANDLE` (6), measured on the host. **A nonzero one
+/// answers the same**, and that is the decision rather than an oversight: a
+/// `TRACEHANDLE` is a logger id, and what the host answers for a nonzero one
+/// is a fact about the sessions running on *that machine* — a sweep found
+/// `0x10` answering `ERROR_SUCCESS` because it hit a live session. An emulated
+/// machine has none, so "there is no such logger" is the whole of what can be
+/// said. See `winapi/etw.rs` for the sweep.
+#[test]
+fn etw_trace_message_reports_no_such_logger_for_every_handle_a_guest_can_hold() {
+    let mut executor = executor();
+    let trace_message = trampoline(&mut executor, "EtwTraceMessage");
+
+    let body = assemble(|a| {
+        a.push(rsi)?;
+        a.sub(rsp, 0x30)?;
+
+        // EtwTraceMessage(0, 0, &guid, 1) — a control block nothing enabled.
+        a.xor(ecx, ecx)?;
+        a.xor(edx, edx)?;
+        a.mov(r8, DATA)?;
+        a.mov(r9d, 1u32)?;
+        a.mov(rax, trace_message)?;
+        a.call(rax)?;
+        a.mov(esi, eax)?;
+
+        // EtwTraceMessage(0x123456789abcdef0, 0, &guid, 1) — a handle from
+        // somewhere, naming a logger this machine does not run.
+        a.mov(rcx, 0x1234_5678_9abc_def0u64)?;
+        a.xor(edx, edx)?;
+        a.mov(r8, DATA)?;
+        a.mov(r9d, 1u32)?;
+        a.mov(rax, trace_message)?;
+        a.call(rax)?;
+        a.shl(rax, 32)?;
+        a.or(rsi, rax)?;
+
+        a.mov(rax, rsi)?;
+        a.add(rsp, 0x30)?;
+        a.pop(rsi)?;
+        a.ret()
+    });
+
+    let packed = run(&mut executor, &body).unwrap();
+    assert_eq!(
+        packed & 0xffff_ffff,
+        6,
+        "a zero TRACEHANDLE is ERROR_INVALID_HANDLE"
+    );
+    assert_eq!(
+        packed >> 32,
+        6,
+        "and so is a nonzero one: this machine has no trace sessions, so no logger id names \
+         anything. The host's answer here depends on which sessions *it* is running, which is not \
+         a fact about the API and not one an emulator can reproduce"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The COM task allocator
+// ---------------------------------------------------------------------------
+
+/// `CoTaskMemAlloc` hands out a block of the **process heap**, which is what
+/// the host does, and `CoTaskMemFree` gives it back.
+///
+/// The claim that makes this more than a second `malloc` test is the one the
+/// guest checks: `HeapSize(GetProcessHeap(), 0, p)` on a `CoTaskMemAlloc`ed
+/// pointer answers the request back, exactly as it does on a live Windows host
+/// for every size probed. Had the host said otherwise, this module would have
+/// needed a heap of its own.
+#[test]
+fn a_co_task_mem_block_is_a_block_of_the_process_heap() {
+    let mut executor = executor();
+    let alloc = trampoline(&mut executor, "CoTaskMemAlloc");
+    let free = trampoline(&mut executor, "CoTaskMemFree");
+    let get_process_heap = trampoline(&mut executor, "GetProcessHeap");
+    let heap_size = trampoline(&mut executor, "HeapSize");
+
+    let body = assemble(|a| {
+        a.push(rbx)?;
+        a.push(rdi)?;
+        a.push(rsi)?;
+        a.sub(rsp, 0x20)?;
+
+        a.mov(ecx, 100u32)?;
+        a.mov(rax, alloc)?;
+        a.call(rax)?;
+        a.mov(rbx, rax)?; // the block
+
+        // Store a byte through it, so a null or unmapped pointer faults here
+        // rather than being reported as a size.
+        a.mov(al, 0x3cu32)?;
+        a.mov(byte_ptr(rbx), al)?;
+
+        a.mov(rax, get_process_heap)?;
+        a.call(rax)?;
+        a.mov(rdi, rax)?;
+
+        a.mov(rcx, rdi)?;
+        a.xor(edx, edx)?;
+        a.mov(r8, rbx)?;
+        a.mov(rax, heap_size)?;
+        a.call(rax)?;
+        a.mov(rsi, rax)?; // HeapSize's answer
+
+        a.mov(rcx, DATA)?;
+        a.mov(qword_ptr(rcx), rbx)?;
+
+        a.mov(rcx, rbx)?;
+        a.mov(rax, free)?;
+        a.call(rax)?;
+
+        a.mov(rax, rsi)?;
+        a.add(rsp, 0x20)?;
+        a.pop(rsi)?;
+        a.pop(rdi)?;
+        a.pop(rbx)?;
+        a.ret()
+    });
+
+    assert_eq!(
+        run(&mut executor, &body).unwrap(),
+        100,
+        "HeapSize(GetProcessHeap(), 0, CoTaskMemAlloc(100)) must answer 100, which is what the \
+         host answers: the task allocator *is* the process heap there"
+    );
+    assert_ne!(
+        read_u64(&mut executor, DATA),
+        0,
+        "CoTaskMemAlloc must hand back a real pointer"
+    );
+}
+
+/// `CoTaskMemRealloc`'s two edge rules, which are the C `realloc` rules and
+/// **not** `LocalReAlloc`'s.
+///
+/// A null pointer allocates — `LocalReAlloc(NULL, …)` was measured answering
+/// `NULL`/`ERROR_INVALID_PARAMETER`, and carrying that rule across would tell a
+/// guest it is out of memory. A zero size frees and answers `NULL`, which is
+/// *success*: returning the old pointer there would hand the guest a dangling
+/// block.
+#[test]
+fn co_task_mem_realloc_allocates_from_null_and_frees_at_zero() {
+    let mut executor = executor();
+    let realloc = trampoline(&mut executor, "CoTaskMemRealloc");
+    let free = trampoline(&mut executor, "CoTaskMemFree");
+
+    let body = assemble(|a| {
+        a.push(rbx)?;
+        a.push(rsi)?;
+        a.sub(rsp, 0x28)?;
+
+        // CoTaskMemRealloc(NULL, 32) allocates.
+        a.xor(ecx, ecx)?;
+        a.mov(edx, 32u32)?;
+        a.mov(rax, realloc)?;
+        a.call(rax)?;
+        a.mov(rbx, rax)?;
+        a.mov(byte_ptr(rbx), 0x77u32)?;
+
+        // Grow it; the contents must survive and the block may move.
+        a.mov(rcx, rbx)?;
+        a.mov(edx, 512u32)?;
+        a.mov(rax, realloc)?;
+        a.call(rax)?;
+        a.mov(rbx, rax)?;
+        a.movzx(esi, byte_ptr(rbx))?;
+
+        // CoTaskMemRealloc(p, 0) frees and answers NULL.
+        a.mov(rcx, rbx)?;
+        a.xor(edx, edx)?;
+        a.mov(rax, realloc)?;
+        a.call(rax)?;
+        a.mov(rcx, DATA)?;
+        a.mov(qword_ptr(rcx), rax)?;
+
+        // And a null free is a documented no-op rather than a fault.
+        a.xor(ecx, ecx)?;
+        a.mov(rax, free)?;
+        a.call(rax)?;
+
+        a.mov(eax, esi)?;
+        a.add(rsp, 0x28)?;
+        a.pop(rsi)?;
+        a.pop(rbx)?;
+        a.ret()
+    });
+
+    assert_eq!(
+        run(&mut executor, &body).unwrap(),
+        0x77,
+        "CoTaskMemRealloc(NULL, 32) must allocate, and growing the block must keep what it held"
+    );
+    assert_eq!(
+        read_u64(&mut executor, DATA),
+        0,
+        "CoTaskMemRealloc(p, 0) frees the block and answers NULL, which is success — the old \
+         pointer would be a dangling block and an error code would be a lie"
+    );
+}
+
+/// `CoTaskMemFree` of a pointer this heap never handed out fails loudly.
+///
+/// The same call `LocalFree` and `HeapFree` make, and for the same reason: on
+/// Windows that is heap corruption rather than a documented failure, so there
+/// is no answer to copy and the honest thing is to stop, naming the API.
+#[test]
+fn co_task_mem_free_of_a_pointer_from_nowhere_fails_loudly() {
+    let mut executor = executor();
+    let free = trampoline(&mut executor, "CoTaskMemFree");
+
+    let body = assemble(|a| {
+        a.sub(rsp, 0x28)?;
+        a.mov(rcx, 0xfeed_faceu64)?;
+        a.mov(rax, free)?;
+        a.call(rax)?;
+        a.add(rsp, 0x28)?;
+        a.ret()
+    });
+
+    let error = run(&mut executor, &body).unwrap_err().to_string();
+    assert!(
+        error.contains("CoTaskMemFree") && error.contains("feedface"),
+        "the failure must name the API and the pointer, but said: {error}"
+    );
+}
+
+/// `GetModuleHandleExA` — the ANSI half of the pair, which until this case
+/// existed was reached by exactly one thing: `win32_abi_test.rs`'s arity sweep,
+/// which picks *a* name per registered argument count out of the environment
+/// and therefore never names the one it picks.
+///
+/// `api_census.rs` counts that as a call with nothing behind it, and it was
+/// right to: the sweep measures the pop and nothing else, so the ANSI string
+/// read — the only thing that differs between this and `GetModuleHandleExW` —
+/// had no check at all. Adding a shim whose count happened to sort ahead of it
+/// alphabetically took the sweep's call away and made the gap visible, which is
+/// what that ratchet is for.
+///
+/// The two forms are asked the *same* question in the same run, so the ANSI
+/// answer is compared against the wide one rather than against a base address
+/// this file wrote down.
+#[test]
+fn get_module_handle_ex_a_answers_through_its_out_parameter_like_the_wide_form() {
+    let mut executor = executor();
+    let ex_a = trampoline(&mut executor, "GetModuleHandleExA");
+    let ex_w = trampoline(&mut executor, "GetModuleHandleExW");
+
+    write_c_string(&mut executor, DATA, "kernel32.dll");
+    write_wide_string(&mut executor, DATA + 0x40, "kernel32.dll");
+
+    let body = assemble(|a| {
+        a.push(rsi)?;
+        a.sub(rsp, 0x30)?;
+
+        // GetModuleHandleExA(0, "kernel32.dll", &out_a)
+        a.xor(ecx, ecx)?;
+        a.mov(rdx, DATA)?;
+        a.mov(r8, DATA + 0x100)?;
+        a.mov(rax, ex_a)?;
+        a.call(rax)?;
+        a.mov(esi, eax)?;
+
+        // GetModuleHandleExW(0, L"kernel32.dll", &out_w)
+        a.xor(ecx, ecx)?;
+        a.mov(rdx, DATA + 0x40)?;
+        a.mov(r8, DATA + 0x108)?;
+        a.mov(rax, ex_w)?;
+        a.call(rax)?;
+        a.and(esi, eax)?;
+
+        a.mov(eax, esi)?;
+        a.add(rsp, 0x30)?;
+        a.pop(rsi)?;
+        a.ret()
+    });
+
+    assert_eq!(
+        run(&mut executor, &body).unwrap(),
+        1,
+        "both forms must report TRUE for a module the dump contains"
+    );
+    let ansi = read_u64(&mut executor, DATA + 0x100);
+    let wide = read_u64(&mut executor, DATA + 0x108);
+    assert_eq!(
+        ansi, wide,
+        "the ANSI form must resolve the same module as the wide one — the only difference between \
+         them is which string reader runs, and a shim that read the wrong width would answer NULL \
+         or a neighbouring module here"
+    );
+    assert_eq!(
+        ansi, 0x7ff8_1000_0000,
+        "and it must be kernel32's base as the fixture's module list records it"
+    );
+}

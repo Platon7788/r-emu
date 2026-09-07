@@ -74,6 +74,65 @@
 //!   What stopped it is that `EtwTraceMessage` is variadic and the write pair
 //!   take a descriptor array, so the oracle costs more than the 0.3 coverage
 //!   points, and this wave spent that budget on the CRT block instead.
+//!   **Taken up and implemented in the wave after — see [`etw`].** Both worries
+//!   turned out to be cheap: a variadic Win32 entry point is `__cdecl`, so its
+//!   pop is zero and there is no count to get wrong, and an unenabled provider
+//!   **does not read the descriptor array either**, so the cost that was being
+//!   avoided was the cost of emulating work Windows does not do.
+//!
+//! # What the wave after that declined, with the measured price of each
+//!
+//! That wave's rule was that **depth rank is a ceiling, not a value**: every
+//! candidate cluster was given its own
+//! `remu64-coverage --imports --have <shims + candidate>` run before anything
+//! was written, and the number taken was the *marginal* one. The rejections are
+//! where that shows, because several of them rank far above what they buy.
+//! Gains below are entry points out of 43,371, over a 16,846 baseline.
+//!
+//! * **`SetUnhandledExceptionFilter` — rank 27 by depth (1,717 entry points),
+//!   marginal gain 2.** It is trivially honest — store the pointer, hand back
+//!   the previous one — and it is *still* not worth a shim, because the entry
+//!   points that reach it are blocked on `UnhandledExceptionFilter` as well.
+//!   The pair together buy 162, and the second one cannot be written: its
+//!   contract is to **call** the filter, and a plausible
+//!   `EXCEPTION_CONTINUE_SEARCH` without the call tells a guest its handler
+//!   declined when it was never asked. Same shape as `InitOnceExecuteOnce`
+//!   above, and it needs the same mechanism — re-entering the emulator from
+//!   inside a handler — before either can be honest.
+//! * **The `Rtl*UnicodeString` family — `RtlInitUnicodeString` ranks 26 by
+//!   depth (1,732), marginal gain 4; the eleven-name family together, 14.**
+//!   This reproduces the finding the previous wave made, on a different
+//!   baseline, to within one entry point.
+//! * **`GetModuleFileNameW`/`A` — 572 and 342 by depth, marginal gain 11 for
+//!   the pair.** Also a reproduction.
+//! * **The whole CRT tail — 37 names (`wcsncpy_s`, `wcscpy_s`, `strnlen`,
+//!   `qsort`, `lstrlenW`, `MulDiv`, …), marginal gain 23.** Six-tenths of an
+//!   entry point per shim. The CRT cluster the earlier waves took was the
+//!   valuable part of it, and what is left is exhausted.
+//! * **The kernel-object clusters — files 20 names for 148, events and waits
+//!   13 for 226, `CloseHandle`+`NtClose` for 40.** They rank well and they are
+//!   not refused on principle; they are the object table `CloseHandle`'s
+//!   refusal above already names as their entry condition, and building it is a
+//!   project rather than a shim.
+//! * **The registry — 15 names for 153.** Unchanged from the plan's answer:
+//!   three functions backed by a caller-supplied key/value map, when a target
+//!   needs them.
+//! * **`GetStringTypeW`/`A` — 375 entry points by depth, marginal gain 153 for
+//!   two names.** Seventy-six per name, behind only `EtwTraceMessage`'s 126 and
+//!   the unwinder trio's 99. Refused all the
+//!   same: `CT_CTYPE1` is a per-code-point classification table for the whole
+//!   of Unicode, and a partial one answers "not a letter" for everything it
+//!   does not carry — a silent wrong answer in the direction that makes a
+//!   parser skip input. It is a table to be generated, not a shim to be
+//!   written, and it is the strongest candidate the next wave has.
+//! * **The x64 unwinder trio plus `_CxxThrowException` — marginal gain 795,
+//!   the largest number in the sweep by a factor of three.** The plan's refusal
+//!   stands and the measurement is why it is worth restating: this is the most
+//!   expensive correct refusal in the tree.
+//! * **`EtwEventSetInformation` and `EtwEventActivityIdControl`**, which are
+//!   the two ETW names this wave did *not* take; see [`etw`] for why neither
+//!   has a single honest answer, and note that neither is reached by any entry
+//!   point in the sample.
 //!
 //! The refusals the tree already carries stand: the x64 unwinder trio and
 //! `_CxxThrowException` (see the plan), the SList interlocked operations (see
@@ -82,6 +141,7 @@
 pub mod clock;
 pub mod crt;
 pub mod environment;
+pub mod etw;
 pub mod fls;
 pub mod heap;
 pub mod last_error;
@@ -91,6 +151,7 @@ pub mod memory;
 pub mod ntstatus;
 pub mod shim_abi;
 pub mod sync;
+pub mod task_memory;
 pub mod teb;
 pub mod tls;
 pub mod trampoline;
@@ -110,6 +171,7 @@ pub use clock::{EMULATED_EPOCH_FILETIME, TICKS_PER_SECOND};
 pub use environment::{
     CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, FEATURES, NUMBER_OF_PROCESSORS, SYSTEM_INFO_SIZE,
 };
+pub use etw::{ERROR_WMI_INSTANCE_NOT_FOUND, EtwProviders, FIRST_REGISTRATION_HANDLE};
 pub use fls::{FLS_OUT_OF_INDEXES, FlsSlots};
 pub use heap::{
     DEFAULT_HEAP_BASE, DEFAULT_HEAP_SIZE, HEAP_REALLOC_IN_PLACE_ONLY, HEAP_ZERO_MEMORY,
@@ -197,6 +259,12 @@ pub struct WinEnvState {
     /// Fibre-local storage. Unlike TLS, the *values* live here rather than in
     /// guest memory — see [`fls`] for the argument.
     pub fls: FlsSlots,
+    /// The ETW provider registrations a guest currently holds.
+    ///
+    /// Outside guest memory, like the heap's bookkeeping: `REGHANDLE` is opaque
+    /// on Windows too, so there is no field a guest could read and nothing an
+    /// invented layout would be faithful to. See [`etw`].
+    pub etw: EtwProviders,
     /// Base of the thread environment block. `VMContext::new` has already
     /// pointed GS at it — FS, in a 32-bit guest — so `gs:[0x68]` and
     /// `&teb[0x68]` are the same byte.
@@ -382,6 +450,55 @@ impl<'a> ApiCall<'a> {
         Ok(self.arg(index)? as u32)
     }
 
+    /// How many argument slots one `ULONGLONG` parameter occupies in this call.
+    ///
+    /// One at 64 bits, where it fits in a register or an 8-byte stack slot, and
+    /// **two** in a 32-bit `__stdcall` frame, where a slot is four bytes. A
+    /// handler that takes such a parameter needs this to find the *next* one:
+    /// `EventWriteTransfer`'s descriptor is argument index 1 at 64 bits and
+    /// index 2 at 32.
+    pub fn wide_slots(&self) -> usize {
+        match self.abi {
+            CallAbi::Stdcall32 => 2,
+            CallAbi::Fastcall | CallAbi::Syscall => 1,
+        }
+    }
+
+    /// A parameter declared `ULONGLONG` — `REGHANDLE`, `TRACEHANDLE`, a
+    /// `ULARGE_INTEGER` by value — beginning at argument slot `index`.
+    ///
+    /// # Why this is not [`arg`](Self::arg)
+    ///
+    /// Every other parameter this crate's shims take is pointer-shaped, so it
+    /// is one slot at both widths and `arg` is exactly right. A `ULONGLONG` is
+    /// eight bytes *at both widths*, which makes it two four-byte slots in a
+    /// 32-bit guest — and `arg` reads one slot. Using `arg` on a `REGHANDLE`
+    /// would hand the handler the low half of the handle **and read every
+    /// later argument one slot early**, silently, and only at 32 bits: the
+    /// 64-bit path and the whole hand-written 64-bit suite would agree with
+    /// themselves.
+    ///
+    /// This is the same fact [`ShimAbi`] carries at the other end. The
+    /// registered count is a *slot* count — which is why `EventUnregister`,
+    /// with one parameter, is `ShimAbi::stdcall(2)` and why the host decorates
+    /// it `_EventUnregister@8` — so the pop and the read are two halves of one
+    /// number, and `rdex/tests/win32_abi_oracle.rs` checks the half that can be
+    /// checked against Microsoft's own compiler.
+    ///
+    /// The halves are joined little-endian, which is the order a 32-bit caller
+    /// pushes them in: the low half occupies the lower address, i.e. the
+    /// earlier slot.
+    pub fn arg_u64(&mut self, index: usize) -> Result<u64> {
+        match self.abi {
+            CallAbi::Stdcall32 => {
+                let low = self.arg(index)?;
+                let high = self.arg(index + 1)?;
+                Ok((low & 0xffff_ffff) | (high << 32))
+            }
+            CallAbi::Fastcall | CallAbi::Syscall => self.arg(index),
+        }
+    }
+
     /// Floating-point argument `index`, from XMM0-XMM3 by position.
     pub fn float_arg(&mut self, index: usize) -> Result<f64> {
         float_argument(self.engine, self.entry_rsp, index)
@@ -548,6 +665,7 @@ impl WindowsEnvironment {
                 heap: HeapAllocator::default(),
                 tls: TlsSlots::new(),
                 fls: FlsSlots::new(),
+                etw: EtwProviders::new(),
                 teb,
                 teb_layout: TebLayout::for_architecture(ProcessArchitecture::X64)
                     .expect("x64 is an architecture rdex has a TEB layout for"),
@@ -1359,6 +1477,92 @@ impl WindowsEnvironment {
             ShimAbi::stdcall(3),
             local_heap::global_realloc,
         )?;
+
+        // The COM task allocator, over the same heap `HeapAlloc` uses — which
+        // is what the host does: `HeapSize(GetProcessHeap(), 0,
+        // CoTaskMemAlloc(n))` answers `n` there for every size probed, and
+        // `HeapValidate` agrees. See [`task_memory`] for the measurement and
+        // for the two rules that differ from `LocalReAlloc`.
+        //
+        // Counts from the declarations `LPVOID CoTaskMemAlloc(SIZE_T)`,
+        // `void CoTaskMemFree(LPVOID)` and
+        // `LPVOID CoTaskMemRealloc(LPVOID, SIZE_T)` — `@4`, `@4` and `@8` in
+        // `ole32.lib`.
+        self.register(
+            "CoTaskMemAlloc",
+            ShimAbi::stdcall(1),
+            task_memory::co_task_mem_alloc,
+        )?;
+        self.register(
+            "CoTaskMemFree",
+            ShimAbi::stdcall(1),
+            task_memory::co_task_mem_free,
+        )?;
+        self.register(
+            "CoTaskMemRealloc",
+            ShimAbi::stdcall(2),
+            task_memory::co_task_mem_realloc,
+        )?;
+
+        // Event Tracing for Windows, provider side, on a machine with no
+        // session listening — which is a fact about the emulated machine, not a
+        // stub. See [`etw`] for the measured table every answer comes from.
+        //
+        // **The counts here are slot counts and several are not parameter
+        // counts**, because `REGHANDLE` and `TRACEHANDLE` are `ULONGLONG`:
+        // eight bytes in a 32-bit guest as well as a 64-bit one, so two
+        // `__stdcall` slots. Read from the declarations and confirmed against
+        // the host's own decorations, which carry *bytes*:
+        //
+        // | declaration | slots | decoration |
+        // |---|---|---|
+        // | `EventRegister(LPCGUID, PENABLECALLBACK, PVOID, PREGHANDLE)` | 4 | `@16` |
+        // | `EventUnregister(REGHANDLE)` | 2 | `@8` |
+        // | `EventEnabled(REGHANDLE, PCEVENT_DESCRIPTOR)` | 3 | `@12` |
+        // | `EventProviderEnabled(REGHANDLE, UCHAR, ULONGLONG)` | 5 | `@20` |
+        // | `EventWrite(REGHANDLE, PCEVENT_DESCRIPTOR, ULONG, PEVENT_DATA_DESCRIPTOR)` | 5 | `@20` |
+        // | `EventWriteTransfer(REGHANDLE, PCEVENT_DESCRIPTOR, LPCGUID, LPCGUID, ULONG, PEVENT_DATA_DESCRIPTOR)` | 7 | `@28` |
+        //
+        // `EtwTraceMessage` is the one variadic name in this crate's shim set
+        // and is therefore `__cdecl`: `ntdll.lib` carries `_EtwTraceMessage`
+        // undecorated and no `_EtwTraceMessage@N` at all.
+        //
+        // The `Etw*` names are `ntdll`'s; the unprefixed ones are what
+        // `advapi32` exports and forwards. Both are registered because the
+        // sample imports both — `EtwEventRegister` from 24 binaries,
+        // `EventWriteTransfer` from 60.
+        self.register("EtwEventRegister", ShimAbi::stdcall(4), etw::event_register)?;
+        self.register("EventRegister", ShimAbi::stdcall(4), etw::event_register)?;
+        self.register(
+            "EtwEventUnregister",
+            ShimAbi::stdcall(2),
+            etw::event_unregister,
+        )?;
+        self.register(
+            "EventUnregister",
+            ShimAbi::stdcall(2),
+            etw::event_unregister,
+        )?;
+        self.register("EtwEventEnabled", ShimAbi::stdcall(3), etw::event_enabled)?;
+        self.register("EventEnabled", ShimAbi::stdcall(3), etw::event_enabled)?;
+        self.register(
+            "EventProviderEnabled",
+            ShimAbi::stdcall(5),
+            etw::event_provider_enabled,
+        )?;
+        self.register("EtwEventWrite", ShimAbi::stdcall(5), etw::event_write)?;
+        self.register("EventWrite", ShimAbi::stdcall(5), etw::event_write)?;
+        self.register(
+            "EtwEventWriteTransfer",
+            ShimAbi::stdcall(7),
+            etw::event_write_transfer,
+        )?;
+        self.register(
+            "EventWriteTransfer",
+            ShimAbi::stdcall(7),
+            etw::event_write_transfer,
+        )?;
+        self.register("EtwTraceMessage", ShimAbi::Cdecl, etw::trace_message)?;
 
         self.register(
             "OutputDebugStringA",
