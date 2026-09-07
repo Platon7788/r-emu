@@ -381,6 +381,21 @@ const MUTANTS: &[&str] = &[
     // tests into spurious timeouts.
     "-j",
     "4",
+    // The workspace `Cargo.toml`'s `[profile.sweep]`, and the reason the
+    // sweep is affordable at all: `dev` builds remu64 *and its 109 integration
+    // test binaries* at `opt-level = 3`, which costs 300-412 s of rebuild per
+    // mutant to save 105 s of suite runtime. A mutant builds once and runs the
+    // suite once, so that trade runs the wrong way here: measured on a 16-core
+    // Windows host, one changed line, `dev` is 307 s build + 113 s test = 420 s
+    // and this profile is 41 s + 211 s = 252 s. The full table, and the two
+    // levers that turned out *not* to help, are in the profile's own comment.
+    //
+    // It is part of what the record is a record of: a mutant scored under a
+    // different profile was scored by a different build of the same suite. The
+    // profile deliberately keeps `overflow-checks` and `debug-assertions` on
+    // for exactly that reason.
+    "--profile",
+    "sweep",
 ];
 
 /// The full `cargo` argument list for one file's run.
@@ -1098,6 +1113,39 @@ fn run_mutants(args: &[String]) -> ExitCode {
             }
             for key in ["TMP", "TEMP", "TMPDIR"] {
                 command.env(key, &scratch);
+            }
+            // And the one environment variable that silently voids the whole
+            // run, removed rather than trusted.
+            //
+            // cargo-mutants copies the source tree into N build directories and
+            // runs one mutant in each. That only means anything if each build
+            // directory builds into its own `target/`. `CARGO_TARGET_DIR` (and
+            // `CARGO_BUILD_TARGET_DIR`) is inherited by every one of those
+            // cargos, and points all N at the *same* directory — and cargo's
+            // artifact hashes do not include the source path, so all N write
+            // the same `differential-<hash>.exe`. The four jobs then serialise
+            // on "Blocking waiting for file lock on build directory", and,
+            // worse, `cargo test --no-run` for one mutant and `cargo test` for
+            // it are two separate commands: another mutant's build lands
+            // between them and the test phase runs *that* mutant's binaries.
+            //
+            // Every phase starts, every phase exits 0, nothing is `unviable`,
+            // and the verdicts are of a suite built from a source nobody
+            // scored. On 2026-09-06 that produced a full 197-mutant run of
+            // data_transfer.rs reporting caught=193 missed=4 unviable=0 whose
+            // four survivors were re-injected by hand afterwards and were all
+            // caught by `stack32::pusha_and_popa` in seconds. `runs_that_never_
+            // happened` cannot see this one: those runs really happened.
+            for key in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"] {
+                if let Ok(value) = std::env::var(key) {
+                    eprintln!(
+                        "xtask: {key} is set to {value} and has been removed from this run's \
+                         environment. All of cargo-mutants' build directories would otherwise \
+                         share one target directory, and a shared target directory makes the \
+                         run's verdicts meaningless without making it fail."
+                    );
+                }
+                command.env_remove(key);
             }
             // The exit code is deliberately not treated as the verdict:
             // cargo-mutants exits non-zero merely because mutants survived,
@@ -2077,6 +2125,17 @@ mod tests {
             .position(|a| a == "--timeout")
             .expect("--timeout");
         assert!(args[timeout + 1].parse::<u32>().expect("seconds") >= 600);
+        // The profile is part of what the record records: a mutant scored under
+        // `dev` was scored against a differently-built suite than one scored
+        // under `mutants`, and the workspace `Cargo.toml` documents the
+        // measured difference. Losing this flag would not fail anything at
+        // runtime — it would silently make the sweep four hours longer per file
+        // and quietly change the thing being measured.
+        let profile = args
+            .iter()
+            .position(|a| a == "--profile")
+            .expect("--profile");
+        assert_eq!(args[profile + 1], "sweep");
         let file = args.iter().position(|a| a == "--file").expect("--file");
         assert_eq!(args[file + 1], "remu64/src/engine/evex.rs");
         let output = args.iter().position(|a| a == "--output").expect("--output");

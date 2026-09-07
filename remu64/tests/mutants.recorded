@@ -38,7 +38,15 @@
 # WHAT WAS MEASURED, AND WITH WHAT
 #
 #   cargo mutants --copy-target=false --test-workspace=false --timeout 900 -j 4
-#                 --file <path> --output target/mutants/<slug>
+#                 --profile sweep --file <path> --output target/mutants/<slug>
+#
+# `--profile sweep` was added on 2026-09-06 and the `evex` block below predates
+# it: that block was measured under `dev`. The difference is `opt-level` on the
+# `remu64` package, which changes how fast the suite is and not which tests it
+# runs or what they assert, so the two are comparable as verdicts; the
+# workspace `Cargo.toml` has the measured table and the argument. The flag is
+# named here because the command is the thing this record is a record *of*, and
+# a run made with a different one is a different measurement.
 #
 # with every variable in xtask's `ORACLE_STRICT_ENV` set in the environment, so
 # that an oracle skipping on an incapable host is a loud failure rather than a
@@ -65,6 +73,35 @@
 # terminal status -- and `Signalled`, and `Other` -- means nothing was measured.
 # `Timeout` is deliberately not one of them: that mutant built and then hung,
 # which is a real outcome with its own column.
+#
+# AND: IT HAS TO HAVE HAPPENED IN ITS OWN BUILD DIRECTORY
+#
+# The second way to get a run that measured nothing, found on 2026-09-06, and
+# the reason `cargo xtask mutants` now strips `CARGO_TARGET_DIR` and
+# `CARGO_BUILD_TARGET_DIR` from the environment it hands to cargo-mutants.
+#
+# cargo-mutants copies the tree into four build directories and runs one mutant
+# in each. That is only isolation if each of the four builds into its own
+# `target/`. With `CARGO_TARGET_DIR` set, all four inherit it, and cargo's
+# artifact names do not include the source path -- so all four write the same
+# `differential-<hash>.exe`. The jobs serialise on "Blocking waiting for file
+# lock on build directory", and since `cargo test --no-run` and `cargo test`
+# are two separate commands, another mutant's build lands between one mutant's
+# build and its test run. The test phase then scores the wrong binary.
+#
+# Nothing about that looks wrong. Every phase starts and exits 0, so
+# `runs_that_never_happened` sees nothing: these runs *did* happen. The
+# 197-mutant run of data_transfer.rs it produced reported
+# `caught=193 missed=4 unviable=0 timeout=0`, which adds up, and named four
+# survivors -- all four of which were then re-injected by hand at their recorded
+# line and killed by `stack32::pusha_and_popa` in twenty seconds. A wrong
+# survivor is worse than a missing one: it is an argued line in this file about
+# a gap that does not exist.
+#
+# The general rule the two failures share: a mutation run is only worth its
+# hours if each mutant was built and tested alone. Anything that makes four
+# mutants share state -- a full disk, a shared target directory -- produces a
+# result that parses.
 #
 # FORMAT
 #
@@ -111,23 +148,71 @@ reason: NOT A GAP, the mutation is a no-op. `OPMASK | ZEROING | BROADCAST` are 1
 survivor: remu64/src/engine/evex.rs:243:72: replace | with ^ in modelled_features
 reason: NOT A GAP, the same no-op at the second `|` of the same expression, for the same reason: disjoint single-bit flags make XOR and OR the same value.
 
-# The costs below are measured, not estimated. The mutant counts come from
-# `cargo mutants --list`, which is seconds rather than hours. The per-mutant
-# wall clock comes from the void 2026-09-06 run described in the header: three
-# mutants of data_transfer.rs did build and test before the host's drive filled,
-# and their phase durations are in that run's outcomes.json. A per-mutant cost
-# is a property of the workspace and the host, not of which file is mutated --
-# every mutant rebuilds the same thing -- so one measured figure prices every
-# file below, and will price the next one added to the scope.
+# Measured twice on 2026-09-07. The first run of this file that day was VOID for
+# the reason the "OWN BUILD DIRECTORY" section above now describes: it reported
+# caught=193 missed=4 unviable=0, and three of those four survivors --
+# `139:22 replace & with |`, `139:22 replace & with ^` and `139:24 delete !` --
+# were re-injected by hand and killed by `stack32::pusha_and_popa` in twenty
+# seconds each. They are in this run's `caught` list. That is what a shared
+# target directory does to a result: it invents gaps.
 #
-# What makes a mutant here cost what it does: Cargo.toml sets
-# `[profile.dev.package.remu64] opt-level = 3`, and Cargo cannot say "the lib
-# but not its tests", so a mutant rebuilds the library *and* ~100 integration
-# test binaries at -C opt-level=3 -C debuginfo=2. That trade is right for the
-# suite -- its runtime went 15.6s to 1.7s -- and it is also the whole reason a
-# sweep of one file is measured in hours.
+# The run below was made with each mutant in its own build directory, and its
+# ten survivors were then confirmed together: all ten injected into the file at
+# once, `cargo test -p remu64 --profile sweep` green, 112 test binaries, then
+# reverted from a `cp -p` copy. Every one of the ten sits on a line whose
+# *observable* mutations are in the `caught` list -- so in nine of the ten cases
+# the line is tested and the surviving mutation is the one that cannot fail.
+file: remu64/src/engine/instructions/data_transfer.rs
+measured: 2026-09-07, commit bcb7bf2, 197 mutants in 4h38m
+counts: generated=197 caught=187 missed=10 unviable=0 timeout=0
+survivor: remu64/src/engine/instructions/data_transfer.rs:34:59: replace | with ^ in XmmHalf::replace
+reason: NOT A GAP, the mutation is a no-op. `(value & !(u64::MAX as u128)) | half`: the left operand has bits 63:0 cleared by the mask, and `half` is a `u64` widened to `u128`, so it has nothing above bit 63. Disjoint operands make `|` and `^` the same value. The observable mutations on this line -- `| with &`, `& with |`, `& with ^`, `delete !` -- are all in this run's caught list.
+survivor: remu64/src/engine/instructions/data_transfer.rs:35:57: replace | with ^ in XmmHalf::replace
+reason: NOT A GAP, the same no-op in the other arm. `(value & u64::MAX as u128) | (half << 64)` keeps only bits 63:0 on the left and writes only bits 127:64 on the right. Disjoint again. `| with &`, `& with |`, `& with ^` and `<< with >>` on this line were all caught.
+survivor: remu64/src/engine/instructions/data_transfer.rs:139:31: replace | with ^ in ExecutionContext<'_, H, M, PS>::write_reg_sized
+reason: NOT A GAP, the same no-op once more. `(current & !mask) | (value & mask)`: `mask` and `!mask` partition the 64 bits, so the two operands can never both set the same bit. This is the line the void run got wrong: its three *observable* siblings at columns 22 and 24 are caught here, by `stack32::pusha_and_popa`'s POPAW case, which draws upper halves precisely so that a wrong merge shows.
+survivor: remu64/src/engine/instructions/data_transfer.rs:768:30: replace || with && in ExecutionContext<'_, H, M, PS>::execute_vinsertf128
+reason: NOT A GAP, the guard is unreachable in both forms. `if !dst_reg.is_ymm() || !src1_reg.is_ymm()` rejects a VINSERTF128 whose destination or first source is not a YMM register; the instruction is VEX.NDS.256 and iced reports YMM for operands 0 and 1 on every encoding of it, so both sides of the operator are always false and `false || false` and `false && false` are both false. The mutation is observable only for an input where exactly one of the two is not YMM, and no encoding of this mnemonic produces one. A test cannot be written for it -- what could be written instead is deleting the guard, which is a source change and not a test.
+survivor: remu64/src/engine/instructions/data_transfer.rs:901:48: replace || with && in ExecutionContext<'_, H, M, PS>::move_xmm_half_reg
+reason: NOT A GAP, the same unreachable guard one function along. `move_xmm_half_reg` is reached only from `Mnemonic::Movhlps`, `Movlhps`, `Vmovhlps` and `Vmovlhps` (engine.rs:1408-1409 and 1686-1687), and those four mnemonics exist only for ModRM.mod == 11 -- with a memory operand the same opcodes decode as MOVLPS/MOVHPS and dispatch elsewhere. So `op_kind(0)` and `op_kind(src_op)` are both always `Register`, both sides of the operator are always false, and the two forms agree. The observable mutation in the same function, `897:35 replace == with !=`, was caught.
+survivor: remu64/src/engine/instructions/data_transfer.rs:979:40: replace | with ^ in ExecutionContext<'_, H, M, PS>::duplicate_dwords
+reason: NOT A GAP, a no-op. `(lane & !1) | u32::from(odd)`: the left operand has bit 0 cleared and `u32::from(bool)` is 0 or 1, so only bit 0 can come from the right. Disjoint. `& with |`, `& with ^`, `| with &` and `delete !` on this line were all caught.
+survivor: remu64/src/engine/instructions/data_transfer.rs:1036:17: replace | with ^ in ExecutionContext<'_, H, M, PS>::move_and_duplicate
+reason: NOT A GAP, a no-op. `low | (low << 64)` where `low = lane & u128::from(u64::MAX)` occupies only bits 63:0 and `low << 64` only bits 127:64. Disjoint. `| with &` and `<< with >>` here were caught.
+survivor: remu64/src/engine/instructions/data_transfer.rs:1184:53: replace | with ^ in ExecutionContext<'_, H, M, PS>::execute_popfq
+reason: NOT A GAP, a no-op. `existing_high | rflags_value`, where `existing_high` is `rflags.bits() & !width_mask(width)` and `rflags_value` is `read_memory_sized(rsp, width)`, which cannot exceed `width` bytes and so lies entirely inside `width_mask(width)`. The two are disjoint by construction for all three widths. `| with &` at this column was caught.
+survivor: remu64/src/engine/instructions/data_transfer.rs:1184:69: replace | with ^ in ExecutionContext<'_, H, M, PS>::execute_popfq
+reason: CLOSED 2026-09-07, and kept here rather than deleted because it is the only evidence this file has ever produced a real gap; a re-run will report caught=188 missed=9 and `--recheck` will name this line as a survivor that no longer survives, which is that command's "somebody closed the gap" case and not a failure. What closed it: `x86_push_pop_test.rs::popf_produces_the_hardwired_bit_one_whatever_the_image_says`, which pins BOTH halves of the rule at two widths and three images, plus two assertions added to `pushfq_pushes_the_live_flags_and_popfq_can_clear_them`. Verified the way this project requires rather than by assertion -- the `^` was re-injected into `execute_popfq` (md5 ff6d80400a7c800cfd9b48beb02c835b, mutated line grepped back), both tests went red naming the bit, and the file was restored from a `cp -p` copy to the same md5. The original finding, which stands as written: A REAL GAP, and the only one in this file. The outer operator is `... | Flags::RESERVED1`, and `RESERVED1` is `1 << 1` (cpu.rs:302), which is inside `width_mask` for all three POPF widths -- so the popped image, not `existing_high`, decides bit 1. With `^`, a popped image whose bit 1 is *set* -- which is every image a real PUSHF produces -- comes out with RFLAGS.1 **cleared**, the opposite of what the architecture hardwires. The line's own comment says "a popped image with it clear must not clear it here either", and that clear-bit half is the only half anything tests: the mutation handles it correctly and fails the other one. The input already reaches the line -- stack32.rs's POPFD images are `0x202` and `IMAGE_ALL_SET`, both with bit 1 set -- so the gap is in the comparison, not the roster. THE TEST THAT SHOULD EXIST: a POPF*-then-read case that asserts `Flags::RESERVED1` is set afterwards. Cheapest form: extend `x86_push_pop_test.rs`'s `pushfq_pushes_the_live_flags_and_popfq_can_clear_them`, which today asserts only that ZF and CF were cleared, with an assertion that bit 1 survived a popped image that had it set; the thorough form is to add bit 1 to the flag mask the differential's POPF cases compare, which would cover POPFW and POPFD too.
+survivor: remu64/src/engine/instructions/data_transfer.rs:1220:49: replace | with ^ in ExecutionContext<'_, H, M, PS>::execute_move_scalar
+reason: NOT A GAP, a no-op. `(dst & !lane_mask) | (src & lane_mask)`: `lane_mask` and `!lane_mask` partition the 128 bits, so the operands are disjoint. Five observable mutations on this same line -- `| with &`, `& with |` and `& with ^` at both columns 35 and 56, and `delete !` -- were all caught.
 
-not-measured: remu64/src/engine/instructions/packed_misc.rs -- 587 mutants (cargo mutants --list, 2026-09-06). At the per-mutant wall clock measured below for data_transfer.rs on this host, that is 33 h at -j 4 at the best rate observed and 72 h at the mean. The earlier note here quoted an 89s build + 104s test baseline from an idle machine; the same baseline on 2026-09-06 measured 1199s build + 169s test, so "several hours" was right for the machine that said it and is not right for this one
-not-measured: remu64/src/engine/instructions/data_transfer.rs -- 197 mutants (cargo mutants --list, 2026-09-06). Attempted 2026-09-06 and the run was VOID, not merely incomplete: the host's system drive filled to 635 MB free, so 192 of the 197 failed with STATUS_DLL_INIT_FAILED before rustc ran and were scored `unviable` without being compiled. Three mutants really were measured (all caught) and cost 807s, 2233s and 2235s of build+test wall clock each; the unmutated baseline cost 1199s build + 169s test. So the file is 11 h at -j 4 at the fastest of those and 24 h at their mean. Not retried: the brief for that work says to stop and report on a full disk rather than retry, and deleting anything on that drive was out of scope
-not-measured: remu64/src/cpu.rs -- 529 mutants (cargo mutants --list, 2026-09-06); never run. 30 h at -j 4 at the best per-mutant rate measured above, 65 h at the mean
-not-measured: remu64/src/memory.rs -- 390 mutants (cargo mutants --list, 2026-09-06); never run. 22 h at -j 4 at the best per-mutant rate measured above, 48 h at the mean
+# The costs below are measured, not estimated, and they are now measured from a
+# whole file rather than extrapolated from three mutants of one. The mutant
+# counts come from `cargo mutants --list`, which is seconds rather than hours.
+# The per-mutant wall clock comes from the complete 197-mutant run of
+# data_transfer.rs recorded above: **16674 s for 197 mutants at -j 4, i.e. 85 s
+# per mutant**, on a 16-core Windows host with nothing else running. A
+# per-mutant cost is a property of the workspace and the host, not of which file
+# is mutated -- every mutant rebuilds the same thing -- so that one figure
+# prices every file below, and will price the next one added to the scope.
+#
+# It also replaces the numbers that used to be here, which came from the void
+# 2026-09-06 run and were 8x too high: that run's three real mutants cost 807 s,
+# 2233 s and 2235 s each, because they were fighting a filling disk. Every "33 h
+# / 72 h" figure derived from them was wrong, and this file said so with a
+# straight face.
+#
+# What makes a mutant cost what it does, and what stopped costing it: `Cargo.toml`
+# sets `[profile.dev.package.remu64] opt-level = 3`, and Cargo cannot say "the
+# lib but not its tests", so under `dev` a mutant rebuilds the library *and* all
+# 109 integration test binaries at `-C opt-level=3 -C debuginfo=2` -- 307 s of
+# build for 113 s of test, measured. The sweep now passes `--profile sweep`,
+# which is `dev` with `debuginfo` off and `opt-level = 0` for the `remu64`
+# package: 41 s of build for 211 s of test. That is the whole of the
+# improvement, it is documented and argued in the workspace `Cargo.toml`, and
+# the two levers that did *not* help -- `debuginfo` alone, worth 3%, and
+# `opt-level = 1`, worse than either end -- are recorded there too.
+
+not-measured: remu64/src/engine/instructions/packed_misc.rs -- 587 mutants (cargo mutants --list, 2026-09-06). At the 85 s per mutant measured by the data_transfer.rs run above, 13 h 50 m at -j 4
+not-measured: remu64/src/cpu.rs -- 529 mutants (cargo mutants --list, 2026-09-06); never run. 12 h 30 m at -j 4 at the same measured rate
+not-measured: remu64/src/memory.rs -- 390 mutants (cargo mutants --list, 2026-09-06); never run. 9 h 12 m at -j 4 at the same measured rate

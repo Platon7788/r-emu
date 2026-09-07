@@ -34,6 +34,19 @@ debug = true
 # 15.6 s to 1.7 s — but it is a trade, and Cargo cannot express "the lib but not
 # its tests" without moving the harness into its own package.
 #
+# **Re-measured 2026-09-06, on the whole package rather than one file.** The
+# `15.6 s to 1.7 s` above is a figure for a smaller suite and should not be
+# quoted for today's. What this setting costs and buys now, on a 16-core
+# Windows host, one changed line in `remu64/src/`:
+#
+#     opt-level = 3   rebuild lib + 109 test binaries  300-412 s   suite 106-113 s
+#     opt-level = 0   rebuild lib + 109 test binaries    41-72 s   suite     211 s
+#
+# So the trade is still worth taking for `dev` — 105 s of every `cargo test` is
+# a lot — but it is a 1.6x trade, not a 9x one, and it is 260 s of build for
+# 105 s of run. For a mutation sweep, which rebuilds for every mutant and reads
+# the result once, it is the wrong way round; see `[profile.sweep]`.
+#
 # **`overflow-checks` and `debug-assertions` stay on, deliberately.** They are
 # not incidental here: `execute_sar`'s comment records that without a
 # size-aware mask, `val as i16 >> 40` panics in debug with "attempt to shift
@@ -43,6 +56,64 @@ debug = true
 # than a slow one.
 [profile.dev.package.remu64]
 opt-level = 3
+overflow-checks = true
+debug-assertions = true
+
+# The profile a mutation sweep builds with, and the reason it exists is that
+# `dev`'s trade runs the wrong way for one.
+#
+# A mutant is one build and one test run. `dev` spends 300-412 s of build to
+# save 105 s of test; over a 197-mutant file that is ten hours spent to save
+# five. This profile inverts it — measured on a 16-core Windows host, one
+# changed line in `remu64/src/engine/instructions/data_transfer.rs`, each
+# figure a full rebuild of the library and all 109 integration test binaries
+# followed by the whole `remu64` suite:
+#
+#     dev        (opt-level 3, debuginfo 2)   build 307 s   test 113 s   = 420 s
+#     opt 3, no debuginfo                     build 301 s   test 106 s   = 407 s
+#     opt 1, no debuginfo                     build 341 s   test 141 s   = 482 s
+#     this profile (opt 0, no debuginfo)      build  41 s   test 211 s   = 252 s
+#
+# Three things in that table are worth keeping, because each of them is a guess
+# somebody would otherwise make again:
+#
+#   * **`debuginfo` is not the lever.** Turning it off is worth 13 s of 420 —
+#     3%. It is kept off because it is free, not because it helps.
+#   * **`opt-level = 1` is worse than either end.** Any optimization at all puts
+#     the 109 test binaries back on the expensive codegen path, so it pays the
+#     full build cost and gets only part of the runtime back. There is a cliff
+#     at 0, not a curve.
+#   * **`overflow-checks` and `debug-assertions` stay on**, for the reason the
+#     `dev` block above gives. They are inherited from `dev`, and a mutant
+#     scored against a suite with them off would be scored against a different
+#     suite than the one the record's other blocks were.
+#
+# The remaining factor of two is not reachable from here. What is actually
+# expensive is that `[profile.*.package.remu64]` cannot say "the library but not
+# its tests", so `opt-level = 0` buys the cheap build by also un-optimizing the
+# code the oracle runs. Measured with `cargo rustc -p remu64 --test differential
+# -- -C opt-level=0`, which *can* express it for one target: the differential
+# oracle runs in 4.7 s with library and test crate both at 3, **5.2 s with the
+# library at 3 and the test crate at 0**, and 16.3 s with both at 0. So a tree
+# whose harness lived in its own package could have the cheap build *and* keep
+# ~90% of the runtime. That is a real structural win and a large change; it is
+# named here so the next person measures it rather than assuming it either way.
+#
+# Named `sweep` and not `mutants` on purpose: Cargo puts a custom profile's
+# artifacts in `target/<profile>/`, and `target/mutants/` is already where
+# `cargo xtask mutants` writes each run's outcome directory and its build
+# scratch. Two owners of one directory, one of whom is `cargo clean`.
+[profile.sweep]
+inherits = "dev"
+debug = false
+
+# `inherits = "dev"` carries `[profile.dev.package.remu64]` across whole,
+# `opt-level = 3` included, so this override is what actually makes the package
+# unoptimized. Setting only `[profile.sweep] opt-level = 0` above would leave
+# remu64 at 3 and change nothing — verified with `cargo build -p remu64 --lib
+# --profile sweep -v`.
+[profile.sweep.package.remu64]
+opt-level = 0
 overflow-checks = true
 debug-assertions = true
 

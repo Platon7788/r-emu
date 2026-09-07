@@ -10,6 +10,11 @@ use remu64::{Engine, EngineMode, Permission, Register, memory::MemoryTrait as _}
 
 const CODE: u64 = 0x1000;
 const STACK_TOP: u64 = 0x7800;
+/// RFLAGS bit 1, which the architecture hardwires to 1 — it reads as set on
+/// every real CPU and no instruction can clear it. `Flags::RESERVED1` in
+/// `cpu.rs` is the same bit; it is spelled out here so this file's assertions
+/// do not depend on the name the engine happens to give it.
+const RESERVED1: u64 = 1 << 1;
 
 fn engine(mode: EngineMode) -> Engine<remu64::OwnedMemory> {
     let mut engine = Engine::new(mode);
@@ -268,6 +273,11 @@ fn pushfq_pushes_the_live_flags_and_popfq_can_clear_them() {
     assert_eq!(flags & ZF, 0, "popfq could not clear ZF");
     assert_eq!(flags & CF, 0, "popfq could not clear CF");
     assert_eq!(
+        flags & RESERVED1,
+        RESERVED1,
+        "popfq cleared the hardwired bit 1"
+    );
+    assert_eq!(
         e.reg_read(Register::RSP),
         STACK_TOP,
         "popfq must release its eight bytes"
@@ -283,4 +293,55 @@ fn pushfq_pushes_the_live_flags_and_popfq_can_clear_them() {
     e.memory.write(CODE, &[0x9D]).unwrap();
     e.emu_start(CODE, 0, 0, 1).unwrap();
     assert_eq!(e.flags_read().bits() & (ZF | CF), ZF | CF);
+    assert_eq!(
+        e.flags_read().bits() & RESERVED1,
+        RESERVED1,
+        "popfq cleared the hardwired bit 1"
+    );
+}
+
+/// **RFLAGS bit 1 is hardwired to 1**, and `POPF*` must produce it set whatever
+/// the popped image says — which is a rule with *two* halves, because the image
+/// can have the bit clear or set and the handler must answer 1 either way.
+///
+/// Found by mutation testing, and it is worth recording why it was invisible.
+/// `execute_popfq` ends `... | Flags::RESERVED1`; replacing that `|` with `^`
+/// survived the whole suite. The two operators agree on the half the line's own
+/// comment defends — a popped image with bit 1 *clear*, where `0 | 1` and
+/// `0 ^ 1` are both 1 — and disagree on the other, where `^` **clears** a bit
+/// the architecture never lets be 0. Every existing `POPF` test used an image
+/// with bit 1 already set (`0x202`, and `stack32.rs`'s `IMAGE_ALL_SET`), so the
+/// input reached the line every time and nothing looked at the answer.
+///
+/// Both halves are pinned here, at all three widths, so neither operator nor
+/// either direction can go unobserved again.
+#[test]
+fn popf_produces_the_hardwired_bit_one_whatever_the_image_says() {
+    // POPFQ (0x9D), POPFD is the same opcode at 32 bits, POPFW takes 0x66.
+    for (name, code, width) in [
+        ("popfq", vec![0x9Du8], 8usize),
+        ("popfw", vec![0x66, 0x9D], 2),
+    ] {
+        for (half, image) in [
+            ("image with bit 1 clear", 0x0u64),
+            ("image with bit 1 set", RESERVED1),
+            ("image with every bit set", u64::MAX),
+        ] {
+            let mut e = engine(EngineMode::Mode64);
+            // Start with bit 1 clear so a handler that merely preserves what it
+            // had cannot pass by accident.
+            e.reg_write(Register::RFLAGS, 0);
+            e.memory.write(STACK_TOP - 8, &image.to_le_bytes()).unwrap();
+            e.reg_write(Register::RSP, STACK_TOP - 8);
+            e.memory.write(CODE, &code).unwrap();
+            e.emu_start(CODE, 0, 0, 1).unwrap();
+
+            assert_eq!(
+                e.flags_read().bits() & RESERVED1,
+                RESERVED1,
+                "{name} with an {half} left RFLAGS.1 clear; the architecture \
+                 hardwires it to 1 (width {width})"
+            );
+        }
+    }
 }
