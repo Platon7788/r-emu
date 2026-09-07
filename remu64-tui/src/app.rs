@@ -37,8 +37,26 @@ pub enum Goto {
     End,
 }
 
+/// Everything needed to resume a run from instruction `instruction_index`
+/// without replaying from zero.
+///
+/// The TUI lets the user seek anywhere in a trace of up to a million
+/// instructions, and the only way to show the state at instruction 700,000 is
+/// to have executed 700,000 instructions. Snapshots are taken every
+/// `snapshot_interval` instructions so a seek re-executes at most that many
+/// rather than all of them; `Snapshots::find_optimal_start` picks the latest one
+/// at or before the target.
+///
+/// `logs` is carried along rather than recomputed because hook output is not a
+/// function of CPU state — a hook that logged on the way past instruction 12
+/// will not log again when the seek resumes from instruction 700,000, so a
+/// snapshot that dropped the log would silently lose everything before it.
+///
+/// `pub(crate)` deliberately: this is the seek machinery's own bookkeeping, and
+/// its `engine` field would hand a consumer a mutable clone of the emulator
+/// mid-run with no defined contract about what may be done to it.
 #[derive(Clone)]
-pub struct Snapshot<M: MemoryTrait + Clone, H: Clone> {
+pub(crate) struct Snapshot<M: MemoryTrait + Clone, H: Clone> {
     pub engine: Engine<CowMemory<M>>,
     pub config: crate::VmConfig<H>,
     pub instruction_index: usize,

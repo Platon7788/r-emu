@@ -1,3 +1,34 @@
+//! Guest address space, as a trait rather than a data structure.
+//!
+//! [`Engine`](crate::Engine) is generic over [`MemoryTrait`], so what backs the
+//! guest's memory is the consumer's choice: [`OwnedMemory`] holds pages the way
+//! Unicorn does, [`CowMemory`] lays a copy-on-write overlay over a read-only
+//! backing — which is how `rdex` runs a minidump without being able to write to
+//! it — and `remu64-protocol` answers the same trait over a socket. Page size is
+//! a const generic (`PS`), defaulting to
+//! [`DEFAULT_PAGE_SIZE`].
+//!
+//! Two conventions run through the whole module and are worth reading before
+//! implementing the trait:
+//!
+//! * **A fault names the byte that could not be satisfied, not the access.**
+//!   An access is served region by region; the address and size in an
+//!   [`EmulatorError::UnmappedMemory`] are where it stopped and what was left,
+//!   which is the only pair that names a page a repair can act on. The engine
+//!   forwards that pair to the fault hooks unchanged.
+//! * **Presence and permission are different questions.**
+//!   [`MemoryTrait::is_mapped`] answers the first; a successful read answers
+//!   neither on its own, because a mapped page with no `READ` fails it. Mapping
+//!   over a page that is present but unreadable replaces real data with zeroes,
+//!   so the distinction is not pedantic.
+//!
+//! Most of the trait has a default body written in terms of
+//! [`find_region`](MemoryTrait::find_region) and
+//! [`permissions`](MemoryTrait::permissions); an implementor supplies those,
+//! plus [`map`](MemoryTrait::map)/[`unmap`](MemoryTrait::unmap)/
+//! [`protect`](MemoryTrait::protect), and overrides the rest only to be faster
+//! or to answer differently on purpose.
+
 use crate::DEFAULT_PAGE_SIZE;
 use crate::error::{AccessKind, EmulatorError, Result};
 use bit_vec::BitVec;
@@ -23,54 +54,128 @@ fn assert_valid_region(addr: u64, size: usize, page_size: u64, operation: &str) 
 }
 
 bitflags! {
+    /// What a mapped region allows.
+    ///
+    /// A region carries one of these whether or not any bit is set: an empty
+    /// `Permission` is a page that is *present and refuses everything*, which
+    /// is why [`MemoryTrait::is_mapped`] exists and why a read probe is not a
+    /// mapping test. The engine checks these on every guest access; the
+    /// exception is [`MemoryTrait::write_code`], which bypasses them on purpose
+    /// so a host can seed a page the guest itself may not write.
+    ///
+    /// No relationship between the bits is implied here — but the engine's
+    /// fetch path imposes one, and it catches people out: **`EXEC` without
+    /// `READ` does not execute.** `Engine::check_executable` asks only for
+    /// `EXEC` and is satisfied, then the fetch itself goes through
+    /// [`MemoryTrait::read`] and is denied. A fault hook that grants exactly
+    /// the `EXEC` it was asked for will fault again on the retry.
     #[derive(Debug, Clone, Copy)]
     pub struct Permission: u32 {
+        /// Present, and refuses every access.
         const NONE = 0;
+        /// Data reads are allowed.
         const READ = 1 << 0;
+        /// Data writes are allowed. Independent of `READ`.
         const WRITE = 1 << 1;
+        /// Instruction fetch is allowed — but see the note above: on its own it
+        /// is not enough to execute from, because the fetch reads.
         const EXEC = 1 << 2;
+        /// All three. What a test or a scratch mapping usually wants, and what
+        /// nothing modelling a real process should.
         const ALL = Self::READ.bits() | Self::WRITE.bits() | Self::EXEC.bits();
     }
 }
 
 /// **IMPORTANT: Memory regions must be aligned to page boundaries.**
+///
+/// One contiguous run of guest bytes with a single [`Permission`]. Regions are
+/// split and merged as `map`/`unmap`/`protect` carve them up, so a caller must
+/// not assume the region containing an address is the one it was mapped with.
 #[derive(Clone)]
 pub struct MemoryRegion {
+    /// Guest address of `data[0]`.
     pub address: u64,
+    /// The bytes. Its length is the region's size; there is no separate field.
     pub data: Vec<u8>,
+    /// Applies to the whole region — a region is precisely a run of bytes that
+    /// share one permission set.
     pub permissions: Permission,
 }
 /// **IMPORTANT: Memory regions must be aligned to page boundaries.**
+///
+/// A borrowed [`MemoryRegion`], which is what
+/// [`MemoryTrait::find_region`] hands back so that an implementor whose bytes
+/// live somewhere it does not own — a memory-mapped dump, another process — can
+/// answer without copying.
+///
+/// The lifetime is the one thing to be careful with. `data` is a public `Copy`
+/// field, so a `MemoryRegionRef<'a>` handed out with a lifetime longer than the
+/// borrow of `self` lets a caller keep the slice after the owner is gone;
+/// `rdex`'s `minidump_memory.rs` documents that trap in full, and it is why the
+/// trait's signature says `MemoryRegionRef<'_>`.
 #[derive(Clone)]
 pub struct MemoryRegionRef<'a> {
+    /// Guest address of `data[0]`.
     pub address: u64,
+    /// The bytes, borrowed from whatever owns them.
     pub data: &'a [u8],
+    /// The whole region's permissions.
     pub permissions: Permission,
 }
 /// **IMPORTANT: Memory regions must be aligned to page boundaries.**
+///
+/// The mutable counterpart of [`MemoryRegionRef`], returned by
+/// [`MemoryTrait::find_region_mut`]. Writing through `data` **bypasses
+/// `permissions` entirely** — the field is here to be read, and the caller that
+/// went looking for a mutable region is the one answerable for having checked
+/// it. A backing that cannot hand out mutable bytes at all (a read-only dump)
+/// answers `None` rather than lying.
 pub struct MemoryRegionMut<'a> {
+    /// Guest address of `data[0]`.
     pub address: u64,
+    /// The bytes, mutably borrowed. Writing here is not permission-checked.
     pub data: &'a mut [u8],
+    /// The whole region's permissions, for the caller to honour or to bypass
+    /// deliberately.
     pub permissions: Permission,
 }
 
+/// The six accessors every region shape has, defined once.
+///
+/// The owned, borrowed and mutably-borrowed regions differ only in how they
+/// hold `data`, and all three are public, so writing these out three times
+/// would be three chances for them to drift apart.
 macro_rules! region {
     ($name:ident) => {
+        /// First address in the region.
         pub fn start(&self) -> u64 {
             self.address
         }
+        /// One past the last address — the region is half-open, `[start, end)`.
         pub fn end(&self) -> u64 {
             self.address + self.data.len() as u64
         }
+        /// `start..end`, for the half-open arithmetic the region splitting is
+        /// written in.
         pub fn range(&self) -> Range<u64> {
             self.start()..self.end()
         }
+        /// Whether `addr` is one of this region's bytes. `end()` itself is not.
         pub fn contains(&self, addr: u64) -> bool {
             self.range().contains(&addr)
         }
+        /// Length in bytes, which is `data.len()`.
         pub fn size(&self) -> usize {
             (self.end() - self.start()) as usize
         }
+        /// Index into `data` for the guest address `addr`.
+        ///
+        /// # Panics
+        ///
+        /// If `addr` is outside the region. Every caller here has already
+        /// established containment — usually by having found the region *by*
+        /// this address — so a failure is a bug in the lookup and not a
+        /// condition to hand back as an error.
         pub fn offset(&self, addr: u64) -> usize {
             assert!(self.contains(addr));
             (addr - self.address) as usize
@@ -105,6 +210,7 @@ impl MemoryRegion {
             data: vec![0; size],
         }
     }
+    /// Borrow this region in the shape [`MemoryTrait::find_region`] returns.
     pub fn as_ref(&self) -> MemoryRegionRef<'_> {
         MemoryRegionRef {
             address: self.address,
@@ -112,6 +218,8 @@ impl MemoryRegion {
             permissions: self.permissions,
         }
     }
+    /// Borrow this region mutably, in the shape
+    /// [`MemoryTrait::find_region_mut`] returns.
     pub fn as_mut(&mut self) -> MemoryRegionMut<'_> {
         MemoryRegionMut {
             address: self.address,
@@ -317,6 +425,30 @@ fn protect_range(
     Ok(())
 }
 
+/// A guest address space the engine can run against.
+///
+/// # What an implementor actually has to write
+///
+/// Six methods have no default: [`find_region`](Self::find_region),
+/// [`find_region_mut`](Self::find_region_mut), [`permissions`](Self::permissions),
+/// [`map`](Self::map), [`unmap`](Self::unmap) and [`protect`](Self::protect).
+/// Everything else — the whole read/write surface the engine actually uses — is
+/// written once here in terms of those, so a new backing gets the fault
+/// conventions right by construction rather than by remembering them.
+///
+/// Overriding a defaulted method is for going faster or for answering
+/// *differently on purpose*, and the second case has to be argued: the
+/// defaults are where "a fault names the byte that could not be satisfied" and
+/// "a refusal is never silently an `Ok`" are enforced.
+///
+/// # `PS` is a promise about `map`, not about `read`
+///
+/// The page size is a const generic because [`CowMemory`] copies whole pages and
+/// has to agree with its base about how big one is. It constrains
+/// [`map`](Self::map)/[`unmap`](Self::unmap)/[`protect`](Self::protect), whose
+/// arguments must be page-aligned — `OwnedMemory` *asserts* this rather than
+/// returning an error, because a misaligned map is a caller bug and not a
+/// runtime condition. Reads and writes are byte-granular and unaffected.
 pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// Find a memory region containing the given address.
     ///
@@ -447,7 +579,22 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
         Ok(())
     }
 
-    // Write bytes without permission checks - used for loading code
+    /// Write `data` at `addr` **without checking [`Permission::WRITE`]**.
+    ///
+    /// This is how a host seeds guest memory: the code a run is about to
+    /// execute lives on a page that is `READ | EXEC`, and an image's `.rdata`
+    /// is not writable either, so a permission-respecting write cannot place
+    /// them. Every other rule still applies — the page must be *mapped*, and an
+    /// unmapped one is refused with [`EmulatorError::UnmappedMemory`] carrying
+    /// [`AccessKind::Write`].
+    ///
+    /// Not on any guest path. Nothing the emulated program does reaches it;
+    /// this is the host's own door, and using it to service a guest store would
+    /// make every `PermissionDenied` in the engine a lie.
+    ///
+    /// It is **not atomic**: the walk writes region by region, so a call that
+    /// runs off the end of a mapping has already written the part that fit.
+    /// `tests/cow_write_code_test.rs` pins that.
     fn write_code(&mut self, addr: u64, data: &[u8]) -> Result<()> {
         let mut offset = 0;
         let mut current_addr = addr;
@@ -475,42 +622,59 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
         Ok(())
     }
 
+    /// Read one byte.
+    ///
+    /// This and the seven fixed-width helpers after it are defined in terms of
+    /// [`read`](Self::read)/[`write`](Self::write), which gives them three
+    /// properties worth stating once: they are permission-checked, they are
+    /// **little-endian**, and they are **not atomic**. A value straddling two
+    /// regions is transferred in pieces and can fault half-way, having already
+    /// moved the part that fit — there is no wider guarantee here than the byte
+    /// loop underneath provides.
     fn read_u8(&self, addr: u64) -> Result<u8> {
         let mut buf = [0u8; 1];
         self.read(addr, &mut buf)?;
         Ok(buf[0])
     }
 
+    /// Two bytes, little-endian. See [`read_u8`](Self::read_u8).
     fn read_u16(&self, addr: u64) -> Result<u16> {
         let mut buf = [0u8; 2];
         self.read(addr, &mut buf)?;
         Ok(u16::from_le_bytes(buf))
     }
 
+    /// Four bytes, little-endian. See [`read_u8`](Self::read_u8).
     fn read_u32(&self, addr: u64) -> Result<u32> {
         let mut buf = [0u8; 4];
         self.read(addr, &mut buf)?;
         Ok(u32::from_le_bytes(buf))
     }
 
+    /// Eight bytes, little-endian. See [`read_u8`](Self::read_u8).
     fn read_u64(&self, addr: u64) -> Result<u64> {
         let mut buf = [0u8; 8];
         self.read(addr, &mut buf)?;
         Ok(u64::from_le_bytes(buf))
     }
 
+    /// Store one byte. See [`read_u8`](Self::read_u8) for what these helpers
+    /// do and do not guarantee.
     fn write_u8(&mut self, addr: u64, value: u8) -> Result<()> {
         self.write(addr, &[value])
     }
 
+    /// Store two bytes, little-endian.
     fn write_u16(&mut self, addr: u64, value: u16) -> Result<()> {
         self.write(addr, &value.to_le_bytes())
     }
 
+    /// Store four bytes, little-endian.
     fn write_u32(&mut self, addr: u64, value: u32) -> Result<()> {
         self.write(addr, &value.to_le_bytes())
     }
 
+    /// Store eight bytes, little-endian.
     fn write_u64(&mut self, addr: u64, value: u64) -> Result<()> {
         self.write(addr, &value.to_le_bytes())
     }
@@ -537,6 +701,19 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
     fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()>;
 }
 
+/// A guest address space this crate owns outright: a sorted map of regions,
+/// each holding its own `Vec<u8>`.
+///
+/// The Unicorn-shaped default, and what [`Engine::new`](crate::Engine::new)
+/// gives you. Nothing is allocated until [`map`](MemoryTrait::map), and an
+/// address with no region is genuinely absent rather than zero — which is the
+/// property `rdex` learned to want the hard way, and why nothing here fills a
+/// gap on a caller's behalf.
+///
+/// `map` refuses to overlap an existing region with
+/// [`EmulatorError::InvalidArgument`]; `unmap` and `protect` split regions they
+/// only partly cover, so the region containing an address is not necessarily
+/// the one that was mapped there.
 pub struct OwnedMemory<const PS: u64 = DEFAULT_PAGE_SIZE> {
     regions: BTreeMap<u64, MemoryRegion>,
 }
@@ -548,11 +725,17 @@ impl<const PS: u64> Default for OwnedMemory<PS> {
 }
 
 impl<const PS: u64> OwnedMemory<PS> {
+    /// An address space with nothing mapped, where every access faults.
     pub fn new() -> Self {
         Self {
             regions: BTreeMap::new(),
         }
     }
+    /// Every region, in ascending address order.
+    ///
+    /// The count is not stable across `unmap`/`protect`, which split regions —
+    /// a caller asserting on it is asserting on the splitting, not on what the
+    /// guest can reach.
     pub fn regions(&self) -> impl Iterator<Item = &MemoryRegion> {
         self.regions.values()
     }
@@ -629,6 +812,31 @@ impl<const PS: u64> MemoryTrait<PS> for OwnedMemory<PS> {
     }
 }
 
+/// A writable address space over a backing that cannot be written.
+///
+/// Reads fall through to `base`; the first write to a page copies that page
+/// into an overlay and every later access to it is served from there. That is
+/// what lets `rdex` run a guest out of a memory-mapped minidump — the dump is
+/// read-only and shared, and the guest still gets to store.
+///
+/// Three consequences that are not obvious from the shape:
+///
+/// * **A page the base will not hand over is not copied.** If the base has the
+///   page but refuses to read it, `copy_page` raises
+///   [`EmulatorError::PermissionDenied`] rather than filling the overlay with
+///   zeroes. There is no honest way to invent those bytes.
+/// * **`unmap` of a base-backed page is refused**, with a message
+///   `tests/memory_model_test.rs` compares verbatim. Dropping the overlay copy
+///   would leave the page mapped with the base's *original* bytes and silently
+///   discard the modifications; [`reset_to_base`](Self::reset_to_base) is the
+///   deliberate way to do that.
+/// * **`map` will not shadow the base.** A page the base already holds cannot
+///   have a fresh zeroed overlay laid over it, which is what stops a fault hook
+///   from turning a permission problem into invented data.
+///
+/// A Bloom filter over page addresses keeps the common case — a read of a page
+/// with no overlay — from touching the overlay map at all. It is consulted only
+/// as a negative test, so a false positive costs a lookup and nothing else.
 #[derive(Clone)]
 pub struct CowMemory<T: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     base: T,
@@ -639,6 +847,8 @@ pub struct CowMemory<T: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
 }
 
 impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
+    /// Wrap `base` with an empty overlay: every read still comes from the base,
+    /// and nothing is copied until something is written.
     pub fn new(base: T) -> Self {
         let filter_size = 4096; // 512 bytes for 4096 bits
         Self {
@@ -670,10 +880,34 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
         self.page_filter[hash]
     }
 
+    /// The backing, unmodified — reading through it sees the original bytes,
+    /// not the overlay's.
+    ///
+    /// The backing as an object — **not** a window on "memory before my
+    /// writes".
+    ///
+    /// The reason it is public is a test, and a good one:
+    /// `remu64-protocol/tests/remote_memory_test.rs` reaches through here to
+    /// ask its socket peer *how many writes it was actually sent*, and asserts
+    /// zero — the whole claim of that suite being that a `CowMemory` over a
+    /// write-refusing peer absorbs every store instead of forwarding it. That
+    /// question can only be asked of the base, so this stays.
+    ///
+    /// It is not a way to read "the state before my writes". Reading around the
+    /// overlay by accident is exactly what a copy-on-write wrapper exists to
+    /// prevent; use it to interrogate the backing *as an object*, not as
+    /// memory.
     pub fn base(&self) -> &T {
         &self.base
     }
 
+    /// The pages that have been copied out of the base, in ascending address
+    /// order — which is to say, everything the guest has modified.
+    ///
+    /// The region *count* is a fact about the copying, not about the guest: a
+    /// write to two adjacent pages produces two regions and they are never
+    /// merged. `tests/memory_region_split_test.rs` asserts on it for exactly
+    /// that reason.
     pub fn overlay_regions(&self) -> impl Iterator<Item = &MemoryRegion> {
         self.overlay.values()
     }

@@ -1,3 +1,20 @@
+//! Turning a guest address into `module!function+0x…`.
+//!
+//! [`PeSymbolizer`] resolves lazily: it takes the module ranges up front and
+//! analyzes a module's symbols only when an address lands inside it, because a
+//! Windows process has hundreds of modules and a trace touches a handful.
+//!
+//! Two kinds of symbol, and the difference decides what an answer means.
+//! Exports and imports are **point** symbols — an address and a name — so an
+//! address a few instructions into a function matches none of them. Function
+//! *extents* come only from a PDB, which is why
+//! [`ResolvedSymbol::offset`](crate::symbolizer::ResolvedSymbol) is measured
+//! from the module base rather than from a function whenever no name was
+//! found. Built without the `pdb-symbols` feature the range side stays empty
+//! and every answer is module+offset; `RangeBuckets::add_range` below carries
+//! the argument for why that is a fact about PDBs rather than an accident of
+//! the feature split.
+
 use std::collections::HashMap;
 #[cfg(feature = "pdb-symbols")]
 use std::path::Path;
@@ -19,10 +36,22 @@ struct ModuleRange {
     symbol: SymbolInfo,
 }
 
+/// The `RSDS` debug-directory record identifying the PDB that matches an
+/// image.
+///
+/// The three fields together are the symbol-server lookup key: a PDB is
+/// accepted for an image only if the GUID *and* the age both match, which is
+/// what stops a rebuild's symbols being applied to an older binary.
 #[derive(Debug, Clone)]
 pub struct PdbInfo {
+    /// The build's signature GUID, in the byte order the debug directory
+    /// stores it — not the mixed-endian text form a symbol-server path uses.
     pub guid: [u8; 16],
+    /// The rebuild counter. Bumped on every incremental link, so it
+    /// distinguishes two PDBs that share a GUID.
     pub age: u32,
+    /// The PDB path as the linker recorded it, which is a path on the *build*
+    /// machine and usually does not exist locally.
     pub filename: String,
 }
 
@@ -176,6 +205,16 @@ fn read_cstring(memory: &dyn MemoryTrait, mut address: u64) -> Result<String> {
 }
 
 impl PeSymbolizer {
+    /// Build a symbolizer over `process`'s module list.
+    ///
+    /// Only the module *ranges* are read here, sorted by start address; the
+    /// per-module export and PDB analysis is deferred until an address
+    /// actually falls inside one, because a Windows process has well over a
+    /// hundred modules and a trace usually touches two.
+    ///
+    /// Takes `process` by value: the module list is copied out and the process
+    /// is not retained, so a symbolizer can outlive the loader it was built
+    /// from.
     pub fn new<P: ProcessTrait>(process: P) -> Self {
         // Pre-populate module ranges cache sorted by start address
         let mut module_ranges: Vec<ModuleRange> = process
@@ -237,6 +276,19 @@ impl PeSymbolizer {
             .map(String::as_str)
     }
 
+    /// Look `address` up in what has **already** been analyzed, without
+    /// touching guest memory.
+    ///
+    /// The difference from
+    /// [`resolve_address`](crate::symbolizer::Symbolizer::resolve_address) is
+    /// that this cannot analyze a module on demand — it needs no `&mut self`
+    /// and no memory to read exports from — so it answers `None` for an
+    /// address in a module nothing has visited yet. Use it when the caller
+    /// only wants an answer that is free, and the trait method when the
+    /// answer matters.
+    ///
+    /// Range symbols are tried before point symbols, so a hit inside a
+    /// PDB-known function beats an export that happens to start elsewhere.
     pub fn resolve_symbol_with_offset(&self, address: u64) -> Option<ResolvedSymbol<'_>> {
         if let Some(symbol) = self.procedure_buckets.find_symbol_with_offset(address) {
             Some(symbol)
@@ -247,6 +299,13 @@ impl PeSymbolizer {
         }
     }
 
+    /// The [`PdbInfo`] found in the module at `base_address`, if that module
+    /// has been analyzed and carried an `RSDS` record.
+    ///
+    /// Two different `None`s, collapsed: the module has not been analyzed
+    /// yet, and the module was analyzed and had no debug directory. The
+    /// cache distinguishes them internally (`Option<Option<_>>`); callers so
+    /// far have not needed to.
     pub fn get_pdb_info(&self, base_address: u64) -> Option<&PdbInfo> {
         self.pdb_info_cache.get(&base_address)?.as_ref()
     }

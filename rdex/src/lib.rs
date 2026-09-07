@@ -9,6 +9,10 @@
 //! line a reviewer sees in the diff. A crate that already contains `unsafe`
 //! cannot use `forbid`, but it can still make each instance argue for itself.
 #![deny(unsafe_code)]
+// Every public item carries a doc comment, and this is what keeps it that way:
+// `cargo xtask gate` runs clippy with `-D warnings`, so a new `pub` item with
+// nothing to say about itself fails the gate rather than accumulating quietly.
+#![warn(missing_docs)]
 
 pub mod address_space;
 pub mod api_census;
@@ -67,21 +71,49 @@ use minidump::MmapMinidump;
 
 use crate::symbolizer::Symbolizer;
 
+/// The crate's front door: the two-step *load a dump, get an executor* path,
+/// without importing the four types it goes through.
+///
+/// Every function here forwards to an inherent constructor and adds nothing.
+/// It exists so that the common case reads as two lines — see
+/// `examples/string_encryption_fun.rs` — while a caller doing anything else
+/// uses [`MinidumpLoader`] and [`FunctionExecutor`] directly. A process source
+/// that is not a minidump (a [`PeProcess`], say) skips the first step and goes
+/// straight to [`create_executor`](Self::create_executor).
 pub struct DumpExec;
 
 impl DumpExec {
+    /// Open and parse a minidump from disk, owning the mapping.
+    ///
+    /// The `'static` is real rather than a leak: the returned loader owns the
+    /// `MmapMinidump` it borrows from. Use
+    /// [`from_minidump`](Self::from_minidump) when the mapping is already open
+    /// and should outlive or be shared with the loader.
     pub fn load_minidump<P: AsRef<std::path::Path>>(path: P) -> Result<MinidumpLoader<'static>> {
         MinidumpLoader::load(path)
     }
 
+    /// Parse a minidump the caller has already mapped, borrowing it.
+    ///
+    /// The loader is tied to `dump`'s lifetime, which is what lets two loaders
+    /// share one mapping — a WoW64 dump's two views, for instance.
     pub fn from_minidump<'a>(dump: &'a MmapMinidump) -> Result<MinidumpLoader<'a>> {
         MinidumpLoader::from_minidump(dump)
     }
 
+    /// Build a guest over `process` and return the executor that calls into
+    /// it. Trace lines will carry bare addresses; use
+    /// [`create_executor_with_symbolizer`](Self::create_executor_with_symbolizer)
+    /// for names.
     pub fn create_executor<P: ProcessTrait>(process: &P) -> Result<FunctionExecutor<'_>> {
         FunctionExecutor::new(process)
     }
 
+    /// [`create_executor`](Self::create_executor) with symbol resolution
+    /// installed, so a trace reads `module!function+0x…`.
+    ///
+    /// The symbolizer is consulted only while tracing, so this costs nothing
+    /// on a run that never turns tracing on.
     pub fn create_executor_with_symbolizer<P: ProcessTrait>(
         process: &P,
         symbolizer: Box<dyn Symbolizer>,

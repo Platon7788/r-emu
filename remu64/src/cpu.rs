@@ -1,8 +1,73 @@
+//! Architectural state: what a register is here, and what [`CpuState`] holds.
+//!
+//! # Registers are named, not numbered
+//!
+//! [`Register`] has one variant per architectural register *name*, so `RAX`,
+//! `EAX`, `AX`, `AL` and `AH` are five variants that all reach `regs[0]`. That
+//! is what lets an accessor take a decoded operand and do the right width
+//! without a separate size argument, and it is why
+//! [`Register::parent_64`] exists: to get back to the storage.
+//!
+//! # Reading a register: two lanes
+//!
+//! Every accessor comes in a panicking form ([`CpuState::read_reg`]) and a
+//! fallible one ([`CpuState::try_read_reg`]). They are not two styles of the
+//! same thing: the first is for a register named in source, where the wrong
+//! class is a bug in the file you are reading; the second is for a register that
+//! arrived from a decoded instruction, a socket or a user. Keep the panicking
+//! lane off any path that takes a register from outside.
+//!
+//! # What is state here and is not modelled
+//!
+//! [`CpuState`] holds several fields the engine stores faithfully and never
+//! *acts* on — the descriptor-table registers, `CR0`, and nine of the
+//! [`Flags`]. They exist so that `PUSHF`, `SGDT`, `SMSW` and their neighbours
+//! report something a protected binary recognises, and so that a host can set
+//! them. Each says so on its own doc; the one most likely to surprise is
+//! [`Flags::TF`], which does not single-step anything.
+
 use crate::error::{EmulatorError, Result};
 use crate::f80::{Class, F80};
 use bitflags::bitflags;
 use std::fmt;
 
+/// Every register this engine can name, at every width.
+///
+/// # What the families are, and which of them a guest can reach
+///
+/// * **General purpose**, at four widths — `RAX`/`EAX`/`AX`/`AL`/`AH` and the
+///   same for the other fifteen. All of them index the same sixteen `u64`s;
+///   [`parent_64`](Self::parent_64) maps a name back to its storage and
+///   [`size`](Self::size) gives the width in bytes.
+/// * **`RIP` and `RFLAGS`**, which are readable and writable through the same
+///   accessors as a GPR. Writing `RIP` from a hook is how a consumer redirects
+///   execution — with the caveats in
+///   [`HookManager`](crate::hooks::HookManager#redirect--only-from-hooks-that-run-during-execution).
+/// * **The six segment registers.** Reading one yields its **selector**, not
+///   its base. The base is a separate field a *host* sets
+///   ([`Engine::set_gs_base`](crate::Engine::set_gs_base)); no guest
+///   instruction moves it.
+/// * **`XMM0`-`XMM31` and `YMM0`-`YMM31`**, which are the same storage seen at
+///   two widths — `XMM`*n* is the low half of `YMM`*n*. The upper sixteen of
+///   each exist in [`CpuState`] and are addressable through this API, but **no
+///   guest instruction can reach them**: they require an EVEX encoding, and
+///   `engine/evex.rs` refuses those by feature rather than running them on a VEX
+///   handler.
+/// * **`K0`-`K7`**, the AVX-512 mask registers, present on the same terms: real
+///   storage, no encoding that touches it.
+///
+/// # Why there is no `MM0`-`MM7`
+///
+/// MMX is absent by decision, not oversight, and the absence is consistent all
+/// the way down: no storage here, `CPUID` reports the feature off, and every
+/// `MM`-operand encoding is refused. See the [crate root](crate) for the
+/// measurement behind that.
+///
+/// The variants themselves carry no documentation, deliberately. They are the
+/// architecture's own register names, they mean exactly what the manual says
+/// they mean, and a hundred and forty-eight lines of `/// The RCX register.`
+/// would bury the four paragraphs above without adding anything to them.
+#[allow(missing_docs)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Register {
     RAX,
@@ -156,6 +221,13 @@ pub enum Register {
 }
 
 impl Register {
+    /// Width in bytes of the register this name denotes.
+    ///
+    /// A property of the *name*, not of the storage: `AL` is 1 and `RAX` is 8
+    /// though both live in `regs[0]`. The two answers worth checking before
+    /// relying on them are the segment registers, which are 2 (a selector, not
+    /// the 8-byte base beside it), and `K0`-`K7`, which are 8 because an
+    /// AVX-512BW mask is 64 bits wide however few of them an instruction uses.
     pub fn size(&self) -> usize {
         use Register::*;
         match self {
@@ -177,6 +249,17 @@ impl Register {
         }
     }
 
+    /// The 64-bit register this name is part of, or `None` if it is not part
+    /// of one.
+    ///
+    /// The way to ask "do these two operands touch the same storage?", which a
+    /// bare `==` cannot answer: `AH` and `AL` are different variants and the
+    /// same byte-pair of `RAX`. `None` covers the vector and mask files and the
+    /// segment registers - the last of these because a selector is not a slice
+    /// of any 64-bit register, whatever `size()` reports.
+    ///
+    /// `RIP` and `RFLAGS` map to themselves. They have no narrower spellings
+    /// here, so the identity is the honest answer rather than a special case.
     pub fn parent_64(&self) -> Option<Register> {
         use Register::*;
         match self {
@@ -202,6 +285,12 @@ impl Register {
         }
     }
 
+    /// Whether this names a 128-bit vector register.
+    ///
+    /// `XMM`*n* and `YMM`*n* are the same storage, so this is a question about
+    /// the *name* and about which accessor will take it: it is exactly the set
+    /// [`CpuState::try_read_xmm`] accepts. `YMM0` answers `false` here even
+    /// though its low half is `XMM0`.
     pub fn is_xmm(&self) -> bool {
         use Register::*;
         matches!(
@@ -240,6 +329,9 @@ impl Register {
         )
     }
 
+    /// Whether this names a 256-bit vector register - the counterpart of
+    /// [`is_xmm`](Self::is_xmm), and the set [`CpuState::try_read_ymm`]
+    /// accepts.
     pub fn is_ymm(&self) -> bool {
         use Register::*;
         matches!(
@@ -294,44 +386,127 @@ fn not_in_file(reg: Register, file: &str) -> EmulatorError {
 }
 
 bitflags! {
+    /// `RFLAGS`, named bit by bit.
+    ///
+    /// **Ten of these the engine computes and acts on; the other nine it only
+    /// stores.** That split is the useful thing to know here, and it is not
+    /// visible from the SDM:
+    ///
+    /// * *Live* — `CF`, `PF`, `AF`, `ZF`, `SF`, `OF` are written by arithmetic
+    ///   and read by the conditional branches and `SETcc`; `DF` is read by every
+    ///   string operation; `RESERVED1` is forced set.
+    /// * *Stored only* — `TF`, `IF`, `IOPL`, `NT`, `RF`, `VM`, `AC`, `VIF`,
+    ///   `VIP`, `ID`. They survive `PUSHF`/`POPF` and `LAHF`/`SAHF` so a guest
+    ///   that saves and restores its flags gets them back, and `CLI`/`STI` move
+    ///   `IF`. Nothing in the engine ever reads any of them, and the one most
+    ///   likely to be assumed otherwise is [`TF`](Self::TF).
+    ///
+    /// `bits()` is the raw `u64`, which is what a trace records — a
+    /// [`Flags`] value names only the bits above, and `POPF` can leave others
+    /// set.
     #[derive(Debug, Clone, Copy)]
     pub struct Flags: u64 {
-        const CF = 1 << 0;     // Carry Flag
+        /// Carry out of the most significant bit; also the borrow for
+        /// subtraction and the bit `RCL`/`RCR`/`ADC`/`SBB` rotate through.
+        const CF = 1 << 0;
         /// Hardwired to 1 on real hardware. Modelled so PUSHF/LAHF report it
         /// and POPF/SAHF cannot clear it.
         const RESERVED1 = 1 << 1;
-        const PF = 1 << 2;     // Parity Flag
-        const AF = 1 << 4;     // Auxiliary Carry Flag
-        const ZF = 1 << 6;     // Zero Flag
-        const SF = 1 << 7;     // Sign Flag
-        const TF = 1 << 8;     // Trap Flag
-        const IF = 1 << 9;     // Interrupt Enable Flag
-        const DF = 1 << 10;    // Direction Flag
-        const OF = 1 << 11;    // Overflow Flag
-        const IOPL = 3 << 12;  // I/O Privilege Level
-        const NT = 1 << 14;    // Nested Task
-        const RF = 1 << 16;    // Resume Flag
-        const VM = 1 << 17;    // Virtual-8086 Mode
-        const AC = 1 << 18;    // Alignment Check
-        const VIF = 1 << 19;   // Virtual Interrupt Flag
-        const VIP = 1 << 20;   // Virtual Interrupt Pending
-        const ID = 1 << 21;    // ID Flag
+        /// Even parity of the **low byte** of the result, not of the whole
+        /// result.
+        const PF = 1 << 2;
+        /// Carry out of bit 3, for the BCD instructions.
+        const AF = 1 << 4;
+        /// The result was zero.
+        const ZF = 1 << 6;
+        /// Copy of the result's most significant bit.
+        const SF = 1 << 7;
+        /// Trap flag. **Stored and never acted on: setting it does not
+        /// single-step.** A guest that sets `TF` expecting a `#DB` after the
+        /// next instruction gets nothing; to step, drive the engine one
+        /// instruction at a time or install an `on_code` hook.
+        const TF = 1 << 8;
+        /// Interrupt enable. Moved by `CLI`/`STI` and read by nothing — this
+        /// engine models user-mode execution and delivers no interrupts.
+        const IF = 1 << 9;
+        /// Direction flag: string operations count down when set. One of the
+        /// live ones, and the only live flag no arithmetic instruction writes.
+        const DF = 1 << 10;
+        /// Signed overflow.
+        const OF = 1 << 11;
+        /// I/O privilege level, two bits wide. Stored only; the engine has no
+        /// privilege model, and `IN`/`OUT` reach a hook rather than a
+        /// permission check.
+        const IOPL = 3 << 12;
+        /// Nested task. Stored only; there are no task gates here.
+        const NT = 1 << 14;
+        /// Resume flag. Stored only, as debug exceptions are not delivered.
+        const RF = 1 << 16;
+        /// Virtual-8086 mode. Stored only — see
+        /// [`EngineMode::Mode16`](crate::EngineMode::Mode16), which is 16-bit
+        /// decoding on a flat address space and not a real-mode model.
+        const VM = 1 << 17;
+        /// Alignment check. Stored only: no access in this engine faults for
+        /// misalignment on account of this bit. The instructions that *do*
+        /// require alignment enforce it unconditionally.
+        const AC = 1 << 18;
+        /// Virtual interrupt flag. Stored only.
+        const VIF = 1 << 19;
+        /// Virtual interrupt pending. Stored only.
+        const VIP = 1 << 20;
+        /// Whether `CPUID` is available — settable, which is how a guest tests
+        /// for it. Stored only: `CPUID` executes here regardless.
+        const ID = 1 << 21;
     }
 }
 
+/// All architectural state, in one clonable struct.
+///
+/// Every field is public: setting a run up, saving a context and inspecting one
+/// from a hook are all direct field access, and the accessor methods on this
+/// type exist for the cases where a [`Register`] value has to be resolved to a
+/// field rather than named in source.
+///
+/// **This is what a [`Trace`](crate::trace::Trace) must reproduce exactly.**
+/// Replaying a trace's deltas onto its initial state has to be bit-equal to
+/// [`Engine::context_save`](crate::Engine::context_save), so every field here
+/// has a [`StateWrite`](crate::trace::StateWrite) arm — a field added without
+/// one is a field replay would silently leave behind.
 #[derive(Debug, Clone)]
 pub struct CpuState {
+    /// The sixteen 64-bit general-purpose registers, in the architecture's own
+    /// encoding order: `RAX`, `RCX`, `RDX`, `RBX`, `RSP`, `RBP`, `RSI`, `RDI`,
+    /// then `R8`-`R15`. Not the order [`Register`] declares them in.
     pub regs: [u64; 16],
-    pub ymm_regs: [[u128; 2]; 32], // YMM as two u128 parts: [low_128, high_128] - XMM is ymm_regs[i][0]
-    pub k_regs: [u64; 8],          // Mask registers K0-K7
+    /// The vector register file as `[low_128, high_128]` per register. `XMM`*n*
+    /// **is** `ymm_regs[n][0]`, which is why an SSE write must leave
+    /// `ymm_regs[n][1]` alone and a VEX write must zero it.
+    ///
+    /// Thirty-two entries though only sixteen are reachable: the upper half
+    /// needs an EVEX encoding, and this engine refuses those.
+    pub ymm_regs: [[u128; 2]; 32],
+    /// `K0`-`K7`. Real storage that no executable encoding reaches, for the
+    /// reason above; a host may still read and write them.
+    pub k_regs: [u64; 8],
     /// SSE control/status register (MXCSR): bits 0-5 exception flags (sticky),
     /// 6 DAZ, 7-12 exception masks, 13-14 rounding control, 15 FTZ. Only the
     /// low 16 bits are defined; 16-31 are reserved and read as zero.
     pub mxcsr: u32,
+    /// The instruction pointer. `step` advances it past the decoded instruction
+    /// *before* executing, so a handler that reads it sees the next
+    /// instruction's address — which is what the relative branches need.
     pub rip: u64,
+    /// `RFLAGS`. See [`Flags`] for which of the bits the engine acts on and
+    /// which it only carries.
     pub rflags: Flags,
+    /// The six segment registers, selector and base each. A guest can move only
+    /// the selectors.
     pub segments: SegmentRegisters,
-    pub fpu: FpuState, // x87 FPU state
+    /// The x87 stack, its control and status words, and its tag word — in the
+    /// hardware's 80-bit format rather than as `f64`s, which is a correctness
+    /// requirement and not an implementation detail. [`FpuState::st_regs`]
+    /// records why.
+    pub fpu: FpuState,
     /// Global descriptor table register, as reported by `SGDT`.
     pub gdtr: DescriptorTableRegister,
     /// Interrupt descriptor table register, as reported by `SIDT`.
@@ -412,7 +587,11 @@ pub const TSC_TICKS_PER_READ: u64 = 100;
 /// about a guest whose table is empty.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DescriptorTableRegister {
+    /// Linear address the table would start at. Zero by default, and nothing
+    /// reads it — see the type's own documentation for why that is the honest
+    /// answer rather than a placeholder.
     pub base: u64,
+    /// Size of the table minus one, as the pseudo-descriptor encodes it.
     pub limit: u16,
 }
 
@@ -641,21 +820,53 @@ impl FpuState {
     }
 }
 
+/// The six segment registers.
+///
+/// Ordinary code touches at most one of them: on Win64 `GS` carries the TEB, on
+/// Win32 `FS` does, and the other four have zero bases that no reference adds
+/// anyway. Set the one you need through
+/// [`Engine::set_gs_base`](crate::Engine::set_gs_base) or
+/// [`set_fs_base`](crate::Engine::set_fs_base) rather than by hand, so the
+/// intent is greppable.
 #[derive(Debug, Clone)]
 pub struct SegmentRegisters {
+    /// Code segment. Its selector is what a far branch writes; nothing derives
+    /// a code base from it in `Mode64`.
     pub cs: SegmentDescriptor,
+    /// Data segment.
     pub ds: SegmentDescriptor,
+    /// Extra segment.
     pub es: SegmentDescriptor,
+    /// The TEB pointer on 32-bit Windows, where user code reads `fs:[0x18]`.
     pub fs: SegmentDescriptor,
+    /// The TEB pointer on 64-bit Windows, where user code reads `gs:[0x30]`.
     pub gs: SegmentDescriptor,
+    /// Stack segment.
     pub ss: SegmentDescriptor,
 }
 
+/// One segment register: the selector a guest can move, and the descriptor
+/// fields a host supplies.
+///
+/// **Only `selector` and `base` do anything.** `selector` is what reading the
+/// register through [`Register::CS`] and friends yields and what a segment load
+/// writes; `base` is what an explicit segment prefix adds to an address. The
+/// other two are carried faithfully through a context and a trace and are read
+/// by nothing — there is no limit check and no rights check in this engine,
+/// because there is no descriptor table for one to come from. See
+/// [`DescriptorTableRegister`] for the argument.
 #[derive(Debug, Clone, Copy)]
 pub struct SegmentDescriptor {
+    /// The 16-bit selector. The only part a guest instruction can change: a
+    /// `mov ds, ax` writes this and leaves `base` exactly as it was.
     pub selector: u16,
+    /// Linear base added to a reference that carries this segment's prefix.
+    /// Established by the host; no guest instruction moves it.
     pub base: u64,
+    /// Segment limit. Stored and never enforced.
     pub limit: u32,
+    /// Type, DPL, present bit and the rest of the access-rights byte-pair.
+    /// Stored and never consulted.
     pub attributes: u16,
 }
 
@@ -693,6 +904,15 @@ impl Default for CpuState {
 }
 
 impl CpuState {
+    /// The state a user-mode thread actually starts in, not an all-zero
+    /// struct.
+    ///
+    /// Registers and the vector file are zero, but four fields are not, and the
+    /// values are chosen so a guest that inspects its environment sees a
+    /// plausible one: `MXCSR = 0x1F80` (every exception masked,
+    /// round-to-nearest), `RFLAGS = 0x202`, `CR0 = 0x8005_0033` — what `SMSW`
+    /// reports on a paged protected-mode OS — and `CS` selector `0x10`. Each is
+    /// commented at its line with what it stands for.
     pub fn new() -> Self {
         Self {
             regs: [0; 16],
@@ -839,6 +1059,14 @@ impl CpuState {
             .unwrap_or_else(|err| panic!("{}", err))
     }
 
+    /// Read the low 128 bits of a vector register.
+    ///
+    /// Accepts exactly the names [`Register::is_xmm`] answers `true` for. A
+    /// `YMM*` is **refused rather than truncated**: the two names denote the
+    /// same storage, so quietly taking one would lose the caller's statement
+    /// about which half they meant, and that is the mistake the fallible lane
+    /// exists to catch. Everything else is refused as belonging to another
+    /// register file.
     pub fn try_read_xmm(&self, reg: Register) -> Result<u128> {
         use Register::*;
         Ok(match reg {
@@ -887,6 +1115,11 @@ impl CpuState {
             .unwrap_or_else(|err| panic!("{}", err))
     }
 
+    /// Read a whole vector register as `[low_128, high_128]`.
+    ///
+    /// Accepts exactly the names [`Register::is_ymm`] answers `true` for, and
+    /// refuses `XMM*` for the reason [`try_read_xmm`](Self::try_read_xmm)
+    /// gives from the other side.
     pub fn try_read_ymm(&self, reg: Register) -> Result<[u128; 2]> {
         use Register::*;
         Ok(match reg {
@@ -935,6 +1168,21 @@ impl CpuState {
             .unwrap_or_else(|err| panic!("{}", err))
     }
 
+    /// Write a scalar register, at the width its name denotes.
+    ///
+    /// The width rules are the architecture's and they are not symmetric: a
+    /// 32-bit name (`EAX`) **zeroes the upper 32 bits** of the parent, while a
+    /// 16- or 8-bit name (`AX`, `AL`, `AH`) leaves everything above it intact.
+    /// Getting this wrong is invisible in 32-bit-only code and corrupts the
+    /// high half everywhere else, which is why it is the accessor and not the
+    /// callers that owns the rule.
+    ///
+    /// A segment name writes the **selector** and leaves the base untouched -
+    /// the same asymmetry a real `mov ds, ax` has, and the reason a host sets
+    /// bases through [`Engine::set_gs_base`](crate::Engine::set_gs_base)
+    /// instead.
+    ///
+    /// `XMM*` and `YMM*` are refused; use the vector accessors.
     pub fn try_write_reg(&mut self, reg: Register, value: u64) -> Result<()> {
         use Register::*;
         match reg {
@@ -1250,6 +1498,15 @@ impl CpuState {
             .unwrap_or_else(|err| panic!("{}", err))
     }
 
+    /// Write both halves of a vector register.
+    ///
+    /// The one accessor with no upper-half question to get wrong, which is why
+    /// it is worth preferring where a whole register is meant. Its narrower
+    /// siblings each pick a side of the SSE/VEX split —
+    /// [`try_write_xmm`](Self::try_write_xmm) zeroes bits 255:128 and
+    /// [`try_write_xmm_legacy`](Self::try_write_xmm_legacy) preserves them —
+    /// and a handler that reaches for the wrong one is wrong only once AVX
+    /// state is live, which is the hardest kind of wrong to notice.
     pub fn try_write_ymm(&mut self, reg: Register, value: [u128; 2]) -> Result<()> {
         use Register::*;
         match reg {

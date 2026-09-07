@@ -1,6 +1,10 @@
 //! Terminal UI over remu64. Rendering and input only — the emulation it
 //! displays happens in `remu64` and `rdex` — so nothing here needs `unsafe`.
 #![forbid(unsafe_code)]
+// Every public item carries a doc comment, and this is what keeps it that way:
+// `cargo xtask gate` runs clippy with `-D warnings`, so a new `pub` item with
+// nothing to say about itself fails the gate rather than accumulating quietly.
+#![warn(missing_docs)]
 
 use anyhow::Result;
 use rdex::symbolizer::Symbolizer;
@@ -19,7 +23,6 @@ pub mod protocol_server;
 mod tracer;
 mod ui;
 
-pub use app::Snapshot;
 pub use config::{Config, ConfigLoader, StackConfig};
 pub use minidump_provider::MinidumpSetupProvider;
 pub use protocol_server::ProtocolServer;
@@ -27,8 +30,23 @@ pub use tracer::{InstructionAction, InstructionActions, TracerHook, TuiContext};
 
 /// User-provided trait for VM initialization and per-frame setup
 pub trait VmSetupProvider {
+    /// The backing the guest's address space is read from — a minidump, a
+    /// remote process over `remu64-protocol`, anything.
+    ///
+    /// `Clone` is not incidental: the TUI wraps this in a
+    /// [`remu64::CowMemory`] and clones the whole engine every
+    /// `snapshot_interval` instructions so a seek does not have to replay from
+    /// zero. A backing whose clone is expensive makes seeking expensive; one
+    /// whose clone is *shallow over mutable state* makes seeking wrong.
     type Memory: MemoryTrait + Clone;
+    /// Turns addresses into names for the disassembly panel. `NoSymbolizer` is
+    /// a valid choice; the UI degrades to raw addresses.
     type Symbolizer: Symbolizer;
+    /// The consumer's own [`TracerHook`], carried on every
+    /// [`VmConfig`] this provider produces.
+    ///
+    /// Use [`remu64::hooks::NoHooks`] when there is nothing to observe — it
+    /// implements `TracerHook` with every method defaulted.
     type Hooks: TracerHook<Self::Memory>;
 
     /// Create the memory and symbolizer instances (called once)
@@ -51,8 +69,31 @@ pub trait VmSetupProvider {
 /// Configuration for the TUI itself
 #[derive(Debug, Clone)]
 pub struct TuiConfig {
+    /// Serve the guest's memory over `remu64-protocol` on this loopback port
+    /// while the TUI runs, so another tool can read the address space being
+    /// displayed. `None` starts no listener at all.
+    ///
+    /// The server refuses every write; see
+    /// [`protocol_server::ProtocolServer`].
     pub tcp_port: Option<u16>,
+    /// Ceiling on instructions executed per trace run. Reaching it ends the run
+    /// **without an error message** — the TUI shows the trace it has rather
+    /// than reporting a failure, because a run that is merely longer than the
+    /// budget has not gone wrong.
+    ///
+    /// It is therefore also the "end" the `Goto::End` key seeks to, which is
+    /// why the two are the same number and not two settings.
     pub max_instructions: usize,
+    /// How many instructions between the state snapshots that make seeking
+    /// cheap.
+    ///
+    /// The trade is memory against seek latency, and it is a real one: each
+    /// snapshot clones the whole engine, including its copy-on-write overlay.
+    /// Smaller means a seek re-executes fewer instructions and the process
+    /// holds more copies of the guest.
+    ///
+    /// It doubles as the goto step size — a seek advances by at most one
+    /// interval per frame so the UI keeps redrawing instead of freezing.
     pub snapshot_interval: usize,
 }
 
@@ -66,28 +107,36 @@ impl Default for TuiConfig {
     }
 }
 
-impl TuiConfig {
-    pub fn with_tcp_port(mut self, port: u16) -> Self {
-        self.tcp_port = Some(port);
-        self
-    }
-
-    pub fn with_max_instructions(mut self, max: usize) -> Self {
-        self.max_instructions = max;
-        self
-    }
-
-    pub fn with_snapshot_interval(mut self, interval: usize) -> Self {
-        self.snapshot_interval = interval;
-        self
-    }
-}
-
 /// Configuration for a single trace run
 #[derive(Clone)]
 pub struct VmConfig<H> {
+    /// Where the run is finished. The engine stops when RIP reaches it,
+    /// *before* executing anything there.
+    ///
+    /// Every provider in this workspace sets it to a sentinel it pushed as the
+    /// return address of the function under test — a non-canonical address such
+    /// as `0xFFFF800000000000` — so "the function returned" and "the guest
+    /// jumped somewhere real" cannot be confused. Zero disables the check
+    /// rather than meaning address zero.
     pub until_address: u64,
+    /// Instructions to skip, keyed by *instruction index in the trace* and not
+    /// by address.
+    ///
+    /// By index because the point is to skip one particular execution — the
+    /// call that blocks on something the dump cannot provide — and not every
+    /// execution of that address. A loop body would otherwise be skipped
+    /// entirely by an entry meant for one iteration of it.
+    ///
+    /// A skipped instruction still appears in the trace, flagged, so the
+    /// disassembly does not silently disagree with the index numbering.
     pub instruction_actions: InstructionActions,
+    /// The consumer's observer for this run.
+    ///
+    /// Cloned into every snapshot along with the engine, which is why
+    /// [`TracerHook`] requires `Clone`: a seek resumes from a snapshot and the
+    /// hook has to resume with it. A hook accumulating state across
+    /// instructions will see that state forked at each snapshot rather than
+    /// carried linearly.
     pub hooks: H,
 }
 

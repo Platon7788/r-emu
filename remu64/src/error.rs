@@ -1,3 +1,29 @@
+//! The one error type every fallible path in this crate returns.
+//!
+//! [`EmulatorError`] answers three different questions with a single type, and
+//! keeping them apart is what most of the variant names are for:
+//!
+//! * **The memory the caller set up could not satisfy an access.**
+//!   [`EmulatorError::UnmappedMemory`] and [`EmulatorError::PermissionDenied`]
+//!   — the only two a hook can *repair*, and the only two the engine retries
+//!   after. Both carry an [`AccessKind`], because mapping a data page, making a
+//!   page writable and paging in code are three different consumer decisions.
+//! * **remu64 has not implemented this.**
+//!   [`EmulatorError::UnsupportedInstruction`],
+//!   [`EmulatorError::InvalidInstruction`] and [`EmulatorError::InvalidOpcode`]
+//!   are exactly the three `step` offers to
+//!   [`on_invalid`](crate::hooks::HookManager::on_invalid), because they are the
+//!   three a hook could answer by emulating the instruction itself.
+//! * **The guest ran something that faults on real hardware.**
+//!   [`EmulatorError::FaultsInUserMode`], which is a statement about the trace
+//!   rather than about this engine's coverage, and is deliberately *not* offered
+//!   to `on_invalid`: there is nothing for a hook to emulate.
+//!
+//! Everything else is an operand or argument failure raised on a path that has
+//! no guest-visible fault to report, plus [`EmulatorError::EmulationStopped`],
+//! which is a control-flow signal wearing an error's clothes and never escapes a
+//! run.
+
 use std::fmt;
 
 /// What the guest (or the engine on its behalf) was trying to do to memory
@@ -33,24 +59,71 @@ impl fmt::Display for AccessKind {
     }
 }
 
+/// Everything that can go wrong in a run, in one enum. See the [module
+/// documentation](self) for the three questions the variants answer.
+///
+/// Not `#[non_exhaustive]`, deliberately: a consumer that matches every arm and
+/// stops compiling when a new one appears is being told something useful, and
+/// this crate is small enough to say so.
 #[derive(Debug)]
 pub enum EmulatorError {
-    InvalidAddress(u64),
-    /// Nothing is mapped at `address`. `size` is how many bytes the access
-    /// still wanted from there, and `kind` is what it was trying to do.
+    /// Nothing is mapped at `address`.
     UnmappedMemory {
+        /// The **first byte that could not be satisfied**, not the address the
+        /// access began at. An access is served region by region, so a `mov`
+        /// running off the end of a mapped page names the next page here — the
+        /// only address a page-granular repair can act on.
         address: u64,
+        /// How many bytes were still wanted from `address`: the *remainder* of
+        /// the access, not its original length.
         size: usize,
+        /// What the access was doing. The three want different repairs, which
+        /// is why it is worth branching on.
         kind: AccessKind,
     },
     /// Something *is* mapped at `address`, but not with the permission `kind`
-    /// needs. `size` is how many bytes the access still wanted from there.
+    /// needs.
+    ///
+    /// Distinct from [`UnmappedMemory`](Self::UnmappedMemory) because the
+    /// repairs are not interchangeable: mapping over a region that already
+    /// exists shadows it at fresh permissions with zeroed bytes, so a consumer
+    /// that treats the two alike destroys the data it meant to reach.
     PermissionDenied {
+        /// The first byte that could not be satisfied. Same convention as
+        /// [`UnmappedMemory::address`](Self::UnmappedMemory), with one
+        /// documented exception for a copy-on-write page copy — see
+        /// [`HookManager`](crate::hooks::HookManager#what-address-and-size-mean).
         address: u64,
+        /// How many bytes were still wanted from `address`.
         size: usize,
+        /// What the access was doing.
         kind: AccessKind,
     },
+    /// The bytes at this address are not something the engine will run, and the
+    /// address is where they start.
+    ///
+    /// Three unrelated situations share it, which is worth knowing before
+    /// matching on it: iced could not decode the bytes at all; a decoded
+    /// instruction reached a handler with an operand width that handler has no
+    /// arm for (the BMI family in `bitwise.rs`, and `MULX` in `misc.rs`, at a
+    /// size that is not 4 or 8); or a hook answered
+    /// [`on_pre_code`](crate::hooks::HookManager::on_pre_code) with
+    /// [`HookAction::Skip`](crate::HookAction), which the engine cannot honour
+    /// because nothing is decoded yet and it does not know what to skip.
+    ///
+    /// On the decode-time path RIP is left **on** the faulting bytes rather than
+    /// past them, so a consumer that patches them and resumes re-runs them.
     InvalidInstruction(u64),
+    /// remu64 has no handler for this encoding. The string names what was asked
+    /// for.
+    ///
+    /// By a wide margin the most-raised variant — the engine constructs it in
+    /// over three hundred places — and it is a statement about *this emulator*,
+    /// never about the guest. That is the distinction
+    /// [`FaultsInUserMode`](Self::FaultsInUserMode) exists to hold on the other
+    /// side, and the reason this one is offered to
+    /// [`on_invalid`](crate::hooks::HookManager::on_invalid): a consumer that
+    /// knows the instruction can emulate it and carry on.
     UnsupportedInstruction(String),
     /// The guest executed an instruction that raises an exception on real
     /// hardware at the privilege level this engine models, and the engine does
@@ -64,6 +137,15 @@ pub enum EmulatorError {
     /// never have taken, so implementing the instruction as a no-op to keep the
     /// trace moving would hide the very thing worth knowing.
     FaultsInUserMode(String),
+    /// A register was handed to an accessor that does not serve it.
+    ///
+    /// Raised only by the fallible `try_*` lane on [`CpuState`](crate::CpuState)
+    /// and [`Engine`](crate::Engine) — the panicking `reg_read`/`xmm_read`/
+    /// `ymm_read` lane panics with this same message, so the two lanes cannot
+    /// disagree about what is wrong. Two things produce it, and the string says
+    /// which: the register does not fit the accessor's return type (`XMM0`
+    /// through `try_read_reg`), or it belongs to a different register file
+    /// (`ECX` through `try_read_xmm`).
     InvalidRegister(String),
     /// The engine's internal "unwind out of this instruction and end the run
     /// cleanly" signal, raised when a hook answers a fault with
@@ -83,22 +165,82 @@ pub enum EmulatorError {
     /// `on_invalid`'s decode-time arm, where `Stop` restores RIP to the
     /// faulting bytes and the sentinel leaves it past them. Prefer the outcome.
     EmulationStopped,
+    /// For a [`HookManager`](crate::hooks::HookManager) implementation to raise
+    /// when its own work fails.
+    ///
+    /// The engine never constructs it. It is here so that a hook has a variant
+    /// that unmistakably means "the *consumer* failed", rather than borrowing
+    /// one of the engine's and making a trace read as though remu64 was the
+    /// thing that broke. Returning any `Err` from a hook aborts the run with it;
+    /// see [`HookManager`](crate::hooks::HookManager) for why that is not a way
+    /// to stop a run that is going fine.
     HookError(String),
+    /// A *caller's* request was malformed, as opposed to a guest's.
+    ///
+    /// This is the memory-management variant. It is what
+    /// [`map`](crate::memory::MemoryTrait::map) answers an overlapping range
+    /// with — which is why a fault hook cannot blindly `map` the
+    /// `[address, size)` it was handed — and what
+    /// [`CowMemory`](crate::memory::CowMemory) refuses an `unmap` of a
+    /// base-backed page with, in a message
+    /// `tests/memory_model_test.rs`'s reference model compares by equality, so
+    /// the wording is load-bearing.
     InvalidArgument(String),
-    OutOfMemory,
+    /// The guest divided by zero — **or produced a quotient too large for the
+    /// destination**, which is the same `#DE` on hardware and reaches this same
+    /// variant.
+    ///
+    /// So the classification is right and the message is not: `Display` prints
+    /// "Division by zero" for both. A reader debugging a `DIV` whose divisor was
+    /// plainly nonzero should look at `arithmetic.rs`'s `quotient > quotient_max`
+    /// arms before doubting the divisor.
     DivisionByZero,
-    DivisionOverflow,
+    /// The decoded operand is not a kind this handler accepts.
+    ///
+    /// Raised from arms that are unreachable for any encoding iced actually
+    /// produces — `BSWAP` on a non-register operand, `CLFLUSH` on a
+    /// non-memory one — so it marks "the decoder handed us something the SDM
+    /// says cannot exist" rather than a guest error. Interchangeable in practice
+    /// with [`UnsupportedOperandType`](Self::UnsupportedOperandType); which of
+    /// the two a given handler uses is historical, not a taxonomy, so match on
+    /// both or on neither.
     InvalidOperand,
+    /// The same finding as [`InvalidOperand`](Self::InvalidOperand), from the
+    /// SSE handlers. See there.
     UnsupportedOperandType,
+    /// `UD2` — the guest deliberately executed the architecturally-undefined
+    /// opcode.
+    ///
+    /// Offered to [`on_invalid`](crate::hooks::HookManager::on_invalid) with the
+    /// two "remu64 cannot run this" variants even though it is neither: a
+    /// consumer whose target uses `UD2` as an inline trap word wants first
+    /// refusal on it, and that is the hook it would use.
     InvalidOpcode,
+    /// A memory operand that hardware requires to be aligned was not.
+    ///
+    /// Raised from exactly one place — `CMPXCHG16B` with an operand that is not
+    /// 16-byte aligned. The aligned-move family (`MOVAPS`, `VMOVDQA`, …) refuses
+    /// the architecturally identical condition with
+    /// [`FaultsInUserMode`](Self::FaultsInUserMode) instead, because that
+    /// carries a string and can name the mnemonic *and* the width required,
+    /// where this variant carries only an address and cannot tell a 16-byte
+    /// `MOVAPS` from a 32-byte `VMOVAPS`. `CMPXCHG16B` keeps this one because
+    /// changing the error a published path returns was not that family's
+    /// change to make; see `Engine::required_operand_alignment`.
     UnalignedMemoryAccess(u64),
+    /// An invariant this crate believes in did not hold.
+    ///
+    /// The engine never constructs it. `remu64-protocol` does, for a memory peer
+    /// that *refused* a request — a case that must not be reported as
+    /// [`UnmappedMemory`](Self::UnmappedMemory), because that is a repairable
+    /// fault and a consumer would answer it by inventing the bytes the peer
+    /// declined to send. See `remu64_protocol::client`'s `peer_refused`.
     InternalError(String),
 }
 
 impl fmt::Display for EmulatorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            EmulatorError::InvalidAddress(addr) => write!(f, "Invalid memory address: {:#x}", addr),
             EmulatorError::UnmappedMemory {
                 address,
                 size,
@@ -134,9 +276,7 @@ impl fmt::Display for EmulatorError {
             EmulatorError::EmulationStopped => write!(f, "Emulation stopped"),
             EmulatorError::HookError(msg) => write!(f, "Hook error: {}", msg),
             EmulatorError::InvalidArgument(msg) => write!(f, "Invalid argument: {}", msg),
-            EmulatorError::OutOfMemory => write!(f, "Out of memory"),
             EmulatorError::DivisionByZero => write!(f, "Division by zero"),
-            EmulatorError::DivisionOverflow => write!(f, "Division overflow"),
             EmulatorError::InvalidOperand => write!(f, "Invalid operand"),
             EmulatorError::UnsupportedOperandType => write!(f, "Unsupported operand type"),
             EmulatorError::InvalidOpcode => write!(f, "Invalid opcode (UD2 instruction)"),
@@ -182,4 +322,9 @@ impl EmulatorError {
 
 impl std::error::Error for EmulatorError {}
 
+/// `Result` with this crate's error already filled in.
+///
+/// Shadows `std::result::Result` inside `remu64`, which is why the `impl`
+/// blocks here write `std::result::Result` in full when they mean the standard
+/// one.
 pub type Result<T> = std::result::Result<T, EmulatorError>;

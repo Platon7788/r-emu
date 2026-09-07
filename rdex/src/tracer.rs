@@ -1,3 +1,17 @@
+//! The human-readable execution trace: one coloured line per instruction, on
+//! its way to a terminal.
+//!
+//! This is the *reading* trace, and it is deliberately not the recording one.
+//! [`remu64::trace`] produces a [`Trace`](remu64::Trace) — a replayable delta
+//! stream a program consumes — while everything here formats bytes for a
+//! person and throws them away. A caller who wants to analyse a run
+//! afterwards wants that one; a caller watching a run wants this one.
+//!
+//! Only [`InstructionTracer::trace_instruction`] is wired into a run, from
+//! [`ExecutionHooks::on_code`](crate::ExecutionHooks). The `trace_*` methods
+//! for memory, calls and returns exist and are called by nothing — see their
+//! docs.
+
 use crate::symbolizer::Symbolizer;
 use anyhow::Result;
 use colored::*;
@@ -43,6 +57,11 @@ impl FormatterOutput for ColorFormatterOutput {
     }
 }
 
+/// Formats each executed instruction to a writer, with ANSI colour and an
+/// optional symbol for the address.
+///
+/// Owns its output sink and its `iced-x86` formatter, because a formatter is
+/// expensive to build and a trace builds one line per instruction.
 pub struct InstructionTracer {
     formatter: IntelFormatter,
     enabled: bool,
@@ -53,6 +72,12 @@ pub struct InstructionTracer {
 }
 
 impl InstructionTracer {
+    /// A tracer writing to this process's stdout.
+    ///
+    /// `enabled` is a runtime switch rather than a construction choice: a
+    /// tracer is built and installed unconditionally by
+    /// [`FunctionExecutor`](crate::FunctionExecutor), and turning it off is
+    /// how a run avoids paying for the formatting.
     pub fn new(enabled: bool) -> Self {
         InstructionTracer {
             formatter: IntelFormatter::new(),
@@ -64,6 +89,13 @@ impl InstructionTracer {
         }
     }
 
+    /// The same tracer writing somewhere other than stdout — a file, or a
+    /// buffer a test can assert on.
+    ///
+    /// **Nothing in this workspace calls it**, so the colour question it
+    /// raises has never been answered: the output is written with ANSI escape
+    /// codes unconditionally (`colored` decides by looking at *stdout*, not at
+    /// this sink), so a caller redirecting to a file gets escapes in it.
     pub fn new_with_output(enabled: bool, output: Box<dyn Write>) -> Self {
         InstructionTracer {
             formatter: IntelFormatter::new(),
@@ -75,22 +107,49 @@ impl InstructionTracer {
         }
     }
 
+    /// Whether tracing is on. Callers check this before assembling anything
+    /// expensive to hand to [`trace_instruction`](Self::trace_instruction),
+    /// which is why it is worth asking rather than just calling.
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }
 
+    /// Turn tracing on or off mid-run. The instruction counter keeps its
+    /// value across the gap, so it counts *traced* instructions and not
+    /// executed ones.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
     }
 
+    /// Add a three-line dump of all sixteen general-purpose registers under
+    /// each traced instruction.
+    ///
+    /// Independent of [`set_enabled`](Self::set_enabled) and subordinate to
+    /// it: full trace with tracing off prints nothing.
     pub fn set_full_trace(&mut self, full_trace: bool) {
         self.full_trace = full_trace;
     }
 
+    /// Whether the register dump is on. Nothing in this workspace asks.
     pub fn is_full_trace_enabled(&self) -> bool {
         self.full_trace
     }
 
+    /// Print one instruction: index, address, raw bytes, disassembly, and the
+    /// symbol for `rip` if a symbolizer can name one.
+    ///
+    /// `instruction_bytes` comes from the caller rather than being read here,
+    /// because the caller is
+    /// [`ExecutionHooks::on_code`](crate::ExecutionHooks) and the engine has
+    /// already told it the decoded length — re-reading would risk disagreeing
+    /// with the bytes actually executed.
+    ///
+    /// **Disassembly is always 64-bit.** The decoder is built with a hardcoded
+    /// bitness of 64, so a trace of a 32-bit guest — which
+    /// [`execute_win32_function`](crate::FunctionExecutor::execute_win32_function)
+    /// makes reachable — shows mnemonics decoded under the wrong rules. The
+    /// address, the byte column and the instruction count are still right; the
+    /// mnemonic column is not to be trusted for a `Mode32` run.
     pub fn trace_instruction<M: MemoryTrait>(
         &mut self,
         rip: u64,
@@ -288,6 +347,15 @@ impl InstructionTracer {
         Ok(())
     }
 
+    /// Print one data access.
+    ///
+    /// **Called by nothing.** `ExecutionHooks` implements
+    /// [`on_code`](crate::ExecutionHooks) and the fault hooks but not
+    /// `on_mem_read`/`on_mem_write` for tracing purposes, so no run reaches
+    /// this. Wiring it up would need a decision this signature has already
+    /// half-made and got wrong for the purpose: it takes `Option<u64>` rather
+    /// than the bytes, so an access wider than eight bytes — every SSE/AVX
+    /// load and store — has no honest way to report its value.
     pub fn trace_memory_access(
         &mut self,
         address: u64,
@@ -329,6 +397,9 @@ impl InstructionTracer {
         Ok(())
     }
 
+    /// Print a `[CALL] from → to` line. **Called by nothing** — no hook in
+    /// this crate classifies a control transfer, so call depth never appears
+    /// in a trace.
     pub fn trace_call(&mut self, from: u64, to: u64) -> Result<()> {
         if !self.enabled {
             return Ok(());
@@ -345,6 +416,10 @@ impl InstructionTracer {
         Ok(())
     }
 
+    /// Print a `[RETURN]` line with RAX. **Called by nothing**, and it names
+    /// RAX in its output, so it would be wrong for a 32-bit callee returning
+    /// in EDX:EAX or on the x87 stack — see
+    /// [`Win32CallOutcome`](crate::executor::Win32CallOutcome).
     pub fn trace_return(&mut self, address: u64, return_value: u64) -> Result<()> {
         if !self.enabled {
             return Ok(());
@@ -361,10 +436,18 @@ impl InstructionTracer {
         Ok(())
     }
 
+    /// Instructions *traced* so far, which equals instructions executed only
+    /// if tracing was on for the whole run. `ExecutionHooks` keeps its own
+    /// unconditional count for the other case.
     pub fn get_instruction_count(&self) -> usize {
         self.instruction_count
     }
 
+    /// Zero the instruction counter, so a reused tracer numbers the next run
+    /// from one. **Called by nothing** —
+    /// [`FunctionExecutor::reset_for_reuse`](crate::FunctionExecutor::reset_for_reuse)
+    /// rebuilds the guest's memory and stack but leaves the tracer alone — so
+    /// a reused executor numbers its second run continuing from the first.
     pub fn reset(&mut self) {
         self.instruction_count = 0;
     }

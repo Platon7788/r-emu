@@ -1,10 +1,29 @@
+//! The guest: an engine, its memory, and the address-space layout both were
+//! built from.
+//!
+//! [`VMContext`] is what makes the architecture a fact the crate reads rather
+//! than assumes — the decode width, which segment register carries the TEB,
+//! and where the stack and heap bands are all come from
+//! [`crate::ProcessTrait::get_architecture`]
+//! through [`AddressSpaceLayout`], in one place, so a 32-bit guest cannot end
+//! up decoded at bitness 64 with its TEB on the wrong segment.
+
 use crate::address_space::AddressSpaceLayout;
 use crate::process_trait::{ProcessArchitecture, ProcessTrait, VmMemory};
 use anyhow::{Result, bail};
 use remu64::memory::{CowMemory, MemoryTrait};
 use remu64::{Engine, EngineMode, Permission, Register};
 
+/// A guest address space with an engine attached, built over a process source.
 pub struct VMContext {
+    /// The engine, over copy-on-write memory whose base is the process image
+    /// and whose overlay holds everything this crate wrote — the stack, the
+    /// heap, the trampoline page and any synthesized zero page.
+    ///
+    /// Public because reading results back out of guest memory after a call is
+    /// the normal thing to do, and because
+    /// [`FunctionExecutor::heap_alloc`](crate::FunctionExecutor::heap_alloc)
+    /// relies on borrowing it disjointly from its sibling fields.
     pub engine: Engine<CowMemory<VmMemory>>,
     /// The guest's architecture, as its process source reported it, and the
     /// address-space bands chosen from it. Public because
@@ -78,6 +97,18 @@ impl VMContext {
         self.layout.architecture()
     }
 
+    /// Map `size` bytes of read/write stack **below** `base`, which is the
+    /// stack's top.
+    ///
+    /// The mapped range is `base - size .. base`. Passing the lowest address
+    /// instead maps a region the stack pointer is not inside, and the first
+    /// push faults — see
+    /// [`FunctionExecutor::stack_base`](crate::FunctionExecutor), which is the
+    /// value this is meant to be called with.
+    ///
+    /// Does not move `RSP`; the caller places the stack pointer, because where
+    /// it goes is a property of the frame being built rather than of the
+    /// mapping.
     pub fn setup_stack(&mut self, base: u64, size: u64) -> Result<()> {
         self.engine.memory.map(
             base - size,

@@ -273,7 +273,16 @@ pub enum CopySafe {
     /// Return the error, having first zeroed `zero` bytes at the destination.
     /// `zero` is `None` when the destination pointer is itself null and there
     /// is nothing that can be zeroed.
-    Refuse { error: u64, zero: Option<u64> },
+    Refuse {
+        /// The `errno_t` to return — `EINVAL` or `ERANGE`, which the caller
+        /// distinguishes.
+        error: u64,
+        /// Bytes to zero at the destination before returning, or `None` when
+        /// the destination pointer is null. `memcpy_s` clears the destination
+        /// buffer on a refusal so a caller cannot read stale contents and
+        /// mistake them for output.
+        zero: Option<u64>,
+    },
 }
 
 /// The rule `memcpy_s` follows, measured against a UCRT with a thread-local

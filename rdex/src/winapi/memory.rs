@@ -46,11 +46,27 @@ use super::ApiCall;
 use crate::minidump_memory::protection_to_permission;
 use crate::syscall::{STATUS_INVALID_PAGE_PROTECTION, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
+// The six `PAGE_*` protections this layer round-trips. Each maps onto exactly
+// one [`remu64::Permission`] combination and back, which is what makes
+// `VirtualProtect`'s "previous protection" out-parameter answerable; see the
+// module docs for the one that does not round-trip, `PAGE_WRITECOPY`.
+/// `PAGE_NOACCESS` — [`Permission::NONE`](remu64::Permission).
 pub const PAGE_NOACCESS: u32 = 0x01;
+/// `PAGE_READONLY` — `READ`.
 pub const PAGE_READONLY: u32 = 0x02;
+/// `PAGE_READWRITE` — `READ | WRITE`. Also what `PAGE_WRITECOPY` comes back
+/// as, which is the one lossy direction.
 pub const PAGE_READWRITE: u32 = 0x04;
+/// `PAGE_EXECUTE`. Named execute-only, but x86-64 paging has no execute-only
+/// bit, so [`protection_to_permission`] grants `READ | EXEC` — the same rights
+/// as [`PAGE_EXECUTE_READ`], deliberately. The round trip back through
+/// [`permission_to_protection`] therefore reports `PAGE_EXECUTE_READ`, and
+/// this constant is only ever an input.
 pub const PAGE_EXECUTE: u32 = 0x10;
+/// `PAGE_EXECUTE_READ` — `READ | EXEC`, and the canonical name for those
+/// rights on the way back out.
 pub const PAGE_EXECUTE_READ: u32 = 0x20;
+/// `PAGE_EXECUTE_READWRITE` — `READ | WRITE | EXEC`.
 pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 
 /// remu64's page size, which is what a protection change is rounded to.

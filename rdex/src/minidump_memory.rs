@@ -1,3 +1,18 @@
+//! Guest memory that reads straight out of the mapped dump file.
+//!
+//! Nothing is copied: each captured range becomes a borrowed slice into the
+//! mmap, which is what makes a multi-gigabyte dump cheap to open and why
+//! [`MinidumpMemory`] is read-only. Writes come from wrapping it in a
+//! [`CowMemory`](remu64::CowMemory), where the guest's stores land in an
+//! overlay and the file's bytes stay as recorded.
+//!
+//! The other job here is translating Windows' `PAGE_*` protections into
+//! [`remu64::Permission`], and that translation has a case worth knowing
+//! about: a dump with no `MemoryInfoListStream` carries no protections at all,
+//! so they are synthesized — and the fact that they were is reported rather
+//! than hidden. See [`protection_is_recognised`] and
+//! [`MinidumpMemory::protections_are_synthetic`].
+
 use minidump::format::MemoryProtection;
 use minidump::{MinidumpMemoryInfoList, MmapMinidump, UnifiedMemory};
 use remu64::{
@@ -108,6 +123,13 @@ fn translate_protection(protection: u32) -> Option<Permission> {
     }
 }
 
+/// Read-only guest memory backed directly by the mmap'd dump file.
+///
+/// Every region here is a `&'a [u8]` *into the mapping* — nothing is copied,
+/// which is what makes opening a multi-gigabyte dump cheap. That is also why
+/// it is read-only and why it is normally wrapped in a
+/// [`CowMemory`](remu64::CowMemory): a guest's writes land in the overlay, and
+/// the dump's own bytes stay as the file recorded them.
 // MinidumpMemoryRegion holds a slice directly from the mmap'd minidump
 pub struct MinidumpMemory<'a> {
     regions: BTreeMap<u64, MemoryRegionRef<'a>>,
@@ -360,10 +382,22 @@ impl<'a> MinidumpMemory<'a> {
         self.regions.values()
     }
 
+    /// How many captured ranges this dump held — a scalar, so it escapes the
+    /// lifetime problem [`regions`](Self::regions) has to be careful about.
     pub fn region_count(&self) -> usize {
         self.regions.len()
     }
 
+    /// Every captured range as `(start, end)`, exclusive at the end.
+    ///
+    /// This is the list [`ZeroPageFiller`](crate::ZeroPageFiller) must be
+    /// given: it is what the dump *has*, so it is what the filler refuses to
+    /// synthesize over. A filler handed a shorter list would invent zeroes on
+    /// top of real captured bytes, which is the failure that whole type exists
+    /// to prevent.
+    ///
+    /// Owned rather than borrowed, deliberately — see the note on
+    /// [`regions`](Self::regions) about handing out `'a`-tied data.
     pub fn memory_ranges(&self) -> Vec<(u64, u64)> {
         self.regions
             .values()

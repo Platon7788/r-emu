@@ -112,7 +112,10 @@ pub const GLOBAL_VALID_FLAGS: u64 = 0x7F72;
 /// between them, and it differs on three bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
+    /// `LocalAlloc`/`LocalFree`/…, validating against [`LOCAL_VALID_FLAGS`].
     Local,
+    /// `GlobalAlloc`/`GlobalFree`/…, validating against the three-bits-wider
+    /// [`GLOBAL_VALID_FLAGS`].
     Global,
 }
 
@@ -137,7 +140,11 @@ impl Family {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AllocRequest {
     /// A fixed block, zeroed if `zero`.
-    Fixed { zero: bool },
+    Fixed {
+        /// `LMEM_ZEROINIT` was asked for. When false the block keeps whatever
+        /// the last owner left in it, as on Windows.
+        zero: bool,
+    },
     /// `LMEM_MOVEABLE` — a handle, which this module does not model.
     Moveable,
     /// A flag bit outside the family's mask: `NULL` and

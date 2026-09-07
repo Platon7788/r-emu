@@ -1,23 +1,88 @@
+//! The Microsoft x64 calling convention, as a marshaller.
+//!
+//! This module answers one question — *what does memory and the register file
+//! have to look like on the callee's first instruction?* — and it answers it
+//! for a caller who has a list of values rather than a C prototype. That
+//! shortfall is why [`ArgumentType`] and [`ReturnKind`] exist at all: Win64
+//! decides several things from the argument's *type* that a value cannot carry
+//! by itself, and each of those is a variant here rather than a guess. A
+//! `float` is not a narrow `double` ([`ArgumentType::Float32`]), and an
+//! aggregate return moves every declared argument one position right
+//! ([`ReturnKind::ViaHiddenPointer`]).
+//!
+//! The 32-bit conventions live in [`crate::win32_call`], not here. They differ
+//! in more than register assignment — who pops the argument area, and the fact
+//! that a floating-point return comes back on the x87 stack — so they are a
+//! separate marshaller rather than a parameter on this one.
+
 use crate::vm_context::VMContext;
 use anyhow::{Result, bail};
 use remu64::{Engine, Register, memory::MemoryTrait};
 
+/// Unreal Engine's `FName`: a pair of `int32` indices into the engine's global
+/// name table, passed by reference.
+///
+/// rdex carries it as a named type rather than as eight opaque bytes because
+/// it is passed *by address* — [`CallingConvention::setup_fastcall`] writes the
+/// pair into the guest's stack data area and hands the callee a pointer — and
+/// a caller building that block by hand has to get the field order right.
 #[derive(Debug, Clone, Copy)]
 pub struct FName {
+    /// The case-insensitive comparison index, at offset 0.
     pub comparison_index: i32,
+    /// The instance number, at offset 4.
     pub value: i32,
 }
 
+/// Unreal Engine's `FString`: a UTF-16 buffer with a length and a capacity,
+/// passed by reference.
+///
+/// The guest-side layout is a `wchar_t*` at offset 0, `num` at 8 and `max` at
+/// 12 — a 16-byte header at 64 bits, with the characters somewhere else. Both
+/// halves are marshalled: [`CallingConvention::setup_fastcall`] writes the
+/// characters into the stack data area first and then a header pointing at
+/// them, which is what makes an in-place edit by the callee readable
+/// afterwards through [`CallingConvention::read_fstring_output`].
 #[derive(Debug, Clone)]
 pub struct FString {
+    /// The UTF-16 code units, or `None` for a null buffer pointer.
+    ///
+    /// `None` and `Some(vec![])` are different guest states: the first
+    /// marshals a null `wchar_t*`, the second a pointer to zero characters.
+    /// Reading back preserves the distinction only in one direction — see
+    /// [`CallingConvention::read_fstring_output`], which reports `None` for a
+    /// header whose `num` is zero whatever the pointer holds.
     pub data: Option<Vec<u16>>, // wchar_t* as Vec<u16>
+    /// Characters in use, at offset 8 — the count the callee reads, not the
+    /// buffer's size.
     pub num: i32,
+    /// Characters the buffer can hold, at offset 12.
+    ///
+    /// Written to the header verbatim and **not checked against `data`**: the
+    /// buffer the marshaller allocates is exactly `data.len()` code units, so a
+    /// `max` larger than that is a callee's licence to write past the end of
+    /// it. Setting `max` for headroom the caller did not supply is how a guest
+    /// is made to overrun.
     pub max: i32,
 }
 
+/// One argument, tagged with the fact about it that the ABI needs and the
+/// value alone cannot carry.
+///
+/// Three of the six variants exist purely because Win64 routes on the C type:
+/// [`Float32`](Self::Float32) travels differently from [`Float`](Self::Float),
+/// and [`FName`](Self::FName)/[`FString`](Self::FString) are marshalled into
+/// guest memory and passed as pointers rather than by value.
+/// [`Integer`](Self::Integer) and [`Pointer`](Self::Pointer) are marshalled
+/// identically and are two names for the same slot, kept apart so a call site
+/// reads as what it means.
 #[derive(Debug, Clone)]
 pub enum ArgumentType {
+    /// An integer of any width up to 64 bits, already zero- or sign-extended
+    /// by the caller to the 64 bits the slot holds.
     Integer(u64),
+    /// A `double`: eight bytes in an SSE register, or spilled whole to a stack
+    /// slot.
     Float(f64),
     /// A 32-bit `float`, which is a different argument from a `double` and not
     /// a convenience wrapper around one.
@@ -30,8 +95,17 @@ pub enum ArgumentType {
     /// garbage. Before this variant existed there was no correct way to call
     /// such a function.
     Float32(f32),
+    /// A guest address. Marshalled exactly as [`Integer`](Self::Integer) — the
+    /// ABI has one integer bank and does not distinguish them — and kept
+    /// separate so a call site says which it meant.
     Pointer(u64),
+    /// An [`FName`] to marshal into guest memory and pass by address. The
+    /// address it landed at comes back in
+    /// [`MarshalledCall::struct_addresses`].
     FName(FName),
+    /// An [`FString`] to marshal into guest memory and pass by address. The
+    /// header's address comes back in [`MarshalledCall::fstring_addresses`],
+    /// which is what makes the callee's edits readable afterwards.
     FString(FString),
 }
 
@@ -53,7 +127,13 @@ pub enum ReturnKind {
     /// The value is returned through a caller-allocated block of `size` bytes
     /// whose address is passed in RCX ahead of every declared argument. The
     /// callee returns that same address in RAX.
-    ViaHiddenPointer { size: usize },
+    ViaHiddenPointer {
+        /// Bytes the caller must allocate for the callee to return into. The
+        /// callee writes exactly this many and no fewer, so it has to be the
+        /// aggregate's real `sizeof` rather than the part the caller cares
+        /// about.
+        size: usize,
+    },
     /// The value comes back in the **EDX:EAX** pair — the low half in EAX and
     /// the high half in EDX.
     ///
@@ -137,6 +217,14 @@ impl ArgumentSlot {
     }
 }
 
+/// Namespace for the Microsoft x64 convention: its register tables, its frame
+/// constants, and the two functions that build and unpick a call.
+///
+/// A unit struct rather than a module because the constants below are the
+/// convention's *definition* and are read from elsewhere as such —
+/// [`crate::syscall`] indexes [`INTEGER_REGISTERS`](Self::INTEGER_REGISTERS)
+/// and [`FIRST_STACK_ARG_OFFSET`](Self::FIRST_STACK_ARG_OFFSET) to read a
+/// syscall's arguments without re-deriving where Win64 puts them.
 pub struct CallingConvention;
 
 impl CallingConvention {
@@ -163,7 +251,9 @@ impl CallingConvention {
     /// return address plus the 32-byte shadow space.
     pub const FIRST_STACK_ARG_OFFSET: u64 = 8 + Self::SHADOW_SPACE_SIZE;
 
-    pub fn push_fname_to_stack(vm_context: &mut VMContext, fname: &FName) -> Result<u64> {
+    /// Lay an [`FName`]'s two `int32`s down in the guest's stack data area and
+    /// hand back the address the callee is given.
+    fn push_fname_to_stack(vm_context: &mut VMContext, fname: &FName) -> Result<u64> {
         let fname_bytes = [
             fname.comparison_index.to_le_bytes(),
             fname.value.to_le_bytes(),
@@ -172,7 +262,12 @@ impl CallingConvention {
         vm_context.push_bytes_to_stack(&fname_bytes)
     }
 
-    pub fn push_fstring_to_stack(vm_context: &mut VMContext, fstring: &FString) -> Result<u64> {
+    /// Lay an [`FString`]'s characters down, then a 16-byte header pointing at
+    /// them, and hand back the header's address.
+    ///
+    /// Characters first, so the header can hold their real address; a `data`
+    /// of `None` writes a null pointer and no characters at all.
+    fn push_fstring_to_stack(vm_context: &mut VMContext, fstring: &FString) -> Result<u64> {
         let data_ptr = if let Some(ref data) = fstring.data {
             let mut data_bytes = Vec::with_capacity(data.len() * 2);
             for &wchar in data {
@@ -350,6 +445,21 @@ impl CallingConvention {
         })
     }
 
+    /// Read an [`FString`] back out of the guest, after the callee has had a
+    /// chance to edit it.
+    ///
+    /// The point is the *round trip*: a callee that fills a caller-provided
+    /// `FString` writes through the header's data pointer, so reading the
+    /// marshalled `FString` value back from Rust would show the caller its own
+    /// input. This re-reads the header and then the characters it now points
+    /// at.
+    ///
+    /// A header whose `num` is zero, or whose pointer is null, yields
+    /// `data: None` — the two cases are not distinguished on the way back,
+    /// because a callee that emptied the string and one that never wrote a
+    /// pointer are the same "no characters to read". `num` and `max` are
+    /// reported as the callee left them either way, which is where a caller
+    /// that needs to tell them apart should look.
     pub fn read_fstring_output<M: MemoryTrait>(
         engine: &mut Engine<M>,
         fstring_addr: u64,

@@ -1,3 +1,28 @@
+//! The interpreter: decode at RIP, execute, repeat.
+//!
+//! [`Engine`] is the whole public surface of a run. It is generic over its
+//! memory ([`crate::memory::MemoryTrait`]) and over the page size,
+//! holds a [`CpuState`] it will let you read and write
+//! directly, and executes through
+//! [`emu_start`](Engine::emu_start)/[`emu_start_with_hooks`](Engine::emu_start_with_hooks).
+//! Instruction semantics live in the `instructions` submodules, split by family;
+//! `evex.rs` is the guard that **refuses** AVX-512 encodings rather than running
+//! them on the VEX handlers that would silently get them wrong.
+//!
+//! Two things a caller should know before reaching for the accessors:
+//!
+//! * **Register access has two lanes.** [`reg_read`](Engine::reg_read) and its
+//!   siblings panic on a register of the wrong class; the
+//!   [`try_reg_read`](Engine::try_reg_read) lane returns `Err`. The first is for
+//!   callers that name the register in source, where a wrong class is a bug in
+//!   the file you are reading. The second is for a register that came from
+//!   somewhere else — decoded input, a protocol, a UI — where it is data.
+//! * **Hooks are a trait, not a registry.** See [`crate::hooks`].
+//!
+//! What this engine deliberately does not model — MMX, the descriptor queries,
+//! extended state beyond x87/SSE/AVX, and real-mode segmentation — is on the
+//! [crate root](crate), together with which of them fail loudly and which one
+//! does not.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 mod evex;
@@ -84,9 +109,35 @@ pub enum EngineMode {
     Mode64,
 }
 
+/// One emulated processor and the address space it runs in.
+///
+/// `M` is the memory backing and `PS` its page size; see
+/// [`memory`](crate::memory) for what varies between backings.
+///
+/// [`cpu`](Self::cpu) and [`memory`](Self::memory) are public fields rather than
+/// accessors on purpose. Setting up a run means writing registers and mapping
+/// pages, resuming one means restoring a saved state, and inspecting one from a
+/// hook means reading arbitrary parts of both — an accessor for each would be a
+/// hundred methods that add nothing. The invariants the engine does hold for
+/// itself are the ones a caller cannot see: `mode` and the stop flag are
+/// private.
+///
+/// `Clone` is derived, so an engine is cloneable exactly when its backing is —
+/// and [`OwnedMemory`] is **not** `Clone`, which means the default `Engine` is
+/// not either. [`CowMemory`](crate::CowMemory) is, and that is the combination
+/// that makes "fork the run here" affordable: the clone copies the overlay and
+/// clones the base, which in every consumer in this workspace is an `Rc` and so
+/// costs a refcount rather than an address space. It is what `remu64-tui` does
+/// every few instructions so that seeking backwards does not mean replaying
+/// from zero.
 #[derive(Clone)]
 pub struct Engine<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
+    /// Architectural state: registers, flags, segments, x87, the TSC. Written
+    /// directly to set a run up and read directly to inspect one.
     pub cpu: CpuState,
+    /// The guest address space. Map pages here before running; seed their
+    /// contents with [`write_code`](crate::memory::MemoryTrait::write_code),
+    /// which is the one writer that ignores [`Permission`].
     pub memory: M,
     mode: EngineMode,
     /// Set by [`Engine::emu_stop`]. Nothing consumes it: it is cleared only at
@@ -96,6 +147,13 @@ pub struct Engine<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
 }
 
 impl Engine<OwnedMemory, DEFAULT_PAGE_SIZE> {
+    /// An engine over a fresh [`OwnedMemory`] with nothing mapped and every
+    /// register zero except the ones a real thread does not start at zero — see
+    /// [`CpuState::new`](crate::CpuState::new) for `MXCSR`, `RFLAGS` and `CR0`.
+    ///
+    /// Fixed to the default memory and page size, so a caller writes
+    /// `Engine::new(..)` without naming either. For any other backing use
+    /// [`new_memory`](Engine::new_memory).
     pub fn new(mode: EngineMode) -> Self {
         Self {
             cpu: CpuState::new(),
@@ -106,6 +164,14 @@ impl Engine<OwnedMemory, DEFAULT_PAGE_SIZE> {
     }
 }
 impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
+    /// An engine over a memory the caller already has — a
+    /// [`CowMemory`](crate::CowMemory) wrapping a minidump, a socket-backed
+    /// peer, anything implementing the trait.
+    ///
+    /// Takes the backing by value. An engine owns its address space, which is
+    /// what makes [`Engine`]`: Clone` mean something; share a backing between
+    /// engines by making the shared part the *base* of two `CowMemory`s rather
+    /// than by handing the same object to both.
     pub fn new_memory(mode: EngineMode, memory: M) -> Self {
         Self {
             cpu: CpuState::new(),
@@ -198,6 +264,21 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         self.cpu.read_reg(reg)
     }
 
+    /// Read a scalar register, returning `Err` instead of panicking when
+    /// `reg` is one this accessor does not serve.
+    ///
+    /// **This is the lane for a register that came from somewhere else** - a
+    /// decoded operand, a protocol message, a user typing a register name. The
+    /// panicking [`reg_read`](Self::reg_read) is for callers that name the
+    /// register in source, where a wrong class is a bug in the file you are
+    /// reading rather than input to validate.
+    ///
+    /// Everything that fits in a `u64` is served: general-purpose registers at
+    /// all four widths, `RIP`, `RFLAGS`, the mask registers, and the six segment
+    /// registers - for which this returns the **selector**, not the base. Only
+    /// `XMM*` and `YMM*` are refused, with an
+    /// [`InvalidRegister`](crate::EmulatorError::InvalidRegister) naming the
+    /// accessor that would have worked.
     pub fn try_reg_read(&self, reg: Register) -> Result<u64> {
         self.cpu.try_read_reg(reg)
     }
@@ -209,6 +290,12 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         self.cpu.write_reg(reg, value)
     }
 
+    /// Write a scalar register, returning `Err` rather than panicking on the
+    /// wrong class. See [`try_reg_read`](Self::try_reg_read) for which
+    /// registers those are and why the two lanes exist.
+    ///
+    /// A narrow register writes the way the architecture says: `EAX` clears the
+    /// high 32 bits of `RAX`, `AX` and `AL` leave them alone.
     pub fn try_reg_write(&mut self, reg: Register, value: u64) -> Result<()> {
         self.cpu.try_write_reg(reg, value)
     }
@@ -220,10 +307,17 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         self.cpu.read_xmm(reg)
     }
 
+    /// Read the low 128 bits of a vector register, or `Err` if `reg` is not an
+    /// `XMM*`. The fallible lane of [`xmm_read`](Self::xmm_read); see
+    /// [`try_reg_read`](Self::try_reg_read) for the distinction.
     pub fn try_xmm_read(&self, reg: Register) -> Result<u128> {
         self.cpu.try_read_xmm(reg)
     }
 
+    /// Write the low 128 bits of `reg`, **zeroing the upper 128** — see
+    /// [`try_xmm_write`](Self::try_xmm_write), which this is the panicking lane
+    /// of.
+    ///
     /// # Panics
     ///
     /// If `reg` is not an XMM register. See [`reg_read`](Self::reg_read).
@@ -231,6 +325,17 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         self.cpu.write_xmm(reg, value);
     }
 
+    /// Write the low 128 bits of a vector register, **zeroing the upper 128** —
+    /// the VEX rule, which is what a caller setting up guest state almost always
+    /// wants. `Err` if `reg` is not an `XMM*`.
+    ///
+    /// If you need the legacy-SSE behaviour, where bits 255:128 survive, this is
+    /// not it: go through
+    /// [`CpuState::try_write_xmm_legacy`](crate::CpuState::try_write_xmm_legacy)
+    /// on [`Engine::cpu`]. The engine exposes only the zeroing form because a
+    /// host writing an XMM register between runs has no meaningful upper half to
+    /// preserve, and silently leaving stale AVX bytes behind is the failure that
+    /// costs an afternoon.
     pub fn try_xmm_write(&mut self, reg: Register, value: u128) -> Result<()> {
         self.cpu.try_write_xmm(reg, value)
     }
@@ -242,6 +347,12 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         self.cpu.read_ymm(reg)
     }
 
+    /// Read a whole 256-bit vector register as `[low_128, high_128]`, or `Err`
+    /// if `reg` is not a `YMM*`.
+    ///
+    /// `XMM*` is refused rather than widened: the two register names denote the
+    /// same storage, so silently accepting one here would hide which half a
+    /// caller meant.
     pub fn try_ymm_read(&self, reg: Register) -> Result<[u128; 2]> {
         self.cpu.try_read_ymm(reg)
     }
@@ -253,22 +364,51 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         self.cpu.write_ymm(reg, value);
     }
 
+    /// Write both halves of a 256-bit vector register, or `Err` if `reg` is
+    /// not a `YMM*`.
     pub fn try_ymm_write(&mut self, reg: Register, value: [u128; 2]) -> Result<()> {
         self.cpu.try_write_ymm(reg, value)
     }
 
+    /// A full copy of the architectural state, for restoring later with
+    /// [`context_restore`](Self::context_restore).
+    ///
+    /// Registers only - **not** memory. Saving and restoring a context around a
+    /// call does not undo what that call stored, which is what
+    /// [`CowMemory::reset_to_base`](crate::CowMemory::reset_to_base) is for.
+    ///
+    /// This is also the reference a [`Trace`](crate::trace::Trace) is checked
+    /// against: replaying a trace's deltas onto its initial state must be
+    /// bit-equal to this, which is why every field of [`CpuState`] has a delta
+    /// arm.
     pub fn context_save(&self) -> CpuState {
         self.cpu.clone()
     }
 
+    /// Overwrite the architectural state wholesale. The inverse of
+    /// [`context_save`](Self::context_save), and like it, memory is untouched.
     pub fn context_restore(&mut self, state: &CpuState) {
         self.cpu = state.clone();
     }
 
+    /// `RFLAGS`, as a [`Flags`] rather than as bits.
+    ///
+    /// A convenience over `engine.cpu.rflags`, which is public. [`Flags`] names
+    /// only the bits the architecture defines, so `flags_read().bits()` is not
+    /// necessarily every bit the register holds - a trace records the raw `u64`
+    /// for that reason.
     pub fn flags_read(&self) -> Flags {
         self.cpu.rflags
     }
 
+    /// Set the linear base address of the GS segment. On x64 Windows this is
+    /// the TEB pointer, which user-mode code reaches through `gs:[X]`.
+    ///
+    /// The base is a thing the **host** establishes for the guest: loading a
+    /// segment register from guest code writes the selector and leaves the base
+    /// alone, so a run against a minidump has to be told the TEB address here
+    /// rather than expecting the guest to install it. The 32-bit counterpart is
+    /// [`set_fs_base`](Self::set_fs_base).
     pub fn set_gs_base(&mut self, base: u64) {
         self.cpu.segments.gs.base = base;
     }
@@ -339,6 +479,20 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         .emu_resume()
     }
 
+    /// Start emulation at `begin` with a [`HookManager`] installed. The full
+    /// form of [`emu_start`](Self::emu_start), whose bounds — `until`,
+    /// `timeout`, `count` — mean exactly the same thing here.
+    ///
+    /// The hook is borrowed for the run rather than held by the engine, which
+    /// is what lets it own state the caller reads afterwards (a
+    /// [`DeltaRecorder`](crate::trace::DeltaRecorder) is exactly that) without
+    /// any interior mutability. It also means a hook cannot outlive the call:
+    /// resuming a stopped run installs it again.
+    ///
+    /// Clears the stop flag on entry, so a run that a previous hook stopped
+    /// restarts rather than returning immediately. See
+    /// [`HookManager`] for what a hook may and may
+    /// not change while it holds the engine.
     pub fn emu_start_with_hooks<H: HookManager<M, PS>>(
         &mut self,
         begin: u64,

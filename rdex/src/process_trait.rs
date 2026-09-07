@@ -1,3 +1,16 @@
+//! What the executor needs to know about a process, whatever it came from.
+//!
+//! [`ProcessTrait`] is the seam between "where the bytes came from" and
+//! "running code against them": a minidump
+//! ([`MinidumpLoader`](crate::MinidumpLoader)) and a PE loaded from disk
+//! ([`PeProcess`](crate::PeProcess)) both implement it, and nothing above this
+//! line knows which it has.
+//!
+//! Most methods have defaults that answer *"I do not have that"* rather than a
+//! plausible value — no thread context, no synthetic PEB, no guessed
+//! protections. That is the point: a new source implements the few it can
+//! really answer, and a caller can tell an absent answer from an invented one.
+
 use crate::thread_context::ThreadContext;
 use anyhow::Result;
 use remu64::memory::MemoryTrait;
@@ -10,8 +23,25 @@ pub type VmMemory = Rc<dyn MemoryTrait + 'static>;
 pub trait ProcessTrait {
     /// Module information
     fn get_module_by_name(&self, name: &str) -> Option<ModuleInfo>;
+    /// The load address of a module named `name`, matched the same way
+    /// [`get_module_by_name`](Self::get_module_by_name) matches.
     fn get_module_base_address(&self, name: &str) -> Option<u64>;
+    /// Every module the process source knows about, in whatever order it
+    /// holds them — not sorted by address, so a caller doing a range search
+    /// wants [`find_module_for_address`](Self::find_module_for_address)
+    /// instead of a binary search over this.
     fn list_modules(&self) -> Vec<ModuleInfo>;
+    /// The module containing `address`, as `(name, base, offset)` — where
+    /// `offset` is `address - base`, already computed.
+    ///
+    /// **The third element is an offset here and a size in
+    /// [`MinidumpLoader::list_modules`](crate::MinidumpLoader::list_modules),
+    /// which returns the same-shaped tuple.** The two are easy to swap and the
+    /// compiler cannot tell them apart; this one is the one that answers
+    /// "where in the image am I", which is what a trace line wants.
+    ///
+    /// `name` is the bare file name rather than the recorded path, because
+    /// that is what a symbolized address is labelled with.
     fn find_module_for_address(&self, address: u64) -> Option<(String, u64, u64)>;
 
     /// Create memory object for this process (returns Rc trait object)
@@ -125,27 +155,62 @@ pub trait ProcessTrait {
 /// Information about a loaded module
 #[derive(Debug, Clone)]
 pub struct ModuleInfo {
+    /// The image's file name, as the process source recorded it. Whether it
+    /// carries a directory depends on the source, which is why
+    /// [`ProcessTrait::find_module_for_address`] does its own trimming rather
+    /// than trusting this.
     pub name: String,
+    /// Where the image is mapped in the guest — its *actual* load address,
+    /// which is the preferred base from the PE headers only when nothing
+    /// relocated it.
     pub base_address: u64,
+    /// The mapped size of the image, so `base_address .. base_address + size`
+    /// is the range that belongs to it.
     pub size: u64,
+    /// The full path, when the source recorded one.
     pub path: Option<String>,
 }
 
-/// Memory region information
+/// Memory region information.
+///
+/// **Nothing in this workspace constructs or reads one of these.** It is
+/// shadowed in practice by [`remu64::MemoryRegion`], which is the type the
+/// engine actually maps memory with, and which `rdex` also re-exports — so
+/// `rdex::MemoryRegion` and `remu64::MemoryRegion` are two different types
+/// with one name, and only the second is live. A reader who wants a guest's
+/// mapped ranges wants
+/// [`MinidumpLoader::get_memory_regions`](crate::MinidumpLoader::get_memory_regions)
+/// or the engine's own regions.
 #[derive(Debug, Clone)]
 pub struct MemoryRegion {
+    /// Start of the range.
     pub base_address: u64,
+    /// Length of the range in bytes.
     pub size: usize,
+    /// Whether the guest may read it.
     pub readable: bool,
+    /// Whether the guest may write it.
     pub writable: bool,
+    /// Whether the guest may execute from it.
     pub executable: bool,
 }
 
 /// Supported process architectures
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessArchitecture {
+    /// 32-bit x86. Runs, in [`remu64::EngineMode::Mode32`], with the 32-bit
+    /// address-space layout and `FS` carrying the TEB.
     X86,
+    /// 64-bit x86. Runs, in [`remu64::EngineMode::Mode64`], with `GS`
+    /// carrying the TEB.
     X64,
+    /// 64-bit ARM. Reported when a dump says so, and **refused** by everything
+    /// that would have to execute it: `AddressSpaceLayout::for_architecture`,
+    /// `VMContext`'s constructor and `SyntheticPeb::new` each `bail!` on it by
+    /// name. It is here so an ARM64 dump is rejected for what it is instead of
+    /// being mistaken for x64 — which is also why
+    /// [`pointer_width_bits`](Self::pointer_width_bits) still answers 64 for it
+    /// rather than pretending the variant cannot occur.
     Arm64,
 }
 

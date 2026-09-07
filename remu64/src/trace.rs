@@ -127,8 +127,21 @@ pub enum AccessDirection {
 /// address-and-width record would not support the consumer this exists for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryAccess {
+    /// Which way the bytes went.
     pub direction: AccessDirection,
+    /// The base of the access, never a fault address — the partial-satisfaction
+    /// convention that governs [`EmulatorError::UnmappedMemory`]'s address does
+    /// not apply here.
+    ///
+    /// A `Read` is recorded from `on_mem_post_read` and so is always one that
+    /// succeeded. A `Write` is recorded from `on_mem_write`, which fires
+    /// *before* the store, so the last write of a run that ended in
+    /// `Err(PermissionDenied)` is in the trace and never reached memory.
+    ///
+    /// [`EmulatorError::UnmappedMemory`]: crate::EmulatorError::UnmappedMemory
     pub address: u64,
+    /// The bytes read or written. `data.len()` is the access width; it is not
+    /// stored separately.
     pub data: Vec<u8>,
 }
 
@@ -143,27 +156,59 @@ pub struct MemoryAccess {
 pub enum StateWrite {
     /// `CpuState::regs[index]`.
     Gpr {
+        /// Index into [`CpuState::regs`], which is the architecture's encoding
+        /// order — `RAX`, `RCX`, `RDX`, `RBX`, `RSP`, `RBP`, `RSI`, `RDI`, then
+        /// `R8`-`R15`. One index per *storage*: `EAX`, `AX`, `AL` and `AH` are
+        /// all writes to index 0.
         index: u8,
+        /// The **full 64 bits** afterwards, not the operand that was written.
+        /// Deltas are taken by comparing whole [`CpuState`]s, so a 32-bit write
+        /// appears here already zero-extended and an 8-bit one appears with the
+        /// surviving high bytes — which is what makes [`Trace::replay`]
+        /// bit-exact.
         value: u64,
     },
     /// `CpuState::ymm_regs[index]`, both halves.
     Ymm {
+        /// 0-31. The engine holds 32 slots even though only 16 are reachable
+        /// without AVX-512, which this crate refuses by feature.
         index: u8,
+        /// `[low_128, high_128]`. An XMM write appears here as a full YMM
+        /// value, because that is what it is: XMM *is* `ymm_regs[i][0]`, and
+        /// whether the high half was zeroed or preserved — the VEX/SSE
+        /// difference — is visible in the recorded value rather than implied.
         value: [u128; 2],
     },
     /// `CpuState::k_regs[index]`.
     Mask {
+        /// 0-7, `K0` through `K7`.
         index: u8,
+        /// All 64 bits of the mask register.
         value: u64,
     },
+    /// `CpuState::mxcsr`, whole. The sticky exception flags in bits 0-5 mean an
+    /// arithmetic instruction that raised one shows up here even when it wrote
+    /// no other state.
     Mxcsr(u32),
+    /// `CpuState::rip`.
+    ///
+    /// Present on nearly every instruction, since almost all of them advance
+    /// it. It is recorded rather than derived so that [`Trace::replay`] does not
+    /// have to re-decode anything to know where the run went.
     Rip(u64),
     /// The raw `RFLAGS` bits, not a `Flags` — a trace records what the register
     /// held, including any bit `Flags` does not name.
     Rflags(u64),
     /// `CpuState::segments`, indexed CS, DS, ES, FS, GS, SS.
     Segment {
+        /// 0 = CS, 1 = DS, 2 = ES, 3 = FS, 4 = GS, 5 = SS — the order the
+        /// struct declares, not the architectural selector encoding.
         index: u8,
+        /// The whole descriptor. A guest can only move the selector (loading a
+        /// segment register writes the selector and leaves the base alone), so
+        /// a change to `base` in a trace came from the *host* — an
+        /// [`Engine::set_gs_base`](crate::Engine::set_gs_base) between steps,
+        /// say — and is worth noticing for that reason.
         value: SegmentDescriptor,
     },
     /// The whole x87 state, as one write.
@@ -175,10 +220,25 @@ pub enum StateWrite {
     /// the size. An `FpuState` is 96 bytes and appears only in traces that
     /// execute x87 at all.
     Fpu(FpuState),
+    /// `CpuState::gdtr`. No guest instruction writes it — `SGDT` only reads —
+    /// so an arm here can only record a host having set it between steps. It
+    /// exists because [`Trace::replay`] must reproduce every field of
+    /// [`CpuState`], not because the engine expects to emit it.
     Gdtr(DescriptorTableRegister),
+    /// `CpuState::idtr`. Read-only to the guest, as
+    /// [`Gdtr`](Self::Gdtr) is.
     Idtr(DescriptorTableRegister),
+    /// `CpuState::ldtr`. Read-only to the guest: `SLDT` reads it and `LLDT` has
+    /// no dispatch arm.
     Ldtr(u16),
+    /// `CpuState::cr0`. Read-only to the guest: `SMSW` reads it and the
+    /// instructions that write CR0 are CPL-0 and unimplemented.
     Cr0(u64),
+    /// `CpuState::tsc`, which advances by
+    /// [`TSC_TICKS_PER_READ`](crate::cpu::TSC_TICKS_PER_READ) on every
+    /// `RDTSC`/`RDTSCP`. Unlike the four above, this one *does* appear in
+    /// ordinary traces — it is how a replay stays bit-equal through a guest
+    /// that reads the clock.
     Tsc(u64),
 }
 
@@ -264,6 +324,13 @@ pub struct Trace {
     /// without the base it is a delta from, so this is the one full snapshot in
     /// the file.
     pub initial: CpuState,
+    /// One entry per instruction the recorder was shown, in execution order.
+    ///
+    /// Entry *n* is closed at `on_code` for instruction *n+1*, so the last one
+    /// exists only because [`DeltaRecorder::finish`] closes it against the state
+    /// the run ended in. That is what makes a faulting instruction appear here
+    /// like any other, holding whatever part of its effect had landed before the
+    /// access failed — a mid-instruction fault does not roll anything back.
     pub deltas: Vec<InstructionDelta>,
     /// Data accesses the recorder saw with no instruction to attribute them to.
     ///
@@ -481,6 +548,12 @@ impl Default for DeltaRecorder {
 }
 
 impl DeltaRecorder {
+    /// An empty recorder, holding no state until the first `on_code`.
+    ///
+    /// It does not know the engine's mode or starting state yet: both are taken
+    /// from the first instruction it is shown, which is why a recorder installed
+    /// after a run has already started records a trace whose `initial` is not
+    /// the run's beginning.
     pub fn new() -> Self {
         Self {
             mode: None,

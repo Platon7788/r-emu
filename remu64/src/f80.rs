@@ -113,9 +113,21 @@ impl std::ops::Neg for F80 {
 /// The *pseudo-denormal* looks like a fourth and is not: see [`F80::class`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Class {
+    /// Zero of either sign — the class does not carry it.
     Zero,
+    /// Zero exponent field with a nonzero significand.
+    ///
+    /// **Including the pseudo-denormal**, whose explicit integer bit is set
+    /// under that zero exponent. It looks like the three `Unsupported`
+    /// encodings and is not one of them; [`F80::class`] carries the measurement
+    /// that says so.
     Denormal,
+    /// A finite nonzero value with its explicit integer bit set, as the FPU
+    /// requires.
     Normal,
+    /// Infinity of either sign. An all-ones exponent with *only* the integer
+    /// bit set; with that bit clear it is a pseudo-infinity, which is
+    /// [`Unsupported`](Self::Unsupported).
     Infinity,
     /// A NaN, quiet or signalling — [`F80::is_signalling`] separates them.
     Nan,
@@ -124,22 +136,35 @@ pub enum Class {
 }
 
 impl F80 {
+    /// `+0.0`. The x87 zeroes are the one class with no integer bit set, which
+    /// is why every other constant here has bit 63 of the significand on.
     pub const ZERO: F80 = F80 {
         significand: 0,
         sign_exponent: 0,
     };
+    /// `-0.0`. A distinct encoding, not a spelling of [`ZERO`](Self::ZERO), and
+    /// the sign survives arithmetic: dividing by it produces an infinity whose
+    /// sign is the XOR of the operands'. Comparison is the exception — the two
+    /// zeroes compare equal, as IEEE requires.
     pub const NEG_ZERO: F80 = F80 {
         significand: 0,
         sign_exponent: 0x8000,
     };
+    /// `+1.0` — significand `1 << 63` (the integer bit alone) at the unbiased
+    /// exponent, which is what `FLD1` pushes.
     pub const ONE: F80 = F80 {
         significand: 1 << 63,
         sign_exponent: BIAS as u16,
     };
+    /// `+∞`. The significand is `1 << 63` and **must** be: an all-ones exponent
+    /// with the integer bit clear is a pseudo-infinity, which is
+    /// [`Class::Unsupported`] and which arithmetic answers with the
+    /// [`INDEFINITE`](Self::INDEFINITE) rather than with a value.
     pub const INFINITY: F80 = F80 {
         significand: 1 << 63,
         sign_exponent: 0x7FFF,
     };
+    /// `-∞`. See [`INFINITY`](Self::INFINITY) for why the integer bit is set.
     pub const NEG_INFINITY: F80 = F80 {
         significand: 1 << 63,
         sign_exponent: 0xFFFF,
@@ -186,6 +211,20 @@ impl F80 {
         sign_exponent: 0xFFFF,
     };
 
+    /// Assemble the three fields of the 80-bit format, with **no
+    /// normalisation and no validation**.
+    ///
+    /// `significand` is all 64 stored bits *including the explicit integer bit*
+    /// — the 80-bit format writes that bit down rather than implying it, which
+    /// is the whole reason encodings exist here that `f64` cannot express.
+    /// `biased_exponent` is masked to 15 bits; the sign comes from `sign`, so a
+    /// caller cannot smuggle one in through bit 15.
+    ///
+    /// Nothing checks that the combination is one the FPU would generate, and
+    /// that is deliberate: `FLD m80fp` can load a pseudo-NaN or an unnormal
+    /// straight out of guest memory, and this constructor has to be able to
+    /// represent what the guest actually wrote. Ask [`F80::class`] what came
+    /// out.
     #[inline]
     pub const fn new(sign: bool, biased_exponent: u16, significand: u64) -> F80 {
         F80 {
@@ -213,16 +252,33 @@ impl F80 {
         }
     }
 
+    /// The sign bit, read on its own.
+    ///
+    /// A bit test, not a comparison with zero: it answers `true` for
+    /// [`NEG_ZERO`](Self::NEG_ZERO) and for a negative NaN, which is what the
+    /// `FCHS`/`FABS`/`FXAM` family needs and what `< 0.0` would get wrong.
     #[inline]
     pub const fn is_sign_negative(self) -> bool {
         self.sign_exponent & 0x8000 != 0
     }
 
+    /// The 15-bit exponent field as stored — biased by 16383, not the value's
+    /// actual power of two, and *not* meaningful on its own: `0` means zero or
+    /// denormal and `0x7FFF` means infinity or NaN, and only [`F80::class`]
+    /// resolves those against the integer bit.
     #[inline]
     pub const fn biased_exponent(self) -> u16 {
         self.sign_exponent & 0x7FFF
     }
 
+    /// Which of the SDM's classes this encoding falls into.
+    ///
+    /// The only honest way to interrogate an `F80`, because the 80-bit format's
+    /// explicit integer bit can disagree with the exponent field and produce
+    /// encodings — pseudo-NaN, pseudo-infinity, unnormal — that no arithmetic
+    /// may treat as values. Branching on
+    /// [`biased_exponent`](Self::biased_exponent) alone would run three of them
+    /// as if they were ordinary numbers.
     pub fn class(self) -> Class {
         let exponent = self.biased_exponent();
         let integer_bit = self.significand >> 63;
@@ -265,16 +321,22 @@ impl F80 {
         }
     }
 
+    /// Either zero. The sign is ignored, so `-0.0` answers `true`.
     #[inline]
     pub fn is_zero(self) -> bool {
         self.biased_exponent() == 0 && self.significand == 0
     }
 
+    /// A real NaN, quiet or signalling — **not** a pseudo-NaN, which classifies
+    /// [`Class::Unsupported`] and which arithmetic meets with the
+    /// invalid-operation exception rather than by propagating it.
     #[inline]
     pub fn is_nan(self) -> bool {
         self.class() == Class::Nan
     }
 
+    /// A real infinity of either sign; a pseudo-infinity answers `false`, for
+    /// the reason [`is_nan`](Self::is_nan) gives.
     #[inline]
     pub fn is_infinite(self) -> bool {
         self.class() == Class::Infinity
@@ -288,6 +350,15 @@ impl F80 {
         matches!(self.class(), Class::Zero | Class::Denormal | Class::Normal)
     }
 
+    /// One of the three encodings the FPU never generates and will not compute
+    /// with: pseudo-NaN, pseudo-infinity, unnormal.
+    ///
+    /// The reason to ask is that these are *not* NaNs and must not be
+    /// propagated as one. Every arithmetic path that meets one raises the
+    /// invalid-operation exception and produces the
+    /// [`INDEFINITE`](Self::INDEFINITE); the pseudo-denormal is deliberately not
+    /// in this set, and [`F80::class`] records the measurement that puts it
+    /// with the denormals instead.
     #[inline]
     pub fn is_unsupported(self) -> bool {
         self.class() == Class::Unsupported
@@ -309,6 +380,11 @@ impl F80 {
         }
     }
 
+    /// Clear the sign bit — `FABS`, exactly.
+    ///
+    /// A bit operation on every encoding including the NaNs and the unsupported
+    /// ones, because `FABS` does not classify its operand and neither may this.
+    /// The same reasoning as the [`Neg`](std::ops::Neg) impl above.
     #[inline]
     pub fn abs(self) -> F80 {
         F80 {

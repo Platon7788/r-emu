@@ -1,3 +1,20 @@
+//! Reading a Windows minidump into something the executor can run against.
+//!
+//! [`MinidumpLoader`] is the usual [`ProcessTrait`] source: it parses the
+//! streams it needs once at load — modules, captured memory ranges,
+//! architecture, thread contexts — and refuses at load time when one is
+//! missing, rather than answering `None` from inside a run.
+//!
+//! Two facts about a dump drive almost everything downstream, and both are
+//! read here rather than guessed: the **architecture**, which decides decode
+//! width and which segment register carries the TEB, and, for a WoW64 process,
+//! **which of the two views** the file holds — see [`Wow64View`].
+//!
+//! What a dump does *not* contain matters as much. A minidump captures a
+//! selection of pages, so an address the process really had may have no bytes
+//! here. That absence belongs to [`ZeroPageFiller`](crate::ZeroPageFiller),
+//! which is opt-in precisely because inventing those bytes is a decision.
+
 use crate::minidump_memory::MinidumpMemory;
 use crate::process_trait::{ModuleInfo, ProcessArchitecture, ProcessTrait, VmMemory};
 use crate::thread_context::ThreadContext;
@@ -38,6 +55,13 @@ impl DumpHandle<'_> {
     }
 }
 
+/// A parsed minidump, as a [`ProcessTrait`] the executor can run against.
+///
+/// Owns or borrows the memory mapping (`DumpHandle`, private) and reads the
+/// streams it needs — modules, memory ranges, architecture, WoW64 view —
+/// once at load, because each is a fact about the file that cannot change and
+/// because "the stream is absent" has to be a refusal at load rather than a
+/// surprise `None` deep inside a run.
 pub struct MinidumpLoader<'a> {
     dump: DumpHandle<'a>,
     modules: Vec<MinidumpModule>,
@@ -482,19 +506,39 @@ impl<'a> MinidumpLoader<'a> {
             .find(|module| module_name_matches(&module.code_file(), name))
     }
 
+    /// Where a module is loaded, matched by
+    /// [`get_module_by_name`](Self::get_module_by_name)'s rules.
     pub fn get_module_base_address(&self, name: &str) -> Option<u64> {
         self.get_module_by_name(name)
             .map(|module| module.base_address())
     }
 
+    /// The captured ranges, keyed by base address, as `(base_address, size)`.
+    ///
+    /// This is what the dump *has bytes for*, which is not the process's
+    /// mapped address space: a minidump captures a selection, and the pages it
+    /// left out are the ones
+    /// [`ZeroPageFiller`](crate::ZeroPageFiller) exists to argue about. The
+    /// value repeats the key as its first element, which is a quirk of the
+    /// shape rather than a distinction.
     pub fn get_memory_regions(&self) -> &HashMap<u64, (u64, usize)> {
         &self.memory_regions
     }
 
+    /// The raw `minidump` crate module records, for a caller that needs a
+    /// field this loader does not re-expose. [`list_modules`](Self::list_modules)
+    /// is the flattened form.
     pub fn get_modules(&self) -> &[MinidumpModule] {
         &self.modules
     }
 
+    /// Every module as `(name, base, size)`, with `name` the **full recorded
+    /// path**.
+    ///
+    /// Note the third element: it is a size here, and an *offset* in
+    /// [`find_module_for_address`](Self::find_module_for_address), which
+    /// returns the same-shaped tuple. Note the first as well — this one keeps
+    /// the directory, and that one trims it.
     pub fn list_modules(&self) -> Vec<(String, u64, u64)> {
         self.modules
             .iter()
@@ -507,6 +551,9 @@ impl<'a> MinidumpLoader<'a> {
             .collect()
     }
 
+    /// The module containing `address`, as `(file name, base, offset)` — the
+    /// inherent form of [`ProcessTrait::find_module_for_address`], which is
+    /// where the tuple's shape is documented.
     pub fn find_module_for_address(&self, address: u64) -> Option<(String, u64, u64)> {
         self.modules.iter().find_map(|module| {
             let base = module.base_address();
@@ -589,6 +636,17 @@ impl<'a> MinidumpLoader<'a> {
         self.memory_view().guessed_protection_regions().to_vec()
     }
 
+    /// The TEB pointer of the dump's **first** thread.
+    ///
+    /// A dump records every thread that was running; this takes thread zero,
+    /// which is the process's main thread in practice but is not guaranteed to
+    /// be by the format. It is what
+    /// [`VMContext`](crate::VMContext) hangs off `GS` (or `FS` at 32 bits), so
+    /// a guest that reads thread-local state through the TEB reads that
+    /// thread's.
+    ///
+    /// Errors rather than answering zero for a dump with no thread list or no
+    /// threads: a null TEB is a value a guest will happily dereference.
     pub fn get_teb_address(&self) -> Result<u64> {
         let thread_list = self
             .dump

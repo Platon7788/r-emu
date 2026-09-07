@@ -118,11 +118,21 @@ pub const MAXIMUM_APPLICATION_ADDRESS: u64 = 0x0000_7FFF_FFFE_FFFF;
 /// is `ERROR_INVALID_ADDRESS` all the way down.)
 pub const MINIMUM_APPLICATION_ADDRESS: u64 = ALLOCATION_GRANULARITY;
 
+/// `MEM_COMMIT`. Honoured: backs the range with pages.
 pub const MEM_COMMIT: u32 = 0x0000_1000;
+/// `MEM_RESERVE`. Honoured: claims the address range without backing it.
 pub const MEM_RESERVE: u32 = 0x0000_2000;
+/// `MEM_DECOMMIT`, a `VirtualFree` type — drops the pages, keeps the
+/// reservation.
 pub const MEM_DECOMMIT: u32 = 0x0000_4000;
+/// `MEM_RELEASE`, a `VirtualFree` type — drops the reservation too. Windows
+/// requires a size of zero with it, and so does this layer.
 pub const MEM_RELEASE: u32 = 0x0000_8000;
+/// `MEM_FREE`, a `VirtualQuery` *result* state rather than a request flag:
+/// nothing is reserved at the queried address.
 pub const MEM_FREE: u32 = 0x0001_0000;
+/// `MEM_PRIVATE`, the `VirtualQuery` result type for non-file-backed memory —
+/// the only type this layer reports, because it has one kind of page.
 pub const MEM_PRIVATE: u32 = 0x0002_0000;
 
 /// The allocation-type bits this layer knows how to honour. Anything else is
@@ -143,9 +153,21 @@ const SUPPORTED_ALLOCATION_TYPES: u32 = MEM_COMMIT | MEM_RESERVE;
 /// guest reads that inline through `fs:` without calling anything.
 pub const MEMORY_BASIC_INFORMATION_SIZE: u64 = 48;
 
+// The four `GetLastError` codes this layer sets. Each was measured against
+// the host rather than chosen, because a guest branches on which one it gets;
+// see `MINIMUM_APPLICATION_ADDRESS` for the pair that are easiest to confuse.
+/// `ERROR_NOT_ENOUGH_MEMORY` — the search band had no room for the request.
 pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+/// `ERROR_BAD_LENGTH` — `VirtualQuery` was given a buffer shorter than
+/// [`MEMORY_BASIC_INFORMATION_SIZE`].
 pub const ERROR_BAD_LENGTH: u32 = 24;
+/// `ERROR_INVALID_PARAMETER` — the request itself was malformed: an
+/// unsupported allocation type, a zero size, or a hint below
+/// [`MINIMUM_APPLICATION_ADDRESS`].
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
+/// `ERROR_INVALID_ADDRESS` — the address was legal but nothing is reserved
+/// there. Distinct from [`ERROR_INVALID_PARAMETER`] on purpose; see
+/// [`MINIMUM_APPLICATION_ADDRESS`].
 pub const ERROR_INVALID_ADDRESS: u32 = 487;
 
 /// Where a `VirtualAlloc(NULL, …)` starts looking for room.
@@ -217,6 +239,9 @@ impl Default for VirtualRegions {
 }
 
 impl VirtualRegions {
+    /// An allocator searching the 64-bit default band. Use
+    /// [`searching`](Self::searching) for a 32-bit guest, whose pointers
+    /// cannot name that band at all.
     pub fn new() -> Self {
         Self::default()
     }

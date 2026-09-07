@@ -137,7 +137,11 @@ pub enum RelocationKind {
 /// site by site.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RelocationSite {
+    /// Where the fixup was applied, relative to the image base — so it is
+    /// stable across rebases, unlike the address it names.
     pub rva: u32,
+    /// The width the fixup was applied at, which is what says whether four or
+    /// eight bytes at [`rva`](Self::rva) changed.
     pub kind: RelocationKind,
 }
 

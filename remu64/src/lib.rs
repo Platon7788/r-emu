@@ -92,6 +92,13 @@
 //! stopping being true; the day segmentation is built, that file says which
 //! assertion to delete.
 #![forbid(unsafe_code)]
+// Every public item carries a doc comment, and this is what keeps it that way:
+// `cargo xtask gate` runs clippy with `-D warnings`, so a new `pub` item with
+// nothing to say about itself fails the gate rather than accumulating quietly.
+// The one blanket exemption is `Register`'s variant list, which says at the
+// enum why 148 restatements of the architecture's own register names would be
+// worse than none.
+#![warn(missing_docs)]
 
 pub mod cpu;
 pub mod engine;
@@ -107,17 +114,19 @@ pub use engine::{Engine, EngineMode};
 pub use error::{AccessKind, EmulatorError, Result};
 pub use f80::{Class, F80};
 pub use hooks::{
-    CpuidOutcome, CpuidResult, FaultOutcome, HookAction, HookManager, HookType, PortInOutcome,
-    TscOutcome, TscRead,
+    CpuidOutcome, CpuidResult, FaultOutcome, HookAction, HookManager, PortInOutcome, TscOutcome,
+    TscRead,
 };
 pub use memory::{CowMemory, MemoryRegion, OwnedMemory, Permission};
 pub use trace::{
     AccessDirection, DeltaRecorder, InstructionDelta, MemoryAccess, StateWrite, Trace,
 };
 
-pub const VERSION_MAJOR: u32 = 0;
-pub const VERSION_MINOR: u32 = 1;
-pub const VERSION_PATCH: u32 = 0;
-
 /// Default page size - must be a power of 2.
+///
+/// The default for the `PS` const generic on [`Engine`] and
+/// [`memory::MemoryTrait`]. It is a parameter rather than a constant because
+/// [`CowMemory`] copies whole pages and has to agree with its base about how
+/// big one is; nothing in this workspace uses any other value, so a non-default
+/// `PS` is exercised only where a caller chooses one.
 pub const DEFAULT_PAGE_SIZE: u64 = 0x1000;

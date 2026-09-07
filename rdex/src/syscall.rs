@@ -48,11 +48,27 @@ pub type GuestEngine = Engine<CowMemory<VmMemory>>;
 /// path does on real hardware.
 pub type NtStatus = u32;
 
+// The `NTSTATUS` values this layer's services return. The top two bits are
+// the severity, so every failure below reads as negative to a guest testing
+// `NT_SUCCESS`.
+/// `STATUS_SUCCESS`, and the only value with the success severity — a guest's
+/// `NT_SUCCESS` test passes for this and nothing else here.
 pub const STATUS_SUCCESS: NtStatus = 0x0000_0000;
+/// `STATUS_UNSUCCESSFUL`, the generic failure, for a service that failed
+/// without a more specific answer to give.
 pub const STATUS_UNSUCCESSFUL: NtStatus = 0xC000_0001;
+/// `STATUS_NOT_IMPLEMENTED`. Note this is *not* what an unknown syscall
+/// number gets: those end the run, because a guest told a service does not
+/// exist takes a fallback path and the trace stops being the one worth
+/// reading. See the module docs.
 pub const STATUS_NOT_IMPLEMENTED: NtStatus = 0xC000_0002;
+/// `STATUS_INVALID_PARAMETER` — the arguments were malformed.
 pub const STATUS_INVALID_PARAMETER: NtStatus = 0xC000_000D;
+/// `STATUS_NO_MEMORY` — the emulated allocator had no room.
 pub const STATUS_NO_MEMORY: NtStatus = 0xC000_0017;
+/// `STATUS_INVALID_PAGE_PROTECTION` — a `PAGE_*` value
+/// [`page_permission`](crate::winapi::memory::page_permission) refuses rather
+/// than collapses to `NONE`.
 pub const STATUS_INVALID_PAGE_PROTECTION: NtStatus = 0xC000_03E6;
 
 /// The integer argument registers a system service reads, in argument order.
@@ -175,5 +191,16 @@ pub fn float_argument(engine: &mut GuestEngine, entry_rsp: u64, index: usize) ->
 /// a number nothing knows how to service: see the module docs for why silence
 /// is not an option here.
 pub trait SyscallDispatcher {
+    /// Service system call `number`, reading its arguments off `engine` and
+    /// returning the value to place in RAX.
+    ///
+    /// `number` is the raw contents of EAX, which is build-specific: the same
+    /// service has different numbers on different Windows versions, so an
+    /// implementor is keyed to the build the dump came from and cannot be
+    /// written against a table.
+    ///
+    /// Returning `Err` ends the run. That is the required answer for a number
+    /// the implementor does not know — see the module docs for why answering
+    /// [`STATUS_NOT_IMPLEMENTED`] instead is worse than stopping.
     fn dispatch_syscall(&mut self, engine: &mut GuestEngine, number: u64) -> Result<u64>;
 }

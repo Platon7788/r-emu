@@ -124,6 +124,11 @@ pub struct CriticalSection {
 }
 
 impl CriticalSection {
+    /// Point at the `RTL_CRITICAL_SECTION` the guest keeps at `address`.
+    ///
+    /// Nothing is read or validated here — a view is just an address, and
+    /// every accessor goes back to guest memory each time it is asked. That
+    /// is the whole design: see the type's own doc.
     pub fn at(address: u64) -> Self {
         Self { address }
     }
@@ -175,16 +180,27 @@ impl CriticalSection {
         Ok(())
     }
 
+    /// `RecursionCount`: how many times the owning thread has entered without
+    /// leaving. Zero when the section is unheld, and the count a `Leave` must
+    /// drive back to zero before the section is released.
     pub fn recursion_count(&self, engine: &GuestEngine) -> Result<i32> {
         Ok(engine
             .memory
             .read_u32(self.address + OFFSET_RECURSION_COUNT)? as i32)
     }
 
+    /// `OwningThread`, or zero when unheld. A thread *id* on Windows despite
+    /// the `HANDLE` type; this layer models one thread, so it is that
+    /// thread's id or nothing.
     pub fn owning_thread(&self, engine: &GuestEngine) -> Result<u64> {
         engine.memory.read_u64(self.address + OFFSET_OWNING_THREAD)
     }
 
+    /// The raw `SpinCount` word, **flag bits and all**.
+    ///
+    /// The count itself is the low 24 bits — see
+    /// [`set_spin_count`](Self::set_spin_count), which masks them and is what
+    /// a caller wanting the number should compare against.
     pub fn spin_count(&self, engine: &GuestEngine) -> Result<u64> {
         engine.memory.read_u64(self.address + OFFSET_SPIN_COUNT)
     }
@@ -277,7 +293,11 @@ impl CriticalSection {
 /// What an `SRWLOCK`'s single word says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SrwState {
+    /// The word is `0` — nobody holds it.
     Free,
+    /// The word is exactly `1` — a writer holds it. A single *reader* is
+    /// `0x11`, not `1`, because the shared count starts at bit 4; the two
+    /// states are distinct in the word.
     Exclusive,
     /// Held by `readers` shared owners.
     Shared(u64),

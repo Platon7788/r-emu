@@ -1,3 +1,18 @@
+//! Calling a function inside a captured process, and reading the answer back.
+//!
+//! [`FunctionExecutor`] is the top of `rdex`: it takes a
+//! [`ProcessTrait`] — a minidump, or a PE loaded from disk — builds a guest
+//! address space over it, marshals a call frame, runs the engine until the
+//! callee returns to a sentinel address, and hands back what it left behind.
+//!
+//! Two entry points, because the two ABIs are not variations on each other.
+//! [`execute_function`](FunctionExecutor::execute_function) and its
+//! `_with_return` sibling build a Microsoft x64 frame via
+//! [`crate::fastcall`]; [`execute_win32_function`](FunctionExecutor::execute_win32_function)
+//! builds one of the four 32-bit frames via [`crate::win32_call`] and returns a
+//! [`Win32CallOutcome`], because at 32 bits *which register holds the answer*
+//! is a property of the callee's return type that the executor cannot know.
+
 use crate::execution_controller::{ExecutionController, ExecutionHooks};
 use crate::fastcall::{ArgumentType, CallingConvention, FString, ReturnKind};
 use crate::process_trait::{ProcessArchitecture, ProcessTrait};
@@ -76,13 +91,33 @@ impl Win32CallOutcome {
     }
 }
 
+/// Runs a function inside a captured process and reads the result back.
+///
+/// Holds the guest — engine, memory and address-space layout, in
+/// [`vm_context`](Self::vm_context) — for as long as it lives, so successive
+/// calls see each other's writes. [`reset_for_reuse`](Self::reset_for_reuse)
+/// is how a caller gets a clean guest without re-reading the dump.
 pub struct FunctionExecutor<'a> {
+    /// The guest itself: the engine, its copy-on-write memory over the
+    /// process image, and the address-space layout the two were built from.
+    ///
+    /// Public because reading guest memory back after a call is the normal
+    /// thing to do with a result — `executor.vm_context.engine.memory` — and
+    /// because [`heap_alloc`](Self::heap_alloc) documents borrowing it
+    /// disjointly from [`environment`](Self::environment) as a supported move.
     pub vm_context: VMContext,
-    pub process: &'a dyn ProcessTrait,
+    process: &'a dyn ProcessTrait,
+    /// The **top** of the guest stack, not its lowest mapped address.
+    ///
+    /// Named for what a Windows `TEB` calls its stack base, which is the
+    /// higher address — the stack grows down from here. `StackBase` in a
+    /// minidump's thread record means the same thing, and reading it as a
+    /// lower bound is a mistake this crate has recorded before; see
+    /// [`AddressSpaceLayout`](crate::AddressSpaceLayout).
     pub stack_base: u64,
-    pub tracer: InstructionTracer,
-    pub fstring_addresses: Vec<u64>,
-    pub symbolizer: Option<Box<dyn Symbolizer>>,
+    tracer: InstructionTracer,
+    fstring_addresses: Vec<u64>,
+    symbolizer: Option<Box<dyn Symbolizer>>,
     /// The emulated Windows API layer, once
     /// [`install_windows_environment`](Self::install_windows_environment) has
     /// put one in. Absent by default: a caller who does not ask for it gets the
@@ -100,6 +135,12 @@ pub struct FunctionExecutor<'a> {
 }
 
 impl<'a> FunctionExecutor<'a> {
+    /// Build a guest over `process` and map its stack, ready to be called
+    /// into.
+    ///
+    /// Fails for an architecture that cannot be executed — see
+    /// [`ProcessArchitecture::pointer_width_bits`] — rather than proceeding
+    /// with a layout that would truncate every address.
     pub fn new(process: &'a dyn ProcessTrait) -> Result<Self> {
         let vm_context = VMContext::new(process)?;
         // The stack's address is the layout's, not a constant here: a 32-bit
@@ -276,6 +317,11 @@ impl<'a> FunctionExecutor<'a> {
         self.zero_fill.declined_pages()
     }
 
+    /// [`new`](Self::new), plus a symbolizer so trace lines carry
+    /// `module!function+0x…` instead of a bare address.
+    ///
+    /// The symbolizer is consulted only while tracing, so installing one costs
+    /// nothing on a run with tracing off.
     pub fn new_with_symbolizer(
         process: &'a dyn ProcessTrait,
         symbolizer: Box<dyn Symbolizer>,
@@ -487,6 +533,15 @@ impl<'a> FunctionExecutor<'a> {
         Ok(outcome)
     }
 
+    /// RAX as the last call left it — the Win64 return value.
+    ///
+    /// Right for a 64-bit callee returning up to 64 bits, and for one
+    /// returning through a hidden pointer, which is required to hand the same
+    /// address back in RAX. **Wrong for a floating-point return**, which
+    /// arrives in XMM0, and wrong for every 32-bit call — use
+    /// [`Win32CallOutcome`] there, which captures all three candidate
+    /// registers because the executor cannot know which one the callee
+    /// promised.
     pub fn get_return_value(&self) -> u64 {
         self.vm_context.engine.reg_read(Register::RAX)
     }
@@ -525,22 +580,44 @@ impl<'a> FunctionExecutor<'a> {
         Ok(bytes)
     }
 
+    /// Print one line per executed instruction to stdout while a call runs.
+    ///
+    /// Off by default because the cost is per instruction and a trace of a
+    /// real Windows function is tens of thousands of lines. Note that the
+    /// disassembly is decoded as 64-bit code whatever the guest's mode — see
+    /// [`InstructionTracer::trace_instruction`].
     pub fn enable_tracing(&mut self, enabled: bool) {
         self.tracer.set_enabled(enabled);
     }
 
+    /// Add the general-purpose register dump under each traced line. Does
+    /// nothing on its own: [`enable_tracing`](Self::enable_tracing) still has
+    /// to be on.
     pub fn enable_full_trace(&mut self, enabled: bool) {
         self.tracer.set_full_trace(enabled);
     }
 
+    /// Whether tracing is on. Nothing in this workspace asks.
     pub fn is_tracing_enabled(&self) -> bool {
         self.tracer.is_enabled()
     }
 
+    /// Instructions the tracer counted, which is **instructions traced, not
+    /// instructions executed**: the counter only advances while tracing is
+    /// enabled, and [`reset_for_reuse`](Self::reset_for_reuse) does not clear
+    /// it, so it accumulates across calls.
     pub fn get_instruction_count(&self) -> usize {
         self.tracer.get_instruction_count()
     }
 
+    /// Re-read every [`FString`] that was passed to the last call, after the
+    /// callee has had a chance to fill it in.
+    ///
+    /// This is the output half of an in/out parameter: the marshaller recorded
+    /// where each header landed, and the callee wrote through the header's
+    /// data pointer, so the edited characters are only reachable by going back
+    /// to the guest. The results are in argument order, and a call with no
+    /// `FString` arguments yields an empty vector.
     pub fn read_fstring_outputs(&mut self) -> Result<Vec<FString>> {
         let mut outputs = Vec::new();
         for &addr in &self.fstring_addresses {

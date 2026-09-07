@@ -1,26 +1,43 @@
+//! Observing and steering a run.
+//!
+//! **Hooks here are a trait, not a registry of callbacks.** A consumer
+//! implements [`HookManager`] once and passes it to
+//! [`Engine::emu_start_with_hooks`](crate::Engine::emu_start_with_hooks); there
+//! is no `hook_add`, no handle to remove, and no dispatch cost for the hooks a
+//! consumer did not override, because every method has a default body that does
+//! nothing. That is the deliberate departure from Unicorn's API, whose shape
+//! this crate otherwise follows.
+//!
+//! [`HookManager`]'s own documentation is the contract — what each hook may
+//! change, which of them can redirect RIP and which have their writes
+//! discarded, and what `address`/`size` mean on a fault. Read it before
+//! implementing one. The types in this module are the vocabulary it uses:
+//! [`HookAction`] for the hooks that watch execution, [`FaultOutcome`] and
+//! [`PortInOutcome`] for the five that are handed something that has gone
+//! wrong, and [`CpuidOutcome`]/[`TscOutcome`] for the two that are merely
+//! offered first refusal on an answer the engine already has.
+
 use crate::error::{AccessKind, Result};
 use crate::memory::MemoryTrait;
 use crate::{DEFAULT_PAGE_SIZE, Engine};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum HookType {
-    Code,
-    Fetch,
-    MemRead,
-    MemWrite,
-    MemAccess,
-    MemFault,  // Called when an access hits unmapped memory
-    ProtFault, // Called when an access hits a mapped page with the wrong permissions
-    Interrupt,
-    Invalid,
-    Port, // Called for IN/OUT's register/immediate forms; INS*/OUTS* still fault unconditionally
-}
-
+/// What an execution-watching hook decided about the instruction it was shown.
+///
+/// Returned by [`HookManager::on_pre_code`] and [`HookManager::on_code`] only.
+/// The hooks that are handed a *failure* answer with [`FaultOutcome`] instead,
+/// because declining a failure and halting on it are different intentions that
+/// this three-way cannot express.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookAction {
     /// Continue normal execution
     Continue,
-    /// Skip the current instruction (advance RIP but don't execute)
+    /// Skip the current instruction (advance RIP but don't execute).
+    ///
+    /// Only [`HookManager::on_code`] may answer this. From
+    /// [`on_pre_code`](HookManager::on_pre_code) nothing is decoded yet, so
+    /// there is no length to advance by, and the engine raises
+    /// [`EmulatorError::InvalidInstruction`](crate::EmulatorError::InvalidInstruction)
+    /// rather than guess.
     Skip,
     /// Stop emulation immediately
     Stop,
@@ -95,9 +112,13 @@ pub enum PortInOutcome {
 /// twelve leaves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CpuidResult {
+    /// The value to leave in `EAX`.
     pub eax: u32,
+    /// The value to leave in `EBX`.
     pub ebx: u32,
+    /// The value to leave in `ECX`.
     pub ecx: u32,
+    /// The value to leave in `EDX`.
     pub edx: u32,
 }
 
@@ -374,6 +395,23 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
         Ok(HookAction::Continue)
     }
 
+    /// Called once per instruction, after it has decoded and before it
+    /// executes.
+    ///
+    /// This is the hook a tracer wants. `size` is the **decoded instruction's
+    /// real length** — unlike [`on_fetch`](Self::on_fetch)'s, which is the
+    /// decoder's lookahead window, and unlike
+    /// [`on_pre_code`](Self::on_pre_code), which runs before the bytes have
+    /// been read and so has no length to offer at all. `address` is where the
+    /// instruction starts; RIP still points there, and `step` advances it only
+    /// after this returns.
+    ///
+    /// It is also the only hook that may answer [`HookAction::Skip`], for the
+    /// same reason: it is the only one that knows how far to skip.
+    ///
+    /// A RIP write from here is **discarded** — `step` rewrites RIP from a
+    /// snapshot taken before `on_pre_code`. To redirect, write RIP and call
+    /// [`Engine::emu_stop`](crate::Engine::emu_stop), then resume.
     fn on_code(
         &mut self,
         engine: &mut Engine<M, PS>,
@@ -401,11 +439,32 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
         Ok(())
     }
 
+    /// A data read is **about to be attempted**: `address` and `size` are what
+    /// the guest asked for.
+    ///
+    /// It fires before memory is consulted, so it fires for reads that then
+    /// fault — a consumer counting accesses here is counting *attempts*. The
+    /// bytes are not available yet; [`on_mem_post_read`](Self::on_mem_post_read)
+    /// is where they are, and it fires only if the read succeeds.
+    ///
+    /// Instruction fetches do not arrive here. They go to
+    /// [`on_fetch`](Self::on_fetch) and only there, so a consumer tracking real
+    /// data accesses does not have to guess which reads were the engine's own.
     fn on_mem_read(&mut self, engine: &mut Engine<M, PS>, address: u64, size: usize) -> Result<()> {
         let _ = (engine, address, size);
         Ok(())
     }
 
+    /// A data read **succeeded**, and `data` is the bytes it produced.
+    ///
+    /// The only hook that sees guest data being read, which is why
+    /// [`trace::DeltaRecorder`](crate::trace::DeltaRecorder) records reads from
+    /// here and not from [`on_mem_read`](Self::on_mem_read): a record of what an
+    /// access *wanted* cannot be replayed, and a record of what it *got* can.
+    ///
+    /// `address` is the base of the access, not a fault address — nothing
+    /// faulted. A read repaired by [`on_mem_fault`](Self::on_mem_fault) and
+    /// retried arrives here once, on the retry that worked.
     fn on_mem_post_read(
         &mut self,
         engine: &mut Engine<M, PS>,
@@ -416,6 +475,15 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
         Ok(())
     }
 
+    /// A data write is **about to be attempted**, with the bytes it intends to
+    /// store.
+    ///
+    /// The asymmetry with reads is deliberate and worth knowing: a write's
+    /// bytes exist before the access, so there is nothing a post-write hook
+    /// would add and there is none. The consequence is that this fires for
+    /// writes that then fault, and a consumer replaying the stream must not
+    /// assume every write here reached memory. A run that ended in
+    /// `Err(PermissionDenied)` reported its last write through this hook.
     fn on_mem_write(
         &mut self,
         engine: &mut Engine<M, PS>,

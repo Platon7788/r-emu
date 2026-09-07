@@ -197,8 +197,8 @@ type RecommendedDebouncer = Debouncer<RecommendedWatcher, RecommendedCache>;
 /// Structure to support hot-reloading
 /// Contains metadata about the config file for change detection
 pub struct ConfigLoader {
-    pub config_path: std::path::PathBuf,
-    pub config: Config,
+    config_path: std::path::PathBuf,
+    pub(crate) config: Config,
     /// File watcher for hot-reload capability
     #[allow(unused)]
     watcher: Option<RecommendedDebouncer>,
@@ -209,6 +209,34 @@ pub struct ConfigLoader {
 }
 
 impl ConfigLoader {
+    /// Load the config once and start watching for edits to it.
+    ///
+    /// # The watcher is on the directory, not the file
+    ///
+    /// Deliberately, and it is the difference between hot-reload working and
+    /// appearing to work. Editors do not modify a config file in place — they
+    /// write a temporary file and rename it over the original — so the inode a
+    /// file watch was installed on is the one that gets unlinked, and the watch
+    /// goes quiet after the first save. Watching the parent directory
+    /// non-recursively survives that, at the cost of hearing about every other
+    /// file in it; [`check_watcher_changes`](Self::check_watcher_changes)
+    /// filters by canonicalised path for exactly that reason.
+    ///
+    /// The 50 ms debounce is what makes a rename-over look like one event
+    /// rather than the create/modify/remove burst it actually is.
+    ///
+    /// # Errors
+    ///
+    /// The config failing to parse, or the parent directory being unwatchable.
+    /// Both are reported rather than degraded into a loader that silently never
+    /// reloads.
+    ///
+    /// # Panics
+    ///
+    /// If `config_path` has no parent at all — an empty path, or a bare root
+    /// such as `C:\`. A bare relative filename is not that case: `"cfg.toml"`
+    /// has the *empty* parent, which reaches the watcher and comes back as an
+    /// error instead.
     pub fn new<P: AsRef<Path>>(config_path: P) -> Result<Self> {
         let config_path = config_path.as_ref().to_path_buf();
         let config = Config::load_from_file(&config_path)?;

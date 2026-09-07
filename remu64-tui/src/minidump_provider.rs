@@ -9,12 +9,36 @@ use remu64::{CowMemory, Engine, Register, hooks::NoHooks, memory::MemoryTrait as
 
 use crate::config::ConfigLoader;
 
+/// The [`VmSetupProvider`] the `remu64-tui` binary itself uses: run one
+/// function out of a minidump, described by a TOML file.
+///
+/// It is the worked example of the trait as much as a component — everything a
+/// consumer has to decide is visible in
+/// [`VmSetupProvider::setup_engine`](VmSetupProvider::setup_engine),
+/// which maps a stack, seeds registers from the config, points GS at the TEB
+/// the dump recorded, and pushes a **non-canonical return address**
+/// (`0xFFFF800000000000`) to serve as `VmConfig::until_address`. That sentinel
+/// is the part worth copying: a real return address could also be reached by
+/// the function under test jumping there, and the run would end for the wrong
+/// reason without saying so.
+///
+/// Reloading is delegated to the config file's watcher, so editing the TOML
+/// re-runs the trace without restarting the process.
 pub struct MinidumpSetupProvider {
-    pub config_loader: ConfigLoader,
-    pub minidump_loader: MinidumpLoader<'static>,
+    config_loader: ConfigLoader,
+    minidump_loader: MinidumpLoader<'static>,
 }
 
 impl MinidumpSetupProvider {
+    /// Read the TOML at `config_path`, then open the minidump it names.
+    ///
+    /// Both are loaded here rather than lazily at the first frame, so a bad
+    /// path or an unreadable dump is a startup failure with a message rather
+    /// than a TUI that draws an empty screen. The dump is memory-mapped for the
+    /// process's lifetime — hence `MinidumpLoader<'static>` — because the
+    /// engine reads guest bytes straight out of it through
+    /// [`CowMemory`](remu64::CowMemory) rather than copying the address space
+    /// in.
     pub fn new(config_path: impl AsRef<Path>) -> Result<Self> {
         let config_loader = ConfigLoader::new(config_path)?;
         let minidump_loader = DumpExec::load_minidump(&config_loader.config.minidump_path)?;

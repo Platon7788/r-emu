@@ -6,23 +6,57 @@ use remu64::{
 use std::collections::{BTreeMap, HashMap};
 use tracing::{debug, info, warn};
 
-use crate::Snapshot;
+use crate::app::Snapshot;
 
+/// The TUI's half of a hook call: where the run is, and somewhere to say
+/// something about it.
+///
+/// A [`TracerHook`] gets one of these alongside the engine because printing is
+/// not available to it. The TUI owns the terminal — `println!` from a hook
+/// corrupts the frame — so output goes into a buffer the log panel renders, and
+/// [`log`](Self::log) is the only way in.
+///
+/// Passed by value and rebuilt for every call rather than stored, because it
+/// borrows the run's log vector mutably; a hook cannot hold one across
+/// instructions.
 #[derive(Debug)]
 pub struct TuiContext<'a> {
+    /// Which instruction of the run this call belongs to, counting from the
+    /// start of the trace and not from the start of the function.
+    ///
+    /// It is the same index [`VmConfig::instruction_actions`](crate::VmConfig)
+    /// is keyed by and the same one the UI's goto seeks to, so a hook that
+    /// spots something interesting can report an index the user can navigate
+    /// to directly.
+    ///
+    /// **It is not monotonic across a session.** Seeking rewinds the run to a
+    /// snapshot and re-executes from there, so a hook will see the same indices
+    /// again — see [`VmConfig::hooks`](crate::VmConfig) on hook state being
+    /// forked rather than carried.
     pub instruction_index: usize,
-    pub logs: &'a mut Vec<(usize, String)>,
+    logs: &'a mut Vec<(usize, String)>,
 }
 
 impl<'a> TuiContext<'a> {
+    /// Record a line against the current instruction index.
+    ///
+    /// The index is stamped here rather than taken from the caller so that the
+    /// log panel can align its entries with the disassembly — a message is
+    /// always attributable to the instruction being executed when it was
+    /// produced.
+    ///
+    /// Takes an owned `String` because a hook usually builds one with
+    /// `format!`; there is no lazy or level-filtered variant, so a hook that
+    /// logs on every instruction of a million-instruction run will build a
+    /// million strings.
     pub fn log(&mut self, message: String) {
         self.logs.push((self.instruction_index, message));
     }
 }
 
 pub struct Snapshots<M: MemoryTrait + Clone, H: Clone> {
-    pub snapshots_map: BTreeMap<usize, crate::Snapshot<M, H>>,
-    pub most_recent: Option<crate::Snapshot<M, H>>,
+    pub snapshots_map: BTreeMap<usize, crate::app::Snapshot<M, H>>,
+    pub most_recent: Option<crate::app::Snapshot<M, H>>,
 }
 
 impl<M: MemoryTrait + Clone, H: Clone> Snapshots<M, H> {
@@ -55,7 +89,52 @@ impl<M: MemoryTrait + Clone, H: Clone> Snapshots<M, H> {
     }
 }
 
+/// [`remu64::HookManager`] with a [`TuiContext`] threaded through it.
+///
+/// A consumer implements this instead of `HookManager` directly, and the reason
+/// is the extra argument: the TUI's own `CapturingTracer` *is* the engine's
+/// `HookManager`, because it has to snapshot state, count instructions and
+/// honour `instruction_actions` on every callback. Two `HookManager`s cannot be
+/// installed on one run, so the consumer's hooks are called from inside the
+/// TUI's, with the run position and the log sink they would otherwise have no
+/// way to reach.
+///
+/// Every method is defaulted to the engine's own do-nothing answer, so an
+/// implementation names only what it cares about. [`remu64::hooks::NoHooks`]
+/// implements the whole trait that way and is the right choice when there is
+/// nothing to observe.
+///
+/// # `Clone`, and what it means for hook state
+///
+/// Required because the TUI clones the entire run — engine, config and hooks —
+/// every `snapshot_interval` instructions so that seeking backwards does not
+/// replay from zero. A hook that accumulates across instructions therefore has
+/// its state **forked at each snapshot, not carried linearly**: after a seek,
+/// the clone that resumes holds whatever the hook had at the snapshot, and
+/// everything since is gone. Counters and "have I seen this yet" flags will not
+/// behave the way a single linear run would suggest. State that must survive
+/// belongs behind an `Rc<RefCell<_>>` the clone shares, chosen deliberately.
+///
+/// # The ordering rule that is easy to get wrong
+///
+/// [`on_code`](Self::on_code) is consulted **before** the TUI applies its own
+/// [`InstructionAction::Skip`], and a hook returning [`HookAction::Stop`] or
+/// [`HookAction::Skip`] short-circuits everything the TUI does afterwards. The
+/// instruction is then not recorded in the trace, so the disassembly panel has
+/// a hole where the user expects a line, **and the run's instruction counter
+/// does not advance** — which is not the same as what
+/// `InstructionAction::Skip` does, and matters because that counter is what
+/// `max_instructions` is compared against and what `instruction_actions` is
+/// keyed by. Return [`HookAction::Continue`] unless steering the run is
+/// actually the intent.
 pub trait TracerHook<M: MemoryTrait>: Clone {
+    /// Before the instruction at `_address` is decoded.
+    ///
+    /// The only hook that runs early enough to stop a run *without* the current
+    /// instruction executing; every other one below fires after `step` has
+    /// already committed to it. Writing RIP here is discarded — see
+    /// [`remu64::HookManager`] on redirection — so use it to observe or to
+    /// halt, not to steer.
     fn on_pre_code(
         &mut self,
         _tui_context: TuiContext,
@@ -65,6 +144,13 @@ pub trait TracerHook<M: MemoryTrait>: Clone {
         Ok(HookAction::Continue)
     }
 
+    /// After decode, before execution. `_size` is the decoded instruction's
+    /// real length, so `_address + _size` is the next instruction.
+    ///
+    /// This is the hook that sees the CPU state the trace panel will show for
+    /// this line, because the engine has finished the previous instruction and
+    /// not started this one. See the trait's note on short-circuiting: what is
+    /// returned here decides whether the instruction is recorded.
     fn on_code(
         &mut self,
         _tui_context: TuiContext,
@@ -75,6 +161,13 @@ pub trait TracerHook<M: MemoryTrait>: Clone {
         Ok(HookAction::Continue)
     }
 
+    /// A data read is about to be attempted: `_size` bytes at `_address`.
+    ///
+    /// Fires *before* the access, so it fires for reads that then fault, and
+    /// there are no bytes yet — [`on_mem_post_read`](Self::on_mem_post_read) is
+    /// where those arrive. Instruction fetches do **not** come through here;
+    /// the engine reports them separately, which is what makes this a record of
+    /// what the guest asked for rather than of what the emulator did.
     fn on_mem_read(
         &mut self,
         _tui_context: TuiContext,
@@ -85,6 +178,12 @@ pub trait TracerHook<M: MemoryTrait>: Clone {
         Ok(())
     }
 
+    /// A data read succeeded, with `_data` the bytes it produced.
+    ///
+    /// Only on success — a faulting read reaches
+    /// [`on_mem_read`](Self::on_mem_read) and then
+    /// [`on_mem_fault`](Self::on_mem_fault), never here — so this is the hook
+    /// to watch a value with, and the previous one to watch an *attempt* with.
     fn on_mem_post_read(
         &mut self,
         _tui_context: TuiContext,
@@ -95,6 +194,14 @@ pub trait TracerHook<M: MemoryTrait>: Clone {
         Ok(())
     }
 
+    /// A data write is about to be attempted, with the bytes it intends to
+    /// store.
+    ///
+    /// Fires *before* the store, so `_data` is what the guest wants written and
+    /// not proof that it landed; a write that faults reported here anyway.
+    /// Reading the destination through `_engine` at this point still yields the
+    /// **old** bytes, which is what makes before-and-after comparison possible
+    /// — and is a trap if the intent was to observe the result.
     fn on_mem_write(
         &mut self,
         _tui_context: TuiContext,
@@ -105,6 +212,21 @@ pub trait TracerHook<M: MemoryTrait>: Clone {
         Ok(())
     }
 
+    /// Nothing is mapped where an access wanted bytes.
+    ///
+    /// The one hook here that can *repair* rather than observe: map the page
+    /// through `_engine` and return [`FaultOutcome::Handled`] and the engine
+    /// retries the access **exactly once**. Claiming `Handled` without mapping
+    /// anything yields the second attempt's error rather than a loop.
+    ///
+    /// `_address` and `_size` describe the *fault*, not the access — the first
+    /// byte that could not be satisfied and how many were still wanted from
+    /// there — so they name a page a repair can act on even when the access
+    /// straddled a boundary. Defaults to
+    /// [`FaultOutcome::Declined`], which surfaces the fault in the TUI's error
+    /// line, and that is usually the right answer for a minidump: a page the
+    /// dump does not contain is a fact worth seeing, not one to invent zeroes
+    /// for.
     fn on_mem_fault(
         &mut self,
         _tui_context: TuiContext,
@@ -116,6 +238,16 @@ pub trait TracerHook<M: MemoryTrait>: Clone {
         Ok(FaultOutcome::Declined)
     }
 
+    /// A software interrupt or `SYSCALL`, identified by `_intno`.
+    ///
+    /// Where a consumer emulates the operating system: the guest is asking for
+    /// something a memory dump cannot answer, and the hook either services it
+    /// by writing the expected registers through `_engine` or leaves the run to
+    /// continue past an instruction that did nothing.
+    ///
+    /// Note the shape — `Result<()>`, not an outcome — so declining is not
+    /// expressible. The interrupt is always consumed; `Err` is the only way to
+    /// stop, and it ends the run as a failure.
     fn on_interrupt(
         &mut self,
         _tui_context: TuiContext,
@@ -126,6 +258,18 @@ pub trait TracerHook<M: MemoryTrait>: Clone {
         Ok(())
     }
 
+    /// The engine could not decode or could not execute the bytes at
+    /// `_address`.
+    ///
+    /// [`FaultOutcome::Handled`] means *the hook did the instruction's job
+    /// itself* — there is no retry, and the run continues from wherever RIP now
+    /// points. That makes this the seam for anything remu64 has not
+    /// implemented, and the honest way to use it is to emulate the instruction,
+    /// not to skip past what could not be understood.
+    ///
+    /// An instruction that faults on real hardware in user mode does **not**
+    /// arrive here: that is a statement about the guest rather than about the
+    /// emulator's coverage, and the engine keeps it fatal.
     fn on_invalid(
         &mut self,
         _tui_context: TuiContext,
@@ -158,7 +302,7 @@ pub struct TraceResult<M: MemoryTrait + Clone, H: Clone> {
     /// Time taken to execute and capture the trace
     pub trace_duration: std::time::Duration,
     /// Final execution snapshot
-    pub snapshot: crate::Snapshot<M, H>,
+    pub snapshot: crate::app::Snapshot<M, H>,
 }
 
 impl<M: MemoryTrait + Clone, H: Clone> TraceResult<M, H> {
@@ -168,11 +312,35 @@ impl<M: MemoryTrait + Clone, H: Clone> TraceResult<M, H> {
     }
 }
 
+/// Something the config file asks the TUI to do to one instruction of the run.
+///
+/// One variant today, and the enum exists rather than a `HashSet<usize>` of
+/// skips because the TOML carries a *list* per index — adding a second action
+/// should not be a breaking change to the config files consumers have already
+/// written.
 #[derive(Debug, Clone)]
 pub enum InstructionAction {
+    /// Advance past the instruction without executing it.
+    ///
+    /// The tool for a call the dump cannot satisfy — something that would block
+    /// on a handle or a thread that is not in the capture. It is a blunt one:
+    /// the instruction's *entire* effect is dropped, so skipping a `call` skips
+    /// the call and leaves no return value, and skipping anything that was
+    /// meant to produce a value leaves the previous contents in place.
+    ///
+    /// The instruction still appears in the trace, flagged as skipped, so the
+    /// disassembly does not quietly disagree with the run.
     Skip,
 }
 
+/// Actions to apply, keyed by **instruction index in the run**.
+///
+/// By index and not by address, which is the whole design: the intent is to
+/// skip one particular execution — the one call that hangs — and not every
+/// execution of an address that might sit in a loop body. The consequence is
+/// that these entries are only as stable as the run itself, so anything that
+/// changes how many instructions execute before the target invalidates every
+/// index after it.
 pub type InstructionActions = HashMap<usize, Vec<InstructionAction>>;
 
 pub struct CapturingTracer<'a, M: MemoryTrait + Clone, H: TracerHook<M>> {
@@ -221,7 +389,7 @@ impl<'a, M: MemoryTrait + Clone, H: TracerHook<M>> HookManager<CowMemory<M>>
 
             self.snapshots.snapshots_map.insert(
                 self.instruction_index,
-                crate::Snapshot {
+                crate::app::Snapshot {
                     engine: engine.clone(),
                     config: self.config.clone(),
                     instruction_index: self.instruction_index,
@@ -536,7 +704,7 @@ impl<M: MemoryTrait + Clone, H: TracerHook<M>> TraceRunner<'_, M, H> {
                 .or(Some(engine.memory.clone())),
             error_message,
             trace_duration,
-            snapshot: crate::Snapshot {
+            snapshot: crate::app::Snapshot {
                 engine,
                 config: capturing_tracer.config,
                 instruction_index: capturing_tracer.instruction_index,

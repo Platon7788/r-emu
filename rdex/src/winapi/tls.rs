@@ -42,6 +42,12 @@ pub struct TlsSlots {
 }
 
 impl TlsSlots {
+    /// An empty table with all 64 indices free.
+    ///
+    /// 64 rather than Windows' 1088 because only the TEB's inline
+    /// `TlsSlots[64]` array is modelled; the expansion slots a real
+    /// `TlsAlloc` falls back to are a separate allocation this layer does not
+    /// make.
     pub fn new() -> Self {
         Self::default()
     }

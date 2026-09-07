@@ -1,3 +1,12 @@
+//! The single [`HookManager`] rdex installs, and the one place a run's
+//! hook-driven behaviour can be composed.
+//!
+//! `remu64` takes hooks as a trait rather than as callbacks, so a run has
+//! exactly one implementor. Tracing, the emulated Windows API layer, the
+//! zero-page filler and the synthetic-PEB refusal all need to see the same
+//! hooks, so [`ExecutionHooks`] owns them and delegates rather than each
+//! installing its own.
+
 use crate::process_trait::{ProcessTrait, VmMemory};
 use crate::symbolizer::Symbolizer;
 use crate::tracer::InstructionTracer;
@@ -21,9 +30,19 @@ pub struct ExecutionHooks<'a, 'b, P>
 where
     P: ProcessTrait + ?Sized,
 {
-    pub process: &'a P,
-    pub tracer: &'b mut InstructionTracer,
-    pub symbolizer: Option<&'b mut dyn Symbolizer>,
+    // The process this run is against. Narrowed from `pub` during the
+    // documentation pass, which is what revealed that **nothing reads it** —
+    // [`Self::new`] takes the synthetic PEB out of it and the field is then
+    // only an anchor holding `P` and `'a` on the struct. Deleting it means a
+    // `PhantomData` and a wider change than a docs pass should make, so the
+    // `allow` records the state rather than hiding it.
+    #[allow(dead_code)]
+    process: &'a P,
+    /// The trace sink, shared with the [`FunctionExecutor`](crate::FunctionExecutor)
+    /// that owns it — `pub(crate)` only so the executor can ask whether
+    /// tracing was on after a run, without a second copy of the flag.
+    pub(crate) tracer: &'b mut InstructionTracer,
+    symbolizer: Option<&'b mut dyn Symbolizer>,
     /// The emulated Windows API layer, if one is installed. Services emulated
     /// imports and `SYSCALL` from [`Self::on_interrupt`].
     pub environment: Option<&'b mut WindowsEnvironment>,
@@ -43,7 +62,13 @@ where
     /// asked for per read, so the cost on the read path is two comparisons
     /// against a range for a run that has no synthetic PEB at all.
     peb: Option<crate::peb::SyntheticPeb>,
-    pub instruction_count: u64,
+    /// Instructions executed in this run, counted unconditionally in
+    /// [`on_code`](HookManager::on_code).
+    ///
+    /// Deliberately not the tracer's count, which only advances while tracing
+    /// is on: this one is the run's real length, and it is what the executor
+    /// reports at the end of a traced run.
+    pub(crate) instruction_count: u64,
 }
 
 impl<'a, 'b, P> ExecutionHooks<'a, 'b, P>
@@ -201,9 +226,30 @@ where
     }
 }
 
+/// Namespace for starting a run and turning the engine's error into an
+/// `anyhow` one.
+///
+/// A unit struct with two associated functions and no state. Nothing outside
+/// this crate constructs or calls either; it is kept public because narrowing
+/// it forces the question of what to do with
+/// [`format_instruction_error`](Self::format_instruction_error), which nothing
+/// calls at all.
 pub struct ExecutionController;
 
 impl ExecutionController {
+    /// Run from `start_address` until control reaches `end_address`, with
+    /// `hooks` installed and no instruction or time limit.
+    ///
+    /// The only thing this adds over
+    /// [`Engine::emu_start_with_hooks`](remu64::Engine::emu_start_with_hooks)
+    /// is the message: an [`EmulatorError::UnmappedMemory`] is rewritten to
+    /// name the size, the kind and the address together, because that triple
+    /// is what says whether the fix is mapping a page, granting a permission,
+    /// or fixing the argument that produced a wild pointer. Every other error
+    /// is forwarded with its own `Display`.
+    ///
+    /// `end_address` is a *sentinel*, not a breakpoint range: callers push it
+    /// as the return address so the callee's own `ret` ends the run.
     pub fn execute_with_hooks<M: MemoryTrait, H: HookManager<M>>(
         engine: &mut Engine<M>,
         start_address: u64,
@@ -226,6 +272,20 @@ impl ExecutionController {
         }
     }
 
+    /// Turn a failure at `rip` into a message naming the module, the
+    /// disassembled instruction and its raw bytes — then return it as an
+    /// error.
+    ///
+    /// **Never returns `Ok`.** The `Result<()>` is a convenience for a caller
+    /// that wants to `?` it; the body ends in `bail!`.
+    ///
+    /// **Nothing in this workspace calls it.** It is the only remaining
+    /// consumer of `iced_x86` in this module, and it decodes with a hardcoded
+    /// bitness of 64, so it would disassemble a 32-bit guest's faulting
+    /// instruction under the wrong rules. Treat it as a candidate for removal
+    /// rather than as the supported way to report a fault; the live path is
+    /// [`execute_with_hooks`](Self::execute_with_hooks), which does not
+    /// disassemble at all.
     pub fn format_instruction_error<P: ProcessTrait + ?Sized>(
         process: &P,
         rip: u64,

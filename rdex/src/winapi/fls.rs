@@ -96,6 +96,9 @@ pub struct FlsSlots {
 }
 
 impl FlsSlots {
+    /// An empty slot table whose first [`alloc`](Self::alloc) hands out
+    /// [`FLS_RESERVED_INDEX`] + 1 — index 0 is reserved by Windows and never
+    /// allocated.
     pub fn new() -> Self {
         Self {
             values: HashMap::new(),

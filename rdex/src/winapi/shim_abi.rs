@@ -75,7 +75,12 @@ pub enum ShimAbi {
     /// understate the pop — which is what the link check in
     /// `rdex/tests/win32_abi_oracle.rs` catches, because the decorated name it
     /// asks the linker for carries **bytes**, not arguments.
-    Stdcall { argc: u8 },
+    Stdcall {
+        /// Four-byte **slots** the callee pops, not declared parameters. The
+        /// two differ for any parameter wider than a slot; see the variant's
+        /// own doc and [`arg_u64`](super::ApiCall::arg_u64).
+        argc: u8,
+    },
     /// `__cdecl`: the **caller** pops, so the trampoline pops nothing and the
     /// arity does not enter into it.
     Cdecl,
