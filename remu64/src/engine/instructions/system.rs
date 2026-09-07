@@ -508,8 +508,18 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
             }
             // Processor Brand String (Part 1)
             0x80000002 => {
-                // "AMD64 Emulator  "
-                (0x34444d41, 0x6d452036, 0x74616c75, 0x2020726f)
+                // "AMD64 Emulator  " — and it now really does say that.
+                //
+                // Until 2026-09-07 these words spelled `AMD46`: EAX was
+                // `0x34444D41` (`A M D 4`) and EBX `0x6D452036` (`6 ' ' E m`),
+                // so the digits sat the wrong way round *across the register
+                // boundary* while each word looked plausible on its own. That
+                // is why reading the constants never showed it and the comment
+                // stayed wrong for the file's whole life: nothing decoded the
+                // sixteen bytes as text until `machine_identity_hook_test.rs`
+                // did. A brand string no real CPU carries is a fingerprint, and
+                // fingerprinting remu64 by a typo is the worst way to be found.
+                (0x36444d41, 0x6d452034, 0x74616c75, 0x2020726f)
             }
             // Processor Brand String (Part 2)
             0x80000003 => {

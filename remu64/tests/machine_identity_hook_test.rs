@@ -192,8 +192,10 @@ const DEFAULTS: &[(u32, u32, CpuidResult)] = &[
         0x8000_0002,
         0,
         CpuidResult {
-            eax: 0x3444_4D41,
-            ebx: 0x6D45_2036,
+            // `A M D 6` and `4 ' ' E m` — corrected 2026-09-07; these two read
+            // `0x3444_4D41` / `0x6D45_2036` until then, which spells `AMD46`.
+            eax: 0x3644_4D41,
+            ebx: 0x6D45_2034,
             ecx: 0x7461_6C75,
             edx: 0x2020_726F,
         },
@@ -307,25 +309,23 @@ fn the_vendor_string_is_still_remu_emulator() {
     );
 }
 
-/// The brand string, spelled out — and it does not say what the source comment
-/// beside it says it says.
+/// The brand string, spelled out as text — which is the only way the bug this
+/// test was born pinning could ever have been seen.
 ///
-/// `system.rs` labels leaf `0x80000002`'s four words `"AMD64 Emulator  "`. The
-/// bytes are `"AMD46 Emulator  "`: EAX `0x34444D41` is `A M D 4` and EBX
-/// `0x6D452036` is `6 ' ' E m`, so the `6` and the `4` are the wrong way round
-/// across the register boundary. `"AMD64"` would need EAX `0x36444D41` and EBX
-/// `0x6D452034`.
+/// Until 2026-09-07 leaf `0x80000002` spelled `AMD46`: EAX `0x34444D41` is
+/// `A M D 4` and EBX `0x6D452036` is `6 ' ' E m`, so the digits sat the wrong
+/// way round **across the register boundary** while each word looked perfectly
+/// plausible on its own. The comment beside them claimed `"AMD64 Emulator  "`
+/// for the file's whole life and nobody caught it, because reading four hex
+/// constants is not reading a string. This assertion is what reads the string.
 ///
-/// **This test pins the transposition rather than fixing it**, deliberately and
-/// under protest, because the whole claim of this change is that no default
-/// answer moved. Correcting it is a one-word edit and a separate argument: it
-/// changes what a guest reads, so it belongs in a commit whose subject is that
-/// change and not buried in one adding two hooks. What the assertion buys
-/// meanwhile is that the next person to read the comment finds out from a test
-/// that it is wrong, rather than from a sample that fingerprints the emulator
-/// by a typo no real CPU has.
+/// The transposition was pinned as-is by the commit that added the hooks —
+/// under protest, since that commit's whole claim was that no default answer
+/// moved — and corrected in its own commit immediately after. Keeping the test
+/// pointed at the *bytes* rather than at either spelling is what makes it
+/// useful in both worlds.
 #[test]
-fn the_brand_string_is_still_the_transposed_one() {
+fn the_brand_string_reads_as_the_text_the_source_says_it_does() {
     let engine = Engine::new(EngineMode::Mode64);
 
     let mut brand = Vec::new();
@@ -338,9 +338,11 @@ fn the_brand_string_is_still_the_transposed_one() {
 
     assert_eq!(
         std::str::from_utf8(&brand).unwrap(),
-        "AMD46 Emulator  in Pure Rust                    ",
-        "the brand string moved; note it reads AMD46, not the AMD64 the \
-         comment in system.rs claims — see this test's doc comment"
+        "AMD64 Emulator  in Pure Rust                    ",
+        "the brand string moved. If it reads AMD46, the 2026-09-07 fix has been \
+         reverted: EAX must be 0x36444D41 and EBX 0x6D452034, not 0x34444D41 \
+         and 0x6D452036 — the digits transpose across the register boundary and \
+         each word looks right alone"
     );
 }
 
