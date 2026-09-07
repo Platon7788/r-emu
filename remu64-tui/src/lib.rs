@@ -9,13 +9,20 @@ use remu64::{CowMemory, memory::MemoryTrait};
 mod app;
 mod config;
 mod minidump_provider;
-mod protocol_server;
+/// The serving half of `remu64-protocol`.
+///
+/// Public so that the client in `remu64-protocol` can be tested against the
+/// server that actually exists rather than against a stand-in written to agree
+/// with it — including its refusal of every write, which is the behaviour a
+/// remote-memory client most needs to get right.
+pub mod protocol_server;
 mod tracer;
 mod ui;
 
 pub use app::Snapshot;
 pub use config::{Config, ConfigLoader, StackConfig};
 pub use minidump_provider::MinidumpSetupProvider;
+pub use protocol_server::ProtocolServer;
 pub use tracer::{InstructionAction, InstructionActions, TracerHook, TuiContext};
 
 /// User-provided trait for VM initialization and per-frame setup

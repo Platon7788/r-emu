@@ -2,7 +2,7 @@ use anyhow::Result;
 use remu64::memory::MemoryTrait;
 use remu64_protocol::{ProtocolMessage, write_message_to_stream};
 use std::io::{ErrorKind, Read};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use tracing::{debug, error, info, warn};
 
 struct Connection {
@@ -66,6 +66,17 @@ impl ProtocolServer {
             listener,
             connections: Vec::new(),
         })
+    }
+
+    /// The address the listener actually bound to.
+    ///
+    /// `new(0)` asks the operating system for a free port, and without this
+    /// there is no way to learn which one it picked. That matters for anything
+    /// with a test around it: a fixed port races every other process on the
+    /// machine, and losing the race turns into a failure that has nothing to do
+    /// with the code under test.
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.listener.local_addr()?)
     }
 
     pub fn process_requests<M: MemoryTrait>(&mut self, memory: &M) {

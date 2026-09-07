@@ -1,6 +1,19 @@
-//! A pure-serialization crate: byte buffers in, enum out. There is no reason
-//! for `unsafe` to appear here, so it cannot.
+//! Both halves of remu64's remote-memory protocol: the messages, and the
+//! [`RemoteMemory`] client that speaks them as a [`remu64::memory::MemoryTrait`].
+//!
+//! The wire format lived here alone for a long time, with a server in
+//! `remu64-tui` and no consumer anywhere — six passing round-trip tests over a
+//! feature that did not exist end to end. [`client`] is the missing half; read
+//! its module documentation before touching it, because the interesting part is
+//! not the socket, it is what the client refuses to invent when the peer will
+//! not answer.
+//!
+//! Serialization needs no `unsafe`, and neither does a `std::net` client, so
+//! neither gets one.
 #![forbid(unsafe_code)]
+
+pub mod client;
+pub use client::RemoteMemory;
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::io::{Cursor, Read, Result as IoResult, Write};

@@ -3,8 +3,26 @@ name = "remu64-protocol"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Binary protocol for remote memory access in remu64"
+description = "Binary protocol for remote memory access in remu64, and the client that speaks it"
 license.workspace = true
 
 [dependencies]
 byteorder = "1.5"
+# The client half implements `remu64::memory::MemoryTrait`, so this crate now
+# knows the engine. A path dependency inside the workspace and **zero new
+# third-party crates**: `remu64-tui`, the only consumer, already builds both.
+#
+# The alternative was putting the client in `remu64` beside `trace.rs`, which
+# would have pushed `remu64-protocol` and `byteorder` onto every engine
+# consumer — the differential oracle, `remu64-coverage`, `rdex` — for a TCP
+# client none of them opens, and inverted the dependency: the protocol is
+# about the engine, not the other way round.
+remu64 = { path = "../remu64" }
+
+[dev-dependencies]
+# The equivalence test needs a real program to run on both memories, and
+# hand-assembling thirty instructions is how a test grows a bug of its own.
+# Same crate and version the engine already decodes with, `code_asm` feature
+# only — the workspace already builds this exact dependency for `remu64`'s own
+# tests, so the dev tree gains no crate it did not have.
+iced-x86 = { version = "1.21.0", features = ["code_asm"] }
