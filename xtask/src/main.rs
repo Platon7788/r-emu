@@ -237,6 +237,30 @@ const GATE: &[Step] = &[
         ],
         env: &[],
     },
+    // The one feature configuration in this workspace that the other steps do
+    // not build, and therefore the one that would rot.
+    //
+    // `rdex`'s `pdb-symbols` is on by default, so `--workspace` above never
+    // compiles the crate without it — and a `#[cfg]` nobody builds stops
+    // compiling and nobody finds out until someone needs it. It is cheap
+    // (seconds, one crate) and it is the *publishable* shape of `rdex`: the
+    // configuration whose dependency graph contains no git source. See P5.6 and
+    // `rdex/Cargo.toml`'s `[features]`.
+    Step {
+        name: "clippy-no-pdb",
+        proves: "rdex still builds and lints clean without its only optional dependency",
+        args: &[
+            "clippy",
+            "-p",
+            "rdex",
+            "--no-default-features",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+        env: &[],
+    },
     Step {
         name: "test",
         proves: "the suite passes and every differential oracle actually ran",
@@ -1869,23 +1893,36 @@ mod tests {
     /// The gate's shape is the requirement, not an implementation detail, so it
     /// is pinned here rather than left to whoever next edits the list.
     #[test]
-    fn the_gate_runs_the_three_documented_steps_in_order() {
+    fn the_gate_runs_the_documented_steps_in_order() {
         let names: Vec<&str> = GATE.iter().map(|step| step.name).collect();
-        assert_eq!(names, vec!["fmt", "clippy", "test"]);
+        assert_eq!(names, vec!["fmt", "clippy", "clippy-no-pdb", "test"]);
+    }
+
+    /// Look a step up by name rather than by index.
+    ///
+    /// Written after inserting `clippy-no-pdb` broke three tests that said
+    /// `GATE[2]`: an index is a claim about the *shape* of the list that every
+    /// insertion invalidates, while the step's identity is what those tests are
+    /// actually about. `the_gate_runs_the_documented_steps_in_order` above is
+    /// the one place the order is pinned, deliberately.
+    fn step(name: &str) -> &'static Step {
+        GATE.iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("the gate has no step named {name}"))
     }
 
     /// A gate that reformats the tree during a push would turn a failure into a
     /// silent mutation of what is about to be pushed.
     #[test]
     fn fmt_checks_rather_than_rewrites() {
-        let fmt = &GATE[0];
+        let fmt = step("fmt");
         assert!(fmt.args.contains(&"--check"), "{:?}", fmt.args);
         assert!(fmt.args.contains(&"--all"), "{:?}", fmt.args);
     }
 
     #[test]
     fn clippy_is_a_hard_error_across_every_target() {
-        let clippy = &GATE[1];
+        let clippy = step("clippy");
         assert!(clippy.args.contains(&"--all-targets"), "{:?}", clippy.args);
         assert!(clippy.args.contains(&"--workspace"), "{:?}", clippy.args);
         let line = describe(clippy);
@@ -1896,7 +1933,7 @@ mod tests {
     /// makes the skip loud, and it belongs to the test step specifically.
     #[test]
     fn the_test_step_forbids_a_silent_oracle_skip() {
-        let test = &GATE[2];
+        let test = step("test");
         // The name-by-name enumeration lives in one place —
         // `the_mutant_test_command_carries_every_oracle_strict_mode_variable`,
         // which derives it from what the test trees actually reference —
@@ -1913,10 +1950,10 @@ mod tests {
             .map(|(k, v)| format!("{k}={v} "))
             .collect();
         assert_eq!(
-            describe(&GATE[2]),
+            describe(step("test")),
             format!("{expected_env}cargo test --workspace")
         );
-        assert_eq!(describe(&GATE[0]), "cargo fmt --all --check");
+        assert_eq!(describe(step("fmt")), "cargo fmt --all --check");
     }
 
     /// `coverage` is a launcher, and what it launches is the requirement.

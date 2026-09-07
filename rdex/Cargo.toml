@@ -14,7 +14,29 @@ memmap2 = "0.9"
 iced-x86 = "1.21"
 clap = { version = "4.6", features = ["derive"] }
 colored = "3.1"
-pdb = { git = "https://github.com/trumank/pdb", version = "0.8.0" }
+# PDB symbolication, and both halves of this line are deliberate — see P5.6.
+#
+# **`rev` is pinned.** A bare `git =` resolves to whatever the branch tip is on
+# the day someone runs `cargo update`, and this crate parses **PDB files**, which
+# are attacker-influenced input. `Cargo.lock` pinned the commit and a lock file
+# is the right place for that in a workspace with binaries — but it does not stop
+# `cargo update` from moving it, and a silent move in a parser of hostile input is
+# not a risk worth carrying for one line of manifest. The commit is the one the
+# lock already held.
+#
+# **`optional`.** It is used in exactly one file, `pe_symbolizer.rs`, in seven
+# places: two functions, one struct and one `use`. Everything else that file does
+# — export tables, import tables, module analysis — needs no PDB at all, and every
+# consumer reaches it through the `Symbolizer` trait. So the dependency is a
+# capability rather than a foundation, and `--no-default-features` gives a `rdex`
+# with no git dependency in its graph.
+#
+# **What this does NOT yet prove.** `cargo publish --dry-run -p rdex` still fails
+# earlier, on `remu64` not being on crates.io, so whether crates.io accepts a
+# manifest whose git dependency is optional-and-disabled cannot be observed from
+# here. That question is answerable only after `remu64` is published, and P5.6
+# stays open carrying it.
+pdb = { git = "https://github.com/trumank/pdb", rev = "7053e702967a70f87c7a1d6598ad9a1edf6f62d1", version = "0.8.0", optional = true }
 # The PE *loader* (`pe_image.rs`) parses hostile files off disk, which is a
 # different job from `remu64-coverage/src/pe.rs`'s deliberately lenient sweep of
 # a trusted corpus — see that module's "Why `object` and not the reader this
@@ -26,6 +48,18 @@ object = { version = "0.40", default-features = false, features = [
     "pe",
     "std",
 ] }
+
+[features]
+# On by default, because every existing caller expects PDB symbolication and a
+# silent capability loss is a worse failure than a git dependency. Turning it off
+# is the deliberate act that removes the only non-crates.io source from the graph:
+#
+#     cargo build -p rdex --no-default-features
+#
+# `pe_symbolizer` still resolves exports and imports without it; what goes away is
+# reading a `.pdb` beside the module. The symbolizer says so at the call site.
+default = ["pdb-symbols"]
+pdb-symbols = ["dep:pdb"]
 
 [dev-dependencies]
 # The Win64 ABI test hand-assembles the callee it calls. Same crate rdex

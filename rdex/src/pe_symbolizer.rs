@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+#[cfg(feature = "pdb-symbols")]
 use std::path::Path;
 
 use crate::process_trait::ProcessTrait;
 use crate::symbolizer::{ResolvedSymbol, SymbolInfo, Symbolizer};
 use anyhow::{Result, anyhow};
+#[cfg(feature = "pdb-symbols")]
 use pdb::FallibleIterator;
 use remu64::memory::MemoryTrait;
 
@@ -41,6 +43,13 @@ struct RangeBuckets {
 }
 
 impl RangeBuckets {
+    /// Only the PDB path adds ranges, which is a fact about what this
+    /// symbolizer can do without a `.pdb` rather than an accident of the
+    /// feature split: exports and imports are *point* symbols, and a procedure's
+    /// extent — where a function ends — is something only the PDB carries.
+    /// Built without `pdb-symbols`, `find_symbol_with_offset` therefore finds
+    /// nothing and `resolve_address` falls back to module+offset.
+    #[cfg(feature = "pdb-symbols")]
     fn add_range(&mut self, range: SymbolRange) {
         // Add this range to all buckets it overlaps
         let start_bucket = range.start / BUCKET_SIZE;
@@ -244,6 +253,12 @@ impl PeSymbolizer {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// `procedure_buckets` is written only by the PDB path, so without
+/// `pdb-symbols` it is threaded through and never filled. The parameter stays
+/// in the signature rather than being gated away, because the caller holds one
+/// either way and a feature that changes a function's arity makes every call
+/// site carry the split too.
+#[cfg_attr(not(feature = "pdb-symbols"), allow(unused_variables))]
 fn analyze_module(
     cache: &mut SymbolCache,
     pdb_cache: &mut HashMap<u64, Option<PdbInfo>>,
@@ -306,7 +321,14 @@ fn analyze_module(
         None
     };
 
-    // Attempt to load symbols from PDB file if available
+    // Attempt to load symbols from PDB file if available.
+    //
+    // Without the `pdb-symbols` feature this module still resolves exports and
+    // imports; what is lost is reading a `.pdb` beside the binary. The debug
+    // directory is still parsed either way, so `PdbInfo` — the GUID, age and
+    // filename a caller needs to *fetch* a PDB — is available regardless, and
+    // only the reading of one is gated.
+    #[cfg(feature = "pdb-symbols")]
     if let Some(ref pdb_info) = pdb_info {
         let _ = load_pdb_symbols(
             cache,
@@ -605,6 +627,7 @@ fn parse_debug_directory(
     Ok(None)
 }
 
+#[cfg(feature = "pdb-symbols")]
 fn load_pdb_symbols(
     cache: &mut SymbolCache,
     procedure_buckets: &mut RangeBuckets,
@@ -670,6 +693,7 @@ fn load_pdb_symbols(
     Ok(())
 }
 
+#[cfg(feature = "pdb-symbols")]
 fn load_symbols_from_iter(
     cache: &mut SymbolCache,
     procedure_buckets: &mut RangeBuckets,
