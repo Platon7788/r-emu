@@ -41,20 +41,21 @@ calls `memcpy`), and it does so behind a small, hackable, trait-based API.
   | | x64 | x86 |
   | --- | --- | --- |
   | instructions counted | 66,400,365 | 32,278,742 |
+  | reach a dispatch arm | **99.9855%** | **99.8546%** |
   | execute without halting | **99.8415%** | **99.8338%** |
-  | distinct encodings executing | **85.6275%** (1269/1482) | **85.2740%** (996/1168) |
-  | functions containing a halt | 295 / 826,553 (0.0357%) | n/a (no `.pdata`) |
+  | distinct encodings executing | **85.7625%** (1271/1482) | **85.5308%** (999/1168) |
+  | functions containing a halt | 292 / 826,553 (0.0353%) | n/a (no `.pdata`) |
   | binaries with no such function | **24 of 58** | n/a |
 
   The x64 sample is swept function-scoped through `.pdata`; the x86 one linearly, and the tool
   prints the discount that costs (most of the 32-bit tail is switch-table data read as code —
   see [X3](docs/plans/production.md)).
 
-  **This table has not been re-taken since the alignment `#GP` landed** (2026-09-06), and that
-  change can move it in the direction that matters: 219 encodings now refuse a misaligned operand
-  where they previously returned an answer, so any of them the sweep feeds an unaligned address
-  would count as a halt rather than an execution. Re-run `cargo xtask coverage` before quoting
-  these figures — the command is the authority and this table is a snapshot of an older tree.
+  **Re-taken 2026-09-07, after the alignment `#GP` landed**, because that change could have moved
+  it the wrong way: 219 encodings now *refuse* a misaligned operand where they used to answer, and
+  any the sweep fed an unaligned address would have counted as a halt. Measured, it did not —
+  distinct encodings executing went **up**, 1269→1271 at x64 and 996→999 at x86, and the halting
+  percentages did not move. The command remains the authority; this table is a dated snapshot.
 - **AVX-512 is refused, on purpose, and that is the feature.** An EVEX encoding decodes to the
   same mnemonic as its VEX sibling, so a naive dispatcher runs it on the VEX handler and ignores
   the opmask — a wrong vector, silently. remu64 checks what an encoding *carries* against what
@@ -449,7 +450,7 @@ flowchart LR
 | **32-bit ISA vs silicon** | 345 covered · 1570 twin-covered · 125 exempt · 221 residue of 2261 | `████████░░` 84.7% covered-or-twin, 9.8% residue | same command |
 | **The 2×2 deliverable** | 4 of 4 cells load *and* run a function | `██████████` 100% of cells | `cargo test --workspace` (the `*_oracle` binaries) |
 | **rdex Windows API shims** | 107 checked · 1 called-but-unnamed · 18 called by nothing, of 126 | `████████░░` 84.9% | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` |
-| **Real shipped binaries** | 85.6% of distinct x64 encodings execute, 85.3% of x86 | `████████░░` see note | `cargo xtask coverage` — **a different denominator** |
+| **Real shipped binaries** | 85.8% of distinct x64 encodings execute, 85.5% of x86; 99.84% of all instructions counted | `████████░░` see note | `cargo xtask coverage` — **a different denominator** |
 | **Instruments audited** | 95 of 129 probed by injection | `███████░░░` 73.6% | `.superpowers/sdd/production/task-64-report.md` §7 |
 | **Mutation coverage** | 1 of 5 files in scope measured | `██░░░░░░░░` 20% | `cargo xtask mutants --recheck` |
 | **Hand-written checks** | 1973 of 2324 oracle-uncovered rows are run by no hand-written test | `██░░░░░░░░` 15.1% | the census command above |
