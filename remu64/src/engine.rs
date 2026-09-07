@@ -45,7 +45,10 @@ use iced_x86::{
 /// loading a segment register writes the selector without touching the base. So
 /// segmentation is a thing a *host* sets up for the guest, not something the
 /// guest can establish for itself.
-#[derive(Debug, Clone, Copy)]
+// `PartialEq`/`Eq` so a consumer can compare the mode a `trace::Trace` was
+// taken in against the one it expects. Three fieldless variants; there is no
+// second sensible definition of equality here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineMode {
     /// 16-bit decoding, a 2-byte stack slot with `SP` wrapping at 16 bits, and
     /// addresses truncated to 16 bits — **on a flat address space, with no
@@ -292,6 +295,19 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
             EngineMode::Mode32 => 4,
             EngineMode::Mode16 => 2,
         }
+    }
+
+    /// The mode this engine decodes and executes in.
+    ///
+    /// Added because a `HookManager` — a tracer, most of all — has to know the
+    /// bitness of the code it is watching in order to record it usefully, and
+    /// `EngineMode` was write-only: `Engine::new` took it and nothing gave it
+    /// back. The information was already reachable through
+    /// [`Engine::stack_width`], which is 8, 4 or 2 for the three modes, so this
+    /// exposes nothing new — it just stops callers inferring a mode from a
+    /// stack slot width.
+    pub fn mode(&self) -> EngineMode {
+        self.mode
     }
 
     /// Start emulation with default no-op hooks.

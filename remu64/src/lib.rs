@@ -100,6 +100,7 @@ pub mod f80;
 pub mod hooks;
 pub mod insn_census;
 pub mod memory;
+pub mod trace;
 
 pub use cpu::{CpuState, Flags, Register};
 pub use engine::{Engine, EngineMode};
@@ -110,6 +111,9 @@ pub use hooks::{
     TscOutcome, TscRead,
 };
 pub use memory::{CowMemory, MemoryRegion, OwnedMemory, Permission};
+pub use trace::{
+    AccessDirection, DeltaRecorder, InstructionDelta, MemoryAccess, StateWrite, Trace,
+};
 
 pub const VERSION_MAJOR: u32 = 0;
 pub const VERSION_MINOR: u32 = 1;
