@@ -363,6 +363,16 @@ const MUTANTS: &[&str] = &[
     // runs, and a sweep that dies half way through is worse than one that never
     // started.
     "--copy-target=false",
+    // `--copy-target=false` excludes the workspace's own `target/` and nothing
+    // else, and this repository keeps agent git worktrees under `.claude/`,
+    // each with a `target/` of its own. Measured 2026-09-07: a sweep spent
+    // **380 s copying `.claude/worktrees/**/target/sweep/incremental/`** before
+    // failing, because those paths are not the workspace's `target/` and the
+    // exclusion did not reach them. `.claude/` is in `.gitignore`, so telling
+    // cargo-mutants to honour gitignore covers this and anything else the
+    // repository already declines to track — which is the right rule, rather
+    // than a second list of directory names to keep in step with the first.
+    "--gitignore=true",
     // Only the mutated package's tests. Every file in the scope is `remu64`'s,
     // and `remu64`'s own suite — the differential oracle included — is what
     // covers them; rdex's and the TUI's would add minutes per mutant to prove
@@ -399,6 +409,32 @@ const MUTANTS: &[&str] = &[
 ];
 
 /// The full `cargo` argument list for one file's run.
+/// Why a run that generated no mutants must be refused rather than reported.
+///
+/// [`runs_that_never_happened`] cannot see this one, and the reason is worth
+/// stating: it looks for per-mutant logs showing a mutant the compiler never ran
+/// on, so an **empty** log directory is zero such mutants and reads as clean.
+///
+/// Measured 2026-09-07. A sweep of `memory.rs` died during its tree copy, left
+/// an empty log directory, and this command printed
+/// `generated=0 caught=0 missed=0 unviable=0 timeout=0` followed by a
+/// paste-ready block. The record's parser would have accepted that block: its
+/// counts sum to `generated`, and naming no survivor satisfies `missed=0`.
+/// `memory.rs` would then have read as measured, with nothing behind it.
+fn a_run_that_generated_nothing(path: &str, generated: usize, dir: &Path) -> Option<String> {
+    if generated != 0 {
+        return None;
+    }
+    Some(format!(
+        "{path}: cargo mutants generated 0 mutants, so this run measured NOTHING. It is \
+         not a clean result and there is no block to paste — the counts sum correctly \
+         only because they are all zero. Look at the run's own output for why it ended \
+         early; a failed tree copy and a full disk both look exactly like this. Output \
+         directory: {}",
+        dir.display()
+    ))
+}
+
 fn mutants_args(target: &MutantsTarget, out_dir: &Path) -> Vec<String> {
     let mut args: Vec<String> = MUTANTS.iter().map(|s| (*s).to_string()).collect();
     args.push("--file".to_string());
@@ -1188,6 +1224,23 @@ fn run_mutants(args: &[String]) -> ExitCode {
             }
         };
         eprintln!("run:      {}", counts.render());
+
+        // A run that generated nothing measured nothing, and must not be
+        // offered as a block anybody could paste.
+        //
+        // `runs_that_never_happened` cannot see this one, and the reason is
+        // worth stating: it looks for per-mutant logs showing a mutant the
+        // compiler never ran on, so an **empty** log directory is zero such
+        // mutants and reads as clean. Measured 2026-09-07 — a sweep died during
+        // its tree copy, left an empty log directory, and this command printed
+        // `generated=0 caught=0 missed=0 unviable=0 timeout=0` followed by a
+        // paste-ready block. The record's parser would have accepted it: the
+        // counts sum to `generated`, and a block naming no survivor satisfies
+        // `missed=0`. `memory.rs` would then have been "measured".
+        if let Some(why) = a_run_that_generated_nothing(target.path, counts.generated, &dir) {
+            failures.push(why);
+            continue;
+        }
 
         let Some(recorded) = record.file(target.path) else {
             let extra = if record.is_not_measured(target.path) {
@@ -2108,10 +2161,39 @@ mod tests {
         );
     }
 
+    /// A run that generated nothing is the one void shape `runs_that_never_
+    /// happened` is blind to, because it looks for logs and there are none.
+    #[test]
+    fn a_run_that_generated_no_mutants_is_refused_rather_than_reported() {
+        let dir = Path::new("target/mutants/memory");
+        let refused = a_run_that_generated_nothing("remu64/src/memory.rs", 0, dir)
+            .expect("a run that generated nothing must be refused");
+        assert!(refused.contains("measured NOTHING"), "{refused}");
+        assert!(
+            refused.contains("no block to paste"),
+            "the message must refuse the paste, because pasting it is the failure: {refused}"
+        );
+        // And a real run must pass straight through, or every sweep is refused.
+        assert_eq!(
+            a_run_that_generated_nothing("remu64/src/memory.rs", 390, dir),
+            None
+        );
+        assert_eq!(a_run_that_generated_nothing("x", 1, dir), None);
+    }
+
     #[test]
     fn mutants_args_name_the_file_and_the_output_and_nothing_else_moves() {
         let args = mutants_args(scope("evex"), Path::new("target/mutants/evex"));
         assert_eq!(args[0], "mutants");
+        // Measured 2026-09-07: without this, a sweep spent 380 s copying the
+        // `target/` directories of agent worktrees under `.claude/` — which
+        // `--copy-target=false` does not reach, because they are not the
+        // workspace's own — and then died on a file that moved under it.
+        assert!(
+            args.iter().any(|a| a == "--gitignore=true"),
+            "the copy must honour .gitignore, or it copies whatever the \
+             repository declines to track: {args:?}"
+        );
         // The two flags the record's meaning depends on.
         assert!(
             args.iter().any(|a| a == "--test-workspace=false"),
