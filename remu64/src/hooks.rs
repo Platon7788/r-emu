@@ -86,6 +86,96 @@ pub enum PortInOutcome {
     Stop,
 }
 
+/// The four registers `CPUID` writes: EAX, EBX, ECX, EDX.
+///
+/// The same shape is what [`Engine::cpuid_default`] returns and what
+/// [`CpuidOutcome::Values`] carries, deliberately: "what the engine would have
+/// said" and "what the hook says instead" are one type, so a hook that only
+/// wants to change one bit can start from the default rather than re-derive
+/// twelve leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CpuidResult {
+    pub eax: u32,
+    pub ebx: u32,
+    pub ecx: u32,
+    pub edx: u32,
+}
+
+/// What [`HookManager::on_cpuid`] decided about a `CPUID`.
+///
+/// Two arms, not the three of [`FaultOutcome`], and the missing one is a
+/// decision rather than an omission. The three-way question exists where the
+/// engine **cannot proceed** without the hook: declining raises a fault, and
+/// "declined" and "declined, but end the run cleanly" are then different
+/// intentions a bare `false` cannot express. `CPUID` always has an answer, so
+/// declining costs nothing and discards no error — there is nothing for a
+/// `Stop` arm to be the discarding of. A hook that wants the run to end still
+/// calls [`Engine::emu_stop`], which every hook may do.
+///
+/// [`Engine::emu_stop`]: crate::Engine::emu_stop
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuidOutcome {
+    /// The hook answered. The four words are written to EAX/EBX/ECX/EDX by the
+    /// engine's normal 32-bit register rules — which zero-extend into
+    /// RAX/RBX/RCX/RDX in 64-bit mode, exactly as the engine's own answer does.
+    Values(CpuidResult),
+    /// The hook did not answer, and the engine answers as it would with no hook
+    /// installed — [`Engine::cpuid_default`], bit for bit. The default.
+    Declined,
+}
+
+/// Which time-stamp encoding is asking [`HookManager::on_rdtsc`].
+///
+/// `RDTSC` and `RDTSCP` are two encodings — `isa_surface.expected` carries a
+/// row for each, in both bitnesses — but they read **one** counter and differ
+/// only in that `RDTSCP` additionally reports `IA32_TSC_AUX` in ECX. One arm
+/// with a discriminant is therefore the honest shape rather than two arms that
+/// would have to be kept agreeing with each other: a hook modelling a clock
+/// writes it once, and a hook that wants to answer the two differently still
+/// can, because it is told which one it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TscRead {
+    /// `RDTSC`. Writes EDX:EAX and nothing else.
+    Rdtsc,
+    /// `RDTSCP`. Writes EDX:EAX and, additionally, `IA32_TSC_AUX` into ECX.
+    Rdtscp,
+}
+
+/// What [`HookManager::on_rdtsc`] decided about a `RDTSC`/`RDTSCP`.
+///
+/// Two arms for the same reason [`CpuidOutcome`] has two: reading the counter
+/// cannot fail, so there is no error a third arm could discard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TscOutcome {
+    /// The hook answered. `tsc` is the whole 64-bit counter and is split into
+    /// EDX:EAX.
+    ///
+    /// `aux` is `IA32_TSC_AUX` and reaches ECX **only** for
+    /// [`TscRead::Rdtscp`]. For [`TscRead::Rdtsc`] it is not read at all,
+    /// because `RDTSC` does not write ECX on hardware and a hook must not be
+    /// able to make it.
+    ///
+    /// Answering here does **not** advance the engine's own emulated counter:
+    /// [`Engine::tsc_default`] is what advances it, and it is not called on
+    /// this arm. A hook that answers every read therefore owns the clock
+    /// outright rather than racing a second one running underneath it, and a
+    /// hook that answers only some reads sees the engine's counter pick up
+    /// exactly where the last declined read left it. Either is reachable, and a
+    /// hook that wants the engine's next value as its starting point can call
+    /// `engine.tsc_default()` itself.
+    Value {
+        /// The full 64-bit counter, split into EDX:EAX.
+        tsc: u64,
+        /// `IA32_TSC_AUX`, written to ECX for [`TscRead::Rdtscp`] only.
+        aux: u32,
+    },
+    /// The hook did not answer. The engine reads and advances its own emulated
+    /// counter ([`Engine::tsc_default`]) and `RDTSCP` reports the same `0` for
+    /// `IA32_TSC_AUX` it always has — bit for bit what happens with no hook
+    /// installed. The default.
+    Declined,
+}
+
 /// Callbacks the engine invokes while emulating.
 ///
 /// # Steering emulation from a hook
@@ -105,9 +195,9 @@ pub enum PortInOutcome {
 ///   instruction from executing at all and leaves RIP pointing *at* it.
 /// - `on_code`, `on_mem_read`, `on_mem_post_read`, `on_mem_write`,
 ///   `on_mem_fault`/`on_prot_fault` on a *data* access, `on_interrupt`,
-///   `on_port_in`/`on_port_out`, and `on_invalid` run during execution, so a
-///   stop from them lets the current instruction finish — instructions are
-///   never torn in half — and RIP ends up past it.
+///   `on_port_in`/`on_port_out`, `on_cpuid`, `on_rdtsc`, and `on_invalid` run
+///   during execution, so a stop from them lets the current instruction
+///   finish — instructions are never torn in half — and RIP ends up past it.
 ///
 /// The first group needs care when resuming: the stop flag is cleared on
 /// entry to a run, so resuming with the same hooks re-runs the fetch that
@@ -167,13 +257,26 @@ pub enum PortInOutcome {
 /// changes what the *run* returns. Halting without tearing anything is what
 /// [`Engine::emu_stop`] from an ordinary hook is for.
 ///
+/// ### Two more outcomes, which are not this contract
+///
+/// [`on_cpuid`](Self::on_cpuid) and [`on_rdtsc`](Self::on_rdtsc) also answer
+/// with an outcome rather than a [`HookAction`], and they are deliberately
+/// **not** part of the five above. Nothing has gone wrong when they are called:
+/// the engine has a perfectly good answer of its own and is offering the hook
+/// the first refusal. So [`CpuidOutcome`] and [`TscOutcome`] have two arms and
+/// not three — `Declined` means "engine, answer as you would have" rather than
+/// "raise the error", and there is no error a third arm could discard. Both
+/// keep the `Declined` name, and both name their handled arm for the value it
+/// carries, so the vocabulary reads the same across all seven.
+///
 /// ## Redirect — only from hooks that run during execution
 ///
 /// `engine.reg_write(Register::RIP, target)` moves execution, but only from
 /// `on_mem_read`, `on_mem_post_read`, `on_mem_write`,
 /// `on_mem_fault`/`on_prot_fault` on a data access, `on_interrupt`,
-/// `on_port_in`/`on_port_out`, and `on_invalid`. Those run after `step` has
-/// already advanced RIP past the instruction, and the instruction itself only
+/// `on_port_in`/`on_port_out`, `on_cpuid`, `on_rdtsc`, and `on_invalid`. Those
+/// run after `step` has already advanced RIP past the instruction, and the
+/// instruction itself only
 /// overwrites RIP when it is a control transfer, so the hook's write survives.
 /// Writing RIP from `on_interrupt` on a `SYSCALL`, for example, lands the next
 /// step at the target rather than after the `SYSCALL`.
@@ -534,6 +637,120 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     ) -> Result<FaultOutcome> {
         let _ = (engine, port, size, value);
         Ok(FaultOutcome::Declined)
+    }
+
+    /// Called for `CPUID`, before the engine computes its own answer.
+    ///
+    /// `leaf` is EAX and `subleaf` is ECX on entry — both truncated to 32 bits,
+    /// which is what the instruction reads. Return
+    /// [`CpuidOutcome::Values`] to answer for the machine yourself, or
+    /// [`CpuidOutcome::Declined`] (the default) to let the engine answer as it
+    /// always has.
+    ///
+    /// # Why this hook exists, and what remu64 still says without it
+    ///
+    /// remu64 answers `CPUID` **for remu64**: leaf 0 reports the vendor string
+    /// `"RemuEmulator"` and a maximum basic leaf of `0x0D`, and every feature
+    /// bit is set only where an instruction actually dispatches
+    /// (`tests/cpuid_honesty_test.rs` enforces that in both directions). That
+    /// is deliberate and this hook does not change it: **with no hook installed
+    /// — or with one that declines — every answer is bit for bit what it was
+    /// before this hook existed**, and [`Engine::cpuid_default`] is that answer
+    /// as a value.
+    ///
+    /// What was missing is that an *embedder* could not answer differently, and
+    /// for the workload remu64 is pointed at that is not a detail: a packed or
+    /// VM-obfuscated binary asks `CPUID` for the vendor as its first
+    /// anti-analysis step, and `"RemuEmulator"` is an immediate tell. Whether
+    /// to answer that question honestly is the analyst's decision, not the
+    /// engine's, which is what this arm hands over.
+    ///
+    /// Because the engine's own answer is a value, a hook does not have to
+    /// replace the whole leaf to change one thing:
+    ///
+    /// ```
+    /// # use remu64::hooks::{CpuidOutcome, HookManager};
+    /// # use remu64::{Engine, OwnedMemory, Result};
+    /// # struct MaskHypervisor;
+    /// # impl HookManager<OwnedMemory> for MaskHypervisor {
+    /// fn on_cpuid(
+    ///     &mut self,
+    ///     engine: &mut Engine<OwnedMemory>,
+    ///     leaf: u32,
+    ///     subleaf: u32,
+    /// ) -> Result<CpuidOutcome> {
+    ///     let mut answer = engine.cpuid_default(leaf, subleaf);
+    ///     if leaf == 1 {
+    ///         answer.ecx &= !(1 << 31); // the hypervisor-present bit
+    ///     }
+    ///     Ok(CpuidOutcome::Values(answer))
+    /// }
+    /// # }
+    /// ```
+    ///
+    /// # Where it runs
+    ///
+    /// During execution, like `on_port_in`: RIP has already been advanced past
+    /// the `CPUID`, so [`Engine::emu_stop`] from here lets the instruction
+    /// finish and a `reg_write(Register::RIP, ..)` from here survives. See
+    /// ["Steering emulation from a hook"](#steering-emulation-from-a-hook).
+    ///
+    /// One encoding reaches this arm — `Code::Cpuid`, `0F A2` — and it reaches
+    /// it in every mode the engine runs, because there is one handler behind
+    /// the `CODE64` and `CODE32` rows of `tests/isa_surface.expected` alike.
+    ///
+    /// [`Engine::emu_stop`]: crate::Engine::emu_stop
+    fn on_cpuid(
+        &mut self,
+        engine: &mut Engine<M, PS>,
+        leaf: u32,
+        subleaf: u32,
+    ) -> Result<CpuidOutcome> {
+        let _ = (engine, leaf, subleaf);
+        Ok(CpuidOutcome::Declined)
+    }
+
+    /// Called for `RDTSC` and `RDTSCP`, before the engine reads its own
+    /// counter. `kind` says which of the two encodings is asking.
+    ///
+    /// Return [`TscOutcome::Value`] to answer the read yourself — `tsc` goes to
+    /// EDX:EAX, and `aux` to ECX for [`TscRead::Rdtscp`] only — or
+    /// [`TscOutcome::Declined`] (the default) to let the engine answer as it
+    /// always has.
+    ///
+    /// # Why one arm for two encodings
+    ///
+    /// They are two encodings (`0F 31` and `0F 01 F9`) and
+    /// `tests/isa_surface.expected` carries a row for each in both bitnesses,
+    /// but there is one counter behind them; `RDTSCP` differs only in also
+    /// reporting `IA32_TSC_AUX` in ECX. Two arms would have to be kept
+    /// agreeing about the same clock. One arm plus [`TscRead`] does not, and a
+    /// hook that genuinely wants to answer the two differently still can.
+    ///
+    /// # What remu64 says without a hook
+    ///
+    /// A deterministic emulated counter, advancing by a fixed step per read —
+    /// **not** the host clock — so that a trace which branches on the TSC takes
+    /// the same path every run. That is deliberate, the differential oracle
+    /// exempts `RDTSC` from comparison against the host precisely because of
+    /// it, and this hook does not change it: with no hook installed, or with
+    /// one that declines, the sequence is bit for bit what it was before this
+    /// hook existed. [`Engine::tsc_default`] is that read, as a call.
+    ///
+    /// What an embedder gains is the ability to model a clock the engine
+    /// deliberately will not — a plausible wall-clock rate for a timing check,
+    /// or a counter that answers a `rdtsc`-difference probe the way real
+    /// hardware would.
+    ///
+    /// # Where it runs
+    ///
+    /// During execution, exactly as [`on_cpuid`](Self::on_cpuid) does; the same
+    /// stop and redirect rules apply.
+    ///
+    /// [`Engine::emu_stop`]: crate::Engine::emu_stop
+    fn on_rdtsc(&mut self, engine: &mut Engine<M, PS>, kind: TscRead) -> Result<TscOutcome> {
+        let _ = (engine, kind);
+        Ok(TscOutcome::Declined)
     }
 
     /// Called when the engine cannot decode or execute the instruction at

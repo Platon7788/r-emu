@@ -9,7 +9,10 @@ use crate::DEFAULT_PAGE_SIZE;
 use crate::OwnedMemory;
 use crate::cpu::{CpuState, Flags, Register};
 use crate::error::{AccessKind, EmulatorError, Result};
-use crate::hooks::{FaultOutcome, HookAction, HookManager, NoHooks, PortInOutcome};
+use crate::hooks::{
+    CpuidOutcome, FaultOutcome, HookAction, HookManager, NoHooks, PortInOutcome, TscOutcome,
+    TscRead,
+};
 use crate::memory::{MemoryTrait, Permission};
 use iced_x86::{
     Decoder, DecoderOptions, EncodingKind, Instruction, Mnemonic, OpKind, Register as IcedRegister,
@@ -160,6 +163,27 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// stopped it" from "it reached `until`".
     pub fn stop_requested(&self) -> bool {
         self.stop_requested
+    }
+
+    /// Read the emulated time-stamp counter and advance it — **exactly what
+    /// `RDTSC` and `RDTSCP` do with no hook installed**, and the only thing
+    /// they do.
+    ///
+    /// The counter is deterministic and advances by
+    /// [`TSC_TICKS_PER_READ`](crate::cpu::TSC_TICKS_PER_READ) per read; it is
+    /// not the host clock, deliberately, so that a trace which branches on the
+    /// TSC takes the same path every run.
+    ///
+    /// Public so that a [`HookManager::on_rdtsc`](crate::HookManager::on_rdtsc)
+    /// can build its answer on the engine's rather than re-deriving it, and so
+    /// that a test can pin the default by value without going through an
+    /// instruction. Calling it advances the counter, so calling it from a hook
+    /// that then answers with its own value makes that read cost two ticks —
+    /// which is the honest arithmetic, not a wart.
+    pub fn tsc_default(&mut self) -> u64 {
+        let tsc = self.cpu.tsc;
+        self.cpu.tsc = tsc.wrapping_add(crate::cpu::TSC_TICKS_PER_READ);
+        tsc
     }
 
     /// # Panics
@@ -574,6 +598,19 @@ where
         value: u64,
     ) -> Result<FaultOutcome> {
         self.user_hooks.on_port_out(engine, port, size, value)
+    }
+
+    fn on_cpuid(
+        &mut self,
+        engine: &mut Engine<M, PS>,
+        leaf: u32,
+        subleaf: u32,
+    ) -> Result<CpuidOutcome> {
+        self.user_hooks.on_cpuid(engine, leaf, subleaf)
+    }
+
+    fn on_rdtsc(&mut self, engine: &mut Engine<M, PS>, kind: TscRead) -> Result<TscOutcome> {
+        self.user_hooks.on_rdtsc(engine, kind)
     }
 
     fn on_invalid(

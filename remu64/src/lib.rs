@@ -105,7 +105,10 @@ pub use cpu::{CpuState, Flags, Register};
 pub use engine::{Engine, EngineMode};
 pub use error::{AccessKind, EmulatorError, Result};
 pub use f80::{Class, F80};
-pub use hooks::{FaultOutcome, HookAction, HookManager, HookType, PortInOutcome};
+pub use hooks::{
+    CpuidOutcome, CpuidResult, FaultOutcome, HookAction, HookManager, HookType, PortInOutcome,
+    TscOutcome, TscRead,
+};
 pub use memory::{CowMemory, MemoryRegion, OwnedMemory, Permission};
 
 pub const VERSION_MAJOR: u32 = 0;

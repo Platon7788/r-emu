@@ -2,7 +2,7 @@ use super::x87::{MXCSR_MASK, X87_LEGACY_CONTROL_AREA, X87_LEGACY_REGISTER_AREA, 
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
-use crate::{HookManager, Register};
+use crate::{CpuidOutcome, CpuidResult, Engine, HookManager, Register, TscOutcome, TscRead};
 use iced_x86::{Instruction, OpKind, Register as IcedRegister};
 
 /// `XCR0` as this engine models it: x87 (bit 0), SSE (bit 1) and `YMM_Hi128`
@@ -128,14 +128,31 @@ const YMM_REGISTERS: [Register; 16] = [
     Register::YMM15,
 ];
 
-impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
-    pub(crate) fn execute_cpuid(&mut self, _inst: &Instruction) -> Result<()> {
-        // CPUID: CPU Identification
-        // Input: EAX = function number, ECX = sub-function (for some functions)
-        // Output: EAX, EBX, ECX, EDX with CPU information
-
-        let function = self.engine.cpu.read_reg(Register::RAX) as u32;
-        let sub_function = self.engine.cpu.read_reg(Register::RCX) as u32;
+impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
+    /// What `CPUID` answers with **no hook installed** — the engine's own
+    /// answer, as a value.
+    ///
+    /// `leaf` is EAX and `subleaf` is ECX. The four words come back in a
+    /// [`CpuidResult`] rather than being written to registers, so that:
+    ///
+    /// * [`HookManager::on_cpuid`] can start from the engine's answer and
+    ///   change one bit instead of re-deriving twelve leaves, and
+    /// * a test can pin what remu64 says by *value* without executing an
+    ///   instruction and reading four registers back out.
+    ///
+    /// It is a pure function of `(leaf, subleaf)` — it reads no guest state at
+    /// all — so two engines in any state answer identically, which is the
+    /// property `tests/machine_identity_hook_test.rs` leans on.
+    ///
+    /// The answers themselves and the arguments for them live in the match
+    /// below, and none of them changed when this became callable from outside:
+    /// remu64 answers `CPUID` for remu64, `"RemuEmulator"` and all, and a
+    /// feature bit is set only where an instruction dispatches.
+    pub fn cpuid_default(&self, leaf: u32, subleaf: u32) -> CpuidResult {
+        // Named for what the arms below read them as; `leaf`/`subleaf` is the
+        // SDM's vocabulary and the hook's, and these two are the engine's.
+        let function = leaf;
+        let sub_function = subleaf;
 
         let (eax, ebx, ecx, edx) = match function {
             // Basic CPUID Information
@@ -510,11 +527,37 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
+        CpuidResult { eax, ebx, ecx, edx }
+    }
+}
+
+impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
+    pub(crate) fn execute_cpuid(&mut self, _inst: &Instruction) -> Result<()> {
+        // CPUID: CPU Identification
+        // Input: EAX = function number, ECX = sub-function (for some functions)
+        // Output: EAX, EBX, ECX, EDX with CPU information
+
+        let leaf = self.engine.cpu.read_reg(Register::RAX) as u32;
+        let subleaf = self.engine.cpu.read_reg(Register::RCX) as u32;
+
+        // The embedder gets first refusal on what the guest is allowed to
+        // learn about the machine. Declining — which is what `NoHooks` and
+        // every hook that does not override the arm do — lands on
+        // `cpuid_default`, so the answers below are unchanged by the hook
+        // existing. See `HookManager::on_cpuid`.
+        let CpuidResult { eax, ebx, ecx, edx } =
+            match self.hooks.on_cpuid(self.engine, leaf, subleaf)? {
+                CpuidOutcome::Values(values) => values,
+                CpuidOutcome::Declined => self.engine.cpuid_default(leaf, subleaf),
+            };
+
         // CPUID writes EAX/EBX/ECX/EDX, and in 64-bit mode any write to a
         // 32-bit register name architecturally zero-extends into the full
         // 64-bit register — writing through the 32-bit register name (rather
         // than OR-ing into the old RAX/RBX/RCX/RDX) is what gets that for
-        // free; see `CpuState::try_write_reg`'s EAX/EBX/ECX/EDX arms.
+        // free; see `CpuState::try_write_reg`'s EAX/EBX/ECX/EDX arms. A hooked
+        // answer goes through the same four writes, so a hook cannot dodge the
+        // rule either.
         self.engine.cpu.write_reg(Register::EAX, eax as u64);
         self.engine.cpu.write_reg(Register::EBX, ebx as u64);
         self.engine.cpu.write_reg(Register::ECX, ecx as u64);
@@ -560,40 +603,58 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     pub(crate) fn execute_rdtsc(&mut self, _inst: &Instruction) -> Result<()> {
         // RDTSC: Read Time-Stamp Counter
         // Returns the current value of the processor's time-stamp counter in EDX:EAX
-
-        // Reads an emulated counter, NOT the host clock. This used to
-        // return `SystemTime::now()` in nanoseconds, which made any trace
-        // that branches on the TSC nondeterministic — the same input took
-        // a different path run to run. It also reported implausibly huge
-        // deltas between consecutive reads, which is exactly what an
-        // anti-debug timing check treats as "being single-stepped".
-        // See `CpuState::tsc` / `TSC_TICKS_PER_READ`.
-        let tsc = self.engine.cpu.tsc;
-        self.engine.cpu.tsc = tsc.wrapping_add(crate::cpu::TSC_TICKS_PER_READ);
-
-        // Split into EDX:EAX (high:low 32-bit parts)
-        let eax = tsc as u32 as u64;
-        let edx = (tsc >> 32) as u32 as u64;
-
-        // Write through the 32-bit register names so the write
-        // zero-extends into the full 64-bit register, as it architecturally
-        // must in 64-bit mode — see the matching CPUID fix above.
-        self.engine.cpu.write_reg(Register::EAX, eax);
-        self.engine.cpu.write_reg(Register::EDX, edx);
-
-        Ok(())
+        self.execute_time_stamp_read(TscRead::Rdtsc)
     }
 
     pub(crate) fn execute_rdtscp(&mut self, _inst: &Instruction) -> Result<()> {
         // RDTSCP: Read Time-Stamp Counter and Processor ID
-        // Like RDTSC but also returns processor ID in ECX
+        // Like RDTSC but also returns IA32_TSC_AUX in ECX.
+        //
+        // This used to be `execute_rdtsc(inst)` plus a `write_reg(ECX, 0)`,
+        // which was fine while there was nothing to tell the two apart. It is
+        // not fine now: the hook is told *which* encoding is asking, and
+        // reaching it through `execute_rdtsc` would have told it `Rdtsc` for
+        // every `RDTSCP` in the trace. Both encodings go through the shared
+        // read below, each naming itself.
+        self.execute_time_stamp_read(TscRead::Rdtscp)
+    }
 
-        // First do the same as RDTSC
-        self.execute_rdtsc(_inst)?;
+    /// The body of both time-stamp encodings.
+    ///
+    /// Reads an emulated counter, NOT the host clock. `RDTSC` used to return
+    /// `SystemTime::now()` in nanoseconds, which made any trace that branches
+    /// on the TSC nondeterministic — the same input took a different path run
+    /// to run. It also reported implausibly huge deltas between consecutive
+    /// reads, which is exactly what an anti-debug timing check treats as "being
+    /// single-stepped". See `CpuState::tsc` / `TSC_TICKS_PER_READ`, and
+    /// `Engine::tsc_default`, which is that read.
+    ///
+    /// [`HookManager::on_rdtsc`] gets first refusal, and declining — which is
+    /// what `NoHooks` and every hook that does not override the arm do — reads
+    /// and advances the engine's counter exactly as before the hook existed.
+    fn execute_time_stamp_read(&mut self, kind: TscRead) -> Result<()> {
+        let (tsc, aux) = match self.hooks.on_rdtsc(self.engine, kind)? {
+            TscOutcome::Value { tsc, aux } => (tsc, aux),
+            // The engine's own answer, and the `0` `RDTSCP` has always
+            // reported for IA32_TSC_AUX.
+            TscOutcome::Declined => (self.engine.tsc_default(), 0),
+        };
 
-        // Additionally, set ECX to processor ID (we'll use 0 for simplicity).
-        // Zero-extend via the 32-bit register name, same as EAX/EDX above.
-        self.engine.cpu.write_reg(Register::ECX, 0u64);
+        // Split into EDX:EAX (high:low 32-bit parts).
+        //
+        // Write through the 32-bit register names so the write zero-extends
+        // into the full 64-bit register, as it architecturally must in 64-bit
+        // mode — see the matching CPUID fix above.
+        self.engine.cpu.write_reg(Register::EAX, tsc as u32 as u64);
+        self.engine
+            .cpu
+            .write_reg(Register::EDX, (tsc >> 32) as u32 as u64);
+
+        // ECX is RDTSCP's alone. A hook that returns an `aux` for a plain
+        // RDTSC does not get to write ECX with it, because hardware does not.
+        if kind == TscRead::Rdtscp {
+            self.engine.cpu.write_reg(Register::ECX, aux as u64);
+        }
 
         Ok(())
     }
