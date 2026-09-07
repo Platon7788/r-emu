@@ -846,10 +846,28 @@ blocks it is worse than an item marked todo, because it stops being scheduled.
   inherits the requirement rather than discovering it.
 - [ ] **P4.2 `convert_register` → lookup table**, and the criterion benches that let either
   change be judged.
-- [ ] **P4.3 Stage 7** (`docs/plans/dual-architecture.md`): the CPUID/RDTSC hooks, the synthetic
-  PEB, the machine-readable state-delta record, and `RemoteMemory` over the existing protocol —
-  which is the bridge to an external analysis tool, pointing the way the tool needs rather than
-  the way it already points.
+- [x] **P4.3 Stage 7 — done 2026-09-07**, all four of the primitives this row names, each verified
+  against the engine rather than against its own format:
+  - **CPUID/RDTSC hooks** — `c9c7e43`. `HookManager::on_cpuid`/`on_rdtsc`, with
+    `Engine::cpuid_default`/`tsc_default` so a hook starts from the engine's answer. No default
+    moved; `isa_surface.expected` byte-identical. Wiring `RDTSCP` found that it delegated to
+    `execute_rdtsc` and would have told the hook the wrong instruction. A follow-up (`a95e25c`)
+    corrected the brand string, which read **`AMD46`** — the digits transposed across the register
+    boundary, so each word looked right alone and only decoding sixteen bytes as text showed it.
+  - **The synthetic PEB** — `a8f960a` (X8), eight fields modelled by measurement and every other
+    refused by name.
+  - **The machine-readable state delta** — `fda7e23`. `remu64/src/trace.rs`, including the memory
+    accesses the tracer had been seeing and discarding. Zero new dependencies. The schema was
+    settled by writing the consumer, which found that "take the last `Rflags` write" is wrong: a
+    *correct* delta can contain no flag record at all, and the absence is information.
+  - **`RemoteMemory`** — `d55254e`. The protocol had a server and no client. Its six serialisation
+    tests were green throughout the years it had none, and stayed green under an injected client
+    that reported success for writes the peer refused — this row's own demonstration of rule 4.
+
+  **What Stage 7 still does not have is the workbench itself**: these are the primitives it was to
+  be built from. The decode cache (P4.1) and the SMC gate are the remaining prerequisites, and a
+  preset that makes CPUID *look* like real silicon was deliberately not built — see `c9c7e43`'s
+  message for the five anti-analysis surfaces it would leave open.
 
 ## Phase 5 — the things that make it a product rather than a program
 
@@ -1593,7 +1611,19 @@ So the answer to "how many are there" is: **rare, not endemic** — roughly one 
 worth suspecting, and both known clusters are in corners the oracle cannot reach by construction.
 That makes the item below smaller than it looked, and it also makes its method the valuable part.
 
-- [ ] **P1.15. Audit the hand-written tests that assert a flag rule the oracle does not cover.**
+- [x] **P1.15 — done 2026-09-07 (`2addef2`), and it produced the number this item was really
+  about.** Of the **251 named exemptions** — the rows where the census argues in writing that no
+  oracle case can ever be written, so a hand-written test is the only thing that could check them
+  — **46 had no check of any kind, 24 of them `CODE64`. All 46 are now checked and `CODE64` is at
+  zero under a zero-cap.** Across the wider population of 2,324 rows the oracle does not cover as
+  a case's own subject, 2,002 were run by no hand-written test at all; 1,973 now, under a ceiling
+  printed on every run. The mechanism is `remu64/src/insn_census.rs` recording every dispatch at
+  the engine's one choke point, plus a `census.rs` section that re-runs the 106 sibling test
+  binaries — with four argued out as "not a check", measured rather than assumed. 29 rules that
+  nothing observed are pinned from the SDM, and **all 29 passed first run**: the exposure here was
+  unobserved correctness, not latent wrongness. All eight exemption arguments were re-tested for
+  current truth and all eight stand. *(Original text follows.)*
+  **Audit the hand-written tests that assert a flag rule the oracle does not cover.**
   The differential oracle is the reference, so any rule it checks is safe by construction. The
   exposure is exactly the set of hand-written assertions about instructions or corners the oracle
   does **not** reach — and that set is enumerable now that `census.rs` prints the uncovered rows.

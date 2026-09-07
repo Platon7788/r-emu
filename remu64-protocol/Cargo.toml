@@ -17,7 +17,14 @@ byteorder = "1.5"
 # consumer — the differential oracle, `remu64-coverage`, `rdex` — for a TCP
 # client none of them opens, and inverted the dependency: the protocol is
 # about the engine, not the other way round.
-remu64 = { path = "../remu64" }
+#
+# The `version` is not decoration: a path dependency without one makes this
+# crate unpublishable, and `cargo publish --dry-run` says so —
+# "all dependencies must have a version requirement specified when publishing".
+# `remu64-protocol` published cleanly before the client landed, because its only
+# dependency was `byteorder`; `rdex` has always written its own `remu64`
+# dependency this way for the same reason.
+remu64 = { version = "0.1.0", path = "../remu64" }
 
 [dev-dependencies]
 # The equivalence test needs a real program to run on both memories, and
