@@ -1764,6 +1764,15 @@ mod tests {
         assert!(cow.bloom_might_contain(0x10000));
         assert!(cow.bloom_might_contain(0x11000));
 
+        // And no page past its end. The filter is a fast negative, so an extra
+        // bit costs only a wasted tree lookup and nothing this type says
+        // changes -- which is exactly why `map`'s insert loop can grow an
+        // off-by-one and stay green everywhere else. The 2026-09-07 mutation
+        // run of this file found `while page_addr < end_addr` surviving as
+        // `<=`; this line is what notices it, and it is the same shape as the
+        // three negative assertions above.
+        assert!(!cow.bloom_might_contain(0x12000));
+
         // Reset should clear bloom filter
         cow.reset_to_base();
         assert!(!cow.bloom_might_contain(0x1000));

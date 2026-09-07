@@ -134,6 +134,16 @@
 #   * `counts:` is not enforced against the run by design; only the survivor
 #     identities are the gate. That is true, and the command says so at
 #     runtime -- but until now it was not said here.
+#   * a third way for `unviable` to mean "never measured", found in the
+#     memory.rs run below and not covered by `runs_that_never_happened`: the
+#     mutant compiled and then failed to **link**, `LINK : fatal error LNK1104`
+#     on its own output `.exe`. cargo exits 101, which is the one failing code
+#     that means the measurement happened, so the check passes it through and
+#     the mutant lands in `unviable` next to the real compile rejections. Two
+#     of that run's 27 did. The only thing that separates them is the error in
+#     the log -- `error[E0277]` for a verdict, a linker error for a host
+#     failure -- which is why the shape of every `unviable` has to be looked at
+#     rather than sampled.
 
 # The three `carried_features` survivors this block used to name -- EVEX.b's
 # broadcast, embedded-rounding and suppress-all-exceptions bits -- were closed
@@ -186,6 +196,80 @@ reason: CLOSED 2026-09-07, and kept here rather than deleted because it is the o
 survivor: remu64/src/engine/instructions/data_transfer.rs:1220:49: replace | with ^ in ExecutionContext<'_, H, M, PS>::execute_move_scalar
 reason: NOT A GAP, a no-op. `(dst & !lane_mask) | (src & lane_mask)`: `lane_mask` and `!lane_mask` partition the 128 bits, so the operands are disjoint. Five observable mutations on this same line -- `| with &`, `& with |` and `& with ^` at both columns 35 and 56, and `delete !` -- were all caught.
 
+# All seven survivors are in `CowMemory`, and that is the run's first result.
+# `OwnedMemory`, the region arithmetic (`carve`, `overlapping_starts`,
+# `unmap_range`, `protect_range`) and the `Box`/`Rc` forwarding impls produced
+# none: every mutation of them either died or did not compile. The
+# copy-on-write overlay is where the untested arithmetic was, and specifically
+# in the *second* iteration of its walks -- five of the seven are inputs no
+# fixture in this crate had ever produced.
+#
+# Adjudicated 2026-09-07 by re-injection, not by reading. Six of the seven were
+# injected together (md5 8db35d069c94bbecbb5f99cd6a924505 ->
+# bdbd856fca67bb7da83fd5ecfd0aa8b9, every mutated line grepped back) and
+# `cargo test -p remu64 --profile sweep` was green over 112 test binaries; the
+# seventh shares a line with one of the six, so it was injected alone
+# (-> 9708cd46fe2f46309c27b35364478d24) and was green over the same 112. Then
+# each was re-injected on its own against the test written for it. Six of the
+# seven are recorded below as CLOSED, with the test that closes them and the
+# failure it produced under the injection; the seventh is a no-op with the
+# argument. Every revert was from a `cp -p` copy plus `touch`, never
+# `git checkout --`, and the md5 was taken after each one.
+#
+# THE 23 TIMEOUTS. All 23 built successfully and then hung: `Build: Success`
+# followed by `Test: Timeout` at the 900 s ceiling, with at least one test
+# reported "running for over 60 seconds" in every log and no host or launch
+# failure anywhere in them. They are the case the ceiling exists for -- 21 of
+# the 23 sit on a loop bound, a loop advance, or the region arithmetic that
+# feeds one (`while offset < len`, `while page_addr < end`, `page_addr += PS`,
+# `carve`'s and `overlapping_starts`' range arithmetic, `find_region`'s page
+# mask and its bloom guard) where the mutation turns a bounded walk unbounded.
+# The other two, `664:9 bloom_insert -> ()` and
+# `669:9 bloom_might_contain -> false`, make every overlay lookup miss, which
+# does the same thing one level up. Five of the logs show tests already FAILED
+# alongside the hang, so those mutants are killed as well as slow. A timeout is
+# not a survivor and not a pass; it is a mutant this suite cannot score in
+# 900 s, and the honest reading of these 23 is that the loops they sit in are
+# covered by tests that would have to run to completion to say so.
+#
+# TWO OF THE 27 `unviable` WERE NOT UNVIABLE, and finding that is why the
+# instruction to check the shape of all 27 rather than spot-check them exists.
+# Twenty-five are the legitimate kind: `rustc` rejected `Default::default()`
+# for a type that does not implement it, with `error[E0277]` (or `E0271` for
+# the two `impl Iterator` returns) in the log. The other two --
+# `660:9 bloom_hash -> usize with 0` and `836:9 find_region -> Option<..> with
+# None` -- compiled and then failed at *link* time with
+# `LINK : fatal error LNK1104` on their own output `.exe`, inside their own
+# per-mutant build directory. That is a host failure, not a compiler verdict:
+# nothing was measured on either, and `runs_that_never_happened` cannot see it,
+# because cargo exited 101 exactly as it does for a real compile error. Both
+# were therefore measured by hand afterwards. `bloom_hash -> 0` is CAUGHT --
+# `memory::tests::test_cow_memory_bloom_filter` fails on
+# `!cow.bloom_might_contain(0x2000)`, since every page then hashes to the same
+# bit. `find_region -> None` is KILLED but would be scored `timeout`, not
+# `caught`: three lib tests fail outright and fourteen more hang, because an
+# overlay that can never be found sends every walk back to the base forever.
+# Neither is a survivor, so the gate below is unaffected; the counts are
+# recorded as the run reported them, and this paragraph is what says that two
+# of the 27 are a host's fault rather than a measurement.
+file: remu64/src/memory.rs
+measured: 2026-09-07, commit 3fbed78, 390 mutants in 7h20m
+counts: generated=390 caught=333 missed=7 unviable=27 timeout=23
+survivor: remu64/src/memory.rs:756:49: replace - with / in CowMemory<T, PS>::copy_page
+reason: CLOSED 2026-09-07, and kept rather than deleted because it is the evidence. It is NOT a no-op, and the reason it looks like one matters: `copy_page`'s partial-page probe only ever asks about a `probe` the base has just said is mapped, so `probe < region.end()`, and for integers `2 <= p < e` it is a fact that `e / p <= e - p` and `e / p >= 1` -- the mutated step is at least one byte and never longer than the true one, so the loop takes smaller steps to exactly the same stopping point and `size` comes out identical. Every address any fixture in this crate uses satisfies `probe >= 2`. The one input that does not is `probe == 0`, reached whenever the base holds page zero and will not hand the whole page over, where `region.end() / 0` panics instead of measuring the page -- and a panic out of `write` is not a fault a consumer's `on_prot_fault` can repair. THE TEST THAT SHOULD EXIST, and now does: `tests/cow_address_zero_test.rs::a_write_to_an_unreadable_base_page_reports_permission_denied_from_any_page`, which takes the same write at pages 0, 0x1000, 0x2000 and 0x3000 and asserts `PermissionDenied { address, size, Write }` at each, so it is a statement about the walk rather than about page zero. Verified the way this project requires: the `/` re-injected at 756:49 (md5 8db35d069c94bbecbb5f99cd6a924505 -> b19f1c4745eaf7801751546dc38d2689, mutated line grepped back), the test red with `panicked at memory.rs:756:35: attempt to divide by zero`, the file restored from a `cp -p` copy to the same md5. The observable sibling at the same column, `756:49 replace - with +`, is in this run's caught list.
+survivor: remu64/src/memory.rs:944:44: replace < with <= in <impl MemoryTrait<PS> for CowMemory<T, PS>>::read
+reason: NOT A GAP, the mutation is a no-op, and the operands exhaust the cases. `.map(|(&start, _)| start).filter(|&start| start < read_end).unwrap_or(read_end)`: for `start < read_end` both operators keep the same value; for `start > read_end` both drop it and the fallback supplies `read_end`; and `start == read_end` is the only case they disagree on, where `<` drops it and the fallback supplies `read_end` while `<=` keeps `start`, which *is* `read_end`. `chunk_end` is therefore the same number by both routes for every possible `start`, and nothing downstream of it can tell them apart. That the line is genuinely tested rather than merely unreachable is shown by its two *observable* siblings at the same column -- `944:44 replace < with >` and `944:44 replace < with ==`, both of which are in this run's caught list.
+survivor: remu64/src/memory.rs:946:44: replace - with / in <impl MemoryTrait<PS> for CowMemory<T, PS>>::read
+reason: CLOSED 2026-09-07, and kept as the evidence. Unobservable for every `current_addr >= 2` by the same integer fact as 756:49 -- this arm is only reached with `chunk_end > current_addr`, and `c / a <= c - a` with `c / a >= 1` for `2 <= a < c`, so the base is read in shorter chunks and the loop re-enters rather than skipping anything; even a fault comes out identical, because `restate_fault` names the first byte the base refused and the byte-at-a-time walk arrives at that same byte with the same remainder. The distinguishing input is `current_addr == 0`, where `chunk_end / 0` panics -- so the mutation turns every read through a null pointer, mapped or not, from the `UnmappedMemory` a fault hook can repair into a panic the consumer cannot see coming. THE TEST THAT SHOULD EXIST, and now does: `tests/cow_address_zero_test.rs::a_base_backed_read_walks_from_any_page_including_zero` and `::a_read_of_nothing_at_any_page_including_zero_reports_the_whole_access`, each taking the same read at pages 0, 0x1000, 0x2000 and 0x3000. Verified by re-injection (md5 8db35d069c94bbecbb5f99cd6a924505 -> 8e7b3a0477bee5672c43a1e6bb7d1560, mutated line grepped back): both tests red with `panicked at memory.rs:946:33: attempt to divide by zero`, file restored from a `cp -p` copy to the same md5. The observable sibling `946:44 replace - with +` was caught.
+survivor: remu64/src/memory.rs:1007:42: replace - with + in <impl MemoryTrait<PS> for CowMemory<T, PS>>::write
+reason: CLOSED 2026-09-07, and kept as the evidence; A REAL GAP, and this run's own caught list is what hid it. `1007:42 replace - with /` WAS caught, which reads like proof that the line is covered and is not: `ok_or` takes a value rather than a closure, so `data.len() - offset` is evaluated on every iteration, and the only tests that reach this arm reach it on the *first* one, where `offset == 0`. At `offset == 0`, `data.len() - offset` and `data.len() + offset` are the same number while `data.len() / offset` divides by zero -- so the `/` was killed by a panic that says nothing about the payload, and the `+`, the mutation that actually misreports the remainder, needed a second iteration nothing ever took. The payload matters because a consumer's `on_mem_fault` maps `[address, address + size)` and retries once: too large and it maps memory nobody asked for, too small and the retry faults again. `write_code`'s identical line is asserted by `tests/cow_write_code_test.rs`; `write`'s was not, and the two are separate loops in the source. THE TEST THAT SHOULD EXIST, and now does: `tests/cow_write_code_test.rs::a_plain_write_off_the_end_of_a_short_region_reports_the_remaining_bytes`, the `write` twin of the `write_code` test beside it, asserting `(SHORT_END, 8, Write)` for a 16-byte write whose first 8 bytes landed. Verified by re-injection (md5 8db35d069c94bbecbb5f99cd6a924505 -> 9779de25ff56cc1fec4e1c620753b047): red with `left: (6144, 24, Write)` against `right: (6144, 8, Write)`.
+survivor: remu64/src/memory.rs:1039:49: replace - with + in <impl MemoryTrait<PS> for CowMemory<T, PS>>::write_code
+reason: CLOSED 2026-09-07, and kept as the evidence; A REAL GAP that this repository had already written down as impossible. `tests/cow_write_code_test.rs` carried a section headed "Two mutants of the mask that no test can kill", arguing that `PS + 1` and `PS / 1` leave `page_addr` "either exactly right or one page lower -- never higher, and never outside the region that covers the true page", so a wrong mask could only ever be falsely *negative*: a redundant `copy_page` call that short-circuits on its own key lookup. The premise is the flaw, because it assumes a region covers the true page. `!(PS + 1)` is `!0x1001` and clears bit 12, so on a page whose bit 12 is set -- 0x3000, 0x5000, 0x7000 -- it names the page *below*, which the previous loop iteration has just copied into the overlay: `page_already_in_overlay` comes back true for a page nothing covers, `copy_page` never runs, and `find_region_mut` returns `None`. The write then fails with `UnmappedMemory` over a base that holds every byte of it. The file's fixture pins its only boundary at 0x2000, whose bit 12 is clear, which is exactly why every test in it agreed with both mutants. THE TEST THAT SHOULD EXIST, and now does: `::a_write_across_a_page_boundary_works_at_every_page_pair`, the same crossing taken at 0x2000, 0x3000, 0x4000 and 0x5000 -- the existing test with its one address replaced by a range. Verified by re-injection (md5 8db35d069c94bbecbb5f99cd6a924505 -> 8c3896623538f227bba1ea143a5ae59d): red at the 0x3000 boundary with `UnmappedMemory { address: 12288, size: 4, kind: Write }`. The doc comment that argued the other way has been rewritten to say what actually happened.
+survivor: remu64/src/memory.rs:1039:49: replace - with / in <impl MemoryTrait<PS> for CowMemory<T, PS>>::write_code
+reason: CLOSED 2026-09-07, and kept as the evidence; the same defect at the same column with the other operator. `PS / 1` is `PS`, so the mask becomes `!0x1000`, which clears bit 12 exactly as `!0x1001` does and aliases the same pages to the page below them -- see the entry above for the full argument and for the doc-comment claim it disproves. Killed by the same test, `::a_write_across_a_page_boundary_works_at_every_page_pair`, and re-injected separately to say so (md5 8db35d069c94bbecbb5f99cd6a924505 -> 9708cd46fe2f46309c27b35364478d24, mutated line grepped back): red at the 0x3000 boundary with the identical `UnmappedMemory { address: 12288, size: 4, kind: Write }`.
+survivor: remu64/src/memory.rs:1112:25: replace < with <= in <impl MemoryTrait<PS> for CowMemory<T, PS>>::map
+reason: CLOSED 2026-09-07, and kept as the evidence; a gap by this record's definition, and it is worth saying exactly why it is not a no-op instead. The extra `bloom_insert(end_addr)` cannot change any answer `find_region` or `find_region_mut` gives, because the filter is read only as a fast negative and a spurious `true` falls straight through to the exact `overlay.range(..=addr)` lookup -- so through the public API the mutation costs a wasted tree lookup and nothing else. But `bloom_might_contain` is itself asserted by this file's own `memory::tests::test_cow_memory_bloom_filter`, which already pins three *negative* pages, so the mutation is observable and the assertion that notices it is one line. Its two observable siblings, `1112:25 replace < with ==` and `< with >`, are both in this run's caught list, so the loop's bound was tested from below and not from above. THE TEST THAT SHOULD EXIST, and now does: `assert!(!cow.bloom_might_contain(0x12000))` after `map(0x10000, 0x2000, ..)` in that same test -- the only edit this adjudication made to `memory.rs`, and it is inside `#[cfg(test)] mod tests`, so it adds no mutant. Verified by re-injection (md5 a8d4c245d8bc3b7e597ac57118533e75 -> 632ef6bdaa046e1a2a15b889894fcdc6): red with `assertion failed: !cow.bloom_might_contain(0x12000)`.
+
 # The costs below are measured, not estimated, and they are now measured from a
 # whole file rather than extrapolated from three mutants of one. The mutant
 # counts come from `cargo mutants --list`, which is seconds rather than hours.
@@ -215,4 +299,3 @@ reason: NOT A GAP, a no-op. `(dst & !lane_mask) | (src & lane_mask)`: `lane_mask
 
 not-measured: remu64/src/engine/instructions/packed_misc.rs -- 587 mutants (cargo mutants --list, 2026-09-06). At the 85 s per mutant measured by the data_transfer.rs run above, 13 h 50 m at -j 4
 not-measured: remu64/src/cpu.rs -- 529 mutants (cargo mutants --list, 2026-09-06); never run. 12 h 30 m at -j 4 at the same measured rate
-not-measured: remu64/src/memory.rs -- 390 mutants (cargo mutants --list, 2026-09-06); never run. 9 h 12 m at -j 4 at the same measured rate

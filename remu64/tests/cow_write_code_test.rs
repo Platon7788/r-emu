@@ -18,32 +18,45 @@
 //!
 //! - across a page boundary, where the next page has to be copied in;
 //! - across the boundary between two separately-mapped overlay regions with no
-//!   base behind them at all, which is the only shape where mutating the page
-//!   mask is observable — the mask decides whether `copy_page` is called, and
-//!   `copy_page` on a page the base does not have *fails*;
+//!   base behind them at all, where the mask decides whether `copy_page` is
+//!   called and `copy_page` on a page the base does not have *fails*;
 //! - off the end of a short region, where the walk stops and has to report how
 //!   much of the access is still unsatisfied.
 //!
-//! # Two mutants of the mask that no test can kill
+//! `write` walks the access with the same loop — the difference between the two
+//! is one permission check — but it is a *separate* loop in the source, so
+//! nothing here covers it by covering `write_code`. One test below takes the
+//! `write` side of the shape whose fault payload only `write_code`'s was ever
+//! asserted for.
 //!
-//! Writing the tests settled two of them the other way, which is the only way
-//! to find out. Mutating `PS - 1` to `PS + 1` or to `PS / 1` changes the mask
-//! from `!(0xFFF)` to `!(0x1001)` or `!(0x1000)`, and both leave `page_addr`
-//! either exactly right or **one page lower** — never higher, and never outside
-//! the region that covers the true page.
+//! # Two mutants of the mask that this file used to say no test could kill
 //!
-//! That is not a coincidence, it follows from the overlay's shape. Every
-//! overlay region starts on a page boundary: `map`, `protect` and `unmap` all
-//! assert page alignment (`assert_valid_region`), and `copy_page` inserts at
-//! the page base. For the wrong `page_addr` to answer differently it would have
-//! to fall *below* the start of the region covering the true page — so the
-//! region would have to begin strictly between `page - PS` and `page`, which no
-//! page-aligned region can do.
+//! It said so, at length, and it was wrong. The argument that stood here was
+//! that mutating `PS - 1` to `PS + 1` or to `PS / 1` — turning the mask from
+//! `!0xFFF` into `!0x1001` or `!0x1000` — leaves `page_addr` "either exactly
+//! right or one page lower, and never outside the region that covers the true
+//! page", so the answer could only ever be falsely *negative*: a redundant
+//! `copy_page` call that short-circuits on its own key lookup.
 //!
-//! They are recorded here as **equivalent mutants** rather than left on a
-//! ranked list, with the argument, because a fixture contorted until they die
-//! would be a test pinned to the mask's arithmetic rather than to what the mask
-//! is for.
+//! The premise is the flaw. "Never outside the region that covers the true
+//! page" assumes there *is* such a region. When the true page is not in the
+//! overlay yet — the ordinary case, one iteration before it gets copied in —
+//! the page one lower may be, because the previous iteration just put it there.
+//! `page_already_in_overlay` then comes back **true** for a page nothing
+//! covers, `copy_page` is skipped, and `find_region_mut` returns `None`: the
+//! write fails with `UnmappedMemory` over a base that holds every byte of it.
+//!
+//! Both mutations clear bit 12, so the aliasing happens only where the second
+//! page has bit 12 set — pages `0x3000`, `0x5000`, `0x7000` and so on. The
+//! fixture below pins its boundary at `0x2000`, whose bit 12 is clear, which is
+//! why every test here agreed with both mutants. The 2026-09-07 mutation run of
+//! `memory.rs` reported both of them surviving again;
+//! [`a_write_across_a_page_boundary_works_at_every_page_pair`] takes the same
+//! boundary at four page pairs instead of one and kills them both.
+//!
+//! The lesson is narrower than "the argument was sloppy": it was an argument
+//! about the *code* checked against a fixture that could not have contradicted
+//! it, written into a doc comment where nothing re-ran it.
 
 use remu64::memory::{
     CowMemory, MemoryRegion, MemoryRegionMut, MemoryRegionRef, MemoryTrait, OwnedMemory, Permission,
@@ -189,6 +202,52 @@ fn a_write_across_a_page_boundary_lands_in_both_pages() {
     );
 }
 
+/// The same crossing, taken at four different page pairs.
+///
+/// The test above fixes the boundary at `0x2000`, and one boundary cannot
+/// decide anything about a mask: `0x2000` has bit 12 clear, so `& !0xFFF`,
+/// `& !0x1000` and `& !0x1001` all return `0x2000` for it and every wrong mask
+/// agrees with the right one. At `0x3000` they part company — both wrong masks
+/// clear bit 12 and answer `0x2000`, the page the previous iteration has just
+/// copied into the overlay, so `page_already_in_overlay` says *true* about a
+/// page nothing covers, `copy_page` never runs, and the write fails with
+/// `UnmappedMemory` even though the base holds the whole access.
+///
+/// So the boundary is walked at four consecutive page pairs, alternating which
+/// side of it carries bit 12. Nothing here is contorted for the mask: it is the
+/// test above with its one address replaced by a range, which is what it should
+/// have been.
+#[test]
+fn a_write_across_a_page_boundary_works_at_every_page_pair() {
+    for first in [PAGE, 2 * PAGE, 3 * PAGE, 4 * PAGE] {
+        let second = first + PAGE;
+
+        let mut base = OwnedMemory::new();
+        base.map(
+            first,
+            2 * PAGE as usize,
+            Permission::READ | Permission::WRITE,
+        )
+        .unwrap();
+        let mut memory = CowMemory::new(base);
+
+        let payload: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let start = second - 4;
+        memory.write_code(start, &payload).unwrap_or_else(|err| {
+            panic!(
+                "a write across the boundary at {second:#x} is backed end to end by the base, \
+                 so it must not fault: {err:?}"
+            )
+        });
+
+        assert_eq!(
+            read_back(&memory, start, payload.len()),
+            payload,
+            "both halves must arrive across the boundary at {second:#x}"
+        );
+    }
+}
+
 /// The same walk with no base at all, over pages that exist only in the
 /// overlay — and over a region that is not writable, which `write_code` is
 /// supposed to ignore.
@@ -331,5 +390,50 @@ fn a_write_off_the_end_of_a_short_region_reports_the_remaining_bytes() {
         read_back(&memory, start, 8),
         [0x5Cu8; 8],
         "the bytes the short region could take must be there"
+    );
+}
+
+/// The same short region, written through `write` rather than `write_code`.
+///
+/// `write` and `write_code` walk the access with the same loop; the difference
+/// between them is one permission check. That makes the fault this arm reports
+/// two separate pieces of code, and only `write_code`'s was ever asserted —
+/// the 2026-09-07 mutation run of `memory.rs` found `write`'s remainder
+/// (`data.len() - offset`) surviving as `data.len() + offset`, which for this
+/// access reports 24 bytes still wanted out of an access of 16.
+///
+/// The payload is the whole point of the assertion. A consumer's
+/// `on_mem_fault` maps `[address, address + size)` and retries once, so a size
+/// larger than the access asks it to map memory nobody requested, and a size
+/// smaller leaves the retry to fault again at the same place.
+#[test]
+fn a_plain_write_off_the_end_of_a_short_region_reports_the_remaining_bytes() {
+    let mut memory: CowMemory<ShortBase> = CowMemory::new(ShortBase::new());
+
+    let payload = [0x3Bu8; 16];
+    let start = SHORT_END - 8;
+
+    match memory.write(start, &payload) {
+        Err(EmulatorError::UnmappedMemory {
+            address,
+            size,
+            kind,
+        }) => {
+            assert_eq!(
+                (address, size, kind),
+                (SHORT_END, 8, AccessKind::Write),
+                "the walk stops where the region does, and the remainder is the 8 bytes it \
+                 never took — not the 16 the caller asked for, and not the 24 an addition \
+                 would produce"
+            );
+        }
+        other => panic!("expected an unmapped-memory fault past the short region, got {other:?}"),
+    }
+
+    assert_eq!(
+        read_back(&memory, start, 8),
+        [0x3Bu8; 8],
+        "the bytes the short region could take must be there; the reported remainder counts \
+         from where the walk actually stopped"
     );
 }
