@@ -358,20 +358,23 @@ const MUTANTS_SCOPE: &[MutantsTarget] = &[
 /// below rather than assembled inline where checking it costs an hour.
 const MUTANTS: &[&str] = &[
     "mutants",
-    // The workspace's `target/` is tens of gigabytes. Copied into every
-    // parallel build directory it exhausts the disk before the first mutant
-    // runs, and a sweep that dies half way through is worse than one that never
-    // started.
-    "--copy-target=false",
-    // `--copy-target=false` excludes the workspace's own `target/` and nothing
-    // else, and this repository keeps agent git worktrees under `.claude/`,
-    // each with a `target/` of its own. Measured 2026-09-07: a sweep spent
-    // **380 s copying `.claude/worktrees/**/target/sweep/incremental/`** before
-    // failing, because those paths are not the workspace's `target/` and the
-    // exclusion did not reach them. `.claude/` is in `.gitignore`, so telling
-    // cargo-mutants to honour gitignore covers this and anything else the
-    // repository already declines to track — which is the right rule, rather
-    // than a second list of directory names to keep in step with the first.
+    // What may be copied into each parallel build directory, and the answer is
+    // "whatever this repository tracks".
+    //
+    // This was `--copy-target=false` until 2026-09-07, which excludes the
+    // workspace's own `target/` **and nothing else**. This repository keeps
+    // agent git worktrees under `.claude/`, each with a full build directory of
+    // its own, and those are not the workspace's `target/`: measured, a sweep
+    // spent **380 s copying `.claude/worktrees/**/target/sweep/incremental/`**
+    // before dying on a file that moved under it.
+    //
+    // `--gitignore=true` is the broader rule and **subsumes the old flag** —
+    // `/target` is itself the first line of `.gitignore` — which is why
+    // cargo-mutants refuses the two together. Stating the rule as "copy what is
+    // tracked" also means the next ignored directory somebody adds is excluded
+    // by construction, instead of needing a second list kept in step with the
+    // first. The record depends on this, so it is written out rather than left
+    // to a default.
     "--gitignore=true",
     // Only the mutated package's tests. Every file in the scope is `remu64`'s,
     // and `remu64`'s own suite — the differential oracle included — is what
@@ -2199,7 +2202,14 @@ mod tests {
             args.iter().any(|a| a == "--test-workspace=false"),
             "{args:?}"
         );
-        assert!(args.iter().any(|a| a == "--copy-target=false"), "{args:?}");
+        // `--copy-target` and `--gitignore` are mutually exclusive in
+        // cargo-mutants, because the second subsumes the first: `/target` is
+        // the first line of this repository's `.gitignore`. Passing both is a
+        // hard error from the tool, so the old flag must stay gone.
+        assert!(
+            !args.iter().any(|a| a.starts_with("--copy-target")),
+            "--copy-target cannot be combined with --gitignore: {args:?}"
+        );
         // A timeout must be present: an infinite loop is a mutation outcome,
         // not a reason for the sweep to hang.
         let timeout = args
