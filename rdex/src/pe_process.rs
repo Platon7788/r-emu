@@ -149,6 +149,47 @@ pub const DEFAULT_SYNTHETIC_PROCESS_ID: u64 = 0x1000;
 /// happened to match would let a mix-up between the two go unnoticed.
 pub const DEFAULT_SYNTHETIC_THREAD_ID: u64 = 0x1004;
 
+/// What a caller of `PeProcess::check_synthetic_bands_clear_the_image` can
+/// actually do about a refusal, which is not the same before the process exists
+/// as after.
+///
+/// This type exists because the message used to get that wrong. Every
+/// constructor runs the check before it returns, so a band-overlap refusal
+/// reaches a caller holding a `Result`, not a `PeProcess` — and the message it
+/// held out, "Move it with `PeProcess::with_teb_base`", named a method that
+/// consumes a `PeProcess` the caller was never given. An error that instructs
+/// the caller to call an unreachable method is worse than one that says
+/// nothing, because it costs the reader the time to find out.
+#[derive(Clone, Copy)]
+enum BandRescue {
+    /// The check ran inside a constructor. The placement is still choosable,
+    /// but only as an argument to [`PeProcess::from_bytes_at_in_layout`].
+    AtConstruction,
+    /// The check ran inside a mover, on a process that already exists — so the
+    /// mover the caller just called really is the knob to turn, and the
+    /// placement it was given is the thing to change.
+    AfterConstruction,
+}
+
+impl BandRescue {
+    /// The sentence appended to a band refusal, naming the route that exists
+    /// from where the caller is standing. `mover` is the `PeProcess` method
+    /// that moves *this* band, used only in the arm where one can be called.
+    fn advice(self, mover: &str) -> String {
+        match self {
+            Self::AtConstruction => format!(
+                "This refusal happens before the constructor returns, so there is no PeProcess to \
+                 call PeProcess::{mover} on. Choose the placement at construction instead: \
+                 AddressSpaceLayout::with_synthetic_bands_clear_of picks bands clear of this \
+                 image, and PeProcess::from_bytes_at_in_layout builds the process in that layout."
+            ),
+            Self::AfterConstruction => {
+                format!("Move it with PeProcess::{mover}, which this process is already past.")
+            }
+        }
+    }
+}
+
 /// A PE file, mapped, relocated and given just enough of a process to run a
 /// function out of.
 ///
@@ -244,7 +285,7 @@ impl PeProcess {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        let mut process = Self::from_bytes_inner(&name, &bytes, base)
+        let mut process = Self::from_bytes_inner(&name, &bytes, base, None)
             .with_context(|| format!("loading the PE image at {}", path.display()))?;
         process.path = Some(path.display().to_string());
         Ok(process)
@@ -256,15 +297,75 @@ impl PeProcess {
     /// from somewhere other than the filesystem uses. `name` is what the module
     /// list reports and therefore what `GetModuleHandle` matches against.
     pub fn from_bytes(name: &str, file: &[u8]) -> Result<Self> {
-        Self::from_bytes_inner(name, file, None)
+        Self::from_bytes_inner(name, file, None, None)
     }
 
     /// Map an image already in memory at `base`, applying base relocations.
+    ///
+    /// The synthetic TEB and PEB go where
+    /// [`AddressSpaceLayout::for_architecture`] puts them, and an image whose
+    /// mapped span covers one of those bands is **refused** here rather than
+    /// mapped on top of it. That refusal cannot be taken back afterwards —
+    /// there is no process to take it back on — so the refusal names
+    /// [`from_bytes_at_in_layout`](Self::from_bytes_at_in_layout), which is
+    /// where the placement is choosable.
     pub fn from_bytes_at(name: &str, file: &[u8], base: u64) -> Result<Self> {
-        Self::from_bytes_inner(name, file, Some(base))
+        Self::from_bytes_inner(name, file, Some(base), None)
     }
 
-    fn from_bytes_inner(name: &str, file: &[u8], base: Option<u64>) -> Result<Self> {
+    /// Map an image already in memory at `base`, with the synthetic bands taken
+    /// from `layout` rather than from
+    /// [`AddressSpaceLayout::for_architecture`].
+    ///
+    /// **This is the constructor that rescues an image the others refuse.**
+    /// Every other constructor runs
+    /// [`check_synthetic_bands_clear_the_image`](Self::check_synthetic_bands_clear_the_image)
+    /// before it returns, so an image mapped across the layout's synthetic TEB
+    /// or PEB never becomes a `PeProcess` at all — and
+    /// [`with_teb_base`](Self::with_teb_base), which the refusal used to name,
+    /// takes a `PeProcess` by value and so could never be reached from the one
+    /// case it was invented for.
+    ///
+    /// The case is not hypothetical. The WoW64 loader packs the large SysWOW64
+    /// DLLs downward from about `0x7040_0000`, and on the host
+    /// `rdex/tests/pe_process_host_oracle.rs` measures, nine to eleven of the
+    /// 43 modules in `remu64-coverage/samples/deep32.list` are mapped straight
+    /// across `0x7020_0000` — *which* of them varying between two runs in one
+    /// session. That is why the replacement band is chosen by
+    /// [`AddressSpaceLayout::with_synthetic_bands_clear_of`] from the layout and
+    /// the image rather than written down anywhere. A caller with its own
+    /// opinion can use [`AddressSpaceLayout::with_teb_base`] and
+    /// [`AddressSpaceLayout::with_peb_base`] instead.
+    ///
+    /// What each side checks stays split, because neither side can do the
+    /// other's job. `AddressSpaceLayout::validate` has already refused a band
+    /// that is unaligned, empty, overlapping another band, past what a guest of
+    /// this width can name, or — at 32 bits — at or below the conventional
+    /// image base or at or above `SharedUserData`. What a layout cannot know is
+    /// where *this* image went, so this constructor still runs the same
+    /// image-overlap, band-over-band and ceiling refusals that
+    /// [`from_bytes_at`](Self::from_bytes_at) runs.
+    ///
+    /// `layout` must be for the image's own architecture, and a mismatch is
+    /// refused by name. A 32-bit image laid out for an x64 guest would take a
+    /// TEB pointer above 4 GiB into the four bytes `FS:[0x18]` has to hold it
+    /// in: not a wrong pointer but a truncated one, which is the failure
+    /// [`crate::address_space`] exists to make impossible.
+    pub fn from_bytes_at_in_layout(
+        name: &str,
+        file: &[u8],
+        base: u64,
+        layout: AddressSpaceLayout,
+    ) -> Result<Self> {
+        Self::from_bytes_inner(name, file, Some(base), Some(layout))
+    }
+
+    fn from_bytes_inner(
+        name: &str,
+        file: &[u8],
+        base: Option<u64>,
+        layout: Option<AddressSpaceLayout>,
+    ) -> Result<Self> {
         let image = match base {
             Some(base) => PeImage::load_at(file, base)?,
             None => PeImage::load(file)?,
@@ -301,7 +402,23 @@ impl PeProcess {
         // `PeProcess` had to take its TEB from `AddressSpaceLayout::teb()`;
         // this is that.
 
-        let layout = AddressSpaceLayout::for_architecture(architecture)?;
+        // A caller-supplied layout is the whole of production item 79's fix,
+        // and the only thing it may not be is a layout for the *other* guest.
+        // That mismatch is checked here rather than trusted, because its
+        // symptom is a truncated pointer stored quietly rather than a refusal.
+        let layout = match layout {
+            Some(layout) if layout.architecture() != architecture => bail!(
+                "`{name}` is a {}-bit image and the layout handed to \
+                 PeProcess::from_bytes_at_in_layout lays out a {}-bit guest. Its synthetic bands \
+                 are placed for the wrong width, so this process would store a truncated TEB \
+                 pointer rather than a wrong one; build the layout with \
+                 AddressSpaceLayout::for_architecture(ProcessArchitecture::{architecture:?})",
+                architecture.pointer_width_bits(),
+                layout.architecture().pointer_width_bits(),
+            ),
+            Some(layout) => layout,
+            None => AddressSpaceLayout::for_architecture(architecture)?,
+        };
         let teb_band = layout.teb();
         // X8's PEB takes its placement from the same layout, for the same
         // reason the TEB does: at 32 bits a band above 4 GiB is not a wrong
@@ -331,7 +448,7 @@ impl PeProcess {
             process_id: DEFAULT_SYNTHETIC_PROCESS_ID,
             thread_id: DEFAULT_SYNTHETIC_THREAD_ID,
         };
-        process.check_synthetic_bands_clear_the_image()?;
+        process.check_synthetic_bands_clear_the_image(BandRescue::AtConstruction)?;
         Ok(process)
     }
 
@@ -340,8 +457,16 @@ impl PeProcess {
     /// is [`DEFAULT_SYNTHETIC_TEB_BASE`] for an x64 image and `0x7020_0000` for
     /// a 32-bit one.
     ///
-    /// The escape hatch for an image whose preferred base happens to sit on the
-    /// default. `base` must be page-aligned, because
+    /// **This is not the escape hatch for an image that covers the default
+    /// band**, and used to be described as though it were. It takes a
+    /// `PeProcess`, and a `PeProcess` whose image covers a synthetic band does
+    /// not exist: every constructor refuses one before returning. That case is
+    /// [`from_bytes_at_in_layout`](Self::from_bytes_at_in_layout)'s.
+    ///
+    /// What this is for is a caller that wants the TEB somewhere specific for a
+    /// reason of its own — reproducing a run, or making room for something the
+    /// layout does not model — on a process that already loaded. `base` must be
+    /// page-aligned, because
     /// [`MemoryTrait::map`] *asserts* alignment rather than returning an error,
     /// and an unaligned value would abort the process inside `create_memory`
     /// instead of being reported here.
@@ -355,14 +480,16 @@ impl PeProcess {
             );
         }
         self.teb = base;
-        self.check_synthetic_bands_clear_the_image()?;
+        self.check_synthetic_bands_clear_the_image(BandRescue::AfterConstruction)?;
         Ok(self)
     }
 
-    /// Put the synthetic PEB somewhere other than the layout's own band.
+    /// Put the synthetic PEB somewhere other than the layout's own band, on a
+    /// process that already loaded.
     ///
-    /// The same escape hatch [`with_teb_base`](Self::with_teb_base) is, for the
-    /// same reason and with the same alignment refusal.
+    /// The same knob [`with_teb_base`](Self::with_teb_base) is, with the same
+    /// alignment refusal and the same limit: an image that *covers* the band
+    /// never reaches here, because the constructor refused it first.
     pub fn with_peb_base(mut self, base: u64) -> Result<Self> {
         self.peb = SyntheticPeb::new(
             self.get_architecture(),
@@ -371,7 +498,7 @@ impl PeProcess {
             self.peb.process_heap(),
             self.image.base() != self.image.preferred_base(),
         )?;
-        self.check_synthetic_bands_clear_the_image()?;
+        self.check_synthetic_bands_clear_the_image(BandRescue::AfterConstruction)?;
         Ok(self)
     }
 
@@ -487,31 +614,21 @@ impl PeProcess {
     ///
     /// `OwnedMemory::map` would refuse the overlap on its own, but from inside
     /// `create_memory`, whose error says only that two ranges collide. Checked
-    /// here, the message can say which two and offer
-    /// [`with_teb_base`](Self::with_teb_base) or
-    /// [`with_peb_base`](Self::with_peb_base).
-    fn check_synthetic_bands_clear_the_image(&self) -> Result<()> {
+    /// here, the message can say which two — and, through `rescue`, what the
+    /// caller can actually do about it from where it is standing.
+    fn check_synthetic_bands_clear_the_image(&self, rescue: BandRescue) -> Result<()> {
         let image_end = self.base() + self.image.size_of_image();
         for (what, base, end, mover) in [
-            (
-                "TEB",
-                self.teb,
-                self.teb + self.teb_size,
-                "PeProcess::with_teb_base",
-            ),
-            (
-                "PEB",
-                self.peb.base(),
-                self.peb.end(),
-                "PeProcess::with_peb_base",
-            ),
+            ("TEB", self.teb, self.teb + self.teb_size, "with_teb_base"),
+            ("PEB", self.peb.base(), self.peb.end(), "with_peb_base"),
         ] {
             if base < image_end && self.base() < end {
                 bail!(
                     "the synthetic {what} at {base:#x}..{end:#x} overlaps `{}`, which is mapped \
-                     at {:#x}..{image_end:#x}. Move it with {mover}",
+                     at {:#x}..{image_end:#x}. {}",
                     self.name,
                     self.base(),
+                    rescue.advice(mover),
                 );
             }
             // **The truncation check, at the point the address is chosen.** The
@@ -526,9 +643,10 @@ impl PeProcess {
             if end - 1 > ceiling {
                 bail!(
                     "the synthetic {what} at {base:#x}..{end:#x} reaches past the highest address \
-                     a {}-bit guest can name ({ceiling:#x}), so `{mover}` was given a placement \
-                     this process could only store truncated",
+                     a {}-bit guest can name ({ceiling:#x}), so this process could only store \
+                     that placement truncated. {}",
                     self.get_architecture().pointer_width_bits(),
+                    rescue.advice(mover),
                 );
             }
         }

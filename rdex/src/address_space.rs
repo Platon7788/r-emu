@@ -311,6 +311,169 @@ impl AddressSpaceLayout {
         Ok(self)
     }
 
+    /// The same layout with the synthetic-TEB band moved to `base`.
+    ///
+    /// Re-validated, so a band moved out from under an image that already owns
+    /// the default range cannot land on the heap, on the trampolines, on the
+    /// stack, on the PEB, or past the end of a 32-bit address space.
+    ///
+    /// This exists — rather than only
+    /// [`PeProcess::with_teb_base`](crate::PeProcess::with_teb_base), which
+    /// moves the band on a process that already exists — because the case the
+    /// move is *for* never produces such a process. `PeProcess` checks its
+    /// bands against the image before either constructor returns, so an image
+    /// whose mapped span covers the default band is refused and there is
+    /// nothing left to call a mover on. The placement has to be choosable
+    /// before the image is mapped, which means choosing it here and handing the
+    /// layout to
+    /// [`PeProcess::from_bytes_at_in_layout`](crate::PeProcess::from_bytes_at_in_layout).
+    pub fn with_teb_base(mut self, base: u64) -> Result<Self> {
+        self.teb.base = base;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// The same layout with the synthetic-PEB band moved to `base`.
+    ///
+    /// The sibling of [`with_teb_base`](Self::with_teb_base), for the same
+    /// reason: `FS:[0x30]` names a band that a real image can be sitting on,
+    /// and the only moment at which that can be corrected is before the image
+    /// is mapped.
+    pub fn with_peb_base(mut self, base: u64) -> Result<Self> {
+        self.peb.base = base;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// The same layout with the synthetic TEB and PEB moved clear of an image
+    /// mapped at `image_base` for `size_of_image` bytes.
+    ///
+    /// # Why a chooser and not a constant
+    ///
+    /// The 32-bit bands sit at `0x7020_0000` and `0x7030_0000` because a *real*
+    /// 32-bit image is based at `0x0040_0000` or `0x1000_0000` and grows
+    /// upward. A real Windows **loader** does not agree: it packs the large
+    /// SysWOW64 DLLs downward from around `0x7040_0000`, so on the host
+    /// `rdex/tests/pe_process_host_oracle.rs` measures, nine to eleven of the
+    /// 43 modules in `remu64-coverage/samples/deep32.list` are mapped straight
+    /// across those bands.
+    ///
+    /// *Which* modules is not a fact about the files. It is the loader's answer
+    /// to where there was room, and it was measured changing between two runs
+    /// **inside one session** — eleven modules, then nine, with `mshtml` and
+    /// `edgehtml` landing somewhere else the second time. A replacement band
+    /// written down as a constant here would be right for one run and wrong for
+    /// the next, so the address is derived from this layout and this image every
+    /// time it is asked for.
+    ///
+    /// # How the address is chosen
+    ///
+    /// First fit, scanning upward from the band's **current** base, over the
+    /// image's span and every other band in this layout. Upward from the
+    /// current base, rather than from the bottom of the address space, keeps
+    /// the invented structures in the high region the layout put them in: below
+    /// them is where the image under analysis and its dependencies go, and a
+    /// TEB dropped at `0x0040_1000` would be clear of *this* image while
+    /// sitting exactly where the next one wants to be. The result is
+    /// page-aligned, clear of the other band, and under this guest's ceiling —
+    /// and it is passed through [`validate`](Self::validate) before it is
+    /// returned, so nothing this search gets wrong can leave the module.
+    ///
+    /// An image that leaves no room is an **error**, not a placement below the
+    /// image: the caller is told the image's span and the ceiling that bounded
+    /// the search, and can still name an address itself with
+    /// [`with_teb_base`](Self::with_teb_base). For a 32-bit guest "no room"
+    /// means an image covering everything from the band up to
+    /// [`SHARED_USER_DATA_32`], which no real image does and no loader on this
+    /// host has produced; it is refused rather than approximated, because the
+    /// approximation would be an invented structure inside somebody's `.text`.
+    ///
+    /// An image that already clears both bands gets this layout back unchanged,
+    /// which is the common case and is what makes this safe to call
+    /// unconditionally.
+    pub fn with_synthetic_bands_clear_of(
+        mut self,
+        image_base: u64,
+        size_of_image: u64,
+    ) -> Result<Self> {
+        let Some(image_end) = image_base.checked_add(size_of_image) else {
+            bail!(
+                "an image at {image_base:#x} of {size_of_image:#x} bytes runs past the end of a \
+                 64-bit address space, so there is no span to place a synthetic band clear of"
+            );
+        };
+        let image = (image_base, image_end);
+        self.teb.base = self.first_placement_clear_of(self.teb, image)?;
+        self.peb.base = self.first_placement_clear_of(self.peb, image)?;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// The lowest page-aligned address at or above `moving`'s own base where
+    /// `moving.size` bytes sit clear of `image` and of every other band.
+    ///
+    /// `moving` is matched out of [`bands`](Self::bands) by value rather than
+    /// by name, so the band being placed is the only one excluded and a seventh
+    /// band added to the struct becomes an obstacle without this function
+    /// changing.
+    fn first_placement_clear_of(&self, moving: Band, image: (u64, u64)) -> Result<u64> {
+        let page = remu64::DEFAULT_PAGE_SIZE;
+        let ceiling = self.synthetic_search_ceiling();
+
+        let mut obstacles: Vec<(u64, u64)> = self
+            .bands()
+            .into_iter()
+            .filter(|band| *band != moving)
+            .map(|band| (band.base, band.end()))
+            .collect();
+        obstacles.push(image);
+        obstacles.sort_unstable();
+
+        // One ascending pass is enough, and only because the obstacles are
+        // sorted by start: a candidate pushed past obstacle *i*'s end can never
+        // fall back into an obstacle before it, since any earlier obstacle that
+        // reached further would have pushed the candidate further still.
+        let mut candidate = moving.base.next_multiple_of(page);
+        for (start, end) in obstacles {
+            let Some(candidate_end) = candidate.checked_add(moving.size) else {
+                break;
+            };
+            if candidate < end && start < candidate_end {
+                candidate = end.next_multiple_of(page);
+            }
+        }
+
+        match candidate.checked_add(moving.size) {
+            Some(end) if end <= ceiling => Ok(candidate),
+            _ => bail!(
+                "there is no room for the {} band ({:#x} bytes) between {:#x} and this guest's \
+                 ceiling {ceiling:#x} once the image at {:#x}..{:#x} and every other band are \
+                 out of the way; name an address explicitly if one exists",
+                moving.name,
+                moving.size,
+                moving.base,
+                image.0,
+                image.1
+            ),
+        }
+    }
+
+    /// The exclusive upper bound
+    /// [`first_placement_clear_of`](Self::first_placement_clear_of) searches
+    /// below.
+    ///
+    /// Stated once, from the same two rules [`validate`](Self::validate)
+    /// enforces — the width a guest pointer has, and, at 32 bits,
+    /// [`SHARED_USER_DATA_32`], which the kernel maps — so the search cannot
+    /// propose a placement `validate` would then refuse.
+    fn synthetic_search_ceiling(&self) -> u64 {
+        let hardware = self.architecture.max_user_address().saturating_add(1);
+        match self.architecture {
+            ProcessArchitecture::X86 => hardware.min(SHARED_USER_DATA_32),
+            ProcessArchitecture::X64 | ProcessArchitecture::Arm64 => hardware,
+        }
+    }
+
     /// Which guest this layout is for.
     pub fn architecture(&self) -> ProcessArchitecture {
         self.architecture
@@ -711,6 +874,159 @@ mod tests {
                 layout.architecture()
             );
         }
+    }
+
+    /// The common case, and the reason
+    /// [`AddressSpaceLayout::with_synthetic_bands_clear_of`] is safe to call
+    /// without first asking whether it is needed: an image that already clears
+    /// both bands moves neither.
+    ///
+    /// If this were not true the chooser could not be called unconditionally,
+    /// and a caller would have to re-implement the overlap test to decide
+    /// whether to call it — which is the test that was wrong to begin with.
+    #[test]
+    fn an_image_clear_of_both_bands_leaves_the_layout_exactly_as_it_was() {
+        let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86).unwrap();
+        let moved = layout
+            .with_synthetic_bands_clear_of(TYPICAL_IMAGE_BASE_32, 0x0010_0000)
+            .expect("an image at the conventional base is clear of both synthetic bands");
+        assert_eq!(
+            moved, layout,
+            "an image that overlaps nothing must not move anything"
+        );
+    }
+
+    /// **The rescue direction, which had no test at all before production item
+    /// 79.** An image mapped straight across both bands — which is what the
+    /// WoW64 loader does to the large SysWOW64 DLLs — gets bands that clear it,
+    /// clear each other, and clear every *other* band as well.
+    ///
+    /// The last of those three is the one a naive implementation gets wrong:
+    /// stepping over the image alone would drop the TEB on the trampoline band
+    /// at `0x7040_0000`, and the first import bound would then be written into
+    /// the TEB.
+    #[test]
+    fn a_rescued_band_steps_over_every_other_band_and_not_only_the_image() {
+        let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86).unwrap();
+        // Covers the TEB band, the PEB band and the gap between them, and stops
+        // exactly where the trampolines begin.
+        let (image_base, image_end) = (layout.teb().base, layout.trampolines().base);
+        let moved = layout
+            .with_synthetic_bands_clear_of(image_base, image_end - image_base)
+            .expect("there is room above the trampolines for both bands");
+
+        for band in [moved.teb(), moved.peb()] {
+            assert!(
+                band.base >= image_end || band.end() <= image_base,
+                "the {} band at {:#x}..{:#x} is still inside the image at {image_base:#x}..\
+                 {image_end:#x}",
+                band.name,
+                band.base,
+                band.end()
+            );
+            for other in layout.bands() {
+                if other == layout.teb() || other == layout.peb() {
+                    continue;
+                }
+                assert!(
+                    band.base >= other.end() || band.end() <= other.base,
+                    "the rescued {} band at {:#x}..{:#x} lands on the {} band at {:#x}..{:#x}",
+                    band.name,
+                    band.base,
+                    band.end(),
+                    other.name,
+                    other.base,
+                    other.end()
+                );
+            }
+        }
+        assert!(
+            moved.teb().end() <= moved.peb().base || moved.peb().end() <= moved.teb().base,
+            "the rescued TEB {:#x}..{:#x} and PEB {:#x}..{:#x} landed on each other, which is a \
+             PEB whose first bytes are the tail of a TEB",
+            moved.teb().base,
+            moved.teb().end(),
+            moved.peb().base,
+            moved.peb().end()
+        );
+        assert!(
+            moved.teb().base > layout.teb().base && moved.peb().base > layout.peb().base,
+            "neither band moved, so this case measured nothing"
+        );
+    }
+
+    /// The ceiling, which is the reason the chooser refuses rather than
+    /// wrapping: a 32-bit guest handed a band above its own address space gets
+    /// a truncated pointer, not a wrong one.
+    ///
+    /// The image here covers everything from the conventional image base to
+    /// `SharedUserData`, so there is nowhere legal left. No real image does
+    /// this; the point is that the answer is an error naming the span rather
+    /// than a placement the guest cannot name.
+    #[test]
+    fn an_image_that_leaves_no_room_is_refused_naming_the_span_and_the_ceiling() {
+        let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86).unwrap();
+        let base = TYPICAL_IMAGE_BASE_32 + remu64::DEFAULT_PAGE_SIZE;
+        let error = layout
+            .with_synthetic_bands_clear_of(base, SHARED_USER_DATA_32 - base)
+            .expect_err("an image covering the whole high half leaves no band a legal placement")
+            .to_string();
+        assert!(
+            error.contains("no room"),
+            "the refusal must say there is no room rather than report some other symptom of it, \
+             but said: {error}"
+        );
+        assert!(
+            error.contains(&format!("{SHARED_USER_DATA_32:#x}")),
+            "and must name the ceiling that bounded the search, but said: {error}"
+        );
+        assert!(
+            error.contains(&format!("{base:#x}")),
+            "and must name the image span that filled it, but said: {error}"
+        );
+    }
+
+    /// The chooser is not allowed to answer with something
+    /// [`AddressSpaceLayout::validate`] would refuse, so it is asserted over
+    /// both widths and over a sweep of image spans rather than over the one
+    /// span that motivated it.
+    ///
+    /// A layout only exists if it validated, so simply *getting* one back is
+    /// the assertion; the loop is here so that a search that happens to work
+    /// for the SysWOW64 case cannot pass while being wrong one page either
+    /// side of it.
+    #[test]
+    fn every_rescued_layout_is_a_validated_layout() {
+        let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86).unwrap();
+        let page = remu64::DEFAULT_PAGE_SIZE;
+        let mut moved_at_least_once = 0;
+        let mut base = layout.heap().base;
+        while base < layout.trampolines().end() {
+            for size in [page, 0x2_0000, 0x20_0000] {
+                let Ok(moved) = layout.with_synthetic_bands_clear_of(base, size) else {
+                    continue;
+                };
+                assert!(
+                    moved.teb().base >= base + size || moved.teb().end() <= base,
+                    "an image at {base:#x} for {size:#x} bytes left the TEB inside it at {:#x}",
+                    moved.teb().base
+                );
+                assert!(
+                    moved.peb().base >= base + size || moved.peb().end() <= base,
+                    "an image at {base:#x} for {size:#x} bytes left the PEB inside it at {:#x}",
+                    moved.peb().base
+                );
+                if moved != layout {
+                    moved_at_least_once += 1;
+                }
+            }
+            base += page;
+        }
+        assert!(
+            moved_at_least_once > 100,
+            "only {moved_at_least_once} of the swept spans moved a band, so this case is close \
+             to vacuous"
+        );
     }
 
     /// ARM64 is a `ProcessArchitecture` a dump can report. It is not one this

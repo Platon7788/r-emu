@@ -1994,10 +1994,30 @@ mod oracle {
     /// `0x7000_0000`, which is exactly where `AddressSpaceLayout`'s 32-bit
     /// synthetic bands live — they are up there because a *real* 32-bit image
     /// lives at `0x0040_0000` or `0x1000_0000` and stretches upward, which is
-    /// the case the layout is for. So for those modules `PeProcess` refuses the
-    /// placement naming the overlap, and this case takes the documented escape
-    /// hatch. That the refusal fires at all is asserted below rather than
-    /// worked around silently, and
+    /// the case the layout is for. So for those modules `PeProcess::from_bytes_at`
+    /// refuses the placement naming the overlap, and this case then takes the
+    /// route that refusal names: `AddressSpaceLayout::with_synthetic_bands_clear_of`
+    /// picks bands clear of the image and `PeProcess::from_bytes_at_in_layout`
+    /// builds the process in them. **The refusal is the start of a comparison
+    /// here, not the end of one** — where an image's bytes live does not depend
+    /// on where its TEB went, so every one of these modules is compared like any
+    /// other and the moved bands are themselves asserted clear of the image, of
+    /// each other, and of what a 32-bit guest can name.
+    ///
+    /// Until production item **79** this case stopped at the refusal and counted
+    /// the module as skipped, and the floors below were written against a run in
+    /// which only two modules needed the rescue. *Which* modules the WoW64 loader
+    /// puts across `0x7020_0000` is the loader's answer to where there was room,
+    /// not a fact about the files: it was `edgehtml` and `mshtml` when this case
+    /// was written, eleven modules two days later, and nine on the very next run
+    /// in the same session. A floor written against one run's set is a floor that
+    /// fails on the next, which is exactly what happened. Comparing all 43 makes
+    /// every figure below depend on the files instead — the three runs that
+    /// produced 11, 9 and 9 rescues all reported the same 100,855,808 bytes and
+    /// the same 2,083,501 relocation sites.
+    ///
+    /// That the refusal still fires, and still names a route a caller can take,
+    /// is asserted below rather than worked around silently, and
     /// [`a_thirty_two_bit_process_takes_every_band_from_the_layout`] in
     /// `pe_process_test.rs` is where the *unmoved* placement is pinned.
     #[test]
@@ -2015,9 +2035,15 @@ mod oracle {
         let mut gap_pages = 0u64;
         let mut zero_fill_pages = 0u64;
         // Modules the *reference* placed on top of a synthetic band, refused by
-        // name. Asserted below to be exactly the set that overlaps, so this
-        // cannot quietly grow into a skip list.
-        let mut refused_for_band_overlap: Vec<String> = Vec::new();
+        // name and then loaded again through the route that refusal names.
+        // These are **compared**, so this is a record of which modules
+        // exercised the rescue rather than a skip list.
+        let mut rescued_from_band_overlap: Vec<String> = Vec::new();
+        // The zero-cap bucket production item 79 exists to make impossible:
+        // a module that was refused and therefore not compared. This is the
+        // shape the old skip had, and it is what hid a comparison shrinking
+        // from 41 modules to 32 without a single assertion noticing.
+        let mut refused_and_not_compared: Vec<String> = Vec::new();
         // The zero-cap bucket. Every entry that is present on this host and not
         // compared lands here with a reason; the assertion is that it is empty.
         // A skip that is merely counted is how an oracle goes quiet.
@@ -2087,29 +2113,87 @@ mod oracle {
                 }
                 Err(error) => {
                     // **Not a skip, an asserted outcome.** The host puts the
-                    // two biggest browser DLLs across `0x7020_0000`, which is
+                    // largest SysWOW64 DLLs across `0x7020_0000`, which is
                     // where rdex's 32-bit synthetic TEB goes. That is a
                     // collision no *guest* would produce — a real 32-bit image
                     // is based at `0x0040_0000` or `0x1000_0000`, which is why
                     // the bands are up there in the first place — and it
                     // belongs to this reference, not to the loader. The
                     // refusal is the correct answer and is required to name the
-                    // overlap and offer the mover.
+                    // overlap and a route out of it.
                     let message = format!("{error:#}");
                     assert!(
                         covers_a_band,
                         "`{path}` was refused at the host's base {mapped_base:#x} without \
                          covering a synthetic band: {message}"
                     );
+                    // The refusal must name something this caller can reach.
+                    // `PeProcess::with_teb_base` consumes a `PeProcess`, and
+                    // the whole content of this branch is that there is no
+                    // `PeProcess` — that was production item 79's defect.
                     assert!(
-                        message.contains("with_teb_base") || message.contains("with_peb_base"),
-                        "`{path}`: the overlap refusal must name the mover, but said: {message}"
+                        message.contains("AddressSpaceLayout::with_synthetic_bands_clear_of")
+                            && message.contains("PeProcess::from_bytes_at_in_layout"),
+                        "`{path}`: the overlap refusal must name the route that rescues it, but \
+                         said: {message}"
                     );
-                    refused_for_band_overlap.push(module.clone());
-                    // SAFETY: `host.handle` came from `LoadLibraryExW`; the
-                    // guard drops at the end of the loop body otherwise.
-                    drop(host);
-                    continue;
+
+                    // And then take it. Where the image's bytes live does not
+                    // depend on where the TEB went, so this module is compared
+                    // like any other from here on.
+                    let moved = layout
+                        .with_synthetic_bands_clear_of(mapped_base, size)
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "`{path}` at {mapped_base:#x}..{:#x}: the refusal named a route \
+                                 that then refused as well: {error:#}",
+                                image_span.end
+                            )
+                        });
+
+                    // The rescue's own three invariants, measured on real
+                    // placements rather than trusted: clear of the image, clear
+                    // of each other, and inside what a 32-bit guest can name.
+                    for band in [moved.teb(), moved.peb()] {
+                        assert!(
+                            band.base >= image_span.end || band.end() <= image_span.start,
+                            "`{path}`: the rescued {} band at {:#x}..{:#x} is still inside the \
+                             image at {mapped_base:#x}..{:#x}",
+                            band.name,
+                            band.base,
+                            band.end(),
+                            image_span.end
+                        );
+                        assert!(
+                            band.end() - 1 <= ProcessArchitecture::X86.max_user_address(),
+                            "`{path}`: the rescued {} band reaches {:#x}, which a 32-bit guest \
+                             could only store truncated",
+                            band.name,
+                            band.end()
+                        );
+                    }
+                    assert!(
+                        moved.teb().end() <= moved.peb().base
+                            || moved.peb().end() <= moved.teb().base,
+                        "`{path}`: the rescued TEB {:#x}..{:#x} and PEB {:#x}..{:#x} landed on \
+                         each other, which is a PEB whose first bytes are the tail of a TEB",
+                        moved.teb().base,
+                        moved.teb().end(),
+                        moved.peb().base,
+                        moved.peb().end()
+                    );
+
+                    match PeProcess::from_bytes_at_in_layout(module, &file, mapped_base, moved) {
+                        Ok(process) => {
+                            rescued_from_band_overlap.push(module.clone());
+                            process
+                        }
+                        Err(error) => {
+                            refused_and_not_compared
+                                .push(format!("{path}: rescued layout refused: {error:#}"));
+                            continue;
+                        }
+                    }
                 }
             };
 
@@ -2290,51 +2374,98 @@ mod oracle {
              oracle is not allowed to grow: {not_measured:?}",
             not_measured.len()
         );
-        // The floors. Each is well under what this host produces, and each is
-        // about a different way the case could go vacuous: too few modules, too
-        // few bytes, too few relocation sites, or a sample every one of whose
-        // members happened to load at its preferred base.
+        // **The other zero-cap**: a module refused and therefore not compared.
+        // Production item 79 removed the only way this could happen, so an
+        // entry here is a finding and not a floor to lower.
         assert!(
-            compared_modules >= 35,
+            refused_and_not_compared.is_empty(),
+            "{} sample module(s) were refused and so never compared, which is the bucket that \
+             hid this comparison shrinking from 41 modules to 32: {refused_and_not_compared:?}",
+            refused_and_not_compared.len()
+        );
+        // **The ratchet, and it is the whole sample rather than a number that
+        // happens to pass.** Every entry in `deep32.list` that is present on
+        // this host is compared. An entry that genuinely cannot be is an
+        // `optional_absent` — the list marks those with `?`, and it marks none
+        // today — or it is a finding.
+        assert_eq!(
+            compared_modules + optional_absent,
+            sample.len(),
             "only {compared_modules} of {} sample entries were compared ({optional_absent} absent \
-             and marked optional)",
+             and marked optional); every entry present on this host must be compared",
             sample.len()
         );
-        // 48 MiB against the ~58 MiB this host produces from the 41 modules it
-        // compares. The headroom is for a Windows SKU whose SysWOW64 ships
-        // smaller copies of these DLLs, not for the comparison quietly halving.
+        // The remaining floors are about different ways the case could still go
+        // vacuous with the right *number* of modules: too few bytes, too few
+        // relocation sites, or a sample every one of whose members happened to
+        // load at its preferred base.
+        //
+        // **Re-derived for production item 79, and measured three times before
+        // being written.** The 48 MiB here before was set against "the ~58 MiB
+        // this host produces from the 41 modules it compares". That figure is
+        // exactly `100_855_808 - 20_205_568 - 19_820_544 = 60_829_696` — all 43
+        // modules less `edgehtml` and `mshtml`, which is the run the X6 commit
+        // message reports, so the floor's origin is established rather than
+        // guessed. It was simply never met again: later runs put nine more
+        // modules across the bands, 32 modules compared 34.3 MiB, and the floor
+        // failed. Comparing all 43 removes the dependence on where the loader
+        // put anything, because which base a module lands at does not change how
+        // many bytes of it the file backs — three runs whose rescue sets were 11,
+        // 9 and 9 modules reported byte-identical totals.
+        //
+        // 88 MiB against the 100,855,808 bytes (96.2 MiB) this host now produces
+        // from all 43. The ~8% headroom is for a Windows SKU whose SysWOW64
+        // ships smaller copies of these DLLs — `mshtml` and `edgehtml` alone are
+        // 38 MB of file and are the entries most likely to differ between SKUs —
+        // and not for the comparison quietly shrinking, which the module ratchet
+        // above now catches directly.
         assert!(
-            compared_bytes > 48 * 1024 * 1024,
+            compared_bytes > 88 * 1024 * 1024,
             "only {compared_bytes} bytes of 32-bit image were compared against the host"
         );
+        // 1.9 M against the 2,083,501 this host produces from all 43, the same
+        // ~9% headroom and for the same reason. Before 79 this was 500,000
+        // against a 32-module measurement of 666,748; the two ~19 MB browser
+        // DLLs the rescue recovered carry most of the difference.
         assert!(
-            high_low_sites > 500_000,
+            high_low_sites > 1_900_000,
             "only {high_low_sites} HIGHLOW sites stood behind the comparison"
         );
         assert!(
-            relocated_modules >= 30,
+            relocated_modules >= 40,
             "only {relocated_modules} module(s) were compared at a base they did not ask for; a \
              comparison of unrelocated images says nothing about HIGHLOW"
         );
+        // Not a cap on a skip list any more — these modules are compared, so a
+        // cap on them caps nothing. What is left worth asserting is the other
+        // end: if *every* module needed the rescue, the default placement would
+        // never be exercised against a real mapping and half of this case would
+        // have gone quiet.
+        //
+        // There is deliberately **no lower** bound. Whether the loader puts any
+        // module across a synthetic band on a given run is the loader's choice,
+        // not this host's — it was 11, then 9, then 9 in one session — so a
+        // floor here would be a floor on somebody else's decision. The rescue
+        // path is covered unconditionally by
+        // `an_image_across_a_synthetic_band_is_refused_by_a_route_the_caller_can_actually_take`
+        // in `pe_process_test.rs`; the count is reported in the line below so a
+        // run that exercised it zero times says so out loud.
         assert!(
-            refused_for_band_overlap.len() <= 3,
-            "{} of {} sample modules were refused because the host's chosen base covers a \
-             synthetic band: {refused_for_band_overlap:?}. Two is what this host produces \
-             (edgehtml and mshtml, the two ~19 MB images the WoW64 loader puts across \
-             0x7020_0000); a set this size means the layout's bands have moved into the \
-             reference's range and the comparison is quietly shrinking",
-            refused_for_band_overlap.len(),
-            sample.len()
+            rescued_from_band_overlap.len() < sample.len(),
+            "every module needed the rescue, which means the *default* placement is never \
+             exercised against a real mapping: {rescued_from_band_overlap:?}"
         );
         eprintln!(
             "X6: {compared_bytes} bytes of {compared_modules} 32-bit images ({relocated_modules} \
              of them relocated, {high_low_sites} HIGHLOW sites) matched a real Windows mapping \
              through PeProcess. {gap_pages} page(s) left unmapped in inter-section gaps; \
              {zero_fill_pages} page(s) past what the file backs, asserted zero on our side and \
-             reserved on the host's; {optional_absent} optional sample entr(ies) absent; \
-             {refused_for_band_overlap:?} refused because the host's own choice of base covers a \
-             synthetic band. Page rights are NOT compared here and are NOT claimed: \
-             DONT_RESOLVE_DLL_REFERENCES refuses a 32-bit image from this process."
+             reserved on the host's; {optional_absent} optional sample entr(ies) absent. \
+             {} of them ({rescued_from_band_overlap:?}) were refused at the host's own choice of \
+             base, which covers a synthetic band, and compared through the layout that refusal \
+             names. Page rights are NOT compared here and are NOT claimed: \
+             DONT_RESOLVE_DLL_REFERENCES refuses a 32-bit image from this process.",
+            rescued_from_band_overlap.len()
         );
     }
 }

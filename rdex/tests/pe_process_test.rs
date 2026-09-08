@@ -810,6 +810,211 @@ fn a_teb_placed_inside_the_image_is_refused_naming_both() {
     assert!(error.contains("with_teb_base"), "{error}");
 }
 
+/// A 32-bit image mapped so that it covers the layout's synthetic TEB, which is
+/// what the WoW64 loader does to eleven of the 43 SysWOW64 modules in
+/// `remu64-coverage/samples/deep32.list` on this host.
+///
+/// The base is derived from the layout rather than written down, so a band that
+/// moves moves this fixture with it.
+fn a_pe32_across_the_teb_band() -> (Vec<u8>, u64) {
+    let (file, _) = pe32_fixture();
+    let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86).unwrap();
+    let base = layout.teb().base - 0x1000;
+    assert!(
+        base + u64::from(SIZE_OF_IMAGE) > layout.teb().base,
+        "the fixture must actually cover the band, or this case measures nothing"
+    );
+    (file, base)
+}
+
+/// **Production item 79.** The refusal an image across a synthetic band gets
+/// must name a route the caller can take from where it is standing — and then
+/// that route must load the image.
+///
+/// The old message said "Move it with `PeProcess::with_teb_base`". It could
+/// not be followed: `with_teb_base` takes a `PeProcess` by value, and this
+/// refusal happens inside the constructor, so the caller holding it has an
+/// `Err` and no process. An error that instructs the caller to call an
+/// unreachable method is worse than one that says nothing, because it costs
+/// the reader the time to find out.
+#[test]
+fn an_image_across_a_synthetic_band_is_refused_by_a_route_the_caller_can_actually_take() {
+    let (file, base) = a_pe32_across_the_teb_band();
+
+    let error = PeProcess::from_bytes_at("across.dll", &file, base)
+        .err()
+        .expect("an image over the synthetic TEB would leave one of the two holding image bytes")
+        .to_string();
+    assert!(
+        error.contains("across.dll") && error.contains(&format!("{base:#x}")),
+        "the refusal must still name the image and where it went, but said: {error}"
+    );
+    assert!(
+        error.contains("there is no PeProcess to call"),
+        "the refusal must say why the mover it used to name cannot be reached, but said: {error}"
+    );
+    assert!(
+        error.contains("AddressSpaceLayout::with_synthetic_bands_clear_of")
+            && error.contains("PeProcess::from_bytes_at_in_layout"),
+        "and must name the two calls that do rescue it, but said: {error}"
+    );
+
+    // And now take exactly the route the message names, end to end.
+    let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86)
+        .unwrap()
+        .with_synthetic_bands_clear_of(base, u64::from(SIZE_OF_IMAGE))
+        .expect("there is room beside a 0x5000-byte image for both bands");
+    let process = PeProcess::from_bytes_at_in_layout("across.dll", &file, base, layout)
+        .expect("the route the refusal names must load the image the refusal was about");
+
+    assert_eq!(
+        process.base(),
+        base,
+        "the image still goes where it was asked"
+    );
+    let image = process.base()..process.base() + process.image().size_of_image();
+    let teb = process.teb()..process.teb() + layout.teb().size;
+    let peb = process.peb().base()..process.peb().end();
+    for (what, band) in [("TEB", &teb), ("PEB", &peb)] {
+        assert!(
+            band.start >= image.end || band.end <= image.start,
+            "the rescued {what} at {:#x}..{:#x} is inside the image at {:#x}..{:#x}",
+            band.start,
+            band.end,
+            image.start,
+            image.end
+        );
+        assert!(
+            band.end - 1 <= ProcessArchitecture::X86.max_user_address(),
+            "the rescued {what} reaches {:#x}, which a 32-bit guest can only store truncated",
+            band.end
+        );
+    }
+    assert!(
+        teb.end <= peb.start || peb.end <= teb.start,
+        "the rescued TEB {teb:#x?} and PEB {peb:#x?} landed on each other"
+    );
+
+    // The bands are not merely legal numbers: the address space really has
+    // them, and really has the image beside them.
+    let memory = process.create_memory().expect("the rescued layout maps");
+    assert!(
+        memory.is_mapped(process.teb()),
+        "the rescued TEB is not mapped"
+    );
+    assert!(
+        memory.is_mapped(process.peb().base()),
+        "the rescued PEB is not mapped"
+    );
+    assert!(
+        memory.is_mapped(process.base() + u64::from(TEXT_RVA)),
+        "the image's own .text is not mapped beside the rescued bands"
+    );
+}
+
+/// The new constructor takes the placement from the caller. It does **not**
+/// take the caller's word for it.
+///
+/// `AddressSpaceLayout::validate` has already refused a band that is
+/// unaligned, overlapping another band or past the guest's ceiling — but a
+/// layout cannot know where the image went, so every image-overlap refusal
+/// `from_bytes_at` makes is still made here. Handing this constructor the
+/// *unmodified* layout, which is exactly the placement `from_bytes_at` refuses,
+/// must be refused identically.
+#[test]
+fn a_layout_whose_band_is_still_inside_the_image_is_refused_by_the_new_constructor_too() {
+    let (file, base) = a_pe32_across_the_teb_band();
+    let layout = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86).unwrap();
+
+    for (what, layout) in [
+        ("the layout's own band", layout),
+        (
+            "a band moved further into the image",
+            layout
+                .with_teb_base(base + 0x2000)
+                .expect("that address is legal for the layout, which cannot see the image"),
+        ),
+    ] {
+        let error = PeProcess::from_bytes_at_in_layout("across.dll", &file, base, layout)
+            .err()
+            .unwrap_or_else(|| {
+                panic!("{what} lands inside the image and must be refused, not mapped over it")
+            })
+            .to_string();
+        assert!(
+            error.contains("overlaps `across.dll`"),
+            "{what}: the refusal must name the image it lands in, but said: {error}"
+        );
+    }
+}
+
+/// A layout for the other guest is refused by width rather than used.
+///
+/// This is the truncation argument one layer up from the bands themselves: the
+/// x64 synthetic TEB is a perfectly legal address, and storing it into the four
+/// bytes `FS:[0x18]` gives a 32-bit thread does not produce a wrong pointer but
+/// a truncated one, which surfaces thousands of instructions from its cause.
+#[test]
+fn a_layout_for_the_other_guest_is_refused_by_width() {
+    let (narrow, _) = pe32_fixture();
+    let (wide, _) = fixture();
+    let x64 = AddressSpaceLayout::for_architecture(ProcessArchitecture::X64).unwrap();
+    let x86 = AddressSpaceLayout::for_architecture(ProcessArchitecture::X86).unwrap();
+
+    for (name, file, base, layout) in [
+        ("thirty-two.dll", &narrow, PREFERRED_BASE_32, x64),
+        ("sixty-four.dll", &wide, PREFERRED_BASE_64, x86),
+    ] {
+        let error = PeProcess::from_bytes_at_in_layout(name, file, base, layout)
+            .err()
+            .unwrap_or_else(|| panic!("`{name}` was laid out for the wrong guest"))
+            .to_string();
+        assert!(
+            error.contains("truncated"),
+            "the refusal must name the failure it prevents, but said: {error}"
+        );
+        assert!(
+            error.contains("32-bit") && error.contains("64-bit"),
+            "and must name both widths so the reader can see which is which, but said: {error}"
+        );
+    }
+
+    // And each layout is accepted by its own guest, so the refusal is about the
+    // pairing and not about the constructor.
+    PeProcess::from_bytes_at_in_layout("thirty-two.dll", &narrow, PREFERRED_BASE_32, x86)
+        .expect("a 32-bit image in a 32-bit layout");
+    PeProcess::from_bytes_at_in_layout("sixty-four.dll", &wide, PREFERRED_BASE_64, x64)
+        .expect("a 64-bit image in a 64-bit layout");
+}
+
+/// Two invented structures that overlapped each other would be a PEB whose
+/// first bytes are the tail of a TEB — every field still reading plausibly,
+/// which is the only reason it is worth a check of its own.
+///
+/// `AddressSpaceLayout::validate` refuses that pairing before a layout exists,
+/// so the only way to reach this refusal is through the mover, which is where
+/// it is asserted.
+#[test]
+fn a_teb_moved_onto_the_peb_is_refused_naming_both_structures() {
+    let (file, _) = fixture();
+    let process = PeProcess::from_bytes("fixture.dll", &file).unwrap();
+    let peb = process.peb().base();
+
+    let error = process
+        .with_teb_base(peb)
+        .err()
+        .expect("a TEB on top of the PEB is a PEB made of TEB bytes")
+        .to_string();
+    assert!(
+        error.contains("synthetic PEB") && error.contains("synthetic TEB"),
+        "the refusal must name both structures, but said: {error}"
+    );
+    assert!(
+        error.contains(&format!("{peb:#x}")),
+        "and must name the address they collide at, but said: {error}"
+    );
+}
+
 #[test]
 fn an_unaligned_teb_base_is_refused_here_rather_than_asserted_inside_map() {
     let (file, _) = fixture();
