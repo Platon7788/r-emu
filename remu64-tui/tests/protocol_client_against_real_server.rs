@@ -126,3 +126,87 @@ fn the_real_server_serves_reads_and_refuses_every_write() {
         started.elapsed()
     );
 }
+
+/// A `ReadRequest`'s `size` is a `u32` the peer chose, and the server used to
+/// size a `Vec` from it before anything was checked — 13 bytes on the wire, up
+/// to 4 GiB reserved on the UI thread of whatever the user was debugging.
+///
+/// Driven with a raw socket rather than through `RemoteMemory`, because the
+/// client now refuses to *send* such a request; the server has to refuse to
+/// serve one regardless of who is speaking to it.
+///
+/// The size asked for here is 64 MiB and not 4 GiB deliberately: against the
+/// unfixed server this test really does make the allocation, and a test whose
+/// failure mode is an allocator abort proves nothing. 64 MiB is over the limit,
+/// which is all the branch needs.
+#[test]
+fn the_real_server_refuses_a_read_larger_than_a_reply_can_carry() {
+    use remu64_protocol::{
+        MAX_READ_BYTES, ProtocolMessage, read_message_from_stream, write_message_to_stream,
+    };
+    use std::net::TcpStream;
+
+    let mut memory = OwnedMemory::new();
+    memory.map(BASE, PAGE, Permission::ALL).unwrap();
+
+    let server = ProtocolServer::new(0).expect("binds an ephemeral port");
+    let addr = server.local_addr().expect("reports the assigned port");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let (started_tx, started_rx) = mpsc::channel();
+    let pump = thread::spawn(move || {
+        let mut server = server;
+        started_tx.send(()).ok();
+        while !thread_stop.load(Ordering::SeqCst) {
+            server.process_requests(&memory);
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+    started_rx
+        .recv_timeout(DEADLINE)
+        .expect("the server loop starts");
+
+    let mut raw = TcpStream::connect(addr).expect("connects");
+    raw.set_read_timeout(Some(DEADLINE)).unwrap();
+    write_message_to_stream(
+        &mut raw,
+        &ProtocolMessage::ReadRequest {
+            address: BASE,
+            size: 64 * 1024 * 1024,
+        },
+    )
+    .expect("the request goes out");
+
+    let reply = read_message_from_stream(&mut raw).expect("the server answers rather than dying");
+    let ProtocolMessage::ReadResponse { result } = reply else {
+        panic!("a ReadRequest must be answered with a ReadResponse, got {reply:?}");
+    };
+    let message = result.expect_err("a read over the limit must be refused, not served");
+    assert!(
+        message.contains(&MAX_READ_BYTES.to_string()),
+        "the refusal must name the limit rather than reporting whatever the \
+         memory layer said about an allocation that should never have \
+         happened, got: {message}"
+    );
+
+    // The connection survives the refusal: an over-large read is a bad request,
+    // not broken framing, so the peer is still owed answers.
+    write_message_to_stream(
+        &mut raw,
+        &ProtocolMessage::ReadRequest {
+            address: BASE,
+            size: 4,
+        },
+    )
+    .expect("the follow-up goes out");
+    let reply = read_message_from_stream(&mut raw).expect("the connection is still alive");
+    assert!(
+        matches!(reply, ProtocolMessage::ReadResponse { result: Ok(ref d) } if d.len() == 4),
+        "a refused read must not cost the connection, got {reply:?}"
+    );
+
+    drop(raw);
+    stop.store(true, Ordering::SeqCst);
+    pump.join().expect("the server loop stops");
+}

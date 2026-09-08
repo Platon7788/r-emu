@@ -121,12 +121,19 @@ impl<M: MemoryTrait + Clone, H: Clone> Snapshots<M, H> {
 /// [`InstructionAction::Skip`], and a hook returning [`HookAction::Stop`] or
 /// [`HookAction::Skip`] short-circuits everything the TUI does afterwards. The
 /// instruction is then not recorded in the trace, so the disassembly panel has
-/// a hole where the user expects a line, **and the run's instruction counter
-/// does not advance** — which is not the same as what
-/// `InstructionAction::Skip` does, and matters because that counter is what
-/// `max_instructions` is compared against and what `instruction_actions` is
-/// keyed by. Return [`HookAction::Continue`] unless steering the run is
-/// actually the intent.
+/// a hole where the user expects a line — but the run's instruction counter
+/// **does** advance across a hook's `Skip`, exactly as it does across
+/// `InstructionAction::Skip`, because the engine advances RIP and carries on.
+/// It has to: that counter is what `max_instructions` is compared against and
+/// what `instruction_actions` is keyed by, and a counter that stops tracking
+/// the run makes the first unreachable and the second wrong from the skip
+/// onwards. Return [`HookAction::Continue`] unless steering the run is actually
+/// the intent.
+///
+/// `Stop` is the one that does not advance it, and that is not an oversight:
+/// the instruction does not execute and the run ends, so the counter names the
+/// instruction the run stopped before, which is the number `TraceRunner`
+/// reports as the trace's length.
 pub trait TracerHook<M: MemoryTrait>: Clone {
     /// Before the instruction at `_address` is decoded.
     ///
@@ -426,10 +433,32 @@ impl<'a, M: MemoryTrait + Clone, H: TracerHook<M>> HookManager<CowMemory<M>>
             .hooks
             .on_code(tui_context, engine, address, size)?;
 
-        // If user hooks want to stop or skip, respect that
+        // If user hooks want to stop or skip, respect that.
+        //
+        // The two are not the same case, and the counter is why. `Skip` means
+        // the run goes on: the engine advances RIP past the instruction and
+        // asks for the next one, so this *was* an instruction of the run and
+        // the index has to move with it. It did not, and that had two
+        // consequences. `max_instructions` is compared against this counter in
+        // `on_pre_code`, so a hook that skipped every instruction made the cap
+        // unreachable — the run ran until it walked off mapped memory rather
+        // than until the budget was spent. And every `instruction_actions` key
+        // after a skipped instruction named a different instruction than the
+        // user meant, because the index the map is keyed by had stopped
+        // tracking the run.
+        //
+        // `Stop` has neither problem, and not because it is handled better:
+        // there is no next instruction to mis-number and no budget left to
+        // spend. The instruction is not executed and the run ends here, so the
+        // counter naming the instruction the run stopped *before* is the right
+        // answer, and it is the one `TraceRunner::run` reports as the length of
+        // the trace.
         match user_action {
             HookAction::Stop => return Ok(HookAction::Stop),
-            HookAction::Skip => return Ok(HookAction::Skip),
+            HookAction::Skip => {
+                self.instruction_index += 1;
+                return Ok(HookAction::Skip);
+            }
             HookAction::Continue => {}
         }
 
@@ -711,5 +740,195 @@ impl<M: MemoryTrait + Clone, H: TracerHook<M>> TraceRunner<'_, M, H> {
                 logs,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use remu64::EngineMode;
+    use remu64::error::EmulatorError;
+    use remu64::memory::{MemoryRegion, MemoryRegionMut, MemoryRegionRef, Permission};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// One fixed region of guest memory, and `Clone` — which `OwnedMemory` is
+    /// not, and the TUI requires because it snapshots the whole run.
+    #[derive(Clone)]
+    struct Ram(MemoryRegion);
+
+    impl MemoryTrait for Ram {
+        fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+            self.0.as_ref().contains(addr).then(|| self.0.as_ref())
+        }
+
+        fn find_region_mut(&mut self, addr: u64) -> Option<MemoryRegionMut<'_>> {
+            if self.0.as_ref().contains(addr) {
+                Some(self.0.as_mut())
+            } else {
+                None
+            }
+        }
+
+        fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
+            if self.0.as_ref().contains(addr) {
+                Ok(Permission::ALL)
+            } else {
+                Err(EmulatorError::UnmappedMemory {
+                    address: addr,
+                    size: 1,
+                    kind: AccessKind::Read,
+                })
+            }
+        }
+
+        fn map(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+            Err(EmulatorError::InternalError("fixed layout".into()))
+        }
+
+        fn unmap(&mut self, _addr: u64, _size: usize) -> remu64::Result<()> {
+            Err(EmulatorError::InternalError("fixed layout".into()))
+        }
+
+        fn protect(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
+            Err(EmulatorError::InternalError("fixed layout".into()))
+        }
+    }
+
+    const BASE: u64 = 0x0001_4000_0000;
+    /// 64 KiB of single-byte `nop`, so an unbounded run has 65536 instructions
+    /// to walk before it falls off the end of mapped memory. Against a cap of
+    /// [`MAX`] that is a factor of 8192 — enough that "the cap was not
+    /// enforced" cannot be mistaken for "the cap was enforced late".
+    const NOPS: usize = 0x1_0000;
+    const MAX: usize = 8;
+
+    /// A hook that steers the run, and counts how many instructions it was
+    /// asked about.
+    ///
+    /// The counter lives behind an `Rc<RefCell<_>>` because the TUI forks hook
+    /// state at every snapshot — see [`TracerHook`]'s note on `Clone` — and
+    /// what this test needs is the total across the run, not whatever one fork
+    /// ended up holding.
+    #[derive(Clone)]
+    struct Steer {
+        action: HookAction,
+        seen: Rc<RefCell<usize>>,
+    }
+
+    impl TracerHook<Ram> for Steer {
+        fn on_code(
+            &mut self,
+            _tui_context: TuiContext,
+            _engine: &mut Engine<CowMemory<Ram>>,
+            _address: u64,
+            _size: usize,
+        ) -> remu64::Result<HookAction> {
+            *self.seen.borrow_mut() += 1;
+            Ok(self.action)
+        }
+    }
+
+    fn run_with(action: HookAction) -> (TraceResult<Ram, Steer>, usize) {
+        let mut backing = Ram(MemoryRegion::new(BASE, NOPS, Permission::ALL));
+        backing.write_code(BASE, &vec![0x90u8; NOPS]).unwrap();
+
+        let mut engine = Engine::new_memory(EngineMode::Mode64, CowMemory::new(backing));
+        engine.cpu.rip = BASE;
+
+        let seen = Rc::new(RefCell::new(0usize));
+        let start_point = Snapshot {
+            engine,
+            config: crate::VmConfig {
+                until_address: 0,
+                instruction_actions: InstructionActions::new(),
+                hooks: Steer {
+                    action,
+                    seen: Rc::clone(&seen),
+                },
+            },
+            instruction_index: 0,
+            logs: Vec::new(),
+        };
+
+        let mut snapshots = Snapshots::new();
+        let result = TraceRunner {
+            start_point,
+            capture_idx_memory: None,
+            capture_inst_range: None,
+            snapshots: &mut snapshots,
+            snapshot_interval: 1000,
+            max_instructions: MAX,
+        }
+        .run()
+        .expect("the trace runner itself does not fail");
+
+        let total = *seen.borrow();
+        (result, total)
+    }
+
+    /// The defect: a user hook answering [`HookAction::Skip`] returned from
+    /// `on_code` before `instruction_index += 1`, so the counter stopped
+    /// tracking a run that was still going. `max_instructions` is compared
+    /// against that counter in `on_pre_code`, which made the cap **unreachable**
+    /// — a hook that skips everything ran until it walked off the end of mapped
+    /// memory, 65536 instructions here and unbounded in a real address space,
+    /// and then reported the fault as a failure rather than reporting a run
+    /// that finished on budget.
+    ///
+    /// This asserts the run *terminates on the cap*, not merely that a counter
+    /// moved: the instruction count, the hook's own tally, and the absence of an
+    /// error message all have to agree that the budget was what stopped it.
+    #[test]
+    fn a_hook_that_skips_everything_still_reaches_max_instructions() {
+        let (result, seen) = run_with(HookAction::Skip);
+
+        assert_eq!(
+            seen, MAX,
+            "the run must stop after {MAX} instructions; it saw {seen}, which \
+             means the cap never fired and only running out of mapped memory \
+             ended it"
+        );
+        assert_eq!(
+            result.snapshot.instruction_index, MAX,
+            "the counter `max_instructions` is compared against, and that \
+             `instruction_actions` is keyed by, must count a skipped \
+             instruction — otherwise every later key names a different \
+             instruction than the user meant"
+        );
+        assert!(
+            result.error_message.is_none(),
+            "reaching the budget is not a failure: {:?}",
+            result.error_message
+        );
+    }
+
+    /// [`HookAction::Stop`] returns from the same place without incrementing,
+    /// and that is deliberate rather than the same bug twice: the instruction
+    /// does not execute and the run ends, so there is no later index to
+    /// mis-number and no budget left to overrun. The counter names the
+    /// instruction the run stopped *before*, which is the number `TraceRunner`
+    /// reports as the trace's length.
+    #[test]
+    fn a_hook_that_stops_leaves_the_counter_naming_the_instruction_it_stopped_at() {
+        let (result, seen) = run_with(HookAction::Stop);
+
+        assert_eq!(seen, 1, "the run ends at the first instruction");
+        assert_eq!(
+            result.snapshot.instruction_index, 0,
+            "nothing executed, so the trace is empty and the counter says so"
+        );
+        assert!(result.error_message.is_none());
+    }
+
+    /// The ordinary path, so neither test above is passing because the runner
+    /// stopped for some unrelated reason.
+    #[test]
+    fn an_unsteered_run_reaches_max_instructions_too() {
+        let (result, seen) = run_with(HookAction::Continue);
+
+        assert_eq!(seen, MAX);
+        assert_eq!(result.snapshot.instruction_index, MAX);
+        assert!(result.error_message.is_none());
     }
 }

@@ -51,7 +51,9 @@ use std::io::{Cursor, Read, Result as IoResult, Write};
 pub enum ProtocolMessage {
     /// Fetch `size` bytes from `address` in the peer's address space.
     ///
-    /// `size` is a `u32` and that is the protocol's hard ceiling on one read;
+    /// `size` is a `u32` on the wire, but [`MAX_READ_BYTES`] is the ceiling
+    /// that is actually enforced — a reply bigger than that could not be framed
+    /// for a peer to accept, so a server refuses it before allocating.
     /// [`RemoteMemory::read`](client::RemoteMemory) turns a longer request into
     /// [`remu64::EmulatorError::InvalidArgument`] rather than splitting it,
     /// because splitting would make one engine-level access into several
@@ -83,9 +85,10 @@ pub enum ProtocolMessage {
     /// Store `data` at `address` in the peer's address space.
     ///
     /// The length travels as a `u32` derived from `data.len()`, so a
-    /// `WriteRequest` holding more than `u32::MAX` bytes cannot be framed;
-    /// [`RemoteMemory`] rejects one before it reaches [`serialize`] rather than
-    /// letting the cast decide.
+    /// `WriteRequest` holding more than `u32::MAX` bytes cannot be framed at
+    /// all, and one holding more than [`MAX_WRITE_BYTES`] cannot be framed
+    /// *acceptably*; [`RemoteMemory`] rejects either before it reaches
+    /// [`serialize`] rather than letting the cast decide.
     ///
     /// [`serialize`]: ProtocolMessage::serialize
     WriteRequest {
@@ -122,6 +125,119 @@ const WRITE_RESPONSE: u8 = 4;
 
 const SUCCESS: u8 = 0;
 const ERROR: u8 = 1;
+
+/// Bytes of framing a [`ReadResponse`](ProtocolMessage::ReadResponse) carries
+/// in front of its payload: the type byte, the status byte, and the `u32`
+/// length.
+const READ_RESPONSE_OVERHEAD: usize = 1 + 1 + 4;
+
+/// Bytes of framing a [`WriteRequest`](ProtocolMessage::WriteRequest) carries
+/// in front of its payload: the type byte, the `u64` address, and the `u32`
+/// length.
+const WRITE_REQUEST_OVERHEAD: usize = 1 + 8 + 4;
+
+/// The largest message body this protocol will read off a socket — **16 MiB**,
+/// which is 4096 engine pages.
+///
+/// # Why there has to be a number at all
+///
+/// The length prefix is a `u32` the *peer* chooses, and until this existed both
+/// halves of the protocol sized a `Vec` from it before a single body byte was
+/// validated: 13 bytes on the wire bought a 4 GiB reservation, from anything
+/// that could reach the socket. The loopback bind in `remu64-tui`'s
+/// `ProtocolServer` narrows who can do that to processes already on the
+/// machine; it does not stop them, and it says nothing at all about the
+/// *client*, which reads frames from whatever it was pointed at.
+///
+/// # Where the number comes from
+///
+/// The unit is the engine page, not a round byte count. Every consumer of this
+/// protocol is a memory backing whose unit is a page:
+/// [`RemoteMemory::declare_region`](client::RemoteMemory::declare_region)
+/// refuses a region that is not page-aligned and a whole number of pages, and
+/// [`remu64::CowMemory`] — the documented way to run a guest against a peer
+/// that refuses writes — faults in exactly one page per miss. So the ceiling is
+/// a page count, and the count is chosen to be generous enough that a bulk
+/// consumer can still pull a whole mapped module out of a peer in one request
+/// (`rdex`'s loader will map an image of up to `pe_image::MAX_IMAGE_SIZE`, and
+/// 4096 pages covers the modules that loader actually sees) while capping what
+/// a 13-byte request can make the other end reserve at 16 MiB rather than
+/// 4 GiB.
+///
+/// It is a ceiling on the damage, not a promise about the traffic — the same
+/// shape, and the same reasoning, as `rdex::pe_image::MAX_IMAGE_SIZE`.
+///
+/// # It is a refusal, never a clamp
+///
+/// Nothing truncates to this length. A frame that declares more is rejected
+/// with `ErrorKind::InvalidData` and the message names the limit, because
+/// answering a 32 MiB read with 16 MiB of bytes and an `Ok` is a wrong answer
+/// the peer cannot detect — the same defect as a short read the client already
+/// refuses to accept.
+pub const MAX_MESSAGE_BYTES: usize = 4096 * client::DEFAULT_PAGE_SIZE as usize;
+
+/// The largest [`ReadRequest`](ProtocolMessage::ReadRequest) that can be
+/// answered: [`MAX_MESSAGE_BYTES`] minus the reply's own framing.
+///
+/// Derived rather than chosen. A server that allocated for a bigger read would
+/// be filling a buffer it could not then send, because the
+/// [`ReadResponse`](ProtocolMessage::ReadResponse) carrying it would exceed
+/// what the peer's frame reader accepts — so the honest moment to refuse is
+/// before the allocation, naming the limit.
+pub const MAX_READ_BYTES: usize = MAX_MESSAGE_BYTES - READ_RESPONSE_OVERHEAD;
+
+/// The largest [`WriteRequest`](ProtocolMessage::WriteRequest) payload that can
+/// be framed: [`MAX_MESSAGE_BYTES`] minus the request's own framing.
+///
+/// Derived the same way as [`MAX_READ_BYTES`]. A client that sent more would
+/// build a frame its peer is required to reject, so it fails locally instead,
+/// with a message naming the number.
+pub const MAX_WRITE_BYTES: usize = MAX_MESSAGE_BYTES - WRITE_REQUEST_OVERHEAD;
+
+/// The frame is longer than [`MAX_MESSAGE_BYTES`]: refuse it, and say by how
+/// much.
+fn frame_too_long(declared: usize) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "frame declares {declared} bytes, over the {MAX_MESSAGE_BYTES}-byte limit; \
+             refusing rather than allocating for a length the peer chose"
+        ),
+    )
+}
+
+/// A length field inside a frame claims more bytes than the frame holds.
+///
+/// Checked before the `Vec` is created, so a body that says "4 GiB follow" costs
+/// a comparison rather than a reservation. The frame's own extent is the exact
+/// bound here, so this needs no constant: a payload that does not fit in the
+/// frame it arrived in is malformed whatever the ceiling is.
+fn payload_overruns_frame(field: &str, declared: usize, available: usize) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "{field} declares {declared} bytes but only {available} remain in the frame; \
+             refusing rather than allocating for a length the peer chose"
+        ),
+    )
+}
+
+/// Refuse a declared payload length that the frame cannot possibly hold,
+/// *before* anything is allocated for it.
+///
+/// Without this the `read_exact` below still fails — but only after a `Vec` the
+/// length asked for has already been created, which is the whole defect: the
+/// error arrives after the allocation it was supposed to prevent.
+fn check_payload_fits(field: &str, declared: usize, cursor: &Cursor<&[u8]>) -> IoResult<()> {
+    let available = cursor
+        .get_ref()
+        .len()
+        .saturating_sub(cursor.position() as usize);
+    if declared > available {
+        return Err(payload_overruns_frame(field, declared, available));
+    }
+    Ok(())
+}
 
 impl ProtocolMessage {
     /// The message body, little-endian, **without the length prefix**.
@@ -221,6 +337,7 @@ impl ProtocolMessage {
             READ_RESPONSE => {
                 let status = cursor.read_u8()?;
                 let data_len = cursor.read_u32::<LittleEndian>()? as usize;
+                check_payload_fits("a ReadResponse payload", data_len, &cursor)?;
 
                 let mut data_buf = vec![0u8; data_len];
                 cursor.read_exact(&mut data_buf)?;
@@ -236,6 +353,7 @@ impl ProtocolMessage {
             WRITE_REQUEST => {
                 let address = cursor.read_u64::<LittleEndian>()?;
                 let data_len = cursor.read_u32::<LittleEndian>()? as usize;
+                check_payload_fits("a WriteRequest payload", data_len, &cursor)?;
 
                 let mut data_buf = vec![0u8; data_len];
                 cursor.read_exact(&mut data_buf)?;
@@ -252,6 +370,7 @@ impl ProtocolMessage {
                     Ok(())
                 } else {
                     let err_len = cursor.read_u32::<LittleEndian>()? as usize;
+                    check_payload_fits("a WriteResponse error string", err_len, &cursor)?;
                     let mut err_buf = vec![0u8; err_len];
                     cursor.read_exact(&mut err_buf)?;
                     Err(String::from_utf8_lossy(&err_buf).to_string())
@@ -269,14 +388,16 @@ impl ProtocolMessage {
 
 /// Block until one whole framed message has been read.
 ///
-/// # This allocates whatever the frame claims
+/// # It allocates at most [`MAX_MESSAGE_BYTES`]
 ///
-/// The length prefix is a `u32` taken from the stream and used directly to size
-/// a buffer, so a peer — or anything that can write to the socket — can make
-/// this reserve up to 4 GiB before a single body byte is validated. Acceptable
-/// for the loopback link this protocol serves and **not** acceptable for a
-/// socket reachable from anywhere else; a consumer opening one owes it a cap of
-/// its own.
+/// The length prefix is a `u32` taken from the stream, so it is a number the
+/// *peer* chose; it used to size the buffer directly, which let anything that
+/// could write to the socket make this reserve up to 4 GiB before a single body
+/// byte was validated. It is now compared against [`MAX_MESSAGE_BYTES`] first,
+/// and a longer frame is refused with `ErrorKind::InvalidData` naming the
+/// limit. The refusal is fatal to the connection by the rules above — a frame
+/// that was not consumed leaves the stream unsynchronised — which is correct:
+/// a peer sending frames this size is not one to resynchronise with.
 ///
 /// # Why the only server in this workspace does not use it
 ///
@@ -288,6 +409,9 @@ impl ProtocolMessage {
 /// exchange is strictly request-then-reply with a timeout on the socket.
 pub fn read_message_from_stream<R: Read>(mut stream: R) -> IoResult<ProtocolMessage> {
     let msg_len = stream.read_u32::<LittleEndian>()? as usize;
+    if msg_len > MAX_MESSAGE_BYTES {
+        return Err(frame_too_long(msg_len));
+    }
     let mut msg_buf = vec![0u8; msg_len];
     stream.read_exact(&mut msg_buf)?;
     ProtocolMessage::deserialize(&msg_buf)
@@ -387,5 +511,126 @@ mod tests {
         let deserialized = ProtocolMessage::deserialize(&serialized).unwrap();
 
         assert_eq!(msg, deserialized);
+    }
+
+    /// A frame prefix is a number the peer chose, and it used to size a `Vec`
+    /// before anything looked at it. The declared length here is 64 MiB with no
+    /// body behind it: before the check existed this reserved all 64 MiB and
+    /// *then* failed as `UnexpectedEof` from `read_exact` — the right outcome
+    /// reached by exactly the wrong route. The assertion is on the route.
+    ///
+    /// 64 MiB rather than the 4 GiB the field can hold because the red run of
+    /// this test really does perform the allocation, and a test whose failing
+    /// mode is an allocator abort proves nothing about anything.
+    #[test]
+    fn an_oversized_frame_is_refused_before_it_is_allocated_for() {
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(64u32 * 1024 * 1024).to_le_bytes());
+
+        let err = read_message_from_stream(Cursor::new(framed))
+            .expect_err("a frame over the limit must not be read");
+
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::InvalidData,
+            "refusing an over-long frame is an InvalidData decision, not an              UnexpectedEof that happens after the allocation: {err}"
+        );
+        assert!(
+            err.to_string().contains(&MAX_MESSAGE_BYTES.to_string()),
+            "the refusal must name the limit so a legitimate consumer that              outgrows it can be diagnosed in one line: {err}"
+        );
+    }
+
+    /// A frame at exactly the limit is still a frame, so the check is a ceiling
+    /// and not an off-by-one that costs the last page.
+    #[test]
+    fn a_frame_at_exactly_the_limit_is_still_read() {
+        let body = ProtocolMessage::ReadRequest {
+            address: 0x140001000,
+            size: 8,
+        }
+        .serialize()
+        .unwrap();
+
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(MAX_MESSAGE_BYTES as u32).to_le_bytes());
+        framed.extend_from_slice(&body);
+        framed.resize(4 + MAX_MESSAGE_BYTES, 0);
+
+        // `deserialize` ignores trailing bytes by design, so the padding is
+        // invisible to it and what comes back is the request itself.
+        let msg = read_message_from_stream(Cursor::new(framed))
+            .expect("a frame of exactly MAX_MESSAGE_BYTES is legal");
+        assert_eq!(
+            msg,
+            ProtocolMessage::ReadRequest {
+                address: 0x140001000,
+                size: 8,
+            }
+        );
+    }
+
+    /// The length fields *inside* a body had the same shape, and this one needs
+    /// no ceiling to fix: the frame's own extent is the exact bound. A payload
+    /// that does not fit in the frame it arrived in is malformed at any limit.
+    #[test]
+    fn a_payload_longer_than_its_frame_is_refused_before_it_is_allocated_for() {
+        // A ReadResponse header claiming 64 MiB of payload, with none.
+        let mut body = vec![READ_RESPONSE, SUCCESS];
+        body.extend_from_slice(&(64u32 * 1024 * 1024).to_le_bytes());
+
+        let err = ProtocolMessage::deserialize(&body)
+            .expect_err("a payload longer than its frame must not be read");
+
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::InvalidData,
+            "a payload that overruns its frame is InvalidData, not the              UnexpectedEof that follows the allocation: {err}"
+        );
+        assert!(
+            err.to_string().contains("only 0 remain in the frame"),
+            "the refusal must say what the frame actually held: {err}"
+        );
+    }
+
+    /// Same shape again for the write side, so a peer cannot pick whichever
+    /// field was left unchecked.
+    #[test]
+    fn a_write_payload_longer_than_its_frame_is_refused_too() {
+        let mut body = vec![WRITE_REQUEST];
+        body.extend_from_slice(&0x1400_1000u64.to_le_bytes());
+        body.extend_from_slice(&(64u32 * 1024 * 1024).to_le_bytes());
+        body.extend_from_slice(&[1, 2, 3, 4]);
+
+        let err = ProtocolMessage::deserialize(&body)
+            .expect_err("a payload longer than its frame must not be read");
+
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+        assert!(
+            err.to_string().contains("only 4 remain in the frame"),
+            "the refusal must say what the frame actually held: {err}"
+        );
+    }
+
+    /// `MAX_READ_BYTES` and `MAX_WRITE_BYTES` are derived, not chosen: each is
+    /// the largest payload that still leaves room for its own framing inside
+    /// `MAX_MESSAGE_BYTES`. This pins the derivation against the serializer
+    /// rather than against a repeated constant.
+    #[test]
+    fn the_payload_limits_are_exactly_what_fits_in_a_frame() {
+        let read_reply = ProtocolMessage::ReadResponse {
+            result: Ok(vec![0u8; MAX_READ_BYTES]),
+        }
+        .serialize()
+        .unwrap();
+        assert_eq!(read_reply.len(), MAX_MESSAGE_BYTES);
+
+        let write_request = ProtocolMessage::WriteRequest {
+            address: 0,
+            data: vec![0u8; MAX_WRITE_BYTES],
+        }
+        .serialize()
+        .unwrap();
+        assert_eq!(write_request.len(), MAX_MESSAGE_BYTES);
     }
 }

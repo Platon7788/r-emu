@@ -68,7 +68,10 @@
 //! guest stores are meant to reach the peer. Against a refusing server such a
 //! run stops at the first store, which is the honest outcome for that request.
 
-use crate::{ProtocolMessage, read_message_from_stream, write_message_to_stream};
+use crate::{
+    MAX_READ_BYTES, MAX_WRITE_BYTES, ProtocolMessage, read_message_from_stream,
+    write_message_to_stream,
+};
 use remu64::error::{AccessKind, EmulatorError, Result};
 use remu64::memory::{MemoryRegionMut, MemoryRegionRef, MemoryTrait, Permission};
 use std::cell::RefCell;
@@ -409,9 +412,13 @@ impl<const PS: u64> RemoteMemory<PS> {
         if data.is_empty() {
             return Ok(());
         }
-        if u32::try_from(data.len()).is_err() {
+        // `u32::MAX` was the only bound here, and it is the wrong one: a frame
+        // that long is one the peer is required to refuse, so sending it just
+        // moves the failure onto the wire and poisons the link on the way back.
+        // Fail locally, name the number.
+        if data.len() > MAX_WRITE_BYTES {
             return Err(EmulatorError::InvalidArgument(format!(
-                "remote write of {} bytes exceeds the protocol's u32 length",
+                "remote write of {} bytes exceeds the protocol's {MAX_WRITE_BYTES}-byte frame limit",
                 data.len()
             )));
         }
@@ -495,12 +502,15 @@ impl<const PS: u64> MemoryTrait<PS> for RemoteMemory<PS> {
         }
         self.check_span(addr, buf.len(), Permission::READ, AccessKind::Read)?;
 
-        let size = u32::try_from(buf.len()).map_err(|_| {
-            EmulatorError::InvalidArgument(format!(
-                "remote read of {} bytes exceeds the protocol's u32 length",
+        // See `send_write` on why the bound is the frame limit and not
+        // `u32::MAX`: a reply this big is one no peer may send.
+        if buf.len() > MAX_READ_BYTES {
+            return Err(EmulatorError::InvalidArgument(format!(
+                "remote read of {} bytes exceeds the protocol's {MAX_READ_BYTES}-byte frame limit",
                 buf.len()
-            ))
-        })?;
+            )));
+        }
+        let size = buf.len() as u32;
 
         let mut link = self.link.borrow_mut();
         let reply = link.exchange(&ProtocolMessage::ReadRequest {
