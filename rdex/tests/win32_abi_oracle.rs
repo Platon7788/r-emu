@@ -328,7 +328,7 @@ mod counts {
     /// The whole of part 1.
     ///
     /// One test rather than one per name: the libraries are ~100 MB and reading
-    /// them once is the expensive part, so 126 comparisons share the read. The
+    /// them once is the expensive part, so 165 comparisons share the read. The
     /// per-name detail is in the failure message, which names every
     /// disagreement rather than only the first.
     #[test]
@@ -354,8 +354,8 @@ mod counts {
 
         let shims = registered();
         assert!(
-            shims.len() >= 135,
-            "the environment registers 141 shims but only {} came back with an ABI — a check \
+            shims.len() >= 159,
+            "the environment registers 165 shims but only {} came back with an ABI — a check \
              over an empty list agrees with everything",
             shims.len()
         );
@@ -449,9 +449,9 @@ mod counts {
         // scan that silently indexed nothing would leave `wrong` empty and the
         // whole test green.
         assert!(
-            confirmed_stdcall >= 104,
+            confirmed_stdcall >= 128,
             "only {confirmed_stdcall} __stdcall counts were confirmed against the host; the \
-             crate registers 106"
+             crate registers 130"
         );
         assert!(
             confirmed_cdecl >= 33,

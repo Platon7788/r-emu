@@ -1,0 +1,1849 @@
+//! The kernel object table: what a `HANDLE` names, and what it refuses to name.
+//!
+//! # Why this is one design rather than fifty shims
+//!
+//! The wave that measured 37 candidate clusters before writing anything found
+//! that its three largest — events and waits, files, and `CloseHandle`/`NtClose`
+//! — were not three backlogs but one. Every name in them is blocked on the same
+//! missing thing: a **handle** that names an object with state.
+//! `CreateEventW` had nowhere to put the event, `WaitForSingleObject` had
+//! nothing to wait on, and `CloseHandle` had nothing to close, which is why
+//! [`super`]'s refusal list said the last of those "enters the tree with the
+//! object table, not before".
+//!
+//! This is that table. It is owned by [`WinEnvState`](super::WinEnvState)
+//! beside the heap and the trampolines, and it holds three things: objects with
+//! state, handles that name them, and a namespace so that two `CreateEventW`
+//! calls with the same name find one event.
+//!
+//! # What a `HANDLE` is here, and why it is not `1, 2, 3`
+//!
+//! Handle values come from [`FIRST_OBJECT_HANDLE`] in steps of
+//! [`OBJECT_HANDLE_STRIDE`]. Four properties, each of which a guest can see:
+//!
+//! * **A multiple of four.** The Windows kernel's handle values are indices
+//!   scaled by four, and the bottom two bits are reserved for user-mode tagging
+//!   — which is why so much code does `handle & ~3` before comparing, and why
+//!   `NtClose` accepts a tagged handle. A table handing out `1, 2, 3` is caught
+//!   by the first guest that masks.
+//! * **Never `NULL` and never `INVALID_HANDLE_VALUE`.** They are different
+//!   failure values on Windows — `CreateEventW` fails with `NULL`, `CreateFileW`
+//!   with `-1` — and code checks them distinctly. A table that could hand out
+//!   either would produce a handle a correct guest treats as an error.
+//! * **Inside 32 bits.** A 32-bit guest stores a `HANDLE` in four bytes. A
+//!   value above `u32::MAX` is not a wrong answer there but a *truncated* one,
+//!   which is the class of bug
+//!   [`AddressSpaceLayout`](crate::AddressSpaceLayout) exists to prevent for
+//!   trampoline addresses.
+//! * **Above every value a real handle table can produce.** Windows' documented
+//!   per-process limit is 16,777,216 handles, so the largest value a real
+//!   process's table can hand out is `0x0400_0000`. [`FIRST_OBJECT_HANDLE`]
+//!   starts above that. This is the property that makes "this table never
+//!   handed that handle out" a *statement* rather than a guess: a minidump-backed
+//!   guest is holding handles from the process the dump was taken of, and if
+//!   this table's values overlapped theirs it would answer confidently for
+//!   somebody else's object.
+//!
+//! # Which objects, and why only these three
+//!
+//! Taken from measurement, the way [`peb`](crate::peb) took its field set.
+//! `remu64-coverage --imports` over the 141-shim baseline says what the sample
+//! of real shipped binaries actually reaches, and it says events, mutexes and
+//! semaphores are reached and their whole state is knowable here:
+//!
+//! | object | state | complete? |
+//! |---|---|---|
+//! | event | manual-reset flag, signalled flag | yes — nothing outside sets it |
+//! | mutex | recursion count | yes — there is one thread, so an owned mutex is owned by *this* thread |
+//! | semaphore | current count, maximum | yes — arithmetic, nothing else |
+//!
+//! Each of those is a closed system: no other thread, no kernel, no device can
+//! change it behind the guest's back, so every answer this module gives about
+//! one is the answer Windows would give. That is the entry condition, and it is
+//! why files are **not** here — see the refusals below.
+//!
+//! # Closing, and closing twice
+//!
+//! A handle this table handed out is closed and its object's reference count
+//! drops; the object is gone when its last handle closes.
+//!
+//! **A handle is never reused.** Windows reuses handle values aggressively and
+//! this deliberately does not, for the reason [`etw`](super::etw)'s
+//! registration handles do not: reuse makes a use-after-close land on somebody
+//! else's object, silently, and refusing to reuse turns that into the
+//! `ERROR_INVALID_HANDLE` it deserves. It also makes the three-way distinction
+//! below possible at all.
+//!
+//! [`HandleStatus`] is that distinction, and each arm gets a different answer:
+//!
+//! * **Live** — the handle names an object. Do the thing.
+//! * **Closed** — this table handed it out and has taken it back. Windows'
+//!   answer to a double `CloseHandle` on a machine with no debugger attached is
+//!   `FALSE` with `ERROR_INVALID_HANDLE`, so that is what is returned. Under a
+//!   debugger Windows raises `STATUS_INVALID_HANDLE` instead, and that is not
+//!   the machine this is: nothing here is attached to the guest, and
+//!   `PEB.BeingDebugged` describes whoever was debugging the process the *dump*
+//!   was taken of, not this run. This is the same call
+//!   [`etw::event_unregister`](super::etw::event_unregister) makes and for the
+//!   same reason — where the host has an answer, give it.
+//! * **Unknown** — the handle came from somewhere this layer does not model:
+//!   another API, or the dumped process's own handle table. There is no honest
+//!   answer, because the object it names has a state this environment cannot
+//!   know, so the run **stops naming the handle**. This is
+//!   [`heap_api::check_handle`](super) one layer up: a heap handle from nowhere
+//!   fails loudly rather than allocating, and a kernel handle from nowhere
+//!   fails loudly rather than reporting a signal that may or may not have
+//!   happened.
+//!
+//! The middle arm is the one the numbering above buys. Without the guarantee
+//! that a real process's handles cannot collide with this table's, "closed"
+//! and "unknown" would not be separable and both would have to take the loud
+//! path.
+//!
+//! # Waiting, on a machine with one thread
+//!
+//! This is the decision the whole module turns on, and it is not a shim
+//! question. There is one instruction stream. While a guest is inside
+//! `WaitForSingleObject`, **nothing else in this machine can run**, so nothing
+//! can signal the object it is waiting on. Four cases, and only one of them has
+//! no answer:
+//!
+//! 1. **The object is signalled.** The wait returns `WAIT_OBJECT_0` and takes
+//!    the object: an auto-reset event clears, a semaphore's count drops, a
+//!    mutex's recursion count rises. Exact — this is what Windows does and
+//!    every part of it is state this table holds.
+//! 2. **Not signalled, `dwMilliseconds == 0`.** `WAIT_TIMEOUT`, immediately.
+//!    Exact: a zero-timeout wait is a poll, and its answer is the state right
+//!    now.
+//! 3. **Not signalled, a finite non-zero timeout.** The wait *provably* expires,
+//!    because the only code that could signal the object is the code that is
+//!    blocked in the wait. So `WAIT_TIMEOUT` is not a plausible answer here, it
+//!    is the only reachable one. The emulated clock advances by the full
+//!    interval through [`clock::sleep`](super::clock::sleep) — the same
+//!    decision `Sleep` makes, so a guest that measures elapsed time around its
+//!    own wait sees the interval it asked for — and the run itself takes no
+//!    longer.
+//! 4. **Not signalled, `INFINITE`.** There is no answer. On Windows this call
+//!    does not return; here it cannot return either, and every value it could
+//!    be given is a lie in a direction a guest acts on. `WAIT_OBJECT_0` says an
+//!    event fired that never fired. `WAIT_TIMEOUT` is a value `INFINITE` cannot
+//!    produce on any Windows machine, so a guest checking for it will not, and
+//!    one that does will take a path the real thread never took. So the run
+//!    **stops**, naming the API and the object it was waiting on.
+//!
+//! Case 4 is where this module differs from
+//! [`clock::sleep`](super::clock::sleep), which lets `Sleep(INFINITE)` return
+//! after adding 49.7 days to the emulated clock. That is not an inconsistency:
+//! `Sleep` returns `void`. It has no answer to invent — the only thing a guest
+//! learns from it is the clock, and the clock's arithmetic is well defined for
+//! any argument. A wait returns **which of several things happened**, and that
+//! is a value; there is no arithmetic that produces it.
+//!
+//! # What is refused, and what each refusal costs
+//!
+//! Both prices are measured on the 141-shim baseline over the 43,371-entry-point
+//! sample, with `remu64-coverage --imports --have`, marginal over the set this
+//! module implements. Rank is a ceiling; the marginal gain is the value.
+//!
+//! * **Files — 20 names, `CreateFileW`, `ReadFile`, `WriteFile`,
+//!   `FindFirstFileW` and the rest, worth a further +148 entry points.** The
+//!   most expensive refusal here by a factor of fifty, and it is refused
+//!   because a file object's state is **not** a closed system. An event's
+//!   signalled flag is knowable because nothing outside this machine can change
+//!   it; a file's *contents* are not knowable at all, because there is no
+//!   filesystem here and no dump ever captured one. A handle table that
+//!   answered `CreateFileW` would then have to answer `ReadFile`, and the only
+//!   things it could put in the guest's buffer are bytes nobody wrote. That is
+//!   the silent-wrong-answer shape at its worst: the guest parses them, and
+//!   every conclusion after it is fiction with no marker on it. The honest
+//!   alternative — every `CreateFileW` fails, because this machine has no
+//!   volumes — is what [`super`]'s original `CloseHandle` refusal called
+//!   "honest and useless": it buys the coverage point and hands every guest
+//!   that actually wanted the file a failure path it will not survive. A file
+//!   cluster enters the tree with a *source of bytes* — a caller-supplied
+//!   filesystem map, the way the registry is meant to arrive — and not before.
+//! * **The `Nt*` forms — `NtCreateEvent`, `NtSetEvent`, `NtResetEvent`,
+//!   `NtQueryEvent`, `NtWaitForSingleObject`, `NtWaitForMultipleObjects`,
+//!   worth +3.** Not refused on principle: they are the same objects under
+//!   `ntdll`'s own names and this table could serve them. They are refused on
+//!   **price**. Three entry points for six names is a fiftieth of what the
+//!   `Win32` spelling of the same objects buys, and each one costs a different
+//!   argument shape — `NtCreateEvent` takes an `OBJECT_ATTRIBUTES` and returns
+//!   its handle through an out-parameter, `NtWaitForSingleObject` takes a
+//!   `PLARGE_INTEGER` timeout in 100 ns units with a sign convention — so six
+//!   new places to get a marshalling wrong for three entry points. `NtClose` is
+//!   the exception and is implemented: it is one `HANDLE` argument, it is
+//!   reached by 1,413 entry points by depth, and it shares `CloseHandle`'s
+//!   body exactly.
+//! * **`DuplicateHandle` of a pseudo-handle.** The idiom
+//!   `DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), …)` exists to
+//!   turn `-2` into a *real* handle — one that can be closed, and that is not
+//!   equal to `GetCurrentThread()`. This table has no thread object to give a
+//!   handle to, and handing back `-2` again would make a guest comparing the
+//!   two find them equal where Windows finds them different, and lose the close
+//!   that Windows would honour. So it refuses, naming which handle it was
+//!   asked to duplicate. Duplicating an *event*, *mutex* or *semaphore* handle
+//!   works completely.
+//!
+//! # The pseudo-handles are not table handles, and are answered anyway
+//!
+//! [`CURRENT_PROCESS_HANDLE`](super::CURRENT_PROCESS_HANDLE) and
+//! [`CURRENT_THREAD_HANDLE`](super::CURRENT_THREAD_HANDLE) are `-1` and `-2`:
+//! sentinels, not table entries. Two of this module's operations still have an
+//! exact answer for them, and it is exact rather than convenient:
+//!
+//! * **Waiting** on either is waiting for this process or this thread to
+//!   *exit*. Neither has. So they are never signalled, and the four wait cases
+//!   above apply unchanged — a zero timeout polls `WAIT_TIMEOUT`, a finite one
+//!   expires, and `INFINITE` stops the run.
+//! * **Closing** either succeeds and does nothing, which is what Windows
+//!   documents for a pseudo-handle. There is no object to release and no
+//!   reference count to drop.
+//!
+//! * **Reading its flags** answers zero, and **writing them** answers `FALSE`
+//!   with `ERROR_ACCESS_DENIED`. Both measured, and the asymmetry is the point:
+//!   a pseudo-handle is neither inheritable nor protected from close, so zero
+//!   is the true answer to the question, and there is no table entry to write
+//!   the answer back into.
+//!
+//! **Duplication** is the one thing that refuses, for the reason given above.
+//!
+//! # Every parameter here is one argument slot, which is why none of them uses
+//! [`arg_u64`](super::ApiCall::arg_u64)
+//!
+//! [`etw`](super::etw)'s `REGHANDLE` is a `ULONGLONG`: eight bytes in a 32-bit
+//! guest as well as a 64-bit one, so **two** `__stdcall` slots, and reading it
+//! with [`arg`](super::ApiCall::arg) would take the low half and displace every
+//! later argument. Nothing in this module has that shape. A `HANDLE` is
+//! pointer-sized, a `DWORD` and a `LONG` are four bytes, and a `BOOL` is a
+//! `DWORD`; all of them are one slot at both widths. So every registered count
+//! below equals the API's declared parameter count, and every one of those
+//! counts came from the **declaration** — never from a handler body, whose
+//! highest `arg(i)` is only a lower bound. `rdex/tests/win32_abi_oracle.rs`
+//! then checks each against the `_Name@N` the Windows SDK's own x86 import
+//! library carries.
+
+use std::collections::BTreeMap;
+
+use remu64::Result;
+use remu64::memory::MemoryTrait as _;
+
+use super::{ApiCall, CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, clock};
+
+/// The first handle this table hands out.
+///
+/// A multiple of four, inside 32 bits, and above `0x0400_0000` — the largest
+/// value a real Windows handle table can produce, since the documented
+/// per-process limit is 16,777,216 handles scaled by four. See the module docs
+/// for why each of those matters; the last one is what makes an unrecognised
+/// handle *provably* not one of this table's rather than merely unrecorded.
+pub const FIRST_OBJECT_HANDLE: u64 = 0x0800_0004;
+
+/// Distance between successive handles. Four, which is the kernel's own scale
+/// and leaves the bottom two bits clear for the user-mode tagging that real
+/// code masks off.
+pub const OBJECT_HANDLE_STRIDE: u64 = 4;
+
+/// One past the last handle this table will hand out.
+///
+/// A 32-bit guest holds a `HANDLE` in four bytes, so a value that does not fit
+/// there is not a wrong answer but a truncated one. Running out is a failure
+/// that names itself rather than a wrap back onto a live handle.
+pub const LAST_OBJECT_HANDLE: u64 = 0xFFFF_FFFC;
+
+/// `INVALID_HANDLE_VALUE`, which is `-1` and **not** what a failing
+/// `CreateEventW` returns — that is `NULL`. Both are here because the whole
+/// point of the numbering above is that a guest can tell the two apart.
+pub const INVALID_HANDLE_VALUE: u64 = u64::MAX;
+
+/// `WAIT_OBJECT_0`.
+pub const WAIT_OBJECT_0: u32 = 0;
+
+/// `WAIT_TIMEOUT`, i.e. `STATUS_TIMEOUT`.
+pub const WAIT_TIMEOUT: u32 = 0x0000_0102;
+
+/// `WAIT_FAILED`, the answer to a wait that could not be attempted at all.
+pub const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+
+/// `INFINITE`, the timeout with no answer. See the module docs, case 4.
+pub const INFINITE: u32 = 0xFFFF_FFFF;
+
+/// `MAXIMUM_WAIT_OBJECTS`, the cap on a `WaitForMultipleObjects` array.
+pub const MAXIMUM_WAIT_OBJECTS: u32 = 64;
+
+/// `CREATE_EVENT_MANUAL_RESET`, `CreateEventExW`'s spelling of what
+/// `CreateEventW` passes as its `bManualReset` argument.
+pub const CREATE_EVENT_MANUAL_RESET: u32 = 0x0000_0001;
+
+/// `CREATE_EVENT_INITIAL_SET`, likewise for `bInitialState`.
+pub const CREATE_EVENT_INITIAL_SET: u32 = 0x0000_0002;
+
+/// `CREATE_MUTEX_INITIAL_OWNER`, `CreateMutexExW`'s spelling of
+/// `CreateMutexW`'s `bInitialOwner`.
+pub const CREATE_MUTEX_INITIAL_OWNER: u32 = 0x0000_0001;
+
+/// `HANDLE_FLAG_INHERIT`.
+pub const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+
+/// `HANDLE_FLAG_PROTECT_FROM_CLOSE`, which makes [`close_handle`] fail.
+pub const HANDLE_FLAG_PROTECT_FROM_CLOSE: u32 = 0x0000_0002;
+
+/// `DUPLICATE_CLOSE_SOURCE`.
+pub const DUPLICATE_CLOSE_SOURCE: u32 = 0x0000_0001;
+
+/// `DUPLICATE_SAME_ACCESS`.
+pub const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
+
+/// `STATUS_SUCCESS`, which is what a successful [`nt_close`] returns.
+pub const STATUS_SUCCESS: u32 = 0;
+
+/// `STATUS_INVALID_HANDLE`, which is what `NtClose` returns where `CloseHandle`
+/// returns `FALSE`.
+///
+/// [`ntstatus::to_dos_error`](super::ntstatus::to_dos_error) maps it to
+/// [`ERROR_INVALID_HANDLE`], and this module's tests check that rather than
+/// restate it: the two answers to a double close are one fact in two
+/// vocabularies, and a version of this file where they disagreed would have a
+/// guest reading a different reason depending on which entry point it used.
+pub const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
+
+/// `ERROR_FILE_NOT_FOUND`, which is what opening a named object no one has
+/// created answers.
+pub const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+/// `ERROR_INVALID_HANDLE`.
+pub const ERROR_INVALID_HANDLE: u32 = 6;
+
+/// `ERROR_ACCESS_DENIED`, measured as the host's answer to
+/// `SetHandleInformation` on a pseudo-handle: it can be *read* — the answer is
+/// zero flags — and it cannot be written, because there is no handle-table
+/// entry to write to.
+pub const ERROR_ACCESS_DENIED: u32 = 5;
+
+/// `ERROR_INVALID_PARAMETER`.
+pub const ERROR_INVALID_PARAMETER: u32 = 87;
+
+/// `ERROR_ALREADY_EXISTS`, which a `Create*` that found an existing named
+/// object sets **while still succeeding** — the handle is real and the error
+/// code is how the caller learns it did not create the object.
+pub const ERROR_ALREADY_EXISTS: u32 = 183;
+
+/// `ERROR_NOT_OWNER`, the answer to releasing a mutex this thread does not
+/// hold.
+pub const ERROR_NOT_OWNER: u32 = 288;
+
+/// `ERROR_TOO_MANY_POSTS`, the answer to a `ReleaseSemaphore` that would take
+/// the count past its maximum.
+pub const ERROR_TOO_MANY_POSTS: u32 = 298;
+
+/// Which kind of object a handle names.
+///
+/// Three, and each one is here because the sample reaches it *and* because its
+/// whole state is knowable on a machine with one thread and no kernel. See the
+/// module docs for the table and for what that rules out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ObjectKind {
+    /// A manual- or auto-reset event.
+    Event,
+    /// A mutex, whose owner can only ever be the one thread.
+    Mutex,
+    /// A counted semaphore.
+    Semaphore,
+}
+
+impl ObjectKind {
+    /// What to call this kind in a failure message.
+    pub fn label(self) -> &'static str {
+        match self {
+            ObjectKind::Event => "event",
+            ObjectKind::Mutex => "mutex",
+            ObjectKind::Semaphore => "semaphore",
+        }
+    }
+}
+
+/// What one object is, and everything a guest can observe about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObjectState {
+    Event {
+        manual_reset: bool,
+        signalled: bool,
+    },
+    Mutex {
+        /// How many times the one thread has taken it. Zero is unowned, and
+        /// therefore signalled.
+        recursion: u32,
+    },
+    Semaphore {
+        count: i64,
+        maximum: i64,
+    },
+}
+
+impl ObjectState {
+    fn kind(&self) -> ObjectKind {
+        match self {
+            ObjectState::Event { .. } => ObjectKind::Event,
+            ObjectState::Mutex { .. } => ObjectKind::Mutex,
+            ObjectState::Semaphore { .. } => ObjectKind::Semaphore,
+        }
+    }
+
+    /// Whether a wait on this object would be satisfied right now.
+    ///
+    /// A mutex is always satisfiable, and that is the single-thread fact rather
+    /// than a shortcut: an unowned mutex is signalled to everyone, and an owned
+    /// one is owned by *this* thread — there is no other — so waiting on it is
+    /// the recursive acquisition Windows also grants immediately.
+    fn signalled(&self) -> bool {
+        match self {
+            ObjectState::Event { signalled, .. } => *signalled,
+            ObjectState::Mutex { .. } => true,
+            ObjectState::Semaphore { count, .. } => *count > 0,
+        }
+    }
+
+    /// Take the object, which is the half of a successful wait that changes
+    /// something.
+    fn acquire(&mut self) {
+        match self {
+            ObjectState::Event {
+                manual_reset,
+                signalled,
+            } => {
+                if !*manual_reset {
+                    *signalled = false;
+                }
+            }
+            ObjectState::Mutex { recursion } => *recursion += 1,
+            ObjectState::Semaphore { count, .. } => *count -= 1,
+        }
+    }
+}
+
+/// One object, and how many handles name it.
+#[derive(Debug, Clone)]
+struct KernelObject {
+    state: ObjectState,
+    /// The name it was created under, if any — kept so a failure can say which
+    /// object it was, and so [`HandleTable::forget_name`] can take it out of
+    /// the namespace when the last handle goes.
+    name: Option<String>,
+    /// How many live handles name this object. The object dies at zero, which
+    /// is what makes `DuplicateHandle` followed by one close leave a usable
+    /// handle behind.
+    handles: usize,
+}
+
+/// One handle: which object it names, and its per-handle flags.
+#[derive(Debug, Clone, Copy)]
+struct HandleEntry {
+    object: u32,
+    flags: u32,
+}
+
+/// What a handle is, from this table's point of view.
+///
+/// The three arms get three different answers; see the module docs for why the
+/// middle one is only separable because the numbering guarantees a real
+/// process's handles cannot collide with this table's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandleStatus {
+    /// This table handed it out and it is still open.
+    Live(ObjectKind),
+    /// This table handed it out and has taken it back.
+    Closed,
+    /// This table never handed it out.
+    Unknown,
+}
+
+/// What creating a named object did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateOutcome {
+    /// A new object, and the handle to it.
+    Created(u64),
+    /// A name that was already taken by an object of the same kind: a second
+    /// handle to the *same* object, and `ERROR_ALREADY_EXISTS` for the caller.
+    Existing(u64),
+    /// A name that is already taken by an object of a different kind. Windows
+    /// answers `NULL` with `ERROR_INVALID_HANDLE`, because the name resolves
+    /// and the object is not of the type asked for.
+    KindMismatch,
+    /// The handle space is exhausted; see [`LAST_OBJECT_HANDLE`].
+    Exhausted,
+}
+
+/// What closing a handle did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseOutcome {
+    /// It was live and is now closed.
+    Closed,
+    /// It carries [`HANDLE_FLAG_PROTECT_FROM_CLOSE`], so it is still open.
+    Protected,
+    /// It was already closed, or was never one of this table's.
+    NotOpen,
+}
+
+/// The guest's kernel objects and the handles that name them.
+///
+/// Kept outside guest memory, like the heap's bookkeeping and
+/// [`etw`](super::etw)'s registrations: a `HANDLE` is opaque on Windows too, so
+/// there is no layout behind it a guest could read and nothing an invented one
+/// would be faithful to.
+#[derive(Debug, Default)]
+pub struct HandleTable {
+    objects: BTreeMap<u32, KernelObject>,
+    handles: BTreeMap<u64, HandleEntry>,
+    /// The object namespace, keyed by kind *and* name because two kinds may not
+    /// share a name — that clash is [`CreateOutcome::KindMismatch`], and
+    /// keying by name alone would lose the kind that makes it detectable.
+    names: BTreeMap<(ObjectKind, String), u32>,
+    next_handle: u64,
+    next_object: u32,
+}
+
+impl HandleTable {
+    /// A table with no objects in it, which is where every run starts.
+    pub fn new() -> Self {
+        Self {
+            objects: BTreeMap::new(),
+            handles: BTreeMap::new(),
+            names: BTreeMap::new(),
+            next_handle: FIRST_OBJECT_HANDLE,
+            next_object: 1,
+        }
+    }
+
+    /// What `handle` is to this table.
+    ///
+    /// The `Closed` arm reads "at or above the first handle, below the next one
+    /// to be handed out, and not live", which is exact because handles are
+    /// monotonic and never reused.
+    pub fn status(&self, handle: u64) -> HandleStatus {
+        if let Some(entry) = self.handles.get(&handle) {
+            let kind = self.objects[&entry.object].state.kind();
+            return HandleStatus::Live(kind);
+        }
+        if (FIRST_OBJECT_HANDLE..self.next_handle).contains(&handle)
+            && (handle - FIRST_OBJECT_HANDLE).is_multiple_of(OBJECT_HANDLE_STRIDE)
+        {
+            return HandleStatus::Closed;
+        }
+        HandleStatus::Unknown
+    }
+
+    /// Whether `handle` is one of the two pseudo-handles, which are sentinels
+    /// rather than table entries. See the module docs for the two operations
+    /// that still have an exact answer for them.
+    pub fn is_pseudo_handle(handle: u64) -> bool {
+        handle == CURRENT_PROCESS_HANDLE || handle == CURRENT_THREAD_HANDLE
+    }
+
+    /// How many handles are open. Nothing in the shim path reads this; the
+    /// tests do, because "the object went away when its last handle closed" is
+    /// otherwise unobservable.
+    pub fn live_handles(&self) -> usize {
+        self.handles.len()
+    }
+
+    /// How many objects exist. Differs from [`live_handles`](Self::live_handles)
+    /// exactly when a handle has been duplicated or a name reopened.
+    pub fn live_objects(&self) -> usize {
+        self.objects.len()
+    }
+
+    /// Which kinds of object currently exist, so a test can put a floor under
+    /// how much of this table it actually exercised.
+    pub fn kinds_in_use(&self) -> Vec<ObjectKind> {
+        let mut kinds: Vec<ObjectKind> = self.objects.values().map(|o| o.state.kind()).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        kinds
+    }
+
+    /// The name `handle`'s object was created under, for a failure message.
+    pub fn name_of(&self, handle: u64) -> Option<&str> {
+        let entry = self.handles.get(&handle)?;
+        self.objects[&entry.object].name.as_deref()
+    }
+
+    /// A fresh handle naming `object`, or `None` when the space is exhausted.
+    fn issue(&mut self, object: u32) -> Option<u64> {
+        if self.next_handle > LAST_OBJECT_HANDLE {
+            return None;
+        }
+        let handle = self.next_handle;
+        self.next_handle += OBJECT_HANDLE_STRIDE;
+        self.handles
+            .insert(handle, HandleEntry { object, flags: 0 });
+        if let Some(entry) = self.objects.get_mut(&object) {
+            entry.handles += 1;
+        }
+        Some(handle)
+    }
+
+    /// Create an object, or find the one that already holds `name`.
+    fn create(&mut self, state: ObjectState, name: Option<&str>) -> CreateOutcome {
+        let kind = state.kind();
+        if let Some(name) = name {
+            let key = (kind, name.to_string());
+            if let Some(&existing) = self.names.get(&key) {
+                return match self.issue(existing) {
+                    Some(handle) => CreateOutcome::Existing(handle),
+                    None => CreateOutcome::Exhausted,
+                };
+            }
+            // A name held by a *different* kind resolves and then fails the
+            // type check, which is a different answer from "no such name".
+            if self
+                .names
+                .keys()
+                .any(|(other, held)| *other != kind && held == name)
+            {
+                return CreateOutcome::KindMismatch;
+            }
+        }
+
+        let id = self.next_object;
+        self.next_object += 1;
+        self.objects.insert(
+            id,
+            KernelObject {
+                state,
+                name: name.map(str::to_string),
+                handles: 0,
+            },
+        );
+        match self.issue(id) {
+            Some(handle) => {
+                if let Some(name) = name {
+                    self.names.insert((kind, name.to_string()), id);
+                }
+                CreateOutcome::Created(handle)
+            }
+            None => {
+                self.objects.remove(&id);
+                CreateOutcome::Exhausted
+            }
+        }
+    }
+
+    /// `CreateEventW`/`CreateEventA`/`CreateEventExW`.
+    pub fn create_event(
+        &mut self,
+        manual_reset: bool,
+        initial_state: bool,
+        name: Option<&str>,
+    ) -> CreateOutcome {
+        self.create(
+            ObjectState::Event {
+                manual_reset,
+                signalled: initial_state,
+            },
+            name,
+        )
+    }
+
+    /// `CreateMutexW`/`CreateMutexA`/`CreateMutexExW`.
+    ///
+    /// `initial_owner` is a recursion count of one rather than a separate owner
+    /// field, because there is one thread: "owned" and "owned by me" are the
+    /// same statement here, and a field holding a thread id would be a second
+    /// place for that to be recorded wrong.
+    pub fn create_mutex(&mut self, initial_owner: bool, name: Option<&str>) -> CreateOutcome {
+        self.create(
+            ObjectState::Mutex {
+                recursion: u32::from(initial_owner),
+            },
+            name,
+        )
+    }
+
+    /// `CreateSemaphoreW`/`CreateSemaphoreExW`. The caller has already checked
+    /// the counts; see [`create_semaphore_api`].
+    pub fn create_semaphore(
+        &mut self,
+        initial: i64,
+        maximum: i64,
+        name: Option<&str>,
+    ) -> CreateOutcome {
+        self.create(
+            ObjectState::Semaphore {
+                count: initial,
+                maximum,
+            },
+            name,
+        )
+    }
+
+    /// A second handle to the object called `name`, or `None` when no object of
+    /// that kind holds it.
+    pub fn open_named(&mut self, kind: ObjectKind, name: &str) -> Option<u64> {
+        let id = *self.names.get(&(kind, name.to_string()))?;
+        self.issue(id)
+    }
+
+    /// A second handle to whatever `handle` names, which is `DuplicateHandle`.
+    pub fn duplicate(&mut self, handle: u64) -> Option<u64> {
+        let object = self.handles.get(&handle)?.object;
+        self.issue(object)
+    }
+
+    /// `SetEvent`/`ResetEvent`. `None` when the handle does not name an event.
+    pub fn set_event(&mut self, handle: u64, signal: bool) -> Option<()> {
+        match &mut self.object_mut(handle)?.state {
+            ObjectState::Event { signalled, .. } => {
+                *signalled = signal;
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `handle`'s event is signalled. For tests and failure messages;
+    /// no shim reads it.
+    pub fn event_is_signalled(&self, handle: u64) -> Option<bool> {
+        match self.object(handle)?.state {
+            ObjectState::Event { signalled, .. } => Some(signalled),
+            _ => None,
+        }
+    }
+
+    /// `ReleaseMutex`. `Err(())` is `ERROR_NOT_OWNER`: the count is already
+    /// zero, so this thread does not hold it.
+    pub fn release_mutex(&mut self, handle: u64) -> Option<std::result::Result<(), ()>> {
+        match &mut self.object_mut(handle)?.state {
+            ObjectState::Mutex { recursion } => {
+                if *recursion == 0 {
+                    Some(Err(()))
+                } else {
+                    *recursion -= 1;
+                    Some(Ok(()))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// `ReleaseSemaphore`. `Ok(previous)` on success; `Err(())` when the
+    /// release would take the count past the maximum, which is
+    /// `ERROR_TOO_MANY_POSTS`.
+    pub fn release_semaphore(
+        &mut self,
+        handle: u64,
+        release: i64,
+    ) -> Option<std::result::Result<i64, ()>> {
+        match &mut self.object_mut(handle)?.state {
+            ObjectState::Semaphore { count, maximum } => {
+                let previous = *count;
+                if previous + release > *maximum {
+                    return Some(Err(()));
+                }
+                *count = previous + release;
+                Some(Ok(previous))
+            }
+            _ => None,
+        }
+    }
+
+    /// The count and maximum behind `handle`, for tests.
+    pub fn semaphore_counts(&self, handle: u64) -> Option<(i64, i64)> {
+        match self.object(handle)?.state {
+            ObjectState::Semaphore { count, maximum } => Some((count, maximum)),
+            _ => None,
+        }
+    }
+
+    /// How many times the one thread holds the mutex behind `handle`.
+    pub fn mutex_recursion(&self, handle: u64) -> Option<u32> {
+        match self.object(handle)?.state {
+            ObjectState::Mutex { recursion } => Some(recursion),
+            _ => None,
+        }
+    }
+
+    /// Whether a wait on `handle` would be satisfied right now, without taking
+    /// the object.
+    pub fn is_signalled(&self, handle: u64) -> Option<bool> {
+        Some(self.object(handle)?.state.signalled())
+    }
+
+    /// Take the object `handle` names, which is the state change a satisfied
+    /// wait makes. `None` when the handle is not live.
+    pub fn acquire(&mut self, handle: u64) -> Option<()> {
+        self.object_mut(handle)?.state.acquire();
+        Some(())
+    }
+
+    /// This handle's `HANDLE_FLAG_*` bits.
+    pub fn flags(&self, handle: u64) -> Option<u32> {
+        Some(self.handles.get(&handle)?.flags)
+    }
+
+    /// `SetHandleInformation`: replace the bits named by `mask` with those in
+    /// `flags`, leaving the rest alone.
+    pub fn set_flags(&mut self, handle: u64, mask: u32, flags: u32) -> Option<()> {
+        let entry = self.handles.get_mut(&handle)?;
+        entry.flags = (entry.flags & !mask) | (flags & mask);
+        Some(())
+    }
+
+    /// Close `handle`, dropping its object when the last handle to it goes.
+    pub fn close(&mut self, handle: u64) -> CloseOutcome {
+        let Some(entry) = self.handles.get(&handle).copied() else {
+            return CloseOutcome::NotOpen;
+        };
+        if entry.flags & HANDLE_FLAG_PROTECT_FROM_CLOSE != 0 {
+            return CloseOutcome::Protected;
+        }
+        self.handles.remove(&handle);
+        let dead = match self.objects.get_mut(&entry.object) {
+            Some(object) => {
+                object.handles = object.handles.saturating_sub(1);
+                object.handles == 0
+            }
+            None => false,
+        };
+        if dead {
+            self.forget_name(entry.object);
+            self.objects.remove(&entry.object);
+        }
+        CloseOutcome::Closed
+    }
+
+    /// Take an object out of the namespace, so a later `CreateEventW` with the
+    /// same name creates a new event rather than finding a dead one — which is
+    /// what Windows does when the last handle to a named object closes.
+    fn forget_name(&mut self, object: u32) {
+        self.names.retain(|_, &mut id| id != object);
+    }
+
+    fn object(&self, handle: u64) -> Option<&KernelObject> {
+        let entry = self.handles.get(&handle)?;
+        self.objects.get(&entry.object)
+    }
+
+    fn object_mut(&mut self, handle: u64) -> Option<&mut KernelObject> {
+        let entry = *self.handles.get(&handle)?;
+        self.objects.get_mut(&entry.object)
+    }
+}
+
+// ===========================================================================
+// The handlers
+// ===========================================================================
+
+/// Read an optional object name: `NULL` is an unnamed object, not an error.
+fn optional_wide_name(call: &ApiCall<'_>, pointer: u64) -> Result<Option<String>> {
+    if pointer == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(call.read_wide_string(pointer)?))
+    }
+}
+
+/// The ANSI half of [`optional_wide_name`].
+fn optional_ansi_name(call: &ApiCall<'_>, pointer: u64) -> Result<Option<String>> {
+    if pointer == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(call.read_c_string(pointer)?))
+    }
+}
+
+/// Turn a [`CreateOutcome`] into the `(HANDLE, GetLastError)` pair Windows
+/// produces, in one place so every `Create*` below agrees.
+///
+/// The `Existing` arm is the interesting one: it **succeeds** and sets
+/// `ERROR_ALREADY_EXISTS`, because that code is the only way a caller learns it
+/// opened rather than created. A shim that cleared the error there would leave
+/// a guest initialising a shared object twice.
+fn finish_create(call: &mut ApiCall<'_>, outcome: CreateOutcome) -> Result<u64> {
+    match outcome {
+        CreateOutcome::Created(handle) => Ok(handle),
+        CreateOutcome::Existing(handle) => {
+            call.set_last_error(ERROR_ALREADY_EXISTS)?;
+            Ok(handle)
+        }
+        CreateOutcome::KindMismatch => {
+            call.set_last_error(ERROR_INVALID_HANDLE)?;
+            Ok(0)
+        }
+        CreateOutcome::Exhausted => Err(call.fail(format!(
+            "the handle space is exhausted: this table hands out handles from {:#x} in steps of \
+             {} and has reached {:#x}, which is the largest value a 32-bit guest's HANDLE can \
+             hold. Wrapping would hand back a handle that is already live.",
+            FIRST_OBJECT_HANDLE, OBJECT_HANDLE_STRIDE, LAST_OBJECT_HANDLE
+        ))),
+    }
+}
+
+/// The failure for a handle this table never handed out.
+///
+/// One function so that every operation refuses in the same words, and so the
+/// reason travels with it: the object it names has a state this environment
+/// cannot know, and any answer would be an invention the guest acts on.
+fn unknown_handle(call: &ApiCall<'_>, handle: u64) -> remu64::EmulatorError {
+    call.fail(format!(
+        "handle {:#x} was not produced by this environment: it names a kernel object that came \
+         from an API this layer does not implement, or from the handle table of the process the \
+         dump was taken of. Its state is not knowable here, so answering would invent one. \
+         Handles this table hands out start at {:#x}.",
+        handle, FIRST_OBJECT_HANDLE
+    ))
+}
+
+/// `HANDLE CreateEventW(LPSECURITY_ATTRIBUTES lpEventAttributes,
+/// BOOL bManualReset, BOOL bInitialState, LPCWSTR lpName)` — four arguments.
+///
+/// The security attributes are read as a pointer and ignored, which is what
+/// this environment can honestly do with them: there is one process, one
+/// thread, and no security descriptor to apply. `bInheritHandle` inside the
+/// structure would matter only across a `CreateProcess` this layer does not
+/// have.
+pub fn create_event_w(call: &mut ApiCall<'_>) -> Result<u64> {
+    let _attributes = call.arg(0)?;
+    let manual_reset = call.arg_u32(1)? != 0;
+    let initial_state = call.arg_u32(2)? != 0;
+    let name_pointer = call.arg(3)?;
+    let name = optional_wide_name(call, name_pointer)?;
+    let outcome =
+        call.state_mut()
+            .objects
+            .create_event(manual_reset, initial_state, name.as_deref());
+    finish_create(call, outcome)
+}
+
+/// `HANDLE CreateEventA(LPSECURITY_ATTRIBUTES, BOOL bManualReset,
+/// BOOL bInitialState, LPCSTR lpName)` — the same four, with an ANSI name.
+pub fn create_event_a(call: &mut ApiCall<'_>) -> Result<u64> {
+    let _attributes = call.arg(0)?;
+    let manual_reset = call.arg_u32(1)? != 0;
+    let initial_state = call.arg_u32(2)? != 0;
+    let name_pointer = call.arg(3)?;
+    let name = optional_ansi_name(call, name_pointer)?;
+    let outcome =
+        call.state_mut()
+            .objects
+            .create_event(manual_reset, initial_state, name.as_deref());
+    finish_create(call, outcome)
+}
+
+/// `HANDLE CreateEventExW(LPSECURITY_ATTRIBUTES lpEventAttributes,
+/// LPCWSTR lpName, DWORD dwFlags, DWORD dwDesiredAccess)` — four arguments,
+/// and **the two booleans are now bits in `dwFlags`**.
+///
+/// That reordering is the whole reason this is a separate handler rather than
+/// an alias: `CreateEventW`'s second argument is `bManualReset` and this one's
+/// is the *name*. A shared body would read the name pointer as a boolean and
+/// create an auto-reset event for every named request.
+pub fn create_event_ex_w(call: &mut ApiCall<'_>) -> Result<u64> {
+    let _attributes = call.arg(0)?;
+    let name_pointer = call.arg(1)?;
+    let flags = call.arg_u32(2)?;
+    let _access = call.arg_u32(3)?;
+    let name = optional_wide_name(call, name_pointer)?;
+    let outcome = call.state_mut().objects.create_event(
+        flags & CREATE_EVENT_MANUAL_RESET != 0,
+        flags & CREATE_EVENT_INITIAL_SET != 0,
+        name.as_deref(),
+    );
+    finish_create(call, outcome)
+}
+
+/// `HANDLE OpenEventW(DWORD dwDesiredAccess, BOOL bInheritHandle,
+/// LPCWSTR lpName)` — three arguments.
+///
+/// A name no object holds answers `NULL` with `ERROR_FILE_NOT_FOUND`, which is
+/// the host's answer and is *not* a plausible zero: this machine's object
+/// namespace is exactly what this run created, so "no such object" is a fact
+/// about it rather than a limitation being papered over. A `NULL` name is
+/// `ERROR_INVALID_PARAMETER`; there is no such thing as opening the unnamed.
+pub fn open_event_w(call: &mut ApiCall<'_>) -> Result<u64> {
+    open_named(call, ObjectKind::Event)
+}
+
+/// `HANDLE OpenMutexW(DWORD, BOOL, LPCWSTR)` — see [`open_event_w`].
+pub fn open_mutex_w(call: &mut ApiCall<'_>) -> Result<u64> {
+    open_named(call, ObjectKind::Mutex)
+}
+
+/// `HANDLE OpenSemaphoreW(DWORD, BOOL, LPCWSTR)` — see [`open_event_w`].
+pub fn open_semaphore_w(call: &mut ApiCall<'_>) -> Result<u64> {
+    open_named(call, ObjectKind::Semaphore)
+}
+
+/// The body all three `Open*W` shims share: they differ only in which kind of
+/// object the name has to belong to.
+fn open_named(call: &mut ApiCall<'_>, kind: ObjectKind) -> Result<u64> {
+    let _access = call.arg_u32(0)?;
+    let _inherit = call.arg_u32(1)?;
+    let name_pointer = call.arg(2)?;
+    if name_pointer == 0 {
+        call.set_last_error(ERROR_INVALID_PARAMETER)?;
+        return Ok(0);
+    }
+    let name = call.read_wide_string(name_pointer)?;
+    match call.state_mut().objects.open_named(kind, &name) {
+        Some(handle) => Ok(handle),
+        None => {
+            call.set_last_error(ERROR_FILE_NOT_FOUND)?;
+            Ok(0)
+        }
+    }
+}
+
+/// `BOOL SetEvent(HANDLE hEvent)` — one argument.
+pub fn set_event(call: &mut ApiCall<'_>) -> Result<u64> {
+    signal_event(call, true)
+}
+
+/// `BOOL ResetEvent(HANDLE hEvent)` — one argument.
+pub fn reset_event(call: &mut ApiCall<'_>) -> Result<u64> {
+    signal_event(call, false)
+}
+
+/// The body behind `SetEvent` and `ResetEvent`.
+///
+/// A handle of the wrong *kind* — a mutex passed to `SetEvent` — is
+/// `ERROR_INVALID_HANDLE` rather than a loud failure: this table knows exactly
+/// what the handle names, so the guest has made a type error Windows also
+/// rejects, and there is an answer for it.
+fn signal_event(call: &mut ApiCall<'_>, signal: bool) -> Result<u64> {
+    let handle = call.arg(0)?;
+    match call.state().objects.status(handle) {
+        HandleStatus::Live(ObjectKind::Event) => {
+            call.state_mut().objects.set_event(handle, signal);
+            Ok(1)
+        }
+        HandleStatus::Live(_) | HandleStatus::Closed => {
+            call.set_last_error(ERROR_INVALID_HANDLE)?;
+            Ok(0)
+        }
+        HandleStatus::Unknown => Err(unknown_handle(call, handle)),
+    }
+}
+
+/// `HANDLE CreateMutexW(LPSECURITY_ATTRIBUTES, BOOL bInitialOwner,
+/// LPCWSTR lpName)` — three arguments.
+pub fn create_mutex_w(call: &mut ApiCall<'_>) -> Result<u64> {
+    let _attributes = call.arg(0)?;
+    let initial_owner = call.arg_u32(1)? != 0;
+    let name_pointer = call.arg(2)?;
+    let name = optional_wide_name(call, name_pointer)?;
+    let outcome = call
+        .state_mut()
+        .objects
+        .create_mutex(initial_owner, name.as_deref());
+    finish_create(call, outcome)
+}
+
+/// `HANDLE CreateMutexA(LPSECURITY_ATTRIBUTES, BOOL bInitialOwner,
+/// LPCSTR lpName)` — three arguments, ANSI name.
+pub fn create_mutex_a(call: &mut ApiCall<'_>) -> Result<u64> {
+    let _attributes = call.arg(0)?;
+    let initial_owner = call.arg_u32(1)? != 0;
+    let name_pointer = call.arg(2)?;
+    let name = optional_ansi_name(call, name_pointer)?;
+    let outcome = call
+        .state_mut()
+        .objects
+        .create_mutex(initial_owner, name.as_deref());
+    finish_create(call, outcome)
+}
+
+/// `HANDLE CreateMutexExW(LPSECURITY_ATTRIBUTES, LPCWSTR lpName,
+/// DWORD dwFlags, DWORD dwDesiredAccess)` — **four** arguments, one more than
+/// `CreateMutexW`, with the owner flag moved into `dwFlags` exactly as
+/// [`create_event_ex_w`] moves the event's two booleans.
+pub fn create_mutex_ex_w(call: &mut ApiCall<'_>) -> Result<u64> {
+    let _attributes = call.arg(0)?;
+    let name_pointer = call.arg(1)?;
+    let flags = call.arg_u32(2)?;
+    let _access = call.arg_u32(3)?;
+    let name = optional_wide_name(call, name_pointer)?;
+    let outcome = call
+        .state_mut()
+        .objects
+        .create_mutex(flags & CREATE_MUTEX_INITIAL_OWNER != 0, name.as_deref());
+    finish_create(call, outcome)
+}
+
+/// `BOOL ReleaseMutex(HANDLE hMutex)` — one argument.
+///
+/// A mutex nothing holds answers `FALSE` with `ERROR_NOT_OWNER`, which is the
+/// documented answer and is exact here: with one thread, "not held by the
+/// caller" and "not held" are the same condition.
+pub fn release_mutex(call: &mut ApiCall<'_>) -> Result<u64> {
+    let handle = call.arg(0)?;
+    match call.state().objects.status(handle) {
+        HandleStatus::Live(ObjectKind::Mutex) => {
+            match call.state_mut().objects.release_mutex(handle) {
+                Some(Ok(())) => Ok(1),
+                _ => {
+                    call.set_last_error(ERROR_NOT_OWNER)?;
+                    Ok(0)
+                }
+            }
+        }
+        HandleStatus::Live(_) | HandleStatus::Closed => {
+            call.set_last_error(ERROR_INVALID_HANDLE)?;
+            Ok(0)
+        }
+        HandleStatus::Unknown => Err(unknown_handle(call, handle)),
+    }
+}
+
+/// `HANDLE CreateSemaphoreW(LPSECURITY_ATTRIBUTES, LONG lInitialCount,
+/// LONG lMaximumCount, LPCWSTR lpName)` — four arguments.
+pub fn create_semaphore_w(call: &mut ApiCall<'_>) -> Result<u64> {
+    let _attributes = call.arg(0)?;
+    let initial = i64::from(call.arg_u32(1)? as i32);
+    let maximum = i64::from(call.arg_u32(2)? as i32);
+    let name_pointer = call.arg(3)?;
+    create_semaphore_api(call, initial, maximum, name_pointer)
+}
+
+/// `HANDLE CreateSemaphoreExW(LPSECURITY_ATTRIBUTES, LONG lInitialCount,
+/// LONG lMaximumCount, LPCWSTR lpName, DWORD dwFlags, DWORD dwDesiredAccess)`
+/// — **six** arguments, `_CreateSemaphoreExW@24`.
+///
+/// Unlike the `Ex` forms of the event and the mutex, this one does *not* move
+/// anything into its flags: the counts and the name keep their places and two
+/// arguments are appended. `dwFlags` is documented reserved and must be zero,
+/// so nothing here reads it for meaning.
+pub fn create_semaphore_ex_w(call: &mut ApiCall<'_>) -> Result<u64> {
+    let _attributes = call.arg(0)?;
+    let initial = i64::from(call.arg_u32(1)? as i32);
+    let maximum = i64::from(call.arg_u32(2)? as i32);
+    let name_pointer = call.arg(3)?;
+    let _flags = call.arg_u32(4)?;
+    let _access = call.arg_u32(5)?;
+    create_semaphore_api(call, initial, maximum, name_pointer)
+}
+
+/// The shared body, and the count validation both spellings need.
+///
+/// `lMaximumCount` must be positive and `lInitialCount` must be in
+/// `0..=lMaximumCount`; anything else is `NULL` with
+/// `ERROR_INVALID_PARAMETER`. The counts are `LONG`, so they are read as signed
+/// 32-bit values — a negative one arrives as a very large `DWORD` if it is not,
+/// and would pass a naive `initial <= maximum` test.
+fn create_semaphore_api(
+    call: &mut ApiCall<'_>,
+    initial: i64,
+    maximum: i64,
+    name_pointer: u64,
+) -> Result<u64> {
+    if maximum <= 0 || initial < 0 || initial > maximum {
+        call.set_last_error(ERROR_INVALID_PARAMETER)?;
+        return Ok(0);
+    }
+    let name = optional_wide_name(call, name_pointer)?;
+    let outcome = call
+        .state_mut()
+        .objects
+        .create_semaphore(initial, maximum, name.as_deref());
+    finish_create(call, outcome)
+}
+
+/// `BOOL ReleaseSemaphore(HANDLE hSemaphore, LONG lReleaseCount,
+/// LPLONG lpPreviousCount)` — three arguments.
+///
+/// The previous count is written **only on success**, which is what the host
+/// does and is the half a shim gets wrong: a guest that reads its out-parameter
+/// after a failure must find what it put there, not a count the call did not
+/// take.
+pub fn release_semaphore(call: &mut ApiCall<'_>) -> Result<u64> {
+    let handle = call.arg(0)?;
+    let release = i64::from(call.arg_u32(1)? as i32);
+    let previous_out = call.arg(2)?;
+
+    match call.state().objects.status(handle) {
+        HandleStatus::Live(ObjectKind::Semaphore) => {}
+        HandleStatus::Live(_) | HandleStatus::Closed => {
+            call.set_last_error(ERROR_INVALID_HANDLE)?;
+            return Ok(0);
+        }
+        HandleStatus::Unknown => return Err(unknown_handle(call, handle)),
+    }
+
+    if release <= 0 {
+        call.set_last_error(ERROR_INVALID_PARAMETER)?;
+        return Ok(0);
+    }
+
+    match call.state_mut().objects.release_semaphore(handle, release) {
+        Some(Ok(previous)) => {
+            if previous_out != 0 {
+                // `LPLONG` is a pointer to a 32-bit LONG at both widths, so
+                // this is an explicit 4-byte store rather than a pointer-width
+                // one: writing eight bytes into a 32-bit guest's `LONG` would
+                // overwrite the four bytes after it.
+                call.engine()
+                    .memory
+                    .write_u32(previous_out, previous as u32)?;
+            }
+            Ok(1)
+        }
+        _ => {
+            call.set_last_error(ERROR_TOO_MANY_POSTS)?;
+            Ok(0)
+        }
+    }
+}
+
+/// Wait on one handle, doing the state change if it is satisfied.
+///
+/// Returns `Ok(true)` when the object was taken. The four cases in the module
+/// docs are split between here and [`unsatisfied_wait`]: this is cases 1, and
+/// the caller decides 2 to 4.
+fn try_acquire(call: &mut ApiCall<'_>, handle: u64) -> Result<bool> {
+    if HandleTable::is_pseudo_handle(handle) {
+        // The current process and the current thread have not exited, so
+        // neither is signalled. Exact, not convenient.
+        return Ok(false);
+    }
+    match call.state().objects.status(handle) {
+        HandleStatus::Live(_) => {}
+        HandleStatus::Closed => return Ok(false),
+        HandleStatus::Unknown => return Err(unknown_handle(call, handle)),
+    }
+    if call.state().objects.is_signalled(handle) == Some(true) {
+        call.state_mut().objects.acquire(handle);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// What a wait that was not satisfied answers: cases 2, 3 and 4 of the module
+/// docs, in one place so the two `WaitFor*` families cannot diverge.
+///
+/// `what` names the object in the refusal, because "this run stopped in an
+/// infinite wait" is only actionable if it says *which*.
+fn unsatisfied_wait(call: &mut ApiCall<'_>, timeout: u32, what: &str) -> Result<u64> {
+    if timeout == INFINITE {
+        return Err(call.fail(format!(
+            "an INFINITE wait on {} that is not signalled cannot return. This emulator runs one \
+             instruction stream, so nothing can signal it while this call is blocked, and on \
+             Windows this call does not return either. WAIT_OBJECT_0 would say the object was \
+             signalled when it was not, and WAIT_TIMEOUT is a value INFINITE never produces — so \
+             there is no answer, and the run stops here rather than inventing one.",
+            what
+        )));
+    }
+    // Provably the whole interval: the only code that could signal the object
+    // is the code blocked in this call. The emulated clock moves by the full
+    // timeout, as `Sleep` does, so a guest timing its own wait sees it.
+    clock::sleep(call.engine(), timeout);
+    Ok(u64::from(WAIT_TIMEOUT))
+}
+
+/// How to describe the object behind `handle` in a refusal.
+fn describe(call: &ApiCall<'_>, handle: u64) -> String {
+    if handle == CURRENT_PROCESS_HANDLE {
+        return "the current process (which has not exited)".to_string();
+    }
+    if handle == CURRENT_THREAD_HANDLE {
+        return "the current thread (which has not exited)".to_string();
+    }
+    let kind = match call.state().objects.status(handle) {
+        HandleStatus::Live(kind) => kind.label(),
+        _ => "object",
+    };
+    match call.state().objects.name_of(handle) {
+        Some(name) => format!("the {} `{}` ({:#x})", kind, name, handle),
+        None => format!("the unnamed {} {:#x}", kind, handle),
+    }
+}
+
+/// `DWORD WaitForSingleObject(HANDLE hHandle, DWORD dwMilliseconds)` — two
+/// arguments.
+pub fn wait_for_single_object(call: &mut ApiCall<'_>) -> Result<u64> {
+    let handle = call.arg(0)?;
+    let timeout = call.arg_u32(1)?;
+    wait_one(call, handle, timeout)
+}
+
+/// `DWORD WaitForSingleObjectEx(HANDLE hHandle, DWORD dwMilliseconds,
+/// BOOL bAlertable)` — three arguments.
+///
+/// `bAlertable` is read and does not change the answer, and that is the same
+/// call [`clock::sleep_ex`](super::clock::sleep_ex) makes: the other outcome it
+/// enables is `WAIT_IO_COMPLETION`, which means an APC ran during the wait, and
+/// this environment has no APC queue for anything to have been queued on.
+pub fn wait_for_single_object_ex(call: &mut ApiCall<'_>) -> Result<u64> {
+    let handle = call.arg(0)?;
+    let timeout = call.arg_u32(1)?;
+    let _alertable = call.arg_u32(2)?;
+    wait_one(call, handle, timeout)
+}
+
+/// The body both single-object waits share.
+///
+/// A **closed** handle is `WAIT_FAILED` with `ERROR_INVALID_HANDLE`, not a
+/// timeout: the guest is waiting on something it already released, and Windows
+/// tells it so.
+fn wait_one(call: &mut ApiCall<'_>, handle: u64, timeout: u32) -> Result<u64> {
+    if !HandleTable::is_pseudo_handle(handle)
+        && call.state().objects.status(handle) == HandleStatus::Closed
+    {
+        call.set_last_error(ERROR_INVALID_HANDLE)?;
+        return Ok(u64::from(WAIT_FAILED));
+    }
+    if try_acquire(call, handle)? {
+        return Ok(u64::from(WAIT_OBJECT_0));
+    }
+    let what = describe(call, handle);
+    unsatisfied_wait(call, timeout, &what)
+}
+
+/// `DWORD WaitForMultipleObjects(DWORD nCount, const HANDLE *lpHandles,
+/// BOOL bWaitAll, DWORD dwMilliseconds)` — four arguments.
+pub fn wait_for_multiple_objects(call: &mut ApiCall<'_>) -> Result<u64> {
+    let count = call.arg_u32(0)?;
+    let handles = call.arg(1)?;
+    let wait_all = call.arg_u32(2)? != 0;
+    let timeout = call.arg_u32(3)?;
+    wait_many(call, count, handles, wait_all, timeout)
+}
+
+/// `DWORD WaitForMultipleObjectsEx(DWORD nCount, const HANDLE *lpHandles,
+/// BOOL bWaitAll, DWORD dwMilliseconds, BOOL bAlertable)` — five arguments.
+pub fn wait_for_multiple_objects_ex(call: &mut ApiCall<'_>) -> Result<u64> {
+    let count = call.arg_u32(0)?;
+    let handles = call.arg(1)?;
+    let wait_all = call.arg_u32(2)? != 0;
+    let timeout = call.arg_u32(3)?;
+    let _alertable = call.arg_u32(4)?;
+    wait_many(call, count, handles, wait_all, timeout)
+}
+
+/// The body both array waits share.
+///
+/// The array is read at the **guest's** pointer width, which is the only place
+/// in this module that distinction bites: a 32-bit guest's `HANDLE[]` has
+/// four-byte elements, and reading eight would take each handle glued to the
+/// one after it.
+///
+/// `bWaitAll` is all-or-nothing and the check comes before any acquisition, so
+/// a wait that cannot be satisfied leaves every object exactly as it found
+/// them. Taking three of four and then timing out would consume signals the
+/// guest was never told it had.
+fn wait_many(
+    call: &mut ApiCall<'_>,
+    count: u32,
+    array: u64,
+    wait_all: bool,
+    timeout: u32,
+) -> Result<u64> {
+    if count == 0 || count > MAXIMUM_WAIT_OBJECTS {
+        call.set_last_error(ERROR_INVALID_PARAMETER)?;
+        return Ok(u64::from(WAIT_FAILED));
+    }
+
+    // A null `lpHandles` is **not** checked, and that is measured rather than
+    // an omission: the host dereferences it and faults. Reading it here faults
+    // too, where Windows would, instead of turning an access violation into a
+    // documented error code the real call never returns.
+
+    let stride = call.teb_layout().pointer_bytes();
+    let mut handles = Vec::with_capacity(count as usize);
+    for index in 0..u64::from(count) {
+        handles.push(call.read_pointer(array + index * stride)?);
+    }
+
+    for &handle in &handles {
+        if !HandleTable::is_pseudo_handle(handle) {
+            match call.state().objects.status(handle) {
+                HandleStatus::Live(_) => {}
+                HandleStatus::Closed => {
+                    call.set_last_error(ERROR_INVALID_HANDLE)?;
+                    return Ok(u64::from(WAIT_FAILED));
+                }
+                HandleStatus::Unknown => return Err(unknown_handle(call, handle)),
+            }
+        }
+    }
+
+    if wait_all {
+        let all = handles.iter().all(|&handle| {
+            !HandleTable::is_pseudo_handle(handle)
+                && call.state().objects.is_signalled(handle) == Some(true)
+        });
+        if all {
+            for &handle in &handles {
+                call.state_mut().objects.acquire(handle);
+            }
+            return Ok(u64::from(WAIT_OBJECT_0));
+        }
+    } else {
+        for (index, &handle) in handles.iter().enumerate() {
+            if try_acquire(call, handle)? {
+                return Ok(u64::from(WAIT_OBJECT_0) + index as u64);
+            }
+        }
+    }
+
+    let what = if wait_all {
+        format!("all {} of the objects waited on", count)
+    } else {
+        format!("any of the {} objects waited on", count)
+    };
+    unsatisfied_wait(call, timeout, &what)
+}
+
+/// `BOOL CloseHandle(HANDLE hObject)` — one argument.
+///
+/// See the module docs for the three-way split. In short: a live handle closes
+/// and answers `TRUE`; a pseudo-handle answers `TRUE` and does nothing, which
+/// is what Windows documents; a handle this table already closed answers
+/// `FALSE` with `ERROR_INVALID_HANDLE`, because that is what a machine with no
+/// debugger attached answers; and a handle from somewhere else stops the run.
+pub fn close_handle(call: &mut ApiCall<'_>) -> Result<u64> {
+    match close(call)? {
+        CloseOutcome::Closed => Ok(1),
+        CloseOutcome::Protected | CloseOutcome::NotOpen => {
+            call.set_last_error(ERROR_INVALID_HANDLE)?;
+            Ok(0)
+        }
+    }
+}
+
+/// `NTSTATUS NtClose(HANDLE Handle)` — one argument, `_NtClose@4`, and the same
+/// object table under `ntdll`'s own name.
+///
+/// The *value* differs from [`close_handle`] and the behaviour does not: an
+/// `NTSTATUS` is not a `BOOL`, so success is `STATUS_SUCCESS` (zero, where
+/// `CloseHandle`'s success is one) and failure is [`STATUS_INVALID_HANDLE`].
+/// It does not touch `GetLastError`, because a native API does not — it is
+/// `RtlNtStatusToDosError` that turns its status into one, and
+/// [`ntstatus`](super::ntstatus) already implements that mapping.
+pub fn nt_close(call: &mut ApiCall<'_>) -> Result<u64> {
+    match close(call)? {
+        CloseOutcome::Closed => Ok(u64::from(STATUS_SUCCESS)),
+        CloseOutcome::Protected | CloseOutcome::NotOpen => Ok(u64::from(STATUS_INVALID_HANDLE)),
+    }
+}
+
+/// The close both spellings share, including the pseudo-handle case.
+fn close(call: &mut ApiCall<'_>) -> Result<CloseOutcome> {
+    let handle = call.arg(0)?;
+    if HandleTable::is_pseudo_handle(handle) {
+        // Windows documents that closing a pseudo-handle has no effect and
+        // succeeds. There is nothing here to release either, so the answer is
+        // the same for the same reason rather than by coincidence.
+        return Ok(CloseOutcome::Closed);
+    }
+    match call.state().objects.status(handle) {
+        HandleStatus::Unknown => Err(unknown_handle(call, handle)),
+        _ => Ok(call.state_mut().objects.close(handle)),
+    }
+}
+
+/// `BOOL DuplicateHandle(HANDLE hSourceProcessHandle, HANDLE hSourceHandle,
+/// HANDLE hTargetProcessHandle, LPHANDLE lpTargetHandle,
+/// DWORD dwDesiredAccess, BOOL bInheritHandle, DWORD dwOptions)` — **seven**
+/// arguments, `_DuplicateHandle@28`, the widest signature in this module.
+///
+/// Two things are refused rather than approximated:
+///
+/// * **A source or target process that is not this one.** There is one process
+///   here; a handle into another one names an object in an address space that
+///   does not exist.
+/// * **Duplicating a pseudo-handle.** See the module docs — the point of that
+///   idiom is to get a handle that is *not* `-2` and that can be closed, and
+///   this table has no thread object to hand one out for.
+///
+/// `DUPLICATE_CLOSE_SOURCE` is honoured, because it is a state change this
+/// table can make exactly, and it is the option a guest is most likely to
+/// notice: the source handle really is gone afterwards.
+pub fn duplicate_handle(call: &mut ApiCall<'_>) -> Result<u64> {
+    let source_process = call.arg(0)?;
+    let source = call.arg(1)?;
+    let target_process = call.arg(2)?;
+    let target_out = call.arg(3)?;
+    let _access = call.arg_u32(4)?;
+    let _inherit = call.arg_u32(5)?;
+    let options = call.arg_u32(6)?;
+
+    for (which, process) in [("source", source_process), ("target", target_process)] {
+        if process != CURRENT_PROCESS_HANDLE {
+            return Err(call.fail(format!(
+                "the {} process handle is {:#x} rather than the current-process pseudo-handle \
+                 {:#x}: this environment models one process, so a handle into another one names \
+                 an object in an address space that does not exist here",
+                which, process, CURRENT_PROCESS_HANDLE
+            )));
+        }
+    }
+
+    if HandleTable::is_pseudo_handle(source) {
+        return Err(call.fail(format!(
+            "cannot duplicate the pseudo-handle {:#x}: on Windows the duplicate is a real handle \
+             to this thread or process — one that is not equal to GetCurrentThread() and that \
+             CloseHandle really closes — and this object table models events, mutexes and \
+             semaphores only. Handing the pseudo-handle back would make a guest comparing the two \
+             find them equal where Windows finds them different.",
+            source
+        )));
+    }
+
+    match call.state().objects.status(source) {
+        HandleStatus::Live(_) => {}
+        HandleStatus::Closed => {
+            call.set_last_error(ERROR_INVALID_HANDLE)?;
+            return Ok(0);
+        }
+        HandleStatus::Unknown => return Err(unknown_handle(call, source)),
+    }
+
+    // A null `lpTargetHandle` **succeeds** and writes nothing — measured, and
+    // it is the documented way to spell "close the source and give me
+    // nothing", which is `DUPLICATE_CLOSE_SOURCE` with nowhere to put the
+    // duplicate. Returning `ERROR_INVALID_PARAMETER` there, which is what this
+    // handler did first, would fail a call the host completes.
+    if target_out != 0 {
+        let Some(duplicate) = call.state_mut().objects.duplicate(source) else {
+            return Err(call.fail("the handle space is exhausted"));
+        };
+        call.write_pointer(target_out, duplicate)?;
+    }
+    if options & DUPLICATE_CLOSE_SOURCE != 0 {
+        call.state_mut().objects.close(source);
+    }
+    Ok(1)
+}
+
+/// `BOOL GetHandleInformation(HANDLE hObject, LPDWORD lpdwFlags)` — two
+/// arguments.
+pub fn get_handle_information(call: &mut ApiCall<'_>) -> Result<u64> {
+    let handle = call.arg(0)?;
+    let out = call.arg(1)?;
+    let Some(flags) = handle_flags(call, handle)? else {
+        // Measured: the out-parameter is left exactly as the guest had it on
+        // the failing path, so nothing is written before this returns.
+        call.set_last_error(ERROR_INVALID_HANDLE)?;
+        return Ok(0);
+    };
+    // `LPDWORD`, so four bytes at both widths. A null pointer is not checked:
+    // the host dereferences it and faults, and so does this.
+    call.engine().memory.write_u32(out, flags)?;
+    Ok(1)
+}
+
+/// `BOOL SetHandleInformation(HANDLE hObject, DWORD dwMask, DWORD dwFlags)` —
+/// three arguments.
+///
+/// [`HANDLE_FLAG_PROTECT_FROM_CLOSE`] is real state here rather than a stored
+/// bit nothing reads: [`close_handle`] refuses a handle carrying it, which is
+/// what the flag is for.
+pub fn set_handle_information(call: &mut ApiCall<'_>) -> Result<u64> {
+    let handle = call.arg(0)?;
+    let mask = call.arg_u32(1)?;
+    let flags = call.arg_u32(2)?;
+    if HandleTable::is_pseudo_handle(handle) {
+        // Measured, and it is the one place the two halves of this pair
+        // disagree: a pseudo-handle *reads* as zero flags and **refuses** the
+        // write, with `ERROR_ACCESS_DENIED` rather than
+        // `ERROR_INVALID_HANDLE`. A shim that answered the same code to both
+        // would tell a guest the handle was bad when the host says it is fine
+        // and unwritable.
+        call.set_last_error(ERROR_ACCESS_DENIED)?;
+        return Ok(0);
+    }
+    if handle_flags(call, handle)?.is_none() {
+        call.set_last_error(ERROR_INVALID_HANDLE)?;
+        return Ok(0);
+    }
+    call.state_mut().objects.set_flags(handle, mask, flags);
+    Ok(1)
+}
+
+/// The per-handle flags, or `None` when this table has no flags to give, which
+/// is a closed handle.
+///
+/// A pseudo-handle reads as **zero flags** rather than as a failure, which is
+/// measured: `GetHandleInformation(GetCurrentThread(), &f)` succeeds on the
+/// host and reports `0`. That is exact rather than convenient — a pseudo-handle
+/// is neither inheritable nor protected from close, because it is not a handle
+/// table entry at all.
+///
+/// An **unknown** handle still stops the run, so the `None` here never stands
+/// in for "a handle from somewhere else".
+fn handle_flags(call: &ApiCall<'_>, handle: u64) -> Result<Option<u32>> {
+    if HandleTable::is_pseudo_handle(handle) {
+        return Ok(Some(0));
+    }
+    match call.state().objects.status(handle) {
+        HandleStatus::Live(_) => Ok(call.state().objects.flags(handle)),
+        HandleStatus::Closed => Ok(None),
+        HandleStatus::Unknown => Err(unknown_handle(call, handle)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The four numeric properties the module docs claim, checked rather than
+    /// asserted in prose. The last one is the load-bearing one: a real Windows
+    /// handle table cannot reach this base, which is what makes
+    /// [`HandleStatus::Unknown`] mean "not mine" rather than "not recorded".
+    #[test]
+    fn a_handle_is_a_multiple_of_four_that_is_neither_null_nor_invalid() {
+        let mut table = HandleTable::new();
+        let CreateOutcome::Created(first) = table.create_event(true, false, None) else {
+            panic!("an unnamed event is always created");
+        };
+        let CreateOutcome::Created(second) = table.create_event(true, false, None) else {
+            panic!("and so is the next one");
+        };
+
+        for handle in [first, second] {
+            assert_ne!(handle, 0, "NULL is CreateEventW's failure value");
+            assert_ne!(handle, INVALID_HANDLE_VALUE, "-1 is a different failure");
+            assert_ne!(handle, CURRENT_PROCESS_HANDLE);
+            assert_ne!(handle, CURRENT_THREAD_HANDLE);
+            assert!(
+                handle.is_multiple_of(4),
+                "{handle:#x} is not a multiple of four"
+            );
+            assert!(
+                handle <= u64::from(u32::MAX),
+                "a 32-bit HANDLE holds four bytes"
+            );
+            assert!(
+                handle > 0x0400_0000,
+                "{handle:#x} is inside the range a real process's handle table can produce, so a \
+                 dumped guest's own handle could collide with it"
+            );
+        }
+        assert_eq!(second - first, OBJECT_HANDLE_STRIDE);
+    }
+
+    /// The three-way status split, which is the whole reason handles are never
+    /// reused.
+    #[test]
+    fn a_closed_handle_is_distinguishable_from_one_this_table_never_issued() {
+        let mut table = HandleTable::new();
+        let CreateOutcome::Created(handle) = table.create_event(false, false, None) else {
+            panic!("created");
+        };
+        assert_eq!(table.status(handle), HandleStatus::Live(ObjectKind::Event));
+        assert_eq!(table.close(handle), CloseOutcome::Closed);
+        assert_eq!(
+            table.status(handle),
+            HandleStatus::Closed,
+            "a handle this table took back must stay recognisably its own"
+        );
+        assert_eq!(table.status(0x1234), HandleStatus::Unknown);
+        assert_eq!(table.status(FIRST_OBJECT_HANDLE + 2), HandleStatus::Unknown);
+
+        // And the next handle out is a *new* number, so a use-after-close can
+        // never land on somebody else's object.
+        let CreateOutcome::Created(next) = table.create_event(false, false, None) else {
+            panic!("created");
+        };
+        assert_ne!(next, handle);
+        assert_eq!(table.status(handle), HandleStatus::Closed);
+    }
+
+    /// An auto-reset event is consumed by the wait that takes it; a
+    /// manual-reset one is not. This is the state change that makes case 1 of
+    /// the wait rules a change rather than a read.
+    #[test]
+    fn taking_an_auto_reset_event_clears_it_and_a_manual_reset_one_survives() {
+        let mut table = HandleTable::new();
+        let CreateOutcome::Created(automatic) = table.create_event(false, true, None) else {
+            panic!("created");
+        };
+        let CreateOutcome::Created(manual) = table.create_event(true, true, None) else {
+            panic!("created");
+        };
+
+        assert_eq!(table.is_signalled(automatic), Some(true));
+        table.acquire(automatic);
+        assert_eq!(
+            table.event_is_signalled(automatic),
+            Some(false),
+            "an auto-reset event is reset by the wait that satisfies it"
+        );
+
+        table.acquire(manual);
+        assert_eq!(
+            table.event_is_signalled(manual),
+            Some(true),
+            "a manual-reset event stays signalled until ResetEvent"
+        );
+    }
+
+    /// With one thread, a mutex is always signalled — either it is free or this
+    /// thread already holds it — and the recursion count is what a wait moves.
+    #[test]
+    fn a_mutex_is_recursive_because_the_only_thread_that_can_own_it_is_this_one() {
+        let mut table = HandleTable::new();
+        let CreateOutcome::Created(mutex) = table.create_mutex(false, None) else {
+            panic!("created");
+        };
+        assert_eq!(table.mutex_recursion(mutex), Some(0));
+        assert_eq!(table.release_mutex(mutex), Some(Err(())), "not owned");
+
+        assert_eq!(table.is_signalled(mutex), Some(true));
+        table.acquire(mutex);
+        table.acquire(mutex);
+        assert_eq!(table.mutex_recursion(mutex), Some(2));
+        assert_eq!(table.release_mutex(mutex), Some(Ok(())));
+        assert_eq!(table.release_mutex(mutex), Some(Ok(())));
+        assert_eq!(
+            table.release_mutex(mutex),
+            Some(Err(())),
+            "one release per acquisition, and the third has nothing to release"
+        );
+    }
+
+    /// The semaphore's arithmetic, including the ceiling that is
+    /// `ERROR_TOO_MANY_POSTS`.
+    #[test]
+    fn a_semaphore_counts_down_on_a_wait_and_refuses_to_go_past_its_maximum() {
+        let mut table = HandleTable::new();
+        let CreateOutcome::Created(semaphore) = table.create_semaphore(1, 2, None) else {
+            panic!("created");
+        };
+        assert_eq!(table.semaphore_counts(semaphore), Some((1, 2)));
+        table.acquire(semaphore);
+        assert_eq!(table.semaphore_counts(semaphore), Some((0, 2)));
+        assert_eq!(
+            table.is_signalled(semaphore),
+            Some(false),
+            "a semaphore at zero is not signalled"
+        );
+        assert_eq!(table.release_semaphore(semaphore, 2), Some(Ok(0)));
+        assert_eq!(
+            table.release_semaphore(semaphore, 1),
+            Some(Err(())),
+            "the maximum is a ceiling, and going past it is refused rather than clamped"
+        );
+        assert_eq!(table.semaphore_counts(semaphore), Some((2, 2)));
+    }
+
+    /// The namespace: two creations of one name are one object, and the second
+    /// handle is a different number.
+    #[test]
+    fn a_named_object_is_found_again_rather_than_created_twice() {
+        let mut table = HandleTable::new();
+        let CreateOutcome::Created(first) = table.create_event(true, false, Some("shared")) else {
+            panic!("created");
+        };
+        let CreateOutcome::Existing(second) = table.create_event(true, false, Some("shared"))
+        else {
+            panic!("the second creation must find the first object");
+        };
+        assert_ne!(first, second, "two handles, one object");
+        assert_eq!(table.live_objects(), 1);
+        assert_eq!(table.live_handles(), 2);
+
+        table.set_event(first, true);
+        assert_eq!(
+            table.event_is_signalled(second),
+            Some(true),
+            "the two handles must name the same event"
+        );
+
+        // A different kind cannot take a name an event holds.
+        assert_eq!(
+            table.create_mutex(false, Some("shared")),
+            CreateOutcome::KindMismatch
+        );
+
+        // The name goes when the last handle does.
+        table.close(first);
+        assert_eq!(
+            table.open_named(ObjectKind::Event, "shared"),
+            Some(second + OBJECT_HANDLE_STRIDE)
+        );
+        table.close(second);
+        table.close(second + OBJECT_HANDLE_STRIDE);
+        assert_eq!(table.live_objects(), 0);
+        assert_eq!(table.open_named(ObjectKind::Event, "shared"), None);
+    }
+
+    /// A duplicate outlives the handle it was made from, which is the only
+    /// observable difference between a reference-counted object table and a map
+    /// from handle to state.
+    #[test]
+    fn a_duplicate_keeps_the_object_alive_after_its_source_closes() {
+        let mut table = HandleTable::new();
+        let CreateOutcome::Created(source) = table.create_event(true, true, None) else {
+            panic!("created");
+        };
+        let duplicate = table.duplicate(source).expect("a handle is available");
+        assert_ne!(duplicate, source);
+        assert_eq!(table.live_objects(), 1);
+
+        table.close(source);
+        assert_eq!(
+            table.event_is_signalled(duplicate),
+            Some(true),
+            "the object must survive its first handle"
+        );
+        table.close(duplicate);
+        assert_eq!(table.live_objects(), 0);
+    }
+
+    /// `HANDLE_FLAG_PROTECT_FROM_CLOSE` is state a close honours, and the mask
+    /// leaves the other bits alone.
+    #[test]
+    fn protect_from_close_refuses_the_close_and_the_mask_is_a_mask() {
+        let mut table = HandleTable::new();
+        let CreateOutcome::Created(handle) = table.create_event(true, false, None) else {
+            panic!("created");
+        };
+        assert_eq!(table.flags(handle), Some(0));
+
+        table.set_flags(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        assert_eq!(table.flags(handle), Some(HANDLE_FLAG_INHERIT));
+
+        table.set_flags(
+            handle,
+            HANDLE_FLAG_PROTECT_FROM_CLOSE,
+            HANDLE_FLAG_PROTECT_FROM_CLOSE,
+        );
+        assert_eq!(
+            table.flags(handle),
+            Some(HANDLE_FLAG_INHERIT | HANDLE_FLAG_PROTECT_FROM_CLOSE),
+            "a mask that names one bit must not clear the other"
+        );
+        assert_eq!(table.close(handle), CloseOutcome::Protected);
+        assert_eq!(table.status(handle), HandleStatus::Live(ObjectKind::Event));
+
+        table.set_flags(handle, HANDLE_FLAG_PROTECT_FROM_CLOSE, 0);
+        assert_eq!(table.close(handle), CloseOutcome::Closed);
+    }
+
+    /// The two spellings of a double close say the same thing in two
+    /// vocabularies, and this is where that is checked rather than restated:
+    /// `NtClose`'s status must map onto `CloseHandle`'s error code.
+    #[test]
+    fn the_native_status_for_a_bad_handle_maps_to_the_win32_error_for_one() {
+        assert_eq!(
+            super::super::ntstatus::to_dos_error(STATUS_INVALID_HANDLE),
+            ERROR_INVALID_HANDLE,
+            "NtClose and CloseHandle must give a guest the same reason"
+        );
+    }
+
+    /// The kinds a test can put a floor under.
+    #[test]
+    fn the_table_reports_which_kinds_of_object_it_holds() {
+        let mut table = HandleTable::new();
+        assert!(table.kinds_in_use().is_empty());
+        table.create_event(true, false, None);
+        table.create_mutex(false, None);
+        table.create_semaphore(1, 1, None);
+        assert_eq!(
+            table.kinds_in_use(),
+            vec![ObjectKind::Event, ObjectKind::Mutex, ObjectKind::Semaphore]
+        );
+    }
+}

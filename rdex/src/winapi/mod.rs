@@ -48,7 +48,10 @@
 //!   `ERROR_INVALID_HANDLE` would be *honest and useless*, because the only
 //!   guests that reach a `CloseHandle` are ones that got the handle from a
 //!   `CreateFile`/`CreateEvent` that already halted. It enters the tree with the
-//!   object table, not before.
+//!   object table, not before. **The object table was built two waves later
+//!   and both names are implemented — see [`object`].** The entry condition
+//!   held exactly: `CloseHandle` alone was worth 43 entry points and the
+//!   objects it can now close carry it to 333.
 //! * **`TerminateProcess` (1,547) and `NtTerminateProcess` (713).** These do not
 //!   return, and "the guest asked to exit" is a *run outcome* rather than a
 //!   return value — it belongs to the executor's stop conditions, next to the
@@ -113,7 +116,7 @@
 //!   13 for 226, `CloseHandle`+`NtClose` for 40.** They rank well and they are
 //!   not refused on principle; they are the object table `CloseHandle`'s
 //!   refusal above already names as their entry condition, and building it is a
-//!   project rather than a shim.
+//!   project rather than a shim. **Built — see the next section.**
 //! * **The registry — 15 names for 153.** Unchanged from the plan's answer:
 //!   three functions backed by a caller-supplied key/value map, when a target
 //!   needs them.
@@ -134,7 +137,49 @@
 //!   has a single honest answer, and note that neither is reached by any entry
 //!   point in the sample.
 //!
-//! The refusals the tree already carries stand: the x64 unwinder trio and
+//! # The wave that built the object table, and what it still refuses
+//!
+//! The three clusters above were one design rather than fifty shims: every
+//! name in them was blocked on a `HANDLE` that names an object with state.
+//! [`object`] is that table, and the measurement it was built from is worth
+//! keeping because it reproduces the previous wave's to within seven entry
+//! points on a baseline fifteen shims larger. All figures are marginal over
+//! the 141-shim, 17,104-entry-point baseline, out of 43,371:
+//!
+//! | cluster | names | marginal gain |
+//! |---|---|---|
+//! | events and waits (the previous wave's thirteen) | 13 | **+215** (it measured +226) |
+//! | files | 20 | **+131** (it measured +148) |
+//! | `CloseHandle` + `NtClose` | 2 | **+43** (it measured +40) |
+//! | all three together | 35 | **+421** (it measured +414) |
+//!
+//! So the +414 was real and it is *not* the sum of its parts — the three
+//! overlap, and the union is worth more than any two of them, because an entry
+//! point blocked on both an event and a file is unlocked only by both.
+//!
+//! What was **taken** is the object table's own cluster: events, mutexes,
+//! semaphores, the waits over them, the two spellings of a close,
+//! `DuplicateHandle` and the handle-flag pair. Twenty-four names, **+333
+//! measured**, 39.4 % to 40.2 % of the sample's entry points.
+//!
+//! What was refused, with the price:
+//!
+//! * **Files — a further +148, the most expensive refusal in this tree after
+//!   the unwinder trio.** An event's state is a closed system: nothing outside
+//!   this machine can change it, so every answer about one is the answer
+//!   Windows would give. A file's *contents* are not knowable at all — there is
+//!   no filesystem here and no dump captured one — so a `CreateFileW` that
+//!   answered would owe a `ReadFile` bytes nobody wrote. See [`object`] for
+//!   the full argument and for what a file cluster would need first.
+//! * **The `Nt*` event and wait forms — +3 for six names.** Refused on price,
+//!   not on principle: they are the same objects under `ntdll`'s names and
+//!   this table could serve them, but each carries a different marshalling to
+//!   get wrong (`OBJECT_ATTRIBUTES`, a `PLARGE_INTEGER` timeout with a sign
+//!   convention) for a fiftieth of what the Win32 spelling buys. `NtClose` is
+//!   the exception and is implemented: one `HANDLE` argument, 1,413 entry
+//!   points, and `CloseHandle`'s body exactly.
+//!
+//! //! The refusals the tree already carries stand: the x64 unwinder trio and
 //! `_CxxThrowException` (see the plan), the SList interlocked operations (see
 //! [`sync`]), and `LocalAlloc`'s `LMEM_MOVEABLE` (see [`local_heap`]).
 
@@ -149,6 +194,7 @@ pub mod loader;
 pub mod local_heap;
 pub mod memory;
 pub mod ntstatus;
+pub mod object;
 pub mod shim_abi;
 pub mod sync;
 pub mod task_memory;
@@ -176,6 +222,13 @@ pub use fls::{FLS_OUT_OF_INDEXES, FlsSlots};
 pub use heap::{
     DEFAULT_HEAP_BASE, DEFAULT_HEAP_SIZE, HEAP_REALLOC_IN_PLACE_ONLY, HEAP_ZERO_MEMORY,
     HeapAllocator,
+};
+pub use object::{
+    CREATE_EVENT_INITIAL_SET, CREATE_EVENT_MANUAL_RESET, CREATE_MUTEX_INITIAL_OWNER,
+    DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, FIRST_OBJECT_HANDLE, HANDLE_FLAG_INHERIT,
+    HANDLE_FLAG_PROTECT_FROM_CLOSE, HandleStatus, HandleTable, INFINITE, INVALID_HANDLE_VALUE,
+    MAXIMUM_WAIT_OBJECTS, OBJECT_HANDLE_STRIDE, ObjectKind, WAIT_FAILED, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 pub use shim_abi::ShimAbi;
 pub use sync::{CRITICAL_SECTION_SIZE, DEBUG_INFO_NOT_PRESENT, LOCK_COUNT_HELD, LOCK_COUNT_UNHELD};
@@ -280,6 +333,13 @@ pub struct WinEnvState {
     /// The dump's module list, snapshotted at construction so a handler does
     /// not have to borrow the process.
     pub modules: Vec<ModuleInfo>,
+    /// The kernel objects the guest holds handles to, and the handles that
+    /// name them.
+    ///
+    /// Outside guest memory for the reason the heap's bookkeeping is: a
+    /// `HANDLE` is opaque on Windows too, so there is nothing an invented
+    /// layout would be faithful to. See [`object`].
+    pub objects: HandleTable,
     /// Which address ranges `VirtualAlloc` has reserved. The engine's memory
     /// knows what is *mapped*; only this knows what is *reserved*, which is the
     /// difference between a page that faults and a page that does not exist.
@@ -666,6 +726,7 @@ impl WindowsEnvironment {
                 tls: TlsSlots::new(),
                 fls: FlsSlots::new(),
                 etw: EtwProviders::new(),
+                objects: HandleTable::new(),
                 teb,
                 teb_layout: TebLayout::for_architecture(ProcessArchitecture::X64)
                     .expect("x64 is an architecture rdex has a TEB layout for"),
@@ -1563,6 +1624,126 @@ impl WindowsEnvironment {
             etw::event_write_transfer,
         )?;
         self.register("EtwTraceMessage", ShimAbi::Cdecl, etw::trace_message)?;
+
+        // The kernel object table: events, mutexes, semaphores, the waits over
+        // them, and the two spellings of a close. See [`object`] for the
+        // numbering of a `HANDLE`, for what a wait can and cannot answer on a
+        // machine with one thread, and for what is refused with the measured
+        // price of each refusal.
+        //
+        // **Every count below is the API's declared parameter count**, read
+        // from the declaration in the comment beside it and never from the
+        // handler body, whose highest `arg(i)` is only a lower bound. Nothing
+        // here is `ULONGLONG`-shaped — a `HANDLE` is pointer-sized and a
+        // `DWORD`, `LONG` or `BOOL` is four bytes, so each is one slot at both
+        // widths and the slot count and the parameter count coincide, which is
+        // exactly what is *not* true of [`etw`]'s `REGHANDLE`.
+        //
+        // | declaration | slots | decoration |
+        // |---|---|---|
+        // | `CreateEventW(LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCWSTR)` | 4 | `@16` |
+        // | `CreateEventExW(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD)` | 4 | `@16` |
+        // | `OpenEventW(DWORD, BOOL, LPCWSTR)` | 3 | `@12` |
+        // | `SetEvent(HANDLE)` / `ResetEvent(HANDLE)` | 1 | `@4` |
+        // | `CreateMutexW(LPSECURITY_ATTRIBUTES, BOOL, LPCWSTR)` | 3 | `@12` |
+        // | `CreateMutexExW(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD)` | 4 | `@16` |
+        // | `ReleaseMutex(HANDLE)` | 1 | `@4` |
+        // | `CreateSemaphoreW(LPSECURITY_ATTRIBUTES, LONG, LONG, LPCWSTR)` | 4 | `@16` |
+        // | `CreateSemaphoreExW(LPSECURITY_ATTRIBUTES, LONG, LONG, LPCWSTR, DWORD, DWORD)` | 6 | `@24` |
+        // | `ReleaseSemaphore(HANDLE, LONG, LPLONG)` | 3 | `@12` |
+        // | `WaitForSingleObject(HANDLE, DWORD)` | 2 | `@8` |
+        // | `WaitForSingleObjectEx(HANDLE, DWORD, BOOL)` | 3 | `@12` |
+        // | `WaitForMultipleObjects(DWORD, const HANDLE*, BOOL, DWORD)` | 4 | `@16` |
+        // | `WaitForMultipleObjectsEx(DWORD, const HANDLE*, BOOL, DWORD, BOOL)` | 5 | `@20` |
+        // | `CloseHandle(HANDLE)` / `NtClose(HANDLE)` | 1 | `@4` |
+        // | `DuplicateHandle(HANDLE, HANDLE, HANDLE, LPHANDLE, DWORD, BOOL, DWORD)` | 7 | `@28` |
+        // | `GetHandleInformation(HANDLE, LPDWORD)` | 2 | `@8` |
+        // | `SetHandleInformation(HANDLE, DWORD, DWORD)` | 3 | `@12` |
+        //
+        // The `Ex` forms are separate handlers rather than aliases because
+        // three of them **move a parameter**: `CreateEventExW`'s second
+        // argument is the name where `CreateEventW`'s is `bManualReset`. A
+        // shared body would read a name pointer as a boolean.
+        self.register("CreateEventA", ShimAbi::stdcall(4), object::create_event_a)?;
+        self.register("CreateEventW", ShimAbi::stdcall(4), object::create_event_w)?;
+        self.register(
+            "CreateEventExW",
+            ShimAbi::stdcall(4),
+            object::create_event_ex_w,
+        )?;
+        self.register("OpenEventW", ShimAbi::stdcall(3), object::open_event_w)?;
+        self.register("SetEvent", ShimAbi::stdcall(1), object::set_event)?;
+        self.register("ResetEvent", ShimAbi::stdcall(1), object::reset_event)?;
+
+        self.register("CreateMutexA", ShimAbi::stdcall(3), object::create_mutex_a)?;
+        self.register("CreateMutexW", ShimAbi::stdcall(3), object::create_mutex_w)?;
+        self.register(
+            "CreateMutexExW",
+            ShimAbi::stdcall(4),
+            object::create_mutex_ex_w,
+        )?;
+        self.register("OpenMutexW", ShimAbi::stdcall(3), object::open_mutex_w)?;
+        self.register("ReleaseMutex", ShimAbi::stdcall(1), object::release_mutex)?;
+
+        self.register(
+            "CreateSemaphoreW",
+            ShimAbi::stdcall(4),
+            object::create_semaphore_w,
+        )?;
+        self.register(
+            "CreateSemaphoreExW",
+            ShimAbi::stdcall(6),
+            object::create_semaphore_ex_w,
+        )?;
+        self.register(
+            "OpenSemaphoreW",
+            ShimAbi::stdcall(3),
+            object::open_semaphore_w,
+        )?;
+        self.register(
+            "ReleaseSemaphore",
+            ShimAbi::stdcall(3),
+            object::release_semaphore,
+        )?;
+
+        self.register(
+            "WaitForSingleObject",
+            ShimAbi::stdcall(2),
+            object::wait_for_single_object,
+        )?;
+        self.register(
+            "WaitForSingleObjectEx",
+            ShimAbi::stdcall(3),
+            object::wait_for_single_object_ex,
+        )?;
+        self.register(
+            "WaitForMultipleObjects",
+            ShimAbi::stdcall(4),
+            object::wait_for_multiple_objects,
+        )?;
+        self.register(
+            "WaitForMultipleObjectsEx",
+            ShimAbi::stdcall(5),
+            object::wait_for_multiple_objects_ex,
+        )?;
+
+        self.register("CloseHandle", ShimAbi::stdcall(1), object::close_handle)?;
+        self.register("NtClose", ShimAbi::stdcall(1), object::nt_close)?;
+        self.register(
+            "DuplicateHandle",
+            ShimAbi::stdcall(7),
+            object::duplicate_handle,
+        )?;
+        self.register(
+            "GetHandleInformation",
+            ShimAbi::stdcall(2),
+            object::get_handle_information,
+        )?;
+        self.register(
+            "SetHandleInformation",
+            ShimAbi::stdcall(3),
+            object::set_handle_information,
+        )?;
 
         self.register(
             "OutputDebugStringA",

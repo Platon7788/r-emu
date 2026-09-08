@@ -188,13 +188,16 @@ fn a_32_bit_trampoline_pops_a_one_argument_stdcall_shim() {
 /// registered argument count, each name taken from the environment's own
 /// registration so the count under test is the one the crate registered.
 ///
-/// The set of counts is asserted rather than assumed, and it is **not** a
-/// contiguous range: `0, 1, 2, 3, 4, 5, 7`. Six is missing because no shim in
-/// this set takes six slots, and seven arrived with `EventWriteTransfer`, whose
-/// six declared parameters occupy seven slots — a `REGHANDLE` is `ULONGLONG`
-/// and takes two of them at 32 bits. Pinning the list exactly is the point: a
-/// count that silently disappeared would leave the arity it exercised untested,
-/// and a `0..=5` loop would have skipped seven entirely.
+/// The set of counts is asserted rather than assumed: `0, 1, 2, 3, 4, 5, 6, 7`.
+/// Seven arrived with `EventWriteTransfer`, whose six declared parameters
+/// occupy seven slots — a `REGHANDLE` is `ULONGLONG` and takes two of them at
+/// 32 bits — and it is the one a `0..=5` loop would have skipped entirely.
+///
+/// **Six was missing until the kernel object table**, because no shim took six
+/// slots; `CreateSemaphoreExW` does, with six declared parameters and no wide
+/// one among them. Pinning the list exactly is what turned that into a red
+/// build rather than a silently unexercised arity: the wave that added the
+/// object table had to come here and say so.
 #[test]
 fn the_pop_matches_the_registered_count_for_every_arity() {
     let mut survey = executor();
@@ -210,8 +213,8 @@ fn the_pop_matches_the_registered_count_for_every_arity() {
     // that matched nothing, a registration path that stopped recording the ABI
     // — every assertion below would vacuously pass.
     assert!(
-        arities.len() >= 104,
-        "the environment registers 106 __stdcall shims; only {} came back with a count",
+        arities.len() >= 128,
+        "the environment registers 130 __stdcall shims; only {} came back with a count",
         arities.len()
     );
     let mut seen: Vec<u8> = arities.iter().map(|(_, argc)| *argc).collect();
@@ -219,15 +222,15 @@ fn the_pop_matches_the_registered_count_for_every_arity() {
     seen.dedup();
     assert_eq!(
         seen,
-        vec![0, 1, 2, 3, 4, 5, 7],
+        vec![0, 1, 2, 3, 4, 5, 6, 7],
         "every registered arity must be exercised, or the pop is only checked at the widths that \
-         happen to be common. Seven is `EventWriteTransfer`'s, and it is the one a `0..=5` sweep \
-         would have missed"
+         happen to be common. Seven is `EventWriteTransfer`'s and six is \
+         `CreateSemaphoreExW`'s, and both are ones a `0..=5` sweep would have missed"
     );
 
     // One name per distinct arity is enough: the pop is `4 * argc` and the
-    // handler is irrelevant to it, so running all 106 would repeat the same
-    // seven measurements fifteen times over. The loop is over the counts that
+    // handler is irrelevant to it, so running all 130 would repeat the same
+    // eight measurements sixteen times over. The loop is over the counts that
     // were just measured, not over a range this file chose.
     for arity in seen.iter().copied() {
         let (name, argc) = arities

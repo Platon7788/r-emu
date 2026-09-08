@@ -37,7 +37,7 @@
 //! | every `pub fn` in `rdex/src` | **457** | not answerable — below |
 //! | the public API surface: `pub fn` reachable from the crate root | **446** | not answerable — below |
 //! | the item names `lib.rs` re-exports | **58** | types and functions mixed; not a unit |
-//! | **registered Windows APIs** | **141** | *this file* |
+//! | **registered Windows APIs** | **165** | *this file* |
 //!
 //! The public-API figure is 457 less the **11** `pub fn`s that sit inside
 //! private inline modules of `winapi/mod.rs` (`heap_api`, `tls_api`,
@@ -66,7 +66,7 @@
 //! defined many times over and every call site matches all of them. A number
 //! that cannot be made much worse is not a measurement of anything.
 //!
-//! The 141 registered APIs are the part of the crate that **carries the
+//! The 165 registered APIs are the part of the crate that **carries the
 //! claims**. `WindowsEnvironment::implemented_names()` is what
 //! `remu64-coverage --imports --have <list>` is driven from, and the fraction
 //! of a real binary corpus's entry points that never meet a missing API is
@@ -75,7 +75,7 @@
 //!
 //! It is also, by a long way, the largest single thing in the crate:
 //! `rdex/src/winapi/**` is **291 of the 643** functions, 45 % of it, and the
-//! 141 names are the surface through which every one of them is reached by a
+//! 165 names are the surface through which every one of them is reached by a
 //! guest. The remainder — the PE loader, the minidump loader, the Win32/Win64
 //! ABI, the PEB — is ranked in this task's report, with the choke point each
 //! one would need, rather than guessed at here.
@@ -649,8 +649,9 @@ fn report(text: &str) {
 
 /// The floor on the population itself.
 ///
-/// **126** when this was written and **141** after X10's Tier 3, and the floor
-/// sits *exactly* on the measurement rather than below it. That is deliberate,
+/// **126** when this was written, **141** after X10's Tier 3 and **165** after
+/// the kernel object table, and the floor sits *exactly* on the measurement
+/// rather than below it. That is deliberate,
 /// and it is the one place this file departs from `winapi_test.rs`'s weaker
 /// version of the same idea (`names.len() >= 60`).
 ///
@@ -662,17 +663,23 @@ fn report(text: &str) {
 /// Removing a shim is removing a claim: it is a row out of the list
 /// `remu64-coverage --imports --have` is driven from. So it is red, and a
 /// deliberate removal moves this number with the reason beside it.
-const POPULATION_FLOOR: usize = 141;
+const POPULATION_FLOOR: usize = 165;
 
 /// The floor on how many sibling test binaries this file re-runs.
 ///
-/// **19** at the commit that added it — every `.rs` under `rdex/tests/` less
-/// this file — and, like [`POPULATION_FLOOR`], it sits on the measurement. A
-/// floor and not a pin, so adding a test file is not a red build; on the
-/// measurement rather than below it, so *losing* one is, because the whole
-/// number is "what did these binaries call" and a version of it that found
-/// three of them would answer confidently and mean nothing.
-const BINARY_FLOOR: usize = 19;
+/// **19** at the commit that added it, **21** now — every `.rs` under
+/// `rdex/tests/` less this file — and, like [`POPULATION_FLOOR`], it sits on
+/// the measurement. A floor and not a pin, so adding a test file is not a red
+/// build; on the measurement rather than below it, so *losing* one is, because
+/// the whole number is "what did these binaries call" and a version of it that
+/// found three of them would answer confidently and mean nothing.
+///
+/// It sat at 19 against a measured 21 for two commits, which is the failure the
+/// rule above exists to prevent: a floor that has drifted below the measurement
+/// still passes while silently tolerating the loss of two binaries. The two are
+/// `mode32_disassembly_test` and `handler_trace_loop`. Raise this in the same
+/// commit that adds a test file under `rdex/tests/`.
+const BINARY_FLOOR: usize = 21;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///
@@ -696,6 +703,13 @@ const BINARY_FLOOR: usize = 19;
 /// none of them landed in this bucket, which is the ratchet doing the job it
 /// was built for: a wave that adds names faster than it adds tests moves this
 /// number, and moving it is red rather than a note in a report.
+///
+/// **Still 18 at a population of 165.** The kernel object table added
+/// twenty-four names in one design, which is exactly the shape this ceiling
+/// exists to catch — a burst of registrations outrunning the tests behind
+/// them. It did not rise, and it was **not raised to make room**: every one of
+/// the twenty-four is called by a test in `winapi_test.rs` that names it, and
+/// seven of them by a host comparison as well.
 const NEVER_CALLED_CEILING: usize = 18;
 
 /// The ceiling on registered APIs that no binary **which names them** calls.

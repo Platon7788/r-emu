@@ -22,7 +22,16 @@ use iced_x86::IcedError;
 use iced_x86::code_asm::*;
 use rdex::process_trait::VmMemory;
 use rdex::winapi::memory::{PAGE_READONLY, PAGE_READWRITE};
-use rdex::winapi::{DEFAULT_TRAMPOLINE_SLOTS, ShimAbi, TebLayout};
+use rdex::winapi::object::{
+    CREATE_EVENT_INITIAL_SET, CREATE_EVENT_MANUAL_RESET, DUPLICATE_SAME_ACCESS,
+    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
+    ERROR_NOT_OWNER, ERROR_TOO_MANY_POSTS, HANDLE_FLAG_PROTECT_FROM_CLOSE, HandleTable, INFINITE,
+    INVALID_HANDLE_VALUE, MAXIMUM_WAIT_OBJECTS, ObjectKind, STATUS_INVALID_HANDLE, WAIT_FAILED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use rdex::winapi::{
+    CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, DEFAULT_TRAMPOLINE_SLOTS, ShimAbi, TebLayout,
+};
 
 /// The x64 TEB shape, which is what every fixture in this file builds.
 ///
@@ -33,7 +42,8 @@ fn teb_layout() -> TebLayout {
     TebLayout::for_architecture(ProcessArchitecture::X64).unwrap()
 }
 use rdex::{
-    ApiCall, FunctionExecutor, ModuleInfo, ProcessArchitecture, ProcessTrait, WindowsEnvironment,
+    ApiCall, ArgumentType, FunctionExecutor, ModuleInfo, ProcessArchitecture, ProcessTrait,
+    WindowsEnvironment,
 };
 use remu64::Permission;
 use remu64::memory::{MemoryTrait as _, OwnedMemory};
@@ -2318,5 +2328,1121 @@ fn get_module_handle_ex_a_answers_through_its_out_parameter_like_the_wide_form()
     assert_eq!(
         ansi, 0x7ff8_1000_0000,
         "and it must be kernel32's base as the fixture's module list records it"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The kernel object table
+//
+// Every case below is the *guest* calling the API through its trampoline, with
+// the arguments marshalled by the real `setup_fastcall` path, so a handler that
+// read its arguments in the wrong order or answered from the wrong state fails
+// here even if this file's own idea of the answer agreed with it.
+//
+// The values are not this file's invention either: `winapi_host_oracle.rs`
+// takes the same measurements against the real `kernel32` and requires the two
+// to agree. What is here is the *reachability* half — that a guest can create,
+// signal, wait on, duplicate and close an object through the trampoline at all.
+// ---------------------------------------------------------------------------
+
+/// A body that jumps straight to `target` rather than calling it.
+///
+/// A tail jump and not a `call`, and the difference is load-bearing: a thunk
+/// that pushed a return address of its own would move RSP, and every argument
+/// past the fourth — which lives on the caller's stack at `[entry_rsp + 0x28]`
+/// — would then be read from the wrong slot. `DuplicateHandle` has seven
+/// arguments and `CreateSemaphoreExW` six, so three of the APIs below are
+/// exactly the case a forwarding `call` gets wrong. Jumping leaves the frame
+/// the executor built untouched, and the trampoline's hand-rolled `ret`
+/// returns straight to the executor.
+fn tail_thunk(target: u64) -> Vec<u8> {
+    assemble(|a| {
+        a.mov(rax, target)?;
+        a.jmp(rax)
+    })
+}
+
+/// Call one emulated API with `args`, through its trampoline, exactly as
+/// compiled guest code would.
+fn call_api(
+    executor: &mut FunctionExecutor<'_>,
+    name: &str,
+    args: Vec<ArgumentType>,
+) -> Result<u64> {
+    let target = trampoline(executor, name);
+    let body = tail_thunk(target);
+    run_with(executor, &body, args)
+}
+
+/// [`run`], with arguments.
+fn run_with(
+    executor: &mut FunctionExecutor<'_>,
+    body: &[u8],
+    args: Vec<ArgumentType>,
+) -> Result<u64> {
+    executor.vm_context.engine.memory.write(CODE, body)?;
+    executor.execute_function(CODE, args)?;
+    Ok(executor.get_return_value())
+}
+
+/// Shorthand for an integer argument, which is what every parameter in this
+/// section is: a `HANDLE`, a `DWORD`, a `LONG` or a `BOOL`.
+fn int(value: u64) -> ArgumentType {
+    ArgumentType::Integer(value)
+}
+
+/// The handle table this run built, for the assertions that are about the
+/// bookkeeping rather than about a return value.
+fn objects<'a>(executor: &'a mut FunctionExecutor<'_>) -> &'a HandleTable {
+    &executor.windows_environment().unwrap().state().objects
+}
+
+/// The four numeric properties a `HANDLE` has to have, asserted where a guest
+/// would see them: on the value the API actually returned.
+fn assert_looks_like_a_handle(handle: u64) {
+    assert_ne!(
+        handle, 0,
+        "NULL is CreateEventW's failure value, not a handle"
+    );
+    assert_ne!(
+        handle, INVALID_HANDLE_VALUE,
+        "-1 is a different failure value again"
+    );
+    assert!(
+        handle.is_multiple_of(4),
+        "{handle:#x} is not a multiple of four, so any guest that masks the low two bits — which \
+         is what real code does, because the kernel reserves them for user-mode tagging — sees a \
+         different handle"
+    );
+    assert!(
+        handle <= u64::from(u32::MAX),
+        "{handle:#x} does not fit in the four bytes a 32-bit guest holds a HANDLE in"
+    );
+}
+
+#[test]
+fn an_event_is_created_unsignalled_set_reset_and_closed() {
+    let mut executor = executor();
+
+    // Manual reset, initially unsignalled, unnamed.
+    let event = call_api(
+        &mut executor,
+        "CreateEventW",
+        vec![int(0), int(1), int(0), int(0)],
+    )
+    .unwrap();
+    assert_looks_like_a_handle(event);
+
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(event), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_TIMEOUT),
+        "a zero-timeout wait on an unsignalled event is a poll, and the poll says no"
+    );
+
+    assert_eq!(
+        call_api(&mut executor, "SetEvent", vec![int(event)]).unwrap(),
+        1
+    );
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(event), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_OBJECT_0)
+    );
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(event), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_OBJECT_0),
+        "a manual-reset event stays signalled: the wait that takes it does not clear it"
+    );
+
+    assert_eq!(
+        call_api(&mut executor, "ResetEvent", vec![int(event)]).unwrap(),
+        1
+    );
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(event), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_TIMEOUT)
+    );
+
+    assert_eq!(objects(&mut executor).live_handles(), 1);
+    assert_eq!(
+        call_api(&mut executor, "CloseHandle", vec![int(event)]).unwrap(),
+        1
+    );
+    assert_eq!(
+        objects(&mut executor).live_handles(),
+        0,
+        "the close must actually take the handle out of the table, not only answer TRUE"
+    );
+}
+
+#[test]
+fn an_auto_reset_event_is_consumed_by_the_wait_that_takes_it() {
+    let mut executor = executor();
+
+    // Auto reset, initially signalled.
+    let event = call_api(
+        &mut executor,
+        "CreateEventW",
+        vec![int(0), int(0), int(1), int(0)],
+    )
+    .unwrap();
+
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(event), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_OBJECT_0)
+    );
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(event), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_TIMEOUT),
+        "the first wait consumed it; an auto-reset event satisfies exactly one waiter"
+    );
+    assert_eq!(
+        call_api(&mut executor, "SetEvent", vec![int(event)]).unwrap(),
+        1
+    );
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(event), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_OBJECT_0)
+    );
+}
+
+#[test]
+fn create_event_ex_w_reads_its_two_booleans_out_of_the_flags_word() {
+    // The reason this is a separate handler and not an alias: `CreateEventW`'s
+    // second argument is `bManualReset` and `CreateEventExW`'s is the *name*.
+    // A shared body would read a flags word as a boolean and a name pointer as
+    // one too.
+    let mut executor = executor();
+
+    let signalled = call_api(
+        &mut executor,
+        "CreateEventExW",
+        vec![
+            int(0),
+            int(0),
+            int(u64::from(
+                CREATE_EVENT_MANUAL_RESET | CREATE_EVENT_INITIAL_SET,
+            )),
+            int(0x1F0003),
+        ],
+    )
+    .unwrap();
+    assert_looks_like_a_handle(signalled);
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(signalled), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_OBJECT_0)
+    );
+
+    let plain = call_api(
+        &mut executor,
+        "CreateEventExW",
+        vec![int(0), int(0), int(0), int(0x1F0003)],
+    )
+    .unwrap();
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(plain), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_TIMEOUT),
+        "no CREATE_EVENT_INITIAL_SET means unsignalled"
+    );
+    assert_eq!(
+        call_api(&mut executor, "CloseHandle", vec![int(plain)]).unwrap(),
+        1
+    );
+}
+
+#[test]
+fn a_second_create_of_a_named_event_finds_the_first_and_says_so() {
+    let mut executor = executor();
+    write_wide_string(&mut executor, DATA, "shared-event");
+
+    let first = call_api(
+        &mut executor,
+        "CreateEventW",
+        vec![int(0), int(1), int(0), int(DATA)],
+    )
+    .unwrap();
+    assert_looks_like_a_handle(first);
+
+    let second = call_api(
+        &mut executor,
+        "CreateEventW",
+        vec![int(0), int(1), int(0), int(DATA)],
+    )
+    .unwrap();
+    assert_ne!(
+        first, second,
+        "two handles to one object, not one handle handed out twice"
+    );
+    assert_eq!(
+        call_api(&mut executor, "GetLastError", vec![]).unwrap(),
+        u64::from(ERROR_ALREADY_EXISTS),
+        "ERROR_ALREADY_EXISTS is the only way a caller learns it opened rather than created, so a \
+         success that cleared it would leave a guest initialising a shared object twice"
+    );
+
+    let opened = call_api(
+        &mut executor,
+        "OpenEventW",
+        vec![int(0x1F0003), int(0), int(DATA)],
+    )
+    .unwrap();
+    assert_looks_like_a_handle(opened);
+
+    // One object behind three handles: signalling through one is visible
+    // through the others.
+    assert_eq!(
+        call_api(&mut executor, "SetEvent", vec![int(first)]).unwrap(),
+        1
+    );
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(opened), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_OBJECT_0)
+    );
+    assert_eq!(objects(&mut executor).live_objects(), 1);
+    assert_eq!(objects(&mut executor).live_handles(), 3);
+}
+
+#[test]
+fn create_event_a_takes_an_ansi_name_that_the_wide_spelling_then_finds() {
+    let mut executor = executor();
+    write_c_string(&mut executor, DATA, "ansi-named-event");
+    write_wide_string(&mut executor, DATA + 0x80, "ansi-named-event");
+
+    let created = call_api(
+        &mut executor,
+        "CreateEventA",
+        vec![int(0), int(1), int(1), int(DATA)],
+    )
+    .unwrap();
+    assert_looks_like_a_handle(created);
+
+    // The A and W spellings name one namespace, which is what makes reading
+    // the ANSI string with the wrong reader visible: a wide read of an ANSI
+    // buffer produces a different name and this lookup then fails.
+    let opened = call_api(
+        &mut executor,
+        "OpenEventW",
+        vec![int(0x1F0003), int(0), int(DATA + 0x80)],
+    )
+    .unwrap();
+    assert_looks_like_a_handle(opened);
+    assert_eq!(objects(&mut executor).live_objects(), 1);
+}
+
+#[test]
+fn opening_a_name_no_object_holds_answers_null_with_error_file_not_found() {
+    // Not a plausible zero: this machine's object namespace is exactly what
+    // this run created, so "no such object" is a fact about it.
+    let mut executor = executor();
+    write_wide_string(&mut executor, DATA, "nothing-holds-this");
+
+    for name in ["OpenEventW", "OpenMutexW", "OpenSemaphoreW"] {
+        assert_eq!(
+            call_api(&mut executor, name, vec![int(0x1F0003), int(0), int(DATA)]).unwrap(),
+            0,
+            "{name} must answer NULL for a name nothing holds"
+        );
+        assert_eq!(
+            call_api(&mut executor, "GetLastError", vec![]).unwrap(),
+            u64::from(ERROR_FILE_NOT_FOUND),
+            "{name} must say why"
+        );
+    }
+}
+
+#[test]
+fn a_mutex_is_recursive_and_each_release_matches_one_acquisition() {
+    let mut executor = executor();
+
+    let mutex = call_api(&mut executor, "CreateMutexW", vec![int(0), int(0), int(0)]).unwrap();
+    assert_looks_like_a_handle(mutex);
+
+    assert_eq!(
+        call_api(&mut executor, "ReleaseMutex", vec![int(mutex)]).unwrap(),
+        0,
+        "a mutex nothing holds cannot be released"
+    );
+    assert_eq!(
+        call_api(&mut executor, "GetLastError", vec![]).unwrap(),
+        u64::from(ERROR_NOT_OWNER)
+    );
+
+    // Two acquisitions, two releases, and the third fails: with one thread,
+    // "owned" and "owned by me" are the same statement, so a wait on an owned
+    // mutex is the recursive acquisition Windows also grants immediately.
+    for _ in 0..2 {
+        assert_eq!(
+            call_api(
+                &mut executor,
+                "WaitForSingleObject",
+                vec![int(mutex), int(0)]
+            )
+            .unwrap(),
+            u64::from(WAIT_OBJECT_0)
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            call_api(&mut executor, "ReleaseMutex", vec![int(mutex)]).unwrap(),
+            1
+        );
+    }
+    assert_eq!(
+        call_api(&mut executor, "ReleaseMutex", vec![int(mutex)]).unwrap(),
+        0
+    );
+    assert_eq!(
+        call_api(&mut executor, "CloseHandle", vec![int(mutex)]).unwrap(),
+        1
+    );
+}
+
+#[test]
+fn create_mutex_a_and_the_ex_form_reach_the_same_named_mutex() {
+    let mut executor = executor();
+    write_c_string(&mut executor, DATA, "shared-mutex");
+    write_wide_string(&mut executor, DATA + 0x80, "shared-mutex");
+
+    // `CreateMutexA(attrs, bInitialOwner, name)` — three arguments, the owner
+    // flag in position one.
+    let ansi = call_api(
+        &mut executor,
+        "CreateMutexA",
+        vec![int(0), int(1), int(DATA)],
+    )
+    .unwrap();
+    assert_looks_like_a_handle(ansi);
+
+    // `CreateMutexExW(attrs, name, flags, access)` — four, with the owner flag
+    // moved into `dwFlags` and the name where the boolean used to be.
+    let wide = call_api(
+        &mut executor,
+        "CreateMutexExW",
+        vec![int(0), int(DATA + 0x80), int(0), int(0x1F0001)],
+    )
+    .unwrap();
+    assert_ne!(ansi, wide);
+    assert_eq!(
+        call_api(&mut executor, "GetLastError", vec![]).unwrap(),
+        u64::from(ERROR_ALREADY_EXISTS),
+        "the Ex form must find the object the A form created, which it can only do if its name is \
+         read from argument one rather than from argument two"
+    );
+
+    let opened = call_api(
+        &mut executor,
+        "OpenMutexW",
+        vec![int(0x1F0001), int(0), int(DATA + 0x80)],
+    )
+    .unwrap();
+    assert_looks_like_a_handle(opened);
+    assert_eq!(objects(&mut executor).live_objects(), 1);
+
+    // `bInitialOwner` was set on the A form, so exactly one release succeeds.
+    assert_eq!(
+        call_api(&mut executor, "ReleaseMutex", vec![int(opened)]).unwrap(),
+        1
+    );
+    assert_eq!(
+        call_api(&mut executor, "ReleaseMutex", vec![int(opened)]).unwrap(),
+        0
+    );
+}
+
+#[test]
+fn a_semaphore_counts_down_on_a_wait_and_refuses_to_pass_its_maximum() {
+    let mut executor = executor();
+
+    // `CreateSemaphoreW(attrs, initial=1, maximum=2, name=NULL)`.
+    let semaphore = call_api(
+        &mut executor,
+        "CreateSemaphoreW",
+        vec![int(0), int(1), int(2), int(0)],
+    )
+    .unwrap();
+    assert_looks_like_a_handle(semaphore);
+
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(semaphore), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_OBJECT_0)
+    );
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(semaphore), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_TIMEOUT),
+        "a semaphore at zero is not signalled"
+    );
+
+    // The previous count is an out-parameter, and it is written only on
+    // success — a guest that reads it after a failure must find what it put
+    // there.
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write_u32(DATA, 0xdead_beef)
+        .unwrap();
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "ReleaseSemaphore",
+            vec![int(semaphore), int(2), int(DATA)]
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        read_u32(&mut executor, DATA),
+        0,
+        "the count before the release"
+    );
+
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write_u32(DATA, 0xdead_beef)
+        .unwrap();
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "ReleaseSemaphore",
+            vec![int(semaphore), int(1), int(DATA)]
+        )
+        .unwrap(),
+        0,
+        "the maximum is a ceiling and passing it is refused rather than clamped"
+    );
+    assert_eq!(
+        call_api(&mut executor, "GetLastError", vec![]).unwrap(),
+        u64::from(ERROR_TOO_MANY_POSTS)
+    );
+    assert_eq!(
+        read_u32(&mut executor, DATA),
+        0xdead_beef,
+        "a failed release must leave the out-parameter exactly as the guest had it"
+    );
+}
+
+#[test]
+fn create_semaphore_ex_w_keeps_the_counts_where_the_plain_form_has_them() {
+    // Unlike the event's and the mutex's `Ex` forms, this one moves nothing:
+    // it appends two arguments. Six of them, `_CreateSemaphoreExW@24`, and a
+    // handler that read them like `CreateEventExW`'s would take the initial
+    // count as a name pointer.
+    let mut executor = executor();
+    write_wide_string(&mut executor, DATA, "shared-semaphore");
+
+    let semaphore = call_api(
+        &mut executor,
+        "CreateSemaphoreExW",
+        vec![int(0), int(0), int(3), int(DATA), int(0), int(0x1F0003)],
+    )
+    .unwrap();
+    assert_looks_like_a_handle(semaphore);
+
+    let opened = call_api(
+        &mut executor,
+        "OpenSemaphoreW",
+        vec![int(0x1F0003), int(0), int(DATA)],
+    )
+    .unwrap();
+    assert_looks_like_a_handle(opened);
+
+    // Initial count zero, so the wait times out until something releases.
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(opened), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_TIMEOUT)
+    );
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "ReleaseSemaphore",
+            vec![int(semaphore), int(3), int(0)]
+        )
+        .unwrap(),
+        1,
+        "a NULL lpPreviousCount is documented as optional, so it must not be an error"
+    );
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(opened), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_OBJECT_0)
+    );
+}
+
+#[test]
+fn wait_for_multiple_objects_answers_the_index_of_the_one_it_took() {
+    let mut executor = executor();
+
+    // Two auto-reset events, only the second signalled.
+    let first = call_api(
+        &mut executor,
+        "CreateEventW",
+        vec![int(0), int(0), int(0), int(0)],
+    )
+    .unwrap();
+    let second = call_api(
+        &mut executor,
+        "CreateEventW",
+        vec![int(0), int(0), int(1), int(0)],
+    )
+    .unwrap();
+    let array = DATA;
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write_u64(array, first)
+        .unwrap();
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write_u64(array + 8, second)
+        .unwrap();
+
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForMultipleObjects",
+            vec![int(2), int(array), int(0), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_OBJECT_0) + 1,
+        "the answer is WAIT_OBJECT_0 plus the index, and the index is the one that was signalled"
+    );
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(first), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_TIMEOUT),
+        "the object that was not taken must be untouched"
+    );
+
+    // `bWaitAll` is all-or-nothing, and the check comes before any
+    // acquisition: a wait that cannot be satisfied consumes nothing.
+    assert_eq!(
+        call_api(&mut executor, "SetEvent", vec![int(second)]).unwrap(),
+        1
+    );
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForMultipleObjects",
+            vec![int(2), int(array), int(1), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_TIMEOUT)
+    );
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForMultipleObjects",
+            vec![int(2), int(array), int(0), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_OBJECT_0) + 1,
+        "the failed wait-all must not have consumed the one signal there was"
+    );
+}
+
+#[test]
+fn a_count_outside_one_to_maximum_wait_objects_is_wait_failed() {
+    let mut executor = executor();
+    let event = call_api(
+        &mut executor,
+        "CreateEventW",
+        vec![int(0), int(1), int(1), int(0)],
+    )
+    .unwrap();
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write_u64(DATA, event)
+        .unwrap();
+
+    for count in [0u64, u64::from(MAXIMUM_WAIT_OBJECTS) + 1] {
+        assert_eq!(
+            call_api(
+                &mut executor,
+                "WaitForMultipleObjectsEx",
+                vec![int(count), int(DATA), int(0), int(0), int(0)]
+            )
+            .unwrap(),
+            u64::from(WAIT_FAILED),
+            "a count of {count} is outside 1..={MAXIMUM_WAIT_OBJECTS}"
+        );
+        assert_eq!(
+            call_api(&mut executor, "GetLastError", vec![]).unwrap(),
+            u64::from(ERROR_INVALID_PARAMETER)
+        );
+    }
+
+    // And the alertable forms answer exactly as the plain ones do: the other
+    // outcome `bAlertable` enables is WAIT_IO_COMPLETION, and this environment
+    // has no APC queue for anything to have been queued on.
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObjectEx",
+            vec![int(event), int(0), int(1)]
+        )
+        .unwrap(),
+        u64::from(WAIT_OBJECT_0)
+    );
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForMultipleObjectsEx",
+            vec![int(1), int(DATA), int(1), int(0), int(1)]
+        )
+        .unwrap(),
+        u64::from(WAIT_OBJECT_0)
+    );
+}
+
+#[test]
+fn an_infinite_wait_on_an_unsignalled_object_stops_the_run_rather_than_answering() {
+    // The decision the whole module turns on. There is one instruction stream,
+    // so nothing can signal the event while this call is blocked; on Windows
+    // the call does not return, and there is no value here that is not a lie.
+    let mut executor = executor();
+    let event = call_api(
+        &mut executor,
+        "CreateEventW",
+        vec![int(0), int(1), int(0), int(0)],
+    )
+    .unwrap();
+
+    let error = call_api(
+        &mut executor,
+        "WaitForSingleObject",
+        vec![int(event), int(u64::from(INFINITE))],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("WaitForSingleObject") && error.contains("INFINITE"),
+        "the refusal must name the API and the reason, but said: {error}"
+    );
+    assert!(
+        error.contains(&format!("{event:#x}")),
+        "and it must name the object that was waited on, or a run that stops in a wait cannot be \
+         told from any other; said: {error}"
+    );
+}
+
+#[test]
+fn a_finite_wait_that_expires_advances_the_emulated_clock_by_the_interval() {
+    // Case 3: the wait *provably* expires, because the only code that could
+    // signal the event is the code blocked in the wait. The clock moves the
+    // way `Sleep` moves it, so a guest timing its own wait sees the interval it
+    // asked for, and the run itself takes no longer.
+    let mut executor = executor();
+    let event = call_api(
+        &mut executor,
+        "CreateEventW",
+        vec![int(0), int(1), int(0), int(0)],
+    )
+    .unwrap();
+
+    let before = call_api(&mut executor, "GetTickCount64", vec![]).unwrap();
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(event), int(500)]
+        )
+        .unwrap(),
+        u64::from(WAIT_TIMEOUT)
+    );
+    let after = call_api(&mut executor, "GetTickCount64", vec![]).unwrap();
+    assert!(
+        after >= before + 500,
+        "a 500 ms wait that timed out must move the emulated clock by at least 500 ms, but it \
+         went from {before} to {after}"
+    );
+}
+
+#[test]
+fn closing_a_handle_twice_is_false_and_names_the_reason() {
+    // Windows raises STATUS_INVALID_HANDLE on a double close only under a
+    // debugger, and nothing is attached to this guest, so FALSE with
+    // ERROR_INVALID_HANDLE is what a machine in this state answers.
+    let mut executor = executor();
+    let event = call_api(
+        &mut executor,
+        "CreateEventW",
+        vec![int(0), int(1), int(0), int(0)],
+    )
+    .unwrap();
+
+    assert_eq!(
+        call_api(&mut executor, "CloseHandle", vec![int(event)]).unwrap(),
+        1
+    );
+    assert_eq!(
+        call_api(&mut executor, "CloseHandle", vec![int(event)]).unwrap(),
+        0,
+        "the second close must fail: the handle is this table's and is gone"
+    );
+    assert_eq!(
+        call_api(&mut executor, "GetLastError", vec![]).unwrap(),
+        u64::from(ERROR_INVALID_HANDLE)
+    );
+
+    // And a wait on it is WAIT_FAILED rather than a timeout, because the guest
+    // is waiting on something it already released.
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(event), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_FAILED)
+    );
+    assert_eq!(
+        call_api(&mut executor, "SetEvent", vec![int(event)]).unwrap(),
+        0
+    );
+}
+
+#[test]
+fn nt_close_answers_a_status_where_close_handle_answers_a_bool() {
+    // The same table under `ntdll`'s own name, and the values are *inverted*:
+    // STATUS_SUCCESS is zero where CloseHandle's success is one.
+    let mut executor = executor();
+    let event = call_api(
+        &mut executor,
+        "CreateEventW",
+        vec![int(0), int(1), int(0), int(0)],
+    )
+    .unwrap();
+
+    assert_eq!(
+        call_api(&mut executor, "NtClose", vec![int(event)]).unwrap(),
+        0,
+        "STATUS_SUCCESS"
+    );
+    assert_eq!(objects(&mut executor).live_handles(), 0);
+    assert_eq!(
+        call_api(&mut executor, "NtClose", vec![int(event)]).unwrap(),
+        u64::from(STATUS_INVALID_HANDLE),
+        "and a double close is a status, not a FALSE"
+    );
+}
+
+#[test]
+fn a_duplicate_outlives_the_handle_it_was_made_from() {
+    // Seven arguments, three of them past the register bank, so this case is
+    // also the check that the tail-jump thunk hands the stack arguments over
+    // where the callee looks for them.
+    let mut executor = executor();
+    let source = call_api(
+        &mut executor,
+        "CreateEventW",
+        vec![int(0), int(1), int(1), int(0)],
+    )
+    .unwrap();
+
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "DuplicateHandle",
+            vec![
+                int(CURRENT_PROCESS_HANDLE),
+                int(source),
+                int(CURRENT_PROCESS_HANDLE),
+                int(DATA),
+                int(0),
+                int(0),
+                int(u64::from(DUPLICATE_SAME_ACCESS)),
+            ]
+        )
+        .unwrap(),
+        1
+    );
+    let duplicate = read_u64(&mut executor, DATA);
+    assert_looks_like_a_handle(duplicate);
+    assert_ne!(
+        duplicate, source,
+        "a duplicate is a second handle, not the same one"
+    );
+    assert_eq!(objects(&mut executor).live_objects(), 1);
+    assert_eq!(objects(&mut executor).live_handles(), 2);
+
+    assert_eq!(
+        call_api(&mut executor, "CloseHandle", vec![int(source)]).unwrap(),
+        1
+    );
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(duplicate), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_OBJECT_0),
+        "the object must survive its first handle, which is the whole difference between a \
+         reference-counted object table and a map from handle to state"
+    );
+}
+
+#[test]
+fn duplicating_a_pseudo_handle_is_refused_by_name() {
+    // The idiom exists to turn -2 into a handle that is *not* -2 and that
+    // CloseHandle really closes. This table has no thread object to give one
+    // for, and handing the pseudo-handle back would make a guest comparing the
+    // two find them equal where Windows finds them different.
+    let mut executor = executor();
+    let error = call_api(
+        &mut executor,
+        "DuplicateHandle",
+        vec![
+            int(CURRENT_PROCESS_HANDLE),
+            int(CURRENT_THREAD_HANDLE),
+            int(CURRENT_PROCESS_HANDLE),
+            int(DATA),
+            int(0),
+            int(0),
+            int(u64::from(DUPLICATE_SAME_ACCESS)),
+        ],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("DuplicateHandle") && error.contains("pseudo-handle"),
+        "the refusal must name the API and what it could not do, but said: {error}"
+    );
+}
+
+#[test]
+fn protect_from_close_is_state_the_close_honours() {
+    let mut executor = executor();
+    let event = call_api(
+        &mut executor,
+        "CreateEventW",
+        vec![int(0), int(1), int(0), int(0)],
+    )
+    .unwrap();
+
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write_u32(DATA, 0xdead_beef)
+        .unwrap();
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "GetHandleInformation",
+            vec![int(event), int(DATA)]
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        read_u32(&mut executor, DATA),
+        0,
+        "a fresh handle carries no flags"
+    );
+
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "SetHandleInformation",
+            vec![
+                int(event),
+                int(u64::from(HANDLE_FLAG_PROTECT_FROM_CLOSE)),
+                int(u64::from(HANDLE_FLAG_PROTECT_FROM_CLOSE)),
+            ]
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "GetHandleInformation",
+            vec![int(event), int(DATA)]
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        read_u32(&mut executor, DATA),
+        HANDLE_FLAG_PROTECT_FROM_CLOSE
+    );
+
+    assert_eq!(
+        call_api(&mut executor, "CloseHandle", vec![int(event)]).unwrap(),
+        0,
+        "the flag is not a stored bit nothing reads: it is what stops the close"
+    );
+    assert_eq!(
+        call_api(&mut executor, "GetLastError", vec![]).unwrap(),
+        u64::from(ERROR_INVALID_HANDLE)
+    );
+    assert_eq!(objects(&mut executor).live_handles(), 1);
+}
+
+#[test]
+fn a_pseudo_handle_closes_without_effect_and_never_satisfies_a_wait() {
+    // Waiting on either is waiting for this process or this thread to exit,
+    // and neither has. Closing either is documented as having no effect.
+    let mut executor = executor();
+
+    for pseudo in [CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE] {
+        assert_eq!(
+            call_api(
+                &mut executor,
+                "WaitForSingleObject",
+                vec![int(pseudo), int(0)]
+            )
+            .unwrap(),
+            u64::from(WAIT_TIMEOUT)
+        );
+        assert_eq!(
+            call_api(&mut executor, "CloseHandle", vec![int(pseudo)]).unwrap(),
+            1,
+            "closing a pseudo-handle succeeds and does nothing"
+        );
+    }
+
+    // And an INFINITE wait on one still stops the run, naming which it was —
+    // the pseudo-handles are not an exception to the rule, they are an object
+    // that is never signalled.
+    let error = call_api(
+        &mut executor,
+        "WaitForSingleObject",
+        vec![int(CURRENT_THREAD_HANDLE), int(u64::from(INFINITE))],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("current thread"),
+        "the refusal must say what was waited on, but said: {error}"
+    );
+}
+
+#[test]
+fn a_handle_this_table_never_issued_stops_the_run_rather_than_reporting_a_state() {
+    // The third arm of the status split, and the reason the numbering matters:
+    // a handle from the dumped process's own table names an object whose state
+    // is not knowable here, so there is no answer to give.
+    let mut executor = executor();
+
+    for (api, args) in [
+        ("SetEvent", vec![int(0x1234)]),
+        ("CloseHandle", vec![int(0x1234)]),
+        ("ReleaseMutex", vec![int(0x1234)]),
+    ] {
+        let error = call_api(&mut executor, api, args).unwrap_err().to_string();
+        assert!(
+            error.contains(api) && error.contains("1234"),
+            "{api} must name itself and the handle, but said: {error}"
+        );
+    }
+}
+
+#[test]
+fn the_handle_table_exercised_by_this_file_holds_all_three_kinds_of_object() {
+    // The floor under "how much of the table did a test actually touch". A
+    // version of this file that only ever created events would leave the mutex
+    // and semaphore state checked by nothing, and every other assertion here
+    // would still pass.
+    let mut executor = executor();
+    call_api(
+        &mut executor,
+        "CreateEventW",
+        vec![int(0), int(1), int(0), int(0)],
+    )
+    .unwrap();
+    call_api(&mut executor, "CreateMutexW", vec![int(0), int(0), int(0)]).unwrap();
+    call_api(
+        &mut executor,
+        "CreateSemaphoreW",
+        vec![int(0), int(1), int(1), int(0)],
+    )
+    .unwrap();
+
+    assert_eq!(
+        objects(&mut executor).kinds_in_use(),
+        vec![ObjectKind::Event, ObjectKind::Mutex, ObjectKind::Semaphore],
+        "all three object kinds must be reachable from a guest, not only the one the wait rules \
+         were written against"
     );
 }

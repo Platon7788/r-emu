@@ -205,7 +205,8 @@ mod oracle {
     use rdex::winapi::ntstatus;
     use rdex::winapi::tls::slot_address;
     use rdex::winapi::{
-        CRITICAL_SECTION_SIZE, DEBUG_INFO_NOT_PRESENT, EMULATED_EPOCH_FILETIME, FEATURES,
+        CRITICAL_SECTION_SIZE, CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE,
+        DEBUG_INFO_NOT_PRESENT, EMULATED_EPOCH_FILETIME, FEATURES, HANDLE_FLAG_PROTECT_FROM_CLOSE,
         HEAP_ZERO_MEMORY, LOCK_COUNT_HELD, LOCK_COUNT_UNHELD, SYSTEM_INFO_SIZE, TICKS_PER_SECOND,
         TebLayout,
     };
@@ -414,6 +415,38 @@ mod oracle {
 
             pub fn OutputDebugStringA(text: *const u8);
             pub fn HeapValidate(heap: Handle, flags: u32, block: *const u8) -> i32;
+
+            // The kernel object table. Every one of these is a plain kernel32
+            // export, resolved through the ordinary import table.
+            pub fn CreateEventW(
+                attributes: Handle,
+                manual_reset: i32,
+                initial_state: i32,
+                name: *const u16,
+            ) -> Handle;
+            pub fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
+            pub fn SetEvent(event: Handle) -> i32;
+            pub fn ResetEvent(event: Handle) -> i32;
+            pub fn CreateMutexW(attributes: Handle, initial_owner: i32, name: *const u16)
+            -> Handle;
+            pub fn ReleaseMutex(mutex: Handle) -> i32;
+            pub fn CreateSemaphoreW(
+                attributes: Handle,
+                initial: i32,
+                maximum: i32,
+                name: *const u16,
+            ) -> Handle;
+            pub fn ReleaseSemaphore(semaphore: Handle, release: i32, previous: *mut i32) -> i32;
+            pub fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+            pub fn WaitForMultipleObjects(
+                count: u32,
+                handles: *const Handle,
+                wait_all: i32,
+                milliseconds: u32,
+            ) -> u32;
+            pub fn CloseHandle(handle: Handle) -> i32;
+            pub fn GetHandleInformation(handle: Handle, flags: *mut u32) -> i32;
+            pub fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
         }
     }
 
@@ -432,6 +465,19 @@ mod oracle {
     /// guest that calls `SetLastError(0)` itself and then reads the value after
     /// a call it expects to succeed branches on the difference.
     const LAST_ERROR_SENTINEL: u32 = 0x0000_D00D;
+
+    /// `EVENT_ALL_ACCESS`, which is what a guest that wants to signal and wait
+    /// asks `OpenEventW` for. Nothing in the shim reads the access mask — there
+    /// is one process and no security descriptor to apply — so it is here to
+    /// make both sides ask the same question rather than to be modelled.
+    const EVENT_ALL_ACCESS: u32 = 0x001F_0003;
+
+    /// A previous-count value neither `ReleaseSemaphore` could produce, written
+    /// into the out-parameter before every call. It is [`LAST_ERROR_SENTINEL`]'s
+    /// argument for a different out-parameter: without it "the call left it
+    /// alone" and "the call wrote zero" look the same, and a failed release
+    /// must leave it alone.
+    const SENTINEL_COUNT: i32 = -12_345;
 
     /// This process's own TEB, which is where the host keeps the values the
     /// TLS and last-error shims model. `gs:[0x30]` is the TEB's `Self`
@@ -9057,6 +9103,754 @@ mod oracle {
             guest_last_error(&mut executor),
             host_error_after_null_free,
             "CoTaskMemFree(NULL) is a no-op that leaves the last error alone on the host"
+        );
+    }
+
+    // =======================================================================
+    // The kernel object table
+    //
+    // `rdex/src/winapi/object.rs` decides what a `HANDLE` is, what a wait can
+    // answer on a machine with one thread, and what a close does the second
+    // time. Every one of those is a *value a guest branches on*, and the file
+    // that decided them cannot also be the authority on whether they are
+    // right. So the reference below is this host's own kernel32: each case
+    // makes the same sequence of calls twice — once against the real API, once
+    // through the emulated trampoline — and requires the two answers to match.
+    //
+    // ## What is compared, and what cannot be
+    //
+    // **Handle values are not compared**, for the reason addresses are not:
+    // the host's are indices into its own table (`0xcc`, `0xd0`, four apart on
+    // the machine this was written on) and the shim's start above the range a
+    // real table can reach, deliberately. What *is* compared is the shape a
+    // guest can test — non-null, not `INVALID_HANDLE_VALUE`, a multiple of
+    // four — and every observable behaviour behind the value.
+    //
+    // **One divergence is deliberate and is named here rather than papered
+    // over**: a handle the table never issued. The host answers `FALSE` with
+    // `ERROR_INVALID_HANDLE`; the shim **stops the run**. That is not a shim
+    // getting it wrong, it is the one case where the host's answer is not
+    // available to an emulator — the object exists on the host and does not
+    // exist here, so "invalid handle" would send a dump-backed guest holding a
+    // real handle from its own process down an error path the real thread
+    // never took. `winapi_test.rs` checks the refusal; nothing here compares
+    // it.
+    // =======================================================================
+
+    /// Object names are per-machine, so two copies of this suite running at
+    /// once would otherwise share an event. The process id makes each run's
+    /// namespace its own.
+    fn unique_name(stem: &str) -> String {
+        format!("rdex-oracle-{}-{}", stem, std::process::id())
+    }
+
+    /// A body that jumps to `target` instead of calling it, so the caller's
+    /// stack arguments stay where the callee looks for them.
+    ///
+    /// [`forwarding_thunk`] pushes a return address of its own, which moves
+    /// every argument past the fourth by eight bytes. That is invisible for
+    /// the four-argument APIs above it and wrong for `WaitForMultipleObjects`,
+    /// so the object cases use this instead. The trampoline's hand-rolled
+    /// `ret` then returns straight to the executor.
+    fn tail_thunk(target: u64) -> Vec<u8> {
+        assemble(|a| {
+            a.mov(rax, target)?;
+            a.jmp(rax)
+        })
+    }
+
+    /// [`call_api`], for an API with more than four arguments.
+    fn call_api_wide(
+        executor: &mut FunctionExecutor<'_>,
+        name: &str,
+        args: Vec<ArgumentType>,
+    ) -> Result<u64> {
+        let target = api(executor, name);
+        let body = tail_thunk(target);
+        run(executor, &body, args)
+    }
+
+    /// The shape checks a guest can make on a `HANDLE`, applied to both sides.
+    fn assert_handle_shape(what: &str, handle: u64) {
+        assert_ne!(
+            handle, 0,
+            "{what} answered NULL, which is its failure value"
+        );
+        assert_ne!(handle, u64::MAX, "{what} answered INVALID_HANDLE_VALUE");
+        assert!(
+            handle.is_multiple_of(4),
+            "{what} answered {handle:#x}, which is not a multiple of four — real code masks the \
+             low two bits off a HANDLE because the kernel reserves them"
+        );
+    }
+
+    /// An integer argument, which is what every parameter in this section is.
+    fn arg(value: u64) -> ArgumentType {
+        ArgumentType::Integer(value)
+    }
+
+    #[test]
+    fn an_events_signalled_state_answers_the_same_sequence_as_the_hosts() {
+        // Six answers in order, from one manual-reset and one auto-reset
+        // event: poll unsignalled, set, poll, poll again, reset, poll. The
+        // sequence is the check rather than any single value — a shim that
+        // reset a manual event, or failed to consume an auto one, agrees with
+        // the host on some of these and not all.
+        let host: Vec<u32> = unsafe {
+            let manual = win32::CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
+            let automatic = win32::CreateEventW(std::ptr::null_mut(), 0, 1, std::ptr::null());
+            assert_handle_shape("the host's CreateEventW", manual as u64);
+            let mut answers = vec![win32::WaitForSingleObject(manual, 0)];
+            win32::SetEvent(manual);
+            answers.push(win32::WaitForSingleObject(manual, 0));
+            answers.push(win32::WaitForSingleObject(manual, 0));
+            win32::ResetEvent(manual);
+            answers.push(win32::WaitForSingleObject(manual, 0));
+            answers.push(win32::WaitForSingleObject(automatic, 0));
+            answers.push(win32::WaitForSingleObject(automatic, 0));
+            win32::CloseHandle(manual);
+            win32::CloseHandle(automatic);
+            answers
+        };
+
+        let mut executor = executor();
+        let manual = call_api(
+            &mut executor,
+            "CreateEventW",
+            vec![arg(0), arg(1), arg(0), arg(0)],
+        )
+        .unwrap();
+        let automatic = call_api(
+            &mut executor,
+            "CreateEventW",
+            vec![arg(0), arg(0), arg(1), arg(0)],
+        )
+        .unwrap();
+        assert_handle_shape("the shim's CreateEventW", manual);
+
+        let poll = |executor: &mut FunctionExecutor<'_>, handle: u64| {
+            call_api(executor, "WaitForSingleObject", vec![arg(handle), arg(0)]).unwrap() as u32
+        };
+        let mut shim = vec![poll(&mut executor, manual)];
+        call_api(&mut executor, "SetEvent", vec![arg(manual)]).unwrap();
+        shim.push(poll(&mut executor, manual));
+        shim.push(poll(&mut executor, manual));
+        call_api(&mut executor, "ResetEvent", vec![arg(manual)]).unwrap();
+        shim.push(poll(&mut executor, manual));
+        shim.push(poll(&mut executor, automatic));
+        shim.push(poll(&mut executor, automatic));
+        call_api(&mut executor, "CloseHandle", vec![arg(manual)]).unwrap();
+
+        assert_eq!(
+            shim, host,
+            "the six poll answers must match the host's, in order"
+        );
+    }
+
+    #[test]
+    fn a_named_object_is_reopened_and_reported_exactly_as_the_host_reports_it() {
+        let name = unique_name("named");
+        let name_units: Vec<u16> = wide(&name);
+        let missing_name = unique_name("nothing-holds-this");
+        let missing_units: Vec<u16> = wide(&missing_name);
+
+        // (create-again error, open-existing succeeded, open-missing error,
+        //  open-null-name error, wrong-kind-create error)
+        let host = unsafe {
+            let first = win32::CreateEventW(std::ptr::null_mut(), 1, 0, name_units.as_ptr());
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let second = win32::CreateEventW(std::ptr::null_mut(), 1, 0, name_units.as_ptr());
+            let already = win32::GetLastError();
+            assert_ne!(first, second, "the host hands out a second handle");
+            let opened = win32::OpenEventW(EVENT_ALL_ACCESS, 0, name_units.as_ptr());
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let absent = win32::OpenEventW(EVENT_ALL_ACCESS, 0, missing_units.as_ptr());
+            let absent_error = win32::GetLastError();
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let unnamed = win32::OpenEventW(EVENT_ALL_ACCESS, 0, std::ptr::null());
+            let unnamed_error = win32::GetLastError();
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let clash = win32::CreateMutexW(std::ptr::null_mut(), 0, name_units.as_ptr());
+            let clash_error = win32::GetLastError();
+            win32::CloseHandle(first);
+            win32::CloseHandle(second);
+            win32::CloseHandle(opened);
+            (
+                already,
+                !opened.is_null(),
+                (absent.is_null(), absent_error),
+                (unnamed.is_null(), unnamed_error),
+                (clash.is_null(), clash_error),
+            )
+        };
+
+        let mut executor = executor();
+        write_wide(&mut executor, DATA, &name);
+        write_wide(&mut executor, DATA + 0x200, &missing_name);
+
+        let first = call_api(
+            &mut executor,
+            "CreateEventW",
+            vec![arg(0), arg(1), arg(0), arg(DATA)],
+        )
+        .unwrap();
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let second = call_api(
+            &mut executor,
+            "CreateEventW",
+            vec![arg(0), arg(1), arg(0), arg(DATA)],
+        )
+        .unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            guest_last_error(&mut executor),
+            host.0,
+            "a create that found an existing object must report the host's code — it is the only \
+             way a caller learns it did not create anything"
+        );
+
+        let opened = call_api(
+            &mut executor,
+            "OpenEventW",
+            vec![arg(EVENT_ALL_ACCESS.into()), arg(0), arg(DATA)],
+        )
+        .unwrap();
+        assert_eq!(opened != 0, host.1);
+
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let absent = call_api(
+            &mut executor,
+            "OpenEventW",
+            vec![arg(EVENT_ALL_ACCESS.into()), arg(0), arg(DATA + 0x200)],
+        )
+        .unwrap();
+        assert_eq!((absent == 0, guest_last_error(&mut executor)), host.2);
+
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let unnamed = call_api(
+            &mut executor,
+            "OpenEventW",
+            vec![arg(EVENT_ALL_ACCESS.into()), arg(0), arg(0)],
+        )
+        .unwrap();
+        assert_eq!((unnamed == 0, guest_last_error(&mut executor)), host.3);
+
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let clash = call_api(
+            &mut executor,
+            "CreateMutexW",
+            vec![arg(0), arg(0), arg(DATA)],
+        )
+        .unwrap();
+        assert_eq!(
+            (clash == 0, guest_last_error(&mut executor)),
+            host.4,
+            "a name an event holds resolves and then fails the type check, which is a different \
+             answer from `no such name`"
+        );
+    }
+
+    #[test]
+    fn closing_twice_answers_what_a_machine_with_no_debugger_attached_answers() {
+        // Windows raises STATUS_INVALID_HANDLE on a double close only under a
+        // debugger. Nothing is attached to this guest, and `PEB.BeingDebugged`
+        // describes whoever debugged the process the *dump* came from rather
+        // than this run — so FALSE with the host's own error code is the
+        // answer, and it is measured rather than assumed.
+        let host = unsafe {
+            let event = win32::CreateEventW(std::ptr::null_mut(), 1, 1, std::ptr::null());
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let first = win32::CloseHandle(event);
+            let after_first = win32::GetLastError();
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let second = win32::CloseHandle(event);
+            let after_second = win32::GetLastError();
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let wait = win32::WaitForSingleObject(event, 0);
+            let after_wait = win32::GetLastError();
+            (first, after_first, second, after_second, wait, after_wait)
+        };
+
+        let mut executor = executor();
+        let event = call_api(
+            &mut executor,
+            "CreateEventW",
+            vec![arg(0), arg(1), arg(1), arg(0)],
+        )
+        .unwrap();
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let first = call_api(&mut executor, "CloseHandle", vec![arg(event)]).unwrap() as i32;
+        let after_first = guest_last_error(&mut executor);
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let second = call_api(&mut executor, "CloseHandle", vec![arg(event)]).unwrap() as i32;
+        let after_second = guest_last_error(&mut executor);
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let wait = call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![arg(event), arg(0)],
+        )
+        .unwrap() as u32;
+        let after_wait = guest_last_error(&mut executor);
+
+        assert_eq!(first != 0, host.0 != 0, "the first close succeeds on both");
+        assert_eq!(
+            after_first, host.1,
+            "and it leaves the last error alone, so a guest reading it after an unrelated failure \
+             still sees that failure's code"
+        );
+        assert_eq!(second != 0, host.2 != 0, "the second close fails on both");
+        assert_eq!(after_second, host.3, "with the same code");
+        assert_eq!(
+            (wait, after_wait),
+            (host.4, host.5),
+            "and a wait on the closed handle is WAIT_FAILED rather than a timeout"
+        );
+    }
+
+    #[test]
+    fn a_mutex_recurses_and_refuses_a_release_it_does_not_own_as_the_host_does() {
+        let host = unsafe {
+            let mutex = win32::CreateMutexW(std::ptr::null_mut(), 0, std::ptr::null());
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let unowned = win32::ReleaseMutex(mutex);
+            let unowned_error = win32::GetLastError();
+            let take = [
+                win32::WaitForSingleObject(mutex, 0),
+                win32::WaitForSingleObject(mutex, 0),
+            ];
+            let releases = [
+                win32::ReleaseMutex(mutex),
+                win32::ReleaseMutex(mutex),
+                win32::ReleaseMutex(mutex),
+            ];
+            let third_error = win32::GetLastError();
+            win32::CloseHandle(mutex);
+            (unowned, unowned_error, take, releases, third_error)
+        };
+
+        let mut executor = executor();
+        let mutex = call_api(&mut executor, "CreateMutexW", vec![arg(0), arg(0), arg(0)]).unwrap();
+        assert_handle_shape("the shim's CreateMutexW", mutex);
+
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let unowned = call_api(&mut executor, "ReleaseMutex", vec![arg(mutex)]).unwrap() as i32;
+        let unowned_error = guest_last_error(&mut executor);
+        assert_eq!((unowned != 0, unowned_error), (host.0 != 0, host.1));
+
+        let take = [
+            call_api(
+                &mut executor,
+                "WaitForSingleObject",
+                vec![arg(mutex), arg(0)],
+            )
+            .unwrap() as u32,
+            call_api(
+                &mut executor,
+                "WaitForSingleObject",
+                vec![arg(mutex), arg(0)],
+            )
+            .unwrap() as u32,
+        ];
+        assert_eq!(
+            take, host.2,
+            "with one thread the second wait is the recursive acquisition Windows also grants"
+        );
+
+        let releases = [
+            call_api(&mut executor, "ReleaseMutex", vec![arg(mutex)]).unwrap() as i32,
+            call_api(&mut executor, "ReleaseMutex", vec![arg(mutex)]).unwrap() as i32,
+            call_api(&mut executor, "ReleaseMutex", vec![arg(mutex)]).unwrap() as i32,
+        ];
+        assert_eq!(
+            releases.map(|r| r != 0),
+            host.3.map(|r| r != 0),
+            "one release per acquisition, and the third has nothing to release"
+        );
+        assert_eq!(guest_last_error(&mut executor), host.4);
+    }
+
+    #[test]
+    fn a_semaphores_arithmetic_and_its_out_parameter_match_the_hosts() {
+        let mut host_previous = [-1i32; 3];
+        let host = unsafe {
+            let semaphore = win32::CreateSemaphoreW(std::ptr::null_mut(), 1, 2, std::ptr::null());
+            let takes = [
+                win32::WaitForSingleObject(semaphore, 0),
+                win32::WaitForSingleObject(semaphore, 0),
+            ];
+            host_previous[0] = SENTINEL_COUNT;
+            let good = win32::ReleaseSemaphore(semaphore, 2, &mut host_previous[0]);
+            host_previous[1] = SENTINEL_COUNT;
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let over = win32::ReleaseSemaphore(semaphore, 1, &mut host_previous[1]);
+            let over_error = win32::GetLastError();
+            host_previous[2] = SENTINEL_COUNT;
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let zero = win32::ReleaseSemaphore(semaphore, 0, &mut host_previous[2]);
+            let zero_error = win32::GetLastError();
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let bad = win32::CreateSemaphoreW(std::ptr::null_mut(), 3, 2, std::ptr::null());
+            let bad_error = win32::GetLastError();
+            win32::CloseHandle(semaphore);
+            (
+                takes,
+                good,
+                over,
+                over_error,
+                zero,
+                zero_error,
+                bad.is_null(),
+                bad_error,
+            )
+        };
+
+        let mut executor = executor();
+        let semaphore = call_api(
+            &mut executor,
+            "CreateSemaphoreW",
+            vec![arg(0), arg(1), arg(2), arg(0)],
+        )
+        .unwrap();
+        assert_handle_shape("the shim's CreateSemaphoreW", semaphore);
+
+        let takes = [
+            call_api(
+                &mut executor,
+                "WaitForSingleObject",
+                vec![arg(semaphore), arg(0)],
+            )
+            .unwrap() as u32,
+            call_api(
+                &mut executor,
+                "WaitForSingleObject",
+                vec![arg(semaphore), arg(0)],
+            )
+            .unwrap() as u32,
+        ];
+        assert_eq!(takes, host.0, "a wait takes one from the count");
+
+        let release = |executor: &mut FunctionExecutor<'_>, count: u64| {
+            executor
+                .vm_context
+                .engine
+                .memory
+                .write_u32(DATA, SENTINEL_COUNT as u32)
+                .unwrap();
+            guest_set_last_error(executor, LAST_ERROR_SENTINEL);
+            let result = call_api(
+                executor,
+                "ReleaseSemaphore",
+                vec![arg(semaphore), arg(count), arg(DATA)],
+            )
+            .unwrap() as i32;
+            (
+                result,
+                guest_u32(executor, DATA) as i32,
+                guest_last_error(executor),
+            )
+        };
+
+        let good = release(&mut executor, 2);
+        assert_eq!(good.0 != 0, host.1 != 0);
+        assert_eq!(
+            good.1, host_previous[0],
+            "the previous count the host reported"
+        );
+
+        let over = release(&mut executor, 1);
+        assert_eq!((over.0 != 0, over.2), (host.2 != 0, host.3));
+        assert_eq!(
+            over.1, host_previous[1],
+            "a failed release must leave the out-parameter exactly as the guest had it, which is \
+             what the host does — the sentinel comes back"
+        );
+
+        let zero = release(&mut executor, 0);
+        assert_eq!((zero.0 != 0, zero.2), (host.4 != 0, host.5));
+        assert_eq!(zero.1, host_previous[2]);
+
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let bad = call_api(
+            &mut executor,
+            "CreateSemaphoreW",
+            vec![arg(0), arg(3), arg(2), arg(0)],
+        )
+        .unwrap();
+        assert_eq!(
+            (bad == 0, guest_last_error(&mut executor)),
+            (host.6, host.7),
+            "an initial count above the maximum is refused, not clamped"
+        );
+    }
+
+    #[test]
+    fn the_handle_flags_and_what_protect_from_close_does_match_the_host() {
+        let mut host_flags = [0u32; 2];
+        let mut host_pseudo_flags = 0u32;
+        let host = unsafe {
+            let event = win32::CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
+            let fresh = win32::GetHandleInformation(event, &mut host_flags[0]);
+            let set = win32::SetHandleInformation(
+                event,
+                HANDLE_FLAG_PROTECT_FROM_CLOSE,
+                HANDLE_FLAG_PROTECT_FROM_CLOSE,
+            );
+            let after = win32::GetHandleInformation(event, &mut host_flags[1]);
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let closed = win32::CloseHandle(event);
+            let close_error = win32::GetLastError();
+            // A pseudo-handle *reads* and does not *write*, and the two answers
+            // are different error codes. That asymmetry is why both halves are
+            // measured rather than one being inferred from the other.
+            let pseudo_read =
+                win32::GetHandleInformation(win32::GetCurrentThread(), &mut host_pseudo_flags);
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let pseudo_write = win32::SetHandleInformation(
+                win32::GetCurrentThread(),
+                HANDLE_FLAG_PROTECT_FROM_CLOSE,
+                HANDLE_FLAG_PROTECT_FROM_CLOSE,
+            );
+            let pseudo_error = win32::GetLastError();
+            win32::SetHandleInformation(event, HANDLE_FLAG_PROTECT_FROM_CLOSE, 0);
+            win32::CloseHandle(event);
+            (
+                fresh,
+                set,
+                after,
+                closed,
+                close_error,
+                pseudo_read,
+                pseudo_write,
+                pseudo_error,
+            )
+        };
+
+        let mut executor = executor();
+        let event = call_api(
+            &mut executor,
+            "CreateEventW",
+            vec![arg(0), arg(1), arg(0), arg(0)],
+        )
+        .unwrap();
+
+        let fresh = call_api(
+            &mut executor,
+            "GetHandleInformation",
+            vec![arg(event), arg(DATA)],
+        )
+        .unwrap() as i32;
+        assert_eq!(
+            (fresh != 0, guest_u32(&executor, DATA)),
+            (host.0 != 0, host_flags[0])
+        );
+
+        let set = call_api(
+            &mut executor,
+            "SetHandleInformation",
+            vec![
+                arg(event),
+                arg(u64::from(HANDLE_FLAG_PROTECT_FROM_CLOSE)),
+                arg(u64::from(HANDLE_FLAG_PROTECT_FROM_CLOSE)),
+            ],
+        )
+        .unwrap() as i32;
+        assert_eq!(set != 0, host.1 != 0);
+
+        let after = call_api(
+            &mut executor,
+            "GetHandleInformation",
+            vec![arg(event), arg(DATA)],
+        )
+        .unwrap() as i32;
+        assert_eq!(
+            (after != 0, guest_u32(&executor, DATA)),
+            (host.2 != 0, host_flags[1])
+        );
+
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let closed = call_api(&mut executor, "CloseHandle", vec![arg(event)]).unwrap() as i32;
+        assert_eq!(
+            (closed != 0, guest_last_error(&mut executor)),
+            (host.3 != 0, host.4),
+            "the flag is not a stored bit nothing reads: it is what stops the close"
+        );
+
+        let pseudo_read = call_api(
+            &mut executor,
+            "GetHandleInformation",
+            vec![arg(CURRENT_THREAD_HANDLE), arg(DATA)],
+        )
+        .unwrap() as i32;
+        assert_eq!(
+            (pseudo_read != 0, guest_u32(&executor, DATA)),
+            (host.5 != 0, host_pseudo_flags),
+            "a pseudo-handle reads as zero flags rather than as a failure"
+        );
+
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let pseudo_write = call_api(
+            &mut executor,
+            "SetHandleInformation",
+            vec![
+                arg(CURRENT_THREAD_HANDLE),
+                arg(u64::from(HANDLE_FLAG_PROTECT_FROM_CLOSE)),
+                arg(u64::from(HANDLE_FLAG_PROTECT_FROM_CLOSE)),
+            ],
+        )
+        .unwrap() as i32;
+        assert_eq!(
+            (pseudo_write != 0, guest_last_error(&mut executor)),
+            (host.6 != 0, host.7),
+            "and refuses the write with a different code from the one a bad handle gets"
+        );
+    }
+
+    #[test]
+    fn waiting_on_an_array_answers_the_index_and_the_counts_the_host_answers() {
+        let host_pseudo;
+        let host = unsafe {
+            let unsignalled = win32::CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null());
+            let signalled = win32::CreateEventW(std::ptr::null_mut(), 0, 1, std::ptr::null());
+            let array = [unsignalled, signalled];
+            let any = win32::WaitForMultipleObjects(2, array.as_ptr(), 0, 0);
+            // Only the one that satisfied the wait may be consumed.
+            let leftover = [
+                win32::WaitForSingleObject(unsignalled, 0),
+                win32::WaitForSingleObject(signalled, 0),
+            ];
+            win32::SetEvent(unsignalled);
+            let all_partial = win32::WaitForMultipleObjects(2, array.as_ptr(), 1, 0);
+            win32::SetEvent(signalled);
+            let all_both = win32::WaitForMultipleObjects(2, array.as_ptr(), 1, 0);
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let none = win32::WaitForMultipleObjects(0, array.as_ptr(), 0, 0);
+            let none_error = win32::GetLastError();
+            win32::SetLastError(LAST_ERROR_SENTINEL);
+            let too_many = win32::WaitForMultipleObjects(65, array.as_ptr(), 0, 0);
+            let too_many_error = win32::GetLastError();
+            host_pseudo = win32::WaitForSingleObject(win32::GetCurrentProcess(), 0);
+            win32::CloseHandle(unsignalled);
+            win32::CloseHandle(signalled);
+            (
+                any,
+                leftover,
+                all_partial,
+                all_both,
+                none,
+                none_error,
+                too_many,
+                too_many_error,
+            )
+        };
+
+        let mut executor = executor();
+        let unsignalled = call_api(
+            &mut executor,
+            "CreateEventW",
+            vec![arg(0), arg(0), arg(0), arg(0)],
+        )
+        .unwrap();
+        let signalled = call_api(
+            &mut executor,
+            "CreateEventW",
+            vec![arg(0), arg(0), arg(1), arg(0)],
+        )
+        .unwrap();
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write_u64(DATA, unsignalled)
+            .unwrap();
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write_u64(DATA + 8, signalled)
+            .unwrap();
+
+        let any = call_api_wide(
+            &mut executor,
+            "WaitForMultipleObjects",
+            vec![arg(2), arg(DATA), arg(0), arg(0)],
+        )
+        .unwrap() as u32;
+        assert_eq!(
+            any, host.0,
+            "the answer is WAIT_OBJECT_0 plus the index taken"
+        );
+
+        let leftover = [
+            call_api(
+                &mut executor,
+                "WaitForSingleObject",
+                vec![arg(unsignalled), arg(0)],
+            )
+            .unwrap() as u32,
+            call_api(
+                &mut executor,
+                "WaitForSingleObject",
+                vec![arg(signalled), arg(0)],
+            )
+            .unwrap() as u32,
+        ];
+        assert_eq!(
+            leftover, host.1,
+            "an array wait consumes the object it took and no other"
+        );
+
+        call_api(&mut executor, "SetEvent", vec![arg(unsignalled)]).unwrap();
+        let all_partial = call_api_wide(
+            &mut executor,
+            "WaitForMultipleObjects",
+            vec![arg(2), arg(DATA), arg(1), arg(0)],
+        )
+        .unwrap() as u32;
+        assert_eq!(all_partial, host.2, "bWaitAll is all or nothing");
+
+        call_api(&mut executor, "SetEvent", vec![arg(signalled)]).unwrap();
+        let all_both = call_api_wide(
+            &mut executor,
+            "WaitForMultipleObjects",
+            vec![arg(2), arg(DATA), arg(1), arg(0)],
+        )
+        .unwrap() as u32;
+        assert_eq!(
+            all_both, host.3,
+            "and the failed wait-all above must not have consumed either signal"
+        );
+
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let none = call_api_wide(
+            &mut executor,
+            "WaitForMultipleObjects",
+            vec![arg(0), arg(DATA), arg(0), arg(0)],
+        )
+        .unwrap() as u32;
+        assert_eq!((none, guest_last_error(&mut executor)), (host.4, host.5));
+
+        guest_set_last_error(&mut executor, LAST_ERROR_SENTINEL);
+        let too_many = call_api_wide(
+            &mut executor,
+            "WaitForMultipleObjects",
+            vec![arg(65), arg(DATA), arg(0), arg(0)],
+        )
+        .unwrap() as u32;
+        assert_eq!(
+            (too_many, guest_last_error(&mut executor)),
+            (host.6, host.7)
+        );
+
+        let pseudo = call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![arg(CURRENT_PROCESS_HANDLE), arg(0)],
+        )
+        .unwrap() as u32;
+        assert_eq!(
+            pseudo, host_pseudo,
+            "the current process has not exited on either machine, so neither wait is satisfied"
         );
     }
 }
