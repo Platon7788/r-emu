@@ -7,7 +7,7 @@
 //! hooks, so [`ExecutionHooks`] owns them and delegates rather than each
 //! installing its own.
 
-use crate::process_trait::{ProcessTrait, VmMemory};
+use crate::process_trait::{ProcessArchitecture, ProcessTrait, VmMemory};
 use crate::symbolizer::Symbolizer;
 use crate::tracer::InstructionTracer;
 use crate::winapi::WindowsEnvironment;
@@ -230,10 +230,23 @@ where
 /// `anyhow` one.
 ///
 /// A unit struct with two associated functions and no state. Nothing outside
-/// this crate constructs or calls either; it is kept public because narrowing
-/// it forces the question of what to do with
-/// [`format_instruction_error`](Self::format_instruction_error), which nothing
-/// calls at all.
+/// this crate constructs or calls either.
+///
+/// Task 73 left this `pub` undecided, because narrowing it to `pub(crate)`
+/// would make [`format_instruction_error`](Self::format_instruction_error) —
+/// which nothing calls at all — `dead_code`, so the two had to be decided
+/// together. **Task 78 decided them: both stay.** The function had a live
+/// defect in it (a hardcoded 64-bit decoder, in a crate whose 32-bit path is
+/// half its purpose), and the choice was to fix that defect or to delete the
+/// function and narrow this struct with it. Fixing won on three counts: the
+/// correct bitness was already reachable from an argument the function takes,
+/// so the fix adds nothing a caller can get wrong; the function is the only
+/// thing in `rdex` that renders a *faulting instruction*, which
+/// [`execute_with_hooks`](Self::execute_with_hooks) does not do at all; and the
+/// worse half of the defect — a corrupted instruction *length*, not just a
+/// wrong mnemonic — lives only in that function, so deleting it would have
+/// retired the bug without ever proving it. `rdex/tests/mode32_disassembly_test.rs`
+/// proves it, and is the function's caller until the wiring lands.
 pub struct ExecutionController;
 
 impl ExecutionController {
@@ -279,22 +292,57 @@ impl ExecutionController {
     /// **Never returns `Ok`.** The `Result<()>` is a convenience for a caller
     /// that wants to `?` it; the body ends in `bail!`.
     ///
-    /// **Nothing in this workspace calls it.** It is the only remaining
-    /// consumer of `iced_x86` in this module, and it decodes with a hardcoded
-    /// bitness of 64, so it would disassemble a 32-bit guest's faulting
-    /// instruction under the wrong rules. Treat it as a candidate for removal
-    /// rather than as the supported way to report a fault; the live path is
-    /// [`execute_with_hooks`](Self::execute_with_hooks), which does not
-    /// disassemble at all.
+    /// # `instruction_bytes` is a window, and this decides where it ends
+    ///
+    /// The caller hands over whatever it read at `rip` — a fetch window, not
+    /// one instruction — and this function finds the instruction's end itself,
+    /// then reports that length three ways: the byte column, the `(n bytes)`
+    /// figure, and the disassembly. That is why the bitness matters more here
+    /// than in [`InstructionTracer::trace_instruction`], which is handed
+    /// exactly one instruction and cannot mistake its length.
+    ///
+    /// It decoded with a hardcoded `64` until task 78. Measured on the roster
+    /// in `rdex/tests/mode32_disassembly_test.rs`, that corrupted the reported
+    /// **length** of 39 of 45 mode-divergent encodings, not merely the text
+    /// beside them: `40 8B 07` is a one-byte `INC EAX` followed by a `MOV` in a
+    /// 32-bit guest and a three-byte `MOV EAX,[RDI]` in long mode, so the
+    /// message named the wrong bytes as the faulting instruction. The bitness
+    /// now comes from [`ProcessTrait::get_architecture`] on the `process`
+    /// argument this function already takes — the same authority
+    /// [`VMContext::new`](crate::VMContext) uses to choose the engine's
+    /// [`EngineMode`](remu64::EngineMode) — rather than from a new parameter a
+    /// caller could pass wrongly.
+    ///
+    /// **Nothing in this workspace calls it**, and it is kept rather than
+    /// deleted: it is the only thing in `rdex` that renders a faulting
+    /// instruction, the live path
+    /// ([`execute_with_hooks`](Self::execute_with_hooks)) reports an address
+    /// and a size and no instruction at all, and wiring this in needs the
+    /// process threaded into that function — a change to
+    /// [`FunctionExecutor`](crate::FunctionExecutor)'s two call sites rather
+    /// than to this module. Until then its only caller is the test named above,
+    /// which is also what keeps the bitness from silently reverting.
+    ///
+    /// An `Arm64` process decodes at 64, which is not a claim that x86
+    /// disassembly of ARM64 bytes means anything: every path that could produce
+    /// a running ARM64 guest —
+    /// [`AddressSpaceLayout::for_architecture`](crate::AddressSpaceLayout::for_architecture)
+    /// and [`VMContext::new`](crate::VMContext) — refuses it by name first, so
+    /// no fault of one can reach here.
     pub fn format_instruction_error<P: ProcessTrait + ?Sized>(
         process: &P,
         rip: u64,
         instruction_bytes: &[u8],
         error: EmulatorError,
     ) -> Result<()> {
+        let bitness = match process.get_architecture() {
+            ProcessArchitecture::X86 => 32,
+            ProcessArchitecture::X64 | ProcessArchitecture::Arm64 => 64,
+        };
+
         let instruction_len = if !instruction_bytes.is_empty() {
             let mut decoder = iced_x86::Decoder::with_ip(
-                64,
+                bitness,
                 instruction_bytes,
                 rip,
                 iced_x86::DecoderOptions::NONE,
@@ -314,8 +362,12 @@ impl ExecutionController {
             .join(" ");
 
         let disasm = if !actual_bytes.is_empty() {
-            let mut decoder =
-                iced_x86::Decoder::with_ip(64, actual_bytes, rip, iced_x86::DecoderOptions::NONE);
+            let mut decoder = iced_x86::Decoder::with_ip(
+                bitness,
+                actual_bytes,
+                rip,
+                iced_x86::DecoderOptions::NONE,
+            );
             let mut instruction = iced_x86::Instruction::default();
             decoder.decode_out(&mut instruction);
             let mut formatter = iced_x86::IntelFormatter::new();

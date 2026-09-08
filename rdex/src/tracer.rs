@@ -19,8 +19,26 @@ use iced_x86::{
     Decoder, DecoderOptions, Formatter, FormatterOutput, FormatterTextKind, Instruction,
     IntelFormatter,
 };
-use remu64::{Engine, Register, memory::MemoryTrait};
+use remu64::{Engine, EngineMode, Register, memory::MemoryTrait};
 use std::io::Write;
+
+/// The `iced-x86` decoder bitness for an [`EngineMode`].
+///
+/// Exists so that the number is *derived* at the point of use rather than
+/// written down. A disassembler that is not the engine's own decode loop has to
+/// be told a bitness, and there is exactly one right answer — the mode the
+/// engine is executing in — so any form that lets a caller supply a different
+/// one is a form in which `rdex` can go back to reading `40` as a REX prefix in
+/// a guest where it is `INC EAX`. `Mode16` answers 16 for completeness; nothing
+/// in `rdex` puts an engine in it, and [`remu64::EngineMode::Mode16`]'s own
+/// documentation says why.
+fn decoder_bitness(mode: EngineMode) -> u32 {
+    match mode {
+        EngineMode::Mode16 => 16,
+        EngineMode::Mode32 => 32,
+        EngineMode::Mode64 => 64,
+    }
+}
 
 struct ColorFormatterOutput {
     result: String,
@@ -144,12 +162,23 @@ impl InstructionTracer {
     /// already told it the decoded length — re-reading would risk disagreeing
     /// with the bytes actually executed.
     ///
-    /// **Disassembly is always 64-bit.** The decoder is built with a hardcoded
-    /// bitness of 64, so a trace of a 32-bit guest — which
+    /// **Disassembly follows the engine's mode**, taken from
+    /// [`Engine::mode`] on the engine handed in rather than from a parameter
+    /// or a literal. It was a literal `64` until task 78, so every line of a
+    /// trace of a 32-bit guest — which
     /// [`execute_win32_function`](crate::FunctionExecutor::execute_win32_function)
-    /// makes reachable — shows mnemonics decoded under the wrong rules. The
-    /// address, the byte column and the instruction count are still right; the
-    /// mnemonic column is not to be trusted for a `Mode32` run.
+    /// is the whole path to — was disassembled under long-mode rules, where
+    /// `40`-`4F` is a REX prefix rather than `INC`/`DEC r32`. The bitness is
+    /// read from the engine and not accepted from the caller precisely so that
+    /// there is no argument a caller can get wrong.
+    ///
+    /// The *length* of the line's byte column was never at risk here, and this
+    /// is the one place in `rdex` where that is true: the bytes come from the
+    /// caller, who got them and their count from the engine's own decode, so a
+    /// misreading here could rename the instruction but never resize it.
+    /// [`ExecutionController::format_instruction_error`](crate::ExecutionController::format_instruction_error)
+    /// decodes a window and takes the length from its own decoder, and there
+    /// the same bug moved the length as well.
     pub fn trace_instruction<M: MemoryTrait>(
         &mut self,
         rip: u64,
@@ -163,8 +192,13 @@ impl InstructionTracer {
 
         self.instruction_count += 1;
 
-        // Decode the instruction
-        let mut decoder = Decoder::with_ip(64, instruction_bytes, rip, DecoderOptions::NONE);
+        // Decode the instruction, at the bitness the engine is executing it at.
+        let mut decoder = Decoder::with_ip(
+            decoder_bitness(engine.mode()),
+            instruction_bytes,
+            rip,
+            DecoderOptions::NONE,
+        );
         let mut instruction = Instruction::default();
         decoder.decode_out(&mut instruction);
 
