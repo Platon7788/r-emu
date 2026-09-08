@@ -369,7 +369,14 @@ const BYTES_MARKER: &str = "code-census-bytes:";
 /// the sixteen conditional branches at two widths, the eight `82` group-1
 /// aliases, `INC`/`DEC r16`, the `r/m32` stack forms, the near transfers and
 /// the `66`-prefixed `ARPL`.
-const MODE32_FLOOR: usize = 28;
+///
+/// **43 is that plus `x87_mode32.rs`'s fifteen**, which carry 146 `CODE32` x87
+/// rows — the largest single block of the residue X9 left, and the one the twin
+/// rule provably cannot reach: every x87 case in `x87.rs` is a *sequence*,
+/// because the oracle transfers no FPU state and a case has to build the stack
+/// it operates on, so no x87 `CODE64` row is ever a case's own subject and
+/// every `CODE32` x87 row was `twin-scaffolding-only`.
+const MODE32_FLOOR: usize = 43;
 
 /// The floor on distinct **cases**, which is the one that notices a roster
 /// being hollowed out rather than unhooked. See the header.
@@ -383,7 +390,13 @@ const MODE32_FLOOR: usize = 28;
 /// sixty-three — more cases than rows, because both `INC r16` and `DEC r16`
 /// run all eight registers of their opcode-embedded field rather than a sample
 /// of it.
-const MODE32_CASE_FLOOR: usize = 402;
+///
+/// **544 after `x87_mode32.rs`'s 140 and `stack32.rs`'s two new `POPFW` rows**
+/// — fewer cases than the 146 rows they carry, because an x87 sequence
+/// executes several encodings and several of them are the subject of no case at
+/// all here (`FLD m64fp` is scaffolding in forty of these and the subject of
+/// two).
+const MODE32_CASE_FLOOR: usize = 544;
 
 /// Note that the calling test executed a Mode32 case.
 ///
@@ -1106,7 +1119,14 @@ const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1781;
 /// `Code` to compose with, plus four scaffolding rows its sequences pick up
 /// (`Add_EAX_imm32`, `Sub_rm32_imm8`, `Xor_rm32_r32` and `Mov_rm32_imm32` in
 /// this mode).
-const CODE32_COVERED_FLOOR: usize = 345;
+///
+/// **496 after `x87_mode32.rs` and `stack32.rs`'s `POPFW` pair.** 146 of the
+/// 151 are x87 rows and were the largest block of X9's residue; the other five
+/// are `POPFW` and the four rows the x87 sequences pick up as scaffolding
+/// (`Fnstsw_AX`, `Fnstcw_m2byte`, `And_AX_imm16` and `Mov_rm16_imm16`), which
+/// were twin-covered before and are covered now — see
+/// [`CODE32_TWIN_FLOOR`], which had to come *down* by exactly those four.
+const CODE32_COVERED_FLOOR: usize = 496;
 
 /// The ceiling on exempted `CODE64` rows — the floor's dual.
 ///
@@ -1309,10 +1329,17 @@ const GAP_LIST_HEADER: &str = "\
 # of the exemption and into the residue below, because the fault net is armed
 # around the 64-bit stub only.
 #
-# The rest of the list is CODE32. It is 1,789 rows, and **221 of them are the
-# work** -- the other 1,568 are TWIN-COVERED and are listed separately at the
+# The rest of the list is CODE32. It is 1,640 rows, and **74 of them are the
+# work** -- the other 1,566 are TWIN-COVERED and are listed separately at the
 # bottom, under their own heading, so that nobody sizes the work off a list that
 # includes them.
+#
+# It was 1,789 and 221 before task 76. What left is x87: 146 rows, every one of
+# them twin-scaffolding-only and every one of them unreachable by the twin rule
+# for a structural reason rather than an accidental one -- see
+# x87_mode32.rs, which runs them in the mode instead. What that wave did NOT
+# move is the CODE32 solo count, and CODE32_SOLO_FLOOR says why in full: an x87
+# blob of one instruction has nowhere to put its answer that this harness reads.
 #
 # A TWIN-COVERED row has no case of its own. What it has is a CODE64 row of the
 # identical Code covered as a case's own subject -- hardware-verified, by that
@@ -1330,7 +1357,13 @@ const GAP_LIST_HEADER: &str = "\
 #                         -- CODE64_SOLO_FLOOR exists to say so -- and leaning a
 #                         second bitness on it would launder that weakness. The
 #                         fix is usually to make the CODE64 twin a subject,
-#                         which closes both rows at once.
+#                         which closes both rows at once. It is NOT always
+#                         available: a family whose CODE64 cases can only be
+#                         sequences -- x87, whose operands arrive through memory
+#                         because the stub transfers no FPU state -- has no
+#                         subject to promote, and the only way to close its
+#                         CODE32 rows is to run them in the mode. That is what
+#                         task 76 did with 146 of them.
 #   not-the-same-encoding the bytes are not one encoding in the two modes, so
 #                         the twin is a different instruction. The moffs rows
 #                         live here: their absolute address is 64 bits wide at
@@ -1480,6 +1513,19 @@ const CODE64_SOLO_FLOOR: usize = 2064;
 /// it went and an indirect transfer needs the `call $+0; pop` that reads its own
 /// EIP. That 11/40 split is the widest any wave has had and is why this floor
 /// is separate from the covered one.
+///
+/// **Still 282 after task 76, and deliberately.** That wave closed 151 `CODE32`
+/// rows and not one of them is a case's own subject, because for the family it
+/// closed there is no such case to write: the oracle transfers no FPU state, so
+/// a blob consisting of one x87 instruction starts from `FNINIT`'s empty stack
+/// and ends with its result still on the stack, where nothing this harness
+/// compares can see it. Every x87 case has to build its operand and store its
+/// answer, which makes the instruction under test one encoding of several in
+/// the blob. That is the same fact that put those rows in the residue in the
+/// first place — their `CODE64` twins are `twin-scaffolding-only` for exactly
+/// this reason — so a wave closing them can move the covered floor and not this
+/// one. Moving this one needs an FPU state transfer in the stub, which is a
+/// change to `oracle.rs` rather than a roster.
 const CODE32_SOLO_FLOOR: usize = 282;
 
 /// The floor on `CODE32` rows that are **twin-covered** — X9's rule.
@@ -1509,7 +1555,25 @@ const CODE32_SOLO_FLOOR: usize = 282;
 /// (`Fxsave_m512byte`, `Fxrstor_m512byte` — see [`CODE64_SOLO_FLOOR`]) carry
 /// their `CODE32` twins with them, because twin-coverage is computed from the
 /// bytes a `CODE64` case recorded as its own subject.
-const CODE32_TWIN_FLOOR: usize = 1570;
+///
+/// **1,566 after task 76, and this is the one direction in which lowering this
+/// number is not a regression.** Twin-coverage is computed over the rows that
+/// are *uncovered*, so a row that gains a case of its own leaves this
+/// population — upward, into [`CODE32_COVERED_FLOOR`], which moved by 151 in
+/// the same run. The four are named, and each is scaffolding inside an
+/// `x87_mode32.rs` sequence: `Fnstsw_AX` and `Fnstcw_m2byte` (every status- and
+/// control-word read there), `And_AX_imm16` (the mask on the status word) and
+/// `Mov_rm16_imm16` (the control-word store an `FLDCW` needs). They are now
+/// hardware-compared *in this mode* rather than composed from the other one,
+/// which is strictly the stronger claim.
+///
+/// The rule for the next reader, because this is the exception and not the
+/// pattern: lower this floor **only** when every row that left is named and is
+/// shown to have arrived in the covered set. A twin-covered row that vanished
+/// any other way — a `CODE64` case that stopped being its row's own subject, or
+/// a handler that gained a mode dependence the probe can see — is a regression,
+/// and the assertion's own message says so.
+const CODE32_TWIN_FLOOR: usize = 1566;
 
 /// The part of [`CODE32_TWIN_FLOOR`] that does not depend on AVX-512, and so
 /// holds on every host this suite runs on.
@@ -1526,7 +1590,12 @@ const CODE32_TWIN_FLOOR: usize = 1570;
 /// processor — no CPUID gate in this suite covers them, and `faults.rs`'s two
 /// alignment rows are ungated for that reason — so a host missing every
 /// AVX-512 bit still records their bytes.
-const CODE32_TWIN_FLOOR_ANY_HOST: usize = 1090;
+///
+/// **1,086 after task 76**, by the same four rows and for the same reason
+/// [`CODE32_TWIN_FLOOR`] gives: none of `Fnstsw_AX`, `Fnstcw_m2byte`,
+/// `And_AX_imm16` or `Mov_rm16_imm16` is an EVEX encoding, so both numbers move
+/// by the same amount.
+const CODE32_TWIN_FLOOR_ANY_HOST: usize = 1086;
 
 /// The floor on twin-covered rows whose probe reached [`Regime::Boundary`] —
 /// the ones for which the address-size mask was **exercised** rather than

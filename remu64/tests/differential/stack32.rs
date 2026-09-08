@@ -16,6 +16,13 @@
 //!   them shows `Executes` in `CODE32` in `tests/isa_surface.expected`, which
 //!   is to say remu64 has a handler for each and nothing has ever compared one
 //!   against hardware in the mode it belongs to.
+//! - **`POPFW`'s slot is two bytes**, which is the same fact one width down.
+//!   Unlike the rows above it *does* have a 64-bit encoding, so the census
+//!   reached its `CODE32` row through that twin — but only as scaffolding
+//!   inside somebody else's blob, which is not coverage the twin rule will
+//!   compose with. It is here rather than in a roster of its own because what
+//!   separates it from `POPFD` is exactly this file's subject: two bytes off the
+//!   stack instead of four, and the upper sixteen bits of EFLAGS left alone.
 //! - **`PUSHA`/`POPA` do not exist above this mode at all.** `Pushad`,
 //!   `Popad`, `Pushaw` and `Popaw` are invalid in 64-bit mode, so before the
 //!   compatibility-mode excursion existed they were *structurally* impossible
@@ -237,6 +244,36 @@ fn the_stack_slot_is_four_bytes() {
             move |a| {
                 a.mov(dword_ptr(esp), image)?;
                 a.popfd()
+            },
+        ));
+    }
+
+    // And `POPFW`, the `66`-prefixed form, which is a `CODE32` row the census
+    // reached only through its 64-bit twin's scaffolding coverage. It belongs
+    // beside `POPFD` and not in a roster of its own, because the two differ in
+    // exactly one thing and it is this file's subject: **the slot is two bytes,
+    // not four**. ESP moves by two, and the upper sixteen bits of EFLAGS are
+    // left alone rather than loaded — so an implementation that routed the
+    // 16-bit form through the 32-bit handler passes on the value it popped and
+    // fails on the stack pointer, which the comparison holds for every GPR.
+    //
+    // Both images are the ones above and stay under 16 bits, TF clear for the
+    // same safety reason; the `mov` is the `66`-prefixed store, so the whole
+    // blob is 16-bit-operand code. `POPFW` itself is raw bytes because
+    // `code_asm` has no width-selecting spelling of it — at bitness 32 `popf`
+    // is the `POPFD` form, which is the row directly above — and
+    // [`verify_codes32`] is what says which encoding the two bytes are.
+    for (label, image) in [("clear", IMAGE_BASE), ("set", IMAGE_ALL_SET)] {
+        assert!(
+            image & !0xFFFF == 0,
+            "popfw's image has to fit in the two bytes it pops"
+        );
+        cases.push(sequence(
+            &format!("popfw (all {label})"),
+            &[Code::Mov_rm16_imm16, Code::Popfw],
+            move |a| {
+                a.mov(word_ptr(esp), image)?;
+                a.db(&[0x66, 0x9D])
             },
         ));
     }

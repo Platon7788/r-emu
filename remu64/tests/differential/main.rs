@@ -615,6 +615,7 @@ mod transfers;
 mod veh;
 mod vex_vector_forms;
 mod x87;
+mod x87_mode32;
 mod xsave;
 
 use std::collections::{BTreeMap, HashSet};
@@ -1966,6 +1967,22 @@ impl Case {
         }
     }
 
+    /// The same one mode down: an x87 sequence assembled at bitness 32 and run
+    /// through the compatibility-mode excursion.
+    ///
+    /// x87 is mode-independent in the SDM and shared in remu64, which is
+    /// exactly why the `CODE32` rows for it were the largest block of the
+    /// census's residue and *not* twin-covered: their `CODE64` twins are
+    /// covered only as scaffolding inside a sequence, and the twin rule
+    /// refuses to compose with that. So the rows have to be run in this mode,
+    /// and they are — see `x87_mode32.rs`.
+    pub fn x87_mode32(name: impl Into<String>, lanes: u32, insn: Vec<u8>) -> Self {
+        Self {
+            mode32: true,
+            ..Self::x87(name, lanes, insn)
+        }
+    }
+
     /// Declare that this case reads a vector operand out of the scratch page,
     /// so the drawn XMM pair is planted at [`X87_SRC_A`] and [`X87_SRC_B`].
     /// See [`Case::memory_operands`].
@@ -3000,6 +3017,21 @@ impl Harness {
             all_disabled: false,
             mixed: false,
         });
+        // The same requirement `run_case` puts on a float roster, and here for
+        // the same reason: an x87 case whose draws never carried a NaN, an
+        // infinity or a denormal compared the two engines only on the values
+        // where every plausible implementation agrees. Built here as well as
+        // there because a Mode32 x87 roster that quietly had *no* coverage
+        // requirement is exactly the shape `Case::cl_max` refuses loudly. See
+        // `x87_mode32.rs`.
+        let mut floats = case.ieee_inputs.then(|| FloatTally {
+            name: case.name.clone(),
+            lanes: case.lanes,
+            nan: false,
+            infinity: false,
+            denormal: false,
+            all_finite: false,
+        });
 
         // Allocated once and refilled per iteration rather than allocated per
         // iteration. The *contents* must be fresh every draw — that is what
@@ -3058,6 +3090,25 @@ impl Harness {
             for &(offset, width) in &case.zeroed {
                 let at = (STACK_OFF as i32 + offset) as usize - STACK_LO;
                 stack[at..at + width].fill(0);
+            }
+
+            // An x87 case reads its operands from the scratch page, so the
+            // generated pair is planted there — the same block `run_case` runs,
+            // over the same slots, because the excursion's ESP is the 64-bit
+            // stub's RSP truncated and `X87_SRC_A`/`X87_SRC_B` are offsets from
+            // it. Without this the sequences in `x87_mode32.rs` would load the
+            // harness's stack *noise* instead of a drawn IEEE-754 value: both
+            // engines would still be handed the same bytes, so the cases would
+            // pass, and they would have compared x87 arithmetic on uniformly
+            // random bit patterns that are almost never anything but a NaN.
+            if case.memory_operands {
+                for (slot, value) in [(X87_SRC_A, input.xmm[0]), (X87_SRC_B, input.xmm[1])] {
+                    let at = (STACK_OFF as i32 + slot) as usize - STACK_LO;
+                    stack[at..at + 16].copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            if let Some(t) = &mut floats {
+                t.observe(&input);
             }
 
             // A string case's pointers, count and buffer contents are part of
@@ -3152,6 +3203,9 @@ impl Harness {
         }
         if let Some(t) = masked {
             self.mask_reach.push(t);
+        }
+        if let Some(t) = floats {
+            self.float_reach.push(t);
         }
     }
 
