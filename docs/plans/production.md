@@ -885,10 +885,25 @@ blocks it is worse than an item marked todo, because it stops being scheduled.
   habit; and every new oracle gets a strict-mode variable in the gate's test step plus a
   `preflight` term, so a green run can never mean a skipped oracle.
   The CI recipe stays at the bottom of `docs/ROADMAP.md` for whoever revisits this.
-- [ ] **P5.2 `#![warn(missing_docs)]` and crate-level `//!` overviews on all four crates.** A
-  library nobody can read the API of is not a library.
+- [x] **P5.2 `#![warn(missing_docs)]` and crate-level `//!` overviews on all four crates.** A
+  library nobody can read the API of is not a library. **Done 2026-09-08, `6b104b4`.** 550
+  undocumented public items measured with `cargo rustc -p <crate> --lib -- -W missing_docs` (not
+  `RUSTFLAGS`, which propagates to dependencies and counted 349 for a crate with one enum);
+  all four now print **0**, as does `rdex --no-default-features`, and the lint went on each root
+  only after that crate was clean. The deliverable was the partition, not the zero: 346 written,
+  148 exempted by one argued `#[allow]` on `Register`'s variant list, 20 deleted and 19 narrowed
+  — 39 items of public surface that no longer exists or is no longer public, including `HookType`
+  and its ten variants, which nothing in the workspace referenced. Reading them found eight
+  defects, reported not fixed; the live one became task 78.
 - [ ] **P5.3 `rustfmt.toml` / `clippy.toml`**, once CI enforces them.
-- [ ] **P5.6 `rdex` cannot be published, and nothing in this plan said so.** `rdex/Cargo.toml:17`
+- [x] **P5.6 Done 2026-09-08 (`a6c280d`), and the premise was incomplete: the git dependency was
+  pinned by `rev` and made optional behind a default-on `pdb-symbols` feature, so `rdex` publishes
+  without it and keeps its behaviour by default. The gate gained a fifth step, `clippy-no-pdb`,
+  which builds `rdex --no-default-features` so the disabled path cannot rot. What the item did not
+  say is that `rdex`'s publishability cannot be observed until `remu64` is published — the dry run
+  now fails on "no matching package `rdex` found", the inherent ordering, not on a manifest defect.
+  Every path dependency in the workspace carries a version as of `852e67f`. Original item below.**
+  `rdex` cannot be published, and nothing in this plan said so.** `rdex/Cargo.toml:17`
   carries `pdb = { git = "https://github.com/trumank/pdb", version = "0.8.0" }` — a **git**
   dependency, with no `rev`, `tag` or `branch`. Two separate consequences, and both are
   production-shaped rather than cosmetic:
@@ -1018,7 +1033,7 @@ distinct cases, with a floor under each. What has *not* changed is the shape: th
   what `counters32.rs` separates is ECX from **CX**), and `Leavew`/`Enterw` decode identically in
   64-bit mode leaving only an unreachable stack-pointer wrap. Both rejections were re-proved by the
   reviewer's own mutations rather than accepted.
-- [~] **X9. Decide what the uncovered `CODE32` rows are owed** — a rule, not a case each. **The rule is built and is a machine check** (`differential/mode_probe.rs`); what is left is the residue. Live numbers, re-taken this session: 345 covered, **1,786 uncovered of which 1,568 are twin-covered**, and a **218-row residue** — 59 with no twin row, 6 not the same encoding, 153 whose twin is covered only as scaffolding. **Do not hand-carry those five numbers**; `census.rs` prints them.
+- [~] **X9. Decide what the uncovered `CODE32` rows are owed** — a rule, not a case each. **The rule is built and is a machine check** (`differential/mode_probe.rs`); what is left is the residue. Live numbers, re-taken 2026-09-08 after task 76 (`2325f99`): **496 covered** (was 345), 1,640 uncovered of which **1,566 are twin-covered**, and a **74-row residue** (was 221) — 59 with no twin row, 6 `moffs`, 3 `IRET`/`UD2`, 6 whose twin is covered only as scaffolding. The 59 are argued in `mode32_forms.rs` as cases that *cannot* be written, so they stay in the gap list rather than becoming a widened exemption. 146 of the 147 rows closed were x87, run in the mode rather than promoted from a CODE64 twin, because the stub transfers no FPU state and no x87 CODE64 row can be a case's whole blob. **Do not hand-carry those five numbers**; `census.rs` prints them.
   (1,838 when this was written; P1.14's four 32-bit XSAVE rows are the difference.)
   With the CODE64 gap list down to P1.14's seven rows, the census's remaining number is the 32-bit one,
   and taking it literally would be a mistake: the great majority of those rows reach a handler that
@@ -1344,7 +1359,12 @@ decide before it is written and expensive after**. That prediction held: the ans
 parameter, a width value at the IAT store) cost one enum, and lifting the refusal afterwards
 touched no signature.
 
-- [ ] **X10. The Windows API shim backlog is ordered by *depth*, and the ordering is now a
+- [x] **X10. Done 2026-09-08 (`d206ef7`), and superseded by the handle table it pointed at
+  (`999369c`, task 75): the depth ranking's real output was that events/waits, files and
+  `CloseHandle`/`NtClose` were 414 entry points behind one missing idea. Measured before writing,
+  that reproduced as +421; taken, +333 (17,104 -> 17,437 of 43,371), the 88-point gap being the
+  files cluster, refused because a file's contents are not knowable from a dump. Shims 141 -> 165.
+  Original item below.** The Windows API shim backlog is ordered by *depth*, and the ordering is now a
   measurement rather than whatever the next example needed.** `rdex` has **141** shims, up
   from 24 when this item was written (the count is printed by
   `cargo test -p rdex --test winapi_test -- --nocapture`'s
