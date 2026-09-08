@@ -84,8 +84,8 @@ calls `memcpy`), and it does so behind a small, hackable, trait-based API.
   which prints both modes with a floor under every figure. See
   [Coverage, in the engine's own words](#coverage-in-the-engines-own-words).
 - **Coverage is a checked fact, not a claim.** `remu64/tests/isa_surface.expected` records how the
-  engine answers **every** encoding in the claimed instruction set, in both modes — 7,507 rows on
-  2026-09-06, and `wc -l` on that file is the authority rather than this sentence.
+  engine answers **every** encoding in the claimed instruction set, in both modes — 7,567 rows on
+  2026-09-08, and `wc -l` on that file is the authority rather than this sentence.
   Implement something and the file must change in the same commit; regress and it fails the same
   way. A second test, the census, then asks which of those rows an oracle case actually stands
   behind, and floors every number so it cannot shrink quietly.
@@ -362,8 +362,8 @@ because conflating them has caused a wrong claim here before:
 | the census | every encoding `isa_surface.expected` says the engine *claims and executes* | is there an oracle case behind this encoding? |
 | `cargo xtask coverage` | every distinct encoding that actually appears in 101 shipped binaries | does the engine run the code people ship? |
 
-On **2026-09-06** the census answered **CODE64: 2283 covered / 0 uncovered / 126 named exemptions
-of 2409**, and **CODE32: 345 / 1791 / 125 of 2261**. That snapshot is carried here only to say
+On **2026-09-08** the census answered **CODE64: 2283 covered / 0 uncovered / 126 named exemptions
+of 2409**, and **CODE32: 496 / 1640 / 125 of 2261**. That snapshot is carried here only to say
 what shape the answer has; it moves with every wave, and the command above is the authority.
 
 An "exemption" always means *no case can be written and here is the argument* — MMX operands the
@@ -430,7 +430,7 @@ All of these are planned in full, in the order the measurements suggest: see
 ## Readiness, measured
 
 **Every figure below is printed by a command, and the command is named beside it.** They are a
-snapshot taken on **2026-09-06**; nothing here is maintained by hand, and if this table and the
+snapshot taken on **2026-09-08**; nothing here is maintained by hand, and if this table and the
 tool disagree, the tool is right. That rule is not decoration — a stale number copied into a
 document is the specific defect this project has been bitten by more than once.
 
@@ -440,20 +440,21 @@ flowchart LR
     P2["Phase 2<br/>PE images<br/>■■■■■■■■■■ done"]
     P3["Phase 3<br/>32-bit process layer<br/>■■■■■■■■■■ done"]
     P4["Phase 4<br/>performance<br/>□□□□□□□□□□ not started"]
-    P5["Phase 5<br/>product<br/>■■□□□□□□□□ partial"]
+    P5["Phase 5<br/>product<br/>■■■■□□□□□□ partial"]
     P1 --> P2 --> P3 --> P4 --> P5
 ```
 
 | What | Measured | Ready | Printed by |
 |---|---|---|---|
 | **64-bit ISA vs silicon** | 2283 covered · 0 uncovered · 126 argued exemptions of 2409 | `██████████` 100% accounted (94.8% covered, 5.2% argued) | `cargo test -p remu64 --test differential census -- --nocapture` |
-| **32-bit ISA vs silicon** | 345 covered · 1570 twin-covered · 125 exempt · 221 residue of 2261 | `████████░░` 84.7% covered-or-twin, 9.8% residue | same command |
+| **32-bit ISA vs silicon** | 496 covered · 1566 twin-covered · 125 exempt · 74 residue of 2261 | `█████████░` 91.2% covered-or-twin, 3.3% residue | same command |
 | **The 2×2 deliverable** | 4 of 4 cells load *and* run a function | `██████████` 100% of cells | `cargo test --workspace` (the `*_oracle` binaries) |
-| **rdex Windows API shims** | 107 checked · 1 called-but-unnamed · 18 called by nothing, of 126 | `████████░░` 84.9% | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` |
+| **rdex Windows API shims** | 165 registered · 0 called-only-by-a-binary-that-never-names-them · 18 called by nothing | `█████████░` 89.1% | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` |
+| **Public API documented** | 0 undocumented public items in all four crates, and in `rdex` built without its optional dependency | `██████████` 100% | `cargo rustc -p <crate> --lib -- -W missing_docs` |
 | **Real shipped binaries** | 85.8% of distinct x64 encodings execute, 85.5% of x86; 99.84% of all instructions counted | `████████░░` see note | `cargo xtask coverage` — **a different denominator** |
 | **Instruments audited** | 95 of 129 probed by injection | `███████░░░` 73.6% | `.superpowers/sdd/production/task-64-report.md` §7 |
 | **Mutation coverage** | 1 of 5 files in scope measured | `██░░░░░░░░` 20% | `cargo xtask mutants --recheck` |
-| **Hand-written checks** | 1973 of 2324 oracle-uncovered rows are run by no hand-written test | `██░░░░░░░░` 15.1% | the census command above |
+| **Hand-written checks** | 1961 of 2324 oracle-uncovered rows are run by no hand-written test | `██░░░░░░░░` 15.6% | the census command above |
 
 **Read the last three rows as the honest ones.** The first four say what has been proven; these
 say what has not been *asked*. In particular:
