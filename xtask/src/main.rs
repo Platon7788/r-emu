@@ -264,7 +264,14 @@ const GATE: &[Step] = &[
     Step {
         name: "test",
         proves: "the suite passes and every differential oracle actually ran",
-        args: &["test", "--workspace"],
+        // **`--no-fail-fast`, so a red gate names everything that is red.**
+        // Without it cargo stops after the first failing target and the
+        // targets behind it never run, so one failure in `rdex` hides
+        // whatever the differential oracle would have said. That is the
+        // opposite of this step's own claim -- that every oracle *ran* --
+        // and it costs nothing on a green tree, where every target runs
+        // anyway.
+        args: &["test", "--workspace", "--no-fail-fast"],
         env: ORACLE_STRICT_ENV,
     },
 ];
@@ -1614,6 +1621,56 @@ fn fail_with(banner: &str, detail: &str, code: u8) -> ExitCode {
     ExitCode::from(code)
 }
 
+/// Which tree a *failing* step was about.
+///
+/// The pass line has carried a digest since the gate learned to say which tree
+/// it measured, but a failing step returns through [`fail`] before one is ever
+/// computed, so a red gate named no tree at all. That is the wrong way round:
+/// the green run is the one whose provenance is rarely disputed, and the red
+/// one is what gets argued over, re-run elsewhere, and blamed on a stale
+/// checkout. Two waves hit this on the same night and both had to reimplement
+/// [`tree_digest`] by hand to have a digest to quote.
+///
+/// Claims exactly what the pass line claims and nothing more: *which* tree this
+/// result is about, not that cargo read it. Cargo compares mtimes, not
+/// contents.
+fn tree_attribution(workspace: &Path, before: Option<(u64, usize)>) -> String {
+    match (before, tree_digest(workspace)) {
+        (Some((was, count)), Ok((now, count_now))) if was == now && count == count_now => {
+            format!(
+                "
+
+This result is about tree {was:016x} ({count} .rs files, unchanged across the run)."
+            )
+        }
+        (Some((was, count)), Ok((now, count_now))) => {
+            let before_line = format!("{count} files digesting {was:016x} before the first step");
+            let after_line = format!("{count_now} digesting {now:016x} at this failure");
+            let advice = "This result is about neither; re-run on a tree nothing is editing.";
+            format!(
+                "
+
+The tree changed while the gate ran: {before_line}, {after_line}. {advice}"
+            )
+        }
+        (None, Ok((now, count_now))) => {
+            let head = "The tree could not be digested before the first step, so there is nothing";
+            format!(
+                "
+
+{head} to compare against; it digests {now:016x} ({count_now} .rs files) now."
+            )
+        }
+        (_, Err(why)) => {
+            format!(
+                "
+
+The tree could not be digested at this failure ({why}); it names none."
+            )
+        }
+    }
+}
+
 fn fail(step: &str, detail: &str, code: u8) -> ExitCode {
     fail_with(&format!("GATE FAILED at step `{step}`"), detail, code)
 }
@@ -1720,7 +1777,8 @@ fn run_gate() -> ExitCode {
                          code defect — the process did not start, so the step proved \
                          nothing either way. Do not read it as a red gate; fix the host \
                          condition and run it again. Point TMP and TEMP at a drive with \
-                         room, then re-run `{line}`."
+                         room, then re-run `{line}`.{}",
+                        tree_attribution(&workspace, before)
                     ),
                     exit_code_byte(code),
                 );
@@ -1729,8 +1787,9 @@ fn run_gate() -> ExitCode {
                 step.name,
                 &format!(
                     "`{line}` exited with {code}.\nThis step proves: {}.\nRe-run it \
-                     on its own to see the failure in isolation.",
-                    step.proves
+                     on its own to see the failure in isolation.{}",
+                    step.proves,
+                    tree_attribution(&workspace, before)
                 ),
                 exit_code_byte(code),
             );
@@ -1951,9 +2010,62 @@ mod tests {
             .collect();
         assert_eq!(
             describe(step("test")),
-            format!("{expected_env}cargo test --workspace")
+            format!("{expected_env}cargo test --workspace --no-fail-fast")
         );
         assert_eq!(describe(step("fmt")), "cargo fmt --all --check");
+    }
+
+    /// A red gate has to name everything that is red, not the first thing.
+    ///
+    /// Without `--no-fail-fast` cargo stops at the first failing target and the
+    /// ones behind it never run at all, so a failure in `rdex` can hide
+    /// whatever the differential oracle would have said. The step's own
+    /// `proves` line claims every oracle ran; a run that stopped early cannot
+    /// support that claim, so the flag is part of what the step means rather
+    /// than a convenience.
+    #[test]
+    fn the_suite_runs_every_target_even_after_one_fails() {
+        assert!(
+            step("test").args.contains(&"--no-fail-fast"),
+            "the gate's test step must not stop at the first failing target: {:?}",
+            step("test").args
+        );
+    }
+
+    /// A failing gate has to say which tree it was about.
+    ///
+    /// The pass line has carried a digest for a while; the failure paths
+    /// returned before computing one, so the runs people actually argue about
+    /// named no tree. Asserted against the source rather than by running a
+    /// failing gate, because the alternative is a test that has to break the
+    /// build to observe the message.
+    #[test]
+    fn every_step_failure_names_the_tree_it_was_about() {
+        let source = include_str!("main.rs");
+        let body = source
+            .split_once("for (index, step) in GATE.iter().enumerate()")
+            .expect("run_gate loops over GATE")
+            .1;
+        let loop_body = body
+            .split_once(
+                "
+    let elapsed = started.elapsed()",
+            )
+            .expect("the loop ends before the pass line")
+            .0;
+        let returns = loop_body.matches("return fail(").count();
+        let attributed = loop_body
+            .matches("tree_attribution(&workspace, before)")
+            .count();
+        assert!(
+            returns >= 2,
+            "expected the gate loop to have failure paths to check, found {returns}"
+        );
+        assert_eq!(
+            returns - 1,
+            attributed,
+            "every step failure inside the gate loop must carry tree_attribution, except the              one that could not launch cargo at all: {returns} `return fail(` sites,              {attributed} attributed"
+        );
     }
 
     /// `coverage` is a launcher, and what it launches is the requirement.
