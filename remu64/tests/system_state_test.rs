@@ -464,6 +464,24 @@ fn xgetbv_reads_xcr0_into_edx_eax() {
         "x87 | SSE | AVX state enabled"
     );
     assert_eq!(engine.reg_read(Register::EDX), 0);
+    // **And the halves above them, which is where this was wrong.** RAX and RDX
+    // were seeded all-ones above, and XGETBV loads EDX:EAX -- a 32-bit
+    // destination write in 64-bit mode clears the upper half of the 64-bit
+    // register rather than preserving it. Reading only `EAX`/`EDX`, as the two
+    // assertions above do, cannot tell a zero-extending write from one that
+    // keeps whatever the guest left there, which is how this survived. The
+    // differential oracle cannot see it either: the XGETBV row is exempt,
+    // because XCR0 is a different constant on each side.
+    assert_eq!(
+        engine.reg_read(Register::RAX),
+        0x7,
+        "XGETBV writes EAX, so the upper half of RAX is zeroed, not preserved"
+    );
+    assert_eq!(
+        engine.reg_read(Register::RDX),
+        0,
+        "XGETBV writes EDX, so the upper half of RDX is zeroed, not preserved"
+    );
 }
 
 #[test]

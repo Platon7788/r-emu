@@ -503,14 +503,19 @@ fn expected(row: &Row, answer: Answer) -> Observed {
             Answer::Scalar(value),
         ) => Observed::Reg((value & dest_mask) | residue(dest_mask)),
         (Kind::Xgetbv, Answer::Scalar(value)) => Observed::Xcr {
-            // Deliberately pinned as the engine writes it *today*: EDX:EAX are
-            // composed into RAX/RDX preserving the high 32 bits, where a real
-            // 32-bit write in 64-bit mode would zero-extend. That is a
-            // divergence from the SDM and this change does not fix it — no
-            // default may move here — but pinning it by value means whoever
-            // does fix it has to come through this line and say so.
-            rax: (POISON & 0xFFFF_FFFF_0000_0000) | (value & 0xFFFF_FFFF),
-            rdx: (POISON & 0xFFFF_FFFF_0000_0000) | (value >> 32),
+            // **Coming through this line, as it asked.** It used to pin the
+            // engine as it wrote XGETBV *then*: EDX:EAX composed into RAX/RDX
+            // with the high 32 bits of POISON preserved, where a 32-bit write
+            // in 64-bit mode must zero them. That divergence from the SDM is
+            // fixed, so the pin moves with it — the whole point of pinning it
+            // by value rather than leaving it undescribed.
+            //
+            // What still holds is the part this file is about: the *value* the
+            // hook returned is what the guest reads. That is independent of how
+            // wide the write is, and it is why this arm survives the fix rather
+            // than being deleted with it.
+            rax: value & 0xFFFF_FFFF,
+            rdx: value >> 32,
         },
         (kind, answer) => panic!("{:?} cannot be answered with {answer:?}", kind),
     }

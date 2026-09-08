@@ -647,12 +647,17 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             XcrOutcome::Stop => return Err(self.hook_requested_stop()),
         };
 
-        let rax =
-            (self.engine.cpu.read_reg(Register::RAX) & 0xFFFFFFFF00000000) | (xcr0 & 0xFFFFFFFF);
-        let rdx = (self.engine.cpu.read_reg(Register::RDX) & 0xFFFFFFFF00000000) | (xcr0 >> 32);
-
-        self.engine.cpu.write_reg(Register::RAX, rax);
-        self.engine.cpu.write_reg(Register::RDX, rdx);
+        // Write through the 32-bit register names so the write zero-extends,
+        // the same way `execute_time_stamp_read` does and for the same reason.
+        // XGETBV loads EDX:EAX, and a 32-bit destination write in 64-bit mode
+        // clears the upper half of the 64-bit register -- it does not preserve
+        // it. Composing into RAX/RDX instead left whatever the guest had in the
+        // high halves, which `system_state_test` could not see while it read
+        // back only `EAX`/`EDX`, and the differential oracle cannot see at all
+        // because the XGETBV row is exempt: XCR0 is a different constant on
+        // each side.
+        self.engine.cpu.write_reg(Register::EAX, xcr0 & 0xFFFF_FFFF);
+        self.engine.cpu.write_reg(Register::EDX, xcr0 >> 32);
 
         Ok(())
     }
