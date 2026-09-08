@@ -32,11 +32,12 @@ use core::cmp::Ordering;
 
 use crate::DEFAULT_PAGE_SIZE;
 use crate::OwnedMemory;
+use crate::cpu::DescriptorTableRegister;
 use crate::cpu::{CpuState, Flags, Register};
 use crate::error::{AccessKind, EmulatorError, Result};
 use crate::hooks::{
-    CpuidOutcome, FaultOutcome, HookAction, HookManager, NoHooks, PortInOutcome, TscOutcome,
-    TscRead,
+    CpuidOutcome, DescriptorTable, DescriptorTableOutcome, FaultOutcome, HookAction, HookManager,
+    NoHooks, PortInOutcome, SystemRegister, SystemRegisterOutcome, TscOutcome, TscRead, XcrOutcome,
 };
 use crate::memory::{MemoryTrait, Permission};
 use iced_x86::{
@@ -253,6 +254,42 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
         let tsc = self.cpu.tsc;
         self.cpu.tsc = tsc.wrapping_add(crate::cpu::TSC_TICKS_PER_READ);
         tsc
+    }
+
+    /// What `SGDT`/`SIDT` store with **no hook installed** — the engine's own
+    /// `gdtr` or `idtr`, as a value.
+    ///
+    /// Public for [`HookManager::on_descriptor_table_read`]'s sake, on
+    /// [`cpuid_default`](Self::cpuid_default)'s pattern: a hook that wants to
+    /// change the base but keep the limit starts here rather than reaching into
+    /// [`CpuState`](crate::CpuState) itself, and a test can pin the default by
+    /// value without executing a store and reading memory back.
+    ///
+    /// The default is zeroed, which is the honest answer for an engine with no
+    /// descriptor tables and, measured, the loudest of the machine-identity
+    /// tells. The hook's documentation carries the numbers.
+    pub fn descriptor_table_default(&self, table: DescriptorTable) -> DescriptorTableRegister {
+        match table {
+            DescriptorTable::Gdt => self.cpu.gdtr,
+            DescriptorTable::Idt => self.cpu.idtr,
+        }
+    }
+
+    /// What `SLDT`/`SMSW` store with **no hook installed** — the engine's own
+    /// `ldtr` or `cr0`, as a value.
+    ///
+    /// `Ldtr` comes back zero-extended from the 16-bit register it is, which is
+    /// also the width the storing instruction is held to; `Cr0` is the whole
+    /// 64-bit register, and `SMSW`'s own memory/register rule decides how much
+    /// of it is stored.
+    ///
+    /// Public for [`HookManager::on_system_register_read`]'s sake, on
+    /// [`cpuid_default`](Self::cpuid_default)'s pattern.
+    pub fn system_register_default(&self, reg: SystemRegister) -> u64 {
+        match reg {
+            SystemRegister::Ldtr => u64::from(self.cpu.ldtr),
+            SystemRegister::Cr0 => self.cpu.cr0,
+        }
     }
 
     /// # Panics
@@ -781,6 +818,26 @@ where
 
     fn on_rdtsc(&mut self, engine: &mut Engine<M, PS>, kind: TscRead) -> Result<TscOutcome> {
         self.user_hooks.on_rdtsc(engine, kind)
+    }
+
+    fn on_descriptor_table_read(
+        &mut self,
+        engine: &mut Engine<M, PS>,
+        table: DescriptorTable,
+    ) -> Result<DescriptorTableOutcome> {
+        self.user_hooks.on_descriptor_table_read(engine, table)
+    }
+
+    fn on_system_register_read(
+        &mut self,
+        engine: &mut Engine<M, PS>,
+        reg: SystemRegister,
+    ) -> Result<SystemRegisterOutcome> {
+        self.user_hooks.on_system_register_read(engine, reg)
+    }
+
+    fn on_xgetbv(&mut self, engine: &mut Engine<M, PS>, xcr: u32) -> Result<XcrOutcome> {
+        self.user_hooks.on_xgetbv(engine, xcr)
     }
 
     fn on_invalid(

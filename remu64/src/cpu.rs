@@ -585,7 +585,12 @@ pub const TSC_TICKS_PER_READ: u64 = 100;
 /// A consumer that genuinely needs them wants a descriptor model, and that is a
 /// feature to argue for in the change that adds it — including what it does
 /// about a guest whose table is empty.
-#[derive(Debug, Clone, Copy, Default)]
+// `PartialEq`/`Eq`/`Hash` are here for
+// [`DescriptorTableOutcome`](crate::DescriptorTableOutcome): a hook answers
+// `SGDT`/`SIDT` with one of these, and a test that pins what the guest saw has
+// to be able to compare two of them. Two `u64`/`u16` pairs, so the derives are
+// the obvious ones and carry no argument beyond that.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct DescriptorTableRegister {
     /// Linear address the table would start at. Zero by default, and nothing
     /// reads it — see the type's own documentation for why that is the honest

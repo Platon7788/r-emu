@@ -1,7 +1,10 @@
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
-use crate::{Flags, HookManager, Register};
+use crate::{
+    DescriptorTable, DescriptorTableOutcome, Flags, HookManager, Register, SystemRegister,
+    SystemRegisterOutcome,
+};
 use iced_x86::{Code, Instruction, OpKind};
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
@@ -221,16 +224,29 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// SGDT / SIDT — store the descriptor-table pseudo-descriptor: a 2-byte
     /// limit followed by the base, 4 bytes wide in 32-bit mode and 8 in
     /// 64-bit.
+    ///
+    /// [`HookManager::on_descriptor_table_read`] gets first refusal on the
+    /// *register's contents*; the store rules below stay here, so a hook cannot
+    /// make an encoding write a width the architecture does not give it.
+    /// Declining — which is what `NoHooks` and every hook that does not
+    /// override the arm do — reads `gdtr`/`idtr` exactly as this did before the
+    /// hook existed, which for a fresh engine is the zeroes that say "there is
+    /// no table here".
     pub(crate) fn execute_store_descriptor_table(&mut self, inst: &Instruction) -> Result<()> {
-        let table = match inst.code() {
-            Code::Sgdt_m1632_16 | Code::Sgdt_m1632 | Code::Sgdt_m1664 => self.engine.cpu.gdtr,
-            Code::Sidt_m1632_16 | Code::Sidt_m1632 | Code::Sidt_m1664 => self.engine.cpu.idtr,
+        let which = match inst.code() {
+            Code::Sgdt_m1632_16 | Code::Sgdt_m1632 | Code::Sgdt_m1664 => DescriptorTable::Gdt,
+            Code::Sidt_m1632_16 | Code::Sidt_m1632 | Code::Sidt_m1664 => DescriptorTable::Idt,
             code => {
                 return Err(EmulatorError::UnsupportedInstruction(format!(
                     "Unsupported descriptor-table store: {:?}",
                     code
                 )));
             }
+        };
+
+        let table = match self.hooks.on_descriptor_table_read(self.engine, which)? {
+            DescriptorTableOutcome::Value(table) => table,
+            DescriptorTableOutcome::Declined => self.engine.descriptor_table_default(which),
         };
 
         // A 16-bit operand size stores only 24 bits of base and zeroes the
@@ -247,22 +263,46 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     /// SLDT r/m16 — store the local descriptor table selector.
+    ///
+    /// [`HookManager::on_system_register_read`] gets first refusal, and the
+    /// answer is masked to 16 bits because that is how wide `LDTR` is: `SLDT
+    /// r32`/`r64` zero-extends the selector on hardware, and a hook does not
+    /// get to widen a register. Declining reads `cpu.ldtr`, which is what this
+    /// did before the hook existed.
     pub(crate) fn execute_sldt(&mut self, inst: &Instruction) -> Result<()> {
-        let selector = u64::from(self.engine.cpu.ldtr);
+        let selector = self.read_system_register(SystemRegister::Ldtr)? & 0xFFFF;
         self.write_operand(inst, 0, selector)
     }
 
     /// SMSW r/m — store the machine status word.
     ///
     /// A register destination takes CR0 across the whole operand size; a
-    /// memory destination takes exactly the low 16 bits.
+    /// memory destination takes exactly the low 16 bits — the encoding's rule,
+    /// which stays here whether the value came from
+    /// [`HookManager::on_system_register_read`] or from `cpu.cr0`.
     pub(crate) fn execute_smsw(&mut self, inst: &Instruction) -> Result<()> {
-        let cr0 = self.engine.cpu.cr0;
+        let cr0 = self.read_system_register(SystemRegister::Cr0)?;
         let value = if inst.op_kind(0) == OpKind::Memory {
             cr0 & 0xFFFF
         } else {
             cr0
         };
         self.write_operand(inst, 0, value)
+    }
+
+    /// The shared read behind `SLDT` and `SMSW`: offer the hook first refusal,
+    /// fall back to the engine's own register.
+    ///
+    /// One function rather than the same four lines twice, for the reason
+    /// `execute_time_stamp_read` is one function: the two encodings ask one
+    /// hook, and a second copy is a second place for the arm to stop being
+    /// consulted without anything going red.
+    fn read_system_register(&mut self, reg: SystemRegister) -> Result<u64> {
+        Ok(
+            match self.hooks.on_system_register_read(self.engine, reg)? {
+                SystemRegisterOutcome::Value(value) => value,
+                SystemRegisterOutcome::Declined => self.engine.system_register_default(reg),
+            },
+        )
     }
 }

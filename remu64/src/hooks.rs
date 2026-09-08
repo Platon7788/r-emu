@@ -14,9 +14,15 @@
 //! implementing one. The types in this module are the vocabulary it uses:
 //! [`HookAction`] for the hooks that watch execution, [`FaultOutcome`] and
 //! [`PortInOutcome`] for the five that are handed something that has gone
-//! wrong, and [`CpuidOutcome`]/[`TscOutcome`] for the two that are merely
-//! offered first refusal on an answer the engine already has.
+//! wrong, and [`CpuidOutcome`], [`TscOutcome`], [`DescriptorTableOutcome`],
+//! [`SystemRegisterOutcome`] and [`XcrOutcome`] for the five that are merely
+//! offered first refusal on an answer the engine already has. Those last five
+//! are the *machine-identity* hooks; see
+//! ["Answering for the whole machine"](HookManager#answering-for-the-whole-machine)
+//! for what a caller has to supply to close every tell at once, and for why
+//! this crate ships no preset that does it for them.
 
+use crate::cpu::DescriptorTableRegister;
 use crate::error::{AccessKind, Result};
 use crate::memory::MemoryTrait;
 use crate::{DEFAULT_PAGE_SIZE, Engine};
@@ -197,6 +203,120 @@ pub enum TscOutcome {
     Declined,
 }
 
+/// Which descriptor-table register a `SGDT`/`SIDT` is being asked for.
+///
+/// One arm covers both encodings for the reason [`TscRead`] covers both
+/// time-stamp encodings: the *answer* has one shape — a pseudo-descriptor, a
+/// 16-bit limit and a base — and the two differ only in which register it is
+/// read from. A hook modelling "where this machine's tables live" writes one
+/// function and is told which table is being asked about, rather than two arms
+/// that would have to be kept agreeing about the same fiction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DescriptorTable {
+    /// The global descriptor table, read by `SGDT` from `CpuState::gdtr`.
+    Gdt,
+    /// The interrupt descriptor table, read by `SIDT` from `CpuState::idtr`.
+    Idt,
+}
+
+/// What [`HookManager::on_descriptor_table_read`] decided about a `SGDT`/`SIDT`.
+///
+/// Two arms, on [`CpuidOutcome`]'s rule rather than [`FaultOutcome`]'s: the
+/// engine always has a pseudo-descriptor to store, so declining raises nothing
+/// and there is no error a third arm could be the discarding of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DescriptorTableOutcome {
+    /// The hook answered. The limit and base are stored by the engine's normal
+    /// `SGDT`/`SIDT` rules — 2 bytes of limit then the base, 8 bytes wide for
+    /// the 64-bit forms and 4 for the 32-bit ones, with the 16-bit operand size
+    /// storing only 24 bits of base as the SDM's pseudocode does. A hook
+    /// supplies the register's contents, not the bytes written, so it cannot
+    /// make an encoding store a width the architecture does not give it.
+    Value(DescriptorTableRegister),
+    /// The hook did not answer, and the engine stores its own `gdtr`/`idtr` —
+    /// [`Engine::descriptor_table_default`], bit for bit, which is zeroed
+    /// unless a consumer set it on [`CpuState`](crate::CpuState). The default.
+    ///
+    /// [`Engine::descriptor_table_default`]: crate::Engine::descriptor_table_default
+    Declined,
+}
+
+/// Which single-word system register a `SLDT`/`SMSW` is being asked for.
+///
+/// Separate from [`DescriptorTable`] on the same rule that merged `SGDT` with
+/// `SIDT`: an arm is one *question*, and its payload is the shape of the
+/// answer. `LDTR` and `CR0` are both a scalar the instruction stores into an
+/// `r/m` operand, so one arm serves them; a pseudo-descriptor is not, and
+/// folding the two together would hang a limit field on `CR0` that nothing
+/// could read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SystemRegister {
+    /// The local descriptor table selector, read by `SLDT` from
+    /// `CpuState::ldtr`. **16 bits wide**, and the engine masks any answer to
+    /// that before storing it — `SLDT r32`/`r64` zero-extends a selector on
+    /// hardware, so a hook must not be able to make the register wider than it
+    /// is.
+    Ldtr,
+    /// Control register 0, read by `SMSW` from `CpuState::cr0`. The full 64-bit
+    /// register: `SMSW` to memory stores its low 16 bits and `SMSW` to a
+    /// register stores it across the whole operand size, and that choice stays
+    /// the engine's.
+    Cr0,
+}
+
+/// What [`HookManager::on_system_register_read`] decided about a `SLDT`/`SMSW`.
+///
+/// Two arms, for [`DescriptorTableOutcome`]'s reason: the engine always has a
+/// value and declining raises nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemRegisterOutcome {
+    /// The hook answered. The value is the *register's* contents; the engine
+    /// then applies the storing instruction's own width rules to it — see
+    /// [`SystemRegister::Ldtr`] for the one place that truncates.
+    Value(u64),
+    /// The hook did not answer, and the engine answers from its own state —
+    /// [`Engine::system_register_default`], bit for bit. The default.
+    ///
+    /// [`Engine::system_register_default`]: crate::Engine::system_register_default
+    Declined,
+}
+
+/// What [`HookManager::on_xgetbv`] decided about an `XGETBV`.
+///
+/// **Three arms, and this is the one of the machine-identity hooks where the
+/// third is earned.** The rule is `on_port_in`'s, not `on_cpuid`'s: a third arm
+/// exists exactly where *declining raises a fault*, so that "declined" and
+/// "declined, and discard the error" are different intentions. `XGETBV` with
+/// `ECX != 0` is such a case — the engine models one extended control register
+/// and raises the `#GP` real hardware raises for any other index — so a hook
+/// that wants such a probe to end the run cleanly needs somewhere to say it.
+/// `CPUID` and `RDTSC` have no such index and therefore no third arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XcrOutcome {
+    /// The hook answered. The 64-bit value is split into EDX:EAX exactly as
+    /// the engine's own answer is, for **any** index — which is the point of
+    /// being consulted before the index check.
+    Value(u64),
+    /// The hook did not answer. For `ECX = 0` the engine answers with its own
+    /// `XCR0` ([`Engine::xcr_default`]); for any other index it raises the same
+    /// `FaultsInUserMode` it raises with no hook installed. The default.
+    ///
+    /// [`Engine::xcr_default`]: crate::Engine::xcr_default
+    Declined,
+    /// The hook did not answer and wants the run to end **cleanly**: `Ok(())`,
+    /// with the stop flag set, EDX:EAX left alone, and whatever error a
+    /// [`Declined`](Self::Declined) would have raised discarded.
+    ///
+    /// For an unsupported index that discards the `#GP`, which is what the arm
+    /// is for. For `ECX = 0` there is no error to discard and it means only
+    /// "stop here, without answering" — the honest reading of an arm that says
+    /// *decline and halt*, and worth knowing before choosing it over
+    /// [`Engine::emu_stop`] from a hook that also answered.
+    ///
+    /// [`Engine::emu_stop`]: crate::Engine::emu_stop
+    Stop,
+}
+
 /// Callbacks the engine invokes while emulating.
 ///
 /// # Steering emulation from a hook
@@ -278,17 +398,62 @@ pub enum TscOutcome {
 /// changes what the *run* returns. Halting without tearing anything is what
 /// [`Engine::emu_stop`] from an ordinary hook is for.
 ///
-/// ### Two more outcomes, which are not this contract
+/// ### Five more outcomes, which are not this contract
 ///
-/// [`on_cpuid`](Self::on_cpuid) and [`on_rdtsc`](Self::on_rdtsc) also answer
-/// with an outcome rather than a [`HookAction`], and they are deliberately
-/// **not** part of the five above. Nothing has gone wrong when they are called:
-/// the engine has a perfectly good answer of its own and is offering the hook
-/// the first refusal. So [`CpuidOutcome`] and [`TscOutcome`] have two arms and
-/// not three — `Declined` means "engine, answer as you would have" rather than
-/// "raise the error", and there is no error a third arm could discard. Both
-/// keep the `Declined` name, and both name their handled arm for the value it
-/// carries, so the vocabulary reads the same across all seven.
+/// [`on_cpuid`](Self::on_cpuid), [`on_rdtsc`](Self::on_rdtsc),
+/// [`on_descriptor_table_read`](Self::on_descriptor_table_read),
+/// [`on_system_register_read`](Self::on_system_register_read) and
+/// [`on_xgetbv`](Self::on_xgetbv) also answer with an outcome rather than a
+/// [`HookAction`], and they are deliberately **not** part of the five above.
+/// Nothing has gone wrong when they are called: the engine has a perfectly good
+/// answer of its own and is offering the hook the first refusal. So
+/// [`CpuidOutcome`], [`TscOutcome`], [`DescriptorTableOutcome`] and
+/// [`SystemRegisterOutcome`] have two arms and not three — `Declined` means
+/// "engine, answer as you would have" rather than "raise the error", and there
+/// is no error a third arm could discard.
+///
+/// [`XcrOutcome`] is the exception, and it is the rule applied rather than a
+/// break from it: `XGETBV` takes an *index* in ECX, and the engine models one
+/// extended control register, so declining an index it does not model raises
+/// the `#GP` real hardware raises. That is the `on_port_in` condition exactly —
+/// declining raises a fault — so `XGETBV` gets the third arm and the other four
+/// do not. Count the arms from what the instruction can do, never from
+/// symmetry.
+///
+/// All five keep the `Declined` name and all five name their handled arm for
+/// the value it carries, so the vocabulary reads the same across all ten.
+///
+/// ### Answering for the whole machine
+///
+/// The five machine-identity hooks exist because a packed or VM-obfuscated
+/// guest asks the machine what it is before it does anything else, and remu64
+/// answers **for remu64** — honestly, and therefore recognisably. Each hook
+/// hands one of those answers to the embedder. What this crate deliberately
+/// does **not** ship is a preset that answers them all as some particular real
+/// CPU, and the reason is that a half-finished disguise is worse than none:
+/// `tests/cpuid_honesty_test.rs` forbids advertising a feature whose
+/// instruction does not dispatch, so a believable Intel feature word would have
+/// to claim `SEP`, `MMX`, `MOVBE`, `F16C`, `RDRAND`, `RDSEED`, `FSGSBASE` and
+/// the AVX-512 family that `engine/evex.rs` refuses on purpose. Closing some
+/// tells and leaving the rest is a *more* distinctive fingerprint than
+/// answering plainly.
+///
+/// A caller who wants the disguise anyway now has every surface, and this is
+/// the whole list of what they must supply. It is written down here because it
+/// is the part that cannot be inferred from the signatures:
+///
+/// | Surface | Hook | What remu64 says | What a caller must supply |
+/// | --- | --- | --- | --- |
+/// | Vendor, brand, features | [`on_cpuid`](Self::on_cpuid) | `"RemuEmulator"`, max basic leaf `0x0D`, a feature word that matches what dispatches | a whole leaf table — and every feature bit it sets over an instruction with no dispatch arm is a guest crash waiting to happen, not merely a lie |
+/// | Above-max `CPUID` leaves | [`on_cpuid`](Self::on_cpuid) | zeros | the SDM's rule instead: a basic leaf above the reported maximum returns *the highest basic leaf's* data. Already reachable — the hook is called for every leaf, including ones no arm answers |
+/// | `RDTSC`/`RDTSCP` pacing | [`on_rdtsc`](Self::on_rdtsc) | a deterministic counter, `+100` per read | a rate, and a policy for what a `rdtsc`-difference probe should see. Owning the clock means owning it entirely; see [`TscOutcome::Value`] |
+/// | `SGDT`/`SIDT` | [`on_descriptor_table_read`](Self::on_descriptor_table_read) | zeroed `gdtr`/`idtr` | a plausible kernel base and limit per table. A zero base is the single loudest tell of the five: no real machine has one, and the value is per-processor on a live host |
+/// | `SLDT`/`SMSW` | [`on_system_register_read`](Self::on_system_register_read) | `ldtr = 0`, `cr0 = 0x8005_0033` | usually nothing — measured, a Windows x64 host answers with exactly those two constants. It is a coincidence of two constants rather than a property, which is why the hook exists at all |
+/// | `XGETBV` | [`on_xgetbv`](Self::on_xgetbv) | `XCR0 = 0x7`, the three state components remu64 holds | the target OS's enabled mask — but only alongside a `CPUID` leaf `0x0D` that agrees with it, because a guest that sizes an `XSAVE` buffer from one and executes with the other writes past its own allocation |
+///
+/// The last column is the argument for keeping this out of the crate: four of
+/// the six rows need a value the *embedder* knows and remu64 cannot, and two of
+/// them are unsafe to change without changing something else in step.
 ///
 /// ## Redirect — only from hooks that run during execution
 ///
@@ -819,6 +984,162 @@ pub trait HookManager<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     fn on_rdtsc(&mut self, engine: &mut Engine<M, PS>, kind: TscRead) -> Result<TscOutcome> {
         let _ = (engine, kind);
         Ok(TscOutcome::Declined)
+    }
+
+    /// Called for `SGDT` and `SIDT`, before the engine reads its own
+    /// descriptor-table register. `table` says which one is being asked for.
+    ///
+    /// Return [`DescriptorTableOutcome::Value`] to answer for the machine
+    /// yourself, or [`DescriptorTableOutcome::Declined`] (the default) to let
+    /// the engine answer as it always has.
+    ///
+    /// # What remu64 says without a hook, and why it is a tell
+    ///
+    /// A zeroed limit and base, because remu64 has no descriptor tables — there
+    /// is no table walk anywhere in the engine, and `LAR`/`LSL`/`VERR`/`VERW`/
+    /// `STR`, the instructions that would need one, are refused rather than
+    /// answered from a fiction (see
+    /// [`DescriptorTableRegister`](crate::cpu::DescriptorTableRegister)). Zero
+    /// is the honest answer to "where is a table I do not have".
+    ///
+    /// It is also, measured, the single loudest of the five machine-identity
+    /// surfaces. A live Windows x64 host answers `SGDT` with
+    /// `0xFFFF_F853_4B59_0000` and `SIDT` with `0xFFFF_F800_0010_0000`, and
+    /// those values are *per-processor* — they move when the thread migrates.
+    /// No real machine stores zero. This is exactly why the differential oracle
+    /// exempts both encodings from comparison rather than writing a case that
+    /// could never be green: there is no subset of any input for which a zeroed
+    /// `gdtr` equals a live kernel address. That exemption is a statement about
+    /// what the *oracle* can decide, not about what a consumer must live with,
+    /// and this arm is the part a consumer can change.
+    ///
+    /// # What is the hook's and what stays the engine's
+    ///
+    /// The hook supplies the **register's contents**; the engine then applies
+    /// the encoding's own store rules — limit first as two bytes, then the base
+    /// at 8 bytes for `Sgdt_m1664`/`Sidt_m1664`, 4 for the 32-bit forms, and 4
+    /// bytes holding only 24 bits of base for the 16-bit-operand forms, which
+    /// is the SDM's pseudocode. So a hook cannot make an encoding store a width
+    /// the architecture does not give it, and the same answer is stored
+    /// correctly at every one of the six rows
+    /// `tests/isa_surface.expected` carries for this pair.
+    ///
+    /// Note that this hook *replaces the answer*, it does not write
+    /// [`CpuState`](crate::CpuState). A consumer that wants the same values
+    /// visible to everything, permanently and with no hook, can still set
+    /// `engine.cpu.gdtr`/`idtr` directly; the hook is for answering
+    /// per-instruction, or differently from what the engine holds.
+    ///
+    /// # Where it runs
+    ///
+    /// During execution, exactly as [`on_cpuid`](Self::on_cpuid) does; the same
+    /// stop and redirect rules apply. It is consulted before the destination
+    /// address is computed, so it is reached even when the store itself is
+    /// about to fault.
+    fn on_descriptor_table_read(
+        &mut self,
+        engine: &mut Engine<M, PS>,
+        table: DescriptorTable,
+    ) -> Result<DescriptorTableOutcome> {
+        let _ = (engine, table);
+        Ok(DescriptorTableOutcome::Declined)
+    }
+
+    /// Called for `SLDT` and `SMSW`, before the engine reads its own `ldtr` or
+    /// `cr0`. `reg` says which one is being asked for.
+    ///
+    /// Return [`SystemRegisterOutcome::Value`] to answer for the machine
+    /// yourself, or [`SystemRegisterOutcome::Declined`] (the default) to let
+    /// the engine answer as it always has.
+    ///
+    /// # What remu64 says without a hook, and why that is not the same fact as
+    /// `SGDT`
+    ///
+    /// `CpuState::new` sets `ldtr = 0` and `cr0 = 0x8005_0033`, and neither is
+    /// computed from anything — they are plausible constants. **Measured, a
+    /// Windows x64 host answers identically**: `0x8005_0033` is the standard
+    /// `CR0` for that platform and Windows x64 uses no LDT. So unlike
+    /// `SGDT`/`SIDT`, this pair is not currently a tell at all.
+    ///
+    /// That agreement is why the differential oracle exempts these rows, and
+    /// the exemption reads the opposite way to the descriptor-table one: not
+    /// "they can never agree" but "they agree by coincidence of two constants,
+    /// and a case would pin remu64's constant to this host's". Which is also
+    /// why the arm is worth having. The constant is right by luck, luck is not
+    /// a property, and a consumer emulating something that is not Windows x64
+    /// has no other way to say so.
+    ///
+    /// # What is the hook's and what stays the engine's
+    ///
+    /// The hook supplies the **register's contents**, and the storing
+    /// instruction's width rules stay with the engine:
+    ///
+    /// * [`SystemRegister::Ldtr`] is a 16-bit selector register, so the answer
+    ///   is masked to 16 bits before it is stored. `SLDT r32`/`r64`
+    ///   zero-extends a selector on hardware and a hook does not get to widen
+    ///   the register — the same rule that stops a hook making `RDTSC` write
+    ///   ECX.
+    /// * [`SystemRegister::Cr0`] is the whole 64-bit register. `SMSW` to memory
+    ///   stores its low 16 bits and `SMSW` to a register stores it across the
+    ///   operand size; that choice is the encoding's, not the hook's.
+    ///
+    /// # Where it runs
+    ///
+    /// During execution, exactly as [`on_cpuid`](Self::on_cpuid) does; the same
+    /// stop and redirect rules apply.
+    fn on_system_register_read(
+        &mut self,
+        engine: &mut Engine<M, PS>,
+        reg: SystemRegister,
+    ) -> Result<SystemRegisterOutcome> {
+        let _ = (engine, reg);
+        Ok(SystemRegisterOutcome::Declined)
+    }
+
+    /// Called for `XGETBV`, before the engine checks the index or reads its own
+    /// `XCR0`. `xcr` is ECX on entry, truncated to 32 bits.
+    ///
+    /// Return [`XcrOutcome::Value`] to answer for the machine yourself,
+    /// [`XcrOutcome::Declined`] (the default) to let the engine answer as it
+    /// always has, or [`XcrOutcome::Stop`] to decline *and* end the run
+    /// cleanly — see [`XcrOutcome`] for why this is the one machine-identity
+    /// hook with three arms.
+    ///
+    /// **It is consulted for every index, including ones the engine refuses.**
+    /// That is deliberate: the engine models exactly one extended control
+    /// register, so `ECX != 0` is a `#GP` with no hook installed, and a hook
+    /// consulted only after that check could never model a machine with more.
+    /// Declining still produces that identical `#GP`.
+    ///
+    /// # What remu64 says without a hook
+    ///
+    /// `XCR0 = 0x7` — x87, SSE and `YMM_Hi128`, the three state components this
+    /// engine actually holds. **It is an invented constant, and nothing here
+    /// claims otherwise.** The host this was written on answers `0xFF`, because
+    /// its OS enabled AVX-512 and MPX state as well; reporting that would
+    /// promise components the engine cannot save or restore. The differential
+    /// oracle exempts the encoding for exactly this reason: both sides are
+    /// constants and they are not the same constant, permanently and by
+    /// construction.
+    ///
+    /// # The one thing a hook must keep in step
+    ///
+    /// `XCR0` is not free-standing. The same constant is what `CPUID` leaf
+    /// `0x0D` enumerates, what it derives the `XSAVE` area size from, and what
+    /// `XSAVE`/`XSAVEC`/`XRSTOR` mask their request against — one value, three
+    /// readers, which is what makes them agree. A hook that answers `XGETBV`
+    /// with a wider mask and leaves [`on_cpuid`](Self::on_cpuid) alone has
+    /// broken that: a guest that sizes its save area from `CPUID` and then
+    /// executes `XSAVE` under the hook's `XCR0` is told to allocate for three
+    /// components and asked to store more. Change both or neither.
+    ///
+    /// # Where it runs
+    ///
+    /// During execution, exactly as [`on_cpuid`](Self::on_cpuid) does; the same
+    /// stop and redirect rules apply.
+    fn on_xgetbv(&mut self, engine: &mut Engine<M, PS>, xcr: u32) -> Result<XcrOutcome> {
+        let _ = (engine, xcr);
+        Ok(XcrOutcome::Declined)
     }
 
     /// Called when the engine cannot decode or execute the instruction at

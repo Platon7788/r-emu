@@ -114,8 +114,9 @@ pub use engine::{Engine, EngineMode};
 pub use error::{AccessKind, EmulatorError, Result};
 pub use f80::{Class, F80};
 pub use hooks::{
-    CpuidOutcome, CpuidResult, FaultOutcome, HookAction, HookManager, PortInOutcome, TscOutcome,
-    TscRead,
+    CpuidOutcome, CpuidResult, DescriptorTable, DescriptorTableOutcome, FaultOutcome, HookAction,
+    HookManager, PortInOutcome, SystemRegister, SystemRegisterOutcome, TscOutcome, TscRead,
+    XcrOutcome,
 };
 pub use memory::{CowMemory, MemoryRegion, OwnedMemory, Permission};
 pub use trace::{

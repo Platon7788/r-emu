@@ -2,7 +2,9 @@ use super::x87::{MXCSR_MASK, X87_LEGACY_CONTROL_AREA, X87_LEGACY_REGISTER_AREA, 
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
-use crate::{CpuidOutcome, CpuidResult, Engine, HookManager, Register, TscOutcome, TscRead};
+use crate::{
+    CpuidOutcome, CpuidResult, Engine, HookManager, Register, TscOutcome, TscRead, XcrOutcome,
+};
 use iced_x86::{Instruction, OpKind, Register as IcedRegister};
 
 /// `XCR0` as this engine models it: x87 (bit 0), SSE (bit 1) and `YMM_Hi128`
@@ -539,6 +541,39 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
 
         CpuidResult { eax, ebx, ecx, edx }
     }
+
+    /// What `XGETBV` answers with **no hook installed**, index and all.
+    ///
+    /// `Ok(`[`XCR0`]`)` for `xcr == 0` — the invented `0x7` of the three state
+    /// components this engine holds, the same constant `CPUID` leaf `0x0D`
+    /// enumerates and the `XSAVE` family masks against. `Err` for every other
+    /// index, and it is the very `FaultsInUserMode` a
+    /// [`XcrOutcome::Declined`](crate::XcrOutcome::Declined) raises, so a hook
+    /// can call this and `?` it to reproduce the engine's refusal exactly.
+    ///
+    /// It lives here rather than beside [`Engine::tsc_default`] for one
+    /// reason: [`XCR0`]'s value is load-bearing in three places in this file
+    /// and reading it from a fourth file would be the second copy the constant
+    /// exists to prevent.
+    ///
+    /// Public for [`HookManager::on_xgetbv`]'s sake, on
+    /// [`cpuid_default`](Self::cpuid_default)'s pattern. It returns a `Result`
+    /// rather than a bare value because the engine's own answer *is* a refusal
+    /// for every index but zero, and flattening that to some number would be
+    /// exactly the invention this crate keeps declining to make.
+    ///
+    /// # Errors
+    ///
+    /// [`EmulatorError::FaultsInUserMode`] for any `xcr` but `0`, which is the
+    /// `#GP` real hardware raises for an unsupported extended control register.
+    pub fn xcr_default(&self, xcr: u32) -> Result<u64> {
+        if xcr != 0 {
+            return Err(EmulatorError::FaultsInUserMode(format!(
+                "XGETBV with unsupported XCR index {xcr} (#GP)"
+            )));
+        }
+        Ok(XCR0)
+    }
 }
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
@@ -591,15 +626,27 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// the XSAVE family masks its request against, so what a guest is told
     /// here, what it is told to allocate, and what the handlers write cannot
     /// disagree.
+    ///
+    /// [`HookManager::on_xgetbv`] gets first refusal, **before the index
+    /// check** — a hook consulted only afterwards could never model a machine
+    /// with more extended control registers than this one has. Declining, which
+    /// is what `NoHooks` and every hook that does not override the arm do,
+    /// lands on [`Engine::xcr_default`] and reproduces both halves of the
+    /// behaviour above bit for bit: the constant for index 0, that same #GP for
+    /// anything else.
     pub(crate) fn execute_xgetbv(&mut self, _inst: &Instruction) -> Result<()> {
         let xcr = self.engine.cpu.read_reg(Register::RCX) as u32;
-        if xcr != 0 {
-            return Err(EmulatorError::FaultsInUserMode(format!(
-                "XGETBV with unsupported XCR index {xcr} (#GP)"
-            )));
-        }
 
-        let xcr0: u64 = XCR0;
+        let xcr0: u64 = match self.hooks.on_xgetbv(self.engine, xcr)? {
+            XcrOutcome::Value(value) => value,
+            XcrOutcome::Declined => self.engine.xcr_default(xcr)?,
+            // Declined, and the run is to end cleanly rather than report
+            // whatever `xcr_default` would have said about the index: EDX:EAX
+            // are left alone and the #GP, if there was going to be one, is
+            // discarded.
+            XcrOutcome::Stop => return Err(self.hook_requested_stop()),
+        };
+
         let rax =
             (self.engine.cpu.read_reg(Register::RAX) & 0xFFFFFFFF00000000) | (xcr0 & 0xFFFFFFFF);
         let rdx = (self.engine.cpu.read_reg(Register::RDX) & 0xFFFFFFFF00000000) | (xcr0 >> 32);
