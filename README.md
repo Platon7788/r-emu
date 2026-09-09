@@ -453,7 +453,7 @@ flowchart LR
 | **Public API documented** | 0 undocumented public items in all four crates, and in `rdex` built without its optional dependency | `██████████` 100% | `cargo rustc -p <crate> --lib -- -W missing_docs` |
 | **Real shipped binaries** | 85.8% of distinct x64 encodings execute, 85.5% of x86; 99.84% of all instructions counted | `████████░░` see note | `cargo xtask coverage` — **a different denominator** |
 | **Instruments audited** | 95 of 129 probed by injection | `███████░░░` 73.6% | `.superpowers/sdd/production/task-64-report.md` §7 |
-| **Mutation coverage** | 1 of 5 files in scope measured | `██░░░░░░░░` 20% | `cargo xtask mutants --recheck` |
+| **Mutation coverage** | 5 of 5 files in scope measured · 1730 mutants · 310 survivors, every one named and argued | `██████████` 100% of scope | `cargo xtask mutants --recheck` |
 | **Hand-written checks** | 1961 of 2324 oracle-uncovered rows are run by no hand-written test | `██░░░░░░░░` 15.6% | the census command above |
 
 **Read the last three rows as the honest ones.** The first four say what has been proven; these
@@ -463,9 +463,10 @@ say what has not been *asked*. In particular:
   Of the 55 probed in the first pass, five could pass while measuring nothing — including the
   entire `rdex` oracle surface, which reported `ok` with all strict variables set. 34 remain
   unprobed.
-- **Mutation coverage is the strongest available test of "can these tests fail at all"**, and it is
-  unrun for four of five files in scope, `cpu.rs` and `memory.rs` among them. The cost is measured,
-  not guessed: 78–209 hours on this host, and `remu64/tests/mutants.recorded` says why.
+- **Mutation coverage is the strongest available test of "can these tests fail at all"**, and every
+  file in scope has now been run — the last of them, `packed_misc.rs`, took 11 h 11 m for its 587
+  mutants. What the row does *not* say is that the scope is the whole engine: it is five files, and
+  `remu64/tests/mutants.recorded` names them and prices the sixth at 85 s per mutant.
 - **The shipped-binary row has a different denominator from every other row** and is not
   comparable to them: it counts encodings that appear in 101 real binaries, not encodings the
   engine claims. Conflating the two has produced a wrong claim here before.

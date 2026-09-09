@@ -547,6 +547,22 @@ fn packed_shift() {
         Case::packed("psrlw imm 16", 16, asm(|a| a.psrlw(xmm0, 16))).shaped(LaneShape::Pinned),
         Case::packed("psraw imm 16", 16, asm(|a| a.psraw(xmm0, 16))),
         Case::packed("psrad imm 32", 32, asm(|a| a.psrad(xmm0, 32))),
+        // The same boundary at the other two lane widths, and the reason the
+        // word forms above are not enough. Each of these six handlers carries
+        // its own `if count < LANE_BITS` — six separate copies of the rule, not
+        // one — so a count of exactly 16 says nothing about the dword and
+        // quadword copies. The mutation sweep of 2026-09-08 proved it: with
+        // only the `imm 16` pair present, flipping `< 32` to `<= 32` in PSLLD
+        // and `< 64` to `<= 64` in PSLLQ/PSRLQ left the whole suite green,
+        // while the identical flip in PSLLW/PSRLW was killed by the two cases
+        // above. Past the boundary is covered too — one step over is the same
+        // arm as a thousand — so `imm 33`/`imm 65` would add nothing that
+        // `imm 32`/`imm 64` does not; it is the boundary itself that no case
+        // reached.
+        Case::packed("pslld imm 32", 32, asm(|a| a.pslld(xmm0, 32))).shaped(LaneShape::Pinned),
+        Case::packed("psrld imm 32", 32, asm(|a| a.psrld(xmm0, 32))).shaped(LaneShape::Pinned),
+        Case::packed("psllq imm 64", 64, asm(|a| a.psllq(xmm0, 64))).shaped(LaneShape::Pinned),
+        Case::packed("psrlq imm 64", 64, asm(|a| a.psrlq(xmm0, 64))).shaped(LaneShape::Pinned),
         Case::packed("psllw imm 0", 16, asm(|a| a.psllw(xmm0, 0))),
         Case::packed("psllw xmm", 16, asm(|a| a.psllw(xmm0, xmm1))),
         Case::packed("psrlw xmm", 16, asm(|a| a.psrlw(xmm0, xmm1))),

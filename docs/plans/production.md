@@ -258,9 +258,11 @@ work because they make every later wave self-checking rather than checked by who
   losing a bit: `&=` clears an already-accumulated `OPMASK`, so a *masked broadcast* would have
   been admitted. Closed by five tests; survivors **5 -> 2**, and the two that remain are argued
   unobservable (`|` -> `^` on disjoint single-bit flags is the same value).
-  Scope status: `evex.rs` measured; `packed_misc.rs` **587 mutants, several hours at `-j 4`**,
-  recorded as not-measured with that cost; `data_transfer.rs` not measured and its size not
-  guessed.
+  **Scope status, 2026-09-09: all five files measured, and the record carries no `not-measured:`
+  line at all.** `evex.rs` 28 mutants / 2 survivors, `data_transfer.rs` 197 / 10, `memory.rs`
+  390 / 7, `cpu.rs` 528 / 272, `packed_misc.rs` 587 / 19 in 11 h 11 m — 1730 mutants and 310
+  survivors, every one of them named and argued in `remu64/tests/mutants.recorded`. The scope is
+  five files, not the engine; the cost model in that file prices the sixth at 85 s per mutant.
 - [x] **M3 Real-binary coverage as an `xtask` command — done.** `cargo xtask coverage`, backed by
   the `remu64-coverage` workspace member, with the 59 x64 and 43 SysWOW64 sample paths checked in
   beside it. The method is the scratchpad tool's, unchanged and now documented as a method: PE

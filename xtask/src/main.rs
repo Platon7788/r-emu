@@ -2496,14 +2496,51 @@ mod tests {
     /// Without `--recheck`, naming a `not-measured:` file by slug is the
     /// deliberate way to *start* measuring it — it must still launch the
     /// campaign, not silently skip.
+    ///
+    /// This used to read the rule off the checked-in record, which named
+    /// `packed_misc.rs`. Since 2026-09-09 that file has a block of its own and
+    /// the record carries **no** `not-measured:` line, so there is no longer a
+    /// real subject to state the rule over. Stating it against a record built
+    /// for the purpose is what keeps this a test of the *rule* — the one the
+    /// sixth file added to `MUTANTS_SCOPE` will meet on its first run — rather
+    /// than a test of which files happen to be measured today, which would
+    /// have to be rewritten every time one of them is. The path still comes
+    /// from the real scope, so a slug that stops existing still fails here.
     #[test]
     fn a_full_run_of_a_not_measured_file_still_proceeds() {
-        let record = parse_record(RECORD).expect("record parses");
-        let packed_misc = scope("packed_misc");
-        assert!(record.is_not_measured(packed_misc.path));
+        let target = scope("packed_misc");
+        let record = parse_record(&format!(
+            "not-measured: {} -- the sixth file, on the day before it is run\n",
+            target.path
+        ))
+        .expect("record parses");
+        assert!(record.is_not_measured(target.path));
         assert_eq!(
-            recheck_decision(packed_misc, &record, false),
+            recheck_decision(target, &record, false),
             RecheckDecision::Proceed
+        );
+    }
+
+    /// The record now measures the whole scope, and that is a claim worth
+    /// pinning rather than a fact to notice: `every_scope_file_is_either_
+    /// measured_or_recorded_as_not_measured` above is satisfied by an excuse
+    /// as well as by a measurement, so on its own it cannot tell the two
+    /// apart. This one says which of the two the tree is in today, and turns a
+    /// silent regression to `not-measured:` into a failure that names it.
+    #[test]
+    fn every_file_in_the_scope_is_actually_measured() {
+        let record = parse_record(RECORD).expect("record parses");
+        let excused: Vec<&str> = MUTANTS_SCOPE
+            .iter()
+            .map(|t| t.path)
+            .filter(|p| record.is_not_measured(p))
+            .collect();
+        assert!(
+            excused.is_empty(),
+            "the mutation scope is no longer fully measured; \
+             {} file(s) fell back to `not-measured:`: {}",
+            excused.len(),
+            excused.join(", ")
         );
     }
 

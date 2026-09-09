@@ -894,6 +894,122 @@ reason: CLOSED 2026-09-08 by tests/extended_vector_register_file_test.rs::every_
 survivor: remu64/src/cpu.rs:1558:9: replace <impl fmt::Display for CpuState>::fmt -> fmt::Result with Ok(Default::default())
 reason: CLOSED 2026-09-08 by tests/register_naming_surface_test.rs::the_display_rendering_names_every_register_and_its_value. `Display` is what a consumer prints when a run goes wrong, so rendering nothing at all is the worst time to be silent; it is also the third place the register-name-to-`regs[]`-slot mapping is written down, after `try_write_reg` and `try_read_reg`. The new test seeds the sixteen registers distinctly and requires each value on a line carrying its own name. Re-injected and shown red at 1558:9 (md5 c0b2ace684099225c49aa560a5e86e0d -> 34611d495aebe41987ce3925bf72412d, 1 test(s) red, first: no line carries RAX: beside 0x1000000000000000:).
 
+# packed_misc.rs: 587 mutants, 19 survivors, and they are three arguments
+#
+# The last file in the mutation scope, and the opposite shape from cpu.rs:
+# 96.6% caught rather than 47.5%, because almost everything in it is an
+# instruction the differential oracle already drives against silicon. The
+# nineteen that lived split three ways, and only the first six are about
+# semantics at all.
+#
+# FAMILY A, 6 shift-count bounds, and they SPLIT. execute_psllw ... psrlq each
+# carry their own `if count < LANE_BITS` -- six copies of one rule, not one copy
+# -- and packed.rs already pinned the boundary at 16 with `psllw imm 16` and
+# `psrlw imm 16`. It pinned it nowhere else. So `< 32` -> `<= 32` in PSLLD and
+# PSRLD, and `< 64` -> `<= 64` in PSLLQ and PSRLQ, were four real gaps at a
+# count of exactly the lane width: the architecture zeroes the destination and
+# the original skips the loop to produce that, while the mutant enters the loop
+# and evaluates `u32 << 32` / `u64 << 64`, which under this workspace's
+# `overflow-checks = true` (set for `dev` AND for `sweep`) panics out of the
+# engine. Four new oracle cases close them. The other two, `psraw`'s
+# `> 15` -> `>= 15` and `psrad`'s `> 31` -> `>= 31`, are NOT gaps and no case
+# can close them: `if x > K { K } else { x }` and `if x >= K { K } else { x }`
+# are the same function of x for every x, agreeing at K by producing K down two
+# different branches. They are argued below, not tested.
+#
+# FAMILY B, 9 `|| with &&` on an operand guard, and the answer is unreachable.
+# The shape is `if !dst_reg.is_xmm() || !src_reg.is_xmm() { return Err(..) }`
+# (and, in `movmsk`, the same shape over `op_kind(i) != OpKind::Register`). The
+# two operators differ only on an instruction with EXACTLY ONE bad operand, and
+# the decoder cannot produce one. Measured rather than reasoned: iced-x86's
+# `OpCodeInfo` for every `Code` with these mnemonics gives [mm_reg, mm_or_mem]
+# or [xmm_reg, xmm_or_mem] for the eight packed handlers, [r32_reg|r64_reg,
+# xmm_rm|ymm_rm|mm_rm] for the three MOVMSK forms -- `_rm`, register-only, so no
+# memory form exists to make an op_kind anything but Register -- and [xmm_reg,
+# xmm_vvvv, r32_or_mem|r64_or_mem, imm8] for all eight VPINSR forms. A register
+# pair is therefore both-MM or both-XMM and never mixed, and the both-MM half
+# never reaches the guard at all: MM0 has no arm in `Engine::convert_register`,
+# so `pavgb mm0, mm1` (0F E0 C1) returns UnsupportedInstruction("Unsupported
+# register: MM0") from the line above it. Verified by running the eight MMX
+# encodings through the engine. That these guards are live code rather than dead
+# is this run's own caught list: `delete !` at both columns of 350:38 and of
+# 1348:30, and `!= with ==` at both columns of 292:48, were all caught. NOTE the
+# dependency, because it is the whole argument: the day `convert_register` grows
+# MM arms, these nine become real gaps in the same breath.
+#
+# FAMILY C, 3 left over, all equivalent, each for its own reason -- two disjoint
+# `|` operands in PSADBW and an `op_count() - 2` that `/ 2` agrees with on both
+# operand counts that exist. Written out one at a time below.
+#
+# HOW THE CLOSURES WERE VERIFIED. Not by a second 11-hour sweep. Thirteen of the
+# nineteen mutations were re-injected one at a time into a `cp -p` copy of
+# packed_misc.rs -- all four of Family A's gaps, both of its equivalents, four of
+# Family B's nine (one per guard shape: 292 op_kind, 350 and 810 packed, 1348
+# vpinsr) and all three of Family C -- md5 recorded before and after, the mutated
+# line grepped back, the suite run with `--no-fail-fast`, the file restored from
+# the copy and `touch`ed. The four gaps went red; the nine equivalents stayed
+# green, which is what an equivalent mutant is. The pristine file came back to
+# md5 0a3a0e00c04ce326e5aa15f945f33c0d after each one and after the last.
+#
+# VALIDITY OF THE RUN ITSELF. Zero LNK1104 / "No space left on device" /
+# 0xC0000142 / STATUS_DLL_INIT_FAILED across all 588 logs. Every one of the 19
+# survivors' logs was re-read: where a line:col carries more than one mutant,
+# cargo-mutants numbers the logs _000/_001/_002 in generation order and the
+# survivor is the one ending `*** result: Success`, which is why a first pass
+# could only account for 16 of 19. All 19 Success logs show the differential
+# binary running to `test result: ok. 483 passed`.
+#
+# NOTHING IN remu64/src/engine/instructions/packed_misc.rs CHANGED. The four
+# closures are oracle cases; no ceiling moved and isa_surface.expected is
+# untouched, because this adds cases rather than dispatch.
+file: remu64/src/engine/instructions/packed_misc.rs
+measured: 2026-09-09, commit 37ed999, 587 mutants in 11h11m
+counts: generated=587 caught=567 missed=19 unviable=1 timeout=0
+survivor: remu64/src/engine/instructions/packed_misc.rs:76:38: replace - with / in ExecutionContext<'_, H, M, PS>::insertps
+reason: NOT A GAP, and the reason is that the two operand counts INSERTPS has are the only two integers on which `n - 2` and `n / 2` agree. `src_op` names the operand before the immediate: the legacy Insertps_xmm_xmmm32_imm8 has op_count 3 and both expressions give 1, the VEX and EVEX Vinsertps_xmm_xmm_xmmm32_imm8 have op_count 4 and both give 2, and dispatch reaches this body only from Mnemonic::Insertps and Mnemonic::Vinsertps, so no third count exists. The divide-by-zero that makes `- with /` observable elsewhere in this record (memory.rs:756:49 and :946:44) needs an operand count of 0, which no decoded instruction has. Its observable sibling at the same column, `76:38 replace - with +`, is in this run's caught list: op_count + 2 is 5 or 6 and indexes past the operand list. Re-injected to say so (md5 0a3a0e00c04ce326e5aa15f945f33c0d -> bbca2d8d79deee3c44e35ba363aa2f87, mutated line grepped back): the differential suite stayed green at 483 passed, which is what an equivalent mutant does.
+survivor: remu64/src/engine/instructions/packed_misc.rs:292:48: replace || with && in ExecutionContext<'_, H, M, PS>::movmsk
+reason: NOT A GAP, the guard is unreachable in both directions, and iced-x86 is the authority rather than the handler. `if op_kind(0) != Register || op_kind(1) != Register` differs from `&&` only when exactly one operand is not a register, and the eleven encodings that reach `movmsk` -- Movmskps/Movmskpd r32|r64, xmm; the four VEX forms over xmm and ymm; Pmovmskb r32|r64 over mm and xmm; VEX_Vpmovmskb over xmm and ymm -- all have OpCodeInfo operand kinds [r32_reg|r64_reg, xmm_rm|ymm_rm|mm_rm], and `_rm` is register-only: MOVMSK has no memory form in the ISA, so both op_kinds are Register on every draw and both operators evaluate false. That the line is live rather than dead is this run's caught list: `292:28 replace != with ==` and `292:67 replace != with ==` were both caught, i.e. flipping either half to always-true fails the suite. The MMX form is refused one line further down and for a different reason -- `pmovmskb eax, mm0` (0F D7 C0) returns UnsupportedInstruction("Unsupported register: MM0") from convert_register, verified by execution. Re-injected (md5 0a3a0e00c04ce326e5aa15f945f33c0d -> c029ad654b8b3aba105c37189038fbae, mutated line grepped back): differential green at 483 passed.
+survivor: remu64/src/engine/instructions/packed_misc.rs:350:38: replace || with && in ExecutionContext<'_, H, M, PS>::execute_pavgb
+reason: NOT A GAP, unreachable, family `xmm-operand-guard` (9 survivors: this line, 417:38, 484:38, 549:38, 614:38, 679:38, 744:38, 810:38 and 1348:30). `!dst_reg.is_xmm() || !src_reg.is_xmm()` differs from `&&` only on a register pair with exactly one non-XMM member, and PAVGB has exactly two encodings -- Pavgb_mm_mmm64 with OpCodeInfo kinds [mm_reg, mm_or_mem] and Pavgb_xmm_xmmm128 with [xmm_reg, xmm_or_mem] -- so a register-register pair is both-MM or both-XMM and never mixed. The both-MM half never reaches the guard: convert_register has no MM arm, and `pavgb mm0, mm1` (0F E0 C1) returns UnsupportedInstruction("Unsupported register: MM0") two lines above it, verified by running the encoding. The guard is live code, not dead: `350:20 delete !` and `350:41 delete !` are both in this run's caught list. The argument depends on convert_register refusing MM and would have to be redone the day it stops. Re-injected at two members of the family (md5 0a3a0e00c04ce326e5aa15f945f33c0d -> cfc30a40898bfaeb7926c5eae8f8409d at 350:38; -> daa66238f0b04b3ade3b9b54d325f9a1 at 810:38, mutated line grepped back each time): differential green at 483 passed both times.
+survivor: remu64/src/engine/instructions/packed_misc.rs:417:38: replace || with && in ExecutionContext<'_, H, M, PS>::execute_pavgw
+reason: NOT A GAP, unreachable, family `xmm-operand-guard` -- see 350:38 for the full argument. PAVGW's two encodings are Pavgw_mm_mmm64 [mm_reg, mm_or_mem] and Pavgw_xmm_xmmm128 [xmm_reg, xmm_or_mem], so no decoded register pair mixes the classes, and the MMX half dies at convert_register with "Unsupported register: MM0" before the guard runs (verified by executing 0F E3 C1). Family re-injected at 350:38 and 810:38, differential green at 483 passed both times.
+survivor: remu64/src/engine/instructions/packed_misc.rs:484:38: replace || with && in ExecutionContext<'_, H, M, PS>::execute_pmaxub
+reason: NOT A GAP, unreachable, family `xmm-operand-guard` -- see 350:38 for the full argument. PMAXUB's two encodings are Pmaxub_mm_mmm64 [mm_reg, mm_or_mem] and Pmaxub_xmm_xmmm128 [xmm_reg, xmm_or_mem], so no decoded register pair mixes the classes, and the MMX half dies at convert_register with "Unsupported register: MM0" before the guard runs (verified by executing 0F DE C1). Family re-injected at 350:38 and 810:38, differential green at 483 passed both times.
+survivor: remu64/src/engine/instructions/packed_misc.rs:549:38: replace || with && in ExecutionContext<'_, H, M, PS>::execute_pmaxsw
+reason: NOT A GAP, unreachable, family `xmm-operand-guard` -- see 350:38 for the full argument. PMAXSW's two encodings are Pmaxsw_mm_mmm64 [mm_reg, mm_or_mem] and Pmaxsw_xmm_xmmm128 [xmm_reg, xmm_or_mem], so no decoded register pair mixes the classes, and the MMX half dies at convert_register with "Unsupported register: MM0" before the guard runs (verified by executing 0F EE C1). Family re-injected at 350:38 and 810:38, differential green at 483 passed both times.
+survivor: remu64/src/engine/instructions/packed_misc.rs:614:38: replace || with && in ExecutionContext<'_, H, M, PS>::execute_pminub
+reason: NOT A GAP, unreachable, family `xmm-operand-guard` -- see 350:38 for the full argument. PMINUB's two encodings are Pminub_mm_mmm64 [mm_reg, mm_or_mem] and Pminub_xmm_xmmm128 [xmm_reg, xmm_or_mem], so no decoded register pair mixes the classes, and the MMX half dies at convert_register with "Unsupported register: MM0" before the guard runs (verified by executing 0F DA C1). Family re-injected at 350:38 and 810:38, differential green at 483 passed both times.
+survivor: remu64/src/engine/instructions/packed_misc.rs:679:38: replace || with && in ExecutionContext<'_, H, M, PS>::execute_pminsw
+reason: NOT A GAP, unreachable, family `xmm-operand-guard` -- see 350:38 for the full argument. PMINSW's two encodings are Pminsw_mm_mmm64 [mm_reg, mm_or_mem] and Pminsw_xmm_xmmm128 [xmm_reg, xmm_or_mem], so no decoded register pair mixes the classes, and the MMX half dies at convert_register with "Unsupported register: MM0" before the guard runs (verified by executing 0F EA C1). Family re-injected at 350:38 and 810:38, differential green at 483 passed both times.
+survivor: remu64/src/engine/instructions/packed_misc.rs:744:38: replace || with && in ExecutionContext<'_, H, M, PS>::execute_pminud
+reason: NOT A GAP, unreachable, family `xmm-operand-guard`, and this one has no MMX form to argue about at all: PMINUD is SSE4.1 and Pminud_xmm_xmmm128 [xmm_reg, xmm_or_mem] is its only legacy encoding, so both operands of a register pair are XMM by construction and the guard is false under either operator. See 350:38 for the family argument. Family re-injected at 350:38 and 810:38, differential green at 483 passed both times.
+survivor: remu64/src/engine/instructions/packed_misc.rs:810:38: replace || with && in ExecutionContext<'_, H, M, PS>::execute_psadbw
+reason: NOT A GAP, unreachable, family `xmm-operand-guard` -- see 350:38 for the full argument. PSADBW's two encodings are Psadbw_mm_mmm64 [mm_reg, mm_or_mem] and Psadbw_xmm_xmmm128 [xmm_reg, xmm_or_mem], so no decoded register pair mixes the classes, and the MMX half dies at convert_register with "Unsupported register: MM0" before the guard runs (verified by executing 0F F6 C1). This is one of the family's two re-injected members (md5 0a3a0e00c04ce326e5aa15f945f33c0d -> daa66238f0b04b3ade3b9b54d325f9a1, mutated line grepped back): differential green at 483 passed.
+survivor: remu64/src/engine/instructions/packed_misc.rs:839:48: replace | with ^ in ExecutionContext<'_, H, M, PS>::execute_psadbw
+reason: NOT A GAP, the two operands are disjoint by construction and no input can separate `|` from `^`. `(sum_low as u128) | ((sum_high as u128) << 64)`: each sum is eight u8::abs_diff values, so at most 8 * 255 = 2040, which lives in bits [11:0] and can never exceed the [15:0] the SDM gives it; the other term is shifted to [79:64]. The two never share a set bit, and `x | y == x ^ y` whenever `x & y == 0`. Its observable sibling at the same column, `839:48 replace | with &`, is in this run's caught list -- as is `839:70 replace << with >>` -- so the expression is genuinely executed rather than merely unreachable. Re-injected (md5 0a3a0e00c04ce326e5aa15f945f33c0d -> 375645c98201fd2a31fc1e71a3ec8056, mutated line grepped back): differential green at 483 passed.
+survivor: remu64/src/engine/instructions/packed_misc.rs:877:48: replace | with ^ in ExecutionContext<'_, H, M, PS>::execute_psadbw
+reason: NOT A GAP, the same disjoint-operand identity one match arm along -- this is the (Register, Memory) copy of the line argued at 839:48, character for character, with the same 2040 bound on each sum and the same [15:0] against [79:64] placement. Re-injected separately to say so (md5 0a3a0e00c04ce326e5aa15f945f33c0d -> 92ec7100f2dd40b071db25cda640517e, mutated line grepped back): differential green at 483 passed.
+survivor: remu64/src/engine/instructions/packed_misc.rs:945:25: replace < with <= in ExecutionContext<'_, H, M, PS>::execute_pslld
+reason: CLOSED 2026-09-09 by tests/differential/packed.rs::packed_shift, new case `pslld imm 32`. A REAL GAP at a count of exactly the lane width, and the file's own `psllw imm 16` case is why it hid: each of the six packed-shift handlers carries its own `if count < LANE_BITS`, so pinning the boundary at 16 says nothing about the dword and quadword copies. At 32 the architecture zeroes every lane; the original skips the loop and leaves result at 0, while the mutant enters it and evaluates `u32 << 32`, which with this workspace's `overflow-checks = true` panics out of the engine rather than answering. Past the boundary needs no case of its own -- one step over is the same arm as a thousand -- so `imm 32` is the whole of the missing input. The case is LaneShape::Pinned because a zeroed destination is architecturally the same result on every draw. Its two observable siblings at the same column, `945:25 replace < with ==` and `< with >`, are in this run's caught list. Re-injected and shown red (md5 0a3a0e00c04ce326e5aa15f945f33c0d -> e1efb5e94e901ed4c93e09256bf78d1c, mutated line grepped back): packed::packed_shift red with `panicked at packed_misc.rs:949:31: attempt to shift left with overflow`.
+survivor: remu64/src/engine/instructions/packed_misc.rs:967:25: replace < with <= in ExecutionContext<'_, H, M, PS>::execute_psllq
+reason: CLOSED 2026-09-09 by tests/differential/packed.rs::packed_shift, new case `psllq imm 64` -- the quadword member of the same gap argued at 945:25, with `u64 << 64` in place of `u32 << 32`. Its two observable siblings at the same column, `967:25 replace < with ==` and `< with >`, are in this run's caught list. Re-injected and shown red (md5 0a3a0e00c04ce326e5aa15f945f33c0d -> dbf39347f5bffb99dca7c9208e789996, mutated line grepped back): packed::packed_shift red with `panicked at packed_misc.rs:972:24: attempt to shift left with overflow`.
+survivor: remu64/src/engine/instructions/packed_misc.rs:1011:25: replace < with <= in ExecutionContext<'_, H, M, PS>::execute_psrld
+reason: CLOSED 2026-09-09 by tests/differential/packed.rs::packed_shift, new case `psrld imm 32` -- the right-shift member of the same gap argued at 945:25, and the one the existing `psrlw imm 16` case pinned at the wrong lane width. Its two observable siblings at the same column, `1011:25 replace < with ==` and `< with >`, are in this run's caught list. Re-injected and shown red (md5 0a3a0e00c04ce326e5aa15f945f33c0d -> 098bdf383609cac8033fb2f25d1c9b10, mutated line grepped back): packed::packed_shift red with `panicked at packed_misc.rs:1015:31: attempt to shift right with overflow`.
+survivor: remu64/src/engine/instructions/packed_misc.rs:1033:25: replace < with <= in ExecutionContext<'_, H, M, PS>::execute_psrlq
+reason: CLOSED 2026-09-09 by tests/differential/packed.rs::packed_shift, new case `psrlq imm 64` -- the fourth and last member of the gap argued at 945:25. Its two observable siblings at the same column, `1033:25 replace < with ==` and `< with >`, are in this run's caught list. Re-injected and shown red (md5 0a3a0e00c04ce326e5aa15f945f33c0d -> 44402e553d374656ac7723f062391543, mutated line grepped back): packed::packed_shift red with `panicked at packed_misc.rs:1038:23: attempt to shift right with overflow`.
+survivor: remu64/src/engine/instructions/packed_misc.rs:1056:37: replace > with >= in ExecutionContext<'_, H, M, PS>::execute_psraw
+reason: NOT A GAP and NO TEST CAN CLOSE IT: `let shift = if shift_amount > 15 { 15 } else { shift_amount }` and the `>= 15` mutant are the same function of shift_amount for every one of its 2^64 values. Below 15 both take the else and yield the count; above 15 both take the then and yield 15; AT 15 they take different branches to the same number, because the then-branch constant IS the value the else-branch would have passed through. `shift` is the only thing either branch produces, so nothing downstream can differ. This is not the `< with <=` gap four handlers up wearing a different operator: there the two branches did different work (skip the loop versus enter it and overflow a shift), here they compute one value two ways. Its two observable siblings at the same column, `1056:37 replace > with ==` and `> with <`, are in this run's caught list, and `psraw imm 16` in packed.rs is the case that catches them. Re-injected (md5 0a3a0e00c04ce326e5aa15f945f33c0d -> 5ee24c0ec5ff56f86f347dbd31c0076f, mutated line grepped back): differential green at 483 passed.
+survivor: remu64/src/engine/instructions/packed_misc.rs:1077:37: replace > with >= in ExecutionContext<'_, H, M, PS>::execute_psrad
+reason: NOT A GAP and NO TEST CAN CLOSE IT -- the same identity at the dword width, and the constant was re-checked rather than assumed: `if shift_amount > 31 { 31 } else { shift_amount }` versus `>= 31` agree everywhere for exactly the reason given at 1056:37, with 31 in place of 15. Its two observable siblings at the same column, `1077:37 replace > with ==` and `> with <`, are in this run's caught list, and `psrad imm 32` in packed.rs is the case that catches them. Re-injected separately (md5 0a3a0e00c04ce326e5aa15f945f33c0d -> e24ab3d2a0bb197c6dd001d4c7c1266e, mutated line grepped back): differential green at 483 passed.
+survivor: remu64/src/engine/instructions/packed_misc.rs:1348:30: replace || with && in ExecutionContext<'_, H, M, PS>::execute_vpinsr
+reason: NOT A GAP, unreachable, family `xmm-operand-guard` -- see 350:38 for the shape of the argument, though this member needs no MMX clause. All eight encodings that reach execute_vpinsr (VEX and EVEX forms of VPINSRB, VPINSRW, VPINSRD and VPINSRQ) have OpCodeInfo operand kinds [xmm_reg, xmm_vvvv, r32_or_mem|r64_or_mem, imm8], so operands 0 and 1 are XMM registers by encoding and `!dst_reg.is_xmm() || !src1_reg.is_xmm()` is false under either operator. The GPR is operand 2, which this guard does not read. The line is live code: `1348:12 delete !` and `1348:33 delete !` are both in this run's caught list. Re-injected (md5 0a3a0e00c04ce326e5aa15f945f33c0d -> 06f0ecdb65058878a740018df470f2cf, mutated line grepped back): differential green at 483 passed.
+
+# THE SCOPE IS NOW FULLY MEASURED. With packed_misc.rs above, all five files in
+# the mutation scope have a block of their own and there is no `not-measured:`
+# line left in this file. The cost model below is kept because it is what will
+# price the sixth file, and because it is the record of how the estimate that
+# used to sit here was wrong by 8x.
+#
 # The costs below are measured, not estimated, and they are now measured from a
 # whole file rather than extrapolated from three mutants of one. The mutant
 # counts come from `cargo mutants --list`, which is seconds rather than hours.
@@ -902,7 +1018,8 @@ reason: CLOSED 2026-09-08 by tests/register_naming_surface_test.rs::the_display_
 # per mutant**, on a 16-core Windows host with nothing else running. A
 # per-mutant cost is a property of the workspace and the host, not of which file
 # is mutated -- every mutant rebuilds the same thing -- so that one figure
-# prices every file below, and will price the next one added to the scope.
+# priced every file that was still unmeasured, and will price the next one
+# added to the scope.
 #
 # It also replaces the numbers that used to be here, which came from the void
 # 2026-09-06 run and were 8x too high: that run's three real mutants cost 807 s,
@@ -920,5 +1037,3 @@ reason: CLOSED 2026-09-08 by tests/register_naming_surface_test.rs::the_display_
 # improvement, it is documented and argued in the workspace `Cargo.toml`, and
 # the two levers that did *not* help -- `debuginfo` alone, worth 3%, and
 # `opt-level = 1`, worse than either end -- are recorded there too.
-
-not-measured: remu64/src/engine/instructions/packed_misc.rs -- 587 mutants (cargo mutants --list, 2026-09-06). At the 85 s per mutant measured by the data_transfer.rs run above, 13 h 50 m at -j 4
