@@ -842,12 +842,33 @@ blocks it is worse than an item marked todo, because it stops being scheduled.
 
 ## Phase 4 — performance, and the workload that needs it
 
+**The measurement exists now** (`1f2f6fe`, task 83): `cargo xtask bench` against
+`remu64/benches/perf.recorded`. Absolute figures are dated, the dimensionless ratios are gated.
+Baseline on the reference host, rustc 1.98.1: **130.78 ns/insn**, 7.65 M insn/s, of which decode
+is **17.6%** — not the 29% quoted before it was measured. That reorders everything below.
+
+- [ ] **P4.0 The per-instruction `Vec`, and it is worth more than the cache below.**
+  `decode_instruction_with_page_boundaries` (`engine.rs:1431`) allocates a fresh `Vec` for every
+  instruction before handing bytes to the decoder. Replacing it with a stack buffer — about ten
+  lines — was measured at **130.78 → 75.41 ns, 1.73×**, on *every* workload shape, cached or
+  cold, with the differential oracle's 483 cases and the page-boundary tests green. Task 83
+  measured it and reverted it deliberately: it is a `remu64/src` change and wants its own row
+  rather than a footnote in a benches commit. **Do this before P4.1.** It beats the decode
+  cache's own ceiling, and it beats it on the shape where a cache buys nothing.
+  Note for whoever takes it: the micro-bench prices that allocation at 36.14 ns and removing it
+  bought 55 — a component measured alone under-prices itself, so re-measure end to end rather
+  than trusting the part.
 - [ ] **P4.1 The decode cache** (`docs/ROADMAP.md` 3B). Its gate **must** include a
   self-modifying-code case: an obfuscator rewrites its own bytecode, so invalidation is what
   makes that workload correct rather than merely fast. Recorded here so the cache's author
   inherits the requirement rather than discovering it.
-- [ ] **P4.2 `convert_register` → lookup table**, and the criterion benches that let either
-  change be judged.
+  **Its ceiling is now measured, and it is smaller than it looked.** Decode alone is **1.21×**;
+  decode plus fetch plus the allocation above is 2.13× on a workload that re-executes addresses
+  and **1.00× on code that never repeats one**. A cache that returns less than that on the hot
+  loop has left something on the table, and one that claims more is measuring the harness.
+- [ ] **P4.2 `convert_register` → lookup table.** The benches this row asked for exist, so the
+  change is now judgeable; `cargo xtask bench` is the judge and `exec_check` (6.19 ns) is the
+  line it should move.
 - [x] **P4.3 Stage 7 — done 2026-09-07**, all four of the primitives this row names, each verified
   against the engine rather than against its own format:
   - **CPUID/RDTSC hooks** — `c9c7e43`. `HookManager::on_cpuid`/`on_rdtsc`, with
