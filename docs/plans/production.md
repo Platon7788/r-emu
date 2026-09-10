@@ -1994,3 +1994,44 @@ for, and the fix is the same: the cell says what it can prove, and the rest is w
 on it.
 
 The gate is local and stays local, by decision — see P5.1.
+
+## Four crates, asked about and answered by measurement — 2026-09-11
+
+Asked whether `memmap2`, `redb`, `bincode-next` and `petgraph` would be useful. Answered against
+the tree rather than by taste, and written down so the question is not re-opened from zero.
+
+- **`memmap2` — already here.** `rdex/Cargo.toml:13`, version 0.9, behind the minidump loader. It
+  is also the source of the one `#[allow(unsafe_code)]` in `rdex` (the mmap keepalive in
+  `minidump_memory.rs`), which is argued at its site. Nothing to decide.
+
+- **`bincode-next` — no, and the argument already exists in the code.** `remu64/src/trace.rs`
+  carries a section headed "Why there is no serialization dependency": the codec is ~207 lines
+  written by hand and read back by hand, with `tests/trace_delta_test.rs` behind it. `remu64` has
+  exactly three ordinary dependencies and is the one crate that publishes cleanly, so each one is
+  an obligation to its consumers. Replacing working, tested code with a dependency trades less
+  code in one file for more code in the build graph. **What would reopen it:** a second consumer
+  of the trace format in another language, where a hand-rolled codec has to be reimplemented
+  rather than reused.
+
+- **`redb` — no. It solves a problem this project does not have.** Nothing needs durable keyed
+  storage: traces are files, and the census and mutation records are text checked in beside the
+  thing they measure, which is deliberate. **What would reopen it:** a handler database that must
+  survive across runs *and* be queried rather than re-read whole — and note that being merely
+  large is not enough, since a file read once into memory is simpler than a transactional store.
+
+- **`petgraph` — not now, but this is the one with a real future place, and the criterion is the
+  point.** Grepped the whole workspace: **nothing builds a graph today**. The only hits for
+  `successor`/`predecessor`/`adjacency` are those words used in English inside comments. Taking a
+  graph library before there is a graph means choosing the data structure before the problem is
+  known.
+
+  The next analytical step after the dump → handler → delta loop (`458966c`) *is* a graph: which
+  handler leads to which. When that arrives, **the question is not "petgraph or nothing" but
+  "petgraph or an adjacency map"**, and the criterion is **whether we need its algorithms, not its
+  structure**. Edges in a `HashMap` are a few dozen lines and this project has the precedent
+  (`trace.rs` above). `petgraph` earns its place at the first algorithm that does not: a
+  **dominator tree** for structure recovery, strongly-connected components for loop detection, or
+  topological order. Writing dominators by hand is not a 200-line job, and that is the line.
+
+  Recorded now so whoever reaches that point inherits the criterion instead of re-deriving it, and
+  so that "we already looked at petgraph" cannot be read as "we already rejected it".
