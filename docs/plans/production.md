@@ -897,7 +897,24 @@ blocks it is worse than an item marked todo, because it stops being scheduled.
   — 39 items of public surface that no longer exists or is no longer public, including `HookType`
   and its ten variants, which nothing in the workspace referenced. Reading them found eight
   defects, reported not fixed; the live one became task 78.
-- [ ] **P5.3 `rustfmt.toml` / `clippy.toml`**, once CI enforces them.
+- [~] **P5.3 `rustfmt.toml` / `clippy.toml` — decided against, and the condition it waited on no
+  longer exists.** The row said "once CI enforces them"; P5.1 settled that there is no CI, so the
+  question is not deferred any more, it is answerable. Answered 2026-09-10.
+  Measured first: neither file exists in the workspace, and **both tools are already enforced** —
+  `cargo xtask gate` runs `cargo fmt --all --check` and
+  `clippy --workspace --all-targets -- -D warnings` before every push, which is more than a
+  config file would do. A config file does not add enforcement; it changes *defaults*.
+  So the question becomes "is there a default we want changed", and the honest answer is no:
+  nothing in this tree has been reformatted against the grain of `rustfmt`'s defaults, and no
+  clippy lint has been silenced workspace-wide — the one `#[allow(missing_docs)]` and the one
+  `#[allow(unsafe_code)]` are both argued at their site, which is where an exception belongs and
+  where a `clippy.toml` would have hidden it.
+  The one non-cosmetic setting a `clippy.toml` carries is `msrv`, and it would be redundant:
+  clippy reads `rust-version` from the workspace manifest, which is set to `1.98`.
+  **What would reopen this:** a formatting rule the team actually wants that `rustfmt` will not do
+  by default, or a clippy threshold worth setting once rather than allowing per site. Neither
+  exists today, and inventing one to close a row is how a project acquires configuration nobody
+  can explain later.
 - [x] **P5.6 Done 2026-09-08 (`a6c280d`), and the premise was incomplete: the git dependency was
   pinned by `rev` and made optional behind a default-on `pdb-symbols` feature, so `rdex` publishes
   without it and keeps its behaviour by default. The gate gained a fifth step, `clippy-no-pdb`,
