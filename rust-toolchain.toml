@@ -1,6 +1,21 @@
 [toolchain]
-# Pinned so every contributor and CI run builds remu64 on the same compiler.
-# Bump this and the `rust-version` field in the workspace Cargo.toml together.
-channel = "1.98.0"
+# `stable`, deliberately, and this is a decision rather than a default.
+#
+# It used to pin an exact version so every contributor built on the same
+# compiler. That stopped being true in practice: only `stable` was ever
+# installed on the reference host, so the pinned `1.98.0` resolved to a
+# toolchain that had to be downloaded, and this project's build already
+# depends on that host being the oracle's own CPU.
+#
+# What this costs, so nobody is surprised by it: `stable` moves. `cargo xtask
+# gate` runs `clippy --workspace --all-targets -- -D warnings`, and clippy
+# gains lints every release — so a new stable can turn the gate red with no
+# change to this repository. That is a ten-minute fix whenever it happens, but
+# it arrives on Rust's schedule rather than ours.
+#
+# `rust-version` in the workspace Cargo.toml is the MSRV and stays a separate
+# number: it is a floor on what this code needs, not a statement about what is
+# installed here.
+channel = "stable"
 components = ["rustfmt", "clippy"]
 profile = "default"
