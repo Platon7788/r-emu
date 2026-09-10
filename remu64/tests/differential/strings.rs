@@ -850,10 +850,40 @@ fn sse42_check(sse42_present: bool, strict: bool) -> bool {
 mod sse42_check_tests {
     use super::*;
 
+    /// Serialises the two tests that make `SSE42_SKIPPED` move.
+    ///
+    /// `strict_mode_panics_on_skip` asserts a *delta* on a process-global
+    /// counter: it reads the value, provokes one increment, and requires the
+    /// value to have risen by exactly one. `lenient_mode_skips_quietly`
+    /// increments the same counter, libtest runs both on threads of one
+    /// process, and nothing ordered them — so a sibling landing inside that
+    /// window makes the count rise by two and the assertion fail with
+    /// `left: 2, right: 1`. Observed twice in forty runs, on a tree identical
+    /// to `main`, which means the gate was never deterministically green.
+    ///
+    /// The assertion is right and stays word for word; what was missing is
+    /// that a read-modify-read of shared state has to exclude the other
+    /// writer. `sse42_present_short_circuits_before_the_strict_check` does not
+    /// take the lock because it cannot touch the counter — `sse42_check`
+    /// returns before the `fetch_add` when the feature is present, which is
+    /// the very thing that test exists to pin.
+    static COUNTER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A failed assertion inside a guard's scope poisons the mutex, and the
+    /// next test would then fail for that instead of for its own reason —
+    /// reporting the wrong defect. The poison carries no state worth having
+    /// here, so it is stepped over deliberately.
+    fn counter_lock() -> std::sync::MutexGuard<'static, ()> {
+        COUNTER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// The path a non-SSE4.2 host would take with the opt-in set — the one
     /// thing this file cannot otherwise prove on a machine that has SSE4.2.
     #[test]
     fn strict_mode_panics_on_skip() {
+        let _guard = counter_lock();
         let before = SSE42_SKIPPED.load(std::sync::atomic::Ordering::Relaxed);
         let result = std::panic::catch_unwind(|| sse42_check(false, true));
         assert!(result.is_err(), "strict mode must panic on a skip");
@@ -867,6 +897,7 @@ mod sse42_check_tests {
     /// The unchanged default: no SSE4.2, no opt-in, a quiet `false`.
     #[test]
     fn lenient_mode_skips_quietly() {
+        let _guard = counter_lock();
         assert!(!sse42_check(false, false));
     }
 
