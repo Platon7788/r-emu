@@ -1,0 +1,251 @@
+//! The workloads, defined once and measured by both bench targets.
+//!
+//! Every function here is shaped so that the timed region contains the work and
+//! nothing else: engines are built and code is written by the constructors,
+//! which the callers hoist out of their timing loops, and every loop ends in a
+//! `black_box` of an accumulator that depends on all of the work done inside
+//! it. A benchmark whose result is unused is the performance version of a test
+//! that cannot fail; `benches/perf.recorded` records the experiment that shows
+//! these ones move.
+//!
+//! # Why the component workloads walk a whole stream of code
+//!
+//! The obvious way to measure "one decode" is to decode the same three
+//! addresses over and over. Measured that way on the reference host, the same
+//! binary reported anything from 22.8 to 31.0 ns per decode on different runs,
+//! each run internally stable to a fraction of a percent — the signature of a
+//! layout effect, not of load: the `Vec` holding the bytes lands at a different
+//! offset within a cache line every run, and a 16-byte decode window either
+//! straddles a line or does not.
+//!
+//! So the component workloads walk every instruction start in a 512-byte
+//! stream instead. That covers all the alignments real code has, which is both
+//! more faithful and — because the average no longer depends on where one
+//! buffer happened to land — reproducible between runs.
+
+use std::hint::black_box;
+
+use iced_x86::{Decoder, DecoderOptions};
+use remu64::memory::MemoryTrait;
+use remu64::{Engine, EngineMode, OwnedMemory, Permission};
+
+/// Where every workload's code is mapped.
+pub const CODE_BASE: u64 = 0x1000;
+
+/// `inc rax`, three bytes, the filler instruction of every engine workload.
+const INC_RAX: [u8; 3] = [0x48, 0xFF, 0xC0];
+
+/// `inc rbx`, the hot loop's second instruction.
+const INC_RBX: [u8; 3] = [0x48, 0xFF, 0xC3];
+
+/// The body length of the straight-line workload, in instructions.
+pub const STRAIGHT_LINE_BODY: usize = 1024;
+
+/// How many bytes of repeated hot loop the component workloads walk.
+const STREAM_BYTES: usize = 512;
+
+/// `inc rax; inc rbx; jmp -8` — three instructions, eight bytes, one basic
+/// block that re-executes the same three addresses forever.
+///
+/// This is a decode cache's best case: three distinct addresses, however many
+/// instructions you run.
+pub fn hot_loop_code() -> Vec<u8> {
+    let mut code = Vec::new();
+    code.extend_from_slice(&INC_RAX);
+    code.extend_from_slice(&INC_RBX);
+    // `jmp rel8`, back over its own two bytes and the six ahead of it.
+    code.extend_from_slice(&[0xEB, 0xF8]);
+    code
+}
+
+/// `body` copies of `inc rax` followed by `jmp rel32` back to the top.
+///
+/// **`rel32` (`E9`), not `rel8` (`EB`).** With a 1024-instruction body the
+/// displacement is -0xC05, which does not fit in a signed byte. A bench that
+/// used the short form here would silently be running a different program than
+/// the one it describes.
+pub fn straight_line_code(body: usize) -> Vec<u8> {
+    let mut code = Vec::with_capacity(body * INC_RAX.len() + 5);
+    for _ in 0..body {
+        code.extend_from_slice(&INC_RAX);
+    }
+    // The displacement is measured from the address of the instruction *after*
+    // the jump, which is the end of the buffer once the opcode and its four
+    // displacement bytes are in.
+    let after = (code.len() + 5) as i64;
+    let disp = -after as i32;
+    code.push(0xE9);
+    code.extend_from_slice(&disp.to_le_bytes());
+    code
+}
+
+/// `count` copies of `inc rax` and no back-edge at all.
+///
+/// This is the shape the other two do not cover, and the one that matters most
+/// for judging a decode cache: **no address is ever executed twice**, so a
+/// cache can only cost. The 1024-body loop above is not this — 1025 addresses
+/// fit in any cache worth building — which is why this is a third workload
+/// rather than a footnote on the second.
+pub fn cold_line_code(count: usize) -> Vec<u8> {
+    let mut code = Vec::with_capacity(count * INC_RAX.len());
+    for _ in 0..count {
+        code.extend_from_slice(&INC_RAX);
+    }
+    code
+}
+
+/// An engine with `code` mapped `RWX` at [`CODE_BASE`] and nothing else.
+pub fn engine_with(code: &[u8]) -> Engine<OwnedMemory> {
+    let mut engine = Engine::new(EngineMode::Mode64);
+    let size = (code.len() + 0xFFF) & !0xFFF;
+    engine
+        .memory
+        .map(CODE_BASE, size, Permission::ALL)
+        .expect("map the code region");
+    engine
+        .memory
+        .write(CODE_BASE, code)
+        .expect("write the code");
+    engine
+}
+
+/// Execute exactly `insns` instructions from [`CODE_BASE`].
+///
+/// **`timeout` is zero, deliberately.** `OrchestratingHooks::on_pre_code` reads
+/// `Instant::elapsed()` once per instruction when — and only when — a non-zero
+/// timeout is in force. A bench that passed one would be timing the host's
+/// clock source as much as the engine. The bound here is `count`, which is a
+/// property of the guest program rather than of how fast this machine is.
+pub fn run_engine(engine: &mut Engine<OwnedMemory>, insns: usize) -> u64 {
+    engine
+        .emu_start(black_box(CODE_BASE), 0, 0, black_box(insns))
+        .expect("the workload runs to its instruction limit");
+    black_box(engine.cpu.rip)
+}
+
+/// The hot loop repeated to [`STREAM_BYTES`], which the component workloads
+/// walk and which the component engine has mapped at [`CODE_BASE`].
+///
+/// The instruction mix is therefore exactly the one `hot_loop` executes — two
+/// `inc`s and a `jmp` — rather than a mix chosen for convenience.
+pub fn component_stream() -> Vec<u8> {
+    let loop_code = hot_loop_code();
+    let mut stream = Vec::new();
+    while stream.len() < STREAM_BYTES {
+        stream.extend_from_slice(&loop_code);
+    }
+    stream
+}
+
+/// Every instruction start in [`component_stream`] with a full 16-byte window
+/// behind it, in program order.
+///
+/// The loop is eight bytes long and the offsets inside it are 0, 3 and 6, so
+/// this covers 24 distinct positions modulo a 64-byte cache line — every
+/// alignment a real instruction stream presents.
+pub fn component_offsets(stream_len: usize) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    let mut base = 0usize;
+    while base + 8 <= stream_len {
+        for inside in [0usize, 3, 6] {
+            let off = base + inside;
+            if off + 16 <= stream_len {
+                offsets.push(off);
+            }
+        }
+        base += 8;
+    }
+    assert!(!offsets.is_empty(), "the stream must hold a whole loop");
+    offsets
+}
+
+/// `insns` decodes, each through a **fresh** `Decoder::with_ip` over a 16-byte
+/// window, which is what the engine's decode loop constructs per instruction.
+///
+/// Nothing is reused between iterations because nothing is reused in the
+/// engine: the decoder is a local in the loop body there.
+pub fn decode_only(stream: &[u8], offsets: &[usize], insns: usize) -> u64 {
+    let mut acc = 0u64;
+    let mut k = 0usize;
+    for _ in 0..insns {
+        let off = offsets[k];
+        k += 1;
+        if k == offsets.len() {
+            k = 0;
+        }
+        let window = black_box(&stream[off..off + 16]);
+        let ip = black_box(CODE_BASE + off as u64);
+        let mut decoder = Decoder::with_ip(64, window, ip, DecoderOptions::NONE);
+        let inst = decoder.decode();
+        acc = acc.wrapping_add(inst.len() as u64);
+    }
+    black_box(acc)
+}
+
+/// `insns` reads of a 16-byte instruction window through `MemoryTrait::read`,
+/// which is what `fetch_with_hooks` does once the no-op hook has returned.
+pub fn fetch_only(engine: &Engine<OwnedMemory>, offsets: &[usize], insns: usize) -> u64 {
+    let mut chunk = [0u8; 16];
+    let mut acc = 0u64;
+    let mut k = 0usize;
+    for _ in 0..insns {
+        let off = offsets[k];
+        k += 1;
+        if k == offsets.len() {
+            k = 0;
+        }
+        engine
+            .memory
+            .read(black_box(CODE_BASE + off as u64), black_box(&mut chunk))
+            .expect("the code page is mapped");
+        acc = acc.wrapping_add(u64::from(chunk[0]));
+    }
+    black_box(acc)
+}
+
+/// `insns` copies of the per-instruction `Vec` that
+/// `decode_instruction_with_page_boundaries` allocates before it decodes:
+/// `let mut inst_bytes = vec![]` followed by `extend_from_slice(chunk)`.
+///
+/// It is a line of its own because the engine's cost cannot be explained by
+/// decode plus fetch without it. The first attempt at this task found the
+/// allocation by reading the source; this is what it costs.
+pub fn inst_bytes_vec(stream: &[u8], offsets: &[usize], insns: usize) -> u64 {
+    let mut acc = 0u64;
+    let mut k = 0usize;
+    for _ in 0..insns {
+        let off = offsets[k];
+        k += 1;
+        if k == offsets.len() {
+            k = 0;
+        }
+        let chunk = black_box(&stream[off..off + 16]);
+        let mut inst_bytes: Vec<u8> = vec![];
+        inst_bytes.extend_from_slice(chunk);
+        acc = acc.wrapping_add(u64::from(black_box(&inst_bytes)[0]));
+    }
+    black_box(acc)
+}
+
+/// `insns` permission lookups, the call behind `check_executable`.
+///
+/// The engine makes **two** of these per instruction — once in `step_inner`
+/// before any byte is read, and once per fetched chunk inside the decode loop —
+/// so the model in `perf.recorded` counts this line twice.
+pub fn exec_check_only(engine: &Engine<OwnedMemory>, offsets: &[usize], insns: usize) -> u64 {
+    let mut acc = 0u64;
+    let mut k = 0usize;
+    for _ in 0..insns {
+        let off = offsets[k];
+        k += 1;
+        if k == offsets.len() {
+            k = 0;
+        }
+        let perms = engine
+            .memory
+            .permissions(black_box(CODE_BASE + off as u64))
+            .expect("the code page is mapped");
+        acc = acc.wrapping_add(u64::from(perms.bits()));
+    }
+    black_box(acc)
+}

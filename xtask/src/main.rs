@@ -1581,6 +1581,637 @@ fn exit_code_byte(code: i32) -> u8 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// `cargo xtask bench` — the machine behind `remu64/benches/perf.recorded`
+// ---------------------------------------------------------------------------
+
+/// Where the performance record lives, from the workspace root.
+const PERF_RECORD_PATH: &str = "remu64/benches/perf.recorded";
+
+/// The fixed part of the `cargo bench` invocation.
+///
+/// Pure data for the same reason [`GATE`] and [`MUTANTS`] are: what this task
+/// actually runs is decided here and asserted on in the tests, rather than
+/// assembled inline where the only way to check it is to spend the measurement.
+///
+/// It is deliberately *not* a [`GATE`] step — see `bench_is_not_a_gate_step`.
+const BENCH: &[&str] = &["bench", "-p", "remu64", "--bench", "ratios", "--"];
+
+/// The build, run to completion **before** the measurement rather than as part
+/// of it.
+///
+/// `cargo bench` compiles and then runs, and the compile lands inside the
+/// window the run is timed in: the first passes are taken while the linker is
+/// still flushing and Windows is still scanning the new executable. Measured
+/// here — one `cargo xtask bench` immediately after an edit to `engine.rs` —
+/// that put the per-pass spread at 145% to 215% and the run was refused by the
+/// idle-machine check below, which is the check working but is not a result.
+/// Building first costs nothing when nothing changed and makes the difference
+/// between a measurement and a rerun when something did.
+const BENCH_BUILD: &[&str] = &["bench", "-p", "remu64", "--bench", "ratios", "--no-run"];
+
+/// The version tag `benches/ratios.rs` prints on its first line.
+///
+/// Checked rather than skipped: a stream from an older or newer harness would
+/// otherwise be parsed as if it were this one, and the numbers would compare
+/// against a record of a different protocol.
+const BENCH_STREAM_VERSION: &str = "remu64-bench 1";
+
+/// How close to a workload's fastest pass a pass has to be to count as having
+/// reproduced it.
+const REPRODUCED_WITHIN: f64 = 1.05;
+
+/// One gated ratio: a weighted sum of workloads over one workload.
+///
+/// Everything gated here is dimensionless, and the record's preamble is the
+/// argument for why. The short version: nine runs of the same binary in the
+/// same hour put the `hot_loop` workload's absolute cost across a 20% span, so
+/// a nanosecond figure cannot be a ratchet on this host — but two workloads
+/// measured a second apart in the same pass share whatever the host was doing
+/// to the clock, so their ratio can be.
+struct Ratio {
+    /// The name the record spells.
+    name: &'static str,
+    /// What the number means, printed when it fails so the message says why the
+    /// disagreement matters and not only that there is one.
+    means: &'static str,
+    /// Workloads summed into the numerator, each with its weight.
+    terms: &'static [(&'static str, f64)],
+    /// The workload in the denominator.
+    over: &'static str,
+}
+
+/// The ratios, and the whole list of them.
+///
+/// A test below pins that every workload named here appears in the record's
+/// `absolute:` lines, and `run_bench` checks at runtime that the live stream
+/// carries every workload these need — so a ratio referring to a workload the
+/// bench no longer emits fails loudly instead of quietly not being computed.
+const BENCH_RATIOS: &[Ratio] = &[
+    Ratio {
+        name: "decode_share",
+        means: "the fraction of an instruction that is decode — the ceiling on \
+                what a decode cache can return from the decoder itself",
+        terms: &[("decode", 1.0)],
+        over: "hot_loop",
+    },
+    Ratio {
+        name: "straight_vs_hot",
+        means: "a 1025-address loop against a 3-address loop. At 0.99 the cost \
+                of an instruction does not depend on whether its address \
+                repeats, which is the fact a decode cache exists to change",
+        terms: &[("straight_line", 1.0)],
+        over: "hot_loop",
+    },
+    Ratio {
+        name: "cold_vs_hot",
+        means: "the same claim against a workload with no address reuse at all",
+        terms: &[("cold_line", 1.0)],
+        over: "hot_loop",
+    },
+    Ratio {
+        name: "modelled_share",
+        means: "decode + fetch + the per-instruction Vec + two permission \
+                checks, over the whole instruction: how much of an interpreted \
+                instruction the decode path accounts for",
+        terms: &[
+            ("decode", 1.0),
+            ("fetch", 1.0),
+            ("inst_bytes_vec", 1.0),
+            ("exec_check", 2.0),
+        ],
+        over: "hot_loop",
+    },
+];
+
+/// One workload's samples, as the bench emitted them.
+#[derive(Debug)]
+struct Measured {
+    name: String,
+    samples: Vec<f64>,
+}
+
+impl Measured {
+    /// The estimator: the fastest pass.
+    ///
+    /// Interference only ever adds time, so the minimum is the best available
+    /// estimate of the undisturbed cost. Measured over nine runs, this halves
+    /// to quarters the run-to-run spread of every ratio compared with taking
+    /// each workload's median; the record's preamble has the figures.
+    fn best(&self) -> f64 {
+        self.samples.iter().copied().fold(f64::INFINITY, f64::min)
+    }
+
+    /// How many passes landed within [`REPRODUCED_WITHIN`] of the fastest one.
+    fn reproductions(&self) -> usize {
+        let bar = self.best() * REPRODUCED_WITHIN;
+        self.samples.iter().filter(|s| **s <= bar).count()
+    }
+}
+
+/// The performance record, parsed.
+#[derive(Debug, Default)]
+struct PerfRecord {
+    host: Option<String>,
+    measured: Option<String>,
+    absolutes: Vec<(String, f64)>,
+    ratios: Vec<(String, f64, f64)>,
+}
+
+impl PerfRecord {
+    fn absolute(&self, name: &str) -> Option<f64> {
+        self.absolutes
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| *v)
+    }
+
+    fn ratio(&self, name: &str) -> Option<(f64, f64)> {
+        self.ratios
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .map(|(_, v, t)| (*v, *t))
+    }
+}
+
+/// Read `perf.recorded`.
+///
+/// Refuses anything that would let the file come to say something it has not
+/// measured: a duplicate workload or ratio (two values, and whichever is read
+/// first wins silently), a tolerance that is not a percentage, a missing
+/// `host:` or `measured:` line — a record that does not say what it is a record
+/// of is a number with no provenance — and an unknown key, which is a typo that
+/// would otherwise be ignored along with whatever it was carrying.
+fn parse_perf_record(text: &str) -> Result<PerfRecord, String> {
+    let mut record = PerfRecord::default();
+
+    for (index, raw) in text.lines().enumerate() {
+        let line_no = index + 1;
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            return Err(format!("line {line_no}: no `key: value` on `{line}`"));
+        };
+        let (key, value) = (key.trim(), value.trim());
+
+        match key {
+            "host" => record.host = Some(value.to_string()),
+            "measured" => record.measured = Some(value.to_string()),
+            // Free text tied to the entry above it, for a human. The parser
+            // carries it no further on purpose: a `note:` is an argument, and
+            // an argument is read, not enforced.
+            "note" => {}
+            "absolute" => {
+                let mut parts = value.split_whitespace();
+                let (Some(name), Some(ns), None) = (parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(format!(
+                        "line {line_no}: `absolute:` takes `<workload> <ns>`, got `{value}`"
+                    ));
+                };
+                let ns: f64 = ns
+                    .parse()
+                    .map_err(|_| format!("line {line_no}: `{ns}` is not a number"))?;
+                if record.absolute(name).is_some() {
+                    return Err(format!(
+                        "line {line_no}: `{name}` already has an `absolute:`"
+                    ));
+                }
+                record.absolutes.push((name.to_string(), ns));
+            }
+            "ratio" => {
+                let mut parts = value.split_whitespace();
+                let (Some(name), Some(mid), Some(pm), Some(tol), None) = (
+                    parts.next(),
+                    parts.next(),
+                    parts.next(),
+                    parts.next(),
+                    parts.next(),
+                ) else {
+                    return Err(format!(
+                        "line {line_no}: `ratio:` takes `<name> <value> +/- <pct>%`, got `{value}`"
+                    ));
+                };
+                if pm != "+/-" {
+                    return Err(format!("line {line_no}: expected `+/-`, got `{pm}`"));
+                }
+                let mid: f64 = mid
+                    .parse()
+                    .map_err(|_| format!("line {line_no}: `{mid}` is not a number"))?;
+                let Some(digits) = tol.strip_suffix('%') else {
+                    return Err(format!(
+                        "line {line_no}: the tolerance `{tol}` must end in `%`. A bare \
+                         number here would read as an absolute band on a dimensionless \
+                         quantity, which is a different and much tighter claim."
+                    ));
+                };
+                let tol: f64 = digits
+                    .parse()
+                    .map_err(|_| format!("line {line_no}: `{digits}` is not a number"))?;
+                if record.ratio(name).is_some() {
+                    return Err(format!("line {line_no}: `{name}` already has a `ratio:`"));
+                }
+                record.ratios.push((name.to_string(), mid, tol));
+            }
+            other => {
+                return Err(format!(
+                    "line {line_no}: unknown key `{other}`. Known keys are `host`, \
+                     `measured`, `absolute`, `ratio` and `note`."
+                ));
+            }
+        }
+    }
+
+    if record.host.is_none() {
+        return Err(
+            "no `host:` line — a performance record with no host is a number \
+                    with no provenance"
+                .to_string(),
+        );
+    }
+    if record.measured.is_none() {
+        return Err("no `measured:` line".to_string());
+    }
+    Ok(record)
+}
+
+/// Read the bench's machine-readable stdout.
+fn parse_bench_stream(text: &str) -> Result<Vec<Measured>, String> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    match lines.next() {
+        Some(first) if first == BENCH_STREAM_VERSION => {}
+        Some(other) => {
+            return Err(format!(
+                "the bench printed `{other}` where `{BENCH_STREAM_VERSION}` was expected. \
+                 The harness and this command have to agree on the protocol; comparing a \
+                 stream from a different one against the record would compare two \
+                 different measurements."
+            ));
+        }
+        None => return Err("the bench printed nothing at all".to_string()),
+    }
+
+    let mut measured: Vec<Measured> = Vec::new();
+    for line in lines {
+        let Some((key, value)) = line.split_once(':') else {
+            return Err(format!("no `key: value` on `{line}`"));
+        };
+        match key.trim() {
+            // Echoed for the report and not otherwise used: the pass count is
+            // visible in the sample counts themselves.
+            "protocol" => {}
+            "workload" => {
+                let mut name = None;
+                let mut samples = None;
+                for field in value.split_whitespace() {
+                    match field.split_once('=') {
+                        None => name = Some(field.to_string()),
+                        Some(("samples", list)) => {
+                            let mut parsed = Vec::new();
+                            for one in list.split(',') {
+                                parsed.push(
+                                    one.parse::<f64>()
+                                        .map_err(|_| format!("`{one}` is not a number"))?,
+                                );
+                            }
+                            samples = Some(parsed);
+                        }
+                        Some(_) => {}
+                    }
+                }
+                let (Some(name), Some(samples)) = (name, samples) else {
+                    return Err(format!("incomplete `workload:` line `{line}`"));
+                };
+                if samples.is_empty() {
+                    return Err(format!("`{name}` reported no samples"));
+                }
+                if measured.iter().any(|m| m.name == name) {
+                    return Err(format!("`{name}` appears twice in one run"));
+                }
+                measured.push(Measured { name, samples });
+            }
+            other => return Err(format!("unknown key `{other}` in the bench stream")),
+        }
+    }
+
+    if measured.is_empty() {
+        return Err(
+            "the bench emitted no workloads, so it measured NOTHING. It is \
+                    refused rather than reported, because a run with no workloads \
+                    has no ratio outside its tolerance and would otherwise print `ok`."
+                .to_string(),
+        );
+    }
+    Ok(measured)
+}
+
+/// The minimum number of passes that must have reproduced a workload's fastest
+/// one for the run to be believed.
+///
+/// A third of them, floored at two. Over the nine runs that set the record's
+/// tolerances this count was 4 to 8 on the eight runs whose absolute figures
+/// agreed with each other, and 2 on the one run whose `hot_loop` came out 18%
+/// high. The threshold sits between what was measured on an idle machine and
+/// what was measured on a busy one.
+fn reproductions_required(passes: usize) -> usize {
+    (passes / 3).max(2)
+}
+
+/// Workloads whose fastest pass was not reproduced often enough to believe.
+fn runs_taken_on_a_busy_machine(measured: &[Measured]) -> Vec<(String, usize, usize)> {
+    measured
+        .iter()
+        .filter_map(|m| {
+            let need = reproductions_required(m.samples.len());
+            let got = m.reproductions();
+            (got < need).then(|| (m.name.clone(), got, need))
+        })
+        .collect()
+}
+
+/// Compute one ratio from a run, or say which workload it needed and did not
+/// get.
+fn compute_ratio(ratio: &Ratio, measured: &[Measured]) -> Result<f64, String> {
+    let best = |name: &str| {
+        measured
+            .iter()
+            .find(|m| m.name == name)
+            .map(Measured::best)
+            .ok_or_else(|| {
+                format!(
+                    "`{}` needs the workload `{name}`, and this run did not emit it",
+                    ratio.name
+                )
+            })
+    };
+    let mut numerator = 0.0;
+    for (name, weight) in ratio.terms {
+        numerator += weight * best(name)?;
+    }
+    Ok(numerator / best(ratio.over)?)
+}
+
+/// `cargo xtask bench [--quick]`.
+fn run_bench(args: &[String]) -> ExitCode {
+    let mut forwarded: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--quick" => forwarded.push(arg.clone()),
+            other => {
+                eprintln!("xtask: `bench` does not take `{other}`");
+                usage();
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let path = PERF_RECORD_PATH
+        .split('/')
+        .fold(workspace_root(), |acc, part| acc.join(part));
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!("xtask: cannot read {}: {err}", path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let record = match parse_perf_record(&text) {
+        Ok(record) => record,
+        Err(why) => {
+            eprintln!("xtask: {} is malformed: {why}", path.display());
+            return ExitCode::from(1);
+        }
+    };
+
+    let cargo = cargo_bin();
+
+    eprintln!("$ cargo {}", BENCH_BUILD.join(" "));
+    match Command::new(&cargo).args(BENCH_BUILD).status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            let code = status.code().unwrap_or(-1);
+            let detail = match os_refused_to_start_it(code) {
+                Some(why) => format!("cargo exited with {code:#x}: {why}"),
+                None => format!("`cargo {}` exited with {code}", BENCH_BUILD.join(" ")),
+            };
+            return fail_with("BENCH FAILED — the harness did not build", &detail, 1);
+        }
+        Err(err) => {
+            eprintln!("xtask: could not launch `{cargo}`: {err}");
+            return ExitCode::from(1);
+        }
+    }
+
+    let mut cargo_args: Vec<String> = BENCH.iter().map(|s| s.to_string()).collect();
+    cargo_args.extend(forwarded);
+    eprintln!("$ cargo {}", cargo_args.join(" "));
+    eprintln!(
+        "-- this takes about half a minute and wants the machine otherwise idle --\n\
+         -- recorded on: {} --",
+        record.host.as_deref().unwrap_or("(no host line)")
+    );
+
+    let started = Instant::now();
+    // stdout is captured because it is the measurement; stderr is inherited so
+    // the person watching still sees the bench's own table as it fills in.
+    let output = match Command::new(&cargo).args(&cargo_args).output() {
+        Ok(output) => output,
+        Err(err) => {
+            eprintln!("xtask: could not launch `{cargo}`: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    if !output.status.success() {
+        let code = output.status.code().unwrap_or(-1);
+        if let Some(why) = os_refused_to_start_it(code) {
+            return fail_with(
+                "BENCH FAILED — the measurement never ran",
+                &format!("cargo exited with {code:#x}: {why}"),
+                1,
+            );
+        }
+        return fail_with(
+            "BENCH FAILED — cargo did not finish",
+            &format!("`cargo {}` exited with {code}", cargo_args.join(" ")),
+            1,
+        );
+    }
+
+    let measured = match parse_bench_stream(&String::from_utf8_lossy(&output.stdout)) {
+        Ok(measured) => measured,
+        Err(why) => {
+            return fail_with("BENCH FAILED — the run cannot be read", &why, 1);
+        }
+    };
+
+    let busy = runs_taken_on_a_busy_machine(&measured);
+    if !busy.is_empty() {
+        let mut detail = String::from(
+            "This run is REFUSED rather than compared. For each workload below, the \
+             fastest pass was not reproduced by enough of the others, which is what a \
+             machine that was doing something else looks like from in here — the \
+             numbers parse, they add up, and they are about the other program.\n",
+        );
+        for (name, got, need) in &busy {
+            detail.push_str(&format!(
+                "\n  {name}: {got} of the passes landed within 5% of the fastest, {need} needed"
+            ));
+        }
+        detail.push_str(
+            "\n\nRun it again on an idle machine. Nothing about remu64 has been \
+             measured here.",
+        );
+        return fail_with("BENCH REFUSED — the host was not idle", &detail, 1);
+    }
+
+    // Absolutes: printed against the record and never compared. See the
+    // record's preamble for the argument — a failure here would mean "this
+    // machine is busier than the machine that took the record", which is not a
+    // fact about remu64.
+    eprintln!("\nabsolute cost, dated and NOT compared:");
+    eprintln!(
+        "  {:<16} {:>10} {:>10} {:>9}",
+        "workload", "measured", "recorded", "drift"
+    );
+    let mut unrecorded: Vec<&str> = Vec::new();
+    for m in &measured {
+        match record.absolute(&m.name) {
+            Some(was) => eprintln!(
+                "  {:<16} {:>10.2} {:>10.2} {:>8.1}%",
+                m.name,
+                m.best(),
+                was,
+                (m.best() - was) / was * 100.0
+            ),
+            None => {
+                unrecorded.push(&m.name);
+                eprintln!(
+                    "  {:<16} {:>10.2} {:>10} {:>9}",
+                    m.name,
+                    m.best(),
+                    "-",
+                    "unrecorded"
+                );
+            }
+        }
+    }
+    if !unrecorded.is_empty() {
+        return fail_with(
+            "BENCH FAILED — a workload this run measured is not in the record",
+            &format!(
+                "{}\n\nEvery workload the bench emits must have an `absolute:` line in \
+                 {}. A workload added to the harness and left out of the record is a \
+                 measurement nobody agreed to, and the next person to read the file \
+                 would not know it existed.",
+                unrecorded.join(", "),
+                PERF_RECORD_PATH
+            ),
+            1,
+        );
+    }
+
+    // And the same in the other direction. A recorded workload the harness no
+    // longer emits is a figure nothing re-takes sitting in a file whose whole
+    // claim is that everything in it is re-takeable — the `not-measured:`
+    // failure `mutants.recorded` guards against, one measurement along.
+    let vanished: Vec<&str> = record
+        .absolutes
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .filter(|name| !measured.iter().any(|m| m.name == *name))
+        .collect();
+    if !vanished.is_empty() {
+        return fail_with(
+            "BENCH FAILED — the record names a workload this run did not measure",
+            &format!(
+                "{}\n\nThe harness no longer emits it, so the figure in {} is one nothing \
+                 re-takes. Delete the line, or put the workload back.",
+                vanished.join(", "),
+                PERF_RECORD_PATH
+            ),
+            1,
+        );
+    }
+
+    eprintln!("\ngated ratios:");
+    eprintln!(
+        "  {:<17} {:>9} {:>9} {:>9} {:>7}",
+        "ratio", "measured", "recorded", "band", "verdict"
+    );
+    let mut failures: Vec<String> = Vec::new();
+    for ratio in BENCH_RATIOS {
+        let value = match compute_ratio(ratio, &measured) {
+            Ok(value) => value,
+            Err(why) => {
+                failures.push(why);
+                continue;
+            }
+        };
+        let Some((was, tol)) = record.ratio(ratio.name) else {
+            failures.push(format!(
+                "`{}` is a ratio this command computes and {PERF_RECORD_PATH} does not \
+                 record. A gate with no recorded expectation is not a gate.",
+                ratio.name
+            ));
+            continue;
+        };
+        let drift = (value - was) / was * 100.0;
+        let inside = drift.abs() <= tol;
+        eprintln!(
+            "  {:<17} {:>9.4} {:>9.4} {:>8.0}% {:>7}",
+            ratio.name,
+            value,
+            was,
+            tol,
+            if inside { "ok" } else { "MOVED" }
+        );
+        if !inside {
+            failures.push(format!(
+                "{}: measured {value:.4}, recorded {was:.4} +/- {tol:.0}% ({drift:+.1}%)\n    \
+                 what it means: {}\n    If this is a deliberate change, re-take the record \
+                 with the run that made it — nine runs, idle machine — rather than widening \
+                 the band.",
+                ratio.name, ratio.means
+            ));
+        }
+    }
+
+    // A ratio in the record that this command does not compute is the same
+    // failure the other way round: the file would go on asserting something
+    // nothing re-takes, which is the definition of a diary.
+    for (name, _, _) in &record.ratios {
+        if !BENCH_RATIOS.iter().any(|r| r.name == *name) {
+            failures.push(format!(
+                "`{name}` is recorded in {PERF_RECORD_PATH} and nothing computes it, so \
+                 no run can ever disagree with it. Delete the line or add the ratio."
+            ));
+        }
+    }
+
+    if !failures.is_empty() {
+        return fail_with(
+            "BENCH FAILED — a recorded ratio moved",
+            &failures.join("\n\n"),
+            1,
+        );
+    }
+
+    eprintln!(
+        "\nok — {} ratios inside their recorded bands, in {:.1}s",
+        BENCH_RATIOS.len(),
+        started.elapsed().as_secs_f64()
+    );
+    eprintln!(
+        "record: {} ({})",
+        PERF_RECORD_PATH,
+        record.measured.as_deref().unwrap_or("(no measured line)")
+    );
+    ExitCode::SUCCESS
+}
+
 fn usage() {
     eprintln!(
         "usage: cargo xtask <task> [args...]\n\
@@ -1607,6 +2238,16 @@ fn usage() {
          \x20           Deliberately NOT part of `gate`: one mutant costs a rebuild\n\
          \x20           plus the whole suite, so a full run is tens of minutes to\n\
          \x20           hours. It is a periodic step with its scope written down.\n\
+         \x20 bench     measure the interpreter's per-instruction cost and check the\n\
+         \x20           dimensionless ratios against remu64/benches/perf.recorded.\n\
+         \x20           A ratio outside its recorded band fails, naming it.\n\
+         \x20             cargo xtask bench            nine passes, ~40 s\n\
+         \x20             cargo xtask bench --quick    three passes; a smoke test of\n\
+         \x20                                          the harness, not a result\n\
+         \x20           Deliberately NOT part of `gate`: it wants the machine idle\n\
+         \x20           and its result is a number, not a pass/fail about the tree.\n\
+         \x20           For exploring a change by hand, criterion is next door:\n\
+         \x20             cargo bench -p remu64 --bench engine\n\
          \n\
          The pre-push hook in .githooks/ runs `cargo xtask gate`. Enable it with:\n\
          \x20 git config core.hooksPath .githooks"
@@ -1846,6 +2487,8 @@ fn main() -> ExitCode {
         Some("coverage") => run_coverage(&args[1..]),
         // Also forwards: `--recheck`, and any subset of the scope by slug.
         Some("mutants") => run_mutants(&args[1..]),
+        // Forwards `--quick` and nothing else; the protocol is the record's.
+        Some("bench") => run_bench(&args[1..]),
         Some("help" | "-h" | "--help") => {
             usage();
             ExitCode::SUCCESS
@@ -2760,5 +3403,306 @@ reason: unobservable — b is what a already is
         );
         assert!(os_refused_to_start_it(0).is_none());
         assert!(os_refused_to_start_it(0x3FFF_FFFF).is_none());
+    }
+
+    // -----------------------------------------------------------------
+    // `bench`
+    // -----------------------------------------------------------------
+
+    /// The checked-in performance record, as the tests see it. Read at compile
+    /// time so a malformed record fails `cargo test` and not only the command
+    /// that spends half a minute of measurement first.
+    const PERF: &str = include_str!("../../remu64/benches/perf.recorded");
+
+    fn perf() -> PerfRecord {
+        parse_perf_record(PERF).expect("the checked-in performance record must parse")
+    }
+
+    /// The same reason `coverage_is_not_a_gate_step` exists, plus one of its
+    /// own: this measurement is only meaningful on an idle machine, and a push
+    /// gate runs whenever someone pushes.
+    #[test]
+    fn bench_is_not_a_gate_step() {
+        assert!(
+            !GATE.iter().any(|step| step.name == "bench"),
+            "a benchmark wants an idle machine and produces a number, not a verdict \
+             about the tree; it is a command someone runs"
+        );
+        assert!(
+            !GATE.iter().any(|step| step.args.contains(&"bench")),
+            "no gate step may invoke `cargo bench`"
+        );
+    }
+
+    #[test]
+    fn the_checked_in_performance_record_parses() {
+        let record = perf();
+        assert!(record.host.is_some());
+        assert!(record.measured.is_some());
+        assert!(!record.ratios.is_empty());
+        assert!(!record.absolutes.is_empty());
+    }
+
+    /// The record and the code have to agree on which ratios exist, in both
+    /// directions. A ratio the code computes and the record does not name has
+    /// no expectation behind it; a ratio the record names and the code does not
+    /// compute is a line no run can ever disagree with, which is the definition
+    /// of a diary.
+    #[test]
+    fn every_ratio_is_recorded_and_every_recorded_ratio_is_computed() {
+        let record = perf();
+        for ratio in BENCH_RATIOS {
+            assert!(
+                record.ratio(ratio.name).is_some(),
+                "`{}` is computed and not recorded",
+                ratio.name
+            );
+        }
+        for (name, _, _) in &record.ratios {
+            assert!(
+                BENCH_RATIOS.iter().any(|r| r.name == *name),
+                "`{name}` is recorded and not computed"
+            );
+        }
+    }
+
+    /// Every workload a ratio is built out of must have an `absolute:` line,
+    /// so the record says what the ratio was made of and not only what it came
+    /// to.
+    #[test]
+    fn every_workload_a_ratio_needs_has_an_absolute() {
+        let record = perf();
+        for ratio in BENCH_RATIOS {
+            for (name, _) in ratio.terms {
+                assert!(
+                    record.absolute(name).is_some(),
+                    "`{}` needs the workload `{name}`, which has no `absolute:` line",
+                    ratio.name
+                );
+            }
+            assert!(
+                record.absolute(ratio.over).is_some(),
+                "`{}` divides by `{}`, which has no `absolute:` line",
+                ratio.name,
+                ratio.over
+            );
+        }
+    }
+
+    /// The recorded ratios have to be consistent with the recorded absolutes,
+    /// or one of the two was edited without the other. The band is the ratio's
+    /// own tolerance: they were taken in the same runs, so they cannot disagree
+    /// by more than the noise that tolerance describes.
+    #[test]
+    fn the_recorded_ratios_follow_from_the_recorded_absolutes() {
+        let record = perf();
+        for ratio in BENCH_RATIOS {
+            let mut numerator = 0.0;
+            for (name, weight) in ratio.terms {
+                numerator += weight * record.absolute(name).expect("checked above");
+            }
+            let implied = numerator / record.absolute(ratio.over).expect("checked above");
+            let (recorded, tol) = record.ratio(ratio.name).expect("checked above");
+            let drift = (implied - recorded) / recorded * 100.0;
+            assert!(
+                drift.abs() <= tol,
+                "`{}`: the absolutes imply {implied:.4}, the record says {recorded:.4} \
+                 ({drift:+.1}%, band {tol:.0}%). One of the two was edited without the other.",
+                ratio.name
+            );
+        }
+    }
+
+    /// `+/-` and the `%` are not decoration. A bare number would read as an
+    /// absolute band on a dimensionless quantity — a band a hundred times
+    /// tighter than the one intended — so the parser refuses it rather than
+    /// silently gating far harder than the record says.
+    #[test]
+    fn a_tolerance_without_a_percent_sign_is_refused() {
+        let text = "host: h\nmeasured: m\nratio: r 0.5 +/- 4\n";
+        let err = parse_perf_record(text).expect_err("must be refused");
+        assert!(err.contains('%'), "{err}");
+    }
+
+    #[test]
+    fn a_record_with_no_provenance_is_refused() {
+        let err = parse_perf_record("ratio: r 0.5 +/- 4%\n").expect_err("must be refused");
+        assert!(err.contains("host"), "{err}");
+        let err = parse_perf_record("host: h\nratio: r 0.5 +/- 4%\n").expect_err("must be refused");
+        assert!(err.contains("measured"), "{err}");
+    }
+
+    #[test]
+    fn a_duplicated_entry_is_refused() {
+        let head = "host: h\nmeasured: m\n";
+        let err = parse_perf_record(&format!("{head}absolute: a 1.0\nabsolute: a 2.0\n"))
+            .expect_err("must be refused");
+        assert!(err.contains("already"), "{err}");
+        let err = parse_perf_record(&format!("{head}ratio: r 1.0 +/- 4%\nratio: r 2.0 +/- 4%\n"))
+            .expect_err("must be refused");
+        assert!(err.contains("already"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_key_in_the_record_is_refused() {
+        let err = parse_perf_record("host: h\nmeasured: m\nabsolut: a 1.0\n")
+            .expect_err("must be refused");
+        assert!(err.contains("unknown key"), "{err}");
+    }
+
+    // ---- the bench stream -------------------------------------------
+
+    fn stream(body: &str) -> String {
+        format!("{BENCH_STREAM_VERSION}\nprotocol: warmup=1 passes=3 interleaved=1\n{body}")
+    }
+
+    #[test]
+    fn a_stream_from_a_different_protocol_is_refused() {
+        let err = parse_bench_stream("remu64-bench 2\nworkload: a samples=1.0\n")
+            .expect_err("must be refused");
+        assert!(err.contains(BENCH_STREAM_VERSION), "{err}");
+    }
+
+    /// The performance version of the mutation run that generated no mutants:
+    /// a run with no workloads has no ratio outside its band, so every check
+    /// below it passes vacuously.
+    #[test]
+    fn a_stream_with_no_workloads_is_refused() {
+        let err = parse_bench_stream(&stream("")).expect_err("must be refused");
+        assert!(err.contains("NOTHING"), "{err}");
+    }
+
+    #[test]
+    fn a_workload_emitted_twice_is_refused() {
+        let err = parse_bench_stream(&stream(
+            "workload: a insns=1 samples=1.0\nworkload: a insns=1 samples=2.0\n",
+        ))
+        .expect_err("must be refused");
+        assert!(err.contains("twice"), "{err}");
+    }
+
+    #[test]
+    fn the_estimator_is_the_fastest_pass() {
+        let m = Measured {
+            name: "a".to_string(),
+            samples: vec![12.0, 10.0, 40.0],
+        };
+        assert_eq!(m.best(), 10.0);
+    }
+
+    #[test]
+    fn reproductions_counts_passes_within_five_percent_of_the_fastest() {
+        let m = Measured {
+            name: "a".to_string(),
+            samples: vec![10.0, 10.4, 10.6, 20.0],
+        };
+        assert_eq!(m.reproductions(), 2);
+    }
+
+    /// Three of nine, two of three. Derived from the nine runs in the record's
+    /// preamble rather than picked: the clean runs scored 4 to 8 and the
+    /// polluted one scored 2.
+    #[test]
+    fn a_third_of_the_passes_must_reproduce_the_fastest_one() {
+        assert_eq!(reproductions_required(9), 3);
+        assert_eq!(reproductions_required(3), 2);
+        assert_eq!(reproductions_required(1), 2);
+    }
+
+    #[test]
+    fn a_run_whose_fastest_pass_stands_alone_is_refused() {
+        let measured = vec![
+            Measured {
+                name: "hot_loop".to_string(),
+                samples: vec![
+                    100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0, 107.0, 108.0,
+                ],
+            },
+            Measured {
+                name: "decode".to_string(),
+                samples: vec![10.0, 30.0, 31.0, 32.0, 33.0, 34.0, 35.0, 36.0, 37.0],
+            },
+        ];
+        let busy = runs_taken_on_a_busy_machine(&measured);
+        assert_eq!(busy.len(), 1, "{busy:?}");
+        assert_eq!(busy[0].0, "decode");
+        assert_eq!((busy[0].1, busy[0].2), (1, 3));
+    }
+
+    #[test]
+    fn an_idle_run_is_believed() {
+        let measured = vec![Measured {
+            name: "hot_loop".to_string(),
+            samples: vec![100.0, 101.0, 102.0, 190.0, 104.0],
+        }];
+        assert!(runs_taken_on_a_busy_machine(&measured).is_empty());
+    }
+
+    // ---- the ratio arithmetic ---------------------------------------
+
+    fn one(name: &str, ns: f64) -> Measured {
+        Measured {
+            name: name.to_string(),
+            samples: vec![ns],
+        }
+    }
+
+    #[test]
+    fn a_ratio_is_a_weighted_sum_over_one_workload() {
+        let measured = vec![
+            one("hot_loop", 100.0),
+            one("decode", 20.0),
+            one("fetch", 10.0),
+            one("inst_bytes_vec", 30.0),
+            one("exec_check", 5.0),
+        ];
+        let modelled = BENCH_RATIOS
+            .iter()
+            .find(|r| r.name == "modelled_share")
+            .expect("modelled_share is in the list");
+        // 20 + 10 + 30 + 2*5 = 70, over 100.
+        assert!((compute_ratio(modelled, &measured).expect("computes") - 0.70).abs() < 1e-12);
+    }
+
+    /// A ratio that silently evaluated to nothing because its workload
+    /// disappeared would be a gate that stopped gating without saying so.
+    #[test]
+    fn a_ratio_whose_workload_is_missing_says_which_one() {
+        let measured = vec![one("hot_loop", 100.0)];
+        let decode = BENCH_RATIOS
+            .iter()
+            .find(|r| r.name == "decode_share")
+            .expect("decode_share is in the list");
+        let err = compute_ratio(decode, &measured).expect_err("must fail");
+        assert!(err.contains("decode"), "{err}");
+    }
+
+    /// The bench is run through `cargo bench`, which builds with the `bench`
+    /// profile. Timing an unoptimised interpreter would measure a different
+    /// program from the one that ships, and `[profile.dev.package.remu64]`
+    /// makes that mistake quiet rather than obvious.
+    #[test]
+    fn the_bench_command_runs_the_ratios_target_through_cargo_bench() {
+        assert_eq!(BENCH[0], "bench");
+        assert!(BENCH.contains(&"--bench"));
+        assert!(BENCH.contains(&"ratios"));
+        assert_eq!(
+            BENCH.last(),
+            Some(&"--"),
+            "arguments are forwarded to the harness, so the separator has to be last"
+        );
+    }
+
+    /// The build has to be the same selection as the run, or it would warm a
+    /// different target and the compile would land inside the measurement after
+    /// all.
+    #[test]
+    fn the_build_step_selects_exactly_what_the_measured_step_runs() {
+        assert_eq!(BENCH_BUILD.last(), Some(&"--no-run"));
+        assert_eq!(
+            &BENCH_BUILD[..BENCH_BUILD.len() - 1],
+            &BENCH[..BENCH.len() - 1],
+            "the build and the run must name the same package and bench target"
+        );
     }
 }

@@ -25,3 +25,32 @@ proptest = { version = "1.11", default-features = false, features = [
     "std",
     "bit-set",
 ] }
+# The benchmark harness. `default-features = false` drops `plotters` and
+# `rayon`: the first draws HTML reports nobody reads from a terminal, the second
+# parallelises criterion's own analysis of a run that takes seconds. Both are
+# pure build cost on every `cargo clippy --workspace --all-targets`, which is a
+# gate step. `cargo_bench_support` is what makes `cargo bench` work at all and
+# is not in the default set once the others are dropped.
+criterion = { version = "0.7", default-features = false, features = [
+    "cargo_bench_support",
+] }
+
+# The two bench targets, and the reason there are two rather than one.
+#
+# `engine` is criterion: sampling, outlier detection, and a comparison against
+# the previous run. It is what a human runs while changing the engine.
+#
+# `ratios` is a plain `main` with a fixed protocol, because `cargo xtask bench`
+# needs a number it can compare against `benches/perf.recorded` and criterion
+# has no public API that hands its estimate back to the program that produced
+# it. Both drive the *same* workloads out of `benches/common/mod.rs`, so the two
+# cannot drift into measuring different things.
+[[bench]]
+name = "engine"
+path = "benches/engine.rs"
+harness = false
+
+[[bench]]
+name = "ratios"
+path = "benches/ratios.rs"
+harness = false

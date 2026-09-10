@@ -1,0 +1,185 @@
+# remu64's performance record.
+#
+#   cargo xtask bench                re-measure and compare against this file
+#   cargo xtask bench --quick        three passes instead of nine; a smoke test
+#                                    of the harness, not a result
+#   cargo bench -p remu64 --bench engine
+#                                    criterion, for exploring a change by hand
+#
+# WHY THE GATED NUMBERS HERE ARE ALL DIMENSIONLESS
+#
+# This project's answer to "how does a measured fact avoid rotting into a diary"
+# is `remu64/tests/mutants.recorded`: the fact is checked in beside the thing it
+# measures, and a command re-takes it and fails when the two disagree. A count
+# nobody re-takes is a diary; an identity that a rerun must reproduce is a gate.
+#
+# A wall-clock nanosecond figure cannot be held to that standard on this host,
+# and the evidence is in this directory rather than in an opinion. Nine runs of
+# `benches/ratios.rs`, same binary, same hour, machine nominally idle, put the
+# `hot_loop` workload's per-pass *median* at between 130.1 and 157.8 ns per
+# instruction — a 20% span. An earlier, non-interleaved version of the harness
+# produced 141.8, 140.4, 169.0 and 141.4 on four consecutive runs. A ratchet
+# with a band wide enough to hold that is a ratchet that cannot see a 15%
+# regression, which is most of the regressions worth catching.
+#
+# Two things make a gate possible anyway, and they are the design:
+#
+#   * **The harness interleaves.** A pass runs every workload once, in order, so
+#     any two workloads are measured within about a second of each other.
+#     Whatever the host was doing to the clock rate was doing it to both, so it
+#     divides out of their ratio. Measuring workload A to completion and then
+#     workload B does not have this property, and the run-to-run spread above is
+#     what that costs.
+#
+#   * **The estimator is the minimum, not the median.** Interference only ever
+#     adds time, so the fastest of nine passes is the best available estimate of
+#     the undisturbed cost. Measured over the same nine runs, the run-to-run
+#     span of `decode / hot_loop` was 14.8% taking each workload's median and
+#     7.5% taking each workload's minimum; for `straight_line / hot_loop` it was
+#     13.2% against 3.4%. The minimum also survived the one run of the nine that
+#     was visibly polluted (`hot_loop` 18% high, and its ratios still landed
+#     inside the band below).
+#
+# So the `ratio:` lines are the gate and the `absolute:` lines are a dated
+# measurement, explicitly not compared. `cargo xtask bench` prints the absolutes
+# next to the recorded ones so a person can see drift, and does not fail on
+# them, because a failure there would mean "this machine is busier than the
+# machine that took the record", which is not a fact about remu64.
+#
+# WHERE THE TOLERANCES COME FROM
+#
+# Not from a guess. Nine runs were taken on the reference host below, on an
+# otherwise idle machine, and each ratio's largest deviation from its own median
+# across those nine was measured:
+#
+#     decode_share      4.04%       straight_vs_hot   2.22%
+#     cold_vs_hot       1.43%       modelled_share    1.26%
+#
+# The recorded tolerance is **twice that, rounded up to the next whole percent,
+# with a floor of 4%**. Twice, because nine runs inside one hour on one host say
+# nothing about a different day's thermal state or a different Windows build.
+# The floor, for the same reason in the other direction: a ratio whose nine runs
+# happened to agree to 1.3% has not earned a 3% band it has never been tested
+# against.
+#
+# THE RUN ITSELF HAS TO HAVE HAPPENED ON AN IDLE MACHINE
+#
+# `mutants.recorded` refuses a mutation run in which a phase never started,
+# because such a run adds up while measuring nothing. The performance analogue
+# is a run taken while something else had the CPU: it produces numbers, they
+# parse, and they are about the other program.
+#
+# The check is that **the minimum has to have been reproduced**: for every
+# workload, at least a third of the passes (3 of 9, 2 of 3 under `--quick`) must
+# land within 5% of that workload's fastest pass. Over the nine runs that set
+# the tolerances above, that count was 4 to 8 on the eight runs whose absolute
+# figures agreed with each other, and **2** on the one run whose `hot_loop` came
+# out at 157.8 ns against a 130-133 band. The threshold sits between them, which
+# is where it was measured to sit and not where it looked tidy.
+#
+# WHAT THIS RECORD CANNOT DETECT
+#
+# A record whose whole argument is self-honesty should name its own blind spots:
+#
+#   * **A uniform slowdown is invisible to every ratio here.** If the engine got
+#     30% slower in a way that hit decode, fetch, the allocation and execution
+#     equally, every ratio below would be unchanged and this command would print
+#     `ok`. That is not an oversight — it is the exact property that makes the
+#     ratios survive a host whose clock rate moved — but it means the
+#     `absolute:` lines are the only thing watching for it, and nothing enforces
+#     them. A person re-taking this has to look at the printed absolutes.
+#
+#   * **The tolerances are from one host.** i7-11700, Windows. Nothing here has
+#     ever run on another machine, so the first person who does should expect to
+#     re-take the record rather than to trust it.
+#
+#   * **`absolute:` is free text to the parser.** It is printed for comparison
+#     and never enforced, so a stale figure here fails nothing.
+#
+#   * **A component measured on its own is a floor, not a price.** The
+#     `inst_bytes_vec` line says the per-instruction allocation costs 36.14 ns.
+#     Deleting that allocation from `decode_instruction_with_page_boundaries`
+#     for one experiment -- a stack buffer in place of the `Vec`, with the
+#     differential oracle's 483 cases and the page-boundary tests still green --
+#     took `hot_loop` from 130.78 ns to 75.41 ns, which is 55.4 ns and 1.73x.
+#     So the line in place costs half again what it costs alone: removing it
+#     also removes a `Drop`, an allocator round trip, and whatever the compiler
+#     could not keep in registers around them. The experiment was reverted --
+#     it is a change to `remu64/src` and needs its own argument, not a bench's.
+#     What it means for this file is that `modelled_share` is a **lower** bound
+#     on the decode path's share, and the arithmetic below should be read that
+#     way in both directions.
+#
+#   * **The bench measures a two-instruction repertoire.** `inc` and `jmp`.
+#     Nothing here says what an AVX2 shuffle costs, and the per-instruction
+#     overhead these workloads isolate is a floor under every instruction rather
+#     than a description of any particular one.
+#
+# FORMAT
+#
+#   host: <what it was taken on>
+#   measured: <date>, commit <sha>, rustc <version>
+#   absolute: <workload> <ns per instruction>
+#   ratio: <name> <value> +/- <tolerance>%
+#   note: <free text tied to the ratio above it>
+#
+# Every workload the bench emits must appear in an `absolute:` line, and every
+# ratio `xtask` knows must appear in a `ratio:` line, each exactly once — and
+# the converse of each, which is the half that matters. The command checks all
+# four directions against the live run, so a workload added to the harness and
+# not written down here fails rather than going unmentioned, and a workload
+# deleted from the harness and left here fails rather than sitting in this file
+# as a figure nothing re-takes.
+
+host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, otherwise idle
+measured: 2026-09-10, commit 89b6a09, rustc 1.98.1 (48a229cea 2026-09-01)
+
+# The median, over nine runs, of each run's fastest pass. Dated, not compared;
+# see the preamble. `hot_loop` at 130.78 ns is 7.65 M instructions per second.
+absolute: hot_loop 130.78
+absolute: straight_line 128.60
+absolute: cold_line 129.09
+absolute: decode 23.00
+absolute: fetch 10.16
+absolute: inst_bytes_vec 36.14
+absolute: exec_check 6.19
+
+ratio: decode_share 0.176 +/- 9%
+note: What fraction of an instruction is `Decoder::with_ip` plus `decode()`. It
+note: is the ceiling on what a decode cache can return from the decoder itself,
+note: and it is 17.6%, not the 29% that was assumed before this was measured.
+note: The 29% came from a scratch figure of 37.9 ns for a decode; the measured
+note: cost is 23.00 ns, and 37.9 ns is within noise of `inst_bytes_vec`.
+
+ratio: straight_vs_hot 0.986 +/- 5%
+note: A 1025-address loop against a 3-address loop. It is 0.99, so today the
+note: cost of an instruction does not depend on whether its address repeats --
+note: there is nothing a cache has already done. **This is the ratio a decode
+note: cache must move**, and it is why it is recorded: P4.1 landing and this
+note: staying at 0.99 would mean the cache is not working.
+
+ratio: cold_vs_hot 0.984 +/- 4%
+note: The same claim against a workload with *no* address reuse at all: three
+note: million instructions, each executed exactly once, nine megabytes of
+note: mapped code. Also 0.98. The 1024-body loop is not a decode cache's worst
+note: case -- 1025 entries fit in any cache worth building -- so this workload
+note: exists to be the one that is.
+
+ratio: modelled_share 0.625 +/- 4%
+note: `(decode + fetch + inst_bytes_vec + 2 x exec_check) / hot_loop`: the parts
+note: of the decode path, over the whole instruction. `exec_check` counts twice
+note: because `check_executable` is called once in `step_inner` and once per
+note: fetched chunk inside the decode loop.
+note: The parts come to 62.5% and the remaining 37.5% is everything the model
+note: does not contain -- `execute_instruction`, the two hook calls per
+note: instruction, moving iced's `Instruction` out of the decode function, the
+note: RIP update. So the model does not close, and it was never meant to: it is
+note: a model of the decode path, and what it says is that **the decode path is
+note: five eighths of an interpreted instruction**.
+note: The largest single term in it is not decode. It is the `Vec` that
+note: `decode_instruction_with_page_boundaries` allocates per instruction, at
+note: 36.14 ns -- 27.6%, more than decode and fetch together, and 55.4 ns when
+note: it is actually removed rather than measured alone. That is 1.73x on every
+note: workload here, cached or not, from deleting one allocation; the decode
+note: cache the ratios above exist to judge has a ceiling of 2.13x on its very
+note: best case and 1.00x on `cold_line`. The cheap win is not the cache.
