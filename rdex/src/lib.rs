@@ -27,7 +27,6 @@ pub mod pe_process;
 pub mod pe_symbolizer;
 pub mod peb;
 pub mod process_trait;
-pub mod stack_manager;
 pub mod symbolizer;
 pub mod syscall;
 pub mod thread_context;
@@ -55,8 +54,7 @@ pub use pe_imports::{
 };
 pub use pe_process::PeProcess;
 pub use peb::{SYNTHETIC_PEB_SIZE, SyntheticPeb};
-pub use process_trait::{MemoryRegion, ModuleInfo, ProcessArchitecture, ProcessTrait};
-pub use stack_manager::StackManager;
+pub use process_trait::{ModuleInfo, ProcessArchitecture, ProcessTrait};
 pub use syscall::{CallAbi, GuestEngine, NtStatus, SyscallDispatcher};
 pub use thread_context::{ThreadContext, apply_thread_context};
 pub use vm_context::{VMContext, call_site_rsp};

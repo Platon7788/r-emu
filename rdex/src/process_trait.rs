@@ -171,30 +171,6 @@ pub struct ModuleInfo {
     pub path: Option<String>,
 }
 
-/// Memory region information.
-///
-/// **Nothing in this workspace constructs or reads one of these.** It is
-/// shadowed in practice by [`remu64::MemoryRegion`], which is the type the
-/// engine actually maps memory with, and which `rdex` also re-exports — so
-/// `rdex::MemoryRegion` and `remu64::MemoryRegion` are two different types
-/// with one name, and only the second is live. A reader who wants a guest's
-/// mapped ranges wants
-/// [`MinidumpLoader::get_memory_regions`](crate::MinidumpLoader::get_memory_regions)
-/// or the engine's own regions.
-#[derive(Debug, Clone)]
-pub struct MemoryRegion {
-    /// Start of the range.
-    pub base_address: u64,
-    /// Length of the range in bytes.
-    pub size: usize,
-    /// Whether the guest may read it.
-    pub readable: bool,
-    /// Whether the guest may write it.
-    pub writable: bool,
-    /// Whether the guest may execute from it.
-    pub executable: bool,
-}
-
 /// Supported process architectures
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessArchitecture {
