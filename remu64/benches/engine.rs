@@ -73,8 +73,8 @@ fn components(c: &mut Criterion) {
     group.bench_function("fetch", |b| {
         b.iter(|| common::fetch_only(&engine, &offsets, COMPONENT_INSNS))
     });
-    group.bench_function("inst_bytes_vec", |b| {
-        b.iter(|| common::inst_bytes_vec(&stream, &offsets, COMPONENT_INSNS))
+    group.bench_function("inst_bytes_buf", |b| {
+        b.iter(|| common::inst_bytes_buf(&stream, &offsets, COMPONENT_INSNS))
     });
     group.bench_function("exec_check", |b| {
         b.iter(|| common::exec_check_only(&engine, &offsets, COMPONENT_INSNS))

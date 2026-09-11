@@ -17,7 +17,9 @@
 # and the evidence is in this directory rather than in an opinion. Nine runs of
 # `benches/ratios.rs`, same binary, same hour, machine nominally idle, put the
 # `hot_loop` workload's per-pass *median* at between 130.1 and 157.8 ns per
-# instruction — a 20% span. An earlier, non-interleaved version of the harness
+# instruction — a 20% span. (Those figures are from before the per-instruction
+# allocation was removed, when `hot_loop` cost about twice what it costs now.
+# The span is the point of them, not the level.) An earlier, non-interleaved version of the harness
 # produced 141.8, 140.4, 169.0 and 141.4 on four consecutive runs. A ratchet
 # with a band wide enough to hold that is a ratchet that cannot see a 15%
 # regression, which is most of the regressions worth catching.
@@ -62,6 +64,45 @@
 # happened to agree to 1.3% has not earned a 3% band it has never been tested
 # against.
 #
+# **The bands below are the ones that rule produced on 2026-09-10, and removing
+# the allocation did not change them.** It did change the spread they have to
+# hold, and two of them are now marginal. Sixteen believed runs of the final
+# code on 2026-09-11, measured against the recorded centres below:
+#
+#     decode_share      outside its 9% band on 1 of 16, worst 9.36%
+#     straight_vs_hot   inside on all 16, worst 2.52%
+#     cold_vs_hot       inside on all 16, worst 3.45%
+#     modelled_share    outside its 4% band on 2 of 16, worst 5.08%
+#
+# Every deviation that set a band has roughly doubled, and the reason is
+# arithmetic rather than instability: `hot_loop` is the denominator of all four
+# ratios and it is now half of what it was, so the same absolute jitter is twice
+# the fraction it used to be. And **the jitter is almost all in one component**.
+# Across those sixteen runs the per-run spread of each workload's fastest pass
+# was `decode` 11.7%, against `fetch` 2.0%, `inst_bytes_buf` 1.5% and
+# `exec_check` 1.3%. `decode` is six times noisier than anything else here, the
+# two ratios that fail are exactly the two that contain it, and the reason is in
+# this file's own history: a `Decoder` is a large stack local, so where it lands
+# relative to a cache line is fixed for a process and different in the next one.
+# More passes cannot average that out, because it does not vary within a run.
+#
+# The bands were left where they are anyway, because the rule that made them is
+# a rule about a measurement and this is not the commit to re-take it in: the
+# task that removed the allocation should not also be the task that decides how
+# wide a decode-path gate should be. What the next person has to decide, and it
+# is a real decision rather than a formality:
+#
+#   * re-take the nine runs on a properly idle host and see whether 0.740 is
+#     still the centre -- these were taken with an editor and a browser
+#     resident, which the 2026-09-10 runs were not; or
+#   * apply the rule above to fresh data, which would say 9% for
+#     `modelled_share` and **17%** for `decode_share` -- and 17% is wide enough
+#     that the ratio stops being a gate, which is the argument for the first
+#     option and against reaching for the second; or
+#   * change what is measured rather than how widely: `decode`'s per-run
+#     variance is the whole of both problems, and it is the one component here
+#     whose cost depends on where the process happened to put its stack.
+#
 # THE RUN ITSELF HAS TO HAVE HAPPENED ON AN IDLE MACHINE
 #
 # `mutants.recorded` refuses a mutation run in which a phase never started,
@@ -96,19 +137,30 @@
 #   * **`absolute:` is free text to the parser.** It is printed for comparison
 #     and never enforced, so a stale figure here fails nothing.
 #
-#   * **A component measured on its own is a floor, not a price.** The
-#     `inst_bytes_vec` line says the per-instruction allocation costs 36.14 ns.
-#     Deleting that allocation from `decode_instruction_with_page_boundaries`
-#     for one experiment -- a stack buffer in place of the `Vec`, with the
-#     differential oracle's 483 cases and the page-boundary tests still green --
-#     took `hot_loop` from 130.78 ns to 75.41 ns, which is 55.4 ns and 1.73x.
-#     So the line in place costs half again what it costs alone: removing it
-#     also removes a `Drop`, an allocator round trip, and whatever the compiler
-#     could not keep in registers around them. The experiment was reverted --
-#     it is a change to `remu64/src` and needs its own argument, not a bench's.
-#     What it means for this file is that `modelled_share` is a **lower** bound
-#     on the decode path's share, and the arithmetic below should be read that
-#     way in both directions.
+#   * **A component measured on its own is a floor, not a price**, and the
+#     `inst_bytes_vec` line proved it by being deleted. Until 2026-09-11 the
+#     model's largest term was a per-instruction heap allocation:
+#     `decode_instruction_with_page_boundaries` opened with `let mut inst_bytes
+#     = vec![]`, for a loop that only iterates when an instruction straddles a
+#     page boundary. Measured alone it cost 36.14 ns. Measured by removing it --
+#     a fixed 31-byte stack buffer in its place -- it cost **61.09 ns**: seven
+#     believed runs of this harness against the `Vec` and eleven against the
+#     buffer, same binary, same host, same hour, put `hot_loop` at 124.88 and
+#     63.79 ns per instruction, which is **1.96x**. `straight_line` went 1.86x
+#     and `cold_line` 1.88x, while `decode`, `fetch` and `exec_check` did not
+#     move at all (22.64 -> 22.67, 9.81 -> 9.80, 6.00 -> 6.01), which is how one
+#     can tell the change was in the engine and not in the host.
+#     So a line in place cost 69% more than it cost alone: removing it also
+#     removed a `Drop`, an allocator round trip, and whatever the compiler could
+#     not keep in registers around them. Read the remaining `modelled_share` as
+#     a **lower** bound on the decode path's share for the same reason.
+#
+#     The figure this bullet used to carry was 130.78 -> 75.41 ns, 1.73x, from
+#     an experiment that was made and reverted rather than kept. Re-taken here
+#     against a stack buffer that is checked in, the "after" was 63.79 and not
+#     75.41 -- the old note was 18% pessimistic about its own result. Which is
+#     the argument for this file: a number that a command re-takes gets
+#     corrected, and a number in a paragraph does not.
 #
 #   * **The bench measures a two-instruction repertoire.** `inc` and `jmp`.
 #     Nothing here says what an AVX2 shuffle costs, and the per-instruction
@@ -131,55 +183,77 @@
 # deleted from the harness and left here fails rather than sitting in this file
 # as a figure nothing re-takes.
 
-host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, otherwise idle
-measured: 2026-09-10, commit 89b6a09, rustc 1.98.1 (48a229cea 2026-09-01)
+host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
+measured: 2026-09-11, the commit this file is part of (branched from 8249295), rustc 1.98.1 (48a229cea 2026-09-01)
 
-# The median, over nine runs, of each run's fastest pass. Dated, not compared;
-# see the preamble. `hot_loop` at 130.78 ns is 7.65 M instructions per second.
-absolute: hot_loop 130.78
-absolute: straight_line 128.60
-absolute: cold_line 129.09
-absolute: decode 23.00
-absolute: fetch 10.16
-absolute: inst_bytes_vec 36.14
-absolute: exec_check 6.19
+# The median, over eleven believed runs, of each run's fastest pass. Dated, not
+# compared; see the preamble. `hot_loop` at 61.78 ns is 16.19 M instructions per
+# second, against 7.65 M when this file was first written -- the whole of that
+# difference is one heap allocation per instruction, now gone.
+absolute: hot_loop 61.78
+absolute: straight_line 64.40
+absolute: cold_line 64.69
+absolute: decode 21.51
+absolute: fetch 9.60
+absolute: inst_bytes_buf 2.62
+absolute: exec_check 6.05
 
-ratio: decode_share 0.176 +/- 9%
+ratio: decode_share 0.348 +/- 9%
 note: What fraction of an instruction is `Decoder::with_ip` plus `decode()`. It
-note: is the ceiling on what a decode cache can return from the decoder itself,
-note: and it is 17.6%, not the 29% that was assumed before this was measured.
-note: The 29% came from a scratch figure of 37.9 ns for a decode; the measured
-note: cost is 23.00 ns, and 37.9 ns is within noise of `inst_bytes_vec`.
+note: is the ceiling on what a decode cache can return from the decoder itself.
+note: It was 17.6% and it is now 34.8%, and **decode did not get slower** --
+note: 21.51 ns against 23.00, if anything faster. The instruction around it got
+note: twice as cheap, so the same decode is twice the share of it. That is the
+note: general shape of every ratio in this file after a win: the denominator is
+note: the whole instruction, so removing cost anywhere raises every share.
+note: What it means for P4.1 is that a decode cache's ceiling *rose* -- there is
+note: now twice as much of an instruction it could return -- while the absolute
+note: it could return did not move at all. The cache got no better; everything
+note: it was competing against got better, and it is now the biggest single
+note: term in the model for the first time.
 
-ratio: straight_vs_hot 0.986 +/- 5%
-note: A 1025-address loop against a 3-address loop. It is 0.99, so today the
-note: cost of an instruction does not depend on whether its address repeats --
-note: there is nothing a cache has already done. **This is the ratio a decode
-note: cache must move**, and it is why it is recorded: P4.1 landing and this
-note: staying at 0.99 would mean the cache is not working.
+ratio: straight_vs_hot 1.041 +/- 5%
+note: A 1025-address loop against a 3-address loop. It is 1.04, so today the
+note: cost of an instruction still does not depend on whether its address
+note: repeats -- there is nothing a cache has already done. **This is the ratio
+note: a decode cache must move**, and it is why it is recorded: P4.1 landing and
+note: this staying at 1.04 would mean the cache is not working.
+note: It was 0.986 and is now 1.041. Both say the same thing -- the two
+note: workloads cost within a few percent of each other -- and the 5.6% that
+note: separates them is the allocation having been a slightly larger share of
+note: the 3-address loop than of the 1025-address one, which is a fact about
+note: the allocator's locality and not about caching.
 
-ratio: cold_vs_hot 0.984 +/- 4%
+ratio: cold_vs_hot 1.051 +/- 4%
 note: The same claim against a workload with *no* address reuse at all: three
 note: million instructions, each executed exactly once, nine megabytes of
-note: mapped code. Also 0.98. The 1024-body loop is not a decode cache's worst
+note: mapped code. Also 1.05. The 1024-body loop is not a decode cache's worst
 note: case -- 1025 entries fit in any cache worth building -- so this workload
 note: exists to be the one that is.
 
-ratio: modelled_share 0.625 +/- 4%
-note: `(decode + fetch + inst_bytes_vec + 2 x exec_check) / hot_loop`: the parts
+ratio: modelled_share 0.740 +/- 4%
+note: `(decode + fetch + inst_bytes_buf + 2 x exec_check) / hot_loop`: the parts
 note: of the decode path, over the whole instruction. `exec_check` counts twice
 note: because `check_executable` is called once in `step_inner` and once per
 note: fetched chunk inside the decode loop.
-note: The parts come to 62.5% and the remaining 37.5% is everything the model
+note: The parts come to 74.0% and the remaining 26.0% is everything the model
 note: does not contain -- `execute_instruction`, the two hook calls per
 note: instruction, moving iced's `Instruction` out of the decode function, the
 note: RIP update. So the model does not close, and it was never meant to: it is
 note: a model of the decode path, and what it says is that **the decode path is
-note: five eighths of an interpreted instruction**.
-note: The largest single term in it is not decode. It is the `Vec` that
-note: `decode_instruction_with_page_boundaries` allocates per instruction, at
-note: 36.14 ns -- 27.6%, more than decode and fetch together, and 55.4 ns when
-note: it is actually removed rather than measured alone. That is 1.73x on every
-note: workload here, cached or not, from deleting one allocation; the decode
-note: cache the ratios above exist to judge has a ceiling of 2.13x on its very
-note: best case and 1.00x on `cold_line`. The cheap win is not the cache.
+note: nearly three quarters of an interpreted instruction**.
+note: It was 62.5%, and it rose while the engine got *faster*, which is worth
+note: being clear about: the term that left the model was the biggest one in it
+note: -- the per-instruction `Vec`, at 36.14 ns -- and what replaced it,
+note: `inst_bytes_buf`, costs 2.62. The model's numerator fell from about 81.7
+note: ns to about 45.8 while `hot_loop` fell from 124.9 to 61.8, and the second
+note: fell further. The share is a share; only the absolutes say who won.
+note: **This is the marginal band**, and the preamble says what has to be
+note: decided about it: two of the sixteen runs behind this figure landed
+note: outside a 4% band, the worst by 5.08%, and `decode`'s own 11.7% per-run
+note: spread is where all of it comes from. The band was not widened here.
+note: The largest single term is now decode, at 21.51 ns of the 45.8, which is
+note: the first time that has been true. The second is the two permission
+note: checks together, at 12.1 -- more than fetch, and more than half of what a
+note: decode cache could ever return, which is the number P4.1 has to beat and
+note: the number a check the decode loop could skip would remove outright.

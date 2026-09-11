@@ -60,8 +60,9 @@ mod counts {
     pub const ENGINE: usize = 3_000_000;
     /// `decode`, the most expensive of the components.
     pub const DECODE: usize = 12_000_000;
-    /// `inst_bytes_vec`.
-    pub const VEC: usize = 8_000_000;
+    /// `inst_bytes_buf`, which is cheap enough to need a count of its own if a
+    /// pass over it is to last long enough to be worth timing.
+    pub const BUF: usize = 100_000_000;
     /// `fetch`.
     pub const FETCH: usize = 30_000_000;
     /// `exec_check`, the cheapest.
@@ -94,8 +95,8 @@ fn workloads() -> Vec<Workload> {
 
     let decode_stream = stream.clone();
     let decode_offsets = offsets.clone();
-    let vec_stream = stream.clone();
-    let vec_offsets = offsets.clone();
+    let buf_stream = stream.clone();
+    let buf_offsets = offsets.clone();
     let fetch_engine = component_engine;
     let fetch_offsets = offsets.clone();
     let check_engine: Engine<OwnedMemory> = common::engine_with(&stream);
@@ -135,9 +136,9 @@ fn workloads() -> Vec<Workload> {
             Box::new(move |n| common::fetch_only(&fetch_engine, &fetch_offsets, n)),
         ),
         make(
-            "inst_bytes_vec",
-            counts::VEC,
-            Box::new(move |n| common::inst_bytes_vec(&vec_stream, &vec_offsets, n)),
+            "inst_bytes_buf",
+            counts::BUF,
+            Box::new(move |n| common::inst_bytes_buf(&buf_stream, &buf_offsets, n)),
         ),
         make(
             "exec_check",

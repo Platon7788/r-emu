@@ -1677,7 +1677,7 @@ const BENCH_RATIOS: &[Ratio] = &[
         terms: &[
             ("decode", 1.0),
             ("fetch", 1.0),
-            ("inst_bytes_vec", 1.0),
+            ("inst_bytes_buf", 1.0),
             ("exec_check", 2.0),
         ],
         over: "hot_loop",
@@ -3653,7 +3653,7 @@ reason: unobservable — b is what a already is
             one("hot_loop", 100.0),
             one("decode", 20.0),
             one("fetch", 10.0),
-            one("inst_bytes_vec", 30.0),
+            one("inst_bytes_buf", 30.0),
             one("exec_check", 5.0),
         ];
         let modelled = BENCH_RATIOS

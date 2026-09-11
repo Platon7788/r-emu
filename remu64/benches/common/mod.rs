@@ -203,14 +203,19 @@ pub fn fetch_only(engine: &Engine<OwnedMemory>, offsets: &[usize], insns: usize)
     black_box(acc)
 }
 
-/// `insns` copies of the per-instruction `Vec` that
-/// `decode_instruction_with_page_boundaries` allocates before it decodes:
-/// `let mut inst_bytes = vec![]` followed by `extend_from_slice(chunk)`.
+/// `insns` copies of the per-instruction byte buffer that
+/// `decode_instruction_with_page_boundaries` fills before it decodes: a fixed
+/// 31-byte stack array, written through the bounds-checked `get_mut` the engine
+/// uses to refuse an overrun.
 ///
 /// It is a line of its own because the engine's cost cannot be explained by
-/// decode plus fetch without it. The first attempt at this task found the
-/// allocation by reading the source; this is what it costs.
-pub fn inst_bytes_vec(stream: &[u8], offsets: &[usize], insns: usize) -> u64 {
+/// decode plus fetch without it — and because, until 2026-09-11, this line was
+/// a `Vec` and it was the model's *largest* term. The same loop with
+/// `let mut inst_bytes: Vec<u8> = vec![]` in place of the array measured 37.04
+/// ns against this shape's 2.68 ns, in one interleaved run on the reference
+/// host. That measurement is why the array is here; `perf.recorded` carries
+/// what removing it did to the whole instruction, which is more.
+pub fn inst_bytes_buf(stream: &[u8], offsets: &[usize], insns: usize) -> u64 {
     let mut acc = 0u64;
     let mut k = 0usize;
     for _ in 0..insns {
@@ -220,9 +225,14 @@ pub fn inst_bytes_vec(stream: &[u8], offsets: &[usize], insns: usize) -> u64 {
             k = 0;
         }
         let chunk = black_box(&stream[off..off + 16]);
-        let mut inst_bytes: Vec<u8> = vec![];
-        inst_bytes.extend_from_slice(chunk);
-        acc = acc.wrapping_add(u64::from(black_box(&inst_bytes)[0]));
+        let mut inst_bytes = [0u8; 31];
+        let mut inst_len = 0usize;
+        let dst = inst_bytes
+            .get_mut(inst_len..inst_len + chunk.len())
+            .expect("16 bytes fit in 31");
+        dst.copy_from_slice(chunk);
+        inst_len += chunk.len();
+        acc = acc.wrapping_add(u64::from(black_box(&inst_bytes[..inst_len])[0]));
     }
     black_box(acc)
 }

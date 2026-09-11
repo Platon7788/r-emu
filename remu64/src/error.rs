@@ -230,11 +230,23 @@ pub enum EmulatorError {
     UnalignedMemoryAccess(u64),
     /// An invariant this crate believes in did not hold.
     ///
-    /// The engine never constructs it. `remu64-protocol` does, for a memory peer
-    /// that *refused* a request — a case that must not be reported as
+    /// Two places construct it, and neither expects to.
+    ///
+    /// `remu64-protocol` does, for a memory peer that *refused* a request — a
+    /// case that must not be reported as
     /// [`UnmappedMemory`](Self::UnmappedMemory), because that is a repairable
     /// fault and a consumer would answer it by inventing the bytes the peer
     /// declined to send. See `remu64_protocol::client`'s `peer_refused`.
+    ///
+    /// The engine does, in `decode_instruction_with_page_boundaries`, in two
+    /// places: when the bytes of one instruction would overrun its 31-byte
+    /// stack buffer, and when a fetch leaves the accumulated length where it
+    /// was. The bound is argued from the 15-byte maximum instruction length
+    /// and the 16-byte fetch, and measured against iced in
+    /// `tests/decode_buffer_test.rs`. Both arms exist because the alternative
+    /// failure is silent: a short window makes the decoder say `NoMoreBytes`,
+    /// which the decode loop answers by fetching again, so either bug is a
+    /// **hang** rather than an error unless something refuses it.
     InternalError(String),
 }
 

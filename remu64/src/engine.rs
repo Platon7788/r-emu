@@ -1426,15 +1426,69 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
+    /// Turn the bytes at `rip` into an instruction, fetching a page at a time.
+    ///
+    /// # Why the bytes live on the stack, and how big the buffer has to be
+    ///
+    /// The accumulator here used to be a `Vec`, so every instruction the engine
+    /// executed paid for a heap allocation and its `Drop` — for a loop that
+    /// only ever runs twice when an instruction straddles a page boundary, and
+    /// once otherwise. Measured with `cargo xtask bench` — seven believed runs
+    /// against the `Vec` and eleven against this buffer, same binary, same
+    /// host, same hour — removing it took the `hot_loop` workload from 124.88
+    /// to 63.79 ns per instruction, **1.96x**, while `decode`, `fetch` and
+    /// `exec_check` did not move. `benches/perf.recorded` carries the rest.
+    ///
+    /// A stack buffer needs a size, and the size is the whole risk: too small
+    /// does *not* announce itself. A decoder handed fewer bytes than the
+    /// instruction needs reports [`iced_x86::DecoderError::NoMoreBytes`], which
+    /// the loop below treats as "fetch more" — so a buffer one byte short would
+    /// spin forever rather than fail. Hence both halves of what follows: a
+    /// bound that is argued, and a refusal for the case where the argument is
+    /// wrong.
+    ///
+    /// The bound. The loop iterates again only on `NoMoreBytes`, and iced
+    /// reports that only when it ran out of bytes part-way through an
+    /// instruction — which cannot happen once the buffer holds `CHUNK_SIZE`
+    /// = 16 bytes, because no x86-64 instruction is longer than
+    /// `MAX_INSTRUCTION_LEN` = 15 (SDM Vol. 2 §2.3.11); with 16 bytes in hand
+    /// iced either decodes or says `InvalidInstruction`. So a fetch only ever
+    /// happens with at most 15 bytes already accumulated, and it adds at most
+    /// 16 more: **15 + 16 = 31 bytes is the bound**, and it does not depend on
+    /// `PS`. `remu64/tests/decode_buffer_test.rs` measures the `NoMoreBytes`
+    /// half of that argument against iced rather than assuming it, over a
+    /// randomised sweep and the adversarial shapes a sweep will not draw.
+    ///
+    /// The refusals, of which there are two, because there are two roads to
+    /// the hang and only one of them is about the buffer. If the bound is ever
+    /// wrong — a future iced, a `PS` nobody considered — the slice below does
+    /// not exist and this returns [`EmulatorError::InternalError`] instead of
+    /// truncating or looping. And if the accumulated length ever fails to
+    /// *advance*, the same error says so, because a length that does not grow
+    /// never overruns anything and so is invisible to the first check while
+    /// hanging just as hard. Both are real checks in release builds too, which
+    /// a `debug_assert` would not be: the gate's `test` step and the sweep
+    /// profile do not agree about whether debug assertions are on.
+    ///
+    /// The deepest straddle actually reachable is 30 bytes, not 31: a first
+    /// chunk of 15 that says `NoMoreBytes` would need a 16-byte instruction, so
+    /// the first chunk is at most 14 whenever there is a second one.
+    /// `decode_buffer_test.rs` runs that case.
     fn decode_instruction_with_page_boundaries(
         &mut self,
         rip: u64,
         bitness: u32,
     ) -> Result<DecodeOutcome> {
+        /// How many bytes one fetch asks for, page permitting.
         const CHUNK_SIZE: usize = 16;
+        /// The longest an x86-64 instruction can be — SDM Vol. 2 §2.3.11.
+        const MAX_INSTRUCTION_LEN: usize = 15;
+        /// The bound argued above, written as the sum it is so that changing
+        /// `CHUNK_SIZE` moves it rather than leaving a stale literal behind.
+        const BUFFER_LEN: usize = MAX_INSTRUCTION_LEN + CHUNK_SIZE;
 
-        let mut inst_bytes = vec![];
-        let mut chunk = [0u8; CHUNK_SIZE];
+        let mut inst_bytes = [0u8; BUFFER_LEN];
+        let mut inst_len = 0usize;
 
         loop {
             // A stop requested before we got here (from `on_pre_code`) or by a
@@ -1447,7 +1501,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             // Calculate the next address to read from
-            let next_addr = rip + inst_bytes.len() as u64;
+            let next_addr = rip + inst_len as u64;
 
             // Calculate how many bytes we can read until the next page boundary
             let page_start = next_addr & !(PS - 1);
@@ -1455,7 +1509,22 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let bytes_until_page_boundary = (page_end - next_addr) as usize;
 
             // Read either 16 bytes or until page boundary, whichever is smaller
-            let chunk = &mut chunk[0..bytes_until_page_boundary.min(CHUNK_SIZE)];
+            let wanted = bytes_until_page_boundary.min(CHUNK_SIZE);
+
+            // The refusal the buffer bound is worth having. `get_mut` is what
+            // decides it, so a violation is an error rather than a shortened
+            // read: fetching fewer bytes than the page allows would hand the
+            // decoder a truncated window, and a truncated window says
+            // `NoMoreBytes`, which this loop answers by fetching again. That is
+            // the infinite loop this whole design exists to make impossible.
+            let Some(chunk) = inst_bytes.get_mut(inst_len..inst_len + wanted) else {
+                return Err(EmulatorError::InternalError(format!(
+                    "decoding at {rip:#x}: {inst_len} bytes accumulated and {wanted} more \
+                     wanted at {next_addr:#x} overruns the {BUFFER_LEN}-byte instruction \
+                     buffer, which the bound on `decode_instruction_with_page_boundaries` \
+                     says cannot happen"
+                )));
+            };
 
             // Read more bytes
             self.fetch_with_hooks(next_addr, chunk)?;
@@ -1477,10 +1546,40 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 return Ok(DecodeOutcome::Stopped);
             }
 
-            inst_bytes.extend_from_slice(chunk);
+            // The bytes are already in place; this is the *only* thing that
+            // moves the accumulated length, and that length is what drives the
+            // address of the next fetch above.
+            let before = inst_len;
+            inst_len += wanted;
+
+            // The second refusal, guarding the other road to the same hang.
+            // The buffer check above catches an accumulated length that grows
+            // too fast; this catches one that does not grow. `wanted` is at
+            // least one — `bytes_until_page_boundary` is `page_end -
+            // next_addr` with `next_addr` inside that page, so it cannot be
+            // zero — and a fetch that leaves the accumulator where it was
+            // means the next iteration re-reads the same bytes, decodes the
+            // same too-short window, and asks for more again, forever.
+            //
+            // This is not a hypothetical. Written as `inst_len += wanted - 1`,
+            // the loop hangs at a one-byte first chunk, and it hangs rather
+            // than failing: four tests in `tests/decode_buffer_test.rs` ran for
+            // over four minutes before being killed by hand, with nothing in
+            // the output but "has been running for over 60 seconds". The
+            // buffer check cannot see it, because a length that never grows
+            // never overruns anything. `step_inner` refuses a zero-length
+            // `Invalid` for the same reason, one outcome along.
+            if inst_len <= before {
+                return Err(EmulatorError::InternalError(format!(
+                    "decoding at {rip:#x}: a fetch of {wanted} bytes at {next_addr:#x} left \
+                     the accumulated length at {inst_len}, so the next iteration would read \
+                     the same bytes again and this loop would not terminate"
+                )));
+            }
 
             // Try to decode with current bytes
-            let mut decoder = Decoder::with_ip(bitness, &inst_bytes, rip, DecoderOptions::NONE);
+            let mut decoder =
+                Decoder::with_ip(bitness, &inst_bytes[..inst_len], rip, DecoderOptions::NONE);
             let inst = decoder.decode();
 
             match decoder.last_error() {
