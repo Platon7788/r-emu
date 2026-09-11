@@ -211,6 +211,41 @@ fn test_shld_zero_count() {
     assert_eq!(engine.reg_read(Register::RAX), 0x1234);
 }
 
+/// `shrd r32, r32, 1` sets OF on a SIGN CHANGE of the destination — MSB(dst)
+/// before against MSB(result) — for both SHRD and SHLD, exactly as the SDM
+/// says ("the OF flag is set if a sign change occurred"). The previous code
+/// compared MSB(dst) with MSB(src), which is wrong: in SHRD the result's top
+/// bit is bit 0 of src pulled up, not src's MSB.
+///
+/// Measured on an x86-64 host with `asm!` + `pushfq` (controller ruling R5):
+///   dst=0x00000000 src=0x80000000 -> r=0x00000000 OF=false
+///   dst=0x00000000 src=0x00000001 -> r=0x80000000 OF=true
+///   dst=0x80000000 src=0x00000001 -> r=0xc0000000 OF=false
+///   dst=0x80000000 src=0x80000000 -> r=0x40000000 OF=true
+#[test]
+fn test_shrd_of_is_a_sign_change_of_the_destination() {
+    fn run(dst: u32, src: u32) -> (u32, bool) {
+        let mut engine = Engine::new(EngineMode::Mode64);
+        engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+        let mut code = vec![0xb8];
+        code.extend_from_slice(&dst.to_le_bytes()); // mov eax, dst
+        code.push(0xbb);
+        code.extend_from_slice(&src.to_le_bytes()); // mov ebx, src
+        code.extend_from_slice(&[0x0f, 0xac, 0xd8, 0x01]); // shrd eax, ebx, 1
+        engine.memory.write(0x1000, &code).unwrap();
+        engine
+            .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
+            .unwrap();
+        let of = engine.flags_read().contains(remu64::cpu::Flags::OF);
+        (engine.reg_read(Register::EAX) as u32, of)
+    }
+
+    assert_eq!(run(0x0000_0000, 0x8000_0000), (0x0000_0000, false));
+    assert_eq!(run(0x0000_0000, 0x0000_0001), (0x8000_0000, true));
+    assert_eq!(run(0x8000_0000, 0x0000_0001), (0xc000_0000, false));
+    assert_eq!(run(0x8000_0000, 0x8000_0000), (0x4000_0000, true));
+}
+
 #[test]
 fn test_shrd_zero_count() {
     let mut engine = Engine::new(EngineMode::Mode64);

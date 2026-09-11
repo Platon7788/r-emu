@@ -217,8 +217,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                     let result =
                         ((dst_value as u16) >> count) | ((src_value as u16) << (16 - count));
                     let cf = ((dst_value >> (count - 1)) & 1) != 0;
+                    // OF at count 1 is a SIGN CHANGE of the destination: the
+                    // MSB before against the MSB of the result. The result's
+                    // top bit is bit 0 of src pulled up, not src's MSB — so
+                    // comparing against src's MSB (the old code) was wrong.
+                    // Measured on the host CPU; SDM says "sign change" too.
                     let msb = (dst_value >> 15) & 1;
-                    let of = count == 1 && (msb != ((src_value >> 15) & 1));
+                    let of = count == 1 && (msb != u64::from((result >> 15) & 1));
                     (result as u64, cf, of)
                 }
             }
@@ -228,8 +233,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 let src32 = src_value as u32;
                 let result = (dst32 >> count) | (src32 << (32 - count));
                 let cf = ((dst32 >> (count - 1)) & 1) != 0;
+                // OF at count 1 = sign change of the destination: MSB before
+                // against MSB of the result (not of src). See the 16-bit arm.
                 let msb = (dst32 >> 31) & 1;
-                let of = count == 1 && (msb != ((src32 >> 31) & 1));
+                let of = count == 1 && (msb != ((result >> 31) & 1));
                 (result as u64, cf, of)
             }
             8 => {
@@ -239,8 +246,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 } else {
                     let result = (dst_value >> shift_count) | (src_value << (64 - shift_count));
                     let cf = ((dst_value >> (shift_count - 1)) & 1) != 0;
+                    // OF at count 1 = sign change of the destination: MSB
+                    // before against MSB of the result (not of src). See the
+                    // 16-bit arm.
                     let msb = (dst_value >> 63) & 1;
-                    let of = shift_count == 1 && (msb != ((src_value >> 63) & 1));
+                    let of = shift_count == 1 && (msb != ((result >> 63) & 1));
                     (result, cf, of)
                 }
             }
