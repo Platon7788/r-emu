@@ -41,11 +41,27 @@ pub fn draw<M: MemoryTrait + Clone, S: Symbolizer, H: TracerHook<M> + Clone>(
     // Header
     draw_header(f, chunks[0], display_name, trace_result, state);
 
-    // Main content area
+    // Main content area.
+    //
+    // The right column holds nothing elastic: the CPU panel is a fixed
+    // [`CPU_PANEL_WIDTH`] of register names and hex, and the Controls panel is
+    // a fixed list of key bindings. The instruction list is the only panel that
+    // can use more room, so the right column is sized to what it needs and the
+    // left takes the rest — rather than a half each, which at 120 columns left
+    // the Controls panel nine columns wide with every line in it truncated.
+    // On a 200-column terminal this widens the disassembly from 100 to 119.
     let main_content_area = chunks[1];
+    let right_width = CPU_PANEL_WIDTH + controls_min_width();
+    if main_content_area.width < INSTRUCTIONS_MIN_WIDTH + right_width {
+        draw_too_narrow(f, main_content_area, INSTRUCTIONS_MIN_WIDTH + right_width);
+        if let Some(command) = &state.command_input {
+            draw_command_bar(f, chunks[2], command);
+        }
+        return;
+    }
     let main_chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .constraints([Constraint::Min(0), Constraint::Length(right_width)])
         .split(main_content_area);
 
     let right_chunks = Layout::default()
@@ -61,7 +77,7 @@ pub fn draw<M: MemoryTrait + Clone, S: Symbolizer, H: TracerHook<M> + Clone>(
 
     let right_top_chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(51), Constraint::Min(0)])
+        .constraints([Constraint::Length(CPU_PANEL_WIDTH), Constraint::Min(0)])
         .split(right_chunks[0]);
 
     // Draw panels
@@ -684,15 +700,23 @@ fn draw_cpu_state<M: MemoryTrait + Clone, H: Clone>(
     f.render_widget(paragraph, area);
 }
 
-fn draw_controls(f: &mut Frame, area: Rect, state: &AppState) {
-    let selected = state.selected_panel == Panel::Controls;
-    let border_style = if selected {
-        Style::default().fg(Color::Yellow)
-    } else {
-        Style::default()
-    };
+/// The widest control line, plus the two border columns, is the narrowest the
+/// Controls panel can be and still say what it says.
+///
+/// Derived from [`control_lines`] rather than written down, because the failure
+/// this fixes is a panel that renders every line truncated while every test
+/// passes — and a hand-written 30 would go stale the first time a key is added.
+fn controls_min_width() -> u16 {
+    let widest = control_lines()
+        .iter()
+        .map(|line| line.width())
+        .max()
+        .unwrap_or(0);
+    u16::try_from(widest).unwrap_or(u16::MAX).saturating_add(2)
+}
 
-    let controls = vec![
+fn control_lines() -> Vec<Line<'static>> {
+    vec![
         Line::from(vec![
             Span::styled("↑/↓, j/k: ", Style::default().fg(Color::Cyan)),
             Span::raw("Navigate Trace"),
@@ -726,9 +750,18 @@ fn draw_controls(f: &mut Frame, area: Rect, state: &AppState) {
             Span::styled("Config: ", Style::default().fg(Color::Green)),
             Span::raw("Hot-reloadable"),
         ]),
-    ];
+    ]
+}
 
-    let paragraph = Paragraph::new(controls).block(
+fn draw_controls(f: &mut Frame, area: Rect, state: &AppState) {
+    let selected = state.selected_panel == Panel::Controls;
+    let border_style = if selected {
+        Style::default().fg(Color::Yellow)
+    } else {
+        Style::default()
+    };
+
+    let paragraph = Paragraph::new(control_lines()).block(
         Block::default()
             .title("Controls")
             .borders(Borders::ALL)
@@ -736,6 +769,38 @@ fn draw_controls(f: &mut Frame, area: Rect, state: &AppState) {
     );
 
     f.render_widget(paragraph, area);
+}
+
+/// The CPU panel's register names and hex columns do not reflow, so its width
+/// is a property of its content and not of the terminal.
+const CPU_PANEL_WIDTH: u16 = 51;
+
+/// The narrowest the disassembly is worth showing: an address, the bytes and a
+/// short mnemonic. Below this the layout refuses rather than truncating.
+const INSTRUCTIONS_MIN_WIDTH: u16 = 30;
+
+/// Say the terminal is too narrow, rather than rendering panels that can only
+/// lie about their contents.
+///
+/// The number is derived from the panels' own contents (see
+/// [`controls_min_width`]), so it is the real requirement and not a guess a
+/// reader would have to trust.
+fn draw_too_narrow(f: &mut Frame, area: Rect, needed: u16) {
+    let text = vec![
+        Line::from(Span::styled(
+            "terminal too narrow",
+            Style::default().fg(Color::Yellow),
+        )),
+        Line::from(""),
+        Line::from(format!(
+            "this layout needs {needed} columns and has {}. Widen the terminal, or run with a smaller font.",
+            area.width
+        )),
+    ];
+    f.render_widget(
+        Paragraph::new(text).block(Block::default().borders(Borders::ALL)),
+        area,
+    );
 }
 
 fn draw_command_bar(f: &mut Frame, area: Rect, command: &str) {
@@ -907,6 +972,12 @@ mod tests {
     /// dependency, and asserting on the rendered cells rather than on the
     /// widget tree means a panel that is built but never laid out still fails.
     fn render(state: &mut AppState) -> Vec<String> {
+        render_at(state, 200, 44)
+    }
+
+    /// The same, at a chosen terminal size, because the layout is a function of
+    /// the width and two of the tests below are about exactly that.
+    fn render_at(state: &mut AppState, width: u16, height: u16) -> Vec<String> {
         let mut backing = Ram(MemoryRegion::new(BASE, NOPS, Permission::ALL));
         backing.write_code(BASE, &vec![0x90u8; NOPS]).unwrap();
         let memory = CowMemory::new(backing);
@@ -940,10 +1011,7 @@ mod tests {
 
         let mut symbolizer = NoSymbolizer;
         let mut terminal =
-            // Wide enough for the Controls panel, which is whatever is left of
-            // the right-hand half after the 51-column CPU panel: at 120 columns
-            // that is nine, and every line in it renders truncated.
-            Terminal::new(TestBackend::new(200, 44)).expect("TestBackend needs no terminal");
+            Terminal::new(TestBackend::new(width, height)).expect("TestBackend needs no terminal");
         terminal
             .draw(|f| {
                 draw(
@@ -997,6 +1065,68 @@ mod tests {
                  is indistinguishable from one that does nothing:\n{screen}"
             );
         }
+    }
+
+    /// Every control line renders whole at 120 columns.
+    ///
+    /// Red before the layout change: the main area was split into halves, so
+    /// the right half was 60 columns, the CPU panel took a fixed 51 of them,
+    /// and the Controls panel got nine. Every line in it truncated, and the
+    /// test above passed anyway because at 200 columns there was room. A panel
+    /// whose contents are cut off is worse than one that is absent — it looks
+    /// like documentation and is not.
+    ///
+    /// Asserted against the panel's own lines rather than against strings
+    /// written here, so a control added later is covered without editing this.
+    #[test]
+    fn every_control_line_renders_whole_at_120_columns() {
+        let screen = render_at(&mut app_state(), 120, 44).join(
+            "
+",
+        );
+        for line in control_lines() {
+            let text: String = line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            if text.is_empty() {
+                continue;
+            }
+            assert!(
+                screen.contains(&text),
+                "the Controls panel renders `{text}` truncated at 120 columns, where the panel is {} wide and needs {}:
+{screen}",
+                120 - (120 / 2) - CPU_PANEL_WIDTH,
+                controls_min_width()
+            );
+        }
+    }
+
+    /// Below the width the panels actually need, the layout says so.
+    ///
+    /// The alternative is what this replaced: render every panel anyway, each
+    /// one cut off at a width it cannot say anything in. The number in the
+    /// message is derived from the panels' own contents, so it is the real
+    /// requirement rather than a figure a reader would have to trust.
+    #[test]
+    fn a_terminal_below_the_minimum_is_told_the_number() {
+        let needed = INSTRUCTIONS_MIN_WIDTH + CPU_PANEL_WIDTH + controls_min_width();
+        let width = needed - 1;
+        let screen = render_at(&mut app_state(), width, 44).join(
+            "
+",
+        );
+        assert!(
+            screen.contains("terminal too narrow"),
+            "at {width} columns, one below the {needed} this layout needs, the panels were rendered anyway:
+{screen}"
+        );
+        assert!(
+            screen.contains(&needed.to_string()) && screen.contains(&width.to_string()),
+            "the refusal must name both the requirement and what the terminal has, or it is not actionable:
+{screen}"
+        );
     }
 
     /// The header names the session, and the command bar shows what is being

@@ -2391,3 +2391,31 @@ below its floor; `DRAWS = 8` leaves every destination number identical. At `DRAW
 goes red in **four** places instead of two, with `executed 364 (floor 364)` and `284 (floor 284)`
 still sitting exactly on their measurements — so the new ratchet speaks for itself rather than from
 behind a sibling.
+
+### The Controls panel, and a minimum width the layout now knows — 2026-09-11
+
+Task 93's draw test found it and left it: at 120 columns the Controls panel was nine columns wide
+and every line in it rendered truncated. It got whatever was left of the right-hand half after the
+fixed 51-column CPU panel, and the test that found it renders at 200x44, where there is room.
+
+The right column holds nothing elastic — the CPU panel is a fixed width of register names and hex,
+the Controls panel a fixed list of key bindings — so it is now sized to what it needs and the
+instruction list, the only panel that can use more room, takes the rest. On a 200-column terminal
+that widens the disassembly from 100 to 119.
+
+**The Controls panel's minimum is derived from its own lines**, not written down: a hand-written 30
+goes stale the first time a key is added, and the defect being fixed is a panel that renders
+truncated while every test passes.
+
+**Below 111 columns the layout refuses and names the number** — 30 for the disassembly, 51 for the
+CPU panel, 30 derived for the controls — instead of drawing panels each cut off at a width it cannot
+say anything in. A truncated panel is worse than an absent one: it looks like documentation.
+
+Both tests were shown red first: `9 wide and needs 30` at 120 columns, and `at 110 columns, one
+below the 111 this layout needs, the panels were rendered anyway`.
+
+**A recurring defect, now seen three times and worth naming:** a `\` line continuation inside a
+string literal is collapsed by rustfmt into one line, and the source indentation is baked into the
+message a user reads. It has now appeared in `tree_attribution`, in three literals across the TUI
+(one predating task 93), and in four literals this controller wrote while fixing the previous three.
+`grep -n '"[^"]*\S   \+\S'` finds them. Worth a lint before it appears a fourth time.
