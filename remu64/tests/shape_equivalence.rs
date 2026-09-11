@@ -979,10 +979,14 @@ struct Verdict {
     /// disagreement — so `rows x DRAWS` is a budget and this is the spend.
     /// Summed over the sweep and floored by [`DRAWS_COMPARED_FLOOR`].
     ///
-    /// Set by [`compare`] only. The destination sweep leaves it at zero: its
-    /// own draw budget is visible to [`DEST_COMPARED_FLOOR`] through the four
-    /// immediates it rotates over `DRAWS`, and the hole this field was added
-    /// for is the source sweep's, where nothing could see a lost draw at all.
+    /// Set by **both** sweeps, and the second of them corrects a claim this
+    /// comment used to make. It said the destination sweep needed no count
+    /// because its budget was visible to [`DEST_COMPARED_FLOOR`] through the
+    /// four immediates it rotates over `DRAWS`. That is true only at the very
+    /// bottom of the range: measured, `DRAWS = 1` does drop `executed` below
+    /// its floor, and `DRAWS = 8` leaves every destination number identical.
+    /// So half this sweep's budget could be deleted in silence, which is the
+    /// same hole the source sweep had, one file-section further down.
     draws_run: usize,
 }
 
@@ -1837,6 +1841,11 @@ fn compare_destination(code: Code, sweep: Sweep) -> Verdict {
         let imm = *imm;
 
         let a = run(reg_bytes, sweep, &d, &planted);
+        // Counted here rather than on the `Ok` arm below, because a refusing
+        // register destination is not a skip in this sweep the way it is in
+        // [`compare`] — it costs a full comparison against every memory shape,
+        // and a draw whose work was the refusal agreement is a draw spent.
+        v.draws_run += 1;
         match &a.0 {
             Err(e) => {
                 // The register shape refused. Every memory shape must refuse
@@ -2062,6 +2071,14 @@ const DEST_COMPARED_FLOOR_32: usize = 284;
 /// `Movd_rm32_mm`, `Movq_rm64_mm`, `Movq_mmm64_mm`. The `Sreg` rows would need
 /// the segment file in the comparison and the MMX rows are a family remu64
 /// refuses wholesale, which is why neither is an item of work.
+/// Drawn states the **destination** sweep actually compared, floored.
+///
+/// Measured on this host rather than multiplied out: see [`Verdict::draws_run`]
+/// for why `rows x DRAWS` is a budget and this is the spend. Raise it in the
+/// commit that earns it.
+const DEST_DRAWS_COMPARED_FLOOR: usize = 5856;
+/// The `Mode32` twin of [`DEST_DRAWS_COMPARED_FLOOR`].
+const DEST_DRAWS_COMPARED_FLOOR_32: usize = 4608;
 const DEST_SKIPPED_KIND_CEILING: usize = 6;
 
 /// The same for `CODE32`: **4** — `Mov_rm16_Sreg`, `Mov_r32m16_Sreg`,
@@ -2090,12 +2107,19 @@ fn both_destination_shapes_agree_in_mode32() {
 }
 
 /// Count the destination verdicts, print them, and hold them to their floor.
-fn assert_destination_population(sweep_kind: Sweep, floor: usize, ceiling: usize) {
+fn assert_destination_population(
+    sweep_kind: Sweep,
+    floor: usize,
+    ceiling: usize,
+    draws_floor: usize,
+) {
     let verdicts = sweep_destinations(sweep_kind);
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut executed = 0usize;
     let mut refusal_only = 0usize;
+    let mut draws_run = 0usize;
     for v in &verdicts {
+        draws_run += v.draws_run;
         match v.skipped {
             None if v.ran => executed += 1,
             None => refusal_only += 1,
@@ -2109,7 +2133,8 @@ fn assert_destination_population(sweep_kind: Sweep, floor: usize, ceiling: usize
     let mut report = format!(
         "\ndestination shape equivalence over {claimed} claimed {tag} \
          `Executes` rows:\n  compared and executed: {executed} (floor {floor})\n  \
-         compared by refusal agreement only: {refusal_only}\n"
+         compared by refusal agreement only: {refusal_only}\n  \
+         drawn states actually compared: {draws_run} (floor {draws_floor})\n"
     );
     for (why, n) in &counts {
         report.push_str(&format!("  skipped, {why}: {n}\n"));
@@ -2136,6 +2161,19 @@ fn assert_destination_population(sweep_kind: Sweep, floor: usize, ceiling: usize
         "{report}\n{unsupported} {tag} destination rows were skipped for an \
          operand kind this file cannot express, above the ceiling of {ceiling}."
     );
+    // The same ratchet the source sweep carries, for the same reason and
+    // against the same blind spot: `executed` counts rows, so it cannot tell
+    // the same rows compared under fewer states from fewer rows compared.
+    assert!(
+        draws_run >= draws_floor,
+        "{report}\nthe {tag} destination sweep compared only {draws_run} drawn \
+         states, below the floor of {draws_floor}, while {executed} rows were \
+         still executed (floor {floor}). The same rows were compared under \
+         fewer states. DRAWS is the first thing to look at, and it was \
+         measured to be invisible here at 8 of 16 before this floor existed; \
+         a row leaving the loop early is the other, and that one moves a skip \
+         count or a failure list too."
+    );
     // Every row in this population builds in all five shapes, so a
     // `NoRoundTrip` here is the harness failing to construct an instruction,
     // not an encoding without a memory form. It is pinned at zero because it
@@ -2161,6 +2199,7 @@ fn the_compared_destination_population_does_not_shrink() {
         Sweep::Bits64,
         DEST_COMPARED_FLOOR,
         DEST_SKIPPED_KIND_CEILING,
+        DEST_DRAWS_COMPARED_FLOOR,
     );
 }
 
@@ -2170,6 +2209,7 @@ fn the_compared_destination_population_does_not_shrink_in_mode32() {
         Sweep::Bits32,
         DEST_COMPARED_FLOOR_32,
         DEST_SKIPPED_KIND_CEILING_32,
+        DEST_DRAWS_COMPARED_FLOOR_32,
     );
 }
 

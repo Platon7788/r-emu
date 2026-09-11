@@ -2370,3 +2370,24 @@ injection) both source sweeps name the distinction the row counts cannot make:
 **Left open, deliberately:** the destination sweep now carries an unused `draws_run`. Flooring it is
 one line plus a measurement, and it was kept out so this task's acceptance evidence stayed about the
 sweep that had no instrument at all.
+
+### The destination sweep's draw budget, closed the same way — 2026-09-11
+
+Task 92 left `Verdict::draws_run` unused in `compare_destination` and queued the floor as "one line
+plus a measurement". It was neither quite: the count belongs **before** the `Ok` arm, because a
+refusing register destination is not a skip in this sweep the way it is in `compare` — it costs a
+full comparison against every memory shape, and a draw whose work was the refusal agreement is a
+draw spent.
+
+Measured: **5,856 drawn states (CODE64)** and **4,608 (CODE32)**, floored at exactly those. The
+numbers are exact rather than approximate — `(364 executed + 2 refusal-only) x 16` and
+`(284 + 4) x 16` — which says something the floor now protects: **no row in this sweep leaves the
+loop early today.** The first one that does will be caught by the difference.
+
+The field's doc comment argued that the destination sweep needed no count because its budget was
+visible to `DEST_COMPARED_FLOOR` through the four immediates it rotates over `DRAWS`. That claim is
+corrected in place: it holds only at the very bottom of the range. `DRAWS = 1` does drop `executed`
+below its floor; `DRAWS = 8` leaves every destination number identical. At `DRAWS = 15` the file now
+goes red in **four** places instead of two, with `executed 364 (floor 364)` and `284 (floor 284)`
+still sitting exactly on their measurements — so the new ratchet speaks for itself rather than from
+behind a sibling.
