@@ -1678,7 +1678,7 @@ const BENCH_RATIOS: &[Ratio] = &[
     },
     Ratio {
         name: "modelled_share",
-        means: "decode + fetch + the per-instruction Vec + two permission \
+        means: "decode + fetch + the instruction-byte buffer + two permission \
                 checks, over the whole instruction: how much of an interpreted \
                 instruction the decode path accounts for",
         terms: &[
@@ -1690,6 +1690,19 @@ const BENCH_RATIOS: &[Ratio] = &[
         over: "hot_loop",
     },
 ];
+
+/// What one invocation of the harness produced.
+enum BenchRun {
+    /// A believed measurement: it parsed, and every workload reproduced its own
+    /// fastest pass often enough.
+    Measured(Vec<Measured>),
+    /// The numbers exist and are about some other program. The payload is
+    /// `(workload, reproductions seen, reproductions needed)`.
+    Refused(Vec<(String, usize, usize)>),
+    /// There is no measurement at all: cargo failed, or the stream did not
+    /// parse. `(headline, detail)`.
+    Broken(String, String),
+}
 
 /// One workload's samples, as the bench emitted them.
 #[derive(Debug)]
@@ -1914,6 +1927,20 @@ fn parse_bench_stream(text: &str) -> Result<Vec<Measured>, String> {
     Ok(measured)
 }
 
+/// The ratios that moved in **both** of two measurements.
+///
+/// This is the whole content of the confirmation below, so it is a function
+/// with a test rather than an `if` in the middle of a command: a ratio that
+/// moved once and not again is a transient, and a ratio that moved twice is a
+/// claim about the code.
+fn moved_in_both(first: &[String], second: &[String]) -> Vec<String> {
+    first
+        .iter()
+        .filter(|name| second.iter().any(|other| other == *name))
+        .cloned()
+        .collect()
+}
+
 /// The minimum number of passes that must have reproduced a workload's fastest
 /// one for the run to be believed.
 ///
@@ -1958,6 +1985,72 @@ fn compute_ratio(ratio: &Ratio, measured: &[Measured]) -> Result<f64, String> {
         numerator += weight * best(name)?;
     }
     Ok(numerator / best(ratio.over)?)
+}
+
+/// Run the harness once and decide whether what came back is a measurement.
+///
+/// stdout is captured because it *is* the measurement; stderr is printed
+/// through so the person watching still sees the bench's own table as it fills
+/// in.
+fn take_one_measurement(cargo: &str, cargo_args: &[String]) -> BenchRun {
+    let output = match Command::new(cargo).args(cargo_args).output() {
+        Ok(output) => output,
+        Err(err) => {
+            return BenchRun::Broken(
+                "BENCH FAILED — the measurement never ran".to_string(),
+                format!("could not launch `{cargo}`: {err}"),
+            );
+        }
+    };
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    if !output.status.success() {
+        let code = output.status.code().unwrap_or(-1);
+        if let Some(why) = os_refused_to_start_it(code) {
+            return BenchRun::Broken(
+                "BENCH FAILED — the measurement never ran".to_string(),
+                format!("cargo exited with {code:#x}: {why}"),
+            );
+        }
+        return BenchRun::Broken(
+            "BENCH FAILED — cargo did not finish".to_string(),
+            format!("`cargo {}` exited with {code}", cargo_args.join(" ")),
+        );
+    }
+
+    let measured = match parse_bench_stream(&String::from_utf8_lossy(&output.stdout)) {
+        Ok(measured) => measured,
+        Err(why) => {
+            return BenchRun::Broken("BENCH FAILED — the run cannot be read".to_string(), why);
+        }
+    };
+
+    let busy = runs_taken_on_a_busy_machine(&measured);
+    if busy.is_empty() {
+        BenchRun::Measured(measured)
+    } else {
+        BenchRun::Refused(busy)
+    }
+}
+
+/// The message a refused run prints, shared by the first measurement and the
+/// confirmation.
+fn refusal_detail(busy: &[(String, usize, usize)]) -> String {
+    let mut detail = String::from(
+        "This run is REFUSED rather than compared. For each workload below, the \
+         fastest pass was not reproduced by enough of the others, which is what a \
+         machine that was doing something else looks like from in here — the \
+         numbers parse, they add up, and they are about the other program.\n",
+    );
+    for (name, got, need) in busy {
+        detail.push_str(&format!(
+            "\n  {name}: {got} of the passes landed within 5% of the fastest, {need} needed"
+        ));
+    }
+    detail.push_str(
+        "\n\nRun it again on an idle machine. Nothing about remu64 has been \
+         measured here.",
+    );
+    detail
 }
 
 /// `cargo xtask bench [--quick]`.
@@ -2021,58 +2114,17 @@ fn run_bench(args: &[String]) -> ExitCode {
     );
 
     let started = Instant::now();
-    // stdout is captured because it is the measurement; stderr is inherited so
-    // the person watching still sees the bench's own table as it fills in.
-    let output = match Command::new(&cargo).args(&cargo_args).output() {
-        Ok(output) => output,
-        Err(err) => {
-            eprintln!("xtask: could not launch `{cargo}`: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    eprint!("{}", String::from_utf8_lossy(&output.stderr));
-    if !output.status.success() {
-        let code = output.status.code().unwrap_or(-1);
-        if let Some(why) = os_refused_to_start_it(code) {
+    let measured = match take_one_measurement(&cargo, &cargo_args) {
+        BenchRun::Measured(measured) => measured,
+        BenchRun::Broken(headline, detail) => return fail_with(&headline, &detail, 1),
+        BenchRun::Refused(busy) => {
             return fail_with(
-                "BENCH FAILED — the measurement never ran",
-                &format!("cargo exited with {code:#x}: {why}"),
+                "BENCH REFUSED — the host was not idle",
+                &refusal_detail(&busy),
                 1,
             );
         }
-        return fail_with(
-            "BENCH FAILED — cargo did not finish",
-            &format!("`cargo {}` exited with {code}", cargo_args.join(" ")),
-            1,
-        );
-    }
-
-    let measured = match parse_bench_stream(&String::from_utf8_lossy(&output.stdout)) {
-        Ok(measured) => measured,
-        Err(why) => {
-            return fail_with("BENCH FAILED — the run cannot be read", &why, 1);
-        }
     };
-
-    let busy = runs_taken_on_a_busy_machine(&measured);
-    if !busy.is_empty() {
-        let mut detail = String::from(
-            "This run is REFUSED rather than compared. For each workload below, the \
-             fastest pass was not reproduced by enough of the others, which is what a \
-             machine that was doing something else looks like from in here — the \
-             numbers parse, they add up, and they are about the other program.\n",
-        );
-        for (name, got, need) in &busy {
-            detail.push_str(&format!(
-                "\n  {name}: {got} of the passes landed within 5% of the fastest, {need} needed"
-            ));
-        }
-        detail.push_str(
-            "\n\nRun it again on an idle machine. Nothing about remu64 has been \
-             measured here.",
-        );
-        return fail_with("BENCH REFUSED — the host was not idle", &detail, 1);
-    }
 
     // Absolutes: printed against the record and never compared. See the
     // record's preamble for the argument — a failure here would mean "this
@@ -2149,6 +2201,7 @@ fn run_bench(args: &[String]) -> ExitCode {
         "ratio", "measured", "recorded", "band", "verdict"
     );
     let mut failures: Vec<String> = Vec::new();
+    let mut moved: Vec<String> = Vec::new();
     for ratio in BENCH_RATIOS {
         let value = match compute_ratio(ratio, &measured) {
             Ok(value) => value,
@@ -2176,6 +2229,7 @@ fn run_bench(args: &[String]) -> ExitCode {
             if inside { "ok" } else { "MOVED" }
         );
         if !inside {
+            moved.push(ratio.name.to_string());
             failures.push(format!(
                 "{}: measured {value:.4}, recorded {was:.4} +/- {tol:.0}% ({drift:+.1}%)\n    \
                  what it means: {}\n    If this is a deliberate change, re-take the record \
@@ -2198,12 +2252,122 @@ fn run_bench(args: &[String]) -> ExitCode {
         }
     }
 
+    // A ratio outside its band is measured a second time before it is believed,
+    // and the argument is the same one the record makes for everything else in
+    // it: **a transient is not reproduced and a regression is.** The alternative
+    // on this host was measured rather than guessed. Over 47 believed runs of
+    // the code this was written against, `modelled_share` landed outside its 4%
+    // band three times, and every one of those three had `decode`, `fetch`,
+    // `inst_bytes_buf` and `exec_check` at their ordinary costs while the three
+    // engine workloads came out 5-11% slow together, with a per-pass spread
+    // under 3.5% — a machine that was busy for the whole run, which the
+    // idle check above cannot see because it asks whether each workload
+    // reproduced its *own* fastest pass. A confirmation run costs ~18 s and only
+    // when something already looks wrong; a gate that cries wolf one run in
+    // sixteen costs the whole ratchet, which is the failure this file exists to
+    // prevent.
+    //
+    // What it does NOT do is soften a real regression: a slower engine is slower
+    // in the second measurement too, which is exactly what `moved_in_both`
+    // checks and what the `bench` entry in `benches/perf.recorded` records
+    // having been verified with an injected `spin_loop`.
     if !failures.is_empty() {
-        return fail_with(
-            "BENCH FAILED — a recorded ratio moved",
-            &failures.join("\n\n"),
-            1,
+        eprintln!(
+            "\n{} outside its band. Measuring again — a transient is not reproduced \
+             and a regression is.",
+            if moved.len() == 1 {
+                format!("`{}` is", moved[0])
+            } else {
+                format!("{} ratios are", moved.len())
+            }
         );
+        let confirmation = match take_one_measurement(&cargo, &cargo_args) {
+            BenchRun::Measured(confirmation) => confirmation,
+            BenchRun::Broken(headline, detail) => {
+                return fail_with(
+                    &format!("{headline} (during the confirmation run)"),
+                    &format!(
+                        "{detail}\n\nThe first measurement put these outside their \
+                         bands:\n\n{}",
+                        failures.join("\n\n")
+                    ),
+                    1,
+                );
+            }
+            BenchRun::Refused(busy) => {
+                return fail_with(
+                    "BENCH INCONCLUSIVE — the confirmation run was refused",
+                    &format!(
+                        "{}\n\nThe first measurement put these outside their bands, and \
+                         nothing here says whether that was real:\n\n{}\n\nRun it again \
+                         on an idle machine.",
+                        refusal_detail(&busy),
+                        failures.join("\n\n")
+                    ),
+                    1,
+                );
+            }
+        };
+
+        let mut moved_again: Vec<String> = Vec::new();
+        eprintln!("\nconfirmation:");
+        eprintln!(
+            "  {:<17} {:>9} {:>9} {:>9} {:>7}",
+            "ratio", "measured", "recorded", "band", "verdict"
+        );
+        for ratio in BENCH_RATIOS {
+            let (Ok(value), Some((was, tol))) = (
+                compute_ratio(ratio, &confirmation),
+                record.ratio(ratio.name),
+            ) else {
+                continue;
+            };
+            let inside = ((value - was) / was * 100.0).abs() <= tol;
+            if !inside {
+                moved_again.push(ratio.name.to_string());
+            }
+            eprintln!(
+                "  {:<17} {:>9.4} {:>9.4} {:>8.0}% {:>7}",
+                ratio.name,
+                value,
+                was,
+                tol,
+                if inside { "ok" } else { "MOVED" }
+            );
+        }
+
+        let confirmed = moved_in_both(&moved, &moved_again);
+        if confirmed.is_empty() {
+            eprintln!(
+                "\nnot reproduced — {} moved once and not again, so this run is a \
+                 transient rather than a regression. Nothing failed; if you were \
+                 expecting a change, take the record with the run that made it.",
+                moved.join(", ")
+            );
+        } else {
+            let confirmed_failures: Vec<&String> = failures
+                .iter()
+                .filter(|f| confirmed.iter().any(|name| f.starts_with(name.as_str())))
+                .collect();
+            let detail = if confirmed_failures.is_empty() {
+                failures.join("\n\n")
+            } else {
+                confirmed_failures
+                    .iter()
+                    .map(|f| f.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            };
+            return fail_with(
+                "BENCH FAILED — a recorded ratio moved, in two measurements",
+                &format!(
+                    "{detail}\n\nThese moved in the confirmation run as well, so it is \
+                     not the host: {}",
+                    confirmed.join(", ")
+                ),
+                1,
+            );
+        }
     }
 
     eprintln!(
@@ -2247,8 +2411,10 @@ fn usage() {
          \x20           hours. It is a periodic step with its scope written down.\n\
          \x20 bench     measure the interpreter's per-instruction cost and check the\n\
          \x20           dimensionless ratios against remu64/benches/perf.recorded.\n\
-         \x20           A ratio outside its recorded band fails, naming it.\n\
-         \x20             cargo xtask bench            nine passes, ~40 s\n\
+         \x20           A ratio outside its recorded band is measured a second\n\
+         \x20           time, and fails only if it moves again: a transient is not\n\
+         \x20           reproduced and a regression is.\n\
+         \x20             cargo xtask bench            nine passes, ~20 s\n\
          \x20             cargo xtask bench --quick    three passes; a smoke test of\n\
          \x20                                          the harness, not a result\n\
          \x20           Deliberately NOT part of `gate`: it wants the machine idle\n\
@@ -3682,6 +3848,59 @@ reason: unobservable — b is what a already is
             .expect("decode_share is in the list");
         let err = compute_ratio(decode, &measured).expect_err("must fail");
         assert!(err.contains("decode"), "{err}");
+    }
+
+    /// A ratio that moved once and not again is a transient; a ratio that moved
+    /// twice is a claim about the code. Both directions, because getting this
+    /// backwards turns the gate into either a liar or a nuisance.
+    #[test]
+    fn only_a_ratio_that_moved_twice_is_a_failure() {
+        let once = vec!["modelled_share".to_string()];
+        let other = vec!["decode_share".to_string()];
+        let both = vec!["decode_share".to_string(), "modelled_share".to_string()];
+
+        assert!(
+            moved_in_both(&once, &[]).is_empty(),
+            "a ratio the confirmation found inside its band is not a failure"
+        );
+        assert!(
+            moved_in_both(&once, &other).is_empty(),
+            "two different ratios moving in two different runs confirms neither"
+        );
+        assert_eq!(
+            moved_in_both(&once, &both),
+            once,
+            "a ratio outside in both runs is the failure, and only it"
+        );
+        assert_eq!(
+            moved_in_both(&both, &both),
+            both,
+            "everything that moved twice is reported, not just the first"
+        );
+    }
+
+    /// The confirmation must be the *same* measurement taken again. If it ever
+    /// grew its own argument list, it would be a different experiment and the
+    /// comparison between the two would mean nothing.
+    #[test]
+    fn the_confirmation_run_is_the_same_measurement() {
+        let source = include_str!("main.rs");
+        // The command itself, not this test's own mention of the call.
+        let code = source
+            .split_once(
+                "
+#[cfg(test)]",
+            )
+            .expect("the test module is below the code")
+            .0;
+        let calls = code
+            .matches("take_one_measurement(&cargo, &cargo_args)")
+            .count();
+        assert_eq!(
+            calls, 2,
+            "`bench` takes the first measurement and the confirmation through the \
+             same call with the same arguments; found {calls} such calls"
+        );
     }
 
     /// The bench is run through `cargo bench`, which builds with the `bench`

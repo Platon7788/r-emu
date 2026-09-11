@@ -159,14 +159,26 @@ pub fn component_offsets(stream_len: usize) -> Vec<usize> {
     offsets
 }
 
-/// `insns` decodes, each through a **fresh** `Decoder::with_ip` over a 16-byte
-/// window, which is what the engine's decode loop constructs per instruction.
+/// How many stack offsets the decode workload is measured at, and why there is
+/// more than one.
 ///
-/// Nothing is reused between iterations because nothing is reused in the
-/// engine: the decoder is a local in the loop body there.
-pub fn decode_only(stream: &[u8], offsets: &[usize], insns: usize) -> u64 {
+/// See the long comment on [`decode_only`]. Sixty-four levels of the recursion
+/// below span 13 KB of stack in 208-byte steps on the reference host, which
+/// lands on 61 of the 64 L1 sets — the sweep is dense enough that its mean does
+/// not depend on where the process happened to start its stack.
+const DECODE_STACK_STEPS: usize = 64;
+
+/// One run of the decode loop, resumable: it starts the walk at `k_in` and
+/// hands back where it got to.
+///
+/// This is the body [`decode_only`] used to be, split out so that the same walk
+/// can be continued from a different stack depth. `#[inline(never)]` so that
+/// the decoder really is a local of *this* frame rather than of whatever inlined
+/// it, which is the whole point of the sweep.
+#[inline(never)]
+fn decode_run(stream: &[u8], offsets: &[usize], insns: usize, k_in: usize) -> (u64, usize) {
     let mut acc = 0u64;
-    let mut k = 0usize;
+    let mut k = k_in;
     for _ in 0..insns {
         let off = offsets[k];
         k += 1;
@@ -178,6 +190,117 @@ pub fn decode_only(stream: &[u8], offsets: &[usize], insns: usize) -> u64 {
         let mut decoder = Decoder::with_ip(64, window, ip, DecoderOptions::NONE);
         let inst = decoder.decode();
         acc = acc.wrapping_add(inst.len() as u64);
+    }
+    (black_box(acc), k)
+}
+
+/// [`decode_run`] with its frame pushed `depth` levels down the stack.
+///
+/// The four pad sizes are deliberate. A single constant pad makes the per-level
+/// step one constant, and a constant that happened to divide the page would
+/// sample a handful of cache sets over and over instead of the page. Four sizes
+/// cannot all be that constant.
+///
+/// The `black_box` *after* the recursive call is what keeps the pad live across
+/// it — without it the pad is dead before the call and the frame can collapse,
+/// and without the frame there is no sweep.
+fn decode_at_depth(
+    depth: usize,
+    stream: &[u8],
+    offsets: &[usize],
+    insns: usize,
+    k_in: usize,
+) -> (u64, usize) {
+    match depth {
+        0 => decode_run(stream, offsets, insns, k_in),
+        d => {
+            macro_rules! level {
+                ($bytes:literal) => {{
+                    let mut pad = [0u8; $bytes];
+                    black_box(&mut pad);
+                    let deeper = decode_at_depth(d - 1, stream, offsets, insns, k_in);
+                    black_box(&mut pad);
+                    deeper
+                }};
+            }
+            match d % 4 {
+                0 => level!(16),
+                1 => level!(48),
+                2 => level!(80),
+                _ => level!(112),
+            }
+        }
+    }
+}
+
+/// `insns` decodes, each through a **fresh** `Decoder::with_ip` over a 16-byte
+/// window, which is what the engine's decode loop constructs per instruction —
+/// **measured at [`DECODE_STACK_STEPS`] different stack offsets and averaged**.
+///
+/// Nothing is reused between iterations because nothing is reused in the
+/// engine: the decoder is a local in the loop body there.
+///
+/// # Why this one workload sweeps the stack, and the other four do not
+///
+/// An `iced_x86::Decoder` is 464 bytes and `align_of` 8, so the whole of it is a
+/// stack local whose *page offset* — and therefore which L1 sets it occupies —
+/// is fixed for a process and different in the next one. Measured on the
+/// reference host by pushing this exact loop down the stack one level at a time
+/// inside a single process, the cost of a decode moved between 21.14 and 24.09
+/// ns purely as a function of where the decoder landed, and the fast and slow
+/// bands were each about a kilobyte wide. **Two processes measuring the same
+/// code therefore disagree by up to 14%, each of them internally stable**, which
+/// is exactly the shape `perf.recorded` observed across sixteen runs and could
+/// not average away with more passes.
+///
+/// Three things about that were measured rather than assumed, and each of them
+/// ruled an option out:
+///
+///   * **It is the page offset, not the cache-line offset.** Sweeping the
+///     decoder across one 64-byte line moved the cost by 3%; sweeping it across
+///     the page moved it by 14%. So forcing the decoder to a 64-byte boundary —
+///     the obvious fix — addresses a fifth of the problem.
+///   * **Pinning any single alignment does not fix it either**, because the
+///     slow band's *position* differs between processes: it is a conflict with
+///     other data whose address is also a per-process accident. Two sweeps in
+///     two processes put the slow kilobyte at page offsets 2320-3344 and
+///     16-1680 respectively. A decoder nailed to one offset would simply be
+///     playing the same lottery from the other side.
+///   * **It is not the stream's address.** Sweeping the byte buffer's alignment
+///     across a whole page inside one process moved the cost by 2.7%, most of
+///     which was drift over the 35 seconds the sweep took. The existing design
+///     of walking every instruction start already handles that one.
+///
+/// What is left is to do for the stack what this file already does for the
+/// stream: **measure every offset rather than whichever one the process was
+/// given**. The loop is cut into [`DECODE_STACK_STEPS`] chunks and each chunk
+/// runs one level deeper, so a pass reports the mean over the page instead of a
+/// sample from it. The walk over `offsets` is continued across chunk boundaries,
+/// so the instruction mix a pass decodes is byte-for-byte the one it decoded
+/// before.
+///
+/// **This costs about 1.4 ns of the 22.9 and that is the honest direction.**
+/// The mean over the page is higher than a typical sample of it, so the number
+/// this workload now reports is quieter *and larger*: it is not a figure made
+/// stable by measuring less. Part of that is the chunking itself — the same
+/// chunking with every chunk at depth 0 measured about 0.8 ns above the
+/// unchunked loop — and the rest is the averaging. Both are recorded in
+/// `perf.recorded` with the runs behind them.
+pub fn decode_only(stream: &[u8], offsets: &[usize], insns: usize) -> u64 {
+    let per = insns / DECODE_STACK_STEPS;
+    let mut acc = 0u64;
+    let mut k = 0usize;
+    for depth in 0..DECODE_STACK_STEPS {
+        // The last chunk takes the remainder, so the pass decodes exactly
+        // `insns` instructions however `insns` divides.
+        let n = if depth + 1 == DECODE_STACK_STEPS {
+            insns - per * (DECODE_STACK_STEPS - 1)
+        } else {
+            per
+        };
+        let (chunk, next_k) = decode_at_depth(depth, stream, offsets, n, k);
+        acc = acc.wrapping_add(chunk);
+        k = next_k;
     }
     black_box(acc)
 }

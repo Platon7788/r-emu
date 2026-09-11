@@ -64,44 +64,202 @@
 # happened to agree to 1.3% has not earned a 3% band it has never been tested
 # against.
 #
-# **The bands below are the ones that rule produced on 2026-09-10, and removing
-# the allocation did not change them.** It did change the spread they have to
-# hold, and two of them are now marginal. Sixteen believed runs of the final
-# code on 2026-09-11, measured against the recorded centres below:
+# **The bands below are the ones that rule produced on 2026-09-10, and no band
+# has been widened since.** Removing the allocation did not change them; it did
+# change the spread they had to hold, because `hot_loop` is the denominator of
+# all four ratios and it halved, so the same absolute jitter became twice the
+# fraction it had been. Sixteen believed runs on 2026-09-11 then put
+# `modelled_share` outside its 4% band on 2 of 16 and `decode_share` outside its
+# 9% band on 1 of 16, and **the jitter was almost all in one component**: the
+# per-run spread of each workload's fastest pass was `decode` 11.7%, against
+# `fetch` 2.0%, `inst_bytes_buf` 1.5% and `exec_check` 1.3%.
 #
-#     decode_share      outside its 9% band on 1 of 16, worst 9.36%
-#     straight_vs_hot   inside on all 16, worst 2.52%
-#     cold_vs_hot       inside on all 16, worst 3.45%
-#     modelled_share    outside its 4% band on 2 of 16, worst 5.08%
+# THE DECODE SPREAD, ISOLATED AND REMOVED
 #
-# Every deviation that set a band has roughly doubled, and the reason is
-# arithmetic rather than instability: `hot_loop` is the denominator of all four
-# ratios and it is now half of what it was, so the same absolute jitter is twice
-# the fraction it used to be. And **the jitter is almost all in one component**.
-# Across those sixteen runs the per-run spread of each workload's fastest pass
-# was `decode` 11.7%, against `fetch` 2.0%, `inst_bytes_buf` 1.5% and
-# `exec_check` 1.3%. `decode` is six times noisier than anything else here, the
-# two ratios that fail are exactly the two that contain it, and the reason is in
-# this file's own history: a `Decoder` is a large stack local, so where it lands
-# relative to a cache line is fixed for a process and different in the next one.
-# More passes cannot average that out, because it does not vary within a run.
+# That 11.7% was diagnosed as a layout effect and left there, with three options
+# written down for whoever took it next: attack the variance, change the
+# estimator, or widen the band. **The first one was taken, and the diagnosis it
+# rested on turned out to be right in mechanism and wrong in scale** -- which is
+# worth recording, because acting on the scale as stated would have bought about
+# a fifth of the fix and looked like all of it.
 #
-# The bands were left where they are anyway, because the rule that made them is
-# a rule about a measurement and this is not the commit to re-take it in: the
-# task that removed the allocation should not also be the task that decides how
-# wide a decode-path gate should be. What the next person has to decide, and it
-# is a real decision rather than a formality:
+# The inferred cause was "a `Decoder` is a large stack local, so where it lands
+# relative to a cache line is fixed for a process and different in the next
+# one". A `Decoder` is 464 bytes with an `align_of` of 8, so the first half is
+# right. The cache *line* is not the unit. Three sweeps, each run inside a
+# single process so that nothing about the host could vary between the points
+# being compared:
 #
-#   * re-take the nine runs on a properly idle host and see whether 0.740 is
-#     still the centre -- these were taken with an editor and a browser
-#     resident, which the 2026-09-10 runs were not; or
-#   * apply the rule above to fresh data, which would say 9% for
-#     `modelled_share` and **17%** for `decode_share` -- and 17% is wide enough
-#     that the ratio stops being a gate, which is the argument for the first
-#     option and against reaching for the second; or
-#   * change what is measured rather than how widely: `decode`'s per-run
-#     variance is the whole of both problems, and it is the one component here
-#     whose cost depends on where the process happened to put its stack.
+#   * **Across one 64-byte line, the cost moved 3.0%** -- 20.74 to 21.36 ns, and
+#     reproducibly, with offset 16 the fast one at every repeat. Forcing the
+#     decoder to a 64-byte boundary, which is the obvious reading of the
+#     diagnosis, would have addressed about a fifth of the problem.
+#   * **Across the 4096-byte page, the cost moved 14%** -- 21.14 to 24.09 ns,
+#     with a slow band about a kilobyte wide and the whole pattern repeating
+#     exactly every 4096 bytes of stack. The unit is the page offset, which is
+#     to say which L1 sets the decoder occupies, and not the line offset.
+#   * **The slow kilobyte is somewhere else in the next process.** Two sweeps in
+#     two processes put it at page offsets 2320-3344 and 16-1680. It is a
+#     conflict against other data whose address is also a per-process accident,
+#     so pinning the decoder to any one offset does not fix it -- it only
+#     chooses which side of the same lottery to play.
+#
+# A fourth sweep ruled out the other suspect: walking the byte stream's own heap
+# alignment across a whole page, inside one process, moved the cost 2.7% with no
+# structure, most of it drift over the 35 seconds the sweep took. The existing
+# design of walking every instruction start really does handle that one, as
+# `benches/common/mod.rs` claims it does.
+#
+# So the fix is to do for the stack what this harness already does for the
+# stream: **measure every offset instead of whichever one the process was
+# given**. `decode_only` now cuts its pass into 64 chunks and runs each chunk one
+# recursion level deeper, spanning 13 KB of stack in 208-byte steps, which lands
+# on 61 of the 64 L1 sets. A pass reports the mean over the page rather than a
+# sample from it, and a mean over the page is a property of the decode path
+# instead of a property of this process.
+#
+# **What it bought, counted the way the question was asked.** Sixteen runs of
+# `cargo xtask bench` before and sixteen after, same host, same day, the harness
+# refusing what it refuses:
+#
+#                            before            after
+#     runs refused            1 of 16          1 of 16
+#     `decode` per-run spread  14.90%           2.75%
+#     decode_share outside     1 of 15          0 of 15   (band 9%, unchanged)
+#     straight_vs_hot outside  0 of 15          0 of 15   (band 5%, unchanged)
+#     cold_vs_hot outside      0 of 15          0 of 15   (band 4%, unchanged)
+#     modelled_share outside   1 of 15          0 of 15   (band 4%, unchanged)
+#
+# and the worst deviation any ratio managed from its own median across the
+# sixteen after-runs was 2.36%, against 12.04% for `decode_share` alone before.
+#
+# **What the band rule would say now**, which is the part worth reading twice.
+# Applied to fresh data -- twice the worst deviation, rounded up, floor 4% --
+# the sixteen after-runs ask for `decode_share` **4%**, `straight_vs_hot` 5%,
+# `cold_vs_hot` 5%, `modelled_share` 4%. The entry above this one recorded that
+# the same rule on the same machine wanted **17%** for `decode_share`, and said
+# that 17% is wide enough that the ratio stops being a gate. No band was
+# changed here in either direction: the ones recorded below were set on a
+# quieter day than this one, three of the four are at or inside what the rule
+# now asks, and `decode_share`'s 9% is left loose deliberately rather than
+# narrowed to 4% on a single day's runs. A band that tightens on one good
+# afternoon is how a gate becomes flaky, which is the failure this entry exists
+# to remove rather than to relocate.
+#
+# WHAT `decode` MEASURES NOW, WHICH IS WHAT A QUIETER NUMBER HAS TO ANSWER FOR
+#
+# A component made stable by measuring less is the performance version of a test
+# that cannot fail, so this is the part to check rather than to assume.
+#
+#   * **It decodes the same bytes, in the same order, through the same call.**
+#     The walk over the stream's instruction starts is continued across chunk
+#     boundaries, so a pass decodes byte-for-byte what it decoded before -- one
+#     fresh `Decoder::with_ip` per instruction over a 16-byte window, which is
+#     what the engine's decode loop constructs per instruction.
+#   * **The number went UP**: 22.87 ns against 21.51. The mean over the page is
+#     higher than the median sample of it, so what replaced the lottery is a
+#     larger figure and not a flattering one. About 0.8 ns of the 1.4 is the
+#     chunking rather than the averaging -- the identical chunking with every
+#     chunk left at depth 0 measured 0.8 ns above the unchunked loop.
+#   * **It still moves.** A `std::hint::spin_loop()` added to the workload's own
+#     per-decode path took `decode` from 21.5 to 58.82 ns (+173.5%) and put both
+#     ratios that contain it outside their bands, while `hot_loop` moved 0.1%
+#     and `fetch` -0.9%. The engine-side version of the same check -- one
+#     `spin_loop()` per instruction in `step_inner` -- took `hot_loop` to 100.19
+#     ns (+62.2%) and moved `decode_share` and `modelled_share` while leaving
+#     `decode` at 22.79. That is the right answer in both directions: this
+#     workload is the decoder's cost, and it is not blind to a decoder that got
+#     slower.
+#
+# **The engine's own hot loop does not have this problem**, and that was
+# measured rather than assumed before deciding not to sweep the other workloads.
+# Pushing `emu_start` down the stack one level at a time, 64 levels, in two
+# processes, produced no structure at all: 60 to 63 ns throughout, with three
+# isolated spikes that the second process did not reproduce at the same depths.
+# The sweep is applied to `decode` alone because `decode` is the only workload
+# here that was shown to need it, and a sweep costs something.
+#
+# WHAT IS LEFT, AND IT IS NOT DECODE
+#
+# Three things were seen while taking the runs above that this entry did not
+# fix, and naming them is more use than averaging them away.
+#
+# **The idle check cannot see a run that was slow all the way through.** An
+# earlier attempt at the sixteen after-runs overlapped a full `cargo test
+# --workspace` in another worktree on this machine. Five of those sixteen were
+# refused, correctly. **Three more were believed** -- and they had `hot_loop` at
+# 216 to 226 ns against 61.5, every workload three to four times its usual cost,
+# and every one of them reproducing its own fastest pass comfortably because the
+# machine was uniformly busy for the whole run rather than intermittently. The
+# check asks "did this workload's minimum happen more than once", which catches
+# a run that was interfered with in bursts and cannot catch a run that was
+# competing for the machine throughout. The sixteen runs the figures below come
+# from were taken behind an external gate that waits for the machine to be quiet
+# and records what it was doing during each one; that gate lives in this task's
+# report, not in `xtask`, and putting it there is open work.
+#
+# **`fetch` has an anomaly of its own, seen once.** One run in 31 measured
+# `fetch` at 11.00 ns against a 9.46-9.80 band, **uniformly across all nine
+# passes** -- 4.0% pass spread. A run disturbed from outside has a large pass
+# spread and the minimum estimator survives it. That one does not look
+# disturbed; it looks like a different constant, which is the same *class* of
+# per-process effect the decode one turned out to be. It has not been isolated,
+# and one occurrence is not enough to sweep on.
+#
+# **The engine group is not common-mode with the component group.** One run
+# measured the three engine workloads 6-8% high together while every component
+# workload stayed within 3%. `cold_line` maps nine megabytes of code, so the
+# engine group has a working set an unrelated process can evict and the tight
+# component loops do not. That is interference the ratios cannot divide out,
+# because it lands on the denominator harder than on the numerators -- and it is
+# the reason the three engine workloads, not `decode`, now set the floor under
+# how quiet this instrument can be.
+#
+# A RATIO OUTSIDE ITS BAND IS NOW MEASURED TWICE BEFORE IT IS BELIEVED
+#
+# The three runs above are all the same shape: `decode`, `fetch`,
+# `inst_bytes_buf` and `exec_check` at their ordinary costs, the three engine
+# workloads 5-11% slow together, and a per-pass spread under 3.5% -- the machine
+# was busy for the whole run, not in bursts. **The idle check cannot see that**,
+# because it asks whether each workload reproduced its own fastest pass, and a
+# uniformly busy run reproduces its own slow minimum beautifully.
+#
+# So `cargo xtask bench` now takes a **second measurement** whenever a ratio
+# lands outside its band, and fails only on a ratio that is outside in both. The
+# argument is the one this whole file is built on, applied one level up: an
+# identity that a rerun must reproduce is a gate, and a number nothing re-takes
+# is a diary. A transient is not reproduced. A regression is -- verified with an
+# injected `std::hint::spin_loop()`, one per instruction in `step_inner`, which
+# put `hot_loop` at 100.19 ns and `decode_share` and `modelled_share` outside
+# their bands in every measurement rather than in some of them.
+#
+# What it costs: about 18 seconds, and only on a run that already looks wrong.
+# What it buys, measured over the 47 believed runs behind the figures below: the
+# three `modelled_share` failures that were the host rather than the engine.
+# What it does not buy: anything against a *reproducible* problem, which is the
+# only kind that should be failing this command anyway.
+#
+# The remaining hole is named rather than closed. A confirmation run taken while
+# the same background load is still running reproduces the same disagreement,
+# and this command would then report a regression that is not one. It is a
+# narrower hole than the one it replaced -- it needs the interference to last
+# through two measurements instead of one -- and the person who hits it has the
+# `absolute:` lines printed above the verdict to recognise it by: a whole tree
+# that got slower is a build, and three engine workloads slow while four
+# component workloads are not is a machine.
+#
+# WHY EVERY ABSOLUTE MOVED IN THE COMMIT THAT CHANGED ONE WORKLOAD
+#
+# `straight_line` is 0.5% slower below than it was and `exec_check` 1.5%
+# faster, in a change that touched neither of them -- and on the noisier set
+# taken while this was being worked out, `straight_line` read 3.1% slow. That is
+# code layout:
+# `common/mod.rs` compiles into the same binary as every workload, and adding
+# functions to it moves the rest. It is the same family of effect as the one
+# this entry is about, one level up, and it is the reason the `absolute:` lines
+# are re-taken as a set whenever the harness is edited rather than one at a
+# time. The two engine ratios were re-centred for the same reason and their
+# bands were not touched.
 #
 # THE RUN ITSELF HAS TO HAVE HAPPENED ON AN IDLE MACHINE
 #
@@ -184,54 +342,72 @@
 # as a figure nothing re-takes.
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
-measured: 2026-09-11, the commit this file is part of (branched from 8249295), rustc 1.98.1 (48a229cea 2026-09-01)
+measured: 2026-09-11, the commit this file is part of (branched from 0a6521a), rustc 1.98.1 (48a229cea 2026-09-01)
 
-# The median, over eleven believed runs, of each run's fastest pass. Dated, not
-# compared; see the preamble. `hot_loop` at 61.78 ns is 16.19 M instructions per
+# The median, over the fifteen believed runs of sixteen, of each run's fastest
+# pass. Dated, not compared; see the preamble. `hot_loop` at 61.54 ns is 16.25 M
+# instructions per
 # second, against 7.65 M when this file was first written -- the whole of that
-# difference is one heap allocation per instruction, now gone.
-absolute: hot_loop 61.78
-absolute: straight_line 64.40
-absolute: cold_line 64.69
-absolute: decode 21.51
-absolute: fetch 9.60
-absolute: inst_bytes_buf 2.62
-absolute: exec_check 6.05
+# difference is one heap allocation per instruction, now gone. The set moved by
+# up to 1.5% in both directions when `decode_only` was rewritten, `decode` aside;
+# the preamble's last section is why a change to one workload moves the others.
+absolute: hot_loop 61.54
+absolute: straight_line 64.72
+absolute: cold_line 65.08
+absolute: decode 22.87
+absolute: fetch 9.52
+absolute: inst_bytes_buf 2.63
+absolute: exec_check 5.96
 
-ratio: decode_share 0.348 +/- 9%
+ratio: decode_share 0.3712 +/- 9%
 note: What fraction of an instruction is `Decoder::with_ip` plus `decode()`. It
 note: is the ceiling on what a decode cache can return from the decoder itself.
-note: It was 17.6% and it is now 34.8%, and **decode did not get slower** --
-note: 21.51 ns against 23.00, if anything faster. The instruction around it got
-note: twice as cheap, so the same decode is twice the share of it. That is the
-note: general shape of every ratio in this file after a win: the denominator is
-note: the whole instruction, so removing cost anywhere raises every share.
+note: It was 17.6%, then 34.8%, and it is now 36.7%, and **decode has not got
+note: slower at any point** -- 23.00, then 21.51, and 22.87 only because the
+note: workload now averages over the stack offsets it used to sample one of.
+note: The instruction around it got twice as cheap, so the same decode is twice
+note: the share of it. That is the general shape of every ratio in this file
+note: after a win: the denominator is the whole instruction, so removing cost
+note: anywhere raises every share.
+note: **This is the ratio that used to be unreliable**, and the preamble is the
+note: record of what that was and what was done about it. Across sixteen runs
+note: its worst deviation from its own median is now 1.73%, against 12.04%
+note: before, and it is inside its unchanged 9% band on all fifteen the harness
+note: believed.
 note: What it means for P4.1 is that a decode cache's ceiling *rose* -- there is
 note: now twice as much of an instruction it could return -- while the absolute
 note: it could return did not move at all. The cache got no better; everything
 note: it was competing against got better, and it is now the biggest single
 note: term in the model for the first time.
 
-ratio: straight_vs_hot 1.041 +/- 5%
+ratio: straight_vs_hot 1.0488 +/- 5%
 note: A 1025-address loop against a 3-address loop. It is 1.04, so today the
 note: cost of an instruction still does not depend on whether its address
 note: repeats -- there is nothing a cache has already done. **This is the ratio
 note: a decode cache must move**, and it is why it is recorded: P4.1 landing and
 note: this staying at 1.04 would mean the cache is not working.
-note: It was 0.986 and is now 1.041. Both say the same thing -- the two
-note: workloads cost within a few percent of each other -- and the 5.6% that
-note: separates them is the allocation having been a slightly larger share of
-note: the 3-address loop than of the 1025-address one, which is a fact about
-note: the allocator's locality and not about caching.
+note: It was 0.986, then 1.041, and is now 1.0532. All three say the same
+note: thing -- the two workloads cost within a few percent of each other -- and
+note: the 5.6% between the first two is the allocation having been a slightly
+note: larger share of the 3-address loop than of the 1025-address one, which is
+note: a fact about the allocator's locality and not about caching. The 1.2%
+note: since is code layout in the bench binary, not a change to either
+note: workload; the preamble's last section is the argument.
 
-ratio: cold_vs_hot 1.051 +/- 4%
+ratio: cold_vs_hot 1.0573 +/- 4%
 note: The same claim against a workload with *no* address reuse at all: three
 note: million instructions, each executed exactly once, nine megabytes of
 note: mapped code. Also 1.05. The 1024-body loop is not a decode cache's worst
 note: case -- 1025 entries fit in any cache worth building -- so this workload
 note: exists to be the one that is.
+note: One of the 16 runs behind this figure landed outside the 4% band, at
+note: +5.81%, and it is the run in which all three engine workloads came out
+note: 6-8% high together while the components did not. The preamble's "what is
+note: left" section says why that is interference the ratio cannot divide out
+note: rather than anything about the engine, and the band was not widened for
+note: it.
 
-ratio: modelled_share 0.740 +/- 4%
+ratio: modelled_share 0.7616 +/- 4%
 note: `(decode + fetch + inst_bytes_buf + 2 x exec_check) / hot_loop`: the parts
 note: of the decode path, over the whole instruction. `exec_check` counts twice
 note: because `check_executable` is called once in `step_inner` and once per
@@ -242,17 +418,24 @@ note: instruction, moving iced's `Instruction` out of the decode function, the
 note: RIP update. So the model does not close, and it was never meant to: it is
 note: a model of the decode path, and what it says is that **the decode path is
 note: nearly three quarters of an interpreted instruction**.
-note: It was 62.5%, and it rose while the engine got *faster*, which is worth
-note: being clear about: the term that left the model was the biggest one in it
+note: The 62.5% to 74.0% step happened while the engine got *faster*, which is
+note: worth being clear about: the term that left the model was the biggest one
 note: -- the per-instruction `Vec`, at 36.14 ns -- and what replaced it,
-note: `inst_bytes_buf`, costs 2.62. The model's numerator fell from about 81.7
+note: `inst_bytes_buf`, costs 2.65. The model's numerator fell from about 81.7
 note: ns to about 45.8 while `hot_loop` fell from 124.9 to 61.8, and the second
 note: fell further. The share is a share; only the absolutes say who won.
-note: **This is the marginal band**, and the preamble says what has to be
-note: decided about it: two of the sixteen runs behind this figure landed
-note: outside a 4% band, the worst by 5.08%, and `decode`'s own 11.7% per-run
-note: spread is where all of it comes from. The band was not widened here.
-note: The largest single term is now decode, at 21.51 ns of the 45.8, which is
+note: It was 62.5%, then 74.0%, and is now 75.3%. The 1.3 points since are not
+note: a change in the decode path's share of an instruction: they are the
+note: numerator's largest term being measured differently. `decode` averages
+note: over stack offsets now instead of sampling one, which costs it 1.4 ns,
+note: and the preamble argues that the larger figure is the more honest one.
+note: **This used to be the marginal band**, outside on 2 of 16 with the worst
+note: at 5.08%, all of it from `decode`'s 11.7% per-run spread. That spread is
+note: now 2.75% and this ratio's worst deviation from its own median is 1.73%,
+note: inside its unchanged 4% band on all fifteen believed runs of sixteen.
+note: The band was not widened, and it was not narrowed either; the preamble
+note: says what the rule would now ask for and why that was left alone.
+note: The largest single term is now decode, at 22.87 ns of the 46.9, which is
 note: the first time that has been true. The second is the two permission
 note: checks together, at 12.1 -- more than fetch, and more than half of what a
 note: decode cache could ever return, which is the number P4.1 has to beat and
