@@ -560,12 +560,24 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dest_value = self.read_operand(inst, 0)?;
         let src_value = self.read_operand(inst, 1)?;
 
-        // Add dest + src and store in destination
         let sum = dest_value.wrapping_add(src_value);
-        self.write_operand(inst, 0, sum)?;
-
-        // Store original destination value in source
-        self.write_operand(inst, 1, dest_value)?;
+        // SDM: SRC ← DEST, then DEST ← TEMP. On one register the sum must be
+        // the last write, so `xadd rax, rax` ends with the sum (6 from 3), not
+        // the old value. But when DEST is a memory operand whose effective
+        // address is derived from the SRC register (`xadd [rax], rax`), writing
+        // SRC first would clobber that register before this handler recomputes
+        // the destination address, aiming the store at the wrong location. Real
+        // hardware resolves the address once, up front; a register destination
+        // has no such address, so only the register-destination case needs
+        // SRC-first ordering. Write the memory-destination case DEST-first,
+        // which resolves the address from the still-original registers.
+        if inst.op_kind(0) == OpKind::Register {
+            self.write_operand(inst, 1, dest_value)?;
+            self.write_operand(inst, 0, sum)?;
+        } else {
+            self.write_operand(inst, 0, sum)?;
+            self.write_operand(inst, 1, dest_value)?;
+        }
 
         // Update flags based on the addition
         self.update_flags_arithmetic_iced(dest_value, src_value, sum, false, inst)?;

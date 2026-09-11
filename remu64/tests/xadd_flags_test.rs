@@ -57,6 +57,15 @@ fn xadd_sets_addition_flags_not_subtraction_flags() {
 }
 
 #[test]
+fn xadd_on_one_register_doubles_it_because_src_is_written_first() {
+    // SDM: TEMP ← SRC + DEST; SRC ← DEST; DEST ← TEMP. На одном регистре
+    // последней пишется сумма. Измерено на хосте: `xadd rax, rax` при 3 → 6.
+    // Прежняя редакция писала DEST, потом SRC, и получала 3.
+    let (ecx, _, _) = flags_after(&[0x0F, 0xC1, 0xC9], 3, 0); // xadd ecx, ecx
+    assert_eq!(ecx, 6);
+}
+
+#[test]
 fn xadd_overflow_flag_drives_jge() {
     let mut engine = Engine::new(EngineMode::Mode32);
     engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
