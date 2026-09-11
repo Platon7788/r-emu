@@ -275,7 +275,7 @@ accident* is what it exists to prevent.
 
 | Env var | Effect |
 |---------|--------|
-| `REMU64_DIFF_ITERS`, `REMU64_DIFF_SEED` | Fuzz harder / reproduce a failure (deterministic, seeded SplitMix64). |
+| `REMU64_DIFF_ITERS`, `REMU64_DIFF_SEED` | Fuzz harder / reproduce a failure (deterministic, seeded SplitMix64). The default is **320**, and it is a measurement rather than a round number: `alu_forms` first reaches every flag rule it compares between 97 and 104 draws, `cases::` at exactly 196, and two of the seeds tried leave `sbb al,imm8` without a set `OF` at 256. What pins the *depth* is not this number but the eleven reach tallies on `Harness`, which assert what the draws reached rather than how many there were. |
 | `REMU64_REQUIRE_AVX=1` | Turn an AVX host-capability *skip* into a hard failure (use in CI on capable hardware). |
 | `REMU64_REQUIRE_AVX512F=1` | Same, for the AVX-512F comparisons. |
 | `REMU64_REQUIRE_MODE32=1` | Turn the 32-bit oracle's *skip* into a hard failure. It skips only where the host offers no 32-bit user code segment. |
