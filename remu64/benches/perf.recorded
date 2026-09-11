@@ -261,6 +261,160 @@
 # time. The two engine ratios were re-centred for the same reason and their
 # bands were not touched.
 #
+# THE DECODE CACHE, AND WHY THREE RATIOS WENT UP RATHER THAN DOWN
+#
+# P4.1 landed a decode cache: `Decoder::with_ip` is skipped for an address whose
+# bytes have not changed since it was last decoded. Nothing else is skipped --
+# the fetch, the `on_fetch` hook and both permission checks all still run on a
+# hit, which is what keeps a page unmapped between two executions of the same
+# address from executing anyway. `remu64/src/engine/decode_cache.rs` carries
+# that argument; this file carries the number.
+#
+# **The A/B, both halves taken in the same worktree on the same day**, minimum
+# estimator, machine quiet:
+#
+#                      no cache    cache     change
+#     hot_loop           61.68     44.67     1.38x faster
+#     straight_line      65.24     47.77     1.37x faster
+#     cold_line          65.45     72.74     1.11x SLOWER
+#     decode             23.02     22.78     unmoved
+#     fetch               9.62      9.47     unmoved
+#     inst_bytes_buf      2.66      2.63     unmoved
+#     exec_check          6.04      5.80     unmoved
+#
+# The four components not moving is how the win is known to be in the engine and
+# not in the host, the same check `a3c044e` used.
+#
+# **The ceiling was 1.59x and the result is 1.38x, and the gap is not waste.**
+# Removing all 22.78 ns of decode from 61.68 would leave 38.9; the measurement
+# says 44.67, so a hit costs about 5.8 ns -- one 64-byte entry read, an address
+# compare, and a comparison of the instruction's own bytes. That is the price of
+# the validation, and the validation is what makes the cache correct for
+# self-modifying code rather than merely fast for everything else.
+#
+# **The cost on code that never repeats an address is real and is 11%.** A miss
+# pays the lookup and then writes the entry it did not find, and `cold_line` is
+# three million instructions each executed exactly once over nine megabytes of
+# mapped code, so it pays that on every one of them and collects nothing. This
+# is the workload that exists to say so, and it is saying so. No real program is
+# this shape -- a function that runs twice already wins -- but the number is the
+# number, and a reader deciding whether to keep the cache on a streaming
+# decoder should take it seriously rather than take the `hot_loop` line alone.
+#
+# **THE RATIOS ROSE, AND THAT IS NOT THE DIRECTION IT IS NATURAL TO EXPECT.**
+# The brief for this row predicted `decode_share` would fall, on the reasoning
+# that the engine gets faster while the `decode` workload does not. The
+# arithmetic goes the other way: `decode_share` is `decode / hot_loop`, and it
+# is the *denominator* that shrank. The same sentence is already in this file,
+# under `decode_share`, from the last time a win moved every share upward --
+# "the denominator is the whole instruction, so removing cost anywhere raises
+# every share". `decode_share` 0.3712 -> 0.5132, `modelled_share` 0.7616 ->
+# 1.0458, and `modelled_share` above 1.0 is not a contradiction: it is the sum
+# of five component costs measured *standing alone* over an instruction that no
+# longer pays one of them. The model has stopped being a decomposition of the
+# instruction and become a statement of what the instruction would cost without
+# the cache, which is a different and still useful thing -- and it is the reason
+# that ratio's note now says what it measures rather than what it decomposes.
+#
+# **`cold_vs_hot` is the one that says the cache works**, and it moved most:
+# 1.0573 -> 1.6431. Before, an instruction cost the same whether or not its
+# address repeated; now the no-reuse workload costs 1.63 times the total-reuse
+# one. `straight_vs_hot` stayed at 1.07, which is the *other* half of the same
+# fact: a 1025-address loop is still as cheap as a 3-address one, because 1025
+# entries fit.
+#
+# **No band was widened, and one of them is now tight.** The four bands below
+# are the ones set on 2026-09-10 and they are unchanged. The `ratio:` values are
+# the median over **nine** measurements of this code on a quiet machine; the
+# `absolute:` values are from the first three of those, which is why the two
+# disagree by up to 0.9% -- well inside every band, and the xtask test that
+# checks the absolutes imply the ratios is what holds that true.
+#
+# Worst deviation any ratio managed from its own median across the nine:
+#
+#     decode_share      1.25%       straight_vs_hot   0.85%
+#     cold_vs_hot       3.15%       modelled_share    0.84%
+#
+# **`cold_vs_hot` is now the noisy one**, where `decode_share` used to be.
+# `cold_line`'s run-to-run span went from 1.4% before the cache to 4.5% after,
+# and the mechanism is visible rather than inferred: the workload now walks a
+# 256 KB table alongside its nine megabytes of code, so it has that much more
+# working set for an unrelated process to evict. One of the nine runs put it at
+# +4.26% against the three-run centre and outside its band; **the confirmation
+# run did not reproduce it**, which is exactly the case that mechanism was built
+# for, and re-centring on all nine puts every one of the nine inside.
+#
+# Applied to this data, the band rule -- twice the worst deviation, rounded up,
+# floor 4% -- would ask `cold_vs_hot` for **7%** and the other three for 4%.
+# **Nothing was changed in either direction.** The options for the variance are
+# the ones the decode-spread entry above wrote down, the same three; the one
+# taken here is none of them, because the confirmation rule already absorbs a
+# transient and a band widened on nine runs of one afternoon is a band that
+# never gets narrowed again. Whoever sees this ratio fail *twice* on a quiet
+# machine has the mechanism named for them here and a fourth option: give
+# `cold_line` a table-sized working set of its own to walk, so that the table is
+# not the part of it that varies.
+#
+# **THE CACHE WAS SHOWN TO BE THE THING THAT MOVED, BY TURNING IT OFF.** The A/B
+# above compares two commits, which leaves room for the difference to be
+# somewhere else in the diff. So it was also taken the other way, by injection:
+# one line in `DecodeCache::lookup` making every lookup miss, nothing else
+# touched, the entry still written on every instruction.
+#
+#     workload         cache on    every lookup misses
+#     hot_loop           44.67          67.73     +51.6%
+#     straight_line      47.77          73.00     +52.8%
+#     cold_line          72.74          73.59      +1.2%
+#     decode             22.78          23.04      +1.1%
+#     fetch               9.47           9.46      -0.1%
+#     exec_check          5.80           5.83      +0.5%
+#
+# `cold_vs_hot` went back to 1.0865 and `decode_share` to 0.3402 -- which is to
+# say, to what this file recorded before P4.1 -- while the four component
+# workloads did not move. And `cold_line` not moving is the sharpest line in the
+# table: it never hit in the first place, so turning hitting off costs it
+# nothing, which is the same fact its 11% regression states from the other side.
+#
+# That variant also prices the two halves separately, which the commit-to-commit
+# A/B cannot. 67.73 against the 61.68 this workload measured with no cache in the
+# tree at all is the **insert** alone: about 6 ns to write a 64-byte entry that
+# is never read. 44.67 against 67.73 is the **hit**: about 23 ns, which is a
+# whole decode.
+#
+# HOW BIG THE TABLE IS, AND THE ONE THING THIS BENCH CANNOT SEE
+#
+# The cache is direct-mapped with 4096 entries of 64 bytes. Three sizes were
+# measured back to back in one session (medians of nine passes, the same binary
+# rebuilt for each):
+#
+#     entries    hot_loop   straight_line   cold_line
+#       4096       43.69        46.08         73.48
+#       1024       43.48        46.11         73.08
+#        512       43.39        71.20         70.99
+#
+# 512 loses `straight_line` outright -- 71.20 against 65.24 with no cache at
+# all, so at that size the cache is pure cost on a 1025-instruction loop. 1024
+# and 4096 are indistinguishable, and **the reason they are is an accident of
+# this benchmark that will not hold for real code**: `straight_line` is 1025
+# instructions of a uniform three bytes, so two of its instruction starts share
+# a direct-mapped slot only when their ordinals differ by a multiple of the
+# table size, since 3 is coprime to every power of two -- at 1024 entries
+# exactly one pair of its 1025 addresses collides. Real code has variable-length
+# instructions and no such protection. So this bench can show that 512 is too
+# small and cannot distinguish 1024 from 4096; 4096 was chosen for capacity
+# against a real working set, the table is allocated on first use, and a reader
+# with a workload that disagrees should move the constant on their own
+# measurement rather than on this one.
+#
+# **`cold_line` still measures what its name claims, and it is now the most
+# important of the three.** Its own doc comment already said it was the workload
+# that would judge a decode cache; it is, and it is the only one of the seven
+# that reports a cost rather than a win. `straight_line` measures less than its
+# name suggests, for the coprimality reason above: it cannot see a conflict
+# miss, so it is a capacity test and not an associativity one. A fourth workload
+# with realistic instruction lengths and a working set between 1024 and 4096
+# would see what neither of these does, and it is not here.
+#
 # THE RUN ITSELF HAS TO HAVE HAPPENED ON AN IDLE MACHINE
 #
 # `mutants.recorded` refuses a mutation run in which a phase never started,
@@ -342,101 +496,120 @@
 # as a figure nothing re-takes.
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
-measured: 2026-09-11, the commit this file is part of (branched from 0a6521a), rustc 1.98.1 (48a229cea 2026-09-01)
+measured: 2026-09-11, the commit this file is part of (branched from 85e062e), rustc 1.98.1 (48a229cea 2026-09-01)
 
-# The median, over the fifteen believed runs of sixteen, of each run's fastest
-# pass. Dated, not compared; see the preamble. `hot_loop` at 61.54 ns is 16.25 M
-# instructions per
-# second, against 7.65 M when this file was first written -- the whole of that
-# difference is one heap allocation per instruction, now gone. The set moved by
-# up to 1.5% in both directions when `decode_only` was rewritten, `decode` aside;
-# the preamble's last section is why a change to one workload moves the others.
-absolute: hot_loop 61.54
-absolute: straight_line 64.72
-absolute: cold_line 65.08
-absolute: decode 22.87
-absolute: fetch 9.52
+# The median, over three runs of the code this file is part of, of each run's
+# fastest pass. Dated, not compared; see the preamble. `hot_loop` at 44.67 ns is
+# 22.39 M instructions per second, against 16.25 M before the decode cache and
+# 7.65 M when this file was first written. The one figure that went the other
+# way is `cold_line`, up 11% because a workload with no address reuse pays for a
+# cache it never collects from; the four component workloads moved by at most
+# 1.0% and none of them is on the changed path.
+absolute: hot_loop 44.67
+absolute: straight_line 47.77
+absolute: cold_line 72.74
+absolute: decode 22.78
+absolute: fetch 9.47
 absolute: inst_bytes_buf 2.63
-absolute: exec_check 5.96
+absolute: exec_check 5.80
 
-ratio: decode_share 0.3712 +/- 9%
-note: What fraction of an instruction is `Decoder::with_ip` plus `decode()`. It
-note: is the ceiling on what a decode cache can return from the decoder itself.
-note: It was 17.6%, then 34.8%, and it is now 36.7%, and **decode has not got
-note: slower at any point** -- 23.00, then 21.51, and 22.87 only because the
-note: workload now averages over the stack offsets it used to sample one of.
-note: The instruction around it got twice as cheap, so the same decode is twice
-note: the share of it. That is the general shape of every ratio in this file
-note: after a win: the denominator is the whole instruction, so removing cost
-note: anywhere raises every share.
+ratio: decode_share 0.5132 +/- 9%
+note: What a full decode costs, over what an instruction costs. It used to be
+note: the ceiling on what a decode cache could return; since P4.1 it is the
+note: *record* of what one did return, read from the other side.
+note: It was 17.6%, then 34.8%, then 36.7%, and it is now 51.3%, and **decode
+note: has not got slower at any point** -- 23.00, 21.51, 22.87, 22.78. Every
+note: one of those steps is the denominator shrinking. The denominator is the
+note: whole instruction, so removing cost anywhere raises every share in this
+note: file, and this ratio has now been raised three times by three different
+note: wins without the thing it measures moving at all.
+note: The last step is the decode cache, which is the one case where reading
+note: this ratio naively goes wrong: at 51% it looks as though half of every
+note: instruction is still decode, and on `hot_loop` almost none of it is. What
+note: `decode` measures is one *uncached* decode standing alone; what
+note: `hot_loop` measures is an instruction that mostly does not pay for one.
+note: The honest reading is "an instruction now costs about twice what a decode
+note: costs, and a decode is something a repeated address no longer does".
 note: **This is the ratio that used to be unreliable**, and the preamble is the
-note: record of what that was and what was done about it. Across sixteen runs
-note: its worst deviation from its own median is now 1.73%, against 12.04%
-note: before, and it is inside its unchanged 9% band on all fifteen the harness
-note: believed.
-note: What it means for P4.1 is that a decode cache's ceiling *rose* -- there is
-note: now twice as much of an instruction it could return -- while the absolute
-note: it could return did not move at all. The cache got no better; everything
-note: it was competing against got better, and it is now the biggest single
-note: term in the model for the first time.
+note: record of what that was and what was done about it. Its worst deviation
+note: from its own median across the nine runs behind the figures above is
+note: 1.25%, against 12.04% before the stack sweep, inside its unchanged 9%
+note: band.
 
-ratio: straight_vs_hot 1.0488 +/- 5%
-note: A 1025-address loop against a 3-address loop. It is 1.04, so today the
-note: cost of an instruction still does not depend on whether its address
-note: repeats -- there is nothing a cache has already done. **This is the ratio
-note: a decode cache must move**, and it is why it is recorded: P4.1 landing and
-note: this staying at 1.04 would mean the cache is not working.
-note: It was 0.986, then 1.041, and is now 1.0532. All three say the same
-note: thing -- the two workloads cost within a few percent of each other -- and
-note: the 5.6% between the first two is the allocation having been a slightly
-note: larger share of the 3-address loop than of the 1025-address one, which is
-note: a fact about the allocator's locality and not about caching. The 1.2%
-note: since is code layout in the bench binary, not a change to either
-note: workload; the preamble's last section is the argument.
+ratio: straight_vs_hot 1.0693 +/- 5%
+note: A 1025-address loop against a 3-address loop. It is 1.07, and **it is the
+note: only one of the four that P4.1 did not move** -- which is the right
+note: answer and not a disappointment. The record used to say "this is the ratio
+note: a decode cache must move"; that was wrong about which ratio, and the
+note: correction is worth keeping rather than editing away. A cache with room
+note: for 1025 entries makes the 1025-address loop as cheap as the 3-address
+note: one, so the two fall together and their ratio stays where it was. The
+note: ratio that had to move is `cold_vs_hot`, and it did, by 55%.
+note: What this ratio does still measure is **capacity**: it is the line that
+note: goes red if the table is ever sized below the working set of an ordinary
+note: function. Measured, not assumed -- at 512 entries it reads 1.64 instead of
+note: 1.07, and the preamble carries the sweep.
+note: It was 0.986, then 1.041, then 1.0532, and is now 1.0693. All four say the
+note: same thing: the two workloads cost within a few percent of each other. The
+note: 5.6% between the first two is the allocation having been a slightly larger
+note: share of the 3-address loop than of the 1025-address one, which is a fact
+note: about the allocator's locality and not about caching; the 2.6% since is
+note: code layout in the bench binary and the cache's own per-hit cost falling
+note: on a slightly different mix of the two.
 
-ratio: cold_vs_hot 1.0573 +/- 4%
-note: The same claim against a workload with *no* address reuse at all: three
-note: million instructions, each executed exactly once, nine megabytes of
-note: mapped code. Also 1.05. The 1024-body loop is not a decode cache's worst
-note: case -- 1025 entries fit in any cache worth building -- so this workload
-note: exists to be the one that is.
-note: One of the 16 runs behind this figure landed outside the 4% band, at
-note: +5.81%, and it is the run in which all three engine workloads came out
-note: 6-8% high together while the components did not. The preamble's "what is
-note: left" section says why that is interference the ratio cannot divide out
-note: rather than anything about the engine, and the band was not widened for
-note: it.
+ratio: cold_vs_hot 1.6431 +/- 4%
+note: A workload with *no* address reuse at all -- three million instructions,
+note: each executed exactly once, nine megabytes of mapped code -- against one
+note: with total reuse. **This is the ratio the decode cache moved**, 1.0573 ->
+note: 1.6431, and it is the one to read first when asking whether the cache is
+note: doing anything. Before P4.1 an instruction cost the same either way; now
+note: an instruction whose address never repeats costs 1.63 times one whose
+note: address always does.
+note: It moved in both directions at once, and both halves are in the
+note: `absolute:` lines rather than in this ratio: `hot_loop` 61.68 -> 44.67,
+note: and `cold_line` 65.45 -> 72.74. **The second of those is a cost, not a
+note: rounding error.** A workload that never hits pays the lookup and then
+note: writes the entry it did not find, on every instruction, forever. 11% is
+note: what that came to here.
+note: Two warnings for whoever reads this next. It is **not** a figure of merit
+note: to be maximised: it would also rise if `cold_line` got worse for a reason
+note: nobody wanted, so it has to be read next to the two absolutes. And it is
+note: now the **noisiest** of the four -- 3.15% worst deviation from its own
+note: median across nine runs, against a 4% band -- because `cold_line` walks a
+note: 256 KB table alongside nine megabytes of code and has that much more
+note: working set for an unrelated process to disturb. One of those nine landed
+note: outside the band and the confirmation run did not reproduce it. The band
+note: was not widened; the preamble says why, what the band rule would ask for
+note: instead (7%), and what to do if it starts failing twice in a row on a
+note: quiet machine.
 
-ratio: modelled_share 0.7616 +/- 4%
-note: `(decode + fetch + inst_bytes_buf + 2 x exec_check) / hot_loop`: the parts
-note: of the decode path, over the whole instruction. `exec_check` counts twice
-note: because `check_executable` is called once in `step_inner` and once per
-note: fetched chunk inside the decode loop.
-note: The parts come to 74.0% and the remaining 26.0% is everything the model
-note: does not contain -- `execute_instruction`, the two hook calls per
-note: instruction, moving iced's `Instruction` out of the decode function, the
-note: RIP update. So the model does not close, and it was never meant to: it is
-note: a model of the decode path, and what it says is that **the decode path is
-note: nearly three quarters of an interpreted instruction**.
-note: The 62.5% to 74.0% step happened while the engine got *faster*, which is
-note: worth being clear about: the term that left the model was the biggest one
-note: -- the per-instruction `Vec`, at 36.14 ns -- and what replaced it,
-note: `inst_bytes_buf`, costs 2.65. The model's numerator fell from about 81.7
-note: ns to about 45.8 while `hot_loop` fell from 124.9 to 61.8, and the second
-note: fell further. The share is a share; only the absolutes say who won.
-note: It was 62.5%, then 74.0%, and is now 75.3%. The 1.3 points since are not
-note: a change in the decode path's share of an instruction: they are the
-note: numerator's largest term being measured differently. `decode` averages
-note: over stack offsets now instead of sampling one, which costs it 1.4 ns,
-note: and the preamble argues that the larger figure is the more honest one.
+ratio: modelled_share 1.0458 +/- 4%
+note: `(decode + fetch + inst_bytes_buf + 2 x exec_check) / hot_loop`: five
+note: components of the decode path, each measured standing alone, over the
+note: whole instruction. `exec_check` counts twice because `check_executable` is
+note: called once in `step_inner` and once per fetched chunk inside the decode
+note: loop.
+note: **It is now greater than one, and that is a change in what it means rather
+note: than an error.** It was 62.5%, then 74.0%, then 75.3%, and it is 104.6%.
+note: The numerator is unchanged -- 46.15 ns of parts against 46.9 before -- and
+note: the denominator fell from 61.5 to 44.7 because the decode cache stopped
+note: the engine from paying one of those parts on a repeated address. So the
+note: model no longer decomposes an instruction. What it now states is the
+note: ratio of **what an instruction would cost if every part of the decode path
+note: ran** to **what one actually costs**, and 1.04 says those are now about
+note: equal on this workload: the cache gives back roughly what the parts it
+note: does not remove add up to.
+note: Read with the `absolute:` lines, which is the only way it is safe to read.
+note: The five parts are decode 22.78, the two permission checks 11.60 together,
+note: fetch 9.47 and the byte buffer 2.63. The cache removes the first of those
+note: on a hit and **nothing else** -- deliberately, because the fetch is what
+note: sees a page that was unmapped since the last execution and the checks are
+note: what refuse a page that may no longer be executed. So the 23.4 ns of
+note: permission checks, fetch and buffer is what is left to attack, and it is
+note: now the larger half of the model rather than the smaller.
 note: **This used to be the marginal band**, outside on 2 of 16 with the worst
 note: at 5.08%, all of it from `decode`'s 11.7% per-run spread. That spread is
-note: now 2.75% and this ratio's worst deviation from its own median is 1.73%,
-note: inside its unchanged 4% band on all fifteen believed runs of sixteen.
-note: The band was not widened, and it was not narrowed either; the preamble
-note: says what the rule would now ask for and why that was left alone.
-note: The largest single term is now decode, at 22.87 ns of the 46.9, which is
-note: the first time that has been true. The second is the two permission
-note: checks together, at 12.1 -- more than fetch, and more than half of what a
-note: decode cache could ever return, which is the number P4.1 has to beat and
-note: the number a check the decode loop could skip would remove outright.
+note: 2.75% since the stack sweep, and this ratio's worst deviation from its own
+note: median across the nine runs behind the figures above is 0.84%, inside its
+note: unchanged 4% band. The band was not widened, and it was not narrowed
+note: either.

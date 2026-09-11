@@ -9,13 +9,21 @@
 //!
 //! # What these measure, and why these shapes
 //!
-//! The open performance work on this engine is a decode cache. Whether that is
-//! worth building depends on two things no single benchmark can show: how much
-//! of an instruction's cost is decode — the ceiling on what a cache can return
-//! — and how much of a real workload re-executes addresses, which is how much
-//! of that ceiling it reaches. So the `engine` group runs three address-reuse
-//! shapes, from total reuse to none at all, and the `component` group takes the
-//! decode path apart into the pieces a cache would and would not remove.
+//! These shapes were chosen to decide whether a decode cache was worth
+//! building: how much of an instruction's cost is decode — the ceiling on what
+//! a cache can return — and how much of a real workload re-executes addresses,
+//! which is how much of that ceiling it reaches. So the `engine` group runs
+//! three address-reuse shapes, from total reuse to none at all, and the
+//! `component` group takes the decode path apart into the pieces a cache would
+//! and would not remove.
+//!
+//! **The cache exists now** (`src/engine/decode_cache.rs`, P4.1), and the same
+//! three shapes are what say what it did: `hot_loop` and `straight_line` got
+//! about 1.38x faster and `cold_line`, which never repeats an address, got 11%
+//! slower. The `component` group did not move at all, which is how the win is
+//! known to be in the engine rather than in the host. `benches/perf.recorded`
+//! is the record; the numbers are not repeated here, because a figure in a
+//! comment is a figure nothing re-takes.
 
 mod common;
 

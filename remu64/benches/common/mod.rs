@@ -48,7 +48,9 @@ const STREAM_BYTES: usize = 512;
 /// block that re-executes the same three addresses forever.
 ///
 /// This is a decode cache's best case: three distinct addresses, however many
-/// instructions you run.
+/// instructions you run. Measured: 61.68 ns per instruction before P4.1 and
+/// 44.67 after, on the reference host, which is the largest single win this
+/// workload has recorded since the per-instruction allocation went.
 pub fn hot_loop_code() -> Vec<u8> {
     let mut code = Vec::new();
     code.extend_from_slice(&INC_RAX);
@@ -86,6 +88,15 @@ pub fn straight_line_code(body: usize) -> Vec<u8> {
 /// cache can only cost. The 1024-body loop above is not this — 1025 addresses
 /// fit in any cache worth building — which is why this is a third workload
 /// rather than a footnote on the second.
+///
+/// **It was right, and it is the only workload here that reports a cost.**
+/// P4.1's decode cache took this one from 65.45 to 72.74 ns per instruction:
+/// every instruction pays a lookup that misses and then writes the entry it did
+/// not find, and none of them is ever executed again to collect on it. That is
+/// 11%, it is measured rather than estimated, and `benches/perf.recorded`
+/// carries it beside the 1.38x the same change bought on `hot_loop`. A reader
+/// weighing the cache for a workload that streams rather than loops should
+/// start from this line.
 pub fn cold_line_code(count: usize) -> Vec<u8> {
     let mut code = Vec::with_capacity(count * INC_RAX.len());
     for _ in 0..count {

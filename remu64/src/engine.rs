@@ -25,6 +25,7 @@
 //! does not.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
+mod decode_cache;
 mod evex;
 pub(crate) mod instructions;
 
@@ -34,6 +35,7 @@ use crate::DEFAULT_PAGE_SIZE;
 use crate::OwnedMemory;
 use crate::cpu::DescriptorTableRegister;
 use crate::cpu::{CpuState, Flags, Register};
+use crate::engine::decode_cache::DecodeCache;
 use crate::error::{AccessKind, EmulatorError, Result};
 use crate::hooks::{
     CpuidOutcome, DescriptorTable, DescriptorTableOutcome, FaultOutcome, HookAction, HookManager,
@@ -145,6 +147,18 @@ pub struct Engine<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// the entry of a run, so [`Engine::stop_requested`] still answers
     /// truthfully after the run a stop ended.
     stop_requested: bool,
+    /// Decoded instructions, keyed by address and **validated against the bytes
+    /// on every hit**, so that nothing a caller or a hook does to
+    /// [`memory`](Self::memory) can make it answer with a stale instruction.
+    ///
+    /// Private, derived, and observable only as speed: it changes when bytes
+    /// are decoded and never which encodings dispatch or how. It lives on the
+    /// engine rather than on a run so that it survives across
+    /// [`emu_start_with_hooks`](Self::emu_start_with_hooks) calls — a host that
+    /// calls one guest function ten thousand times is the shape `rdex` has.
+    /// Cloning an engine gives the clone an empty one; see
+    /// `engine::decode_cache`.
+    decode_cache: DecodeCache,
 }
 
 impl Engine<OwnedMemory, DEFAULT_PAGE_SIZE> {
@@ -161,6 +175,7 @@ impl Engine<OwnedMemory, DEFAULT_PAGE_SIZE> {
             memory: OwnedMemory::new(),
             mode,
             stop_requested: false,
+            decode_cache: DecodeCache::new(),
         }
     }
 }
@@ -179,6 +194,7 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
             memory,
             mode,
             stop_requested: false,
+            decode_cache: DecodeCache::new(),
         }
     }
 
@@ -1474,6 +1490,33 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// chunk of 15 that says `NoMoreBytes` would need a 16-byte instruction, so
     /// the first chunk is at most 14 whenever there is a second one.
     /// `decode_buffer_test.rs` runs that case.
+    ///
+    /// # The decode cache, and where in this loop it is allowed to sit
+    ///
+    /// Since P4.1 the `Decoder::with_ip` below is skipped for an address whose
+    /// bytes have not changed since the last time it was decoded; `decode_cache`
+    /// carries the design and, more to the point, the argument that it cannot
+    /// go stale. Two things about its *placement* belong here rather than
+    /// there, because they are facts about this loop:
+    ///
+    /// * **It is the last thing in the iteration, not the first.** A hit
+    ///   happens after both `stop_requested` checks that precede it, after
+    ///   `fetch_with_hooks` (so `on_fetch` fires, and an unmapped or unreadable
+    ///   page still faults), and after `check_executable` (so a page that has
+    ///   been made non-executable since the last execution still refuses). A
+    ///   cache consulted at the top of this function would skip all four, and
+    ///   the last of those is a permission check: skipping it on a hit would be
+    ///   a security hole invented by an optimisation.
+    /// * **A straddling instruction is validated against both of its pages**,
+    ///   because the lookup is inside the loop and the first iteration's window
+    ///   is shorter than the cached instruction, so it misses; the hit can only
+    ///   happen on an iteration whose accumulated window covers the whole
+    ///   instruction, and reaching that iteration means the continuation page
+    ///   was fetched and checked on this execution too. `tests/mem_fault_test.rs`
+    ///   and `tests/decode_cache_test.rs` pin that from the outside.
+    ///
+    /// What is cached is the instruction's own `inst.len()` bytes and not the
+    /// fetch window, so patching the *next* instruction does not evict this one.
     fn decode_instruction_with_page_boundaries(
         &mut self,
         rip: u64,
@@ -1577,13 +1620,50 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 )));
             }
 
+            // The decode cache, and **everything above this line still ran**.
+            // The stop checks, the fetch with its `on_fetch` hook and its two
+            // fault offers, and `check_executable` on this chunk's page are all
+            // behind us; a hit skips `Decoder::with_ip` and nothing else. That
+            // is what keeps a page unmapped or de-executabled between two runs
+            // of the same address from being executed anyway.
+            //
+            // The bytes just fetched are the validation. See
+            // `engine::decode_cache` for why this is a validated cache rather
+            // than an invalidated one — the short version is that
+            // `Engine::memory` is a public field over a public trait, so there
+            // is no complete list of events to flush on.
+            if let Some(inst) =
+                self.engine
+                    .decode_cache
+                    .lookup(rip, bitness, &inst_bytes[..inst_len])
+            {
+                return Ok(DecodeOutcome::Decoded(inst));
+            }
+
             // Try to decode with current bytes
             let mut decoder =
                 Decoder::with_ip(bitness, &inst_bytes[..inst_len], rip, DecoderOptions::NONE);
             let inst = decoder.decode();
 
             match decoder.last_error() {
-                iced_x86::DecoderError::None => return Ok(DecodeOutcome::Decoded(inst)),
+                iced_x86::DecoderError::None => {
+                    // Only the instruction's own `inst.len()` bytes are what
+                    // the cache compares, even though a fixed-width prefix of
+                    // the buffer is what gets stored: the tail of the fetch
+                    // window belongs to whatever comes next, and comparing it
+                    // would turn every patch of a *following* instruction into
+                    // a miss here.
+                    //
+                    // `first_chunk` cannot fail — `BUFFER_LEN` is
+                    // `MAX_INSTRUCTION_LEN + CHUNK_SIZE` — and if it ever did,
+                    // not caching is the right answer for a cache.
+                    if let Some(head) = inst_bytes.first_chunk::<MAX_INSTRUCTION_LEN>() {
+                        self.engine
+                            .decode_cache
+                            .insert(rip, bitness, inst.len(), head, inst);
+                    }
+                    return Ok(DecodeOutcome::Decoded(inst));
+                }
                 iced_x86::DecoderError::InvalidInstruction => {
                     // iced still reports how many bytes it consumed before
                     // giving up, which is what lets `on_invalid` skip past

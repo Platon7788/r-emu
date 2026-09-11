@@ -847,25 +847,37 @@ blocks it is worse than an item marked todo, because it stops being scheduled.
 Baseline on the reference host, rustc 1.98.1: **130.78 ns/insn**, 7.65 M insn/s, of which decode
 is **17.6%** — not the 29% quoted before it was measured. That reorders everything below.
 
-- [ ] **P4.0 The per-instruction `Vec`, and it is worth more than the cache below.**
-  `decode_instruction_with_page_boundaries` (`engine.rs:1431`) allocates a fresh `Vec` for every
-  instruction before handing bytes to the decoder. Replacing it with a stack buffer — about ten
-  lines — was measured at **130.78 → 75.41 ns, 1.73×**, on *every* workload shape, cached or
-  cold, with the differential oracle's 483 cases and the page-boundary tests green. Task 83
-  measured it and reverted it deliberately: it is a `remu64/src` change and wants its own row
-  rather than a footnote in a benches commit. **Do this before P4.1.** It beats the decode
-  cache's own ceiling, and it beats it on the shape where a cache buys nothing.
-  Note for whoever takes it: the micro-bench prices that allocation at 36.14 ns and removing it
-  bought 55 — a component measured alone under-prices itself, so re-measure end to end rather
-  than trusting the part.
-- [ ] **P4.1 The decode cache** (`docs/ROADMAP.md` 3B). Its gate **must** include a
-  self-modifying-code case: an obfuscator rewrites its own bytecode, so invalidation is what
-  makes that workload correct rather than merely fast. Recorded here so the cache's author
-  inherits the requirement rather than discovering it.
-  **Its ceiling is now measured, and it is smaller than it looked.** Decode alone is **1.21×**;
-  decode plus fetch plus the allocation above is 2.13× on a workload that re-executes addresses
-  and **1.00× on code that never repeats one**. A cache that returns less than that on the hot
-  loop has left something on the table, and one that claims more is measuring the harness.
+- [x] **P4.0 The per-instruction `Vec` — done 2026-09-11, `a3c044e`**, and it was worth more than
+  the cache below, as this row said it would be.
+  `decode_instruction_with_page_boundaries` allocated a fresh `Vec` for every instruction before
+  handing bytes to the decoder; a fixed 31-byte stack buffer replaced it. Measured by controlled
+  A/B on one harness binary — seven runs against the `Vec`, eleven against the buffer —
+  **124.88 → 63.79 ns, 1.96×**, on *every* workload shape, cached or cold, while `decode`,
+  `fetch` and `exec_check` did not move. The row's own estimate of 1.73× was 18% pessimistic
+  about its own result, which is the argument for a number a command re-takes.
+  Its warning held too: the micro-bench prices that allocation at 36.14 ns and removing it bought
+  61 — a component measured alone under-prices itself. `benches/perf.recorded` carries both, and
+  `tests/decode_buffer_test.rs` is what holds the buffer's size bound honest.
+- [x] **P4.1 The decode cache — done 2026-09-11.** `remu64/src/engine/decode_cache.rs`:
+  direct-mapped, 4096 entries of one cache line each, keyed on the address and **validated
+  against the bytes on every hit**. Measured A/B on the reference host, machine quiet, four
+  component workloads unmoved throughout: `hot_loop` **61.68 → 44.67 ns (1.38×)**,
+  `straight_line` 65.24 → 47.77 (1.37×), and `cold_line` **65.45 → 72.74, an 11% cost** on code
+  that never repeats an address. `benches/perf.recorded` carries the record, the three-way
+  table-size sweep, and the injection that shows the number belongs to the cache.
+  **The SMC requirement this row carried is met, and it turned out to be the whole design.**
+  There is no invalidation list, because there cannot be a complete one: `Engine::memory` is a
+  public field over a public trait, and `write`, `write_code`, `map`, `unmap`, `protect`,
+  `find_region_mut`'s raw `&mut [u8]`, `CowMemory`'s overlay and `reset_to_base`, and any
+  `MemoryTrait` implemented outside this crate can all change the bytes at an address with no
+  call the engine sees — as can a `HookManager`, which holds `&mut Engine`. So the cache compares
+  the bytes it decoded against the bytes just fetched, and a hit is impossible when they differ.
+  `remu64/tests/decode_cache_test.rs` is the gate: fifteen cases, each executing an address,
+  changing it, and executing it again. Shown red three ways — validation off (10 of 15 fail),
+  the lookup hoisted above `check_executable` (1 of 15, **and nothing else in the 2400-test
+  suite**), and the naive lookup-before-fetch (12 of 15).
+  Its measured ceiling was 1.59× and the result is 1.38×; the gap is the ~5.8 ns a validated hit
+  costs, which is what buys the correctness half.
 - [ ] **P4.2 `convert_register` → lookup table.** The benches this row asked for exist, so the
   change is now judgeable; `cargo xtask bench` is the judge and `exec_check` (6.19 ns) is the
   line it should move.
@@ -888,9 +900,9 @@ is **17.6%** — not the 29% quoted before it was measured. That reorders everyt
     that reported success for writes the peer refused — this row's own demonstration of rule 4.
 
   **What Stage 7 still does not have is the workbench itself**: these are the primitives it was to
-  be built from. The decode cache (P4.1) and the SMC gate are the remaining prerequisites, and a
-  preset that makes CPUID *look* like real silicon was deliberately not built — see `c9c7e43`'s
-  message for the five anti-analysis surfaces it would leave open.
+  be built from. The decode cache and the SMC gate were the remaining prerequisites and both
+  landed with P4.1 above; a preset that makes CPUID *look* like real silicon was deliberately not
+  built — see `c9c7e43`'s message for the five anti-analysis surfaces it would leave open.
 
 ## Phase 5 — the things that make it a product rather than a program
 
@@ -1810,7 +1822,7 @@ the two disagree, the items are right and this is stale.
 | 16 | **Stage 6.7** the 32-bit ABI oracle | ~~blocked on a decision only the user can take: it needs `rustup target add i686-pc-windows-msvc`, which mutates the toolchain~~ — **falsified 2026-09-05: nothing blocks it.** `i686-pc-windows-msvc` is already installed for the pinned 1.98.0 toolchain and links and runs a 32-bit exe (PE machine `0x14c`); this row and the "Build targets" section at the top of this file had disagreed for some time and the section was the right one. ~~The item is unwritten, not blocked.~~ **Written 2026-09-06** — `rdex/tests/win32_abi_oracle.rs`, no child process and no IPC: nine compiler-emitted callees lifted with `PeImage` and run twice, once under `remu64` in `Mode32` and once on this CPU through the Mode32 excursion, plus all 126 registrations checked against the SDK's `_Name@N` decoration (92 `__stdcall` counts and 34 `__cdecl`, against 1,390 import libraries, 0 unresolved). **The 32-bit ABI is hardware-verified**, and the tree no longer says otherwise |
 | 17 | **Task 62** the join: run a 32-bit function out of a PE **and** out of a dump | **done.** `rdex/tests/win32_join_oracle.rs` plus `rdex/tests/win32_fixture/join32.rs`. One 32-bit fixture, run three ways: natively as a real WoW64 process (the reference — it prints its own answers, nothing is written down in the test), out of the PE through `PeProcess`, and out of a **full-memory** dump of that same process through `MinidumpLoader`. Seven agreeing comparisons, each naming its seam, with a floor under the count, a floor under the seam set, and a **zero cap on the could-not-run bucket**. Six mutations measured, one of them — the `FS` base taken from the layout band instead of `get_teb_address` — caught by **nothing else in the tree**. The reference could not be the ABI oracle's compatibility-mode excursion: measured here, a native x64 thread's `KGDT64_R3_CMTEB` (`0x53`) does not describe a readable 32-bit TEB, and `mov eax, fs:[0x18]` inside the excursion access-violates |
 | 17b | — | **all four cells of the 2×2 load and run**, at the oracle strength each has earned |
-| 18 | **P5.6** the publish/pin decision, **P5.2** `#![warn(missing_docs)]`, **P5.4** the TUI, **P4.1/P4.2** the decode cache and `convert_register` | product and performance work, none of it blocking a correctness claim |
+| 18 | **P5.6** the publish/pin decision, **P5.2** `#![warn(missing_docs)]`, **P5.4** the TUI, **P4.1/P4.2** the decode cache and `convert_register` | product and performance work, none of it blocking a correctness claim. **P4.0 and P4.1 are done** (`a3c044e` and the decode cache, 2026-09-11): together they took `hot_loop` from 124.88 to 44.67 ns per instruction, 2.80x, and the second of the two is a correctness change as much as a performance one — see its row above for why validation replaced invalidation. `P4.2` is what is left here |
 
 ### What P1.12 measured, and why it changes the two rows after it
 
