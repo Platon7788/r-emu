@@ -76,6 +76,16 @@ pub struct AppState {
 
     // Command mode
     pub command_input: Option<String>,
+
+    /// Skips the user has toggled with `s` this session, overriding the config
+    /// file's own list.
+    ///
+    /// Session state and not config state, deliberately: the provider rebuilds
+    /// [`crate::VmConfig`] from the TOML on every frame, so anything written
+    /// into that struct is erased by the next redraw. These are folded on top
+    /// of it by [`tracer::apply_skip_overrides`] each time, which is what makes
+    /// `s` survive a hot reload of the file it is overriding.
+    pub skip_overrides: crate::tracer::SkipOverrides,
 }
 
 impl AppState {
@@ -104,6 +114,52 @@ impl AppState {
     }
 }
 
+/// How long the inner event loop may block in
+/// [`crossterm::event::poll`](event::poll) before coming round again.
+///
+/// One number with three requirements on it, which is why it is a function
+/// with a name rather than an expression in the loop:
+///
+/// 1. **A seek in progress must not wait at all.** `goto_target` makes the
+///    *outer* frame loop the stepper — each frame advances the run by at most
+///    one `snapshot_interval` and redraws — so blocking here would not idle the
+///    process, it would stall the seek. `Duration::ZERO` is correct, and it is
+///    the only case in which it is.
+/// 2. **Serving `remu64-protocol` sets a latency floor.** The `else` arm of the
+///    poll is where [`ProtocolServer::process_requests`] runs, so this timeout
+///    is the worst case a remote memory read waits before anyone looks at the
+///    socket. [`PROTOCOL_POLL_INTERVAL`] is short enough that the wait is
+///    invisible next to a TCP round trip and long enough that the process
+///    sleeps between requests instead of spinning.
+/// 3. **An idle terminal must sleep.** With no seek and no listener the `else`
+///    arm only expires a status message and asks the provider whether the
+///    config file changed. Neither is urgent on a human scale, and the config
+///    watcher already debounces by 50 ms, so [`IDLE_POLL_INTERVAL`] adds
+///    nothing a user can perceive to a hot reload.
+///
+/// Before this task both arms were `Duration::ZERO`, with
+/// `from_millis(10)` commented out beside them. A zero timeout makes
+/// `event::poll` a non-blocking *test* rather than a wait, so the loop did a
+/// few microseconds of work and went straight round again — **a core spun for
+/// as long as the TUI was open**, whether or not anything was being traced.
+pub(crate) fn poll_timeout(goto_pending: bool, serving_protocol: bool) -> Duration {
+    if goto_pending {
+        Duration::ZERO
+    } else if serving_protocol {
+        PROTOCOL_POLL_INTERVAL
+    } else {
+        IDLE_POLL_INTERVAL
+    }
+}
+
+/// Worst-case delay before a request arriving on the `remu64-protocol` socket
+/// is looked at. See [`poll_timeout`].
+pub(crate) const PROTOCOL_POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+/// Worst-case delay before an idle TUI notices a config-file change or expires
+/// a status message. See [`poll_timeout`].
+pub(crate) const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
 pub struct App {
     state: AppState,
     config: crate::TuiConfig,
@@ -124,6 +180,7 @@ impl App {
             status_message: None,
             status_message_expires: None,
             command_input: None,
+            skip_overrides: crate::tracer::SkipOverrides::new(),
         };
 
         let protocol_server = if let Some(port) = config.tcp_port {
@@ -178,7 +235,14 @@ impl App {
 
             // Create fresh engine and setup for each frame - only time we call setup_engine
             let mut engine = Engine::new_memory(remu64::EngineMode::Mode64, memory.clone());
-            let config = setup_provider.setup_engine(&mut engine)?;
+            let mut config = setup_provider.setup_engine(&mut engine)?;
+            // The file first, then this session's `s` presses on top of it.
+            // Every frame, because `setup_engine` hands back a struct freshly
+            // built from the TOML and would otherwise drop them.
+            config.instruction_actions = tracer::apply_skip_overrides(
+                &config.instruction_actions,
+                &self.state.skip_overrides,
+            );
             // The run's own budget, taken from the config the provider just
             // built — which for the minidump provider is the config file, read
             // afresh on every frame. Read out here because `config` is about to
@@ -307,13 +371,10 @@ impl App {
 
             let mut event = None;
             loop {
-                let timeout = if self.state.goto_target.is_some() {
-                    std::time::Duration::ZERO
-                } else {
-                    // TODO handle refresh if new TCP packets OR delay 10 millis
-                    std::time::Duration::ZERO
-                    // std::time::Duration::from_millis(10)
-                };
+                let timeout = poll_timeout(
+                    self.state.goto_target.is_some(),
+                    self.protocol_server.is_some(),
+                );
                 if event::poll(timeout)? {
                     while event::poll(std::time::Duration::ZERO)? {
                         match event::read()? {
@@ -334,7 +395,7 @@ impl App {
                     }
                     // Process protocol server requests
                     if let Some(ref mut server) = self.protocol_server {
-                        server.process_requests(trace_result.memory_snapshot.as_ref().unwrap());
+                        server.process_requests(&trace_result.memory_snapshot);
                     }
                     // debug!("frame");
 
@@ -429,9 +490,28 @@ impl App {
                         self.handle_go_to_end();
                     }
                     KeyCode::Char('s') => {
-                        debug!("'s' key - toggle skip instruction");
-                        // TODO fix
-                        // toggle_skip_index = Some(self.state.current_trace_index());
+                        let index = self.state.current_trace_index();
+                        // Toggle against what the run *did*, not against the
+                        // override map: the config file has a say too, and an
+                        // index with no override is skipped or not according to
+                        // the file. Reading it back off the trace entry is also
+                        // the only answer that agrees with what the user can
+                        // see, since that flag is what the instruction panel
+                        // greys out.
+                        let currently_skipped = trace_result
+                            .get_entry(index)
+                            .map(|entry| entry.was_skipped)
+                            .unwrap_or(false);
+                        debug!(
+                            "'s' key - instruction {index} skip: {currently_skipped} -> {}",
+                            !currently_skipped
+                        );
+                        self.state.skip_overrides.insert(index, !currently_skipped);
+                        // Skipping changes what executes, so every snapshot
+                        // taken under the old list is now a state the run no
+                        // longer passes through. Same reasoning as a config
+                        // reload, and the same remedy.
+                        snapshots.clear();
                     }
                     KeyCode::Char(':') => {
                         debug!("':' key - enter command mode");
@@ -631,5 +711,77 @@ impl App {
         } else if let Ok(line_num) = trimmed.parse::<usize>() {
             self.state.goto_target = Some(Goto::Line(line_num));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An idle TUI must not spin a core.
+    ///
+    /// Red before this task: `App::run_app_with_provider`'s inner loop computed
+    /// its `event::poll` timeout as `Duration::ZERO` in *both* arms of an
+    /// `if`, with `from_millis(10)` commented out beside it — the author's own
+    /// diagnosis, left in the source. A zero timeout makes `event::poll` a
+    /// non-blocking test, so the loop ran a few microseconds of work and went
+    /// straight round again for as long as the terminal was open.
+    ///
+    /// The assertion is on the *sign*, not on the constant: any blocking wait
+    /// at all is the difference between a busy-poll and a sleep, and pinning
+    /// the exact millisecond count here would make the test a restatement of
+    /// the code rather than a statement about its behaviour.
+    #[test]
+    fn an_idle_loop_with_nothing_to_serve_blocks_rather_than_spinning() {
+        assert!(
+            poll_timeout(false, false) > Duration::ZERO,
+            "a zero timeout makes event::poll non-blocking, so the loop spins a \
+             core for as long as the TUI is open"
+        );
+    }
+
+    /// Serving `remu64-protocol` still must not spin.
+    ///
+    /// The `else` arm of the poll is where `ProtocolServer::process_requests`
+    /// is called, so this timeout is the worst-case latency a remote memory
+    /// read pays — which is why it is shorter than the idle one rather than
+    /// equal to it. It is still a real wait: the reason the loop was spinning
+    /// was never that the protocol needed it to.
+    #[test]
+    fn serving_the_protocol_shortens_the_wait_without_removing_it() {
+        let serving = poll_timeout(false, true);
+        let idle = poll_timeout(false, false);
+
+        assert!(
+            serving > Duration::ZERO,
+            "a remote-memory listener is not a reason to busy-poll"
+        );
+        assert!(
+            serving < idle,
+            "servicing requests every {serving:?} is the point of the shorter \
+             wait; it must not be the same as the idle {idle:?}"
+        );
+    }
+
+    /// A seek in progress is the one case that genuinely wants to come round
+    /// immediately.
+    ///
+    /// `goto_target` makes the *outer* frame loop the stepper: each frame
+    /// advances the run by at most one `snapshot_interval` and then redraws, so
+    /// blocking in `event::poll` here would not idle the process, it would stall
+    /// the seek. This case was already correct, and it is asserted so that a
+    /// later attempt to quiet the loop cannot quietly slow seeking down.
+    #[test]
+    fn a_seek_in_progress_does_not_wait_at_all() {
+        assert_eq!(
+            poll_timeout(true, false),
+            Duration::ZERO,
+            "with a goto pending the loop must fall through to the next frame"
+        );
+        assert_eq!(
+            poll_timeout(true, true),
+            Duration::ZERO,
+            "and a protocol listener does not change that"
+        );
     }
 }

@@ -177,7 +177,7 @@ where
     let value = usize::deserialize(deserializer)?;
     if value == 0 {
         return Err(serde::de::Error::custom(
-            "tracing.max_instructions must be at least 1: 0 stops the run before its first              instruction rather than meaning \"no limit\". Write a large number for an              effectively unbounded run",
+            "tracing.max_instructions must be at least 1: 0 stops the run before its first instruction rather than meaning \"no limit\". Write a large number for an effectively unbounded run",
         ));
     }
     Ok(value)

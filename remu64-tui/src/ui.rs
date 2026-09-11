@@ -78,9 +78,16 @@ pub fn draw<M: MemoryTrait + Clone, S: Symbolizer, H: TracerHook<M> + Clone>(
     );
     draw_log(f, stack_log_chunks[1], state, trace_result);
 
-    // Draw command bar if in command mode
-    if state.command_input.is_some() {
-        draw_command_bar(f, chunks[2], state);
+    // Draw command bar if in command mode.
+    //
+    // The binding that decides *whether* to draw it is the one the bar is drawn
+    // from. It used to be two: this `is_some()` and, three frames down in
+    // `draw_command_bar`, an `unwrap()` on the same field — reachable by the
+    // only keystroke that sets it, `:`. Not a live panic, because nothing
+    // between the two touches `command_input`; but `state` is `&mut` and passed
+    // to four other panels on the way, so nothing but reading the code said so.
+    if let Some(command) = &state.command_input {
+        draw_command_bar(f, chunks[2], command);
     }
 }
 
@@ -384,7 +391,7 @@ fn draw_stack<M: MemoryTrait + Clone, S: Symbolizer, H: Clone>(
 
         // Read real stack data from memory snapshot
         let mut lines = Vec::new();
-        let memory_snapshot = trace_result.memory_snapshot.as_ref().unwrap();
+        let memory_snapshot = &trace_result.memory_snapshot;
 
         for i in 0..num_entries {
             let addr = start + i as u64 * width;
@@ -703,6 +710,10 @@ fn draw_controls(f: &mut Frame, area: Rect, state: &AppState) {
             Span::raw("Switch Panel"),
         ]),
         Line::from(vec![
+            Span::styled("s: ", Style::default().fg(Color::Cyan)),
+            Span::raw("Toggle Skip"),
+        ]),
+        Line::from(vec![
             Span::styled("r: ", Style::default().fg(Color::Cyan)),
             Span::raw("Reset"),
         ]),
@@ -727,8 +738,8 @@ fn draw_controls(f: &mut Frame, area: Rect, state: &AppState) {
     f.render_widget(paragraph, area);
 }
 
-fn draw_command_bar(f: &mut Frame, area: Rect, state: &AppState) {
-    let command_text = format!(":{}", state.command_input.as_ref().unwrap());
+fn draw_command_bar(f: &mut Frame, area: Rect, command: &str) {
+    let command_text = format!(":{command}");
     let command_paragraph =
         Paragraph::new(command_text).style(Style::default().fg(Color::White).bg(Color::Black));
 
@@ -854,4 +865,163 @@ fn draw_log<M: MemoryTrait + Clone, H: TracerHook<M> + Clone>(
         .wrap(Wrap { trim: false });
 
     f.render_widget(paragraph, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{Goto, Panel};
+    use crate::test_support::{NoSymbolizer, Ram};
+    use crate::tracer::{InstructionActions, Snapshots, TraceRunner};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::widgets::ListState;
+    use remu64::hooks::NoHooks;
+    use remu64::memory::MemoryRegion;
+    use remu64::{CowMemory, Engine, EngineMode, memory::Permission};
+
+    const BASE: u64 = 0x0001_4000_0000;
+    const NOPS: usize = 0x100;
+
+    fn app_state() -> AppState {
+        let mut instruction_list_state = ListState::default();
+        instruction_list_state.select(Some(0));
+        AppState {
+            selected_panel: Panel::Instructions,
+            instruction_scroll: 0,
+            stack_scroll: 0,
+            instruction_list_state,
+            goto_target: None::<Goto>,
+            status_message: None,
+            status_message_expires: None,
+            command_input: None,
+            skip_overrides: Default::default(),
+        }
+    }
+
+    /// Render one full frame into `ratatui`'s in-memory backend and hand back
+    /// what a terminal would have shown, one string per row.
+    ///
+    /// This is how a terminal is tested here: `TestBackend` ships with the
+    /// `ratatui` this workspace already pins, needs no terminal and no new
+    /// dependency, and asserting on the rendered cells rather than on the
+    /// widget tree means a panel that is built but never laid out still fails.
+    fn render(state: &mut AppState) -> Vec<String> {
+        let mut backing = Ram(MemoryRegion::new(BASE, NOPS, Permission::ALL));
+        backing.write_code(BASE, &vec![0x90u8; NOPS]).unwrap();
+        let memory = CowMemory::new(backing);
+
+        let mut engine = Engine::new_memory(EngineMode::Mode64, memory.clone());
+        engine.cpu.rip = BASE;
+
+        let start_point = crate::app::Snapshot {
+            engine,
+            config: crate::VmConfig {
+                until_address: 0,
+                instruction_actions: InstructionActions::new(),
+                max_instructions: 8,
+                hooks: NoHooks,
+            },
+            instruction_index: 0,
+            logs: Vec::new(),
+        };
+
+        let mut snapshots = Snapshots::new();
+        let trace_result = TraceRunner {
+            start_point,
+            capture_idx_memory: Some(0),
+            capture_inst_range: Some((0, 8)),
+            snapshots: &mut snapshots,
+            snapshot_interval: 1000,
+            max_instructions: 8,
+        }
+        .run()
+        .expect("the trace runner itself does not fail");
+
+        let mut symbolizer = NoSymbolizer;
+        let mut terminal =
+            // Wide enough for the Controls panel, which is whatever is left of
+            // the right-hand half after the 51-column CPU panel: at 120 columns
+            // that is nine, and every line in it renders truncated.
+            Terminal::new(TestBackend::new(200, 44)).expect("TestBackend needs no terminal");
+        terminal
+            .draw(|f| {
+                draw(
+                    f,
+                    state,
+                    &trace_result,
+                    &memory,
+                    &mut symbolizer,
+                    "fixture.dmp @ 0x140000000",
+                )
+            })
+            .expect("a frame renders");
+
+        let buffer = terminal.backend().buffer().clone();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// The Controls panel lists every key the event loop acts on.
+    ///
+    /// Red when written: `s` had just become a working key — task 93 wired it
+    /// to the session skip overrides — and the on-screen help still listed only
+    /// the six it had before. A key that does something and is documented
+    /// nowhere is indistinguishable from one that does nothing, which is what
+    /// `s` had been since `TODO_REFACTOR.md` was written.
+    ///
+    /// The list is checked against the panel's own rendered text rather than
+    /// against a list in this test, so a key added to the loop and not to the
+    /// panel fails here rather than being noticed by a user.
+    #[test]
+    fn the_controls_panel_lists_every_key_that_does_something() {
+        let screen = render(&mut app_state()).join("\n");
+
+        for (key, what) in [
+            ("j/k", "navigate"),
+            ("u/d", "page"),
+            ("g/G", "seek"),
+            ("Tab", "switch panel"),
+            ("s: ", "toggle skip"),
+            ("r: ", "reset"),
+            ("q: ", "quit"),
+        ] {
+            assert!(
+                screen.contains(key),
+                "the Controls panel does not mention `{key}` ({what}), so the key \
+                 is indistinguishable from one that does nothing:\n{screen}"
+            );
+        }
+    }
+
+    /// The header names the session, and the command bar shows what is being
+    /// typed into it.
+    ///
+    /// A characterization test rather than a fix: both worked already. It is
+    /// here because `draw_command_bar` took its text from an `unwrap()` on
+    /// `AppState::command_input` guarded by a *separate* `is_some()` four
+    /// frames up, which task 93 collapsed into one binding — and the only way
+    /// to know that collapse changed nothing a user sees is to render it.
+    #[test]
+    fn the_header_and_the_command_bar_render_what_the_user_typed() {
+        let mut state = app_state();
+        state.command_input = Some("+250".to_string());
+        let screen = render(&mut state);
+
+        assert!(
+            screen[0].contains("fixture.dmp @ 0x140000000"),
+            "the header must name the session it is showing: {}",
+            screen[0]
+        );
+        let last = screen.last().expect("the frame has rows");
+        assert!(
+            last.contains(":+250"),
+            "the command bar must echo the keystrokes that reached it: {last}"
+        );
+    }
 }

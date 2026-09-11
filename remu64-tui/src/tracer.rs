@@ -332,8 +332,18 @@ pub enum TraceEnd {
 pub struct TraceResult<M: MemoryTrait + Clone, H: Clone> {
     /// Sparse trace storage - only contains entries for instructions that have been viewed/requested
     pub entries: HashMap<usize, TraceEntry>,
-    /// Memory snapshot at the selected instruction
-    pub memory_snapshot: Option<CowMemory<M>>,
+    /// The guest's address space as the UI should read it — the state at
+    /// `capture_idx_memory` when the run reached that instruction, and the
+    /// state the run ended in when it did not.
+    ///
+    /// **Not an `Option`, and that is the fix rather than an oversight.** It
+    /// was one until task 93, filled by a constructor that could not produce
+    /// `None`, and reached through with `unwrap()` by the event loop and the
+    /// stack panel. The optionality was real only inside
+    /// [`CapturingTracer`], where the snapshot has genuinely not been taken
+    /// yet; by the time a `TraceResult` exists the question is settled, so the
+    /// type settles it too.
+    pub memory_snapshot: CowMemory<M>,
     /// Error message if execution failed
     pub error_message: Option<String>,
     /// Why the run ended.
@@ -394,6 +404,60 @@ pub enum InstructionAction {
 /// changes how many instructions execute before the target invalidates every
 /// index after it.
 pub type InstructionActions = HashMap<usize, Vec<InstructionAction>>;
+
+/// A session's own skips, keyed by instruction index, overriding whatever the
+/// config file said about that index.
+///
+/// `true` means skip, `false` means run it *even though the file asks for a
+/// skip*. Absent means the file decides. Three states and not two, because the
+/// `s` key has to be able to undo a skip the file put there as well as add one
+/// the file did not — a bare `HashSet` of indices could only ever add.
+pub(crate) type SkipOverrides = HashMap<usize, bool>;
+
+/// Whether `index` is skipped under `actions`.
+pub(crate) fn is_skipped(actions: &InstructionActions, index: usize) -> bool {
+    actions.get(&index).is_some_and(|actions| {
+        actions
+            .iter()
+            .any(|action| matches!(action, InstructionAction::Skip))
+    })
+}
+
+/// Fold a session's [`SkipOverrides`] into the config file's
+/// [`InstructionActions`], producing the list the run actually obeys.
+///
+/// The file is the base and the session wins, which is the only ordering that
+/// lets `s` be a toggle: the provider rebuilds `VmConfig` from the TOML on
+/// every frame, so overrides applied the other way round would be erased by
+/// the next redraw.
+///
+/// Only `Skip` is overridden. Other actions at the same index — there are none
+/// today, and [`InstructionAction`] is an enum rather than a bool precisely so
+/// there can be — are carried through untouched, so a future action is not
+/// silently dropped by a keystroke that has nothing to do with it.
+pub(crate) fn apply_skip_overrides(
+    base: &InstructionActions,
+    overrides: &SkipOverrides,
+) -> InstructionActions {
+    let mut effective = base.clone();
+
+    for (&index, &want_skip) in overrides {
+        let actions = effective.entry(index).or_default();
+        actions.retain(|a| !matches!(a, InstructionAction::Skip));
+        if want_skip {
+            actions.push(InstructionAction::Skip);
+        }
+        if actions.is_empty() {
+            // An empty vector and an absent key must not be two ways of saying
+            // the same thing: `Config`'s own deserializer drops empty lists, so
+            // leaving one here would make a round trip through the config file
+            // change the map.
+            effective.remove(&index);
+        }
+    }
+
+    effective
+}
 
 pub struct CapturingTracer<'a, M: MemoryTrait + Clone, H: TracerHook<M>> {
     /// Sparse trace storage
@@ -520,20 +584,15 @@ impl<'a, M: MemoryTrait + Clone, H: TracerHook<M>> HookManager<CowMemory<M>>
             HookAction::Continue => {}
         }
 
-        // Check for actions on this instruction index
-        let mut was_skipped = false;
-        if let Some(actions) = self.config.instruction_actions.get(&self.instruction_index) {
-            for action in actions {
-                match action {
-                    InstructionAction::Skip => {
-                        debug!(
-                            "Skipping instruction {} at 0x{:x}",
-                            self.instruction_index, address
-                        );
-                        was_skipped = true;
-                    }
-                }
-            }
+        // Check for actions on this instruction index. One definition of the
+        // rule, shared with the UI's `s` key, so the two cannot drift over what
+        // counts as skipped.
+        let was_skipped = is_skipped(&self.config.instruction_actions, self.instruction_index);
+        if was_skipped {
+            debug!(
+                "Skipping instruction {} at 0x{:x}",
+                self.instruction_index, address
+            );
         }
 
         // Only capture trace entry if it's within our requested range
@@ -799,9 +858,15 @@ impl<M: MemoryTrait + Clone, H: TracerHook<M>> TraceRunner<'_, M, H> {
 
         Ok(TraceResult {
             entries: capturing_tracer.trace_entries,
+            // The mid-run capture if it fired, and the run's final memory if
+            // it did not — a capture index past the end of a run that stopped
+            // early is the ordinary case, not an error. `unwrap_or_else` and
+            // not `unwrap_or`, because the fallback clones a whole
+            // copy-on-write address space and must not be built when the
+            // capture already supplied one.
             memory_snapshot: capturing_tracer
                 .memory_snapshot
-                .or(Some(engine.memory.clone())),
+                .unwrap_or_else(|| engine.memory.clone()),
             error_message,
             end,
             trace_duration,
@@ -818,54 +883,11 @@ impl<M: MemoryTrait + Clone, H: TracerHook<M>> TraceRunner<'_, M, H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Ram;
     use remu64::EngineMode;
-    use remu64::error::EmulatorError;
-    use remu64::memory::{MemoryRegion, MemoryRegionMut, MemoryRegionRef, Permission};
+    use remu64::memory::{MemoryRegion, Permission};
     use std::cell::RefCell;
     use std::rc::Rc;
-
-    /// One fixed region of guest memory, and `Clone` — which `OwnedMemory` is
-    /// not, and the TUI requires because it snapshots the whole run.
-    #[derive(Clone)]
-    struct Ram(MemoryRegion);
-
-    impl MemoryTrait for Ram {
-        fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
-            self.0.as_ref().contains(addr).then(|| self.0.as_ref())
-        }
-
-        fn find_region_mut(&mut self, addr: u64) -> Option<MemoryRegionMut<'_>> {
-            if self.0.as_ref().contains(addr) {
-                Some(self.0.as_mut())
-            } else {
-                None
-            }
-        }
-
-        fn permissions(&self, addr: u64) -> remu64::Result<Permission> {
-            if self.0.as_ref().contains(addr) {
-                Ok(Permission::ALL)
-            } else {
-                Err(EmulatorError::UnmappedMemory {
-                    address: addr,
-                    size: 1,
-                    kind: AccessKind::Read,
-                })
-            }
-        }
-
-        fn map(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
-            Err(EmulatorError::InternalError("fixed layout".into()))
-        }
-
-        fn unmap(&mut self, _addr: u64, _size: usize) -> remu64::Result<()> {
-            Err(EmulatorError::InternalError("fixed layout".into()))
-        }
-
-        fn protect(&mut self, _addr: u64, _size: usize, _perms: Permission) -> remu64::Result<()> {
-            Err(EmulatorError::InternalError("fixed layout".into()))
-        }
-    }
 
     const BASE: u64 = 0x0001_4000_0000;
     /// 64 KiB of single-byte `nop`, so an unbounded run has 65536 instructions
@@ -910,6 +932,39 @@ mod tests {
         budget: usize,
         until_address: u64,
     ) -> (TraceResult<Ram, Steer>, usize) {
+        run_full(action, budget, until_address, None)
+    }
+
+    /// A short run that captures every instruction, so a test can ask what the
+    /// run did to one of them.
+    fn run_with_actions(actions: InstructionActions) -> (TraceResult<Ram, Steer>, usize) {
+        run_inner(HookAction::Continue, MAX, 0, None, Some((0, MAX)), actions)
+    }
+
+    fn run_full(
+        action: HookAction,
+        budget: usize,
+        until_address: u64,
+        capture_idx_memory: Option<usize>,
+    ) -> (TraceResult<Ram, Steer>, usize) {
+        run_inner(
+            action,
+            budget,
+            until_address,
+            capture_idx_memory,
+            None,
+            InstructionActions::new(),
+        )
+    }
+
+    fn run_inner(
+        action: HookAction,
+        budget: usize,
+        until_address: u64,
+        capture_idx_memory: Option<usize>,
+        capture_inst_range: Option<(usize, usize)>,
+        instruction_actions: InstructionActions,
+    ) -> (TraceResult<Ram, Steer>, usize) {
         let mut backing = Ram(MemoryRegion::new(BASE, NOPS, Permission::ALL));
         backing.write_code(BASE, &vec![0x90u8; NOPS]).unwrap();
 
@@ -921,7 +976,7 @@ mod tests {
             engine,
             config: crate::VmConfig {
                 until_address,
-                instruction_actions: InstructionActions::new(),
+                instruction_actions,
                 max_instructions: budget,
                 hooks: Steer {
                     action,
@@ -935,8 +990,8 @@ mod tests {
         let mut snapshots = Snapshots::new();
         let result = TraceRunner {
             start_point,
-            capture_idx_memory: None,
-            capture_inst_range: None,
+            capture_idx_memory,
+            capture_inst_range,
             snapshots: &mut snapshots,
             snapshot_interval: 1000,
             max_instructions: budget,
@@ -1129,5 +1184,127 @@ max_instructions = 0
         assert_eq!(seen, MAX);
         assert_eq!(result.snapshot.instruction_index, MAX);
         assert!(result.error_message.is_none());
+    }
+
+    /// Every completed run hands the UI a memory snapshot it can read, whether
+    /// or not a capture index was asked for and whether or not the run got
+    /// that far.
+    ///
+    /// This is the invariant `TraceResult::memory_snapshot` existed to carry
+    /// and did not state: the field was `Option<CowMemory<M>>`, the constructor
+    /// filled it with `.or(Some(engine.memory.clone()))` so it could never be
+    /// `None`, and two call sites — `app.rs`'s event loop and `ui.rs`'s stack
+    /// panel — reached through it with `unwrap()`. Not a live panic, which is
+    /// exactly why it was worth closing before it became one.
+    ///
+    /// Red by injection: replacing that `.or(Some(engine.memory.clone()))` with
+    /// `.or(None)` leaves every case below with no snapshot, and the two
+    /// production `unwrap()`s with nothing to unwrap. After the fix the field
+    /// is a `CowMemory<M>` and that injection no longer compiles, which is the
+    /// point — the guarantee moved from a constructor's habit into the type.
+    #[test]
+    fn every_run_carries_a_readable_memory_snapshot() {
+        let mut byte = [0u8; 1];
+
+        // No capture index at all: the UI still draws a stack, so it still
+        // needs memory to read it out of.
+        let (no_capture, _) = run_full(HookAction::Continue, MAX, 0, None);
+        no_capture
+            .memory_snapshot
+            .read(BASE, &mut byte)
+            .expect("the stack panel reads the guest through this snapshot");
+        assert_eq!(byte[0], 0x90);
+
+        // A capture index the run reaches.
+        let (reached, _) = run_full(HookAction::Continue, MAX, 0, Some(MAX / 2));
+        reached
+            .memory_snapshot
+            .read(BASE, &mut byte)
+            .expect("a snapshot taken mid-run is still a readable address space");
+        assert_eq!(byte[0], 0x90);
+
+        // A capture index past the end of the run, so the mid-run capture never
+        // fires and the fallback is what the UI gets.
+        let (never, _) = run_full(HookAction::Continue, MAX, 0, Some(MAX * 4));
+        never
+            .memory_snapshot
+            .read(BASE, &mut byte)
+            .expect("and a capture index the run never reached is not a reason to have none");
+        assert_eq!(byte[0], 0x90);
+    }
+
+    /// A session's skip overrides reach the run.
+    ///
+    /// `TODO_REFACTOR.md` listed the `s` key as "logic incomplete — skip
+    /// actions stored in app but not properly synchronised with provider", and
+    /// it was right in effect and wrong about the cause: nothing was stored
+    /// anywhere. The key handler's whole body was a `debug!` and two commented
+    /// lines. There was no synchronisation to complete.
+    ///
+    /// The three cases are the three states the override map has to be able to
+    /// express, and the third is the one a `HashSet<usize>` could not: undoing
+    /// a skip the *config file* asked for. Without it `s` would be a one-way
+    /// switch on exactly the instructions a user is most likely to want to
+    /// toggle back and forth.
+    #[test]
+    fn a_session_skip_override_adds_removes_and_defers_to_the_file() {
+        let mut from_file = InstructionActions::new();
+        from_file.insert(3, vec![InstructionAction::Skip]);
+        from_file.insert(4, vec![InstructionAction::Skip]);
+
+        let mut overrides = SkipOverrides::new();
+        overrides.insert(1, true); // add a skip the file did not ask for
+        overrides.insert(3, false); // undo a skip the file did ask for
+
+        let effective = apply_skip_overrides(&from_file, &overrides);
+
+        assert!(
+            is_skipped(&effective, 1),
+            "pressing `s` on an instruction the file says nothing about must skip it"
+        );
+        assert!(
+            !is_skipped(&effective, 3),
+            "and pressing it on one the file skips must run it — otherwise `s` is a one-way switch on the very instructions a user toggles most"
+        );
+        assert!(
+            is_skipped(&effective, 4),
+            "an index with no override is the file's business and must be left alone"
+        );
+        assert!(
+            !is_skipped(&effective, 2),
+            "and so is an index nobody mentioned"
+        );
+    }
+
+    /// An override does not merely change a map — it changes what executes.
+    ///
+    /// Through `TraceRunner`, because the map is only worth anything if
+    /// `CapturingTracer` reads it: the entry for the overridden index has to
+    /// come back flagged `was_skipped`, which is also what the instruction
+    /// panel greys out.
+    #[test]
+    fn an_overridden_skip_changes_what_the_run_does() {
+        let effective = apply_skip_overrides(&InstructionActions::new(), &{
+            let mut o = SkipOverrides::new();
+            o.insert(2, true);
+            o
+        });
+
+        let (result, _) = run_with_actions(effective);
+
+        assert!(
+            result
+                .get_entry(2)
+                .expect("instruction 2 is inside the captured range")
+                .was_skipped,
+            "the instruction the user pressed `s` on must be skipped by the run,              and flagged so the disassembly does not disagree with it"
+        );
+        assert!(
+            !result
+                .get_entry(1)
+                .expect("instruction 1 is inside the captured range")
+                .was_skipped,
+            "and its neighbours must not be"
+        );
     }
 }

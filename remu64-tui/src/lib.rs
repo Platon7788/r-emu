@@ -20,6 +20,8 @@ mod minidump_provider;
 /// with it — including its refusal of every write, which is the behaviour a
 /// remote-memory client most needs to get right.
 pub mod protocol_server;
+#[cfg(test)]
+mod test_support;
 mod tracer;
 mod ui;
 
@@ -39,8 +41,11 @@ pub trait VmSetupProvider {
     /// zero. A backing whose clone is expensive makes seeking expensive; one
     /// whose clone is *shallow over mutable state* makes seeking wrong.
     type Memory: MemoryTrait + Clone;
-    /// Turns addresses into names for the disassembly panel. `NoSymbolizer` is
-    /// a valid choice; the UI degrades to raw addresses.
+    /// Turns addresses into names for the disassembly panel. An
+    /// implementation that resolves nothing is a valid choice — the UI degrades
+    /// to raw addresses — and there is one in `remu64-tui/examples/idle_cpu.rs`
+    /// to copy. The workspace ships no `NoSymbolizer` type; this doc comment
+    /// claimed it did until task 93.
     type Symbolizer: Symbolizer;
     /// The consumer's own [`TracerHook`], carried on every
     /// [`VmConfig`] this provider produces.

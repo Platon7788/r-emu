@@ -34,6 +34,37 @@ use crate::config::ConfigLoader;
 pub struct MinidumpSetupProvider {
     config_loader: ConfigLoader,
     minidump_loader: MinidumpLoader<'static>,
+    display_name: String,
+}
+
+/// What the header line calls this session: the dump's file name and the
+/// function being traced out of it.
+///
+/// Both halves earn their place. The file name says *which capture*; the
+/// address says *which function of it*, and without it two windows open on two
+/// functions of one dump are indistinguishable — which is the state the TUI
+/// shipped in, because `display_name` returned `config.minidump_path`
+/// verbatim.
+///
+/// The directory is dropped rather than shortened. The header is a single line
+/// shared with the trace timing, the sparse-entry count and any status
+/// message, a Windows dump path is routinely longer than all of those
+/// together, and the config file already records where the dump lives. A path
+/// with no file-name component — a bare directory, or one ending in a
+/// separator — falls back to the whole string, because an empty header names
+/// nothing at all.
+///
+/// A free function rather than a method so that the formatting can be tested
+/// without a minidump on disk; `MinidumpSetupProvider` stores the result and
+/// rebuilds it on every hot reload, since both inputs come out of the file
+/// that just changed.
+pub(crate) fn format_display_name(minidump_path: &str, function_address: u64) -> String {
+    let file_name = Path::new(minidump_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(minidump_path);
+
+    format!("{file_name} @ {function_address:#x}")
 }
 
 impl MinidumpSetupProvider {
@@ -50,9 +81,15 @@ impl MinidumpSetupProvider {
         let config_loader = ConfigLoader::new(config_path)?;
         let minidump_loader = DumpExec::load_minidump(&config_loader.config.minidump_path)?;
 
+        let display_name = format_display_name(
+            &config_loader.config.minidump_path,
+            config_loader.config.function_address,
+        );
+
         Ok(Self {
             config_loader,
             minidump_loader,
+            display_name,
         })
     }
 }
@@ -139,13 +176,21 @@ impl VmSetupProvider for MinidumpSetupProvider {
     }
 
     fn check_reload_signal(&mut self) -> Result<bool> {
-        self.config_loader.check_watcher_changes()
+        let reloaded = self.config_loader.check_watcher_changes()?;
+        if reloaded {
+            // Both halves of the name come out of the file that just changed,
+            // so a header that kept the old one would be reporting a run that
+            // is no longer happening.
+            self.display_name = format_display_name(
+                &self.config_loader.config.minidump_path,
+                self.config_loader.config.function_address,
+            );
+        }
+        Ok(reloaded)
     }
 
     fn display_name(&self) -> &str {
-        // Create a static string from the minidump path
-        // Note: This is a bit of a hack, but works for this use case
-        &self.config_loader.config.minidump_path
+        &self.display_name
     }
 }
 
@@ -186,7 +231,7 @@ mod tests {
             );
             assert!(
                 call_site <= base - offset && call_site > base - offset - 16,
-                "rounding is downwards, into the mapping: {call_site:#x} for                  base {base:#x} and offset {offset:#x}"
+                "rounding is downwards, into the mapping: {call_site:#x} for base {base:#x} and offset {offset:#x}"
             );
         }
     }
@@ -226,5 +271,48 @@ mod tests {
             sample.tracing.max_instructions,
             crate::DEFAULT_MAX_INSTRUCTIONS
         );
+    }
+
+    /// The header names the dump and the function, not a file-system path.
+    ///
+    /// `TODO_REFACTOR.md` listed this as lost functionality and was right: the
+    /// provider returned `config.minidump_path` verbatim, so the one line the
+    /// TUI always shows was a directory listing — and it did not say which
+    /// function of that dump was being traced, which is the other half of what
+    /// identifies a session. Two windows open on two functions of the same dump
+    /// were indistinguishable.
+    ///
+    /// The full path is deliberately dropped rather than shortened: the config
+    /// file already names it, the header is one line shared with the trace
+    /// timing and any status message, and a Windows dump path is routinely
+    /// longer than the rest of the line put together.
+    #[test]
+    fn the_header_names_the_dump_file_and_the_function() {
+        let name = format_display_name(r"D:\dumps\Borderlands4.DMP", 0x1_4114_4EE0);
+
+        assert!(
+            name.contains("Borderlands4.DMP"),
+            "the dump has to be identifiable: {name}"
+        );
+        assert!(
+            !name.contains(r"D:\dumps"),
+            "but not by its whole path, which crowds out the rest of the header: {name}"
+        );
+        assert!(
+            name.contains("0x141144ee0"),
+            "and the function address is what distinguishes two traces of one dump: {name}"
+        );
+    }
+
+    /// A path with no file-name component still names something.
+    ///
+    /// `minidump_path` is free text from a TOML file, so it can be a bare
+    /// directory or end in a separator. Falling back to the whole string is
+    /// better than an empty header, and the address is still there either way.
+    #[test]
+    fn a_path_without_a_file_name_falls_back_to_the_whole_string() {
+        let name = format_display_name("relative/dir/", 0x140001000);
+        assert!(!name.is_empty());
+        assert!(name.contains("0x140001000"), "{name}");
     }
 }

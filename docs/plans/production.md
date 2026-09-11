@@ -2236,3 +2236,65 @@ the right instrument for a move at all — with instructions to stop when the pa
 thin the work across all of them, and to derive every class from a rule the SDM states separately
 rather than from the brief. Its most useful output will be a number this repository does not have:
 **at which `REMU64_DIFF_ITERS` the integer side starts reaching its own conditions.**
+
+## P5.4, and a TODO file that was lying about three of its five rows — 2026-09-11
+
+`remu64-tui` is the crate nothing in the gate exercises, because nothing in the gate is a terminal.
+Task 81 fixed the three defects reachable from the tracer's return type. This is the rest.
+
+**The busy-poll was real and is measured, not asserted.** Both arms of the `event::poll` timeout were
+`Duration::ZERO`, with the author's own `from_millis(10)` diagnosis sitting commented out beside
+them. The decision is now `app::poll_timeout(goto_pending, serving_protocol)` — a pure function, so
+it is testable without a terminal, and the three requirements it balances are in its doc comment
+rather than in a comment nobody reads: `ZERO` while a seek is pending (the outer loop *is* the
+stepper), 2 ms while serving `remu64-protocol` (that arm is where `process_requests` runs), 100 ms
+idle. The cost of the old shape, from two binaries identical but for that function's body, sampled
+10 s apart with `(Get-Process).CPU`:
+
+| | run 1 | run 2 |
+|---|---|---|
+| `Duration::ZERO` | 6.469 s CPU / 10.008 s = **64.6 % of a core** | 6.156 s = **61.6 %** |
+| after | 0.031 s = **0.3 %** | 0.500 s = **5.0 %** |
+
+The TUI could not be launched from a tool shell — `enable_raw_mode` needs a console handle — so the
+measurement runs through `remu64-tui/examples/idle_cpu.rs`, a provider over synthetic `nop`s driving
+the unmodified loop, started with `Start-Process` so it gets its own console. Worth keeping: it is
+the only way this crate's event loop can be measured non-interactively.
+
+**`TraceResult::memory_snapshot` no longer carries an `Option` its own constructor cannot leave
+empty.** Two `unwrap()`s went with it, and the injection that reddened the old shape
+(`called Option::unwrap() on a None value`) **no longer compiles** against the new one, which is the
+difference between a test and a type. Outside `#[cfg(test)]` the crate had only three `unwrap()`s;
+one more was keystroke-reachable (`ui.rs` `draw_command_bar`, reached by `:`, guarded by a *separate*
+`is_some()` four frames up) and was collapsed into one binding. The other two were left, with reasons.
+
+**Three of `TODO_REFACTOR.md`'s five rows were false.** Config hot-reloading, symbol resolution and
+config error reporting all work today — the row the brief ranked highest, symbol resolution, was the
+most stale of the three, and lists as *future* work a pointer-chain-with-symbols that `ui.rs` already
+does in three places. The skip toggle was **true in effect and wrong about the cause**: nothing was
+"stored in app but not synchronised", the `s` handler was a `debug!` and two commented-out lines. It
+is now a tri-state `AppState::skip_overrides` — so `s` can *undo* a skip the config file asked for,
+rather than being a one-way switch on exactly the instructions a user toggles most — folded on each
+frame by `tracer::apply_skip_overrides`. The display-name row was true and is fixed.
+
+The file is rewritten as a record of what each row turned out to be. A deleted row comes back from
+history; a row that says "this was checked on 2026-09-11 and was already working" does not.
+
+**How a terminal gets tested, decided and applied:** lift decisions into pure functions, render the
+rest into `ratatui::backend::TestBackend`, which ships with the pinned 0.30.2 — **no new dependency**.
+17 → 27 lib tests, every one of them shown red first.
+
+### Found and deliberately not fixed
+
+- **At 120 columns the Controls panel is nine columns wide and every line in it truncates.** It gets
+  whatever is left of the right-hand half after the fixed 51-column CPU panel. Found by the draw test,
+  whose first red was on `j/k` rather than on the key it was written for. The fixture renders at
+  200×44, so nothing else in the suite sees it.
+- **Breakpoints (P5.4's remaining feature) were not taken, and the reason is the deliverable.** The
+  brief's instruction — "a breakpoint is a set where there is currently one address, reuse
+  `until_address` rather than adding a second stop path" — is right up to the point where the set
+  meets `TraceEnd`. Today `ReachedStop` means *the trace is the whole function*, and that is only
+  true because every provider passes a return sentinel. A homogeneous set makes `on_pre_code` unable
+  to tell "returned" from "user paused", which revives precisely the confusion task 81 undid. The
+  design that does work — two labelled sources, one address check, `ReachedStop` carrying the address
+  that stopped it — is recorded in the report for whoever takes it.
