@@ -2096,3 +2096,94 @@ project it is empty.
 trusting, and the second as a design note. Neither is a row. If a sample ever contradicts either,
 that is worth recording here, because a confident document that turns out to be wrong is more
 expensive than no document.
+
+## The instruments, probed rather than trusted — 2026-09-11
+
+An audit item the queue did not have, and now does: **the suite's own instruments had never been
+made to fail.** A floor nobody has watched go red is a floor that might be arithmetic on a constant;
+a zero-cap nobody has watched go red might be counting an empty set for the wrong reason. Task 64's
+§7 enumerated the untried ones; task 86 closed seven numeric ratchets; **task 91 closed the rest of
+what was reachable in one pass and is the source of everything below.** Nothing was fixed in it, on
+purpose — a probing pass that also rewrites what it probes cannot be audited afterwards.
+
+### What it established
+
+- **`preflight` is sound**, injected two ways: an incapable `HostFacts` produced *at the seam that
+  feeds it* stops `cargo xtask gate` at `[1/5]` with exit 1 before any step runs, and making
+  `preflight` vacuous reddens all five of its unit tests. This is the load-bearing one: the ~20
+  `gate: all 5 steps passed` lines quoted in this week's commit messages are worth what they read
+  precisely because the step that refuses a host which cannot run the oracle has now been watched
+  to refuse.
+- **All thirteen zero-caps are live**, each shown red by moving the *measured quantity* — an engine
+  alignment rule, a handler's memory address, an exemption predicate, the solo marking, an aborting
+  test binary, the harness's operand vocabulary — rather than by moving the instrument.
+- **Eleven more numeric ratchets shown red**, plus `POPULATION_FLOOR` unplanned.
+- **§7's open question about the four `SKIPPED_KIND_*` ceilings, answered with evidence.** They are
+  not "ceilings in name only" and the pairing with a floor is not what makes them work: a row moving
+  between two *non-compared* skip classes leaves `compared` untouched, so no floor can see it and the
+  ceiling is the only thing that does. All four went red for exactly that motion with their floors
+  still sitting on their measurements.
+- **`CODE64_EXEMPT_CEILING` is unreachable by construction while the CODE64 gap list is empty** —
+  any widening captures a covered row and `contradicted` reports first. It is the right ratchet the
+  day that list is non-empty again, and it is the one that caught the 609 -> 126 correction. Record
+  it as covered-by-`contradicted`, not as unprobed.
+- **Two ratchets are sensitive but shadowed** (`CODE64_COVERED_FLOOR`, `CODE32_TWIN_FLOOR`): their
+  measured values fell below their floors while a stricter sibling did the reporting. Not a defect —
+  the run is red either way — but "never seen in a failure message" and "cannot fail" are different
+  statements, and only the first is true of them.
+
+### Three defects, and the one sentence they share
+
+> **An instrument that reports *which* inputs it consumed, without pinning *what* those inputs were
+> or *how much* work it did, can report an unchanged result about a changed tree.**
+
+- **D1 — the gate's tree digest walks `.rs` files only.** Measured against the real tree with the
+  real `tree_digest`: `remu64/tests/isa_surface.expected` can be rewritten and the digest stays
+  `3fc7e4e43e23e2fe (293 .rs files)`. That file is read *at run time* — there is no `include_str!`
+  anywhere under `remu64/` or `rdex/` — by census, alignment_rule, shape_equivalence, isa_surface and
+  cpuid_honesty. So **the gate can report green about a tree it did not test**, and the same holds for
+  `Cargo.toml`/`Cargo.lock` (which dependency versions were built), `rust-toolchain.toml` (which
+  compiler), `remu64-coverage/samples/` and `.githooks/`. This is task 64's second open question,
+  answered: yes, for the non-`.rs` half of the gate's inputs. Not mtime-shaped — a `sed -i` from a
+  neighbouring worktree moves the mtime and is still invisible.
+- **D2 — `TWIN_BLOBS_PROBED` is measured only at zero.** Cut 4 -> 1, every census number is
+  byte-identical and every test is green; a quarter of the probing work disappears and no number in
+  this repository moves. At 0 it fires. So the family separates "the probe ran nothing" from "the
+  probe ran", and nothing separates "ran once" from "ran four times".
+- **D3 — `DRAWS` is measured only near zero.** Halved 16 -> 8, `shape_equivalence` is green with
+  identical numbers. At 1 it fires, but only through the *destination* floors; the **source** sweep's
+  own ratchets do not move even at `DRAWS = 1`.
+
+D2 and D3 are the same defect in two files: **a constant that sets how much work an instrument does,
+pinned by nothing that counts the work.** The numbers these files report are about *which rows were
+asked*, never *how hard*.
+
+**Task 92 fixes all three**, with fixed acceptance criteria rather than a description: after the fix,
+`TWIN_BLOBS_PROBED = 3` must make the suite red through the new ratchet and not through an existing
+row floor, `DRAWS = 15` must do the same in the source sweep, and D1's new test must be shown red by
+reverting the extension list to `.rs`-only.
+
+### Two secondary findings worth keeping
+
+- `the_population_nothing_checks` reports **NOT MEASURED and passes** under a bare
+  `cargo test --test differential` whenever the sibling binaries are older than the library — which
+  is the state every probe that touches `remu64/src` leaves behind. This is the documented design and
+  `cargo xtask gate` sets `REMU64_REQUIRE_HANDWRITTEN_CENSUS=1`, so it is not a defect; it does mean
+  **a green `--test differential` run is a run in which that whole section measured nothing.**
+- `isa_surface`'s two tests answer different questions than their names suggest. Setting a CPUID bit
+  the engine does not back (MPX) left `every_claimed_code_is_buildable` green and reddened
+  `isa_surface_matches_the_expectation_file`. The buildability check is about the *harness's operand
+  vocabulary* and nothing else — a reader of the zero-cap's message ("add the kind to `build`") would
+  expect otherwise.
+
+### What is still unprobed, in priority order
+
+1. **The 30 roster modules under `tests/differential/`** (`LEAVE`-shape: a module whose cases could
+   all be deleted without a ratchet noticing). Needs a mutation sweep per module, hours each.
+2. **The generated authorities** — `xtask coverage`'s output and `mutants.recorded`. D1's fix puts
+   them *in the digest*; it does not make them probed.
+3. **The `fmt` and `clippy` gate steps**, never injected against. Cheap, and the only two of the five
+   steps with no evidence behind them.
+4. **`HOST_WINDOW`, `ENGINE_DATA_LEN`, `SCRATCH_LEN`** — the three layout constants task 91 ran out
+   of pass for. `CONTEXT_RIP` in the same family turned out to be self-evidencing: a wrong value
+   access-violates the test binary rather than passing quietly.
