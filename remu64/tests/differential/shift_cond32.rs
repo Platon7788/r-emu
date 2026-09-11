@@ -73,7 +73,8 @@ use iced_x86::{Code, Encoder, Instruction, Register};
 
 use crate::mode32::host_supports_mode32;
 use crate::stack32::verify_codes32;
-use crate::{AF, CF, Case, Harness, OF, PF, SF, ZF, asm32};
+use crate::state::RCX_INDEX;
+use crate::{AF, CF, Case, Harness, OF, PF, SF, SelectorReach, ZF, asm32};
 
 /// SHL/SHR/SAR/SAL with a count other than 1: AF and OF are both undefined.
 const SHIFT: u64 = CF | PF | ZF | SF;
@@ -137,8 +138,39 @@ impl Roster {
         let bytes = asm32(f);
         verify_codes32(&bytes, name, &[code]);
         self.record(name, code);
-        self.cases
-            .push(Case::mode32(name, bytes).defined(flags).cl_shift(width));
+        self.cases.push(
+            Case::mode32(name, bytes)
+                .defined(flags)
+                .cl_shift(width)
+                .selector(drawn_cl_count(width)),
+        );
+    }
+
+    /// One row whose count is drawn out of CL but whose CF stays in the
+    /// comparison at every count.
+    ///
+    /// `cl_shift` is what drops CF on the draws the SDM stops defining it for,
+    /// and it is a **shift** rule: SAR's CF is the last bit shifted out and is
+    /// defined however large the count is, and a rotate's CF is defined at
+    /// every count too. Those rows therefore want the count tally without the
+    /// CF narrowing, which is the difference between this and
+    /// [`Roster::one_cl`].
+    fn one_counted(
+        &mut self,
+        name: &str,
+        code: Code,
+        flags: u64,
+        width: u64,
+        f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+    ) {
+        let bytes = asm32(f);
+        verify_codes32(&bytes, name, &[code]);
+        self.record(name, code);
+        self.cases.push(
+            Case::mode32(name, bytes)
+                .defined(flags)
+                .selector(drawn_cl_count(width)),
+        );
     }
 
     /// One row whose bytes were built by naming a `Code` instead of by the
@@ -160,23 +192,39 @@ impl Roster {
         self.record(name, code);
         let case = Case::mode32(name, bytes).defined(flags);
         self.cases.push(match op1 {
-            SalCount::Cl => case.cl_shift(sal_width(code)),
+            SalCount::Cl => {
+                let width = sal_width(code);
+                case.cl_shift(width).selector(drawn_cl_count(width))
+            }
             _ => case,
         });
     }
 
-    /// A short sequence whose subject is its last instruction.
+    /// A short sequence whose subject is its last instruction, and whose count
+    /// the earlier instructions have already narrowed.
+    ///
+    /// Both callers are that shape, so the count parameters are not optional:
+    /// `reads` is what is left of ECX by the time the subject reads it —
+    /// `0x0F` for the two `and ecx,15` rows — and the tally claims only the
+    /// classes those bits can still produce. See
+    /// [`SelectorReach::drawn_count`].
     fn sequence(
         &mut self,
         name: &str,
         codes: &[Code],
         flags: u64,
+        width: u64,
+        reads: u64,
         f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
     ) {
         let bytes = asm32(f);
         verify_codes32(&bytes, name, codes);
         self.record(name, *codes.last().expect("a sequence names its subject"));
-        self.cases.push(Case::mode32(name, bytes).defined(flags));
+        self.cases.push(
+            Case::mode32(name, bytes)
+                .defined(flags)
+                .selector(SelectorReach::drawn_count(width, RCX_INDEX, reads)),
+        );
     }
 
     fn record(&mut self, name: &str, code: Code) {
@@ -193,6 +241,21 @@ enum SalCount {
     Cl,
     /// `C0 /6 ib`, `C1 /6 ib`.
     Imm(u32),
+}
+
+/// The count classes a **drawn** `CL` count over a `width`-bit operand has to
+/// land in.
+///
+/// `D2`/`D3` and their `SAL` aliases read **CL and nothing above it**, so a bit
+/// set in ECX above bit 7 is not part of the count. Which classes that leaves,
+/// and the argument for the ones it subtracts at 32 bits, is
+/// [`SelectorReach::drawn_count`].
+///
+/// The `imm8` and `_1` rows carry no tally: their count is in the encoding, so
+/// it lands in the same class on every draw and a tally over it would restate
+/// the immediate rather than measure the run.
+fn drawn_cl_count(width: u64) -> SelectorReach {
+    SelectorReach::drawn_count(width, RCX_INDEX, 0xFF)
 }
 
 /// The operand width, in bits, of a `SAL ..., CL` encoding — for `cl_shift`.
@@ -280,9 +343,11 @@ fn shift_roster() -> Roster {
     r.one("sar bl,1", Code::Sar_rm8_1, SHIFT_1, |a| a.sar(bl, 1i32));
     r.one("sar bx,1", Code::Sar_rm16_1, SHIFT_1, |a| a.sar(bx, 1i32));
     r.one("sar ebx,1", Code::Sar_rm32_1, SHIFT_1, |a| a.sar(ebx, 1i32));
-    r.one("sar bl,cl", Code::Sar_rm8_CL, SHIFT, |a| a.sar(bl, cl));
-    r.one("sar bx,cl", Code::Sar_rm16_CL, SHIFT, |a| a.sar(bx, cl));
-    r.one("sar ebx,cl", Code::Sar_rm32_CL, SHIFT, |a| a.sar(ebx, cl));
+    r.one_counted("sar bl,cl", Code::Sar_rm8_CL, SHIFT, 8, |a| a.sar(bl, cl));
+    r.one_counted("sar bx,cl", Code::Sar_rm16_CL, SHIFT, 16, |a| a.sar(bx, cl));
+    r.one_counted("sar ebx,cl", Code::Sar_rm32_CL, SHIFT, 32, |a| {
+        a.sar(ebx, cl)
+    });
     r.one("sar bl,37", Code::Sar_rm8_imm8, SHIFT, |a| {
         a.sar(bl, COUNT_ABOVE_MASK)
     });
@@ -394,9 +459,13 @@ fn rotate_roster() -> Roster {
     r.one("rol bl,1", Code::Rol_rm8_1, ALL, |a| a.rol(bl, 1i32));
     r.one("rol bx,1", Code::Rol_rm16_1, ALL, |a| a.rol(bx, 1i32));
     r.one("rol ebx,1", Code::Rol_rm32_1, ALL, |a| a.rol(ebx, 1i32));
-    r.one("rol bl,cl", Code::Rol_rm8_CL, ROTATE, |a| a.rol(bl, cl));
-    r.one("rol bx,cl", Code::Rol_rm16_CL, ROTATE, |a| a.rol(bx, cl));
-    r.one("rol ebx,cl", Code::Rol_rm32_CL, ROTATE, |a| a.rol(ebx, cl));
+    r.one_counted("rol bl,cl", Code::Rol_rm8_CL, ROTATE, 8, |a| a.rol(bl, cl));
+    r.one_counted("rol bx,cl", Code::Rol_rm16_CL, ROTATE, 16, |a| {
+        a.rol(bx, cl)
+    });
+    r.one_counted("rol ebx,cl", Code::Rol_rm32_CL, ROTATE, 32, |a| {
+        a.rol(ebx, cl)
+    });
     r.one("rol bl,37", Code::Rol_rm8_imm8, ROTATE, |a| {
         a.rol(bl, COUNT_ABOVE_MASK)
     });
@@ -410,9 +479,13 @@ fn rotate_roster() -> Roster {
     r.one("ror bl,1", Code::Ror_rm8_1, ALL, |a| a.ror(bl, 1i32));
     r.one("ror bx,1", Code::Ror_rm16_1, ALL, |a| a.ror(bx, 1i32));
     r.one("ror ebx,1", Code::Ror_rm32_1, ALL, |a| a.ror(ebx, 1i32));
-    r.one("ror bl,cl", Code::Ror_rm8_CL, ROTATE, |a| a.ror(bl, cl));
-    r.one("ror bx,cl", Code::Ror_rm16_CL, ROTATE, |a| a.ror(bx, cl));
-    r.one("ror ebx,cl", Code::Ror_rm32_CL, ROTATE, |a| a.ror(ebx, cl));
+    r.one_counted("ror bl,cl", Code::Ror_rm8_CL, ROTATE, 8, |a| a.ror(bl, cl));
+    r.one_counted("ror bx,cl", Code::Ror_rm16_CL, ROTATE, 16, |a| {
+        a.ror(bx, cl)
+    });
+    r.one_counted("ror ebx,cl", Code::Ror_rm32_CL, ROTATE, 32, |a| {
+        a.ror(ebx, cl)
+    });
     r.one("ror bl,37", Code::Ror_rm8_imm8, ROTATE, |a| {
         a.ror(bl, COUNT_ABOVE_MASK)
     });
@@ -426,9 +499,13 @@ fn rotate_roster() -> Roster {
     r.one("rcl bl,1", Code::Rcl_rm8_1, ALL, |a| a.rcl(bl, 1i32));
     r.one("rcl bx,1", Code::Rcl_rm16_1, ALL, |a| a.rcl(bx, 1i32));
     r.one("rcl ebx,1", Code::Rcl_rm32_1, ALL, |a| a.rcl(ebx, 1i32));
-    r.one("rcl bl,cl", Code::Rcl_rm8_CL, ROTATE, |a| a.rcl(bl, cl));
-    r.one("rcl bx,cl", Code::Rcl_rm16_CL, ROTATE, |a| a.rcl(bx, cl));
-    r.one("rcl ebx,cl", Code::Rcl_rm32_CL, ROTATE, |a| a.rcl(ebx, cl));
+    r.one_counted("rcl bl,cl", Code::Rcl_rm8_CL, ROTATE, 8, |a| a.rcl(bl, cl));
+    r.one_counted("rcl bx,cl", Code::Rcl_rm16_CL, ROTATE, 16, |a| {
+        a.rcl(bx, cl)
+    });
+    r.one_counted("rcl ebx,cl", Code::Rcl_rm32_CL, ROTATE, 32, |a| {
+        a.rcl(ebx, cl)
+    });
     r.one("rcl bl,37", Code::Rcl_rm8_imm8, ROTATE, |a| {
         a.rcl(bl, COUNT_ABOVE_MASK)
     });
@@ -442,9 +519,13 @@ fn rotate_roster() -> Roster {
     r.one("rcr bl,1", Code::Rcr_rm8_1, ALL, |a| a.rcr(bl, 1i32));
     r.one("rcr bx,1", Code::Rcr_rm16_1, ALL, |a| a.rcr(bx, 1i32));
     r.one("rcr ebx,1", Code::Rcr_rm32_1, ALL, |a| a.rcr(ebx, 1i32));
-    r.one("rcr bl,cl", Code::Rcr_rm8_CL, ROTATE, |a| a.rcr(bl, cl));
-    r.one("rcr bx,cl", Code::Rcr_rm16_CL, ROTATE, |a| a.rcr(bx, cl));
-    r.one("rcr ebx,cl", Code::Rcr_rm32_CL, ROTATE, |a| a.rcr(ebx, cl));
+    r.one_counted("rcr bl,cl", Code::Rcr_rm8_CL, ROTATE, 8, |a| a.rcr(bl, cl));
+    r.one_counted("rcr bx,cl", Code::Rcr_rm16_CL, ROTATE, 16, |a| {
+        a.rcr(bx, cl)
+    });
+    r.one_counted("rcr ebx,cl", Code::Rcr_rm32_CL, ROTATE, 32, |a| {
+        a.rcr(ebx, cl)
+    });
     r.one("rcr bl,37", Code::Rcr_rm8_imm8, ROTATE, |a| {
         a.rcr(bl, COUNT_ABOVE_MASK)
     });
@@ -487,7 +568,7 @@ fn double_shifts_at_bitness_32() {
 fn double_shift_roster() -> Roster {
     let mut r = Roster::default();
 
-    r.one("shld ebx,eax,cl", Code::Shld_rm32_r32_CL, SHIFT, |a| {
+    r.one_counted("shld ebx,eax,cl", Code::Shld_rm32_r32_CL, SHIFT, 32, |a| {
         a.shld(ebx, eax, cl)
     });
     r.one("shld ebx,eax,37", Code::Shld_rm32_r32_imm8, SHIFT, |a| {
@@ -500,13 +581,15 @@ fn double_shift_roster() -> Roster {
         "and ecx,15; shld bx,ax,cl",
         &[Code::And_rm32_imm8, Code::Shld_rm16_r16_CL],
         SHIFT,
+        16,
+        0x0F,
         |a| {
             a.and(ecx, 15i32)?;
             a.shld(bx, ax, cl)
         },
     );
 
-    r.one("shrd ebx,eax,cl", Code::Shrd_rm32_r32_CL, SHIFT, |a| {
+    r.one_counted("shrd ebx,eax,cl", Code::Shrd_rm32_r32_CL, SHIFT, 32, |a| {
         a.shrd(ebx, eax, cl)
     });
     r.one("shrd ebx,eax,37", Code::Shrd_rm32_r32_imm8, SHIFT, |a| {
@@ -519,6 +602,8 @@ fn double_shift_roster() -> Roster {
         "and ecx,15; shrd bx,ax,cl",
         &[Code::And_rm32_imm8, Code::Shrd_rm16_r16_CL],
         SHIFT,
+        16,
+        0x0F,
         |a| {
             a.and(ecx, 15i32)?;
             a.shrd(bx, ax, cl)

@@ -1607,6 +1607,11 @@ pub struct Case {
     /// it compares its draws have to have exercised both answers of. See
     /// [`IntReach`].
     pub integer: Option<IntReach>,
+    /// This case's behaviour is selected by an operand it is **handed** — a
+    /// shift count, a `BEXTR` control, a `BZHI` index — and it declares which
+    /// classes of that operand its draws have to have reached. See
+    /// [`SelectorReach`].
+    pub selector: Option<SelectorReach>,
 }
 
 impl Case {
@@ -1644,6 +1649,7 @@ impl Case {
             faults: false,
             zeroed: Vec::new(),
             integer: None,
+            selector: None,
         }
     }
 
@@ -1654,6 +1660,30 @@ impl Case {
     /// project's founding bug rather than a cosmetic gap.
     pub fn integer(mut self, reach: IntReach) -> Self {
         self.integer = Some(reach);
+        self
+    }
+
+    /// Declare the classes of the **operand that selects this case's
+    /// behaviour** — a shift count, a `BEXTR` control, a `BZHI` index — that
+    /// its draws have to have reached.
+    ///
+    /// Only a case whose selector is *drawn* can carry this. A count that is an
+    /// immediate in the encoding lands in the same class on every draw, so a
+    /// tally over it would restate the constant rather than measure the run;
+    /// what those rows pin is pinned at assembly time and is the subject of the
+    /// roster they sit in. See [`SelectorReach`].
+    pub fn selector(mut self, reach: SelectorReach) -> Self {
+        assert!(
+            reach.classes != 0,
+            "{}: a selector declaration that claims no class at all is a tally with nothing in it; leave it off instead",
+            self.name
+        );
+        assert!(
+            reach.reads != 0,
+            "{}: a selector the instruction reads no bits of cannot land in any class",
+            self.name
+        );
+        self.selector = Some(reach);
         self
     }
 
@@ -2385,6 +2415,11 @@ pub struct Harness {
     /// oracle the ADC carry-out story in the module header happened in. See
     /// [`IntReach`].
     int_reach: Vec<IntTally>,
+    /// And for the shift, rotate and bit-manipulation forms, where what has to
+    /// be reached is not an answer at all but an **input**: the operand that
+    /// selects which of the instruction's separately-stated rules applies. See
+    /// [`SelectorReach`].
+    selector_reach: Vec<SelectorTally>,
 }
 
 struct BranchTally {
@@ -2821,6 +2856,418 @@ impl IntTally {
     }
 }
 
+/// The **input class** a shift's or a bit-manipulation's selecting operand has
+/// to have landed in.
+///
+/// Every other reach tally in this file asks what the *result* did — which flag
+/// came out set, which lane carried a NaN, which way a branch went. This one
+/// asks what the engine was **handed**, because for a shift and for the BMI
+/// extractions the architecture states its rules over the operand that selects
+/// the behaviour rather than over the answer it produces. A count of zero is not
+/// an edge of the shift rule, it is a *different rule* — the SDM says the flags
+/// are unaffected — and an implementation that recomputed them from the
+/// unchanged result agrees with the hardware on every draw that never used a
+/// zero count. The same holds for the masking of the count, for `BEXTR`'s
+/// length-zero and width-clamp regimes, and for `BZHI`'s index at or past the
+/// operand size, which is the rule remu64 had backwards while a hand-written
+/// test agreed with it.
+///
+/// So the unit here is a class of *input*, and what a row claims is that its
+/// draws actually reached it. Passing without reaching it is empty agreement:
+/// the two implementations were never handed the value that tells them apart.
+///
+/// # What is deliberately not a class
+///
+/// **A drawn count of 1.** The only thing the SDM states separately about a
+/// count of 1 is that OF is defined there and undefined at every other count.
+/// A row whose count is *drawn* therefore cannot compare OF at all — it does
+/// not know at assembly time which draws will be the ones where OF means
+/// something — so demanding that it reach a count of 1 would be demanding an
+/// input whose rule the row does not compare, which is exactly the defect
+/// [`IntTally`]'s stray check refuses. The rule is pinned instead by the fixed
+/// `D0`/`D1` rows, which know their count is 1 and declare OF for it:
+/// `shift_cond_forms::count_one_forms` and its `SHIFT_1` mask.
+///
+/// **An all-zero or an all-ones `PDEP`/`PEXT` mask.** Neither is a rule the SDM
+/// states on its own; both are consequences of the single loop in the Operation
+/// section, and `bmi_forms.rs`'s own header already argues that they are the
+/// two mask values that separate nothing — with an all-ones mask both
+/// instructions are the identity and with an all-zero mask both produce zero,
+/// so neither even separates `PDEP` from `PEXT`. What does separate them is a
+/// sparse irregular mask, and that is fixed by construction in four rows rather
+/// than waited for.
+#[derive(Clone, Copy)]
+pub struct SelectorReach {
+    /// How to read the selecting operand, and therefore which rules apply.
+    pub kind: SelectorKind,
+    /// The operand width in bits the rules are stated against.
+    pub width: u64,
+    /// The general register the selector is drawn out of, as an index into
+    /// [`X86State::gpr`].
+    pub reg: usize,
+    /// The bits of that register the subject instruction can actually see:
+    /// `0xFF` for a `CL` count, the operand width for a register-count form,
+    /// and narrowed further where the blob masks the register first (`and
+    /// ecx,15`). A class outside what these bits allow can never arrive and is
+    /// reported as unmet, which is why the argument for subtracting one belongs
+    /// at the declaration rather than here.
+    pub reads: u64,
+    /// Which of the classes below this row's draws have to have reached.
+    pub classes: u32,
+}
+
+/// Which family of rules a [`SelectorReach`]'s operand is read under.
+#[derive(Clone, Copy)]
+pub enum SelectorKind {
+    /// A shift or rotate count: masked to five bits, or six for a 64-bit
+    /// operand.
+    Count,
+    /// A `BEXTR` control word: a start in bits 7:0, a length in bits 15:8, and
+    /// nothing above bit 15.
+    BextrControl,
+    /// A `BZHI` index: bits 7:0 of the source, and nothing above.
+    BzhiIndex,
+}
+
+/// The masked count was **zero**, where the SDM makes the instruction a no-op
+/// and leaves every flag alone.
+pub const SEL_COUNT_ZERO: u32 = 1 << 0;
+/// The drawn count had a bit **above the count mask**, so the architecture's
+/// `& 0x1F` (or `& 0x3F`) actually changed it.
+pub const SEL_COUNT_MASKED: u32 = 1 << 1;
+/// The masked count was **non-zero and below the operand width**: the side of
+/// the boundary [`SEL_COUNT_PAST_WIDTH`] is the other side of.
+///
+/// Not "exactly width − 1". The SDM states a *predicate* — is the count at or
+/// past the operand size — and the two answers of that predicate are the two
+/// classes; the particular value width − 1 is boundary-value convention rather
+/// than a rule the manual names, and demanding it turned out to cost an order
+/// of magnitude in draws. See the note on [`SEL_COUNT_PAST_WIDTH`].
+pub const SEL_COUNT_BELOW_WIDTH: u32 = 1 << 2;
+/// The masked count reached or passed the **operand width**, where a shift
+/// stops defining CF and shifts the operand entirely out, and a rotate reduces
+/// the count a second time — modulo the width, or modulo the width plus one for
+/// RCL and RCR.
+///
+/// This and [`SEL_COUNT_BELOW_WIDTH`] are the two answers of one rule and are
+/// claimed together. An earlier draft asked for the exact value width − 1 as
+/// the other side instead, and the first honest run refused it: no 8-bit row in
+/// `shift_cond32.rs` reached a masked count of exactly 7 in 320 draws, because
+/// `gen_value`'s edge table has no low byte congruent to 7 modulo 32 and
+/// neither do its near-misses, which leaves only the two uniform branches and
+/// about one draw in two hundred. Buying that one value would have cost a
+/// twelvefold rise in `DEFAULT_ITERS` for a number the SDM never names.
+pub const SEL_COUNT_PAST_WIDTH: u32 = 1 << 3;
+/// A `BEXTR` control whose **length field was zero**, where the result is zero
+/// whatever the source held.
+pub const SEL_BEXTR_LENGTH_ZERO: u32 = 1 << 4;
+/// A `BEXTR` control that asked for a field **entirely inside** the operand —
+/// the answer of the width clamp where the clamp does not bite.
+pub const SEL_BEXTR_UNCLAMPED: u32 = 1 << 5;
+/// A `BEXTR` control whose start was inside the operand but whose **start plus
+/// length ran past** it, so the extraction stops at the width.
+pub const SEL_BEXTR_CLAMPED: u32 = 1 << 6;
+/// A `BEXTR` control whose **start was at or beyond the operand width**, where
+/// the same clamp leaves nothing to extract.
+pub const SEL_BEXTR_START_PAST_WIDTH: u32 = 1 << 7;
+/// A `BEXTR` control carrying **non-zero bits above bit 15**, which the
+/// architecture reads as no part of either field.
+pub const SEL_BEXTR_HIGH_BITS: u32 = 1 << 8;
+/// A `BZHI` index **inside** the operand width, where CF comes out clear and
+/// the high bits are zeroed.
+pub const SEL_INDEX_INSIDE_WIDTH: u32 = 1 << 9;
+/// A `BZHI` index **at or beyond** the operand width, where the value is left
+/// alone and CF is **set**.
+pub const SEL_INDEX_PAST_WIDTH: u32 = 1 << 10;
+/// A `BZHI` source carrying **non-zero bits above bit 7**, which the index is
+/// not read from.
+pub const SEL_INDEX_HIGH_BITS: u32 = 1 << 11;
+
+/// Every selector class, with the rule it is and what never reaching it would
+/// let an implementation get away with.
+///
+/// One row per class and one rule per row: each entry is a sentence the SDM
+/// states on its own, not a restatement of another entry under a second name.
+const SELECTOR_CLASSES: [(u32, &str, &str); 12] = [
+    (
+        SEL_COUNT_ZERO,
+        "a masked count of zero",
+        "the SDM states separately that a zero count affects no flags at all, so an implementation that recomputed them from the unchanged result would have agreed on every draw",
+    ),
+    (
+        SEL_COUNT_MASKED,
+        "a count with a bit above the count mask",
+        "the SDM states the count is masked to five bits, or six for a 64-bit operand, and a run whose counts all fit the mask never applied it",
+    ),
+    (
+        SEL_COUNT_BELOW_WIDTH,
+        "a non-zero masked count below the operand width",
+        "that is the other answer of the rule that turns at the operand width — a count the architecture applies exactly as it stands — so a run that only ever landed at or past the width compared that rule against one of its two answers",
+    ),
+    (
+        SEL_COUNT_PAST_WIDTH,
+        "a masked count at or past the operand width",
+        "the SDM states a separate rule there for each family — a shift stops defining CF and shifts the operand out entirely, a rotate reduces the count again modulo the width, and RCL and RCR modulo the width plus one — so an implementation that only ever handled counts below the width would have agreed on every draw",
+    ),
+    (
+        SEL_BEXTR_LENGTH_ZERO,
+        "a control whose length field is zero",
+        "the SDM makes the result zero there whatever the source held, and an implementation that extracted one bit instead of none would have agreed on every other draw",
+    ),
+    (
+        SEL_BEXTR_UNCLAMPED,
+        "a control asking for a field wholly inside the operand",
+        "that is the answer of the width clamp where the clamp does not bite, and a run that only ever clamped compared the rule against one of its two answers",
+    ),
+    (
+        SEL_BEXTR_CLAMPED,
+        "a control whose start plus length runs past the operand width",
+        "the SDM extracts only up to the last bit of the operand, so an implementation that read past the width, or that answered zero instead of a short field, would have agreed on every draw that stayed inside",
+    ),
+    (
+        SEL_BEXTR_START_PAST_WIDTH,
+        "a control whose start is at or beyond the operand width",
+        "the same clamp leaves nothing to extract and the result is zero, which an implementation that wrapped the start round the width would have got wrong on exactly these draws",
+    ),
+    (
+        SEL_BEXTR_HIGH_BITS,
+        "a control with non-zero bits above bit 15",
+        "the architecture reads a start from bits 7:0 and a length from bits 15:8 and nothing else, so an implementation that took the whole register as a control was never shown a register that had one",
+    ),
+    (
+        SEL_INDEX_INSIDE_WIDTH,
+        "an index inside the operand width",
+        "that is where the SDM zeroes the high bits and leaves CF clear, and a run that never reached it compared the clamp against one of its two answers",
+    ),
+    (
+        SEL_INDEX_PAST_WIDTH,
+        "an index at or beyond the operand width",
+        "the SDM leaves the value alone and sets CF there, which is the rule remu64 had backwards while a hand-written test agreed with it",
+    ),
+    (
+        SEL_INDEX_HIGH_BITS,
+        "a source with non-zero bits above bit 7",
+        "the index is bits 7:0 of that source and nothing more, so an implementation that read the whole register as the index was never shown a register that had more",
+    ),
+];
+
+impl SelectorReach {
+    /// A **drawn** shift or rotate count, and the classes it can land in.
+    ///
+    /// `reads` is the part of `reg` the instruction can see: `0xFF` for a `CL`
+    /// form, the operand width for a register-count form such as `SHLX`, and
+    /// narrower still where the blob masks the register before the subject
+    /// instruction reads it (`and ecx,15`). What is reachable follows from it,
+    /// and two classes are subtracted here with the argument at the
+    /// subtraction:
+    ///
+    /// * **[`SEL_COUNT_MASKED`]** needs a count with a bit above the mask, so a
+    ///   row whose visible bits are all inside the mask can never produce one.
+    ///   The two 16-bit double-shift sequences in `shift_cond32.rs` are exactly
+    ///   that: they mask ECX to 15 in the blob, because a 16-bit `SHLD` with a
+    ///   masked count above 15 has an **undefined result** and comparing one
+    ///   would be comparing a value the architecture does not specify.
+    /// * **[`SEL_COUNT_PAST_WIDTH`]** and its partner
+    ///   **[`SEL_COUNT_BELOW_WIDTH`]** need the mask to be able to reach the
+    ///   operand width. The count mask is five bits below 64 and six bits at
+    ///   64, so the largest count a 32-bit form can be given is 31 and the
+    ///   largest a 64-bit form can be given is 63 — both one short of the
+    ///   width. At those two widths the rule the pair are the two answers of is
+    ///   *constantly false*: no count can reach the width, so there is no
+    ///   predicate left to compare and both sides go rather than one. Demanding
+    ///   the "below the width" side of a boundary whose other side cannot
+    ///   happen would be demanding an input that separates nothing.
+    ///
+    /// A drawn count of **1** is not a class anywhere — see the type's own
+    /// documentation for why the OF rule that makes it special cannot be
+    /// compared by a row that draws its count.
+    pub fn drawn_count(width: u64, reg: usize, reads: u64) -> Self {
+        let mask: u64 = if width == 64 { 0x3F } else { 0x1F };
+        let mut classes = SEL_COUNT_ZERO;
+        if reads & !mask != 0 {
+            classes |= SEL_COUNT_MASKED;
+        }
+        if reads & mask >= width {
+            classes |= SEL_COUNT_BELOW_WIDTH | SEL_COUNT_PAST_WIDTH;
+        }
+        Self {
+            kind: SelectorKind::Count,
+            width,
+            reg,
+            reads,
+            classes,
+        }
+    }
+
+    /// A **drawn** `BEXTR` control, and the classes it can land in.
+    ///
+    /// The four regimes below are four answers to one architectural question —
+    /// what the control asks for against what the operand width allows — and
+    /// the fifth class is the separate rule that nothing above bit 15 of the
+    /// control is read at all. Two are subtracted where the row's visible bits
+    /// rule them out:
+    ///
+    /// * **[`SEL_BEXTR_HIGH_BITS`]** cannot arrive for a row whose blob has
+    ///   already masked the control down to its two fields (`and ecx,0x3F3F`).
+    /// * **[`SEL_BEXTR_START_PAST_WIDTH`]** cannot arrive when the largest
+    ///   start those bits allow is still inside the operand — which is exactly
+    ///   what the independently-drawn-field rows arrange, by masking the start
+    ///   to 0..=63 for a 64-bit operand and 0..=31 for a 32-bit one.
+    ///
+    /// Both are reached by the solo rows, whose control is the whole drawn
+    /// register.
+    pub fn bextr_control(width: u64, reg: usize, reads: u64) -> Self {
+        let start_max = reads & 0xFF;
+        let length_max = (reads >> 8) & 0xFF;
+        // A length of zero is reachable whatever the visible bits are, because
+        // zero is a subset of every mask.
+        let mut classes = SEL_BEXTR_LENGTH_ZERO;
+        if reads >> 16 != 0 {
+            classes |= SEL_BEXTR_HIGH_BITS;
+        }
+        if start_max >= width {
+            classes |= SEL_BEXTR_START_PAST_WIDTH;
+        }
+        if length_max > 0 {
+            // A length of 1 at a start of 0 fits inside any operand, so the
+            // unclamped answer needs nothing but a length field that can be
+            // non-zero...
+            classes |= SEL_BEXTR_UNCLAMPED;
+            // ...and the clamped one needs the largest start still inside the
+            // operand, plus the largest length, to run off the end.
+            if start_max.min(width - 1) + length_max > width {
+                classes |= SEL_BEXTR_CLAMPED;
+            }
+        }
+        Self {
+            kind: SelectorKind::BextrControl,
+            width,
+            reg,
+            reads,
+            classes,
+        }
+    }
+
+    /// A **drawn** `BZHI` index, and the classes it can land in.
+    ///
+    /// An index inside the width is reachable for every row, because zero is a
+    /// subset of every mask. The other two are subtracted where the visible
+    /// bits rule them out — an index the row cannot drive to the operand width,
+    /// or a source with no bits above bit 7 for the "the index is only the low
+    /// byte" rule to ignore.
+    pub fn bzhi_index(width: u64, reg: usize, reads: u64) -> Self {
+        let mut classes = SEL_INDEX_INSIDE_WIDTH;
+        if reads & 0xFF >= width {
+            classes |= SEL_INDEX_PAST_WIDTH;
+        }
+        if reads >> 8 != 0 {
+            classes |= SEL_INDEX_HIGH_BITS;
+        }
+        Self {
+            kind: SelectorKind::BzhiIndex,
+            width,
+            reg,
+            reads,
+            classes,
+        }
+    }
+
+    /// Which classes this draw's selecting operand landed in.
+    ///
+    /// The `BEXTR` arm is an `else if` chain rather than four independent tests
+    /// because its four regimes are four *answers* of one architectural
+    /// question — what the control asks for, and what the operand width lets it
+    /// have — and a draw gives exactly one of them. The length-zero rule wins
+    /// over the start rules for the same reason the SDM states it first: with
+    /// no length there is nothing for a start to be past. The high-bits class
+    /// is independent of all four, because it is a different rule about the
+    /// same register.
+    fn classify(&self, gpr: &[u64; 16]) -> u32 {
+        let value = gpr[self.reg] & self.reads;
+        let mut out = 0;
+        match self.kind {
+            SelectorKind::Count => {
+                let mask = if self.width == 64 { 0x3F } else { 0x1F };
+                let masked = value & mask;
+                if masked == 0 {
+                    out |= SEL_COUNT_ZERO;
+                }
+                if value != masked {
+                    out |= SEL_COUNT_MASKED;
+                }
+                if masked >= self.width {
+                    out |= SEL_COUNT_PAST_WIDTH;
+                } else if masked != 0 {
+                    out |= SEL_COUNT_BELOW_WIDTH;
+                }
+            }
+            SelectorKind::BextrControl => {
+                let start = value & 0xFF;
+                let length = (value >> 8) & 0xFF;
+                if value >> 16 != 0 {
+                    out |= SEL_BEXTR_HIGH_BITS;
+                }
+                if length == 0 {
+                    out |= SEL_BEXTR_LENGTH_ZERO;
+                } else if start >= self.width {
+                    out |= SEL_BEXTR_START_PAST_WIDTH;
+                } else if start + length > self.width {
+                    out |= SEL_BEXTR_CLAMPED;
+                } else {
+                    out |= SEL_BEXTR_UNCLAMPED;
+                }
+            }
+            SelectorKind::BzhiIndex => {
+                let index = value & 0xFF;
+                if value >> 8 != 0 {
+                    out |= SEL_INDEX_HIGH_BITS;
+                }
+                if index >= self.width {
+                    out |= SEL_INDEX_PAST_WIDTH;
+                } else {
+                    out |= SEL_INDEX_INSIDE_WIDTH;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Which of [`SelectorReach`]'s input classes a case's draws actually reached.
+///
+/// One accumulator, because the classes are a bitmask already: `seen` is one OR
+/// per draw and the report is the claim with `seen` subtracted from it. Read
+/// off the **input**, not off either engine's answer — the same shape as
+/// [`BcdTally`], and for the same reason: the condition is a condition on the
+/// input by definition, so there is nothing downstream of it to observe.
+struct SelectorTally {
+    name: String,
+    reach: SelectorReach,
+    draws: usize,
+    seen: u32,
+}
+
+impl SelectorTally {
+    fn observe(&mut self, input: &X86State) {
+        self.draws += 1;
+        self.seen |= self.reach.classify(&input.gpr);
+    }
+
+    fn unmet(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (bit, what, why) in SELECTOR_CLASSES {
+            if self.reach.classes & bit == 0 || self.seen & bit != 0 {
+                continue;
+            }
+            out.push(format!(
+                "  {}: no draw handed it {what} in {} draw(s), and {why}",
+                self.name, self.draws
+            ));
+        }
+        out
+    }
+}
+
 /// Which side of each of a BCD adjust's own conditions its draws landed on.
 ///
 /// Unlike every other tally in this file this one reads the *input*, not the
@@ -3092,6 +3539,7 @@ impl Harness {
             mask_reach: Vec::new(),
             fault_reach: Vec::new(),
             int_reach: Vec::new(),
+            selector_reach: Vec::new(),
         }
     }
 
@@ -3213,6 +3661,17 @@ impl Harness {
             seen_clear: 0,
             cf_in_set: false,
             cf_in_clear: false,
+        });
+        // And the same requirement for a drawn shift count or BMI control,
+        // built in this loop as well as in `run_case` for the same reason: the
+        // `CODE32` shift roster is the larger of the two, and a Mode32 case
+        // that quietly carried no coverage requirement is the defect
+        // `Case::cl_max` refuses loudly. See [`SelectorReach`].
+        let mut selectors = case.selector.map(|reach| SelectorTally {
+            name: case.name.clone(),
+            reach,
+            draws: 0,
+            seen: 0,
         });
         let mut masked = case.masked.map(|plan| MaskTally {
             name: case.name.clone(),
@@ -3358,6 +3817,12 @@ impl Harness {
             if let Some(t) = &mut integers {
                 t.observe(&input, &native);
             }
+            // Read off the narrowed `input` both engines were handed, so what
+            // the tally records is the selector the instruction actually saw
+            // rather than the one the draw produced before narrowing.
+            if let Some(t) = &mut selectors {
+                t.observe(&input);
+            }
 
             let (emulated, emulated_stack, end_rip) =
                 match remu::run_mode32(&case.insn, &input, data_base, &stack) {
@@ -3416,6 +3881,9 @@ impl Harness {
         }
         if let Some(t) = integers {
             self.int_reach.push(t);
+        }
+        if let Some(t) = selectors {
+            self.selector_reach.push(t);
         }
     }
 
@@ -3491,6 +3959,12 @@ impl Harness {
             seen_clear: 0,
             cf_in_set: false,
             cf_in_clear: false,
+        });
+        let mut selectors = case.selector.map(|reach| SelectorTally {
+            name: case.name.clone(),
+            reach,
+            draws: 0,
+            seen: 0,
         });
 
         // Allocated once, refilled per draw — see the same hoist in
@@ -3638,6 +4112,13 @@ impl Harness {
             if let Some(t) = &mut integers {
                 t.observe(&input, &native);
             }
+            // And the input class that selected which of the instruction's
+            // rules applied, read off the same `input` — after `cl_limit` has
+            // narrowed the drawn count, so the tally sees the count the
+            // instruction was given rather than the one the draw produced.
+            if let Some(t) = &mut selectors {
+                t.observe(&input);
+            }
             if case.branch {
                 match native.gpr[WITNESS_REG] {
                     BRANCH_TAKEN => went_taken += 1,
@@ -3740,6 +4221,9 @@ impl Harness {
         }
         if let Some(t) = integers {
             self.int_reach.push(t);
+        }
+        if let Some(t) = selectors {
+            self.selector_reach.push(t);
         }
     }
 
@@ -4127,6 +4611,31 @@ impl Harness {
 ",
             one_sided.len(),
             one_sided.join(
+                "
+"
+            )
+        );
+
+        // And the same question one step earlier in the pipe: not what the
+        // answer was, but what the engine was handed. A shift and a BMI
+        // extraction have their rules stated over the operand that *selects*
+        // the behaviour — a count of zero affects no flags, a count past the
+        // mask is masked, a `BZHI` index at the width sets CF — so a run whose
+        // draws never produced that operand compared those rules against
+        // nothing at all, and did it while passing. See [`SelectorReach`].
+        let unreached: Vec<String> = self
+            .selector_reach
+            .iter()
+            .flat_map(SelectorTally::unmet)
+            .collect();
+        assert!(
+            unreached.is_empty(),
+            "
+{} case(s) never drew an input class whose rule they claim to compare:
+{}
+",
+            unreached.len(),
+            unreached.join(
                 "
 "
             )

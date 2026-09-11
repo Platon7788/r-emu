@@ -150,7 +150,10 @@ use iced_x86::{Code, Decoder, DecoderOptions};
 
 use crate::mode32::host_supports_mode32;
 use crate::stack32::verify_codes32;
-use crate::{AF, CF, Case, Harness, OF, PF, SF, X87_SRC_A, ZF, asm, asm32};
+use crate::state::RCX_INDEX;
+use crate::{
+    AF, CF, Case, Harness, OF, PF, SEL_COUNT_ZERO, SF, SelectorReach, X87_SRC_A, ZF, asm, asm32,
+};
 
 /// The flags `ANDN`, `BLSI`, `BLSMSK`, `BLSR` and `BZHI` define: SF and ZF from
 /// the result, CF per the instruction's own rule, OF cleared. AF and PF are
@@ -311,13 +314,16 @@ mod bmi_check_tests {
 // The 64-bit roster.
 // ---------------------------------------------------------------------------
 
-/// One roster entry: a name, the bytes, the encoding it claims to be, and the
-/// flags the SDM defines for it.
+/// One roster entry: a name, the bytes, the encoding it claims to be, the flags
+/// the SDM defines for it, and — for a row whose behaviour is chosen by an
+/// operand it is **handed** — which classes of that operand its draws have to
+/// have reached.
 struct Form {
     name: &'static str,
     bytes: Vec<u8>,
     code: Code,
     flags: u64,
+    selector: Option<SelectorReach>,
 }
 
 fn form(name: &'static str, bytes: Vec<u8>, code: Code, flags: u64) -> Form {
@@ -326,13 +332,90 @@ fn form(name: &'static str, bytes: Vec<u8>, code: Code, flags: u64) -> Form {
         bytes,
         code,
         flags,
+        selector: None,
+    }
+}
+
+/// The same row, plus the input classes its drawn selector has to land in.
+///
+/// Only the rows whose selecting operand is **drawn** carry one. A row that
+/// plants a fixed control with `mov ecx, K` before the subject lands in the
+/// same class on every draw, so a tally over it would restate the constant
+/// rather than measure the run — those rows are the roster's way of pinning a
+/// corner by construction, and the module header's properties 3 and 4 are what
+/// they are for.
+fn selecting(
+    name: &'static str,
+    bytes: Vec<u8>,
+    code: Code,
+    flags: u64,
+    selector: SelectorReach,
+) -> Form {
+    Form {
+        name,
+        bytes,
+        code,
+        flags,
+        selector: Some(selector),
+    }
+}
+
+/// A drawn count for `SARX`/`SHLX`/`SHRX` over a `width`-bit operand.
+///
+/// One class survives, and the two that do not are subtracted here because the
+/// rule behind each of them is a rule about **flags**, and these instructions
+/// write none — that is the whole reason they exist (property 1):
+///
+/// * **a masked count of zero** is a class because the SDM says a legacy
+///   shift's flags are *unaffected* there. `SHLX` affects no flags at any
+///   count, so a zero count is not a separate rule for it, it is the same
+///   shift by nothing; demanding it would be demanding an input whose rule the
+///   row does not compare.
+/// * **a count at or past the operand width** is a class because the SDM stops
+///   defining a legacy shift's CF there. Again there is no CF to stop defining
+///   — and [`SelectorReach::drawn_count`] does not grant it here anyway, since
+///   these two operand widths are the ones the count mask cannot reach.
+///
+/// What is left is the masking rule itself, which these instructions do share
+/// with `SHL`: the count comes from a general register rather than CL, and the
+/// architecture still masks it. That is property 2, and it is what the tally
+/// now measures instead of the header asserting it.
+fn drawn_shiftx_count(width: u64) -> SelectorReach {
+    let mut reach = SelectorReach::drawn_count(width, RCX_INDEX, operand_mask(width));
+    reach.classes &= !SEL_COUNT_ZERO;
+    reach
+}
+
+/// A drawn `BEXTR` control over a `width`-bit operand, read out of RCX.
+///
+/// `reads` is what is left of that register by the time `BEXTR` sees it: the
+/// whole operand for the solo rows, and `BEXTR_FIELDS_64` / `BEXTR_FIELDS_32`
+/// for the two rows whose blob masks it into a start and a length that vary
+/// independently. [`SelectorReach::bextr_control`] turns that into the classes
+/// those bits can still reach, and says which it subtracts and why.
+fn drawn_bextr_control(width: u64, reads: u64) -> SelectorReach {
+    SelectorReach::bextr_control(width, RCX_INDEX, reads)
+}
+
+/// The bits of a general register a `width`-bit operand actually reads.
+fn operand_mask(width: u64) -> u64 {
+    if width == 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
     }
 }
 
 fn run(forms: Vec<Form>) {
     let cases = forms
         .into_iter()
-        .map(|f| Case::new(f.name, f.bytes).defined(f.flags))
+        .map(|f| {
+            let case = Case::new(f.name, f.bytes).defined(f.flags);
+            match f.selector {
+                Some(reach) => case.selector(reach),
+                None => case,
+            }
+        })
         .collect();
     let mut h = Harness::new();
     h.run_all(cases);
@@ -418,19 +501,21 @@ fn bextr_packs_a_start_and_a_length() {
 /// whole-file assertions can see what it claims.
 fn bextr_forms() -> Vec<Form> {
     vec![
-        form(
+        selecting(
             "bextr r32,r32,r32",
             asm(|a| a.bextr(ebx, eax, ecx)),
             Code::VEX_Bextr_r32_rm32_r32,
             BEXTR_FLAGS,
+            drawn_bextr_control(32, operand_mask(32)),
         ),
-        form(
+        selecting(
             "bextr r64,r64,r64",
             asm(|a| a.bextr(rbx, rax, rcx)),
             Code::VEX_Bextr_r64_rm64_r64,
             BEXTR_FLAGS,
+            drawn_bextr_control(64, operand_mask(64)),
         ),
-        form(
+        selecting(
             "bextr r64 start and length drawn independently",
             asm(|a| {
                 a.and(ecx, BEXTR_FIELDS_64)?;
@@ -438,8 +523,9 @@ fn bextr_forms() -> Vec<Form> {
             }),
             Code::VEX_Bextr_r64_rm64_r64,
             BEXTR_FLAGS,
+            drawn_bextr_control(64, u64::from(BEXTR_FIELDS_64)),
         ),
-        form(
+        selecting(
             "bextr r32 start and length drawn independently",
             asm(|a| {
                 a.and(ecx, BEXTR_FIELDS_32)?;
@@ -447,6 +533,7 @@ fn bextr_forms() -> Vec<Form> {
             }),
             Code::VEX_Bextr_r32_rm32_r32,
             BEXTR_FLAGS,
+            drawn_bextr_control(32, u64::from(BEXTR_FIELDS_32)),
         ),
         form(
             "bextr r64 length of zero",
@@ -641,17 +728,19 @@ fn bzhi_clamps_and_says_so_in_cf() {
 /// whole-file assertions can see what it claims.
 fn bzhi_forms() -> Vec<Form> {
     vec![
-        form(
+        selecting(
             "bzhi r32,r32,r32",
             asm(|a| a.bzhi(ebx, eax, ecx)),
             Code::VEX_Bzhi_r32_rm32_r32,
             RESULT_FLAGS,
+            SelectorReach::bzhi_index(32, RCX_INDEX, operand_mask(32)),
         ),
-        form(
+        selecting(
             "bzhi r64,r64,r64",
             asm(|a| a.bzhi(rbx, rax, rcx)),
             Code::VEX_Bzhi_r64_rm64_r64,
             RESULT_FLAGS,
+            SelectorReach::bzhi_index(64, RCX_INDEX, operand_mask(64)),
         ),
         form(
             "bzhi r64 index beyond the width",
@@ -893,41 +982,47 @@ fn the_flag_free_shifts_mask_their_count() {
 /// whole-file assertions can see what it claims.
 fn flag_free_shift_forms() -> Vec<Form> {
     vec![
-        form(
+        selecting(
             "sarx r32,r32,r32",
             asm(|a| a.sarx(ebx, eax, ecx)),
             Code::VEX_Sarx_r32_rm32_r32,
             ALL,
+            drawn_shiftx_count(32),
         ),
-        form(
+        selecting(
             "sarx r64,r64,r64",
             asm(|a| a.sarx(rbx, rax, rcx)),
             Code::VEX_Sarx_r64_rm64_r64,
             ALL,
+            drawn_shiftx_count(64),
         ),
-        form(
+        selecting(
             "shlx r32,r32,r32",
             asm(|a| a.shlx(ebx, eax, ecx)),
             Code::VEX_Shlx_r32_rm32_r32,
             ALL,
+            drawn_shiftx_count(32),
         ),
-        form(
+        selecting(
             "shlx r64,r64,r64",
             asm(|a| a.shlx(rbx, rax, rcx)),
             Code::VEX_Shlx_r64_rm64_r64,
             ALL,
+            drawn_shiftx_count(64),
         ),
-        form(
+        selecting(
             "shrx r32,r32,r32",
             asm(|a| a.shrx(ebx, eax, ecx)),
             Code::VEX_Shrx_r32_rm32_r32,
             ALL,
+            drawn_shiftx_count(32),
         ),
-        form(
+        selecting(
             "shrx r64,r64,r64",
             asm(|a| a.shrx(rbx, rax, rcx)),
             Code::VEX_Shrx_r64_rm64_r64,
             ALL,
+            drawn_shiftx_count(64),
         ),
         form(
             "rorx r32,r32,37",
@@ -1145,11 +1240,12 @@ fn memory_source_forms() -> Vec<Form> {
             Code::VEX_Andn_r64_r64_rm64,
             RESULT_FLAGS,
         ),
-        form(
+        selecting(
             "bextr r64,m64,r64",
             asm(|a| a.bextr(rbx, qword_ptr(rsp + X87_SRC_A), rcx)),
             Code::VEX_Bextr_r64_rm64_r64,
             BEXTR_FLAGS,
+            drawn_bextr_control(64, operand_mask(64)),
         ),
         form(
             "blsi r64,m64",
@@ -1157,11 +1253,12 @@ fn memory_source_forms() -> Vec<Form> {
             Code::VEX_Blsi_r64_rm64,
             RESULT_FLAGS,
         ),
-        form(
+        selecting(
             "bzhi r64,m64,r64",
             asm(|a| a.bzhi(rbx, qword_ptr(rsp + X87_SRC_A), rcx)),
             Code::VEX_Bzhi_r64_rm64_r64,
             RESULT_FLAGS,
+            SelectorReach::bzhi_index(64, RCX_INDEX, operand_mask(64)),
         ),
         form(
             "mulx r64,r64,m64",
@@ -1175,11 +1272,12 @@ fn memory_source_forms() -> Vec<Form> {
             Code::VEX_Pdep_r64_r64_rm64,
             ALL,
         ),
-        form(
+        selecting(
             "sarx r64,m64,r64",
             asm(|a| a.sarx(rbx, qword_ptr(rsp + X87_SRC_A), rcx)),
             Code::VEX_Sarx_r64_rm64_r64,
             ALL,
+            drawn_shiftx_count(64),
         ),
         form(
             "rorx r64,m64,37",
@@ -1221,11 +1319,44 @@ impl Roster32 {
         flags: u64,
         f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
     ) {
+        self.push(name, code, flags, None, f);
+    }
+
+    /// One row whose behaviour is chosen by an operand it is handed, and which
+    /// therefore declares the classes of that operand its draws have to reach.
+    ///
+    /// Built in this roster as well as in the 64-bit ones because the tally
+    /// accumulates in both of the harness's draw loops: a Mode32 row that
+    /// quietly carried no coverage requirement is the defect `Case::cl_max`
+    /// refuses loudly.
+    fn one_selecting(
+        &mut self,
+        name: &str,
+        code: Code,
+        flags: u64,
+        selector: SelectorReach,
+        f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+    ) {
+        self.push(name, code, flags, Some(selector), f);
+    }
+
+    fn push(
+        &mut self,
+        name: &str,
+        code: Code,
+        flags: u64,
+        selector: Option<SelectorReach>,
+        f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+    ) {
         let bytes = asm32(f);
         verify_codes32(&bytes, name, &[code]);
         self.codes.insert(code);
         self.names.push(name.to_string());
-        self.cases.push(Case::mode32(name, bytes).defined(flags));
+        let case = Case::mode32(name, bytes).defined(flags);
+        self.cases.push(match selector {
+            Some(reach) => case.selector(reach),
+            None => case,
+        });
     }
 }
 
@@ -1270,10 +1401,11 @@ fn mode32_roster() -> Roster32 {
         RESULT_FLAGS,
         |a| a.andn(ebx, eax, ecx),
     );
-    r.one(
+    r.one_selecting(
         "bextr ebx,eax,ecx",
         Code::VEX_Bextr_r32_rm32_r32,
         BEXTR_FLAGS,
+        drawn_bextr_control(32, operand_mask(32)),
         |a| a.bextr(ebx, eax, ecx),
     );
     r.one("blsi ebx,eax", Code::VEX_Blsi_r32_rm32, RESULT_FLAGS, |a| {
@@ -1288,10 +1420,11 @@ fn mode32_roster() -> Roster32 {
     r.one("blsr ebx,eax", Code::VEX_Blsr_r32_rm32, RESULT_FLAGS, |a| {
         a.blsr(ebx, eax)
     });
-    r.one(
+    r.one_selecting(
         "bzhi ebx,eax,ecx",
         Code::VEX_Bzhi_r32_rm32_r32,
         RESULT_FLAGS,
+        SelectorReach::bzhi_index(32, RCX_INDEX, operand_mask(32)),
         |a| a.bzhi(ebx, eax, ecx),
     );
     r.one("mulx ebx,ecx,esi", Code::VEX_Mulx_r32_r32_rm32, ALL, |a| {
@@ -1306,15 +1439,27 @@ fn mode32_roster() -> Roster32 {
     r.one("rorx ebx,eax,37", Code::VEX_Rorx_r32_rm32_imm8, ALL, |a| {
         a.rorx(ebx, eax, COUNT_ABOVE_MASK)
     });
-    r.one("sarx ebx,eax,ecx", Code::VEX_Sarx_r32_rm32_r32, ALL, |a| {
-        a.sarx(ebx, eax, ecx)
-    });
-    r.one("shlx ebx,eax,ecx", Code::VEX_Shlx_r32_rm32_r32, ALL, |a| {
-        a.shlx(ebx, eax, ecx)
-    });
-    r.one("shrx ebx,eax,ecx", Code::VEX_Shrx_r32_rm32_r32, ALL, |a| {
-        a.shrx(ebx, eax, ecx)
-    });
+    r.one_selecting(
+        "sarx ebx,eax,ecx",
+        Code::VEX_Sarx_r32_rm32_r32,
+        ALL,
+        drawn_shiftx_count(32),
+        |a| a.sarx(ebx, eax, ecx),
+    );
+    r.one_selecting(
+        "shlx ebx,eax,ecx",
+        Code::VEX_Shlx_r32_rm32_r32,
+        ALL,
+        drawn_shiftx_count(32),
+        |a| a.shlx(ebx, eax, ecx),
+    );
+    r.one_selecting(
+        "shrx ebx,eax,ecx",
+        Code::VEX_Shrx_r32_rm32_r32,
+        ALL,
+        drawn_shiftx_count(32),
+        |a| a.shrx(ebx, eax, ecx),
+    );
 
     r
 }

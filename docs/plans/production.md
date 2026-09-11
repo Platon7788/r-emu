@@ -2550,3 +2550,49 @@ two-sided range check removed (caught by `idiv_quotient_below_the_destination_ra
 one of the five new tests). Engine source byte-identical throughout.
 
 **Twenty-nine roster modules remain.** This one took most of a day for a 1,000-line file.
+
+### The twelfth tally, and the first whose subject is what the engine was handed — 2026-09-11
+
+Task 98, taking the three rosters task 94 named and refused. `SelectorReach`/`SelectorTally` in
+`differential/main.rs`: where `IntTally` asks what the *result* did, this asks whether the roster ever
+drew the **operand that selects the behaviour**, because that is what the architecture's rules for a
+shift or a bit extraction are stated over. **52 rows instrumented, 146 class claims** — 4 in
+`shift_cond_forms.rs`, 28 in `shift_cond32.rs`, 20 in `bmi_forms.rs`.
+
+**What it refused is worth more than what it built**, and the arguments are in the code at the
+refusal:
+
+- A **drawn** count of 1 is not a class: its only separately-stated rule is `OF`, and a row that draws
+  its count cannot compare `OF` at all — which is the exact defect `IntTally`'s own stray check
+  refuses.
+- The all-zero and all-ones masks for `PDEP`/`PEXT` are not classes: `bmi_forms.rs`'s own header
+  already argues they separate nothing, so **those two instructions carry no tally**.
+- A `BZHI` index of zero is the `ZF` rule with the flag's name taken off.
+- The width-boundary pair is dropped at 32 and 64 bits, because the 5- and 6-bit mask makes the
+  predicate constantly false; `MASKED` is dropped for the `and ecx,15` double-shift sequences, and
+  `ZERO` for `SARX`/`SHLX`/`SHRX`, whose rule is about flags they never write.
+
+**The first honest run was red on its own and killed one of the proposed classes.** Two 8-bit rows
+never drew a masked count of exactly 7 in 320 draws — `gen_value`'s edge table holds no low byte
+congruent to 7 modulo 32, and neither do its near-misses. Buying that class would have cost **12× the
+iterations for a value the SDM never names**, so it was replaced by the predicate's actual other
+answer (`SEL_COUNT_BELOW_WIDTH`) with the measurement recorded on the constant. A class that is
+expensive *and* not a separate rule is decoration with a price tag.
+
+**Both reds came from narrowing `gen_state`** (RCX pinned to `4`, then to `0x00FF_FF20`), never from
+editing an assertion, and `grep -c "diverged from the hardware"` returns **0** for both: those rows
+agreed with silicon on every comparison while never being handed the input that separates
+implementations. `state.rs` is not in the diff.
+
+**The satisfaction table, bisected over four seeds.** Worst is `bmi_forms::bmi_at_bitness_32` at
+**101 draws**, then `bextr_packs_a_start_and_a_length` at 90; everything else under 52. All well
+inside 320, so **`DEFAULT_ITERS` is left alone** — the first of these waves not to move it.
+
+**Verified at merge**, and the 101 is exact: red at `REMU64_DIFF_ITERS=100`, green at 101. Note the
+controller's first attempt at this check ran seeds 1, 12345 and 7 and found all three green at 100 —
+the 101 belongs to the **default** seed, which is what "worst of four" meant.
+
+**One figure in the brief was wrong and the wave corrected it.** "The differential suite already costs
+~200 s at 320" is census's first-run sweep over 116 sibling binaries, which caches; the differential
+binary itself is 7.8–8.3 s at 320 with `--skip census`. The 12× rise considered above would therefore
+have added ~90 s per run and per mutant, not ~40 minutes.

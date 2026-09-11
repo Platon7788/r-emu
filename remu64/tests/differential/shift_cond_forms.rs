@@ -121,7 +121,8 @@
 use iced_x86::code_asm::*;
 use iced_x86::{Code, Decoder, DecoderOptions, Encoder, Instruction, Register};
 
-use crate::{AF, CF, Case, Harness, OF, PF, SF, ZF, asm};
+use crate::state::RCX_INDEX;
+use crate::{AF, CF, Case, Harness, OF, PF, SF, SelectorReach, ZF, asm};
 
 /// SHL/SHR/SAR/SAL with a count other than 1: AF and OF are both undefined.
 const SHIFT: u64 = CF | PF | ZF | SF;
@@ -214,13 +215,32 @@ fn by_code_reg(code: Code, op0: Register, op1: Register) -> Vec<u8> {
     encode(Instruction::with2(code, op0, op1).expect("build register form by Code"))
 }
 
+/// The count classes a **drawn** `CL` count over a `width`-bit operand has to
+/// land in.
+///
+/// These four `SAL ..., CL` rows are the only ones in this file whose count is
+/// not a constant, and they are the only ones that carry a tally. The `imm8`
+/// and `_1` rows put their count in the encoding, so they land in the same
+/// class on every draw and a tally over them would restate the immediate rather
+/// than measure the run — what they pin they pin at assembly time, which is the
+/// subject of the roster each of them sits in and what the module header's
+/// properties 1, 2 and 3 are about.
+///
+/// `D2`/`D3` read **CL and nothing above it**, so a bit set in RCX above bit 7
+/// is not part of the count and must not be counted as one. Which classes that
+/// leaves, and the argument for the ones it subtracts, is
+/// [`SelectorReach::drawn_count`].
+fn drawn_cl_count(width: u64) -> SelectorReach {
+    SelectorReach::drawn_count(width, RCX_INDEX, 0xFF)
+}
+
 fn run(forms: Vec<Form>) {
     let cases = forms
         .into_iter()
         .map(|f| {
             let case = Case::new(f.name, f.bytes).defined(f.flags);
             match f.cl_width {
-                Some(width) => case.cl_shift(width),
+                Some(width) => case.cl_shift(width).selector(drawn_cl_count(width)),
                 None => case,
             }
         })
