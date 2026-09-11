@@ -18,7 +18,7 @@ use crate::fastcall::{ArgumentType, CallingConvention, FString, ReturnKind};
 use crate::process_trait::{ProcessArchitecture, ProcessTrait};
 use crate::symbolizer::Symbolizer;
 use crate::tracer::InstructionTracer;
-use crate::vm_context::VMContext;
+use crate::vm_context::{VMContext, call_site_rsp};
 use crate::win32_call::{Abi, MarshalledWin32Call, SLOT, Win32Argument, setup_win32_call};
 use crate::winapi::WindowsEnvironment;
 use crate::zero_fill::ZeroPageFiller;
@@ -135,6 +135,18 @@ pub struct FunctionExecutor<'a> {
 }
 
 impl<'a> FunctionExecutor<'a> {
+    /// Bytes left unused between the top of the mapped stack and this
+    /// executor's call site: one page.
+    ///
+    /// Slack, deliberately. Nothing this crate writes goes above RSP, but a
+    /// guest routine that pokes above the stack pointer — a red-zone-style
+    /// scratch write, a debugger stub, a `push` inside an interrupt frame the
+    /// dump was taken in the middle of — would otherwise land outside the
+    /// mapping and fault for a reason that has nothing to do with the call
+    /// under test. A page is the granularity the mapping is made in, so it
+    /// costs nothing smaller.
+    const CALL_SITE_HEADROOM: u64 = 0x1000;
+
     /// Build a guest over `process` and map its stack, ready to be called
     /// into.
     ///
@@ -360,6 +372,12 @@ impl<'a> FunctionExecutor<'a> {
     /// `setup_stack` delegates, so there is exactly one definition of "where a
     /// call starts" and no caller has to keep a copy of it.
     ///
+    /// The alignment half of that rule lives one level further out still, in
+    /// [`call_site_rsp`](crate::vm_context::call_site_rsp), because a caller
+    /// outside this type did keep a copy of it and dropped the `& !0xf` from
+    /// it — `remu64-tui`, whose headroom is a config-file field and so need not
+    /// be a multiple of 16.
+    ///
     /// Applying the dumped context first and calling this second is the right
     /// order: everything else the context carries (the callee-saved registers,
     /// RFLAGS, the XMM file, MXCSR) is what the call should run under, and only
@@ -369,10 +387,8 @@ impl<'a> FunctionExecutor<'a> {
     /// it stay written. For a full teardown use
     /// [`reset_for_reuse`](Self::reset_for_reuse).
     pub fn reset_call_stack(&mut self) {
-        let call_site_rsp = (self.stack_base - 0x1000) & !0xf;
-        self.vm_context
-            .engine
-            .reg_write(Register::RSP, call_site_rsp);
+        let rsp = call_site_rsp(self.stack_base, Self::CALL_SITE_HEADROOM);
+        self.vm_context.engine.reg_write(Register::RSP, rsp);
     }
 
     /// Call `function_address` with `args`, for a callee that returns its value

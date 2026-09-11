@@ -118,6 +118,17 @@ fn draw_header<M: MemoryTrait + Clone, H: Clone>(
         status_parts.push(msg_text.to_string());
     } else if let Some(error) = &trace_result.error_message {
         status_parts.push(format!("Error: {}", error));
+    } else if trace_result.truncated_by_budget() {
+        // The trace the user is looking at is a prefix of the function, not the
+        // whole of it, and nothing else on screen would say so: the run ends
+        // without an error because a run longer than its budget has not gone
+        // wrong. Naming the setting is the point — the number is editable, and
+        // "the function was longer than 1000000 instructions" is otherwise
+        // indistinguishable from "the function ended here".
+        status_parts.push(format!(
+            "TRUNCATED at tracing.max_instructions = {}",
+            trace_result.snapshot.config.max_instructions
+        ));
     }
 
     let status = if status_parts.is_empty() {
@@ -130,6 +141,8 @@ fn draw_header<M: MemoryTrait + Clone, H: Clone>(
 
     let header_style = if trace_result.error_message.is_some() {
         Style::default().fg(Color::White).bg(Color::Red)
+    } else if trace_result.truncated_by_budget() {
+        Style::default().fg(Color::Black).bg(Color::Yellow)
     } else if let Some(status_msg) = state.get_current_status_message() {
         match status_msg {
             StatusMessage::ConfigReloaded => Style::default().fg(Color::White).bg(Color::DarkGray),

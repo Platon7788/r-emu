@@ -76,14 +76,6 @@ pub struct TuiConfig {
     /// The server refuses every write; see
     /// [`protocol_server::ProtocolServer`].
     pub tcp_port: Option<u16>,
-    /// Ceiling on instructions executed per trace run. Reaching it ends the run
-    /// **without an error message** — the TUI shows the trace it has rather
-    /// than reporting a failure, because a run that is merely longer than the
-    /// budget has not gone wrong.
-    ///
-    /// It is therefore also the "end" the `Goto::End` key seeks to, which is
-    /// why the two are the same number and not two settings.
-    pub max_instructions: usize,
     /// How many instructions between the state snapshots that make seeking
     /// cheap.
     ///
@@ -101,11 +93,22 @@ impl Default for TuiConfig {
     fn default() -> Self {
         Self {
             tcp_port: None,
-            max_instructions: 1000000,
             snapshot_interval: 100000,
         }
     }
 }
+
+/// The instruction budget a trace run gets when nothing says otherwise.
+///
+/// **One number, in one place.** It used to be two: `TuiConfig` defaulted to
+/// this value and `config::TracingConfig` defaulted to 10 000, and since
+/// nothing read the second one a user who set `[tracing] max_instructions`
+/// watched it round-trip through the config file and then ran to a million
+/// anyway. Both defaults now name this constant and the budget travels on
+/// [`VmConfig`], which is rebuilt from the config file every frame — so
+/// editing the setting takes effect on the next hot reload rather than at the
+/// next process start, which is how every other field of that file behaves.
+pub const DEFAULT_MAX_INSTRUCTIONS: usize = 1_000_000;
 
 /// Configuration for a single trace run
 #[derive(Clone)]
@@ -115,10 +118,29 @@ pub struct VmConfig<H> {
     ///
     /// Every provider in this workspace sets it to a sentinel it pushed as the
     /// return address of the function under test — a non-canonical address such
-    /// as `0xFFFF800000000000` — so "the function returned" and "the guest
-    /// jumped somewhere real" cannot be confused. Zero disables the check
-    /// rather than meaning address zero.
+    /// as [`rdex::address_space::RETURN_SENTINEL_64`] — so "the function
+    /// returned" and "the guest jumped somewhere real" cannot be confused. Zero
+    /// disables the check rather than meaning address zero.
     pub until_address: u64,
+    /// Ceiling on instructions executed by this run. Reaching it ends the run
+    /// **without an error message** — the TUI shows the trace it has rather
+    /// than reporting a failure, because a run that is merely longer than the
+    /// budget has not gone wrong. It is therefore also the "end" the
+    /// `Goto::End` key seeks to, which is why the two are the same number and
+    /// not two settings.
+    ///
+    /// It lives here, on the per-run config, rather than on [`TuiConfig`],
+    /// because that is what makes it come from the same place as every other
+    /// thing the run is configured with: a provider rebuilds this struct on
+    /// every frame, so a budget edited in a config file is picked up by the
+    /// same hot reload that picks up a changed register or a new skip.
+    /// [`DEFAULT_MAX_INSTRUCTIONS`] is the value to use when a provider has no
+    /// opinion.
+    ///
+    /// Zero is not "unlimited": it stops the run before its first instruction,
+    /// which is why `config::TracingConfig` refuses it at the file rather than
+    /// letting the TUI draw an empty trace.
+    pub max_instructions: usize,
     /// Instructions to skip, keyed by *instruction index in the trace* and not
     /// by address.
     ///

@@ -1,9 +1,12 @@
 use anyhow::Result;
 use rdex::{
-    MinidumpLoader, ProcessTrait as _, pe_symbolizer::PeSymbolizer, process_trait::VmMemory,
+    MinidumpLoader, ProcessTrait as _, address_space::RETURN_SENTINEL_64, call_site_rsp,
+    pe_symbolizer::PeSymbolizer, process_trait::VmMemory,
 };
 use remu64::{CowMemory, Engine, HookAction, Register, memory::MemoryTrait};
-use remu64_tui::{TracerHook, TuiConfig, TuiContext, VmConfig, VmSetupProvider, run_tui};
+use remu64_tui::{
+    DEFAULT_MAX_INSTRUCTIONS, TracerHook, TuiConfig, TuiContext, VmConfig, VmSetupProvider, run_tui,
+};
 
 fn main() -> Result<()> {
     // fname CTor
@@ -47,9 +50,11 @@ impl VmSetupProvider for FNameSetupProvider {
             remu64::memory::Permission::READ | remu64::memory::Permission::WRITE,
         )?;
 
-        // Set initial stack pointer
-        let initial_rsp = stack_base - 0x1000;
-        engine.reg_write(Register::RSP, initial_rsp);
+        // Where a Win64 call site sits on this stack. The alignment rule is
+        // rdex's — one definition, in `rdex::call_site_rsp` — rather than a
+        // fourth copy of it.
+        let call_site = call_site_rsp(stack_base, 0x1000);
+        engine.reg_write(Register::RSP, call_site);
 
         engine.set_gs_base(self.minidump.get_teb_address()?);
 
@@ -76,14 +81,17 @@ impl VmSetupProvider for FNameSetupProvider {
         engine.reg_write(Register::RDX, rdx);
         engine.reg_write(Register::R8, r8);
 
-        let return_address = 0xFFFF800000000000u64;
+        // The return address a `call` would have pushed, taken from rdex so
+        // that "where the run ends" cannot drift between the two crates.
+        let entry_rsp = call_site - 8;
         engine
             .memory
-            .write(initial_rsp - 8, &return_address.to_le_bytes())?;
-        engine.reg_write(Register::RSP, initial_rsp - 8);
+            .write(entry_rsp, &RETURN_SENTINEL_64.to_le_bytes())?;
+        engine.reg_write(Register::RSP, entry_rsp);
 
         Ok(VmConfig {
-            until_address: return_address,
+            until_address: RETURN_SENTINEL_64,
+            max_instructions: DEFAULT_MAX_INSTRUCTIONS,
             instruction_actions: Default::default(),
             hooks: FNameHooks::new(rcx, (rdx, bytes.len())),
         })

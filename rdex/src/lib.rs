@@ -59,7 +59,7 @@ pub use process_trait::{MemoryRegion, ModuleInfo, ProcessArchitecture, ProcessTr
 pub use stack_manager::StackManager;
 pub use syscall::{CallAbi, GuestEngine, NtStatus, SyscallDispatcher};
 pub use thread_context::{ThreadContext, apply_thread_context};
-pub use vm_context::VMContext;
+pub use vm_context::{VMContext, call_site_rsp};
 pub use win32_call::{
     Abi, MarshalledWin32Call, Win32Argument, return_kind_for_aggregate, setup_win32_call,
 };

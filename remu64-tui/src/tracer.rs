@@ -298,6 +298,36 @@ pub struct TraceEntry {
     pub was_skipped: bool,
 }
 
+/// Why a run ended, which the trace itself cannot say.
+///
+/// Two runs can produce byte-identical traces and mean different things: one
+/// that executed the whole function and one that was cut off partway. Before
+/// task 88 the TUI could not tell them apart *and reported them backwards* —
+/// [`crate::VmConfig::until_address`] was set by every provider and read by
+/// nothing, so a function that returned ran on into the unmapped sentinel and
+/// was shown as `Error: Execution failed`, while a run cut off at the budget
+/// was logged as "completed successfully".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraceEnd {
+    /// Execution reached [`crate::VmConfig::until_address`]. The only outcome
+    /// under which the trace is a record of the whole function.
+    ReachedStop,
+    /// The run had executed `cap` instructions and stopped. Whether that makes
+    /// the trace a *prefix of the function* or merely a prefix of the display
+    /// window depends on which budget `cap` is — see
+    /// [`TraceResult::truncated_by_budget`].
+    InstructionLimit {
+        /// The ceiling this run was given.
+        cap: usize,
+    },
+    /// The guest faulted. [`TraceResult::error_message`] says how, and the
+    /// trace holds everything up to and including the faulting instruction.
+    Faulted,
+    /// The run ended without reaching the stop address, the cap or a fault —
+    /// a [`TracerHook`] answered [`HookAction::Stop`].
+    StoppedEarly,
+}
+
 #[derive(Clone)]
 pub struct TraceResult<M: MemoryTrait + Clone, H: Clone> {
     /// Sparse trace storage - only contains entries for instructions that have been viewed/requested
@@ -306,6 +336,8 @@ pub struct TraceResult<M: MemoryTrait + Clone, H: Clone> {
     pub memory_snapshot: Option<CowMemory<M>>,
     /// Error message if execution failed
     pub error_message: Option<String>,
+    /// Why the run ended.
+    pub end: TraceEnd,
     /// Time taken to execute and capture the trace
     pub trace_duration: std::time::Duration,
     /// Final execution snapshot
@@ -316,6 +348,19 @@ impl<M: MemoryTrait + Clone, H: Clone> TraceResult<M, H> {
     /// Get a trace entry by index, returning None if not captured
     pub fn get_entry(&self, index: usize) -> Option<&TraceEntry> {
         self.entries.get(&index)
+    }
+
+    /// Whether this trace is a prefix of the *function* because the configured
+    /// instruction budget ran out.
+    ///
+    /// Not the same question as "did this run hit its cap": the TUI caps every
+    /// display frame at the bottom of the visible window, so hitting *a* cap is
+    /// the normal state and says nothing. The cap that means the user is being
+    /// shown less than there is, is the one from the config file, which the run
+    /// carries on its own [`crate::VmConfig`].
+    pub fn truncated_by_budget(&self) -> bool {
+        matches!(self.end, TraceEnd::InstructionLimit { cap }
+            if cap >= self.snapshot.config.max_instructions)
     }
 }
 
@@ -369,6 +414,9 @@ pub struct CapturingTracer<'a, M: MemoryTrait + Clone, H: TracerHook<M>> {
     pub config: crate::VmConfig<H>,
     /// Logs collected during execution
     pub logs: &'a mut Vec<(usize, String)>,
+    /// Set when execution reached [`crate::VmConfig::until_address`], which is
+    /// the only way a run can report that the function finished.
+    pub reached_stop: bool,
 }
 
 impl<'a, M: MemoryTrait + Clone, H: TracerHook<M>> HookManager<CowMemory<M>>
@@ -379,6 +427,16 @@ impl<'a, M: MemoryTrait + Clone, H: TracerHook<M>> HookManager<CowMemory<M>>
         engine: &mut Engine<CowMemory<M>>,
         address: u64,
     ) -> remu64::Result<HookAction> {
+        // The stop address, checked before any decoding or memory access, for
+        // the reason remu64's own `until` handling gives at engine.rs:702: the
+        // sentinel is never mapped, so anything that reads a byte there turns
+        // "the function returned" into an unmapped-fetch error. The TUI used to
+        // have no check at all here and that is exactly what it did.
+        if self.config.until_address != 0 && address == self.config.until_address {
+            self.reached_stop = true;
+            return Ok(HookAction::Stop);
+        }
+
         // Create snapshot at interval boundaries
         if self.instruction_index > 0
             && self
@@ -680,6 +738,7 @@ impl<M: MemoryTrait + Clone, H: TracerHook<M>> TraceRunner<'_, M, H> {
             snapshots,
             config,
             logs: &mut logs,
+            reached_stop: false,
         };
 
         debug!("Executing function with CapturingTracer");
@@ -717,6 +776,18 @@ impl<M: MemoryTrait + Clone, H: TracerHook<M>> TraceRunner<'_, M, H> {
             }
         };
 
+        let end = if capturing_tracer.reached_stop {
+            TraceEnd::ReachedStop
+        } else if error_message.is_some() {
+            TraceEnd::Faulted
+        } else if capturing_tracer.instruction_index >= max_instructions {
+            TraceEnd::InstructionLimit {
+                cap: max_instructions,
+            }
+        } else {
+            TraceEnd::StoppedEarly
+        };
+
         let trace_duration = trace_start_time.elapsed();
 
         debug!(
@@ -732,6 +803,7 @@ impl<M: MemoryTrait + Clone, H: TracerHook<M>> TraceRunner<'_, M, H> {
                 .memory_snapshot
                 .or(Some(engine.memory.clone())),
             error_message,
+            end,
             trace_duration,
             snapshot: crate::app::Snapshot {
                 engine,
@@ -830,6 +902,14 @@ mod tests {
     }
 
     fn run_with(action: HookAction) -> (TraceResult<Ram, Steer>, usize) {
+        run_with_budget(action, MAX, 0)
+    }
+
+    fn run_with_budget(
+        action: HookAction,
+        budget: usize,
+        until_address: u64,
+    ) -> (TraceResult<Ram, Steer>, usize) {
         let mut backing = Ram(MemoryRegion::new(BASE, NOPS, Permission::ALL));
         backing.write_code(BASE, &vec![0x90u8; NOPS]).unwrap();
 
@@ -840,8 +920,9 @@ mod tests {
         let start_point = Snapshot {
             engine,
             config: crate::VmConfig {
-                until_address: 0,
+                until_address,
                 instruction_actions: InstructionActions::new(),
+                max_instructions: budget,
                 hooks: Steer {
                     action,
                     seen: Rc::clone(&seen),
@@ -858,7 +939,7 @@ mod tests {
             capture_inst_range: None,
             snapshots: &mut snapshots,
             snapshot_interval: 1000,
-            max_instructions: MAX,
+            max_instructions: budget,
         }
         .run()
         .expect("the trace runner itself does not fail");
@@ -919,6 +1000,124 @@ mod tests {
             "nothing executed, so the trace is empty and the counter says so"
         );
         assert!(result.error_message.is_none());
+    }
+
+    /// A config file's `[tracing] max_instructions` is the budget the run
+    /// obeys.
+    ///
+    /// This goes through the production path — the TOML text, [`crate::Config`]
+    /// and `minidump_provider::vm_config_from`, which is the function the binary
+    /// itself calls — rather than re-reading the field, because re-reading the
+    /// field is exactly what passed while the setting did nothing.
+    ///
+    /// Red before task 88, and the shape of the red is the point: the budget the
+    /// TUI ran with was `TuiConfig::default().max_instructions`, so a file
+    /// asking for 5 executed **65536** — every nop in this fixture — and was
+    /// stopped only by walking off the end of mapped memory.
+    #[test]
+    fn a_budget_written_in_the_config_file_is_the_budget_the_run_obeys() {
+        const TOML: &str = r#"
+minidump_path = "unused.dmp"
+function_address = "0x140000000"
+
+[tracing]
+max_instructions = 5
+"#;
+        let file_config: crate::Config = toml::from_str(TOML).expect("the sample shape parses");
+        let from_file = crate::minidump_provider::vm_config_from(&file_config);
+        let (result, seen) = run_with_budget(
+            HookAction::Continue,
+            from_file.max_instructions,
+            from_file.until_address,
+        );
+
+        assert_eq!(
+            result.snapshot.instruction_index, 5,
+            "the config file asked for 5 instructions; the run executed {}",
+            result.snapshot.instruction_index
+        );
+        assert_eq!(seen, 5, "the hook was asked about {seen} instructions");
+        assert_eq!(
+            result.end,
+            TraceEnd::InstructionLimit { cap: 5 },
+            "and it ended because the budget ran out, not for some other reason"
+        );
+        assert!(result.truncated_by_budget());
+    }
+
+    /// An unset budget is one number in one place. Two of them, with nothing
+    /// reading the smaller, is what task 88 found.
+    #[test]
+    fn an_unset_budget_is_the_one_documented_default() {
+        const TOML: &str = r#"
+minidump_path = "unused.dmp"
+function_address = "0x140000000"
+"#;
+        let file_config: crate::Config = toml::from_str(TOML).expect("the sample shape parses");
+        assert_eq!(
+            file_config.tracing.max_instructions,
+            crate::DEFAULT_MAX_INSTRUCTIONS
+        );
+    }
+
+    /// Zero is refused at the file. It is not "no limit": it stops the run
+    /// before its first instruction, and `App` then indexes a zero-length trace
+    /// at `len - 1`.
+    #[test]
+    fn a_zero_budget_is_refused_by_the_config_file() {
+        const TOML: &str = r#"
+minidump_path = "unused.dmp"
+function_address = "0x140000000"
+
+[tracing]
+max_instructions = 0
+"#;
+        let err = toml::from_str::<crate::Config>(TOML)
+            .expect_err("a budget of zero must not parse")
+            .to_string();
+        assert!(
+            err.contains("at least 1"),
+            "the refusal must say what to write instead: {err}"
+        );
+    }
+
+    /// Reaching the stop address is its own outcome, and it is the one the TUI
+    /// could not produce at all before task 88: [`crate::VmConfig::until_address`]
+    /// was set by every provider in the workspace and read by nothing, so a
+    /// function that returned ran on into its own unmapped return sentinel and
+    /// was shown as `Error: Execution failed`, while a run cut off at the budget
+    /// was logged as "completed successfully". Backwards in both directions at
+    /// once.
+    #[test]
+    fn reaching_the_stop_address_ends_the_run_and_is_not_a_fault() {
+        // Stop at the eighth nop, under a budget of 64 that must not be what
+        // ends the run.
+        let stop = BASE + 8;
+        let (result, _seen) = run_with_budget(HookAction::Continue, 64, stop);
+
+        assert_eq!(result.end, TraceEnd::ReachedStop);
+        assert_eq!(
+            result.snapshot.instruction_index, 8,
+            "the run stops *before* the instruction at the stop address"
+        );
+        assert!(
+            result.error_message.is_none(),
+            "a function that returned is not a failure: {:?}",
+            result.error_message
+        );
+        assert!(!result.truncated_by_budget());
+    }
+
+    /// A fault is a third outcome and stays distinguishable from both.
+    #[test]
+    fn walking_off_mapped_memory_is_a_fault_and_says_so() {
+        // A budget past the end of the fixture and a stop address behind the
+        // start: the only way out is the unmapped fetch at the end.
+        let (result, _seen) = run_with_budget(HookAction::Continue, NOPS * 2, BASE - 0x1000);
+
+        assert_eq!(result.end, TraceEnd::Faulted);
+        assert!(result.error_message.is_some());
+        assert!(!result.truncated_by_budget());
     }
 
     /// The ordinary path, so neither test above is passing because the runner

@@ -14,6 +14,36 @@ use anyhow::{Result, bail};
 use remu64::memory::{CowMemory, MemoryTrait};
 use remu64::{Engine, EngineMode, Permission, Register};
 
+/// Where a Microsoft x64 **call site** sits on a stack whose top is
+/// `stack_top`, leaving `headroom` bytes of slack above it.
+///
+/// One definition, because there was nearly a second. The ABI requires
+/// `RSP % 16 == 0` at a call site, which is what makes the callee see
+/// `RSP % 16 == 8` once the `call` has pushed its 8-byte return address — the
+/// invariant [`VMContext::reserve_call_frame`] re-establishes and that every
+/// `movaps` against a spilled `__m128` depends on. The rounding is therefore
+/// part of the rule and not a tidy-up: `stack_top - headroom` alone is aligned
+/// only when both happen to be multiples of 16, and a caller whose headroom is
+/// configurable (the TUI's `[stack] initial_offset`) can make it not be.
+///
+/// Rounding is **downwards**, into the mapped region, so the slack above RSP is
+/// never smaller than `headroom` and the call site never moves up past the top
+/// of the stack.
+///
+/// `headroom` is a parameter rather than a constant because its two callers
+/// choose it differently — [`FunctionExecutor`](crate::FunctionExecutor) takes
+/// one page, `remu64-tui` takes whatever the config file says — and the thing
+/// worth sharing is the alignment rule, which neither of them should restate.
+///
+/// # Panics
+///
+/// In debug builds, if `headroom` exceeds `stack_top`. A headroom past the
+/// bottom of the address space is a misconfiguration, and the subtraction
+/// would otherwise wrap to a call site near `u64::MAX`.
+pub fn call_site_rsp(stack_top: u64, headroom: u64) -> u64 {
+    (stack_top - headroom) & !0xf
+}
+
 /// A guest address space with an engine attached, built over a process source.
 pub struct VMContext {
     /// The engine, over copy-on-write memory whose base is the process image

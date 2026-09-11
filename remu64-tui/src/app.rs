@@ -179,6 +179,11 @@ impl App {
             // Create fresh engine and setup for each frame - only time we call setup_engine
             let mut engine = Engine::new_memory(remu64::EngineMode::Mode64, memory.clone());
             let config = setup_provider.setup_engine(&mut engine)?;
+            // The run's own budget, taken from the config the provider just
+            // built — which for the minidump provider is the config file, read
+            // afresh on every frame. Read out here because `config` is about to
+            // move into the start point.
+            let budget = config.max_instructions;
 
             let start_point = Snapshot {
                 engine,
@@ -190,8 +195,8 @@ impl App {
             // Handle goto operations: advance by snapshot_interval each frame for responsive UI
             if let Some(ref goto_target) = self.state.goto_target {
                 let target_max = match goto_target {
-                    Goto::End => self.config.max_instructions,
-                    Goto::Line(target_line) => (*target_line + 1).min(self.config.max_instructions),
+                    Goto::End => budget,
+                    Goto::Line(target_line) => (*target_line + 1).min(budget),
                 };
 
                 // Clamp max_instructions to last snapshot + snapshot_interval for incremental progress
@@ -220,8 +225,8 @@ impl App {
                 );
 
                 // Check completion conditions
-                let mut is_complete = total_instructions < max_instructions
-                    || total_instructions >= self.config.max_instructions;
+                let mut is_complete =
+                    total_instructions < max_instructions || total_instructions >= budget;
 
                 if let Goto::Line(_) = goto_target {
                     is_complete |= total_instructions >= target_max;
@@ -262,7 +267,7 @@ impl App {
             let start = current_idx.saturating_sub(buffer);
             let end = current_idx + visible_instructions + buffer;
 
-            let max_instructions = self.config.max_instructions.min(end);
+            let max_instructions = budget.min(end);
             let trace_result = tracer::TraceRunner {
                 start_point,
                 capture_idx_memory: Some(current_idx),

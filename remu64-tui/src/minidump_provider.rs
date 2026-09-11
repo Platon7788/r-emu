@@ -3,7 +3,8 @@ use std::path::Path;
 use crate::{VmConfig, VmSetupProvider};
 use anyhow::Result;
 use rdex::{
-    DumpExec, MinidumpLoader, ProcessTrait, pe_symbolizer::PeSymbolizer, process_trait::VmMemory,
+    DumpExec, MinidumpLoader, ProcessTrait, address_space::RETURN_SENTINEL_64, call_site_rsp,
+    pe_symbolizer::PeSymbolizer, process_trait::VmMemory,
 };
 use remu64::{CowMemory, Engine, Register, hooks::NoHooks, memory::MemoryTrait as _};
 
@@ -17,10 +18,16 @@ use crate::config::ConfigLoader;
 /// [`VmSetupProvider::setup_engine`](VmSetupProvider::setup_engine),
 /// which maps a stack, seeds registers from the config, points GS at the TEB
 /// the dump recorded, and pushes a **non-canonical return address**
-/// (`0xFFFF800000000000`) to serve as `VmConfig::until_address`. That sentinel
-/// is the part worth copying: a real return address could also be reached by
-/// the function under test jumping there, and the run would end for the wrong
-/// reason without saying so.
+/// ([`rdex::address_space::RETURN_SENTINEL_64`]) to serve as
+/// `VmConfig::until_address`. That sentinel is the part worth copying: a real
+/// return address could also be reached by the function under test jumping
+/// there, and the run would end for the wrong reason without saying so.
+///
+/// It is taken from `rdex` rather than written out here, and that is not
+/// tidiness: the same value decides *where the return address is written* and
+/// *what counts as the function having returned*, so a copy that stopped
+/// tracking the original would leave the two crates disagreeing about where a
+/// trace ends while both looked right on their own.
 ///
 /// Reloading is delegated to the config file's watcher, so editing the TOML
 /// re-runs the trace without restarting the process.
@@ -47,6 +54,23 @@ impl MinidumpSetupProvider {
             config_loader,
             minidump_loader,
         })
+    }
+}
+
+/// Everything in a [`VmConfig`] that comes out of the TOML file rather than
+/// out of the engine.
+///
+/// A function of its own, and `pub(crate)` rather than inline in
+/// [`MinidumpSetupProvider::setup_engine`], so that the wiring from a config
+/// file to a run's settings can be tested without a minidump on disk. Every
+/// field here is one a user can get wrong in a text editor, and before task 88
+/// one of them — the instruction budget — was not wired up at all.
+pub(crate) fn vm_config_from(config: &crate::Config) -> VmConfig<NoHooks> {
+    VmConfig {
+        until_address: RETURN_SENTINEL_64,
+        instruction_actions: config.instruction_actions.clone(),
+        max_instructions: config.tracing.max_instructions,
+        hooks: NoHooks,
     }
 }
 
@@ -80,9 +104,16 @@ impl VmSetupProvider for MinidumpSetupProvider {
             remu64::memory::Permission::READ | remu64::memory::Permission::WRITE,
         )?;
 
-        // Set initial stack pointer
-        let initial_rsp = stack_base - config.stack.initial_offset;
-        engine.reg_write(Register::RSP, initial_rsp);
+        // Put RSP where a Microsoft x64 call site would have it. The
+        // alignment rule is `rdex`'s — see `rdex::call_site_rsp` — and is not
+        // restated here, because the copy this used to keep had dropped the
+        // `& !0xf` from it and was 16-byte aligned only because the shipped
+        // `initial_offset` happens to be a multiple of 16. A user editing
+        // either `base_address` or `initial_offset` to something that is not
+        // got a call site at `RSP % 16 != 0`, and the first `movaps` in the
+        // traced function faulted with nothing pointing at the config file.
+        let call_site = call_site_rsp(stack_base, config.stack.initial_offset);
+        engine.reg_write(Register::RSP, call_site);
 
         // Set initial register values from config
         for (&reg, &value) in &config.registers {
@@ -95,18 +126,16 @@ impl VmSetupProvider for MinidumpSetupProvider {
         // Set initial RIP to function address
         engine.reg_write(Register::RIP, config.function_address);
 
-        // Set up return address on stack
-        let return_address = 0xFFFF800000000000u64;
+        // Push the return address, exactly as a `call` would: eight bytes
+        // below the call site, which is what leaves the callee seeing
+        // `RSP % 16 == 8` on entry.
+        let entry_rsp = call_site - 8;
         engine
             .memory
-            .write(initial_rsp - 8, &return_address.to_le_bytes())?;
-        engine.reg_write(Register::RSP, initial_rsp - 8);
+            .write(entry_rsp, &RETURN_SENTINEL_64.to_le_bytes())?;
+        engine.reg_write(Register::RSP, entry_rsp);
 
-        Ok(VmConfig {
-            until_address: return_address,
-            instruction_actions: config.instruction_actions.clone(),
-            hooks: NoHooks,
-        })
+        Ok(vm_config_from(config))
     }
 
     fn check_reload_signal(&mut self) -> Result<bool> {
@@ -117,5 +146,85 @@ impl VmSetupProvider for MinidumpSetupProvider {
         // Create a static string from the minidump path
         // Note: This is a bit of a hack, but works for this use case
         &self.config_loader.config.minidump_path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StackConfig;
+
+    /// The call site a config file produces is 16-byte aligned whatever
+    /// `initial_offset` says, and the callee's entry RSP is therefore
+    /// `RSP % 16 == 8`.
+    ///
+    /// Red before task 88 at `initial_offset = 0x1004`, which gave a call site
+    /// at `0x7fffefffeffc` — `% 16 == 12`. The provider kept its own copy of
+    /// `rdex`'s call-site rule with the `& !0xf` dropped, and the shipped
+    /// defaults hid it: `0x7fff_f000_0000 - 0x1000` is a multiple of 16 by
+    /// arithmetic luck. A user editing either number to something that is not
+    /// got a misaligned call site and a fault in the first `movaps` of the
+    /// traced function, with nothing pointing at the config file.
+    ///
+    /// The offsets below are deliberately a mix: the shipped default, another
+    /// multiple of 16, and two that are not.
+    #[test]
+    fn the_call_site_rsp_is_16_byte_aligned_for_any_configured_offset() {
+        let base = StackConfig::default().base_address;
+        for offset in [0x1000u64, 0x0ff0, 0x1004, 0x1008] {
+            let call_site = call_site_rsp(base, offset);
+            assert_eq!(
+                call_site % 16,
+                0,
+                "initial_offset {offset:#x} gives a call site at {call_site:#x},                  which is not the 16-byte alignment Win64 requires there"
+            );
+            assert_eq!(
+                (call_site - 8) % 16,
+                8,
+                "and the callee's entry RSP, one pushed return address below it,                  must be {} mod 16",
+                8
+            );
+            assert!(
+                call_site <= base - offset && call_site > base - offset - 16,
+                "rounding is downwards, into the mapping: {call_site:#x} for                  base {base:#x} and offset {offset:#x}"
+            );
+        }
+    }
+
+    /// The TUI stops on `rdex`'s sentinel, not on a copy of its value.
+    ///
+    /// The value is load-bearing twice — it is written into the callee's
+    /// return-address slot *and* handed back as
+    /// [`crate::VmConfig::until_address`] — so a copy that stopped tracking the
+    /// original would leave the two crates disagreeing about where a trace ends
+    /// while each looked right on its own. The two agreed when task 88 checked;
+    /// the red was produced by injection, changing `RETURN_SENTINEL_64` to
+    /// `0xFFFF_8000_0000_1000` and watching the TUI's literal not follow.
+    #[test]
+    fn the_tui_stops_on_rdexs_return_sentinel() {
+        let config = crate::Config::create_sample();
+        assert_eq!(
+            vm_config_from(&config).until_address,
+            rdex::address_space::RETURN_SENTINEL_64,
+            "the TUI's stop address and rdex's sentinel have diverged"
+        );
+    }
+
+    /// The sample config the user is handed round-trips, budget included — and
+    /// the budget it round-trips is now the one the run obeys.
+    #[test]
+    fn the_sample_config_carries_the_budget_the_run_obeys() {
+        let sample = crate::Config::create_sample();
+        let text = toml::to_string_pretty(&sample).expect("the sample serializes");
+        let parsed: crate::Config = toml::from_str(&text).expect("and parses back");
+
+        assert_eq!(
+            vm_config_from(&parsed).max_instructions,
+            sample.tracing.max_instructions
+        );
+        assert_eq!(
+            sample.tracing.max_instructions,
+            crate::DEFAULT_MAX_INSTRUCTIONS
+        );
     }
 }

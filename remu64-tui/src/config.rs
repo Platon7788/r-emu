@@ -63,14 +63,54 @@ impl Default for StackConfig {
 }
 
 impl StackConfig {
+    /// The **top** of the synthetic stack — the stack grows down from here, and
+    /// the mapped range is `base_address - size .. base_address`.
+    ///
+    /// The same address `rdex` uses, not a second opinion about it:
+    /// [`rdex::AddressSpaceLayout::stack_top`] for an x64 guest is
+    /// `0x0000_7FFF_F000_0000`, pinned by an assertion in
+    /// `rdex/tests/address_space_test.rs`. It is high and unrounded on purpose,
+    /// because the region mapped here is *fresh* and must not collide with
+    /// anything the dump already captured — an image, a heap, the dumped
+    /// thread's own stack. `engine.memory.map` fails loudly on an overlap
+    /// rather than silently sharing pages, so a collision is a startup error
+    /// and not a corrupted trace.
+    ///
+    /// Not a `const` shared with `rdex` because it is a *default* here: the
+    /// field exists so a user whose dump does own that range can move it.
     fn default_stack_base() -> u64 {
         0x7fff_f000_0000
     }
 
+    /// 1 MiB — what `CreateThread` reserves for a thread by default, so a
+    /// traced function that overflows this stack would have overflowed on
+    /// Windows too. It is the same number and the same argument as
+    /// `rdex::address_space`'s `STACK_SIZE_32`.
+    ///
+    /// It is deliberately **not** `rdex`'s 64-bit band, which is 256 MiB
+    /// (`STACK_SIZE_64`, "unchanged from the value
+    /// `FunctionExecutor::setup_stack` has always passed"). `rdex` calls
+    /// functions with marshalled arguments and wants room it will never need;
+    /// the TUI clones this whole region into a snapshot every
+    /// `snapshot_interval` instructions, so its size is paid for repeatedly.
+    /// The visible consequence of the smaller choice is that a traced function
+    /// recursing past 1 MiB faults here where it would not under `rdex` — which
+    /// is the behaviour Windows would have given it, and is why the number is
+    /// the thread default rather than the roomier one.
     fn default_stack_size() -> u64 {
         0x100000
     }
 
+    /// One page of slack between the top of the mapping and the call site, so
+    /// that a routine writing above RSP lands inside the mapping instead of
+    /// faulting for a reason unrelated to the function under test. It is the
+    /// `headroom` argument of [`rdex::call_site_rsp`], and it is exactly what
+    /// `FunctionExecutor::CALL_SITE_HEADROOM` is in `rdex`.
+    ///
+    /// It does **not** have to be a multiple of 16, and that is the point of
+    /// routing it through [`rdex::call_site_rsp`]: the ABI's alignment
+    /// requirement is on the call site, not on this offset, and the rounding
+    /// is the shared function's job rather than this default's.
     fn default_initial_offset() -> u64 {
         0x1000
     }
@@ -94,8 +134,17 @@ impl From<InstructionActionConfig> for InstructionAction {
 /// Tracing configuration options
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TracingConfig {
-    /// Maximum number of instructions to trace
-    #[serde(default = "TracingConfig::default_max_instructions")]
+    /// Ceiling on instructions executed per trace run.
+    ///
+    /// Reaches the engine as [`crate::VmConfig::max_instructions`], rebuilt
+    /// from this file on every frame. Before task 88 it reached nothing at
+    /// all: it parsed, defaulted, was written into the sample file and
+    /// survived a save/load round trip, and the number the TUI actually ran
+    /// with was a second default on a second struct.
+    #[serde(
+        default = "TracingConfig::default_max_instructions",
+        deserialize_with = "nonzero_budget"
+    )]
     pub max_instructions: usize,
 }
 
@@ -109,8 +158,29 @@ impl Default for TracingConfig {
 
 impl TracingConfig {
     fn default_max_instructions() -> usize {
-        10000
+        crate::DEFAULT_MAX_INSTRUCTIONS
     }
+}
+
+/// Refuse `max_instructions = 0` at the file rather than at the trace.
+///
+/// Zero is not "no limit": the runner compares `instruction_index >= budget`
+/// before executing anything, so a budget of zero stops the run before its
+/// first instruction and hands the UI a trace of length zero — which
+/// `App::run_app_with_provider` then indexes at `len - 1`. A config file is
+/// the wrong place to learn that by panicking, and "unlimited" is not a thing
+/// this setting can express, so the refusal says what to write instead.
+fn nonzero_budget<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = usize::deserialize(deserializer)?;
+    if value == 0 {
+        return Err(serde::de::Error::custom(
+            "tracing.max_instructions must be at least 1: 0 stops the run before its first              instruction rather than meaning \"no limit\". Write a large number for an              effectively unbounded run",
+        ));
+    }
+    Ok(value)
 }
 
 impl Config {

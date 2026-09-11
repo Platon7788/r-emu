@@ -75,6 +75,11 @@ fn main() -> Result<()> {
     let setup_provider = MinidumpSetupProvider::new(&args.config_file)?;
     info!("Loaded minidump configuration from: {:?}", args.config_file);
 
+    // `TuiConfig` carries what belongs to the terminal session: the port and
+    // the snapshot interval. The instruction budget is deliberately not here —
+    // it comes off the TOML file through `VmConfig`, rebuilt every frame, so
+    // that editing it takes effect on the next hot reload like every other
+    // setting in that file.
     run_app_with_error_handling(
         setup_provider,
         TuiConfig {
