@@ -2506,3 +2506,47 @@ line** of a multi-line literal, in a file the wave never touched, is reported as
 `remu64/tests/mem_fault_test.rs:1995:42: 10 spaces in ...`. The controller's first attempt at that
 probe was itself wrong — a run at the *start* of an interior line is the deliberate shape the lint
 codifies as a rule, and the lint was right to stay green.
+
+### The sixth file in the mutation scope, and a fault the oracle could not reach — 2026-09-11
+
+Task 97, taking §7's biggest bucket one roster at a time. `arithmetic.rs` was chosen by the day's own
+measurement rather than by size: task 94 had just shown the integer rosters had no reach tally at
+all, and this is the family of the founding ADC bug.
+
+**221 mutants, 206 caught, 15 survivors, 0 unviable, 0 timeout.** Five were real gaps, all closed and
+each confirmed dead by re-injection. Ten are unobservable and argued as a group.
+
+**The one that matters — `IDIV`'s quotient-overflow `#DE`.** The mutation `|| → &&` makes the range
+check unsatisfiable, so `IDIV` can never fault and writes a silently wrong quotient, with the whole
+suite green. The cause is structural, not an oversight: **`DivPlan` deliberately makes `#DE`
+architecturally impossible**, because a fault inside the JIT stub would kill the test process. So the
+path is reachable in the engine and unreachable in the oracle *by construction* — which is precisely
+the shape a differential suite cannot see about itself. Its three siblings on the same line **were**
+caught: both boundaries were reached, only the faulting side was not. Closed by five hand-written
+tests, each pinning a direction together with the value one step inside it.
+
+**Three-operand `IMUL` overflow thresholds (4 mutants).** Every three-operand row multiplies a drawn
+register by a *fixed* immediate, so no draw lands the product on the `±2^(n-1)` boundary. The
+diagnosis is proven rather than guessed: the **two-operand** form's identical lines were all caught,
+because there both factors are drawn. Closed by six `cases.rs::multiply` rows with immediates `+1`
+and `-1`, which reach the boundary by construction from `EDGE_VALUES`.
+
+**The negative result is worth as much.** Nothing survived in ADC, SBB's carry rule, NEG, INC/DEC or
+ADCX/ADOX. The family that supplied this project's founding bug is now the best-tested code in the
+file.
+
+**Forecast 4 h 40 m, actual 5 h 49 m — 25 % over**, and the weak term is named: not the measured cost
+(221 mutants; suite 200 s at `DEFAULT_ITERS=320`; incremental rebuild 26.6 s) but a parallel
+efficiency *borrowed* from the `data_transfer` record. Real efficiency on this host is **2.18×**, not
+2.98× — worth using directly the next time this is forecast. `REMU64_DIFF_ITERS` was never lowered.
+
+One ratchet moved, upward: `TWIN_PROBE_EXECUTIONS_FLOOR` 1868 → 1872, measured by running the census
+both ways. Covered counts unchanged, so **the same rows were asked harder** rather than new rows
+being covered.
+
+**Verified at merge by two mutations the wave did not try**: the `IMUL` threshold shifted by one in
+the *opposite* direction (caught by `cases::multiply`), and only the **low** side of `IDIV`'s
+two-sided range check removed (caught by `idiv_quotient_below_the_destination_range_is_a_divide_error`,
+one of the five new tests). Engine source byte-identical throughout.
+
+**Twenty-nine roster modules remain.** This one took most of a day for a 1,000-line file.

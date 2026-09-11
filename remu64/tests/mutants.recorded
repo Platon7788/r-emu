@@ -1037,3 +1037,61 @@ reason: NOT A GAP, unreachable, family `xmm-operand-guard` -- see 350:38 for the
 # improvement, it is documented and argued in the workspace `Cargo.toml`, and
 # the two levers that did *not* help -- `debuginfo` alone, worth 3%, and
 # `opt-level = 1`, worse than either end -- are recorded there too.
+
+# The sixth file in the scope, and the first chosen by a measurement rather than
+# by size. Task 94 gave the integer rosters their first reach tally and
+# `alu_forms` immediately reported that 92 of its 137 rows had never once
+# produced a zero result; this is also the family that supplied the ADC
+# carry-out story at the top of `tests/differential/main.rs`. A roster just
+# shown to have a blind spot, over the family that supplied the canonical one,
+# was the best available bet that an engine mutation would survive.
+#
+# The bet paid, but not where it was placed. Nothing in ADC, SBB's carry rule,
+# NEG, INC/DEC or the ADX pair survived -- the founding-bug family is now the
+# best-tested code in this file, and the reach tally is a large part of why. The
+# five real gaps are in the two handlers nobody was worried about: the
+# three-operand `IMUL` overflow thresholds, whose rows all multiply a drawn
+# register by a *fixed* immediate and so never land the product on the boundary
+# those thresholds are defined at, and `IDIV`'s quotient-range check, which the
+# differential oracle cannot reach *by construction* because `DivPlan` reshapes
+# every drawn dividend so that `#DE` is impossible.
+#
+# The ten survivors that are not gaps were confirmed the way this project
+# requires rather than by assertion: all ten injected into the file at once from
+# this run's own recorded diffs, `cargo test -p remu64 --profile sweep` green
+# over 122 test binaries and 1,635 tests, then restored from a `cp -p` copy and
+# checked back to md5 4ac03375bf851a6c0249388f35bf94e1. Each of the five real
+# ones was injected on its own and confirmed red, naming the case that killed it.
+file: remu64/src/engine/instructions/arithmetic.rs
+measured: 2026-09-11, commit a1ec7ce, 221 mutants in 5h49m
+counts: generated=221 caught=206 missed=15 unviable=0 timeout=0
+survivor: remu64/src/engine/instructions/arithmetic.rs:128:21: delete match arm 1 in ExecutionContext<'_, H, M, PS>::execute_imul
+reason: NOT A GAP, the arm is unreachable. This is `1 => |v| (v as i8) as i128` in the *two-operand* `IMUL`'s sign-extend dispatch, selected by `get_operand_size_from_instruction(inst, 0)` -- and x86 has no two-operand `IMUL` with an 8-bit destination: `0F AF /r` is `Imul_r16_rm16`, `Imul_r32_rm32` and `Imul_r64_rm64` and nothing else, so iced never reports a 1-byte operand 0 here. Deleting the arm sends that size to the `_` arm's `UnsupportedInstruction`, which no input can reach. The guard is the encoding rather than a line of code, so there is no test to write for it. The observable siblings in the same match -- arms 2, 4 and 8 -- are all in this run's caught list.
+survivor: remu64/src/engine/instructions/arithmetic.rs:160:21: delete match arm 1 in ExecutionContext<'_, H, M, PS>::execute_imul
+reason: NOT A GAP, the same unreachable arm one form along, in the *three-operand* `IMUL`. `69 /r iz` and `6B /r ib` are r16/r32/r64 only -- there is no `IMUL r8, r/m8, imm8` -- so operand 0 is never one byte wide and the arm is dead for the same reason. Arms 2, 4 and 8 of the same match were caught.
+survivor: remu64/src/engine/instructions/arithmetic.rs:181:63: replace - with + in ExecutionContext<'_, H, M, PS>::execute_imul
+reason: CLOSED 2026-09-11, and kept here rather than deleted because `--recheck` reads this run's `missed.txt`, where it still appears; a re-run will report it as a survivor that no longer survives, which is that command's "somebody closed the gap" case and not a failure. The original finding, which stands as written: A REAL GAP. `max_positive = (1i128 << (dest_bits - 1)) - 1` is the threshold CF and OF are decided against, and with `+ 1` it becomes `2^(n-1) + 1`, which differs from the true threshold only for products of exactly `2^(n-1)` and `2^(n-1)+1`. Every three-operand row in the suite multiplied a **drawn register by a fixed immediate** (-3, 0x1234, -76, 0x9C4D, -0x5A4B3C2D), and no drawn value times any of those lands there, so the threshold was only ever compared far from where it is defined. That the *two-operand* form's identical line (149:63) was caught is the evidence that this is the roster's shape and not the code's: there both factors are drawn, so a draw can land the product on the boundary by itself. WHAT CLOSED IT: six rows in `tests/differential/cases.rs::multiply` -- `imul r16/r32/r64,r*,imm(+1)` and `imul r16/r32/r64,r*,imm(-1)`. An immediate of -1 negates the source, so a draw of the width's `INT_MIN` -- which is in `EDGE_VALUES` -- produces exactly `+2^(n-1)`, the smallest product that does not fit. Re-injected from this run's own diff and confirmed red: all three `imm(-1)` rows diverged, at iterations 33, 24 and 3.
+survivor: remu64/src/engine/instructions/arithmetic.rs:181:63: replace - with / in ExecutionContext<'_, H, M, PS>::execute_imul
+reason: CLOSED 2026-09-11, the same gap on the same line by a different route: `/ 1` leaves `max_positive` at `2^(n-1)`, which differs from the true threshold only for a product of exactly `2^(n-1)`. Closed by the same six rows, re-injected and confirmed red at iterations 33, 24 and 3.
+survivor: remu64/src/engine/instructions/arithmetic.rs:183:39: replace > with >= in ExecutionContext<'_, H, M, PS>::execute_imul
+reason: CLOSED 2026-09-11. A REAL GAP, and the other half of the same blind spot: `result > max_positive` slid to `>=` reports overflow for the largest product that legitimately **fits**, so it is wrong only at the boundary the rows above never reached. Closed by the `imm(+1)` half of the same six rows -- an immediate of 1 makes the product the drawn source itself, so a draw of the width's `INT_MAX` lands exactly on `max_positive`. Re-injected and confirmed red on all six new rows, first at iteration 25.
+survivor: remu64/src/engine/instructions/arithmetic.rs:183:64: replace < with <= in ExecutionContext<'_, H, M, PS>::execute_imul
+reason: CLOSED 2026-09-11, the negative end of the same comparison: `result < min_negative` slid to `<=` reports overflow for a product of exactly `-2^(n-1)`, which fits. Closed by the same `imm(+1)` rows, where a draw of the width's `INT_MIN` lands exactly on `min_negative`. Re-injected and confirmed red at iterations 5, 3 and 10.
+survivor: remu64/src/engine/instructions/arithmetic.rs:266:42: replace | with ^ in ExecutionContext<'_, H, M, PS>::execute_div
+reason: NOT A GAP, the mutation is a no-op. `((dx as u128) << 16) | (ax as u128)` assembles the 16-bit form's DX:AX dividend: `dx` is masked to 16 bits and shifted into bits 31:16, and `ax` is masked to 16 bits and occupies 15:0. The two operands can never set the same bit, and for disjoint operands `|` and `^` are the same value. The observable mutation at the same column, `| with &`, which collapses the dividend to zero, is in this run's caught list, as is `<< with >>` beside it.
+survivor: remu64/src/engine/instructions/arithmetic.rs:277:43: replace | with ^ in ExecutionContext<'_, H, M, PS>::execute_div
+reason: NOT A GAP, the identical no-op for the 32-bit form: `((edx as u128) << 32) | (eax as u128)`, with `edx` masked to 32 bits and shifted into 63:32 and `eax` masked to 32 bits in 31:0. Disjoint. `| with &` and `<< with >>` here were caught.
+survivor: remu64/src/engine/instructions/arithmetic.rs:288:43: replace | with ^ in ExecutionContext<'_, H, M, PS>::execute_div
+reason: NOT A GAP, the identical no-op for the 64-bit form: `((rdx as u128) << 64) | (rax as u128)` puts RDX in bits 127:64 of a `u128` and RAX in 63:0. Disjoint by width. `| with &` and `<< with >>` here were caught.
+survivor: remu64/src/engine/instructions/arithmetic.rs:362:52: replace | with ^ in ExecutionContext<'_, H, M, PS>::execute_idiv
+reason: NOT A GAP, the same no-op in `IDIV`'s 16-bit dividend: `((dx as u32) << 16) | (ax as u32)`, `dx` a `u16` widened and shifted to 31:16 and `ax` a `u16` in 15:0. Disjoint. `| with &` and `<< with >>` here were caught.
+survivor: remu64/src/engine/instructions/arithmetic.rs:376:53: replace | with ^ in ExecutionContext<'_, H, M, PS>::execute_idiv
+reason: NOT A GAP, the same no-op in `IDIV`'s 32-bit dividend: `((edx as u64) << 32) | (eax as u64)`. Disjoint by width. `| with &` and `<< with >>` here were caught.
+survivor: remu64/src/engine/instructions/arithmetic.rs:390:54: replace | with ^ in ExecutionContext<'_, H, M, PS>::execute_idiv
+reason: NOT A GAP, the same no-op in `IDIV`'s 64-bit dividend: `((rdx as u128) << 64) | (rax as u128)`. Disjoint by width. `| with &` and `<< with >>` here were caught.
+survivor: remu64/src/engine/instructions/arithmetic.rs:414:36: replace || with && in ExecutionContext<'_, H, M, PS>::execute_idiv
+reason: CLOSED 2026-09-11, and the most interesting finding in this file. A REAL GAP, and a *structural* one rather than a thin-boundary one: `quotient < quotient_min || quotient > quotient_max` with `&&` is unsatisfiable -- no value is simultaneously below the minimum and above the maximum -- so the mutated `IDIV` can never signal the overflow `#DE` at all and instead writes a silently wrong quotient. The whole suite stayed green on that. The reason is written down in the oracle itself and was not an oversight: `DivPlan` reshapes every drawn dividend so that `#DE` is *architecturally impossible*, because a `#DE` inside the JIT stub would take the test process down. So the fault path was reachable in the engine and unreachable in the suite, and the only divide fault anything tested was `test_div_by_zero`. The three observable siblings on this same line -- `< with ==`, `< with <=` and `> with ==` -- were all caught, which says both *boundaries* were reached and only the faulting side of them was not. WHAT CLOSED IT: five tests in `tests/mul_div_test.rs`, hand-written because the differential oracle is the wrong instrument for a fault by its own argument. Each direction is pinned together with the value one step inside it, so the tests separate `<`/`>` from `<=`/`>=` rather than merely proving that something too large faults. Re-injected from this run's own diff and confirmed red: `idiv_quotient_above_the_destination_range_is_a_divide_error` and `idiv_quotient_below_the_destination_range_is_a_divide_error` both failed, reporting the mutated engine returning quotient 0 remainder 0 where the architecture raises #DE.
+survivor: remu64/src/engine/instructions/arithmetic.rs:467:13: delete match arm 1 in ExecutionContext<'_, H, M, PS>::execute_sbb
+reason: NOT A GAP, the mask is redundant at this width. Deleting `1 => 0xFF` sends an 8-bit `SBB` to the `_` arm's `0xFFFFFFFFFFFFFFFF`, so `masked_dst`/`masked_src` become the unmasked `dst_value`/`src_value` -- and at one byte those already carry nothing above bit 7. `try_read_reg` narrows every 8-bit register by class (`AL => regs[0] as u8 as u64`), `read_memory_sized(addr, 1)` returns one byte, and an 8-bit operand's immediate is `OpKind::Immediate8`, which `read_operand` widens as `inst.immediate8() as u64` -- a **zero**-extension. With both operands already inside `0xFF`, masking with `0xFF` and masking with `u64::MAX` give identical values, so the CF comparison cannot differ. That arms 2 and 4 *were* caught is the evidence for this reading rather than a coincidence: the 16- and 32-bit forms take `Immediate8to16`/`Immediate8to32`, which `read_operand` widens through `i16`/`i32` and therefore **sign**-extends to all 64 bits, so at those widths the mask is load-bearing and its removal shows up at once.
+survivor: remu64/src/engine/instructions/arithmetic.rs:470:13: delete match arm 8 in ExecutionContext<'_, H, M, PS>::execute_sbb
+reason: NOT A GAP, the mutation is a no-op by inspection. The arm deleted is `8 => 0xFFFFFFFFFFFFFFFF` and the `_` arm it falls through to is `_ => 0xFFFFFFFFFFFFFFFF` -- the identical constant, written twice. Nothing downstream can distinguish them, because the value is the same. What could be written instead is making the `_` arm an error the way `execute_adc` and `execute_adx` do, which is a source change and not a test.

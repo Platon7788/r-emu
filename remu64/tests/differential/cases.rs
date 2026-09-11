@@ -427,6 +427,44 @@ fn multiply() {
         Case::new("imul r16,r16", asm(|a| a.imul_2(ax, bx))).defined(CF | OF),
         Case::new("imul r64,r64,imm", asm(|a| a.imul_3(rax, rbx, -3i32))).defined(CF | OF),
         Case::new("imul r32,r32,imm", asm(|a| a.imul_3(eax, ebx, 0x1234i32))).defined(CF | OF),
+        // The six rows below exist to put the three-operand product **exactly
+        // on** the boundary that decides CF and OF, which is the one place the
+        // rest of this roster cannot reach.
+        //
+        // `overflow` is `result > max_positive || result < min_negative`, with
+        // `max_positive = (1 << (n-1)) - 1` and `min_negative = -(1 << (n-1))`.
+        // Every other three-operand row multiplies a drawn register by a *fixed*
+        // immediate (-3, 0x1234, -76, 0x9C4D, -0x5A4B3C2D), and no drawn value
+        // times any of those lands on `±2^(n-1)` or one away from it — so the
+        // thresholds were only ever compared far from where they are defined.
+        // Measured, not guessed: a mutation run of `arithmetic.rs` moved that
+        // `- 1` to `+ 1`, and moved `>` to `>=` and `<` to `<=`, and the whole
+        // suite stayed green on all four. The two-operand form's identical
+        // lines were caught, because there both factors are drawn and a draw
+        // can land the product on the boundary by itself.
+        //
+        // An immediate of **1** makes the product the drawn source itself, so a
+        // draw of the width's `INT_MAX` lands on `max_positive` and a draw of
+        // its `INT_MIN` lands on `min_negative` — both are in `EDGE_VALUES`, so
+        // both arrive within a few draws rather than being waited for. Those
+        // two are the rows where the comparison must come out **false**, which
+        // is what `>=` and `<=` get wrong.
+        //
+        // An immediate of **-1** negates the source, so a draw of `INT_MIN`
+        // produces exactly `+2^(n-1)` — one past `max_positive`, the smallest
+        // product that does not fit. That is the row where the comparison must
+        // come out **true**, which is what widening `max_positive` to
+        // `2^(n-1)+1` or `2^(n-1)` gets wrong.
+        //
+        // Both immediates encode as `imm8`, and the resulting encodings are the
+        // ones the rows above already assemble, so this adds no census coverage
+        // — it adds the *inputs* the existing rows never produced.
+        Case::new("imul r16,r16,imm(+1)", asm(|a| a.imul_3(ax, bx, 1i32))).defined(CF | OF),
+        Case::new("imul r32,r32,imm(+1)", asm(|a| a.imul_3(eax, ebx, 1i32))).defined(CF | OF),
+        Case::new("imul r64,r64,imm(+1)", asm(|a| a.imul_3(rax, rbx, 1i32))).defined(CF | OF),
+        Case::new("imul r16,r16,imm(-1)", asm(|a| a.imul_3(ax, bx, -1i32))).defined(CF | OF),
+        Case::new("imul r32,r32,imm(-1)", asm(|a| a.imul_3(eax, ebx, -1i32))).defined(CF | OF),
+        Case::new("imul r64,r64,imm(-1)", asm(|a| a.imul_3(rax, rbx, -1i32))).defined(CF | OF),
     ];
     let mut h = Harness::new();
     h.run_all(cases);

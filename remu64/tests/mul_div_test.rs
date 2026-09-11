@@ -142,3 +142,101 @@ fn test_div_by_zero() {
         .emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)
         .unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// The divide **overflow** #DE, and the boundary it sits on.
+//
+// `DIV` and `IDIV` raise #DE for two different reasons: a zero divisor, which
+// `test_div_by_zero` above covers, and a quotient that does not fit in the
+// destination, which until these tests nothing covered at all. The differential
+// oracle cannot cover the second one and says so: `DivPlan` deliberately
+// reshapes every drawn dividend so that #DE is *architecturally impossible*,
+// because a #DE inside the JIT stub would take the test process down with it.
+//
+// So the overflow branch was reachable in the engine and unreachable in the
+// suite. Measured rather than argued: a mutation run of `arithmetic.rs` turned
+// `quotient < quotient_min || quotient > quotient_max` into `... && ...` —
+// which is unsatisfiable, so `IDIV` could never signal overflow at all — and
+// the entire suite stayed green.
+//
+// Each direction is pinned together with the value one step inside it, because
+// the mutation that matters here is one comparison sliding by one: a test that
+// only proves "too big faults" is equally happy with `>` and `>=`, and it is
+// `>=` that would fault on the largest quotient that legitimately fits.
+// ---------------------------------------------------------------------------
+
+/// `DIV r/m8` = `F6 /6` with r/m = BL; `IDIV r/m8` = `F6 /7` with r/m = BL.
+const DIV_BL: [u8; 2] = [0xF6, 0xF3];
+const IDIV_BL: [u8; 2] = [0xF6, 0xFB];
+
+/// Run one 8-bit divide with the given AX and BL and hand back the outcome.
+///
+/// The 8-bit form is used throughout because its destination range — `0..=0xFF`
+/// unsigned, `-128..=127` signed — is small enough to name both boundaries as
+/// literals, and the range check under test is the same expression at all four
+/// widths.
+fn divide8(code: &[u8], ax: u64, bl: u64) -> Result<(u64, u64), remu64::EmulatorError> {
+    let mut engine = Engine::new(EngineMode::Mode64);
+    engine.memory.map(0x1000, 0x1000, Permission::ALL).unwrap();
+    engine.reg_write(Register::RAX, ax);
+    engine.reg_write(Register::RBX, bl);
+    engine.memory.write(0x1000, code).unwrap();
+    engine.emu_start(0x1000, 0x1000 + code.len() as u64, 0, 0)?;
+    Ok((engine.reg_read(Register::AL), engine.reg_read(Register::AH)))
+}
+
+#[test]
+fn div_quotient_that_does_not_fit_is_a_divide_error() {
+    // 0xFF00 / 1 = 0xFF00, and AL holds eight bits.
+    let err = divide8(&DIV_BL, 0xFF00, 1).expect_err("quotient 0xFF00 does not fit in AL");
+    assert!(
+        matches!(err, remu64::EmulatorError::DivisionByZero),
+        "a DIV whose quotient overflows the destination raises #DE, which this \
+         engine spells DivisionByZero; got {err:?}"
+    );
+}
+
+#[test]
+fn div_quotient_of_exactly_the_largest_that_fits_does_not_fault() {
+    // The other side of the same comparison, and the half a "too big faults"
+    // test cannot see: 0xFF is the largest quotient AL can hold, so `>` must
+    // let it through where `>=` would reject it.
+    let (quotient, remainder) = divide8(&DIV_BL, 0x00FF, 1).expect("0xFF fits in AL exactly");
+    assert_eq!(quotient, 0xFF);
+    assert_eq!(remainder, 0);
+}
+
+#[test]
+fn idiv_quotient_above_the_destination_range_is_a_divide_error() {
+    // 0x7F00 = 32512, divided by 1, against an AL that stops at 127.
+    let err = divide8(&IDIV_BL, 0x7F00, 1).expect_err("quotient 32512 does not fit in AL");
+    assert!(
+        matches!(err, remu64::EmulatorError::DivisionByZero),
+        "an IDIV whose quotient is above i8::MAX raises #DE; got {err:?}"
+    );
+}
+
+#[test]
+fn idiv_quotient_below_the_destination_range_is_a_divide_error() {
+    // The *other arm* of the same `||`, which is why it is a separate test:
+    // 0x8000 is -32768, divided by 1, against an AL that stops at -128.
+    let err = divide8(&IDIV_BL, 0x8000, 1).expect_err("quotient -32768 does not fit in AL");
+    assert!(
+        matches!(err, remu64::EmulatorError::DivisionByZero),
+        "an IDIV whose quotient is below i8::MIN raises #DE; got {err:?}"
+    );
+}
+
+#[test]
+fn idiv_quotients_on_both_ends_of_the_destination_range_do_not_fault() {
+    // 127 and -128 are the extreme quotients that *do* fit, so these are what
+    // separate `<`/`>` from `<=`/`>=`.
+    let (quotient, remainder) = divide8(&IDIV_BL, 0x007F, 1).expect("127 fits in AL exactly");
+    assert_eq!(quotient as i8, 127);
+    assert_eq!(remainder, 0);
+
+    // 0xFF80 is -128; -128 / 1 = -128, which is exactly i8::MIN.
+    let (quotient, remainder) = divide8(&IDIV_BL, 0xFF80, 1).expect("-128 fits in AL exactly");
+    assert_eq!(quotient as i8, -128);
+    assert_eq!(remainder, 0);
+}

@@ -386,6 +386,20 @@ const MUTANTS_SCOPE: &[MutantsTarget] = &[
                   that should have faulted, and every test that was not asking about \
                   permissions still passes",
     },
+    MutantsTarget {
+        path: "remu64/src/engine/instructions/arithmetic.rs",
+        slug: "arithmetic",
+        because: "the first file here chosen by a measurement rather than by size. Task \
+                  94 gave the integer rosters their first reach tally, and on its first \
+                  honest run `alu_forms` reported that 92 of its 137 rows had never once \
+                  produced a zero result — so this is the roster that was *just* shown \
+                  to be running on a narrower slice of the input space than anyone \
+                  believed. It also sits over the family that supplied this project's \
+                  founding blind spot: the ADC carry-out that lived through a whole \
+                  green suite because nothing ever made the carry-out differ. A roster \
+                  with a fresh blind spot, over the family with the canonical one, is \
+                  where a mutation of the engine is most likely to survive",
+    },
 ];
 
 /// The fixed part of the `cargo mutants` invocation, with the argument for

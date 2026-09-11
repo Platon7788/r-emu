@@ -875,7 +875,15 @@ const TWIN_DEEP_DEPTH: usize = 4;
 /// with more of them are carried to. That ratio is the reason a *second* floor
 /// follows this one. A floor rather than a pin for [`CODE32_COVERED_FLOOR`]'s
 /// reason.
-const TWIN_PROBE_EXECUTIONS_FLOOR: usize = 1868;
+///
+/// **1,872 after task 97.** Six three-operand `IMUL` rows joined
+/// `cases.rs::multiply` to put the product exactly on the overflow boundary
+/// — see that roster's comment — and four of them are new *blobs* for
+/// `Imul_r16_rm16_imm8` and `Imul_r32_rm32_imm8`, two rows that have a `CODE32`
+/// twin and were previously carried to fewer blobs than the cap. No row and no
+/// encoding was added to the covered set, which is exactly the distinction this
+/// floor exists to make visible: the same rows, asked harder.
+const TWIN_PROBE_EXECUTIONS_FLOOR: usize = 1872;
 
 /// The floor on rows the probe ran to [`TWIN_DEEP_DEPTH`] blobs or more.
 ///
