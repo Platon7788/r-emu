@@ -2298,3 +2298,75 @@ rest into `ratatui::backend::TestBackend`, which ships with the pinned 0.30.2 �
   to tell "returned" from "user paused", which revives precisely the confusion task 81 undid. The
   design that does work — two labelled sources, one address check, `ReachedStop` carrying the address
   that stopped it — is recorded in the report for whoever takes it.
+
+## The three defects, fixed — 2026-09-11
+
+Task 92, acting on task 91. Each fix carries the red it produces, and each was reddened a second
+time by the controller at a different constant than the wave used, so no acceptance rests on one
+person's injection.
+
+**D1 — the digest now covers what the gate's result depends on.** Two lists, because one cannot
+reach both places: an extension allowlist (`rs, toml, lock, expected, recorded, list`) under
+`DIGESTED_ROOTS`, and a list of exact paths outside them — `Cargo.toml`, `Cargo.lock`,
+`rust-toolchain.toml`, `.cargo/config.toml`, `.githooks/pre-push`, the last of which has no extension
+at all. `target/` is still excluded by directory name during the walk, now with a test for that.
+`.md` is deliberately out: a document does not decide a test result. Paths hash workspace-relative,
+so two worktrees of one commit digest the same.
+
+`tree_digest` returns a `Tree` that keeps a per-file hash, so **"the tree changed" now names the
+file**, on the mid-run path and the end-of-run one, with a sentence about `Cargo.lock` specifically —
+because cargo can rewrite it during a run, and "something moved" without a name is the same defect
+one level up.
+
+Reverting the allowlist to `["rs"]` produces, verbatim:
+
+> `remu64/tests/isa_surface.expected decides what the gate reports and is not in the digest;`
+> `digested 298 files (293 .rs + 5 data files)`
+
+**Verified again from outside, on content rather than on arithmetic.** Two gate runs differing by one
+appended newline in `isa_surface.expected`, each failed early at `fmt` so the attribution line prints:
+
+```
+041c78cc3ea42488 (295 .rs + 16 data files)   ← a formatting violation only
+a084eb6c5236d350 (295 .rs + 16 data files)   ← the same, plus one byte in .expected
+```
+
+Same file count, different digest. Before this fix the digest did not move at all. That the count is
+identical in both is the point: **the count could never stand in for the coverage**, which is why the
+pass line now says what it digested rather than only how many `.rs` files it found.
+
+**Two dead lockfiles were deleted in the same commit, because D1 is what exposed them.**
+`remu64/Cargo.lock` and `rdex/Cargo.lock` are dated 31 July, from the "Rename crates" commit — before
+this became a workspace. Cargo reads only the root lock in a workspace, so they decide nothing; the
+proof they are not merely stale but describe a world that no longer exists is that
+**`remu64/Cargo.lock` does not contain `iced-x86` at all**, which `remu64` has depended on throughout.
+Adding `.lock` to the digest would have carried them in under the heading "which dependency versions
+were built", which is the precise kind of untrue label D1 was written to remove. The data-file count
+went 18 → 16 with them.
+
+**D2 — `TWIN_BLOBS_PROBED` now has work under it.** Measured: **1,868 `(row, blob)` probe executions
+over 1,575 rows**, and **33 rows carried to four or more distinct blobs**. Two floors, at exactly
+those numbers, measured and not multiplied. The deep-rows floor uses its own literal
+(`TWIN_DEEP_DEPTH = 4`) rather than reading `TWIN_BLOBS_PROBED`, so it cannot follow the cap
+downwards — at cap 3 it is zero. At cap 3 exactly one of 28 census tests fails and it is the new
+ratchet's; every existing row floor stays on its measurement. At cap 2 (the controller's own
+injection) the message reads:
+
+> `the mode-equivalence probe did only 1782 (row, blob) executions, below the floor of 1868, while it`
+> `was still asked about 1575 rows (floor 1575). So the same rows were probed less hard.`
+
+**D3 — `DRAWS` likewise.** `Verdict::draws_run` counts draws *spent*, past every early return, so it
+is a count of work done rather than `rows × DRAWS` assumed. Floors 21,840 (CODE64) and 20,384
+(CODE32). At `DRAWS = 15` the two source-sweep tests go red through the new ratchet while
+`executed 364 (floor 364)` / `284 (floor 284)` stay exactly on their measurements — which is the
+acceptance shape, because the destination floors were the only thing that could see `DRAWS` before
+and they could only see it at the very bottom of its range. At `DRAWS = 12` (the controller's
+injection) both source sweeps name the distinction the row counts cannot make:
+
+> `the CODE64 source sweep compared only 16380 drawn states, below the floor of 21840, while 1365 rows`
+> `were still compared (floor 1365). The same rows were compared under fewer states, which a row count`
+> `cannot see.`
+
+**Left open, deliberately:** the destination sweep now carries an unused `draws_run`. Flooring it is
+one line plus a measurement, and it was kept out so this task's acceptance evidence stayed about the
+sweep that had no instrument at all.

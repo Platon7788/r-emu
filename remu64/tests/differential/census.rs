@@ -838,6 +838,62 @@ fn twin_bytes(text: &str) -> BTreeMap<String, BTreeSet<Vec<u8>>> {
 /// [`twin_bytes`].
 const TWIN_BLOBS_PROBED: usize = 4;
 
+/// The depth at which a row counts as *deeply* probed, for
+/// [`TWIN_DEEP_ROWS_FLOOR`].
+///
+/// Written out as a literal rather than spelled [`TWIN_BLOBS_PROBED`] on
+/// purpose, and this is the whole point of it: a count of "rows probed **to the
+/// cap**" where the cap is the constant being ratcheted moves with that constant
+/// and therefore measures nothing. Lowering `TWIN_BLOBS_PROBED` has to fail
+/// against a number that does not follow it down.
+///
+/// Four because that is what the probe was doing when this floor was measured.
+/// Raising `TWIN_BLOBS_PROBED` without raising this leaves the floor merely
+/// slack, which is safe; raising this without a measurement is not, so the floor
+/// below carries the number it was measured at.
+const TWIN_DEEP_DEPTH: usize = 4;
+
+/// The floor on `(row, blob)` executions of the mode-equivalence probe.
+///
+/// **Why this exists.** Task 91 cut [`TWIN_BLOBS_PROBED`] from 4 to 1 and every
+/// number this file prints came back byte-identical, with every test green: at
+/// `0` the probe fires through [`BOUNDARY_REACHED_FLOOR`], so the ratchet family
+/// separated "the probe ran nothing" from "the probe ran", and nothing separated
+/// "ran once" from "ran four times". Three quarters of the probing work could be
+/// deleted — to make a slow suite faster, say — with every instrument in this
+/// repository reporting the coverage unchanged. Every number beside this one is
+/// about *which rows were asked*, never about how hard each was asked.
+///
+/// A total rather than a per-row depth: most `Code`s have fewer than four
+/// recorded blobs, so a per-row floor of four would be false on the majority of
+/// rows. `min(blobs.len(), TWIN_BLOBS_PROBED)` summed over the probed rows —
+/// less the blobs after an early disagreement, which the loop stops at and which
+/// were therefore not executed — is the honest total.
+///
+/// **1,868 as this lands**, over the 1,575 rows the probe was asked about — so
+/// the average row is asked with 1.19 blobs and the cap is what the minority
+/// with more of them are carried to. That ratio is the reason a *second* floor
+/// follows this one. A floor rather than a pin for [`CODE32_COVERED_FLOOR`]'s
+/// reason.
+const TWIN_PROBE_EXECUTIONS_FLOOR: usize = 1868;
+
+/// The floor on rows the probe ran to [`TWIN_DEEP_DEPTH`] blobs or more.
+///
+/// The execution total above can in principle be held up by breadth — more rows
+/// asked, each asked shallowly — which is the substitution that would make the
+/// depth loss invisible again. This one cannot be: it counts rows individually
+/// carried to four distinct blobs, and no number of one-blob rows adds to it.
+/// It is the ratchet that speaks for itself, in task 91's §4 sense: it is not
+/// merely sensitive to a lowered cap, it is *the* thing a lowered cap moves.
+///
+/// **33 as this lands** — every row in the population that has four distinct
+/// recorded blobs and agreed on all four. Small, and load-bearing precisely
+/// because it is: 33 is the entire difference between a cap of 4 and a cap of 3,
+/// and at a cap of 3 this number is **zero**, because no row can then be carried
+/// to four. It is the one quantity in this file that a lowered cap cannot leave
+/// standing.
+const TWIN_DEEP_ROWS_FLOOR: usize = 33;
+
 fn rows_marked(text: &str, marker: &str) -> BTreeSet<String> {
     text.lines()
         .filter_map(|line| line.trim_end().strip_prefix(marker))
@@ -1934,6 +1990,10 @@ fn the_oracle_covers_what_it_claims_to() {
     // 4 GiB, so the address-size mask was exercised rather than merely not
     // contradicted. Reported separately: see `mode_probe::reaches_the_boundary`.
     let mut boundary_reached: BTreeSet<String> = BTreeSet::new();
+    // How much work the probe actually did, as against how many rows it was
+    // asked about. See [`TWIN_PROBE_EXECUTIONS_FLOOR`].
+    let mut probe_executions = 0usize;
+    let mut deep_rows = 0usize;
     for name in &uncovered_rows["CODE32"] {
         if !executes64_names.contains(name) {
             twin_verdict.insert(name.clone(), "no-twin-row".to_string());
@@ -1959,16 +2019,24 @@ fn the_oracle_covers_what_it_claims_to() {
         // are, and picking the agreeable one would be the assumed
         // classification this whole item is written against.
         let mut worst: Option<crate::mode_probe::Verdict> = None;
+        let mut ran_here = 0usize;
         for bytes in blobs.iter().take(TWIN_BLOBS_PROBED) {
             if crate::mode_probe::reaches_the_boundary(bytes) {
                 boundary_reached.insert(name.clone());
             }
             let verdict = crate::mode_probe::probe(bytes);
+            // Counted after the probe returned, so this is executions and not
+            // intentions: a blob the loop breaks before reaching was never run.
+            ran_here += 1;
             if verdict != crate::mode_probe::Verdict::Equivalent {
                 worst = Some(verdict);
                 break;
             }
             worst.get_or_insert(verdict);
+        }
+        probe_executions += ran_here;
+        if ran_here >= TWIN_DEEP_DEPTH {
+            deep_rows += 1;
         }
         let verdict = worst.unwrap_or(crate::mode_probe::Verdict::Inconclusive(
             "no blob recorded".to_string(),
@@ -2047,6 +2115,15 @@ fn the_oracle_covers_what_it_claims_to() {
          with every register still inside 32 bits, which is the only shape in \
          which the address-size mask does anything at all.\n",
         boundary_reached.len()
+    ));
+    text.push_str(&format!(
+        "  and it did {probe_executions} (row, blob) probe executions to do it \
+         (floor {TWIN_PROBE_EXECUTIONS_FLOOR}), {deep_rows} of those rows \
+         carried to {TWIN_DEEP_DEPTH} distinct blobs or more (floor \
+         {TWIN_DEEP_ROWS_FLOOR}) — how *hard* each row was asked, as against \
+         how many were asked, which is what every other number on these lines \
+         counts. A blob after an early disagreement is not counted: the loop \
+         stops there and did not run it.\n"
     ));
     text.push_str("  residue, by the reason the rule does not reach it:\n");
     for (label, count) in &twin_tally {
@@ -2429,6 +2506,30 @@ fn the_oracle_covers_what_it_claims_to() {
          it is rows losing the bytes they are probed with, so look at the \
          CODE64 solo count and at the bytes marker in this file before looking \
          at any handler."
+    );
+
+    // **How hard the probe was run, not only how widely.** On this side of the
+    // `first_missing_feature` return for `CODE32_PROBED_FLOOR`'s reason exactly:
+    // both count work over the rows the probe is *asked* about, and that set
+    // moves with the 500 EVEX rows on a host missing AVX-512.
+    assert!(
+        probe_executions >= TWIN_PROBE_EXECUTIONS_FLOOR,
+        "the mode-equivalence probe did only {probe_executions} (row, blob) \
+         executions, below the floor of {TWIN_PROBE_EXECUTIONS_FLOOR}, while it \
+         was still asked about {probed32} rows (floor {CODE32_PROBED_FLOOR}). \
+         So the same rows were probed less hard. Look at TWIN_BLOBS_PROBED \
+         first: cutting it from 4 to 1 used to leave every number in this \
+         report byte-identical, which is the defect this floor was added for. \
+         If the depth is meant to fall, the coverage claim on these lines falls \
+         with it and this number is the one to argue with."
+    );
+    assert!(
+        deep_rows >= TWIN_DEEP_ROWS_FLOOR,
+        "only {deep_rows} CODE32 rows were probed to {TWIN_DEEP_DEPTH} distinct \
+         blobs or more, below the floor of {TWIN_DEEP_ROWS_FLOOR}. A total of \
+         executions can be held up by asking more rows more shallowly; this \
+         number cannot, which is why both are here. TWIN_BLOBS_PROBED is the \
+         first thing to look at."
     );
 
     assert!(

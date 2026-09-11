@@ -1485,7 +1485,7 @@ fn describe(step: &Step) -> String {
 /// negative. Anything that does not fit — and anything that would truncate to
 /// `0` and be read as success — becomes `1`. The gate's contract is "non-zero
 /// on failure", and that must survive the narrowing.
-/// The crate directories whose `.rs` files the gate's result is a claim about.
+/// The crate directories whose files the gate's result is a claim about.
 ///
 /// Kept as data rather than discovered, so a new crate is a deliberate line in
 /// this list and not a silent widening of what the digest below covers.
@@ -1498,35 +1498,227 @@ const DIGESTED_ROOTS: &[&str] = &[
     "xtask",
 ];
 
-/// A content digest of every `.rs` file under [`DIGESTED_ROOTS`], with the count.
+/// Which extensions under [`DIGESTED_ROOTS`] decide a step's result.
 ///
-/// Not cryptographic and not trying to be — FNV-1a over each path and its bytes,
-/// in sorted order. This answers "is this the same tree", where the adversary is
-/// a concurrent edit, not a forger, and `xtask` is dependency-free by design.
-fn tree_digest(workspace: &Path) -> Result<(u64, usize), String> {
-    let mut files = Vec::new();
-    for root in DIGESTED_ROOTS {
-        collect_rs(&workspace.join(root), &mut files)?;
-    }
-    files.sort();
+/// `rs` alone was the whole list until this was widened, and that was
+/// measurably less than the tree the result is about.
+/// `remu64/tests/isa_surface.expected` — the generated authority that
+/// `differential/census.rs`, `alignment_rule.rs`, `shape_equivalence.rs`,
+/// `isa_surface.rs` and `cpuid_honesty_test.rs` all read with
+/// `std::fs::read_to_string` **at run time**, never `include_str!` — could be
+/// rewritten between the two digests and the gate still printed
+/// "unchanged across the run". The result of step 5 depended on bytes the
+/// digest did not see, which is the same defect as not digesting at all, with a
+/// reassuring line on top of it.
+///
+/// An allowlist rather than "everything that is not `target/`": a new kind of
+/// input under a crate directory should be a deliberate line here, where a
+/// denylist would make the digest depend on whatever an editor, a profiler or a
+/// crashed test left lying about. Every entry is something a step reads —
+/// `expected` (the ISA surface), `recorded` (`mutants.recorded`,
+/// `perf.recorded`), `list` (the coverage samples), `toml` and `lock` (which
+/// dependency versions were built).
+///
+/// `md` is deliberately absent. Prose under a crate directory changes no step's
+/// result, and digesting it would turn an edit in a neighbouring window into
+/// "the tree changed while the gate ran" — a false alarm on an instrument whose
+/// whole value is that its alarms are true.
+const DIGESTED_EXTENSIONS: &[&str] = &["rs", "toml", "lock", "expected", "recorded", "list"];
 
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut feed = |bytes: &[u8]| {
-        for byte in bytes {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x1000_0000_01b3);
-        }
-    };
-    for path in &files {
-        feed(path.to_string_lossy().as_bytes());
-        let bytes =
-            std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
-        feed(&bytes);
+/// The inputs that decide the result and sit **outside** [`DIGESTED_ROOTS`], as
+/// exact workspace-relative paths.
+///
+/// A second list rather than a seventh root, because the workspace root holds
+/// the whole tree: rooting the walk there would drag in `docs/`, `.git/` and
+/// everything a developer parks beside them, and no extension allowlist reaches
+/// `.githooks/pre-push` — which has no extension at all — without also reaching
+/// whatever else lands next to it. Exact paths instead, so the set is auditable
+/// by reading this list.
+///
+/// * `Cargo.toml`, `Cargo.lock` — which dependency versions were built.
+/// * `rust-toolchain.toml` — which compiler produced the result.
+/// * `.cargo/config.toml` — under which flags, and the alias this task is run by.
+/// * `.githooks/pre-push` — what the hook that runs this gate actually runs.
+///
+/// A path that is not there is skipped rather than an error: a checkout without
+/// the hooks directory is a real thing, and its absence is already visible in
+/// the file count printed beside the digest.
+const DIGESTED_FILES: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/config.toml",
+    ".githooks/pre-push",
+];
+
+/// FNV-1a's offset basis. Not cryptographic and not trying to be — the
+/// adversary here is a concurrent edit, not a forger, and `xtask` is
+/// dependency-free by design.
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
     }
-    Ok((hash, files.len()))
+    hash
 }
 
-fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+/// One digest of the tree, with enough kept beside it to say what moved.
+#[derive(Clone, Debug)]
+struct Tree {
+    /// FNV-1a over every digested path and its bytes, in sorted order.
+    hash: u64,
+    /// How many of those files were `.rs`.
+    rs: usize,
+    /// How many were not: the generated authorities, the manifests, the lock
+    /// files, the coverage samples, the toolchain pin, the hook.
+    data: usize,
+    /// Every digested file, workspace-relative and `/`-separated, with its own
+    /// hash. Kept so that "the tree changed" can name a file rather than only
+    /// assert the fact. Sorted by path.
+    files: Vec<(String, u64)>,
+}
+
+impl Tree {
+    /// What the pass line and [`tree_attribution`] claim to have covered.
+    ///
+    /// Both halves rather than one total, because a single number would hide
+    /// exactly what this count exists to make visible: the line used to say
+    /// `293 .rs files` while digesting precisely the `.rs` files, which was
+    /// true, and was also the whole defect. A count that matches the set is the
+    /// only kind worth printing.
+    fn counted(&self) -> String {
+        format!("{} .rs + {} data files", self.rs, self.data)
+    }
+
+    /// Whether this is the same tree as `other`.
+    ///
+    /// The counts are redundant against the hash and are compared anyway: a
+    /// walk that silently digested fewer files would otherwise be a hash
+    /// mismatch with no hint of which kind of mismatch it was.
+    fn same_as(&self, other: &Tree) -> bool {
+        self.hash == other.hash && self.rs == other.rs && self.data == other.data
+    }
+
+    /// Which files differ between two digests, named.
+    ///
+    /// "The tree changed across the run" *without a file* is the same defect
+    /// one level up: it tells a developer to re-run without telling them what
+    /// to settle first, and two waves have already had to reimplement the
+    /// digest by hand to find out. Capped, because a `git checkout` mid-run
+    /// moves hundreds of files and a message is not a listing.
+    fn what_moved(&self, other: &Tree) -> String {
+        const NAMED: usize = 6;
+        let mut moved: Vec<String> = Vec::new();
+        let (mut i, mut j) = (0usize, 0usize);
+        loop {
+            match (self.files.get(i), other.files.get(j)) {
+                (None, None) => break,
+                (Some((a, ha)), Some((b, hb))) if a == b => {
+                    if ha != hb {
+                        moved.push(format!("{a} changed"));
+                    }
+                    i += 1;
+                    j += 1;
+                }
+                (Some((a, _)), Some((b, _))) if a < b => {
+                    moved.push(format!("{a} vanished"));
+                    i += 1;
+                }
+                (Some(_), Some((b, _))) => {
+                    moved.push(format!("{b} appeared"));
+                    j += 1;
+                }
+                (Some((a, _)), None) => {
+                    moved.push(format!("{a} vanished"));
+                    i += 1;
+                }
+                (None, Some((b, _))) => {
+                    moved.push(format!("{b} appeared"));
+                    j += 1;
+                }
+            }
+        }
+        if moved.is_empty() {
+            return "no digested file differs, so the difference is in the walk \
+                    itself — a directory appeared or vanished"
+                .to_string();
+        }
+        let total = moved.len();
+        if total > NAMED {
+            moved.truncate(NAMED);
+            format!("{} and {} more", moved.join(", "), total - NAMED)
+        } else {
+            moved.join(", ")
+        }
+    }
+}
+
+/// A content digest of every input under [`DIGESTED_ROOTS`] whose extension is
+/// in [`DIGESTED_EXTENSIONS`], plus [`DIGESTED_FILES`].
+///
+/// Paths are fed to the hash in their **workspace-relative** spelling, so two
+/// worktrees of the same commit digest the same and a digest quoted in one
+/// place can be compared against one quoted in another.
+fn tree_digest(workspace: &Path) -> Result<Tree, String> {
+    let mut paths = Vec::new();
+    for root in DIGESTED_ROOTS {
+        collect_inputs(&workspace.join(root), &mut paths)?;
+    }
+    for rel in DIGESTED_FILES {
+        let path = rel
+            .split('/')
+            .fold(workspace.to_path_buf(), |path, part| path.join(part));
+        if path.is_file() {
+            paths.push(path);
+        }
+    }
+
+    let mut named: Vec<(String, PathBuf)> = paths
+        .into_iter()
+        .map(|path| (workspace_relative(workspace, &path), path))
+        .collect();
+    named.sort();
+    named.dedup();
+
+    let mut hash = FNV_OFFSET;
+    let mut files = Vec::with_capacity(named.len());
+    let (mut rs, mut data) = (0usize, 0usize);
+    for (rel, path) in &named {
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        hash = fnv1a(hash, rel.as_bytes());
+        hash = fnv1a(hash, &bytes);
+        if rel.ends_with(".rs") {
+            rs += 1;
+        } else {
+            data += 1;
+        }
+        files.push((
+            rel.clone(),
+            fnv1a(fnv1a(FNV_OFFSET, rel.as_bytes()), &bytes),
+        ));
+    }
+    Ok(Tree {
+        hash,
+        rs,
+        data,
+        files,
+    })
+}
+
+/// A path under the workspace, spelled the same on every platform.
+fn workspace_relative(workspace: &Path, path: &Path) -> String {
+    path.strip_prefix(workspace)
+        .unwrap_or(path)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn collect_inputs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         // A crate directory that is not there is a workspace layout change, and
@@ -1539,12 +1731,21 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
             .map_err(|e| format!("could not walk {}: {e}", dir.display()))?
             .path();
         if path.is_dir() {
-            // `target/` is build output, not the tree the result is about.
+            // `target/` is build output, not the tree the result is about —
+            // excluded **by directory name during the walk**, and it has to
+            // stay that way now that `toml` and `lock` are digested: a
+            // `Cargo.lock` under build output would otherwise enter the digest
+            // and the gate would stop being able to tell a settled tree from a
+            // busy one.
             if path.file_name().is_some_and(|n| n == "target") {
                 continue;
             }
-            collect_rs(&path, out)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            collect_inputs(&path, out)?;
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| DIGESTED_EXTENSIONS.contains(&e))
+        {
             out.push(path);
         }
     }
@@ -2448,31 +2649,43 @@ fn fail_with(banner: &str, detail: &str, code: u8) -> ExitCode {
 /// Claims exactly what the pass line claims and nothing more: *which* tree this
 /// result is about, not that cargo read it. Cargo compares mtimes, not
 /// contents.
-fn tree_attribution(workspace: &Path, before: Option<(u64, usize)>) -> String {
+fn tree_attribution(workspace: &Path, before: Option<&Tree>) -> String {
     match (before, tree_digest(workspace)) {
-        (Some((was, count)), Ok((now, count_now))) if was == now && count == count_now => {
+        (Some(was), Ok(now)) if was.same_as(&now) => {
+            let (hash, counted) = (was.hash, was.counted());
             format!(
                 "
 
-This result is about tree {was:016x} ({count} .rs files, unchanged across the run)."
+This result is about tree {hash:016x} ({counted}, unchanged across the run)."
             )
         }
-        (Some((was, count)), Ok((now, count_now))) => {
-            let before_line = format!("{count} files digesting {was:016x} before the first step");
-            let after_line = format!("{count_now} digesting {now:016x} at this failure");
+        (Some(was), Ok(now)) => {
+            let before_line = format!(
+                "{} digesting {:016x} before the first step",
+                was.counted(),
+                was.hash
+            );
+            let after_line = format!(
+                "{} digesting {:016x} at this failure",
+                now.counted(),
+                now.hash
+            );
+            let what = was.what_moved(&now);
             let advice = "This result is about neither; re-run on a tree nothing is editing.";
             format!(
                 "
 
-The tree changed while the gate ran: {before_line}, {after_line}. {advice}"
+The tree changed while the gate ran: {before_line}, {after_line}.
+What moved: {what}. {advice}"
             )
         }
-        (None, Ok((now, count_now))) => {
+        (None, Ok(now)) => {
             let head = "The tree could not be digested before the first step, so there is nothing";
+            let (hash, counted) = (now.hash, now.counted());
             format!(
                 "
 
-{head} to compare against; it digests {now:016x} ({count_now} .rs files) now."
+{head} to compare against; it digests {hash:016x} ({counted}) now."
             )
         }
         (_, Err(why)) => {
@@ -2551,13 +2764,17 @@ fn run_gate() -> ExitCode {
     // is not reachable by accident, since `git checkout`, `git stash`, every
     // editor and every `sed -i` move the mtime.
     let workspace = workspace_root();
-    let before = match tree_digest(&workspace) {
+    let before_tree = match tree_digest(&workspace) {
         Ok(digest) => Some(digest),
         Err(why) => {
             eprintln!("note: could not digest the tree ({why}); the pass line will say so");
             None
         }
     };
+    // Borrowed once here so every `tree_attribution(&workspace, before)` below
+    // is spelled identically — `every_step_failure_names_the_tree_it_was_about`
+    // counts those call sites in the source.
+    let before = before_tree.as_ref();
 
     let cargo = cargo_bin();
 
@@ -2618,21 +2835,31 @@ fn run_gate() -> ExitCode {
 
     let elapsed = started.elapsed().as_secs_f64();
     match (before, tree_digest(&workspace)) {
-        (Some((was, count)), Ok((now, count_now))) if was == now && count == count_now => {
+        (Some(was), Ok(now)) if was.same_as(&now) => {
+            let (hash, counted) = (was.hash, was.counted());
             eprintln!(
                 "\ngate: all {total} steps passed in {elapsed:.1}s \
-                 (tree {was:016x}, {count} .rs files, unchanged across the run)"
+                 (tree {hash:016x}, {counted}, unchanged across the run)"
             );
         }
-        (Some((was, count)), Ok((now, count_now))) => {
+        (Some(was), Ok(now)) => {
             return fail(
                 "tree",
                 &format!(
-                    "the tree changed while the gate was running: {count} files digesting \
-                     {was:016x} before the first step, {count_now} digesting {now:016x} after \
-                     the last.\n\nEvery step above passed, but they did not all run against \
-                     the same sources, so this result is about no tree in particular. Nothing \
-                     here says which half is good. Re-run the gate on a settled tree.",
+                    "the tree changed while the gate was running: {} digesting \
+                     {:016x} before the first step, {} digesting {:016x} after \
+                     the last.\n\nWhat moved: {}.\n\nEvery step above passed, but they \
+                     did not all run against the same sources, so this result is about \
+                     no tree in particular. Nothing here says which half is good. \
+                     Re-run the gate on a settled tree.\n\nIf the file named is \
+                     `Cargo.lock`, cargo rewrote it mid-run: the steps were built \
+                     against two different dependency sets, and the tree to re-run \
+                     against is the second one.",
+                    was.counted(),
+                    was.hash,
+                    now.counted(),
+                    now.hash,
+                    was.what_moved(&now),
                 ),
                 1,
             );
@@ -3521,11 +3748,12 @@ reason: unobservable — b is what a already is
         let file = crate_dir.join("thing.rs");
         std::fs::write(&file, b"fn a() {}\n").expect("write");
 
-        let (first, count) = tree_digest(&scratch).expect("digest");
-        assert_eq!(count, 1, "one .rs file under the first digested root");
-        let (again, _) = tree_digest(&scratch).expect("digest");
-        assert_eq!(
-            first, again,
+        let first = tree_digest(&scratch).expect("digest");
+        assert_eq!(first.rs, 1, "one .rs file under the first digested root");
+        assert_eq!(first.data, 0, "and nothing else in this scratch tree");
+        let again = tree_digest(&scratch).expect("digest");
+        assert!(
+            first.same_as(&again),
             "the digest must be stable over the same bytes"
         );
 
@@ -3533,18 +3761,204 @@ reason: unobservable — b is what a already is
         // the digest does not depend on it. Cargo's fingerprint would miss this
         // edit; the digest must not.
         std::fs::write(&file, b"fn a() { panic!() }\n").expect("rewrite");
-        let (changed, _) = tree_digest(&scratch).expect("digest");
-        assert_ne!(
-            first, changed,
+        let changed = tree_digest(&scratch).expect("digest");
+        assert!(
+            !first.same_as(&changed),
             "a changed byte must change the digest, or the pass line is naming a tree it cannot tell apart"
+        );
+        assert_eq!(
+            first.what_moved(&changed),
+            "remu64/src/thing.rs changed",
+            "and it must say which file, not only that one did"
         );
 
         // A file appearing is a different tree too, and the count is what says so.
         std::fs::write(crate_dir.join("other.rs"), b"\n").expect("write");
-        let (_, grown) = tree_digest(&scratch).expect("digest");
-        assert_eq!(grown, 2);
+        let grown = tree_digest(&scratch).expect("digest");
+        assert_eq!(grown.rs, 2);
+        assert_eq!(changed.what_moved(&grown), "remu64/src/other.rs appeared");
 
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// The digest must cover the generated authorities, not only the Rust.
+    ///
+    /// This is the defect the digest was measured to have: five test files read
+    /// `remu64/tests/isa_surface.expected` at run time with
+    /// `std::fs::read_to_string`, so the result of the gate's test step depends
+    /// on its bytes — and a rewrite of it left the digest at
+    /// `3fc7e4e43e23e2fe (293 .rs)`, unmoved, while the pass line said
+    /// "unchanged across the run". Every assertion below fails if
+    /// [`DIGESTED_EXTENSIONS`] goes back to `&["rs"]`, which is how this test
+    /// was shown red before the widening that makes it green.
+    ///
+    /// A scratch tree rather than the real one, because the assertion is about
+    /// *what the walk keeps*, and a test that has to edit the repository to
+    /// observe that is a test nobody can run twice.
+    #[test]
+    fn the_digest_covers_the_generated_authorities_and_not_only_rust() {
+        let scratch = std::env::temp_dir().join(format!(
+            "xtask-authorities-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let tests = scratch.join("remu64").join("tests");
+        let benches = scratch.join("remu64").join("benches");
+        let samples = scratch.join("remu64-coverage").join("samples");
+        // Build output, which must stay outside the digest even though the
+        // extensions below are now digested everywhere else.
+        let build_output = scratch.join("remu64").join("target").join("debug");
+        for dir in [&tests, &benches, &samples, &build_output] {
+            std::fs::create_dir_all(dir).expect("scratch tree");
+        }
+        std::fs::create_dir_all(scratch.join(".cargo")).expect("scratch tree");
+        std::fs::create_dir_all(scratch.join(".githooks")).expect("scratch tree");
+
+        let expected = tests.join("isa_surface.expected");
+        std::fs::write(&expected, b"CODE64 Nop_rm16 Executes\n").expect("write");
+        std::fs::write(tests.join("mutants.recorded"), b"file cpu.rs\n").expect("write");
+        std::fs::write(benches.join("perf.recorded"), b"decode_share 0.41\n").expect("write");
+        std::fs::write(samples.join("deep64.list"), b"kernel32.dll\n").expect("write");
+        std::fs::write(scratch.join("remu64").join("Cargo.toml"), b"[package]\n").expect("write");
+        std::fs::write(tests.join("thing.rs"), b"fn a() {}\n").expect("write");
+        for rel in DIGESTED_FILES {
+            let path = rel
+                .split('/')
+                .fold(scratch.clone(), |path, part| path.join(part));
+            std::fs::write(&path, b"original\n").expect("write");
+        }
+        // Same name, same extension, under `target/`.
+        std::fs::write(build_output.join("Cargo.lock"), b"stale\n").expect("write");
+
+        let first = tree_digest(&scratch).expect("digest");
+        assert_eq!(first.rs, 1, "one .rs file");
+        assert_eq!(
+            first.data,
+            5 + DIGESTED_FILES.len(),
+            "the five data inputs under the roots plus every path outside them; \
+             {} were digested: {:?}",
+            first.data,
+            first.files
+        );
+        assert!(
+            !first.files.iter().any(|(rel, _)| rel.contains("target/")),
+            "nothing under `target/` may enter the digest, or the gate is \
+             comparing build output with build output: {:?}",
+            first.files
+        );
+
+        // The one that started this. Rewritten in place; the digest must move.
+        std::fs::write(&expected, b"CODE64 Nop_rm16 NoArm\n").expect("rewrite");
+        let after = tree_digest(&scratch).expect("digest");
+        assert!(
+            !first.same_as(&after),
+            "rewriting the generated authority five test files read at run time \
+             must move the digest — this is D1, measured on the real tree and not \
+             hypothetical"
+        );
+        assert_eq!(
+            first.what_moved(&after),
+            "remu64/tests/isa_surface.expected changed",
+            "and the message must name it"
+        );
+        assert_eq!(
+            (after.rs, after.data),
+            (first.rs, first.data),
+            "a rewrite is not a new file, so the counts must not move"
+        );
+
+        // Every remaining input, one at a time, so no entry of either list is
+        // carried by its neighbours.
+        let mut previous = after;
+        for rel in [
+            "remu64/tests/mutants.recorded",
+            "remu64/benches/perf.recorded",
+            "remu64-coverage/samples/deep64.list",
+            "remu64/Cargo.toml",
+        ]
+        .iter()
+        .copied()
+        .chain(DIGESTED_FILES.iter().copied())
+        {
+            let path = rel
+                .split('/')
+                .fold(scratch.clone(), |path, part| path.join(part));
+            std::fs::write(&path, b"moved\n").expect("rewrite");
+            let now = tree_digest(&scratch).expect("digest");
+            assert!(
+                !previous.same_as(&now),
+                "{rel} decides what the gate reports and must be inside the digest"
+            );
+            assert_eq!(
+                previous.what_moved(&now),
+                format!("{rel} changed"),
+                "and the tree-changed message must name {rel}"
+            );
+            previous = now;
+        }
+
+        // Build output moving is not the tree moving.
+        std::fs::write(build_output.join("Cargo.lock"), b"rebuilt\n").expect("rewrite");
+        let unbothered = tree_digest(&scratch).expect("digest");
+        assert!(
+            previous.same_as(&unbothered),
+            "a rebuild rewrites `target/`, and a digest that noticed would call \
+             every gate run a changed tree"
+        );
+
+        // And the count the messages print is the count of what was digested.
+        assert_eq!(
+            unbothered.counted(),
+            format!("{} .rs + {} data files", unbothered.rs, unbothered.data)
+        );
+        assert_eq!(
+            unbothered.rs + unbothered.data,
+            unbothered.files.len(),
+            "the printed count must be the set, or the fix has moved the lie \
+             rather than removed it"
+        );
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// The same claim against the tree this repository actually has.
+    ///
+    /// The scratch test proves the walk keeps these kinds of file; this one
+    /// proves the real paths are real — that `remu64/tests/isa_surface.expected`
+    /// is spelled the way [`DIGESTED_EXTENSIONS`] expects and
+    /// `.githooks/pre-push` is where [`DIGESTED_FILES`] looks. A list of exact
+    /// paths rots silently otherwise, and a rotted entry is skipped without a
+    /// word by design.
+    #[test]
+    fn the_real_trees_inputs_are_all_inside_the_digest() {
+        let tree = tree_digest(&workspace_root()).expect("digesting the real workspace");
+        for want in [
+            "remu64/tests/isa_surface.expected",
+            "remu64/tests/mutants.recorded",
+            "remu64/benches/perf.recorded",
+            "remu64-coverage/samples/deep64.list",
+            "remu64-coverage/samples/deep32.list",
+            "remu64/Cargo.toml",
+            "xtask/Cargo.toml",
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            ".cargo/config.toml",
+            ".githooks/pre-push",
+        ] {
+            assert!(
+                tree.files.iter().any(|(rel, _)| rel == want),
+                "{want} decides what the gate reports and is not in the digest; \
+                 digested {} files ({})",
+                tree.files.len(),
+                tree.counted()
+            );
+        }
+        assert!(
+            tree.rs > 0 && tree.data > 0,
+            "both halves of {} must be non-empty on this tree",
+            tree.counted()
+        );
     }
 
     /// The codes a *test* produces must never be read as "the OS refused to

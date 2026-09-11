@@ -971,6 +971,19 @@ struct Verdict {
     /// arithmetic. Counted rather than silently skipped, and floored below, so
     /// the bucket cannot grow to swallow a real divergence.
     crossing_needs_alignment: usize,
+    /// How many of [`DRAWS`] draws this row was **actually compared under**.
+    ///
+    /// Counted rather than assumed to be `DRAWS`: a row can leave the loop
+    /// early — on [`Skip::UnsupportedKind`] from `source_bytes`, on
+    /// [`Skip::RegisterShapeRefuses`], or on the `break` after the first
+    /// disagreement — so `rows x DRAWS` is a budget and this is the spend.
+    /// Summed over the sweep and floored by [`DRAWS_COMPARED_FLOOR`].
+    ///
+    /// Set by [`compare`] only. The destination sweep leaves it at zero: its
+    /// own draw budget is visible to [`DEST_COMPARED_FLOOR`] through the four
+    /// immediates it rotates over `DRAWS`, and the hole this field was added
+    /// for is the source sweep's, where nothing could see a lost draw at all.
+    draws_run: usize,
 }
 
 fn by_design() -> BTreeSet<&'static str> {
@@ -985,6 +998,7 @@ fn compare(code: Code, sweep: Sweep) -> Verdict {
         failures: Vec::new(),
         ran: false,
         crossing_needs_alignment: 0,
+        draws_run: 0,
     };
     if by_design().contains(format!("{code:?}").as_str()) {
         v.skipped = Some(Skip::DiffersByDesign);
@@ -1040,6 +1054,10 @@ fn compare(code: Code, sweep: Sweep) -> Verdict {
             return v;
         }
         v.ran = true;
+        // Counted here, where the register shape has run and the memory shapes
+        // are about to: past every early return, so this is draws spent and not
+        // draws intended. See [`Verdict::draws_run`].
+        v.draws_run += 1;
         for (shape, bytes) in &mem_bytes {
             let how = shape.label(sweep);
             let b = run(bytes, sweep, &d, &planted);
@@ -1191,6 +1209,41 @@ const SKIPPED_KIND_CEILING: usize = 79;
 /// have no 32-bit encoding at all.
 const SKIPPED_KIND_CEILING_32: usize = 76;
 
+/// The floor on **drawn states actually compared** by the `CODE64` source
+/// sweep — [`Verdict::draws_run`] summed over the sweep.
+///
+/// **Why this exists.** Every other ratchet in this file counts *rows*. Task 91
+/// halved [`DRAWS`] from 16 to 8 and this file stayed green with every number
+/// identical; at `DRAWS = 1` it goes red, but only through
+/// [`DEST_COMPARED_FLOOR`] and [`DEST_COMPARED_FLOOR_32`], because the
+/// destination sweep rotates four immediates over `DRAWS` and one draw starves
+/// it. [`COMPARED_FLOOR`] itself does not move even at one draw. So half of this
+/// file's comparison budget could be deleted — to make a slow suite faster, say
+/// — with nothing in the source sweep able to see the loss, and the whole reason
+/// there is more than one draw is in the doc comment on [`DRAWS`]: a single draw
+/// can agree by accident.
+///
+/// Counted rather than computed as `compared * DRAWS`: a number computed from
+/// [`DRAWS`] would move with [`DRAWS`] in lockstep and could never fail when it
+/// fell, which is precisely the defect. `rows x DRAWS` is the budget; this is
+/// the spend, and the two differ whenever a row leaves the loop early.
+///
+/// **21,840 as this lands**, which is 1,365 rows times 16 draws exactly. That
+/// it comes out level with the full budget is a property of a *green* tree and
+/// not of the arithmetic: the only ways to spend fewer are an unsupported source
+/// kind or a refusing register shape mid-loop (neither happens in this
+/// population today) and the `break` after a first disagreement, which cannot
+/// happen in a run that passes, because the disagreement fails the run. On a red
+/// tree the two numbers part company, which is why this is taken from the
+/// counter and not from a multiplication. A floor rather than a pin, for
+/// [`COMPARED_FLOOR`]'s reason.
+const DRAWS_COMPARED_FLOOR: usize = 21840;
+
+/// The same for `CODE32`, separate for [`COMPARED_FLOOR_32`]'s reason.
+///
+/// **20,384 as this lands**: 1,274 rows times 16 draws.
+const DRAWS_COMPARED_FLOOR_32: usize = 20384;
+
 // ---------------------------------------------------------------------------
 // The tests
 // ---------------------------------------------------------------------------
@@ -1243,11 +1296,13 @@ fn both_operand_shapes_agree_in_mode32() {
 }
 
 /// Count the verdicts of one sweep, print them, and hold them to their floor.
-fn assert_population(sweep_kind: Sweep, floor: usize, ceiling: usize) {
+fn assert_population(sweep_kind: Sweep, floor: usize, ceiling: usize, draws_floor: usize) {
     let verdicts = sweep(sweep_kind);
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut compared = 0usize;
+    let mut draws_run = 0usize;
     for v in &verdicts {
+        draws_run += v.draws_run;
         match v.skipped {
             None => compared += 1,
             Some(s) => *counts.entry(format!("{s:?}")).or_default() += 1,
@@ -1259,7 +1314,9 @@ fn assert_population(sweep_kind: Sweep, floor: usize, ceiling: usize) {
 
     let mut report = format!(
         "\nshape equivalence over {claimed} claimed {tag} `Executes` rows:\n  \
-         compared in every shape: {compared} (floor {floor})\n"
+         compared in every shape: {compared} (floor {floor})\n  \
+         drawn states actually compared: {draws_run} (floor {draws_floor}), out \
+         of a {DRAWS}-draw budget per row\n"
     );
     for (why, n) in &counts {
         report.push_str(&format!("  skipped, {why}: {n}\n"));
@@ -1271,6 +1328,25 @@ fn assert_population(sweep_kind: Sweep, floor: usize, ceiling: usize) {
         "{report}\nthe compared {tag} population fell to {compared}, below the \
          floor of {floor}. Something that used to have every shape compared no \
          longer does."
+    );
+    // **How many states each row was compared under, not only how many rows.**
+    //
+    // `compared` counts rows and moves for none of the ways the *depth* of this
+    // sweep can be lost. Measured: `DRAWS` halved from 16 to 8 leaves every
+    // other number in this file identical and every test green, and even at
+    // `DRAWS = 1` the two floors above do not move — only the *destination*
+    // floors do, and only because that sweep rotates four immediates over
+    // `DRAWS` and one draw starves it. Half this file's comparison budget could
+    // be deleted in silence. This is the number that says otherwise.
+    assert!(
+        draws_run >= draws_floor,
+        "{report}\nthe {tag} source sweep compared only {draws_run} drawn \
+         states, below the floor of {draws_floor}, while {compared} rows were \
+         still compared (floor {floor}). The same rows were compared under \
+         fewer states, which a row count cannot see. DRAWS is the first thing \
+         to look at; a row leaving the loop early — an unsupported source kind, \
+         a refusing register shape, or the `break` after a first disagreement — \
+         is the other, and that one moves a skip count or a failure list too."
     );
     assert!(
         unsupported <= ceiling,
@@ -1295,12 +1371,22 @@ fn assert_population(sweep_kind: Sweep, floor: usize, ceiling: usize) {
 /// somebody passes `--nocapture`.
 #[test]
 fn the_compared_population_does_not_shrink() {
-    assert_population(Sweep::Bits64, COMPARED_FLOOR, SKIPPED_KIND_CEILING);
+    assert_population(
+        Sweep::Bits64,
+        COMPARED_FLOOR,
+        SKIPPED_KIND_CEILING,
+        DRAWS_COMPARED_FLOOR,
+    );
 }
 
 #[test]
 fn the_compared_mode32_population_does_not_shrink() {
-    assert_population(Sweep::Bits32, COMPARED_FLOOR_32, SKIPPED_KIND_CEILING_32);
+    assert_population(
+        Sweep::Bits32,
+        COMPARED_FLOOR_32,
+        SKIPPED_KIND_CEILING_32,
+        DRAWS_COMPARED_FLOOR_32,
+    );
 }
 
 /// The dual-kind predicate is the one `tests/isa_surface.rs` uses.
@@ -1660,6 +1746,7 @@ fn compare_destination(code: Code, sweep: Sweep) -> Verdict {
         failures: Vec::new(),
         ran: false,
         crossing_needs_alignment: 0,
+        draws_run: 0,
     };
     let name = format!("{code:?}");
     if DEST_SHAPE_DIFFERS_BY_DESIGN.iter().any(|(n, _)| *n == name) {
