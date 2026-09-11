@@ -630,7 +630,30 @@ use state::{
 };
 use strings::{Repeat, StringPlan};
 
-const DEFAULT_ITERS: usize = 256;
+/// Draws per case.
+///
+/// It was 256 and pinned by nothing: the only use of `self.iters` is two loop
+/// bounds, and until [`IntReach`] was added no assertion anywhere depended on
+/// how deep the integer half of this harness drew. Measured rather than
+/// guessed, and the measurement is what moved it:
+///
+/// * the tightest class the integer tally now asserts — `adc rex.r64,r64`
+///   producing a **zero result**, which needs R9 to be the negation of R8 and
+///   is reached only through `gen_value`'s edge values, since `gen_state`
+///   relates RBX to RAX and no other pair — first lands at draw **195** under
+///   the default seed. At 256 that leaves a quarter of the budget as headroom,
+///   which sounded fine until the seed was varied;
+/// * at `REMU64_DIFF_SEED` 1 and 12345, `sbb al,imm8` and `sbb eax,imm32`
+///   reach 256 draws without ever setting **OF**. Both subtract `-1`, so a
+///   signed overflow needs the destination to be exactly the largest positive
+///   value of its width *and* CF clear — reachable, and about a one-percent
+///   event per draw, which 256 draws miss about one run in ten;
+/// * all six seeds tried satisfy every class at **320**, and the whole
+///   differential suite is green there.
+///
+/// So 320, and the number now has something behind it that notices if the
+/// draws stop reaching what the instructions' rules are stated in.
+const DEFAULT_ITERS: usize = 320;
 const DEFAULT_SEED: u64 = 0x5EED_0000_C0FF_EE01;
 
 // Individual flag bits, for per-case "which of these does the SDM actually
@@ -1580,6 +1603,10 @@ pub struct Case {
     /// and before either engine sees them, as `(offset from the entry RSP,
     /// width in bytes)`. See [`Case::zeroing`].
     pub zeroed: Vec<(i32, usize)>,
+    /// This case is an integer ALU form, and declares which of the flag rules
+    /// it compares its draws have to have exercised both answers of. See
+    /// [`IntReach`].
+    pub integer: Option<IntReach>,
 }
 
 impl Case {
@@ -1616,7 +1643,18 @@ impl Case {
             divide: None,
             faults: false,
             zeroed: Vec::new(),
+            integer: None,
         }
+    }
+
+    /// Declare the flag rules this integer case's draws have to have reached
+    /// both answers of, and whether it reads CF as an operand.
+    ///
+    /// See [`IntReach`] for why one-sided flag coverage is the shape of this
+    /// project's founding bug rather than a cosmetic gap.
+    pub fn integer(mut self, reach: IntReach) -> Self {
+        self.integer = Some(reach);
+        self
     }
 
     /// Zero `width` bytes of the drawn scratch stack at `offset` from the entry
@@ -2340,6 +2378,13 @@ pub struct Harness {
     /// And for the faulting cases, where what has to be reached is the fault
     /// itself — on **both** engines, on **every** draw. See [`FaultTally`].
     fault_reach: Vec<FaultTally>,
+    /// And for the integer ALU forms, where what has to be reached is the set
+    /// of **flag answers** the SDM states as separate rules — and, for the
+    /// carry-reading forms, an incoming CF that was actually set. This is the
+    /// integer counterpart of [`Harness::float_reach`], and the half of the
+    /// oracle the ADC carry-out story in the module header happened in. See
+    /// [`IntReach`].
+    int_reach: Vec<IntTally>,
 }
 
 struct BranchTally {
@@ -2631,6 +2676,151 @@ impl FmaTally {
     }
 }
 
+/// The flag answers an integer case's draws have to have produced, and the
+/// input condition they have to have arrived under.
+///
+/// Every flag an instruction's **Flags Affected** section names is a rule the
+/// SDM states on its own — "CF is set if the operation generated a carry out of
+/// the most-significant bit", "ZF is set if the result is zero", "OF is set if
+/// the sign of the result differs from the signs of both operands" — and each
+/// is its own line in a handler. A run in which one of those flags came out the
+/// **same way on every draw** compared that rule against a single answer, and an
+/// implementation that hard-wired the flag to that answer would have agreed on
+/// every comparison this file made. That is the ADC carry-out story in the
+/// module header stated generally: the bug was a carry-*out*, and what let it
+/// live through a whole passing suite was that nothing ever made the carry-out
+/// differ.
+///
+/// This is the integer half of what [`FloatTally`] does for the FP half, and it
+/// is the half the founding bug happened in.
+#[derive(Clone, Copy)]
+pub struct IntReach {
+    /// The subset of the case's defined flags whose value this case's
+    /// arithmetic actually **computes**, and which therefore have to have been
+    /// seen both set and clear.
+    ///
+    /// A subset rather than the whole set, because part of the roster has flags
+    /// the architecture pins: `AND`, `OR`, `XOR` and `TEST` are specified to
+    /// **clear** CF and OF, so those two have exactly one architecturally
+    /// correct answer and demanding both would be demanding a violation of the
+    /// SDM. They stay in [`Case::defined`] — a handler that set them is a
+    /// divergence — they are just not two-sided.
+    ///
+    /// `finish` checks `two_sided ⊆ defined`, so a case cannot claim to have
+    /// reached both answers of a flag it does not even compare.
+    pub two_sided: u64,
+    /// This case reads the incoming CF as an **operand** — `ADC`, `SBB`, and
+    /// the rotate-through-carry forms — so the draws have to have arrived with
+    /// it both set and clear. With CF clear on every draw `ADC` *is* `ADD` and
+    /// `SBB` *is* `SUB`, and the run tested a different instruction from the
+    /// one in the case's name.
+    pub carry_in: bool,
+}
+
+/// Which of [`IntReach`]'s conditions an integer case's draws actually reached.
+///
+/// Two accumulators and no per-flag fields: the flags are a bitmask already, so
+/// "seen set" and "seen clear" are one OR each, and the report is the two masks
+/// subtracted from what was asked for. Anything a case declares two-sided and
+/// that is missing from either mask is a rule this run compared against one
+/// answer.
+struct IntTally {
+    name: String,
+    reach: IntReach,
+    /// What the case compares at all, so `unmet` can refuse a `two_sided` that
+    /// names a flag outside it.
+    defined: u64,
+    draws: usize,
+    /// The flags the **hardware** produced set at least once, and clear at
+    /// least once. Read off `native`, not off remu64: the point is what the
+    /// draws reached, and the hardware is what this file treats as the truth
+    /// about that.
+    seen_set: u64,
+    seen_clear: u64,
+    cf_in_set: bool,
+    cf_in_clear: bool,
+}
+
+/// The six arithmetic flags with their names, for the report.
+const FLAG_NAMES: [(u64, &str); 6] = [
+    (CF, "CF"),
+    (PF, "PF"),
+    (AF, "AF"),
+    (ZF, "ZF"),
+    (SF, "SF"),
+    (OF, "OF"),
+];
+
+impl IntTally {
+    fn observe(&mut self, input: &X86State, native: &X86State) {
+        self.draws += 1;
+        self.seen_set |= native.rflags & self.reach.two_sided;
+        self.seen_clear |= !native.rflags & self.reach.two_sided;
+        if input.rflags & CF != 0 {
+            self.cf_in_set = true;
+        } else {
+            self.cf_in_clear = true;
+        }
+    }
+
+    fn unmet(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let stray = self.reach.two_sided & !self.defined;
+        if stray != 0 {
+            let names: Vec<&str> = FLAG_NAMES
+                .iter()
+                .filter(|(bit, _)| stray & bit != 0)
+                .map(|(_, n)| *n)
+                .collect();
+            out.push(format!(
+                "  {}: claims to reach both answers of {} — which it does not \
+                 compare at all, so reaching them proves nothing",
+                self.name,
+                names.join("|")
+            ));
+        }
+        for (bit, name) in FLAG_NAMES {
+            if self.reach.two_sided & bit == 0 {
+                continue;
+            }
+            let missing = if self.seen_set & bit == 0 {
+                Some("set")
+            } else if self.seen_clear & bit == 0 {
+                Some("clear")
+            } else {
+                None
+            };
+            if let Some(answer) = missing {
+                out.push(format!(
+                    "  {}: {name} never came out {answer} in {} draw(s), so the \
+                     rule that decides it was compared against one answer and an \
+                     implementation that hard-wired {name} to the other would \
+                     have passed",
+                    self.name, self.draws,
+                ));
+            }
+        }
+        if self.reach.carry_in {
+            if !self.cf_in_set {
+                out.push(format!(
+                    "  {}: no draw arrived with CF set, so the incoming carry \
+                     was never an operand and this case ran as its carry-free \
+                     sibling",
+                    self.name
+                ));
+            }
+            if !self.cf_in_clear {
+                out.push(format!(
+                    "  {}: every draw arrived with CF set, so nothing showed \
+                     that the incoming carry is read rather than assumed",
+                    self.name
+                ));
+            }
+        }
+        out
+    }
+}
+
 /// Which side of each of a BCD adjust's own conditions its draws landed on.
 ///
 /// Unlike every other tally in this file this one reads the *input*, not the
@@ -2901,6 +3091,7 @@ impl Harness {
             fma_reach: Vec::new(),
             mask_reach: Vec::new(),
             fault_reach: Vec::new(),
+            int_reach: Vec::new(),
         }
     }
 
@@ -3009,6 +3200,19 @@ impl Harness {
             early_exit: false,
             ran_to_end: false,
             touched: false,
+        });
+        // The same requirement `run_case` puts on an integer roster, built here
+        // as well as there so a Mode32 roster cannot quietly be the one with no
+        // coverage requirement behind it. See [`IntReach`].
+        let mut integers = case.integer.map(|reach| IntTally {
+            name: case.name.clone(),
+            reach,
+            defined: case.flags,
+            draws: 0,
+            seen_set: 0,
+            seen_clear: 0,
+            cf_in_set: false,
+            cf_in_clear: false,
         });
         let mut masked = case.masked.map(|plan| MaskTally {
             name: case.name.clone(),
@@ -3151,6 +3355,9 @@ impl Harness {
                 }
                 t.touched |= native_stack != stack;
             }
+            if let Some(t) = &mut integers {
+                t.observe(&input, &native);
+            }
 
             let (emulated, emulated_stack, end_rip) =
                 match remu::run_mode32(&case.insn, &input, data_base, &stack) {
@@ -3206,6 +3413,9 @@ impl Harness {
         }
         if let Some(t) = floats {
             self.float_reach.push(t);
+        }
+        if let Some(t) = integers {
+            self.int_reach.push(t);
         }
     }
 
@@ -3271,6 +3481,16 @@ impl Harness {
             host_faulted: 0,
             remu_refused: 0,
             host_faults: std::collections::BTreeSet::new(),
+        });
+        let mut integers = case.integer.map(|reach| IntTally {
+            name: case.name.clone(),
+            reach,
+            defined: case.flags,
+            draws: 0,
+            seen_set: 0,
+            seen_clear: 0,
+            cf_in_set: false,
+            cf_in_clear: false,
         });
 
         // Allocated once, refilled per draw — see the same hoist in
@@ -3411,6 +3631,13 @@ impl Harness {
                 }
                 t.touched |= native_stack != stack;
             }
+            // The flag answers this draw produced, read off the hardware. It
+            // sits below the fault net for the same reason every other tally
+            // does: a stub that faulted never reached its capture, so `native`
+            // would be the previous draw's answers.
+            if let Some(t) = &mut integers {
+                t.observe(&input, &native);
+            }
             if case.branch {
                 match native.gpr[WITNESS_REG] {
                     BRANCH_TAKEN => went_taken += 1,
@@ -3510,6 +3737,9 @@ impl Harness {
         }
         if let Some(t) = faulting {
             self.fault_reach.push(t);
+        }
+        if let Some(t) = integers {
+            self.int_reach.push(t);
         }
     }
 
@@ -3880,6 +4110,28 @@ impl Harness {
             thin.join("\n")
         );
 
+        // And the integer equivalent of the floating-point check above, over
+        // *flag answers* rather than operand classes. A flag that came out the
+        // same way on every draw of a case is a rule that case compared against
+        // one answer, and the implementation that hard-wires it to that answer
+        // passes. This is the founding bug of this whole harness — a wrong ADC
+        // carry-out that survived a full hand-written suite — turned into
+        // something the run itself can notice, and it is the integer half of
+        // the oracle, which until now was the half with no reach tally at all.
+        let one_sided: Vec<String> = self.int_reach.iter().flat_map(IntTally::unmet).collect();
+        assert!(
+            one_sided.is_empty(),
+            "
+{} integer case(s) never produced both answers of a flag rule they compare:
+{}
+",
+            one_sided.len(),
+            one_sided.join(
+                "
+"
+            )
+        );
+
         // And the compare families, over their *rosters*. Every check above
         // asks whether the draws could have separated a right implementation
         // from a wrong one; this one asks whether the cases could. A `CMPPD`
@@ -4042,7 +4294,7 @@ fn transcendental_diff(hardware: f64, remu: f64, compare_value: bool) -> Option<
     // them, which is why this compares bits rather than values.
     if !hardware.is_finite() || !remu.is_finite() || hardware == 0.0 || remu == 0.0 {
         return Some(format!(
-            "hw={hardware:e} ({:016x}) remu={remu:e} ({:016x}): a NaN, an infinity or a              zero, every one of which the SDM's special-value table for this              instruction pins exactly",
+            "hw={hardware:e} ({:016x}) remu={remu:e} ({:016x}): a NaN, an infinity or a zero, every one of which the SDM's special-value table for this instruction pins exactly",
             hardware.to_bits(),
             remu.to_bits()
         ));
@@ -4055,7 +4307,7 @@ fn transcendental_diff(hardware: f64, remu: f64, compare_value: bool) -> Option<
         return None;
     }
     Some(format!(
-        "hw={hardware:e} remu={remu:e}: relative difference {relative:.3e} exceeds the          declared bound of {TRANSCENDENTAL_BOUND:.3e}"
+        "hw={hardware:e} remu={remu:e}: relative difference {relative:.3e} exceeds the declared bound of {TRANSCENDENTAL_BOUND:.3e}"
     ))
 }
 

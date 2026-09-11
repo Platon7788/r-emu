@@ -93,9 +93,9 @@
 #![cfg(test)]
 
 use iced_x86::code_asm::*;
-use iced_x86::{Code, Decoder, DecoderOptions, Encoder, Instruction, Register};
+use iced_x86::{Code, Decoder, DecoderOptions, Encoder, Instruction, Mnemonic, OpKind, Register};
 
-use crate::{AF, CF, Case, Harness, OF, PF, SF, X87_SRC_A, ZF, asm};
+use crate::{AF, CF, Case, Harness, IntReach, OF, PF, SF, X87_SRC_A, ZF, asm};
 
 /// `ADD`/`ADC`/`SUB`/`SBB`/`CMP` define all six arithmetic flags.
 const ARITH: u64 = CF | PF | AF | ZF | SF | OF;
@@ -160,10 +160,105 @@ fn by_code(code: Code, op0: Register, op1: Register) -> Vec<u8> {
     encode(Instruction::with2(code, op0, op1).expect("build register form"))
 }
 
+/// Decode a form's own bytes back, so the two predicates below are read off
+/// the encoding rather than off its name.
+///
+/// The same move [`the_alu_form_roster_covers_the_encodings_it_claims`] makes
+/// and for the same reason: a name is a label a person typed, and what the
+/// draws can reach is decided by the operands that are actually there.
+fn decode_one(bytes: &[u8]) -> Instruction {
+    Decoder::new(64, bytes, DecoderOptions::NONE).decode()
+}
+
+/// Whether a zero result is something this row's operands can produce at all.
+///
+/// It is a reachability question and not an architectural one, which is why it
+/// is stated here in terms of the operands rather than assumed:
+///
+/// * `AND` and `TEST` come out zero whenever **either** operand is zero, and
+///   `gen_value` draws zero as one of its 24 edge values on nearly half its
+///   draws, so every row of those two reaches it however the second operand is
+///   supplied.
+/// * Every other mnemonic here needs the second operand to **cancel** the
+///   first — equality for `SUB`/`CMP`/`XOR`, negation for `ADD`/`ADC`/`SBB`,
+///   both operands zero for `OR`. Only the register/register rows can do that:
+///   `gen_state` relates RBX to RAX five draws in sixteen for exactly this
+///   reason, and it says so. Where the second operand is a fixed immediate the
+///   drawn register would have to land on one specific constant, and where it
+///   is a word of the scratch page that word is uniform noise — both are
+///   `2^-w` events in the operand width, and 92 of this file's rows duly
+///   reached no zero result in 256 draws when this tally was first run.
+///
+/// So ZF is asserted where the roster can supply it and reported where it
+/// cannot. The rule itself is not left untested by the suite: the
+/// register/register rows here and `cases.rs`'s whole additive roster reach it.
+fn zero_result_in_reach(insn: &Instruction) -> bool {
+    match insn.mnemonic() {
+        Mnemonic::And | Mnemonic::Test => true,
+        _ => insn.op0_kind() == OpKind::Register && insn.op1_kind() == OpKind::Register,
+    }
+}
+
+/// Whether this row's second operand is an immediate rather than a register or
+/// a word of memory.
+fn immediate_source(insn: &Instruction) -> bool {
+    !matches!(insn.op1_kind(), OpKind::Register | OpKind::Memory)
+}
+
+/// Which of a form's defined flags its own operands can produce **both**
+/// answers of.
+///
+/// Three subtractions, each of them a rule about this row and not a
+/// convenience:
+///
+/// 1. **CF and OF for the logic family.** The SDM says "The OF and CF flags
+///    are cleared" for `AND`/`OR`/`XOR`/`TEST`, so those two have a single
+///    architecturally correct answer and demanding both would be demanding a
+///    violation. They stay in [`LOGIC`], so a handler that set them is still a
+///    divergence; they are simply not two-sided.
+/// 2. **SF for `OR` with an immediate.** Every immediate in this file has its
+///    sign bit set by construction — [`IMM8_NEG`], [`IMM16`] and [`IMM32`] are
+///    negative on purpose, so the sign-extension rules have something to fail
+///    on — and `OR`ing a 1 into the destination's most-significant bit makes
+///    the result negative whatever was drawn. Ten rows, and the pin is the
+///    architecture's: no operand makes SF come out clear there.
+/// 3. **ZF where the operands cannot cancel.** See [`zero_result_in_reach`];
+///    this one is the generator's limit rather than the architecture's, and it
+///    is the finding this tally was added to produce.
+fn two_sided_flags(f: &Form) -> u64 {
+    let insn = decode_one(&f.bytes);
+    let mut two_sided = f.flags;
+    if f.flags == LOGIC {
+        two_sided &= !(CF | OF);
+    }
+    if insn.mnemonic() == Mnemonic::Or && immediate_source(&insn) {
+        two_sided &= !SF;
+    }
+    if !zero_result_in_reach(&insn) {
+        two_sided &= !ZF;
+    }
+    two_sided
+}
+
+/// Whether this form reads the incoming CF as an operand.
+///
+/// `ADC` and `SBB` and nothing else in this roster. The check is on the
+/// mnemonic at the front of the case name, which is also what
+/// [`every_form`] and the census key on.
+fn reads_carry(name: &str) -> bool {
+    name.starts_with("adc") || name.starts_with("sbb")
+}
+
 fn run(forms: Vec<Form>) {
     let cases = forms
         .into_iter()
-        .map(|f| Case::new(f.name, f.bytes).defined(f.flags))
+        .map(|f| {
+            let reach = IntReach {
+                two_sided: two_sided_flags(&f),
+                carry_in: reads_carry(f.name),
+            };
+            Case::new(f.name, f.bytes).defined(f.flags).integer(reach)
+        })
         .collect();
     let mut h = Harness::new();
     h.run_all(cases);

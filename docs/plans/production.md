@@ -2419,3 +2419,50 @@ string literal is collapsed by rustfmt into one line, and the source indentation
 message a user reads. It has now appeared in `tree_attribution`, in three literals across the TUI
 (one predating task 93), and in four literals this controller wrote while fixing the previous three.
 `grep -n '"[^"]*\S   \+\S'` finds them. Worth a lint before it appears a fourth time.
+
+### The integer reach tally, and what it found on its first honest run — 2026-09-11
+
+Task 94, acting on the measurement above. An eleventh member of the reach-tally family —
+`IntReach`/`IntTally` in `differential/main.rs` — built to the family's existing shape and applied to
+`cases.rs` (additive, carry, logic) and all of `alu_forms.rs`.
+
+**The classes are derived from the instructions, not from the brief.** Every flag a case compares
+must have come out both set and clear — each flag is its own line of the SDM's "Flags Affected" and
+its own line in a handler — plus, for `ADC`/`SBB`, an incoming `CF` reached both ways, because there
+`CF` is an **operand**. The wave explicitly refused "operands equal/unequal" and "a zero result" as
+separate classes: those are the `ZF` rule with the flag's name taken off, and two names for one claim
+reads as twice the coverage. The brief's "a borrow across the whole width" was left undone rather
+than approximated — it is a property of a `sub`/`sbb` *pair* and this roster has no such chain.
+
+**On its first honest run `alu_forms` reported 102 unmet classes.** The substance of it: **92 of its
+137 rows had never once produced a zero result**, so "ZF is set if the result is zero" had never been
+compared against silicon for any of them. (Ten further rows are `or r/m,imm` forms that cannot
+produce a clear `SF` — every immediate in that file has its sign bit set on purpose — and those were
+subtracted with the argument written at the subtraction. The `ZF` gap is stated structurally, decoded
+off the bytes rather than off case names.)
+
+**The red was produced by narrowing the generator, never by editing an assertion.** With `CF`
+removed from `gen_state`'s RFLAGS draw:
+
+> `adc r64,r64: no draw arrived with CF set, so the incoming carry was never an operand and this
+> case ran as its carry-free sibling`
+
+— **and no divergence lines at all.** Nineteen ADC/SBB encodings agreed with the hardware on every
+draw while never being handed a carry. That is the ADC story in `differential/main.rs`'s own header,
+reproduced by an instrument that did not exist when it was written.
+
+**`DEFAULT_ITERS` moved up, 256 → 320**, which is the opposite of what this line of inquiry expected
+to find. `alu_forms` is first satisfied between 97 and 104 draws and `cases::` at exactly 196 — so
+256 carried about 23 % headroom at one seed, and seeds 1 and 12345 leave `sbb al,imm8` and
+`sbb eax,imm32` without a set `OF` at 256. All seven seeds tried are satisfied at 320. The constant
+now carries the measurement that earned it instead of being a bare `const` nothing depended on.
+
+**Verified independently at merge**, by a probe distinct from either of the wave's: the satisfaction
+table itself. At `REMU64_DIFF_ITERS=96`, one unmet class (`cmp ax,imm16`, `OF` never set); at 104,
+none. Exactly as reported.
+
+**Not attempted, with reasons given rather than omitted:** `shift_cond_forms` / `shift_cond32` /
+`bmi_forms` need an *input*-class tally of a different shape and are a wave, not a tail.
+`transfers` / `stack32` are left alone on the argument that a draw-class tally is the wrong
+instrument for a move, and `transfers.rs`'s absolute-address normalisation already pins what those
+cases are actually at risk from.

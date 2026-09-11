@@ -10,7 +10,34 @@
 
 use iced_x86::code_asm::*;
 
-use crate::{AF, CF, Case, Harness, OF, PF, SF, X87_SRC_B, ZF, asm};
+use crate::{AF, CF, Case, Harness, IntReach, OF, PF, SF, X87_SRC_B, ZF, asm};
+
+/// Attach the integer reach tally to a whole roster.
+///
+/// `two_sided` is each case's own declared flag set minus `pinned` — the flags
+/// the architecture fixes to a single value for that family — and `carry_in`
+/// comes from the mnemonic: `ADC` and `SBB` are the two instructions in this
+/// file whose *result* reads the incoming CF, so they are the two whose draws
+/// have to have arrived with it both ways. See [`IntReach`] for why one-sided
+/// flag coverage is the shape of this project's founding bug.
+///
+/// Derived from the roster rather than written per case on purpose. A
+/// per-case knob is a per-case invitation to drop the flag that fails, and
+/// the one thing a coverage assertion must not be is adjustable from the side
+/// that it constrains.
+fn with_reach(cases: Vec<Case>, pinned: impl Fn(&Case) -> u64) -> Vec<Case> {
+    cases
+        .into_iter()
+        .map(|c| {
+            let carry_in = c.name.starts_with("adc ") || c.name.starts_with("sbb ");
+            let two_sided = c.flags & !pinned(&c);
+            c.integer(IntReach {
+                two_sided,
+                carry_in,
+            })
+        })
+        .collect()
+}
 
 // ---------------------------------------------------------------------------
 // ADC / SBB — carry *propagation*, the category with the worst track record in
@@ -59,6 +86,20 @@ fn adc_sbb_carry_propagation() {
         Case::new("sbb al,imm8", asm(|a| a.sbb(al, 0xFFu32 as i32))),
         Case::new("sbb r64,rsame", asm(|a| a.sbb(rax, rax))),
     ];
+    // `sbb rax,rax` is the one row here whose operands pin a flag. Its result
+    // is `-CF`, so it is `0x00` or `0xFF…FF`: the low byte has an even number
+    // of set bits either way, which makes PF **1** on every possible draw, and
+    // `x - x - CF` lands in {0, -1}, which never overflows signed, so OF is
+    // **0** on every possible draw. Both are the architecture and not the
+    // generator, and both are still compared — a handler that cleared PF there
+    // is a divergence. They are simply not two-sided.
+    let cases = with_reach(cases, |c| {
+        if c.name == "sbb r64,rsame" {
+            PF | OF
+        } else {
+            0
+        }
+    });
     let mut h = Harness::new();
     h.run_all(cases);
     h.finish();
@@ -104,6 +145,28 @@ fn add_sub_cmp_neg_inc_dec() {
         Case::new("cmpxchg r32,r32", asm(|a| a.cmpxchg(ebx, ecx))),
         Case::new("cmpxchg r8,r8", asm(|a| a.cmpxchg(bl, cl))),
     ];
+    // Two rows carry a fixed immediate that pins a flag, and one of those two
+    // also puts a flag out of the generator's reach:
+    //
+    // * `add rax,imm32` and `sub rax,imm32` both use `i32::MIN`, whose low
+    //   nibble is **zero**. AF is the carry out of bit 3, and adding or
+    //   subtracting zero there never produces one, so AF is 0 on every
+    //   possible draw. The architecture pins it.
+    // * `sub rax,imm32` reaches a zero result only when RAX is exactly
+    //   `0xFFFF_FFFF_8000_0000`, the sign-extension of that immediate.
+    //   `EDGE_VALUES` does not contain it — it contains
+    //   `0x0000_0000_8000_0000`, which is why the `add` row **does** reach ZF
+    //   both ways — so this is a `2^-64` event, which no draw budget this
+    //   suite could carry will see. That one is the generator's limit and not
+    //   the architecture's, and it is recorded here rather than quietly
+    //   dropped: the one-line fix is an entry in `EDGE_VALUES`, which was left
+    //   alone because changing that table reshuffles every draw of every case
+    //   in the harness.
+    let cases = with_reach(cases, |c| match c.name.as_str() {
+        "add rax,imm32" => AF,
+        "sub rax,imm32" => AF | ZF,
+        _ => 0,
+    });
     let mut h = Harness::new();
     h.run_all(cases);
     h.finish();
@@ -243,6 +306,27 @@ fn logical_ops() {
         Case::new("not r32", asm(|a| a.not(eax))),
         Case::new("not r8", asm(|a| a.not(al))),
     ];
+    // CF and OF are pinned for this family — the SDM says "The OF and CF flags
+    // are cleared" for AND/OR/XOR/TEST, so a draw that set either would be a
+    // divergence and not a reach. They stay in the comparison; they are just
+    // not two-sided. The three `not` cases declare the full arithmetic set and
+    // write none of it, so for them every flag is a *preserved input* and
+    // reaching both answers is what shows the preservation was tested against
+    // both — the same claim, from the other side.
+    //
+    // Plus two rows whose own immediate pins a third flag. `and rax,imm32`
+    // masks with `-256`, so the result's low byte is always `0x00` and PF —
+    // the parity of that byte — is always 1. `or eax,imm32` ORs in `0x0F0F`,
+    // which is not zero, so the result never is and ZF is always 0. Both are
+    // the architecture's answer for those operands, not the generator's luck.
+    let cases = with_reach(cases, |c| {
+        CF | OF
+            | match c.name.as_str() {
+                "and rax,imm32" => PF,
+                "or eax,imm32" => ZF,
+                _ => 0,
+            }
+    });
     let mut h = Harness::new();
     h.run_all(cases);
     h.finish();
