@@ -2187,3 +2187,52 @@ reverting the extension list to `.rs`-only.
 4. **`HOST_WINDOW`, `ENGINE_DATA_LEN`, `SCRATCH_LEN`** — the three layout constants task 91 ran out
    of pass for. `CONTEXT_RIP` in the same family turned out to be self-evidencing: a wrong value
    access-violates the test binary rather than passing quietly.
+
+### A fourth instance of D2/D3's class was looked for, and the search failed usefully — 2026-09-11
+
+`DEFAULT_ITERS` (`differential/main.rs:633`) is 256, and the only thing the harness does with
+`self.iters` is two loop bounds. On the face of it that is task 91's D2 and D3 again, at the scale of
+the whole oracle: if nothing counts the draws, then "2283 covered" could mean "one random draw was
+compared" and every coverage instrument would read the same. **It was run rather than argued:**
+
+```
+REMU64_REQUIRE_HANDWRITTEN_CENSUS=1 REMU64_DIFF_ITERS=1 cargo test -p remu64 --test differential
+test result: FAILED. 257 passed; 231 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.56s
+```
+
+**The hypothesis was wrong, and what is there instead is better than the fix it would have
+produced.** The oracle pins its depth not by counting draws but by asserting what the draws
+*reached* — `no draw supplied a NaN operand, so NaN propagation went untested`; `no draw supplied a
+draw whose lanes were all ordinary finite numbers, so nothing checked the arithmetic itself`. That is
+the reach-tally family on `Harness` (`main.rs:2295-2343`): ten of them, each with a doc comment
+saying which kind of thing has to be reached and why passing without reaching it is empty agreement —
+branch sides, packed reach, string *termination* behaviours, float operand *classes*, BCD *input*
+conditions, decode-divergence conditions, the `CMP*` predicate *roster*, FMA operand *relations*,
+mask *shapes*, and the faulting cases' `(exception code, offset)` pair on both engines on every draw.
+
+**Where the family stops is the finding.** Red at one draw: avx 52, x87 42, floats 32, packed 17,
+x87_mode32 14, strings 12, fma 10. Green: `alu_forms` 9 of 9, `bmi_forms` 17 of 17,
+`shift_cond_forms` 11 of 11, `shift_cond32` 7 of 7, `stack32` 3 of 3 — integer value sweeps with no
+tally behind them. (`census`, `mode_probe`, `evex_forms` and the stub round-trips are also green and
+are *not* draw-based, so they do not belong in the count.) `alu_forms`'s one "went untested"
+assertion is about which encoding assembled, not about what the draws contained.
+
+**The claim this supports is narrower than "the integer side tests weakly", and stating it loosely
+would be the overclaim this file exists to prevent.** A single random draw may well separate a right
+implementation from a wrong one, and the run at 256 does real work. What is missing is the
+*instrument*: nothing asserts the draws reached the conditions those instructions' rules are stated
+in — carry in and out both ways, a zero result, the sign boundary, shift count 0 and 1 and ≥ width,
+an all-zero and an all-ones BMI mask. Reaching them could stop happening — a narrowed `gen_state`, a
+case rewritten to draw from a smaller space, a lowered constant — and no instrument in this tree
+would move.
+
+**That is the half of the oracle where this project's founding bug happened.** `differential/main.rs`
+opens with the ADC carry-out story: a hand-written suite that agreed with the engine across the whole
+uninteresting half of the input space. The half with the story is the half with no tally.
+
+**Task 94** extends the family to the integer sweeps, in the order `alu_forms` / `cases`,
+`shift_cond_forms` / `shift_cond32`, `bmi_forms`, then a decision about whether a draw-class tally is
+the right instrument for a move at all — with instructions to stop when the pass runs out rather than
+thin the work across all of them, and to derive every class from a rule the SDM states separately
+rather than from the brief. Its most useful output will be a number this repository does not have:
+**at which `REMU64_DIFF_ITERS` the integer side starts reaching its own conditions.**
