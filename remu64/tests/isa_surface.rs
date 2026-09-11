@@ -1474,14 +1474,25 @@ fn guard_message_shape() {
 
 /// The floor on how many rows a regeneration may write.
 ///
-/// **7,507 as this lands** — 3,787 `CODE64`, 3,564 `CODE32`, 139 `FEATURE` and
-/// 17 shape rows — so 7,000 is a floor with room under it for a deliberate
-/// contraction of the claimed set, and far above the number a broken
-/// measurement would produce. It is a floor
-/// on the *bless*, not on the comparison: the comparison is already protected
-/// by the file it compares against, and it is only the write that can replace
-/// that file with a smaller truth than the one it had.
-const BLESS_FLOOR: usize = 7000;
+/// **7,507** — 3,787 `CODE64`, 3,564 `CODE32`, 139 `FEATURE` and 17 shape rows,
+/// counted from the file itself. It is a floor on the *bless*, not on the
+/// comparison: the comparison is already protected by the file it compares
+/// against, and it is only the write that can replace that file with a smaller
+/// truth than the one it had.
+///
+/// **It sits on the measurement, and it used to sit 507 below it.** The
+/// argument for the headroom was "room under it for a deliberate contraction of
+/// the claimed set" — but 507 rows is not headroom for a deliberate anything.
+/// The EVEX wave that added `evex_forms.rs` was 500 rows: a bless that lost
+/// every one of them, and with them every AVX-512 claim this engine makes,
+/// would have been written at a floor of 7,000 and caught by nothing
+/// afterwards, because the file it overwrites is the thing that would have
+/// caught it. A deliberate contraction is exactly the case the assertion below
+/// already has a protocol for — *"lower the floor in the same commit and say
+/// why"* — which is this project's rule for every other ratchet and costs one
+/// line in the commit that meant it. **Raise this in the same commit that
+/// legitimately grows the claimed set**; the bless prints the number it wrote.
+const BLESS_FLOOR: usize = 7507;
 
 /// The file, in both directions.
 #[test]

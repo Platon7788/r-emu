@@ -57,8 +57,95 @@
 
 use iced_x86::code_asm::*;
 
-use crate::avx::run;
 use crate::{Case, FmaReach, X87_SRC_A, asm};
+
+/// How many FMA cases skipped for lack of the host feature. Same reasoning as
+/// `AVX_SKIPPED` in `avx.rs`: a skip that leaves no trace is a run that
+/// verified nothing and said so nowhere.
+static FMA_SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Every case in this file, gated on the feature every case in this file needs.
+///
+/// It goes through `avx::run`, which checks AVX — and AVX is not FMA. `CPUID`
+/// leaf 1 gives them separate bits and the hardware gave them separate
+/// generations: Sandy Bridge and Ivy Bridge have AVX and no FMA, and so does
+/// any virtual machine that masks the bit. On such a host every `VFMADD` here
+/// was assembled into the stub and executed, where it is `#UD` — so the whole
+/// file failed by name for a reason that is not a defect, which is the
+/// "manufactured divergence" `host_has_avx` is documented to prevent one
+/// feature along.
+///
+/// That is the half of the hole. The other half was in `census.rs`, whose
+/// `gated_features` named `"fma"` as a feature this directory gates on when
+/// nothing here did: the entry could not make a case skip, only make the CODE64
+/// coverage floors skip. Both halves are closed by this gate existing, and
+/// `first_missing_feature_lists_exactly_the_features_this_directory_gates_on`
+/// is what keeps them closed together.
+fn run(cases: Vec<Case>) {
+    if !host_has_fma() {
+        return;
+    }
+    crate::avx::run(cases);
+}
+
+/// Whether this host can execute the FMA family at all. The oracle runs the
+/// instruction on the host, so without the feature the stub takes `#UD` and the
+/// case fails by name against a divergence that is the host's, not remu64's.
+fn host_has_fma() -> bool {
+    fma_check(
+        std::arch::is_x86_feature_detected!("fma"),
+        std::env::var("REMU64_REQUIRE_FMA").as_deref() == Ok("1"),
+    )
+}
+
+/// The decision behind the above, taking its inputs as arguments so the
+/// strict-mode panic path can be exercised on a host that *has* the feature —
+/// there is otherwise no way to prove that path works. Mirrors `adx_check` in
+/// `cases.rs`.
+fn fma_check(present: bool, strict: bool) -> bool {
+    if present {
+        return true;
+    }
+    FMA_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if strict {
+        panic!(
+            "REMU64_REQUIRE_FMA=1 but this host reports no FMA support: the \
+             96 fused-multiply-add comparisons in this file did not run, so it \
+             verified nothing"
+        );
+    }
+    eprintln!("skipping: this host has no FMA, so those cases cannot run");
+    false
+}
+
+#[cfg(test)]
+mod fma_check_tests {
+    use super::*;
+
+    /// The path a host without FMA would take with the opt-in set.
+    #[test]
+    fn strict_mode_panics_on_skip() {
+        let before = FMA_SKIPPED.load(std::sync::atomic::Ordering::Relaxed);
+        let result = std::panic::catch_unwind(|| fma_check(false, true));
+        assert!(result.is_err(), "strict mode must panic on a skip");
+        assert!(
+            FMA_SKIPPED.load(std::sync::atomic::Ordering::Relaxed) > before,
+            "a strict-mode skip must still be counted before it panics"
+        );
+    }
+
+    /// The unchanged default: no feature, no opt-in, a quiet `false`.
+    #[test]
+    fn lenient_mode_skips_quietly() {
+        assert!(!fma_check(false, false));
+    }
+
+    /// The opt-in must never fire when the feature is actually present.
+    #[test]
+    fn strict_mode_is_silent_when_the_feature_is_there() {
+        assert!(fma_check(true, true));
+    }
+}
 
 /// Which register holds the addend, per operand order. `132` adds source 2,
 /// `213` adds source 3, `231` adds the destination — measured on this host

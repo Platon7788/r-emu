@@ -586,6 +586,11 @@ const STRICT_ENV: &[&str] = &[
     // AVX1, and a host with one and not the other would otherwise be reported
     // as missing something it has.
     "REMU64_REQUIRE_AVX2",
+    // `fma.rs`'s gate, which that file had to grow: its 96 encodings went
+    // through `avx::run` and so were gated on AVX, which is a different CPUID
+    // bit and a generation earlier. A third name beside the two above for the
+    // reason the second one is a separate name from the first.
+    "REMU64_REQUIRE_FMA",
     "REMU64_REQUIRE_MODE32",
     "REMU64_REQUIRE_SSE42",
     "REMU64_REQUIRE_AVX512F",
@@ -928,16 +933,31 @@ fn codes_by_name() -> BTreeMap<String, Code> {
     Code::values().map(|c| (format!("{c:?}"), c)).collect()
 }
 
-/// The host features some roster in this directory gates its cases on, and the
-/// first one this machine does not have.
+/// The host features some roster in this directory gates its cases on, and
+/// whether this machine has each.
 ///
-/// The floors below are a statement about a machine that can run every case.
-/// On a machine that cannot, the covered set is legitimately smaller and
-/// comparing it against a floor would be red for a reason that is not a
-/// regression — the same argument `avx.rs` and `mode32.rs` already make one
-/// roster at a time, made once for the whole census.
-fn first_missing_feature() -> Option<&'static str> {
-    let checks: [(&str, bool); 16] = [
+/// **This list is derived, not remembered.** A feature belongs here exactly
+/// when some file in this directory gates a case on it — that is what the
+/// sentence above says, and
+/// [`first_missing_feature_lists_exactly_the_features_this_directory_gates_on`]
+/// is what makes it true, by walking the directory for
+/// `is_x86_feature_detected!` the way a human would `grep` before editing this
+/// array. It also requires a `REMU64_REQUIRE_*` variable behind each name, for
+/// the reason the whole skip-is-loud design exists.
+///
+/// Both halves are there because both had already broken. `"fma"` was checked
+/// here with **no** `REMU64_REQUIRE_FMA` anywhere in the tree and no roster
+/// skip in front of it: `fma.rs` went through `avx::run`, which gates on AVX.
+/// So on a host with AVX and without FMA the strongest CODE64 floors were
+/// skipped and no variable existed that could make that loud — measured, by
+/// forcing `("fma", false)` and setting [`CODE64_COVERED_FLOOR`] to 999999, at
+/// which the test reported the real 2,283 and **passed**. That is `9b9e0c9`'s
+/// AVX-512 defect again under a different feature name. In the other
+/// direction, `"adx"` gates a real roster in `cases.rs` with a real
+/// `REMU64_REQUIRE_ADX` and was **absent** from this array, so an ADX-less host
+/// compared the floors against a count that was legitimately short.
+fn gated_features() -> [(&'static str, bool); 17] {
+    [
         ("avx", is_x86_feature_detected!("avx")),
         // `final_forms.rs`'s two `CMPXCHG16B` rows. Universal on silicon that
         // has AVX and *not* universal on a virtual machine, which can mask CX16
@@ -949,7 +969,15 @@ fn first_missing_feature() -> Option<&'static str> {
         ("bmi1", is_x86_feature_detected!("bmi1")),
         ("bmi2", is_x86_feature_detected!("bmi2")),
         ("avx2", is_x86_feature_detected!("avx2")),
+        // `fma.rs`'s 96 encodings, in all four rounding modes. It has a gate of
+        // its own — `host_has_fma` — because it had to grow one: this entry
+        // named a feature nothing skipped on, so the FMA cases ran on a host
+        // without FMA and the only thing switching off was the census's floors.
         ("fma", is_x86_feature_detected!("fma")),
+        // `cases.rs`'s `ADCX`/`ADOX` roster. Added here by the test below,
+        // which found it gated with its own `REMU64_REQUIRE_ADX` and missing
+        // from this array — the mirror of the `fma` entry's defect.
+        ("adx", is_x86_feature_detected!("adx")),
         // The four `evex_forms.rs` gates its 500 rows on, per row. They are
         // here for this function's stated reason and no other: the covered
         // floors below moved by 500 when that roster landed, and a host without
@@ -965,8 +993,47 @@ fn first_missing_feature() -> Option<&'static str> {
         ("sha", is_x86_feature_detected!("sha")),
         ("pclmulqdq", is_x86_feature_detected!("pclmulqdq")),
         ("vpclmulqdq", is_x86_feature_detected!("vpclmulqdq")),
-    ];
-    checks
+    ]
+}
+
+/// The first feature of [`gated_features`] this machine does not have that is
+/// **not** an AVX-512 bit.
+///
+/// The floors above the census's first return are there because of one
+/// sentence, from the EVEX review (`9b9e0c9`): no CODE32 row and no non-EVEX
+/// CODE64 row needs AVX-512, so a host without it must not be able to switch
+/// them off. That sentence is about four of the seventeen names in
+/// [`gated_features`] and was implemented as a hoist above *all* of them, which
+/// is a different and false claim — "not an EVEX encoding" is not "gated on
+/// nothing". `bmi_forms.rs` closes 26 CODE64 and 13 CODE32 non-EVEX rows behind
+/// `REMU64_REQUIRE_BMI1`, `vex_vector_forms.rs` 68 and 39 behind AVX2 and
+/// `strings.rs` its `PCMPxSTRx` family behind SSE4.2. Measured, by forcing the
+/// BMI1 gate absent the way the review forced AVX-512 absent: the non-EVEX
+/// floor goes red at 1,773 against 1,781 and the CODE32 floor at 483 against
+/// 496, on a host that is merely older. Red for a reason that is not a
+/// regression, which is the whole thing `first_missing_feature` exists to
+/// prevent — and which the hoist re-created for every feature but the four it
+/// was about.
+///
+/// So this is the predicate those floors actually wanted: everything present
+/// except, possibly, AVX-512.
+fn first_missing_non_avx512_feature() -> Option<&'static str> {
+    gated_features()
+        .into_iter()
+        .filter(|(name, _)| !name.starts_with("avx512"))
+        .find(|(_, present)| !present)
+        .map(|(name, _)| name)
+}
+
+/// The first feature of [`gated_features`] this machine does not have.
+///
+/// The floors below are a statement about a machine that can run every case.
+/// On a machine that cannot, the covered set is legitimately smaller and
+/// comparing it against a floor would be red for a reason that is not a
+/// regression — the same argument `avx.rs` and `mode32.rs` already make one
+/// roster at a time, made once for the whole census.
+fn first_missing_feature() -> Option<&'static str> {
+    gated_features()
         .into_iter()
         .find(|(_, present)| !present)
         .map(|(name, _)| name)
@@ -1093,7 +1160,23 @@ const CODE64_COVERED_FLOOR: usize = 2283;
 /// 1,781 after `faults.rs`'s four. `UD2` and the three `IRET` widths are legacy
 /// one- and two-byte encodings; none of them is EVEX and none needs any host
 /// feature at all, so both floors move by the same four.
-const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1781;
+///
+/// **Raise this only onto a number measured where it is checked**, which is a
+/// host missing nothing but AVX-512 -- not this one, unless this one is that.
+/// It is checked above the `first_missing_feature` return, so it must sit on a
+/// figure a machine without the EVEX rosters still reaches. The census's drift
+/// note leaves it out for exactly that reason: the note is taken on a complete
+/// host, and a complete host's number is an upper bound here, not a target.
+///
+/// **1,783, which is that figure, measured**: with all four AVX-512 bits forced
+/// absent -- the weakest host in the class, since a host missing only `avx512vl`
+/// still runs 36 of the EVEX rows -- the non-EVEX covered count is 1,783,
+/// exactly what a complete host measures, because no EVEX case contributes a
+/// non-EVEX row. It sat at 1,781 against that, which is two rows of loss this
+/// floor would have tolerated. A floor and not a pin, so a wave that raises the
+/// number is not a red build -- and a wave that moves this one owes the reader
+/// the machine the new number came off.
+const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1783;
 
 /// The same for `CODE32`, which only a Mode32 case can reach.
 ///
@@ -1485,6 +1568,15 @@ const GAP_LIST_HEADER: &str = "\
 /// one instruction over an address the hardware refuses, so both rows became a
 /// case's own subject. The covered floor again does not move: they were
 /// already covered.
+///
+/// **Raise this in the same commit that moves the number.** It sits on the
+/// measurement, and the report names this floor outright whenever the run
+/// measures more. A floor left below its measurement
+/// still passes while tolerating the loss of exactly the distance between the
+/// two -- `rdex/tests/api_census.rs`'s `BINARY_FLOOR` sat at 19 against a
+/// measured 21 for two commits, and writing the rule on the constant is what
+/// that defect's fix did. A floor and not a pin, so a wave that raises the
+/// number is not a red build.
 const CODE64_SOLO_FLOOR: usize = 2064;
 
 /// The CODE32 counterpart of [`CODE64_SOLO_FLOOR`].
@@ -1526,6 +1618,15 @@ const CODE64_SOLO_FLOOR: usize = 2064;
 /// this reason — so a wave closing them can move the covered floor and not this
 /// one. Moving this one needs an FPU state transfer in the stub, which is a
 /// change to `oracle.rs` rather than a roster.
+///
+/// **Raise this in the same commit that moves the number.** It sits on the
+/// measurement, and the report names this floor outright whenever the run
+/// measures more. A floor left below its measurement
+/// still passes while tolerating the loss of exactly the distance between the
+/// two -- `rdex/tests/api_census.rs`'s `BINARY_FLOOR` sat at 19 against a
+/// measured 21 for two commits, and writing the rule on the constant is what
+/// that defect's fix did. A floor and not a pin, so a wave that raises the
+/// number is not a red build.
 const CODE32_SOLO_FLOOR: usize = 282;
 
 /// The floor on `CODE32` rows that are **twin-covered** — X9's rule.
@@ -1573,6 +1674,15 @@ const CODE32_SOLO_FLOOR: usize = 282;
 /// any other way — a `CODE64` case that stopped being its row's own subject, or
 /// a handler that gained a mode dependence the probe can see — is a regression,
 /// and the assertion's own message says so.
+///
+/// **Raise this in the same commit that moves the number.** It sits on the
+/// measurement, and the report names this floor outright whenever the run
+/// measures more. A floor left below its measurement
+/// still passes while tolerating the loss of exactly the distance between the
+/// two -- `rdex/tests/api_census.rs`'s `BINARY_FLOOR` sat at 19 against a
+/// measured 21 for two commits, and writing the rule on the constant is what
+/// that defect's fix did. A floor and not a pin, so a wave that raises the
+/// number is not a red build.
 const CODE32_TWIN_FLOOR: usize = 1566;
 
 /// The part of [`CODE32_TWIN_FLOOR`] that does not depend on AVX-512, and so
@@ -1595,6 +1705,16 @@ const CODE32_TWIN_FLOOR: usize = 1566;
 /// [`CODE32_TWIN_FLOOR`] gives: none of `Fnstsw_AX`, `Fnstcw_m2byte`,
 /// `And_AX_imm16` or `Mov_rm16_imm16` is an EVEX encoding, so both numbers move
 /// by the same amount.
+///
+/// **Raise this only onto a number measured where it is checked**, which is a
+/// host missing nothing but AVX-512 -- not this one, unless this one is that.
+/// It is checked above the `first_missing_feature` return, so it must sit on
+/// a figure a machine without the EVEX rosters still reaches, and the
+/// distance between it and what a complete host measures is that margin
+/// rather than drift. The census's drift note leaves it out for exactly that
+/// reason. A floor and not a pin, so a wave that raises the number is not a
+/// red build -- and a wave that moves this one owes the reader the machine
+/// the new number came off.
 const CODE32_TWIN_FLOOR_ANY_HOST: usize = 1086;
 
 /// The floor on twin-covered rows whose probe reached [`Regime::Boundary`] —
@@ -1614,7 +1734,22 @@ const CODE32_TWIN_FLOOR_ANY_HOST: usize = 1086;
 /// but because such an address cannot wrap in 32-bit mode either.
 ///
 /// [`Regime::Boundary`]: crate::mode_probe
-const BOUNDARY_REACHED_FLOOR: usize = 204;
+///
+/// **Raise this only onto a number measured where it is checked**, which is a
+/// host missing nothing but AVX-512 -- not this one, unless this one is that.
+/// It is checked above the `first_missing_feature` return, so it must sit on
+/// a figure a machine without the EVEX rosters still reaches, and the
+/// distance between it and what a complete host measures is that margin
+/// rather than drift. The census's drift note leaves it out for exactly that
+/// reason. A floor and not a pin, so a wave that raises the number is not a
+/// red build -- and a wave that moves this one owes the reader the machine
+/// the new number came off.
+///
+/// **221 is that figure, measured**, with all four AVX-512 bits forced absent:
+/// a complete host reaches 261, and the 40 between them are EVEX rows whose
+/// twins a host without the bits never covers. It sat at 204 against 221, which
+/// is 17 rows of the address-size axis this floor would have let go quietly.
+const BOUNDARY_REACHED_FLOOR: usize = 221;
 
 /// The floor on `CODE32` rows the probe **actually ran** — the ones that had a
 /// `CODE64` twin covered as a subject, so bytes existed to run.
@@ -1644,7 +1779,25 @@ const BOUNDARY_REACHED_FLOOR: usize = 204;
 /// out and that test fails, along with the four that pin the pre-checks. Same
 /// shape as `a_lone_instruction_is_marked_solo_and_a_sequence_is_not` guarding
 /// the solo marking this rule is built on.
-const CODE32_PROBED_FLOOR: usize = 1574;
+///
+/// **1,575, and it is checked only on a host that ran every case.** It used to
+/// be checked above the `first_missing_feature` return, among the floors that
+/// hold without AVX-512, and it is not one of them: the rows the probe is asked
+/// about are the rows a CODE64 case covers as a subject, and 500 of those are
+/// EVEX. Forced absent, this number is 1,095 — so the floor of 1,574 made this
+/// test red on every host without AVX-512, which is most of them. The
+/// assertion's new home is beside [`CODE64_COVERED_FLOOR`], below the return,
+/// and the argument is at the assertion.
+///
+/// **Raise this in the same commit that moves the number.** It sits on the
+/// measurement, and the report names this floor outright whenever the run
+/// measures more. A floor left below its measurement still passes while
+/// tolerating the loss of exactly the distance between the two --
+/// `rdex/tests/api_census.rs`'s `BINARY_FLOOR` sat at 19 against a measured 21
+/// for two commits, and writing the rule on the constant is what that defect's
+/// fix did. A floor and not a pin, so a wave that raises the number is not a
+/// red build.
+const CODE32_PROBED_FLOOR: usize = 1575;
 
 /// Partition the `Executes` set by whether an oracle case executes it, and
 /// hold the covered half to a floor.
@@ -1922,19 +2075,81 @@ fn the_oracle_covers_what_it_claims_to() {
         sequence_rows["CODE64"].len(),
         sequence_rows["CODE32"].len()
     ));
-    if c64 > CODE64_COVERED_FLOOR || c32 > CODE32_COVERED_FLOOR {
-        text.push_str(&format!(
-            "  note: census.rs's Code floors are \
-             {CODE64_COVERED_FLOOR}/{CODE32_COVERED_FLOOR} and should be \
-             raised to {c64}/{c32}.\n"
-        ));
+    // **Every floor this function computes, against its own measurement.**
+    //
+    // Two of them printed this note and the other seven did not, which is the
+    // difference between a floor that is known to have drifted and one that
+    // has drifted in silence: a floor sitting below its measurement still
+    // passes while tolerating the loss of exactly the distance between them.
+    // `rdex/tests/api_census.rs`'s `BINARY_FLOOR` is the precedent — it sat at
+    // 19 against a measured 21 for two commits — and its answer was to write
+    // the rule on the constant. This is the same rule, taken every run.
+    //
+    // Only on a machine that ran every case. On a host that skipped a roster
+    // the covered numbers are legitimately short, and — less obviously — the
+    // twin, probe and boundary numbers are legitimately *long*: a CODE32 row
+    // that loses its own case becomes a row the twin rule is asked about, so a
+    // segment-less host measures 1,806 twin-covered against a floor of 1,566
+    // and telling anyone to raise it there would be advice to pin a number no
+    // complete run can reach.
+    //
+    // **And only the floors this run's conditions are the conditions of.** The
+    // four with `ANY_HOST` in the name, and the two probe floors beside them,
+    // are checked on a host missing AVX-512, where the numbers are smaller by
+    // whatever the EVEX rosters contributed. Their distance below the figure
+    // *this* host measures is the margin they are for, not drift — which is
+    // why they are not in this list and why their own doc comments say what a
+    // legitimate number for them is measured on. Listing them here would be
+    // advice to pin a floor to a machine, and this file has already made that
+    // mistake once, in the sentence that said every non-EVEX row runs
+    // everywhere.
+    if first_missing_feature().is_none() && host_supports_mode32() {
+        let drifted: Vec<String> = [
+            ("CODE64_COVERED_FLOOR", CODE64_COVERED_FLOOR, c64),
+            ("CODE32_COVERED_FLOOR", CODE32_COVERED_FLOOR, c32),
+            ("CODE64_SOLO_FLOOR", CODE64_SOLO_FLOOR, solo64),
+            ("CODE32_SOLO_FLOOR", CODE32_SOLO_FLOOR, solo32),
+            ("CODE32_TWIN_FLOOR", CODE32_TWIN_FLOOR, t32),
+            ("CODE32_PROBED_FLOOR", CODE32_PROBED_FLOOR, probed32),
+        ]
+        .into_iter()
+        .filter(|(_, floor, measured)| measured > floor)
+        .map(|(name, floor, measured)| format!("    {name} is {floor}, measured {measured}\n"))
+        .collect();
+        if !drifted.is_empty() {
+            text.push_str(
+                "  note: these floors sit below what this run measured, and a \
+                 floor below its measurement tolerates losing the difference \
+                 in silence. Raise each onto its number, in the commit that \
+                 moved it:\n",
+            );
+            text.extend(drifted);
+        }
     }
     if let Some(missing) = first_missing_feature() {
+        // Which floors is not rhetorical: the non-EVEX and CODE32 floors are
+        // checked on a host whose only absence is AVX-512, and not on one that
+        // is missing anything else, so a reader deciding what this run proved
+        // needs the distinction the two returns below make.
+        let which = match first_missing_non_avx512_feature() {
+            Some(outside) if outside == missing => format!(
+                "{outside} is not an AVX-512 bit, so every coverage floor is \
+                 skipped"
+            ),
+            Some(outside) => format!(
+                "this host is also missing {outside}, which is not an AVX-512 \
+                 bit, so every coverage floor is skipped"
+            ),
+            None => "AVX-512 is the only thing it is missing, so the non-EVEX \
+                     CODE64 floor, the two CODE32 floors, the boundary floor \
+                     and the non-EVEX twin floor still apply — what is skipped \
+                     is the floors whose number the EVEX rosters move"
+                .to_string(),
+        };
         text.push_str(&format!(
             "  note: this host has no {missing}, so the counts above are a \
-             floor on a floor and the coverage floors are skipped. The two \
-             exemption ceilings still apply: they measure the predicates, not \
-             the host.\n"
+             floor on a floor, and {which}. The two exemption ceilings always \
+             apply: they measure the predicates, not the host.\n"
         ));
     }
     if !host_supports_mode32() {
@@ -2042,14 +2257,20 @@ fn the_oracle_covers_what_it_claims_to() {
     // widened an exemption.
     //
     // They used to sit after the return, and the whole-branch review measured
-    // what that cost: `first_missing_feature` lists `avx2` and `fma`, and
-    // **no `REMU64_REQUIRE_` variable exists for either** — thirteen do exist,
-    // and neither is among them. So on a host with AVX but without FMA or AVX2 the
-    // early return switched off the entire ratchet — four floors and two
-    // ceilings — and `cargo xtask gate` still passed, because nothing turns
-    // those two rosters' skips into loud failures either. A guard that silently
-    // disables the check it guards is the shape of defect this whole file is
-    // an argument against.
+    // what that cost: `first_missing_feature` listed `avx2` and `fma`, and
+    // **no `REMU64_REQUIRE_` variable existed for either**. So on a host with
+    // AVX but without FMA or AVX2 the early return switched off the entire
+    // ratchet — four floors and two ceilings — and `cargo xtask gate` still
+    // passed, because nothing turned those two rosters' skips into loud
+    // failures either. A guard that silently disables the check it guards is
+    // the shape of defect this whole file is an argument against.
+    //
+    // `REMU64_REQUIRE_AVX2` closed the first half of that; the `fma` half stayed
+    // open for another eleven months, because `fma.rs` had no gate of its own
+    // and so no variable to name. Both are closed now, and
+    // [`first_missing_feature_lists_exactly_the_features_this_directory_gates_on`]
+    // is what stops the pair drifting again — the hand-maintained repair is the
+    // one this file has already watched fail twice.
     assert!(
         x64 <= CODE64_EXEMPT_CEILING,
         "the exemptions now capture {x64} CODE64 rows, above the ceiling of \
@@ -2088,39 +2309,119 @@ fn the_oracle_covers_what_it_claims_to() {
     // `avx512f` only 464 of the 500 EVEX rows skip (the rest need `vl`/`bw`/`dq`
     // only), so the covered count lands at 1508 and unhooking a whole
     // 122-row roster still passes. Counting the rows that need **no** AVX-512
-    // bit at all and flooring *that* has no such slack: every non-EVEX row is
-    // executable on every host this suite runs on, so a loss of even one is a
-    // real loss wherever the test is read.
+    // bit at all and flooring *that* has no such slack.
+    //
+    // **"Every host" means every host that is missing nothing but AVX-512**, and
+    // that is [`first_missing_non_avx512_feature`] rather than nothing at all.
+    // The sentence this block used to end on — "every non-EVEX row is executable
+    // on every host this suite runs on" — is false, and measurably: `ANDN` is
+    // not an EVEX encoding and needs BMI1, `VPGATHERDD` is not one and needs
+    // AVX2. With the BMI1 gate forced absent the way the EVEX review forced
+    // AVX-512 absent, this floor goes red at 1,773 against 1,781 and the CODE32
+    // floor below it at 483 against 496 — on a host that is merely older than
+    // Haswell. The hoist that put these floors above the return was right about
+    // AVX-512 and was written as though it were right about all seventeen names.
+    if first_missing_non_avx512_feature().is_some() {
+        return;
+    }
+
     let ne64 = non_evex["CODE64"];
     assert!(
         ne64 >= CODE64_COVERED_FLOOR_ANY_HOST,
         "oracle Code coverage of the **non-EVEX** rows fell to {ne64} CODE64 \
          variants, below the floor of {CODE64_COVERED_FLOOR_ANY_HOST}. Not one \
-         of those rows needs AVX-512, so this floor holds on every host and \
-         this is a real loss of coverage wherever you are reading it."
+         of those rows is an EVEX encoding, so this floor holds on every host \
+         that is missing nothing but AVX-512 — which this one is — and this is \
+         a real loss of coverage wherever you are reading it."
     );
-    assert!(
-        c32 >= CODE32_COVERED_FLOOR,
-        "oracle Code coverage fell to {c32} CODE32 variants, below the floor \
-         of {CODE32_COVERED_FLOOR}. No CODE32 row needs AVX-512, so this floor \
-         is not gated on the host either."
-    );
-    assert!(
-        solo32 >= CODE32_SOLO_FLOOR,
-        "oracle Code coverage as a case's *subject* fell to {solo32} CODE32 \
-         variants, below the floor of {CODE32_SOLO_FLOOR}."
-    );
+    // **The two CODE32 floors, and the one host condition they do depend on.**
+    //
+    // They are checked here — above the `first_missing_feature` return —
+    // because no CODE32 row needs AVX-512, which is what the EVEX review
+    // (`9b9e0c9`) established: a host without AVX-512 must not be allowed to
+    // switch them off. That is the whole of what "so this floor is not gated
+    // on the host either" was entitled to say, and that sentence, which used
+    // to stand here, said more than that. Not needing AVX-512 makes a floor
+    // independent of `first_missing_feature`; it does not make it independent
+    // of the *host*.
+    //
+    // Every CODE32 row this census can cover comes from a Mode32 case, and a
+    // host with no 32-bit code segment at RPL=3 runs none of them — which
+    // `mode32.rs` argues at length is entitled to a quiet skip, and which
+    // every other Mode32 test in this directory already treats that way.
+    // Without that half, a plain `cargo test --workspace` on such a host goes
+    // red with "oracle Code coverage fell to 0 CODE32 variants", which is not
+    // a regression and not this test's news to break. It went red there
+    // regardless for the whole life of the two guards, because the hoist that
+    // answered the first half left a `return` answering the second half a
+    // hundred lines below, where these two assertions could no longer reach
+    // it — and below which two dominated copies of them sat, unable to fail.
+    // Both halves are conditions on the same two assertions, so both are
+    // written on the same two assertions, in one place.
+    //
+    // `REMU64_REQUIRE_MODE32=1` — which `cargo xtask gate` sets, and which the
+    // census sets on its own child — is what turns that skip back into a loud
+    // failure on a machine that is supposed to have the segment.
+    if host_supports_mode32() {
+        assert!(
+            c32 >= CODE32_COVERED_FLOOR,
+            "oracle Code coverage fell to {c32} CODE32 variants, below the \
+             floor of {CODE32_COVERED_FLOOR}. No CODE32 row needs AVX-512, so \
+             this floor is not gated on the AVX-512 features — it is gated on \
+             the 32-bit code segment, which this host has, and on the thirteen \
+             other features, which this host also has."
+        );
+        assert!(
+            solo32 >= CODE32_SOLO_FLOOR,
+            "oracle Code coverage as a case's *subject* fell to {solo32} \
+             CODE32 variants, below the floor of {CODE32_SOLO_FLOOR}."
+        );
+    }
 
-    // X9's two ratchets. The first is the ordinary floor on the twin-covered
-    // population; the second is the one that makes the rule a gate, and it runs
-    // here — before the host guard — for the same reason the exemption ceilings
-    // do: it measures the *probe*, and a host missing a feature has no bearing
-    // on whether somebody made the probe stop rejecting things.
+    // X9's two ratchets, and the third that keeps them honest. They sit here,
+    // above the `first_missing_feature` return and below the AVX-512-only one,
+    // because that is exactly how far their independence from the host goes:
+    // the probe needs no host feature at all, but the rows it is *asked* about
+    // are the rows a CODE64 case covered as a subject, so a roster that skips
+    // takes its rows out of all three of these numbers. AVX-512 is the
+    // exception the EVEX floors are built on — the EVEX rows are excluded from
+    // `t32_non_evex` by name — and it is the only one.
     assert!(
         boundary_reached.len() >= BOUNDARY_REACHED_FLOOR,
         "the probe steered an effective address past 4 GiB for only {} rows,          below the floor of {BOUNDARY_REACHED_FLOOR}. The address-size mask is          one implementation shared by every memory operand, which is exactly          why it is easy to declare covered without measuring: this number is          the measurement, and it has fallen.",
         boundary_reached.len()
     );
+    assert!(
+        t32_non_evex >= CODE32_TWIN_FLOOR_ANY_HOST,
+        "twin-coverage of the **non-EVEX** CODE32 rows fell to {t32_non_evex}, \
+         below the floor of {CODE32_TWIN_FLOOR_ANY_HOST}. Not one of those rows \
+         leans on an AVX-512 case, so this floor holds on every host that is \
+         missing nothing but AVX-512: either a CODE64 case stopped being its \
+         row's own subject, or a handler gained a mode dependence the probe \
+         can see."
+    );
+
+    if first_missing_feature().is_some() {
+        return;
+    }
+
+    // **The probe floor, and why it is on this side of the return.**
+    //
+    // It used to be three lines above, beside the two that genuinely hold
+    // without AVX-512, and it does not belong there: `probed32` counts the
+    // CODE32 rows the probe was *asked* about, and a row is asked about only if
+    // its CODE64 twin is covered as a case's own subject. The 500 EVEX rows are
+    // such subjects, so the number moves with them. Measured, with all four
+    // AVX-512 bits forced absent the way the EVEX review forced `avx512f`
+    // absent: **1,095 against a floor of 1,574** — this test went red, with
+    // that message, on every AMD Zen through Zen 4 and every consumer Intel
+    // since Alder Lake, for a reason that is not a regression. It is the defect
+    // `9b9e0c9` was written to fix, in a floor added after it.
+    //
+    // What still guards the same failure on such a host is
+    // [`CODE32_TWIN_FLOOR_ANY_HOST`] three lines above: rows that lose the bytes
+    // they are probed with stop being twin-covered too, and 1,086 of them are
+    // non-EVEX.
     assert!(
         probed32 >= CODE32_PROBED_FLOOR,
         "the mode-equivalence probe was run for only {probed32} CODE32 rows, \
@@ -2129,24 +2430,63 @@ fn the_oracle_covers_what_it_claims_to() {
          CODE64 solo count and at the bytes marker in this file before looking \
          at any handler."
     );
-    assert!(
-        t32_non_evex >= CODE32_TWIN_FLOOR_ANY_HOST,
-        "twin-coverage of the **non-EVEX** CODE32 rows fell to {t32_non_evex}, \
-         below the floor of {CODE32_TWIN_FLOOR_ANY_HOST}. Not one of those rows \
-         leans on an AVX-512 case, so this floor holds on every host: either a \
-         CODE64 case stopped being its row's own subject, or a handler gained a \
-         mode dependence the probe can see."
-    );
-
-    if first_missing_feature().is_some() {
-        return;
-    }
 
     assert!(
         c64 >= CODE64_COVERED_FLOOR,
         "oracle Code coverage fell to {c64} CODE64 variants, below the floor \
          of {CODE64_COVERED_FLOOR}. An encoding that used to be executed by a \
          differential case no longer is."
+    );
+
+    // **The claim itself: the CODE64 gap list is empty.**
+    //
+    // That sentence is in this file's doc comments, in `docs/plans/`, and in
+    // `CLAUDE.md` as a checked fact, and until this assertion it was checked by
+    // nothing — `u64_` was bound and printed and never compared. The floor and
+    // the ceiling above do **not** imply it: `c64 >= 2283` and `x64 <= 126` are
+    // satisfied by 125 exempt rows and one uncovered one, because the total can
+    // grow and an exemption can be *narrowed*. The ceiling only guards an
+    // exemption being widened. Measured, not reasoned: deleting the
+    // `architecturally undefined result` rule from `final_forms.rs` leaves
+    // `Bswap_r16` covered by nothing, and every census test stayed green. The
+    // file's own history says the same — see the P1.14 paragraph on
+    // [`CODE64_COVERED_FLOOR`], where seven rows arrived with no case behind
+    // them and no ratchet moved.
+    //
+    // It is **not** a claim about the predicates alone, so it sits below the
+    // `first_missing_feature` return rather than beside the two ceilings: a row
+    // is uncovered when no case executed it, and on a host that cannot run the
+    // AVX-512 rosters 464 rows are uncovered for the host's reason rather than
+    // for a regression. That is the same argument the floor above it makes.
+    //
+    // The names, not the count. A gap list that is supposed to be empty and is
+    // not has one useful output — which rows fell in — and whoever reads this
+    // message is being asked to decide whether the row lost a case or never had
+    // one. The first twenty are inline; the rest are in the gap-list file this
+    // run just wrote, whose path the report above prints.
+    let gap64 = &uncovered_rows["CODE64"];
+    assert!(
+        gap64.is_empty(),
+        "{} CODE64 row(s) this suite claims to execute are covered by no case \
+         and carry no exemption, and the CODE64 gap list is documented as \
+         empty — in this file, in docs/plans/production.md and in CLAUDE.md. \
+         Either a case was lost, an exemption was narrowed and left its rows \
+         behind, or the claimed set grew and nobody covered the new rows:\n{}{}",
+        gap64.len(),
+        gap64
+            .iter()
+            .take(20)
+            .map(|row| format!("  {row}\n"))
+            .collect::<String>(),
+        if gap64.len() > 20 {
+            format!(
+                "  ... and {} more; the full list is the gap list named in the \
+                 report above.\n",
+                gap64.len() - 20
+            )
+        } else {
+            String::new()
+        }
     );
 
     // A row that no case executes as its whole blob is the only thing that
@@ -2185,31 +2525,24 @@ fn the_oracle_covers_what_it_claims_to() {
          scaffolding inside a sequence — which is coverage of the sequence, \
          not of the encoding."
     );
-    // The two CODE32 floors, and the guard the review had to add. Every CODE32
-    // row this census can cover comes from a Mode32 case, and a host with no
-    // 32-bit code segment at RPL=3 runs none of them — which `mode32.rs`
-    // argues at length is entitled to a quiet skip, and which every other
-    // Mode32 test in this directory already treats that way. Without this
-    // guard a plain `cargo test --workspace` on such a host went red with
-    // "oracle Code coverage fell to 0 CODE32 variants", which is not a
-    // regression and not this test's news to break.
+    // The two CODE32 floors used to be repeated here, under a
+    // `if !host_supports_mode32() { return; }` guard, and both copies were
+    // dominated by the copies above: same predicate, same constants, reached
+    // later on every path, so nothing could ever fail them. The guard they sat
+    // under could not do its job either — the copies above ran first and
+    // panicked with exactly the message the guard exists to prevent. The guard
+    // is now written as a condition *on* those two assertions, at the place
+    // they are made; see the paragraph there.
     //
-    // `REMU64_REQUIRE_MODE32=1` — which `cargo xtask gate` sets, and which the
-    // census sets on its own child — is what turns that skip back into a loud
-    // failure on a machine that is supposed to have the segment.
-    if !host_supports_mode32() {
-        return;
-    }
-    assert!(
-        c32 >= CODE32_COVERED_FLOOR,
-        "oracle Code coverage fell to {c32} CODE32 variants, below the floor \
-         of {CODE32_COVERED_FLOOR}."
-    );
-    assert!(
-        solo32 >= CODE32_SOLO_FLOOR,
-        "oracle Code coverage as a case's *subject* fell to {solo32} CODE32 \
-         variants, below the floor of {CODE32_SOLO_FLOOR}."
-    );
+    // The twin floor is not one of them, and it does not want that guard: it
+    // is a floor on rows the **probe** covered, and `mode_probe::probe` runs
+    // both bitnesses inside remu64 and needs no host segment at all. Measured
+    // with the segment forced absent, twin-coverage does not fall — it *rises*,
+    // to 1,806 against this floor of 1,566, because every CODE32 row that
+    // loses its own case becomes a row the twin rule is asked about. So the
+    // guard would only have been skipping a floor that holds. Its
+    // AVX-512-independent half, `CODE32_TWIN_FLOOR_ANY_HOST`, has run above
+    // both returns since X9 for the same reason.
     assert!(
         t32 >= CODE32_TWIN_FLOOR,
         "twin-coverage fell to {t32} CODE32 rows, below the floor of \
@@ -2606,14 +2939,29 @@ fn hand_written_census() -> &'static HandWritten {
 /// test file is not a red build; it exists because the whole measurement is
 /// "what did these binaries execute", and a version of it that ran three of
 /// them would answer confidently and mean nothing.
-const HAND_WRITTEN_BINARY_FLOOR: usize = 100;
+///
+/// **115 now**, taken from the line the section prints rather than from an `ls`,
+/// and it sat at 100 against that: fifteen test binaries could have been deleted
+/// with this ratchet green. **Raise this in the same commit that adds a test
+/// file under `remu64/tests/`** — that is the rule
+/// `rdex/tests/api_census.rs`'s `BINARY_FLOOR` carries for the same reason,
+/// after sitting at 19 against a measured 21 for two commits. The report names
+/// this floor outright whenever the run measures more, so the number to move it
+/// to is in front of whoever moved it.
+const HAND_WRITTEN_BINARY_FLOOR: usize = 115;
 
 /// The floor on how many distinct `<TAG> <Code>` rows those binaries execute.
 ///
 /// The binary floor above catches the runner breaking; this one catches the
 /// binaries being hollowed out, which is the same pair of floors, for the same
 /// reason, as [`MODE32_FLOOR`] and [`MODE32_CASE_FLOOR`].
-const HAND_WRITTEN_ROW_FLOOR: usize = 1000;
+///
+/// **1,068 now**, measured twice for the same number and taken from the line
+/// the section prints. It sat at 1,000, which is 68 rows of hollowing-out this
+/// floor would have tolerated — and the round number is the tell: it was never
+/// a measurement. **Raise this in the same commit that moves the number**; the
+/// report names this floor outright whenever the run measures more.
+const HAND_WRITTEN_ROW_FLOOR: usize = 1068;
 
 /// The ceiling on how many distinct encodings any **one** hand-written test
 /// binary may execute.
@@ -2970,6 +3318,34 @@ fn the_population_nothing_checks() {
         hand.binaries,
         hand.rows.len()
     ));
+    // The same drift note the Code census prints, for the same reason: these
+    // two floors sat at 100 and 1,000 against 115 and 1,068, and nothing said
+    // so. Unconditional here — neither number depends on a host capability,
+    // since every hand-written binary that skips still runs and still records.
+    let hand_drift: Vec<String> = [
+        (
+            "HAND_WRITTEN_BINARY_FLOOR",
+            HAND_WRITTEN_BINARY_FLOOR,
+            hand.binaries,
+        ),
+        (
+            "HAND_WRITTEN_ROW_FLOOR",
+            HAND_WRITTEN_ROW_FLOOR,
+            hand.rows.len(),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, floor, measured)| measured > floor)
+    .map(|(name, floor, measured)| format!("    {name} is {floor}, measured {measured}\n"))
+    .collect();
+    if !hand_drift.is_empty() {
+        text.push_str(
+            "  note: these floors sit below what this run measured, and a floor \
+             below its measurement tolerates losing the difference in silence. \
+             Raise each onto its number, in the commit that moved it:\n",
+        );
+        text.extend(hand_drift);
+    }
     text.push_str(&sweep_note(unchecked_total));
     // The list itself, per-pid and rewritten every run, for the same reason
     // the gap list is a file: it is two thousand lines and it is the artefact
@@ -2986,6 +3362,29 @@ fn the_population_nothing_checks() {
         ));
     }
     report(&text);
+
+    // **The same segment guard the Code census carries, for the same reason.**
+    //
+    // Every number below is "rows no hand-written binary executed", and a host
+    // with no 32-bit code segment at RPL=3 runs no Mode32 case in any of the
+    // 115 binaries either — `mode32_disassembly_test`, `stack32`, the x87
+    // Mode32 rosters, all of them skip exactly as this directory's own Mode32
+    // cases do. So the population nothing checks is legitimately larger there,
+    // and by a lot: measured with the segment forced absent, `unchecked_total`
+    // is **2,211 against the ceiling of 1,973** and this test went red on a
+    // machine that has lost nothing. That is the defect this file's Code census
+    // had at its two CODE32 floors, one section along, and it is the same
+    // answer — `REMU64_REQUIRE_MODE32=1`, which `cargo xtask gate` sets, is
+    // what turns the skip back into a loud failure on a machine that is
+    // supposed to have the segment.
+    //
+    // It guards the whole section rather than the CODE32 half of each number,
+    // because the numbers are aggregates over both bitnesses and splitting them
+    // would mean two more ceilings, each needing a figure measured on a machine
+    // this project does not have.
+    if !host_supports_mode32() {
+        return;
+    }
 
     // The zero-cap, and it is deliberately over the **exempt** rows alone.
     //
@@ -3399,31 +3798,8 @@ thread 'x' panicked at CODE64 Nothing
     /// machine that can run them.
     #[test]
     fn the_census_sets_every_strict_variable_this_directory_reads() {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("differential");
-        let mut read: BTreeSet<String> = BTreeSet::new();
-        for entry in std::fs::read_dir(&dir).expect("the differential directory") {
-            let path = entry.expect("a directory entry").path();
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).expect("a source file");
-            let mut rest = text.as_str();
-            while let Some(at) = rest.find("REMU64_REQUIRE_") {
-                rest = &rest[at..];
-                let end = rest
-                    .find(|c: char| !c.is_ascii_uppercase() && !c.is_ascii_digit() && c != '_')
-                    .unwrap_or(rest.len());
-                // `REMU64_REQUIRE_*` in prose is not a variable read: the
-                // prefix with nothing after it names the family, not a member
-                // of it.
-                if end > "REMU64_REQUIRE_".len() {
-                    read.insert(rest[..end].to_string());
-                }
-                rest = &rest[end..];
-            }
-        }
+        let dir = differential_dir();
+        let read = strict_variables_read_in_this_directory();
         assert!(
             !read.is_empty(),
             "no strict-mode variable was found in {}, so this test is \
@@ -3439,5 +3815,195 @@ thread 'x' panicked at CODE64 Nothing
              inside the census and their encodings are reported as \
              uncovered: {missing:?}"
         );
+    }
+
+    /// This directory, which is the population every source walk below is over.
+    fn differential_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("differential")
+    }
+
+    /// Every `.rs` file in this directory, as text, with `census.rs` optionally
+    /// left out — a walk that read this file would be deriving a list from
+    /// itself.
+    fn sources_here(include_census: bool) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(differential_dir()).expect("the differential directory") {
+            let path = entry.expect("a directory entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("a file name")
+                .to_string();
+            if !include_census && name == "census.rs" {
+                continue;
+            }
+            out.push((name, std::fs::read_to_string(&path).expect("a source file")));
+        }
+        assert!(
+            !out.is_empty(),
+            "no sources found in the differential directory"
+        );
+        out
+    }
+
+    /// Every `REMU64_REQUIRE_*` name any file in this directory mentions.
+    ///
+    /// The bare prefix is excluded: `REMU64_REQUIRE_*` in prose names the
+    /// family, not a member of it, and so does the literal a scanner like this
+    /// one has to hold in order to find the family at all.
+    fn strict_variables_read_in_this_directory() -> BTreeSet<String> {
+        let mut read: BTreeSet<String> = BTreeSet::new();
+        for (_, text) in sources_here(true) {
+            let mut rest = text.as_str();
+            while let Some(at) = rest.find("REMU64_REQUIRE_") {
+                rest = &rest[at..];
+                let end = rest
+                    .find(|c: char| !c.is_ascii_uppercase() && !c.is_ascii_digit() && c != '_')
+                    .unwrap_or(rest.len());
+                if end > "REMU64_REQUIRE_".len() {
+                    read.insert(rest[..end].to_string());
+                }
+                rest = &rest[end..];
+            }
+        }
+        read
+    }
+
+    /// Every host feature some roster in this directory gates a case on, and
+    /// the file it gates in.
+    ///
+    /// The rule is `is_x86_feature_detected!("name")`, which is the only way a
+    /// file here asks about a CPUID bit — `mode32.rs`'s 32-bit code segment is
+    /// not a CPUID bit and is deliberately not in this population, which is why
+    /// `first_missing_feature` has never listed it and the census guards it
+    /// separately. `census.rs` itself is left out: it is the list being
+    /// checked.
+    ///
+    /// The macro name written in prose is not a gate; the macro name written in
+    /// prose **with a string literal after it** is indistinguishable from one
+    /// and is counted as one. That is the same over-collection `xtask`'s
+    /// `strict_env_names_in` accepts, and this directory already writes the
+    /// macro bare when it means it in prose.
+    fn features_gated_in_this_directory() -> BTreeMap<String, String> {
+        let mut gated: BTreeMap<String, String> = BTreeMap::new();
+        for (name, text) in sources_here(false) {
+            let mut rest = text.as_str();
+            while let Some(at) = rest.find("is_x86_feature_detected!(\"") {
+                rest = &rest[at + "is_x86_feature_detected!(\"".len()..];
+                let Some(end) = rest.find('"') else { break };
+                gated.entry(rest[..end].to_string()).or_insert(name.clone());
+                rest = &rest[end..];
+            }
+        }
+        gated
+    }
+
+    /// The strict-mode variable that makes a skip on `feature` loud. `.` is not
+    /// a character an environment variable name carries, which is the whole of
+    /// the difference between `sse4.2` and `REMU64_REQUIRE_SSE42`.
+    fn strict_variable_for(feature: &str) -> String {
+        format!("REMU64_REQUIRE_{}", feature.to_uppercase().replace('.', ""))
+    }
+
+    /// [`gated_features`] must be exactly the features this directory gates on,
+    /// and every one of them must have a strict-mode variable behind it.
+    ///
+    /// This is the local counterpart of `xtask`'s
+    /// `the_mutant_test_command_carries_every_oracle_strict_mode_variable`,
+    /// which derives `ORACLE_STRICT_ENV` from a source walk for the same
+    /// reason: two hand-maintained lists that must agree will drift, and these
+    /// two already had — in both directions at once, `"fma"` checked with no
+    /// variable and no gate behind it, `"adx"` gated with a variable and
+    /// unchecked. A hand repair would have been the second one.
+    ///
+    /// What each half prevents:
+    ///
+    /// * **A feature gated but not checked.** Its roster skips, the rows it
+    ///   covers leave the covered count, and the floors are compared against a
+    ///   number that is short for the host's reason. Red for a reason that is
+    ///   not a regression, which is the thing `first_missing_feature` exists to
+    ///   prevent.
+    /// * **A feature checked but not gated.** Nothing skips, so the only thing
+    ///   the entry can do is switch the CODE64 ratchets *off* on a host that
+    ///   would have run every case. That is `9b9e0c9`'s defect, and it is worse
+    ///   than the first because it is silent.
+    /// * **A feature with no variable.** The skip cannot be made loud, so
+    ///   `cargo xtask gate` cannot tell "this host ran everything" from "this
+    ///   host ran what it could". The whole strict-mode design is that
+    ///   distinction.
+    #[test]
+    fn first_missing_feature_lists_exactly_the_features_this_directory_gates_on() {
+        let gated = features_gated_in_this_directory();
+        assert!(
+            gated.len() > 8,
+            "only {} feature gates found in this directory, so this walk is \
+             measuring nothing: {gated:?}",
+            gated.len()
+        );
+        let checked: BTreeSet<String> = gated_features()
+            .into_iter()
+            .map(|(name, _)| name.to_string())
+            .collect();
+        let gated_names: BTreeSet<String> = gated.keys().cloned().collect();
+
+        let unchecked: Vec<String> = gated_names
+            .difference(&checked)
+            .map(|f| format!("{f} (gated in {})", gated[f]))
+            .collect();
+        assert!(
+            unchecked.is_empty(),
+            "these host features are gated on by a roster in this directory \
+             and are not in `gated_features`, so on a host without one the \
+             census compares its floors against a covered count that is \
+             legitimately short: {unchecked:?}"
+        );
+
+        let ungated: Vec<&String> = checked.difference(&gated_names).collect();
+        assert!(
+            ungated.is_empty(),
+            "`gated_features` names these host features and no roster in this \
+             directory gates a case on any of them, so the only thing their \
+             absence can do is switch the CODE64 ratchets off on a host that \
+             would have run every case — silently, which is exactly the \
+             defect `9b9e0c9` was fixing when it introduced this one: \
+             {ungated:?}"
+        );
+
+        let read = strict_variables_read_in_this_directory();
+        let voiceless: Vec<String> = checked
+            .iter()
+            .map(|f| strict_variable_for(f))
+            .filter(|v| !read.contains(v))
+            .collect();
+        assert!(
+            voiceless.is_empty(),
+            "these strict-mode variables do not exist anywhere in this \
+             directory, so the skip of the feature each names cannot be made \
+             loud and `cargo xtask gate` cannot tell a host that ran every \
+             case from one that ran what it could: {voiceless:?}"
+        );
+    }
+
+    /// The two scanners above, against text rather than against the directory,
+    /// so the rules they encode are checked rather than assumed.
+    #[test]
+    fn the_scanners_read_a_gate_and_not_a_mention() {
+        assert_eq!(strict_variable_for("sse4.2"), "REMU64_REQUIRE_SSE42");
+        assert_eq!(strict_variable_for("avx512vl"), "REMU64_REQUIRE_AVX512VL");
+        // Every name `gated_features` carries must survive the round trip into
+        // a variable name and back into this directory's own spelling of it.
+        for (feature, _) in gated_features() {
+            let var = strict_variable_for(feature);
+            assert!(
+                var.starts_with("REMU64_REQUIRE_") && var.len() > "REMU64_REQUIRE_".len(),
+                "{feature:?} produced the bare family prefix, which is not a \
+                 variable anything can set"
+            );
+        }
     }
 }

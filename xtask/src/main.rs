@@ -76,6 +76,13 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // file closes need it where its plain-move rows do not, so a host with one
     // and not the other is told which it is missing.
     ("REMU64_REQUIRE_AVX2", "1"),
+    // `remu64/tests/differential/fma.rs`'s gate, and the third CPUID bit of
+    // the same family for the same reason: FMA is leaf 1 ECX bit 12, separate
+    // from AVX's bit 28, and Sandy Bridge and Ivy Bridge have the second
+    // without the first. Unset on such a host, all 96 fused-multiply-add
+    // comparisons skip quietly — and until that gate existed they did not skip
+    // at all, they executed `#UD` inside the stub.
+    ("REMU64_REQUIRE_FMA", "1"),
     ("RDEX_REQUIRE_WIN64_ORACLE", "1"),
     // `rdex/tests/winapi_host_oracle.rs`'s gate, and the one entry here whose
     // skip condition the pre-flight genuinely does not cover: that oracle's
