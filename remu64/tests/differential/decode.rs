@@ -134,7 +134,7 @@ fn verify_one_byte_inc_dec(bytes: &[u8], name: &str, opcode: u8, up: bool, iced_
     assert_eq!(
         bytes,
         [opcode],
-        "{name}: this case exists because {opcode:#04x} is a REX prefix in          64-bit mode, so it must be exactly that one byte"
+        "{name}: this case exists because {opcode:#04x} is a REX prefix in 64-bit mode, so it must be exactly that one byte"
     );
     let insn = decode32(bytes, name, if up { Mnemonic::Inc } else { Mnemonic::Dec });
     assert_eq!(insn.op_count(), 1, "{name}: INC r32 has one operand");
@@ -146,7 +146,7 @@ fn verify_one_byte_inc_dec(bytes: &[u8], name: &str, opcode: u8, up: bool, iced_
     assert_eq!(
         insn.op0_register(),
         iced_reg,
-        "{name}: the opcode's low three bits name the operand, and they name          the wrong one"
+        "{name}: the opcode's low three bits name the operand, and they name the wrong one"
     );
 }
 
@@ -215,7 +215,7 @@ fn arpl_reg(dest: usize, src: usize) -> Case {
     assert_eq!(
         (insn.op0_register(), insn.op1_register()),
         (dest_iced, src_iced),
-        "{name}: ARPL's two operands are not interchangeable — the destination          is the one that gets written and the source is the one that decides          whether it does"
+        "{name}: ARPL's two operands are not interchangeable — the destination is the one that gets written and the source is the one that decides whether it does"
     );
     Case::mode32(name, bytes)
         .defined(ZF)
@@ -255,13 +255,13 @@ fn arpl_abs(abs: u64, src: usize) -> Case {
 fn verify_arpl(bytes: &[u8], name: &str) -> Instruction {
     assert_eq!(
         bytes[0], 0x63,
-        "{name}: this case exists because 63 is MOVSXD in 64-bit mode, so 63 is          what it must start with"
+        "{name}: this case exists because 63 is MOVSXD in 64-bit mode, so 63 is what it must start with"
     );
     let insn = decode32(bytes, name, Mnemonic::Arpl);
     assert_eq!(
         insn.memory_size().size(),
         2,
-        "{name}: ARPL adjusts a 16-bit selector, whatever width iced gives its          register operands"
+        "{name}: ARPL adjusts a 16-bit selector, whatever width iced gives its register operands"
     );
     insn
 }
@@ -329,7 +329,7 @@ fn verify_absolute_operand(insn: &Instruction, bytes: &[u8], name: &str, mem_op:
     assert_eq!(
         bytes[1] & 0xC7,
         0x05,
-        "{name}: {bytes:02x?} — this case is about mod=00 rm=101, so that is          what its ModRM byte has to be"
+        "{name}: {bytes:02x?} — this case is about mod=00 rm=101, so that is what its ModRM byte has to be"
     );
     assert_eq!(
         insn.op_kind(mem_op),
@@ -538,7 +538,7 @@ fn the_opcode_check_rejects_the_modrm_form_of_inc() {
     });
     assert!(
         wrong.is_err(),
-        "the opcode check accepted {modrm:02x?}, which is the ModRM form and not          the 0x40 that is a REX prefix in 64-bit mode"
+        "the opcode check accepted {modrm:02x?}, which is the ModRM form and not the 0x40 that is a REX prefix in 64-bit mode"
     );
 }
 
@@ -554,7 +554,7 @@ fn the_opcode_check_rejects_the_wrong_register() {
     });
     assert!(
         wrong.is_err(),
-        "the register check accepted `inc ebx` as `inc eax`, so the sixteen          one-byte cases could silently be one case sixteen times"
+        "the register check accepted `inc ebx` as `inc eax`, so the sixteen one-byte cases could silently be one case sixteen times"
     );
 }
 

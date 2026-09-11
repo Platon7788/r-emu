@@ -99,7 +99,7 @@ fn fnclex_clears_only_the_exception_bits() {
 
     assert_eq!(
         engine.cpu.fpu.status_word, 0x7F00,
-        "fnclex clears bits 0-7 **and bit 15**, the busy bit, and nothing else.          This assertion said 0xFF00 and agreed with an engine that left bit 15          alone; the SDM's operation is `FPUStatusWord[0:7] <- 0` *and*          `FPUStatusWord[15] <- 0`. Neither the test nor the implementation's          doc comment mentioned the busy bit, so the three of them were          consistent with each other and wrong together."
+        "fnclex clears bits 0-7 **and bit 15**, the busy bit, and nothing else. This assertion said 0xFF00 and agreed with an engine that left bit 15 alone; the SDM's operation is `FPUStatusWord[0:7] <- 0` *and* `FPUStatusWord[15] <- 0`. Neither the test nor the implementation's doc comment mentioned the busy bit, so the three of them were consistent with each other and wrong together."
     );
 }
 
@@ -324,7 +324,7 @@ fn fxsave_fxrstor_round_trips_the_x87_stack_control_and_tag_words() {
     assert_eq!(
         engine.cpu.fpu.status_word & 0x3800,
         0,
-        "TOP is held in `fpu.top`, not in FSW[13:11], so the restore must split          it out of the stored word rather than leave it there. This is a claim          about this engine's representation and not about the architecture,          where FSW[13:11] *is* TOP -- see          `fnstsw_reports_the_top_a_restore_installed` below for the          guest-visible half, which is the one the SDM fixes."
+        "TOP is held in `fpu.top`, not in FSW[13:11], so the restore must split it out of the stored word rather than leave it there. This is a claim about this engine's representation and not about the architecture, where FSW[13:11] *is* TOP -- see `fnstsw_reports_the_top_a_restore_installed` below for the guest-visible half, which is the one the SDM fixes."
     );
     assert_eq!(engine.cpu.fpu.read_st_f64(0), 1.5);
     assert!(
@@ -334,7 +334,7 @@ fn fxsave_fxrstor_round_trips_the_x87_stack_control_and_tag_words() {
     assert_eq!(engine.cpu.fpu.read_st_f64(2), f64::INFINITY);
     assert_eq!(
         engine.cpu.fpu.tag_word, saved_tag,
-        "the abridged byte says only empty/not-empty; the two-bit tags are          rebuilt from the values, which must reproduce the saved word"
+        "the abridged byte says only empty/not-empty; the two-bit tags are rebuilt from the values, which must reproduce the saved word"
     );
 }
 

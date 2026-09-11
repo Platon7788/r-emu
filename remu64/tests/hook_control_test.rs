@@ -728,13 +728,13 @@ fn a_nonzero_timeout_ends_a_run_that_would_otherwise_never_finish() {
 
     assert!(
         e.reg_read(Register::RAX) > 0,
-        "the run must stop *at* the timeout, not before it: RAX counts the iterations that          actually ran, and a check that fires immediately leaves it at zero"
+        "the run must stop *at* the timeout, not before it: RAX counts the iterations that actually ran, and a check that fires immediately leaves it at zero"
     );
     // Either instruction of the loop, depending on which one the check landed
     // in front of — but never anywhere else, because the loop has no exit.
     let rip = e.reg_read(Register::RIP);
     assert!(
         rip == CODE || rip == CODE + 3,
-        "the loop never leaves its own two instructions, so nothing but the timeout can have          ended the run — RIP was {rip:#x}"
+        "the loop never leaves its own two instructions, so nothing but the timeout can have ended the run — RIP was {rip:#x}"
     );
 }

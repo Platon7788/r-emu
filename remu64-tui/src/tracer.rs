@@ -1297,7 +1297,7 @@ max_instructions = 0
                 .get_entry(2)
                 .expect("instruction 2 is inside the captured range")
                 .was_skipped,
-            "the instruction the user pressed `s` on must be skipped by the run,              and flagged so the disassembly does not disagree with it"
+            "the instruction the user pressed `s` on must be skipped by the run, and flagged so the disassembly does not disagree with it"
         );
         assert!(
             !result

@@ -221,12 +221,12 @@ mod tests {
             assert_eq!(
                 call_site % 16,
                 0,
-                "initial_offset {offset:#x} gives a call site at {call_site:#x},                  which is not the 16-byte alignment Win64 requires there"
+                "initial_offset {offset:#x} gives a call site at {call_site:#x}, which is not the 16-byte alignment Win64 requires there"
             );
             assert_eq!(
                 (call_site - 8) % 16,
                 8,
-                "and the callee's entry RSP, one pushed return address below it,                  must be {} mod 16",
+                "and the callee's entry RSP, one pushed return address below it, must be {} mod 16",
                 8
             );
             assert!(

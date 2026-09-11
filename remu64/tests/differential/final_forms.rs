@@ -2460,7 +2460,7 @@ fn the_roster_covers_the_encodings_it_claims() {
                 form.case.name, form.code, codes
             )),
             n => wrong.push(format!(
-                "  {}: claims {:?}, which appears {n} times in {:?} — so which                  one the case is about is not decided by the roster",
+                "  {}: claims {:?}, which appears {n} times in {:?} — so which one the case is about is not decided by the roster",
                 form.case.name, form.code, codes
             )),
         }

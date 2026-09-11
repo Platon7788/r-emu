@@ -2242,7 +2242,7 @@ fn the_crossing_spelling_is_refused_only_where_alignment_makes_it_unreachable() 
         assert_eq!(
             rows.len(),
             want_rows,
-            "{}: {} encodings refuse the crossing spelling for alignment, not {want_rows}.              If an encoding gained or lost an alignment requirement, say which and move this              number; if it is something else refusing with a #GP(0), it does not belong here.
+            "{}: {} encodings refuse the crossing spelling for alignment, not {want_rows}. If an encoding gained or lost an alignment requirement, say which and move this number; if it is something else refusing with a #GP(0), it does not belong here.
 {}",
             sweep.tag(),
             rows.len(),

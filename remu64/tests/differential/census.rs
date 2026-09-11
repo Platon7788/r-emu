@@ -2465,7 +2465,7 @@ fn the_oracle_covers_what_it_claims_to() {
     // `t32_non_evex` by name — and it is the only one.
     assert!(
         boundary_reached.len() >= BOUNDARY_REACHED_FLOOR,
-        "the probe steered an effective address past 4 GiB for only {} rows,          below the floor of {BOUNDARY_REACHED_FLOOR}. The address-size mask is          one implementation shared by every memory operand, which is exactly          why it is easy to declare covered without measuring: this number is          the measurement, and it has fallen.",
+        "the probe steered an effective address past 4 GiB for only {} rows, below the floor of {BOUNDARY_REACHED_FLOOR}. The address-size mask is one implementation shared by every memory operand, which is exactly why it is easy to declare covered without measuring: this number is the measurement, and it has fallen.",
         boundary_reached.len()
     );
     assert!(

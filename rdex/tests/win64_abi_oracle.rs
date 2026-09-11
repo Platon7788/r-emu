@@ -1223,7 +1223,7 @@ mod oracle {
             }
             assert!(
                 shape.len() < MAX_CALLEE_BYTES,
-                "no return within {MAX_CALLEE_BYTES} instructions of the callee body at                  {addr:#x}"
+                "no return within {MAX_CALLEE_BYTES} instructions of the callee body at {addr:#x}"
             );
         }
         shape

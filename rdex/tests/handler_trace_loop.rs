@@ -707,7 +707,7 @@ fn a_fault_is_reported_as_a_fault_and_nothing_is_invented_to_avoid_it() {
             assert_eq!(*rip, HANDLER_PAGE, "it died on the first instruction");
             assert!(
                 error.contains("not mapped") && error.contains(&format!("{NOWHERE:#x}")),
-                "the engine's own account of the fault — which page, and how wide the access                  was — has to reach the caller rather than being flattened to \"it failed\":                  {error}"
+                "the engine's own account of the fault — which page, and how wide the access was — has to reach the caller rather than being flattened to \"it failed\": {error}"
             );
         }
         other => panic!("expected a fault, got {other:?}"),

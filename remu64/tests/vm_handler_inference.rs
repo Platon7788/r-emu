@@ -369,7 +369,7 @@ fn the_delta_is_enough_to_infer_what_the_handler_means() {
         .count();
     assert!(
         with_writes > 0 && without_writes > 0,
-        "{with_writes} runs recorded an explicit flag write and {without_writes}          recorded none; both cases must appear or the reconstruction below is          not being tested against the one that breaks the naive reading"
+        "{with_writes} runs recorded an explicit flag write and {without_writes} recorded none; both cases must appear or the reconstruction below is not being tested against the one that breaks the naive reading"
     );
 
     // 3. And the flag word must be the one the architecture defines for the

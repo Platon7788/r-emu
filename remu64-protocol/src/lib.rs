@@ -533,11 +533,11 @@ mod tests {
         assert_eq!(
             err.kind(),
             std::io::ErrorKind::InvalidData,
-            "refusing an over-long frame is an InvalidData decision, not an              UnexpectedEof that happens after the allocation: {err}"
+            "refusing an over-long frame is an InvalidData decision, not an UnexpectedEof that happens after the allocation: {err}"
         );
         assert!(
             err.to_string().contains(&MAX_MESSAGE_BYTES.to_string()),
-            "the refusal must name the limit so a legitimate consumer that              outgrows it can be diagnosed in one line: {err}"
+            "the refusal must name the limit so a legitimate consumer that outgrows it can be diagnosed in one line: {err}"
         );
     }
 
@@ -585,7 +585,7 @@ mod tests {
         assert_eq!(
             err.kind(),
             std::io::ErrorKind::InvalidData,
-            "a payload that overruns its frame is InvalidData, not the              UnexpectedEof that follows the allocation: {err}"
+            "a payload that overruns its frame is InvalidData, not the UnexpectedEof that follows the allocation: {err}"
         );
         assert!(
             err.to_string().contains("only 0 remain in the frame"),

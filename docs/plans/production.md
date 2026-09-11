@@ -2466,3 +2466,43 @@ none. Exactly as reported.
 `transfers` / `stack32` are left alone on the argument that a draw-class tally is the wrong
 instrument for a move, and `transfers.rs`'s absolute-address normalisation already pins what those
 cases are actually at risk from.
+
+### A recurring defect in what failure messages say, and the lint that ends it — 2026-09-11
+
+Rust's string-continuation escape strips the newline **and** the next line's leading whitespace. But
+`rustfmt` will rejoin a literal it decides fits differently, and then that indentation becomes
+ordinary spaces inside the message a reader sees:
+
+> `the run must stop *at* the timeout: RAX counts the iterations that          actually ran`
+
+This project treats a failure message as the evidence it hands the next person, so a ten-space hole
+mid-clause is a message that has already begun to mislead. It was found in `tree_attribution`, in
+three TUI literals, in two a wave wrote, and in four the controller wrote **while fixing the first
+three** — which is what made it a wave rather than a note.
+
+**The controller's count was wrong twice, and the wave corrected it precisely.** "47 lines in 17
+files" turned out to be two different numbers that coincided: **30 lines in 15 files are the defect**
+and are rewritten; **17 lines in 3 files are deliberate layout** and are left alone (16 of them the
+column alignment in `remu64-coverage`'s report, one a padded label in `xtask`). The 47 is the number
+of distinct space-runs inside those 30 lines — `x87_state_test.rs` has two lines carrying five each.
+
+The controller's other correction was itself wrong: the scan **was** already literal-aware across
+lines and did track line, block and doc comments, which is why it landed on neither the 68-hit count
+(a scanner that runs past a closing quote) nor the 306-hit count (one that lets a `"` inside a `//`
+comment flip its state). The wave pinned the controller's example as a unit test rather than arguing
+about it.
+
+**The lint** — `no_string_literal_carries_indentation_baked_into_the_middle_of_it` in `xtask`,
+walking the same roots the digest does, hand-rolled, no dependency. Three layout shapes are *rules*
+with their own tests: indentation after a message newline, a label padded to its `:`, and a `#`
+header or block indent. `BAKED_RUN_EXEMPT` has exactly two entries — the CPUID brand string, which is
+48 exact bytes the emulator reports about itself, and `xtask`'s usage table — each proved
+load-bearing by a test asserting the literal is excused *and* that the same shape with other text is
+still reported. Raw strings are lexed so the scan keeps its place and then left alone: a raw string
+has no escapes, so no continuation, so this defect cannot be created in one.
+
+Verified at merge by a probe the wave did not run: a run placed mid-clause on the **second physical
+line** of a multi-line literal, in a file the wave never touched, is reported as
+`remu64/tests/mem_fault_test.rs:1995:42: 10 spaces in ...`. The controller's first attempt at that
+probe was itself wrong — a run at the *start* of an interior line is the deliberate shape the lint
+codifies as a rule, and the lint was right to stay green.

@@ -475,10 +475,10 @@ fn executability_is_decided_before_the_first_byte_is_fetched() {
     assert_eq!(
         hooks.order.first(),
         Some(&Event::ProtFault(NO_EXEC)),
-        "the executability fault must come before any fetch of the page: a hook must not be          shown bytes from a page the engine has not yet agreed to execute"
+        "the executability fault must come before any fetch of the page: a hook must not be shown bytes from a page the engine has not yet agreed to execute"
     );
     assert!(
         hooks.order.iter().any(|e| matches!(e, Event::Fetch(_))),
-        "the instruction did run, so its bytes were fetched -- an ordering assertion whose          second event never happens would pass vacuously"
+        "the instruction did run, so its bytes were fetched -- an ordering assertion whose second event never happens would pass vacuously"
     );
 }
