@@ -2035,3 +2035,52 @@ the tree rather than by taste, and written down so the question is not re-opened
 
   Recorded now so whoever reaches that point inherits the criterion instead of re-deriving it, and
   so that "we already looked at petgraph" cannot be read as "we already rejected it".
+
+## An outside document set, surveyed 2026-09-11 — two usable claims, both unverified
+
+`D:\GitHub\V\docs`: 16 Markdown files, 421 KB, in Russian, on VMProtect 3.5.1 internals and how
+to undo them. Surveyed by a read-only reconnaissance agent; nothing was copied into this
+repository.
+
+**Read the provenance before the content.** Every file's mtime falls inside a single 100-minute
+window, and its README grades the set "RESEARCH-GRADE, verified by three independent agents" —
+which is cross-checking between language models, not testing against a binary. There is not one
+hex dump, one real address, or one sample hash in 421 KB. Some of its Rust is explicitly
+non-functional stubs. It cites `intel.cc` line numbers and C++ enum names, which are checkable
+elsewhere and are *not* established here.
+
+So everything below is a **hypothesis that is cheap to check against one real sample**, and none of
+it may enter this plan as a fact. It contains nothing at all on PE format, minidumps, PEB/TEB
+layout, handle tables, or the Windows API surface `rdex`'s shims implement — for that half of the
+project it is empty.
+
+- **A priority ordering for the 74-row CODE32 residue (X9).** The claim is that VMProtect's
+  `CompileToVM` emits, into VM handlers, exactly the x86-only encodings our residue is made of:
+  `PUSHA`/`POPA`, `LES`/`LDS`/`LFS`/`LGS`, `LAHF`/`SAHF`, `JCXZ`, `LOOP`/`LOOPE`/`LOOPNE`,
+  `CBW`/`CWDE`/`CWD`/`CDQ`, `BT`/`BTS`/`BTR`/`BTC`, `SHLD`/`SHRD`, `RCL`/`RCR`, `SAR`, `BSWAP`,
+  `XADD`, and the FPU control trio `FSTSW`/`FLDCW`/`FSTCW`. The converse claim is as useful:
+  **SSE and AVX are not virtualized** — they fall through to native code — which supports leaving
+  the AVX-512 refusal and further SIMD work where they are. Note that X9's own finding stands
+  regardless: 47 of those 59 residue rows are argued in `mode32_forms.rs` as cases that *cannot*
+  be written, so this ordering applies to what is left after that argument, not over it.
+
+- **An architectural decision for the handler graph, to take before the graph is written.** The
+  claim is that one logical VM opcode has up to **ten distinct handler addresses**, chosen
+  round-robin per emission, so the same encrypted opcode reaches different addresses at different
+  sites. If true, a graph keyed by handler address is about ten times larger than the real one,
+  and every later analysis inherits that.
+
+  **The response is ours to make and we are unusually well placed to make it.** The document
+  prescribes clustering by semantics rather than address and has no way to do it. We do: the
+  dump -> handler -> delta loop (`458966c`) runs a handler with known inputs and returns a
+  machine-readable state delta, so handlers can be clustered by *observed behaviour* rather than
+  by byte pattern or address. That is worth deciding before any graph code exists.
+
+  This also sharpens the `petgraph` criterion recorded above: whether the nodes are addresses or
+  semantic classes changes the graph's size by an order of magnitude, and therefore changes
+  whether its algorithms are worth a dependency.
+
+**What to do with it:** treat the first as a work ordering to check against one sample before
+trusting, and the second as a design note. Neither is a row. If a sample ever contradicts either,
+that is worth recording here, because a confident document that turns out to be wrong is more
+expensive than no document.
