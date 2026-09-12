@@ -52,7 +52,7 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register 
 use crate::bcd::verify32 as verify_mnemonic;
 use crate::mode32::host_supports_mode32;
 use crate::oracle::{STACK_LO, STACK_OFF};
-use crate::{Case, Harness, Mode32Reach, ZF, asm32};
+use crate::{AF, CF, Case, Harness, Mode32Reach, OF, PF, SF, ZF, asm32};
 
 /// Where the absolute-`disp32` cases point, as an offset into the data page.
 ///
@@ -218,7 +218,7 @@ fn arpl_reg(dest: usize, src: usize) -> Case {
         "{name}: ARPL's two operands are not interchangeable — the destination is the one that gets written and the source is the one that decides whether it does"
     );
     Case::mode32(name, bytes)
-        .defined(ZF)
+        .defined(ALL)
         .reaching(Mode32Reach::ArplReg { dest, src })
 }
 
@@ -243,7 +243,7 @@ fn arpl_abs(abs: u64, src: usize) -> Case {
         "{name}: wrong source register"
     );
     Case::mode32(name, bytes)
-        .defined(ZF)
+        .defined(ALL)
         .reaching(Mode32Reach::ArplMem {
             offset: ABS_OFF,
             src,
@@ -357,6 +357,10 @@ fn verify_absolute_operand(insn: &Instruction, bytes: &[u8], name: &str, mem_op:
     );
 }
 
+/// Every flag the harness compares. What an instruction that writes none of
+/// them must leave alone — see [`absolute_disp32_is_not_rip_relative`].
+const ALL: u64 = CF | PF | AF | ZF | SF | OF;
+
 /// The absolute-`disp32` roster: a load, a store, a read-and-flag and a
 /// read-modify-write.
 ///
@@ -367,8 +371,16 @@ fn verify_absolute_operand(insn: &Instruction, bytes: &[u8], name: &str, mem_op:
 /// two ADDs prove the operand was read at the right width and that the flags
 /// came from it.
 ///
-/// The two MOVs define no flags, which is what `.defined(0)` says. The two ADDs
-/// keep the default full arithmetic set.
+/// The two MOVs **write** no flags, and that is not the same claim as
+/// `.defined(ALL)` — which is what these rows used to say. A flag an instruction
+/// does not write is not architecturally undefined, it is architecturally
+/// *preserved*, and preservation is a property worth comparing: `MOV` is one of
+/// the instructions this engine most obviously could get wrong by routing a
+/// store through a helper that updates flags. `bmi_forms.rs` has spelled the
+/// same rule the other way round since it was written — "every flag the harness
+/// knows about, which is what a flag-free instruction must leave alone" — so
+/// the two files disagreed about what a flag-free row should say. These now say
+/// `ALL`. The two ADDs keep the default full arithmetic set.
 #[test]
 fn absolute_disp32_is_not_rip_relative() {
     if !host_supports_mode32() {
@@ -386,7 +398,7 @@ fn absolute_disp32_is_not_rip_relative() {
             1,
             abs,
         )
-        .defined(0),
+        .defined(ALL),
         absolute(
             "mov [disp32], ecx",
             Mnemonic::Mov,
@@ -394,7 +406,7 @@ fn absolute_disp32_is_not_rip_relative() {
             0,
             abs,
         )
-        .defined(0),
+        .defined(ALL),
         absolute(
             "add eax, [disp32]",
             Mnemonic::Add,
@@ -423,8 +435,12 @@ fn absolute_disp32_is_not_rip_relative() {
 /// implementation against, so the silicon is not merely the best authority, it
 /// is the only one.
 ///
-/// It writes no flags, so `.defined(0)` — and the comparison still covers DF,
-/// which `compare` adds to every case's mask.
+/// It writes no flags, so every one of the six must come out exactly as it went
+/// in: `.defined(ALL)`, not the `.defined(ALL)` this row used to carry. `SALC`
+/// *reads* CF, which makes the preservation check worth more here than almost
+/// anywhere — a handler that consumed the flag through a helper that also wrote
+/// one would pass a comparison that looked at none of them. DF is covered
+/// either way, since `compare` adds it to every case's mask.
 #[test]
 fn salc_exists_only_outside_long_mode() {
     if !host_supports_mode32() {
@@ -439,7 +455,7 @@ fn salc_exists_only_outside_long_mode() {
     let mut h = Harness::new();
     h.run_all(vec![
         Case::mode32(name, bytes)
-            .defined(0)
+            .defined(ALL)
             .reaching(Mode32Reach::Carry),
     ]);
     h.finish();

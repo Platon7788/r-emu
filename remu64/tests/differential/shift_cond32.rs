@@ -142,6 +142,7 @@ impl Roster {
             Case::mode32(name, bytes)
                 .defined(flags)
                 .cl_shift(width)
+                .of_by_count(width, 0xFF)
                 .selector(drawn_cl_count(width)),
         );
     }
@@ -169,7 +170,35 @@ impl Roster {
         self.cases.push(
             Case::mode32(name, bytes)
                 .defined(flags)
+                .of_by_count(width, 0xFF)
                 .selector(drawn_cl_count(width)),
+        );
+    }
+
+    /// The same for a double shift reached through a preamble that has already
+    /// narrowed the count.
+    ///
+    /// Both callers are that shape, so the count parameters are not optional:
+    /// `reads` is what is left of ECX by the time the subject reads it —
+    /// `0x0F` for the two `and ecx, 15` rows — and both the tally and the
+    /// per-draw `OF` rule claim only the counts those bits can still produce.
+    /// See [`SelectorReach::drawn_count`] and [`Case::of_by_count`].
+    fn sequence(
+        &mut self,
+        name: &str,
+        codes: &[Code],
+        width: u64,
+        reads: u64,
+        f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+    ) {
+        let bytes = asm32(f);
+        verify_codes32(&bytes, name, codes);
+        self.record(name, *codes.last().expect("a sequence names its subject"));
+        self.cases.push(
+            Case::mode32(name, bytes)
+                .defined(SHIFT)
+                .of_by_count(width, reads)
+                .selector(SelectorReach::drawn_count(width, RCX_INDEX, reads)),
         );
     }
 
@@ -194,37 +223,12 @@ impl Roster {
         self.cases.push(match op1 {
             SalCount::Cl => {
                 let width = sal_width(code);
-                case.cl_shift(width).selector(drawn_cl_count(width))
+                case.cl_shift(width)
+                    .of_by_count(width, 0xFF)
+                    .selector(drawn_cl_count(width))
             }
             _ => case,
         });
-    }
-
-    /// A short sequence whose subject is its last instruction, and whose count
-    /// the earlier instructions have already narrowed.
-    ///
-    /// Both callers are that shape, so the count parameters are not optional:
-    /// `reads` is what is left of ECX by the time the subject reads it —
-    /// `0x0F` for the two `and ecx,15` rows — and the tally claims only the
-    /// classes those bits can still produce. See
-    /// [`SelectorReach::drawn_count`].
-    fn sequence(
-        &mut self,
-        name: &str,
-        codes: &[Code],
-        flags: u64,
-        width: u64,
-        reads: u64,
-        f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
-    ) {
-        let bytes = asm32(f);
-        verify_codes32(&bytes, name, codes);
-        self.record(name, *codes.last().expect("a sequence names its subject"));
-        self.cases.push(
-            Case::mode32(name, bytes)
-                .defined(flags)
-                .selector(SelectorReach::drawn_count(width, RCX_INDEX, reads)),
-        );
     }
 
     fn record(&mut self, name: &str, code: Code) {
@@ -543,7 +547,16 @@ fn rotate_roster() -> Roster {
 // 3. SHLD and SHRD.
 // ---------------------------------------------------------------------------
 
-/// The eight double-shift rows: two mnemonics, two widths, CL and `imm8`.
+/// The ten double-shift rows: two mnemonics, two widths, CL and `imm8` — plus
+/// one `imm8` row per mnemonic whose count is **1**.
+///
+/// The count-1 rows are the twins of `cases.rs`'s six, and they are here for
+/// the reason those are there: `OF` is architecturally defined for a double
+/// shift at a count of 1 and nowhere else, the roster excluded it
+/// unconditionally, and `ae06a7e` is the handler bug that exclusion hid. The CL
+/// rows now carry [`Case::of_by_count`], which puts `OF` back for the draws
+/// that land on a count of 0 or 1; these two put it back on every draw, with no
+/// per-draw rule between the row and the flag.
 ///
 /// The bits shifted in come from the second register, so a handler that read
 /// the operands the other way round produces a different answer on essentially
@@ -577,10 +590,12 @@ fn double_shift_roster() -> Roster {
     r.one("shld bx,ax,43", Code::Shld_rm16_r16_imm8, SHIFT, |a| {
         a.shld(bx, ax, COUNT_ABOVE_MASK_16)
     });
+    r.one("shld ebx,eax,1", Code::Shld_rm32_r32_imm8, SHIFT_1, |a| {
+        a.shld(ebx, eax, 1i32)
+    });
     r.sequence(
         "and ecx,15; shld bx,ax,cl",
         &[Code::And_rm32_imm8, Code::Shld_rm16_r16_CL],
-        SHIFT,
         16,
         0x0F,
         |a| {
@@ -598,10 +613,12 @@ fn double_shift_roster() -> Roster {
     r.one("shrd bx,ax,43", Code::Shrd_rm16_r16_imm8, SHIFT, |a| {
         a.shrd(bx, ax, COUNT_ABOVE_MASK_16)
     });
+    r.one("shrd ebx,eax,1", Code::Shrd_rm32_r32_imm8, SHIFT_1, |a| {
+        a.shrd(ebx, eax, 1i32)
+    });
     r.sequence(
         "and ecx,15; shrd bx,ax,cl",
         &[Code::And_rm32_imm8, Code::Shrd_rm16_r16_CL],
-        SHIFT,
         16,
         0x0F,
         |a| {

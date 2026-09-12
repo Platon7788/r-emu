@@ -2653,3 +2653,66 @@ changing one survivor's line number from 686 to 687 — leaving the count at 93 
 `MUTATION RECORD MISMATCH`, naming the unnamed survivor *and* separately noting the recorded line
 that no longer survives. Deleting the entry instead produces `MUTATION RECORD MALFORMED`, naming the
 count/identity disagreement. The record fails on both sides, which is what makes it a gate.
+
+### The oracle was not looking where the bug was visible, and it was not one instruction — 2026-09-12
+
+Two real engine bugs reached `main` from *another project's* differential oracle (`ae06a7e`,
+`b26880b`), in instructions this census counts as covered. Task 100 asked why, and the answer was not
+bad luck either time:
+
+- **`SHRD`'s `OF` was never compared.** `cases.rs` declared `.defined(CF | PF | ZF | SF)`. The engine
+  compared `MSB(dst)` against `MSB(src)` instead of `MSB(result)` — wrong in all four host
+  measurements — and the suite stayed green because the flag was outside the comparison.
+- **`XADD`'s same-register form was never assembled.** Every case used two distinct registers, and the
+  bug was a write-order bug, which is unobservable unless `SRC` and `DEST` are the same register.
+
+These are task 99's sentence with names on it: *a reach tally measures the input space and cannot
+measure the output space.* One flag not compared, one form not built.
+
+**`SHRD` was not special — it was the one with a live bug in the gap.** Taken from the run rather than
+from grep (`exclusions::note` in `Harness::run_all` inventoried **524 distinct `(case, excluded)`
+pairs** in one pass; grep finds 280 `.defined(...)` sites and one of them expands to 128 rows):
+
+- the **entire counted shift and rotate family** declined `OF` at counts 0 and 1;
+- `BT`/`BTS`/`BTR`/`BTC` declined `ZF`, which the SDM calls *unaffected* — while `final_forms.rs` had
+  been saying `CF | ZF` for the same instruction all along, so two files in one suite disagreed and
+  nothing noticed;
+- `CMPXCHG8B`/`16B` and `ARPL` each declined five *unaffected* flags;
+- sixteen `.defined(0)` sites conflated "writes no flags" with "leaves them undefined" — `MOV`,
+  `SALC`, `LDMXCSR`, the `MOVSX` and `LOOP` sequences now compare **preservation**;
+- the **`BT` family had no memory operand at all**, an exemption written into `final_forms.rs`'s trap
+  5 and delegated to a hand-written test. Three bit-string rows added, shown red by mutating the
+  signed `>> 3` to a logical shift.
+
+**Both original bugs are pinned by cases shown to catch them.** With `ae06a7e`'s pre-fix formula
+restored, nine rows across both modes go red — and `double_shifts_with_an_immediate_count` stays
+green, correctly, because its counts are 37 and 43. With `b26880b`'s pre-fix order restored, all four
+same-register `xadd` rows go red; the new `xadd [rbx], rbx` row stays green there and is the only
+thing in the suite that catches the *other* wrong fix (SRC-first everywhere).
+
+**The exclusions are now a ratchet.** `differential/exclusions.rs`: 18 rules, exact in the mask and
+loose in the name, refusing from inside `run_all` any case that declines a flag without a recorded
+reason. Shown red by putting one `BT` row back to `.defined(CF)`. One of the wave's own assertions
+broke and was **inverted rather than deleted** — declining *less* needs no permission, because that
+direction goes red on its own.
+
+**Verified at merge by a probe neither restoration repeats**: `BT` made to write `ZF`, which the
+architecture says it leaves alone. Caught, and the failure line reads `(comparing CF|ZF|DF)` — a flag
+that was not in the compared set the day before.
+
+`MODE32_CASE_FLOOR` 544 → 546 and `ROSTER_ENCODINGS` 179 → 185, both up. The `Code` census does not
+move: all 27 new rows claim encodings already claimed, which is task 99's point restated — coverage
+of an *encoding* is not coverage of its *outputs*.
+
+### What this changes about the plan
+
+Twenty-eight roster files remain, and the mutation sweeps that find this class cost 6 h
+(`arithmetic.rs`) to 15 h (`bitwise.rs`) each. **There are now two instruments for it, and the second
+is an order of magnitude cheaper.** A roster walk finds "this flag is excluded from comparison" and
+"this form is never built"; mutation remains the only thing that finds what a walk cannot name —
+`IDIV`'s unreachable `#DE`, the nineteen undefined-flag survivors. Sweep for what a list cannot
+reach; walk for the rest.
+
+**One pre-existing floor is reported rather than absorbed**: `HAND_WRITTEN_ROW_FLOOR` is 1070 against
+a measured 1072. This task touched nothing under `remu64/tests/` outside `differential/`, so the
+slack is older than it and is left for whoever earned it to raise.

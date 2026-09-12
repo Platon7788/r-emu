@@ -180,7 +180,11 @@ fn form(name: &'static str, bytes: Vec<u8>, code: Code, flags: u64) -> Form {
 
 /// A CL-count row. `width` is the operand width in bits: `Case::cl_shift` drops
 /// CF from the comparison on exactly the draws whose masked count reaches it,
-/// which is where the SDM stops defining CF.
+/// which is where the SDM stops defining CF, and [`Case::of_by_count`] puts OF
+/// *back* on exactly the draws whose masked count is 0 or 1, which is where the
+/// SDM defines it. The second is not optional here for the same reason it is
+/// not optional in `cases.rs`: a CL row that declares [`SHIFT`] and stops is
+/// the shape that hid `ae06a7e`.
 fn cl_form(name: &'static str, bytes: Vec<u8>, code: Code, flags: u64, width: u64) -> Form {
     Form {
         name,
@@ -240,7 +244,10 @@ fn run(forms: Vec<Form>) {
         .map(|f| {
             let case = Case::new(f.name, f.bytes).defined(f.flags);
             match f.cl_width {
-                Some(width) => case.cl_shift(width).selector(drawn_cl_count(width)),
+                Some(width) => case
+                    .cl_shift(width)
+                    .of_by_count(width, 0xFF)
+                    .selector(drawn_cl_count(width)),
                 None => case,
             }
         })
@@ -757,9 +764,19 @@ fn count_one_forms() -> Vec<Form> {
 /// above the mask, so the mask is still under test, and inside the range the
 /// architecture defines. The 32- and 64-bit rows use [`COUNT_ABOVE_MASK`] = 37,
 /// which is a shift by 5 for the 32-bit row and by 37 for the 64-bit one — the
-/// two mask widths, told apart by one immediate.
+/// two mask widths, told apart by one immediate — plus the two literal-zero
+/// rows the family did not have.
 ///
-/// OF is out on all four: the count is not 1.
+/// OF is out on the first four: the count is not 1. It is **in** on the last
+/// two, and that is the point of them. `SHLD`/`SHRD` at a count of zero is `IF
+/// COUNT = 0 THEN no operation`, so every flag is preserved and all six are
+/// comparable — measured on the host, `shld r32,r32,cl` at `CL = 0` came out
+/// with `OF` exactly as it went in, both ways round. The file already had the
+/// *masked*-to-zero rows (`shld r32,r32,32`, `shrd r64,r64,64`); what it did
+/// not have is the literal zero, which is the immediate an implementation that
+/// masks correctly and then special-cases only the value it can see would get
+/// wrong — the same argument the `shl r32,0` and `rcr r8,0` rows already make
+/// for the single shifts, applied to the family that had a live `OF` bug.
 #[test]
 fn double_shifts_with_an_immediate_count() {
     run(double_shift_forms())
@@ -792,6 +809,18 @@ fn double_shift_forms() -> Vec<Form> {
             asm(|a| a.shrd(rbx, rax, COUNT_ABOVE_MASK)),
             Code::Shrd_rm64_r64_imm8,
             SHIFT,
+        ),
+        form(
+            "shld r32,r32,0",
+            asm(|a| a.shld(ebx, eax, 0i32)),
+            Code::Shld_rm32_r32_imm8,
+            ALL,
+        ),
+        form(
+            "shrd r64,r64,0",
+            asm(|a| a.shrd(rbx, rax, 0i32)),
+            Code::Shrd_rm64_r64_imm8,
+            ALL,
         ),
     ]
 }

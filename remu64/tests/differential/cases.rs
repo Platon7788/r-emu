@@ -141,9 +141,50 @@ fn add_sub_cmp_neg_inc_dec() {
         Case::new("xadd r64,r64", asm(|a| a.xadd(rax, rbx))),
         Case::new("xadd r32,r32", asm(|a| a.xadd(eax, ebx))),
         Case::new("xadd r8,r8", asm(|a| a.xadd(al, bl))),
+        // XADD with **one** register, which is the only form in which the
+        // order of its two writes is observable at all.
+        //
+        // The SDM's pseudocode is `TEMP <- SRC + DEST; SRC <- DEST; DEST <-
+        // TEMP` — the sum is written last. With two distinct registers that
+        // ordering decides nothing, and every row above uses two distinct
+        // registers, so the roster could not tell a handler that wrote DEST
+        // first from one that wrote it last. `b26880b` is what the old handler
+        // did: DEST then SRC, which on `xadd rax, rax` leaves the *old* value
+        // where the sum belongs. Measured on the host, `xadd rax, rax` on 3
+        // gives 6, on `0x8000_0000_0000_0000` gives 0 with CF, ZF and OF, and
+        // on all-ones gives `...FE` with CF, AF and SF.
+        Case::new("xadd r64,r64 (same)", asm(|a| a.xadd(rax, rax))),
+        Case::new("xadd r32,r32 (same)", asm(|a| a.xadd(eax, eax))),
+        Case::new("xadd r16,r16 (same)", asm(|a| a.xadd(ax, ax))),
+        Case::new("xadd r8,r8 (same)", asm(|a| a.xadd(al, al))),
         Case::new("cmpxchg r64,r64", asm(|a| a.cmpxchg(rbx, rcx))),
         Case::new("cmpxchg r32,r32", asm(|a| a.cmpxchg(ebx, ecx))),
         Case::new("cmpxchg r8,r8", asm(|a| a.cmpxchg(bl, cl))),
+        // CMPXCHG's three operands are DEST, SRC and the accumulator, and the
+        // rows above keep all three distinct — which is the easy arrangement,
+        // because it is the one where no write can be observed to have landed
+        // in the wrong order. The three below each collapse one of the pairs.
+        // Measured on the host:
+        //
+        //   cmpxchg rbx, rbx  rax=5 rbx=9 -> rax=9 rbx=9  (DEST == SRC)
+        //   cmpxchg rax, rcx  rax=5 rcx=9 -> rax=9 rcx=9  ZF always set
+        //   cmpxchg rbx, rax  rax=5 rbx=9 -> rax=9 rbx=9  (SRC is the accumulator)
+        //
+        // The middle one is the sharp one: when DEST *is* the accumulator the
+        // comparison is RAX against RAX, so the equal branch is taken on every
+        // draw and RAX must end holding SRC. A handler that wrote the "not
+        // equal" fallback `AL/AX/EAX/RAX <- DEST` after the equal branch's
+        // `DEST <- SRC` would leave the old value there and no distinct-operand
+        // row could see it.
+        Case::new("cmpxchg r64,r64 (same)", asm(|a| a.cmpxchg(rbx, rbx))),
+        Case::new(
+            "cmpxchg rax,r64 (dest is the accumulator)",
+            asm(|a| a.cmpxchg(rax, rcx)),
+        ),
+        Case::new(
+            "cmpxchg r64,rax (src is the accumulator)",
+            asm(|a| a.cmpxchg(rbx, rax)),
+        ),
     ];
     // Two rows carry a fixed immediate that pins a flag, and one of those two
     // also puts a flag out of the generator's reach:
@@ -162,9 +203,18 @@ fn add_sub_cmp_neg_inc_dec() {
     //   dropped: the one-line fix is an entry in `EDGE_VALUES`, which was left
     //   alone because changing that table reshuffles every draw of every case
     //   in the harness.
+    //
+    // And one row where the architecture pins all six at once. `cmpxchg rax,
+    // rcx` compares the accumulator with **itself**, so the subtraction the
+    // flags come from is `RAX - RAX` on every possible draw: zero, with CF, AF,
+    // SF and OF clear and ZF and PF set, whatever was drawn. That is the whole
+    // point of the row — the equal branch is the one that is otherwise reached
+    // by luck — and it is exactly the shape `sbb r64,rsame` already has above:
+    // the flags are still compared, they simply cannot be two-sided.
     let cases = with_reach(cases, |c| match c.name.as_str() {
         "add rax,imm32" => AF,
         "sub rax,imm32" => AF | ZF,
+        "cmpxchg rax,r64 (dest is the accumulator)" => CF | PF | AF | ZF | SF | OF,
         _ => 0,
     });
     let mut h = Harness::new();
@@ -178,8 +228,15 @@ fn add_sub_cmp_neg_inc_dec() {
 // must leave *every* flag alone, and got that wrong before `f421740`) and the
 // count-masking boundaries are all hit routinely.
 //
-// OF is only architecturally defined for a count of 1, so the CL forms compare
-// it only where the shift leaves it alone by definition (the rotates).
+// OF is only architecturally defined for a count of 1. For the single shifts
+// that means the CL forms leave it out and the `,1` forms keep it, which is
+// what the masks below say. For the **double** shifts it used to mean the same
+// thing, and that was the error: `Case::double_shift` now decides OF per draw,
+// so a `SHLD`/`SHRD` whose drawn count lands on 1 has the flag compared instead
+// of excluded. The old sentence here — "the CL forms compare it only where the
+// shift leaves it alone by definition (the rotates)" — described a roster in
+// which the one family whose OF rule had a bug in it was the family that never
+// compared OF.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -189,32 +246,48 @@ fn shifts_and_rotates() {
         // the count is 1.
         Case::new("shl r64,cl", asm(|a| a.shl(rax, cl)))
             .defined(CF | PF | ZF | SF)
-            .cl_shift(64),
+            .cl_shift(64)
+            .of_by_count(64, 0xFF),
         Case::new("shl r32,cl", asm(|a| a.shl(eax, cl)))
             .defined(CF | PF | ZF | SF)
-            .cl_shift(32),
+            .cl_shift(32)
+            .of_by_count(32, 0xFF),
         Case::new("shl r16,cl", asm(|a| a.shl(ax, cl)))
             .defined(CF | PF | ZF | SF)
-            .cl_shift(16),
+            .cl_shift(16)
+            .of_by_count(16, 0xFF),
         Case::new("shl r8,cl", asm(|a| a.shl(al, cl)))
             .defined(CF | PF | ZF | SF)
-            .cl_shift(8),
+            .cl_shift(8)
+            .of_by_count(8, 0xFF),
         Case::new("shr r64,cl", asm(|a| a.shr(rax, cl)))
             .defined(CF | PF | ZF | SF)
-            .cl_shift(64),
+            .cl_shift(64)
+            .of_by_count(64, 0xFF),
         Case::new("shr r32,cl", asm(|a| a.shr(eax, cl)))
             .defined(CF | PF | ZF | SF)
-            .cl_shift(32),
+            .cl_shift(32)
+            .of_by_count(32, 0xFF),
         Case::new("shr r16,cl", asm(|a| a.shr(ax, cl)))
             .defined(CF | PF | ZF | SF)
-            .cl_shift(16),
+            .cl_shift(16)
+            .of_by_count(16, 0xFF),
         Case::new("shr r8,cl", asm(|a| a.shr(al, cl)))
             .defined(CF | PF | ZF | SF)
-            .cl_shift(8),
-        Case::new("sar r64,cl", asm(|a| a.sar(rax, cl))).defined(CF | PF | ZF | SF),
-        Case::new("sar r32,cl", asm(|a| a.sar(eax, cl))).defined(CF | PF | ZF | SF),
-        Case::new("sar r16,cl", asm(|a| a.sar(ax, cl))).defined(CF | PF | ZF | SF),
-        Case::new("sar r8,cl", asm(|a| a.sar(al, cl))).defined(CF | PF | ZF | SF),
+            .cl_shift(8)
+            .of_by_count(8, 0xFF),
+        Case::new("sar r64,cl", asm(|a| a.sar(rax, cl)))
+            .defined(CF | PF | ZF | SF)
+            .of_by_count(64, 0xFF),
+        Case::new("sar r32,cl", asm(|a| a.sar(eax, cl)))
+            .defined(CF | PF | ZF | SF)
+            .of_by_count(32, 0xFF),
+        Case::new("sar r16,cl", asm(|a| a.sar(ax, cl)))
+            .defined(CF | PF | ZF | SF)
+            .of_by_count(16, 0xFF),
+        Case::new("sar r8,cl", asm(|a| a.sar(al, cl)))
+            .defined(CF | PF | ZF | SF)
+            .of_by_count(8, 0xFF),
         // Count of exactly 1: OF becomes defined.
         Case::new("shl r64,1", asm(|a| a.shl(rax, 1i32))).defined(CF | PF | ZF | SF | OF),
         Case::new("shl r32,1", asm(|a| a.shl(eax, 1i32))).defined(CF | PF | ZF | SF | OF),
@@ -232,45 +305,116 @@ fn shifts_and_rotates() {
         Case::new("sar r8,7", asm(|a| a.sar(al, 7i32))).defined(CF | PF | ZF | SF),
         // Rotates: SF/ZF/AF/PF are *unaffected*, so comparing them checks that
         // remu64 leaves them alone. OF is defined only for a count of 1.
-        Case::new("rol r64,cl", asm(|a| a.rol(rax, cl))).defined(CF | PF | AF | ZF | SF),
-        Case::new("rol r32,cl", asm(|a| a.rol(eax, cl))).defined(CF | PF | AF | ZF | SF),
-        Case::new("rol r16,cl", asm(|a| a.rol(ax, cl))).defined(CF | PF | AF | ZF | SF),
-        Case::new("rol r8,cl", asm(|a| a.rol(al, cl))).defined(CF | PF | AF | ZF | SF),
-        Case::new("ror r64,cl", asm(|a| a.ror(rax, cl))).defined(CF | PF | AF | ZF | SF),
-        Case::new("ror r32,cl", asm(|a| a.ror(eax, cl))).defined(CF | PF | AF | ZF | SF),
-        Case::new("ror r16,cl", asm(|a| a.ror(ax, cl))).defined(CF | PF | AF | ZF | SF),
-        Case::new("ror r8,cl", asm(|a| a.ror(al, cl))).defined(CF | PF | AF | ZF | SF),
+        Case::new("rol r64,cl", asm(|a| a.rol(rax, cl)))
+            .defined(CF | PF | AF | ZF | SF)
+            .of_by_count(64, 0xFF),
+        Case::new("rol r32,cl", asm(|a| a.rol(eax, cl)))
+            .defined(CF | PF | AF | ZF | SF)
+            .of_by_count(32, 0xFF),
+        Case::new("rol r16,cl", asm(|a| a.rol(ax, cl)))
+            .defined(CF | PF | AF | ZF | SF)
+            .of_by_count(16, 0xFF),
+        Case::new("rol r8,cl", asm(|a| a.rol(al, cl)))
+            .defined(CF | PF | AF | ZF | SF)
+            .of_by_count(8, 0xFF),
+        Case::new("ror r64,cl", asm(|a| a.ror(rax, cl)))
+            .defined(CF | PF | AF | ZF | SF)
+            .of_by_count(64, 0xFF),
+        Case::new("ror r32,cl", asm(|a| a.ror(eax, cl)))
+            .defined(CF | PF | AF | ZF | SF)
+            .of_by_count(32, 0xFF),
+        Case::new("ror r16,cl", asm(|a| a.ror(ax, cl)))
+            .defined(CF | PF | AF | ZF | SF)
+            .of_by_count(16, 0xFF),
+        Case::new("ror r8,cl", asm(|a| a.ror(al, cl)))
+            .defined(CF | PF | AF | ZF | SF)
+            .of_by_count(8, 0xFF),
         Case::new("rol r64,1", asm(|a| a.rol(rax, 1i32))),
         Case::new("rol r8,1", asm(|a| a.rol(al, 1i32))),
         Case::new("ror r64,1", asm(|a| a.ror(rax, 1i32))),
         Case::new("ror r8,1", asm(|a| a.ror(al, 1i32))),
         // Rotate-through-carry: the incoming CF is part of the datapath, so
         // these exercise carry plumbing the plain rotates do not.
-        Case::new("rcl r64,cl", asm(|a| a.rcl(rax, cl))).defined(CF | PF | AF | ZF | SF),
-        Case::new("rcl r32,cl", asm(|a| a.rcl(eax, cl))).defined(CF | PF | AF | ZF | SF),
-        Case::new("rcl r16,cl", asm(|a| a.rcl(ax, cl))).defined(CF | PF | AF | ZF | SF),
-        Case::new("rcl r8,cl", asm(|a| a.rcl(al, cl))).defined(CF | PF | AF | ZF | SF),
-        Case::new("rcr r64,cl", asm(|a| a.rcr(rax, cl))).defined(CF | PF | AF | ZF | SF),
-        Case::new("rcr r32,cl", asm(|a| a.rcr(eax, cl))).defined(CF | PF | AF | ZF | SF),
-        Case::new("rcr r16,cl", asm(|a| a.rcr(ax, cl))).defined(CF | PF | AF | ZF | SF),
-        Case::new("rcr r8,cl", asm(|a| a.rcr(al, cl))).defined(CF | PF | AF | ZF | SF),
+        Case::new("rcl r64,cl", asm(|a| a.rcl(rax, cl)))
+            .defined(CF | PF | AF | ZF | SF)
+            .of_by_count(64, 0xFF),
+        Case::new("rcl r32,cl", asm(|a| a.rcl(eax, cl)))
+            .defined(CF | PF | AF | ZF | SF)
+            .of_by_count(32, 0xFF),
+        Case::new("rcl r16,cl", asm(|a| a.rcl(ax, cl)))
+            .defined(CF | PF | AF | ZF | SF)
+            .of_by_count(16, 0xFF),
+        Case::new("rcl r8,cl", asm(|a| a.rcl(al, cl)))
+            .defined(CF | PF | AF | ZF | SF)
+            .of_by_count(8, 0xFF),
+        Case::new("rcr r64,cl", asm(|a| a.rcr(rax, cl)))
+            .defined(CF | PF | AF | ZF | SF)
+            .of_by_count(64, 0xFF),
+        Case::new("rcr r32,cl", asm(|a| a.rcr(eax, cl)))
+            .defined(CF | PF | AF | ZF | SF)
+            .of_by_count(32, 0xFF),
+        Case::new("rcr r16,cl", asm(|a| a.rcr(ax, cl)))
+            .defined(CF | PF | AF | ZF | SF)
+            .of_by_count(16, 0xFF),
+        Case::new("rcr r8,cl", asm(|a| a.rcr(al, cl)))
+            .defined(CF | PF | AF | ZF | SF)
+            .of_by_count(8, 0xFF),
         Case::new("rcl r64,1", asm(|a| a.rcl(rax, 1i32))),
         Case::new("rcl r8,1", asm(|a| a.rcl(al, 1i32))),
         Case::new("rcr r64,1", asm(|a| a.rcr(rax, 1i32))),
         Case::new("rcr r8,1", asm(|a| a.rcr(al, 1i32))),
         // Double-precision shifts: AF undefined, OF undefined unless count 1.
-        Case::new("shld r64,r64,cl", asm(|a| a.shld(rax, rbx, cl))).defined(CF | PF | ZF | SF),
-        Case::new("shld r32,r32,cl", asm(|a| a.shld(eax, ebx, cl))).defined(CF | PF | ZF | SF),
+        //
+        // `.of_by_count(w, 0xFF)` is what makes that second clause a rule the
+        // oracle applies rather than a sentence in a comment. Before it, every
+        // row here said `.defined(CF | PF | ZF | SF)` and stopped — so OF, the
+        // one flag the SDM pins for this family beyond CF/PF/ZF/SF, was never
+        // compared, and `execute_shrd`'s OF was wrong in all three arms for as
+        // long as the roster existed (`ae06a7e`). The count is drawn, so the
+        // flag is in the comparison for the draws that land on 1 (defined: the
+        // sign change of the destination) and on 0 (defined: preserved, the
+        // instruction is a no-op), and out of it for the rest.
+        Case::new("shld r64,r64,cl", asm(|a| a.shld(rax, rbx, cl)))
+            .defined(CF | PF | ZF | SF)
+            .of_by_count(64, 0xFF),
+        Case::new("shld r32,r32,cl", asm(|a| a.shld(eax, ebx, cl)))
+            .defined(CF | PF | ZF | SF)
+            .of_by_count(32, 0xFF),
         Case::new("shld r16,r16,cl", asm(|a| a.shld(ax, bx, cl)))
             .defined(CF | PF | ZF | SF)
+            .of_by_count(16, 0xFF)
             .cl_max(16),
-        Case::new("shrd r64,r64,cl", asm(|a| a.shrd(rax, rbx, cl))).defined(CF | PF | ZF | SF),
-        Case::new("shrd r32,r32,cl", asm(|a| a.shrd(eax, ebx, cl))).defined(CF | PF | ZF | SF),
+        Case::new("shrd r64,r64,cl", asm(|a| a.shrd(rax, rbx, cl)))
+            .defined(CF | PF | ZF | SF)
+            .of_by_count(64, 0xFF),
+        Case::new("shrd r32,r32,cl", asm(|a| a.shrd(eax, ebx, cl)))
+            .defined(CF | PF | ZF | SF)
+            .of_by_count(32, 0xFF),
         Case::new("shrd r16,r16,cl", asm(|a| a.shrd(ax, bx, cl)))
             .defined(CF | PF | ZF | SF)
+            .of_by_count(16, 0xFF)
             .cl_max(16),
         Case::new("shld r64,r64,7", asm(|a| a.shld(rax, rbx, 7i32))).defined(CF | PF | ZF | SF),
         Case::new("shrd r32,r32,17", asm(|a| a.shrd(eax, ebx, 17i32))).defined(CF | PF | ZF | SF),
+        // And the count of 1 written into the encoding, at both mnemonics and
+        // all three widths. The CL rows above reach a count of 1 often — the
+        // generator biases the low bits of the drawn count toward 0, 1, 31 and
+        // 32 — but "often" is a property of the generator, and the flag whose
+        // absence hid `ae06a7e` should not be compared only when a draw is kind.
+        // These six compare OF on **every** iteration, with no per-draw rule
+        // involved, which is what makes them the rows that cannot silently stop
+        // testing it. OF is in the mask unconditionally; AF stays out, which is
+        // the family's own exclusion and is the SDM's "AF is undefined".
+        Case::new("shld r64,r64,1", asm(|a| a.shld(rax, rbx, 1i32)))
+            .defined(CF | PF | ZF | SF | OF),
+        Case::new("shld r32,r32,1", asm(|a| a.shld(eax, ebx, 1i32)))
+            .defined(CF | PF | ZF | SF | OF),
+        Case::new("shld r16,r16,1", asm(|a| a.shld(ax, bx, 1i32))).defined(CF | PF | ZF | SF | OF),
+        Case::new("shrd r64,r64,1", asm(|a| a.shrd(rax, rbx, 1i32)))
+            .defined(CF | PF | ZF | SF | OF),
+        Case::new("shrd r32,r32,1", asm(|a| a.shrd(eax, ebx, 1i32)))
+            .defined(CF | PF | ZF | SF | OF),
+        Case::new("shrd r16,r16,1", asm(|a| a.shrd(ax, bx, 1i32))).defined(CF | PF | ZF | SF | OF),
     ];
     let mut h = Harness::new();
     h.run_all(cases);
@@ -341,17 +485,28 @@ fn logical_ops() {
 #[test]
 fn bit_ops() {
     let cases = vec![
-        Case::new("bt r64,r64", asm(|a| a.bt(rax, rbx))).defined(CF),
-        Case::new("bt r32,r32", asm(|a| a.bt(eax, ebx))).defined(CF),
-        Case::new("bt r16,r16", asm(|a| a.bt(ax, bx))).defined(CF),
-        Case::new("bts r64,r64", asm(|a| a.bts(rax, rbx))).defined(CF),
-        Case::new("btr r64,r64", asm(|a| a.btr(rax, rbx))).defined(CF),
-        Case::new("btc r64,r64", asm(|a| a.btc(rax, rbx))).defined(CF),
-        Case::new("bts r32,r32", asm(|a| a.bts(eax, ebx))).defined(CF),
-        Case::new("btr r32,r32", asm(|a| a.btr(eax, ebx))).defined(CF),
-        Case::new("btc r32,r32", asm(|a| a.btc(eax, ebx))).defined(CF),
-        Case::new("bt r64,imm8", asm(|a| a.bt(rax, 63i32))).defined(CF),
-        Case::new("bts r32,imm8", asm(|a| a.bts(eax, 31i32))).defined(CF),
+        // CF | ZF, not CF. The SDM's flag line for the whole BT family is "the
+        // CF flag contains the value of the selected bit. The ZF flag is
+        // unaffected. The OF, SF, AF, and PF flags are undefined" — so ZF is
+        // architecturally pinned, by preservation, and excluding it deleted the
+        // one check that an implementation which computed a ZF from the read
+        // operand (the obvious thing to do if the write-back went through a
+        // shared arithmetic helper) would fail. `final_forms.rs`'s
+        // `bit_test_forms` has said `CF | ZF` since it was written; these rows
+        // said `CF`, and the two files disagreed about the same instruction.
+        // Measured on the host: entering `bt`/`bts` with all six set leaves
+        // PF, AF, ZF, SF and OF exactly as they were and replaces only CF.
+        Case::new("bt r64,r64", asm(|a| a.bt(rax, rbx))).defined(CF | ZF),
+        Case::new("bt r32,r32", asm(|a| a.bt(eax, ebx))).defined(CF | ZF),
+        Case::new("bt r16,r16", asm(|a| a.bt(ax, bx))).defined(CF | ZF),
+        Case::new("bts r64,r64", asm(|a| a.bts(rax, rbx))).defined(CF | ZF),
+        Case::new("btr r64,r64", asm(|a| a.btr(rax, rbx))).defined(CF | ZF),
+        Case::new("btc r64,r64", asm(|a| a.btc(rax, rbx))).defined(CF | ZF),
+        Case::new("bts r32,r32", asm(|a| a.bts(eax, ebx))).defined(CF | ZF),
+        Case::new("btr r32,r32", asm(|a| a.btr(eax, ebx))).defined(CF | ZF),
+        Case::new("btc r32,r32", asm(|a| a.btc(eax, ebx))).defined(CF | ZF),
+        Case::new("bt r64,imm8", asm(|a| a.bt(rax, 63i32))).defined(CF | ZF),
+        Case::new("bts r32,imm8", asm(|a| a.bts(eax, 31i32))).defined(CF | ZF),
         Case::new("bsf r64,r64", asm(|a| a.bsf(rax, rbx))).defined(ZF),
         Case::new("bsf r32,r32", asm(|a| a.bsf(eax, ebx))).defined(ZF),
         Case::new("bsf r16,r16", asm(|a| a.bsf(ax, bx))).defined(ZF),
@@ -497,6 +652,19 @@ fn flag_preserving_moves() {
         Case::new("xchg r64,r64", asm(|a| a.xchg(rax, rbx))),
         Case::new("xchg r32,r32", asm(|a| a.xchg(eax, ebx))),
         Case::new("xchg r8,r8", asm(|a| a.xchg(al, bl))),
+        // And the same register twice. `xchg rax, rax` is the identity and
+        // `xchg al, al` is too, but `xchg ecx, ecx` is **not**: a 32-bit
+        // operation zeroes bits 63:32 of its destination, and here both
+        // operands are that destination. Measured on the host, `xchg ecx, ecx`
+        // on `0x1122_3344_5566_7788` leaves `0x0000_0000_5566_7788`. An
+        // implementation that read both operands, swapped them and wrote them
+        // back through a path that skipped the zero-extension *because the two
+        // values were equal* would pass every distinct-register row here and
+        // fail this one. `xchg eax, eax` is deliberately absent: at bitness 64
+        // those bytes are `90`, which is `NOP` and does not zero anything.
+        Case::new("xchg r64,r64 (same)", asm(|a| a.xchg(rax, rax))),
+        Case::new("xchg r32,r32 (same)", asm(|a| a.xchg(ecx, ecx))),
+        Case::new("xchg r8,r8 (same)", asm(|a| a.xchg(al, al))),
         // CMOVcc and SETcc read the flags the arithmetic cases produce, so a
         // condition-code table that disagrees with hardware shows up here.
         Case::new("cmove r64,r64", asm(|a| a.cmove(rax, rbx))),

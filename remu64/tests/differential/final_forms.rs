@@ -139,6 +139,21 @@ const MEM_D: i32 = X87_DST;
 /// it does not.
 const MEM_UNALIGNED: i32 = X87_SRC_A + 1;
 
+/// Every flag but `AF`, for a sequence whose **scaffolding** was the last thing
+/// to write the flags and whose subject must not have touched them since.
+///
+/// Three rosters here are that shape: the sign-forced narrowing moves behind an
+/// `or ecx, mask`, and the `LOOP`/`JrCXZ` sequences behind an `and rcx, r11`.
+/// In both the last writer is a logical, and the SDM leaves `AF` undefined for
+/// the logic family and pins the other five — so five flags are a real
+/// preservation check on the instruction under test and one is noise.
+///
+/// All three said [`defined(0)`](Case::defined) before, which compared none of
+/// them, beside a comment claiming `ALL` applied. `MOVSX`, `MOVZX`, `MOVSXD`,
+/// `LOOP` and `JrCXZ` write no flags; an implementation that routed any of them
+/// through a helper that did would have passed every one of these rows.
+const LOGIC_SCAFFOLD: u64 = CF | PF | ZF | SF | OF;
+
 /// `data_base + 0x510`: **sixteen-byte aligned and deliberately not
 /// thirty-two-byte aligned**, and where the legacy `A` forms address.
 ///
@@ -827,10 +842,16 @@ fn narrowing_forms() -> Vec<Form> {
             build(a)
         });
         // The subject is the *last* instruction; the `or` is scaffolding whose
-        // own row is covered elsewhere. `defined(ALL)` still applies: the `or`
-        // writes the flags and the instruction under test must not.
+        // own row is covered elsewhere. The comment here used to say
+        // "`defined(ALL)` still applies: the `or` writes the flags and the
+        // instruction under test must not" — and the code said `defined(0)`,
+        // which compares none of them and therefore checks exactly nothing
+        // about the instruction under test not writing flags. The comment had
+        // the right idea and the wrong mask: `OR` is a logical, so the SDM
+        // leaves **AF** undefined after it and the other five are pinned. That
+        // is [`LOGIC_SCAFFOLD`], and it is what these rows now compare.
         let code = last_code(&bytes, name);
-        out.push(form(Case::new(name, bytes).defined(0), code));
+        out.push(form(Case::new(name, bytes).defined(LOGIC_SCAFFOLD), code));
     }
     out
 }
@@ -964,6 +985,21 @@ fn the_bit_test_family() {
     run(bit_test_forms());
 }
 
+/// A bit offset narrowed into `-0x40 ..= 0x3F` — eight bytes either side of the
+/// memory operand — for the three rows whose destination is memory.
+///
+/// `0x7F` then `-0x40` rather than a mask alone because **the sign matters**: a
+/// negative offset walks the effective address *backwards*, which is the half of
+/// the bit-string rule an implementation that reached for a logical shift
+/// instead of an arithmetic one gets wrong, and a mask can only produce
+/// non-negative offsets. Bounded because the offset is otherwise a full drawn
+/// register, which would name an address neither engine maps — and on the
+/// hardware side an unmapped address is not a failed comparison but an access
+/// violation inside the stub, which takes the test process down.
+const BIT_STRING_SPAN: i32 = 0x7F;
+/// The bias that turns that span into a signed one.
+const BIT_STRING_BIAS: i32 = 0x40;
+
 fn bit_test_forms() -> Vec<Form> {
     let defined = CF | ZF;
     vec![
@@ -1019,6 +1055,60 @@ fn bit_test_forms() -> Vec<Form> {
             Case::new("bts cx, bx", asm(|a| a.bts(cx, bx))).defined(defined),
             Code::Bts_rm16_r16,
         ),
+        // The **memory** destination with a register offset, which trap 5
+        // above records as deliberately absent from this roster and which no
+        // case in this directory has ever built. That exemption is the one
+        // shape this task exists to distrust: the register forms mask the
+        // offset modulo the operand size, the memory forms do not, so the rows
+        // that are here test the *opposite* of the rule the missing rows would
+        // test. `bt_family_memory_test.rs` covers the negative-offset floor
+        // shift by hand, and a hand-written test is exactly what this project's
+        // conventions say an instruction is not "done" on.
+        //
+        // The preamble narrows RCX into `-0x40 ..= 0x3F`, so the byte
+        // displacement `offset >> 3` lands in `-8 ..= 7` and the address walks
+        // both ways inside the compared scratch window. `SUB` is the last thing
+        // to write the flags before the subject; `BT` then replaces CF and
+        // leaves ZF alone, which is the same `CF | ZF` the register rows carry.
+        form(
+            Case::new(
+                "bt [rbx], rcx (bit string)",
+                asm(|a| {
+                    a.and(rcx, BIT_STRING_SPAN)?;
+                    a.sub(rcx, BIT_STRING_BIAS)?;
+                    a.bt(qword_ptr(rbx), rcx)
+                }),
+            )
+            .defined(defined)
+            .pointing(RBX, MEM_D),
+            Code::Bt_rm64_r64,
+        ),
+        form(
+            Case::new(
+                "bts [rbx], rcx (bit string)",
+                asm(|a| {
+                    a.and(rcx, BIT_STRING_SPAN)?;
+                    a.sub(rcx, BIT_STRING_BIAS)?;
+                    a.bts(qword_ptr(rbx), rcx)
+                }),
+            )
+            .defined(defined)
+            .pointing(RBX, MEM_D),
+            Code::Bts_rm64_r64,
+        ),
+        form(
+            Case::new(
+                "btc [rbx], rcx (bit string)",
+                asm(|a| {
+                    a.and(rcx, BIT_STRING_SPAN)?;
+                    a.sub(rcx, BIT_STRING_BIAS)?;
+                    a.btc(qword_ptr(rbx), rcx)
+                }),
+            )
+            .defined(defined)
+            .pointing(RBX, MEM_D),
+            Code::Btc_rm64_r64,
+        ),
     ]
 }
 
@@ -1043,8 +1133,17 @@ fn bit_test_forms() -> Vec<Form> {
 /// and once behind a two-instruction preamble that stores the comparand into
 /// the memory operand first, where it always succeeds.
 ///
-/// `CMPXCHG8B`/`CMPXCHG16B` affect ZF and nothing else, which is what
-/// `defined(ZF)` says. `CMPXCHG r/m16, r16` sets the whole arithmetic set from
+/// `CMPXCHG8B`/`CMPXCHG16B` affect ZF and nothing else — and "nothing else"
+/// is the SDM's *unaffected*, not its *undefined*: "the CF, PF, AF, SF, and OF
+/// flags are unaffected". Those five are therefore pinned by preservation and
+/// belong in the comparison, which is why these four rows say `ALL` rather than
+/// the `defined(ZF)` they used to. `defined(ZF)` read the sentence as licence to
+/// stop comparing five flags the architecture guarantees, and a handler that
+/// reached for the shared arithmetic flag update — which is what every other
+/// compare in this engine does — would have rewritten all five and passed.
+/// Measured on the host, entering `cmpxchg8b` with all six flags set: CF, PF,
+/// AF, SF and OF came out set on both the matching and the mismatching draw,
+/// and only ZF moved. `CMPXCHG r/m16, r16` sets the whole arithmetic set from
 /// its comparison, and keeps the default.
 ///
 /// The two `CMPXCHG16B` rows are **not** here: they are
@@ -1153,6 +1252,58 @@ fn xchg_forms() -> Vec<Form> {
             Case::new("xadd bx, cx", asm(|a| a.xadd(bx, cx))),
             Code::Xadd_rm16_r16,
         ),
+        // The read-modify-write trio with a **memory destination whose address
+        // register is the other operand**. This is the arrangement in which the
+        // order of the two writes stops being a private detail of the handler:
+        // write SRC first and the address register is gone before the store is
+        // aimed, so a handler that recomputes the effective address writes to
+        // wherever the old memory contents happen to point. Hardware resolves
+        // the address once, up front, and `b26880b` is the commit whose fix had
+        // to say so in both directions — SRC first for a register destination,
+        // DEST first for a memory one — with nothing in this directory able to
+        // check the memory half.
+        //
+        // Measured on the host, with RBX pointing at a cell holding 0x10:
+        //   xadd    [rbx], rbx  ->  rbx = 0x10,  cell = addr + 0x10
+        //   xchg    [rbx], rbx  ->  rbx = 0xAB,  cell = addr
+        //   cmpxchg [rbx], rbx  (RAX = 0, cell = 0x10) -> RAX = 0x10, cell
+        //                       unchanged, RBX unchanged, ZF clear
+        //
+        // Trap 4 above is still the whole of what these claim about the
+        // implicit `LOCK` on a memory `XCHG`, which is nothing: one thread, one
+        // core, nothing here observes a lock. What they claim is the address.
+        form(
+            Case::new("xadd [rbx], rbx", asm(|a| a.xadd(qword_ptr(rbx), rbx))).pointing(RBX, MEM_D),
+            Code::Xadd_rm64_r64,
+        ),
+        form(
+            Case::new("xchg [rbx], rbx", asm(|a| a.xchg(qword_ptr(rbx), rbx)))
+                .defined(ALL)
+                .pointing(RBX, MEM_D),
+            Code::Xchg_rm64_r64,
+        ),
+        form(
+            Case::new(
+                "cmpxchg [rbx], rbx (mismatching)",
+                asm(|a| a.cmpxchg(qword_ptr(rbx), rbx)),
+            )
+            .pointing(RBX, MEM_D),
+            Code::Cmpxchg_rm64_r64,
+        ),
+        // And the same with the comparand planted, so the equal branch is taken
+        // on every draw instead of essentially never — the same two-row shape,
+        // and for the same reason, as the `CMPXCHG8B` pair below.
+        form(
+            Case::new(
+                "cmpxchg [rbx], rbx (matching)",
+                asm(|a| {
+                    a.mov(qword_ptr(rbx), rax)?;
+                    a.cmpxchg(qword_ptr(rbx), rbx)
+                }),
+            )
+            .pointing(RBX, MEM_D),
+            Code::Cmpxchg_rm64_r64,
+        ),
         form(
             Case::new("cmpxchg bx, cx", asm(|a| a.cmpxchg(bx, cx))),
             Code::Cmpxchg_rm16_r16,
@@ -1162,7 +1313,7 @@ fn xchg_forms() -> Vec<Form> {
                 "cmpxchg8b [rsp] (mismatching)",
                 asm(|a| a.cmpxchg8b(qword_ptr(rsp + MEM_A))),
             )
-            .defined(ZF),
+            .defined(ALL),
             Code::Cmpxchg8b_m64,
         ),
         form(
@@ -1174,7 +1325,7 @@ fn xchg_forms() -> Vec<Form> {
                     a.cmpxchg8b(qword_ptr(rsp + MEM_A))
                 }),
             )
-            .defined(ZF),
+            .defined(ALL),
             Code::Cmpxchg8b_m64,
         ),
     ]
@@ -1187,7 +1338,7 @@ fn cmpxchg16b_forms() -> Vec<Form> {
                 "cmpxchg16b [rsp] (mismatching)",
                 asm(|a| a.cmpxchg16b(xmmword_ptr(rsp + MEM_A))),
             )
-            .defined(ZF),
+            .defined(ALL),
             Code::Cmpxchg16b_m128,
         ),
         form(
@@ -1199,7 +1350,7 @@ fn cmpxchg16b_forms() -> Vec<Form> {
                     a.cmpxchg16b(xmmword_ptr(rsp + MEM_A))
                 }),
             )
-            .defined(ZF),
+            .defined(ALL),
             Code::Cmpxchg16b_m128,
         ),
     ]
@@ -1518,7 +1669,10 @@ fn counter_forms() -> Vec<Form> {
         }),
     ] {
         let bytes = counter_sequence(prefix67, reads_zf, build);
-        out.push(form(Case::new(name, bytes).branch().defined(0), code));
+        out.push(form(
+            Case::new(name, bytes).branch().defined(LOGIC_SCAFFOLD),
+            code,
+        ));
     }
     out
 }
@@ -2078,7 +2232,7 @@ fn mxcsr_forms() -> Vec<Form> {
                     a.stmxcsr(dword_ptr(rsp + MEM_D))
                 }),
             )
-            .defined(0),
+            .defined(ALL),
             Code::Ldmxcsr_m32,
         ),
     ]
@@ -2524,7 +2678,22 @@ fn the_roster_claims_the_encodings_the_batch_is_defined_by() {
 /// `movaps xmm0, xmm1` is `Movaps_xmm_xmmm128`), so what these rows add is the
 /// memory shape, not a census row. `ROSTER_ENCODINGS` counts what *this file*
 /// claims.
-const ROSTER_ENCODINGS: usize = 179;
+///
+/// **182 with the self-addressed read-modify-writes.** `Xadd_rm64_r64`,
+/// `Xchg_rm64_r64` and `Cmpxchg_rm64_r64` joined [`xchg_forms`] as
+/// `[rbx], rbx` — a memory destination addressed through the register that is
+/// also the source operand. Two of the three were already *covered* by their
+/// register shape, so the census's number does not move for them either; what
+/// these rows add is the one arrangement in which the order of the family's two
+/// writes is observable, which is what `b26880b` turned out to be about.
+///
+/// **185 with the bit-string rows.** `Bt_rm64_r64`, `Bts_rm64_r64` and
+/// `Btc_rm64_r64` joined [`bit_test_forms`] with a *memory* destination and a
+/// signed register offset — the form trap 5 above had exempted, and the only
+/// form in which the BT family's address arithmetic exists at all. All three
+/// `Code` rows were already covered by their register shape in `cases.rs`, so
+/// the census does not move; what these add is the bit string.
+const ROSTER_ENCODINGS: usize = 185;
 
 /// No two cases in this file share a name.
 ///
@@ -2791,6 +2960,10 @@ fn mode32_roster() -> Roster32 {
             true,
         ),
     ] {
+        // `defined(0)` is correct here and is the only such row in this file
+        // whose subject is a real instruction: the SDM's flag line for `DIV` and
+        // `IDIV` is "the CF, OF, SF, ZF, AF, and PF flags are undefined" — all
+        // six, with no preservation clause — so there is nothing to compare.
         r.raw(format!("{name} (mode32)"), code, bytes, |c| {
             c.defined(0).divides(DivPlan {
                 width,

@@ -72,7 +72,15 @@ use iced_x86::{Code, Decoder, DecoderOptions};
 use crate::mode32::host_supports_mode32;
 use crate::stack32::verify_codes32;
 use crate::state::{RAX_INDEX, RBX_INDEX};
-use crate::{BRANCH_NOT_TAKEN, BRANCH_TAKEN, Case, Harness, Mode32Reach, ZF, asm32};
+use crate::{
+    AF, BRANCH_NOT_TAKEN, BRANCH_TAKEN, CF, Case, Harness, Mode32Reach, OF, PF, SF, ZF, asm32,
+};
+
+/// Every flag the harness compares. `ARPL` writes `ZF` and the SDM's flag line
+/// stops there — which, by the manual's own convention, means the other five
+/// are **unaffected** rather than undefined, so they belong in the comparison
+/// as a preservation check rather than out of it.
+const ALL: u64 = CF | PF | AF | ZF | SF | OF;
 
 /// The sixteen `tttn` condition encodings, in opcode order, with the two `Code`
 /// variants each one has at 32-bit operand size.
@@ -535,7 +543,7 @@ fn the_prefixed_arpl() {
     let mut h = Harness::new();
     h.run_all(vec![
         Case::mode32(name, bytes)
-            .defined(ZF)
+            .defined(ALL)
             .reaching(Mode32Reach::ArplReg { dest: 1, src: 2 }),
     ]);
     h.finish();

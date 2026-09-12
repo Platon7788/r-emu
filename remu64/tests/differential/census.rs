@@ -396,7 +396,16 @@ const MODE32_FLOOR: usize = 43;
 /// executes several encodings and several of them are the subject of no case at
 /// all here (`FLD m64fp` is scaffolding in forty of these and the subject of
 /// two).
-const MODE32_CASE_FLOOR: usize = 544;
+///
+/// **546 after task 100's two `CODE32` double shifts at a count of 1.**
+/// `shld ebx,eax,1` and `shrd ebx,eax,1` claim no encoding the file did not
+/// already claim — both are `imm8` forms `shift_cond32.rs` already ran at a
+/// count of 37 — so the `Code` census does not move for them and this number
+/// does. That is the right way round: `OF` is architecturally defined for a
+/// double shift at a count of 1 and at no other count, the roster excluded it
+/// from every row, and `ae06a7e` is the handler bug that exclusion hid. Two
+/// more cases against the same two encodings is exactly what closing it costs.
+const MODE32_CASE_FLOOR: usize = 546;
 
 /// Note that the calling test executed a Mode32 case.
 ///

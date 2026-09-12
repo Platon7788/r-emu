@@ -595,6 +595,7 @@ mod clmul;
 mod counters32;
 mod decode;
 mod evex_forms;
+mod exclusions;
 mod faults;
 mod final_forms;
 mod floats;
@@ -1493,6 +1494,52 @@ pub struct Case {
     /// count is only known per-draw, so CF drops out of the comparison for
     /// exactly the draws that overshoot.
     pub cf_width: Option<u64>,
+    /// Operand width and the bits of CL a **count-driven shift or rotate**
+    /// actually reads, for a row whose count is drawn rather than encoded.
+    ///
+    /// `OF` is the flag this exists for, and it is the one the roster left out
+    /// of every CL-count row in the suite. Leaving it out unconditionally is
+    /// not caution; it is a hole with a known cost. The SDM defines `OF` at
+    /// exactly two counts and the architecture is the same shape for all four
+    /// families:
+    ///
+    /// * **Count 0.** "If the count is 0, the flags are not affected" (`SHL`,
+    ///   `SHR`, `SAR`), "a zero-bit rotate does nothing, that is affects no
+    ///   flags" (`RCL`, `RCR`), and `IF COUNT = 0 THEN no operation` for the
+    ///   double shifts. Every flag survives, `OF` among them.
+    /// * **Count 1.** "The OF flag is affected only on 1-bit shifts"; for a
+    ///   double shift "for a 1-bit shift, the OF flag is set if a sign change
+    ///   occurred". Defined, and only here.
+    /// * **Anything else.** "For shifts greater than 1 bit, the OF flag is
+    ///   undefined", and the same sentence for the rotates.
+    ///
+    /// Measured on the host at 8, 16, 32 and 64 bits, entering once with all
+    /// six flags clear and once with all six set: at a masked count of 0 —
+    /// `CL = 0` and `CL = 32` on a 32-bit operand alike — every flag came out
+    /// exactly as it went in; at a count of 1 `OF` followed the architectural
+    /// rule; at 2 and at 31 `OF` came out set from a clear input on `SHR`,
+    /// `ROL` and `RCL` with no sign change to explain it, which is what
+    /// "undefined" looks like from the outside.
+    ///
+    /// `ae06a7e` is what the hole cost: `execute_shrd`'s `OF` compared
+    /// `MSB(dst)` against `MSB(src)` in all three arms, was wrong on every
+    /// draw a count of 1 produced, and the suite stayed green for as long as
+    /// the roster existed — because the roster said `.defined(CF | PF | ZF |
+    /// SF)` and stopped.
+    ///
+    /// The second field is which bits of CL reach the shift, in the sense
+    /// `Roster::sequence`'s `reads` parameter means: `0xFF` for a bare row, and
+    /// `0x0F` for the two `shift_cond32.rs` rows whose blob narrows the count
+    /// with an `and ecx, 15` first. Getting it wrong in the narrowing direction
+    /// only drops draws from the comparison; getting it wrong the other way
+    /// would compare `OF` on a draw the architecture leaves it undefined for.
+    ///
+    /// Two families mask their count further and are still safe here. `RCL` and
+    /// `RCR` on byte and word operands take the five-bit count modulo 9 and 17,
+    /// so a `CL` of 10 is a rotate by 1 that this rule does not claim — an
+    /// under-comparison, never a false one, because 0 and 1 are fixed points of
+    /// both moduli.
+    pub of_by_count: Option<(u64, u64)>,
     /// Upper bound on the generated CL, for instructions whose *result* — not
     /// just its flags — the SDM leaves undefined past a certain count. Only
     /// SHLD/SHRD on 16-bit operands need this: their count is masked to 5 bits,
@@ -1621,6 +1668,7 @@ impl Case {
             insn,
             flags: ARITH_FLAGS,
             cf_width: None,
+            of_by_count: None,
             cl_limit: None,
             branch: false,
             constant: false,
@@ -2143,6 +2191,31 @@ impl Case {
         self
     }
 
+    /// Mark this as a shift or rotate whose count is **drawn** rather than
+    /// encoded, over an operand of `width` bits, of which `reads` bits of CL
+    /// reach the instruction.
+    ///
+    /// This is what puts `OF` back into the comparison on the draws the
+    /// architecture defines it for — see [`Case::of_by_count`] for the rule and
+    /// for the bug the roster's unconditional exclusion hid. It is deliberately
+    /// the same mechanism as [`Case::cl_shift`], evaluated in the same
+    /// [`Case::flags_for`], because a second per-draw flag mask computed
+    /// somewhere else is how the two would drift apart.
+    pub fn of_by_count(mut self, width: u64, reads: u64) -> Self {
+        assert!(
+            matches!(width, 8 | 16 | 32 | 64),
+            "{}: a counted shift is 8, 16, 32 or 64 bits wide, not {width}",
+            self.name
+        );
+        assert!(
+            reads & 1 != 0,
+            "{}: a count of 1 is unreachable when bit 0 of CL never reaches the instruction, so this row could never compare OF and the builder would silently do nothing",
+            self.name
+        );
+        self.of_by_count = Some((width, reads));
+        self
+    }
+
     /// Keep the generated CL at or below `max`.
     pub fn cl_max(mut self, max: u64) -> Self {
         // `run_mode32_case` does not honour `cl_limit` — only `run_case` does —
@@ -2263,7 +2336,7 @@ impl Case {
 
     /// Flags worth comparing for one particular input.
     fn flags_for(&self, input: &X86State) -> u64 {
-        match self.cf_width {
+        let mut flags = match self.cf_width {
             Some(width) => {
                 let mask = if width == 64 { 0x3F } else { 0x1F };
                 let count = input.gpr[1] & 0xFF & mask;
@@ -2274,7 +2347,23 @@ impl Case {
                 }
             }
             None => self.flags,
+        };
+        // A counted shift's or rotate's OF, which the architecture pins at two
+        // counts and leaves undefined everywhere else. See [`Case::of_by_count`]
+        // for the SDM sentences and the host measurement behind each of the
+        // three arms.
+        //
+        // This adds OF rather than assuming the row declared it, so a roster
+        // that keeps writing `.defined(CF | PF | ZF | SF)` for the family — the
+        // shape that let `ae06a7e` through — still gets the flag compared.
+        if let Some((width, reads)) = self.of_by_count {
+            let mask = if width == 64 { 0x3F } else { 0x1F };
+            match input.gpr[1] & 0xFF & reads & mask {
+                0 | 1 => flags |= OF,
+                _ => flags &= !OF,
+            }
         }
+        flags
     }
 }
 
@@ -3585,6 +3674,12 @@ impl Harness {
             // there is no roster registry to forget. Off unless the census run
             // set its variable; it changes nothing else.
             census::record_codes(&case.insn, case.mode32);
+            // And the other thing every case passes through this line to have
+            // asked of it: if the row declines to compare a flag, there has to
+            // be a recorded sentence saying the architecture allows it. See
+            // `exclusions.rs` for the three bugs that hid inside an exclusion
+            // nobody had to justify.
+            exclusions::note(&case);
             if case.mode32 {
                 self.run_mode32_case(&case);
             } else {
