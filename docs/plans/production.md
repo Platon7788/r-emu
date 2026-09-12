@@ -2716,3 +2716,58 @@ reach; walk for the rest.
 **One pre-existing floor is reported rather than absorbed**: `HAND_WRITTEN_ROW_FLOOR` is 1070 against
 a measured 1072. This task touched nothing under `remu64/tests/` outside `differential/`, so the
 slack is older than it and is left for whoever earned it to raise.
+
+### Half of every 128-bit vector answer was not being compared — 2026-09-12
+
+Task 101 asked task 100's two questions of the side where the outputs are not flags. New instrument
+`differential/upper_half.rs`, hooked into `Harness::run_all` beside `census::record_codes` and
+`exclusions::note`: it decodes each case's bytes and asks iced which registers the blob writes, under
+which encoding. Full run, **2,896 `(case, class)` pairs** — taken from the run, not from grep, which
+is the method task 100 proved.
+
+**160 distinct VEX.128/EVEX.128 cases never compared bits 255:128 at all.** Not weakly — absent:
+`gen_state` seeded the upper half only when `wide`, `remu::run` read it back only when `wide`, and
+`compare` looked at it only when `wide`. **113 of them came from one helper**, `avx.rs`'s `vex_int`,
+whose comment read *"even though it never touches the upper half"* — of a VEX.128 instruction, which
+touches it on every execution, because zeroing bits 255:128 is what VEX.128 *is*.
+
+Also found: four engine files with a legacy XMM write had no wide case anywhere, and
+`legacy_sse_wide.rs`'s "one per family" prose was wrong — it credited `comparison.rs` to `PCMPEQB`,
+which lives in `packed_integer.rs`. Four `faults.rs` rows are VEX.256 and were not `.wide()`, so half
+a 256-bit answer was compared by neither engine. The packed VEX binop path had no `dest == src2` row;
+all 24 aliased rows in the suite were scalar.
+
+**The evidence is the strongest this project has produced.** With the legacy-SSE rule reversed in the
+engine — zeroing where it must preserve, the ~135-call-site bug running backwards — **the
+pre-existing suite reported 489 passed, 0 failed.** Completely green under a real bug. With the new
+cases: 4 fail, and only those. Three more injections, each restored from a `cp -p` copy: VEX.128
+preserving instead of zeroing took the suite from 56 red to **78**, and the 22 new reds are exactly
+what was widened; `execute_vex_binop` writing `src1` before reading `src2` (the `XADD` shape) left the
+suite at **501 passed, 0 failed** while the new test failed 4 of 5 rows; an `op(x,x)` identity
+shortcut left 501 passing and failed **one** thing in 502 tests, `vsubps xmm0,xmm0,xmm0`.
+
+**The instrument caught its own first bug.** Filtering written registers on `XMM0..=XMM31` found
+*zero* VEX cases, because iced reports a VEX.128 write as touching `YMM0`. The decoder already
+modelled the rule the harness did not.
+
+**Two ratchets, both derived rather than declared.** `upper_half.rs` refuses an uncompared VEX.128
+write or an untransferred 256-bit destination, with exactly three structural exemptions
+(`case.mode32`, `case.faults`, the legacy class) and **none covering a VEX case**.
+`legacy_sse_wide.rs::every_legacy_write_family_has_a_representative` scans the engine sources for
+`write_xmm_legacy` and fails on a file with no representative, with a 16-file floor so a rename
+cannot make it vacuous.
+
+**Verified at merge by a fifth probe, of the ratchet rather than the engine**: `vex_int` put back to
+its pre-task-101 form, returning all 113 cases to narrow. `upper_half.rs` refuses by name —
+`vpsubw xmm dst=src2: … this case does not compare them` — and the message names the historical bug
+it exists to prevent.
+
+### `MXCSR` is the first finding that needs engine work, not harness work
+
+Stated precisely, because the first relay of it was too broad. The harness *does* read `mxcsr` back —
+in the stub round-trip (`out.mxcsr == input.mxcsr` for a `NOP`) and through `MXCSR_MODE` for the
+rounding mode. What is neither produced nor compared is the **sticky exception flags, bits 0-5**:
+all four assignments to `cpu.mxcsr` in the engine are restores (`LDMXCSR`, `XRSTOR`, `FXRSTOR`), so
+no arithmetic instruction ever sets `PE`/`OE`/`ZE`. Measured on the host with `asm!`, those bits move
+as the architecture says. So turning the comparison on today would go red on nearly every FP draw.
+**The harness half is three lines; the engine half is the work.** Queued as its own item.

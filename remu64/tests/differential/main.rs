@@ -613,6 +613,7 @@ mod stack32;
 mod state;
 mod strings;
 mod transfers;
+mod upper_half;
 mod veh;
 mod vex_vector_forms;
 mod x87;
@@ -3680,6 +3681,11 @@ impl Harness {
             // `exclusions.rs` for the three bugs that hid inside an exclusion
             // nobody had to justify.
             exclusions::note(&case);
+            // And the third: if the blob writes a 128-bit vector register, the
+            // architecture says something about bits 255:128 of it — zeroed for
+            // a VEX/EVEX write, preserved for a legacy-SSE one — and a case
+            // that is not `.wide()` compares neither. See `upper_half.rs`.
+            upper_half::note(&case);
             if case.mode32 {
                 self.run_mode32_case(&case);
             } else {

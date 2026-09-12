@@ -835,21 +835,37 @@ fn conversions_between_float_widths() {
 // destination the checks watch.
 // ---------------------------------------------------------------------------
 
+/// A 128-bit **VEX**-encoded floating-point case, `.wide()`.
+///
+/// Wide, and run through `avx::run`, for the reason `upper_half.rs` gives: a
+/// VEX.128 write zeroes bits 255:128 of its destination, and a case that is not
+/// `.wide()` seeds that half with zero on both sides and never reads remu64's
+/// back — so it cannot tell the zeroing from the legacy preserve, which is the
+/// one-identifier difference that was already wrong across ~135 call sites once.
+/// These twenty-two rows were the last VEX.128 cases in the suite that compared
+/// only the low half.
+///
+/// `avx::run` rather than a bare `Harness`, because `.wide()`'s state transfer
+/// is a `VMOVUPS` on YMM and needs AVX. That gate is a second thing these rows
+/// were missing: a VEX encoding on a pre-AVX host raises #UD, and before this
+/// they would have run it rather than skipping.
+fn vex128(name: impl Into<String>, lanes: u32, insn: Vec<u8>) -> Case {
+    Case::float(name, lanes, insn).wide()
+}
+
 #[test]
 fn vex128_arithmetic() {
     let cases = vec![
-        Case::float("vaddps", 32, asm(|a| a.vaddps(xmm0, xmm0, xmm1))),
-        Case::float("vsubps", 32, asm(|a| a.vsubps(xmm0, xmm0, xmm1))),
-        Case::float("vmulps", 32, asm(|a| a.vmulps(xmm0, xmm0, xmm1))),
-        Case::float("vdivps", 32, asm(|a| a.vdivps(xmm0, xmm0, xmm1))),
-        Case::float("vaddpd", 64, asm(|a| a.vaddpd(xmm0, xmm0, xmm1))),
-        Case::float("vsubpd", 64, asm(|a| a.vsubpd(xmm0, xmm0, xmm1))),
-        Case::float("vmulpd", 64, asm(|a| a.vmulpd(xmm0, xmm0, xmm1))),
-        Case::float("vdivpd", 64, asm(|a| a.vdivpd(xmm0, xmm0, xmm1))),
+        vex128("vaddps", 32, asm(|a| a.vaddps(xmm0, xmm0, xmm1))),
+        vex128("vsubps", 32, asm(|a| a.vsubps(xmm0, xmm0, xmm1))),
+        vex128("vmulps", 32, asm(|a| a.vmulps(xmm0, xmm0, xmm1))),
+        vex128("vdivps", 32, asm(|a| a.vdivps(xmm0, xmm0, xmm1))),
+        vex128("vaddpd", 64, asm(|a| a.vaddpd(xmm0, xmm0, xmm1))),
+        vex128("vsubpd", 64, asm(|a| a.vsubpd(xmm0, xmm0, xmm1))),
+        vex128("vmulpd", 64, asm(|a| a.vmulpd(xmm0, xmm0, xmm1))),
+        vex128("vdivpd", 64, asm(|a| a.vdivpd(xmm0, xmm0, xmm1))),
     ];
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::avx::run(cases);
 }
 
 /// MIN and MAX are the two whose SDM definition is deliberately *not*
@@ -861,55 +877,51 @@ fn vex128_arithmetic() {
 #[test]
 fn vex128_min_max() {
     let cases = vec![
-        Case::float("vmaxps", 32, asm(|a| a.vmaxps(xmm0, xmm0, xmm1))),
-        Case::float("vminps", 32, asm(|a| a.vminps(xmm0, xmm0, xmm1))),
-        Case::float("vmaxpd", 64, asm(|a| a.vmaxpd(xmm0, xmm0, xmm1))),
-        Case::float("vminpd", 64, asm(|a| a.vminpd(xmm0, xmm0, xmm1))),
+        vex128("vmaxps", 32, asm(|a| a.vmaxps(xmm0, xmm0, xmm1))),
+        vex128("vminps", 32, asm(|a| a.vminps(xmm0, xmm0, xmm1))),
+        vex128("vmaxpd", 64, asm(|a| a.vmaxpd(xmm0, xmm0, xmm1))),
+        vex128("vminpd", 64, asm(|a| a.vminpd(xmm0, xmm0, xmm1))),
     ];
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::avx::run(cases);
 }
 
 #[test]
 fn vex128_sqrt_logic_and_compare() {
     let mut cases = vec![
-        Case::float("vsqrtps", 32, asm(|a| a.vsqrtps(xmm0, xmm1))),
-        Case::float("vsqrtpd", 64, asm(|a| a.vsqrtpd(xmm0, xmm1))),
-        Case::float("vandps", 32, asm(|a| a.vandps(xmm0, xmm0, xmm1))),
-        Case::float("vorps", 32, asm(|a| a.vorps(xmm0, xmm0, xmm1))),
-        Case::float("vxorps", 32, asm(|a| a.vxorps(xmm0, xmm0, xmm1))),
-        Case::float("vandpd", 64, asm(|a| a.vandpd(xmm0, xmm0, xmm1))),
-        Case::float("vorpd", 64, asm(|a| a.vorpd(xmm0, xmm0, xmm1))),
-        Case::float("vxorpd", 64, asm(|a| a.vxorpd(xmm0, xmm0, xmm1))),
-        Case::float(
+        vex128("vsqrtps", 32, asm(|a| a.vsqrtps(xmm0, xmm1))),
+        vex128("vsqrtpd", 64, asm(|a| a.vsqrtpd(xmm0, xmm1))),
+        vex128("vandps", 32, asm(|a| a.vandps(xmm0, xmm0, xmm1))),
+        vex128("vorps", 32, asm(|a| a.vorps(xmm0, xmm0, xmm1))),
+        vex128("vxorps", 32, asm(|a| a.vxorps(xmm0, xmm0, xmm1))),
+        vex128("vandpd", 64, asm(|a| a.vandpd(xmm0, xmm0, xmm1))),
+        vex128("vorpd", 64, asm(|a| a.vorpd(xmm0, xmm0, xmm1))),
+        vex128("vxorpd", 64, asm(|a| a.vxorpd(xmm0, xmm0, xmm1))),
+        vex128(
             "vshufps 0x1b",
             32,
             asm(|a| a.vshufps(xmm0, xmm0, xmm1, 0x1Bu32)),
         ),
-        Case::float(
+        vex128(
             "vshufpd 0x01",
             64,
             asm(|a| a.vshufpd(xmm0, xmm0, xmm1, 0x01u32)),
         ),
     ];
     cases.extend(predicate_cases("vcmpps", |name, imm| {
-        Case::float(
+        vex128(
             format!("vcmpps {name}"),
             32,
             asm(|a| a.vcmpps(xmm0, xmm0, xmm1, imm)),
         )
     }));
     cases.extend(predicate_cases("vcmppd", |name, imm| {
-        Case::float(
+        vex128(
             format!("vcmppd {name}"),
             64,
             asm(|a| a.vcmppd(xmm0, xmm0, xmm1, imm)),
         )
     }));
-    let mut h = Harness::new();
-    h.run_all(cases);
-    h.finish();
+    crate::avx::run(cases);
 }
 
 #[test]

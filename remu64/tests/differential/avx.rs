@@ -306,11 +306,26 @@ fn wide_float(name: impl Into<String>, lanes: u32, insn: Vec<u8>) -> Case {
 }
 
 /// A 128-bit packed-integer case over lanes of `lanes` bits — XMM0 dst,
-/// XMM1 src(s), same shape as `packed.rs`'s SSE cases but VEX-encoded, so it
-/// still needs the AVX gate `run()` provides even though it never touches the
-/// upper half.
+/// XMM1 src(s), same shape as `packed.rs`'s SSE cases but VEX-encoded.
+///
+/// `.wide()`, and this is the one line in this file that task 101 changed. It
+/// used to say the case "still needs the AVX gate `run()` provides even though
+/// it never touches the upper half" — of a VEX.128 instruction, which touches
+/// the upper half on *every* execution, because zeroing bits 255:128 is what
+/// VEX.128 is. Without `.wide()` the upper half went into both engines as zero,
+/// came out of remu64 unread, and was compared against nothing: all 113 cases
+/// built through this helper would have passed with `try_write_xmm` replaced by
+/// `try_write_xmm_legacy`, which is the ~135-call-site bug `legacy_sse_wide.rs`
+/// exists for, running in the other direction. With `.wide()` the upper halves
+/// are seeded with a distinguishable pattern and the zeroing is compared
+/// against the silicon like any other output. See `upper_half.rs`, which
+/// refuses a VEX.128 case that does not.
+///
+/// It costs nothing that was not already being paid. Every case here is a VEX
+/// encoding behind `run()`'s AVX gate; the wide stub's own `VMOVUPS`/YMM
+/// transfer needs exactly the same feature the instruction under test does.
 fn vex_int(name: impl Into<String>, lanes: u32, insn: Vec<u8>) -> Case {
-    Case::packed(name, lanes, insn)
+    Case::packed(name, lanes, insn).wide()
 }
 
 /// The 256-bit counterpart: YMM0 dst, YMM1 src(s), upper half seeded and
@@ -3027,6 +3042,65 @@ fn vex_reciprocal_approximations() {
 #[test]
 fn wide_zeroall() {
     run(vec![Case::new("vzeroall", asm(|a| a.vzeroall())).wide()]);
+}
+
+/// The three-operand forms whose **destination is also the second source**, and
+/// the one whose three operands are all the same register.
+///
+/// `execute_vex_binop` in `avx2_integer.rs` is the plumbing under every packed
+/// VEX binary operation in the engine — the whole AVX2 integer family, and
+/// `avx_arithmetic.rs`'s packed floats, which call into it. It reads `src1`,
+/// reads `src2`, computes, and writes the destination last. That order is what
+/// makes an aliased destination correct, and nothing in this suite depended on
+/// it: of the twenty-four rows that name their destination again as the second
+/// source, every one is **scalar** — `vaddss xmm0, xmm1, xmm0` and its
+/// siblings, which go through a different path with its own merge. The packed
+/// path had no aliased row at all, at either width.
+///
+/// Measured rather than assumed: moving the write of `src1` into the
+/// destination to *before* the read of `src2` — the shape `b26880b`'s XADD bug
+/// had, where one operand is written before the other is read — leaves the
+/// whole suite green without these rows, and fails four of them with.
+///
+/// The all-three-same row is a different check and has its own measurement.
+/// `vsubps xmm0, xmm0, xmm0` is the compiler's idiom for zeroing a lane whose
+/// value is not known to be finite, and it is `Free`-shaped rather than
+/// `Pinned` for the reason the SDM gives — `inf - inf` is a NaN and
+/// `NaN - NaN` is a NaN, so the result is not the same value on every input the
+/// way `xorps xmm0, xmm0`'s is. What it separates is an implementation that
+/// shortcuts `op(x, x)`: giving `execute_vex_binop`'s 128-bit arm an identity
+/// return when the two source registers are the same fails this row and
+/// **nothing else in the 502-test suite** — `vxorps ymm self` is the only other
+/// all-same VEX row and it is 256 bits wide, so it takes the other arm.
+#[test]
+fn vex_binop_with_the_destination_aliasing_a_source() {
+    run(vec![
+        vex_int(
+            "vpsubw xmm dst=src2",
+            16,
+            asm(|a| a.vpsubw(xmm0, xmm1, xmm0)),
+        ),
+        wide_int(
+            "vpsubw ymm dst=src2",
+            16,
+            asm(|a| a.vpsubw(ymm0, ymm1, ymm0)),
+        ),
+        wide_float(
+            "vsubps xmm dst=src2",
+            32,
+            asm(|a| a.vsubps(xmm0, xmm1, xmm0)),
+        ),
+        wide_float(
+            "vsubpd ymm dst=src2",
+            64,
+            asm(|a| a.vsubpd(ymm0, ymm1, ymm0)),
+        ),
+        wide_float(
+            "vsubps xmm all-same",
+            32,
+            asm(|a| a.vsubps(xmm0, xmm0, xmm0)),
+        ),
+    ]);
 }
 
 /// The exemption this roster owns: **none**, and the deletion is the point.

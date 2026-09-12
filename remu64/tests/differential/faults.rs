@@ -807,50 +807,71 @@ fn the_type_4_forms_accept_a_misaligned_operand_at_vex() {
 
 /// The VEX rows of the negative direction, built separately so
 /// [`the_alignment_roster_has_not_shrunk`] can count them anywhere.
+///
+/// Every row is `.wide()`, and task 101 is why. These are the rows that *do not*
+/// fault, so unlike their siblings in `vex_alignment_cases` they produce a
+/// result, and the result of a VEX instruction includes what it did to bits
+/// 255:128 — zeroed them, for the six 128-bit rows, and filled them, for the
+/// four 256-bit ones. Without `.wide()` the harness seeded that half with zero
+/// on both sides and never read remu64's back, so the six 128-bit rows could
+/// not tell `try_write_xmm` from `try_write_xmm_legacy`, and the four 256-bit
+/// rows were comparing half of a 256-bit answer. Both are free here: the test
+/// is already behind `host_has_avx`, which is the only thing the wide stub's own
+/// `VMOVUPS`/YMM transfer needs. See `upper_half.rs`.
 fn vex_unaligned_cases() -> Vec<Case> {
     vec![
         // --- VEX.128, at an address their legacy twins refuse.
         Case::new(
             "vaddps xmm,xmm,m128 misaligned",
             asm(|a| a.vaddps(xmm0, xmm0, xmmword_ptr(rsp + MIS_16))),
-        ),
+        )
+        .wide(),
         Case::new(
             "vpand xmm,xmm,m128 misaligned",
             asm(|a| a.vpand(xmm0, xmm0, xmmword_ptr(rsp + MIS_16))),
-        ),
+        )
+        .wide(),
         Case::new(
             "vpshufd xmm,m128,imm8 misaligned",
             asm(|a| a.vpshufd(xmm0, xmmword_ptr(rsp + MIS_16), 0x1Bu32)),
-        ),
+        )
+        .wide(),
         Case::new(
             "vptest xmm,m128 misaligned",
             asm(|a| a.vptest(xmm0, xmmword_ptr(rsp + MIS_16))),
-        ),
+        )
+        .wide(),
         Case::new(
             "vpalignr xmm,xmm,m128,imm8 misaligned",
             asm(|a| a.vpalignr(xmm0, xmm0, xmmword_ptr(rsp + MIS_16), 3u32)),
-        ),
+        )
+        .wide(),
         Case::new(
             "vcvtps2dq xmm,m128 misaligned",
             asm(|a| a.vcvtps2dq(xmm0, xmmword_ptr(rsp + MIS_16))),
-        ),
+        )
+        .wide(),
         // --- VEX.256, at an address that is misaligned at both widths.
         Case::new(
             "vaddps ymm,ymm,m256 misaligned",
             asm(|a| a.vaddps(ymm0, ymm0, ymmword_ptr(rsp + MIS_16))),
-        ),
+        )
+        .wide(),
         Case::new(
             "vandps ymm,ymm,m256 misaligned",
             asm(|a| a.vandps(ymm0, ymm0, ymmword_ptr(rsp + MIS_16))),
-        ),
+        )
+        .wide(),
         Case::new(
             "vshufps ymm,ymm,m256,imm8 misaligned",
             asm(|a| a.vshufps(ymm0, ymm0, ymmword_ptr(rsp + MIS_16), 0x1Bu32)),
-        ),
+        )
+        .wide(),
         Case::new(
             "vcvtdq2ps ymm,m256 misaligned",
             asm(|a| a.vcvtdq2ps(ymm0, ymmword_ptr(rsp + MIS_16))),
-        ),
+        )
+        .wide(),
     ]
 }
 
