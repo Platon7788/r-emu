@@ -400,6 +400,27 @@ const MUTANTS_SCOPE: &[MutantsTarget] = &[
                   with a fresh blind spot, over the family with the canonical one, is \
                   where a mutation of the engine is most likely to survive",
     },
+    MutantsTarget {
+        path: "remu64/src/engine/instructions/bitwise.rs",
+        slug: "bitwise",
+        because: "the second file chosen by a measurement, and chosen the same way \
+                  arithmetic.rs was: instrument the roster, then mutate the engine under \
+                  it. Task 98 gave the shift and bit-manipulation rosters their first \
+                  reach tally — 52 rows and 146 class claims over the *operand that \
+                  selects the behaviour*, a shift count of zero, a count at and past the \
+                  operand width, the double-shift directions, the BMI control extremes — \
+                  so this is the roster whose blind spots have just been enumerated, and \
+                  this file is the engine underneath it. It is also the file where the \
+                  suite is structurally least able to see a wrong answer: every shift and \
+                  rotate here computes flags the architecture leaves *undefined* — OF at \
+                  any count but one, AF after a logical, CF past the operand width — and \
+                  an oracle that correctly refuses to compare an undefined flag cannot \
+                  notice a mutation in how that flag is computed. Four of its rules \
+                  (BLSMSK's CF and ZF, BLSR's CF, BZHI's CF) were written inverted here \
+                  and asserted inverted beside them until the differential oracle put the \
+                  question to silicon, which is this file's own evidence that its \
+                  hand-written tests have agreed with it rather than checked it",
+    },
 ];
 
 /// The fixed part of the `cargo mutants` invocation, with the argument for

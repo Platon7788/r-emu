@@ -2596,3 +2596,60 @@ the 101 belongs to the **default** seed, which is what "worst of four" meant.
 ~200 s at 320" is census's first-run sweep over 116 sibling binaries, which caches; the differential
 binary itself is 7.8–8.3 s at 320 with `--skip census`. The 12× rise considered above would therefore
 have added ~90 s per run and per mutant, not ~40 minutes.
+
+### The seventh file, and the sentence that limits every reach tally — 2026-09-12
+
+Task 99 swept `bitwise.rs`, the engine under the roster task 98 had instrumented the day before.
+**579 mutants, 483 caught, 93 survived, 0 unviable, 3 timeout, in 14 h 58 m.** Every survivor carries
+a `reason:`, and **none is a real gap** — so no oracle case was added and no census number moved.
+
+**16.1 % survived against `arithmetic.rs`'s 6.8 %, and the difference is structural.** This file
+computes four flags the SDM leaves *undefined*, and a correct oracle must not compare any of them.
+The 93 are 48 unreachable (`match size` arms only VEX r32/r64 encodings reach), 26 arithmetic no-ops
+(20 disjoint-operand `|`→`^`, dead guards after an early return, rotate counts `rotate_left` reduces
+itself), and **19 of the task-97 shape** — PF in six BMI handlers, `BEXTR`'s SF, and `SHL`'s CF at a
+count equal to the operand width.
+
+### The finding, and it is a limit on the whole tally family
+
+Task 98's `SEL_COUNT_PAST_WIDTH` **is reached** — the draws get there — and `bitwise.rs:230`'s mutant
+survives anyway. `Case::flags_for` (`differential/main.rs:2265`) returns `self.flags & !CF` for every
+`.cl_shift(w)` row whose masked count is `>= width`, which is **correct**: the SDM leaves SHL/SHR's CF
+undefined there.
+
+> **The class is reached but not compared.** A reach tally measures the *input* space and cannot
+> measure the *output* space. A class can be drawn on every iteration and separate nothing, if the
+> row must not compare the flag that class decides.
+
+That is the task-97 shape one flag along — a state the engine can reach and a correct oracle must
+refuse to look at — and it is now the header of the new block in `mutants.recorded`. It bounds what
+tasks 94 and 98 bought: they closed the "were these inputs ever drawn" hole, and they cannot close
+the "is this output ever compared" one. Nothing in the current machinery can; mutation is the only
+instrument that sees it.
+
+**Not closed, deliberately.** Closing any of the 19 would mean deleting engine code, or asserting
+remu64's own choice of an undefined flag — which pins a decision rather than checking one.
+
+### Two process results worth keeping
+
+**The three timeouts are real and were re-measured alone.** All on one line — `PDEP`'s
+`mask_copy &= mask_copy - 1` — and all three make the loop non-terminating rather than wrong. On an
+idle host: `3 mutants tested in 25m: 3 timeouts`, baseline green in the same run. They stay in
+`timeout` rather than being folded into `caught`. (The controller had suspected them of being
+artefacts of a `cargo xtask gate` that ran concurrently for 2073 s; that suspicion was wrong and
+checking it cost 25 minutes.)
+
+**Forecast 7 h 45 m, actual 14 h 58 m — and the parallel efficiency was wrong a second time**: 1.39×
+measured, against the 2.18× the brief carried forward from task 97. The measured per-mutant terms
+(23 s incremental rebuild, 256 s suite, 96 s caught-mutant cycle) were all right. Two reasons the
+next brief must carry instead of a number: `-j 4` jobs are each multi-threaded, so they oversubscribe
+a 16-core host rather than scale; and **efficiency is a function of the survivor rate**, because a
+caught mutant aborts at the first failing binary (96 s) while a survivor pays the whole suite (256 s).
+2.18× came from a file with a 5 % survivor rate; this one had 16.6 %. **Forecast the next file from
+its own expected survivor rate, not from a borrowed constant.**
+
+**Verified at merge by a probe of the record's gate property**, which is what this diff actually is:
+changing one survivor's line number from 686 to 687 — leaving the count at 93 — produces
+`MUTATION RECORD MISMATCH`, naming the unnamed survivor *and* separately noting the recorded line
+that no longer survives. Deleting the entry instead produces `MUTATION RECORD MALFORMED`, naming the
+count/identity disagreement. The record fails on both sides, which is what makes it a gate.
