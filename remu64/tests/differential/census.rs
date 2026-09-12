@@ -3058,16 +3058,18 @@ fn hand_written_census() -> &'static HandWritten {
 /// "what did these binaries execute", and a version of it that ran three of
 /// them would answer confidently and mean nothing.
 ///
-/// **116 now**, taken from the line the section prints rather than from an `ls`,
+/// **117 now**, taken from the line the section prints rather than from an `ls`,
 /// and it sat at 100 against that: fifteen test binaries could have been deleted
-/// with this ratchet green. **Raise this in the same commit that adds a test
+/// with this ratchet green. It then sat at 116 against a measured 117 while
+/// tasks 100-103 added `mxcsr_sticky_probe.rs`, which is the slack this rule
+/// exists to stop and is why the rule is worth restating rather than trusting. **Raise this in the same commit that adds a test
 /// file under `remu64/tests/`** — that is the rule
 /// `rdex/tests/api_census.rs`'s `BINARY_FLOOR` carries for the same reason,
 /// after sitting at 19 against a measured 21 for two commits. The report names
 /// this floor outright whenever the run measures more, so the number to move it
 /// to is in front of whoever moved it. The step from 115 is
 /// `tests/decode_cache_test.rs`, added with the decode cache in P4.1.
-const HAND_WRITTEN_BINARY_FLOOR: usize = 116;
+const HAND_WRITTEN_BINARY_FLOOR: usize = 117;
 
 /// The floor on how many distinct `<TAG> <Code>` rows those binaries execute.
 ///
@@ -3075,14 +3077,17 @@ const HAND_WRITTEN_BINARY_FLOOR: usize = 116;
 /// binaries being hollowed out, which is the same pair of floors, for the same
 /// reason, as [`MODE32_FLOOR`] and [`MODE32_CASE_FLOOR`].
 ///
-/// **1,070 now**, taken from the line the section prints. It sat at 1,000,
+/// **1,079 now**, taken from the line the section prints. It sat at 1,000,
 /// which is 70 rows of hollowing-out this floor would have tolerated — and the
-/// round number is the tell: it was never a measurement. **Raise this in the
+/// round number is the tell: it was never a measurement. It then sat at 1,070
+/// against a measured 1,079 across tasks 100-103, nine rows of slack that
+/// accumulated precisely because each of those waves was adding hand-written
+/// coverage and none of them owned this file. **Raise this in the
 /// same commit that moves the number**; the report names this floor outright
 /// whenever the run measures more. The step from 1,068 is the two encodings
 /// `tests/decode_cache_test.rs` executes that nothing hand-written did before
 /// it, which is a side effect of the file rather than its point.
-const HAND_WRITTEN_ROW_FLOOR: usize = 1070;
+const HAND_WRITTEN_ROW_FLOOR: usize = 1079;
 
 /// The ceiling on how many distinct encodings any **one** hand-written test
 /// binary may execute.
