@@ -990,7 +990,7 @@ pub(crate) struct Exemption {
 /// that is *true of a roster*, and the roster is where that truth is already
 /// argued at length. Putting the reasons here instead would create the second
 /// list beside the first that this directory keeps being bitten by.
-fn exemptions() -> Vec<&'static Exemption> {
+pub(crate) fn exemptions() -> Vec<&'static Exemption> {
     crate::oracle::ORACLE_EXEMPTIONS
         .iter()
         .chain(crate::packed::ORACLE_EXEMPTIONS)

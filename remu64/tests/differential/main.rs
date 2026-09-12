@@ -594,6 +594,7 @@ mod census;
 mod clmul;
 mod counters32;
 mod decode;
+mod encoding_fuzz;
 mod evex_forms;
 mod exclusions;
 mod faults;

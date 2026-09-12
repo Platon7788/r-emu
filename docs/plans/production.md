@@ -2983,3 +2983,55 @@ outcome the brief named as unacceptable, checked rather than assumed.
 **Open, with a measurement owed**: `map_iced_register` is still an out-of-line `call`, because LLVM's
 inliner prices the switch before the pass that collapses it into a table. `#[inline(always)]` is the
 obvious next probe and is written up rather than guessed at.
+
+### Sampling the encoding space works, and the first thing it found was itself — 2026-09-12
+
+Task 106 built the one instrument in this tree that does not begin with a list.
+`differential/encoding_fuzz.rs` draws bytes, decodes them, and runs them on the host and in remu64
+from identical state. **24,000 draws in ~1.4 s**: uniform stream **87.7 % decoded, 58.2 % reached a
+two-sided comparison**; a shaped prefix/REX/map-seeded stream 43.5 % / 19.3 %, which is what buys the
+VEX and three-byte maps. **326 distinct mnemonics compared** at the default budget, ~645 at a million.
+It is a gate step rather than a separate command, because 1.4 s is cheap enough that making it a
+`cargo xtask` verb would only mean it never ran.
+
+The yield is high because the sampler **aims** drawn memory operands into the shared page by
+rewriting the input state — handed identically to both engines — and then refuses anything whose
+accesses it cannot prove are inside the window.
+
+**Four defects it found in itself, each now a rule with its measurement.** RIP-relative `LEA` reached
+both engines because `used_memory()` has no entry for it. `BTS [mem], r32` read outside the window,
+because a register bit offset addresses anywhere. `SAL` is a distinct iced mnemonic, so the
+count-dependent `CF` narrowing had been missing every `/6` encoding. And a sampled **`LFS`
+permanently changed the test process's `FS` selector** (0x53 → 0x52), after which every `PUSH FS`
+reported a false divergence — the census exemption covers `MOV Sreg` and `POP Sreg`, and
+`LFS`/`LGS`/`LSS`/`LDS`/`LES` are a third spelling no list had. **`GS` would not have been
+survivable.**
+
+**Three divergences in the engine, reported and deliberately not fixed**, across 5,000,000 draws over
+five seeds — exactly three classes, no panics, nothing unexplained:
+
+1. **The address-size override is not applied in 64-bit mode** (~66 per 24k draws), already
+   documented in `Engine::effective_address`'s own doc comment and open as `dual-architecture.md`
+   task 4B.2. Two symptoms: `UnmappedMemory` above 4 GiB, and a register divergence for `LEA`, which
+   returns the address.
+2. **`LDMXCSR` masks a reserved `MXCSR` the hardware `#GP`s on** (~1 in 25k). `mxcsr_mask_test.rs`
+   documents the masking and never claims the engine faults.
+3. **The dot products' NaN propagation** (~13 in 5M) — with a **new sub-finding**: `sse_conversion.rs`
+   argues `DPPD` *is* pinned and that this silicon agrees, and `dppd xmm4,xmm1,7Ah` at
+   `REMU64_DIFF_SEED=7` is a draw where it does not. remu64 returns `Temp1`'s NaN per the SDM; the
+   host returns `Temp2`'s.
+
+Each lives in a `KNOWN_FINDINGS` table whose `reason` a unit test requires to **name a `.rs` or `.md`
+file in-tree** — a pointer at an existing argument rather than a new exception. **A finding matching
+none of them fails the run.**
+
+**Verified at merge by probing exactly that gate property**, with a defect the table does not name:
+`SF` inverted for 8-bit operands only, so most of the space is untouched and the sampler has to reach
+the narrow case. It reported **more than a thousand unclassified findings and failed**, in 1.5 s.
+
+Ratchets: `DECODED_FLOOR` 14,000, `COMPARED_FLOOR` 1,400 (the one that matters), `MNEMONIC_FLOOR` 90,
+panics zero, **unclassified findings zero**. Known-class reach is asserted only for entries measured
+to fire at the default budget; the rare ones print a note, so the ratchet is not flaky.
+
+**The instrument and the fixes it motivates were deliberately not written by the same pass.** The
+three divergences are the next wave's, with their own brief.
