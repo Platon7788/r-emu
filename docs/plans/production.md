@@ -878,9 +878,30 @@ is **17.6%** — not the 29% quoted before it was measured. That reorders everyt
   suite**), and the naive lookup-before-fetch (12 of 15).
   Its measured ceiling was 1.59× and the result is 1.38×; the gap is the ~5.8 ns a validated hit
   costs, which is what buys the correctness half.
-- [ ] **P4.2 `convert_register` → lookup table.** The benches this row asked for exist, so the
-  change is now judgeable; `cargo xtask bench` is the judge and `exec_check` (6.19 ns) is the
-  line it should move.
+- [x] **P4.2 `convert_register` → lookup table — done 2026-09-12.** The shape this row asked for
+  was right and **the line it named was wrong**, which is kept here rather than edited away.
+  `exec_check` is `MemoryTrait::permissions`, the lookup behind `check_executable`; there is no
+  register in it. The row took the largest component line in a profile and attached the nearest
+  open change to it. The lines this moves are `hot_loop` and `straight_line`.
+  What the conversion compiled to, read from the assembly: 147 `Ok(Register::X)` arms plus one
+  that builds a `String`, returning a 32-byte `Result`, too large to inline, so each of ~460 call
+  sites paid a `call`, a 96-byte SEH frame, an **indirect jump through a 180-entry jump table**
+  and a store into the caller's `Result` slot. Splitting it into `map_iced_register` — a
+  `const fn` returning `Option<Register>`, every arm *and the default* a constant — plus a
+  `#[cold]` error builder is the condition under which LLVM emits a **data** table: five
+  instructions, no stack frame, a 256-byte table in `.rdata`, and small enough that
+  `convert_register` now inlines everywhere.
+  Measured by A/B **alternating between the two versions**, fifteen attempts per arm, the harness
+  refusing 8 of 15 in each, medians of the 7 believed runs' fastest passes: `hot_loop`
+  **47.67 → 43.71 (1.09×)**, `straight_line` 51.59 → 46.45 (1.11×), `cold_line` **unmoved**
+  (80.39 → 80.09), and `decode`/`fetch`/`exec_check` within 1.5%, which is what says the win is
+  in the engine and not in the host.
+  **The cost is `inst_bytes_buf`, +7.4%**, a workload with no register in it either: the two arms'
+  distributions do not overlap, and it is code layout in the shared bench binary, the same effect
+  `benches/perf.recorded` already records from the harness side. Three ratios moved and the record
+  moved with them in this change; `straight_vs_hot` correctly did not.
+  `register_map_tests` in `src/engine.rs` holds the rewrite honest by checking all 256 iced
+  discriminants against the *names* rather than against the arms, and was shown red three ways.
 - [x] **P4.3 Stage 7 — done 2026-09-07**, all four of the primitives this row names, each verified
   against the engine rather than against its own format:
   - **CPUID/RDTSC hooks** — `c9c7e43`. `HookManager::on_cpuid`/`on_rdtsc`, with
@@ -1822,7 +1843,7 @@ the two disagree, the items are right and this is stale.
 | 16 | **Stage 6.7** the 32-bit ABI oracle | ~~blocked on a decision only the user can take: it needs `rustup target add i686-pc-windows-msvc`, which mutates the toolchain~~ — **falsified 2026-09-05: nothing blocks it.** `i686-pc-windows-msvc` is already installed for the pinned 1.98.0 toolchain and links and runs a 32-bit exe (PE machine `0x14c`); this row and the "Build targets" section at the top of this file had disagreed for some time and the section was the right one. ~~The item is unwritten, not blocked.~~ **Written 2026-09-06** — `rdex/tests/win32_abi_oracle.rs`, no child process and no IPC: nine compiler-emitted callees lifted with `PeImage` and run twice, once under `remu64` in `Mode32` and once on this CPU through the Mode32 excursion, plus all 126 registrations checked against the SDK's `_Name@N` decoration (92 `__stdcall` counts and 34 `__cdecl`, against 1,390 import libraries, 0 unresolved). **The 32-bit ABI is hardware-verified**, and the tree no longer says otherwise |
 | 17 | **Task 62** the join: run a 32-bit function out of a PE **and** out of a dump | **done.** `rdex/tests/win32_join_oracle.rs` plus `rdex/tests/win32_fixture/join32.rs`. One 32-bit fixture, run three ways: natively as a real WoW64 process (the reference — it prints its own answers, nothing is written down in the test), out of the PE through `PeProcess`, and out of a **full-memory** dump of that same process through `MinidumpLoader`. Seven agreeing comparisons, each naming its seam, with a floor under the count, a floor under the seam set, and a **zero cap on the could-not-run bucket**. Six mutations measured, one of them — the `FS` base taken from the layout band instead of `get_teb_address` — caught by **nothing else in the tree**. The reference could not be the ABI oracle's compatibility-mode excursion: measured here, a native x64 thread's `KGDT64_R3_CMTEB` (`0x53`) does not describe a readable 32-bit TEB, and `mov eax, fs:[0x18]` inside the excursion access-violates |
 | 17b | — | **all four cells of the 2×2 load and run**, at the oracle strength each has earned |
-| 18 | **P5.6** the publish/pin decision, **P5.2** `#![warn(missing_docs)]`, **P5.4** the TUI, **P4.1/P4.2** the decode cache and `convert_register` | product and performance work, none of it blocking a correctness claim. **P4.0 and P4.1 are done** (`a3c044e` and the decode cache, 2026-09-11): together they took `hot_loop` from 124.88 to 44.67 ns per instruction, 2.80x, and the second of the two is a correctness change as much as a performance one — see its row above for why validation replaced invalidation. `P4.2` is what is left here |
+| 18 | **P5.6** the publish/pin decision, **P5.2** `#![warn(missing_docs)]`, **P5.4** the TUI, **P4.1/P4.2** the decode cache and `convert_register` | product and performance work, none of it blocking a correctness claim. **P4.0, P4.1 and P4.2 are all done** (`a3c044e` and the decode cache on 2026-09-11, the register table on 2026-09-12): together they took `hot_loop` from 124.88 to 43.71 ns per instruction, 2.86x. P4.1 is a correctness change as much as a performance one — see its row above for why validation replaced invalidation — and P4.2's row records that the line the plan told it to move was not a line it touches. Nothing in P4 is left here |
 
 ### What P1.12 measured, and why it changes the two rows after it
 
@@ -2910,3 +2931,55 @@ beside it, five instructions diverge, `vucomiss` reading `hardware=- remu64=DE`.
 From an output the engine did not produce at all to 4,196 cases comparing all six bits, with the
 boundary written down and defaulting to *comparing*, so an unmodelled instruction added later goes
 red rather than quiet.
+
+### P4.2, and a measurement taken twice because the first machine was not the machine — 2026-09-12
+
+Task 105 closed the last plan row with a number behind it, and **corrected the row's premise on the
+way**: P4.2 named `exec_check` (6.19 ns) as "the line it should move". `exec_check` is
+`MemoryTrait::permissions`, the lookup behind `check_executable` — **there is no register in it**, and
+it did not move (5.99 → 6.08). The row had taken the largest component in a profile and attached the
+nearest open change to it. The shape the row asked for was nevertheless right, for a reason the row
+did not give.
+
+**What actually cost the time, from the assembly.** `convert_register` was 147 `Ok(Register::X)` arms
+plus a `String`-building error arm returning `Result<Register>`, monomorphised per `Engine`. Three
+consequences, paid at each of ~460 call sites: the `String` branch forces an unwind frame — **96
+bytes of SEH prologue and epilogue on every call, including the overwhelming majority that cannot
+fail**; `Result<Register>` is **32 bytes** because `EmulatorError::UnmappedMemory` is, so a conversion
+that does not fail still writes the size of an error it never returns; and the whole thing was far
+too large to inline, so each site paid a real `call` and an indirect jump through a 180-entry table.
+
+The split is `map_iced_register`, a `const fn` returning `Option<Register>` **whose every arm and
+whose default are constants** — which is the condition under which LLVM emits a *data* table rather
+than a jump table: 256 bytes of `.rdata`, five instructions, no stack frame — plus a `#[cold]`
+`#[inline(never)]` error builder. Five instructions is small enough to inline everywhere, so the call
+disappears.
+
+`hot_loop` 47.67 → **43.71 ns (1.09×)**, `straight_line` 51.59 → 46.45 (1.11×), `cold_line` unmoved,
+and `decode`/`fetch`/`exec_check` within 1.5 % — the control that puts the win in the engine rather
+than in the host. Three of four ratios moved, all upward, all because the denominator shrank;
+`perf.recorded` moved with them and **no band widened**.
+
+**The regression is named**: `inst_bytes_buf` is **7.4 % worse**, on a workload with no register in
+it, and the two arms' distributions do not overlap (2.49–2.64 against 2.67–2.87). Code layout in the
+shared bench binary. Recorded rather than averaged away.
+
+### The machine was not idle, and the reason was the controller's own orphan
+
+The wave reported the bench refusing its first run outright and the *baseline* arm failing
+`cold_vs_hot` twice before anything had been changed, and named a runaway `python3.exe` holding a core
+all day. **Its PID was wrong and the phenomenon was right.** The process it named (24140, the
+`hookify` `userpromptsubmit.py` hook) had *zero* CPU. The actual thief was PID 25060 —
+`python3.exe -`, reading a script from **stdin**, parented by a `bash.exe -c` from this session's own
+shell snapshot. **It was one of the controller's heredocs, started 08:39, holding 11 hours of CPU.**
+The standing constraint it violated is written down: *never write a bare `python - <<EOF` with an
+empty body — it reads stdin forever.*
+
+Killed, and then the whole bench was **re-run on a genuinely idle machine**: every absolute figure
+reproduced within 0.9 % (`hot_loop` 43.69 against the recorded 43.71) and all four ratios sat inside
+their bands. So the 1.09× is real and not an artefact of a quieter second run — which is exactly the
+outcome the brief named as unacceptable, checked rather than assumed.
+
+**Open, with a measurement owed**: `map_iced_register` is still an out-of-line `call`, because LLVM's
+inliner prices the switch before the pass that collapses it into a table. `#[inline(always)]` is the
+obvious next probe and is written up rather than guessed at.

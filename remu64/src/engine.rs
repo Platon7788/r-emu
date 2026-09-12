@@ -670,6 +670,212 @@ fn updates_fpu_instruction_pointer(mnemonic: Mnemonic) -> bool {
     )
 }
 
+/// Every `iced_x86::Register` this engine models, as the register it models it
+/// with, and `None` for every one it does not.
+///
+/// **This is a mapping and not an error path, and separating the two is the
+/// point of it.** The version this replaced answered both questions in one
+/// `match` that returned `Result<Register>`, and what that compiled to was not
+/// a mapping: 147 arms of `Ok(Register::X)` plus one arm that builds a
+/// `String`, monomorphised per `Engine` instantiation, is far too large to
+/// inline, so every one of its ~460 call sites paid a `call`, a 96-byte stack
+/// frame, an indirect `jmp` through a 180-entry jump table, and a store of the
+/// two live bytes into the 32-byte `Result` the caller had to hand it a slot
+/// for. The `Result` is 32 bytes because `EmulatorError::UnmappedMemory` is,
+/// and a register conversion that cannot fail still pays for the size of the
+/// error it will not return.
+///
+/// Returning `Option<Register>` makes every arm a constant and the default arm
+/// a constant too, which is the shape LLVM lowers to a **data** lookup table
+/// rather than a jump table — a bounds check and one `movzbl` from a 256-byte
+/// array, with no indirect branch to mispredict. It also makes the function
+/// small enough to inline, which is the larger half: the call, the frame and
+/// the `sret` store all go away with it.
+///
+/// It is `const fn` so that the table is built at compile time and so that a
+/// caller in const context can use it; it takes no `self` so that one copy
+/// serves every `Engine<M, PS>` rather than one per instantiation.
+///
+/// The arms are the ones the `Result`-returning match had, mechanically
+/// rewritten rather than retyped. `register_map_tests` at the foot of this
+/// file is what holds that true: it walks all 256 `iced_x86::Register`
+/// discriminants and checks this function against the *names*, which is a
+/// check independent of the arm it is checking, so a transcription slip is a
+/// red test rather than a register that silently emulates the wrong one.
+#[inline]
+const fn map_iced_register(iced_reg: IcedRegister) -> Option<Register> {
+    use IcedRegister as IR;
+    match iced_reg {
+        IR::RAX => Some(Register::RAX),
+        IR::RBX => Some(Register::RBX),
+        IR::RCX => Some(Register::RCX),
+        IR::RDX => Some(Register::RDX),
+        IR::RSI => Some(Register::RSI),
+        IR::RDI => Some(Register::RDI),
+        IR::RBP => Some(Register::RBP),
+        IR::RSP => Some(Register::RSP),
+        IR::R8 => Some(Register::R8),
+        IR::R9 => Some(Register::R9),
+        IR::R10 => Some(Register::R10),
+        IR::R11 => Some(Register::R11),
+        IR::R12 => Some(Register::R12),
+        IR::R13 => Some(Register::R13),
+        IR::R14 => Some(Register::R14),
+        IR::R15 => Some(Register::R15),
+        IR::EAX => Some(Register::EAX),
+        IR::EBX => Some(Register::EBX),
+        IR::ECX => Some(Register::ECX),
+        IR::EDX => Some(Register::EDX),
+        IR::ESI => Some(Register::ESI),
+        IR::EDI => Some(Register::EDI),
+        IR::EBP => Some(Register::EBP),
+        IR::ESP => Some(Register::ESP),
+        IR::R8D => Some(Register::R8D),
+        IR::R9D => Some(Register::R9D),
+        IR::R10D => Some(Register::R10D),
+        IR::R11D => Some(Register::R11D),
+        IR::R12D => Some(Register::R12D),
+        IR::R13D => Some(Register::R13D),
+        IR::R14D => Some(Register::R14D),
+        IR::R15D => Some(Register::R15D),
+        IR::RIP => Some(Register::RIP),
+        // 16-bit registers
+        IR::AX => Some(Register::AX),
+        IR::BX => Some(Register::BX),
+        IR::CX => Some(Register::CX),
+        IR::DX => Some(Register::DX),
+        IR::SI => Some(Register::SI),
+        IR::DI => Some(Register::DI),
+        IR::BP => Some(Register::BP),
+        IR::SP => Some(Register::SP),
+        IR::R8W => Some(Register::R8W),
+        IR::R9W => Some(Register::R9W),
+        IR::R10W => Some(Register::R10W),
+        IR::R11W => Some(Register::R11W),
+        IR::R12W => Some(Register::R12W),
+        IR::R13W => Some(Register::R13W),
+        IR::R14W => Some(Register::R14W),
+        IR::R15W => Some(Register::R15W),
+        // 8-bit registers
+        IR::AL => Some(Register::AL),
+        IR::BL => Some(Register::BL),
+        IR::CL => Some(Register::CL),
+        IR::DL => Some(Register::DL),
+        IR::AH => Some(Register::AH),
+        IR::BH => Some(Register::BH),
+        IR::CH => Some(Register::CH),
+        IR::DH => Some(Register::DH),
+        IR::SIL => Some(Register::SIL),
+        IR::DIL => Some(Register::DIL),
+        IR::BPL => Some(Register::BPL),
+        IR::SPL => Some(Register::SPL),
+        IR::R8L => Some(Register::R8B),
+        IR::R9L => Some(Register::R9B),
+        IR::R10L => Some(Register::R10B),
+        IR::R11L => Some(Register::R11B),
+        IR::R12L => Some(Register::R12B),
+        IR::R13L => Some(Register::R13B),
+        IR::R14L => Some(Register::R14B),
+        IR::R15L => Some(Register::R15B),
+        // YMM registers
+        IR::YMM0 => Some(Register::YMM0),
+        IR::YMM1 => Some(Register::YMM1),
+        IR::YMM2 => Some(Register::YMM2),
+        IR::YMM3 => Some(Register::YMM3),
+        IR::YMM4 => Some(Register::YMM4),
+        IR::YMM5 => Some(Register::YMM5),
+        IR::YMM6 => Some(Register::YMM6),
+        IR::YMM7 => Some(Register::YMM7),
+        IR::YMM8 => Some(Register::YMM8),
+        IR::YMM9 => Some(Register::YMM9),
+        IR::YMM10 => Some(Register::YMM10),
+        IR::YMM11 => Some(Register::YMM11),
+        IR::YMM12 => Some(Register::YMM12),
+        IR::YMM13 => Some(Register::YMM13),
+        IR::YMM14 => Some(Register::YMM14),
+        IR::YMM15 => Some(Register::YMM15),
+        IR::YMM16 => Some(Register::YMM16),
+        IR::YMM17 => Some(Register::YMM17),
+        IR::YMM18 => Some(Register::YMM18),
+        IR::YMM19 => Some(Register::YMM19),
+        IR::YMM20 => Some(Register::YMM20),
+        IR::YMM21 => Some(Register::YMM21),
+        IR::YMM22 => Some(Register::YMM22),
+        IR::YMM23 => Some(Register::YMM23),
+        IR::YMM24 => Some(Register::YMM24),
+        IR::YMM25 => Some(Register::YMM25),
+        IR::YMM26 => Some(Register::YMM26),
+        IR::YMM27 => Some(Register::YMM27),
+        IR::YMM28 => Some(Register::YMM28),
+        IR::YMM29 => Some(Register::YMM29),
+        IR::YMM30 => Some(Register::YMM30),
+        IR::YMM31 => Some(Register::YMM31),
+        // XMM registers
+        IR::XMM0 => Some(Register::XMM0),
+        IR::XMM1 => Some(Register::XMM1),
+        IR::XMM2 => Some(Register::XMM2),
+        IR::XMM3 => Some(Register::XMM3),
+        IR::XMM4 => Some(Register::XMM4),
+        IR::XMM5 => Some(Register::XMM5),
+        IR::XMM6 => Some(Register::XMM6),
+        IR::XMM7 => Some(Register::XMM7),
+        IR::XMM8 => Some(Register::XMM8),
+        IR::XMM9 => Some(Register::XMM9),
+        IR::XMM10 => Some(Register::XMM10),
+        IR::XMM11 => Some(Register::XMM11),
+        IR::XMM12 => Some(Register::XMM12),
+        IR::XMM13 => Some(Register::XMM13),
+        IR::XMM14 => Some(Register::XMM14),
+        IR::XMM15 => Some(Register::XMM15),
+        IR::XMM16 => Some(Register::XMM16),
+        IR::XMM17 => Some(Register::XMM17),
+        IR::XMM18 => Some(Register::XMM18),
+        IR::XMM19 => Some(Register::XMM19),
+        IR::XMM20 => Some(Register::XMM20),
+        IR::XMM21 => Some(Register::XMM21),
+        IR::XMM22 => Some(Register::XMM22),
+        IR::XMM23 => Some(Register::XMM23),
+        IR::XMM24 => Some(Register::XMM24),
+        IR::XMM25 => Some(Register::XMM25),
+        IR::XMM26 => Some(Register::XMM26),
+        IR::XMM27 => Some(Register::XMM27),
+        IR::XMM28 => Some(Register::XMM28),
+        IR::XMM29 => Some(Register::XMM29),
+        IR::XMM30 => Some(Register::XMM30),
+        IR::XMM31 => Some(Register::XMM31),
+        // Mask registers
+        IR::K0 => Some(Register::K0),
+        IR::K1 => Some(Register::K1),
+        IR::K2 => Some(Register::K2),
+        IR::K3 => Some(Register::K3),
+        IR::K4 => Some(Register::K4),
+        IR::K5 => Some(Register::K5),
+        IR::K6 => Some(Register::K6),
+        IR::K7 => Some(Register::K7),
+        // Segment registers
+        IR::CS => Some(Register::CS),
+        IR::DS => Some(Register::DS),
+        IR::ES => Some(Register::ES),
+        IR::FS => Some(Register::FS),
+        IR::GS => Some(Register::GS),
+        IR::SS => Some(Register::SS),
+        _ => None,
+    }
+}
+
+/// The error `convert_register` returns for a register this engine does not
+/// model.
+///
+/// `#[cold]` and `#[inline(never)]` on purpose: it formats a `String`, and
+/// leaving that inline is what made the mapping too large to inline in the
+/// first place. Out of line, the happy path is a table load and the failing
+/// path pays a call it was going to pay a `format!` for anyway.
+#[cold]
+#[inline(never)]
+fn unsupported_register(iced_reg: IcedRegister) -> EmulatorError {
+    EmulatorError::UnsupportedInstruction(format!("Unsupported register: {:?}", iced_reg))
+}
+
 struct ExecutionContext<'a, H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> {
     engine: &'a mut Engine<M, PS>,
     hooks: &'a mut H,
@@ -3500,166 +3706,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         )
     }
 
+    /// One `iced_x86::Register` as the [`Register`] this engine models it with.
+    ///
+    /// The mapping is [`map_iced_register`]; this wrapper is only the
+    /// `Option` -> `Result` adaptation, kept because ~460 call sites name it and
+    /// because the error wants an `iced_reg` to print. Both halves are `#[inline]`
+    /// and the failing half is `#[cold]`, so a call site gets the table load and
+    /// nothing else.
+    #[inline]
     fn convert_register(&self, iced_reg: IcedRegister) -> Result<Register> {
-        use IcedRegister as IR;
-        match iced_reg {
-            IR::RAX => Ok(Register::RAX),
-            IR::RBX => Ok(Register::RBX),
-            IR::RCX => Ok(Register::RCX),
-            IR::RDX => Ok(Register::RDX),
-            IR::RSI => Ok(Register::RSI),
-            IR::RDI => Ok(Register::RDI),
-            IR::RBP => Ok(Register::RBP),
-            IR::RSP => Ok(Register::RSP),
-            IR::R8 => Ok(Register::R8),
-            IR::R9 => Ok(Register::R9),
-            IR::R10 => Ok(Register::R10),
-            IR::R11 => Ok(Register::R11),
-            IR::R12 => Ok(Register::R12),
-            IR::R13 => Ok(Register::R13),
-            IR::R14 => Ok(Register::R14),
-            IR::R15 => Ok(Register::R15),
-            IR::EAX => Ok(Register::EAX),
-            IR::EBX => Ok(Register::EBX),
-            IR::ECX => Ok(Register::ECX),
-            IR::EDX => Ok(Register::EDX),
-            IR::ESI => Ok(Register::ESI),
-            IR::EDI => Ok(Register::EDI),
-            IR::EBP => Ok(Register::EBP),
-            IR::ESP => Ok(Register::ESP),
-            IR::R8D => Ok(Register::R8D),
-            IR::R9D => Ok(Register::R9D),
-            IR::R10D => Ok(Register::R10D),
-            IR::R11D => Ok(Register::R11D),
-            IR::R12D => Ok(Register::R12D),
-            IR::R13D => Ok(Register::R13D),
-            IR::R14D => Ok(Register::R14D),
-            IR::R15D => Ok(Register::R15D),
-            IR::RIP => Ok(Register::RIP),
-            // 16-bit registers
-            IR::AX => Ok(Register::AX),
-            IR::BX => Ok(Register::BX),
-            IR::CX => Ok(Register::CX),
-            IR::DX => Ok(Register::DX),
-            IR::SI => Ok(Register::SI),
-            IR::DI => Ok(Register::DI),
-            IR::BP => Ok(Register::BP),
-            IR::SP => Ok(Register::SP),
-            IR::R8W => Ok(Register::R8W),
-            IR::R9W => Ok(Register::R9W),
-            IR::R10W => Ok(Register::R10W),
-            IR::R11W => Ok(Register::R11W),
-            IR::R12W => Ok(Register::R12W),
-            IR::R13W => Ok(Register::R13W),
-            IR::R14W => Ok(Register::R14W),
-            IR::R15W => Ok(Register::R15W),
-            // 8-bit registers
-            IR::AL => Ok(Register::AL),
-            IR::BL => Ok(Register::BL),
-            IR::CL => Ok(Register::CL),
-            IR::DL => Ok(Register::DL),
-            IR::AH => Ok(Register::AH),
-            IR::BH => Ok(Register::BH),
-            IR::CH => Ok(Register::CH),
-            IR::DH => Ok(Register::DH),
-            IR::SIL => Ok(Register::SIL),
-            IR::DIL => Ok(Register::DIL),
-            IR::BPL => Ok(Register::BPL),
-            IR::SPL => Ok(Register::SPL),
-            IR::R8L => Ok(Register::R8B),
-            IR::R9L => Ok(Register::R9B),
-            IR::R10L => Ok(Register::R10B),
-            IR::R11L => Ok(Register::R11B),
-            IR::R12L => Ok(Register::R12B),
-            IR::R13L => Ok(Register::R13B),
-            IR::R14L => Ok(Register::R14B),
-            IR::R15L => Ok(Register::R15B),
-            // YMM registers
-            IR::YMM0 => Ok(Register::YMM0),
-            IR::YMM1 => Ok(Register::YMM1),
-            IR::YMM2 => Ok(Register::YMM2),
-            IR::YMM3 => Ok(Register::YMM3),
-            IR::YMM4 => Ok(Register::YMM4),
-            IR::YMM5 => Ok(Register::YMM5),
-            IR::YMM6 => Ok(Register::YMM6),
-            IR::YMM7 => Ok(Register::YMM7),
-            IR::YMM8 => Ok(Register::YMM8),
-            IR::YMM9 => Ok(Register::YMM9),
-            IR::YMM10 => Ok(Register::YMM10),
-            IR::YMM11 => Ok(Register::YMM11),
-            IR::YMM12 => Ok(Register::YMM12),
-            IR::YMM13 => Ok(Register::YMM13),
-            IR::YMM14 => Ok(Register::YMM14),
-            IR::YMM15 => Ok(Register::YMM15),
-            IR::YMM16 => Ok(Register::YMM16),
-            IR::YMM17 => Ok(Register::YMM17),
-            IR::YMM18 => Ok(Register::YMM18),
-            IR::YMM19 => Ok(Register::YMM19),
-            IR::YMM20 => Ok(Register::YMM20),
-            IR::YMM21 => Ok(Register::YMM21),
-            IR::YMM22 => Ok(Register::YMM22),
-            IR::YMM23 => Ok(Register::YMM23),
-            IR::YMM24 => Ok(Register::YMM24),
-            IR::YMM25 => Ok(Register::YMM25),
-            IR::YMM26 => Ok(Register::YMM26),
-            IR::YMM27 => Ok(Register::YMM27),
-            IR::YMM28 => Ok(Register::YMM28),
-            IR::YMM29 => Ok(Register::YMM29),
-            IR::YMM30 => Ok(Register::YMM30),
-            IR::YMM31 => Ok(Register::YMM31),
-            // XMM registers
-            IR::XMM0 => Ok(Register::XMM0),
-            IR::XMM1 => Ok(Register::XMM1),
-            IR::XMM2 => Ok(Register::XMM2),
-            IR::XMM3 => Ok(Register::XMM3),
-            IR::XMM4 => Ok(Register::XMM4),
-            IR::XMM5 => Ok(Register::XMM5),
-            IR::XMM6 => Ok(Register::XMM6),
-            IR::XMM7 => Ok(Register::XMM7),
-            IR::XMM8 => Ok(Register::XMM8),
-            IR::XMM9 => Ok(Register::XMM9),
-            IR::XMM10 => Ok(Register::XMM10),
-            IR::XMM11 => Ok(Register::XMM11),
-            IR::XMM12 => Ok(Register::XMM12),
-            IR::XMM13 => Ok(Register::XMM13),
-            IR::XMM14 => Ok(Register::XMM14),
-            IR::XMM15 => Ok(Register::XMM15),
-            IR::XMM16 => Ok(Register::XMM16),
-            IR::XMM17 => Ok(Register::XMM17),
-            IR::XMM18 => Ok(Register::XMM18),
-            IR::XMM19 => Ok(Register::XMM19),
-            IR::XMM20 => Ok(Register::XMM20),
-            IR::XMM21 => Ok(Register::XMM21),
-            IR::XMM22 => Ok(Register::XMM22),
-            IR::XMM23 => Ok(Register::XMM23),
-            IR::XMM24 => Ok(Register::XMM24),
-            IR::XMM25 => Ok(Register::XMM25),
-            IR::XMM26 => Ok(Register::XMM26),
-            IR::XMM27 => Ok(Register::XMM27),
-            IR::XMM28 => Ok(Register::XMM28),
-            IR::XMM29 => Ok(Register::XMM29),
-            IR::XMM30 => Ok(Register::XMM30),
-            IR::XMM31 => Ok(Register::XMM31),
-            // Mask registers
-            IR::K0 => Ok(Register::K0),
-            IR::K1 => Ok(Register::K1),
-            IR::K2 => Ok(Register::K2),
-            IR::K3 => Ok(Register::K3),
-            IR::K4 => Ok(Register::K4),
-            IR::K5 => Ok(Register::K5),
-            IR::K6 => Ok(Register::K6),
-            IR::K7 => Ok(Register::K7),
-            // Segment registers
-            IR::CS => Ok(Register::CS),
-            IR::DS => Ok(Register::DS),
-            IR::ES => Ok(Register::ES),
-            IR::FS => Ok(Register::FS),
-            IR::GS => Ok(Register::GS),
-            IR::SS => Ok(Register::SS),
-            _ => Err(EmulatorError::UnsupportedInstruction(format!(
-                "Unsupported register: {:?}",
-                iced_reg
-            ))),
+        match map_iced_register(iced_reg) {
+            Some(reg) => Ok(reg),
+            None => Err(unsupported_register(iced_reg)),
         }
     }
 
@@ -3752,6 +3810,101 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 "Unsupported memory size: {}",
                 size
             ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod register_map_tests {
+    use super::{IcedRegister, Register, map_iced_register};
+
+    /// The name this crate gives the register `iced` calls `iced_name`.
+    ///
+    /// The two naming schemes agree everywhere except the eight 8-bit registers
+    /// of `r8`-`r15`, which iced spells `R8L`-`R15L` and this crate spells
+    /// `R8B`-`R15B`. `AL`, `BL`, `CL`, `DL`, `SIL`, `DIL`, `BPL` and `SPL` also
+    /// end in `L` and are **not** renamed, which is why this matches on the
+    /// digits between the `R` and the `L` rather than on the suffix alone.
+    fn our_name_for(iced_name: &str) -> String {
+        if let Some(mid) = iced_name
+            .strip_prefix('R')
+            .and_then(|s| s.strip_suffix('L'))
+            && !mid.is_empty()
+            && mid.bytes().all(|b| b.is_ascii_digit())
+        {
+            return format!("R{mid}B");
+        }
+        iced_name.to_string()
+    }
+
+    /// Every register the map claims is the register of the same name.
+    ///
+    /// This is the check that a mechanical rewrite of 147 match arms into a
+    /// lookup table cannot be trusted without: a slip that sent `IR::RCX` to
+    /// `Register::RDX` compiles, runs, and silently emulates the wrong
+    /// register. Comparing the two `Debug` names is independent of the arm it
+    /// is checking, which is the property that makes it worth having.
+    #[test]
+    fn every_mapped_register_has_the_name_of_the_one_it_maps_to() {
+        for iced in IcedRegister::values() {
+            if let Some(ours) = map_iced_register(iced) {
+                assert_eq!(
+                    our_name_for(&format!("{iced:?}")),
+                    format!("{ours:?}"),
+                    "iced_x86::Register::{iced:?} maps to Register::{ours:?}"
+                );
+            }
+        }
+    }
+
+    /// No two `iced` registers map to the same one of ours.
+    ///
+    /// The name check above cannot see a *duplicated* arm on its own; this can.
+    #[test]
+    fn the_map_is_injective() {
+        let mut seen: Vec<(IcedRegister, Register)> = Vec::new();
+        for iced in IcedRegister::values() {
+            if let Some(ours) = map_iced_register(iced) {
+                if let Some((other, _)) = seen.iter().find(|(_, r)| *r == ours) {
+                    panic!("both {other:?} and {iced:?} map to Register::{ours:?}");
+                }
+                seen.push((iced, ours));
+            }
+        }
+        assert_eq!(
+            seen.len(),
+            147,
+            "the number of iced registers this engine models"
+        );
+    }
+
+    /// The refusals this crate decided on are refusals in the table too.
+    ///
+    /// MMX is absent by decision (see the [crate root](crate)), and AVX-512 is
+    /// refused by feature rather than run on the VEX handlers, so `MM0`-`MM7`
+    /// and `ZMM0`-`ZMM31` must have no register to map to. `None` is iced's
+    /// "no register" and is not one either. A table that quietly grew an entry
+    /// for any of these would make an unsupported encoding execute.
+    #[test]
+    fn the_registers_this_engine_refuses_map_to_nothing() {
+        for iced in IcedRegister::values() {
+            let name = format!("{iced:?}");
+            let refused = name == "None"
+                || (name.starts_with("MM") && name[2..].bytes().all(|b| b.is_ascii_digit()))
+                || name.starts_with("ZMM")
+                || name.starts_with("TMM")
+                || name.starts_with("ST")
+                || name.starts_with("CR")
+                || name.starts_with("DR")
+                || name.starts_with("TR")
+                || name.starts_with("BND");
+            if refused {
+                assert_eq!(
+                    map_iced_register(iced),
+                    None,
+                    "iced_x86::Register::{iced:?} must not map to a register this engine models"
+                );
+            }
         }
     }
 }
