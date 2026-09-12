@@ -71,7 +71,8 @@ pub(crate) fn integer_indefinite(dst_bits: u32) -> i64 {
 
 /// The integer an x86 float-to-integer conversion produces from `value`, for a
 /// destination of `dst_bits` bits, rounding or truncating as the instruction
-/// says.
+/// says — and whether producing it was an **invalid operation**, which is to
+/// say whether the rounded value did not fit.
 ///
 /// Shared by the SSE `CVT*` family and by x87's `FIST`/`FISTP`, because the two
 /// rules that make this more than an `as` cast are the same for both.
@@ -88,12 +89,12 @@ pub(crate) fn integer_indefinite(dst_bits: u32) -> i64 {
 /// `f64::round` rounds ties *away from zero* and so disagrees on the halfway
 /// values (2.5 to 3 rather than to 2); [`RoundingMode::Nearest`] uses
 /// `round_ties_even`, which is what MXCSR RC = 00 actually does.
-pub(crate) fn float_to_int(value: f64, dst_bits: u32, mode: RoundingMode) -> i64 {
-    float_to_int_checked(value, dst_bits, mode).0
-}
-
-/// [`float_to_int`]'s answer, and whether producing it was an **invalid
-/// operation** — which is to say whether the rounded value did not fit.
+///
+/// **There used to be a `float_to_int` beside this that threw the flag away**,
+/// and every SSE conversion called it. Task 103 gave those handlers the
+/// invalid-operation flag they had been discarding — through
+/// `fp_exceptions::flagged_float_to_int`, which is the only caller that needs
+/// to know the rule — and the discarding wrapper had no callers left.
 ///
 /// The flag has to come from here rather than be reconstructed by the caller,
 /// because the indefinite value is not a reliable marker of overflow: it is the
@@ -174,8 +175,8 @@ impl RoundingMode {
     }
 
     /// Round `value` to an integral `f64` under this mode. A NaN or infinity
-    /// stays a NaN or infinity, so `float_to_int`'s range test routes it to the
-    /// integer indefinite exactly as before, and the `ROUND*` handlers route a
+    /// stays a NaN or infinity, so `float_to_int_checked`'s range test routes it
+    /// to the integer indefinite exactly as before, and the `ROUND*` handlers route a
     /// NaN through the SDM's quieting rule before ever reaching here.
     pub(crate) fn round(self, value: f64) -> f64 {
         match self {

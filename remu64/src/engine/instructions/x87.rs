@@ -571,7 +571,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// FIST / FISTP: round ST(0) to an integer and store it, popping for the
     /// P forms.
     ///
-    /// The out-of-range answer is `float_to_int`'s, shared with the SSE
+    /// The out-of-range answer is `float_to_int_checked`'s, shared with the SSE
     /// conversions: the integer indefinite rather than a saturated value when
     /// the result does not fit. At 16 bits that indefinite is `0x8000`, which
     /// is why the width has to reach the conversion rather than being applied
@@ -657,8 +657,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// The pop is unconditional: there is no non-popping form, unlike
     /// `FIST`/`FISTP`.
     ///
-    /// Out of range is `float_to_int`'s answer, the integer indefinite, not a
-    /// saturated value — see [`execute_fist`](Self::execute_fist), whose note
+    /// Out of range is `float_to_int_checked`'s answer, the integer indefinite,
+    /// not a saturated value — see [`execute_fist`](Self::execute_fist), whose note
     /// on why the width has to reach the conversion applies here unchanged.
     ///
     /// The precision exception (PE) an inexact store raises is not modelled,

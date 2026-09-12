@@ -74,33 +74,23 @@ struct Rule {
 
 /// Every family whose `MXCSR[5:0]` this suite does not yet compare.
 ///
-/// This list **is** the handover. Task 102 implemented scope items 1 and 2 —
+/// This list **is** the handover, and it has shrunk twice. Task 102 implemented
 /// the scalar and packed forms of add, subtract, multiply, divide and square
-/// root, in both their SSE and their VEX encodings — and stopped there. What
-/// follows is everything it did not reach, each with the reason it was not
-/// reached, so that whoever finishes the job has a list rather than a search.
+/// root, in both their SSE and their VEX encodings, and recorded eight rules
+/// for what it did not reach. Task 103 closed three of those eight — the
+/// conversions, the SSE3 horizontal and alternating forms, and `MIN`/`MAX` —
+/// because all three said in their own words that they were *unfinished* rather
+/// than hard, and each is now derived in `fp_exceptions` and compared here. Its
+/// rule was deleted as it was closed, which is the discipline this file needs:
+/// a rule left behind for a family that now compares is the same defect as a
+/// missing rule for one that does not.
+///
+/// **The five that remain are the five that have an argument**, not the five
+/// nobody got to. Each says what would have to be known before its flags could
+/// be derived — a predicate table, an immediate bit, an addition order the SDM
+/// leaves open, a single rounding at the end of a fused operation, a value that
+/// is not architecturally specified at all — and none of that is a wiring job.
 static RULES: &[Rule] = &[
-    Rule {
-        mnemonics: &[
-            Mnemonic::Minps,
-            Mnemonic::Minpd,
-            Mnemonic::Minss,
-            Mnemonic::Minsd,
-            Mnemonic::Maxps,
-            Mnemonic::Maxpd,
-            Mnemonic::Maxss,
-            Mnemonic::Maxsd,
-            Mnemonic::Vminps,
-            Mnemonic::Vminpd,
-            Mnemonic::Vminss,
-            Mnemonic::Vminsd,
-            Mnemonic::Vmaxps,
-            Mnemonic::Vmaxpd,
-            Mnemonic::Vmaxss,
-            Mnemonic::Vmaxsd,
-        ],
-        reason: "MIN and MAX raise IE for a *quiet* NaN operand as well as a signalling one - 'if only one value is a NaN (SNaN or QNaN) for this instruction, the second operand is written to the result' and the invalid-operation exception is signalled either way - which is the one place in the ISA where a QNaN is not merely propagated. Deriving that needs no new arithmetic, only a rule of its own, but it is not add/subtract/multiply/divide/square-root and so is outside task 102's scope items 1 and 2.",
-    },
     Rule {
         mnemonics: &[
             Mnemonic::Cmpps,
@@ -124,51 +114,6 @@ static RULES: &[Rule] = &[
     },
     Rule {
         mnemonics: &[
-            Mnemonic::Cvtsi2ss,
-            Mnemonic::Cvtsi2sd,
-            Mnemonic::Cvtss2sd,
-            Mnemonic::Cvtsd2ss,
-            Mnemonic::Cvtps2pd,
-            Mnemonic::Cvtpd2ps,
-            Mnemonic::Cvtdq2ps,
-            Mnemonic::Cvtdq2pd,
-            Mnemonic::Cvtps2dq,
-            Mnemonic::Cvtpd2dq,
-            Mnemonic::Cvttps2dq,
-            Mnemonic::Cvttpd2dq,
-            Mnemonic::Cvtss2si,
-            Mnemonic::Cvtsd2si,
-            Mnemonic::Cvttss2si,
-            Mnemonic::Cvttsd2si,
-            Mnemonic::Cvtpi2ps,
-            Mnemonic::Cvtpi2pd,
-            Mnemonic::Cvtps2pi,
-            Mnemonic::Cvtpd2pi,
-            Mnemonic::Cvttps2pi,
-            Mnemonic::Cvttpd2pi,
-            Mnemonic::Vcvtsi2ss,
-            Mnemonic::Vcvtsi2sd,
-            Mnemonic::Vcvtss2sd,
-            Mnemonic::Vcvtsd2ss,
-            Mnemonic::Vcvtps2pd,
-            Mnemonic::Vcvtpd2ps,
-            Mnemonic::Vcvtdq2ps,
-            Mnemonic::Vcvtdq2pd,
-            Mnemonic::Vcvtps2dq,
-            Mnemonic::Vcvtpd2dq,
-            Mnemonic::Vcvttps2dq,
-            Mnemonic::Vcvttpd2dq,
-            Mnemonic::Vcvtss2si,
-            Mnemonic::Vcvtsd2si,
-            Mnemonic::Vcvttss2si,
-            Mnemonic::Vcvttsd2si,
-            Mnemonic::Vcvtph2ps,
-            Mnemonic::Vcvtps2ph,
-        ],
-        reason: "Task 102's scope item 3, and the one it ran out of pass before reaching. The float-to-integer half already knows when it is invalid - float_to_int_checked returns that flag and the handlers already act on it to produce the integer indefinite - so IE is a wire away; the float-to-float and integer-to-float halves need PE, which is the same representability question fp_exceptions already answers for arithmetic but asked of a value changing format rather than of a result. Neither is written, so neither is compared.",
-    },
-    Rule {
-        mnemonics: &[
             Mnemonic::Roundps,
             Mnemonic::Roundpd,
             Mnemonic::Roundss,
@@ -179,23 +124,6 @@ static RULES: &[Rule] = &[
             Mnemonic::Vroundsd,
         ],
         reason: "ROUND* signals PE when the result differs from the source, unless imm8[3] - the suppress-precision bit - is set, so the flag depends on an immediate as well as on the values. Not one of the five arithmetic operations task 102 scoped, and its rounding already comes from two different sources depending on imm8[2], which is a second interaction nobody has measured the flags under.",
-    },
-    Rule {
-        mnemonics: &[
-            Mnemonic::Haddps,
-            Mnemonic::Haddpd,
-            Mnemonic::Hsubps,
-            Mnemonic::Hsubpd,
-            Mnemonic::Addsubps,
-            Mnemonic::Addsubpd,
-            Mnemonic::Vhaddps,
-            Mnemonic::Vhaddpd,
-            Mnemonic::Vhsubps,
-            Mnemonic::Vhsubpd,
-            Mnemonic::Vaddsubps,
-            Mnemonic::Vaddsubpd,
-        ],
-        reason: "The SSE3 horizontal and alternating families are additions and subtractions, so the per-lane rule fp_exceptions already implements is the right one - what is missing is only the wiring, because these handlers pair their lanes through map_horizontal and map_addsub rather than through map_packed and so were not reached by the change that wired the four packed forms. The nearest thing to scope item 2 that task 102 did not do.",
     },
     Rule {
         mnemonics: &[
@@ -455,11 +383,16 @@ mod tests {
     }
 
     /// **The boundary, stated as code.** The five operations task 102
-    /// implemented compare; the families it did not, do not.
+    /// implemented and the three families task 103 added compare; the five that
+    /// still carry a reason do not.
     ///
     /// This is the assertion that would go red if somebody quietly added an
     /// implemented family to `RULES` to make a divergence go away — which is
     /// the failure mode `exclusions.rs` was written after three instances of.
+    /// It moves when the boundary moves, in the same commit: task 103 promoted
+    /// `maxsd`, `cvtsi2sd` and `haddps` out of the second list rather than
+    /// deleting them from it, because a family that has *stopped* needing a
+    /// reason is exactly what this test exists to notice.
     #[test]
     fn the_implemented_families_compare_and_the_rest_do_not() {
         for (name, blob) in [
@@ -473,6 +406,14 @@ mod tests {
             ("vsqrtss", asm(|a| a.vsqrtss(xmm0, xmm1, xmm2))),
             ("integer add", asm(|a| a.add(rax, rcx))),
             ("pxor", asm(|a| a.pxor(xmm0, xmm1))),
+            ("cvtsi2sd", asm(|a| a.cvtsi2sd(xmm0, rcx))),
+            ("cvtsd2ss", asm(|a| a.cvtsd2ss(xmm0, xmm1))),
+            ("cvttps2dq", asm(|a| a.cvttps2dq(xmm0, xmm1))),
+            ("vcvtsd2si", asm(|a| a.vcvtsd2si(ecx, xmm1))),
+            ("haddps", asm(|a| a.haddps(xmm0, xmm1))),
+            ("vaddsubpd", asm(|a| a.vaddsubpd(xmm0, xmm1, xmm2))),
+            ("maxsd", asm(|a| a.maxsd(xmm0, xmm1))),
+            ("vminps ymm", asm(|a| a.vminps(ymm0, ymm1, ymm2))),
         ] {
             assert!(
                 unmodelled(&blob, false).is_none(),
@@ -480,10 +421,7 @@ mod tests {
             );
         }
         for (name, blob) in [
-            ("maxsd", asm(|a| a.maxsd(xmm0, xmm1))),
-            ("cvtsi2sd", asm(|a| a.cvtsi2sd(xmm0, rcx))),
             ("roundps", asm(|a| a.roundps(xmm0, xmm1, 0))),
-            ("haddps", asm(|a| a.haddps(xmm0, xmm1))),
             ("dpps", asm(|a| a.dpps(xmm0, xmm1, 0xFF))),
             ("rcpps", asm(|a| a.rcpps(xmm0, xmm1))),
             ("ucomisd", asm(|a| a.ucomisd(xmm0, xmm1))),
@@ -500,9 +438,15 @@ mod tests {
     /// sequence, and `MXCSR` is one register that all of it writes to.
     #[test]
     fn one_unmodelled_instruction_in_a_sequence_declines_the_whole_case() {
+        // `MAXSD` stood here until task 103 implemented it, at which point this
+        // assertion was inverted rather than deleted: the property it states is
+        // about *sequences* and is unchanged, and the only thing that had to
+        // move was which instruction is still unmodelled. `DPPS` is, and its
+        // reason - the SDM leaves the intermediate addition order partly
+        // unspecified - is one of the five task 103 deliberately did not touch.
         let blob = asm(|a| {
             a.addsd(xmm0, xmm1)?;
-            a.maxsd(xmm0, xmm2)
+            a.dpps(xmm0, xmm2, 0xFF)
         });
         assert!(
             unmodelled(&blob, false).is_some(),

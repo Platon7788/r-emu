@@ -81,11 +81,26 @@
 //!   directed mode would need both to change together. `PE` is not affected —
 //!   a result is representable or it is not, whichever way a mode would have
 //!   rounded it.
+//! * **Directed rounding for the conversions, with one exception.** The same
+//!   limit reaches [`convert_float_flags`] and [`int_to_float_flags`], which
+//!   decide `OE` and `UE` through the same [`round_rne`]: under `RC = 01` a
+//!   double a hair above the largest finite single narrows to that single
+//!   rather than to an infinity, and does not overflow, where this says it
+//!   does. The window is one ulp wide and no drawn operand has landed in it.
+//!   The exception is [`flagged_float_to_int`], which takes the mode as an
+//!   argument and asks `mode.round(value) == value`, so its `PE` is correct in
+//!   all four modes — it has to be, because that is the direction where the
+//!   mode decides the *flag* and not merely the last bit: `CVTSD2SI eax` of
+//!   `2147483647.5` rounds out of range and reports `IE` under `RC = 00`, and
+//!   truncates back into range and reports `PE` under `RC = 11`. Both are
+//!   measured in `tests/mxcsr_sticky_probe.rs`.
 
 use std::cell::Cell;
 use std::ops::{Add, Div, Mul, Sub};
 
-use super::{RoundingMode, SseFloat, sse_binary, sse_unary};
+use super::{
+    RoundingMode, SseFloat, float_to_int_checked, sse_binary, sse_max, sse_min, sse_unary,
+};
 use crate::HookManager;
 use crate::engine::ExecutionContext;
 use crate::memory::MemoryTrait;
@@ -539,6 +554,151 @@ pub(crate) fn sqrt_flags<T: SseFloat>(src: T) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
+// The conversions.
+// ---------------------------------------------------------------------------
+//
+// Three directions with three different rules, and the warning in task 103's
+// brief — "do not assume one helper covers all three; if one does, prove it" —
+// is answered here rather than assumed either way. **Two of the three share
+// [`result_flags`] and the third cannot**, and the measurement that settles it
+// is in `tests/mxcsr_sticky_probe.rs`:
+//
+// * float to float and integer to float both ask "is this exact value one the
+//   destination format can hold, and if not, where does it round to" — which is
+//   [`result_flags`]'s whole question, unchanged. `CVTSD2SS` of the largest
+//   subnormal double reports `DE|UE|PE` and of `2^-140` reports nothing at all,
+//   which is the same tiny-but-exact rule `MULSD MIN_POSITIVE, 0.5` obeys.
+// * float to *integer* cannot, and differs in two ways that are not
+//   presentational. It raises **no `DE`** — `CVTSD2SI` of the largest subnormal
+//   double reports `PE` alone, and `CVTPS2DQ` of a subnormal single likewise —
+//   and its `IE` is **exclusive of `PE`**: `CVTSD2SI eax, 2147483647.5` is both
+//   inexact and out of range and the host reports `IE` by itself. Every other
+//   rule in this file treats `OE` and `UE` as implying `PE`; this one treats
+//   `IE` as replacing it.
+
+/// Everything `CVTSS2SD`/`CVTSD2SS`/`CVTPS2PD`/`CVTPD2PS` and their VEX forms
+/// raise for one lane: a value changing format from `S` to `D`.
+///
+/// The widening direction is the same code and is always quiet for a finite
+/// operand, because every `S` value is exactly a `D` value — [`representable`]
+/// says so for all three of its conditions at once, and a test below pins it.
+/// It is *not* always quiet overall: a subnormal single is a denormal operand
+/// however wide the destination is, and `CVTSS2SD` of one reports `DE`.
+pub(crate) fn convert_float_flags<S: SseFloat, D: SseFloat>(src: S) -> u32 {
+    let a = classify(src);
+    if a.class == Class::SignallingNan {
+        return IE;
+    }
+    if a.is_nan() {
+        // Propagated, quieted, and nothing raised — the same rule the binary
+        // operations follow.
+        return 0;
+    }
+    let mut flags = 0;
+    if a.subnormal {
+        flags |= DE;
+    }
+    if !a.is_finite() {
+        // An infinity converts to an infinity. `subnormal` is false here, so
+        // this returns nothing; it is written as `flags` rather than `0`
+        // because the reason is that there is nothing to add, not that the
+        // denormal test above did not happen.
+        return flags;
+    }
+    // A zero reaches `result_flags` with `mant == 0` and comes back quiet,
+    // which is why it needs no branch of its own.
+    flags
+        | result_flags::<D>(Exact {
+            mant: a.fin.mant,
+            exp: a.fin.exp,
+            sticky: false,
+        })
+}
+
+/// Everything `CVTSI2SS`/`CVTSI2SD`/`CVTDQ2PS`/`CVTDQ2PD` and their VEX forms
+/// raise: `PE`, when the integer does not fit the destination's significand,
+/// and nothing else.
+///
+/// There is no operand to be a NaN, an infinity or a denormal, and no `i64` is
+/// large enough to overflow a single — `2^63` against a maximum of about
+/// `2^128` — so the `OE` and `UE` arms of [`result_flags`] are unreachable from
+/// here. Going through it anyway rather than writing "inexact if the integer has
+/// more than `PREC` significant bits" keeps one encoding of the representability
+/// rule instead of two, which is the same argument the lane helpers below make.
+pub(crate) fn int_to_float_flags<D: SseFloat>(int: i64) -> u32 {
+    result_flags::<D>(Exact {
+        mant: u128::from(int.unsigned_abs()),
+        exp: 0,
+        sticky: false,
+    })
+}
+
+/// Everything `CVT[T]SS2SI`, `CVT[T]SD2SI`, `CVT[T]PS2DQ` and `CVT[T]PD2DQ`
+/// raise for one lane, and the integer they produce.
+///
+/// `invalid` comes from [`float_to_int_checked`] rather than being derived a
+/// second time here: that function already answers "did the rounded value fit",
+/// the handlers already act on its answer to produce the integer indefinite,
+/// and a second derivation is a second place for the boundary — `-2^63` fits
+/// and `+2^63` does not — to be wrong. Task 102's registry called this "a wire
+/// away", and this is the wire.
+///
+/// **A single-precision source is widened to `f64` by the caller and that is not
+/// an approximation.** Every `f32` is exactly an `f64`, so "does rounding change
+/// the value" is the same question at either width; and the rule names no other
+/// property of the source format, because the one that would differ — the
+/// denormal-operand exception — is not raised by this direction at all.
+/// Measured: `CVTSS2SI eax, <largest subnormal single>` reports `PE` alone.
+pub(crate) fn flagged_float_to_int(
+    flags: &FpFlags,
+    value: f64,
+    dst_bits: u32,
+    mode: RoundingMode,
+) -> i64 {
+    let (int, invalid) = float_to_int_checked(value, dst_bits, mode);
+    flags.raise(if invalid {
+        // Not `IE | PE`, even when the value that did not fit was also
+        // inexact. Measured on the host: `CVTSD2SI eax, 2147483647.5` rounds
+        // to 2^31, does not fit, and reports `IE` by itself.
+        IE
+    } else if mode.round(value) == value {
+        0
+    } else {
+        PE
+    });
+    int
+}
+
+// ---------------------------------------------------------------------------
+// MIN and MAX.
+// ---------------------------------------------------------------------------
+
+/// Everything `MINPS`/`MAXPD`/`MINSS`/`MAXSD` and their twelve siblings raise
+/// for one lane.
+///
+/// **The one place in the ISA where a quiet NaN is not merely propagated.** The
+/// SDM: "*If only one value is a NaN (SNaN or QNaN) for this instruction, the
+/// second operand ... is written to the result*", and the invalid-operation
+/// exception is signalled either way. So this is the only rule in this file
+/// whose `IE` test does not distinguish the two NaN classes — and it is
+/// measured, not read: `MINSD qnan, 1.0` reports `IE` on the host, where
+/// `ADDSD qnan, 1.0` reports nothing.
+///
+/// Everything else about it is short. There is no arithmetic, so no result to
+/// be inexact, tiny or too large: `MAXSD` of the two infinities is one of them
+/// and raises nothing. What remains is `DE` for a denormal operand — and a NaN
+/// suppresses that, the same way it does for the binary operations, which is
+/// why `MINSD qnan, <subnormal>` reports `IE` alone rather than `IE|DE`.
+pub(crate) fn min_max_flags<T: SseFloat>(src1: T, src2: T) -> u32 {
+    let a = classify(src1);
+    let b = classify(src2);
+    if a.is_nan() || b.is_nan() {
+        return IE;
+    }
+    if a.subnormal || b.subnormal { DE } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
 // The lane helpers the handlers actually call.
 // ---------------------------------------------------------------------------
 //
@@ -576,6 +736,18 @@ pub(crate) fn flagged_div<T: SseFloat + Div<Output = T>>(flags: &FpFlags, x: T, 
 pub(crate) fn flagged_sqrt<T: SseFloat>(flags: &FpFlags, mode: RoundingMode, x: T) -> T {
     flags.raise(sqrt_flags(x));
     sse_unary(x, |v| v.sqrt_rounded(mode))
+}
+
+/// One lane of a maximum, and its exceptions.
+pub(crate) fn flagged_max<T: SseFloat + PartialOrd>(flags: &FpFlags, x: T, y: T) -> T {
+    flags.raise(min_max_flags(x, y));
+    sse_max(x, y)
+}
+
+/// One lane of a minimum, and its exceptions.
+pub(crate) fn flagged_min<T: SseFloat + PartialOrd>(flags: &FpFlags, x: T, y: T) -> T {
+    flags.raise(min_max_flags(x, y));
+    sse_min(x, y)
 }
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
@@ -723,6 +895,171 @@ mod tests {
             "the root of 4 is 2"
         );
         assert!(exact_sqrt::<f64>(classify(2.0f64).fin).sticky);
+    }
+
+    /// **The claim task 103's brief asked to be proved rather than assumed:**
+    /// one helper serves float-to-float in *both* directions, and it is the
+    /// same [`result_flags`] the arithmetic uses.
+    ///
+    /// Widening is always exact for a finite operand — not by a special case in
+    /// [`convert_float_flags`], but because every single-precision value passes
+    /// all three of [`representable`]'s tests at double precision. That is
+    /// checked here at the significand's widest, at the top of the range and at
+    /// the very bottom of it, so the property is measured rather than restated.
+    #[test]
+    fn widening_is_exact_for_every_finite_single_and_narrowing_is_not() {
+        for value in [
+            1.0f32,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::from_bits(0x007F_FFFF),
+            -0.0,
+        ] {
+            assert_eq!(
+                convert_float_flags::<f32, f64>(value) & (PE | OE | UE),
+                0,
+                "{value:e} is exactly a double, so widening it rounds nothing"
+            );
+        }
+        assert_eq!(
+            convert_float_flags::<f32, f64>(f32::from_bits(1)),
+            DE,
+            "a subnormal single is a denormal operand however wide the destination is"
+        );
+        // And the same function narrowing, where all four of the numeric flags
+        // are reachable.
+        assert_eq!(convert_float_flags::<f64, f32>(1.0), 0);
+        assert_eq!(convert_float_flags::<f64, f32>(1.0 / 3.0), PE);
+        assert_eq!(convert_float_flags::<f64, f32>(f64::MAX), PE | OE);
+        assert_eq!(
+            convert_float_flags::<f64, f32>(f64::from_bits(0x3370_0000_0000_0000)),
+            PE | UE,
+            "2^-200 is far below the smallest single and flushes to zero"
+        );
+        assert_eq!(
+            convert_float_flags::<f64, f32>(f64::from_bits(0x3730_0000_0000_0000)),
+            0,
+            "2^-140 is tiny at single precision and exactly a subnormal one, so it is not an underflow - the same rule MULSD MIN_POSITIVE, 0.5 obeys"
+        );
+        assert_eq!(
+            convert_float_flags::<f64, f32>(f64::from_bits(0x000F_FFFF_FFFF_FFFF)),
+            DE | UE | PE,
+            "the largest subnormal double is a denormal operand *and* underflows to zero"
+        );
+    }
+
+    /// The NaN rules, which differ between the conversions and MIN/MAX and are
+    /// the reason the two cannot share a preamble.
+    #[test]
+    fn a_quiet_nan_is_invalid_for_min_and_max_and_for_nothing_else_here() {
+        assert_eq!(min_max_flags(f64::NAN, 1.0), IE);
+        assert_eq!(min_max_flags(1.0, f64::NAN), IE);
+        assert_eq!(
+            min_max_flags(f64::from_bits(0x7FF0_0000_0000_0001), 1.0),
+            IE
+        );
+        assert_eq!(
+            convert_float_flags::<f64, f32>(f64::NAN),
+            0,
+            "a conversion propagates a quiet NaN and raises nothing"
+        );
+        assert_eq!(binary_flags(FpOp::Add, f64::NAN, 1.0), 0);
+        assert_eq!(
+            min_max_flags(f64::NAN, f64::from_bits(0x000F_FFFF_FFFF_FFFF)),
+            IE,
+            "and a NaN suppresses the denormal-operand report, as everywhere else in this file"
+        );
+    }
+
+    /// MIN and MAX raise nothing numeric: there is no result to round.
+    #[test]
+    fn min_and_max_raise_only_invalid_and_denormal() {
+        assert_eq!(min_max_flags(1.0f64, 2.0), 0);
+        assert_eq!(min_max_flags(f64::INFINITY, f64::NEG_INFINITY), 0);
+        assert_eq!(min_max_flags(0.0f64, -0.0), 0);
+        assert_eq!(min_max_flags(f64::MAX, f64::MAX), 0);
+        assert_eq!(min_max_flags(f64::from_bits(1), 1.0), DE);
+        assert_eq!(min_max_flags(1.0f32, f32::from_bits(1)), DE);
+        // And "denormal" is a question about the operand's *own* format. The
+        // smallest subnormal single is an ordinary normal double, so widening
+        // it before asking is a different question with a different answer -
+        // which is why `min_max_flags` is generic over the lane type rather
+        // than taking everything as an `f64`.
+        assert_eq!(min_max_flags(1.0f64, f64::from(f32::from_bits(1))), 0);
+    }
+
+    /// Integer to float is `PE` and nothing else, and it is `PE` exactly when
+    /// the integer has more significant bits than the destination's
+    /// significand.
+    #[test]
+    fn an_integer_is_inexact_exactly_when_it_does_not_fit_the_significand() {
+        assert_eq!(int_to_float_flags::<f64>(0), 0);
+        assert_eq!(int_to_float_flags::<f64>(1), 0);
+        assert_eq!(int_to_float_flags::<f64>(-1), 0);
+        assert_eq!(int_to_float_flags::<f64>(1 << 53), 0);
+        assert_eq!(int_to_float_flags::<f64>((1 << 53) + 1), PE);
+        assert_eq!(int_to_float_flags::<f64>(-((1 << 53) + 1)), PE);
+        assert_eq!(int_to_float_flags::<f64>(i64::MIN), 0, "-2^63 is one bit");
+        assert_eq!(int_to_float_flags::<f64>(i64::MAX), PE);
+        assert_eq!(int_to_float_flags::<f32>(1 << 24), 0);
+        assert_eq!(int_to_float_flags::<f32>((1 << 24) + 1), PE);
+        assert_eq!(
+            int_to_float_flags::<f32>(i64::MAX) & (OE | UE),
+            0,
+            "no i64 is large enough to overflow a single, so those arms are unreachable"
+        );
+    }
+
+    /// Float to integer, the direction that does **not** share
+    /// [`result_flags`]: no `DE` for a denormal source, and an `IE` that
+    /// excludes `PE` rather than implying it.
+    #[test]
+    fn float_to_integer_reports_no_denormal_and_never_invalid_with_inexact() {
+        // The two sides of a 64-bit destination's range boundary, as bit
+        // patterns: `-2^63` is the last value in range and `+2^63` the first
+        // one out of it, and a decimal literal for either is 19 digits of
+        // precision an `f64` does not need.
+        const TWO_POW_63: f64 = f64::from_bits(0x43E0_0000_0000_0000);
+        const NEG_TWO_POW_63: f64 = f64::from_bits(0xC3E0_0000_0000_0000);
+        let take = |value: f64, dst_bits: u32, mode: RoundingMode| {
+            let flags = FpFlags::new();
+            let int = flagged_float_to_int(&flags, value, dst_bits, mode);
+            (int, flags.take())
+        };
+        assert_eq!(take(1.0, 64, RoundingMode::Nearest).1, 0);
+        assert_eq!(take(1.5, 64, RoundingMode::Nearest), (2, PE));
+        assert_eq!(take(2.5, 64, RoundingMode::Nearest), (2, PE));
+        assert_eq!(take(1.5, 64, RoundingMode::Zero), (1, PE));
+        assert_eq!(take(-0.5, 64, RoundingMode::Zero), (0, PE));
+        assert_eq!(
+            take(
+                f64::from_bits(0x000F_FFFF_FFFF_FFFF),
+                64,
+                RoundingMode::Zero
+            )
+            .1,
+            PE,
+            "the largest subnormal double truncates to zero inexactly, and raises no DE - this direction has none"
+        );
+        assert_eq!(take(f64::NAN, 64, RoundingMode::Nearest).1, IE);
+        assert_eq!(take(f64::INFINITY, 32, RoundingMode::Zero).1, IE);
+        assert_eq!(
+            take(2147483647.5, 32, RoundingMode::Nearest).1,
+            IE,
+            "inexact *and* out of range, and the host reports IE alone"
+        );
+        assert_eq!(
+            take(2147483647.5, 32, RoundingMode::Zero),
+            (2147483647, PE),
+            "the same value truncated fits, and then it is merely inexact"
+        );
+        assert_eq!(
+            take(NEG_TWO_POW_63, 64, RoundingMode::Zero),
+            (i64::MIN, 0),
+            "-2^63 is the last value in range, exactly"
+        );
+        assert_eq!(take(TWO_POW_63, 64, RoundingMode::Zero).1, IE);
     }
 
     /// The far-apart shortcut, and the reason it is allowed to skip the

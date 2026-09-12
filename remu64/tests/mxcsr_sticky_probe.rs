@@ -33,6 +33,23 @@
 //! priority when two apply at once, whether a tiny-but-exact result raises
 //! `UE` — are on the record rather than assumed.
 //!
+//! # What task 103 added
+//!
+//! Task 102 measured the five arithmetic operations and left three families
+//! recorded in `differential/mxcsr_sticky.rs` as unfinished rather than hard.
+//! The second half of this file is their table: the conversions in all three
+//! directions, the SSE3 horizontal and alternating forms, and `MIN`/`MAX`. It
+//! needed three more probe macros because those families span every operand
+//! shape — xmm to xmm, xmm to a general-purpose register, and back — and
+//! because a conversion changes width, so there is no one Rust type an
+//! `inout(xmm_reg)` could carry for both ends of a `cvtsd2ss`.
+//!
+//! Four of its rows changed the code: float-to-integer raises no denormal
+//! exception at all; its invalid **replaces** inexact rather than accompanying
+//! it; a double that is exactly a subnormal single narrows with no flag; and
+//! `MIN`/`MAX` do raise the denormal exception, which their registry entry did
+//! not say.
+//!
 //! # The one thing that made it hard to write
 //!
 //! The flags are sticky, so a measurement is only about the instruction under
@@ -848,5 +865,748 @@ fn the_engine_accumulates_a_packed_operations_lanes() {
         spell(emulated),
         spell(host),
         "one MXCSR holds the union of what four lanes raised"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Task 103: the three families task 102 recorded as unfinished rather than
+// hard - the conversions, the SSE3 horizontal/alternating forms, and MIN/MAX.
+//
+// Everything below is measured the same way as above: `MXCSR` loaded
+// immediately before the subject and stored immediately after it, and the
+// thread's own `MXCSR` put back. The three macros differ only in where the
+// operands live, because these families span every combination - xmm to xmm,
+// xmm to a general-purpose register, and a general-purpose register to xmm.
+// ---------------------------------------------------------------------------
+
+/// A 128-bit probe whose subject names `xmm0` and `xmm1` literally.
+///
+/// The operands come from memory rather than from register constraints because
+/// the conversions change width: `cvtsd2ss` reads 64 bits and writes 32, so
+/// there is no single Rust type an `inout(xmm_reg)` could carry, and the upper
+/// bits of a narrowed result are part of what is being measured.
+macro_rules! probe128 {
+    ($name:ident, $insn:literal) => {
+        /// `(sticky flags, xmm0 afterwards)` for one execution with `MXCSR`
+        /// freshly cleared.
+        pub fn $name(a: [u64; 2], b: [u64; 2]) -> (u32, [u64; 2]) {
+            let inp: u32 = MXCSR_DEFAULT;
+            let mut outp: u32 = 0;
+            let mut saved: u32 = 0;
+            let mut x = a;
+            let y = b;
+            // SAFETY: as `probe2`. The block reads and writes only the locals
+            // through the pointers it is handed, clobbers xmm0 and xmm1 which
+            // it declares, and restores the thread's own MXCSR before it ends.
+            // `movups` needs no alignment.
+            unsafe {
+                std::arch::asm!(
+                    "stmxcsr [{save}]",
+                    "movups xmm0, [{xp}]",
+                    "movups xmm1, [{yp}]",
+                    "ldmxcsr [{inp}]",
+                    $insn,
+                    "stmxcsr [{out}]",
+                    "ldmxcsr [{save}]",
+                    "movups [{xp}], xmm0",
+                    save = in(reg) &raw mut saved,
+                    inp = in(reg) &raw const inp,
+                    out = in(reg) &raw mut outp,
+                    xp = in(reg) &raw mut x,
+                    yp = in(reg) &raw const y,
+                    out("xmm0") _,
+                    out("xmm1") _,
+                );
+            }
+            (outp & 0x3F, x)
+        }
+    };
+}
+
+/// A probe whose subject converts `xmm1` into `rax` (or `eax`).
+macro_rules! probe_to_gpr {
+    ($name:ident, $insn:literal) => {
+        /// `(sticky flags, rax afterwards)`.
+        pub fn $name(a: [u64; 2]) -> (u32, u64) {
+            let inp: u32 = MXCSR_DEFAULT;
+            let mut outp: u32 = 0;
+            let mut saved: u32 = 0;
+            let x = a;
+            let res: u64;
+            // SAFETY: as `probe128`, with rax declared as an output so the
+            // compiler does not expect to find anything of its own there.
+            unsafe {
+                std::arch::asm!(
+                    "stmxcsr [{save}]",
+                    "movups xmm1, [{xp}]",
+                    "ldmxcsr [{inp}]",
+                    $insn,
+                    "stmxcsr [{out}]",
+                    "ldmxcsr [{save}]",
+                    save = in(reg) &raw mut saved,
+                    inp = in(reg) &raw const inp,
+                    out = in(reg) &raw mut outp,
+                    xp = in(reg) &raw const x,
+                    out("xmm1") _,
+                    // `out` rather than `lateout`: the subject writes rax in the
+                    // middle of the block, so rax must not also be carrying one
+                    // of the pointer operands. Written as `lateout` the compiler
+                    // is free to put `{xp}` there, and the first version of this
+                    // probe crashed with an access violation for exactly that.
+                    out("rax") res,
+                );
+            }
+            (outp & 0x3F, res)
+        }
+    };
+}
+
+/// A probe whose subject converts `rax` into `xmm0`.
+macro_rules! probe_from_gpr {
+    ($name:ident, $insn:literal) => {
+        /// `(sticky flags, xmm0 afterwards)`.
+        pub fn $name(int: u64) -> (u32, [u64; 2]) {
+            let inp: u32 = MXCSR_DEFAULT;
+            let mut outp: u32 = 0;
+            let mut saved: u32 = 0;
+            let mut x = [0u64; 2];
+            // SAFETY: as `probe128`.
+            unsafe {
+                std::arch::asm!(
+                    "stmxcsr [{save}]",
+                    "pxor xmm0, xmm0",
+                    "ldmxcsr [{inp}]",
+                    $insn,
+                    "stmxcsr [{out}]",
+                    "ldmxcsr [{save}]",
+                    "movups [{xp}], xmm0",
+                    save = in(reg) &raw mut saved,
+                    inp = in(reg) &raw const inp,
+                    out = in(reg) &raw mut outp,
+                    xp = in(reg) &raw mut x,
+                    out("xmm0") _,
+                    in("rax") int,
+                );
+            }
+            (outp & 0x3F, x)
+        }
+    };
+}
+
+probe128!(minsd_p, "minsd xmm0, xmm1");
+probe128!(maxsd_p, "maxsd xmm0, xmm1");
+probe128!(minss_p, "minss xmm0, xmm1");
+probe128!(maxss_p, "maxss xmm0, xmm1");
+probe128!(minps_p, "minps xmm0, xmm1");
+probe128!(haddps_p, "haddps xmm0, xmm1");
+probe128!(haddpd_p, "haddpd xmm0, xmm1");
+probe128!(hsubps_p, "hsubps xmm0, xmm1");
+probe128!(hsubpd_p, "hsubpd xmm0, xmm1");
+probe128!(addsubps_p, "addsubps xmm0, xmm1");
+probe128!(addsubpd_p, "addsubpd xmm0, xmm1");
+probe128!(cvtss2sd_p, "cvtss2sd xmm0, xmm1");
+probe128!(cvtsd2ss_p, "cvtsd2ss xmm0, xmm1");
+probe128!(cvtps2pd_p, "cvtps2pd xmm0, xmm1");
+probe128!(cvtpd2ps_p, "cvtpd2ps xmm0, xmm1");
+probe128!(cvtdq2ps_p, "cvtdq2ps xmm0, xmm1");
+probe128!(cvtdq2pd_p, "cvtdq2pd xmm0, xmm1");
+probe128!(cvtps2dq_p, "cvtps2dq xmm0, xmm1");
+probe128!(cvttps2dq_p, "cvttps2dq xmm0, xmm1");
+probe128!(cvtpd2dq_p, "cvtpd2dq xmm0, xmm1");
+probe128!(cvttpd2dq_p, "cvttpd2dq xmm0, xmm1");
+probe_to_gpr!(cvtsd2si64_p, "cvtsd2si rax, xmm1");
+probe_to_gpr!(cvttsd2si64_p, "cvttsd2si rax, xmm1");
+probe_to_gpr!(cvtsd2si32_p, "cvtsd2si eax, xmm1");
+probe_to_gpr!(cvttsd2si32_p, "cvttsd2si eax, xmm1");
+probe_to_gpr!(cvtss2si32_p, "cvtss2si eax, xmm1");
+probe_to_gpr!(cvttss2si32_p, "cvttss2si eax, xmm1");
+probe_from_gpr!(cvtsi2sd64_p, "cvtsi2sd xmm0, rax");
+probe_from_gpr!(cvtsi2ss64_p, "cvtsi2ss xmm0, rax");
+probe_from_gpr!(cvtsi2sd32_p, "cvtsi2sd xmm0, eax");
+probe_from_gpr!(cvtsi2ss32_p, "cvtsi2ss xmm0, eax");
+
+/// A 128-bit operand holding two doubles.
+fn d2(lo: f64, hi: f64) -> [u64; 2] {
+    [lo.to_bits(), hi.to_bits()]
+}
+
+/// A 128-bit operand holding four singles.
+fn s4(v: [f32; 4]) -> [u64; 2] {
+    [
+        u64::from(v[0].to_bits()) | (u64::from(v[1].to_bits()) << 32),
+        u64::from(v[2].to_bits()) | (u64::from(v[3].to_bits()) << 32),
+    ]
+}
+
+/// A 128-bit operand holding four signed doublewords.
+fn i4(v: [i32; 4]) -> [u64; 2] {
+    [
+        u64::from(v[0] as u32) | (u64::from(v[1] as u32) << 32),
+        u64::from(v[2] as u32) | (u64::from(v[3] as u32) << 32),
+    ]
+}
+
+/// `2^-140`: a double a **single** can hold exactly, as a subnormal. Narrowing
+/// it is tiny and exact, which is the case that separates "the result came out
+/// subnormal" from "the result underflowed".
+const F32_SUBNORMAL_EXACT: f64 = f64::from_bits(0x3730_0000_0000_0000);
+/// `2^-200`: far below anything a single can represent, so narrowing it is tiny
+/// *and* inexact.
+const FAR_BELOW_F32: f64 = f64::from_bits(0x3370_0000_0000_0000);
+/// `+2^63` and `-2^63`, written as bit patterns because they are exactly the
+/// two sides of a 64-bit conversion's range boundary and a decimal literal for
+/// either is 19 digits of precision `f64` does not need. `-2^63` is the last
+/// value in range; `+2^63` is the first one out of it.
+const TWO_POW_63: f64 = f64::from_bits(0x43E0_0000_0000_0000);
+const NEG_TWO_POW_63: f64 = f64::from_bits(0xC3E0_0000_0000_0000);
+
+/// The task 103 table: what this processor raises for the conversions, the
+/// SSE3 horizontal and alternating forms, and MIN/MAX.
+#[test]
+fn print_the_task_103_host_table() {
+    println!("{:44} {:11} result", "op", "flags");
+    let qnan = f64::NAN;
+    let qnan32 = f32::NAN;
+    let one = 1.0f64;
+    let p60 = f64::from_bits(0x3C30_0000_0000_0000);
+    let p30 = f32::from_bits(0x3080_0000);
+    let mut rows: Vec<(String, u32, String)> = Vec::new();
+
+    macro_rules! r128 {
+        ($name:literal, $call:expr) => {{
+            let (flags, out) = $call;
+            rows.push((
+                $name.to_string(),
+                flags,
+                format!("{:016x}_{:016x}", out[1], out[0]),
+            ));
+        }};
+    }
+    macro_rules! rgpr {
+        ($name:literal, $call:expr) => {{
+            let (flags, out) = $call;
+            rows.push(($name.to_string(), flags, format!("{out:#018x}")));
+        }};
+    }
+
+    // MIN / MAX.
+    r128!("minsd 1.0, 2.0", minsd_p(d2(one, 0.0), d2(2.0, 0.0)));
+    r128!("minsd qnan, 1.0", minsd_p(d2(qnan, 0.0), d2(one, 0.0)));
+    r128!("minsd 1.0, qnan", minsd_p(d2(one, 0.0), d2(qnan, 0.0)));
+    r128!("minsd snan, 1.0", minsd_p(d2(SNAN64, 0.0), d2(one, 0.0)));
+    r128!("minsd 1.0, snan", minsd_p(d2(one, 0.0), d2(SNAN64, 0.0)));
+    r128!("minsd sub, 1.0", minsd_p(d2(SUB64, 0.0), d2(one, 0.0)));
+    r128!("minsd 1.0, sub", minsd_p(d2(one, 0.0), d2(SUB64, 0.0)));
+    r128!("minsd sub, sub", minsd_p(d2(SUB64, 0.0), d2(SUB64, 0.0)));
+    r128!("minsd qnan, sub", minsd_p(d2(qnan, 0.0), d2(SUB64, 0.0)));
+    r128!("minsd +0.0, -0.0", minsd_p(d2(0.0, 0.0), d2(-0.0, 0.0)));
+    r128!("maxsd qnan, 1.0", maxsd_p(d2(qnan, 0.0), d2(one, 0.0)));
+    r128!("maxsd 1.0, qnan", maxsd_p(d2(one, 0.0), d2(qnan, 0.0)));
+    r128!("maxsd snan, 1.0", maxsd_p(d2(SNAN64, 0.0), d2(one, 0.0)));
+    r128!("maxsd sub, 1.0", maxsd_p(d2(SUB64, 0.0), d2(one, 0.0)));
+    r128!(
+        "maxsd inf, -inf",
+        maxsd_p(d2(f64::INFINITY, 0.0), d2(f64::NEG_INFINITY, 0.0))
+    );
+    r128!(
+        "minss qnan, 1.0",
+        minss_p(s4([qnan32, 0.0, 0.0, 0.0]), s4([1.0, 0.0, 0.0, 0.0]))
+    );
+    r128!(
+        "maxss sub, 1.0",
+        maxss_p(s4([SUB32, 0.0, 0.0, 0.0]), s4([1.0, 0.0, 0.0, 0.0]))
+    );
+    r128!(
+        "minps [qnan,sub,1,1] [1,1,1,1]",
+        minps_p(s4([qnan32, SUB32, 1.0, 1.0]), s4([1.0, 1.0, 1.0, 1.0]))
+    );
+
+    // SSE3 horizontal and alternating.
+    r128!(
+        "haddps [inf,-inf,1,1] [1,1,1,1]",
+        haddps_p(
+            s4([f32::INFINITY, f32::NEG_INFINITY, 1.0, 1.0]),
+            s4([1.0, 1.0, 1.0, 1.0])
+        )
+    );
+    r128!(
+        "haddps [1,2^-30,1,1] [1,1,1,1]",
+        haddps_p(s4([1.0, p30, 1.0, 1.0]), s4([1.0, 1.0, 1.0, 1.0]))
+    );
+    r128!(
+        "haddps [sub,1,1,1] [1,1,1,1]",
+        haddps_p(s4([SUB32, 1.0, 1.0, 1.0]), s4([1.0, 1.0, 1.0, 1.0]))
+    );
+    r128!(
+        "haddpd [1,2^-60] [1,1]",
+        haddpd_p(d2(1.0, p60), d2(1.0, 1.0))
+    );
+    r128!(
+        "haddpd [snan,1] [1,1]",
+        haddpd_p(d2(SNAN64, 1.0), d2(1.0, 1.0))
+    );
+    r128!(
+        "hsubpd [1,1] [max,-max]",
+        hsubpd_p(d2(1.0, 1.0), d2(f64::MAX, -f64::MAX))
+    );
+    r128!(
+        "hsubps [1,2^-30,1,1] [1,1,1,1]",
+        hsubps_p(s4([1.0, p30, 1.0, 1.0]), s4([1.0, 1.0, 1.0, 1.0]))
+    );
+    r128!(
+        "addsubpd [1,1] [1,2^-60]",
+        addsubpd_p(d2(1.0, 1.0), d2(1.0, p60))
+    );
+    r128!(
+        "addsubpd [inf,1] [inf,1]",
+        addsubpd_p(d2(f64::INFINITY, 1.0), d2(f64::INFINITY, 1.0))
+    );
+    r128!(
+        "addsubps [1,1,1,1] [sub,1,1,1]",
+        addsubps_p(s4([1.0, 1.0, 1.0, 1.0]), s4([SUB32, 1.0, 1.0, 1.0]))
+    );
+
+    // Float to float.
+    r128!(
+        "cvtss2sd 1.0",
+        cvtss2sd_p(d2(0.0, 0.0), s4([1.0, 0.0, 0.0, 0.0]))
+    );
+    r128!(
+        "cvtss2sd snan32",
+        cvtss2sd_p(d2(0.0, 0.0), s4([SNAN32, 0.0, 0.0, 0.0]))
+    );
+    r128!(
+        "cvtss2sd qnan32",
+        cvtss2sd_p(d2(0.0, 0.0), s4([qnan32, 0.0, 0.0, 0.0]))
+    );
+    r128!(
+        "cvtss2sd sub32",
+        cvtss2sd_p(d2(0.0, 0.0), s4([SUB32, 0.0, 0.0, 0.0]))
+    );
+    r128!(
+        "cvtss2sd inf32",
+        cvtss2sd_p(d2(0.0, 0.0), s4([f32::INFINITY, 0.0, 0.0, 0.0]))
+    );
+    r128!("cvtsd2ss 1.0", cvtsd2ss_p(d2(0.0, 0.0), d2(1.0, 0.0)));
+    r128!("cvtsd2ss 1/3", cvtsd2ss_p(d2(0.0, 0.0), d2(1.0 / 3.0, 0.0)));
+    r128!(
+        "cvtsd2ss max64",
+        cvtsd2ss_p(d2(0.0, 0.0), d2(f64::MAX, 0.0))
+    );
+    r128!(
+        "cvtsd2ss 2^-140 (exact sub32)",
+        cvtsd2ss_p(d2(0.0, 0.0), d2(F32_SUBNORMAL_EXACT, 0.0))
+    );
+    r128!(
+        "cvtsd2ss 2^-200",
+        cvtsd2ss_p(d2(0.0, 0.0), d2(FAR_BELOW_F32, 0.0))
+    );
+    r128!("cvtsd2ss sub64", cvtsd2ss_p(d2(0.0, 0.0), d2(SUB64, 0.0)));
+    r128!("cvtsd2ss snan64", cvtsd2ss_p(d2(0.0, 0.0), d2(SNAN64, 0.0)));
+    r128!("cvtsd2ss qnan64", cvtsd2ss_p(d2(0.0, 0.0), d2(qnan, 0.0)));
+    r128!(
+        "cvtsd2ss min_pos64",
+        cvtsd2ss_p(d2(0.0, 0.0), d2(f64::MIN_POSITIVE, 0.0))
+    );
+    r128!(
+        "cvtps2pd [sub32,1,-,-]",
+        cvtps2pd_p(d2(0.0, 0.0), s4([SUB32, 1.0, 0.0, 0.0]))
+    );
+    r128!(
+        "cvtpd2ps [1/3, max64]",
+        cvtpd2ps_p(d2(0.0, 0.0), d2(1.0 / 3.0, f64::MAX))
+    );
+
+    // Integer to float.
+    r128!("cvtsi2sd 1", cvtsi2sd64_p(1));
+    r128!("cvtsi2sd 2^53+1", cvtsi2sd64_p((1u64 << 53) + 1));
+    r128!("cvtsi2sd 2^53", cvtsi2sd64_p(1u64 << 53));
+    r128!("cvtsi2ss 2^24+1", cvtsi2ss64_p((1u64 << 24) + 1));
+    r128!("cvtsi2ss 2^24", cvtsi2ss64_p(1u64 << 24));
+    r128!("cvtsi2sd32 -1", cvtsi2sd32_p(u64::from(u32::MAX)));
+    r128!("cvtsi2ss32 2^24+1", cvtsi2ss32_p((1u64 << 24) + 1));
+    r128!(
+        "cvtdq2ps [2^24+1,1,1,1]",
+        cvtdq2ps_p(d2(0.0, 0.0), i4([(1 << 24) + 1, 1, 1, 1]))
+    );
+    r128!(
+        "cvtdq2pd [2^24+1,1,-,-]",
+        cvtdq2pd_p(d2(0.0, 0.0), i4([(1 << 24) + 1, 1, 0, 0]))
+    );
+
+    // Float to integer.
+    r128!(
+        "cvtps2dq [1.5,2.5,1e30,qnan]",
+        cvtps2dq_p(d2(0.0, 0.0), s4([1.5, 2.5, 1e30, qnan32]))
+    );
+    r128!(
+        "cvttps2dq [1.5,2.5,1.0,1.0]",
+        cvttps2dq_p(d2(0.0, 0.0), s4([1.5, 2.5, 1.0, 1.0]))
+    );
+    r128!(
+        "cvtps2dq [sub32,1,1,1]",
+        cvtps2dq_p(d2(0.0, 0.0), s4([SUB32, 1.0, 1.0, 1.0]))
+    );
+    r128!(
+        "cvtpd2dq [1.5, 1.0]",
+        cvtpd2dq_p(d2(0.0, 0.0), d2(1.5, 1.0))
+    );
+    r128!(
+        "cvttpd2dq [1.5, 1e300]",
+        cvttpd2dq_p(d2(0.0, 0.0), d2(1.5, 1e300))
+    );
+
+    rgpr!("cvtsd2si64 1.0", cvtsd2si64_p(d2(1.0, 0.0)));
+    rgpr!("cvtsd2si64 1.5", cvtsd2si64_p(d2(1.5, 0.0)));
+    rgpr!("cvtsd2si64 2.5", cvtsd2si64_p(d2(2.5, 0.0)));
+    rgpr!("cvttsd2si64 1.5", cvttsd2si64_p(d2(1.5, 0.0)));
+    rgpr!("cvttsd2si64 -0.5", cvttsd2si64_p(d2(-0.5, 0.0)));
+    rgpr!("cvtsd2si64 qnan", cvtsd2si64_p(d2(qnan, 0.0)));
+    rgpr!("cvtsd2si64 snan", cvtsd2si64_p(d2(SNAN64, 0.0)));
+    rgpr!("cvtsd2si64 inf", cvtsd2si64_p(d2(f64::INFINITY, 0.0)));
+    rgpr!("cvtsd2si64 1e300", cvtsd2si64_p(d2(1e300, 0.0)));
+    rgpr!("cvtsd2si64 sub64", cvtsd2si64_p(d2(SUB64, 0.0)));
+    rgpr!(
+        "cvtsd2si64 -2^63 exactly",
+        cvtsd2si64_p(d2(NEG_TWO_POW_63, 0.0))
+    );
+    rgpr!("cvtsd2si64 2^63 exactly", cvtsd2si64_p(d2(TWO_POW_63, 0.0)));
+    rgpr!(
+        "cvtsd2si32 2147483647.5",
+        cvtsd2si32_p(d2(2147483647.5, 0.0))
+    );
+    rgpr!(
+        "cvtsd2si32 -2147483648.5",
+        cvtsd2si32_p(d2(-2147483648.5, 0.0))
+    );
+    rgpr!(
+        "cvttsd2si32 2147483647.5",
+        cvttsd2si32_p(d2(2147483647.5, 0.0))
+    );
+    rgpr!("cvtss2si32 1.5", cvtss2si32_p(s4([1.5, 0.0, 0.0, 0.0])));
+    rgpr!("cvtss2si32 sub32", cvtss2si32_p(s4([SUB32, 0.0, 0.0, 0.0])));
+    rgpr!("cvttss2si32 1e30", cvttss2si32_p(s4([1e30, 0.0, 0.0, 0.0])));
+
+    for (name, flags, result) in &rows {
+        println!("{name:44} {:11} {result}", spell(*flags));
+    }
+}
+
+/// [`engine_flags`] with a general-purpose source as well, for the two halves
+/// of the conversion family whose operand or result is not in a vector
+/// register: `CVTSI2SD xmm0, rax` reads one and `CVTSD2SI rax, xmm1` writes
+/// one.
+fn engine_flags_rax(
+    build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+    xmm0_in: u128,
+    xmm1_in: u128,
+    rax_in: u64,
+) -> u32 {
+    const CODE: u64 = 0x1000;
+    let mut engine: Engine<remu64::OwnedMemory> = Engine::new(EngineMode::Mode64);
+    engine
+        .memory
+        .map(CODE, 0x1000, Permission::ALL)
+        .expect("map the code page");
+    let mut a = CodeAssembler::new(64).expect("assembler init");
+    build(&mut a).expect("assemble");
+    let code = a.assemble(CODE).expect("encode");
+    engine.memory.write(CODE, &code).expect("write the code");
+    engine.xmm_write(Register::XMM0, xmm0_in);
+    engine.xmm_write(Register::XMM1, xmm1_in);
+    engine.reg_write(Register::RAX, rax_in);
+    engine.cpu.mxcsr = MXCSR_DEFAULT;
+    engine
+        .emu_start(CODE, CODE + code.len() as u64, 0, 16)
+        .expect("run the blob");
+    engine.cpu.mxcsr & 0x3F
+}
+
+/// The two halves of a `[u64; 2]` as one 128-bit vector.
+fn wide(v: [u64; 2]) -> u128 {
+    u128::from(v[0]) | (u128::from(v[1]) << 64)
+}
+
+/// Task 103's families, on the silicon and in the engine, side by side.
+///
+/// The same shape as [`the_engine_raises_what_this_processor_raises`] and for
+/// the same reason: the differential oracle draws hundreds of thousands of
+/// operands and is the real check, but a drawn pair is a quiet NaN beside a
+/// subnormal, or a double that is exactly a *subnormal single*, essentially
+/// never. Those are the inputs the rules are most likely to be wrong about, so
+/// they are named here.
+#[test]
+fn the_engine_raises_what_this_processor_raises_for_the_conversions_and_min_max() {
+    let qnan = f64::NAN;
+    let qnan32 = f32::NAN;
+    let p60 = f64::from_bits(0x3C30_0000_0000_0000);
+    // The first row seeds the vector rather than being pushed into an empty one,
+    // which is `clippy::vec_init_then_push`'s rule; the rest are pushed because
+    // several groups below are generated by a loop over their inputs.
+    //
+    // MIN and MAX: the family a *quiet* NaN makes invalid.
+    let mut rows: Vec<(&str, u32, u32)> = vec![(
+        "minsd qnan,1",
+        minsd_p(d2(qnan, 0.0), d2(1.0, 0.0)).0,
+        engine_flags(
+            |a| a.minsd(xmm0, xmm1),
+            wide(d2(qnan, 0.0)),
+            wide(d2(1.0, 0.0)),
+        ),
+    )];
+    rows.push((
+        "maxsd 1,qnan",
+        maxsd_p(d2(1.0, 0.0), d2(qnan, 0.0)).0,
+        engine_flags(
+            |a| a.maxsd(xmm0, xmm1),
+            wide(d2(1.0, 0.0)),
+            wide(d2(qnan, 0.0)),
+        ),
+    ));
+    rows.push((
+        "minsd snan,1",
+        minsd_p(d2(SNAN64, 0.0), d2(1.0, 0.0)).0,
+        engine_flags(
+            |a| a.minsd(xmm0, xmm1),
+            wide(d2(SNAN64, 0.0)),
+            wide(d2(1.0, 0.0)),
+        ),
+    ));
+    rows.push((
+        "minsd sub,1",
+        minsd_p(d2(SUB64, 0.0), d2(1.0, 0.0)).0,
+        engine_flags(
+            |a| a.minsd(xmm0, xmm1),
+            wide(d2(SUB64, 0.0)),
+            wide(d2(1.0, 0.0)),
+        ),
+    ));
+    rows.push((
+        "minsd qnan,sub",
+        minsd_p(d2(qnan, 0.0), d2(SUB64, 0.0)).0,
+        engine_flags(
+            |a| a.minsd(xmm0, xmm1),
+            wide(d2(qnan, 0.0)),
+            wide(d2(SUB64, 0.0)),
+        ),
+    ));
+    rows.push((
+        "maxsd inf,-inf",
+        maxsd_p(d2(f64::INFINITY, 0.0), d2(f64::NEG_INFINITY, 0.0)).0,
+        engine_flags(
+            |a| a.maxsd(xmm0, xmm1),
+            wide(d2(f64::INFINITY, 0.0)),
+            wide(d2(f64::NEG_INFINITY, 0.0)),
+        ),
+    ));
+    rows.push((
+        "minps [qnan,sub,1,1]",
+        minps_p(s4([qnan32, SUB32, 1.0, 1.0]), s4([1.0, 1.0, 1.0, 1.0])).0,
+        engine_flags(
+            |a| a.minps(xmm0, xmm1),
+            wide(s4([qnan32, SUB32, 1.0, 1.0])),
+            wide(s4([1.0, 1.0, 1.0, 1.0])),
+        ),
+    ));
+
+    // The SSE3 horizontal and alternating forms.
+    rows.push((
+        "haddps inf,-inf",
+        haddps_p(
+            s4([f32::INFINITY, f32::NEG_INFINITY, 1.0, 1.0]),
+            s4([1.0, 1.0, 1.0, 1.0]),
+        )
+        .0,
+        engine_flags(
+            |a| a.haddps(xmm0, xmm1),
+            wide(s4([f32::INFINITY, f32::NEG_INFINITY, 1.0, 1.0])),
+            wide(s4([1.0, 1.0, 1.0, 1.0])),
+        ),
+    ));
+    rows.push((
+        "haddps sub",
+        haddps_p(s4([SUB32, 1.0, 1.0, 1.0]), s4([1.0, 1.0, 1.0, 1.0])).0,
+        engine_flags(
+            |a| a.haddps(xmm0, xmm1),
+            wide(s4([SUB32, 1.0, 1.0, 1.0])),
+            wide(s4([1.0, 1.0, 1.0, 1.0])),
+        ),
+    ));
+    rows.push((
+        "hsubpd max,-max",
+        hsubpd_p(d2(1.0, 1.0), d2(f64::MAX, -f64::MAX)).0,
+        engine_flags(
+            |a| a.hsubpd(xmm0, xmm1),
+            wide(d2(1.0, 1.0)),
+            wide(d2(f64::MAX, -f64::MAX)),
+        ),
+    ));
+    rows.push((
+        "addsubpd inf,inf",
+        addsubpd_p(d2(f64::INFINITY, 1.0), d2(f64::INFINITY, 1.0)).0,
+        engine_flags(
+            |a| a.addsubpd(xmm0, xmm1),
+            wide(d2(f64::INFINITY, 1.0)),
+            wide(d2(f64::INFINITY, 1.0)),
+        ),
+    ));
+    rows.push((
+        "addsubpd 1,2^-60",
+        addsubpd_p(d2(1.0, 1.0), d2(1.0, p60)).0,
+        engine_flags(
+            |a| a.addsubpd(xmm0, xmm1),
+            wide(d2(1.0, 1.0)),
+            wide(d2(1.0, p60)),
+        ),
+    ));
+
+    // Float to float, both directions.
+    rows.push((
+        "cvtss2sd sub32",
+        cvtss2sd_p(d2(0.0, 0.0), s4([SUB32, 0.0, 0.0, 0.0])).0,
+        engine_flags(
+            |a| a.cvtss2sd(xmm0, xmm1),
+            0,
+            wide(s4([SUB32, 0.0, 0.0, 0.0])),
+        ),
+    ));
+    rows.push((
+        "cvtss2sd snan32",
+        cvtss2sd_p(d2(0.0, 0.0), s4([SNAN32, 0.0, 0.0, 0.0])).0,
+        engine_flags(
+            |a| a.cvtss2sd(xmm0, xmm1),
+            0,
+            wide(s4([SNAN32, 0.0, 0.0, 0.0])),
+        ),
+    ));
+    rows.push((
+        "cvtss2sd qnan32",
+        cvtss2sd_p(d2(0.0, 0.0), s4([qnan32, 0.0, 0.0, 0.0])).0,
+        engine_flags(
+            |a| a.cvtss2sd(xmm0, xmm1),
+            0,
+            wide(s4([qnan32, 0.0, 0.0, 0.0])),
+        ),
+    ));
+    for (name, source) in [
+        ("cvtsd2ss 1/3", 1.0 / 3.0),
+        ("cvtsd2ss max64", f64::MAX),
+        ("cvtsd2ss 2^-140", F32_SUBNORMAL_EXACT),
+        ("cvtsd2ss 2^-200", FAR_BELOW_F32),
+        ("cvtsd2ss sub64", SUB64),
+        ("cvtsd2ss min_pos64", f64::MIN_POSITIVE),
+        ("cvtsd2ss snan64", SNAN64),
+    ] {
+        rows.push((
+            name,
+            cvtsd2ss_p(d2(0.0, 0.0), d2(source, 0.0)).0,
+            engine_flags(|a| a.cvtsd2ss(xmm0, xmm1), 0, wide(d2(source, 0.0))),
+        ));
+    }
+    rows.push((
+        "cvtpd2ps [1/3,max]",
+        cvtpd2ps_p(d2(0.0, 0.0), d2(1.0 / 3.0, f64::MAX)).0,
+        engine_flags(|a| a.cvtpd2ps(xmm0, xmm1), 0, wide(d2(1.0 / 3.0, f64::MAX))),
+    ));
+
+    // Integer to float.
+    for (name, int) in [
+        ("cvtsi2sd 2^53+1", (1u64 << 53) + 1),
+        ("cvtsi2sd 2^53", 1u64 << 53),
+    ] {
+        rows.push((
+            name,
+            cvtsi2sd64_p(int).0,
+            engine_flags_rax(|a| a.cvtsi2sd(xmm0, rax), 0, 0, int),
+        ));
+    }
+    for (name, int) in [
+        ("cvtsi2ss 2^24+1", (1u64 << 24) + 1),
+        ("cvtsi2ss 2^24", 1u64 << 24),
+    ] {
+        rows.push((
+            name,
+            cvtsi2ss64_p(int).0,
+            engine_flags_rax(|a| a.cvtsi2ss(xmm0, rax), 0, 0, int),
+        ));
+    }
+    rows.push((
+        "cvtdq2ps [2^24+1,...]",
+        cvtdq2ps_p(d2(0.0, 0.0), i4([(1 << 24) + 1, 1, 1, 1])).0,
+        engine_flags(
+            |a| a.cvtdq2ps(xmm0, xmm1),
+            0,
+            wide(i4([(1 << 24) + 1, 1, 1, 1])),
+        ),
+    ));
+
+    // Float to integer: the direction with no DE and an IE that excludes PE.
+    for (name, source) in [
+        ("cvtsd2si64 1.5", 1.5f64),
+        ("cvtsd2si64 2.5", 2.5),
+        ("cvtsd2si64 qnan", f64::NAN),
+        ("cvtsd2si64 snan", SNAN64),
+        ("cvtsd2si64 inf", f64::INFINITY),
+        ("cvtsd2si64 sub64", SUB64),
+        ("cvtsd2si64 -2^63", NEG_TWO_POW_63),
+        ("cvtsd2si64 2^63", TWO_POW_63),
+    ] {
+        rows.push((
+            name,
+            cvtsd2si64_p(d2(source, 0.0)).0,
+            engine_flags_rax(|a| a.cvtsd2si(rax, xmm1), 0, wide(d2(source, 0.0)), 0),
+        ));
+    }
+    rows.push((
+        "cvtsd2si32 2147483647.5",
+        cvtsd2si32_p(d2(2147483647.5, 0.0)).0,
+        engine_flags_rax(|a| a.cvtsd2si(eax, xmm1), 0, wide(d2(2147483647.5, 0.0)), 0),
+    ));
+    rows.push((
+        "cvttsd2si32 2147483647.5",
+        cvttsd2si32_p(d2(2147483647.5, 0.0)).0,
+        engine_flags_rax(
+            |a| a.cvttsd2si(eax, xmm1),
+            0,
+            wide(d2(2147483647.5, 0.0)),
+            0,
+        ),
+    ));
+    rows.push((
+        "cvtss2si32 sub32",
+        cvtss2si32_p(s4([SUB32, 0.0, 0.0, 0.0])).0,
+        engine_flags_rax(
+            |a| a.cvtss2si(eax, xmm1),
+            0,
+            wide(s4([SUB32, 0.0, 0.0, 0.0])),
+            0,
+        ),
+    ));
+    rows.push((
+        "cvtps2dq [1.5,2.5,1e30,qnan]",
+        cvtps2dq_p(d2(0.0, 0.0), s4([1.5, 2.5, 1e30, qnan32])).0,
+        engine_flags(
+            |a| a.cvtps2dq(xmm0, xmm1),
+            0,
+            wide(s4([1.5, 2.5, 1e30, qnan32])),
+        ),
+    ));
+
+    let mut wrong = Vec::new();
+    for (name, host, emulated) in &rows {
+        if host != emulated {
+            wrong.push(format!(
+                "{name}: this processor raised {}, remu64 raised {}",
+                spell(*host),
+                spell(*emulated)
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} named edge cases disagree with the silicon, and the silicon is not the one that can change: {}",
+        wrong.len(),
+        rows.len(),
+        wrong.join("; ")
     );
 }

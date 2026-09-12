@@ -2818,3 +2818,50 @@ comparing**, so an unmodelled instruction added later goes red rather than quiet
 word, the FMA families, and the string and crypto instructions are named out of scope in the report.
 **Nothing was excluded for needing host FPU state** — the brief forbade reading it, and no case
 turned out to require it.
+
+### The three exclusions that said they were unfinished, closed — 2026-09-12
+
+Task 103, taking the three rules in `mxcsr_sticky.rs` whose own `reason:` fields said they were
+unfinished rather than hard. The registry was the specification; the wave shrank it.
+
+| | before | after |
+|---|---|---|
+| cases comparing `MXCSR[5:0]` | 3,388 | **3,627** |
+| cases declining | 807 | **568** |
+| rules in the registry | 8 | **5** |
+
+`+239` decomposes exactly as `183 (CVT) + 24 (HADD family) + 32 (MIN/MAX)`, counted by an inventory
+pass rather than by hand. The five that remain are exactly the five the brief said to leave alone,
+and the wave reports believing none of their arguments wrong.
+
+**The host corrected four of seventy-six predictions**, and the most valuable is counterintuitive:
+**for float-to-integer, `IE` *replaces* `PE` rather than joining it.** `CVTSD2SI eax, 2147483647.5`
+is both inexact and out of range, and the hardware reports `IE` alone — the opposite of the
+`OE`/`UE`-imply-`PE` rule that holds everywhere else in `fp_exceptions.rs`. Three more: float-to-int
+raises **no `DE` at all** while every other direction does; `CVTSD2SS` of `2^-140` raises nothing,
+because it is tiny at single precision but exactly a subnormal single; and `MIN`/`MAX` **do** raise
+`DE`, which the registry's own reason had not mentioned.
+
+**Verified at merge against exactly that finding.** Injecting the intuitive rule — `IE | PE` when the
+out-of-range value was also inexact — diverges on **18 instructions**: `hardware=IE remu64=IE|PE`,
+first at iteration 1 of `vcvtps2dq`. The plausible answer anyone reasoning rather than measuring
+would write is now caught.
+
+**And the brief's "prove it if one helper covers all three" was answered rather than assumed**: two
+of the three conversion directions share `result_flags`; float-to-integer cannot, for the first two
+host findings above.
+
+**Two errors of the wave's own, both on the record.** An `asm!` probe using `lateout("rax")` crashed
+with `STATUS_ACCESS_VIOLATION` — the compiler may place an *input* pointer in `rax`, and `out("rax")`
+is the correct constraint. And one of its own new unit tests was wrong: it widened a subnormal single
+to `f64` before asking about denormality, where the engine was right and the test was wrong about its
+own example. One existing assertion was **inverted rather than deleted**, its example moved from
+`MAXSD` (now implemented) to `DPPS`, with the reason written beside it.
+
+`float_to_int` in `instructions/mod.rs` is gone — a wrapper with no callers left once the conversions
+stopped discarding the flag it hid.
+
+**Left for the next wave, as an observation and not a disagreement**: `ROUND`'s recorded reason says
+its `imm8[2]`/`imm8[3]` interaction is "a second interaction nobody has measured the flags under",
+and the `probe128!` macro this wave added makes that measurement one line. The rule is still
+genuinely immediate-dependent, so it is not a wiring job.

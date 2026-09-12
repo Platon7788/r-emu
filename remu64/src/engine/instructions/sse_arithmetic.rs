@@ -1,7 +1,8 @@
 use super::fp_exceptions::{
-    FpFlags, flagged_add, flagged_div, flagged_mul, flagged_sqrt, flagged_sub,
+    FpFlags, flagged_add, flagged_div, flagged_max, flagged_min, flagged_mul, flagged_sqrt,
+    flagged_sub,
 };
-use super::{RoundingMode, SseFloat, sse_binary, sse_max, sse_min, sse_reciprocal, sse_rsqrt};
+use super::{RoundingMode, SseFloat, sse_reciprocal, sse_rsqrt};
 use crate::HookManager;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
@@ -83,7 +84,7 @@ pub(super) fn map_compare<T: SseFloat>(
 ///
 /// **Which lane is source 1 was measured, not read off the pseudocode.** The
 /// SDM writes the addition as `DEST[31:0] := SRC1[63:32] + SRC1[31:0]` — odd
-/// first — and that ordering is visible, because [`sse_binary`] returns its
+/// first — and that ordering is visible, because [`sse_binary`](super::sse_binary) returns its
 /// first argument's NaN when both arguments are NaNs. Written that way remu64
 /// diverged from the hardware at iteration 1: given a signalling NaN in the
 /// even lane and a quiet one in the odd, the silicon returned the *even*
@@ -117,7 +118,7 @@ pub(super) fn map_horizontal<T: SseFloat>(dst: u128, src: u128, op: impl Fn(T, T
 /// upward. Inverting that parity is the characteristic bug and produces a
 /// result that is elementwise plausible everywhere, which is why the direction
 /// is checked against silicon rather than reasoned about here.
-pub(super) fn map_addsub<T>(dst: u128, src: u128) -> u128
+pub(super) fn map_addsub<T>(flags: &FpFlags, dst: u128, src: u128) -> u128
 where
     T: SseFloat + std::ops::Add<Output = T> + std::ops::Sub<Output = T>,
 {
@@ -127,9 +128,9 @@ where
         let a = T::from_lane(dst >> shift);
         let b = T::from_lane(src >> shift);
         let value = if lane % 2 == 0 {
-            sse_binary(a, b, |x, y| x - y)
+            flagged_sub(flags, a, b)
         } else {
-            sse_binary(a, b, |x, y| x + y)
+            flagged_add(flags, a, b)
         };
         result |= value.to_lane() << shift;
     }
@@ -563,6 +564,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     // the SDM returns *source 2* whenever either is a NaN or the two are zeros
     // of opposite sign — see `sse_max`, which is where that rule lives and why
     // `f64::max` cannot implement it.
+    //
+    // Their **exceptions** are the one thing in this file that is not the
+    // arithmetic rule: `fp_exceptions::min_max_flags` signals IE for a *quiet*
+    // NaN operand as well as a signalling one, which no other family does, and
+    // raises nothing numeric at all because nothing is rounded. The flags go
+    // through `flagged_min`/`flagged_max` so the value and the exceptions are
+    // named once each, in one place, per lane.
     // -----------------------------------------------------------------------
 
     pub(crate) fn execute_maxps(&mut self, inst: &Instruction) -> Result<()> {
@@ -570,7 +578,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "MAXPS")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let result = map_packed(dst_value, src_value, sse_max::<f32>);
+        let flags = FpFlags::new();
+        let result = map_packed(dst_value, src_value, |a: f32, b| flagged_max(&flags, a, b));
+        self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -580,7 +590,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "MINPS")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let result = map_packed(dst_value, src_value, sse_min::<f32>);
+        let flags = FpFlags::new();
+        let result = map_packed(dst_value, src_value, |a: f32, b| flagged_min(&flags, a, b));
+        self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -590,7 +602,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "MAXPD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let result = map_packed(dst_value, src_value, sse_max::<f64>);
+        let flags = FpFlags::new();
+        let result = map_packed(dst_value, src_value, |a: f64, b| flagged_max(&flags, a, b));
+        self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -600,7 +614,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "MINPD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let result = map_packed(dst_value, src_value, sse_min::<f64>);
+        let flags = FpFlags::new();
+        let result = map_packed(dst_value, src_value, |a: f64, b| flagged_min(&flags, a, b));
+        self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -610,7 +626,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_32(inst, "MAXSS")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let low = sse_max(f32::from_bits(dst_value as u32), f32::from_bits(src_value));
+        let flags = FpFlags::new();
+        let low = flagged_max(
+            &flags,
+            f32::from_bits(dst_value as u32),
+            f32::from_bits(src_value),
+        );
+        self.raise_mxcsr(flags.take());
         let result = (low.to_bits() as u128) | (dst_value & KEEP_ABOVE_32);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
@@ -621,7 +643,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_32(inst, "MINSS")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let low = sse_min(f32::from_bits(dst_value as u32), f32::from_bits(src_value));
+        let flags = FpFlags::new();
+        let low = flagged_min(
+            &flags,
+            f32::from_bits(dst_value as u32),
+            f32::from_bits(src_value),
+        );
+        self.raise_mxcsr(flags.take());
         let result = (low.to_bits() as u128) | (dst_value & KEEP_ABOVE_32);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
@@ -632,7 +660,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_64(inst, "MAXSD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let low = sse_max(f64::from_bits(dst_value as u64), f64::from_bits(src_value));
+        let flags = FpFlags::new();
+        let low = flagged_max(
+            &flags,
+            f64::from_bits(dst_value as u64),
+            f64::from_bits(src_value),
+        );
+        self.raise_mxcsr(flags.take());
         let result = (low.to_bits() as u128) | (dst_value & KEEP_ABOVE_64);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
@@ -643,7 +677,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_64(inst, "MINSD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let low = sse_min(f64::from_bits(dst_value as u64), f64::from_bits(src_value));
+        let flags = FpFlags::new();
+        let low = flagged_min(
+            &flags,
+            f64::from_bits(dst_value as u64),
+            f64::from_bits(src_value),
+        );
+        self.raise_mxcsr(flags.take());
         let result = (low.to_bits() as u128) | (dst_value & KEEP_ABOVE_64);
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
@@ -764,6 +804,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     //
     // The destination is source 1 throughout, so it is the operand whose NaN
     // survives a pair of them — see `sse_binary`.
+    //
+    // Their exceptions need no rule of their own: these are additions and
+    // subtractions, so each pair goes through the same `flagged_add` /
+    // `flagged_sub` the packed forms use and `MXCSR` collects the union.
+    // Task 102 left them out only because they pair their lanes through
+    // `map_horizontal` and `map_addsub` rather than `map_packed`, so the change
+    // that wired the four packed forms did not reach here.
     // -----------------------------------------------------------------------
 
     pub(crate) fn execute_haddps(&mut self, inst: &Instruction) -> Result<()> {
@@ -771,9 +818,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "HADDPS")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let flags = FpFlags::new();
         let result = map_horizontal(dst_value, src_value, |even: f32, odd| {
-            sse_binary(even, odd, |x, y| x + y)
+            flagged_add(&flags, even, odd)
         });
+        self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -783,9 +832,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "HADDPD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let flags = FpFlags::new();
         let result = map_horizontal(dst_value, src_value, |even: f64, odd| {
-            sse_binary(even, odd, |x, y| x + y)
+            flagged_add(&flags, even, odd)
         });
+        self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -795,9 +846,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "HSUBPS")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let flags = FpFlags::new();
         let result = map_horizontal(dst_value, src_value, |even: f32, odd| {
-            sse_binary(even, odd, |x, y| x - y)
+            flagged_sub(&flags, even, odd)
         });
+        self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -807,9 +860,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "HSUBPD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
+        let flags = FpFlags::new();
         let result = map_horizontal(dst_value, src_value, |even: f64, odd| {
-            sse_binary(even, odd, |x, y| x - y)
+            flagged_sub(&flags, even, odd)
         });
+        self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -819,7 +874,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "ADDSUBPS")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let result = map_addsub::<f32>(dst_value, src_value);
+        let flags = FpFlags::new();
+        let result = map_addsub::<f32>(&flags, dst_value, src_value);
+        self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }
@@ -829,7 +886,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, "ADDSUBPD")?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let result = map_addsub::<f64>(dst_value, src_value);
+        let flags = FpFlags::new();
+        let result = map_addsub::<f64>(&flags, dst_value, src_value);
+        self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)?;
         Ok(())
     }

@@ -19,8 +19,11 @@
 //! NaN quieting to be wrong — and, since the two would be tested by different
 //! cases, a second place for them to be *differently* wrong.
 
+use super::fp_exceptions::{
+    FpFlags, convert_float_flags, flagged_float_to_int, int_to_float_flags,
+};
 use super::sse_arithmetic::map_lanes;
-use super::{RoundingMode, SseFloat, float_to_int};
+use super::{RoundingMode, SseFloat};
 use crate::HookManager;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
@@ -285,9 +288,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// No rounding mode appears here and none is missing — every `f32` is
     /// exactly an `f64`, so all four MXCSR modes agree.
     fn cvtps2pd(&mut self, inst: &Instruction, vex: bool) -> Result<()> {
+        let flags = FpFlags::new();
         self.convert_packed(inst, "CVTPS2PD", 32, 64, vex, |v| {
-            f64::from(f32::from_bits(v as u32)).to_bits()
-        })
+            let lane = f32::from_bits(v as u32);
+            flags.raise(convert_float_flags::<f32, f64>(lane));
+            f64::from(lane).to_bits()
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     /// `CVTPD2PS`: double-precision lanes narrowed to single, under MXCSR.RC —
@@ -295,9 +303,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// [`RoundingMode::narrow_f64_to_f32`].
     fn cvtpd2ps(&mut self, inst: &Instruction, vex: bool) -> Result<()> {
         let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        self.convert_packed(inst, "CVTPD2PS", 64, 32, vex, move |v| {
-            u64::from(mode.narrow_f64_to_f32(f64::from_bits(v)).to_bits())
-        })
+        let flags = FpFlags::new();
+        self.convert_packed(inst, "CVTPD2PS", 64, 32, vex, |v| {
+            let lane = f64::from_bits(v);
+            flags.raise(convert_float_flags::<f64, f32>(lane));
+            u64::from(mode.narrow_f64_to_f32(lane).to_bits())
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     /// `CVTDQ2PD`: signed doublewords to doubles.
@@ -307,9 +320,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// conversion cannot round. Its `ps` sibling genuinely can, which is why
     /// that one takes a mode and this one does not.
     fn cvtdq2pd(&mut self, inst: &Instruction, vex: bool) -> Result<()> {
+        // The flags are derived rather than skipped even though this direction
+        // cannot raise one: an `i32` is at most 32 significant bits against a
+        // double's 53, so `int_to_float_flags` returns zero for every input.
+        // Writing the derivation anyway is what makes that a measured property
+        // of the rule rather than a claim in a comment - and it is the one
+        // conversion of the eight for which the oracle's agreement proves the
+        // *absence* of a flag.
+        let flags = FpFlags::new();
         self.convert_packed(inst, "CVTDQ2PD", 32, 64, vex, |v| {
-            f64::from(v as u32 as i32).to_bits()
-        })
+            let int = i64::from(v as u32 as i32);
+            flags.raise(int_to_float_flags::<f64>(int));
+            (int as f64).to_bits()
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     /// `CVTDQ2PS`: signed doublewords to singles. Unlike `CVTDQ2PD` this really
@@ -318,9 +343,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// does rather than through the host's mode.
     fn cvtdq2ps(&mut self, inst: &Instruction, vex: bool) -> Result<()> {
         let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        self.convert_packed(inst, "CVTDQ2PS", 32, 32, vex, move |v| {
-            u64::from(mode.round_i64_to_f32(i64::from(v as u32 as i32)).to_bits())
-        })
+        let flags = FpFlags::new();
+        self.convert_packed(inst, "CVTDQ2PS", 32, 32, vex, |v| {
+            let int = i64::from(v as u32 as i32);
+            flags.raise(int_to_float_flags::<f32>(int));
+            u64::from(mode.round_i64_to_f32(int).to_bits())
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     /// `CVTPS2DQ`/`CVTTPS2DQ`: single-precision lanes to signed doublewords.
@@ -328,20 +358,27 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// The two mnemonics differ only in where the rounding comes from — the
     /// truncating form ignores MXCSR.RC and always rounds toward zero — so they
     /// share everything else rather than being two copies that could disagree
-    /// about the out-of-range answer, which is [`float_to_int`]'s integer
+    /// about the out-of-range answer, which is `float_to_int_checked`'s integer
     /// indefinite and not a saturated `i32::MAX`.
     fn cvtps2dq(&mut self, inst: &Instruction, mode: RoundingMode, vex: bool) -> Result<()> {
-        self.convert_packed(inst, "CVTPS2DQ", 32, 32, vex, move |v| {
-            float_to_int(f64::from(f32::from_bits(v as u32)), 32, mode) as u32 as u64
-        })
+        let flags = FpFlags::new();
+        self.convert_packed(inst, "CVTPS2DQ", 32, 32, vex, |v| {
+            let lane = f64::from(f32::from_bits(v as u32));
+            flagged_float_to_int(&flags, lane, 32, mode) as u32 as u64
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     /// `CVTPD2DQ`/`CVTTPD2DQ`: double-precision lanes to signed doublewords,
     /// with the same rounding split as [`cvtps2dq`](Self::cvtps2dq).
     fn cvtpd2dq(&mut self, inst: &Instruction, mode: RoundingMode, vex: bool) -> Result<()> {
-        self.convert_packed(inst, "CVTPD2DQ", 64, 32, vex, move |v| {
-            float_to_int(f64::from_bits(v), 32, mode) as u32 as u64
-        })
+        let flags = FpFlags::new();
+        self.convert_packed(inst, "CVTPD2DQ", 64, 32, vex, |v| {
+            flagged_float_to_int(&flags, f64::from_bits(v), 32, mode) as u32 as u64
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_cvtps2pd(&mut self, inst: &Instruction) -> Result<()> {
@@ -436,7 +473,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     fn cvtss2sd(&mut self, inst: &Instruction, vex: bool) -> Result<()> {
         let op = Self::scalar_source_index(inst);
         let src = self.sse_scalar_source(inst, op, 32, "CVTSS2SD")?;
-        let value = f64::from(f32::from_bits(src as u32));
+        let lane = f32::from_bits(src as u32);
+        self.raise_mxcsr(convert_float_flags::<f32, f64>(lane));
+        let value = f64::from(lane);
         self.write_scalar_lane(inst, 64, u128::from(value.to_bits()), vex)
     }
 
@@ -445,7 +484,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let op = Self::scalar_source_index(inst);
         let src = self.sse_scalar_source(inst, op, 64, "CVTSD2SS")?;
         let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        let value = mode.narrow_f64_to_f32(f64::from_bits(src as u64));
+        let lane = f64::from_bits(src as u64);
+        self.raise_mxcsr(convert_float_flags::<f64, f32>(lane));
+        let value = mode.narrow_f64_to_f32(lane);
         self.write_scalar_lane(inst, 32, u128::from(value.to_bits()), vex)
     }
 
@@ -489,6 +530,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let op = Self::scalar_source_index(inst);
         let int = self.read_signed_integer_source(inst, op)?;
         let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        self.raise_mxcsr(int_to_float_flags::<f32>(int));
         let value = mode.round_i64_to_f32(int);
         self.write_scalar_lane(inst, 32, u128::from(value.to_bits()), vex)
     }
@@ -499,6 +541,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let op = Self::scalar_source_index(inst);
         let int = self.read_signed_integer_source(inst, op)?;
         let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        self.raise_mxcsr(int_to_float_flags::<f64>(int));
         let value = mode.round_i64_to_f64(int);
         self.write_scalar_lane(inst, 64, u128::from(value.to_bits()), vex)
     }
@@ -550,7 +593,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// source, rounded under `mode`, into a 32- or 64-bit GPR.
     ///
     /// Out of range is not saturation — a NaN, an infinity or a number the
-    /// destination cannot hold gives [`float_to_int`]'s integer indefinite.
+    /// destination cannot hold gives `float_to_int_checked`'s integer indefinite.
     /// The truncating forms ignore MXCSR.RC entirely, which is why the caller
     /// passes the mode rather than this reading it.
     fn convert_to_integer(
@@ -572,7 +615,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         } else {
             32
         };
-        let int = float_to_int(value, dst_bits, mode);
+        let flags = FpFlags::new();
+        let int = flagged_float_to_int(&flags, value, dst_bits, mode);
+        self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_reg(dst_reg, int as u64)
     }
 

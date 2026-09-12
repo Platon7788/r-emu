@@ -25,10 +25,11 @@
 //! for them to be wrong.
 
 use super::fp_exceptions::{
-    FpFlags, flagged_add, flagged_div, flagged_mul, flagged_sqrt, flagged_sub,
+    FpFlags, flagged_add, flagged_div, flagged_max, flagged_min, flagged_mul, flagged_sqrt,
+    flagged_sub,
 };
 use super::sse_arithmetic::{map_addsub, map_horizontal, map_lanes, map_packed};
-use super::{RoundingMode, SseFloat, sse_binary, sse_max, sse_min, sse_reciprocal, sse_rsqrt};
+use super::{RoundingMode, SseFloat, sse_reciprocal, sse_rsqrt};
 use crate::HookManager;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
@@ -214,19 +215,39 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     // and why `f64::max` cannot implement it.
 
     pub(crate) fn execute_vmaxps(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_binop(inst, "VMAXPS", |a, b| map_packed(a, b, sse_max::<f32>))
+        let flags = FpFlags::new();
+        self.execute_vex_binop(inst, "VMAXPS", |a, b| {
+            map_packed(a, b, |x: f32, y| flagged_max(&flags, x, y))
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vminps(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_binop(inst, "VMINPS", |a, b| map_packed(a, b, sse_min::<f32>))
+        let flags = FpFlags::new();
+        self.execute_vex_binop(inst, "VMINPS", |a, b| {
+            map_packed(a, b, |x: f32, y| flagged_min(&flags, x, y))
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vmaxpd(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_binop(inst, "VMAXPD", |a, b| map_packed(a, b, sse_max::<f64>))
+        let flags = FpFlags::new();
+        self.execute_vex_binop(inst, "VMAXPD", |a, b| {
+            map_packed(a, b, |x: f64, y| flagged_max(&flags, x, y))
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vminpd(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_binop(inst, "VMINPD", |a, b| map_packed(a, b, sse_min::<f64>))
+        let flags = FpFlags::new();
+        self.execute_vex_binop(inst, "VMINPD", |a, b| {
+            map_packed(a, b, |x: f64, y| flagged_min(&flags, x, y))
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     // The square roots are two-operand — the whole destination comes from the
@@ -411,25 +432,40 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// whose packed forms were already here, and which the probe found missing
     /// while every packed sibling dispatched.
     ///
-    /// [`sse_max`]/[`sse_min`] carry the rule that makes them not `f64::max`: a
-    /// NaN in either operand returns **source 2**, unquieted, and so do two
-    /// zeros of opposite sign. Nothing about that changes under a VEX prefix.
-    /// What changes is where `DEST[127:32]` comes from, and that is
-    /// `execute_vex_scalar_float`'s answer rather than a second one.
+    /// [`sse_max`](super::sse_max)/[`sse_min`](super::sse_min) carry the rule
+    /// that makes them not `f64::max`: a NaN in either operand returns **source
+    /// 2**, unquieted, and so do two zeros of opposite sign. Nothing about that
+    /// changes under a VEX prefix. What changes is where `DEST[127:32]` comes
+    /// from, and that is `execute_vex_scalar_float`'s answer rather than a
+    /// second one. The flags are `fp_exceptions::min_max_flags`', and are the
+    /// one thing here that is *not* what the neighbouring arithmetic does: a
+    /// quiet NaN operand is an invalid operation for this family alone.
     pub(crate) fn execute_vmaxss(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_scalar_float(inst, "VMAXSS", sse_max::<f32>)
+        let flags = FpFlags::new();
+        self.execute_vex_scalar_float(inst, "VMAXSS", |a: f32, b| flagged_max(&flags, a, b))?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vminss(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_scalar_float(inst, "VMINSS", sse_min::<f32>)
+        let flags = FpFlags::new();
+        self.execute_vex_scalar_float(inst, "VMINSS", |a: f32, b| flagged_min(&flags, a, b))?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vmaxsd(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_scalar_float(inst, "VMAXSD", sse_max::<f64>)
+        let flags = FpFlags::new();
+        self.execute_vex_scalar_float(inst, "VMAXSD", |a: f64, b| flagged_max(&flags, a, b))?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vminsd(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_scalar_float(inst, "VMINSD", sse_min::<f64>)
+        let flags = FpFlags::new();
+        self.execute_vex_scalar_float(inst, "VMINSD", |a: f64, b| flagged_min(&flags, a, b))?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -475,35 +511,53 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     // -----------------------------------------------------------------------
 
     pub(crate) fn execute_vhaddps(&mut self, inst: &Instruction) -> Result<()> {
+        let flags = FpFlags::new();
         self.execute_vex_binop(inst, "VHADDPS", |a, b| {
-            map_horizontal(a, b, |even: f32, odd| sse_binary(even, odd, |x, y| x + y))
-        })
+            map_horizontal(a, b, |even: f32, odd| flagged_add(&flags, even, odd))
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vhaddpd(&mut self, inst: &Instruction) -> Result<()> {
+        let flags = FpFlags::new();
         self.execute_vex_binop(inst, "VHADDPD", |a, b| {
-            map_horizontal(a, b, |even: f64, odd| sse_binary(even, odd, |x, y| x + y))
-        })
+            map_horizontal(a, b, |even: f64, odd| flagged_add(&flags, even, odd))
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vhsubps(&mut self, inst: &Instruction) -> Result<()> {
+        let flags = FpFlags::new();
         self.execute_vex_binop(inst, "VHSUBPS", |a, b| {
-            map_horizontal(a, b, |even: f32, odd| sse_binary(even, odd, |x, y| x - y))
-        })
+            map_horizontal(a, b, |even: f32, odd| flagged_sub(&flags, even, odd))
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vhsubpd(&mut self, inst: &Instruction) -> Result<()> {
+        let flags = FpFlags::new();
         self.execute_vex_binop(inst, "VHSUBPD", |a, b| {
-            map_horizontal(a, b, |even: f64, odd| sse_binary(even, odd, |x, y| x - y))
-        })
+            map_horizontal(a, b, |even: f64, odd| flagged_sub(&flags, even, odd))
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vaddsubps(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_binop(inst, "VADDSUBPS", map_addsub::<f32>)
+        let flags = FpFlags::new();
+        self.execute_vex_binop(inst, "VADDSUBPS", |a, b| map_addsub::<f32>(&flags, a, b))?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vaddsubpd(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_binop(inst, "VADDSUBPD", map_addsub::<f64>)
+        let flags = FpFlags::new();
+        self.execute_vex_binop(inst, "VADDSUBPD", |a, b| map_addsub::<f64>(&flags, a, b))?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     /// The merge half of every scalar form whose result lane is a *different*
