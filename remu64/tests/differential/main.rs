@@ -604,6 +604,7 @@ mod legacy_sse_wide;
 mod mode32;
 mod mode32_forms;
 mod mode_probe;
+mod mxcsr_sticky;
 mod oracle;
 mod packed;
 mod remu;
@@ -4981,16 +4982,33 @@ fn compare(
     }
 
     // The rounding mode the whole floating-point comparison is predicated on.
-    // remu64 has no MXCSR to compare against — see `MXCSR_DEFAULT` — so what is
-    // checked is that the *hardware* ran in the mode the harness installed, and
-    // that the instruction under test did not change it. The six sticky
-    // exception flags below these bits are expected to move and are excluded.
+    // What is checked here is that the *hardware* ran in the mode the harness
+    // installed and that the instruction under test did not change it. The
+    // engine's own rounding control is an input rather than an output; the six
+    // bits below these are the outputs, and they are compared separately.
     if native.mxcsr & MXCSR_MODE != input.mxcsr & MXCSR_MODE {
         lines.push(format!(
-            "  mxcsr: hardware left the rounding mode at {:#06x}, the run \
-             installed {:#06x}",
+            "  mxcsr: hardware left the rounding mode at {:#06x}, the run installed {:#06x}",
             native.mxcsr & MXCSR_MODE,
             input.mxcsr & MXCSR_MODE
+        ));
+    }
+
+    // MXCSR[5:0]: the sticky exception flags. Every SSE and AVX floating-point
+    // instruction has these as a second output, and until task 102 the engine
+    // produced none of them and the harness compared none of them - not a
+    // narrowed comparison but an absent one. Which cases compare them, and the
+    // recorded reason for each that does not, is `mxcsr_sticky.rs`; the default
+    // there is to compare, so a family the engine does not model goes red
+    // rather than quiet.
+    let native_sticky = native.mxcsr & mxcsr_sticky::STICKY;
+    let emulated_sticky = emulated.mxcsr & mxcsr_sticky::STICKY;
+    mxcsr_sticky::note(case, native_sticky, emulated_sticky);
+    if mxcsr_sticky::compares(case) && native_sticky != emulated_sticky {
+        lines.push(format!(
+            "  mxcsr[5:0]: hardware={}  remu64={}",
+            mxcsr_sticky::spell(native_sticky),
+            mxcsr_sticky::spell(emulated_sticky),
         ));
     }
 

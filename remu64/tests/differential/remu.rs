@@ -107,6 +107,11 @@ pub fn run(
         }
     }
     out.rflags = engine.flags_read().bits();
+    // The second output every SSE and AVX floating-point instruction has: the
+    // sticky exception flags it OR-ed into MXCSR[5:0]. Read back for the same
+    // reason the registers are - the hardware side captures them with a
+    // STMXCSR, and until this line remu64's answer was never looked at.
+    out.mxcsr = engine.cpu.mxcsr;
 
     let mut stack_out = vec![0u8; STACK_HI - STACK_LO];
     engine
@@ -171,6 +176,7 @@ pub fn run_mode32(
         out.xmm[i] = engine.xmm_read(*reg);
     }
     out.rflags = engine.flags_read().bits();
+    out.mxcsr = engine.cpu.mxcsr;
 
     let mut stack_out = vec![0u8; STACK_HI - STACK_LO];
     engine

@@ -10,6 +10,7 @@ mod conditional_set;
 mod control_flow;
 mod data_transfer;
 mod fma;
+pub(crate) mod fp_exceptions;
 mod legacy;
 mod misc;
 mod packed_conversion;
@@ -435,6 +436,32 @@ pub(crate) trait SseFloat: Copy {
     /// body, and how the SSE3 horizontal and add/subtract families would have
     /// come to be six more.
     const LANE_BITS: u32;
+    /// How many bits of the encoding are the significand's *stored* fraction:
+    /// 23 at single precision, 52 at double. The leading one is implicit, so
+    /// the precision is one more than this.
+    ///
+    /// This and [`EXP_BIAS`](Self::EXP_BIAS) are the two numbers that describe
+    /// an IEEE-754 interchange format, and every other constant below is
+    /// derived from them rather than written out again per type — which is the
+    /// difference between `fp_exceptions` serving both precisions and it
+    /// serving one with the other's constants pasted in.
+    const MANT_BITS: u32;
+    /// What is subtracted from the encoded exponent field to get the real one:
+    /// 127 at single precision, 1023 at double.
+    const EXP_BIAS: i32;
+    /// Significand bits including the implicit leading one — the `p` of
+    /// IEEE-754. 24 and 53.
+    const PREC: u32 = Self::MANT_BITS + 1;
+    /// The exponent of the largest finite value's leading bit: 127 and 1023. A
+    /// result whose leading bit lands above this has overflowed.
+    const EMAX: i32 = Self::EXP_BIAS;
+    /// The exponent of the smallest *normal* value: -126 and -1022. A result
+    /// whose leading bit lands below this is tiny.
+    const EMIN: i32 = 1 - Self::EXP_BIAS;
+    /// The exponent of the smallest subnormal — the spacing of the whole
+    /// subnormal grid: -149 and -1074. A value with a set bit below this cannot
+    /// be represented at all.
+    const MIN_SUB_EXP: i32 = 1 - Self::EXP_BIAS - Self::MANT_BITS as i32;
     fn is_nan(self) -> bool;
     /// This value with the significand MSB set: quieting a signalling NaN, and
     /// leaving a quiet one alone.
@@ -446,11 +473,20 @@ pub(crate) trait SseFloat: Copy {
     /// This value's bit pattern, in the low [`LANE_BITS`](Self::LANE_BITS) bits
     /// and zero above them, ready to be shifted into place.
     fn to_lane(self) -> u128;
+    /// This value's square root under `mode`, at this type's own precision.
+    ///
+    /// [`RoundingMode`] already carries `sqrt_f32` and `sqrt_f64`; what this
+    /// adds is the ability to say "the square root" in code that is generic
+    /// over the precision, which is what lets one `flagged_sqrt` serve all
+    /// eight `SQRT*` handlers instead of four pairs each naming their own.
+    fn sqrt_rounded(self, mode: RoundingMode) -> Self;
 }
 
 impl SseFloat for f32 {
     const INDEFINITE: f32 = f32::from_bits(0xFFC0_0000);
     const LANE_BITS: u32 = 32;
+    const MANT_BITS: u32 = 23;
+    const EXP_BIAS: i32 = 127;
 
     fn is_nan(self) -> bool {
         f32::is_nan(self)
@@ -467,11 +503,17 @@ impl SseFloat for f32 {
     fn to_lane(self) -> u128 {
         self.to_bits() as u128
     }
+
+    fn sqrt_rounded(self, mode: RoundingMode) -> f32 {
+        mode.sqrt_f32(self)
+    }
 }
 
 impl SseFloat for f64 {
     const INDEFINITE: f64 = f64::from_bits(0xFFF8_0000_0000_0000);
     const LANE_BITS: u32 = 64;
+    const MANT_BITS: u32 = 52;
+    const EXP_BIAS: i32 = 1023;
 
     fn is_nan(self) -> bool {
         f64::is_nan(self)
@@ -487,6 +529,10 @@ impl SseFloat for f64 {
 
     fn to_lane(self) -> u128 {
         self.to_bits() as u128
+    }
+
+    fn sqrt_rounded(self, mode: RoundingMode) -> f64 {
+        mode.sqrt_f64(self)
     }
 }
 

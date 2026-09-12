@@ -732,6 +732,65 @@ fn scalar_arithmetic() {
     h.finish();
 }
 
+// ---------------------------------------------------------------------------
+// The stickiness itself. `MXCSR[5:0]` is set and never cleared until something
+// writes MXCSR, and every other case in this file runs exactly one
+// flag-raising instruction and therefore cannot tell "OR into" from "assign".
+//
+// That gap was found by injecting the difference: changing `raise_mxcsr` from
+// `|=` to an assignment left the entire 506-test suite green. These two cases
+// are what closes it, and each takes the rule from a different direction.
+// ---------------------------------------------------------------------------
+
+/// Two arithmetic instructions under one MXCSR, and one instruction after a
+/// MXCSR loaded with exception flags already in it.
+///
+/// The first case works because the two divisions raise *different* flags on
+/// most draws — a divide by zero here, an inexact quotient there — so the
+/// union and the second instruction's own answer differ, which is exactly the
+/// difference between accumulating and assigning. Independent operands are what
+/// make that likely rather than lucky: `gen_state` relates XMM1 to XMM0 but
+/// draws XMM2 and XMM3 on their own.
+///
+/// The second case is the same rule stated backwards. `0x1FB5` is a legal MXCSR
+/// image whose low six bits are `IE|ZE|UE|PE` and whose mode bits are the
+/// default ones `compare` requires back — the same image `final_forms.rs` uses
+/// for its `LDMXCSR` round trip — so the `ADDSD` after it must leave four flags
+/// it did not raise exactly where they were. An engine that assigned rather
+/// than OR-ed would wipe them, and an engine that raised nothing at all would
+/// pass this case and fail the one above.
+#[test]
+fn the_exception_flags_are_sticky() {
+    let cases = vec![
+        Case::float(
+            "divsd then addsd",
+            64,
+            asm(|a| {
+                a.divsd(xmm0, xmm1)?;
+                a.addsd(xmm2, xmm3)
+            }),
+        ),
+        Case::float(
+            "addsd after a seeded mxcsr",
+            64,
+            asm(|a| {
+                a.mov(dword_ptr(rsp + X87_DST), SEEDED_MXCSR)?;
+                a.ldmxcsr(dword_ptr(rsp + X87_DST))?;
+                a.addsd(xmm0, xmm1)
+            }),
+        ),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
+/// A legal MXCSR image with four of the six sticky flags already set:
+/// `IE|ZE|UE|PE` in the low six bits, every exception still masked, and the
+/// rounding-control, `FTZ` and `DAZ` fields at the values the harness installs,
+/// so `compare`'s `MXCSR_MODE` check still passes.
+const SEEDED_MXCSR: i32 = 0x1FB5;
+
 /// `MOVSS` and `MOVSD`, the legacy SSE scalar moves, whose **register-to-
 /// register form merges and whose load form zeroes** — the same split
 /// `VMOVSS`/`VMOVSD` have, one prefix away.

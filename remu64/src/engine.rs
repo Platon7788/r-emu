@@ -2872,40 +2872,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
-    fn packed_float_operation<F>(&self, dst: u128, src: u128, op: F) -> u128
-    where
-        F: Fn(f32, f32) -> f32,
-    {
-        // Extract four 32-bit floats from each operand
-        let dst_floats = [
-            f32::from_bits(dst as u32),
-            f32::from_bits((dst >> 32) as u32),
-            f32::from_bits((dst >> 64) as u32),
-            f32::from_bits((dst >> 96) as u32),
-        ];
-        let src_floats = [
-            f32::from_bits(src as u32),
-            f32::from_bits((src >> 32) as u32),
-            f32::from_bits((src >> 64) as u32),
-            f32::from_bits((src >> 96) as u32),
-        ];
-
-        // Apply operation to each pair, under the architecture's NaN rules —
-        // the destination is source 1, so it is the one whose NaN survives.
-        let results = [
-            instructions::sse_binary(dst_floats[0], src_floats[0], &op),
-            instructions::sse_binary(dst_floats[1], src_floats[1], &op),
-            instructions::sse_binary(dst_floats[2], src_floats[2], &op),
-            instructions::sse_binary(dst_floats[3], src_floats[3], &op),
-        ];
-
-        // Pack results back into u128
-        (results[0].to_bits() as u128)
-            | ((results[1].to_bits() as u128) << 32)
-            | ((results[2].to_bits() as u128) << 64)
-            | ((results[3].to_bits() as u128) << 96)
-    }
-
     fn read_ymm_memory(&mut self, inst: &Instruction, operand_idx: u32) -> Result<[u128; 2]> {
         let addr = self.calculate_memory_address(inst, operand_idx)?;
 

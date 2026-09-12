@@ -24,10 +24,11 @@
 //! prefix, so a second copy of the NaN rules here would only be a second place
 //! for them to be wrong.
 
-use super::sse_arithmetic::{map_addsub, map_horizontal, map_lanes, map_packed};
-use super::{
-    RoundingMode, SseFloat, sse_binary, sse_max, sse_min, sse_reciprocal, sse_rsqrt, sse_unary,
+use super::fp_exceptions::{
+    FpFlags, flagged_add, flagged_div, flagged_mul, flagged_sqrt, flagged_sub,
 };
+use super::sse_arithmetic::{map_addsub, map_horizontal, map_lanes, map_packed};
+use super::{RoundingMode, SseFloat, sse_binary, sse_max, sse_min, sse_reciprocal, sse_rsqrt};
 use crate::HookManager;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
@@ -137,51 +138,75 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     // -----------------------------------------------------------------------
 
     pub(crate) fn execute_vaddps(&mut self, inst: &Instruction) -> Result<()> {
+        let flags = FpFlags::new();
         self.execute_vex_binop(inst, "VADDPS", |a, b| {
-            map_packed(a, b, |x: f32, y| sse_binary(x, y, |p, q| p + q))
-        })
+            map_packed(a, b, |x: f32, y| flagged_add(&flags, x, y))
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vsubps(&mut self, inst: &Instruction) -> Result<()> {
+        let flags = FpFlags::new();
         self.execute_vex_binop(inst, "VSUBPS", |a, b| {
-            map_packed(a, b, |x: f32, y| sse_binary(x, y, |p, q| p - q))
-        })
+            map_packed(a, b, |x: f32, y| flagged_sub(&flags, x, y))
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vmulps(&mut self, inst: &Instruction) -> Result<()> {
+        let flags = FpFlags::new();
         self.execute_vex_binop(inst, "VMULPS", |a, b| {
-            map_packed(a, b, |x: f32, y| sse_binary(x, y, |p, q| p * q))
-        })
+            map_packed(a, b, |x: f32, y| flagged_mul(&flags, x, y))
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vdivps(&mut self, inst: &Instruction) -> Result<()> {
+        let flags = FpFlags::new();
         self.execute_vex_binop(inst, "VDIVPS", |a, b| {
-            map_packed(a, b, |x: f32, y| sse_binary(x, y, |p, q| p / q))
-        })
+            map_packed(a, b, |x: f32, y| flagged_div(&flags, x, y))
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vaddpd(&mut self, inst: &Instruction) -> Result<()> {
+        let flags = FpFlags::new();
         self.execute_vex_binop(inst, "VADDPD", |a, b| {
-            map_packed(a, b, |x: f64, y| sse_binary(x, y, |p, q| p + q))
-        })
+            map_packed(a, b, |x: f64, y| flagged_add(&flags, x, y))
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vsubpd(&mut self, inst: &Instruction) -> Result<()> {
+        let flags = FpFlags::new();
         self.execute_vex_binop(inst, "VSUBPD", |a, b| {
-            map_packed(a, b, |x: f64, y| sse_binary(x, y, |p, q| p - q))
-        })
+            map_packed(a, b, |x: f64, y| flagged_sub(&flags, x, y))
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vmulpd(&mut self, inst: &Instruction) -> Result<()> {
+        let flags = FpFlags::new();
         self.execute_vex_binop(inst, "VMULPD", |a, b| {
-            map_packed(a, b, |x: f64, y| sse_binary(x, y, |p, q| p * q))
-        })
+            map_packed(a, b, |x: f64, y| flagged_mul(&flags, x, y))
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vdivpd(&mut self, inst: &Instruction) -> Result<()> {
+        let flags = FpFlags::new();
         self.execute_vex_binop(inst, "VDIVPD", |a, b| {
-            map_packed(a, b, |x: f64, y| sse_binary(x, y, |p, q| p / q))
-        })
+            map_packed(a, b, |x: f64, y| flagged_div(&flags, x, y))
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     // MIN and MAX return *source 2* whenever either operand is a NaN or the two
@@ -210,16 +235,22 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     pub(crate) fn execute_vsqrtps(&mut self, inst: &Instruction) -> Result<()> {
         let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        self.execute_vex_unop(inst, "VSQRTPS", move |src| {
-            map_lanes(src, |a: f32| sse_unary(a, |x| mode.sqrt_f32(x)))
-        })
+        let flags = FpFlags::new();
+        self.execute_vex_unop(inst, "VSQRTPS", |src| {
+            map_lanes(src, |a: f32| flagged_sqrt(&flags, mode, a))
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vsqrtpd(&mut self, inst: &Instruction) -> Result<()> {
         let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        self.execute_vex_unop(inst, "VSQRTPD", move |src| {
-            map_lanes(src, |a: f64| sse_unary(a, |x| mode.sqrt_f64(x)))
-        })
+        let flags = FpFlags::new();
+        self.execute_vex_unop(inst, "VSQRTPD", |src| {
+            map_lanes(src, |a: f64| flagged_sqrt(&flags, mode, a))
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -229,35 +260,59 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     // -----------------------------------------------------------------------
 
     pub(crate) fn execute_vaddss(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_scalar_float(inst, "VADDSS", |a: f32, b| sse_binary(a, b, |x, y| x + y))
+        let flags = FpFlags::new();
+        self.execute_vex_scalar_float(inst, "VADDSS", |a: f32, b| flagged_add(&flags, a, b))?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vsubss(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_scalar_float(inst, "VSUBSS", |a: f32, b| sse_binary(a, b, |x, y| x - y))
+        let flags = FpFlags::new();
+        self.execute_vex_scalar_float(inst, "VSUBSS", |a: f32, b| flagged_sub(&flags, a, b))?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vmulss(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_scalar_float(inst, "VMULSS", |a: f32, b| sse_binary(a, b, |x, y| x * y))
+        let flags = FpFlags::new();
+        self.execute_vex_scalar_float(inst, "VMULSS", |a: f32, b| flagged_mul(&flags, a, b))?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vdivss(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_scalar_float(inst, "VDIVSS", |a: f32, b| sse_binary(a, b, |x, y| x / y))
+        let flags = FpFlags::new();
+        self.execute_vex_scalar_float(inst, "VDIVSS", |a: f32, b| flagged_div(&flags, a, b))?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vaddsd(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_scalar_float(inst, "VADDSD", |a: f64, b| sse_binary(a, b, |x, y| x + y))
+        let flags = FpFlags::new();
+        self.execute_vex_scalar_float(inst, "VADDSD", |a: f64, b| flagged_add(&flags, a, b))?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vsubsd(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_scalar_float(inst, "VSUBSD", |a: f64, b| sse_binary(a, b, |x, y| x - y))
+        let flags = FpFlags::new();
+        self.execute_vex_scalar_float(inst, "VSUBSD", |a: f64, b| flagged_sub(&flags, a, b))?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vmulsd(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_scalar_float(inst, "VMULSD", |a: f64, b| sse_binary(a, b, |x, y| x * y))
+        let flags = FpFlags::new();
+        self.execute_vex_scalar_float(inst, "VMULSD", |a: f64, b| flagged_mul(&flags, a, b))?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     pub(crate) fn execute_vdivsd(&mut self, inst: &Instruction) -> Result<()> {
-        self.execute_vex_scalar_float(inst, "VDIVSD", |a: f64, b| sse_binary(a, b, |x, y| x / y))
+        let flags = FpFlags::new();
+        self.execute_vex_scalar_float(inst, "VDIVSD", |a: f64, b| flagged_div(&flags, a, b))?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     /// `VSQRTSS xmm1, xmm2, xmm3/m32`. The square root has one input, and it is
@@ -268,18 +323,24 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// three-register oracle cases pin.
     pub(crate) fn execute_vsqrtss(&mut self, inst: &Instruction) -> Result<()> {
         let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        self.execute_vex_scalar_float(inst, "VSQRTSS", move |_src1: f32, src2| {
-            sse_unary(src2, |x| mode.sqrt_f32(x))
-        })
+        let flags = FpFlags::new();
+        self.execute_vex_scalar_float(inst, "VSQRTSS", |_src1: f32, src2| {
+            flagged_sqrt(&flags, mode, src2)
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     /// `VSQRTSD xmm1, xmm2, xmm3/m64` — [`execute_vsqrtss`](Self::execute_vsqrtss)
     /// at double precision.
     pub(crate) fn execute_vsqrtsd(&mut self, inst: &Instruction) -> Result<()> {
         let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
-        self.execute_vex_scalar_float(inst, "VSQRTSD", move |_src1: f64, src2| {
-            sse_unary(src2, |x| mode.sqrt_f64(x))
-        })
+        let flags = FpFlags::new();
+        self.execute_vex_scalar_float(inst, "VSQRTSD", |_src1: f64, src2| {
+            flagged_sqrt(&flags, mode, src2)
+        })?;
+        self.raise_mxcsr(flags.take());
+        Ok(())
     }
 
     // -----------------------------------------------------------------------

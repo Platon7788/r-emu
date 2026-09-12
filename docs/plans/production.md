@@ -2771,3 +2771,50 @@ all four assignments to `cpu.mxcsr` in the engine are restores (`LDMXCSR`, `XRST
 no arithmetic instruction ever sets `PE`/`OE`/`ZE`. Measured on the host with `asm!`, those bits move
 as the architecture says. So turning the comparison on today would go red on nearly every FP draw.
 **The harness half is three lines; the engine half is the work.** Queued as its own item.
+
+### The second output every FP instruction has, and the engine never produced it — 2026-09-12
+
+Task 102, acting on task 101's one finding that could not be closed in the harness. Every SSE and AVX
+floating-point instruction has an output besides its register: the bits it ORs into `MXCSR[5:0]`.
+**The engine set none of them** — all four assignments to `cpu.mxcsr` were restores — so there was
+nothing for the oracle to compare, and it did not compare them.
+
+**The engine half.** `remu64/src/engine/instructions/fp_exceptions.rs` derives all six from the
+operands in **exact integer arithmetic**: decompose to `(-1)^s · m · 2^e`, compute the exact result in
+a `u128` plus a sticky bit (product whole, add/sub aligned, divide long-divided with 64 spare bits,
+sqrt through `u128::isqrt`), then ask three questions of it — representable exactly gives `PE`, and
+rounding to the format's precision with an **unbounded** exponent and seeing where the top bit lands
+gives `OE`/`UE`. That last is "tininess after rounding", and it is why `MULSD MIN_POSITIVE, 0.5` —
+tiny but exact — correctly raises nothing. Wired into all 40 scalar and packed add/sub/mul/div/sqrt
+handlers, SSE and VEX, both precisions, in safe Rust with `#![forbid(unsafe_code)]` intact.
+`engine.rs` lost `packed_float_operation`, a fourth copy of `map_packed`, on the way.
+
+**The harness half was three lines**, as predicted: `remu.rs` reads `cpu.mxcsr` back and `compare`
+checks bits 0-5.
+
+**The silicon corrected a reading of the SDM.** The first draft returned `DE | ZE` for a subnormal
+numerator divided by zero, which is what the exception-priority list says if you read it alone. The
+hardware reports **`ZE` on its own**: a division by zero does not perform the division, so the
+denormal operand is never examined — the same way a NaN operand's presence suppresses it. The oracle
+found it on the third draw of `DIVPS` and then on six more divide forms in the same run. Every other
+rule was right first time across **~1.09 million compared executions**.
+
+**Verified at merge by restoring exactly that refuted rule**: `hardware=ZE remu64=DE|ZE`, on the same
+third draw of `DIVPS`, plus `divpd` at iteration 10 showing `IE|ZE` against `IE|DE|ZE`.
+
+**Another instrument that could not fail, found by the wave's own injection discipline.** Its third
+injection — replacing "OR into `MXCSR`" with "assign" — **survived the entire 506-test suite**,
+because no case ran two flag-raising instructions in sequence, so nothing could observe stickiness at
+all. Two new `floats.rs` cases close it (`divsd then addsd` among them) and the injection is now
+caught at iteration 0. That is the same shape as tasks 99-101: the property was not tested because
+nothing in the roster could express it.
+
+**The boundary is written down, and the registry defaults the safe way.** 3,386 distinct cases now
+compare bits 0-5, reaching 39 flag combinations and all six bits; 807 decline, every one covered by
+eight recorded rules in `mxcsr_sticky.rs` — CMP/COMIS (247), FMA (239, out of scope), CVT (183, scope
+item 3, not reached), ROUND (65), MIN/MAX (32), HADD/ADDSUB (24 — the nearest thing left undone),
+RCP/RSQRT (10), DP (7). **Unlike `exclusions.rs` and `upper_half.rs`, this registry defaults to
+comparing**, so an unmodelled instruction added later goes red rather than quiet. x87's own status
+word, the FMA families, and the string and crypto instructions are named out of scope in the report.
+**Nothing was excluded for needing host FPU state** — the brief forbade reading it, and no case
+turned out to require it.
