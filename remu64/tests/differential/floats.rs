@@ -1212,10 +1212,20 @@ fn conversions_under_directed_rounding() {
 /// only the low lane and must copy the destination's high bits unchanged, which
 /// the packed coverage check on XMM0 (its high lanes are the untouched
 /// destination) exercises for free.
+///
+/// **The high half of the loop is `imm8[3]`, and it is not decoration.** That
+/// bit suppresses the precision exception and changes nothing else — not the
+/// result, not the mode, not a single bit of the destination — so for as long
+/// as this suite compared only registers it was unreachable, and the roster
+/// stopped at `imm8 = 3`. Task 104 started comparing `MXCSR[5:0]`, and an
+/// injected `round_flags` that ignored the suppress bit entirely passed all 507
+/// tests: nothing ran a `ROUND` with it set. It is the same shape as task 102's
+/// third injection, and the same lesson — a flag is only compared where a case
+/// reaches it.
 #[test]
 fn packed_sse41_round() {
     let mut cases = Vec::new();
-    for imm in 0..4u32 {
+    for imm in (0..4u32).chain(8..12u32) {
         cases.push(Case::float(
             format!("roundps imm{imm}"),
             32,

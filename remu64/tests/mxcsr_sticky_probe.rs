@@ -1610,3 +1610,752 @@ fn the_engine_raises_what_this_processor_raises_for_the_conversions_and_min_max(
         wrong.join("; ")
     );
 }
+
+// ---------------------------------------------------------------------------
+// Task 104: the comparisons, the fused multiply-adds, and ROUND.
+//
+// Three families whose `MXCSR[5:0]` `differential/mxcsr_sticky.rs` still
+// declined to compare, and whose recorded reasons each named something that had
+// to be *measured* before it could be derived: a predicate table, a single
+// rounding at the end of a fused operation, and an immediate that both
+// suppresses a flag and chooses where the rounding mode comes from.
+// ---------------------------------------------------------------------------
+
+/// A three-operand 128-bit probe, for the FMA family: `xmm0` is the
+/// destination and source 1, `xmm1` source 2, `xmm2` source 3.
+macro_rules! probe128_3 {
+    ($name:ident, $insn:literal) => {
+        /// `(sticky flags, xmm0 afterwards)` for one execution with `MXCSR`
+        /// freshly cleared.
+        pub fn $name(a: [u64; 2], b: [u64; 2], c: [u64; 2]) -> (u32, [u64; 2]) {
+            let inp: u32 = MXCSR_DEFAULT;
+            let mut outp: u32 = 0;
+            let mut saved: u32 = 0;
+            let mut x = a;
+            let y = b;
+            let z = c;
+            // SAFETY: as `probe128`, with a third operand register. The block
+            // reads and writes only the locals through the pointers it is
+            // handed and clobbers the three XMM registers it declares.
+            unsafe {
+                std::arch::asm!(
+                    "stmxcsr [{save}]",
+                    "movups xmm0, [{xp}]",
+                    "movups xmm1, [{yp}]",
+                    "movups xmm2, [{zp}]",
+                    "ldmxcsr [{inp}]",
+                    $insn,
+                    "stmxcsr [{out}]",
+                    "ldmxcsr [{save}]",
+                    "movups [{xp}], xmm0",
+                    save = in(reg) &raw mut saved,
+                    inp = in(reg) &raw const inp,
+                    out = in(reg) &raw mut outp,
+                    xp = in(reg) &raw mut x,
+                    yp = in(reg) &raw const y,
+                    zp = in(reg) &raw const z,
+                    out("xmm0") _,
+                    out("xmm1") _,
+                    out("xmm2") _,
+                );
+            }
+            (outp & 0x3F, x)
+        }
+    };
+}
+
+/// [`probe128`] with the installed `MXCSR` chosen by the caller rather than
+/// fixed at [`MXCSR_DEFAULT`].
+///
+/// `ROUND*` is the one family whose flags can depend on the rounding-control
+/// field, because `imm8[2]` says to take the mode from there — so measuring it
+/// under one `MXCSR` measures half the rule. The exception *masks* stay set in
+/// every value passed here; what varies is bits 14:13.
+macro_rules! probe_rc {
+    ($name:ident, $insn:literal) => {
+        /// `(sticky flags, xmm0 afterwards)` for one execution under `mxcsr`.
+        pub fn $name(a: [u64; 2], b: [u64; 2], mxcsr: u32) -> (u32, [u64; 2]) {
+            let inp: u32 = mxcsr;
+            let mut outp: u32 = 0;
+            let mut saved: u32 = 0;
+            let mut x = a;
+            let y = b;
+            // SAFETY: as `probe128`.
+            unsafe {
+                std::arch::asm!(
+                    "stmxcsr [{save}]",
+                    "movups xmm0, [{xp}]",
+                    "movups xmm1, [{yp}]",
+                    "ldmxcsr [{inp}]",
+                    $insn,
+                    "stmxcsr [{out}]",
+                    "ldmxcsr [{save}]",
+                    "movups [{xp}], xmm0",
+                    save = in(reg) &raw mut saved,
+                    inp = in(reg) &raw const inp,
+                    out = in(reg) &raw mut outp,
+                    xp = in(reg) &raw mut x,
+                    yp = in(reg) &raw const y,
+                    out("xmm0") _,
+                    out("xmm1") _,
+                );
+            }
+            (outp & 0x3F, x)
+        }
+    };
+}
+
+probe128!(comiss_p, "comiss xmm0, xmm1");
+probe128!(comisd_p, "comisd xmm0, xmm1");
+probe128!(ucomiss_p, "ucomiss xmm0, xmm1");
+probe128!(ucomisd_p, "ucomisd xmm0, xmm1");
+probe128_3!(vfmadd213sd_p, "vfmadd213sd xmm0, xmm1, xmm2");
+probe128_3!(vfmadd213ss_p, "vfmadd213ss xmm0, xmm1, xmm2");
+probe128_3!(vfmsub213sd_p, "vfmsub213sd xmm0, xmm1, xmm2");
+probe128_3!(vfnmadd213sd_p, "vfnmadd213sd xmm0, xmm1, xmm2");
+probe128_3!(vfnmsub213sd_p, "vfnmsub213sd xmm0, xmm1, xmm2");
+probe128_3!(vfmadd213pd_p, "vfmadd213pd xmm0, xmm1, xmm2");
+probe128_3!(vfmaddsub213pd_p, "vfmaddsub213pd xmm0, xmm1, xmm2");
+probe128!(cmpps_0, "cmpps xmm0, xmm1, 0");
+probe128!(cmpps_1, "cmpps xmm0, xmm1, 1");
+probe128!(cmpps_2, "cmpps xmm0, xmm1, 2");
+probe128!(cmpps_3, "cmpps xmm0, xmm1, 3");
+probe128!(cmpps_4, "cmpps xmm0, xmm1, 4");
+probe128!(cmpps_5, "cmpps xmm0, xmm1, 5");
+probe128!(cmpps_6, "cmpps xmm0, xmm1, 6");
+probe128!(cmpps_7, "cmpps xmm0, xmm1, 7");
+probe128!(cmppd_0, "cmppd xmm0, xmm1, 0");
+probe128!(cmppd_1, "cmppd xmm0, xmm1, 1");
+probe128!(cmppd_2, "cmppd xmm0, xmm1, 2");
+probe128!(cmppd_3, "cmppd xmm0, xmm1, 3");
+probe128!(cmppd_4, "cmppd xmm0, xmm1, 4");
+probe128!(cmppd_5, "cmppd xmm0, xmm1, 5");
+probe128!(cmppd_6, "cmppd xmm0, xmm1, 6");
+probe128!(cmppd_7, "cmppd xmm0, xmm1, 7");
+probe128!(vcmpps_00, "vcmpps xmm0, xmm0, xmm1, 0");
+probe128!(vcmpps_01, "vcmpps xmm0, xmm0, xmm1, 1");
+probe128!(vcmpps_02, "vcmpps xmm0, xmm0, xmm1, 2");
+probe128!(vcmpps_03, "vcmpps xmm0, xmm0, xmm1, 3");
+probe128!(vcmpps_04, "vcmpps xmm0, xmm0, xmm1, 4");
+probe128!(vcmpps_05, "vcmpps xmm0, xmm0, xmm1, 5");
+probe128!(vcmpps_06, "vcmpps xmm0, xmm0, xmm1, 6");
+probe128!(vcmpps_07, "vcmpps xmm0, xmm0, xmm1, 7");
+probe128!(vcmpps_08, "vcmpps xmm0, xmm0, xmm1, 8");
+probe128!(vcmpps_09, "vcmpps xmm0, xmm0, xmm1, 9");
+probe128!(vcmpps_10, "vcmpps xmm0, xmm0, xmm1, 10");
+probe128!(vcmpps_11, "vcmpps xmm0, xmm0, xmm1, 11");
+probe128!(vcmpps_12, "vcmpps xmm0, xmm0, xmm1, 12");
+probe128!(vcmpps_13, "vcmpps xmm0, xmm0, xmm1, 13");
+probe128!(vcmpps_14, "vcmpps xmm0, xmm0, xmm1, 14");
+probe128!(vcmpps_15, "vcmpps xmm0, xmm0, xmm1, 15");
+probe128!(vcmpps_16, "vcmpps xmm0, xmm0, xmm1, 16");
+probe128!(vcmpps_17, "vcmpps xmm0, xmm0, xmm1, 17");
+probe128!(vcmpps_18, "vcmpps xmm0, xmm0, xmm1, 18");
+probe128!(vcmpps_19, "vcmpps xmm0, xmm0, xmm1, 19");
+probe128!(vcmpps_20, "vcmpps xmm0, xmm0, xmm1, 20");
+probe128!(vcmpps_21, "vcmpps xmm0, xmm0, xmm1, 21");
+probe128!(vcmpps_22, "vcmpps xmm0, xmm0, xmm1, 22");
+probe128!(vcmpps_23, "vcmpps xmm0, xmm0, xmm1, 23");
+probe128!(vcmpps_24, "vcmpps xmm0, xmm0, xmm1, 24");
+probe128!(vcmpps_25, "vcmpps xmm0, xmm0, xmm1, 25");
+probe128!(vcmpps_26, "vcmpps xmm0, xmm0, xmm1, 26");
+probe128!(vcmpps_27, "vcmpps xmm0, xmm0, xmm1, 27");
+probe128!(vcmpps_28, "vcmpps xmm0, xmm0, xmm1, 28");
+probe128!(vcmpps_29, "vcmpps xmm0, xmm0, xmm1, 29");
+probe128!(vcmpps_30, "vcmpps xmm0, xmm0, xmm1, 30");
+probe128!(vcmpps_31, "vcmpps xmm0, xmm0, xmm1, 31");
+probe128!(vcmpsd_00, "vcmpsd xmm0, xmm0, xmm1, 0");
+probe128!(vcmpsd_01, "vcmpsd xmm0, xmm0, xmm1, 1");
+probe128!(vcmpsd_02, "vcmpsd xmm0, xmm0, xmm1, 2");
+probe128!(vcmpsd_03, "vcmpsd xmm0, xmm0, xmm1, 3");
+probe128!(vcmpsd_04, "vcmpsd xmm0, xmm0, xmm1, 4");
+probe128!(vcmpsd_05, "vcmpsd xmm0, xmm0, xmm1, 5");
+probe128!(vcmpsd_06, "vcmpsd xmm0, xmm0, xmm1, 6");
+probe128!(vcmpsd_07, "vcmpsd xmm0, xmm0, xmm1, 7");
+probe128!(vcmpsd_08, "vcmpsd xmm0, xmm0, xmm1, 8");
+probe128!(vcmpsd_09, "vcmpsd xmm0, xmm0, xmm1, 9");
+probe128!(vcmpsd_10, "vcmpsd xmm0, xmm0, xmm1, 10");
+probe128!(vcmpsd_11, "vcmpsd xmm0, xmm0, xmm1, 11");
+probe128!(vcmpsd_12, "vcmpsd xmm0, xmm0, xmm1, 12");
+probe128!(vcmpsd_13, "vcmpsd xmm0, xmm0, xmm1, 13");
+probe128!(vcmpsd_14, "vcmpsd xmm0, xmm0, xmm1, 14");
+probe128!(vcmpsd_15, "vcmpsd xmm0, xmm0, xmm1, 15");
+probe128!(vcmpsd_16, "vcmpsd xmm0, xmm0, xmm1, 16");
+probe128!(vcmpsd_17, "vcmpsd xmm0, xmm0, xmm1, 17");
+probe128!(vcmpsd_18, "vcmpsd xmm0, xmm0, xmm1, 18");
+probe128!(vcmpsd_19, "vcmpsd xmm0, xmm0, xmm1, 19");
+probe128!(vcmpsd_20, "vcmpsd xmm0, xmm0, xmm1, 20");
+probe128!(vcmpsd_21, "vcmpsd xmm0, xmm0, xmm1, 21");
+probe128!(vcmpsd_22, "vcmpsd xmm0, xmm0, xmm1, 22");
+probe128!(vcmpsd_23, "vcmpsd xmm0, xmm0, xmm1, 23");
+probe128!(vcmpsd_24, "vcmpsd xmm0, xmm0, xmm1, 24");
+probe128!(vcmpsd_25, "vcmpsd xmm0, xmm0, xmm1, 25");
+probe128!(vcmpsd_26, "vcmpsd xmm0, xmm0, xmm1, 26");
+probe128!(vcmpsd_27, "vcmpsd xmm0, xmm0, xmm1, 27");
+probe128!(vcmpsd_28, "vcmpsd xmm0, xmm0, xmm1, 28");
+probe128!(vcmpsd_29, "vcmpsd xmm0, xmm0, xmm1, 29");
+probe128!(vcmpsd_30, "vcmpsd xmm0, xmm0, xmm1, 30");
+probe128!(vcmpsd_31, "vcmpsd xmm0, xmm0, xmm1, 31");
+probe_rc!(roundsd_00, "roundsd xmm0, xmm1, 0");
+probe_rc!(roundsd_01, "roundsd xmm0, xmm1, 1");
+probe_rc!(roundsd_02, "roundsd xmm0, xmm1, 2");
+probe_rc!(roundsd_03, "roundsd xmm0, xmm1, 3");
+probe_rc!(roundsd_04, "roundsd xmm0, xmm1, 4");
+probe_rc!(roundsd_05, "roundsd xmm0, xmm1, 5");
+probe_rc!(roundsd_06, "roundsd xmm0, xmm1, 6");
+probe_rc!(roundsd_07, "roundsd xmm0, xmm1, 7");
+probe_rc!(roundsd_08, "roundsd xmm0, xmm1, 8");
+probe_rc!(roundsd_09, "roundsd xmm0, xmm1, 9");
+probe_rc!(roundsd_10, "roundsd xmm0, xmm1, 10");
+probe_rc!(roundsd_11, "roundsd xmm0, xmm1, 11");
+probe_rc!(roundsd_12, "roundsd xmm0, xmm1, 12");
+probe_rc!(roundsd_13, "roundsd xmm0, xmm1, 13");
+probe_rc!(roundsd_14, "roundsd xmm0, xmm1, 14");
+probe_rc!(roundsd_15, "roundsd xmm0, xmm1, 15");
+probe_rc!(roundps_00, "roundps xmm0, xmm1, 0");
+probe_rc!(roundps_01, "roundps xmm0, xmm1, 1");
+probe_rc!(roundps_02, "roundps xmm0, xmm1, 2");
+probe_rc!(roundps_03, "roundps xmm0, xmm1, 3");
+probe_rc!(roundps_04, "roundps xmm0, xmm1, 4");
+probe_rc!(roundps_05, "roundps xmm0, xmm1, 5");
+probe_rc!(roundps_06, "roundps xmm0, xmm1, 6");
+probe_rc!(roundps_07, "roundps xmm0, xmm1, 7");
+probe_rc!(roundps_08, "roundps xmm0, xmm1, 8");
+probe_rc!(roundps_09, "roundps xmm0, xmm1, 9");
+probe_rc!(roundps_10, "roundps xmm0, xmm1, 10");
+probe_rc!(roundps_11, "roundps xmm0, xmm1, 11");
+probe_rc!(roundps_12, "roundps xmm0, xmm1, 12");
+probe_rc!(roundps_13, "roundps xmm0, xmm1, 13");
+probe_rc!(roundps_14, "roundps xmm0, xmm1, 14");
+probe_rc!(roundps_15, "roundps xmm0, xmm1, 15");
+
+/// Every predicate of `VCMPPS`, indexed by its immediate. Thirty-two probes
+/// rather than one taking the predicate as an argument, because the immediate
+/// is part of the encoding and the whole question here is which of the
+/// thirty-two signal on which class of NaN.
+type Probe2 = fn([u64; 2], [u64; 2]) -> (u32, [u64; 2]);
+/// A probe whose installed `MXCSR` the caller chooses.
+type ProbeRc = fn([u64; 2], [u64; 2], u32) -> (u32, [u64; 2]);
+
+static VCMPPS: [Probe2; 32] = [
+    vcmpps_00, vcmpps_01, vcmpps_02, vcmpps_03, vcmpps_04, vcmpps_05, vcmpps_06, vcmpps_07,
+    vcmpps_08, vcmpps_09, vcmpps_10, vcmpps_11, vcmpps_12, vcmpps_13, vcmpps_14, vcmpps_15,
+    vcmpps_16, vcmpps_17, vcmpps_18, vcmpps_19, vcmpps_20, vcmpps_21, vcmpps_22, vcmpps_23,
+    vcmpps_24, vcmpps_25, vcmpps_26, vcmpps_27, vcmpps_28, vcmpps_29, vcmpps_30, vcmpps_31,
+];
+static VCMPSD: [Probe2; 32] = [
+    vcmpsd_00, vcmpsd_01, vcmpsd_02, vcmpsd_03, vcmpsd_04, vcmpsd_05, vcmpsd_06, vcmpsd_07,
+    vcmpsd_08, vcmpsd_09, vcmpsd_10, vcmpsd_11, vcmpsd_12, vcmpsd_13, vcmpsd_14, vcmpsd_15,
+    vcmpsd_16, vcmpsd_17, vcmpsd_18, vcmpsd_19, vcmpsd_20, vcmpsd_21, vcmpsd_22, vcmpsd_23,
+    vcmpsd_24, vcmpsd_25, vcmpsd_26, vcmpsd_27, vcmpsd_28, vcmpsd_29, vcmpsd_30, vcmpsd_31,
+];
+static CMPPS: [Probe2; 8] = [
+    cmpps_0, cmpps_1, cmpps_2, cmpps_3, cmpps_4, cmpps_5, cmpps_6, cmpps_7,
+];
+static CMPPD: [Probe2; 8] = [
+    cmppd_0, cmppd_1, cmppd_2, cmppd_3, cmppd_4, cmppd_5, cmppd_6, cmppd_7,
+];
+static ROUNDSD: [ProbeRc; 16] = [
+    roundsd_00, roundsd_01, roundsd_02, roundsd_03, roundsd_04, roundsd_05, roundsd_06, roundsd_07,
+    roundsd_08, roundsd_09, roundsd_10, roundsd_11, roundsd_12, roundsd_13, roundsd_14, roundsd_15,
+];
+static ROUNDPS: [ProbeRc; 16] = [
+    roundps_00, roundps_01, roundps_02, roundps_03, roundps_04, roundps_05, roundps_06, roundps_07,
+    roundps_08, roundps_09, roundps_10, roundps_11, roundps_12, roundps_13, roundps_14, roundps_15,
+];
+
+/// `MXCSR` with the rounding-control field set to each of its four values and
+/// everything else as [`MXCSR_DEFAULT`].
+const RC_NEAREST: u32 = MXCSR_DEFAULT;
+const RC_DOWN: u32 = MXCSR_DEFAULT | 0x2000;
+const RC_UP: u32 = MXCSR_DEFAULT | 0x4000;
+const RC_ZERO: u32 = MXCSR_DEFAULT | 0x6000;
+
+/// The task 104 table: what this processor raises for the comparisons, the
+/// fused multiply-adds, and `ROUND*`.
+#[test]
+fn print_the_task_104_host_table() {
+    println!("{:52} {:11} result", "op", "flags");
+    let qnan = f64::NAN;
+    let qnan32 = f32::NAN;
+    let mut rows: Vec<(String, u32, String)> = Vec::new();
+
+    macro_rules! r {
+        ($name:expr, $call:expr) => {{
+            let (flags, out) = $call;
+            rows.push((
+                $name.to_string(),
+                flags,
+                format!("{:016x}_{:016x}", out[1], out[0]),
+            ));
+        }};
+    }
+
+    // ---- COMIS / UCOMIS: the same operand pairs, four mnemonics.
+    for (what, f) in [
+        ("comisd", comisd_p as Probe2),
+        ("ucomisd", ucomisd_p as Probe2),
+    ] {
+        r!(format!("{what} 1.0, 2.0"), f(d2(1.0, 0.0), d2(2.0, 0.0)));
+        r!(format!("{what} qnan, 1.0"), f(d2(qnan, 0.0), d2(1.0, 0.0)));
+        r!(format!("{what} 1.0, qnan"), f(d2(1.0, 0.0), d2(qnan, 0.0)));
+        r!(
+            format!("{what} snan, 1.0"),
+            f(d2(SNAN64, 0.0), d2(1.0, 0.0))
+        );
+        r!(format!("{what} sub, 1.0"), f(d2(SUB64, 0.0), d2(1.0, 0.0)));
+        r!(
+            format!("{what} sub, sub"),
+            f(d2(SUB64, 0.0), d2(SUB64, 0.0))
+        );
+        r!(
+            format!("{what} qnan, sub"),
+            f(d2(qnan, 0.0), d2(SUB64, 0.0))
+        );
+    }
+    for (what, f) in [
+        ("comiss", comiss_p as Probe2),
+        ("ucomiss", ucomiss_p as Probe2),
+    ] {
+        r!(
+            format!("{what} qnan, 1.0"),
+            f(s4([qnan32, 0.0, 0.0, 0.0]), s4([1.0, 0.0, 0.0, 0.0]))
+        );
+        r!(
+            format!("{what} snan, 1.0"),
+            f(s4([SNAN32, 0.0, 0.0, 0.0]), s4([1.0, 0.0, 0.0, 0.0]))
+        );
+        r!(
+            format!("{what} sub, 1.0"),
+            f(s4([SUB32, 0.0, 0.0, 0.0]), s4([1.0, 0.0, 0.0, 0.0]))
+        );
+    }
+
+    // ---- The predicate table. Three operand pairs against every predicate: a
+    // quiet NaN, a signalling NaN and a subnormal, each beside 1.0.
+    for (imm, f) in CMPPD.iter().enumerate() {
+        r!(
+            format!("cmppd imm={imm} qnan,1.0"),
+            f(d2(qnan, 1.0), d2(1.0, 1.0))
+        );
+        r!(
+            format!("cmppd imm={imm} snan,1.0"),
+            f(d2(SNAN64, 1.0), d2(1.0, 1.0))
+        );
+        r!(
+            format!("cmppd imm={imm} sub,1.0"),
+            f(d2(SUB64, 1.0), d2(1.0, 1.0))
+        );
+    }
+    for (imm, f) in CMPPS.iter().enumerate() {
+        r!(
+            format!("cmpps imm={imm} qnan,1.0"),
+            f(s4([qnan32, 1.0, 1.0, 1.0]), s4([1.0, 1.0, 1.0, 1.0]))
+        );
+    }
+    for (imm, f) in VCMPPS.iter().enumerate() {
+        r!(
+            format!("vcmpps imm={imm} qnan,1.0"),
+            f(s4([qnan32, 1.0, 1.0, 1.0]), s4([1.0, 1.0, 1.0, 1.0]))
+        );
+        r!(
+            format!("vcmpps imm={imm} snan,1.0"),
+            f(s4([SNAN32, 1.0, 1.0, 1.0]), s4([1.0, 1.0, 1.0, 1.0]))
+        );
+        r!(
+            format!("vcmpps imm={imm} sub,1.0"),
+            f(s4([SUB32, 1.0, 1.0, 1.0]), s4([1.0, 1.0, 1.0, 1.0]))
+        );
+    }
+    for (imm, f) in VCMPSD.iter().enumerate() {
+        r!(
+            format!("vcmpsd imm={imm} qnan,1.0"),
+            f(d2(qnan, 0.0), d2(1.0, 0.0))
+        );
+        r!(
+            format!("vcmpsd imm={imm} sub,1.0"),
+            f(d2(SUB64, 0.0), d2(1.0, 0.0))
+        );
+    }
+
+    // ---- The fused multiply-adds. `vfmadd213sd xmm0, xmm1, xmm2` is
+    // `xmm1 * xmm0 + xmm2`, so `fma(a, b, c)` places `a` in xmm1 and `b` in
+    // xmm0 and reads as the arithmetic does.
+    let eps = f64::from_bits(0x3CB0_0000_0000_0000); // 2^-52
+    let p104 = f64::from_bits(0x3970_0000_0000_0000); // 2^-104
+    let p60 = f64::from_bits(0x3C30_0000_0000_0000); // 2^-60
+    let fma = |a: f64, b: f64, c: f64| vfmadd213sd_p(d2(b, 0.0), d2(a, 0.0), d2(c, 0.0));
+    r!("vfmadd213sd 1*1+1", fma(1.0, 1.0, 1.0));
+    r!("vfmadd213sd snan*1+1", fma(SNAN64, 1.0, 1.0));
+    r!("vfmadd213sd 1*snan+1", fma(1.0, SNAN64, 1.0));
+    r!("vfmadd213sd 1*1+snan", fma(1.0, 1.0, SNAN64));
+    r!("vfmadd213sd qnan*1+1", fma(qnan, 1.0, 1.0));
+    r!("vfmadd213sd 1*1+qnan", fma(1.0, 1.0, qnan));
+    r!("vfmadd213sd inf*0+1", fma(f64::INFINITY, 0.0, 1.0));
+    r!("vfmadd213sd inf*0+qnan", fma(f64::INFINITY, 0.0, qnan));
+    r!("vfmadd213sd inf*0+snan", fma(f64::INFINITY, 0.0, SNAN64));
+    r!(
+        "vfmadd213sd inf*1+-inf",
+        fma(f64::INFINITY, 1.0, f64::NEG_INFINITY)
+    );
+    r!("vfmadd213sd sub*1+1", fma(SUB64, 1.0, 1.0));
+    r!("vfmadd213sd 1*1+sub", fma(1.0, 1.0, SUB64));
+    r!("vfmadd213sd qnan*1+sub", fma(qnan, 1.0, SUB64));
+    r!("vfmadd213sd sub*1+inf", fma(SUB64, 1.0, f64::INFINITY));
+    r!("vfmadd213sd inf*0+sub", fma(f64::INFINITY, 0.0, SUB64));
+    r!("vfmadd213sd 1*1+-1", fma(1.0, 1.0, -1.0));
+    r!("vfmadd213sd 0*0+-0", fma(0.0, 0.0, -0.0));
+    // The case that separates a fused multiply-add from a multiply and then an
+    // add: the product is not representable, and the sum of it and the addend
+    // is.
+    r!(
+        "vfmadd213sd (1+e)*(1+e)+-2^-104",
+        fma(1.0 + eps, 1.0 + eps, -p104)
+    );
+    r!("vfmadd213sd (1+e)*(1+e)+0", fma(1.0 + eps, 1.0 + eps, 0.0));
+    r!("vfmadd213sd max*2+0", fma(f64::MAX, 2.0, 0.0));
+    r!("vfmadd213sd max*2+-max", fma(f64::MAX, 2.0, -f64::MAX));
+    r!("vfmadd213sd tiny*tiny+0", fma(TINY64, TINY64, 0.0));
+    r!("vfmadd213sd min*0.5+0", fma(f64::MIN_POSITIVE, 0.5, 0.0));
+    r!("vfmadd213sd 1*1+2^-60", fma(1.0, 1.0, p60));
+    r!(
+        "vfmsub213sd 1*1+1",
+        vfmsub213sd_p(d2(1.0, 0.0), d2(1.0, 0.0), d2(1.0, 0.0))
+    );
+    r!(
+        "vfnmadd213sd 1*1+1",
+        vfnmadd213sd_p(d2(1.0, 0.0), d2(1.0, 0.0), d2(1.0, 0.0))
+    );
+    r!(
+        "vfnmsub213sd 1*1+1",
+        vfnmsub213sd_p(d2(1.0, 0.0), d2(1.0, 0.0), d2(1.0, 0.0))
+    );
+    r!(
+        "vfnmadd213sd snan*1+1",
+        vfnmadd213sd_p(d2(1.0, 0.0), d2(SNAN64, 0.0), d2(1.0, 0.0))
+    );
+    r!(
+        "vfmadd213ss (1+e)*(1+e)+-2^-46",
+        vfmadd213ss_p(
+            s4([1.0 + f32::EPSILON, 0.0, 0.0, 0.0]),
+            s4([1.0 + f32::EPSILON, 0.0, 0.0, 0.0]),
+            s4([-f32::from_bits(0x2880_0000), 0.0, 0.0, 0.0])
+        )
+    );
+    r!(
+        "vfmadd213pd [sub,1]*[1,1]+[1,1]",
+        vfmadd213pd_p(d2(SUB64, 1.0), d2(1.0, 1.0), d2(1.0, 1.0))
+    );
+    r!(
+        "vfmaddsub213pd 1*1+1",
+        vfmaddsub213pd_p(d2(1.0, 1.0), d2(1.0, 1.0), d2(1.0, 1.0))
+    );
+
+    // ---- ROUND: every immediate, under every rounding-control field.
+    for (rcname, rc) in [
+        ("rn", RC_NEAREST),
+        ("rd", RC_DOWN),
+        ("ru", RC_UP),
+        ("rz", RC_ZERO),
+    ] {
+        for (imm, f) in ROUNDSD.iter().enumerate() {
+            r!(
+                format!("roundsd imm={imm} {rcname} 1.5"),
+                f(d2(0.0, 0.0), d2(1.5, 0.0), rc)
+            );
+            r!(
+                format!("roundsd imm={imm} {rcname} 2.0"),
+                f(d2(0.0, 0.0), d2(2.0, 0.0), rc)
+            );
+            r!(
+                format!("roundsd imm={imm} {rcname} -1.5"),
+                f(d2(0.0, 0.0), d2(-1.5, 0.0), rc)
+            );
+        }
+    }
+    for (imm, f) in ROUNDSD.iter().enumerate() {
+        r!(
+            format!("roundsd imm={imm} rn snan"),
+            f(d2(0.0, 0.0), d2(SNAN64, 0.0), RC_NEAREST)
+        );
+        r!(
+            format!("roundsd imm={imm} rn qnan"),
+            f(d2(0.0, 0.0), d2(qnan, 0.0), RC_NEAREST)
+        );
+        r!(
+            format!("roundsd imm={imm} rn sub"),
+            f(d2(0.0, 0.0), d2(SUB64, 0.0), RC_NEAREST)
+        );
+        r!(
+            format!("roundsd imm={imm} rn inf"),
+            f(d2(0.0, 0.0), d2(f64::INFINITY, 0.0), RC_NEAREST)
+        );
+    }
+    for (imm, f) in ROUNDPS.iter().enumerate() {
+        r!(
+            format!("roundps imm={imm} rn [1.5,2.0,sub,qnan]"),
+            f(
+                s4([0.0, 0.0, 0.0, 0.0]),
+                s4([1.5, 2.0, SUB32, qnan32]),
+                RC_NEAREST
+            )
+        );
+    }
+
+    for (name, flags, result) in &rows {
+        println!("{name:52} {:11} {result}", spell(*flags));
+    }
+}
+
+/// [`engine_flags`] with a third vector operand and a chosen `MXCSR`.
+///
+/// The FMA family is three-operand, and `ROUND*` is the one family whose
+/// rounding mode can come from `MXCSR` rather than from its immediate — so the
+/// two things task 104 needed of this helper that task 103's did not have are
+/// exactly `xmm2_in` and `mxcsr`.
+fn engine_flags_3(
+    build: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+    xmm0_in: u128,
+    xmm1_in: u128,
+    xmm2_in: u128,
+    mxcsr: u32,
+) -> u32 {
+    const CODE: u64 = 0x1000;
+    let mut engine: Engine<remu64::OwnedMemory> = Engine::new(EngineMode::Mode64);
+    engine
+        .memory
+        .map(CODE, 0x1000, Permission::ALL)
+        .expect("map the code page");
+    let mut a = CodeAssembler::new(64).expect("assembler init");
+    build(&mut a).expect("assemble");
+    let code = a.assemble(CODE).expect("encode");
+    engine.memory.write(CODE, &code).expect("write the code");
+    engine.xmm_write(Register::XMM0, xmm0_in);
+    engine.xmm_write(Register::XMM1, xmm1_in);
+    engine.xmm_write(Register::XMM2, xmm2_in);
+    engine.cpu.mxcsr = mxcsr;
+    engine
+        .emu_start(CODE, CODE + code.len() as u64, 0, 16)
+        .expect("run the blob");
+    engine.cpu.mxcsr & 0x3F
+}
+
+/// Task 104's families, on the silicon and in the engine, side by side.
+///
+/// The same shape and the same argument as the two tests above: the
+/// differential oracle draws hundreds of thousands of operands and is the real
+/// check, but a drawn triple is a signalling NaN beside a subnormal, or a
+/// product that is inexact and a fused sum that is not, essentially never.
+/// Those are the rows the rules are most likely to be wrong about, so they are
+/// named here — and three of them are rows that *were* wrong, in the first
+/// wiring of each of the three families.
+#[test]
+fn the_engine_raises_what_this_processor_raises_for_the_comparisons_fma_and_round() {
+    let qnan = f64::NAN;
+    let eps = f64::from_bits(0x3CB0_0000_0000_0000); // 2^-52
+    let p104 = f64::from_bits(0x3970_0000_0000_0000); // 2^-104
+    let mut rows: Vec<(String, u32, u32)> = Vec::new();
+
+    // ---- COMIS and UCOMIS. The row that separates them is `qnan`, and the row
+    // that separates *both* from a naive "a denormal operand always reports DE"
+    // is `qnan, sub`.
+    for (what, host, ordered) in [
+        ("comisd", comisd_p as Probe2, true),
+        ("ucomisd", ucomisd_p as Probe2, false),
+    ] {
+        for (label, a, b) in [
+            ("qnan,1.0", d2(qnan, 0.0), d2(1.0, 0.0)),
+            ("1.0,qnan", d2(1.0, 0.0), d2(qnan, 0.0)),
+            ("snan,1.0", d2(SNAN64, 0.0), d2(1.0, 0.0)),
+            ("sub,1.0", d2(SUB64, 0.0), d2(1.0, 0.0)),
+            ("qnan,sub", d2(qnan, 0.0), d2(SUB64, 0.0)),
+            ("1.0,2.0", d2(1.0, 0.0), d2(2.0, 0.0)),
+        ] {
+            let build = |asm: &mut CodeAssembler| {
+                if ordered {
+                    asm.comisd(xmm0, xmm1)
+                } else {
+                    asm.ucomisd(xmm0, xmm1)
+                }
+            };
+            rows.push((
+                format!("{what} {label}"),
+                host(a, b).0,
+                engine_flags_3(build, wide(a), wide(b), 0, MXCSR_DEFAULT),
+            ));
+        }
+    }
+
+    // ---- Every one of `VCMPPS`'s thirty-two predicates against a quiet NaN,
+    // which is the whole of the table this family turned on, plus a subnormal
+    // to pin the one flag the predicate does not select.
+    for imm in 0u8..32 {
+        rows.push((
+            format!("vcmpps imm={imm} qnan,1.0"),
+            VCMPPS[imm as usize](s4([f32::NAN, 1.0, 1.0, 1.0]), s4([1.0, 1.0, 1.0, 1.0])).0,
+            engine_flags_3(
+                |a| a.vcmpps(xmm0, xmm0, xmm1, u32::from(imm)),
+                wide(s4([f32::NAN, 1.0, 1.0, 1.0])),
+                wide(s4([1.0, 1.0, 1.0, 1.0])),
+                0,
+                MXCSR_DEFAULT,
+            ),
+        ));
+        rows.push((
+            format!("vcmpps imm={imm} sub,1.0"),
+            VCMPPS[imm as usize](s4([SUB32, 1.0, 1.0, 1.0]), s4([1.0, 1.0, 1.0, 1.0])).0,
+            engine_flags_3(
+                |a| a.vcmpps(xmm0, xmm0, xmm1, u32::from(imm)),
+                wide(s4([SUB32, 1.0, 1.0, 1.0])),
+                wide(s4([1.0, 1.0, 1.0, 1.0])),
+                0,
+                MXCSR_DEFAULT,
+            ),
+        ));
+    }
+    // The legacy three-bit encoding reaches only the first eight, and reaches
+    // them through a different handler.
+    for imm in 0u8..8 {
+        rows.push((
+            format!("cmppd imm={imm} qnan,1.0"),
+            CMPPD[imm as usize](d2(qnan, 1.0), d2(1.0, 1.0)).0,
+            engine_flags_3(
+                |a| a.cmppd(xmm0, xmm1, u32::from(imm)),
+                wide(d2(qnan, 1.0)),
+                wide(d2(1.0, 1.0)),
+                0,
+                MXCSR_DEFAULT,
+            ),
+        ));
+    }
+
+    // ---- The fused multiply-adds. `vfmadd213sd xmm0, xmm1, xmm2` is
+    // `xmm1 * xmm0 + xmm2`.
+    for (label, a, b, c) in [
+        ("1*1+1", 1.0, 1.0, 1.0),
+        ("snan*1+1", SNAN64, 1.0, 1.0),
+        ("1*1+snan", 1.0, 1.0, SNAN64),
+        ("qnan*1+1", qnan, 1.0, 1.0),
+        ("inf*0+1", f64::INFINITY, 0.0, 1.0),
+        ("inf*0+qnan", f64::INFINITY, 0.0, qnan),
+        ("inf*0+sub", f64::INFINITY, 0.0, SUB64),
+        ("inf*1+-inf", f64::INFINITY, 1.0, f64::NEG_INFINITY),
+        ("sub*1+1", SUB64, 1.0, 1.0),
+        ("1*1+sub", 1.0, 1.0, SUB64),
+        ("qnan*1+sub", qnan, 1.0, SUB64),
+        ("sub*1+inf", SUB64, 1.0, f64::INFINITY),
+        ("1*1+-1", 1.0, 1.0, -1.0),
+        // The two rows a multiply-then-add would get wrong in opposite
+        // directions: an inexact product whose fused sum is exact, and an
+        // overflowing product whose fused sum is the largest finite value.
+        ("(1+e)*(1+e)+-2^-104", 1.0 + eps, 1.0 + eps, -p104),
+        ("(1+e)*(1+e)+0", 1.0 + eps, 1.0 + eps, 0.0),
+        ("max*2+-max", f64::MAX, 2.0, -f64::MAX),
+        ("max*2+0", f64::MAX, 2.0, 0.0),
+        ("tiny*tiny+0", TINY64, TINY64, 0.0),
+        ("min*0.5+0", f64::MIN_POSITIVE, 0.5, 0.0),
+    ] {
+        rows.push((
+            format!("vfmadd213sd {label}"),
+            vfmadd213sd_p(d2(b, 0.0), d2(a, 0.0), d2(c, 0.0)).0,
+            engine_flags_3(
+                |asm| asm.vfmadd213sd(xmm0, xmm1, xmm2),
+                wide(d2(b, 0.0)),
+                wide(d2(a, 0.0)),
+                wide(d2(c, 0.0)),
+                MXCSR_DEFAULT,
+            ),
+        ));
+    }
+    rows.push((
+        "vfnmsub213sd 1*1+1".to_string(),
+        vfnmsub213sd_p(d2(1.0, 0.0), d2(1.0, 0.0), d2(1.0, 0.0)).0,
+        engine_flags_3(
+            |asm| asm.vfnmsub213sd(xmm0, xmm1, xmm2),
+            wide(d2(1.0, 0.0)),
+            wide(d2(1.0, 0.0)),
+            wide(d2(1.0, 0.0)),
+            MXCSR_DEFAULT,
+        ),
+    ));
+    rows.push((
+        "vfmadd213pd [sub,1]*[1,1]+[1,1]".to_string(),
+        vfmadd213pd_p(d2(SUB64, 1.0), d2(1.0, 1.0), d2(1.0, 1.0)).0,
+        engine_flags_3(
+            |asm| asm.vfmadd213pd(xmm0, xmm1, xmm2),
+            wide(d2(SUB64, 1.0)),
+            wide(d2(1.0, 1.0)),
+            wide(d2(1.0, 1.0)),
+            MXCSR_DEFAULT,
+        ),
+    ));
+
+    // ---- ROUND, every immediate crossed with every rounding-control field.
+    // The `imm8[3]` half of that grid is the suppress-precision bit, and the
+    // `MXCSR` half is there because `imm8[2]` says to read the mode from it —
+    // which changes the *value* and, as this pins, never the flags.
+    for (rcname, rc) in [
+        ("rn", RC_NEAREST),
+        ("rd", RC_DOWN),
+        ("ru", RC_UP),
+        ("rz", RC_ZERO),
+    ] {
+        for imm in 0u8..16 {
+            for (label, v) in [
+                ("1.5", 1.5f64),
+                ("2.0", 2.0),
+                ("-1.5", -1.5),
+                ("sub", SUB64),
+                ("snan", SNAN64),
+                ("qnan", qnan),
+                ("inf", f64::INFINITY),
+            ] {
+                rows.push((
+                    format!("roundsd imm={imm} {rcname} {label}"),
+                    ROUNDSD[imm as usize](d2(0.0, 0.0), d2(v, 0.0), rc).0,
+                    engine_flags_3(
+                        |a| a.roundsd(xmm0, xmm1, u32::from(imm)),
+                        0,
+                        wide(d2(v, 0.0)),
+                        0,
+                        rc,
+                    ),
+                ));
+            }
+        }
+    }
+    rows.push((
+        "roundps imm=0 [1.5,2.0,sub,qnan]".to_string(),
+        ROUNDPS[0](
+            s4([0.0, 0.0, 0.0, 0.0]),
+            s4([1.5, 2.0, SUB32, f32::NAN]),
+            RC_NEAREST,
+        )
+        .0,
+        engine_flags_3(
+            |a| a.roundps(xmm0, xmm1, 0),
+            0,
+            wide(s4([1.5, 2.0, SUB32, f32::NAN])),
+            0,
+            MXCSR_DEFAULT,
+        ),
+    ));
+
+    let mut wrong = Vec::new();
+    for (name, host, emulated) in &rows {
+        if host != emulated {
+            wrong.push(format!(
+                "{name}: this processor raised {}, remu64 raised {}",
+                spell(*host),
+                spell(*emulated)
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} named edge cases disagree with the silicon, and the silicon is not the one that can change: {}",
+        wrong.len(),
+        rows.len(),
+        wrong.join("; ")
+    );
+}

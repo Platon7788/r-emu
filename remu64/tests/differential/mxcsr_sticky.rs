@@ -74,57 +74,29 @@ struct Rule {
 
 /// Every family whose `MXCSR[5:0]` this suite does not yet compare.
 ///
-/// This list **is** the handover, and it has shrunk twice. Task 102 implemented
-/// the scalar and packed forms of add, subtract, multiply, divide and square
-/// root, in both their SSE and their VEX encodings, and recorded eight rules
-/// for what it did not reach. Task 103 closed three of those eight — the
-/// conversions, the SSE3 horizontal and alternating forms, and `MIN`/`MAX` —
-/// because all three said in their own words that they were *unfinished* rather
-/// than hard, and each is now derived in `fp_exceptions` and compared here. Its
-/// rule was deleted as it was closed, which is the discipline this file needs:
-/// a rule left behind for a family that now compares is the same defect as a
-/// missing rule for one that does not.
+/// This list **is** the handover, and it has shrunk three times. Task 102
+/// implemented the scalar and packed forms of add, subtract, multiply, divide
+/// and square root, in both their SSE and their VEX encodings, and recorded
+/// eight rules for what it did not reach. Task 103 closed three of those eight
+/// — the conversions, the SSE3 horizontal and alternating forms, and
+/// `MIN`/`MAX`. Task 104 closed three of the remaining five: the comparisons,
+/// the fused multiply-adds and `ROUND*`. Each rule was deleted as it was
+/// closed, which is the discipline this file needs: a rule left behind for a
+/// family that now compares is the same defect as a missing rule for one that
+/// does not.
 ///
-/// **The five that remain are the five that have an argument**, not the five
-/// nobody got to. Each says what would have to be known before its flags could
-/// be derived — a predicate table, an immediate bit, an addition order the SDM
-/// leaves open, a single rounding at the end of a fused operation, a value that
-/// is not architecturally specified at all — and none of that is a wiring job.
+/// **The two that remain are the two whose reasons are about the
+/// architecture** rather than about how much work is left, and that is why the
+/// list has stopped shrinking rather than paused. The eight that went said
+/// something an oracle could settle — a predicate table nobody had measured, an
+/// immediate bit, a single rounding at the end of a fused operation — and a
+/// measurement settled it. These two say there is nothing to settle: the SDM
+/// leaves `DPPS`'s intermediate addition order partly open, and gives the
+/// reciprocal approximations no specified value at all. Anything measured for
+/// either would pin *this* processor rather than the architecture, which is the
+/// one thing a differential oracle must not be used for. They are the honest
+/// permanent boundary of what this comparison can reach.
 static RULES: &[Rule] = &[
-    Rule {
-        mnemonics: &[
-            Mnemonic::Cmpps,
-            Mnemonic::Cmppd,
-            Mnemonic::Cmpss,
-            Mnemonic::Cmpsd,
-            Mnemonic::Vcmpps,
-            Mnemonic::Vcmppd,
-            Mnemonic::Vcmpss,
-            Mnemonic::Vcmpsd,
-            Mnemonic::Comiss,
-            Mnemonic::Comisd,
-            Mnemonic::Ucomiss,
-            Mnemonic::Ucomisd,
-            Mnemonic::Vcomiss,
-            Mnemonic::Vcomisd,
-            Mnemonic::Vucomiss,
-            Mnemonic::Vucomisd,
-        ],
-        reason: "The comparisons signal IE on a schedule that depends on the predicate: COMISS signals for any NaN, UCOMISS only for a signalling one, and CMPPS splits its 32 predicates into a quieting half and a signalling half. That is a table of the SDM's making rather than an arithmetic rule, and none of it is add/subtract/multiply/divide/square-root. Task 102 scope item 1 does not cover it.",
-    },
-    Rule {
-        mnemonics: &[
-            Mnemonic::Roundps,
-            Mnemonic::Roundpd,
-            Mnemonic::Roundss,
-            Mnemonic::Roundsd,
-            Mnemonic::Vroundps,
-            Mnemonic::Vroundpd,
-            Mnemonic::Vroundss,
-            Mnemonic::Vroundsd,
-        ],
-        reason: "ROUND* signals PE when the result differs from the source, unless imm8[3] - the suppress-precision bit - is set, so the flag depends on an immediate as well as on the values. Not one of the five arithmetic operations task 102 scoped, and its rounding already comes from two different sources depending on imm8[2], which is a second interaction nobody has measured the flags under.",
-    },
     Rule {
         mnemonics: &[
             Mnemonic::Dpps,
@@ -133,71 +105,6 @@ static RULES: &[Rule] = &[
             Mnemonic::Vdppd,
         ],
         reason: "The dot products are a multiply and a chain of adds under a mask, and the SDM leaves the order of the intermediate additions - and therefore which of them round, and therefore PE - implementation-defined in part. Deriving the flags needs the order this silicon uses, which nothing in the suite has measured, so guessing it would be exactly the kind of agreement-by-assumption task 102 is written against.",
-    },
-    Rule {
-        mnemonics: &[
-            Mnemonic::Vfmadd132ps,
-            Mnemonic::Vfmadd213ps,
-            Mnemonic::Vfmadd231ps,
-            Mnemonic::Vfmadd132pd,
-            Mnemonic::Vfmadd213pd,
-            Mnemonic::Vfmadd231pd,
-            Mnemonic::Vfmadd132ss,
-            Mnemonic::Vfmadd213ss,
-            Mnemonic::Vfmadd231ss,
-            Mnemonic::Vfmadd132sd,
-            Mnemonic::Vfmadd213sd,
-            Mnemonic::Vfmadd231sd,
-            Mnemonic::Vfmsub132ps,
-            Mnemonic::Vfmsub213ps,
-            Mnemonic::Vfmsub231ps,
-            Mnemonic::Vfmsub132pd,
-            Mnemonic::Vfmsub213pd,
-            Mnemonic::Vfmsub231pd,
-            Mnemonic::Vfmsub132ss,
-            Mnemonic::Vfmsub213ss,
-            Mnemonic::Vfmsub231ss,
-            Mnemonic::Vfmsub132sd,
-            Mnemonic::Vfmsub213sd,
-            Mnemonic::Vfmsub231sd,
-            Mnemonic::Vfnmadd132ps,
-            Mnemonic::Vfnmadd213ps,
-            Mnemonic::Vfnmadd231ps,
-            Mnemonic::Vfnmadd132pd,
-            Mnemonic::Vfnmadd213pd,
-            Mnemonic::Vfnmadd231pd,
-            Mnemonic::Vfnmadd132ss,
-            Mnemonic::Vfnmadd213ss,
-            Mnemonic::Vfnmadd231ss,
-            Mnemonic::Vfnmadd132sd,
-            Mnemonic::Vfnmadd213sd,
-            Mnemonic::Vfnmadd231sd,
-            Mnemonic::Vfnmsub132ps,
-            Mnemonic::Vfnmsub213ps,
-            Mnemonic::Vfnmsub231ps,
-            Mnemonic::Vfnmsub132pd,
-            Mnemonic::Vfnmsub213pd,
-            Mnemonic::Vfnmsub231pd,
-            Mnemonic::Vfnmsub132ss,
-            Mnemonic::Vfnmsub213ss,
-            Mnemonic::Vfnmsub231ss,
-            Mnemonic::Vfnmsub132sd,
-            Mnemonic::Vfnmsub213sd,
-            Mnemonic::Vfnmsub231sd,
-            Mnemonic::Vfmaddsub132ps,
-            Mnemonic::Vfmaddsub213ps,
-            Mnemonic::Vfmaddsub231ps,
-            Mnemonic::Vfmaddsub132pd,
-            Mnemonic::Vfmaddsub213pd,
-            Mnemonic::Vfmaddsub231pd,
-            Mnemonic::Vfmsubadd132ps,
-            Mnemonic::Vfmsubadd213ps,
-            Mnemonic::Vfmsubadd231ps,
-            Mnemonic::Vfmsubadd132pd,
-            Mnemonic::Vfmsubadd213pd,
-            Mnemonic::Vfmsubadd231pd,
-        ],
-        reason: "Named out of scope by task 102's brief. A fused multiply-add rounds once, at the end, so its exceptions are not the union of a multiply's and an add's: the product is exact by construction and only the final sum can be inexact, which means the exact-arithmetic step needs a 2*PREC-bit addend rather than a PREC-bit one. fp_exceptions can be extended to it - the u128 has room - but the extension is its own task with its own measurements.",
     },
     Rule {
         mnemonics: &[
@@ -383,16 +290,17 @@ mod tests {
     }
 
     /// **The boundary, stated as code.** The five operations task 102
-    /// implemented and the three families task 103 added compare; the five that
-    /// still carry a reason do not.
+    /// implemented, the three families task 103 added and the three task 104
+    /// added compare; the two that still carry a reason do not.
     ///
     /// This is the assertion that would go red if somebody quietly added an
     /// implemented family to `RULES` to make a divergence go away — which is
     /// the failure mode `exclusions.rs` was written after three instances of.
     /// It moves when the boundary moves, in the same commit: task 103 promoted
     /// `maxsd`, `cvtsi2sd` and `haddps` out of the second list rather than
-    /// deleting them from it, because a family that has *stopped* needing a
-    /// reason is exactly what this test exists to notice.
+    /// deleting them from it, and task 104 promoted `roundps`, `ucomisd` and
+    /// `vfmadd213sd` the same way, because a family that has *stopped* needing
+    /// a reason is exactly what this test exists to notice.
     #[test]
     fn the_implemented_families_compare_and_the_rest_do_not() {
         for (name, blob) in [
@@ -414,6 +322,24 @@ mod tests {
             ("vaddsubpd", asm(|a| a.vaddsubpd(xmm0, xmm1, xmm2))),
             ("maxsd", asm(|a| a.maxsd(xmm0, xmm1))),
             ("vminps ymm", asm(|a| a.vminps(ymm0, ymm1, ymm2))),
+            // Task 104's three, promoted out of the second list below rather
+            // than deleted from it.
+            ("roundps", asm(|a| a.roundps(xmm0, xmm1, 0))),
+            ("roundsd", asm(|a| a.roundsd(xmm0, xmm1, 9))),
+            ("vroundps ymm", asm(|a| a.vroundps(ymm0, ymm1, 3))),
+            ("ucomisd", asm(|a| a.ucomisd(xmm0, xmm1))),
+            ("comiss", asm(|a| a.comiss(xmm0, xmm1))),
+            ("cmpps", asm(|a| a.cmpps(xmm0, xmm1, 1))),
+            ("vcmpsd", asm(|a| a.vcmpsd(xmm0, xmm1, xmm2, 19))),
+            ("vfmadd213sd", asm(|a| a.vfmadd213sd(xmm0, xmm1, xmm2))),
+            (
+                "vfnmsub231ps ymm",
+                asm(|a| a.vfnmsub231ps(ymm0, ymm1, ymm2)),
+            ),
+            (
+                "vfmaddsub213pd",
+                asm(|a| a.vfmaddsub213pd(xmm0, xmm1, xmm2)),
+            ),
         ] {
             assert!(
                 unmodelled(&blob, false).is_none(),
@@ -421,11 +347,10 @@ mod tests {
             );
         }
         for (name, blob) in [
-            ("roundps", asm(|a| a.roundps(xmm0, xmm1, 0))),
             ("dpps", asm(|a| a.dpps(xmm0, xmm1, 0xFF))),
+            ("dppd", asm(|a| a.dppd(xmm0, xmm1, 0x31))),
             ("rcpps", asm(|a| a.rcpps(xmm0, xmm1))),
-            ("ucomisd", asm(|a| a.ucomisd(xmm0, xmm1))),
-            ("vfmadd213sd", asm(|a| a.vfmadd213sd(xmm0, xmm1, xmm2))),
+            ("vrsqrtss", asm(|a| a.vrsqrtss(xmm0, xmm1, xmm2))),
         ] {
             assert!(
                 unmodelled(&blob, false).is_some(),
@@ -443,7 +368,8 @@ mod tests {
         // about *sequences* and is unchanged, and the only thing that had to
         // move was which instruction is still unmodelled. `DPPS` is, and its
         // reason - the SDM leaves the intermediate addition order partly
-        // unspecified - is one of the five task 103 deliberately did not touch.
+        // unspecified - is one of the two that are left after task 104, and one
+        // of the two that will still be here when nothing else is.
         let blob = asm(|a| {
             a.addsd(xmm0, xmm1)?;
             a.dpps(xmm0, xmm2, 0xFF)

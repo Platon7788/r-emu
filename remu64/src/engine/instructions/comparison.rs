@@ -1,3 +1,6 @@
+use super::fp_exceptions::{
+    FpFlags, compare_flags, flagged_compare, predicate_signals_on_quiet_nan,
+};
 use super::sse_arithmetic::map_compare;
 use super::{SseFloat, compare_predicate};
 use crate::HookManager;
@@ -43,16 +46,23 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ) -> Result<()> {
         if inst.op_count() == 4 {
             let imm = inst.immediate8();
-            return self.execute_vex_binop_imm(inst, what, |a, b, _, _| {
-                map_compare(a, b, |x: T, y| compare_predicate(x, y, imm))
-            });
+            let flags = FpFlags::new();
+            self.execute_vex_binop_imm(inst, what, |a, b, _, _| {
+                map_compare(a, b, |x: T, y| flagged_compare(&flags, x, y, imm))
+            })?;
+            self.raise_mxcsr(flags.take());
+            return Ok(());
         }
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src_value = self.sse_source_128(inst, what)?;
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
         // The legacy encoding carries three predicate bits, not five.
         let imm = inst.immediate(2) as u8 & 7;
-        let result = map_compare(dst_value, src_value, |x: T, y| compare_predicate(x, y, imm));
+        let flags = FpFlags::new();
+        let result = map_compare(dst_value, src_value, |x: T, y| {
+            flagged_compare(&flags, x, y, imm)
+        });
+        self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
     }
 
@@ -93,13 +103,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let lane_mask = (1u128 << T::LANE_BITS) - 1;
         if inst.op_count() == 4 {
             let imm = inst.immediate8();
-            return self.execute_vex_scalar(inst, what, T::LANE_BITS, move |a, b| {
-                if compare_predicate(T::from_lane(a), T::from_lane(b), imm) {
+            let flags = FpFlags::new();
+            self.execute_vex_scalar(inst, what, T::LANE_BITS, |a, b| {
+                if flagged_compare(&flags, T::from_lane(a), T::from_lane(b), imm) {
                     lane_mask
                 } else {
                     0
                 }
-            });
+            })?;
+            self.raise_mxcsr(flags.take());
+            return Ok(());
         }
 
         let dst_reg = self.convert_register(inst.op_register(0))?;
@@ -109,11 +122,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             self.sse_source_64(inst, what)? as u128
         };
         let dst_value = self.engine.cpu.try_read_xmm(dst_reg)?;
-        let matched = compare_predicate(
-            T::from_lane(dst_value),
-            T::from_lane(src_value),
-            inst.immediate(2) as u8 & 7,
-        );
+        let imm = inst.immediate(2) as u8 & 7;
+        let a = T::from_lane(dst_value);
+        let b = T::from_lane(src_value);
+        let matched = compare_predicate(a, b, imm);
+        self.raise_mxcsr(compare_flags(a, b, predicate_signals_on_quiet_nan(imm)));
         let result = (dst_value & !lane_mask) | if matched { lane_mask } else { 0 };
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
     }
@@ -155,7 +168,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src1_float = f32::from_bits(self.engine.cpu.try_read_xmm(src1_reg)? as u32);
         let src2_float = f32::from_bits(self.sse_source_32(inst, "COMISS")?);
 
-        self.set_comparison_flags(src1_float, src2_float, false);
+        self.set_comparison_flags(src1_float, src2_float, true);
         Ok(())
     }
 
@@ -165,7 +178,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src1_float = f32::from_bits(self.engine.cpu.try_read_xmm(src1_reg)? as u32);
         let src2_float = f32::from_bits(self.sse_source_32(inst, "UCOMISS")?);
 
-        self.set_comparison_flags(src1_float, src2_float, true);
+        self.set_comparison_flags(src1_float, src2_float, false);
         Ok(())
     }
 
@@ -183,30 +196,36 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let src1_float = f64::from_bits(self.engine.cpu.try_read_xmm(src1_reg)? as u64);
         let src2_float = f64::from_bits(self.sse_source_64(inst, "COMISD")?);
 
-        self.set_comparison_flags(src1_float, src2_float, false);
+        self.set_comparison_flags(src1_float, src2_float, true);
         Ok(())
     }
 
-    /// `UCOMISD xmm1, xmm2/m64` — and its body being identical to
-    /// [`execute_comisd`](Self::execute_comisd) is **the architecture, not an
-    /// unfinished edit**.
+    /// `UCOMISD xmm1, xmm2/m64` — and its body differing from
+    /// [`execute_comisd`](Self::execute_comisd) in **one boolean** is the
+    /// architecture, not an unfinished edit.
     ///
     /// COMISD and UCOMISD differ in exactly one thing: which class of NaN
     /// raises the invalid-operation exception. COMISD signals on any NaN,
     /// UCOMISD only on a signalling one. That is a difference in the
     /// *exception* and in nothing else — the SDM gives both the same EFLAGS
-    /// table, an unordered compare setting `ZF = PF = CF = 1` either way — and
-    /// remu64 does not model SSE floating-point exceptions, so there is no
-    /// state in which the two are distinguishable here. They stay separate
-    /// handlers because they are separate instructions and because modelling
-    /// the exception is where the distinction becomes observable; the
-    /// `unordered_on_nan` argument carries it until then.
+    /// table, an unordered compare setting `ZF = PF = CF = 1` either way.
+    ///
+    /// Until task 104 the two bodies were byte for byte identical, because
+    /// remu64 raised no SSE floating-point exception and there was no state in
+    /// which they were distinguishable. `set_comparison_flags` now takes that
+    /// boolean as `quiet_nan_signals` and ORs the answer into `MXCSR`, so the
+    /// argument is load-bearing and the two handlers are observably different
+    /// instructions. Its polarity is the one thing to get right here, and the
+    /// oracle said so immediately: the parameter used to be called
+    /// `_unordered_on_nan` and was passed `true` by the *U* forms, which is the
+    /// opposite of "signals on a quiet NaN", and the first wiring of it had
+    /// `COMISD` reporting nothing where the hardware reported `IE`.
     pub(crate) fn execute_ucomisd(&mut self, inst: &Instruction) -> Result<()> {
         let src1_reg = self.convert_register(inst.op_register(0))?;
         let src1_float = f64::from_bits(self.engine.cpu.try_read_xmm(src1_reg)? as u64);
         let src2_float = f64::from_bits(self.sse_source_64(inst, "UCOMISD")?);
 
-        self.set_comparison_flags(src1_float, src2_float, true);
+        self.set_comparison_flags(src1_float, src2_float, false);
         Ok(())
     }
 }

@@ -2865,3 +2865,48 @@ stopped discarding the flag it hid.
 its `imm8[2]`/`imm8[3]` interaction is "a second interaction nobody has measured the flags under",
 and the `probe128!` macro this wave added makes that measurement one line. The rule is still
 genuinely immediate-dependent, so it is not a wiring job.
+
+### The `MXCSR` line is finished, and the last seventeen cases are a boundary rather than a debt — 2026-09-12
+
+Task 104 closed the three determinate families left in the registry.
+
+| | before | after |
+|---|---|---|
+| cases comparing `MXCSR[5:0]` | 3,629 | **4,196** |
+| declining | 568 | **17** |
+| rules in the registry | 5 | **2** |
+
+The seventeen are exactly `DP` (7) and `RCP`/`RSQRT` (10). **That pair is permanent**: the SDM leaves
+the order of `DP`'s intermediate additions unspecified, so which of them round — and therefore `PE` —
+is not an architectural fact, and the reciprocal approximations have no specified value at all.
+Measuring either would pin *this* CPU rather than the architecture.
+
+**Four rules written from the SDM came back different from the host.** The set of `CMP*` predicates
+that signal on a quiet NaN is not a list but **the parity `imm8[0] ^ imm8[1] ^ imm8[4]`** — and it is
+written as that parity, because a sixteen-entry list is sixteen chances to mistype a row. `FMA`'s
+two-step derivation is wrong in **both** directions: `max*2 + -max` raises nothing where the union
+would raise, and `(1+e)*(1+e) + -2^-104` raises nothing where it would too. `ROUND` raises **no `DE`**
+at all, and its `PE` is mode-independent, so `imm8[2]` never enters it — 128 grid rows say so.
+`UCOMISD qnan, subnormal` raises **nothing**: a NaN that signals nothing still suppresses the
+denormal operand beside it.
+
+**A fourth injection survived the whole suite, and for the fourth time the cause was a roster that
+could not express the property.** "`ROUND` ignores `imm8[3]`" passed all 507 tests because
+`packed_sse41_round` ran `imm8` 0-3 only — a bit that changes no register and only a flag was
+unreachable. The roster now runs `(0..4).chain(8..12)`, sixteen new cases, and the injection goes red.
+
+**Two engine bugs the oracle caught mid-flight**: `is_integral`'s 128-place guard was backwards, so
+every double below about `2^-75` counted as a whole number (99 `roundpd` draws red); and `OE`/`UE`
+are mode-dependent while the shared helper decides them under round-to-nearest — correct for every
+other family, whose values are RNE regardless of guest mode, but not for `FMA`, whose values are
+mode-correct (96 draws red across `rc=up`/`down`/`zero`). A third was caught at first wiring:
+`set_comparison_flags`'s `_unordered_on_nan` was being passed `true` by the *U* forms, the opposite of
+"signals on a quiet NaN"; it is now `quiet_nan_signals`.
+
+**Verified at merge by removing the suppression itself**: with a NaN no longer hiding the denormal
+beside it, five instructions diverge, `vucomiss` reading `hardware=- remu64=DE`.
+
+**The line as a whole.** Four waves — 101 found it, 102 built the machinery, 103 and 104 finished it.
+From an output the engine did not produce at all to 4,196 cases comparing all six bits, with the
+boundary written down and defaulting to *comparing*, so an unmodelled instruction added later goes
+red rather than quiet.

@@ -102,6 +102,7 @@
 //!   directions cap at `±MAX`. Measured on `MAX*2 + 0`.
 
 use super::avx_arithmetic::keep_above;
+use super::fp_exceptions::{FpFlags, fma_flags};
 use super::{RoundingMode, SseFloat};
 use crate::HookManager;
 use crate::engine::ExecutionContext;
@@ -297,6 +298,7 @@ fn sum_sign(terms: &mut [(i128, i32)]) -> i32 {
 /// propagates keeps the sign it was given rather than the one the operation
 /// would have applied to a number.
 fn fma_lane<T: FmaFloat>(
+    flags: &FpFlags,
     m1: T,
     m2: T,
     addend: T,
@@ -304,6 +306,18 @@ fn fma_lane<T: FmaFloat>(
     negate_addend: bool,
     mode: RoundingMode,
 ) -> T {
+    // The exceptions are derived from the three operands in exact integer
+    // arithmetic — `fp_exceptions::fma_flags`, which multiplies exactly, adds
+    // exactly and rounds once — and not from `n` below, which is the host's
+    // `fma` and would make the engine agree with the oracle by construction.
+    flags.raise(fma_flags(
+        m1,
+        m2,
+        addend,
+        negate_product,
+        negate_addend,
+        mode,
+    ));
     // Measured priority: first multiplicand, then second, then addend. Quiet
     // or signalling does not reorder them; the winner is quieted either way.
     if m1.is_nan() {
@@ -556,14 +570,22 @@ fn form_of(mnemonic: Mnemonic) -> Option<FmaForm> {
 /// Apply one 128-bit lane group. `dst`, `src2` and `src3` are the three
 /// operands' bits for this half, in encoded order.
 fn fma_half<T: FmaFloat>(
+    flags: &FpFlags,
     dst: u128,
     src2: u128,
     src3: u128,
     form: &FmaForm,
     mode: RoundingMode,
 ) -> u128 {
+    // **A scalar form computes lane 0 and no other.** The caller masks the rest
+    // away, so which lanes are computed made no difference to the value — but
+    // it makes all the difference to `MXCSR`, whose sticky bits accumulate
+    // across every lane this loop touches. Running all four lanes of a
+    // `VFMADD213SS` would report the exceptions of three lanes the instruction
+    // does not have.
+    let lanes = if form.scalar { 1 } else { 128 / T::LANE_BITS };
     let mut result = 0u128;
-    for lane in 0..(128 / T::LANE_BITS) {
+    for lane in 0..lanes {
         let shift = lane * T::LANE_BITS;
         let (m1, m2, addend) = form.order.roles(
             T::from_lane(dst >> shift),
@@ -571,6 +593,7 @@ fn fma_half<T: FmaFloat>(
             T::from_lane(src3 >> shift),
         );
         let value = fma_lane(
+            flags,
             m1,
             m2,
             addend,
@@ -585,11 +608,18 @@ fn fma_half<T: FmaFloat>(
 
 /// [`fma_half`] dispatched on the form's lane width, so the table's `32`/`64`
 /// is the only place the precision is named.
-fn fma_apply(dst: u128, src2: u128, src3: u128, form: &FmaForm, mode: RoundingMode) -> u128 {
+fn fma_apply(
+    flags: &FpFlags,
+    dst: u128,
+    src2: u128,
+    src3: u128,
+    form: &FmaForm,
+    mode: RoundingMode,
+) -> u128 {
     if form.lane_bits == 32 {
-        fma_half::<f32>(dst, src2, src3, form, mode)
+        fma_half::<f32>(flags, dst, src2, src3, form, mode)
     } else {
-        fma_half::<f64>(dst, src2, src3, form, mode)
+        fma_half::<f64>(flags, dst, src2, src3, form, mode)
     }
 }
 
@@ -614,6 +644,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
 
         let mode = RoundingMode::from_mxcsr(self.engine.cpu.mxcsr);
+        let flags = FpFlags::new();
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src2_reg = self.convert_register(inst.op_register(1))?;
 
@@ -628,8 +659,9 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let dst = self.engine.cpu.try_read_xmm(dst_reg)?;
             let src2 = self.engine.cpu.try_read_xmm(src2_reg)?;
             let src3 = self.sse_scalar_source(inst, 2, form.lane_bits, "FMA")?;
-            let low = fma_apply(dst, src2, src3, &form, mode) & !keep_above(form.lane_bits);
+            let low = fma_apply(&flags, dst, src2, src3, &form, mode) & !keep_above(form.lane_bits);
             let result = (dst & keep_above(form.lane_bits)) | low;
+            self.raise_mxcsr(flags.take());
             return self.engine.cpu.try_write_xmm(dst_reg, result);
         }
 
@@ -649,9 +681,10 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 }
             };
             let result = [
-                fma_apply(dst[0], src2[0], src3[0], &form, mode),
-                fma_apply(dst[1], src2[1], src3[1], &form, mode),
+                fma_apply(&flags, dst[0], src2[0], src3[0], &form, mode),
+                fma_apply(&flags, dst[1], src2[1], src3[1], &form, mode),
             ];
+            self.raise_mxcsr(flags.take());
             return self.engine.cpu.try_write_ymm(dst_reg, result);
         }
 
@@ -672,7 +705,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 )));
             }
         };
-        let result = fma_apply(dst, src2, src3, &form, mode);
+        let result = fma_apply(&flags, dst, src2, src3, &form, mode);
+        self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm(dst_reg, result)
     }
 }

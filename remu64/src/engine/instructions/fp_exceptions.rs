@@ -99,7 +99,8 @@ use std::cell::Cell;
 use std::ops::{Add, Div, Mul, Sub};
 
 use super::{
-    RoundingMode, SseFloat, float_to_int_checked, sse_binary, sse_max, sse_min, sse_unary,
+    RoundingMode, SseFloat, compare_predicate, float_to_int_checked, sse_binary, sse_max, sse_min,
+    sse_unary,
 };
 use crate::HookManager;
 use crate::engine::ExecutionContext;
@@ -345,10 +346,59 @@ fn round_rne(m: u128, prec: u32, sticky: bool) -> (u128, u32) {
     (q, drop)
 }
 
+/// Round a non-zero magnitude `m` to `prec` significant bits **away from zero**
+/// or **toward** it, with `sticky` saying there is more below it.
+///
+/// The directed companion to [`round_rne`], with the same `(rounded, dropped)`
+/// contract. Only [`fma_flags`] reaches it — see [`result_flags_under`] for why
+/// that family and no other.
+fn round_directed(m: u128, prec: u32, sticky: bool, away: bool) -> (u128, u32) {
+    let b = bits(m);
+    if b <= prec {
+        // Nothing to drop at this width. Rounding away from zero can still
+        // move the value, but by less than one unit in the last place of a
+        // `prec`-bit significand — which cannot move the *leading* bit unless
+        // the significand is already `prec` bits of ones.
+        if away && sticky && b == prec && m == (1u128 << b) - 1 {
+            return (m + 1, 0);
+        }
+        return (m, 0);
+    }
+    let drop = b - prec;
+    let low = m & ((1u128 << drop) - 1);
+    let q = m >> drop;
+    if away && (low != 0 || sticky) {
+        (q + 1, drop)
+    } else {
+        (q, drop)
+    }
+}
+
+/// Which way `mode` moves the magnitude of a result whose sign is `neg`:
+/// `None` for round-to-nearest, `Some(true)` away from zero, `Some(false)`
+/// toward it.
+fn away_from_zero(mode: RoundingMode, neg: bool) -> Option<bool> {
+    match mode {
+        RoundingMode::Nearest => None,
+        RoundingMode::Zero => Some(false),
+        RoundingMode::Down => Some(neg),
+        RoundingMode::Up => Some(!neg),
+    }
+}
+
 /// Where the top bit of the rounded result sits — `floor(log2 |value|)`, which
 /// is what "tiny" and "too large" are both statements about.
 fn rounded_msb<T: SseFloat>(ex: Exact) -> i32 {
     let (q, drop) = round_rne(ex.mant, T::PREC, ex.sticky);
+    ex.exp + drop as i32 + bits(q) as i32 - 1
+}
+
+/// [`rounded_msb`] under an arbitrary rounding mode.
+fn rounded_msb_under<T: SseFloat>(ex: Exact, away: Option<bool>) -> i32 {
+    let (q, drop) = match away {
+        None => round_rne(ex.mant, T::PREC, ex.sticky),
+        Some(away) => round_directed(ex.mant, T::PREC, ex.sticky, away),
+    };
     ex.exp + drop as i32 + bits(q) as i32 - 1
 }
 
@@ -447,6 +497,44 @@ fn result_flags<T: SseFloat>(ex: Exact) -> u32 {
         return 0;
     }
     let msb = rounded_msb::<T>(ex);
+    if msb > T::EMAX {
+        PE | OE
+    } else if msb < T::EMIN {
+        PE | UE
+    } else {
+        PE
+    }
+}
+
+/// [`result_flags`] under an arbitrary rounding mode, for a result whose sign
+/// is `neg`.
+///
+/// **`PE` is mode-independent and `OE`/`UE` are not.** A value either is one the
+/// format can hold or it is not, whichever way a mode would have rounded it —
+/// so [`representable`] is asked unchanged. But overflow and underflow are both
+/// statements about where the *rounded* value's leading bit lands, and the
+/// mode decides that: a magnitude a hair above the largest finite rounds back
+/// down to it under round-to-nearest and does not overflow, and rounds up to an
+/// infinity under round-away and does.
+///
+/// Only the FMA family calls this, and the reason is in the module note: the
+/// other families compute their values with Rust `f32`/`f64` arithmetic, which
+/// is round-to-nearest whatever the guest's `MXCSR` says, so a mode-aware flag
+/// beside a mode-blind value would be one right answer beside one wrong one.
+/// `fma::fma_lane` is the exception — it brackets the exact result and picks a
+/// side by the guest's mode — which is why the oracle runs the FMA roster in
+/// all four modes, and why the first version of this file, which decided every
+/// `OE` and `UE` under round-to-nearest, was answered by 96 `rc=up`/`rc=down`/
+/// `rc=zero` draws that reported an overflow or an underflow the engine did
+/// not.
+fn result_flags_under<T: SseFloat>(ex: Exact, neg: bool, mode: RoundingMode) -> u32 {
+    if ex.mant == 0 && !ex.sticky {
+        return 0;
+    }
+    if !ex.sticky && representable::<T>(ex.mant, ex.exp) {
+        return 0;
+    }
+    let msb = rounded_msb_under::<T>(ex, away_from_zero(mode, neg));
     if msb > T::EMAX {
         PE | OE
     } else if msb < T::EMIN {
@@ -699,6 +787,357 @@ pub(crate) fn min_max_flags<T: SseFloat>(src1: T, src2: T) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
+// The comparisons.
+// ---------------------------------------------------------------------------
+//
+// `COMISS`/`COMISD` signal the invalid-operation exception for **any** NaN;
+// `UCOMISS`/`UCOMISD` only for a signalling one; and `CMPPS`/`CMPPD`/`CMPSS`/
+// `CMPSD` split their predicates into a quieting group and a signalling group.
+// That is one rule with one parameter — *does a quiet NaN signal here* — and
+// [`compare_flags`] is it. Measured on this host, in
+// `tests/mxcsr_sticky_probe.rs`:
+//
+// ```text
+// comisd  qnan, 1.0 -> IE      ucomisd qnan, 1.0 -> -
+// comisd  snan, 1.0 -> IE      ucomisd snan, 1.0 -> IE
+// comisd  sub,  1.0 -> DE      ucomisd sub,  1.0 -> DE
+// comisd  qnan, sub -> IE      ucomisd qnan, sub -> -
+// ```
+//
+// The last column is the row that is not guessable from the first three: a
+// quiet NaN under `UCOMISD` raises **nothing**, and it suppresses the denormal
+// report of the operand beside it even though it signalled no exception of its
+// own. That is the same suppression the binary operations obey — a NaN
+// propagates and the operation does not proceed — and it is why this function
+// returns from inside the NaN branch rather than falling through to the
+// denormal test.
+
+/// Does the `CMP*` predicate `imm` signal the invalid-operation exception on a
+/// **quiet** NaN?
+///
+/// The SDM pairs every predicate with a twin sixteen values up — `EQ_OQ`/`EQ_OS`,
+/// `NEQ_UQ`/`NEQ_US`, `UNORD_Q`/`UNORD_S` — differing only in this. Measured
+/// over all thirty-two of `VCMPPS`'s predicates against a quiet NaN, the
+/// signalling set is
+///
+/// ```text
+/// 1 2 5 6 9 10 13 14 16 19 20 23 24 27 28 31
+/// ```
+///
+/// which is the parity of `imm8[0] ^ imm8[1] ^ imm8[4]` and nothing else — the
+/// low two bits pick the predicate's position inside its group of four, and
+/// `imm8[4]` flips the whole table's sense. Written as that parity rather than
+/// as a sixteen-entry list because a list is sixteen chances to mistype a row,
+/// and a test below holds the parity to the measured set.
+///
+/// The legacy three-bit encodings reach only `imm & 7`, where `imm8[4]` is
+/// zero and the rule reduces to `imm8[0] ^ imm8[1]`: `LT`, `LE`, `NLT` and
+/// `NLE` signal, and `EQ`, `UNORD`, `NEQ` and `ORD` do not.
+pub(crate) fn predicate_signals_on_quiet_nan(imm: u8) -> bool {
+    let imm = imm & 0x1F;
+    (imm ^ (imm >> 1) ^ (imm >> 4)) & 1 == 1
+}
+
+/// Everything a floating-point comparison raises for one lane.
+///
+/// `signal_on_quiet` is the whole difference between `COMISS` and `UCOMISS`,
+/// and between a signalling predicate of `CMPPS` and a quieting one. There is
+/// no arithmetic here, so no result can be inexact, tiny or too large: what
+/// remains is `IE` and the denormal-operand `DE`.
+pub(crate) fn compare_flags<T: SseFloat>(src1: T, src2: T, signal_on_quiet: bool) -> u32 {
+    let a = classify(src1);
+    let b = classify(src2);
+    if a.class == Class::SignallingNan || b.class == Class::SignallingNan {
+        return IE;
+    }
+    if a.is_nan() || b.is_nan() {
+        // Measured: a quiet NaN beside a subnormal reports `IE` under `COMISD`
+        // and **nothing** under `UCOMISD`. Either way the denormal operand is
+        // never examined.
+        return if signal_on_quiet { IE } else { 0 };
+    }
+    if a.subnormal || b.subnormal { DE } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// ROUND.
+// ---------------------------------------------------------------------------
+
+/// Everything `ROUNDPS`/`ROUNDPD`/`ROUNDSS`/`ROUNDSD` and their VEX forms raise
+/// for one lane, given the instruction's `imm8`.
+///
+/// Three measured facts, none of which the arithmetic rules above would have
+/// supplied:
+///
+/// * **`imm8[3]`, the suppress-precision bit, removes `PE` entirely.** Every
+///   immediate from 8 to 15 reports nothing for a source of `1.5`, where every
+///   immediate from 0 to 7 reports `PE`.
+/// * **`ROUND*` raises no `DE`.** A subnormal source reports `PE` alone — the
+///   same shape as float-to-integer, and the opposite of `MIN`/`MAX` and of the
+///   comparisons, which do report it.
+/// * **`PE` does not depend on the rounding mode**, and so not on `imm8[2]`
+///   either, even though the *value* does. Rounding to an integral value
+///   changes a non-integral source under every mode and leaves an integral one
+///   alone under every mode, so "the result differs from the source" is exactly
+///   "the source is not an integer". Measured across all sixteen immediates
+///   crossed with all four `MXCSR.RC` settings: 128 rows, and the `PE` column
+///   depends on `imm8[3]` and on the source and on nothing else.
+///
+/// A signalling NaN is an invalid operation and a quiet one raises nothing,
+/// which is the rule the whole file shares. Note that a signalling NaN reports
+/// `IE` *alone* even though its quieted result differs from the source: the
+/// NaN branch returns before the precision test, because there was no rounding.
+pub(crate) fn round_flags<T: SseFloat>(src: T, imm8: u8) -> u32 {
+    let a = classify(src);
+    if a.class == Class::SignallingNan {
+        return IE;
+    }
+    if a.is_nan() || !a.is_finite() {
+        return 0;
+    }
+    /// `imm8[3]`: suppress the precision exception.
+    const SUPPRESS_PE: u8 = 0x08;
+    if imm8 & SUPPRESS_PE != 0 {
+        return 0;
+    }
+    if is_integral(a.fin) { 0 } else { PE }
+}
+
+/// Is `(-1)^neg * mant * 2^exp` a whole number?
+///
+/// Zero is. A value whose exponent is not negative is. Otherwise it is one
+/// exactly when the significand's low `-exp` bits are clear, which is the
+/// integer form earning its keep again: no rounding, no comparison against a
+/// recomputed result, and nothing for a subnormal to break.
+///
+/// A non-zero `u128` has fewer than 128 trailing zeros, so needing 128 or more
+/// of them settles it — and that arm is **not** a formality. Every double below
+/// about `2^-75` has an exponent past `-128`, which is most of the subnormal
+/// range and a large slice of the normal one; the first draft folded it into
+/// the divisibility test the wrong way round and called all of them integral,
+/// and the oracle answered with 99 `roundpd` draws where the hardware reported
+/// `PE` and the engine reported nothing.
+fn is_integral(fin: Fin) -> bool {
+    if fin.mant == 0 || fin.exp >= 0 {
+        return true;
+    }
+    let places = (-fin.exp) as u32;
+    places < 128 && fin.mant.trailing_zeros() >= places
+}
+
+// ---------------------------------------------------------------------------
+// The fused multiply-adds.
+// ---------------------------------------------------------------------------
+//
+// Task 102's registry recorded this family as needing "a `2*PREC`-bit addend
+// rather than a `PREC`-bit one", and that is the whole of it: a fused
+// multiply-add rounds **once**, at the end, so the product is exact by
+// construction and cannot raise anything of its own. What the host says, and
+// what no reading of the multiply's rule plus the add's rule would give:
+//
+// ```text
+// vfmadd213sd max*2+-max              -> -          (the product overflows; the sum does not)
+// vfmadd213sd (1+e)*(1+e)+-2^-104     -> -          (the product is inexact; the sum is exact)
+// vfmadd213sd (1+e)*(1+e)+0           -> PE
+// vfmadd213sd inf*0+qnan              -> -          (a NaN operand beats the invalid operation)
+// vfmadd213sd inf*0+sub               -> IE         (and invalid beats the denormal report)
+// vfmadd213sd sub*1+inf               -> DE         (an infinite result still reports the operand)
+// vfmadd213sd tiny*tiny+0             -> DE|UE|PE
+// vfmadd213sd min*0.5+0               -> -          (tiny, and exact)
+// ```
+//
+// Two of those rows are the reason the two-step derivation is not merely
+// imprecise but wrong in both directions: `max*2+-max` would report `OE|PE`
+// from the multiply alone, and `(1+e)*(1+e)+-2^-104` would report `PE`. The
+// hardware reports neither.
+
+/// How wide a window [`exact_fma`] keeps around the exact sum.
+///
+/// Chosen so that the aligned terms and their sum stay inside an `i128`: each
+/// retained term is under `2^ALIGN_WINDOW` and there are two of them. It is
+/// also what makes the window *safe* to cap, and the argument is short. Suppose
+/// the exact sum needs more than `ALIGN_WINDOW` bits between the top of the
+/// larger term and the bottom of the smaller. The product carries at most
+/// `2*PREC` significant bits and the addend at most `PREC`, so a spread that
+/// wide means one term's magnitude exceeds the other's by at least
+/// `ALIGN_WINDOW - 2*PREC` binades — fourteen of them at double precision, in
+/// the worst arrangement — and two terms that far apart cannot cancel. The
+/// dominant term therefore survives into the window with all but one of its
+/// leading bits, so the truncated tail is only ever a sticky bit and never the
+/// answer.
+const ALIGN_WINDOW: i32 = 120;
+
+/// One term of the exact sum: a magnitude, a sign, and the exponent of its
+/// lowest bit.
+#[derive(Clone, Copy)]
+struct Term {
+    mant: u128,
+    exp: i32,
+    neg: bool,
+}
+
+/// The exact value of `±(a·b) ± c`, as a magnitude and an exponent with a
+/// sticky bit — the same [`Exact`] the two-operand rules produce, so that
+/// [`result_flags_under`] can ask the same three questions of it — plus the
+/// sign, which the directed rounding modes need and the magnitude does not
+/// carry.
+///
+/// Both terms must be non-zero and finite.
+fn exact_fma(product: Term, addend: Term) -> (Exact, bool) {
+    let top = |t: Term| t.exp + bits(t.mant) as i32 - 1;
+    let highest = top(product).max(top(addend));
+    let base = product
+        .exp
+        .min(addend.exp)
+        .max(highest - (ALIGN_WINDOW - 1));
+
+    let mut acc: i128 = 0;
+    // At most one of the two terms can fall below `base` — the one that
+    // achieves `highest` starts at most `2*PREC` bits below its own top, which
+    // is inside the window — so one flag for "something was dropped, and it was
+    // negative" is enough.
+    let mut dropped_neg = None;
+    for t in [product, addend] {
+        let magnitude = if t.exp >= base {
+            t.mant << (t.exp - base) as u32
+        } else {
+            let places = (base - t.exp) as u32;
+            let (kept, lost) = if places >= 128 {
+                (0, t.mant != 0)
+            } else {
+                (t.mant >> places, t.mant & ((1u128 << places) - 1) != 0)
+            };
+            if lost {
+                dropped_neg = Some(t.neg);
+            }
+            kept
+        };
+        let signed = magnitude as i128;
+        acc += if t.neg { -signed } else { signed };
+    }
+
+    let Some(dropped_neg) = dropped_neg else {
+        return (
+            Exact {
+                mant: acc.unsigned_abs(),
+                exp: base,
+                sticky: false,
+            },
+            acc < 0,
+        );
+    };
+    // The retained sum is an integer and what was dropped is a fraction `f` in
+    // `(0, 1)` with a sign of its own. When the two signs agree the magnitude
+    // is `|acc| + f` and `acc` is the mantissa; when they differ it is
+    // `|acc| - f = (|acc| - 1) + (1 - f)`, and the mantissa is one less. Either
+    // way the residual is strictly inside `(0, 1)`, which is what `sticky`
+    // means.
+    let mant = if acc == 0 || (acc < 0) == dropped_neg {
+        acc.unsigned_abs()
+    } else {
+        acc.unsigned_abs() - 1
+    };
+    (
+        Exact {
+            mant,
+            exp: base,
+            sticky: true,
+        },
+        // An exact cancellation of the retained part leaves only the dropped
+        // fraction, whose sign is then the whole answer's.
+        if acc == 0 { dropped_neg } else { acc < 0 },
+    )
+}
+
+/// Everything one lane of the FMA family raises.
+///
+/// `m1` and `m2` are the multiplicands and `addend` the third operand, in the
+/// arithmetic roles `fma::Order::roles` sorts the encoded operands into.
+/// `negate_product` and `negate_addend` are the form's own negations — the
+/// `VFNMADD`/`VFMSUB`/`VFNMSUB` rows, and `VFMADDSUB`'s per-lane parity — and
+/// they matter here for exactly one reason: they decide whether an infinite
+/// product and an infinite addend are opposite, and whether the finite sum
+/// cancels.
+pub(crate) fn fma_flags<T: SseFloat>(
+    m1: T,
+    m2: T,
+    addend: T,
+    negate_product: bool,
+    negate_addend: bool,
+    mode: RoundingMode,
+) -> u32 {
+    let a = classify(m1);
+    let b = classify(m2);
+    let c = classify(addend);
+
+    if a.class == Class::SignallingNan
+        || b.class == Class::SignallingNan
+        || c.class == Class::SignallingNan
+    {
+        return IE;
+    }
+    if a.is_nan() || b.is_nan() || c.is_nan() {
+        // Measured: `inf*0 + qnan` reports nothing at all. A NaN operand beats
+        // both the invalid operation the product would have been and the
+        // denormal report of any operand beside it.
+        return 0;
+    }
+
+    let product_neg = (a.fin.neg != b.fin.neg) != negate_product;
+    let addend_neg = c.fin.neg != negate_addend;
+    let product_infinite = (!a.is_finite() && !b.is_zero()) || (!b.is_finite() && !a.is_zero());
+    let product_invalid = (!a.is_finite() && b.is_zero()) || (a.is_zero() && !b.is_finite());
+    if product_invalid || (product_infinite && !c.is_finite() && product_neg != addend_neg) {
+        return IE;
+    }
+
+    let mut flags = 0;
+    if a.subnormal || b.subnormal || c.subnormal {
+        flags |= DE;
+    }
+    if product_infinite || !c.is_finite() {
+        // An infinity in and an infinity out, exactly. Measured:
+        // `sub*1 + inf` still reports the subnormal operand.
+        return flags;
+    }
+
+    let product = Term {
+        mant: a.fin.mant * b.fin.mant,
+        exp: a.fin.exp + b.fin.exp,
+        neg: product_neg,
+    };
+    let c_term = Term {
+        mant: c.fin.mant,
+        exp: c.fin.exp,
+        neg: addend_neg,
+    };
+    // A zero on either side leaves the other as the whole answer, and both of
+    // them are already representable — the addend by being an operand, the
+    // product only after rounding, which is why it still goes through
+    // `result_flags`.
+    let (exact, neg) = match (product.mant, c_term.mant) {
+        (0, _) => (
+            Exact {
+                mant: c_term.mant,
+                exp: c_term.exp,
+                sticky: false,
+            },
+            c_term.neg,
+        ),
+        (_, 0) => (
+            Exact {
+                mant: product.mant,
+                exp: product.exp,
+                sticky: false,
+            },
+            product.neg,
+        ),
+        _ => exact_fma(product, c_term),
+    };
+    flags | result_flags_under::<T>(exact, neg, mode)
+}
+
+// ---------------------------------------------------------------------------
 // The lane helpers the handlers actually call.
 // ---------------------------------------------------------------------------
 //
@@ -748,6 +1187,34 @@ pub(crate) fn flagged_max<T: SseFloat + PartialOrd>(flags: &FpFlags, x: T, y: T)
 pub(crate) fn flagged_min<T: SseFloat + PartialOrd>(flags: &FpFlags, x: T, y: T) -> T {
     flags.raise(min_max_flags(x, y));
     sse_min(x, y)
+}
+
+/// One lane of a `CMP*` comparison, and its exceptions.
+///
+/// The predicate decides both answers — which lanes come back all-ones, and
+/// whether a quiet NaN signals — so taking `imm` once and asking
+/// [`compare_predicate`] and [`compare_flags`] from one place is what keeps the
+/// two from disagreeing about which predicate this is.
+pub(crate) fn flagged_compare<T: SseFloat + PartialOrd>(
+    flags: &FpFlags,
+    x: T,
+    y: T,
+    imm: u8,
+) -> bool {
+    flags.raise(compare_flags(x, y, predicate_signals_on_quiet_nan(imm)));
+    compare_predicate(x, y, imm)
+}
+
+/// One lane of a `ROUND*`, and its exceptions.
+pub(crate) fn flagged_round<T: SseFloat>(
+    flags: &FpFlags,
+    x: T,
+    imm8: u8,
+    mode: RoundingMode,
+    round: impl Fn(T, RoundingMode) -> T,
+) -> T {
+    flags.raise(round_flags(x, imm8));
+    round(x, mode)
 }
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
@@ -1070,5 +1537,256 @@ mod tests {
         let small = classify(f64::from_bits(1)).fin;
         assert!(exact_binary::<f64>(FpOp::Add, big, small).is_none());
         assert_eq!(binary_flags(FpOp::Add, 1.0f64, f64::from_bits(1)), DE | PE);
+    }
+
+    /// The sixteen predicates that signal on a **quiet** NaN, written out as
+    /// the host reported them, against the parity
+    /// [`predicate_signals_on_quiet_nan`] computes.
+    ///
+    /// The list is the measurement and the parity is the implementation, and
+    /// keeping both is the point: a parity is one expression to get wrong and a
+    /// list is sixteen, so the list is the authority and this test is what
+    /// stops the expression drifting from it.
+    #[test]
+    fn the_signalling_predicates_are_the_sixteen_the_host_reported() {
+        const MEASURED: [u8; 16] = [1, 2, 5, 6, 9, 10, 13, 14, 16, 19, 20, 23, 24, 27, 28, 31];
+        for imm in 0u8..32 {
+            assert_eq!(
+                predicate_signals_on_quiet_nan(imm),
+                MEASURED.contains(&imm),
+                "predicate {imm} disagrees with what VCMPPS reported for a quiet NaN"
+            );
+        }
+        // Bits above `imm8[4]` are not part of the predicate, so a `VCMPPS`
+        // encoded with them set answers as the low five bits do.
+        for imm in 0u8..32 {
+            assert_eq!(
+                predicate_signals_on_quiet_nan(imm),
+                predicate_signals_on_quiet_nan(imm | 0xE0),
+                "predicate {imm} changed when bits the ISA ignores were set"
+            );
+        }
+    }
+
+    /// `COMISS` signals for any NaN and `UCOMISS` only for a signalling one,
+    /// and both stop looking at their operands once one of them is a NaN.
+    #[test]
+    fn a_quiet_nan_signals_for_the_ordered_compare_and_not_the_unordered_one() {
+        let qnan = f64::NAN;
+        let snan = f64::from_bits(0x7FF0_0000_0000_0001);
+        let sub = f64::from_bits(0x000F_FFFF_FFFF_FFFF);
+        assert_eq!(compare_flags(qnan, 1.0, true), IE, "COMISD of a quiet NaN");
+        assert_eq!(compare_flags(qnan, 1.0, false), 0, "UCOMISD of a quiet NaN");
+        assert_eq!(
+            compare_flags(snan, 1.0, false),
+            IE,
+            "either signals on SNaN"
+        );
+        assert_eq!(compare_flags(sub, 1.0, false), DE, "a denormal operand");
+        assert_eq!(
+            compare_flags(qnan, sub, false),
+            0,
+            "a NaN suppresses the denormal report even when it signals nothing itself"
+        );
+        assert_eq!(
+            compare_flags(qnan, sub, true),
+            IE,
+            "and reports only the invalid operation when it does"
+        );
+        assert_eq!(compare_flags(1.0, 2.0, true), 0, "two ordinary numbers");
+    }
+
+    /// Whether a value is a whole number, over the cases the exponent's sign
+    /// and magnitude divide it into.
+    ///
+    /// The last two rows are the ones that caught a wrong answer: every double
+    /// below about `2^-75` has an exponent past `-128`, so a test written as
+    /// "128 or more places to shift means we cannot tell" calls all of them
+    /// integral. A non-zero `u128` never has 128 trailing zeros, so 128 or more
+    /// places settles it the other way.
+    #[test]
+    fn a_value_is_whole_exactly_when_its_low_bits_below_the_point_are_clear() {
+        for (name, value, whole) in [
+            ("0.0", 0.0f64, true),
+            ("-0.0", -0.0, true),
+            ("1.0", 1.0, true),
+            ("2.0", 2.0, true),
+            ("1.5", 1.5, false),
+            ("-1.5", -1.5, false),
+            ("1e300", 1e300, true),
+            ("0.5", 0.5, false),
+            ("2^-75", f64::from_bits(0x3B40_0000_0000_0000), false),
+            ("2^-200", f64::from_bits(0x3370_0000_0000_0000), false),
+            ("smallest subnormal", f64::from_bits(1), false),
+        ] {
+            assert_eq!(
+                is_integral(classify(value).fin),
+                whole,
+                "{name} is{} a whole number",
+                if whole { "" } else { " not" }
+            );
+        }
+    }
+
+    /// `ROUND*`'s three rules, each of which is a measurement rather than a
+    /// consequence of the rules above it.
+    #[test]
+    fn round_suppresses_its_precision_flag_on_a_bit_and_reports_no_denormal() {
+        let sub = f64::from_bits(0x000F_FFFF_FFFF_FFFF);
+        let snan = f64::from_bits(0x7FF0_0000_0000_0001);
+        assert_eq!(round_flags(1.5f64, 0), PE, "a non-integral source");
+        assert_eq!(round_flags(2.0f64, 0), 0, "an integral one");
+        assert_eq!(
+            round_flags(1.5f64, 0x08),
+            0,
+            "imm8[3] suppresses the precision exception outright"
+        );
+        assert_eq!(
+            round_flags(sub, 0),
+            PE,
+            "a subnormal source is inexact and reports no denormal operand"
+        );
+        assert_eq!(round_flags(snan, 0), IE, "a signalling NaN");
+        assert_eq!(
+            round_flags(snan, 0x08),
+            IE,
+            "and imm8[3] suppresses precision, not invalid"
+        );
+        assert_eq!(round_flags(f64::NAN, 0), 0, "a quiet NaN is propagated");
+        assert_eq!(round_flags(f64::INFINITY, 0), 0, "an infinity is integral");
+        // `imm8[2]` and `imm8[1:0]` choose the rounding mode and nothing here:
+        // rounding to an integral value moves a non-integral source under every
+        // mode and leaves an integral one alone under every mode.
+        for imm in 0u8..8 {
+            assert_eq!(round_flags(1.5f64, imm), PE, "imm8 = {imm}");
+            assert_eq!(round_flags(1.5f64, imm | 0x08), 0, "imm8 = {}", imm | 0x08);
+        }
+    }
+
+    /// **The fusion, stated as a test.** A product that is not representable
+    /// and an addend that cancels exactly the part of it that was not: the
+    /// fused operation is exact and raises nothing, and the multiply on its own
+    /// raises `PE`.
+    #[test]
+    fn the_fused_operation_rounds_once_and_the_two_step_version_rounds_twice() {
+        let eps = f64::from_bits(0x3CB0_0000_0000_0000); // 2^-52
+        let p104 = f64::from_bits(0x3970_0000_0000_0000); // 2^-104
+        let a = 1.0 + eps;
+        assert_eq!(
+            binary_flags::<f64>(FpOp::Mul, a, a),
+            PE,
+            "(1+e)*(1+e) needs 105 significand bits and a double has 53"
+        );
+        assert_eq!(
+            fma_flags(a, a, -p104, false, false, RoundingMode::Nearest),
+            0,
+            "but the fused sum lands exactly on 1 + 2^-51"
+        );
+        assert_eq!(
+            fma_flags(a, a, 0.0, false, false, RoundingMode::Nearest),
+            PE,
+            "and is inexact when nothing cancels it"
+        );
+        // The same argument at the top of the range: the product overflows and
+        // the fused result is the largest finite value.
+        assert_eq!(
+            binary_flags::<f64>(FpOp::Mul, f64::MAX, 2.0),
+            PE | OE,
+            "MAX*2 overflows on its own"
+        );
+        assert_eq!(
+            fma_flags(
+                f64::MAX,
+                2.0,
+                -f64::MAX,
+                false,
+                false,
+                RoundingMode::Nearest
+            ),
+            0,
+            "and MAX*2 - MAX is MAX, exactly, with one rounding"
+        );
+    }
+
+    /// The FMA family's invalid, denormal and tiny cases, and the priority
+    /// between them — all measured on the host and none of them derivable from
+    /// the multiply's rule and the add's.
+    #[test]
+    fn a_fused_multiply_adds_exceptions_have_the_priority_the_host_reported() {
+        let sub = f64::from_bits(0x000F_FFFF_FFFF_FFFF);
+        let snan = f64::from_bits(0x7FF0_0000_0000_0001);
+        let tiny = f64::from_bits(1);
+        let nearest = RoundingMode::Nearest;
+        let f = |a, b, c| fma_flags(a, b, c, false, false, nearest);
+        assert_eq!(f(snan, 1.0, 1.0), IE, "a signalling NaN multiplicand");
+        assert_eq!(f(1.0, 1.0, snan), IE, "a signalling NaN addend");
+        assert_eq!(f(f64::NAN, 1.0, 1.0), 0, "a quiet NaN propagates quietly");
+        assert_eq!(f(f64::INFINITY, 0.0, 1.0), IE, "an infinity times a zero");
+        assert_eq!(
+            f(f64::INFINITY, 0.0, f64::NAN),
+            0,
+            "and a NaN operand beats even that"
+        );
+        assert_eq!(
+            f(f64::INFINITY, 0.0, sub),
+            IE,
+            "while invalid still suppresses the denormal report"
+        );
+        assert_eq!(
+            f(f64::INFINITY, 1.0, f64::NEG_INFINITY),
+            IE,
+            "an infinite product and an opposite infinite addend"
+        );
+        assert_eq!(
+            fma_flags(f64::INFINITY, 1.0, f64::INFINITY, false, true, nearest),
+            IE,
+            "and VFMSUB reaches the same case by negating the addend"
+        );
+        assert_eq!(
+            f(f64::INFINITY, 1.0, f64::INFINITY),
+            0,
+            "two infinities of the same sign are an infinity"
+        );
+        assert_eq!(
+            f(sub, 1.0, f64::INFINITY),
+            DE,
+            "an infinite result still reports the denormal operand"
+        );
+        assert_eq!(f(tiny, tiny, 0.0), DE | UE | PE, "tiny and inexact");
+        assert_eq!(
+            f(f64::MIN_POSITIVE, 0.5, 0.0),
+            0,
+            "tiny and exact raises nothing, the same rule MULSD obeys"
+        );
+        assert_eq!(f(1.0, 1.0, -1.0), 0, "an exact cancellation to zero");
+    }
+
+    /// The exact three-operand sum, over the arrangements its alignment window
+    /// has to survive: operands two thousand binades apart in either direction,
+    /// and a cancellation that leaves only what was dropped.
+    #[test]
+    fn the_exact_fused_sum_is_exact_however_far_apart_the_terms_are() {
+        let nearest = RoundingMode::Nearest;
+        let f = |a, b, c| fma_flags(a, b, c, false, false, nearest);
+        // A subnormal product two thousand binades below a normal addend: the
+        // addend is the answer, and the product is what makes it inexact.
+        assert_eq!(
+            f(f64::from_bits(1), f64::from_bits(1), 1.0),
+            DE | PE,
+            "2^-2148 added to 1.0"
+        );
+        // The other direction: an addend far below a huge product.
+        assert_eq!(f(1e300, 1e300, 1.0), PE | OE, "1.0 added to 1e600");
+        assert_eq!(f(1e150, 1e150, 1.0), PE, "1.0 added to 1e300");
+        // Exact: a product with room for the addend underneath it.
+        assert_eq!(f(2.0, 2.0, 0.5), 0, "4.5 is representable");
+        // Cancellation down to a value the window had to keep: the product's
+        // low bits are the whole answer.
+        let a = 1.0 + f64::EPSILON;
+        assert_eq!(
+            f(a, a, -(1.0 + 2.0 * f64::EPSILON)),
+            0,
+            "(1+e)^2 - (1+2e) is 2^-104, exactly, and representable"
+        );
     }
 }

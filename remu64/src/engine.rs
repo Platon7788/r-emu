@@ -36,6 +36,8 @@ use crate::OwnedMemory;
 use crate::cpu::DescriptorTableRegister;
 use crate::cpu::{CpuState, Flags, Register};
 use crate::engine::decode_cache::DecodeCache;
+use crate::engine::instructions::SseFloat;
+use crate::engine::instructions::fp_exceptions::compare_flags;
 use crate::error::{AccessKind, EmulatorError, Result};
 use crate::hooks::{
     CpuidOutcome, DescriptorTable, DescriptorTableOutcome, FaultOutcome, HookAction, HookManager,
@@ -2843,9 +2845,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     ///
     /// COMISS and UCOMISS differ only in which NaN raises the invalid-operation
     /// exception — a signalling one for both, a quiet one for COMISS alone — and
-    /// not at all in the flags, so `unordered_on_nan` selects nothing here.
-    /// It stays in the signature because the exception is the distinction, and
-    /// modelling it is where the parameter becomes load-bearing.
+    /// not at all in the flags. `quiet_nan_signals` therefore selects nothing in
+    /// the EFLAGS table below and everything in the `MXCSR` one: it was
+    /// `_unordered_on_nan`, carried unused since the handlers were written
+    /// against the day the exception would be modelled, and task 104 is that
+    /// day. Measured on this host: `COMISD qnan, 1.0` reports `IE` where
+    /// `UCOMISD qnan, 1.0` reports nothing, and both report `DE` for a
+    /// subnormal operand — but *neither* reports it beside a NaN.
     ///
     /// Generic over the precision, like [`compare_floats`](Self::compare_floats)
     /// and for the same reason: `COMISD`/`UCOMISD` write this identical table
@@ -2853,7 +2859,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// clearing of OF, SF and AF to be forgotten. "Unordered" is `partial_cmp`
     /// returning nothing, which is exactly what IEEE-754 means by it and what
     /// two `is_nan` calls were spelling out longhand.
-    fn set_comparison_flags<T: PartialOrd>(&mut self, a: T, b: T, _unordered_on_nan: bool) {
+    fn set_comparison_flags<T: SseFloat + PartialOrd>(
+        &mut self,
+        a: T,
+        b: T,
+        quiet_nan_signals: bool,
+    ) {
+        self.raise_mxcsr(compare_flags(a, b, quiet_nan_signals));
         self.engine
             .cpu
             .rflags

@@ -20,7 +20,7 @@
 //! cases, a second place for them to be *differently* wrong.
 
 use super::fp_exceptions::{
-    FpFlags, convert_float_flags, flagged_float_to_int, int_to_float_flags,
+    FpFlags, convert_float_flags, flagged_float_to_int, flagged_round, int_to_float_flags,
 };
 use super::sse_arithmetic::map_lanes;
 use super::{RoundingMode, SseFloat};
@@ -658,15 +658,24 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         vex: bool,
         round: impl Fn(T, RoundingMode) -> T + Copy,
     ) -> Result<()> {
-        let mode = round_mode(inst.immediate8(), self.engine.cpu.mxcsr);
+        let imm8 = inst.immediate8();
+        let mode = round_mode(imm8, self.engine.cpu.mxcsr);
+        let flags = FpFlags::new();
         if vex {
-            return self.execute_vex_unop_imm(inst, what, move |src, _| {
-                map_lanes(src, |lane: T| round(lane, mode))
-            });
+            self.execute_vex_unop_imm(inst, what, |src, _| {
+                map_lanes(src, |lane: T| {
+                    flagged_round(&flags, lane, imm8, mode, round)
+                })
+            })?;
+            self.raise_mxcsr(flags.take());
+            return Ok(());
         }
         let dst_reg = self.convert_register(inst.op_register(0))?;
         let src = self.sse_source_128(inst, what)?;
-        let result = map_lanes(src, |lane: T| round(lane, mode));
+        let result = map_lanes(src, |lane: T| {
+            flagged_round(&flags, lane, imm8, mode, round)
+        });
+        self.raise_mxcsr(flags.take());
         self.engine.cpu.try_write_xmm_legacy(dst_reg, result)
     }
 
@@ -681,11 +690,14 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         vex: bool,
         round: impl Fn(T, RoundingMode) -> T,
     ) -> Result<()> {
-        let mode = round_mode(inst.immediate8(), self.engine.cpu.mxcsr);
+        let imm8 = inst.immediate8();
+        let mode = round_mode(imm8, self.engine.cpu.mxcsr);
         // The immediate is the last operand, so the source is the one before it.
         let op = inst.op_count() - 2;
         let src = self.sse_scalar_source(inst, op, T::LANE_BITS, what)?;
-        let value = round(T::from_lane(src), mode).to_lane();
+        let flags = FpFlags::new();
+        let value = flagged_round(&flags, T::from_lane(src), imm8, mode, round).to_lane();
+        self.raise_mxcsr(flags.take());
         self.write_scalar_lane(inst, T::LANE_BITS, value, vex)
     }
 
