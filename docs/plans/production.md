@@ -3035,3 +3035,68 @@ to fire at the default budget; the rare ones print a note, so the ratchet is not
 
 **The instrument and the fixes it motivates were deliberately not written by the same pass.** The
 three divergences are the next wave's, with their own brief.
+
+### `-j 4` was the right number for the wrong reason, and the survivor rate was never the driver — 2026-09-13
+
+Task 107 was dispatched because two forecasts had missed from a borrowed constant (task 97 used a
+parallel efficiency of 2.18×; task 99 measured 1.39× and overran by 2×), and because the flag they
+were forecasting around carried a **disk** argument on a host nobody had counted the cores of. About
+twenty-five engine files are still unswept, so anything that moves this moves twenty-five runs.
+
+**The number survives; the reason did not.** One fixed 16-mutant shard of `arithmetic.rs`
+(`--sharding round-robin --shard 3/14`) was run at `-j 1`, `4` and `8`. Every run reproduced the same
+sixteen verdicts and **produced no timeout anywhere** — which is the part that made this a correctness
+task rather than a tuning one, because a timeout in a sweep is a wrong verdict, not slowness. Paired
+on the twelve mutants warm in all three runs: 179 s at `-j 1`, 354 s at `-j 4`, 788 s at `-j 8`, so
+throughput goes 1.00× → 2.03× → **1.82×**. Eight jobs are about 10 % slower than four. Raising it
+does not trade correctness for speed; it loses both.
+
+**Which resource binds.** Not memory — peak commit 67 GB against a 142.8 GB limit, 22 GB of RAM free
+throughout, so the `STATUS_DLL_INIT_FAILED` failure mode is 75 GB away at these concurrencies. The
+disk *is* saturated and is *not* the cap: 4 → 8 jobs moved write bandwidth 38.0 → 40.4 MB/s (+6 %)
+while the queue went 2.12 → 5.08, which is a device at its service limit. Moving the build
+directories to this host's idle NVMe dropped the queue to **0.02** and lifted bandwidth 42 % — and
+bought **3.5 %** of wall clock, because the CPU stepped straight to 97.2 %. What actually caps it is
+that **one cargo job is not one core**: `cargo test` builds with `num_cpus` codegen jobs and runs each
+binary with `num_cpus` harness threads, so a single `-j 1` job already holds 63.6 % of this
+8-core/16-thread host and four reach 88 %. There is no room for eight. That is a fact about the core
+count, so the comment now says to re-measure rather than inherit on a different machine.
+
+**Two traps a naive version of this would have fallen into**, both named with their numbers.
+`--gitignore=true` gives each build directory no `target/`, so a run pays `j − 1` cold builds — 3 of
+16 at `-j 4` but **7 of 16 at `-j 8`**, against 3 of 221 and 7 of 221 on the real file; raw shard wall
+clocks are therefore biased *against* high `-j`, and `-j 8` was re-run at 32 mutants to reach steady
+state (it does not improve: 854, 852, 859 s by position). And `Σdurations / wall` is ≈ `j` by
+construction, which is how task 97 got a meaningless 2.18×.
+
+**The forecasting rule replaces the constant, and the record now carries the check.** Measured, a
+survivor costs 1.10–1.27× a late-caught mutant, not the 2.67× task 99 assumed; the real driver is
+whether the suite fails before reaching `differential`, which is a step function (13–38 s before it,
+210–490 s at or after). So: run a 16-mutant shard first (~30 min), then
+`wall ≈ baseline + cold + (N/j − 1) × warm`.
+
+**Checked at merge against six sweeps task 107 never touched** — the blocks already in
+`mutants.recorded`, which is a stronger test of the survivor-rate claim than the shard was, because
+they span 1.8 % to 51.5 %. Wall clock over mutant count against survivor rate gives Pearson
+**r = −0.59**, where task 99's model requires a strong positive: `cpu.rs`, with half its mutants
+surviving, is the **cheapest** file per mutant in the table (50.0 s) and `arithmetic.rs`, at 6.8 %, is
+the dearest (94.8 s). What a mutant costs is a property of the file's build and suite, not of its
+verdict. The same finding from the other side: a flat per-mutant transfer from `arithmetic.rs` to
+`bitwise.rs` — a 2.4× difference in survivor rate — predicts 15.24 h against 14.97 h measured, **+1.8 %**.
+That table and its bound now live in the record's header, where somebody reads it before spending a
+night.
+
+**Two incidental findings, reported and not acted on.** `mutants.recorded` is stale in two blocks:
+`arithmetic.rs:183:39` is now caught in all five runs, and 7 of the 8 recorded `cpu.rs` survivors in
+the shard are now caught, because `6728f21` closed 234 of 272. That is not a gate failure — the file
+says so itself — but it means `cpu.rs` could **not** serve as the high-survivor control, and that
+prediction is left untested rather than assumed. And **rayon is not in the dependency tree at all**
+(0 entries in `Cargo.lock`), so `RAYON_NUM_THREADS` is a no-op here.
+
+**One defect fixed in the record while merging.** Its header argued that the strict-mode variable list
+is named rather than copied out because a copy "would have been wrong within a week" — and then copied
+the *count*, which said twenty-two while `ORACLE_STRICT_ENV` held twenty-nine. The sentence now
+records that rather than patching the number, since a copied count ages exactly the way the sentence
+says a copied list does. Verified by two injections, restored from a `cp -p` copy: a survivor stripped
+of its `reason:` goes red naming the line and the identity, and a `file:` header commented out goes
+red even though the filename still appears in the new prose table — so prose cannot fake coverage.

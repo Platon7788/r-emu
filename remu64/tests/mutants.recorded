@@ -52,8 +52,53 @@
 # that an oracle skipping on an incapable host is a loud failure rather than a
 # green run that compared nothing. Every mutant is therefore scored by a suite
 # in which the oracles really executed. (That list is named here rather than
-# copied out: it began as three variables and is now twenty-two, and a copy of
-# it in this file would have been wrong within a week of being written.)
+# copied out -- and so, from 2026-09-13, is its size. The sentence that used to
+# stand here said the list "is now twenty-two" while `ORACLE_STRICT_ENV` held
+# twenty-nine: it argued against copying the list and then copied the count,
+# which ages exactly the same way and did. xtask derives the list from the
+# sources and has a test that says so; that is the authority.)
+#
+# HOW LONG THE NEXT ONE WILL TAKE
+#
+# Asked here because this is the file somebody reads before spending a night on
+# a sweep, and because the two forecasts made from a borrowed constant both
+# missed (task 97 used a parallel efficiency of 2.18x, task 99 measured 1.39x
+# and overran by 2x).
+#
+# Task 107 measured the machine on 2026-09-13 and found that `-j 4` is the top
+# of the curve rather than a compromise -- `-j 8` is about 10% slower, and the
+# argument is in `xtask/src/main.rs` beside the flag. It also found that the
+# driver task 99 named is not the driver: a survivor costs 1.10-1.27x a
+# late-caught mutant, not the 2.67x that forecast assumed.
+#
+# The blocks below are the check on that, across six sweeps task 107 did not
+# use, and they are more decisive than the shard was. Wall clock divided by
+# mutant count, against the survivor rate:
+#
+#   cpu.rs            51.5% survivors    50.0 s/mutant
+#   packed_misc.rs     3.2%              68.6
+#   memory.rs          1.8%              67.7
+#   data_transfer.rs   5.1%              84.7
+#   bitwise.rs        16.1%              93.1
+#   arithmetic.rs      6.8%              94.8
+#
+# Survivor rate does not predict cost. It anti-correlates with it: Pearson
+# r = -0.59 over those six, where task 99's model requires a strong positive.
+# The file with half its mutants surviving is the cheapest per mutant in the
+# table, because what a mutant costs is a property of the file's build and
+# suite, not of its verdict.
+#
+# So: do not forecast from another file's rate, and do not forecast from
+# another file's per-mutant cost either -- the spread above is 2.1x. Measure
+# the file's own constant on a shard first (about thirty minutes), then
+#
+#   wall ~= baseline + (j - 1) cold builds + (N/j - 1) x warm
+#
+# where the cold-build term matters on a shard and rounds to nothing on a real
+# file (3 of 221, not 3 of 16). The one place a flat per-mutant number did
+# transfer is arithmetic.rs -> bitwise.rs, 15.24 h predicted against 14.97 h
+# measured, +1.8% -- and that pair differs by 2.4x in survivor rate, which is
+# the same finding from the other side.
 #
 # AND: THE RUN ITSELF HAS TO HAVE HAPPENED
 #

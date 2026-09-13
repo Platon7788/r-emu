@@ -463,8 +463,47 @@ const MUTANTS: &[&str] = &[
     "--timeout",
     "900",
     // Four build directories, each a full unoptimised build of remu64 and its
-    // ~100 test binaries. More would contend for the same disk and turn slow
-    // tests into spurious timeouts.
+    // ~120 test binaries.
+    //
+    // **Four is the top of the curve, not a compromise** — measured 2026-09-13,
+    // not argued. One fixed 16-mutant shard of `arithmetic.rs`
+    // (`--sharding round-robin --shard 3/14`) run at `-j 1`, `4` and `8`; every
+    // run produced the same 16 verdicts and no timeout anywhere. Paired on the
+    // 12 mutants that were warm in all three runs, the mean per-mutant
+    // build+test cost and the throughput `j / D` it implies:
+    //
+    //     -j 1    179 s    1.00x
+    //     -j 4    354 s    2.03x
+    //     -j 8    788 s    1.82x
+    //
+    // Eight jobs are **10% slower than four**, because four inflate each mutant
+    // 1.97x and eight inflate it 4.39x — worse than linear. Raising this number
+    // does not trade correctness for speed; it loses both.
+    //
+    // The number was right and the reason given for it was not, so the reason
+    // is replaced. It used to say more jobs would "contend for the same disk".
+    // They do contend — at `-j 8` the `D:` queue goes from 2.1 to 5.1 while
+    // write bandwidth stays at 38-40 MB/s, which is what a saturated device
+    // looks like — but **the disk is not what caps the throughput**. Moving all
+    // four build directories to this host's idle NVMe drops the disk queue to
+    // 0.02 and lifts write bandwidth 42%, and buys **3.5%** of wall clock,
+    // because the CPU immediately takes over at 97%.
+    //
+    // What actually caps it is that **one job is not one core**. `cargo test`
+    // builds with `num_cpus` codegen jobs and runs each test binary with
+    // `num_cpus` harness threads, so a single `-j 1` job already holds 63.6% of
+    // this 8-core/16-thread host; four reach 88%. There is no room for eight.
+    // That is a fact about the core count, so on a host with materially more
+    // cores this is the number to re-measure rather than inherit — the recipe
+    // is a 16-mutant shard at two values of `-j`, about an hour.
+    //
+    // Two secondary costs of raising it, both measured. Each build directory
+    // settles at 4.6-5.5 GB, so `-j 8` holds 37-42 GB against `-j 4`'s ~22 GB,
+    // and this host has ~63 GB free when a sweep starts. And the longest single
+    // build phase went from 373 s at `-j 4` to **893 s** at `-j 8`, against the
+    // 900 passed above — whose own `--help` text calls it the maximum for "all
+    // cargo commands". It did not trip, so this cannot prove the flag gates a
+    // build phase; 7 s of margin is not a margin either way.
     "-j",
     "4",
     // The workspace `Cargo.toml`'s `[profile.sweep]`, and the reason the
