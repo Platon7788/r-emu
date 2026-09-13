@@ -3328,3 +3328,84 @@ since 09:07**, 98 % of a core, producing nothing. It was not this session's, and
 kill it and said so; the controller measured it and killed it. The standing rule against writing that
 heredoc exists because the first one cost eleven hours of contaminated measurements. This one cost a
 wave's worth of refused runs — 25 of 78 — which is the harness paying for it instead of the numbers.
+
+### The scope was 22.3% of the engine and nothing could say so; now the record accounts for all 39 files — 2026-09-13
+
+`MUTANTS_SCOPE` is a curated list with a real argument on every entry, and that was never the defect.
+The defect was one level up: **all three xtask checks compared the record against the list, and nothing
+compared the list against the tree.** So `mutants.recorded` opened by calling itself a gate rather than
+a diary, showed seven files all measured, and had no vocabulary for the thirty-two it left out —
+`engine.rs`, the dispatcher every instruction goes through, among them.
+
+**The cheap instrument first, because the forecast had a ninefold error bar.** `cargo mutants --list`
+builds nothing per mutant: **2.4 s for the whole workspace, 15,785 mutants**, of which `remu64/src` is
+**11,280 over 39 files**. The seven in scope are **2,519 — 22.3 %**; the unswept remainder is **8,761
+mutants, 109.5–231.2 hours** at the 45–95 s/mutant the seven recorded sweeps actually cost. The brief
+put it at 1,560–14,071 and the answer is near the top of that. Five of the seven recorded blocks
+reproduce exactly (587, 579, 528, 221, 197); two have drifted — `memory.rs` 378 against a recorded 390,
+`evex.rs` 29 against 28.
+
+**The widened check was shown red before the lines were written, which is the evidence it can fail:**
+
+> `32 file(s) under remu64/src appear nowhere in remu64/tests/mutants.recorded. Each must be either a`
+> `file: block or a not-measured: <path> -- <why it has not been measured> line, because a record that`
+> `can only describe a curated list cannot say what that list leaves out: …`
+
+98 green checks beside it, and thirty-two files the record had no way to mention. After the lines, 99
+green.
+
+**One test was inverted rather than deleted, and the argument is the sharpest thing in this wave.**
+`the_record_describes_only_files_in_the_scope` became
+`the_record_describes_only_files_that_exist_in_the_engine_tree`. The old one made the curated list the
+authority over the measurement, and it is *why the silence was structural*: **the moment you write the
+line saying `engine.rs` was never swept, the old test fails.** Its green state required the record to
+say less.
+
+**The boundary is stated with its argument rather than left where a glob landed.** `ACCOUNTED_TREE` is
+`remu64/src`, because `MUTANTS` passes `--test-workspace=false` and every mutant is scored by
+`remu64`'s own suite — a mutant in `rdex`, `tui`, `protocol`, `coverage` or `xtask` would face tests
+that never load it and **survive by construction**. Those 4,505 further mutants are named in the
+record's header instead of being silently absent, and a new test asserts the exact six workspace
+members, so a seventh crate forces the question rather than inheriting an answer.
+
+**The ranking rests on a negative result before it rests on a positive one.** Against the seven
+measured survivor rates: mutant count **r = +0.38**, line count **+0.16**, mutants per line **+0.26**,
+mutants per oracle-covered row **+0.07**. **Nothing size-shaped predicts yield**, which is the same
+lesson the 32-bit tail taught and the reason a linear sweep was forbidden there. The signal used
+instead is *where the census says no case can reach*, attributed to handler files through an exact
+mnemonic → `execute_*` → file map covering 917 of 923 dispatch mnemonics with none unresolved. First is
+`control_flow.rs` — 85 mutants, 2.2 h, and holder of **46 of the census's 74 CODE32 residue rows**,
+by far the largest single-file share of the only gap list this project still has that is not empty.
+Then `system.rs`, which the exemption list names more than any other file: the cpu.rs profile exactly —
+behaviour the oracle is documented as unable to observe — and cheap enough to test the claim in one
+sitting. **`avx2_integer.rs` is ranked last**, 1,015 mutants and 24 h, because it has 458 covered rows
+and its swept sibling returned 3.2 %: a size ranking puts it second, the measurement puts it last.
+
+**And the order is falsifiable on purpose.** Rows 1–7 total ~15 h so the prediction is tested in a
+shift, and the report says what each outcome would mean — most usefully, that if
+`instructions/mod.rs` comes back high, the same argument holding `engine.rs` at #10 has failed and
+`engine.rs` moves to the front immediately. One shard was run on that 30-hour row rather than left as
+an argument: **16 mutants in 23 minutes, 15 caught, 1 unviable, 0 survivors**, which rules out a
+cpu.rs-like 51.5 % at better than 10,000:1 and puts the 95 % upper bound at 18.1 %. Its own constants
+also say the borrowed forecast is **35 % high** for this file — 22.4 h, not 30.3.
+
+**Verified at merge by probing the ongoing property rather than the backlog.** The wave's red was the
+one-time arrears; what matters is whether the check catches the *next* file. An orphan
+`remu64/src/controller_probe.rs` that no `mod` declares — the shape most likely to slip through a check
+that walked the module graph instead of the filesystem — turned **both** new gates red at once, each
+naming it: the accounting check by path, and yesterday's `engine-digest` reporting 39 files becoming 40
+and printing the line to paste. Removed; 99 green.
+
+**One finding left open, and it is this project's fourth rule caught in the act.**
+`recheck_with_no_argument_skips_every_not_measured_file_instead_of_failing` iterates `MUTANTS_SCOPE`
+and asserts only inside `if record.is_not_measured(target.path)`. Meanwhile
+`every_file_in_the_scope_is_actually_measured` asserts that **no scope member is ever
+`not-measured:`**. So one test guarantees the other's body never executes — and `recheck_decision`'s
+`SkipNotMeasured` branch, reached only under the same condition, is dead in production too. **Two
+checks whose premises contradict, and the contradiction is exactly what keeps both green forever.**
+This predates task 110; what 110 changed is that thirty-two `not-measured:` entries now exist and the
+scope-relative machinery still cannot see one of them, which makes it provable rather than arguable.
+The fix is a design decision — drop the branch, or let `--recheck <file>` address a file outside the
+scope and answer "never measured" instead of erroring — so it is task 112 rather than a merge-time
+patch. Also open: four staleness sightings across `memory.rs`, `evex.rs`, `arithmetic.rs` and
+`cpu.rs`, which is a re-measure rather than a note.

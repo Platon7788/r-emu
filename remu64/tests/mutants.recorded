@@ -159,9 +159,61 @@
 #
 #   not-measured: <path> -- <why it has not been measured>
 #
-# A file in the scope must appear exactly once, as a block or as a
-# `not-measured:` line. A unit test in xtask enforces that, so this file cannot
-# imply coverage it never had by leaving something out.
+# Every `.rs` file under `remu64/src` must appear exactly once, as a block or
+# as a `not-measured:` line. A unit test in xtask enforces that, so this file
+# cannot imply coverage it never had by leaving something out.
+#
+# WHAT THIS RECORD ACCOUNTS FOR, AND WHERE THAT BOUNDARY COMES FROM
+#
+# Until 2026-09-13 the sentence above read "a file in the scope", and that was
+# the defect. Every check xtask made was **scope-relative** -- the record was
+# compared against `MUTANTS_SCOPE`, and nothing compared `MUTANTS_SCOPE`
+# against the tree. The seven files in that list each have a real argument
+# attached to their entry and it is a curated list rather than a careless one,
+# but it is 2,519 of the engine's 11,280 mutants, and this record had no way
+# whatever to say so. `engine.rs` -- 3,992 lines, the largest file in the
+# workspace, the dispatcher every instruction goes through -- appeared nowhere
+# in it. Three checks that could not fail for a file nobody had added to the
+# list, which is this project's first rule and its fourth in the same place.
+#
+# The accounting is now tree-relative: every `.rs` file under `remu64/src`,
+# measured or excused by name. The excuses below are almost all "not yet, and
+# here is its place in the order" rather than an argument that the file never
+# needs one, because that is the true statement and the useful one.
+#
+# The boundary is `remu64/src` and not the workspace, and that is a decision
+# rather than where a glob landed. The sweep command above passes
+# `--test-workspace=false`, so every mutant is scored by `remu64`'s own suite
+# and nothing else. A mutant in `rdex`, `remu64-tui`, `remu64-protocol`,
+# `remu64-coverage` or `xtask` would be run against tests that never load the
+# mutated crate, so it would survive by construction and this file would fill
+# with survivors that say nothing about any test. That is 4,505 further
+# mutants by `cargo mutants --list` on 2026-09-13, against `remu64/src`'s
+# 11,280 -- a real omission, not a rounding error, and a *different command*
+# rather than a wider glob of this one. xtask's
+# `a_crate_added_to_the_workspace_has_to_revisit_the_records_boundary` fails
+# if the workspace grows a member, so that argument cannot go stale quietly.
+#
+# THE COST OF THE REST, MEASURED RATHER THAN ESTIMATED
+#
+# `cargo mutants --list` builds nothing per mutant: the whole workspace listed
+# in **2.4 seconds** on 2026-09-13. Before that run the forecast for sweeping
+# the rest of the engine rested on a mutants-per-line rate whose measured
+# spread across the seven swept files is nine-fold (0.05 for `evex.rs` to 0.46
+# for `bitwise.rs`), which put the remainder somewhere between 1,560 and
+# 14,071 mutants -- a number with a 9x error bar is not a plan. The exact
+# answer is **8,761 mutants over 32 files**, and at the 45-95 s of wall clock
+# per mutant the seven recorded sweeps actually cost, that is **110 to 231
+# hours**. Each `not-measured:` line below carries its own exact count, so the
+# next controller sizes a dispatch from a measurement instead of a rate.
+#
+# Two of the seven measured blocks no longer match the tree they describe, and
+# the same `--list` run is what says so: `memory.rs` generates 378 mutants
+# today against the 390 its block records, and `evex.rs` 29 against 28. Those
+# blocks were measured on 2026-09-07 and 2026-09-03 and the source has moved
+# under them. Counts are not the gate -- the survivor identities are -- but a
+# `--list` count is the cheapest drift detector this record has, and it costs
+# seconds.
 #
 # WHAT THIS RECORD CANNOT DETECT
 #
@@ -1378,3 +1430,88 @@ survivor: remu64/src/engine/instructions/bitwise.rs:966:32: replace & with | in 
 reason: NOT A GAP in the same sense as BEXTR's SF, and the second half of this file's headline result. `let low_byte = (result & 0xFF) as u8` feeds the parity flag, and PF is architecturally undefined for every BMI1 and BMI2 instruction in this file: `bmi_forms.rs`'s `RESULT_FLAGS` and `BEXTR_FLAGS` both leave it out, and no hand-written test in the workspace asserts PF or AF after any of these six mnemonics -- grepped, zero hits. So `& 0xFF` becoming `| 0xFF`, which makes `low_byte` the constant 0xFF and PF permanently set, changes only a flag nothing may compare. This is the task-97 shape: not a missing value, a value the oracle cannot ask about by construction. THE TEST THAT SHOULD EXIST: none, at the oracle. A cheap hand-written pin is possible -- assert that remu64 sets PF from the parity of the result's low byte -- but it would assert remu64's own choice of an undefined flag rather than check it against anything, which is the shape of test this project's fourth rule warns about, so it is deliberately not written.
 survivor: remu64/src/engine/instructions/bitwise.rs:966:32: replace & with ^ in ExecutionContext<'_, H, M, PS>::execute_bzhi
 reason: NOT A GAP, and this one is a no-op even if PF were compared. `(result & 0xFF) as u8` becomes `(result ^ 0xFF) as u8`, which is the bitwise complement of the low byte, and `count_ones(!b) == 8 - count_ones(b)`: eight is even, so the complement has the same parity as the byte and `is_multiple_of(2)` returns the identical answer. PF therefore comes out the same value on every input, with or without the mutation. Its sibling at the same column, `& with |`, is the observable one and is recorded as unobservable for the different reason that PF is undefined for this family.
+
+# ---------------------------------------------------------------------------
+# NOT MEASURED: the other 32 files of remu64/src, 8,761 mutants
+# ---------------------------------------------------------------------------
+#
+# Written 2026-09-13 (task 110) against commit f76dfc6. Every count below is an
+# exact `cargo mutants --list` figure taken in one run of the whole workspace,
+# not a rate applied to a line count. The hour beside it applies task 107's
+# recipe at `-j 4` with that task's own calibration --
+# `wall ~= baseline + cold + (N/j - 1) x warm`, baseline 365 s, cold 490 s,
+# warm 340 s, which reduces to `515 s + 85 s x N` -- and the constant is
+# BORROWED, which is the one thing task 107 says not to do. It is here as a
+# sizing aid and nothing else: the file's own `warm` costs a 16-mutant shard
+# and about half an hour, and that shard is what a dispatch should quote. The
+# borrowed figure lands at 211 h over all 32, near the top of the 110-231 h
+# band the seven recorded sweeps bracket, so treat it as an upper estimate.
+#
+# THE ORDER IS A PREDICTION, AND IT IS NOT ORDERED BY SIZE. Task 107 measured
+# that mutant count is cost and not yield, and that survivor rate
+# anti-correlates with cost at r = -0.59; this project also has a recorded
+# lesson that the 32-bit tail must never be ranked by a linear sweep again.
+# What the rows below are ranked by is where the differential oracle is
+# *documented as unable to look* -- the census's own exemption list and its
+# CODE32 residue, both generated -- because that is the mechanism behind the
+# two highest-yield files ever swept here: cpu.rs at 51.5 % (accessors the
+# oracle reaches only through whichever instruction happens to use one) and
+# bitwise.rs at 16.1 % (flags the architecture leaves undefined, which a
+# correct oracle must refuse to compare).
+#
+# WHAT WOULD FALSIFY IT, so the next controller re-ranks rather than follows
+# it off a cliff: if control_flow.rs and system.rs come back near
+# packed_misc.rs's 3.2 %, then "the oracle's exemption and residue lists
+# predict yield" is wrong and the signal should be dropped. If
+# instructions/mod.rs -- predicted LOW here, on memory.rs's 1.8 % and the
+# argument that everything flows through it -- comes back high, then that same
+# argument is what is holding engine.rs down the list and engine.rs moves up
+# immediately. If avx2_integer.rs is ever swept and returns over 10 %, the
+# packed_misc.rs sibling argument fails and the whole vector tail re-ranks.
+# The cheap rows are deliberately first so the prediction is tested in a shift
+# rather than after a 30-hour bet.
+
+# -- Tier 1: cheap, and the oracle is on the record as unable to see part of it
+not-measured: remu64/src/engine/instructions/control_flow.rs -- NEXT. 85 mutants, ~2.2 h, the cheapest substantial row in the queue. Signal: attributing the generated oracle gap list to handler files puts 46 of the census's 74 CODE32 residue rows in this one file -- by far the largest single-file share of the only gap list this project still has that is not empty -- and the 12 far-transfer CODE64 exemptions are also its. Its CODE32 Executes count (100) exceeds its CODE64 count (53), and the residue reason for most of those 46 is `no-twin-row`: the 16-bit relative branch forms are reached by no case of their own and by no covered twin either.
+not-measured: remu64/src/engine/instructions/system.rs -- 2nd. 235 mutants, ~5.7 h. Signal: the census's exemption list names this file more than any other -- XGETBV/XCR0, SGDT/SIDT/RDTSC/CPUID, SLDT/SMSW and the INT3/INT/SYSCALL trio, 15 of the 126 CODE64 exemptions, each carrying the census's own written argument that no case can compare it -- plus 4 CODE32 residue rows. That is the cpu.rs profile exactly: a file whose behaviour the oracle is documented as unable to observe, and cheap enough to test the claim in one sitting.
+not-measured: remu64/src/engine/decode_cache.rs -- 3rd. 25 mutants, ~0.7 h, the cheapest real file in the engine. Signal: zero dispatch rows, and what it implements is semantically transparent by definition -- a cache whose only contract is "the same answer, faster". The differential oracle compares architectural state, so every mutation that keeps answers correct while breaking the caching is invisible to it by construction, and the entire net is two hand-written suites that the module doc names itself, tests/decode_cache_test.rs and tests/mem_fault_test.rs. Highest expected survivors per hour in the queue, and cheap enough to be a free test of this ranking.
+not-measured: remu64/src/trace.rs -- 4th. 212 mutants, ~5.2 h. Signal: zero dispatch rows and the differential oracle never constructs a tracer, so nothing in the oracle can score a mutation here at all; the net is tests/trace_delta_test.rs and the TUI's own use. Same class as cpu.rs -- reached only incidentally -- and cpu.rs is the 51.5 % file.
+not-measured: remu64/src/hooks.rs -- 5th, and sweep it in the same sitting as the two below it. 17 mutants, ~0.5 h. 1,215 lines and seventeen mutants is a measurement worth having on its own: the file is nearly all trait declarations and defaulted no-op methods, so there is very little in it for cargo-mutants to change. Signal for the order: cost, not yield.
+not-measured: remu64/src/insn_census.rs -- 6th. 7 mutants, ~0.3 h. Test-support code that counts what dispatched; swept to close the accounting rather than to learn anything. Signal for the order: cost.
+not-measured: remu64/src/error.rs -- 7th. 3 mutants, ~0.2 h. Error types and their Display; three mutants. Signal for the order: cost.
+not-measured: remu64/src/lib.rs -- ZERO mutants. `cargo mutants --list` generates none: the file is `pub use` re-exports, module declarations and the crate-level attributes, and there is no expression in it to change. It is listed so the accounting is complete and so a future reader can see that "not measured" here means "there was nothing to measure", which is a different statement from every other line in this section.
+
+# -- Tier 2: expensive, and the reason to run them is not yield
+not-measured: remu64/src/engine/instructions/fp_exceptions.rs -- 477 mutants, ~11.4 h. Signal: zero dispatch rows of its own; it computes the MXCSR exception flags, which the oracle DOES compare (differential/mxcsr_sticky.rs), but only on the inputs the roster happens to draw -- underflow-with-inexact, denormal and precision need operands a uniform draw reaches rarely, which is the alu_forms shape task 94 measured. It is also the newest large body of semantics in the engine, rebuilt across tasks 102-105, so it is the least proven by elapsed time.
+not-measured: remu64/src/engine/instructions/mod.rs -- 281 mutants, ~6.8 h, and it is here to be a test of the ranking rather than a bet on it. The operand read/write helpers every family calls: predicted LOW, on the same argument that gave memory.rs 1.8 % -- everything flows through it, so nothing in it is reached by one test only. If that prediction fails, the argument holding engine.rs down this list fails with it.
+not-measured: remu64/src/engine.rs -- 1,278 mutants, the largest single commitment in the queue at roughly 30 h, and the file the old scope-relative checks could not even mention. Signal: it is 923 dispatch arms plus the fetch/decode/execute loop, and a dispatch arm is the most observable thing in the engine -- send Vaddps to the wrong handler and every case for it goes red. That argument is what puts it below cheaper files rather than first, and it is the same argument as instructions/mod.rs above, which is why mod.rs is ranked ahead of it as the cheap test of the claim. Do not sweep this file before something has tested that claim. MEASURED, 2026-09-13: a 16-mutant shard (--sharding round-robin --shard 0/80) came back 15 caught, 1 unviable, ZERO survivors in 23 m, which rules out a cpu.rs-like rate at better than 10,000 to 1 and leaves the 95 % upper bound at 18.1 %; the shard also gives this file its own constants -- baseline 294 s, cold 248 s, warm 251 s -- and therefore a real forecast of 22.4 h rather than the 30.3 h the borrowed constant above predicts, the borrowed one being 35 % high here.
+not-measured: remu64/src/f80.rs -- 542 mutants, ~12.9 h. Signal: zero dispatch rows, but unlike trace.rs and decode_cache.rs the oracle reaches it hard and indirectly -- differential/x87.rs and x87_mode32.rs are 5,924 lines comparing 80-bit results against the host's own x87 unit, which is the strongest form of check in this workspace. Expected low yield for its cost; ranked here because the expectation is an inference and not a measurement.
+not-measured: remu64/src/engine/instructions/x87.rs -- 422 mutants, ~10.1 h. Same oracle as f80.rs and the same reasoning; 147 CODE64 and 145 CODE32 Executes rows, all oracle-covered.
+not-measured: remu64/src/engine/instructions/string_ops.rs -- 514 mutants, ~12.3 h. Signal: 30 CODE64 Executes rows carrying 514 mutants -- the REP/REPE/REPNE loop, the direction flag and the per-width stepping are far more code than encodings, so a case per encoding is thin cover per unit of code. differential/strings.rs and the four string_*_mode32 rosters are the net.
+not-measured: remu64/src/engine/instructions/misc.rs -- 436 mutants, ~10.4 h. Signal: 60 CODE64 Executes rows, and it holds the BSWAP r16 row the census exempts as architecturally undefined. A grab-bag file, which historically is where per-arm redundancy hides.
+not-measured: remu64/src/engine/instructions/bit_manipulation.rs -- 139 mutants, ~3.4 h. Signal: BT/BTS/BTR/BTC and friends, whose CF-from-a-bit semantics are exactly the shape bitwise.rs turned out to be weak on; cheap, and adjacent to the 16.1 % file.
+not-measured: remu64/src/engine/instructions/legacy.rs -- 102 mutants, ~2.6 h. Signal: 9 CODE64 against 18 CODE32 Executes rows -- one of only two files whose surface is bigger in 32-bit mode than in 64-bit -- and 2 CODE32 residue rows.
+not-measured: remu64/src/engine/instructions/comparison.rs -- 35 mutants, ~1.0 h. Cheap; 58 CODE64 Executes rows over 231 lines, which is the densest oracle cover per line in the engine.
+not-measured: remu64/src/engine/instructions/conditional_mov.rs -- 35 mutants, ~1.0 h. Cheap; 48 CODE64 Executes rows over 114 lines, and the condition table is shared with conditional_set.rs.
+not-measured: remu64/src/engine/instructions/conditional_set.rs -- 32 mutants, ~0.9 h. Cheap; sweep with conditional_mov.rs, which it shares its condition evaluation with.
+not-measured: remu64/src/engine/instructions/sse_shuffle.rs -- 81 mutants, ~2.1 h. Cheap; 147 lines and 22 CODE64 Executes rows, the highest mutants-per-line figure in the engine at 0.55, which is a statement about density rather than about yield.
+
+# -- Tier 3: the vector tail, last, and last on a measurement rather than on size
+#
+# These are the files a size ranking would put first. Their measured sibling
+# `packed_misc.rs` returned 3.2 % survivors over 587 mutants -- the
+# second-lowest rate in this record -- and they share its shape: per-lane loops
+# over encodings the oracle covers exhaustively (avx2_integer.rs alone has 458
+# CODE64 Executes rows, the most of any file in the engine). On the evidence in
+# hand they are the worst hours-per-survivor in the queue.
+not-measured: remu64/src/engine/instructions/sse_conversion.rs -- 151 mutants, ~3.7 h. 97 CODE64 Executes rows; conversion rounding is the one part of this tail with a history of defects (task 105 and the cvt_*_rounding suites), which is why it heads the tier.
+not-measured: remu64/src/engine/instructions/sse_logical.rs -- 170 mutants, ~4.2 h. 44 CODE64 Executes rows.
+not-measured: remu64/src/engine/instructions/packed_conversion.rs -- 199 mutants, ~4.8 h. 68 CODE64 Executes rows.
+not-measured: remu64/src/engine/instructions/sse_arithmetic.rs -- 199 mutants, ~4.8 h. 38 CODE64 Executes rows over 895 lines.
+not-measured: remu64/src/engine/instructions/aes.rs -- 210 mutants, ~5.1 h. 24 CODE64 Executes rows over 414 lines, mutants-per-line 0.51; the round functions are table-driven and the tables are the mutable part.
+not-measured: remu64/src/engine/instructions/sha.rs -- 102 mutants, ~2.6 h. 7 CODE64 Executes rows over 272 lines -- the fewest encodings of any file in this tier, because SHA1RNDS4/SHA256RNDS2 pack whole round functions behind one opcode each, so the code-to-encoding ratio here is the tail worst. It also has no hand-written suite of its own -- there is no tests/sha_test.rs, unlike its neighbour aes.rs which has tests/aes_test.rs -- so the whole net is the sha rows inside differential/packed.rs.
+not-measured: remu64/src/engine/instructions/fma.rs -- 242 mutants, ~5.9 h. 192 CODE64 Executes rows, one of the most exhaustively enumerated surfaces here, and differential/fma.rs is 1,060 lines of it.
+not-measured: remu64/src/engine/instructions/avx_arithmetic.rs -- 83 mutants, ~2.1 h. 118 CODE64 Executes rows against 83 mutants -- more encodings than mutants, the thickest cover per unit of code in the engine, which is why a file this cheap is still in the last tier.
+not-measured: remu64/src/engine/instructions/packed_shuffle.rs -- 524 mutants, ~12.5 h. 29 CODE64 Executes rows carrying 524 mutants, mutants-per-line 0.61 -- the widest gap between code volume and encoding count in the tail, and the one row of this tier a shard could plausibly promote.
+not-measured: remu64/src/engine/instructions/packed_integer.rs -- 908 mutants, ~21.6 h. 118 CODE64 Executes rows; packed_misc.rs's nearest sibling by construction.
+not-measured: remu64/src/engine/instructions/avx2_integer.rs -- 1,015 mutants, ~24.1 h, the second-largest commitment in the queue and last in the order on purpose. 458 CODE64 and 456 CODE32 Executes rows, the most exhaustively oracle-covered file in the engine, and the closest sibling of the 3.2 % file.

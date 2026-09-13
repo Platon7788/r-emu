@@ -3678,11 +3678,126 @@ mod tests {
         }
     }
 
-    /// Everything the record says it measured is in the scope, so the two
-    /// cannot drift into describing different things.
+    /// The tree the record accounts for, and where that boundary comes from.
+    ///
+    /// `remu64/src` — the engine — and deliberately not the whole workspace.
+    /// The boundary is not wherever a glob happened to land; it is where the
+    /// *measurement* stops. [`MUTANTS`] passes `--test-workspace=false`, so a
+    /// sweep scores every mutant with `remu64`'s own suite and nothing else. A
+    /// mutant in `rdex`, `remu64-tui`, `remu64-protocol`, `remu64-coverage` or
+    /// `xtask` would be run against a suite that never loads the mutated crate,
+    /// so it would survive by construction: the record would fill with
+    /// survivors that say nothing about any test, which is the opposite of what
+    /// it is for. `cargo mutants --list` counts 4,505 of them against
+    /// `remu64/src`'s 11,280 (measured 2026-09-13), so this is a real omission
+    /// and not a rounding error — it is a *different command*, not a wider glob
+    /// of this one, and `a_crate_added_to_the_workspace_has_to_revisit_the_
+    /// records_boundary` below is what stops that argument from going stale in
+    /// silence.
+    const ACCOUNTED_TREE: &str = "remu64/src";
+
+    /// Every `.rs` file under [`ACCOUNTED_TREE`], workspace-relative and spelled
+    /// with forward slashes — the way the record and `cargo mutants --file`
+    /// both spell them.
+    fn engine_source_files() -> Vec<String> {
+        let root = workspace_root();
+        let mut paths = Vec::new();
+        collect_engine_sources(&root.join(ACCOUNTED_TREE), &root, &mut paths);
+        // A walk that finds nothing makes every check built on it pass
+        // vacuously, which is this project's fourth rule exactly: the dangerous
+        // defect is the check that cannot fail. The engine has had more than
+        // thirty source files since Stage 2 and is not going to shrink past it.
+        assert!(
+            paths.len() > 30,
+            "found only {} source files under {ACCOUNTED_TREE}; the walk is broken, and \
+             every check built on it would pass by finding nothing to check",
+            paths.len()
+        );
+        paths.sort();
+        paths
+    }
+
+    fn collect_engine_sources(dir: &Path, root: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_engine_sources(&path, root, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(workspace_relative(root, &path));
+            }
+        }
+    }
+
+    /// The honesty property, one level up from the scope — and the one that was
+    /// missing.
+    ///
+    /// Every other check here is **scope-relative**:
+    /// `every_file_in_the_scope_is_actually_measured`,
+    /// `every_scope_file_is_either_measured_or_recorded_as_not_measured` and the
+    /// test below all compare the record against [`MUTANTS_SCOPE`], and nothing
+    /// compared the list against the tree. So the record could open with a
+    /// header calling itself a gate, show seven files all measured, and have no
+    /// way whatever to say that the other 30,000-odd lines of the engine were
+    /// never asked — `engine.rs`, the largest file in the workspace and the
+    /// dispatcher every instruction goes through, appeared nowhere in it. Three
+    /// checks that cannot fail for a file nobody added to the list.
+    ///
+    /// This one is tree-relative, so the tree is the authority and the list is
+    /// an opinion about it.
     #[test]
-    fn the_record_describes_only_files_in_the_scope() {
+    fn every_file_in_the_engine_tree_is_accounted_for_by_the_record() {
         let record = parse_record(RECORD).expect("record parses");
+        let (mut unaccounted, mut both) = (Vec::new(), Vec::new());
+        for path in engine_source_files() {
+            match (record.file(&path).is_some(), record.is_not_measured(&path)) {
+                (false, false) => unaccounted.push(path),
+                (true, true) => both.push(path),
+                _ => {}
+            }
+        }
+        assert!(
+            unaccounted.is_empty(),
+            "{} file(s) under {ACCOUNTED_TREE} appear nowhere in {RECORD_PATH}. Each must \
+             be either a `file:` block or a `not-measured: <path> -- <why it has not been \
+             measured>` line, because a record that can only describe a curated list \
+             cannot say what that list leaves out: {}",
+            unaccounted.len(),
+            unaccounted.join(", ")
+        );
+        assert!(
+            both.is_empty(),
+            "{} file(s) are both measured and excused in {RECORD_PATH}, which are \
+             contradictory claims: {}",
+            both.len(),
+            both.join(", ")
+        );
+    }
+
+    /// Everything the record names is a real file in the tree it accounts for.
+    ///
+    /// **This assertion was inverted on 2026-09-13, and the old one was wrong.**
+    /// It read `MUTANTS_SCOPE.iter().any(|t| t.path == path)` — every path in
+    /// the record had to be in the scope — which made the curated list the
+    /// authority over the measurement, and this project's first rule is that a
+    /// list is never the authority. It is also the specific thing that made the
+    /// record structurally unable to admit what it had not covered: the moment
+    /// somebody writes the `not-measured:` line saying `engine.rs` was never
+    /// swept, the old test fails, so the only way to keep it green was to stay
+    /// silent. A check whose green state requires the record to say less is
+    /// worse than no check.
+    ///
+    /// The property actually worth having is the anti-drift one, and it
+    /// survives here intact and slightly stronger: a path the record names that
+    /// is not a file under [`ACCOUNTED_TREE`] is a rename, a typo or a deleted
+    /// file, and still fails — now against the tree rather than against another
+    /// hand-maintained list.
+    #[test]
+    fn the_record_describes_only_files_that_exist_in_the_engine_tree() {
+        let record = parse_record(RECORD).expect("record parses");
+        let tree: BTreeSet<String> = engine_source_files().into_iter().collect();
         for path in record
             .files
             .iter()
@@ -3690,10 +3805,53 @@ mod tests {
             .chain(record.not_measured.iter().map(|n| n.path.as_str()))
         {
             assert!(
-                MUTANTS_SCOPE.iter().any(|t| t.path == path),
-                "{path} is in the record but not in MUTANTS_SCOPE"
+                tree.contains(path),
+                "{path} is named in {RECORD_PATH} but is not a file under \
+                 {ACCOUNTED_TREE}; the record and the tree have drifted"
             );
         }
+    }
+
+    /// A crate added to the workspace has to revisit the record's boundary.
+    ///
+    /// The argument on [`ACCOUNTED_TREE`] is an argument about *this* set of
+    /// crates: the record stops at the engine because a sweep runs the engine's
+    /// suite and nothing else. An argument nothing checks is prose, and prose
+    /// about a boundary is exactly how a boundary ends up being wherever the
+    /// glob landed. A seventh member — or a rename of one of these six — makes
+    /// this fail and puts the question back in front of whoever is adding it:
+    /// is the new crate covered by a sweep of `remu64`, and if not, what
+    /// measures it? Cheap, and it can fail, which is the whole point.
+    #[test]
+    fn a_crate_added_to_the_workspace_has_to_revisit_the_records_boundary() {
+        let manifest = std::fs::read_to_string(workspace_root().join("Cargo.toml"))
+            .expect("the workspace Cargo.toml");
+        let list = manifest
+            .split_once("members")
+            .and_then(|(_, rest)| rest.split_once('['))
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .map(|(list, _)| list.to_string())
+            .expect("[workspace] members = [ ... ]");
+        let members: BTreeSet<&str> = list
+            .split(',')
+            .map(|m| m.trim().trim_matches('"'))
+            .filter(|m| !m.is_empty())
+            .collect();
+        assert_eq!(
+            members,
+            BTreeSet::from([
+                "rdex",
+                "remu64",
+                "remu64-coverage",
+                "remu64-protocol",
+                "remu64-tui",
+                "xtask",
+            ]),
+            "the workspace members changed. {RECORD_PATH} accounts for {ACCOUNTED_TREE} \
+             only, because a sweep passes --test-workspace=false and scores every mutant \
+             with remu64's suite; that argument was written about the six members above. \
+             Decide what measures the new one before updating this list"
+        );
     }
 
     // -----------------------------------------------------------------
