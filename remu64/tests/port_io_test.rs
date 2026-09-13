@@ -217,6 +217,53 @@ fn out_dx_eax_reports_the_port_from_dx_and_the_32_bit_value() {
     assert_eq!(hooks.calls, vec![(VM_PORT, 4, 0xCAFE_BABE)]);
 }
 
+/// The 16-bit OUT forms — and the reason they have a test of their own.
+///
+/// `execute_port_io`'s width table has six arms, one per (direction, size)
+/// pair, and until 2026-09-13 five of them were exercised here and the sixth
+/// was not: the IN side had `in ax, dx` and the OUT side jumped from `al` to
+/// `eax`. A mutation sweep of `control_flow.rs` found it mechanically —
+/// deleting `Code::Out_imm8_AX | Code::Out_DX_AX => (2, false)` left the whole
+/// suite green, because with that arm gone `66 EF` falls through the wildcard
+/// and raises the IOPL fault instead of reaching the hook at all. A 16-bit OUT
+/// would have silently stopped being routable to a device model, which is the
+/// single thing this hook exists for.
+///
+/// Both spellings are asserted because both live in the deleted arm: the
+/// DX-addressed form, which is the only one that can name a port above 0xFF,
+/// and the immediate form, which is what a `66h`-prefixed `out 0x60, ax`
+/// decodes to. The value is poisoned above 16 bits in each, so "masked to the
+/// operand size" is an assertion rather than a coincidence.
+#[test]
+fn out_ax_reports_a_two_byte_operand_from_both_the_dx_and_the_immediate_form() {
+    // 66 EF        out dx, ax
+    let mut e = engine();
+    write_code(&mut e, CODE, &[0x66, 0xEF]);
+    e.reg_write(Register::RDX, POISONED_RDX);
+    e.reg_write(Register::RAX, 0x1122_3344_CAFE_BABE);
+
+    let mut hooks = RecordingPortOut::answering(FaultOutcome::Handled);
+    e.emu_start_with_hooks(CODE, 0, 0, 1, &mut hooks).unwrap();
+    assert_eq!(
+        hooks.calls,
+        vec![(VM_PORT, 2, 0xBABE)],
+        "`out dx, ax` must reach the hook with a 2-byte operand, not fault"
+    );
+
+    // 66 E7 60     out 0x60, ax
+    let mut e = engine();
+    write_code(&mut e, CODE, &[0x66, 0xE7, 0x60]);
+    e.reg_write(Register::RAX, 0x1122_3344_CAFE_BABE);
+
+    let mut hooks = RecordingPortOut::answering(FaultOutcome::Handled);
+    e.emu_start_with_hooks(CODE, 0, 0, 1, &mut hooks).unwrap();
+    assert_eq!(
+        hooks.calls,
+        vec![(0x60, 2, 0xBABE)],
+        "`out imm8, ax` must reach the hook with a 2-byte operand, not fault"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Declining (or no) hook still faults, unchanged
 // ---------------------------------------------------------------------------

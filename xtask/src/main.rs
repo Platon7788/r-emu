@@ -421,6 +421,30 @@ const MUTANTS_SCOPE: &[MutantsTarget] = &[
                   question to silicon, which is this file's own evidence that its \
                   hand-written tests have agreed with it rather than checked it",
     },
+    MutantsTarget {
+        path: "remu64/src/engine/instructions/control_flow.rs",
+        slug: "control_flow",
+        because: "the first file here chosen by a generated signal rather than by a \
+                  person — task 110 attributed the census's own gap list to handler \
+                  files and 46 of the 74 CODE32 residue rows landed in this one — but \
+                  it stays in the scope for what the sweep then found, which was not \
+                  that. This is the file where an instruction's *width* is a value \
+                  computed from its opcode: three helpers at its head turn a `Code` \
+                  variant into 2, 4 or 8, and all three end in a defensive wildcard \
+                  equal to the widest arm, so in all three the widest arm is shadowed \
+                  and cannot be observed by any test whatever. Three of its eight \
+                  survivors are exactly that, and a fourth width added tomorrow would \
+                  be unobservable the same way, which makes this the file that teaches \
+                  the idiom. It is also the only one in the engine that can make the \
+                  suite *hang* rather than fail — five of its 85 mutants are \
+                  non-terminating LOOP forms, the same 5.9 % memory.rs has — so a \
+                  re-run of it costs 900 s a mutant where other files cost 400, and a \
+                  controller sizing one has to know that before starting. And the gap \
+                  it really hid is the shape a hand-written roster produces by \
+                  construction: `execute_port_io` has six operand-width arms and had \
+                  five tests, so a 16-bit OUT had quietly stopped being routable to a \
+                  device hook while every other port form still passed",
+    },
 ];
 
 /// The fixed part of the `cargo mutants` invocation, with the argument for
@@ -550,10 +574,10 @@ fn a_run_that_generated_nothing(path: &str, generated: usize, dir: &Path) -> Opt
     ))
 }
 
-fn mutants_args(target: &MutantsTarget, out_dir: &Path) -> Vec<String> {
+fn mutants_args(path: &str, out_dir: &Path) -> Vec<String> {
     let mut args: Vec<String> = MUTANTS.iter().map(|s| (*s).to_string()).collect();
     args.push("--file".to_string());
-    args.push(target.path.to_string());
+    args.push(path.to_string());
     args.push("--output".to_string());
     args.push(out_dir.display().to_string());
     args
@@ -896,21 +920,33 @@ fn parse_counts(value: &str) -> Result<Counts, String> {
     Ok(counts)
 }
 
-/// What `--recheck` should do with one scope entry, decided from the scope
-/// entry, the parsed record and the flag alone — no filesystem, no
-/// subprocess — so the decision can be unit-tested directly rather than only
-/// through the multi-hour command it gates.
+/// What `--recheck` should do with one addressed file, decided from its path,
+/// the parsed record and the flag alone — no filesystem, no subprocess — so
+/// the decision can be unit-tested directly rather than only through the
+/// multi-hour command it gates.
 ///
-/// The bug this exists to prevent: with no file argument, `selected` defaults
-/// to the whole [`MUTANTS_SCOPE`], which includes files recorded
-/// `not-measured:` on purpose. Under `--recheck` the command skips *running*
-/// `cargo mutants` and goes straight to reading an outcome directory that a
-/// `not-measured:` file never had populated — a `could not read ... (os error
-/// 3)`, reported as a record mismatch against a record that is entirely
-/// correct. The friendlier "this file is recorded not-measured" message lives
-/// after that read, so it never gets reached. Deciding *before* the read,
-/// from data the parsed record already carries, is what makes the skip
-/// reachable.
+/// The bug this exists to prevent: `--recheck` skips *running* `cargo mutants`
+/// and goes straight to reading an outcome directory. For a file the record
+/// records `not-measured:`, that directory was never populated, so the read is
+/// a `could not read ... (os error 3)` reported as a record mismatch against a
+/// record that is entirely correct. The friendlier "this file is recorded
+/// not-measured" message lives *after* that read, so it never gets reached.
+/// Deciding before the read, from data the parsed record already carries, is
+/// what makes the skip reachable.
+///
+/// **The subject of that sentence changed on 2026-09-13, and the old one was
+/// the defect.** It used to read "with no file argument, `selected` defaults to
+/// the whole [`MUTANTS_SCOPE`], which includes files recorded `not-measured:`
+/// on purpose" — but a scope entry *cannot* be recorded `not-measured:`:
+/// `every_file_in_the_scope_is_actually_measured` fails if one ever is, and a
+/// file joins the scope with its sweep rather than before it. So the condition
+/// this arm tests was false for every input the command could construct, its
+/// test iterated the scope and never entered its own loop body, and the two
+/// checks guaranteed each other's silence — this project's fourth rule, in its
+/// own toolchain. The arm is reachable now because [`address`] resolves a name
+/// against the record's `not-measured:` queue as well as against the scope, so
+/// `cargo xtask mutants --recheck engine.rs` is a question somebody can ask and
+/// this is the answer to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecheckDecision {
     /// Run the normal path: launch `cargo mutants` (unless `--recheck`), then
@@ -922,18 +958,127 @@ enum RecheckDecision {
     SkipNotMeasured,
 }
 
-/// The pure decision behind the fix above: given one scope entry, the parsed
+/// The pure decision behind the fix above: given one file's path, the parsed
 /// record, and whether `--recheck` was asked, what should happen to it.
+///
+/// It takes the path rather than a [`MutantsTarget`] because the files this
+/// arm is *for* are the ones with no `MutantsTarget` — the 32 the record holds
+/// in its `not-measured:` queue.
 ///
 /// Only `--recheck` triggers the skip. A full run (no `--recheck`) naming a
 /// `not-measured:` file by slug is the deliberate way to *start* measuring
 /// it, and must still run the campaign.
-fn recheck_decision(target: &MutantsTarget, record: &Record, recheck: bool) -> RecheckDecision {
-    if recheck && record.is_not_measured(target.path) {
+fn recheck_decision(path: &str, record: &Record, recheck: bool) -> RecheckDecision {
+    if recheck && record.is_not_measured(path) {
         RecheckDecision::SkipNotMeasured
     } else {
         RecheckDecision::Proceed
     }
+}
+
+/// One file this command can address on the command line.
+///
+/// Two kinds, and what separates them is which document argues for the file: a
+/// scope entry carries the `because:` whoever added it to [`MUTANTS_SCOPE`]
+/// wrote, and a queued file carries the `not-measured:` reason the record
+/// already holds. Both are arguments; only one of them has been acted on.
+///
+/// Before 2026-09-13 only the first kind existed, and `cargo xtask mutants`
+/// answered every other name with "is not in the mutation scope" plus a list of
+/// the files in it. That was right while the record described only those. It
+/// stopped being right when task 110 made the record tree-relative: the record
+/// now has an argued, ordered opinion about all 39 files in `remu64/src`, and a
+/// command that can only speak about the swept handful cannot deliver it. Asking
+/// `--recheck engine.rs` and being told the file does not exist — when the
+/// record has a paragraph about why it has not been swept and what it would
+/// cost — is the record's own knowledge held behind the command's vocabulary.
+enum Addressed {
+    /// A file in [`MUTANTS_SCOPE`]: swept, argued for, and re-runnable.
+    InScope(&'static MutantsTarget),
+    /// A file the record accounts for with a `not-measured:` line. It has no
+    /// `MutantsTarget` — by construction, because
+    /// `every_file_in_the_scope_is_actually_measured` requires a scope entry to
+    /// be a measured block, so a file joins the scope *with* its sweep.
+    Queued {
+        path: String,
+        slug: String,
+        why: String,
+    },
+}
+
+impl Addressed {
+    fn path(&self) -> &str {
+        match self {
+            Addressed::InScope(target) => target.path,
+            Addressed::Queued { path, .. } => path,
+        }
+    }
+
+    fn slug(&self) -> &str {
+        match self {
+            Addressed::InScope(target) => target.slug,
+            Addressed::Queued { slug, .. } => slug,
+        }
+    }
+
+    /// The line printed under the file's name: the argument for running it, or
+    /// the argument the record already records for not having run it.
+    fn header(&self) -> String {
+        match self {
+            Addressed::InScope(target) => format!("in scope because: {}", target.because),
+            Addressed::Queued { why, .. } => format!("not yet measured -- {why}"),
+        }
+    }
+}
+
+/// The name a queued file answers to: its file stem.
+///
+/// `remu64/src/engine/instructions/control_flow.rs` is `control_flow`, which is
+/// the same shape as every hand-written slug in [`MUTANTS_SCOPE`] and is what a
+/// user types without being told. `addressable_names_are_unambiguous` checks
+/// that no two files in the tree, and no file and scope slug, collide on it.
+fn queued_slug(path: &str) -> &str {
+    path.rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .strip_suffix(".rs")
+        .unwrap_or(path)
+}
+
+/// Does this command-line name mean this file?
+///
+/// Three spellings, because all three are things a person types and none of
+/// them is ambiguous: the slug (`control_flow`), the workspace-relative path
+/// (`remu64/src/engine/instructions/control_flow.rs`), and the bare file name
+/// (`control_flow.rs`), which is how the record's own prose and every report
+/// under `.superpowers/` refers to these files.
+/// `addressable_names_are_unambiguous` is what keeps the short two from
+/// colliding.
+fn names_file(name: &str, path: &str, slug: &str) -> bool {
+    name == slug || name == path || path.rsplit('/').next() == Some(name)
+}
+
+/// Resolve one command-line name against the scope first and the record's
+/// queue second.
+///
+/// Both kinds accept all three spellings — the scope has always taken a slug or
+/// a path, and the queue should not be stricter than the scope.
+fn address(name: &str, record: &Record) -> Option<Addressed> {
+    if let Some(target) = MUTANTS_SCOPE
+        .iter()
+        .find(|t| names_file(name, t.path, t.slug))
+    {
+        return Some(Addressed::InScope(target));
+    }
+    record
+        .not_measured
+        .iter()
+        .find(|n| names_file(name, &n.path, queued_slug(&n.path)))
+        .map(|n| Addressed::Queued {
+            path: n.path.clone(),
+            slug: queued_slug(&n.path).to_string(),
+            why: n.why.clone(),
+        })
 }
 
 /// What a run says about the record.
@@ -1177,28 +1322,6 @@ fn run_mutants(args: &[String]) -> ExitCode {
         }
     }
 
-    let selected: Vec<&MutantsTarget> = if wanted.is_empty() {
-        MUTANTS_SCOPE.iter().collect()
-    } else {
-        let mut selected = Vec::new();
-        for name in &wanted {
-            match MUTANTS_SCOPE
-                .iter()
-                .find(|t| t.slug == *name || t.path == *name)
-            {
-                Some(target) => selected.push(target),
-                None => {
-                    eprintln!("xtask: `{name}` is not in the mutation scope. It holds:");
-                    for target in MUTANTS_SCOPE {
-                        eprintln!("  {:<14} {}", target.slug, target.path);
-                    }
-                    return ExitCode::from(2);
-                }
-            }
-        }
-        selected
-    };
-
     let root = workspace_root();
     let record_path = record_path();
     let text = match std::fs::read_to_string(&record_path) {
@@ -1219,22 +1342,62 @@ fn run_mutants(args: &[String]) -> ExitCode {
         }
     };
 
+    // Selection happens after the record is parsed, and that ordering is the
+    // whole of this command's new vocabulary: a name is resolved against the
+    // scope *and* against the record's `not-measured:` queue, so the files
+    // the record argues about are things the command can be asked about.
+    //
+    // With no argument the selection is still the scope alone, deliberately.
+    // The queue is thousands of mutants and over a hundred hours; a bare `cargo xtask
+    // mutants` must not be able to start it by accident.
+    let selected: Vec<Addressed> = if wanted.is_empty() {
+        MUTANTS_SCOPE.iter().map(Addressed::InScope).collect()
+    } else {
+        let mut selected = Vec::new();
+        for name in &wanted {
+            match address(name, &record) {
+                Some(target) => selected.push(target),
+                None => {
+                    eprintln!(
+                        "xtask: `{name}` is neither in the mutation scope nor accounted for \
+                         in {}. The scope holds:",
+                        record_path.display()
+                    );
+                    for target in MUTANTS_SCOPE {
+                        eprintln!("  {:<14} {}", target.slug, target.path);
+                    }
+                    eprintln!("and the record's not-measured queue holds, in its own order:");
+                    for entry in &record.not_measured {
+                        eprintln!("  {:<20} {}", queued_slug(&entry.path), entry.path);
+                    }
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        selected
+    };
+
     let cargo = cargo_bin();
     let mut failures: Vec<String> = Vec::new();
+    // What the summary line is allowed to claim. A `--recheck` of a queued file
+    // skips, and a run in which *everything* skipped compared nothing -- so it
+    // must not print the same "every survivor is accounted for" line a real
+    // comparison prints. A pass line that appears whether or not anything was
+    // measured is this project's fourth rule in the reporting layer.
+    let mut compared = 0usize;
+    let mut skipped = 0usize;
 
-    for target in selected {
-        let out_dir = root.join("target").join("mutants").join(target.slug);
-        eprintln!("\n== {} ==", target.path);
-        eprintln!("in scope because: {}", target.because);
+    for target in &selected {
+        let out_dir = root.join("target").join("mutants").join(target.slug());
+        eprintln!("\n== {} ==", target.path());
+        eprintln!("{}", target.header());
 
-        if recheck_decision(target, &record, recheck) == RecheckDecision::SkipNotMeasured {
-            let why = record
-                .not_measured
-                .iter()
-                .find(|n| n.path == target.path)
-                .map(|n| n.why.as_str())
-                .unwrap_or("recorded `not-measured:`");
-            eprintln!("skip: --recheck was asked and the record has no run to compare -- {why}");
+        if recheck_decision(target.path(), &record, recheck) == RecheckDecision::SkipNotMeasured {
+            eprintln!(
+                "skip: --recheck was asked and the record has no run to compare. The record \
+                 says this file was never measured, and why."
+            );
+            skipped += 1;
             continue;
         }
 
@@ -1254,7 +1417,7 @@ fn run_mutants(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
 
-            let args = mutants_args(target, &out_dir);
+            let args = mutants_args(target.path(), &out_dir);
             eprintln!("$ cargo {}", args.join(" "));
             let started = Instant::now();
             let mut command = Command::new(&cargo);
@@ -1321,12 +1484,12 @@ fn run_mutants(args: &[String]) -> ExitCode {
         // names no survivor. See `runs_that_never_happened`.
         match runs_that_never_happened(&dir.join("log")) {
             Ok(never) if !never.is_empty() => {
-                failures.push(never_ran_failure(target.path, &never));
+                failures.push(never_ran_failure(target.path(), &never));
                 continue;
             }
             Ok(_) => {}
             Err(why) => {
-                failures.push(format!("{}: {why}", target.path));
+                failures.push(format!("{}: {why}", target.path()));
                 continue;
             }
         }
@@ -1334,7 +1497,7 @@ fn run_mutants(args: &[String]) -> ExitCode {
         let (counts, missed) = match read_counts(&dir) {
             Ok(pair) => pair,
             Err(why) => {
-                failures.push(format!("{}: {why}", target.path));
+                failures.push(format!("{}: {why}", target.path()));
                 continue;
             }
         };
@@ -1352,26 +1515,26 @@ fn run_mutants(args: &[String]) -> ExitCode {
         // paste-ready block. The record's parser would have accepted it: the
         // counts sum to `generated`, and a block naming no survivor satisfies
         // `missed=0`. `memory.rs` would then have been "measured".
-        if let Some(why) = a_run_that_generated_nothing(target.path, counts.generated, &dir) {
+        if let Some(why) = a_run_that_generated_nothing(target.path(), counts.generated, &dir) {
             failures.push(why);
             continue;
         }
 
-        let Some(recorded) = record.file(target.path) else {
-            let extra = if record.is_not_measured(target.path) {
+        let Some(recorded) = record.file(target.path()) else {
+            let extra = if record.is_not_measured(target.path()) {
                 format!(
                     "\n{} is currently listed under `not-measured:`. This run measured \
                      it, so remove that line and paste the block below in its place.",
-                    target.path
+                    target.path()
                 )
             } else {
                 String::new()
             };
             failures.push(format!(
                 "{} has no block in {}.{extra}\n\nPaste and fill in:\n\n{}",
-                target.path,
+                target.path(),
                 record_path.display(),
-                suggest_block(target.path, &counts, &missed)
+                suggest_block(target.path(), &counts, &missed)
             ));
             continue;
         };
@@ -1395,11 +1558,12 @@ fn run_mutants(args: &[String]) -> ExitCode {
             );
         }
         if verdict.passes() {
+            compared += 1;
             eprintln!("ok: every survivor is one the record names and argues for");
         } else {
             let mut detail = format!(
                 "{} produced {} survivor(s) the record does not name:\n",
-                target.path,
+                target.path(),
                 verdict.unrecorded.len()
             );
             for mutant in &verdict.unrecorded {
@@ -1417,7 +1581,20 @@ fn run_mutants(args: &[String]) -> ExitCode {
     }
 
     if failures.is_empty() {
-        eprintln!("\nmutants: every survivor is accounted for");
+        match (compared, skipped) {
+            (0, 0) => eprintln!("\nmutants: nothing was selected, so nothing was compared"),
+            (0, n) => eprintln!(
+                "\nmutants: nothing was compared -- all {n} file(s) selected are recorded \
+                 `not-measured:` and --recheck has no run of them to read"
+            ),
+            (c, 0) => {
+                eprintln!("\nmutants: every survivor is accounted for, over {c} measured file(s)")
+            }
+            (c, n) => eprintln!(
+                "\nmutants: every survivor is accounted for, over {c} measured file(s); \
+                 {n} not-measured file(s) skipped"
+            ),
+        }
         return ExitCode::SUCCESS;
     }
     fail_with("MUTATION RECORD MISMATCH", &failures.join("\n\n"), 1)
@@ -2809,6 +2986,12 @@ fn usage() {
          \x20             cargo xtask mutants evex         one file, by slug or path\n\
          \x20             cargo xtask mutants --recheck    re-compare the last run's\n\
          \x20                                              output without re-running it\n\
+         \x20           A file the record accounts for with a `not-measured:` line\n\
+         \x20           can be named too: a full run of it is how a sweep is started,\n\
+         \x20           and --recheck of it answers with the recorded reason it has\n\
+         \x20           not been measured instead of erroring.\n\
+         \x20             cargo xtask mutants control_flow   start its sweep\n\
+         \x20             cargo xtask mutants --recheck engine.rs\n\
          \x20           Deliberately NOT part of `gate`: one mutant costs a rebuild\n\
          \x20           plus the whole suite, so a full run is tens of minutes to\n\
          \x20           hours. It is a periodic step with its scope written down.\n\
@@ -3580,7 +3763,7 @@ mod tests {
 
     #[test]
     fn mutants_args_name_the_file_and_the_output_and_nothing_else_moves() {
-        let args = mutants_args(scope("evex"), Path::new("target/mutants/evex"));
+        let args = mutants_args(scope("evex").path, Path::new("target/mutants/evex"));
         assert_eq!(args[0], "mutants");
         // Measured 2026-09-07: without this, a sweep spent 380 s copying the
         // `target/` directories of agent worktrees under `.claude/` — which
@@ -3739,7 +3922,7 @@ mod tests {
     /// `every_scope_file_is_either_measured_or_recorded_as_not_measured` and the
     /// test below all compare the record against [`MUTANTS_SCOPE`], and nothing
     /// compared the list against the tree. So the record could open with a
-    /// header calling itself a gate, show seven files all measured, and have no
+    /// header calling itself a gate, show every file in the list measured, and have no
     /// way whatever to say that the other 30,000-odd lines of the engine were
     /// never asked — `engine.rs`, the largest file in the workspace and the
     /// dispatcher every instruction goes through, appeared nowhere in it. Three
@@ -3855,31 +4038,80 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // `recheck_decision` — the fix for `--recheck` with no file argument
-    // crying MISMATCH on a `not-measured:` file's absent outcome directory.
+    // `recheck_decision` — `--recheck` against a file the record says was
+    // never measured, which must answer with the recorded reason rather than
+    // with a mismatch against an outcome directory that was never populated.
     // -----------------------------------------------------------------
 
-    /// The exact bug: `cargo xtask mutants --recheck` with no argument
-    /// defaults to the whole scope, which includes files recorded
-    /// `not-measured:` on purpose. Before the fix, every one of those hit
-    /// `read_counts` against an outcome directory that was never populated —
-    /// this test calls the decision the old code *didn't* make, against the
-    /// real checked-in record and the real scope, so it fails if the skip
-    /// regresses for any current or future `not-measured:` entry.
+    /// Every `not-measured:` file in the checked-in record must be skippable
+    /// by `--recheck`, and this test iterates **the record**.
+    ///
+    /// **It used to iterate [`MUTANTS_SCOPE`], and that is why it never ran.**
+    /// Its body sat inside `if record.is_not_measured(target.path)`, while
+    /// `every_file_in_the_scope_is_actually_measured` twenty lines below
+    /// asserts that no scope member is *ever* recorded `not-measured:`. Two
+    /// checks whose premises contradict: the second one passing is exactly what
+    /// guarantees the first one's loop body is unreachable, so this test could
+    /// not fail, and `recheck_decision`'s `SkipNotMeasured` arm was dead in
+    /// production for the same reason — the only thing the command could
+    /// address was a scope entry. That is this project's fourth rule inside its
+    /// own toolchain, and it was invisible until task 110 put 32 real
+    /// `not-measured:` entries in the record and the machinery still could not
+    /// see one of them.
+    ///
+    /// The subject is now the record's own queue, which is 32 entries and not
+    /// zero, and `address` is what makes each of them a thing the command can
+    /// be handed. `the_not_measured_queue_is_not_empty` below pins the one
+    /// property this test cannot state about itself: that it iterated
+    /// something. Losing that would return it to exactly where it was.
     #[test]
-    fn recheck_with_no_argument_skips_every_not_measured_file_instead_of_failing() {
+    fn recheck_skips_every_not_measured_file_in_the_record_instead_of_failing() {
         let record = parse_record(RECORD).expect("record parses");
-        for target in MUTANTS_SCOPE {
-            if record.is_not_measured(target.path) {
-                assert_eq!(
-                    recheck_decision(target, &record, true),
-                    RecheckDecision::SkipNotMeasured,
-                    "{} is recorded not-measured, so --recheck must skip it rather than \
-                     read an outcome directory it never had",
-                    target.path
-                );
-            }
+        for entry in &record.not_measured {
+            assert_eq!(
+                recheck_decision(&entry.path, &record, true),
+                RecheckDecision::SkipNotMeasured,
+                "{} is recorded not-measured, so --recheck must skip it rather than \
+                 read an outcome directory it never had",
+                entry.path
+            );
+            let addressed = address(queued_slug(&entry.path), &record)
+                .unwrap_or_else(|| panic!("{} must be addressable by its slug", entry.path));
+            assert_eq!(
+                addressed.path(),
+                entry.path,
+                "a queued file's slug must address the file it is the slug of"
+            );
+            assert_eq!(
+                recheck_decision(addressed.path(), &record, true),
+                RecheckDecision::SkipNotMeasured,
+                "{} must skip when reached the way the command reaches it",
+                entry.path
+            );
         }
+    }
+
+    /// The guard on the test above, and the reason the pair is not the same
+    /// defect in a new shape: a loop over an empty collection asserts nothing,
+    /// and the previous version of that test was green for precisely that
+    /// reason for months.
+    ///
+    /// This is deliberately a statement about the record rather than about the
+    /// scope. If the queue ever empties — every file in `remu64/src` measured —
+    /// this fails, and that failure is the right one to get: it is the moment
+    /// the test above stops having a subject, and whoever empties the queue
+    /// should delete both rather than leave a check that cannot fail behind.
+    #[test]
+    fn the_not_measured_queue_is_not_empty() {
+        let record = parse_record(RECORD).expect("record parses");
+        assert!(
+            record.not_measured.len() > 20,
+            "the record's not-measured queue is {} entries. \
+             `recheck_skips_every_not_measured_file_in_the_record_instead_of_failing` \
+             iterates it, so an empty queue makes that test vacuous the way iterating \
+             MUTANTS_SCOPE did",
+            record.not_measured.len()
+        );
     }
 
     /// The file this whole record exists to gate: `--recheck` against a
@@ -3891,9 +4123,66 @@ mod tests {
         let evex = scope("evex");
         assert!(!record.is_not_measured(evex.path));
         assert_eq!(
-            recheck_decision(evex, &record, true),
+            recheck_decision(evex.path, &record, true),
             RecheckDecision::Proceed
         );
+    }
+
+    /// A name the command is handed resolves to the scope first and the
+    /// record's queue second, by slug or by path either way.
+    #[test]
+    fn a_queued_file_is_addressable_by_slug_and_by_path_and_a_scope_entry_still_wins() {
+        let record = parse_record(RECORD).expect("record parses");
+        let queued = record
+            .not_measured
+            .first()
+            .expect("the queue is not empty")
+            .path
+            .clone();
+        let slug = queued_slug(&queued);
+        assert_eq!(address(slug, &record).expect("by slug").path(), queued);
+        assert_eq!(address(&queued, &record).expect("by path").path(), queued);
+        let file_name = format!("{slug}.rs");
+        assert_eq!(
+            address(&file_name, &record).expect("by file name").path(),
+            queued,
+            "{file_name} is how the record's own prose names this file"
+        );
+        assert!(matches!(
+            address(slug, &record).expect("by slug"),
+            Addressed::Queued { .. }
+        ));
+        assert!(matches!(
+            address("evex", &record).expect("a scope slug"),
+            Addressed::InScope(_)
+        ));
+        assert!(
+            address("no_such_file", &record).is_none(),
+            "a name in neither document must be refused, not guessed at"
+        );
+    }
+
+    /// Slugs are what a user types, so two files must not answer to the same
+    /// one. The scope's are hand-written and the queue's are derived from the
+    /// file name, so nothing stops them colliding except this.
+    #[test]
+    fn addressable_names_are_unambiguous() {
+        let record = parse_record(RECORD).expect("record parses");
+        let mut seen: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for target in MUTANTS_SCOPE {
+            seen.insert(target.slug.to_string(), target.path.to_string());
+        }
+        for entry in &record.not_measured {
+            let slug = queued_slug(&entry.path).to_string();
+            if let Some(other) = seen.insert(slug.clone(), entry.path.clone()) {
+                panic!(
+                    "`{slug}` addresses two different files, {other} and {}. \
+                     A slug is what somebody types to spend hours on one file",
+                    entry.path
+                );
+            }
+        }
     }
 
     /// Without `--recheck`, naming a `not-measured:` file by slug is the
@@ -3919,7 +4208,7 @@ mod tests {
         .expect("record parses");
         assert!(record.is_not_measured(target.path));
         assert_eq!(
-            recheck_decision(target, &record, false),
+            recheck_decision(target.path, &record, false),
             RecheckDecision::Proceed
         );
     }

@@ -168,7 +168,7 @@
 # Until 2026-09-13 the sentence above read "a file in the scope", and that was
 # the defect. Every check xtask made was **scope-relative** -- the record was
 # compared against `MUTANTS_SCOPE`, and nothing compared `MUTANTS_SCOPE`
-# against the tree. The seven files in that list each have a real argument
+# against the tree. The files in that list each have a real argument
 # attached to their entry and it is a curated list rather than a careless one,
 # but it is 2,519 of the engine's 11,280 mutants, and this record had no way
 # whatever to say so. `engine.rs` -- 3,992 lines, the largest file in the
@@ -202,7 +202,8 @@
 # spread across the seven swept files is nine-fold (0.05 for `evex.rs` to 0.46
 # for `bitwise.rs`), which put the remainder somewhere between 1,560 and
 # 14,071 mutants -- a number with a 9x error bar is not a plan. The exact
-# answer is **8,761 mutants over 32 files**, and at the 45-95 s of wall clock
+# answer is **8,761 mutants over 32 files** (8,676 over 31 once control_flow.rs
+# was swept out of it on 2026-09-13), and at the 45-95 s of wall clock
 # per mutant the seven recorded sweeps actually cost, that is **110 to 231
 # hours**. Each `not-measured:` line below carries its own exact count, so the
 # next controller sizes a dispatch from a measurement instead of a rate.
@@ -1432,7 +1433,131 @@ survivor: remu64/src/engine/instructions/bitwise.rs:966:32: replace & with ^ in 
 reason: NOT A GAP, and this one is a no-op even if PF were compared. `(result & 0xFF) as u8` becomes `(result ^ 0xFF) as u8`, which is the bitwise complement of the low byte, and `count_ones(!b) == 8 - count_ones(b)`: eight is even, so the complement has the same parity as the byte and `is_multiple_of(2)` returns the identical answer. PF therefore comes out the same value on every input, with or without the mutation. Its sibling at the same column, `& with |`, is the observable one and is recorded as unobservable for the different reason that PF is undefined for this family.
 
 # ---------------------------------------------------------------------------
-# NOT MEASURED: the other 32 files of remu64/src, 8,761 mutants
+# The eighth file, and the first swept off the queue task 110 built rather than
+# picked by hand. Four results, in the order they matter.
+#
+# THE QUEUE'S PREDICTION HELD, ON THE MEASURE IT WAS STATED IN. Task 110 named
+# its own falsifier below: "if control_flow.rs and system.rs come back near
+# packed_misc.rs's 3.2 %, then 'the oracle's exemption and residue lists predict
+# yield' is wrong and the signal should be dropped." This file came back at 8 of
+# 85, 9.4 %, whose 95 % Wilson interval is [4.8 %, 17.5 %] -- the lower bound is
+# above 3.2 %, so the two rates are separated rather than merely ordered. It
+# sits between arithmetic.rs (6.8 %) and bitwise.rs (16.1 %). The signal is not
+# dead and the order below stands; system.rs is next and is the second test of
+# it.
+#
+# BUT THE SURVIVORS ARE NOT WHAT THE SIGNAL SAID THEY WOULD BE, and that is the
+# more useful half. The `not-measured:` line ranked this file on CODE32
+# residue: 46 of the census's 74 residue rows attributed here, most of them
+# `no-twin-row` on the 16-bit *relative branch* forms. Not one of the eight
+# survivors is a relative branch. Five of the eight are width or
+# frame-register selections, which looks like the prediction coming true, and
+# three of those five are not: 49:9, 64:9 and 97:9 each delete an arm that
+# returns the literal `8` from a `match` whose wildcard also returns the literal
+# `8`, so the deletion cannot change a value. They are an artifact of a
+# defensive default shadowing the widest arm -- a shape that will recur in every
+# width helper in this engine, and one to expect in system.rs and legacy.rs --
+# and they have nothing to do with 32-bit mode. What mode-32 thinness really
+# produced is one survivor, 463:13, an ENTER display walk that no test in the
+# workspace had ever run at 32-bit operand size. So the file was ranked first
+# for a good reason and deserved to be, but the mechanism that paid was not the
+# one named: the residue rows and the survivors point at this file along
+# different paths, and a future ranking should not take the residue count as a
+# forecast of *which* mutants will survive, only of whether some will.
+#
+# ADJUDICATED 8 OF 8: two real gaps, six unobservable. Both gaps are closed with
+# tests, each shown red under a hand re-injection at its recorded line, the file
+# restored from a `cp -p` copy to the same md5 both times. The six unobservable
+# ones were re-injected ALL AT ONCE (md5 71400c4b2bff8f550adc3294285f535f ->
+# fc6487e28044636c62b0215049568d10) and `cargo test -p remu64 --no-fail-fast`
+# with all 29 strict-oracle variables set reported 1,716 passed, 0 failed over
+# 123 test binaries, the differential among them green at 516 passed in 77.6 s.
+# Six equivalent mutations applied together are still an equivalent mutation;
+# that is the check, and it is one build rather than six.
+#
+# THE FIVE TIMEOUTS ARE GENUINE NON-TERMINATION, NOT CONTENTION. All five are in
+# the LOOP family -- 401:9 (`loop_decrement_counter -> 1`), 402:61 twice (`&` to
+# `|` and `&` to `^` in the decrement) and 433:29 / 446:29 (LOOPE's and LOOPNE's
+# `&&` to `||`) -- and in the sweep all five hung the same test,
+# `census::the_population_nothing_checks`, which re-runs every hand-written test
+# binary as a child process. Each was then re-run alone with the mutation
+# injected by hand and only `tests/loop_test.rs` executing, at
+# `--test-threads=1`. Unmutated that binary is 8 tests in 0.25 s; under every
+# one of the five it was still running when a 150 s wall-clock kill arrived. A
+# 600x change is not a busy host.
+#
+# What the single-binary re-run shows that the sweep could not: EACH OF THE FIVE
+# ALSO FAILS REAL ASSERTIONS BEFORE IT HANGS. 401:9 fails
+# `loop_with_a_zero_count_wraps_instead_of_falling_through` ("LOOP decrements
+# before it tests, so a zero count wraps", left 0 right 18446744073709551615)
+# and `test_loop_address_size_prefix_selects_ecx_not_rcx`, then hangs in
+# `test_loop_basic`; 402:61 `|` fails the second of those and hangs in the same
+# place; 402:61 `^` fails both and hangs there too; 433:29 fails
+# `test_loope_condition_met` and hangs in `test_loope_early_exit`; 446:29 fails
+# `test_loope_loopne_address_size_prefix_selects_ecx_not_rcx` and hangs in
+# `test_loopne_condition_met`. So none of the five is a survivor hiding in the
+# timeout column -- the suite sees all five, and the only reason the process
+# never says so is that a later test in the same binary never returns. That is
+# worth stating plainly because the reverse, a real gap parked in `timeout`, is
+# the reading this record could not otherwise rule out.
+#
+# 5 OF 85 IS NOT AN OUTLIER RATE, AND THIS RECORD ALREADY HELD ITS EQUAL. At
+# 5.9 % it is memory.rs's 23 of 390 to two significant figures, for the reason
+# memory.rs's own paragraph gives: in a file whose mutable expressions are loop
+# bounds and loop advances, a mutation turns a wrong answer into a
+# non-terminating one. bitwise.rs's 3 of 579 is the outlier in the other
+# direction, not this. The timeout rate is a property of what the file's code
+# is, not of the host that ran it.
+#
+# ITS OWN CONSTANTS, MEASURED RATHER THAN BORROWED -- the second calibration
+# point the queue asked for. Baseline 301.7 s (78.9 s build + 222.8 s test).
+# Cold, the four mutants that build into fresh copies: 418.1, 472.7, 532.7 and
+# 579.5 s, mean 500.7. Warm, the remaining 81: mean 426.3 s, median 395.6 --
+# 389.3 s with the five 900 s timeouts left out, and 426.3 is the figure to
+# forecast with, because a file that generated timeouts will generate them
+# again. Into task 107's model, `baseline + cold + (N/j - 1) x warm` = 9,436 s
+# against 9,554 s of measured wall clock: an error of -1.2 %, so THE MODEL IS
+# SOUND AND IT WAS THE CONSTANT THAT WAS WRONG. The borrowed constant the queue
+# used (85 s/mutant, "~2.2 h") was 17 % LOW here, against 35 % HIGH on
+# engine.rs's shard. Two calibration points, errors in opposite directions: the
+# borrowed number is not biased, it is noisy, and the honest reading is that a
+# queue forecast is worth about +-35 % until the row is shard-measured.
+# Measured per-mutant wall clock 112.4 s, above every one of the six costs in
+# this file's header table.
+#
+# VALIDITY OF THE RUN ITSELF. Zero LNK1104, "No space left on device",
+# 0xC0000142 or STATUS_DLL_INIT_FAILED anywhere in the 86 logs. unviable=0, so
+# the shape-of-every-unviable check the memory.rs paragraph demands has nothing
+# to look at. generated=85 matches `cargo mutants --list` exactly. Each of the
+# five Timeout logs ends `*** result: Timeout` after a successful Build phase,
+# which is the one status the header deliberately does not treat as a run that
+# never happened.
+#
+# NOTHING IN remu64/src CHANGED. Both closing gaps were closed with tests, so
+# isa_surface.expected and perf.recorded's engine-digest are untouched.
+# ---------------------------------------------------------------------------
+file: remu64/src/engine/instructions/control_flow.rs
+measured: 2026-09-13, commit cd6fc43, 85 mutants in 2h39m
+counts: generated=85 caught=72 missed=8 unviable=0 timeout=5
+survivor: remu64/src/engine/instructions/control_flow.rs:49:9: delete match arm Code::Call_rel32_64 | Code::Call_rm64 | Code::Retnq | Code::Retnq_imm16 in near_call_ret_width
+reason: NOT A GAP, the mutation is a no-op, and it is a no-op syntactically rather than by an argument about which inputs can occur. `near_call_ret_width`'s 64-bit arm returns the literal `8`, and the wildcard four lines below it returns the literal `8` as well -- deliberately, and the comment beside it says why: a mnemonic that is not a near CALL/RET has the engine mode as its only sensible fallback. Deleting the arm routes Call_rel32_64, Call_rm64, Retnq and Retnq_imm16 to an expression that yields the same number. The function is pure in `inst.code()` and its result is used only as a byte count, so there is no observation point at which the two versions differ. That the match is tested rather than dead is this run's caught list: `47:9` (the 2-byte arm), `48:9` (the 4-byte arm) and both `46:5` return-value mutants were all caught. THE TEST THAT SHOULD EXIST: none. What could be written instead is a source change -- delete the wildcard and make the match exhaustive over the near CALL/RET codes, or give the wildcard a value that is not also a real width -- and that is a decision about the handler rather than a missing test. Re-injected with the other five no-ops (see the run note above): 1,716 passed, 0 failed.
+survivor: remu64/src/engine/instructions/control_flow.rs:64:9: delete match arm Code::Enterq_imm16_imm8 | Code::Leaveq in enter_leave_width
+reason: NOT A GAP, the same no-op as 49:9 in the same shape: `enter_leave_width`'s 64-bit arm returns the literal `8` and so does the wildcard below it, so deleting the arm leaves ENTER's and LEAVE's slot width at 8 for exactly the codes it used to name. The caught siblings in this same match are `62:9` (the `66h` 2-byte arm), `63:9` (the 4-byte arm) and both `61:5` return-value mutants, which is what says the function is reached and compared rather than dead. THE TEST THAT SHOULD EXIST: none, for the same reason as 49:9 -- the change that would make this arm observable is a source change. Re-injected with the other five no-ops: 1,716 passed, 0 failed.
+survivor: remu64/src/engine/instructions/control_flow.rs:97:9: delete match arm Code::Loop_rel8_16_RCX | Code::Loop_rel8_64_RCX | Code::Loope_rel8_16_RCX | Code::Loope_rel8_64_RCX | Code::Loopne_rel8_16_RCX | Code::Loopne_rel8_64_RCX in loop_counter_width
+reason: NOT A GAP, the third instance of the same no-op, and the one that makes the pattern worth naming: `loop_counter_width`'s RCX arm returns the literal `8` and its wildcard returns the literal `8`. All three width helpers at the head of this file are written the same way -- three real arms and a defensive default equal to the widest of them -- so in all three the widest arm is shadowed and cannot be observed. This is a property of the idiom, not of 32-bit coverage, and it is the shape to expect wherever else in the engine a width helper carries a mode-default fallback. The caught siblings here are `82:9` (the CX arm), `88:9` (the ECX arm) and both `81:5` return-value mutants. THE TEST THAT SHOULD EXIST: none; the fix, if one is wanted, is to make the wildcard unreachable or distinguishable in source. Re-injected with the other five no-ops: 1,716 passed, 0 failed.
+survivor: remu64/src/engine/instructions/control_flow.rs:239:13: delete match arm Code::Out_imm8_AX | Code::Out_DX_AX in ExecutionContext<'_, H, M, PS>::execute_port_io
+reason: A REAL GAP, CLOSED 2026-09-13. `execute_port_io`'s width table has six arms, one per (direction, size) pair, and five of them had a test: the IN side carried `in al, imm8`, `in ax, dx` and `in eax, dx`, the OUT side carried `out imm8, al` and `out dx, eax` -- and jumped straight from 1 byte to 4. With the 16-bit OUT arm deleted, `66 EF` and `66 E7 imm8` fall through the wildcard and raise the IOPL #GP instead of reaching `HookManager::on_port_out` at all, so a 16-bit OUT silently stops being routable to a device model, which is the single thing that hook exists for. The whole suite stayed green, and the reason it could is that the gap is perfectly symmetric with a covered case -- the shape a hand-written roster produces by construction. THE TEST THAT SHOULD EXIST, and now does: `tests/port_io_test.rs::out_ax_reports_a_two_byte_operand_from_both_the_dx_and_the_immediate_form`, which asserts both spellings in the deleted arm reach the hook as `(port, 2, 0xBABE)` from a value poisoned above 16 bits. Verified the way this project requires: the arm deleted by hand at 239:13, the test red with `called Result::unwrap() on an Err value: FaultsInUserMode("Out (#GP: I/O privilege level)")`, the file restored from a `cp -p` copy to md5 71400c4b2bff8f550adc3294285f535f. Its five sibling arms `235:13`, `236:13`, `237:13`, `238:13` and `240:13` are all in this run's caught list, which is what made the missing sixth legible.
+survivor: remu64/src/engine/instructions/control_flow.rs:407:40: replace | with ^ in ExecutionContext<'_, H, M, PS>::loop_decrement_counter
+reason: NOT A GAP, a no-op over disjoint bit sets -- the same shape as the two `evex.rs:243` survivors at the top of this record. The expression is `(old & !width_mask(width)) | new`, and `new` was computed on the line above as `mask_to_width(old, width).wrapping_sub(1) & width_mask(width)`, so every bit `new` can carry lies inside the mask while `old & !width_mask(width)` carries only bits outside it. For disjoint operands `a ^ b == a | b`, so `merged` is the identical 64-bit value on every input, at every width this branch is entered with. The observable sibling at the same two columns is in this run's caught list -- `407:40 replace | with &`, which collapses `merged` to the outside bits and throws the decrement away -- and so are `407:18 & -> |`, `407:18 & -> ^` and `407:20 delete !`. That is four caught mutants on one line, which is as strong a statement that the line is compared as this record can make. Re-injected with the other five no-ops: 1,716 passed, 0 failed.
+survivor: remu64/src/engine/instructions/control_flow.rs:463:13: delete match arm (Register::RBP, 4) in ExecutionContext<'_, H, M, PS>::write_frame_reg
+reason: A REAL GAP, CLOSED 2026-09-13, and it is the one survivor here that really is the CODE32 thinness the queue predicted. `write_frame_reg` has three callers and this is the only one of them whose argument is not already reduced to the width: `execute_enter`'s display walk reads the live frame-pointer register whole, decrements it whole, writes it back, and reads it as an address on the very next statement. The other two callers pass a value that has already been through `mask_to_width` or `read_memory_sized`, so for them a 32-bit write and a 64-bit write of the same number are the same number and the arm is width-insensitive. Inside the walk it is not: picking RBP over EBP makes a 32-bit ENTER at nesting level 2 or more walk a 64-bit pointer and read the enclosing frame at the wrong address. It survived because every ENTER and LEAVE test in this workspace was 64-bit -- `tests/enter_leave_operand_size_test.rs` covered `enterw` and `leavew` in Mode64 and nothing covered `enterd` at all. THE TEST THAT SHOULD EXIST, and now does: `tests/enter_leave_operand_size_test.rs::a_32_bit_enter_walks_the_display_through_ebp_not_rbp`, in a Mode32 engine with RBP's upper 32 bits poisoned and the address a 64-bit walk would reach deliberately MAPPED, so the wrong answer is a value rather than a fault. Verified by re-injection at 463:13: red with `assertion left == right failed ... left: 3735928559 right: 305419896`, that is the decoy 0xDEADBEEF where the real frame's 0x12345678 belongs; the file restored from a `cp -p` copy to md5 71400c4b2bff8f550adc3294285f535f. `461:9 write_frame_reg -> ()` and `462:13 delete match arm (Register::RBP, 2)` are both in this run's caught list.
+survivor: remu64/src/engine/instructions/control_flow.rs:464:13: delete match arm (Register::RSP, 2) in ExecutionContext<'_, H, M, PS>::write_frame_reg
+reason: NOT A GAP, unobservable in architectural state, and for a different reason from its neighbour at 465:13 -- this one is not bit-identical, it is overwritten. The arm is reached only at `sp_width == 2`, a Mode16 LEAVE, and there `write_reg(SP, v)` preserves RSP's upper 48 bits where `write_reg(RSP, v)` clears them, so the two really do differ. But `execute_leave` is the only caller of the RSP arms, and after that write it reads RSP exactly once, as `mask_to_width(read_reg(RSP), sp_width)` -- the low 16 bits, which both spellings agree on -- and then ends with an unconditional full-width `write_reg(Register::RSP, new_sp)`. Every bit the arm could have changed is overwritten inside the same instruction, and no architectural observation point exists between the two writes. The one thing that can see the difference is a `HookManager` sampling RSP from the `on_mem_read` of LEAVE's pop, and a test that pinned that would be asserting an intra-instruction ordering the SDM does not define -- the shape this project's fourth rule warns about -- so it is deliberately not written. THE TEST THAT SHOULD EXIST: none; what could be written instead is a source change, dropping both `(RSP, _)` arms and writing RSP directly, since their only caller does not use their width. Re-injected with the other five no-ops: 1,716 passed, 0 failed.
+survivor: remu64/src/engine/instructions/control_flow.rs:465:13: delete match arm (Register::RSP, 4) in ExecutionContext<'_, H, M, PS>::write_frame_reg
+reason: NOT A GAP, and this one is a no-op outright rather than an overwritten difference. Same single call site, `execute_leave`'s `write_frame_reg(Register::RSP, rbp_value, sp_width)`, where `rbp_value` is `mask_to_width(read_reg(RBP), sp_width)` -- so at `sp_width == 4` it is at most 0xFFFF_FFFF. `write_reg(Register::ESP, v)` stores `v & 0xFFFF_FFFF` and `write_reg(Register::RSP, v)` stores `v`; for a `v` that already fits in 32 bits those are the same 64 bits. RSP is bit-identical at every instant, with and without the arm, so unlike 464:13 not even a hook can distinguish them. The pair is worth recording separately because the arguments are different and only one of them would survive a change to `execute_leave`'s tail. Re-injected with the other five no-ops: 1,716 passed, 0 failed.
+
+# ---------------------------------------------------------------------------
+# NOT MEASURED: the other 31 files of remu64/src, 8,676 mutants
 # ---------------------------------------------------------------------------
 #
 # Written 2026-09-13 (task 110) against commit f76dfc6. Every count below is an
@@ -1462,7 +1587,15 @@ reason: NOT A GAP, and this one is a no-op even if PF were compared. `(result & 
 # WHAT WOULD FALSIFY IT, so the next controller re-ranks rather than follows
 # it off a cliff: if control_flow.rs and system.rs come back near
 # packed_misc.rs's 3.2 %, then "the oracle's exemption and residue lists
-# predict yield" is wrong and the signal should be dropped. If
+# predict yield" is wrong and the signal should be dropped.
+#
+# ANSWERED FOR THE FIRST OF THE TWO, 2026-09-13: control_flow.rs came back at
+# 9.4 % (8 of 85), Wilson 95 % [4.8 %, 17.5 %], which does not reach 3.2 % from
+# above. The signal is NOT dropped and this order stands. Read the block above
+# before quoting that number, though: six of the eight survivors are
+# unobservable and the two real gaps were not the CODE32 rows this file was
+# ranked for. The residue count predicted *that* survivors would appear here,
+# and not *which*. If
 # instructions/mod.rs -- predicted LOW here, on memory.rs's 1.8 % and the
 # argument that everything flows through it -- comes back high, then that same
 # argument is what is holding engine.rs down the list and engine.rs moves up
@@ -1472,8 +1605,7 @@ reason: NOT A GAP, and this one is a no-op even if PF were compared. `(result & 
 # rather than after a 30-hour bet.
 
 # -- Tier 1: cheap, and the oracle is on the record as unable to see part of it
-not-measured: remu64/src/engine/instructions/control_flow.rs -- NEXT. 85 mutants, ~2.2 h, the cheapest substantial row in the queue. Signal: attributing the generated oracle gap list to handler files puts 46 of the census's 74 CODE32 residue rows in this one file -- by far the largest single-file share of the only gap list this project still has that is not empty -- and the 12 far-transfer CODE64 exemptions are also its. Its CODE32 Executes count (100) exceeds its CODE64 count (53), and the residue reason for most of those 46 is `no-twin-row`: the 16-bit relative branch forms are reached by no case of their own and by no covered twin either.
-not-measured: remu64/src/engine/instructions/system.rs -- 2nd. 235 mutants, ~5.7 h. Signal: the census's exemption list names this file more than any other -- XGETBV/XCR0, SGDT/SIDT/RDTSC/CPUID, SLDT/SMSW and the INT3/INT/SYSCALL trio, 15 of the 126 CODE64 exemptions, each carrying the census's own written argument that no case can compare it -- plus 4 CODE32 residue rows. That is the cpu.rs profile exactly: a file whose behaviour the oracle is documented as unable to observe, and cheap enough to test the claim in one sitting.
+not-measured: remu64/src/engine/instructions/system.rs -- NEXT (was 2nd; control_flow.rs above it was swept on 2026-09-13 and returned 9.4 %, so the ranking below stands and this row is its second test). 235 mutants, ~5.7 h. Signal: the census's exemption list names this file more than any other -- XGETBV/XCR0, SGDT/SIDT/RDTSC/CPUID, SLDT/SMSW and the INT3/INT/SYSCALL trio, 15 of the 126 CODE64 exemptions, each carrying the census's own written argument that no case can compare it -- plus 4 CODE32 residue rows. That is the cpu.rs profile exactly: a file whose behaviour the oracle is documented as unable to observe, and cheap enough to test the claim in one sitting.
 not-measured: remu64/src/engine/decode_cache.rs -- 3rd. 25 mutants, ~0.7 h, the cheapest real file in the engine. Signal: zero dispatch rows, and what it implements is semantically transparent by definition -- a cache whose only contract is "the same answer, faster". The differential oracle compares architectural state, so every mutation that keeps answers correct while breaking the caching is invisible to it by construction, and the entire net is two hand-written suites that the module doc names itself, tests/decode_cache_test.rs and tests/mem_fault_test.rs. Highest expected survivors per hour in the queue, and cheap enough to be a free test of this ranking.
 not-measured: remu64/src/trace.rs -- 4th. 212 mutants, ~5.2 h. Signal: zero dispatch rows and the differential oracle never constructs a tracer, so nothing in the oracle can score a mutation here at all; the net is tests/trace_delta_test.rs and the TUI's own use. Same class as cpu.rs -- reached only incidentally -- and cpu.rs is the 51.5 % file.
 not-measured: remu64/src/hooks.rs -- 5th, and sweep it in the same sitting as the two below it. 17 mutants, ~0.5 h. 1,215 lines and seventeen mutants is a measurement worth having on its own: the file is nearly all trait declarations and defaulted no-op methods, so there is very little in it for cargo-mutants to change. Signal for the order: cost, not yield.

@@ -3409,3 +3409,78 @@ The fix is a design decision — drop the branch, or let `--recheck <file>` addr
 scope and answer "never measured" instead of erroring — so it is task 112 rather than a merge-time
 patch. Also open: four staleness sightings across `memory.rs`, `evex.rs`, `arithmetic.rs` and
 `cpu.rs`, which is a re-measure rather than a note.
+
+### The first row of the new queue: a shadowed-widest-arm idiom, one real mode-32 gap, and a sweep that can hang — 2026-09-13
+
+Task 112 was two things: the contradictory test pair task 110 found, and the first sweep off the queue
+task 110 built. **A first agent stalled at 14:34 with three hours of nothing while still marked
+running** — the sweep it had launched finished at 15:07, after it went quiet, so the wake-up message
+queued for a tool round that never came. Diagnosed by three independent signals rather than by the
+status: transcript mtime, zero CPU in a five-second rate sample, and no file writes. Everything
+expensive survived on disk — Part 1's +355/−90 and the whole 2 h 40 m outcome directory — so the
+restart cost the adjudication, not the sweep.
+
+**Part 1 took the second design: `--recheck` now addresses files outside the scope.** The surviving
+test was re-pointed at `record.not_measured` (31 entries) instead of `MUTANTS_SCOPE` (0 matching), a
+guard test pins that it iterates something, and `run_mutants` gained a `compared`/`skipped` count so a
+pass line cannot claim a comparison that never happened. **What the inherited diff was missing was the
+red**, and two injections supplied it: flipping `recheck_decision`'s condition fails the new test
+(`left: Proceed / right: SkipNotMeasured`), and reproducing the pre-fix loop shape in a throwaway test
+prints *"the pre-2026-09-13 loop entered its body 0 times"* — proof the old test was vacuous rather
+than weak.
+
+**`control_flow.rs`: 85 mutants, 72 caught, 8 survivors, 0 unviable, 5 timeouts, 2 h 39 m.**
+
+**Six of the eight survivors are one idiom, and naming it is worth more than the two fixes.** The three
+width helpers at the head of the file — `near_call_ret_width`, `enter_leave_width`,
+`loop_counter_width` — each end in a defensive `_ => 8` wildcard **equal to their widest arm**, so the
+widest arm is shadowed and **no test whatever can observe it**. Deleting `Retnq`, `Leaveq` or the
+`Loop*_RCX` arms changes nothing. These are the **64-bit** arms, not the CODE32 residue the file was
+ranked for; the controller's first reading said otherwise and was wrong. A fourth width added tomorrow
+would be unobservable the same way, which is why the file's `because:` now teaches the idiom rather
+than citing the ranking. The other three no-ops: `|`→`^` over disjoint bit sets (its observable sibling
+`|`→`&` was caught), and two `write_frame_reg` arms whose callers pre-mask or whose difference is
+overwritten mid-instruction by `execute_leave`'s unconditional full-width write.
+
+**Two real gaps, both closed with the closing test shown red under a hand re-injection.**
+`execute_port_io` had **six operand-width arms and five tests**: `out dx,ax` and `out imm8,ax` fell
+through to the IOPL fault and never reached `on_port_out`, so a 16-bit `OUT` had quietly stopped being
+routable to a device hook while every other port form passed. And `ENTER`'s display walk is the **one**
+`write_frame_reg` caller whose argument is not pre-masked — the only genuine mode-32 finding of the
+eight — closed by a test that reads `0x12345678` through `EBP` instead of the `0xDEADBEEF` decoy. The
+six no-ops were then re-injected **simultaneously** and the whole suite stayed green at 1,716 tests
+with all 29 strict variables set, which is the argument that they are unobservable rather than merely
+unobserved.
+
+**All five timeouts are genuine, and they also all fail assertions before they hang.** Every one is in
+the LOOP family, and `loop_decrement_counter` returning 1 never reaches zero. Re-run alone against
+`loop_test.rs`: unmutated 8 tests in 0.25 s, each mutant still running at a 150 s kill — 600×. No
+survivor is hiding in the timeout column. **The brief's premise about the rate was wrong**: 5/85 is
+5.9 %, exactly `memory.rs`'s 23/390; `bitwise.rs`'s 3/579 is the outlier. What the rate does mean is
+practical — this file costs 900 s a mutant to re-run where others cost 400, and a controller sizing it
+needs that before starting.
+
+**The queue's signal held.** 8 of 85 is **9.4 %**, Wilson 95 % **[4.8 %, 17.5 %]**, and the lower bound
+is above `packed_misc.rs`'s 3.2 % — the falsification condition task 110 wrote down is not met, so the
+order stands and `system.rs` is promoted to next. Counting only real gaps it is 2.35 %, against
+`arithmetic.rs`'s 2.26 % and 3.5× `packed_misc.rs`'s 0.68 % — the same ordering, though at N=85 that
+measure alone would not settle it. **What the signal predicted was that survivors would appear, not
+which ones**: none of the eight is a relative-branch form, and the 46 residue rows were about exactly
+those.
+
+**Second calibration point for the forecast, and it changes the error bar.** Measured baseline 301.7 s,
+cold 500.7 s, warm 426.3 s, wall 9,554 s, **112.4 s per mutant**. Task 107's *model* predicts 9,554 s
+to within **−1.2 %** — the model is sound. The borrowed *constant* was **17 % low** here against **35 %
+high** on `engine.rs`: opposite directions, so it is noise rather than bias, and a queue forecast is
+worth **±35 %** until a shard measures the file.
+
+**Verified at merge by the property the wave did not test: whether the new block can fail.** Changing
+one recorded survivor's line from `239:13` to `239:99` makes `cargo xtask mutants --recheck
+control_flow` print `MUTATION RECORD MISMATCH` and name the unclaimed survivor in full. Restored from a
+`cp -p` copy.
+
+**And one thing to fix in every future brief.** The agent reported `mutants.recorded`'s md5 as
+`e308ed88…` and the committed file is `42e5e318…`. Both are right: the worktree's copy has **CRLF** and
+the repository's has LF, and the contents are identical after normalisation. The md5 these briefs quote
+as a do-not-touch constant is **line-ending-dependent**, so it must be taken from the main checkout,
+never from a worktree.
