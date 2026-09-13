@@ -976,3 +976,81 @@ fn an_unmap_of_an_overlay_only_page_still_removes_it() {
     mem.map(elsewhere, PS as usize, Permission::ALL)
         .expect("the hole is a real hole");
 }
+
+/// A `map()` whose range runs off the top of the address space is refused, and
+/// the three operations that compute the same sum are refused with it.
+///
+/// **This was a panic — `attempt to add with overflow` at the `let end = addr +
+/// size as u64` in `OwnedMemory::map`** — found by task 108 while it was
+/// looking for something else and reported rather than fixed. It is host API
+/// and not guest input, so it is not the panic-on-decoded-input class
+/// `CLAUDE.md` forbids; it is still a panic on an argument the trait can
+/// perfectly well decline, and in a release build it was worse than a panic,
+/// because the sum wrapped and produced a region whose end sits below its
+/// start.
+///
+/// Both backings and all three operations, because they all made the same
+/// addition and a fix to one of them is not a fix.
+///
+/// **The boundary is where it was before, only quieter.** A range whose
+/// exclusive end is exactly `u64::MAX + 1` — the last page, mapped on its own —
+/// is refused too, because this module is written in terms of that end and a
+/// `u64` cannot hold it. That is the same answer the old code gave; the
+/// difference is that it gave it by panicking. The page below it maps fine,
+/// which is what says the refusal is about the arithmetic and not about the
+/// neighbourhood.
+#[test]
+fn a_range_that_runs_off_the_top_of_the_address_space_is_an_error_and_not_a_panic() {
+    let last_page = u64::MAX - PS + 1;
+    let one_page = PS as usize;
+    let two_pages = 2 * PS as usize;
+
+    let mut owned = OwnedMemory::<PS>::new();
+    let mut cow = Cow::new(OwnedMemory::<PS>::new());
+    let refused = [
+        (
+            "OwnedMemory::map",
+            owned.map(last_page, two_pages, Permission::ALL),
+        ),
+        ("OwnedMemory::unmap", owned.unmap(last_page, two_pages)),
+        (
+            "OwnedMemory::protect",
+            owned.protect(last_page, two_pages, Permission::READ),
+        ),
+        (
+            "OwnedMemory::map, last page",
+            owned.map(last_page, one_page, Permission::ALL),
+        ),
+        (
+            "CowMemory::map",
+            cow.map(last_page, two_pages, Permission::ALL),
+        ),
+        ("CowMemory::unmap", cow.unmap(last_page, two_pages)),
+        (
+            "CowMemory::protect",
+            cow.protect(last_page, two_pages, Permission::READ),
+        ),
+        (
+            "CowMemory::map, last page",
+            cow.map(last_page, one_page, Permission::ALL),
+        ),
+    ];
+    for (what, result) in refused {
+        match result {
+            Err(EmulatorError::InvalidArgument(why)) => assert!(
+                why.contains("address space"),
+                "{what} must say what it refused, and it said: {why}"
+            ),
+            other => panic!("{what} must refuse the range, and it answered {other:?}"),
+        }
+    }
+
+    // The page below the last one has a representable end and is served, which
+    // is what says the refusal is about the arithmetic rather than about being
+    // near the top of the space.
+    let mut owned = OwnedMemory::<PS>::new();
+    owned
+        .map(last_page - PS, one_page, Permission::ALL)
+        .expect("a range whose end fits in a u64 is an ordinary mapping");
+    assert!(owned.is_mapped(last_page - PS));
+}

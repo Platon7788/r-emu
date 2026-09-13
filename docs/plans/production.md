@@ -3249,3 +3249,82 @@ flags. Exactly **one commit has touched `remu64/src`** since the record was writ
 108 — and everything that moved goes through memory-operand decoding, which is what that commit
 rewrote. The wave changed no band and no line, and handed it over. It is task 111, and it is next
 rather than queued because one candidate commit is the cheapest this will ever be to chase.
+
+### The drift was the commit, the parent proves it, and the gate now refuses to let the question go unasked — 2026-09-13
+
+Task 109's bench found two of the four gated ratios outside their bands in its **baseline** arm, and
+handed it over rather than touching a band. Task 111 chased it while there was still exactly one
+candidate: `perf.recorded` was written by `bb11e4a` (task 105), and only `a924d90` (task 108) had
+touched `remu64/src` since.
+
+**It reproduced on the first run and never stopped.** Sixteen believed runs of the tip put
+`cold_vs_hot` at 1.6826, −8.1 %, outside its band in **15 of 16**, against task 109's −8.6 % in 22 of
+22 — two independent sessions agreeing.
+
+**The attribution is paired, and it has a null control**, which is the part that makes it an argument
+rather than a correlation. `a924d90` ÷ `59a9830`, 16 paired rounds out of 26 (78 invocations, 53
+believed, **25 refused by the idle check and discarded**): `hot_loop` **1.0495, slower in 14 of 16**;
+`straight_line` 1.0291; `cold_line` 0.9709 — *faster* in 12 of 16; `inst_bytes_buf` 0.9314, faster in
+14. `decode`/`fetch`/`exec_check` sat at 0.99–1.01 and split their rounds, behaving like the control
+group they are. The null arm — `main` against `a924d90`, whose `.text` is **byte-identical**, 909,312
+bytes and the same md5 — came out 0.986–1.023. That is what zero looks like on this host, and the
+effect is several times it.
+
+**The host is exonerated by measurement, not by argument**: `59a9830`, benched in the same session on
+the same busy machine, **reproduced the old record** — seven absolutes within 2.2 %, four ratios within
+1.4 %, `inst_bytes_buf` 2.77 against a recorded 2.77.
+
+**The mechanism is code layout, and it is visible in the binary.** No bench workload has a memory
+operand — they are `inc`/`jmp` loops — so `effective_address`, the function `a924d90` rewrote, is never
+on their path, which is why `decode`, `fetch` and `exec_check` did not move. `.text` grew 2,560 bytes,
+all of it attributable to the `address_size_bits` extraction and none to the `XLAT` rewrite; a thin
+follow-up showed **both halves slow `hot_loop`, including the one that adds no bytes**. So it is not
+the size, it is that the bytes moved.
+
+**The record moved and not one band did.** `measured:`, all seven `absolute:` and all four `ratio:`
+centres were re-taken as the median of 18 believed runs; every `+/- N%` is byte-identical. The band
+rule applied to this session's data would have asked for **10/13/8/7 % — wider than what is recorded**,
+because two foreign processes each held a core; that was written down and nothing was widened.
+
+**Verified at merge on a machine that was actually quiet.** The controller's first attempt was
+**refused by the harness** — spreads of 48–212 %, because the bench was started moments after a
+compile — and refusing it is the harness working, so nothing was read from it. Re-run after the machine
+settled to ~0.3 of 16 cores: all seven absolutes within **2.6 %** of the new record and all four ratios
+inside their unchanged bands, `ok — 4 ratios inside their recorded bands`. An independent session, on a
+quiet host, agreeing with a record taken on a busy one, is the strongest thing that could be said for
+the paired method that produced it.
+
+**The check that was missing is built rather than described.** `engine-digest:` — FNV-1a over
+`remu64/src/**.rs` with comment-only and blank lines stripped — plus
+`the_performance_record_describes_the_engine_that_is_checked_in`, a gate step costing milliseconds
+that needs no idle host. **It cannot say whether a number moved, only that nobody asked**, which is
+exactly the right ambition: the parser refuses a record without the line, a `files > 20` guard stops a
+walk that found nothing from proving something, and the failure message prints the line to paste,
+because this project has shipped a fix-it message naming a method nobody could reach. It would have
+caught this — `59a9830` digests `31612bd880da0e31`, `a924d90` `ee6c0e5152506fab`.
+
+**Probed at merge on the real tree rather than in the scratch directory the wave's own unit test
+uses**, so the wiring is what was tested and not the function. A single line of real code added to
+`comparison.rs` goes red naming both digests and the line to paste; a `///` doc comment and a bare `//`
+line leave it green. That second half is the design claim — if it were false, every documentation wave
+would demand an idle machine and the check would be switched off within a week.
+
+**`memory.rs` was seven sites, not one.** Task 108 reported `map()` panicking `attempt to add with
+overflow`; it is `map`/`unmap`/`protect` on both backings. `region_end()` returns `InvalidArgument`,
+and the doc comment names the **release** build as the worse case — there the sum wrapped silently and
+produced a region whose end is below its start, so every overlap test against it answered wrongly. The
+limitation it does not fix — a region ending exactly at `u64::MAX + 1` still refused — is written down
+rather than slipped in.
+
+**The prose-count lint is built, and it found a live fourth instance**: `README.ru.md` still carried
+"(**28**: 18 штук `REMU64_REQUIRE_*` … 10 `RDEX_REQUIRE_*`)" and "pinned to Rust 1.98.0". Getting it
+quiet took three passes against real false positives — `ORACLE_STRICT_ENV`'s own `"1"`, a table cell
+reading "sets all ten. |", "89.1% |", "the half of 5.6 that…" — and what it still cannot see is written
+down for whoever widens it.
+
+**And a second runaway of a class this project has now paid for twice.** `python3.exe` PID 6000 — a
+bare `python3 - <<'EOF'` with an empty body, reading stdin forever — had burned **6,325 seconds of CPU
+since 09:07**, 98 % of a core, producing nothing. It was not this session's, and task 111 declined to
+kill it and said so; the controller measured it and killed it. The standing rule against writing that
+heredoc exists because the first one cost eleven hours of contaminated measurements. This one cost a
+wave's worth of refused runs — 25 of 78 — which is the harness paying for it instead of the numbers.

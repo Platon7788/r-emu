@@ -1870,6 +1870,85 @@ fn exit_code_byte(code: i32) -> u8 {
 /// Where the performance record lives, from the workspace root.
 const PERF_RECORD_PATH: &str = "remu64/benches/perf.recorded";
 
+/// The tree the performance record is a record *of*: the engine's own sources.
+///
+/// `remu64/src` and nothing else. The harness under `remu64/benches` compiles
+/// into the same binary and moves the `absolute:` lines when it is edited — the
+/// record's preamble has a whole section on that — but the harness moving is
+/// the *instrument* moving, and the record is re-taken as a set by whoever
+/// edits it, because they are already holding the file. What goes unnoticed is
+/// the engine moving, which is what this names.
+const ENGINE_SOURCE_ROOT: &str = "remu64/src";
+
+/// FNV-1a over every `.rs` file under [`ENGINE_SOURCE_ROOT`], with blank and
+/// comment-only lines dropped and each remaining line trimmed.
+///
+/// # Why this exists
+///
+/// `cargo xtask bench` is deliberately not a gate step: it wants an idle host,
+/// and a gate step that is wrong when the machine is busy is worse than no
+/// step. The cost of that decision was paid in full by task 111. `bb11e4a`
+/// wrote the record; `a924d90` changed five files under `remu64/src` and moved
+/// two of the four gated ratios by 7.7% and 3.6%; **nothing in this workspace
+/// noticed for four commits**, because the only instrument that could was the
+/// one nothing runs automatically. This digest is the cheap half of that
+/// instrument: it cannot say whether a number moved, and it can say that the
+/// record is describing an engine that is no longer here.
+///
+/// # Why the comments come out, and what that costs
+///
+/// This repository writes more prose in its sources than code. Two of
+/// `a924d90`'s five files were *entirely* doc comment, and a digest that fired
+/// on those would demand half an hour of measurement on an idle host for an
+/// edit that cannot move a nanosecond — and a check that cries wolf is a check
+/// that gets blessed without being read.
+///
+/// The filter is line-based: a line whose trimmed text begins with `//` is
+/// dropped, and so is a blank one. **A line inside a multi-line string literal
+/// that happens to begin with `//` is dropped too**, so an edit confined to
+/// such a line would not be seen. That is a missed detection and never a false
+/// alarm, and it is the shape of mistake this project prefers in a check whose
+/// failure costs somebody an idle machine. Trimming has the same character: it
+/// makes the digest blind to a re-indentation, which `rustfmt` does and which
+/// changes no instruction.
+///
+/// Not cryptographic, for the reason [`FNV_OFFSET`] gives: the adversary is a
+/// forgotten measurement, not a forger.
+fn engine_digest(workspace: &Path) -> Result<(u64, usize), String> {
+    let mut paths = Vec::new();
+    collect_inputs(&workspace.join(ENGINE_SOURCE_ROOT), &mut paths)?;
+    paths.retain(|path| path.extension().and_then(|e| e.to_str()) == Some("rs"));
+    paths.sort();
+
+    let mut hash = FNV_OFFSET;
+    for path in &paths {
+        hash = fnv1a(hash, workspace_relative(workspace, path).as_bytes());
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with("//") {
+                continue;
+            }
+            hash = fnv1a(hash, line.as_bytes());
+            hash = fnv1a(hash, b"\n");
+        }
+    }
+    Ok((hash, paths.len()))
+}
+
+/// The `engine-digest:` line a record describing the tree as it stands would
+/// carry, ready to paste.
+///
+/// A fix-it message that names a value nobody can compute is a fix-it message
+/// that names a method you cannot reach, which this project has shipped before.
+/// So the line is printed by the check that fails and by the command that
+/// re-takes the record, and both print the same function's output.
+fn engine_digest_line(workspace: &Path) -> Result<String, String> {
+    let (hash, files) = engine_digest(workspace)?;
+    Ok(format!("engine-digest: {hash:016x} {files}"))
+}
+
 /// The fixed part of the `cargo bench` invocation.
 ///
 /// Pure data for the same reason [`GATE`] and [`MUTANTS`] are: what this task
@@ -2009,6 +2088,9 @@ impl Measured {
 struct PerfRecord {
     host: Option<String>,
     measured: Option<String>,
+    /// [`engine_digest`] as it stood when the figures below were taken, and how
+    /// many files went into it.
+    engine_digest: Option<(u64, usize)>,
     absolutes: Vec<(String, f64)>,
     ratios: Vec<(String, f64, f64)>,
 }
@@ -2054,6 +2136,26 @@ fn parse_perf_record(text: &str) -> Result<PerfRecord, String> {
         match key {
             "host" => record.host = Some(value.to_string()),
             "measured" => record.measured = Some(value.to_string()),
+            "engine-digest" => {
+                let mut parts = value.split_whitespace();
+                let (Some(hex), Some(count), None) = (parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(format!(
+                        "line {line_no}: `engine-digest:` takes `<16 hex digits> <file count>`, got `{value}`"
+                    ));
+                };
+                let hash = u64::from_str_radix(hex, 16)
+                    .map_err(|_| format!("line {line_no}: `{hex}` is not 16 hex digits"))?;
+                let files: usize = count
+                    .parse()
+                    .map_err(|_| format!("line {line_no}: `{count}` is not a file count"))?;
+                if record.engine_digest.is_some() {
+                    return Err(format!(
+                        "line {line_no}: there is already an `engine-digest:`"
+                    ));
+                }
+                record.engine_digest = Some((hash, files));
+            }
             // Free text tied to the entry above it, for a human. The parser
             // carries it no further on purpose: a `note:` is an argument, and
             // an argument is read, not enforced.
@@ -2113,7 +2215,7 @@ fn parse_perf_record(text: &str) -> Result<PerfRecord, String> {
             other => {
                 return Err(format!(
                     "line {line_no}: unknown key `{other}`. Known keys are `host`, \
-                     `measured`, `absolute`, `ratio` and `note`."
+                     `measured`, `engine-digest`, `absolute`, `ratio` and `note`."
                 ));
             }
         }
@@ -2128,6 +2230,14 @@ fn parse_perf_record(text: &str) -> Result<PerfRecord, String> {
     }
     if record.measured.is_none() {
         return Err("no `measured:` line".to_string());
+    }
+    if record.engine_digest.is_none() {
+        return Err(
+            "no `engine-digest:` line — without one, nothing in this workspace \
+             can tell a record of the engine that is checked in from a record \
+             of an engine two waves ago. See `engine_digest`."
+                .to_string(),
+        );
     }
     Ok(record)
 }
@@ -2387,6 +2497,24 @@ fn run_bench(args: &[String]) -> ExitCode {
          -- recorded on: {} --",
         record.host.as_deref().unwrap_or("(no host line)")
     );
+
+    // Printed before anything is measured, so it is on screen even for a run
+    // the idle check refuses. Whoever is about to move the record needs this
+    // line, and computing it costs a few milliseconds of reading `remu64/src`.
+    match engine_digest_line(&workspace_root()) {
+        Ok(line) => {
+            eprintln!("-- {line} --");
+            if let (Some((was, was_files)), Ok((now, now_files))) =
+                (record.engine_digest, engine_digest(&workspace_root()))
+                && (was, was_files) != (now, now_files)
+            {
+                eprintln!(
+                    "-- the record carries {was:016x} {was_files}, so it was taken on a different engine --"
+                );
+            }
+        }
+        Err(why) => eprintln!("-- could not digest {ENGINE_SOURCE_ROOT}: {why} --"),
+    }
 
     let started = Instant::now();
     let measured = match take_one_measurement(&cargo, &cargo_args) {
@@ -4209,6 +4337,408 @@ reason: unobservable — b is what a already is
         let err = parse_perf_record("host: h\nmeasured: m\nabsolut: a 1.0\n")
             .expect_err("must be refused");
         assert!(err.contains("unknown key"), "{err}");
+    }
+
+    #[test]
+    fn a_record_that_does_not_say_which_engine_it_measured_is_refused() {
+        let err = parse_perf_record("host: h\nmeasured: m\nabsolute: a 1.0\n")
+            .expect_err("must be refused");
+        assert!(err.contains("engine-digest"), "{err}");
+    }
+
+    /// **The check task 111 exists to leave behind.**
+    ///
+    /// `cargo xtask bench` is not a gate step and should not become one — it
+    /// wants an idle host. So nothing ran it after `a924d90` changed five files
+    /// under `remu64/src`, and the record went on describing an engine that was
+    /// four commits old while every gate in this workspace stayed green. This
+    /// test is the part of that instrument that costs nothing and needs no idle
+    /// machine: it cannot say whether a number moved, and it refuses to let the
+    /// question go unasked.
+    #[test]
+    fn the_performance_record_describes_the_engine_that_is_checked_in() {
+        let workspace = workspace_root();
+        let (hash, files) = engine_digest(&workspace).expect("digesting remu64/src");
+        assert!(
+            files > 20,
+            "the walk found only {files} .rs files under {ENGINE_SOURCE_ROOT}; a scan that found nothing to scan proves nothing"
+        );
+        let (was, was_files) = perf()
+            .engine_digest
+            .expect("the parser refuses a record without one");
+        assert_eq!(
+            (hash, files),
+            (was, was_files),
+            "{ENGINE_SOURCE_ROOT} has moved since {PERF_RECORD_PATH} was taken: the record carries {was:016x} over {was_files} files and the tree now digests {hash:016x} over {files} files. Nothing else here notices that, because the only instrument that measures the engine's speed is not a gate step and wants an idle host. There are exactly two honest answers, and both are edits to {PERF_RECORD_PATH}: run `cargo xtask bench` on an idle machine and move the `absolute:` and `ratio:` lines with the measurement that moved them, or — if you have decided this change cannot move a number — write the new digest in with a `note:` saying the record was not re-taken and why. The line to paste is `{}`.",
+            engine_digest_line(&workspace).expect("digesting remu64/src")
+        );
+    }
+
+    /// The digest has to be blind to the thing this repository does most of and
+    /// awake to the thing it is watching for. Both halves in one test, because
+    /// either alone is a check that passes for the wrong reason.
+    #[test]
+    fn the_engine_digest_ignores_a_comment_and_sees_a_line_of_code() {
+        let scratch = std::env::temp_dir().join(format!(
+            "xtask-engine-digest-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let src = scratch.join("remu64").join("src");
+        std::fs::create_dir_all(&src).expect("scratch tree");
+        let file = src.join("thing.rs");
+
+        std::fs::write(&file, b"/// A thing.\nfn a() -> u32 {\n    1\n}\n").expect("write");
+        let (first, files) = engine_digest(&scratch).expect("digest");
+        assert_eq!(files, 1);
+
+        std::fs::write(
+            &file,
+            b"/// A thing, described at length.\n// and an ordinary comment\n\nfn a() -> u32 {\n        1\n}\n",
+        )
+        .expect("rewrite");
+        let (commented, _) = engine_digest(&scratch).expect("digest");
+        assert_eq!(
+            first, commented,
+            "prose and indentation must not ask for a measurement on an idle host"
+        );
+
+        std::fs::write(&file, b"/// A thing.\nfn a() -> u32 {\n    2\n}\n").expect("rewrite");
+        let (changed, _) = engine_digest(&scratch).expect("digest");
+        assert_ne!(
+            first, changed,
+            "a changed line of code is exactly what this digest is for"
+        );
+
+        // A file appearing is a different engine, and the count is what says so
+        // even if the hash were to collide.
+        std::fs::write(src.join("other.rs"), b"fn b() {}\n").expect("write");
+        let (_, grown) = engine_digest(&scratch).expect("digest");
+        assert_eq!(grown, 2);
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// The entries of [`PROSE_COUNTED_FILES`] that a checkout is allowed not to
+    /// have. `CLAUDE.md` is `.gitignore`d, so it is present in a working
+    /// checkout and absent from a worktree — and it is still the single most
+    /// likely place for a hand-counted number to rot, so it is checked where it
+    /// exists rather than dropped from the list.
+    const PROSE_COUNTED_OPTIONAL: &[&str] = &["CLAUDE.md"];
+
+    /// The prose this workspace checks its own counts against.
+    ///
+    /// **Not `docs/`.** `docs/plans/production.md` is a queue and a history, and
+    /// this project's style is to quote a defect verbatim rather than edit it away
+    /// — the row that recorded the stale "28: 18 and 10" wording *as the thing that
+    /// was wrong* would be flagged by a scanner that cannot tell a quotation from a
+    /// claim. A list of the files that *assert* counts, rather than a walk of
+    /// everything that mentions one, is the difference.
+    const PROSE_COUNTED_FILES: &[&str] = &[
+        "CLAUDE.md",
+        "README.md",
+        "README.ru.md",
+        "remu64/tests/mutants.recorded",
+        "remu64/benches/perf.recorded",
+        "xtask/src/main.rs",
+    ];
+
+    /// How far back from a name a numeral may sit and still be read as counting it.
+    ///
+    /// Thirty characters, which is about four words. Wide enough to reach across
+    /// the one or two words prose puts between a number and the thing it counts —
+    /// "18 штук `…`", "19 of the `…`" — and narrow enough that an unrelated number
+    /// in the previous sentence is not read as a claim. The cost of getting this
+    /// wrong in the wide direction is a false failure on a true document, which is
+    /// the expensive kind.
+    const COUNTED_CLAIM_REACH: usize = 30;
+
+    /// English number words this scanner reads, because a count written out is
+    /// still a count and `mutants.recorded` wrote "twenty-two" for twenty-nine.
+    const NUMBER_WORDS: &[(&str, usize)] = &[
+        ("one", 1),
+        ("two", 2),
+        ("three", 3),
+        ("four", 4),
+        ("five", 5),
+        ("six", 6),
+        ("seven", 7),
+        ("eight", 8),
+        ("nine", 9),
+        ("ten", 10),
+        ("eleven", 11),
+        ("twelve", 12),
+        ("thirteen", 13),
+        ("fourteen", 14),
+        ("fifteen", 15),
+        ("sixteen", 16),
+        ("seventeen", 17),
+        ("eighteen", 18),
+        ("nineteen", 19),
+        ("twenty", 20),
+        ("twenty-one", 21),
+        ("twenty-two", 22),
+        ("twenty-three", 23),
+        ("twenty-four", 24),
+        ("twenty-five", 25),
+        ("twenty-six", 26),
+        ("twenty-seven", 27),
+        ("twenty-eight", 28),
+        ("twenty-nine", 29),
+        ("thirty", 30),
+    ];
+
+    /// Whether `c` may stand immediately before a numeral that counts something.
+    ///
+    /// The point of the rule is `REMU64_REQUIRE_AVX512F=1`: `512` and `1` are both
+    /// runs of digits in a line that is *about* the strict-mode variables, and
+    /// neither is counting them. A numeral that counts is preceded by a space or by
+    /// markdown emphasis, never by `=` or by a letter.
+    fn numeral_may_open_here(c: char) -> bool {
+        c.is_whitespace() || matches!(c, '(' | '*' | '[' | '«' | '"' | '`')
+    }
+
+    /// Characters a claim does not reach back across.
+    ///
+    /// Without these the scan is wrong on exactly the documents it has to read.
+    /// A markdown table puts "sets all ten. |" immediately before the next
+    /// row's variable name, and a coverage row puts "89.1% |" there;
+    /// [`ORACLE_STRICT_ENV`] itself puts one entry's value and its comma before
+    /// the next entry's name. None of those numbers counts anything, and all
+    /// three sit well inside [`COUNTED_CLAIM_REACH`]. A numeral that counts a
+    /// thing is in the same clause as the thing.
+    const CLAIM_STOPS: &[char] = &['.', '|', ';', ')', ',', '!', '?'];
+
+    /// The value of the last numeral in `window`, if it has one.
+    ///
+    /// `window` is the text immediately before a name, so the *last* numeral is the
+    /// nearest one — "28: 18 штук" is a claim about 18 and a claim about 28, and
+    /// the one adjacent to the name is the one this reads.
+    fn last_counted_numeral(window: &str) -> Option<usize> {
+        let chars: Vec<char> = window.chars().collect();
+        let mut end = chars.len();
+        while end > 0 {
+            // A word, right-to-left: skip what is not part of one, then take
+            // it — and give up the moment the skip leaves the clause, because
+            // a number in the previous cell or the previous entry is not
+            // counting what this one names.
+            while end > 0 && !chars[end - 1].is_alphanumeric() {
+                if CLAIM_STOPS.contains(&chars[end - 1]) {
+                    return None;
+                }
+                end -= 1;
+            }
+            if end == 0 {
+                return None;
+            }
+            let mut start = end;
+            while start > 0 && (chars[start - 1].is_alphanumeric() || chars[start - 1] == '-') {
+                start -= 1;
+            }
+            let word: String = chars[start..end].iter().collect();
+            let word = word.trim_matches('-').to_ascii_lowercase();
+            let opens = start == 0 || numeral_may_open_here(chars[start - 1]);
+            if opens {
+                if let Ok(value) = word.parse::<usize>() {
+                    return Some(value);
+                }
+                if let Some((_, value)) = NUMBER_WORDS.iter().find(|(w, _)| *w == word) {
+                    return Some(*value);
+                }
+            }
+            end = start;
+        }
+        None
+    }
+
+    /// Every "<numeral> … <name>" in `text`: what it claims, and where.
+    ///
+    /// Returns `(byte offset of the name, claimed count)` for each occurrence of
+    /// `name` that has a numeral within [`COUNTED_CLAIM_REACH`] characters before
+    /// it. An occurrence with no numeral in reach is not a claim and is not
+    /// returned — prose is allowed to name a thing without counting it, and the
+    /// fix for a stale count is usually to stop printing one.
+    fn counted_claims(text: &str, name: &str) -> Vec<(usize, usize)> {
+        let mut claims = Vec::new();
+        let mut from = 0usize;
+        while let Some(offset) = text[from..].find(name) {
+            let at = from + offset;
+            let before = &text[..at];
+            let reach: String = before
+                .chars()
+                .rev()
+                .take(COUNTED_CLAIM_REACH)
+                .collect::<Vec<char>>()
+                .into_iter()
+                .rev()
+                .collect();
+            if let Some(value) = last_counted_numeral(&reach) {
+                claims.push((at, value));
+            }
+            from = at + name.len();
+        }
+        claims
+    }
+
+    /// Which line of `text` the byte at `offset` is on, counting from 1.
+    fn line_of(text: &str, offset: usize) -> usize {
+        text[..offset].bytes().filter(|b| *b == b'\n').count() + 1
+    }
+
+    /// The strict-mode variable families and how many of each [`ORACLE_STRICT_ENV`]
+    /// actually holds — derived, which is the whole point.
+    fn strict_env_families() -> Vec<(String, usize)> {
+        let remu64 = "REMU64_REQUIRE_";
+        let rdex = "RDEX_REQUIRE_";
+        vec![remu64, rdex]
+            .into_iter()
+            .map(|family| {
+                let count = ORACLE_STRICT_ENV
+                    .iter()
+                    .filter(|(key, _)| key.starts_with(family))
+                    .count();
+                (family.to_string(), count)
+            })
+            .collect()
+    }
+
+    /// **A number in a paragraph, claiming to count something a command can
+    /// count for itself.**
+    ///
+    /// `xtask` already has a test that derives [`ORACLE_STRICT_ENV`] from the
+    /// sources rather than from prose. What it could not do is stop the prose
+    /// from printing a different number beside it, and the prose has now done
+    /// that three times: `mutants.recorded`'s header said the list held
+    /// twenty-two when it held twenty-nine, and both READMEs printed a total
+    /// and a split that were a wave out of date — in the same sentence that
+    /// tells the reader not to hand-count it there.
+    ///
+    /// **What this can and cannot see.** It reads a numeral that sits within
+    /// [`COUNTED_CLAIM_REACH`] characters before a family's name and holds it
+    /// to the derived count. A sentence that says "the list holds twenty-two"
+    /// without naming the family is not caught, and neither is a number in a
+    /// file outside [`PROSE_COUNTED_FILES`]. It is a lint against the shape the
+    /// mistake has actually taken three times, not a proof that no prose lies.
+    #[test]
+    fn no_prose_number_claims_to_count_the_strict_mode_variables() {
+        let workspace = workspace_root();
+        let families = strict_env_families();
+        let total = ORACLE_STRICT_ENV.len();
+        assert!(
+            families.iter().all(|(_, count)| *count > 0),
+            "both families must be derivable, or this test is checking prose against zero"
+        );
+
+        let mut scanned = 0usize;
+        let mut mentions = 0usize;
+        let mut offences = Vec::new();
+        for rel in PROSE_COUNTED_FILES {
+            let path = rel
+                .split('/')
+                .fold(workspace.clone(), |acc, part| acc.join(part));
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                // `CLAUDE.md` is in `.gitignore`. It is where a working
+                // checkout keeps its instructions, it is where this count is
+                // most often written, and a fresh clone or a worktree does not
+                // have one. Listing it and skipping it when it is absent checks
+                // it wherever it exists rather than not checking it anywhere.
+                Err(_) if PROSE_COUNTED_OPTIONAL.contains(rel) => continue,
+                Err(e) => panic!("{rel} is in PROSE_COUNTED_FILES and unreadable: {e}"),
+            };
+            scanned += 1;
+            for (family, count) in &families {
+                mentions += text.matches(family.as_str()).count();
+                for (at, claimed) in counted_claims(&text, family) {
+                    if claimed != *count && claimed != total {
+                        offences.push(format!(
+                            "{rel}:{}: reads as a claim that there are {claimed} of `{family}*`, and ORACLE_STRICT_ENV holds {count} of that family, {total} in all",
+                            line_of(&text, at)
+                        ));
+                    }
+                }
+            }
+        }
+
+        assert!(
+            scanned + PROSE_COUNTED_OPTIONAL.len() >= PROSE_COUNTED_FILES.len(),
+            "only {scanned} of {} prose files were readable, and at most {} of them may be absent",
+            PROSE_COUNTED_FILES.len(),
+            PROSE_COUNTED_OPTIONAL.len()
+        );
+        assert!(
+            mentions > 0,
+            "no file in PROSE_COUNTED_FILES names either family, so this scan read nothing it could have judged. **Zero *claims* is the right answer and is not asserted here**: the fix this lint recommends is to stop printing the number, and a clean checkout without CLAUDE.md currently prints none. What has to be true for the scan to mean anything is that it found the names at all, and the unit tests below are where the matcher is shown to work on text that does count."
+        );
+        assert!(
+            offences.is_empty(),
+            "{} prose number(s) count something this workspace derives, and disagree with it. The fix is to take the number out of the sentence, not to correct it: ORACLE_STRICT_ENV is the list, and a paragraph that repeats its length is a second copy that nothing re-takes.\n{}",
+            offences.len(),
+            offences.join("\n")
+        );
+    }
+
+    /// The scanner has to read a count that is one word away from the name it
+    /// counts, because that is the form the live defect took — in Russian, with
+    /// a classifier between the numeral and the name.
+    #[test]
+    fn a_count_separated_from_the_name_by_a_word_is_still_a_claim() {
+        let family = format!("REMU64{}", "_REQUIRE_");
+        let text = format!("(**28**: 18 штук `{family}*` для возможностей");
+        assert_eq!(
+            counted_claims(&text, &family),
+            vec![(text.find(&family).expect("present"), 18)]
+        );
+    }
+
+    /// And the first thing it must not do: read a digit that is part of a name
+    /// as a count of the names around it.
+    #[test]
+    fn a_digit_inside_a_variable_name_is_not_a_count() {
+        let family = format!("REMU64{}", "_REQUIRE_");
+        let text = format!("`{family}AVX=1` / `{family}AVX512F=1` / `..._MODE32`");
+        let claims = counted_claims(&text, &family);
+        assert_eq!(claims, Vec::new(), "{claims:?}");
+    }
+
+    /// Prose is allowed to name a thing without counting it — that is the fix
+    /// this lint recommends, so it had better not be an offence.
+    #[test]
+    fn naming_a_family_without_a_number_is_not_a_claim() {
+        let family = format!("RDEX{}", "_REQUIRE_");
+        let text = format!("every strict-mode variable set (`{family}*` for the oracles)");
+        assert_eq!(counted_claims(&text, &family), Vec::new());
+    }
+
+    /// A number written out is still a number, which is how the twenty-two got
+    /// in.
+    #[test]
+    fn a_count_written_as_a_word_is_read_as_one() {
+        let family = format!("RDEX{}", "_REQUIRE_");
+        let text = format!("plus ten `{family}*` for the host oracles");
+        assert_eq!(
+            counted_claims(&text, &family),
+            vec![(text.find(&family).expect("present"), 10)]
+        );
+        let stale = format!("the strict-mode list holds twenty-two `{family}*`");
+        assert_eq!(
+            counted_claims(&stale, &family),
+            vec![(stale.find(&family).expect("present"), 22)]
+        );
+    }
+
+    /// The fix-it message names a line, and the line has to be one the parser
+    /// takes. A message naming a method you cannot reach is a defect this
+    /// project has shipped before.
+    #[test]
+    fn the_line_the_failure_tells_you_to_paste_is_a_line_the_parser_accepts() {
+        let line = engine_digest_line(&workspace_root()).expect("digesting remu64/src");
+        let text = format!("host: h\nmeasured: m\n{line}\n");
+        let record = parse_perf_record(&text).expect("the pasted line must parse");
+        assert_eq!(
+            record.engine_digest,
+            Some(engine_digest(&workspace_root()).expect("digesting remu64/src"))
+        );
     }
 
     // ---- the bench stream -------------------------------------------

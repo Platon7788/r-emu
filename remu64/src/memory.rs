@@ -53,6 +53,39 @@ fn assert_valid_region(addr: u64, size: usize, page_size: u64, operation: &str) 
     );
 }
 
+/// The exclusive end of `[addr, addr + size)`, or an `Err` rather than a panic
+/// when that sum would run off the top of the address space.
+///
+/// **Why this is an error and the checks above it are assertions.** A
+/// misaligned `map()` is a caller that has misunderstood the page size, and
+/// there is no sensible thing to return; a range that reaches past `u64::MAX`
+/// is an ordinary out-of-range argument, and every operation that computes one
+/// already returns [`Result`] and already has an
+/// [`EmulatorError::InvalidArgument`] for arguments it will not serve. `addr +
+/// size as u64` there panicked with `attempt to add with overflow` in a debug
+/// build and wrapped silently in a release one — the release case being the
+/// worse of the two, because it produces a region whose end is below its start
+/// and every overlap test against it then answers wrongly.
+///
+/// **This refuses the very last page as well, and that is not new.** A region
+/// ending exactly at `u64::MAX + 1` is a perfectly good region whose exclusive
+/// end is not a `u64`, and every one of these operations is written in terms of
+/// that end. The old code answered the same request with a panic; this one
+/// answers it with a reason. Representing it properly means a `u128` end or an
+/// inclusive one throughout the module, which is a larger change than the
+/// defect justifies and is written down here rather than done quietly.
+///
+/// Found by task 108 on `OwnedMemory::map` and closed here for `map`, `unmap`
+/// and `protect` on both backings, which all made the same addition.
+fn region_end(addr: u64, size: usize, operation: &str) -> Result<u64> {
+    addr.checked_add(size as u64).ok_or_else(|| {
+        EmulatorError::InvalidArgument(format!(
+            "{}() range {:#x}+{:#x} has no end this module can represent: the sum is above u64::MAX, so the range reaches the top of the address space",
+            operation, addr, size
+        ))
+    })
+}
+
 bitflags! {
     /// What a mapped region allows.
     ///
@@ -785,7 +818,7 @@ impl<const PS: u64> MemoryTrait<PS> for OwnedMemory<PS> {
     fn map(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
         assert_valid_region(addr, size, PS, "map");
 
-        let end = addr + size as u64;
+        let end = region_end(addr, size, "map")?;
 
         for region in self.regions.values() {
             if addr < region.end() && region.start() < end {
@@ -803,12 +836,17 @@ impl<const PS: u64> MemoryTrait<PS> for OwnedMemory<PS> {
 
     fn unmap(&mut self, addr: u64, size: usize) -> Result<()> {
         assert_valid_region(addr, size, PS, "unmap");
-        unmap_range(&mut self.regions, addr, addr + size as u64)
+        unmap_range(&mut self.regions, addr, region_end(addr, size, "unmap")?)
     }
 
     fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
         assert_valid_region(addr, size, PS, "protect");
-        protect_range(&mut self.regions, addr, addr + size as u64, perms)
+        protect_range(
+            &mut self.regions,
+            addr,
+            region_end(addr, size, "protect")?,
+            perms,
+        )
     }
 }
 
@@ -1309,7 +1347,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     fn map(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
         assert_valid_region(addr, size, PS, "map");
 
-        let end = addr + size as u64;
+        let end = region_end(addr, size, "map")?;
 
         for region in self.overlay.values() {
             if addr < region.end() && region.start() < end {
@@ -1342,8 +1380,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
         self.overlay.insert(addr, region);
         // Update bloom filter for each page in the mapped region
         let mut page_addr = addr;
-        let end_addr = addr + size as u64;
-        while page_addr < end_addr {
+        while page_addr < end {
             self.bloom_insert(page_addr);
             page_addr += PS;
         }
@@ -1401,7 +1438,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     /// unmap, and no pages copied in as a side effect.
     fn unmap(&mut self, addr: u64, size: usize) -> Result<()> {
         assert_valid_region(addr, size, PS, "unmap");
-        let end = addr + size as u64;
+        let end = region_end(addr, size, "unmap")?;
 
         let mut page_addr = addr;
         while page_addr < end {
@@ -1437,7 +1474,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     /// minidump backing.
     fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
         assert_valid_region(addr, size, PS, "protect");
-        let end = addr + size as u64;
+        let end = region_end(addr, size, "protect")?;
         self.ensure_overlay_covers_base(addr, end)?;
         protect_range(&mut self.overlay, addr, end, perms)
     }

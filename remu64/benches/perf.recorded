@@ -589,13 +589,146 @@
 #     overhead these workloads isolate is a floor under every instruction rather
 #     than a description of any particular one.
 #
+# A CORRECTNESS COMMIT MOVED TWO OF THESE RATIOS BY 8%, AND NOTHING IT
+# CHANGED IS ON ANY PATH THESE WORKLOADS RUN
+#
+# Task 109 measured this record's own baseline -- the same generic build the
+# figures were taken from -- and put `cold_vs_hot` **8.6% low in 22 of 22
+# believed runs** and `modelled_share` 4.9% low in 19 of 22. Twenty-two of
+# twenty-two is not jitter. Two hypotheses were live and this file contains the
+# template for both: the entry above records an episode where a ratio sat
+# outside its band in every measurement and the cause was the host, and the
+# arithmetic said there was exactly **one** commit that had touched `remu64/src`
+# since the record was written -- `a924d90`, task 108's address-size fix.
+#
+# **It is the commit. The host is exonerated by measurement rather than by
+# argument**, and the measurement that does it is the parent.
+#
+# Three arms, each a separate worktree with its own target directory, alternated
+# **at the invocation level and compared within rounds** -- the tip of `main`,
+# `a924d90`, and its parent `59a9830` -- 26 rounds, the harness refusing 25 of
+# the 78 invocations and every refused run discarded. Within-round pairing
+# rather than a global minimum, because task 109 measured this host drifting 8%
+# across one session on one binary, which is larger than the effect being
+# chased.
+#
+# **`59a9830` reproduces this record.** On the same afternoon that put the tip
+# of `main` 6.8 to 8.1% outside two bands, the parent's medians over 20 believed
+# runs were `hot_loop` 44.34 against a recorded 43.71, `cold_line` 81.54 against
+# 80.09, `inst_bytes_buf` 2.77 against 2.77 -- every one of the seven absolutes
+# within 2.2%, and all four ratios within 1.4% and inside their bands. A host
+# that had moved could not do that.
+#
+# **The effect, `a924d90` over `59a9830`, median of the within-round paired
+# ratio over the 16 rounds in which both arms were believed:**
+#
+#     workload         paired   rounds a924d90 was slower
+#     hot_loop         1.0495          14 of 16
+#     straight_line    1.0291          12 of 16
+#     cold_line        0.9709           4 of 16   (faster in 12)
+#     inst_bytes_buf   0.9314           2 of 16   (faster in 14)
+#     decode           1.0060           9 of 16
+#     exec_check       0.9935           7 of 16
+#     fetch            0.9935           7 of 16
+#
+# The bottom three are the control group and they behaved like one. The two
+# ratios that fail are both `something / hot_loop`, and both fail low because
+# the denominator got dearer while their numerators did not: `cold_vs_hot`
+# 0.9268 paired (15 of 16) and `modelled_share` 0.9539 (15 of 16).
+#
+# **NOTHING `a924d90` CHANGED IS REACHED BY ANY WORKLOAD THAT MOVED**, which is
+# what makes this worth a section rather than a line. All three engine workloads
+# are loops of `inc r64` and `jmp`: there is no memory operand anywhere in them,
+# so `effective_address` -- the function `a924d90` rewrote -- is never called.
+# `inst_bytes_buf` copies sixteen bytes into a stack buffer. Two of the five
+# files that commit touched are comment-only. So the mechanism is code layout,
+# and it is read off the binary rather than inferred: the `ratios` bench
+# binary's `.text` is **906,752 bytes at the parent and 909,312 at `a924d90`**,
+# with different `.pdata` to match.
+#
+# **The null arm is what says 1.05 is an effect and not a slot.** The tip of
+# `main` and `a924d90` have byte-identical `.text` -- md5
+# `7899b87b13c6ca2746317a43636a8337`, 909,312 bytes, differing only in the
+# `.rdata` that carries the source path -- and they were run as two arms in the
+# same rounds. Every paired median came out within 2.3% of 1.000 and every sign
+# count between 3 of 11 and 8 of 11. That is what no effect looks like in this
+# protocol, taken from the same afternoon.
+#
+# **Which half of the diff, as far as the runs go.** All 2,560 bytes are the
+# `address_size_bits` extraction: a variant carrying only that change measures
+# `.text` at 909,312, and a variant carrying only the `XLAT` rewrite measures
+# 906,752 -- the same as the parent, to the byte. A second three-arm session
+# then benched both variants against the parent, but the host had grown two
+# unrelated one-core spinners by then and the harness refused most of it: 3 and
+# 4 paired rounds. What those thin rounds say is that **both** halves slow
+# `hot_loop` -- the `XLAT`-only arm 1.0315 in 4 of 4 rounds, the
+# extraction-only arm 1.0463 in 3 of 3 -- and that is the honest shape for a
+# layout effect. It is not the 2,560 bytes that cost; it is that the bytes
+# around the interpreter moved. A commit that adds no code at all can do it, and
+# this one contains the proof, because the `XLAT` half adds none.
+#
+# **So the reading to carry forward is the uncomfortable one.** A correctness
+# commit that touches `remu64/src` and no measured path can move these ratios by
+# 8%, in one direction, reproducibly, and no argument from what it changed will
+# predict the sign. The four `ratio:` lines below are re-centred on the tree
+# this file is part of rather than defended, and the `absolute:` lines are
+# re-taken as a set.
+#
+# **WHAT WOULD HAVE CAUGHT IT, AND WHY IT IS NOT `bench` IN THE GATE.** The
+# instrument existed and nobody ran it: `cargo xtask bench` is deliberately not
+# a gate step because it wants an idle host, and a gate step that is wrong when
+# the machine is busy is worse than no step. That decision is still right, and
+# it is what let this record go four commits stale in silence. So the cheap half
+# of the instrument is now a gate: `engine-digest:` below is FNV-1a over every
+# `.rs` file under `remu64/src` with comment-only and blank lines dropped, and
+# `xtask`'s `the_performance_record_describes_the_engine_that_is_checked_in`
+# recomputes it and fails when the tree and the record disagree. It costs
+# milliseconds, it needs no idle machine, and **it cannot tell you whether a
+# number moved -- only that nobody asked.** Measured on the commit this entry is
+# about: `59a9830` digests `31612bd880da0e31` and `a924d90`
+# `ee6c0e5152506fab`, so the check would have been red on the commit that did
+# this.
+#
+# The comments come out of the digest on purpose. This project writes more prose
+# in its sources than code and two of `a924d90`'s five files were entirely doc
+# comment; a check that demanded half an hour on an idle host for a rewritten
+# paragraph is a check that gets blessed without being read. What that costs is
+# named in `engine_digest`'s own doc comment rather than hidden: a line inside a
+# multi-line string literal that begins with `//` is dropped too, which is a
+# missed detection and never a false alarm.
+#
+# **The bands were not touched, and this is the day on which that matters.**
+# Eighteen believed runs of the tree below put the worst deviation any ratio
+# managed from its own median at `decode_share` 4.79%, `straight_vs_hot` 6.08%,
+# `cold_vs_hot` 3.81% and `modelled_share` 3.21% -- so the band rule, twice the
+# worst deviation rounded up with a floor of 4%, would ask for **10%, 13%, 8%
+# and 7%**. It is asking that because the host had a Ghidra decompiler and a
+# runaway `python3` from two other sessions each holding a core for most of the
+# session, not because these ratios got noisier: the same rule on a quiet day
+# asked 4, 5, 5 and 4. The entry above this one already refused a 17% band on
+# exactly this argument. **Nothing was widened.** Against the re-centred values
+# below and the unchanged bands, 17 of those 18 runs are inside every band and
+# the eighteenth is `straight_vs_hot` alone, which is the 1-in-16 this file has
+# recorded before and which the confirmation run exists to absorb.
+#
 # FORMAT
 #
 #   host: <what it was taken on>
 #   measured: <date>, commit <sha>, rustc <version>
+#   engine-digest: <16 hex digits> <file count>
 #   absolute: <workload> <ns per instruction>
 #   ratio: <name> <value> +/- <tolerance>%
 #   note: <free text tied to the ratio above it>
+#
+# `engine-digest:` is FNV-1a over every `.rs` file under `remu64/src` with
+# comment-only and blank lines dropped, and it is the one line here that is
+# checked without running anything. `xtask`'s
+# `the_performance_record_describes_the_engine_that_is_checked_in` recomputes it
+# from the tree and fails when the two disagree, which is how a change to the
+# engine stops being able to leave this file behind in silence. It cannot say
+# whether a number moved; it says that nobody asked. `cargo xtask bench` prints
+# the current line before it measures anything, and the failing test prints it
+# too, so the value is never something a reader has to derive by hand.
 #
 # Every workload the bench emits must appear in an `absolute:` line, and every
 # ratio `xtask` knows must appear in a `ratio:` line, each exactly once — and
@@ -606,31 +739,38 @@
 # as a figure nothing re-takes.
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
-measured: 2026-09-12, the commit this file is part of (branched from 6428e9f), rustc 1.98.1 (48a229cea 2026-09-01)
+measured: 2026-09-13, the commit this file is part of (branched from ce65a9e), rustc 1.98.1 (48a229cea 2026-09-01)
+engine-digest: 5ad5037c8a8dd2a4 39
 
-# The median, over the seven believed runs of the code this file is part of, of
-# each run's fastest pass. Dated, not compared; see the preamble. `hot_loop` at
-# 43.71 ns is 22.88 M instructions per second, against 22.39 M before the
-# register conversion was made a table.
+# The median, over the **eighteen** believed runs of the code this file is part
+# of, of each run's fastest pass -- 26 invocations, the harness refusing 8.
+# Dated, not compared; see the preamble.
 #
-# **Read the level of this block against its own baseline arm and not against
-# the block it replaces.** The same day, on unchanged code, measured `decode`
-# 23.95, `fetch` 10.02, `inst_bytes_buf` 2.58 and `exec_check` 5.99 -- 3 to 6%
-# above the figures recorded on 2026-09-11 for workloads nothing had touched.
-# The host was slower, not the engine. Against that arm the change is
-# `hot_loop` 47.67 -> 43.71 and `straight_line` 51.59 -> 46.45, `cold_line`
-# unmoved, and `inst_bytes_buf` **7.4% worse** for the code-layout reason the
-# preamble gives. All seven are re-taken as a set, as they are whenever
-# anything that shares the bench binary moves.
-absolute: hot_loop 43.71
-absolute: straight_line 46.45
-absolute: cold_line 80.09
-absolute: decode 24.06
-absolute: fetch 9.95
-absolute: inst_bytes_buf 2.77
-absolute: exec_check 6.08
+# **Read this block against the parent arm of the same session, not against the
+# block it replaces.** `59a9830`, benched in alternation on the same afternoon,
+# reproduced the previous block to within 2.2% on every workload -- which is how
+# the difference below is known to be the engine and not the host. Against that
+# arm, `hot_loop` 44.34 -> 46.42 and `straight_line` 47.48 -> 49.69 are dearer,
+# `cold_line` 81.54 -> 76.31 and `inst_bytes_buf` 2.77 -> 2.55 are cheaper, and
+# `decode`, `fetch` and `exec_check` did not move. Nothing in the diff is on any
+# of those paths: it is where the code landed, and the preamble carries the
+# `.text` sizes that say so.
+#
+# The level of the whole block is a little high for the same reason task 105's
+# was: two other sessions each held about a core for most of the session, and an
+# `absolute:` line is a dated measurement rather than a ratchet. All seven are
+# re-taken as a set, as they are whenever anything sharing the bench binary
+# moves -- and this time `remu64/src/memory.rs` moved too, because the overflow
+# fix in this commit is part of the tree these figures describe.
+absolute: hot_loop 46.42
+absolute: straight_line 49.69
+absolute: cold_line 76.31
+absolute: decode 24.17
+absolute: fetch 10.01
+absolute: inst_bytes_buf 2.55
+absolute: exec_check 5.97
 
-ratio: decode_share 0.5524 +/- 9%
+ratio: decode_share 0.5187 +/- 9%
 note: What a full decode costs, over what an instruction costs. It used to be
 note: the ceiling on what a decode cache could return; since P4.1 it is the
 note: *record* of what one did return, read from the other side.
@@ -663,7 +803,23 @@ note: That is now four wins in a row that this ratio has recorded by rising,
 note: which is the reading the paragraph above exists to protect.
 note: Worst deviation from its own median across the seven believed changed
 note: runs: 2.37%, inside its unchanged 9% band.
-ratio: straight_vs_hot 1.0619 +/- 5%
+note: **Task 111 moved this one DOWN, which is the first time.** 0.5524 ->
+note: 0.5187, and `decode` did not get faster: 24.06 -> 24.17. Every previous
+note: step this ratio recorded was a win arriving as a rise, and the paragraph
+note: above exists to stop a reader misreading those. This one is the mirror
+note: image and needs the same warning read backwards: the denominator got
+note: **dearer** -- `hot_loop` 43.71 -> 46.42 -- for a reason that is not the
+note: decode path and not any path this ratio names. `a924d90` moved code
+note: around the interpreter loop; the preamble carries the `.text` sizes and
+note: the parent arm that reproduces the old figure. So a fall here is not a
+note: decoder that got slower, and this is now the fourth distinct way this
+note: line has moved without the thing it measures moving at all.
+note: Worst deviation from its own median across the eighteen believed runs:
+note: 4.79%, inside its unchanged 9% band, on a host two other sessions were
+note: each holding a core of.
+
+
+ratio: straight_vs_hot 1.0657 +/- 5%
 note: A 1025-address loop against a 3-address loop. It is 1.07, and **it is the
 note: only one of the four that P4.1 did not move** -- which is the right
 note: answer and not a disappointment. The record used to say "this is the ratio
@@ -690,7 +846,22 @@ note: in alternating runs on one day. Both workloads are loops of `inc` and
 note: `jmp` and both convert exactly as many registers per instruction, so a
 note: cheaper conversion divides out of their ratio exactly. What it would take
 note: to move this line is still capacity, and still nothing else.
-ratio: cold_vs_hot 1.8311 +/- 4%
+note: **Task 111 did not move this one either, and that is the third time it
+note: has correctly refused.** 1.0619 -> 1.0657 is 0.4%, and the within-round
+note: paired measurement against the parent commit is 0.9906 over 16 rounds --
+note: smaller than the spread the null arm showed between two builds of
+note: byte-identical `.text`. Both workloads are loops of `inc` and `jmp`, both
+note: live in the same binary, and a change that moves where that binary's code
+note: lands moves them together. What it would take to move this line is still
+note: capacity, and still nothing else -- which is worth noting precisely
+note: because the other three all moved by 6 to 10% in the same commit.
+note: Worst deviation from its own median across the eighteen believed runs:
+note: 6.08%, and one of the eighteen landed outside the 5% band. The band was
+note: not widened; the preamble says what the rule would ask for on this host
+note: and why the answer is still no.
+
+
+ratio: cold_vs_hot 1.6453 +/- 4%
 note: A workload with *no* address reuse at all -- three million instructions,
 note: each executed exactly once, nine megabytes of mapped code -- against one
 note: with total reuse. **This is the ratio the decode cache moved**, 1.0573 ->
@@ -730,7 +901,23 @@ note: uncached decode than of 44 ns of cached execution.
 note: Worst deviation from its own median across the seven believed changed
 note: runs: 2.29%. The band rule would ask for 5% on that data; the band is left
 note: at 4%, unchanged, for the reason the preamble gives.
-ratio: modelled_share 1.1239 +/- 4%
+note: **Task 111 moved this by 10% and BOTH warnings above are now load-bearing
+note: at once.** 1.8311 -> 1.6453. It fell, and `cold_line` got *cheaper* while
+note: it fell: 80.09 -> 76.31, with `hot_loop` 43.71 -> 46.42. So the fall says
+note: nothing whatever about the decode cache, which is the thing this ratio
+note: exists to watch -- it is a denominator that got dearer and a numerator
+note: that got cheaper, in a commit that touches no path either workload runs.
+note: A reader who takes this line alone will conclude the cache is doing less
+note: than it was. It is not: read the two absolutes.
+note: This is the drift task 109 found -- 8.6% low in 22 of 22 believed runs of
+note: an unchanged build -- and the preamble is the record of it being chased
+note: to a commit rather than to the host, with the parent arm reproducing the
+note: old value on the same afternoon.
+note: Worst deviation from its own median across the eighteen believed runs:
+note: 3.81%, inside its unchanged 4% band.
+
+
+ratio: modelled_share 1.0503 +/- 4%
 note: `(decode + fetch + inst_bytes_buf + 2 x exec_check) / hot_loop`: five
 note: components of the decode path, each measured standing alone, over the
 note: whole instruction. `exec_check` counts twice because `check_executable` is
@@ -774,3 +961,17 @@ note: standing alone now add to more than the instruction does, by a little more
 note: than they did.
 note: Worst deviation from its own median across the seven believed changed
 note: runs: 1.69%, inside its unchanged 4% band.
+note: **Task 111: the numerator barely moved and the denominator did.** 1.1239
+note: -> 1.0503. The five parts add to 48.67 ns against 48.94 -- down 0.6%, all
+note: of it `inst_bytes_buf` 2.77 -> 2.55 and `exec_check` 6.08 -> 5.97 -- while
+note: `hot_loop` went 43.71 -> 46.42, up 6.2%. None of those three workloads
+note: runs a line `a924d90` changed, and two of them moved in opposite
+note: directions, which is the signature of code layout rather than of a decode
+note: path that got cheaper or an instruction that got dearer.
+note: Read as the statement it became at P4.1 -- what an instruction would cost
+note: if every part of the decode path ran, over what one costs -- 1.05 says
+note: those are again about equal, where P4.2 had the parts ahead by 12%.
+note: Nothing was won or lost in the engine to make that true.
+note: Worst deviation from its own median across the eighteen believed runs:
+note: 3.21%, inside its unchanged 4% band, and the tightest of the four on a
+note: session where the band rule would have asked for 7%.
