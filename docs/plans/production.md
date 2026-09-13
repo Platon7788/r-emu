@@ -3194,3 +3194,58 @@ is armed** — `LDMXCSR` expects 0.46 hits and the dot products 0.036 — so thi
 rather than a gate step, and the file says so in the constant's own doc comment rather than leaving it
 to be discovered. Arming it in the gate would mean a budget forty-four times the current one for the
 cheaper of the two entries.
+
+### Building for this host buys 2.5%, `native` buys less than nothing, and neither changes an answer — 2026-09-13
+
+Task 109 answered the AVX2 question as two questions, and the second one was the reason to ask.
+
+**It helps, a little, and the reason is not the one everybody assumes.** Three arms alternated at the
+invocation level over **33 rounds** — generic, `+avx2,+fma`, `target-cpu=native` — with the starting
+arm rotated. A global-minimum estimator had to be abandoned and that is itself a finding: the
+**baseline arm's own `hot_loop` ranged 42.73–46.13 ns across the session, 8.0 % on one binary**, which
+is larger than the effect. So the tables are within-round paired ratios with a sign test beside each
+median. `+avx2,+fma` gives **2.4 % on `hot_loop` (16/18 rounds), 2.8 % on `straight_line` (15/18),
+1.7 % on `decode` (15/18)**, and nothing outside noise on the other four, which behave like the
+control group they are. **The gain is not the packed handlers being autovectorised**: `hot_loop` is
+`inc rax; inc rbx; jmp -8` — no lane, no memory operand, no float — and it moved most. It is global
+codegen: three-operand VEX forms for scalar work, wider inlined `memcpy`.
+
+**`target-cpu=native` is the flag people actually reach for and it is worse than doing nothing here.**
+Over 20 paired rounds it won 4 of 20 on `straight_line` — **2 % slower** — and was a coin on
+`hot_loop`. `rustc --print cfg -C target-cpu=native` on this part enables **fifteen AVX-512 subsets**,
+the family remu64 refuses to *emulate* by feature, and pays for them in frequency.
+
+**It changes no answer, and that was checked rather than assumed.** The gate is green under both flag
+sets with **identical tree digests** and the same 2594 passing tests as the generic build;
+`isa_surface.expected` byte-identical. And because 320 draws is a small haystack for a contracted
+multiply-add, the oracle was additionally run at `REMU64_DIFF_ITERS=20000` — 62× the gate default —
+under each flag set with the strict variables set: 516 cases, zero failures. The brief named a red
+gate under `+fma` as the best possible outcome; it was looked for and is not there.
+
+**Recommendation taken: a documented opt-in in `README.md`, not `.cargo/config.toml`.** 2.5 % is
+smaller than any single measurement of it, and a `+avx2` binary dies with `#UD` at whatever point LLVM
+put the first wide instruction — not at load — which is the same hazard as advertising a CPUID family
+before implementing it, one level down. **One correction to the brief's own framing, because it
+changes who is exposed**: Cargo reads config from the invoking directory and `$CARGO_HOME`, never from
+a dependency's `.cargo/config.toml`, so such a flag would not reach downstream consumers of `remu64` —
+it would reach everyone building *inside this repo*, contributors and CI and the gate included. A
+smaller blast radius than the brief claimed, and still the wrong trade.
+
+**Two prose facts corrected at merge, both instances of one class.** `README.md` said the gate sets
+"**28**: 18 `REMU64_REQUIRE_*` and 10" **in the same sentence that says "do not hand-count it here"**,
+while `ORACLE_STRICT_ENV` held 29 = 19 + 10; and it said the toolchain is "pinned to Rust 1.98.0"
+while `rust-toolchain.toml` records at length why that pin was abandoned for `stable`. With
+`mutants.recorded`'s "twenty-two", fixed the same day, that is **three stale prose counts in two
+files, each in a sentence that names the derived authority and then copies a number out of it**. The
+fixes record the defect rather than replacing the number. What is still missing is the lint: xtask
+derives `ORACLE_STRICT_ENV` from the sources and has a test that says so, but nothing refuses a prose
+number claiming to count something derivable — the shape task 96 built for baked indentation.
+
+**And the bench found something it was not looking for.** Task 109's *baseline* arm — the same generic
+build `perf.recorded` was taken from — put `cold_vs_hot` **8.6 % below its band in 22 of 22 believed
+runs** and `modelled_share` outside in 19 of 22, with `hot_loop` sitting at its recorded cost while
+everything else came in 3–11 % cheaper. All three arms fail the same two ratios, so it is not the
+flags. Exactly **one commit has touched `remu64/src`** since the record was written — `a924d90`, task
+108 — and everything that moved goes through memory-operand decoding, which is what that commit
+rewrote. The wave changed no band and no line, and handed it over. It is task 111, and it is next
+rather than queued because one candidate commit is the cheapest this will ever be to chase.

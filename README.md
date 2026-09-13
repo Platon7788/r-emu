@@ -260,16 +260,21 @@ git config core.hooksPath .githooks
 ```
 
 The hook runs `cargo xtask gate` — `fmt --check`, then `clippy -D warnings`, then the suite with
-**every** strict-mode variable set (**28**: 18 `REMU64_REQUIRE_*` for host capabilities and 10
+**every** strict-mode variable set (`REMU64_REQUIRE_*` for host capabilities and
 `RDEX_REQUIRE_*` for the `rdex` oracles and censuses; the list is `ORACLE_STRICT_ENV` in
 `xtask/src/main.rs`, a test derives it from the sources rather than from this sentence, and it is
-the authority — do not hand-count it here) — stopping at the first
+the authority — do not hand-count it here, which this sentence itself used to do: it said
+**28: 18 + 10** while the list held 29 = 19 + 10) — stopping at the first
 failure and naming it. Every oracle gets a strict-mode variable and a `preflight` term, so a
 green run cannot mean a skipped oracle; the gate refuses to start on a host that cannot execute
 the differential oracle at all. `git push --no-verify` bypasses it on purpose; skipping it *by
 accident* is what it exists to prevent.
 
-- **Toolchain is pinned to Rust 1.98.0** (`rust-toolchain.toml`); the workspace MSRV is `1.98`.
+- **Toolchain is `stable`** (`rust-toolchain.toml`, which records why the exact pin was
+  abandoned and what `stable` moving costs); the workspace MSRV is a separate number,
+  `rust-version = "1.98"`, a floor on what this code needs rather than a claim about what is
+  installed. This line used to say the toolchain was pinned to 1.98.0, which the file it cites
+  had already stopped saying.
 - **Tests must run on an x86-64 host with AVX** — the differential oracle JITs the
   instruction under test and runs it on the *host* CPU. Non-AVX / cross-arch hosts skip those cases.
 
@@ -287,6 +292,49 @@ accident* is what it exists to prevent.
 # example: hammer the oracle
 REMU64_DIFF_ITERS=200000 cargo test -p remu64 --test differential
 ```
+
+### Building for the host CPU: measured, opt-in, and not `target-cpu=native`
+
+remu64 builds for generic x86-64 and **that is the default on purpose**. A binary built with
+`+avx2` does not run on a host without AVX2: it dies with `#UD` at whatever point LLVM happened to
+put the first wide instruction, not at load, which is the same hazard as advertising an
+instruction family through CPUID before it is implemented. Nothing here is in `.cargo/config.toml`,
+so nobody gets it by accident.
+
+If you know your host, the opt-in is worth about **2-3% on the interpreter loop**:
+
+```bash
+RUSTFLAGS="-C target-feature=+avx2,+fma" cargo build --release -p remu64
+```
+
+Measured on an i7-11700 by task 109 — three arms alternated at the invocation level over 33
+rounds, minimum pass per run, compared **within** each round because the host drifts 8% between
+them. Median over the 18 rounds where both arms were believed, and the sign test beside it,
+because the per-round spread (±10%) is larger than the effect:
+
+| workload | `+avx2,+fma` vs generic | rounds the flag won |
+|---|---|---|
+| `hot_loop` | **0.976** (2.4% faster) | 16/18 |
+| `straight_line` | **0.972** (2.8% faster) | 15/18 |
+| `decode` | **0.983** (1.7% faster) | 15/18 |
+| `cold_line`, `fetch`, `inst_bytes_buf`, `exec_check` | 0.996-1.001 | 8-11/18, i.e. a coin |
+
+**`-C target-cpu=native` is the flag to reach for and it is the wrong one here.** On the same
+host, over 20 paired rounds, it bought nothing on `hot_loop` (0.999, 12/20) and was ~2% *slower*
+on `straight_line` (1.020, winning 4/20). On this part it turns on AVX-512 — which remu64 refuses
+to *emulate* by feature — and pays for it in frequency rather than in throughput.
+
+The gain is **not** the packed handlers being autovectorised: `hot_loop` is `inc rax; inc rbx;
+jmp -8`, with no lane, no memory operand and no float in it, and it is the workload that moved
+most. What changes is global codegen — three-operand VEX encodings for scalar work, and wider
+inlined `memcpy`.
+
+**It changes no answer.** `cargo xtask gate` is green under both flag sets, with the same tree
+digest and the same 2594 passing tests as the generic build, `isa_surface.expected` byte-identical;
+and the differential oracle was additionally run at `REMU64_DIFF_ITERS=20000` (62x the gate's
+default) under each, 516 cases, zero failures. That check is the point of the exercise rather than
+a formality: this engine's floating-point handlers are compared against silicon bit for bit, and a
+single contracted multiply-add would be a defect wearing a speedup's clothes.
 
 ## How the differential oracle works
 
