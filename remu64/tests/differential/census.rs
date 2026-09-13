@@ -1398,7 +1398,19 @@ const CODE32_COVERED_FLOOR: usize = 496;
 /// register cannot round-trip an 80-bit value -- and it was removed by changing
 /// remu64, not by writing a case that had always been possible. Four rows falsified
 /// about the harness and two about the engine, in one batch.
-const CODE64_EXEMPT_CEILING: usize = 126;
+///
+/// **135 after task 113 implemented `LFS`, `LGS` and `LSS` (4B.6).** This is the
+/// one direction a ceiling may move for a reason that is not a measurement of
+/// slack: nine encodings that answered `NoArm` yesterday answer `Executes`
+/// today, so nine rows entered the claimed set, and the "segment-register
+/// loads" exemption already covers the two other spellings of exactly this
+/// load. It is not the ceiling being loosened around a widened predicate — the
+/// predicate is a named list of `Code` variants and the nine names are in the
+/// diff — and the covered floor above did not move, which is the pair of facts
+/// that tells the two apart. The reason those nine cannot be oracle-covered is
+/// the strongest in this file, because it was measured rather than argued: the
+/// sampler ran one on the host and the host kept the change.
+const CODE64_EXEMPT_CEILING: usize = 135;
 
 /// The same ceiling for `CODE32`, and it is not decoration.
 ///
@@ -1451,7 +1463,13 @@ const CODE64_EXEMPT_CEILING: usize = 126;
 /// **125 once the 80-bit FPU stack retired the two `m80fp` rows here too.** A
 /// ceiling that sits above the measurement is slack an exemption can grow into
 /// unnoticed, so it comes down whenever the measurement does.
-const CODE32_EXEMPT_CEILING: usize = 125;
+///
+/// **131 after task 113's `LFS`/`LGS`/`LSS`.** Six rather than the CODE64 side's
+/// nine, and the difference is the whole of the arithmetic: there is no 64-bit
+/// destination register at bitness 32, so `Lfs_r64_m1664` and its two siblings
+/// have no CODE32 row to exempt. Counting nine on both sides would have been the
+/// name-count-versus-row-count mistake this file has had to correct twice.
+const CODE32_EXEMPT_CEILING: usize = 131;
 
 /// What the gap list is, and the two things a planner must not read into it.
 ///

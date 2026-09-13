@@ -291,3 +291,272 @@ fn the_16bit_pop_forms_of_ds_es_and_ss_move_the_stack_pointer_by_two() {
         );
     }
 }
+
+// ------------------------------------------------------------ LFS, LGS, LSS
+//
+// The **third** spelling of a segment-register load, and until task 113 the
+// only one with no dispatch arm at all: `grep Lfs remu64/src/engine.rs`
+// returned nothing and all nine encodings fell through to
+// `UnsupportedInstruction`.
+//
+// They belong in this file for the same reason the other two spellings do. The
+// differential oracle cannot run them and says so in writing — and its reason is
+// a measurement rather than an argument: `encoding_fuzz.rs`'s "writes a segment
+// register" refusal exists because a sampled `LFS` was executed on the host and
+// left the test process's own `FS` at `0x52` instead of `0x53`, after which
+// every `PUSH FS` the sampler reached reported a false divergence. `LGS` would
+// have taken the process down (GS holds the thread's TEB) and `LSS` replaces the
+// stack segment the oracle's stub returns through. So this is the whole of the
+// check that exists for them, and it is hand-written by construction.
+//
+// `BOUND`, `LDS` and `LES` are **not** here and are not missing: production.md's
+// X3 struck them from this row on 2026-09-05, having measured that the sweep
+// ranking them was decoding jump tables inside `.text` as instructions.
+//
+// Reference semantics — Intel SDM Vol. 2, "LDS/LES/LFS/LGS/LSS":
+//
+//     DEST            <- Offset(SRC)
+//     SegmentRegister <- Selector(SRC)
+//
+// The memory operand is `m16:16`, `m16:32` or `m16:64`: the offset occupies the
+// low bytes and the two-byte selector sits immediately above it. Which of the
+// three is selected by the *destination register's* width, not by the mode.
+
+/// The offset half of every far pointer below, wide enough that a handler
+/// reading the wrong number of bytes produces a different register value.
+const FAR_OFFSET: u64 = 0x1122_3344_5566_7788;
+/// The selector half. `0x0053` is a real Windows user selector, chosen so that
+/// a reader recognises it; nothing depends on the value.
+const FAR_SELECTOR: u16 = 0x0053;
+/// Where the far pointer is planted.
+const POINTER: u64 = 0x7000;
+
+/// Assert that `bytes` really is the encoding the case's name claims, at the
+/// bitness it will be run at.
+///
+/// The silent failure this family invites is a `ModR/M` byte that names a
+/// different destination register or a different segment: the run would still
+/// pass every assertion about *some* register while testing the wrong
+/// instruction. Same guard `differential/strings.rs` puts on its own
+/// hand-written encodings.
+fn assert_decodes_to(bytes: &[u8], bitness: u32, expected: iced_x86::Code) {
+    let mut decoder = iced_x86::Decoder::new(bitness, bytes, iced_x86::DecoderOptions::NONE);
+    let inst = decoder.decode();
+    assert_eq!(
+        inst.code(),
+        expected,
+        "{bytes:02X?} at bitness {bitness} decodes to {:?}",
+        inst.code()
+    );
+    assert_eq!(inst.len(), bytes.len(), "and consumes every byte given");
+}
+
+/// Plant `offset_width` bytes of offset at [`POINTER`] with the selector
+/// immediately above it, and point `RBX`/`EBX` at it.
+fn with_a_far_pointer(mode: EngineMode, offset_width: usize) -> Engine<remu64::OwnedMemory> {
+    let mut engine = engine_in(mode);
+    let offset = FAR_OFFSET.to_le_bytes();
+    engine
+        .memory
+        .write(POINTER, &offset[..offset_width])
+        .unwrap();
+    engine
+        .memory
+        .write(POINTER + offset_width as u64, &FAR_SELECTOR.to_le_bytes())
+        .unwrap();
+    engine.reg_write(Register::RBX, POINTER);
+    engine
+}
+
+#[test]
+fn lfs_loads_the_offset_into_the_register_and_the_selector_into_fs() {
+    // 0F B4 03 -> lfs eax, [rbx]  (Lfs_r32_m1632).
+    let code = [0x0Fu8, 0xB4, 0x03];
+    assert_decodes_to(&code, 64, iced_x86::Code::Lfs_r32_m1632);
+    let mut engine = with_a_far_pointer(EngineMode::Mode64, 4);
+    engine.reg_write(Register::RAX, 0xFFFF_FFFF_FFFF_FFFF);
+
+    run(&mut engine, &code);
+
+    assert_eq!(
+        engine.reg_read(Register::RAX),
+        FAR_OFFSET & 0xFFFF_FFFF,
+        "the offset reaches the destination, zero-extended as any 32-bit write is"
+    );
+    assert_eq!(engine.cpu.segments.fs.selector, FAR_SELECTOR);
+    assert_eq!(
+        engine.cpu.segments.fs.base, PLANTED_BASE,
+        "no descriptor is loaded, so the cached base is left alone - the same flat-model simplification MOV Sreg and POP Sreg already make"
+    );
+}
+
+#[test]
+fn lgs_names_gs_and_lss_names_ss_rather_than_all_three_writing_fs() {
+    // 0F B5 03 -> lgs eax, [rbx]; 0F B2 03 -> lss eax, [rbx].
+    //
+    // Without this every assertion in the case above would hold just as well
+    // for a dispatch table that routed all three mnemonics to FS.
+    for (code, expected, which) in [
+        ([0x0Fu8, 0xB5, 0x03], iced_x86::Code::Lgs_r32_m1632, "gs"),
+        ([0x0Fu8, 0xB2, 0x03], iced_x86::Code::Lss_r32_m1632, "ss"),
+    ] {
+        assert_decodes_to(&code, 64, expected);
+        let mut engine = with_a_far_pointer(EngineMode::Mode64, 4);
+
+        run(&mut engine, &code);
+
+        let loaded = match which {
+            "gs" => engine.cpu.segments.gs.selector,
+            _ => engine.cpu.segments.ss.selector,
+        };
+        assert_eq!(loaded, FAR_SELECTOR, "l{which} loads {which}");
+        assert_eq!(
+            engine.cpu.segments.fs.selector, 0,
+            "and l{which} leaves FS alone"
+        );
+    }
+}
+
+#[test]
+fn lss_in_32bit_mode_switches_the_stack_pointer_and_the_stack_segment_together() {
+    // 0F B2 23 -> lss esp, [ebx] (Lss_r32_m1632). This is what a 32-bit stack
+    // switch is written as, and it is the reason this row kept its place after
+    // BOUND, LDS and LES were struck from it.
+    let code = [0x0Fu8, 0xB2, 0x23];
+    assert_decodes_to(&code, 32, iced_x86::Code::Lss_r32_m1632);
+    let mut engine = with_a_far_pointer(EngineMode::Mode32, 4);
+
+    run(&mut engine, &code);
+
+    assert_eq!(
+        engine.reg_read(Register::RSP),
+        FAR_OFFSET & 0xFFFF_FFFF,
+        "ESP takes the offset"
+    );
+    assert_eq!(
+        engine.cpu.segments.ss.selector, FAR_SELECTOR,
+        "and SS takes the selector in the same instruction"
+    );
+}
+
+/// All **nine** encodings: three mnemonics at three destination widths.
+///
+/// Each width puts the selector at a different distance from the pointer, so a
+/// handler with one hard-coded width fails two of the three on the selector
+/// alone. Running all nine rather than one mnemonic's three is not thoroughness
+/// for its own sake — `differential/census.rs`'s
+/// `the_population_nothing_checks` refuses an exemption over a row that no
+/// hand-written test executes at any bitness, and it went red on exactly the
+/// six this loop was missing when it covered `LFS` only. That ratchet is the
+/// reason this is a nine-way loop.
+///
+///  prefix   opcode    form              selector at
+///  66       0F B2/B4/B5  ax,  [rbx]     +2   (Lxs_r16_m1616)
+///  (none)   0F B2/B4/B5  eax, [rbx]     +4   (Lxs_r32_m1632)
+///  48       0F B2/B4/B5  rax, [rbx]     +8   (Lxs_r64_m1664)
+#[test]
+fn the_offset_width_follows_the_destination_register_and_the_selector_sits_above_it() {
+    let mnemonics: [(u8, &str, [iced_x86::Code; 3]); 3] = [
+        (
+            0xB2,
+            "ss",
+            [
+                iced_x86::Code::Lss_r16_m1616,
+                iced_x86::Code::Lss_r32_m1632,
+                iced_x86::Code::Lss_r64_m1664,
+            ],
+        ),
+        (
+            0xB4,
+            "fs",
+            [
+                iced_x86::Code::Lfs_r16_m1616,
+                iced_x86::Code::Lfs_r32_m1632,
+                iced_x86::Code::Lfs_r64_m1664,
+            ],
+        ),
+        (
+            0xB5,
+            "gs",
+            [
+                iced_x86::Code::Lgs_r16_m1616,
+                iced_x86::Code::Lgs_r32_m1632,
+                iced_x86::Code::Lgs_r64_m1664,
+            ],
+        ),
+    ];
+    // (prefix, offset width, what RAX must hold afterwards). The 16-bit row
+    // preserves the upper bits of the register it lands in, which is
+    // `try_write_reg`'s rule and not this handler's.
+    let widths: [(Option<u8>, usize, u64); 3] = [
+        (Some(0x66), 2, 0xAAAA_AAAA_AAAA_0000 | (FAR_OFFSET & 0xFFFF)),
+        (None, 4, FAR_OFFSET & 0xFFFF_FFFF),
+        (Some(0x48), 8, FAR_OFFSET),
+    ];
+
+    for (opcode, which, codes) in mnemonics {
+        for (i, (prefix, offset_width, wanted)) in widths.into_iter().enumerate() {
+            let mut code = Vec::new();
+            code.extend(prefix);
+            code.extend_from_slice(&[0x0F, opcode, 0x03]);
+            let expected = codes[i];
+            assert_decodes_to(&code, 64, expected);
+
+            let mut engine = with_a_far_pointer(EngineMode::Mode64, offset_width);
+            engine.reg_write(Register::RAX, 0xAAAA_AAAA_AAAA_AAAA);
+
+            run(&mut engine, &code);
+
+            assert_eq!(
+                engine.reg_read(Register::RAX),
+                wanted,
+                "{expected:?} reads {offset_width} bytes of offset"
+            );
+            let loaded = match which {
+                "ss" => engine.cpu.segments.ss.selector,
+                "fs" => engine.cpu.segments.fs.selector,
+                _ => engine.cpu.segments.gs.selector,
+            };
+            assert_eq!(
+                loaded, FAR_SELECTOR,
+                "{expected:?} reads the selector from +{offset_width} into {which}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_fault_on_the_selector_leaves_the_destination_register_alone() {
+    // The offset is the last four bytes of the mapped page and the selector
+    // would be the first two of the page above it, which is not mapped. Both
+    // reads happen before either write, so nothing is applied - a half-done LSS
+    // is exactly the state the instruction exists to make impossible, and there
+    // is nothing here to roll back with.
+    let pointer = 0x7FFC;
+    let mut engine = engine_in(EngineMode::Mode64);
+    engine
+        .memory
+        .write(pointer, &(FAR_OFFSET as u32).to_le_bytes())
+        .unwrap();
+    engine.reg_write(Register::RBX, pointer);
+    engine.reg_write(Register::RAX, 0xAAAA_AAAA_AAAA_AAAA);
+
+    engine.memory.write(CODE, &[0x0F, 0xB4, 0x03]).unwrap();
+    let err = engine
+        .emu_start(CODE, 0, 0, 1)
+        .expect_err("the selector is in an unmapped page");
+
+    assert!(
+        matches!(err, remu64::EmulatorError::UnmappedMemory { .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        engine.reg_read(Register::RAX),
+        0xAAAA_AAAA_AAAA_AAAA,
+        "the offset must not have been written before the selector read faulted"
+    );
+    assert_eq!(
+        engine.cpu.segments.fs.selector, 0,
+        "and no selector was loaded either"
+    );
+}

@@ -2395,7 +2395,8 @@ fn segment_read_forms() -> Vec<Form> {
 pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[
     crate::census::Exemption {
         label: "segment-register loads",
-        reason: "`MOV Sreg, r/m` and `POP FS`/`GS`/`ES`/`SS`/`DS` LOAD a \
+        reason: "`MOV Sreg, r/m`, `POP FS`/`GS`/`ES`/`SS`/`DS` and -- since \
+                 task 113 gave them a dispatch arm -- `LFS`/`LGS`/`LSS` LOAD a \
                  selector, and this oracle has nowhere to observe the load. \
                  The stub transfers GPRs, XMM/YMM, RFLAGS and MXCSR and no \
                  segment register at all, and `X86State` has no field for one, \
@@ -2418,7 +2419,19 @@ pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[
                  CODE64 rows of it by seeding remu64 with the selectors \
                  `oracle::host_selectors` reads off this machine. The CODE32 \
                  read rows are in the gap list, where a case that is merely \
-                 unwritten belongs. See main.rs, 'Segment registers'.",
+                 unwritten belongs. The three far-pointer loads are here \
+                 for a reason that is measured rather than argued, and it is \
+                 the strongest of the three: `encoding_fuzz.rs`'s 'writes a \
+                 segment register' refusal exists BECAUSE a sampled `LFS` was \
+                 executed on this host and left the test process's own FS at \
+                 0x52 instead of 0x53, after which every `PUSH FS` the sampler \
+                 reached reported a false divergence against the selector \
+                 `oracle::host_selectors` had already read. With GS the \
+                 process would not have survived, and `LSS` replaces the stack \
+                 segment the stub returns through. \
+                 `tests/segment_load_test.rs` checks all three instead and \
+                 says at the top that it is the whole of the check that \
+                 exists. See main.rs, 'Segment registers'.",
         covers: loads_a_segment_register,
     },
     crate::census::Exemption {
@@ -2490,6 +2503,20 @@ const SEGMENT_REGISTER_LOADS: &[Code] = &[
     Code::Popw_ES,
     Code::Popw_SS,
     Code::Popw_DS,
+    // The third spelling, added by task 113 when 4B.6 gave it a dispatch arm.
+    // Nine rows at CODE64 and six at CODE32 (there is no 64-bit destination at
+    // bitness 32), and they are exempt for a *stronger* reason than the two
+    // spellings above rather than the same one: the sampler measured what
+    // executing one on the host costs. See the exemption's own text.
+    Code::Lfs_r16_m1616,
+    Code::Lfs_r32_m1632,
+    Code::Lfs_r64_m1664,
+    Code::Lgs_r16_m1616,
+    Code::Lgs_r32_m1632,
+    Code::Lgs_r64_m1664,
+    Code::Lss_r16_m1616,
+    Code::Lss_r32_m1632,
+    Code::Lss_r64_m1664,
 ];
 
 fn loads_a_segment_register(code: Code) -> bool {

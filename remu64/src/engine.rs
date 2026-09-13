@@ -38,6 +38,7 @@ use crate::cpu::{CpuState, Flags, Register};
 use crate::engine::decode_cache::DecodeCache;
 use crate::engine::instructions::SseFloat;
 use crate::engine::instructions::fp_exceptions::compare_flags;
+use crate::engine::instructions::mask_to_width;
 use crate::error::{AccessKind, EmulatorError, Result};
 use crate::hooks::{
     CpuidOutcome, DescriptorTable, DescriptorTableOutcome, FaultOutcome, HookAction, HookManager,
@@ -52,12 +53,16 @@ use iced_x86::{
 ///
 /// **This selects a decoding width and an address width. It does not select a
 /// memory model: remu64 is flat-address-space only in all three modes.** The
-/// engine reads this enum in exactly three places, of which **two are live**:
+/// engine reads this enum in exactly four places, of which **three are live**:
 ///
 /// * [`Engine::stack_width`] — the width the *stack pointer* is masked to, so
 ///   `SP` wraps within 16 bits in `Mode16`. It is not the size of a push/pop
 ///   slot: that comes from iced's `Instruction::stack_pointer_increment`, and
 ///   therefore from the decode width, not from here.
+/// * [`Engine::ip_width`] — the width the *instruction pointer* is masked to
+///   after a sequential advance, so `EIP` wraps at 2^32 in `Mode32` and `IP` at
+///   2^16 in `Mode16`. Added by task 113; before it, an instruction ending at
+///   the top of a 32-bit address space advanced past it instead of wrapping.
 /// * The decoder's bitness.
 /// * `calculate_memory_address`'s `CodeSize::Unknown` arm, which is a **dead
 ///   fallback**. iced stamps `code_size()` from the decoder's bitness, so
@@ -66,8 +71,10 @@ use iced_x86::{
 ///   same bitness. Mutating this arm alone changes nothing observable.
 ///
 /// Nothing else in the engine reads it, and in particular nothing derives a
-/// segment base from it. `tests/mode16_semantics_test.rs` executes both live
-/// consults and the flat-address-space consequence below.
+/// segment base from it. `tests/mode16_semantics_test.rs` executes the two live
+/// consults that existed when it was written — the stack pointer's width and the
+/// decoder's bitness — plus the flat-address-space consequence below;
+/// `tests/ip_width_test.rs` executes the third, which task 113 added.
 ///
 /// A segment base is whatever a caller wrote into
 /// [`CpuState::segments`](crate::CpuState) (see [`Engine::set_fs_base`]), it is
@@ -485,6 +492,38 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
     /// it. The two agree in ordinary code and are separable at a wrap, which is
     /// what `tests/mode16_semantics_test.rs` separates them with.
     pub fn stack_width(&self) -> usize {
+        match self.mode {
+            EngineMode::Mode64 => 8,
+            EngineMode::Mode32 => 4,
+            EngineMode::Mode16 => 2,
+        }
+    }
+
+    /// Width in bytes the **instruction pointer** is masked to in the current
+    /// mode, so that `EIP` wraps at 2^32 in `Mode32` and `IP` at 2^16 in
+    /// `Mode16`. The counterpart of [`Engine::stack_width`], and deliberately
+    /// the same shape: three arms and no wildcard, because a wildcard equal to
+    /// the widest arm shadows that arm and makes it untestable — the idiom
+    /// commit `f070a5a` removed from three other width helpers.
+    ///
+    /// Only the *sequential* advance is masked with this, in two places: the
+    /// `rip += len` at the end of an instruction and the running address the
+    /// fetch loop reads the next chunk from. Branch targets do not need it:
+    /// iced's `near_branch_target()` is already the mode's width, a `JMP r/m32`
+    /// reads a 32-bit register, and a `RET` reads a 4-byte stack slot — all
+    /// three are within 2^32 by construction. `emu_start`'s initial `RIP` is not
+    /// masked either, because that is a value the *host* supplied and silently
+    /// truncating it would hide a caller's mistake rather than model a
+    /// processor's wrap.
+    ///
+    /// The `Mode16 => 2` arm is the architecture (SDM Vol. 1 §3.5: with a 16-bit
+    /// code segment the upper two bytes of `EIP` are not used) applied to a mode
+    /// this engine already documents as flat-address-space only. It is the same
+    /// bargain `stack_width` already strikes for `SP`, and it means `Mode16` code
+    /// above 64 KiB executes one instruction and then wraps — which is what
+    /// hardware does with no segment base, and what `Mode16`'s doc comment
+    /// already warns about for every other address this mode computes.
+    pub fn ip_width(&self) -> usize {
         match self.mode {
             EngineMode::Mode64 => 8,
             EngineMode::Mode32 => 4,
@@ -1214,6 +1253,24 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         EmulatorError::EmulationStopped
     }
 
+    /// `rip + len`, the way the architecture does it: wrapping, and within the
+    /// current mode's instruction-pointer width.
+    ///
+    /// Two defects in one expression, and they are not the same defect. The
+    /// plain `+` panics with `attempt to add with overflow` in a debug build at
+    /// the very top of the address space and wraps silently in release — the
+    /// shape task 111 found seven times in `memory.rs`. And the missing mask
+    /// meant that in `Mode32` an instruction ending at `0x1_0000_0000` advanced
+    /// *past* the 32-bit address space instead of wrapping to `0x0`: the next
+    /// fetch went to an address `EIP` cannot hold, so it faulted as unmapped
+    /// where hardware would have executed whatever sits at zero.
+    ///
+    /// Every sequential advance in this file goes through here, which is the
+    /// point — there were four of them and they had drifted apart.
+    fn next_ip(&self, rip: u64, len: usize) -> u64 {
+        mask_to_width(rip.wrapping_add(len as u64), self.engine.ip_width())
+    }
+
     /// One instruction, with the internal stop signal absorbed.
     ///
     /// Every hook outcome that means "end the run cleanly" from inside an
@@ -1291,7 +1348,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
                 // RIP goes past the bytes before the hook runs, so a hook that
                 // takes responsibility for them can just return and the run
                 // continues after them.
-                self.engine.cpu.rip = rip + len as u64;
+                self.engine.cpu.rip = self.next_ip(rip, len);
                 return match self.hooks.on_invalid(self.engine, rip, len)? {
                     FaultOutcome::Handled => Ok(true),
                     // Declined, and nothing executed — so put RIP back on the
@@ -1330,7 +1387,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         match hook_action {
             HookAction::Continue => {
-                self.engine.cpu.rip = rip + inst.len() as u64;
+                self.engine.cpu.rip = self.next_ip(rip, inst.len());
                 match self.execute_instruction(&inst) {
                     Ok(()) => Ok(true), // Continue emulation
                     // "remu64 cannot decode/execute this" — offer it to the
@@ -1361,7 +1418,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
             HookAction::Skip => {
                 // Just advance RIP, don't execute the instruction
-                self.engine.cpu.rip = rip + inst.len() as u64;
+                self.engine.cpu.rip = self.next_ip(rip, inst.len());
                 Ok(true) // Continue emulation
             }
             HookAction::Stop => {
@@ -1842,12 +1899,19 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
 
             // Calculate the next address to read from
-            let next_addr = rip + inst_len as u64;
+            let next_addr = self.next_ip(rip, inst_len);
 
-            // Calculate how many bytes we can read until the next page boundary
-            let page_start = next_addr & !(PS - 1);
-            let page_end = page_start + PS;
-            let bytes_until_page_boundary = (page_end - next_addr) as usize;
+            // How many bytes we can read before the next page boundary.
+            //
+            // Written as the distance from the page *offset* rather than as
+            // `page_start + PS - next_addr`, which is the fifth plain `+` this
+            // function used to make on an address: on the last page of the
+            // address space `page_start + PS` is 2^64, which panics in a debug
+            // build and wraps to 0 in release — and a release build then
+            // computed `0 - next_addr`, underflowing to a huge `wanted` that
+            // the buffer-bound check below would have reported as an internal
+            // error. This form cannot overflow: the offset is always < PS.
+            let bytes_until_page_boundary = (PS - (next_addr & (PS - 1))) as usize;
 
             // Read either 16 bytes or until page boundary, whichever is smaller
             let wanted = bytes_until_page_boundary.min(CHUNK_SIZE);
@@ -2043,6 +2107,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             Mnemonic::Xor => self.execute_xor(inst),
             Mnemonic::Jmp => self.execute_jmp(inst),
             Mnemonic::Lea => self.execute_lea(inst),
+            // The far-pointer loads. The segment is named at the dispatch site
+            // rather than re-derived from the mnemonic inside the handler, which
+            // is this table'''s convention (see `execute_jcc`) and leaves the
+            // handler with no match to get wrong.
+            Mnemonic::Lfs => self.execute_load_far_pointer(inst, Register::FS),
+            Mnemonic::Lgs => self.execute_load_far_pointer(inst, Register::GS),
+            Mnemonic::Lss => self.execute_load_far_pointer(inst, Register::SS),
             Mnemonic::Add => self.execute_add(inst),
             Mnemonic::Pop => self.execute_pop(inst),
             Mnemonic::In

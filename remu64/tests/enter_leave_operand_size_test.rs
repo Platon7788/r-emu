@@ -136,7 +136,8 @@ fn enter_with_operand_size_prefix_uses_a_2_byte_bp_slot() {
 /// the operand-selected width, and in 32-bit mode that has to be `EBP` rather
 /// than `RBP`.
 ///
-/// This is the one call site in `write_frame_reg`'s three whose argument is not
+/// This is the one call site in `write_stack_reg`'s **frame-pointer** three whose
+/// argument is not
 /// already masked to the width: the other two pass a value the caller has
 /// already reduced (`frame_temp` through `mask_to_width`, the popped slot
 /// through `read_memory_sized`), so for those two a 32-bit write and a 64-bit
@@ -147,9 +148,19 @@ fn enter_with_operand_size_prefix_uses_a_2_byte_bp_slot() {
 /// pointer and read the enclosing frame at the wrong address.
 ///
 /// Found by the `control_flow.rs` mutation sweep on 2026-09-13: deleting
-/// `(Register::RBP, 4) => Register::EBP` from `write_frame_reg` survived the
+/// `(Register::RBP, 4) => Register::EBP` from `write_stack_reg` (then still called
+/// `write_frame_reg`) survived the
 /// whole suite, because every ENTER/LEAVE test in this workspace was 64-bit
 /// and every *other* caller of that arm is width-insensitive by construction.
+///
+/// **The function grew callers on 2026-09-13 (task 113, 4B.7) and was renamed for
+/// it**: it is now the engine's single writer of `(E/R)SP` as well as `(E/R)BP`,
+/// because every stack handler but `LEAVE`'s first half had been writing the
+/// 64-bit `RSP` with a value masked to `stack_width()` and so zeroing
+/// `ESP[31:16]` in `Mode16`. The three call sites this paragraph counts are
+/// still the three frame-pointer ones; the stack-pointer callers pass a value
+/// that is already masked, which is the same width-insensitivity the sentence
+/// above describes.
 ///
 /// The wrong answer is a mapped **value** rather than a fault, on the same
 /// argument the LEAVE test below makes: [`WIDE_DECOY_BASE`] is mapped and holds

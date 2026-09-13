@@ -739,38 +739,43 @@
 # as a figure nothing re-takes.
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
-measured: 2026-09-13, the commit this file is part of (branched from ce65a9e), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: 5ad5037c8a8dd2a4 39
+measured: 2026-09-13, the commit this file is part of (branched from f070a5a), rustc 1.98.1 (48a229cea 2026-09-01)
+engine-digest: fab322b40ec48d33 39
 
-# The median, over the **eighteen** believed runs of the code this file is part
-# of, of each run's fastest pass -- 26 invocations, the harness refusing 8.
+# The median, over the **nine** believed runs of the code this file is part of,
+# of each run's fastest pass -- 10 invocations, the harness refusing 1.
 # Dated, not compared; see the preamble.
 #
-# **Read this block against the parent arm of the same session, not against the
-# block it replaces.** `59a9830`, benched in alternation on the same afternoon,
-# reproduced the previous block to within 2.2% on every workload -- which is how
-# the difference below is known to be the engine and not the host. Against that
-# arm, `hot_loop` 44.34 -> 46.42 and `straight_line` 47.48 -> 49.69 are dearer,
-# `cold_line` 81.54 -> 76.31 and `inst_bytes_buf` 2.77 -> 2.55 are cheaper, and
-# `decode`, `fetch` and `exec_check` did not move. Nothing in the diff is on any
-# of those paths: it is where the code landed, and the preamble carries the
-# `.text` sizes that say so.
+# Re-taken for task 113, which changed `engine.rs`, `system.rs`,
+# `data_transfer.rs` and `control_flow.rs`: EIP masking (4B.4), the `SYSCALL`
+# mode check (4B.5), `LFS`/`LGS`/`LSS` (4B.6) and the Mode16 stack pointer
+# (4B.7). Two of those are on a path every workload here runs. **The sequential
+# advance is now a masked `wrapping_add` behind a function call**, which
+# `hot_loop` and `straight_line` execute once per instruction, and three dispatch
+# arms were added to the `Mnemonic` match. That is exactly the shape of change
+# task 111 measured moving `cold_vs_hot` by 7.7% through code layout alone, so
+# the record was re-taken rather than re-digested.
 #
-# The level of the whole block is a little high for the same reason task 105's
-# was: two other sessions each held about a core for most of the session, and an
-# `absolute:` line is a dated measurement rather than a ratchet. All seven are
-# re-taken as a set, as they are whenever anything sharing the bench binary
-# moves -- and this time `remu64/src/memory.rs` moved too, because the overflow
-# fix in this commit is part of the tree these figures describe.
-absolute: hot_loop 46.42
-absolute: straight_line 49.69
-absolute: cold_line 76.31
-absolute: decode 24.17
-absolute: fetch 10.01
-absolute: inst_bytes_buf 2.55
-absolute: exec_check 5.97
+# **What it measured is that nothing moved.** Every one of the nine believed runs
+# printed `ok` against the bands below *before* they were re-centred, and the
+# centres have moved by -1.4%, +2.2%, -0.5% and -0.4%. The absolutes came down a
+# little across the board (`decode` -4.6%, `hot_loop` -2.6%) and `inst_bytes_buf`
+# went up 5.5%; the previous block says in as many words that its level was high
+# because two other sessions each held a core, and this afternoon's host was
+# measured at 0.43 of 16 cores before the first run. So the absolute movement is
+# read as the host being quieter, not as the engine being faster -- an
+# `absolute:` line is dated and not compared, and this is why.
+#
+# All seven are re-taken as a set, as always.
+absolute: hot_loop 45.19
+absolute: straight_line 49.60
+absolute: cold_line 74.58
+absolute: decode 23.05
+absolute: fetch 10.03
+absolute: inst_bytes_buf 2.69
+absolute: exec_check 5.88
 
-ratio: decode_share 0.5187 +/- 9%
+ratio: decode_share 0.5113 +/- 9%
 note: What a full decode costs, over what an instruction costs. It used to be
 note: the ceiling on what a decode cache could return; since P4.1 it is the
 note: *record* of what one did return, read from the other side.
@@ -817,9 +822,14 @@ note: line has moved without the thing it measures moving at all.
 note: Worst deviation from its own median across the eighteen believed runs:
 note: 4.79%, inside its unchanged 9% band, on a host two other sessions were
 note: each holding a core of.
+note: **Re-taken for task 113 and it did not move: 0.5187 -> 0.5113, -1.4%.**
+note: Worst deviation from its own median across those nine believed runs:
+note: 1.90%, on a host measured at 0.43 of 16 cores. The band rule would have
+note: asked for 4% and 9% is already wider; nothing was narrowed either, because
+note: this afternoon's quiet is a property of the afternoon.
 
 
-ratio: straight_vs_hot 1.0657 +/- 5%
+ratio: straight_vs_hot 1.0890 +/- 5%
 note: A 1025-address loop against a 3-address loop. It is 1.07, and **it is the
 note: only one of the four that P4.1 did not move** -- which is the right
 note: answer and not a disappointment. The record used to say "this is the ratio
@@ -859,9 +869,14 @@ note: Worst deviation from its own median across the eighteen believed runs:
 note: 6.08%, and one of the eighteen landed outside the 5% band. The band was
 note: not widened; the preamble says what the rule would ask for on this host
 note: and why the answer is still no.
+note: **Task 113's nine runs are the vindication of that refusal.** Worst
+note: deviation from its own median: 1.88%, and all nine were inside the 5%
+note: band. The 6.08% above was the afternoon, not the ratio. The centre moved
+note: 1.0657 -> 1.0890, +2.2%, which is the largest of the four and still under
+note: half a band.
 
 
-ratio: cold_vs_hot 1.6453 +/- 4%
+ratio: cold_vs_hot 1.6372 +/- 4%
 note: A workload with *no* address reuse at all -- three million instructions,
 note: each executed exactly once, nine megabytes of mapped code -- against one
 note: with total reuse. **This is the ratio the decode cache moved**, 1.0573 ->
@@ -915,9 +930,17 @@ note: to a commit rather than to the host, with the parent arm reproducing the
 note: old value on the same afternoon.
 note: Worst deviation from its own median across the eighteen believed runs:
 note: 3.81%, inside its unchanged 4% band.
+note: **Task 113 re-took it because of what is written above.** That task put a
+note: masked `wrapping_add` behind a function call on the sequential advance and
+note: added three arms to the dispatch match -- a layout change on the path
+note: `hot_loop` runs, which is the mechanism this note records. Measured:
+note: 1.6453 -> 1.6372, -0.5%, worst deviation 3.79%, all nine runs inside the
+note: unchanged 4% band. The rule would have asked for 8% on that worst
+note: deviation and the answer is the same no: a band that held nine of nine is
+note: not the band that needs widening.
 
 
-ratio: modelled_share 1.0503 +/- 4%
+ratio: modelled_share 1.0460 +/- 4%
 note: `(decode + fetch + inst_bytes_buf + 2 x exec_check) / hot_loop`: five
 note: components of the decode path, each measured standing alone, over the
 note: whole instruction. `exec_check` counts twice because `check_executable` is
@@ -975,3 +998,6 @@ note: Nothing was won or lost in the engine to make that true.
 note: Worst deviation from its own median across the eighteen believed runs:
 note: 3.21%, inside its unchanged 4% band, and the tightest of the four on a
 note: session where the band rule would have asked for 7%.
+note: **Re-taken for task 113: 1.0503 -> 1.0460, -0.4%**, worst deviation 1.76%,
+note: nine of nine inside the band. Still about equal, and still nothing won or
+note: lost in the engine to make it so.

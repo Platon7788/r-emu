@@ -265,16 +265,84 @@ at ~2000× the cost.
   old `read_reg(RBX) + AL` could not express — the base register's width, the address-size wrap,
   and a segment prefix — and three named cases in
   `remu64/tests/address_size_override_test.rs` cover them.
-- [ ] **4B.4 EIP masking.** An `ip_width()` beside `stack_width()`, applied at the three
-  sequential advances (`engine.rs:609,641,672`) and the RIP write. Also makes those
-  `wrapping_add`, which they are not today.
-- [ ] **4B.5 Reject `SYSCALL` in Mode32, and implement `SYSENTER`/`SYSEXIT`.** Today `0F 05`
-  in Mode32 executes and writes RCX and R11 — registers that do not exist in that mode — and
-  returns `Ok`. `SYSENTER` needs a decision the codebase has not made: it reads
-  `IA32_SYSENTER_CS/ESP/EIP` and there is no MSR model. Recommendation: route it to
-  `on_interrupt` as `execute_int` does, document that the MSRs are not modelled, and restore
-  the CPUID bit only then.
-- [ ] **4B.6 ~~`BOUND`, `LDS`, `LES`~~, `LFS`, `LGS`, `LSS`** — all six decode cleanly at bitness
+- [x] **4B.4 EIP masking — done 2026-09-13 (task 113).** `Engine::ip_width()` sits beside
+  `stack_width()` with the same three arms and no wildcard, and one private
+  `ExecutionContext::next_ip(rip, len)` is now the only place in `engine.rs` that adds a length
+  to an instruction pointer. **The row said three sites plus the RIP write; there were five.**
+  The three sequential advances in `step_inner`, the running fetch address in
+  `decode_instruction_with_page_boundaries` — and, one line below that fourth, a
+  `page_end = page_start + PS` that is 2^64 on the last page of the address space and panics a
+  debug build before the masked advance is ever reached. It is now written as
+  `PS - (next_addr & (PS - 1))`, which cannot overflow. Checking for a fifth site was what the
+  brief asked for and it was there, exactly as task 111's `memory.rs` one-turned-out-to-be-seven.
+  **The gate case is `remu64/tests/ip_width_test.rs`**, five named cases, every one of them
+  mapping a *decoy* page where the unfixed engine landed so the old behaviour is a wrong answer
+  rather than an unmapped fault: the Mode32 wrap at 4 GiB, an instruction straddling it whose
+  tail must be fetched from address zero, the Mode16 wrap at 64 KiB, and a Mode64 guard against
+  over-correcting. The fifth reaches the overflow through a test-local `MemoryTrait` that reports
+  the top page mapped — `OwnedMemory` cannot, because `region_end` refuses a region ending at
+  2^64 — and it is the case that fails with `attempt to add with overflow` under two different
+  injections. **Not hardware-checked and it cannot be:** the Mode32 excursion runs inside the
+  test process, which has nothing at `0xFFFFFFFF` and could not survive executing at zero. SDM
+  Vol. 1 §3.5 is the citation, and the file says so where the cases are.
+- [ ] **4B.5 Reject `SYSCALL` in Mode32 — done 2026-09-13 (task 113). Implement
+  `SYSENTER`/`SYSEXIT` — still open, and still a decision rather than an implementation.**
+
+  **The first half landed.** `execute_syscall` now refuses outside `Mode64` with
+  `EmulatorError::FaultsInUserMode("SYSCALL outside 64-bit mode (#UD): …")`, before it writes
+  anything. The variant is the argued part: `UnsupportedInstruction` says *remu64 has not
+  implemented this* and is one of the three `step` offers to `on_invalid`, so a consumer could
+  "handle" it and carry on — which is the defect again, with a hook in it. `FaultsInUserMode`
+  says *the guest would fault here*, is deliberately not offered to `on_invalid`, and is what
+  `execute_iret` already answers its own `#GP` with. That choice is executed rather than
+  asserted by `the_refusal_is_not_something_the_invalid_instruction_hook_can_swallow` in
+  `remu64/tests/syscall_mode_test.rs`, which returns `Handled` from `on_invalid` and would go
+  green on the wrong variant.
+
+  **Which manual, given that this `CPUID` says `"RemuEmulator"`.** AMD permits `SYSCALL` in
+  legacy protected mode under `EFER.SCE`; Intel does not, and SDM Vol. 2B raises `#UD` unless
+  `IA32_EFER.LMA` and `CS.L` both say 64-bit mode. remu64's vendor is neither, so the project's
+  own convention decides: follow the SDM.
+
+  **`CPUID` moved with it, and this is the one bit in that whole function that reads the engine
+  mode.** `CPUID.80000001H:EDX[11]` is now set only at `Mode64`, because the SDM's own footnote
+  on that leaf says hardware does exactly this — SYSCALL/SYSRET are supported only in 64-bit
+  mode and the flag is enumerated as 0 outside it. Leaving it set would have been 4B.1's SEP
+  defect a second time. The rest of the word is a property of the processor and does not move.
+
+  **The second half is read, agreed with, and deliberately not done.** The recommendation below
+  — route `SYSENTER` to `on_interrupt` as `execute_int` does, document `IA32_SYSENTER_CS/ESP/EIP`
+  as unmodelled, and restore the SEP bit only then — still looks right, and task 113 did not act
+  on it because it is a design decision about whether this codebase acquires an MSR model at all,
+  and that is not a decision an implementation wave should make in passing. Original text:
+  *`SYSENTER` needs a decision the codebase has not made: it reads `IA32_SYSENTER_CS/ESP/EIP`
+  and there is no MSR model. Recommendation: route it to `on_interrupt` as `execute_int` does,
+  document that the MSRs are not modelled, and restore the CPUID bit only then.*
+- [x] **4B.6 — done 2026-09-13 (task 113).** `LFS`, `LGS` and `LSS` dispatch, at all three
+  destination widths, through one `execute_load_far_pointer(inst, segment)` in
+  `data_transfer.rs`. The offset width comes from iced's own answer for the destination register
+  rather than from a transcribed table over `Code`, so there is no wildcard arm to shadow the
+  widest one — the idiom `f070a5a` removed from three other width helpers. Both memory reads
+  happen before either write, because a half-applied `LSS` is the state the instruction exists to
+  make impossible and there is nothing to roll back with.
+  **`isa_surface.expected` moved by exactly 15 lines**: nine `CODE64` rows and six `CODE32` ones
+  (there is no 64-bit destination at bitness 32), all `NoArm -> Executes`, `Executes` 4671 ->
+  4686 and `NoArm` 1283 -> 1268. Nothing else in that file changed.
+  **What a guest can observe was the decision**, and it is the one `MOV Sreg` and `POP Sreg`
+  already made: remu64 has no descriptor table, so the selector is written and the cached base,
+  limit and attributes are left alone. Three consequences are named in the handler's doc comment
+  as deliberate non-behaviours rather than oversights — a null selector into `SS` is not `#GP`,
+  `LSS` does not inhibit interrupts for the next instruction, and loading `GS` does not zero the
+  GS base.
+  **The oracle cannot compare any of it, and that is measured rather than argued.**
+  `encoding_fuzz.rs`'s "writes a segment register" refusal exists *because* a sampled `LFS` was
+  executed on the host and left the test process's own `FS` at `0x52` instead of `0x53`. So the
+  nine rows joined `final_forms.rs`'s "segment-register loads" exemption — the exempt ceilings
+  moved 126 -> 135 and 125 -> 131 with the count, the covered floors did not move, and the
+  `CODE64` gap list is empty again. `remu64/tests/segment_load_test.rs` carries the five named
+  cases, each with a decode-back assertion at the bitness it runs at.
+  Original text:
+- [ ] ~~**4B.6 `BOUND`, `LDS`, `LES`, `LFS`, `LGS`, `LSS`**~~ — all six decode cleanly at bitness
   32 and all six fall to the unsupported arm. `LSS` in particular is how any stack switch is
   written. ~~Depends on 4B.2.~~ **Unblocked 2026-09-13: 4B.2 landed.**
   **Re-scoped 2026-09-05 by production.md's X3: `BOUND`, `LDS` and `LES` are struck, and the
@@ -287,9 +355,26 @@ at ~2000× the cost.
   above — but note they are not evidenced by breadth either (`Lss_r32_m1632`: 8 sites in 8 files,
   **0** anchored); implement them because a stack switch needs them, not because the tail ranks
   them.
-- [ ] **4B.7 Mode16 stack SP preservation** — the stack handlers zero `ESP[31:16]` where the
-  architecture preserves it, because they write `Register::RSP` masked; `write_frame_reg`
-  (`control_flow.rs:462-471`) already does it correctly and is the model.
+- [x] **4B.7 Mode16 stack SP preservation — done 2026-09-13 (task 113). The row's premise was
+  right, and it was the least-verified of the four, so it was measured before anything was
+  changed:** a `Mode16` engine with `RSP = 0xDEAD_BEEF_1234_1000` came out of one `push ax`
+  with `RSP = 0x0FFE`. The SDM's `PUSH` pseudocode names `SP` at a 16-bit stack address size,
+  not `ESP`, and a write to `SP` leaves the rest of the register alone.
+  `write_frame_reg` was indeed the model and is now `write_stack_reg`, `pub(crate)`, and the
+  engine's **single** writer of `(E/R)SP` and `(E/R)BP` at a chosen width. **Eleven sites wrote
+  the stack pointer; ten were wrong** and `LEAVE`'s first half was the one that was right, which
+  is what made the row writable at all. Two of the eleven, `PUSHF` and `POPF`, carried the
+  *opposite* half of the same defect: they consulted `stack_width()` nowhere, so `SP` did not
+  wrap at 16 bits either, and the upper half survived by accident rather than on purpose. Both
+  are fixed. `Mode32` and `Mode64` are unaffected by construction — at width 4 the `ESP` arm
+  zero-extends, which is what masking to four bytes and writing `RSP` already did — and a named
+  case guards that. The cases are in `remu64/tests/mode16_semantics_test.rs`, including a table
+  over all eleven instructions, which is the shape task 111's `memory.rs` fix recommends for a
+  defect that had been copied.
+  **No hardware measurement is possible and it is not for want of asking:** the stack address
+  size comes from `SS.B` and there is no prefix for it, `0x23` is a `B = 1` descriptor, and 4A's
+  exhaustive scan of all 512 RPL=3 selectors found no 16-bit segment. Read off the pseudocode,
+  and the file says so.
 - [x] **4B.8 — done (production.md P5.5/X5, 2026-09-05): documented, not built.**
   `EngineMode::Mode16` and each of its sibling variants now carry doc comments saying exactly what
   the mode does — a 2-byte stack slot with `SP` wrapping at 16 bits, 16-bit decoding, 16-bit address

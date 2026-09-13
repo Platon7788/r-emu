@@ -38,6 +38,99 @@ impl XmmHalf {
 }
 
 impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<'_, H, M, PS> {
+    /// `LFS`, `LGS`, `LSS` - load a far pointer: the offset into the
+    /// destination GPR, the selector into `segment`.
+    ///
+    /// The memory operand is a `m16:16`, `m16:32` or `m16:64`: the offset
+    /// occupies the low bytes and the two-byte selector sits immediately above
+    /// it, which is `read_far_pointer`'s layout in `control_flow.rs` and the
+    /// same one `RETF` pops. The width comes from the *destination register*
+    /// rather than from a `match` over `Code`, because iced already knows it and
+    /// a transcribed table of three widths would end in the wildcard that
+    /// commit `f070a5a` removed from three other width helpers.
+    ///
+    /// # Why this family was missing, and why it is not just another mnemonic
+    ///
+    /// `LSS` is how a stack switch is written: `SS` and `ESP` have to change
+    /// together or a single interrupt between two separate loads lands on a
+    /// half-built stack, and `LSS` is the instruction that exists so they can.
+    /// Any 32-bit code that changes stacks uses it, and until now all three fell
+    /// to the dispatch table's fall-through arm. `BOUND`, `LDS` and `LES` were
+    /// struck from this row on 2026-09-05: the sweep that ranked them was
+    /// reading jump tables inside `.text` as instructions, and under a decode
+    /// anchored on the export directory almost nothing survives.
+    ///
+    /// # What a guest can observe, which is the delicate part
+    ///
+    /// remu64 models a segment register as a **selector and a base that are not
+    /// connected**: there is no GDT/LDT, so writing a selector cannot look a
+    /// descriptor up and cannot change the base. That is already true of the two
+    /// other spellings of this load - `MOV Sreg, r/m` and `POP Sreg`
+    /// (`cpu.rs`'s `write_reg`) - and this is the third, so it does the same
+    /// thing rather than inventing a fourth behaviour. What a guest sees is the
+    /// selector it wrote, read back by `MOV r/m, Sreg` or `PUSH Sreg`; what it
+    /// does **not** see is any change to how `fs:[X]` resolves, which stays on
+    /// whatever base the *host* installed with `set_fs_base`. `EngineMode`'s doc
+    /// comment and the crate root both already say this is the model.
+    ///
+    /// Three consequences are therefore deliberate non-behaviours, named so that
+    /// the next reader does not take them for oversights:
+    ///
+    /// * **A null selector into `SS` is not `#GP`.** The architecture faults
+    ///   because there is a descriptor to be invalid; there is none here.
+    ///   `MOV SS, AX` with `AX == 0` has always been accepted for the same
+    ///   reason.
+    /// * **`LSS` does not inhibit interrupts for the next instruction.** The
+    ///   `MOV SS` shadow exists so a stack switch cannot be interrupted
+    ///   mid-flight; remu64 delivers no interrupts at all, so there is nothing
+    ///   to inhibit.
+    /// * **Loading `GS` does not zero the GS base.** On real hardware in 64-bit
+    ///   mode it would; here the base is a host-supplied fact about the address
+    ///   space and the selector is a guest-visible number, and they do not
+    ///   interact. Changing that is a segmentation model, which is 4B.8's
+    ///   documented-not-built decision.
+    ///
+    /// # Why there is no oracle case, with the measurement that settles it
+    ///
+    /// The differential oracle cannot run these, and it is not for want of
+    /// trying: `encoding_fuzz.rs`'s "writes a segment register" refusal exists
+    /// *because* a sampled `LFS` was executed on the host and left the test
+    /// process's own `FS` at `0x52` instead of `0x53`, after which every
+    /// subsequent `PUSH FS` reported a false divergence. With `GS` the process
+    /// would not have survived - it holds the thread's TEB - and `LSS` replaces
+    /// the stack segment the stub returns through. The `X86State` the oracle
+    /// transfers has no segment field either, so even a survivable load would be
+    /// invisible to `compare`. `tests/segment_load_test.rs` is where these are
+    /// checked instead, and it says so at the top.
+    ///
+    /// Both memory reads happen before either write. A selector read that faults
+    /// must not leave the destination register already holding the offset -
+    /// there is nothing to roll back with, and a half-applied `LSS` is the exact
+    /// state the instruction exists to make impossible.
+    pub(crate) fn execute_load_far_pointer(
+        &mut self,
+        inst: &Instruction,
+        segment: Register,
+    ) -> Result<()> {
+        if inst.op_kind(0) != OpKind::Register || inst.op_kind(1) != OpKind::Memory {
+            return Err(EmulatorError::UnsupportedInstruction(format!(
+                "{:?} wants a register and a far pointer in memory, got {:?} and {:?}",
+                inst.mnemonic(),
+                inst.op_kind(0),
+                inst.op_kind(1)
+            )));
+        }
+
+        let width = inst.op_register(0).size();
+        let addr = self.effective_address(inst, 1)?;
+        let offset = self.read_memory_sized(addr, width)?;
+        let selector = self.read_memory_sized(addr.wrapping_add(width as u64), 2)?;
+
+        self.write_operand(inst, 0, offset)?;
+        self.engine.cpu.write_reg(segment, selector);
+        Ok(())
+    }
+
     pub(crate) fn execute_mov(&mut self, inst: &Instruction) -> Result<()> {
         let src_value = self.read_operand(inst, 1)?;
         self.write_operand(inst, 0, src_value)?;
@@ -53,7 +146,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
         let new_sp = mask_to_width(sp.wrapping_sub(stack_size as u64), sp_width);
-        self.engine.cpu.write_reg(Register::RSP, new_sp);
+        self.write_stack_reg(Register::RSP, new_sp, sp_width);
 
         self.write_memory_sized(new_sp, value, stack_size)?;
         Ok(())
@@ -89,7 +182,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             self.write_memory_sized(sp, value, slot)?;
         }
 
-        self.engine.cpu.write_reg(Register::RSP, sp);
+        self.write_stack_reg(Register::RSP, sp, sp_width);
         Ok(())
     }
 
@@ -119,7 +212,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         }
 
-        self.engine.cpu.write_reg(Register::RSP, sp);
+        self.write_stack_reg(Register::RSP, sp, sp_width);
         Ok(())
     }
 
@@ -159,7 +252,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // addresses off the post-increment ESP and `pop esp` keeps the popped
         // value rather than the incremented one.
         let new_sp = mask_to_width(sp.wrapping_add(stack_size as u64), sp_width);
-        self.engine.cpu.write_reg(Register::RSP, new_sp);
+        self.write_stack_reg(Register::RSP, new_sp, sp_width);
 
         self.write_operand(inst, 0, value)?;
         Ok(())
@@ -1135,9 +1228,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // Only the low bits that fit in the target width.
         let rflags_value = super::mask_to_width(self.engine.cpu.rflags.bits(), width);
 
-        let rsp = self.engine.cpu.read_reg(Register::RSP);
-        let new_rsp = rsp.wrapping_sub(width as u64);
-        self.engine.cpu.write_reg(Register::RSP, new_rsp);
+        // PUSHF/POPF consulted `stack_width()` nowhere at all until task 113,
+        // which is the *other* half of 4B.7's defect rather than the same one:
+        // every other push masked the pointer and then replaced the whole
+        // 64-bit register, and these two did neither. So `SP` did not wrap at
+        // 16 bits here, where the SDM's `PUSHF` pseudocode wraps it exactly as
+        // `PUSH`'s does, and the upper half of `ESP` survived by accident
+        // instead of on purpose. Both are fixed by routing through the same two
+        // things every other stack handler uses.
+        let sp_width = self.engine.stack_width();
+        let rsp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
+        let new_rsp = mask_to_width(rsp.wrapping_sub(width as u64), sp_width);
+        self.write_stack_reg(Register::RSP, new_rsp, sp_width);
 
         self.write_memory_sized(new_rsp, rflags_value, width)?;
 
@@ -1167,11 +1269,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         };
 
-        let rsp = self.engine.cpu.read_reg(Register::RSP);
+        // The same two omissions as `PUSHF` above, in the other direction.
+        let sp_width = self.engine.stack_width();
+        let rsp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
         let rflags_value = self.read_memory_sized(rsp, width)?;
 
-        let new_rsp = rsp.wrapping_add(width as u64);
-        self.engine.cpu.write_reg(Register::RSP, new_rsp);
+        let new_rsp = mask_to_width(rsp.wrapping_add(width as u64), sp_width);
+        self.write_stack_reg(Register::RSP, new_rsp, sp_width);
 
         // Restore into RFLAGS — narrower widths only affect the low
         // bits; upper bits stay whatever the CPU had before (matches

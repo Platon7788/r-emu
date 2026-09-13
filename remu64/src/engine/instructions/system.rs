@@ -3,7 +3,8 @@ use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
 use crate::{
-    CpuidOutcome, CpuidResult, Engine, HookManager, Register, TscOutcome, TscRead, XcrOutcome,
+    CpuidOutcome, CpuidResult, Engine, EngineMode, HookManager, Register, TscOutcome, TscRead,
+    XcrOutcome,
 };
 use iced_x86::{Instruction, OpKind, Register as IcedRegister};
 
@@ -501,11 +502,32 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
                 // SYSRET is CPL0-only and cannot appear in a user-mode trace.
                 // NX, 1-GByte pages and Long Mode are paging/mode capabilities,
                 // not instructions.
+                //
+                // **Bit 11 is the one bit in this whole function that depends on
+                // the engine's mode**, and it is not an invention: the SDM's
+                // table for this leaf carries the footnote in as many words —
+                // Intel processors support SYSCALL and SYSRET only in 64-bit
+                // mode, and this feature flag is always enumerated as 0 outside
+                // it. Hardware behaves this way, and after task 113 so does
+                // remu64's handler, which raises `#UD` for `0F 05` in any mode
+                // but `Mode64`. Leaving the bit set outside 64-bit mode would be
+                // exactly the defect 4B.1 cleared the SEP bit for — an
+                // advertisement a guest can act on and then die on — with the
+                // difference that here the honest answer is mode-dependent
+                // rather than simply absent.
+                //
+                // Nothing else here consults the mode, deliberately. The rest of
+                // this word describes the *processor*, which does not change
+                // when a mode does.
+                let syscall_bit = match self.mode() {
+                    EngineMode::Mode64 => 1 << 11,
+                    EngineMode::Mode32 | EngineMode::Mode16 => 0,
+                };
                 (
-                    0,          // Reserved
-                    0,          // Reserved
-                    0x00000121, // Extended feature flags ECX
-                    0x2C100800, // Extended feature flags EDX
+                    0,                         // Reserved
+                    0,                         // Reserved
+                    0x00000121,                // Extended feature flags ECX
+                    0x2C10_0000 | syscall_bit, // Extended feature flags EDX
                 )
             }
             // Processor Brand String (Part 1)
@@ -746,7 +768,55 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
+    /// SYSCALL - fast system call, and **only in 64-bit mode**.
+    ///
+    /// The mode check is the whole of the fix task 113 made here, and the shape
+    /// of the bug it removes is worth keeping: this handler wrote `RCX` and
+    /// `R11` unconditionally. Neither register exists in 32- or 16-bit mode, so
+    /// a guest that met `0F 05` at bitness 32 got no fault and no refusal - it
+    /// got two writes to registers it cannot name, a call into `on_interrupt`,
+    /// and `Ok(())`. Silent nonsense, which is the one answer this project
+    /// treats as worse than no answer at all.
+    ///
+    /// # Why `FaultsInUserMode` rather than `UnsupportedInstruction`
+    ///
+    /// The two say opposite things and `error.rs`'s module doc is explicit
+    /// about it: `UnsupportedInstruction` means *remu64 has not implemented
+    /// this* and is one of the three variants `step` offers to
+    /// [`on_invalid`](crate::hooks::HookManager::on_invalid), so that a consumer
+    /// who knows the encoding can emulate it and carry on. That is the wrong
+    /// invitation here twice over - remu64 *has* implemented SYSCALL, and a hook
+    /// that "emulated" it in 32-bit mode would be reproducing the defect. The
+    /// guest is the one at fault: real silicon raises `#UD`, and
+    /// `FaultsInUserMode` is the variant that says so. `execute_iret` a few
+    /// hundred lines away already answers its own `#GP` this way.
+    ///
+    /// # Which manual, given that remu64's `CPUID` says `"RemuEmulator"`
+    ///
+    /// It matters, because the two vendors disagree. AMD permits SYSCALL in
+    /// legacy protected mode when `EFER.SCE` is set; Intel does not, and SDM
+    /// Vol. 2B's SYSCALL entry raises `#UD` unless `IA32_EFER.LMA` and `CS.L`
+    /// both say 64-bit mode. remu64's vendor string is neither of theirs, so
+    /// there is no hardware to be compatible with and the project's own
+    /// convention decides: follow the SDM. Intel's rule is also the one that
+    /// cannot mislead - it refuses where the other would need an `EFER` model
+    /// this codebase does not have.
+    ///
+    /// # What the host could and could not say
+    ///
+    /// Nothing. `differential/mode32.rs`'s compatibility-mode excursion could
+    /// assemble `0F 05` at bitness 32, but a `#UD` inside the excursion is a
+    /// fault, and faulting instructions are excluded from that oracle by the
+    /// same rule that excludes them from the 64-bit one - the stub has no way
+    /// to return. This is read off the manual and says so.
     pub(crate) fn execute_syscall(&mut self, inst: &Instruction) -> Result<()> {
+        if self.engine.mode() != EngineMode::Mode64 {
+            return Err(EmulatorError::FaultsInUserMode(format!(
+                "SYSCALL outside 64-bit mode (#UD): the engine is in {:?}, where RCX and R11 do not exist",
+                self.engine.mode()
+            )));
+        }
+
         // SYSCALL: Fast System Call
         // In x86-64, SYSCALL is used for system calls instead of INT 0x80
 

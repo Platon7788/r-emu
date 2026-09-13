@@ -234,6 +234,10 @@ const ZERO: CpuidResult = CpuidResult {
 /// The engine's answer as a *value*, with no instruction and no hook in the
 /// way. [`Engine::cpuid_default`] reads no guest state, so this is the whole of
 /// what remu64 says about the machine.
+///
+/// **It does read the engine's *mode*, in exactly one bit, since task 113**, so
+/// [`DEFAULTS`] is the `Mode64` answer and [`expected_in`] below is what the
+/// other two modes give. See that function for which bit and why.
 #[test]
 fn cpuid_default_answers_exactly_these_words() {
     let engine = Engine::new(EngineMode::Mode64);
@@ -243,6 +247,36 @@ fn cpuid_default_answers_exactly_these_words() {
             expected,
             "CPUID.({leaf:#010X},{subleaf}) — the default answer moved"
         );
+    }
+}
+
+/// One bit of [`DEFAULTS`] that is **not** a constant, and the only one.
+///
+/// `CPUID.80000001H:EDX[11]` advertises `SYSCALL`/`SYSRET`. Until task 113 it
+/// was set unconditionally and this file's table said so, which was right while
+/// `execute_syscall` ran in every mode — and that was itself the defect
+/// `dual-architecture.md`'s 4B.5 reported: `0F 05` at bitness 32 wrote `RCX` and
+/// `R11`, registers that do not exist there, and returned `Ok`. It now raises
+/// `#UD` outside `Mode64`, and the advertisement follows it.
+///
+/// **The old assertion is inverted here rather than deleted, and it was not
+/// wrong when it was written — it was describing an engine whose `CPUID` was
+/// mode-independent.** It no longer is, for one bit, for a reason the manual
+/// states outright: the SDM's table for leaf `0x80000001` carries the footnote
+/// that Intel processors support `SYSCALL`/`SYSRET` only in 64-bit mode and
+/// that this flag is *always enumerated as 0 outside 64-bit mode*. So the rest
+/// of the word still has to be identical in all three modes — it describes the
+/// processor, which a mode switch does not change — and this function narrows
+/// the claim to that one bit rather than dropping it.
+fn expected_in(mode: EngineMode, leaf: u32, expected: CpuidResult) -> CpuidResult {
+    const SYSCALL_BIT: u32 = 1 << 11;
+    if leaf == 0x8000_0001 && mode != EngineMode::Mode64 {
+        CpuidResult {
+            edx: expected.edx & !SYSCALL_BIT,
+            ..expected
+        }
+    } else {
+        expected
     }
 }
 
@@ -269,7 +303,7 @@ fn cpuid_with_no_hook_writes_exactly_the_default_words() {
 
             assert_eq!(
                 words(&engine),
-                expected,
+                expected_in(mode, leaf, expected),
                 "{mode:?} CPUID.({leaf:#010X},{subleaf}) — the guest-visible answer moved"
             );
         }

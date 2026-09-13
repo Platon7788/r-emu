@@ -3484,3 +3484,76 @@ control_flow` print `MUTATION RECORD MISMATCH` and name the unclaimed survivor i
 the repository's has LF, and the contents are identical after normalisation. The md5 these briefs quote
 as a do-not-touch constant is **line-ending-dependent**, so it must be taken from the main checkout,
 never from a worktree.
+
+---
+
+## Task 113 — the 4B cluster: four rows, four closed, and two were bigger than the row said
+
+Four confirmed defects in 32- and 16-bit mode, done in order, each able to stop on its own.
+`dual-architecture.md` 4B.4, 4B.6 and 4B.7 are closed; 4B.5 is split, with the `SYSCALL` half closed
+and the `SYSENTER` half left open because it is a decision about acquiring an MSR model and not an
+implementation. **No premise was false**, which the brief had ranked as an equally good outcome.
+
+**Two of the four were bigger than the row said, in the same shape, and it is the shape the brief told
+the agent to look for.** 4B.4 named three advances plus the RIP write; there were **five** — the
+three, the fetch loop's running address, and one line below it a `page_end = page_start + PS` that is
+2^64 on the last page of the address space and panics a debug build. 4B.7 named "the stack handlers";
+there were **eleven** writers of the stack pointer, ten of them wrong, with `LEAVE`'s first half the
+one that was right — and two of the eleven, `PUSHF` and `POPF`, carried the *opposite* half of the
+defect, consulting `stack_width()` nowhere so that `SP` did not wrap either. Task 111's `memory.rs`
+one-site-turned-out-to-be-seven is now three for three.
+
+**What each decision turned on.** 4B.5's refusal is `FaultsInUserMode` rather than
+`UnsupportedInstruction` because the latter is offered to `on_invalid`, so a hook could "handle" a
+32-bit `SYSCALL` and carry on — the defect again with a hook in it; the case that proves the choice
+answers `Handled` from `on_invalid` and would go green on the wrong variant. `CPUID.80000001H:EDX[11]`
+is now the one bit in `cpuid_default` that reads the engine mode, because the SDM's own footnote says
+hardware enumerates it as 0 outside 64-bit mode; leaving it set would have been 4B.1's SEP defect a
+second time. 4B.6's segment write does what `MOV Sreg` and `POP Sreg` already do — selector written,
+cached base untouched — because a third spelling of the same load must not invent a fourth behaviour.
+
+**`isa_surface.expected` moved by exactly 15 lines**, nine `CODE64` and six `CODE32`, all
+`NoArm -> Executes`; `Executes` 4671 → 4686 and `NoArm` 1283 → 1268, nothing else. The nine joined
+`final_forms.rs`'s segment-load exemption on a reason that is **measured rather than argued** — the
+sampler had already executed a drawn `LFS` on the host and kept the change — so the exempt ceilings
+moved 126 → 135 and 125 → 131 while the covered floors did not, and the `CODE64` gap list is empty
+again.
+
+**Two ratchets went red on their own and both were right.**
+`census::the_population_nothing_checks` named six exempt rows no hand-written test executed, which is
+exactly what it exists for: the width roster covered `LFS` at three widths and `LGS`/`LSS` at one each,
+and it is now all nine encodings. `cpuid_with_no_hook_writes_exactly_the_default_words` caught the
+`CPUID` change; **the assertion was inverted rather than deleted** — it encoded "remu64's CPUID is
+mode-independent", which was true of the engine it described and is now false for one bit, and the
+claim that the rest of the word is identical in all three modes survives at full strength.
+
+**The bench was re-taken, ten invocations and one refused, and it measured that nothing moved.** All
+four ratios were inside their bands *before* re-centring; centres moved −1.4%, +2.2%, −0.5%, −0.4%,
+worst deviation 1.76–3.79%, **no band widened**. The rule would ask 8% for `cold_vs_hot` and the answer
+is the same no the entry above it gives: a band that held nine of nine is not the band that needs
+widening. This afternoon also vindicated the other half of that refusal — `straight_vs_hot` was 6.08%
+with one run outside last time and 1.88% with nine of nine inside now, so **the 6.08% was the afternoon,
+not the ratio**.
+
+**The cost, which is the first data point toward a constant for semantic waves.** 4B.4 1,096 s; 4B.5
+and 4B.6 1,255 s combined and genuinely interleaved rather than separable; 4B.7 811 s; and then
+**1,959 s — 38% of the 5,121 s total — to get the tree green afterwards**, half of it the bench. A
+semantic wave's cost is not its edits. The one structural signal: the only item that touched the
+oracle's census (4B.6) is the only one that needed an exemption widened, two ceilings raised and a
+coverage ratchet answered.
+
+`gate: all 5 steps passed in 78.7s (tree 7a9d111908dc66c4, 304 .rs + 16 data files, unchanged across the run)`
+
+**Verified at merge by two checks aimed at the shapes this project has been bitten by.** The first is
+the idiom task 112 named one day earlier: `ip_width()` is an exhaustive match over `EngineMode` with
+**no wildcard**, so every arm is observable and a fourth mode would be a compile error rather than a
+silently shadowed arm — the new helper did not reintroduce the defect its own sibling was just found to
+carry. The second is the "one site turned out to be several" shape that has now bitten three times —
+`memory.rs` was seven, 4B.4's three were five, 4B.7's one writer was eleven. Grepping every direct
+write to `RSP`/`ESP`/`SP` across `remu64/src` returns **nothing** outside `write_stack_reg` itself, over
+17 call sites in two files, so the single-writer claim holds.
+
+`isa_surface.expected` moved exactly as claimed and no further: **15 lines, every one `NoArm` →
+`Executes`**, the nine `L{ss,fs,gs}_r{16,32,64}` at CODE64 and the six `r{16,32}` forms at CODE32.
+Counted in the merged tree: `Executes` **4672 → 4687**, `NoArm` **1283 → 1268**. Its md5 moves to
+`4f7528e4bfb01052930705887aea520e`, and that is the constant future briefs must quote.

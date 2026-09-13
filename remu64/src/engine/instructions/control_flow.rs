@@ -165,7 +165,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         sp = mask_to_width(sp.wrapping_sub(width as u64), sp_width);
         self.write_memory_sized(sp, mask_to_width(inst.next_ip(), width), width)?;
 
-        self.engine.cpu.write_reg(Register::RSP, sp);
+        self.write_stack_reg(Register::RSP, sp, sp_width);
         self.load_cs_selector(selector);
         self.engine.cpu.write_reg(Register::RIP, offset);
         Ok(())
@@ -199,9 +199,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         if inst.op_count() > 0 {
             new_sp = new_sp.wrapping_add(self.read_operand(inst, 0)?);
         }
-        self.engine
-            .cpu
-            .write_reg(Register::RSP, mask_to_width(new_sp, sp_width));
+        self.write_stack_reg(Register::RSP, new_sp, sp_width);
 
         self.load_cs_selector(selector);
         self.engine.cpu.write_reg(Register::RIP, offset);
@@ -325,7 +323,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let return_addr = inst.next_ip();
         let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
         let new_sp = mask_to_width(sp.wrapping_sub(slot as u64), sp_width);
-        self.engine.cpu.write_reg(Register::RSP, new_sp);
+        self.write_stack_reg(Register::RSP, new_sp, sp_width);
         self.write_memory_sized(new_sp, return_addr, slot)?;
 
         // Get target address (handles NearBranch16/32/64, Memory, and Register operands)
@@ -368,9 +366,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             let imm = self.read_operand(inst, 0)?;
             new_sp = new_sp.wrapping_add(imm);
         }
-        self.engine
-            .cpu
-            .write_reg(Register::RSP, mask_to_width(new_sp, sp_width));
+        self.write_stack_reg(Register::RSP, new_sp, sp_width);
 
         // Jump to return address
         self.engine.cpu.write_reg(Register::RIP, return_addr);
@@ -452,12 +448,35 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
     /// Write `value`'s low `width` bytes into the register of that width in
     /// `base`'s family (RBP -> BP/EBP/RBP, RSP -> SP/ESP/RSP), so the write
-    /// zero-extends at 32/64 bits or preserves the upper bits at 16 — the
+    /// zero-extends at 32/64 bits or preserves the upper bits at 16 - the
     /// same convention `try_write_reg`'s EAX/AX-style arms already give any
-    /// write through a register's own name, reused here for ENTER's/LEAVE's
-    /// `66h`-sensitive frame-pointer transfers instead of always replacing
-    /// the full 64-bit register the way a mode-only `width` would.
-    fn write_frame_reg(&mut self, base: Register, value: u64, width: usize) {
+    /// write through a register's own name, instead of always replacing the
+    /// full 64-bit register the way a mode-only `width` would.
+    ///
+    /// **It was called `write_frame_reg` and was private to this file until
+    /// task 113, and the rename is the finding.** It was written for
+    /// `ENTER`/`LEAVE`'s `66h`-sensitive frame-pointer transfers, and
+    /// `dual-architecture.md`'s 4B.7 named it as the model the *stack pointer*
+    /// should have been using all along - because it was not. Every other stack
+    /// handler in the engine wrote `Register::RSP` with a value masked to
+    /// `stack_width()` first, which at `Mode16` replaces the whole 64-bit
+    /// register with a 16-bit value and so **zeroes `ESP[31:16]`**. The SDM's
+    /// `PUSH` pseudocode is explicit that at a 16-bit stack address size the
+    /// register written is `SP`, not `ESP`, and a write to `SP` leaves the rest
+    /// alone. Measured before the fix: `Mode16`, `RSP = 0xDEAD_BEEF_1234_1000`,
+    /// `push ax` left `RSP = 0x0FFE`.
+    ///
+    /// `LEAVE`'s first half was already calling it for `RSP` and was the only
+    /// site in the engine that got this right, which is why 4B.7 could name a
+    /// model at all.
+    ///
+    /// So this is now the engine's single writer of `(E/R)SP` and `(E/R)BP` at
+    /// a chosen width, and it is `pub(crate)` because the other half of the
+    /// stack lives in `data_transfer.rs`. `Mode32` and `Mode64` are unaffected
+    /// by construction: at width 4 the `ESP` arm zero-extends, which is what
+    /// masking to four bytes and writing `RSP` already did, and at width 8 the
+    /// two are the same write.
+    pub(crate) fn write_stack_reg(&mut self, base: Register, value: u64, width: usize) {
         let reg = match (base, width) {
             (Register::RBP, 2) => Register::BP,
             (Register::RBP, 4) => Register::EBP,
@@ -513,7 +532,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             // exactly as its push and its frame-pointer transfer do.
             for _ in 1..nesting_level {
                 let walked = self.engine.cpu.read_reg(Register::RBP);
-                self.write_frame_reg(Register::RBP, walked.wrapping_sub(slot as u64), slot);
+                self.write_stack_reg(Register::RBP, walked.wrapping_sub(slot as u64), slot);
                 let addr = self.engine.cpu.read_reg(Register::RBP);
                 let entry = self.read_memory_sized(addr, slot)?;
                 sp = mask_to_width(sp.wrapping_sub(slot as u64), sp_width);
@@ -525,11 +544,11 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
 
         // Set (E/R)BP to the frame pointer, at the same operand-selected width.
-        self.write_frame_reg(Register::RBP, frame_temp, slot);
+        self.write_stack_reg(Register::RBP, frame_temp, slot);
 
         // Allocate space for local variables (subtract frame_size from RSP).
         let final_rsp = mask_to_width(sp.wrapping_sub(frame_size), sp_width);
-        self.engine.cpu.write_reg(Register::RSP, final_rsp);
+        self.write_stack_reg(Register::RSP, final_rsp, sp_width);
 
         Ok(())
     }
@@ -567,18 +586,18 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
 
         // (E/R)SP <- (E/R)BP, at the stack-address size.
         let rbp_value = mask_to_width(self.engine.cpu.read_reg(Register::RBP), sp_width);
-        self.write_frame_reg(Register::RSP, rbp_value, sp_width);
+        self.write_stack_reg(Register::RSP, rbp_value, sp_width);
 
         // Pop (E/R)BP from the address (E/R)SP now holds, `slot` bytes wide —
         // this is the half the `66h` prefix governs, so a `leavew` writes BP
         // and leaves the rest of RBP alone.
         let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
         let old_rbp = self.read_memory_sized(sp, slot)?;
-        self.write_frame_reg(Register::RBP, old_rbp, slot);
+        self.write_stack_reg(Register::RBP, old_rbp, slot);
 
         // Increment RSP
         let new_sp = mask_to_width(sp.wrapping_add(slot as u64), sp_width);
-        self.engine.cpu.write_reg(Register::RSP, new_sp);
+        self.write_stack_reg(Register::RSP, new_sp, sp_width);
 
         Ok(())
     }

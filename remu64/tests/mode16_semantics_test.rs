@@ -186,3 +186,156 @@ fn ds_base_is_not_added_which_is_the_documented_limitation() {
         "loading DS must not derive a base from the selector"
     );
 }
+
+// ------------------------------------- the upper half of ESP, at a 16-bit SP
+//
+// `dual-architecture.md`'s 4B.7, and the row's premise was right: measured
+// before the fix, a `Mode16` engine with `RSP = 0xDEAD_BEEF_1234_1000` came out
+// of a single `push ax` with `RSP = 0x0FFE`. Every stack handler read the
+// pointer, masked it to `Engine::stack_width()` — 2 here — and then wrote the
+// result back through `Register::RSP`, which is the **64-bit** name, so the
+// masked value replaced the whole register.
+//
+// The architecture says otherwise, and says it in the instruction's own
+// pseudocode rather than in prose. Intel SDM Vol. 2B, `PUSH`:
+//
+//     IF StackAddrSize = 64 THEN ... RSP <- RSP - 8
+//     ELSE IF StackAddrSize = 32 THEN ... ESP <- ESP - 4
+//     ELSE (* StackAddrSize = 16 *) ... SP <- SP - 2
+//
+// The register named at a 16-bit stack address size is `SP`, and a write to
+// `SP` leaves the rest of the register alone. `POP`, `CALL`, `RET`, `ENTER`,
+// `LEAVE`, `PUSHA`/`POPA` and `PUSHF`/`POPF` all carry the same three-way
+// split.
+//
+// **`LEAVE`'s first half was already right**, and that is what made the row
+// writable: it wrote `(E/R)SP` through `write_stack_reg` (then called
+// `write_frame_reg`), which picks `SP`/`ESP`/`RSP` by width. The fix is to
+// route the other ten sites through the same function.
+//
+// # Why there is no hardware measurement here, and it is not for want of asking
+//
+// The stack address size comes from `SS`'s B flag, and there is **no prefix for
+// it** — `66h` is operand size and `67h` is address size, and neither reaches
+// `SS.B`. So a 16-bit stack address size needs a descriptor with B = 0, and
+// stage 4A's exhaustive scan of all 512 RPL=3 GDT selectors on this platform
+// found zero user-reachable 16-bit segments. `differential/mode32.rs`'s
+// excursion runs on `0x23`, which is B = 1, and therefore measures
+// `StackAddrSize = 32` and cannot be made to measure 16. This section is read
+// off the pseudocode above and says so.
+
+/// A stack pointer whose upper 48 bits are recognisable, so that "preserved"
+/// and "replaced" are different answers rather than both being zero.
+const SEEDED_RSP: u64 = 0xDEAD_BEEF_1234_1000;
+/// What must survive every instruction below.
+const ITS_UPPER_BITS: u64 = 0xDEAD_BEEF_1234;
+
+fn seeded_mode16() -> Engine<remu64::OwnedMemory> {
+    let mut e = mode16();
+    e.reg_write(Register::RSP, SEEDED_RSP);
+    // ENTER/LEAVE read BP; keep its low word inside the mapped window.
+    e.reg_write(Register::RBP, 0x1000);
+    e
+}
+
+/// The row's own defect, on the simplest instruction that has it.
+#[test]
+fn a_mode16_push_moves_sp_and_leaves_the_rest_of_esp_alone() {
+    let mut e = seeded_mode16();
+
+    run(&mut e, &[0x50], 1); // push ax
+
+    assert_eq!(
+        e.reg_read(Register::RSP),
+        (ITS_UPPER_BITS << 16) | 0x0FFE,
+        "SP moves by two; ESP[31:16] is not the stack pointer at this address size"
+    );
+}
+
+/// **Every** stack handler, not only the one the row named.
+///
+/// Written as a table for the reason task 111's `memory.rs` fix records: the
+/// same expression had been copied to enough places that fixing the reported
+/// one would not have been a fix. There were eleven writers of the stack
+/// pointer; ten were wrong and `LEAVE`'s first half was right. A twelfth added
+/// tomorrow is caught here only if it is added to this list too — which is why
+/// the engine now has a single function that writes this register, and why that
+/// function's doc comment is where the argument lives.
+#[test]
+fn every_stack_handler_preserves_the_upper_half_not_only_push() {
+    // Each entry runs exactly one instruction from the seeded state. The
+    // resulting SP differs per instruction and is not what this case is about;
+    // the upper 48 bits are.
+    let program: &[(&[u8], &str)] = &[
+        (&[0x50], "push ax"),
+        (&[0x58], "pop ax"),
+        (&[0x60], "pusha"),
+        (&[0x61], "popa"),
+        (&[0x9C], "pushf"),
+        (&[0x9D], "popf"),
+        (&[0xE8, 0x00, 0x00], "call rel16"),
+        (&[0xC3], "ret"),
+        (&[0xCB], "retf"),
+        (&[0xC8, 0x00, 0x00, 0x00], "enter 0, 0"),
+        (&[0xC9], "leave"),
+    ];
+
+    for (bytes, name) in program {
+        let mut e = seeded_mode16();
+        run(&mut e, bytes, 1);
+
+        assert_eq!(
+            e.reg_read(Register::RSP) >> 16,
+            ITS_UPPER_BITS,
+            "{name} replaced the whole stack pointer instead of writing SP"
+        );
+    }
+}
+
+/// `PUSHF`/`POPF` were the other half of the same defect, in the other
+/// direction: they consulted `stack_width()` **nowhere**, so the pointer never
+/// wrapped at all.
+///
+/// With `SP = 0`, `pushf` must leave `SP = 0xFFFE` — the same answer
+/// `sp_wraps_at_sixteen_bits` above pins for `push ax`. Before the fix it left
+/// `SP = 0xFFFF_FFFF_FFFF_FFFE`, which is not a stack pointer in any mode this
+/// engine has, and the store went with it.
+#[test]
+fn pushf_wraps_sp_at_sixteen_bits_like_every_other_push() {
+    let mut e = mode16();
+    e.reg_write(Register::RSP, 0x0000);
+
+    run(&mut e, &[0x9C], 1); // pushf
+
+    assert_eq!(
+        e.reg_read(Register::RSP),
+        0xFFFE,
+        "PUSHF wraps the stack pointer exactly as PUSH does"
+    );
+    let mut word = [0u8; 2];
+    e.memory.read(0xFFFE, &mut word).unwrap();
+    assert_ne!(word, [0x00, 0x00], "and the flags image landed there");
+}
+
+/// The guard against over-correcting: `Mode32` must still **zero-extend**.
+///
+/// At a 32-bit stack address size the SDM's pseudocode names `ESP`, and a write
+/// through a 32-bit register name zeroes the upper half of the 64-bit backing
+/// register — which is also exactly what masking to four bytes and writing
+/// `RSP` used to do. A fix that preserved the upper bits in every mode would
+/// pass every case above and break this one.
+#[test]
+fn a_mode32_push_still_zero_extends_the_stack_pointer() {
+    let mut e = Engine::new(EngineMode::Mode32);
+    e.memory.map(0x0000, 0x2000, Permission::ALL).unwrap();
+    e.reg_write(Register::RSP, 0xDEAD_BEEF_0000_1000);
+
+    e.memory.write(CODE, &[0x50]).unwrap(); // push eax
+    e.emu_start(CODE, 0, 0, 1).unwrap();
+
+    assert_eq!(
+        e.reg_read(Register::RSP),
+        0x0FFC,
+        "ESP is the stack pointer at this address size, and a 32-bit write zero-extends"
+    );
+}
