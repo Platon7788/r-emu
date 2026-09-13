@@ -48,12 +48,15 @@ the authority.
    directly above it claims it handles exactly that: "*32 bits in Mode32 by default, 16 bits
    under a 0x67 prefix*". **The comment is wrong about its own code.** There is no path on which
    a 16-bit mask is applied, and in Mode64 a `67`-prefixed 32-bit address is never wrapped.
-   **Still true, and now executed rather than argued (2026-09-05).** In `Mode64`,
+   ~~**Still true, and now executed rather than argued (2026-09-05).** In `Mode64`,
    `mov rax, 0xFFFFFFF8` then `67 8B 40 10` returns
    `Err(UnmappedMemory { address: 4294967304, size: 4, kind: Read })` — i.e. it computed
-   `0x1_0000_0008` instead of wrapping to `0x8`, exactly as this fact predicted. The doc comment
-   has been corrected to describe what the code does and to name 4B.2 as the item that would
-   make the old sentence true; the **behaviour** is unchanged and 4B.2 is still open.
+   `0x1_0000_0008` instead of wrapping to `0x8`, exactly as this fact predicted.~~
+   **Closed 2026-09-13 by 4B.2 (task 108).** The mask is now derived from the register class of
+   the base and index, that sequence reads `[0x8]`, and it is a named case rather than a
+   sentence — `remu64/tests/address_size_override_test.rs`. The same defect had a second copy in
+   the VSIB gather path, which no reading of this fact would have found and which the fix's own
+   search did.
 3. ~~**`SYSENTER`/`SYSEXIT` have no dispatch arm** … Meanwhile CPUID leaf 1 returns EDX
    `0xBF6BFBFF`, whose **bit 11 (SEP) is set**.~~ **Half-falsified 2026-09-05 by 4B.1, which
    landed.** `SYSENTER`/`SYSEXIT` still have no dispatch arm — `grep -rn "Sysenter\|Sysexit"
@@ -238,14 +241,30 @@ at ~2000× the cost.
 - [x] **4B.1 CPUID honesty — do this first and alone.** Clear the SEP bit until 4B.5 lands.
   Advertising `SYSENTER` while it returns `UnsupportedInstruction` is the project's own
   recorded policy being broken, and detection-based 32-bit code dies on it.
-- [ ] **4B.2 An address-size attribute helper.** `address_size_bits(inst)` derived from the
-  register class of `memory_base()`/`memory_index()`, with `code_size()` only as the fallback;
-  wire it into `engine.rs:1918-1929` and **fix the doc comment that describes behaviour the
-  code does not have**. Closes the `67`-prefix bug in Mode32 *and* in Mode64.
-  *(gate: 4A + a Mode64 case — `mov rax, 0xFFFFFFF8; 67 8B 40 10` must wrap to `[0x8]`, where
-  today it computes `0x1_0000_0008` and faults.)*
-- [ ] **4B.3 `XLAT` through `effective_address`** — it currently discards the instruction and
-  reads `RBX` unmasked (`misc.rs:397-425`, with its own `TODO`). Depends on 4B.2.
+- [x] **4B.2 An address-size attribute helper — done 2026-09-13 (task 108).**
+  `engine::address_size_bits(inst, mode)` reads the register class of
+  `memory_base()`/`memory_index()` — `RIP`/`EIP` named explicitly, then GPR64/GPR32/GPR16 — and
+  falls back to `code_size()` only when the operand names neither, which is the
+  displacement-only case iced has already applied the address size to. Wired into
+  `Engine::effective_address` and into the VSIB path in `avx2_integer.rs`, which carried its own
+  copy of the defect under a comment saying it "mirrors `effective_address`". The doc comment
+  moved in the same commit and no longer describes behaviour the code does not have.
+  **The gate case is `remu64/tests/address_size_override_test.rs`**, ten named cases including
+  the one this row specified (`mov rax, 0xFFFFFFF8; 67 8B 40 10` reads `[0x8]`), the `LEA` half
+  the fault-shaped symptom hides, the Mode32 wrap at 64 KiB and both guards against
+  over-correcting. **Proved against silicon by `differential/encoding_fuzz.rs`**: the sixty-six
+  refusals a default run produced for this class became sixty-six agreements with the processor,
+  the entry was deleted from `KNOWN_FINDINGS`, and re-breaking the helper now reports sixty-six
+  *unclassified* findings rather than an allowlisted class. The Mode32 half is **not** hardware-
+  checked and says so where the cases are: a 16-bit effective address is below 64 KiB and Windows
+  reserves that range, so 4A's excursion cannot point an access at it.
+- [x] **4B.3 `XLAT` through `effective_address` — done 2026-09-13 (task 108), with 4B.2.**
+  It needed no special case in the end: iced describes `Xlat_m8`'s implicit operand as memory
+  with `base = (R|E)BX` **and `index = AL` at scale 1**, which is exactly the SDM's zero-extended
+  byte, so the handler is now one `calculate_memory_address` call. That fixed three things the
+  old `read_reg(RBX) + AL` could not express — the base register's width, the address-size wrap,
+  and a segment prefix — and three named cases in
+  `remu64/tests/address_size_override_test.rs` cover them.
 - [ ] **4B.4 EIP masking.** An `ip_width()` beside `stack_width()`, applied at the three
   sequential advances (`engine.rs:609,641,672`) and the RIP write. Also makes those
   `wrapping_add`, which they are not today.
@@ -257,7 +276,7 @@ at ~2000× the cost.
   the CPUID bit only then.
 - [ ] **4B.6 ~~`BOUND`, `LDS`, `LES`~~, `LFS`, `LGS`, `LSS`** — all six decode cleanly at bitness
   32 and all six fall to the unsupported arm. `LSS` in particular is how any stack switch is
-  written. Depends on 4B.2.
+  written. ~~Depends on 4B.2.~~ **Unblocked 2026-09-13: 4B.2 landed.**
   **Re-scoped 2026-09-05 by production.md's X3: `BOUND`, `LDS` and `LES` are struck, and the
   breadth that put them here is measured noise.** Their 24,210 / 5,827 / 6,056 sites across 40-41
   of 43 `SysWOW64` binaries are a *linear* sweep reading switch jump tables inside `.text`: an

@@ -105,10 +105,18 @@
 //! `REMU64_FUZZ_SAMPLES` raises the budget; at 1,000,000 a run is about a
 //! minute, which is the shape to use when asking whether a class is still live.
 //!
-//! A default run: **87.7 %** of uniform draws decode and **58.2 %** reach a
-//! two-sided comparison; the shaped stream decodes 43.5 % and compares 19.3 %,
-//! which is the price of reaching the VEX and three-byte maps at all. 326
-//! distinct mnemonics are compared. At 1,000,000 draws that rises to ~645.
+//! A default run: **87.7 %** of uniform draws decode and **58.3 %** reach a
+//! two-sided comparison; the shaped stream decodes 43.5 % and compares 19.9 %,
+//! which is the price of reaching the VEX and three-byte maps at all. 334
+//! distinct mnemonics are compared; at 2,000,000 draws, 662. Both are
+//! measurements of this tree rather than interpolations -- the 1,000,000-draw
+//! figure this line used to carry (~645) was taken before task 108 and is not
+//! restated here, because nobody has re-run that budget since.
+//!
+//! Those four figures moved when task 108 closed the address-size defect below:
+//! 58.2/19.3/326 became 58.3/19.9/334 because the sixty-six draws a default run
+//! spent on that class stopped being refusals and became comparisons. It is a
+//! small rise and it is the *reason* it rose that is worth the sentence.
 //!
 //! # What the first runs found
 //!
@@ -121,10 +129,17 @@
 //! subsequent `PUSH FS` reported a divergence against a selector read before
 //! the change.
 //!
-//! Three were about the engine, and all three are in [`KNOWN_FINDINGS`] with the
-//! place each is already argued. Across **5,000,000 draws over five seeds**,
+//! Three were about the engine, and all three went into [`KNOWN_FINDINGS`] with
+//! the place each is already argued. Across **5,000,000 draws over five seeds**,
 //! nothing else: no state divergence, no panic, no encoding the host refused and
 //! remu64 ran, outside those three.
+//!
+//! **Two remain.** Task 108 fixed the third — the address-size override — and
+//! deleted its entry, which is what closing a class looks like here. The
+//! sampler is how the fix was proved: the sixty-six refusals a default run used
+//! to produce became sixty-six agreements against the processor, and the
+//! `reached_by` ratchet below went red on the commit before the entry was
+//! removed, which is the order those two steps have to happen in.
 
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
@@ -971,6 +986,20 @@ enum Finding<'a> {
     /// The host refused and remu64 ran it. Carries the exception code.
     HostOnlyFault(u32),
     /// The host ran it and remu64 refused. Carries the error.
+    ///
+    /// The payload is what a [`KnownFinding`] predicate discriminates on when
+    /// the mnemonic is not enough — the address-size entry matched
+    /// `UnmappedMemory`/`PermissionDenied` and nothing else, so that one defect
+    /// could be claimed without claiming every refusal of the same encoding.
+    /// That entry is gone (task 108 fixed it) and no current predicate reads
+    /// the error, hence the `expect`: the day this compiles without it is the
+    /// day another entry needed the distinction, which is the point of keeping
+    /// the field rather than the point of removing it. The error text itself is
+    /// not lost meanwhile — the reduced report prints it beside the bytes.
+    #[expect(
+        dead_code,
+        reason = "read by KnownFinding predicates; none of the two current entries needs it"
+    )]
     RemuOnlyRefusal(&'a remu64::EmulatorError),
     /// Both ran it and the compared state differs.
     Diverged,
@@ -989,10 +1018,13 @@ enum Finding<'a> {
 /// than a new exception to one. A finding that matches none of them fails the
 /// run.
 ///
-/// "Divergence" and not "defect", because the three entries are not all the
-/// same animal and the type should not pretend they are: two are places remu64
-/// answers differently from the hardware and the hardware is right, and one is
-/// a place where the SDM and this silicon disagree and remu64 follows the SDM.
+/// "Divergence" and not "defect", because the entries are not all the same
+/// animal and the type should not pretend they are. Of the three the first runs
+/// found, one was a place remu64 answered differently from the hardware and the
+/// hardware was right — that one is **gone**, fixed by task 108 and deleted
+/// from this table. The two left are a deliberate engine decision
+/// (`LDMXCSR`) and a place the architecture declines to specify an answer at
+/// all (the dot products), and neither is waiting to be fixed.
 ///
 /// Removing an entry is how a fix is recorded. Adding one is a claim that the
 /// defect is known, and the claim has to carry the place it is known *at*.
@@ -1000,86 +1032,56 @@ struct KnownFinding {
     label: &'static str,
     reason: &'static str,
     matches: fn(&Instruction, Finding<'_>) -> bool,
-    /// Whether a **default** run reaches this class often enough that a run
-    /// which did not reach it is evidence about the entry rather than about the
-    /// draw.
+    /// How often this class fires, in hits per million draws, **measured**.
     ///
-    /// The distinction is a measurement and not a preference. The address-size
-    /// class fires about sixty-six times in twenty-four thousand draws, so a run
-    /// that reached it zero times means the predicate stopped matching or the
-    /// defect was fixed, and either way somebody should look. The LDMXCSR class
-    /// fires about once in twenty-five thousand -- four to ten times per two
-    /// hundred thousand, measured across three seeds -- so a zero there means
-    /// the coin came up tails. Asserting reach on the second would be a flaky
-    /// test, and a flaky ratchet is worse than none: it teaches the next reader
-    /// to re-run until green.
-    reached_by_a_default_run: bool,
+    /// It decides whether a run that reached the class zero times is evidence
+    /// about the entry or evidence about the draw, and the point of writing it
+    /// as a rate is that the budget then decides, rather than a person. A run
+    /// of `budget` draws expects `budget * rate / 1e6` hits; above
+    /// [`REACH_IS_A_RATCHET_ABOVE`] a zero is a fact about the predicate and is
+    /// asserted, below it a zero is a coin flip and is printed.
+    ///
+    /// This field used to be a `bool` named `reached_by_a_default_run`, and
+    /// exactly one entry set it -- the address-size class, at ~66 per 24,000
+    /// draws. Task 108 fixed that defect and deleted the entry, which left the
+    /// assertion loop iterating over nothing: a ratchet that cannot fail,
+    /// which is a defect this project has a name for. As a rate the same
+    /// machinery still bites, just at the budget the deep runs already use.
+    ///
+    /// Each rate is the **lowest** of the runs that measured it, because the
+    /// number decides when a zero stops being forgiven and erring low errs
+    /// toward the note rather than toward a flaky assertion. `LDMXCSR`: 19 per
+    /// million (19 hits in the 1,000,000-draw run at `REMU64_DIFF_SEED=7`, task
+    /// 106) against 33.5 (67 hits in 2,000,000 at the default seed, task 108).
+    /// The dot products: 1.5 per million (3 hits in 2,000,000, task 108)
+    /// against 2.6 (13 across 5,000,000 over five seeds, task 106).
+    hits_per_million: f64,
 }
+
+/// The expected number of hits above which "this run reached the class zero
+/// times" stops being luck.
+///
+/// Twenty, and the number is doing arithmetic rather than taste: the draws are
+/// independent, so a class with an expectation of 20 is missed entirely with
+/// probability about `e^-20`, or two in a billion runs. A flaky ratchet is
+/// worse than none -- it teaches the next reader to re-run until green -- and
+/// this is where that stops being a risk. It also says what a deep run is
+/// *for*: at the default 24,000 draws neither entry below is asserted, and at
+/// `REMU64_FUZZ_SAMPLES=2000000` the `LDMXCSR` entry is.
+const REACH_IS_A_RATCHET_ABOVE: f64 = 20.0;
 
 static KNOWN_FINDINGS: &[KnownFinding] = &[
     KnownFinding {
-        label: "the address-size override is not applied in 64-bit mode",
-        reason: "`Engine::effective_address` masks the computed address with \
-                 `inst.code_size()`, which iced stamps from the *decoder \
-                 bitness* rather than from the instruction's address size, so a \
-                 0x67-prefixed operand in 64-bit mode is not wrapped at 2^32 at \
-                 all. The function's own doc comment says so, in those words and \
-                 with the same measurement -- `mov rax, 0xFFFFFFF8` then \
-                 `67 8B 40 10` computes 0x1_0000_0008 where hardware reads \
-                 [0x8] -- and `docs/plans/dual-architecture.md` task 4B.2 is the \
-                 open item that would fix it. The sampler reaches it from the \
-                 other end: roughly one draw in three hundred carries a 0x67 \
-                 prefix, the host executes the wrapped address and remu64 \
-                 answers UnmappedMemory above 4 GiB. That this is the largest \
-                 class the first run found, and that it was already written \
-                 down, is the strongest thing that could be said about a new \
-                 instrument.",
-        matches: the_address_size_override_is_ignored,
-        reached_by_a_default_run: true,
-    },
-    KnownFinding {
         label: "LDMXCSR masks a reserved MXCSR the hardware refuses",
-        reason: "LDMXCSR raises #GP for any bit outside MXCSR_MASK, which on \
-                 this host is 0x0000_FFFF -- measured by \
-                 `remu64/tests/mxcsr_mask_test.rs`, which executes a real \
-                 FXSAVE64 to read the mask rather than asserting a constant. \
-                 remu64 loads the value through the same constant but *masks* \
-                 rather than refusing, so a drawn 32-bit word reaches MXCSR \
-                 where the hardware takes an exception. That file's own summary \
-                 says the constant is 'exactly the set of bits the engine will \
-                 let a guest load', which is the behaviour, and it nowhere \
-                 claims the engine faults on the rest. Whether it should is an \
-                 engine decision and belongs in the wave that makes it.",
+        reason: "LDMXCSR raises #GP for any bit outside MXCSR_MASK, which on this host is 0x0000_FFFF -- measured by `remu64/tests/mxcsr_mask_test.rs`, which executes a real FXSAVE64 to read the mask rather than asserting a constant. remu64 loads the value through the same constant but *masks* rather than refusing. That is a decision and not an oversight, and it is argued where the code is: see the paragraph headed 'The reserved bits are a #GP, not a mask' on `xrstor_mxcsr` in `remu64/src/engine/instructions/system.rs`, which says why XRSTOR faults and why LDMXCSR and FXRSTOR do not, which task 108 re-examined against this sampler's measurement and reaffirmed, and which names the one measurement that would overturn it. `tests/mxcsr_test.rs`'s `ldmxcsr_drops_the_reserved_upper_bits` pins the behaviour by name.",
         matches: ldmxcsr_accepts_what_the_hardware_refuses,
-        reached_by_a_default_run: false,
+        hits_per_million: 19.0,
     },
     KnownFinding {
         label: "the dot products' NaN propagation is not architecturally pinned",
-        reason: "`dot_product` in \
-                 `remu64/src/engine/instructions/sse_conversion.rs` argues this \
-                 at length and measured it on this host: DPPS's add tree is \
-                 `(T0+T1) + (T2+T3)` in the SDM, and VDPPS on this silicon \
-                 writes `Temp2+Temp3` to element 0 and `Temp3+Temp2` to elements \
-                 2 and 3, which differ when the two half-sums are different \
-                 NaNs. remu64 follows the SDM; the differential rows in \
-                 `vex_vector_forms.rs` and `final_forms.rs` constrain their \
-                 draws so that they compare the arithmetic and not the NaN \
-                 payload, and `tests/dpps_test.rs` holds the exact cases. A \
-                 sampler has no per-family constraint to apply, so it reaches \
-                 the NaN operands the rosters shape away -- eight DPPS, three \
-                 VDPPS and two DPPD divergences in five million draws, every one \
-                 of them two different NaN payloads rather than two different \
-                 numbers. The DPPD pair is the part worth passing on: that \
-                 comment says DPPD *is* pinned and that this silicon agrees, and \
-                 `dppd xmm4,xmm1,7Ah` at REMU64_DIFF_SEED=7 is a draw where it \
-                 does not -- remu64 returns the first product's NaN, which is \
-                 what `Temp1 + Temp2` gives, and the host returns the second's. \
-                 The predicate is the four mnemonics rather than 'a NaN reached \
-                 the tree', so a DP divergence on ordinary numbers would be \
-                 hidden here; the constrained rosters above are what still \
-                 compare that, bit for bit.",
+        reason: "The SDM settles this one and settles it as *unspecified*: the DPPS and DPPD entries both say the NaN forwarding rules of Vol. 1 table 4-7 'do not cover horizontal prioritization of NaNs', that horizontal propagation of NaNs to the destination and their positioning there 'is implementation dependent', and that all the architecture promises is that at least one NaN reaches the destination. The intermediate adds are exactly that horizontal step, so which source NaN survives is not an architectural fact and two answers can both be right. remu64 follows the SDM's pseudocode; this silicon does not, for both members of the family. `dot_product` in `remu64/src/engine/instructions/sse_conversion.rs` carries the reproduction for each, the differential rows in `vex_vector_forms.rs` and `final_forms.rs` constrain their draws so they compare the arithmetic rather than the payload, and `tests/dpps_test.rs` holds the exact cases. A sampler has no per-family constraint to apply, so it reaches the NaN operands the rosters shape away -- eight DPPS, three VDPPS and two DPPD divergences in five million draws, every one of them two different NaN payloads rather than two different numbers. The predicate is the four mnemonics rather than 'a NaN reached the tree', so a DP divergence on ordinary numbers would be hidden here; the constrained rosters above are what still compare that, bit for bit.",
         matches: the_dot_product_tree_is_unpinned,
-        reached_by_a_default_run: false,
+        hits_per_million: 1.5,
     },
 ];
 
@@ -1089,36 +1091,6 @@ fn the_dot_product_tree_is_unpinned(inst: &Instruction, finding: Finding<'_>) ->
         inst.mnemonic(),
         Mnemonic::Dpps | Mnemonic::Dppd | Mnemonic::Vdpps | Mnemonic::Vdppd
     ) && matches!(finding, Finding::Diverged)
-}
-
-/// See [`KNOWN_FINDINGS`]. A 32-bit base or index register in 64-bit mode is
-/// exactly what a 0x67 prefix produces, so the predicate reads the prefix off
-/// the operand rather than off the byte stream.
-///
-/// **Two symptoms, one defect, and the second is why this is a function rather
-/// than a `matches!`.** An instruction that *accesses* the unwrapped address
-/// answers `UnmappedMemory` above 4 GiB. `LEA` accesses nothing — it returns
-/// the effective address as its result — so the same missing mask arrives as a
-/// register divergence instead, and a run deep enough to draw
-/// `lea r64, [r32 + disp]` reports it as an unclassified finding unless this
-/// arm exists. The
-/// arm is deliberately narrow: only `LEA`, and only with a 32-bit base or
-/// index, because `LEA` is the one encoding whose result *is* the address.
-/// Widening it to any diverging 0x67 instruction would hide defects that have
-/// nothing to do with 4B.2.
-fn the_address_size_override_is_ignored(inst: &Instruction, finding: Finding<'_>) -> bool {
-    let overridden = inst.memory_base().is_gpr32() || inst.memory_index().is_gpr32();
-    if !overridden {
-        return false;
-    }
-    match finding {
-        Finding::RemuOnlyRefusal(
-            remu64::EmulatorError::UnmappedMemory { .. }
-            | remu64::EmulatorError::PermissionDenied { .. },
-        ) => true,
-        Finding::Diverged => inst.mnemonic() == Mnemonic::Lea,
-        _ => false,
-    }
 }
 
 /// See [`KNOWN_FINDINGS`].
@@ -1604,34 +1576,30 @@ fn the_encoding_space_is_sampled() {
         tally.unclassified
     );
 
-    if budget == DEFAULT_SAMPLES && seed == crate::DEFAULT_SEED {
-        // A known class that stopped matching anything is either a fix nobody
-        // recorded or a predicate that quietly stopped working, and the two
-        // look identical from here -- so the run says which entries were
-        // reached rather than leaving a dead one to pass forever. Asserted only
-        // at the default budget and the default seed, because at any other the
-        // question is about the draw rather than about the entry.
-        //
-        // Only the entries a default run is measured to reach; see
-        // `KnownFinding::reached_by_a_default_run` for why the other kind is
-        // printed rather than asserted.
-        for known in KNOWN_FINDINGS.iter().filter(|k| k.reached_by_a_default_run) {
+    // A known class that stopped matching anything is either a fix nobody
+    // recorded or a predicate that quietly stopped working, and the two look
+    // identical from here -- so the run says which entries were reached rather
+    // than leaving a dead one to pass forever.
+    //
+    // Whether that is an assertion or a note is decided by this run's budget
+    // against the entry's measured rate, not by a flag: see
+    // `KnownFinding::hits_per_million` and `REACH_IS_A_RATCHET_ABOVE`.
+    for known in KNOWN_FINDINGS {
+        let expected = budget as f64 * known.hits_per_million / 1e6;
+        let reached = tally.known.contains_key(known.label);
+        if expected >= REACH_IS_A_RATCHET_ABOVE {
             assert!(
-                tally.known.contains_key(known.label),
-                "no sample matched the known finding '{}', which a default run is measured to reach about sixty-six times. If the defect is fixed, delete the entry and say so; if the predicate stopped matching, that is the failure this check is for",
-                known.label
+                reached,
+                "no sample matched the known finding '{}', which this run's {budget} draws expect to reach about {expected:.0} times at its measured rate of {} per million. If the defect is fixed, delete the entry and say so; if the predicate stopped matching, that is the failure this check is for",
+                known.label, known.hits_per_million
             );
-        }
-        for known in KNOWN_FINDINGS
-            .iter()
-            .filter(|k| !k.reached_by_a_default_run)
-        {
-            if !tally.known.contains_key(known.label) {
-                println!(
-                    "  note: this run did not reach '{}', which it is not expected to every time. Raise REMU64_FUZZ_SAMPLES to ask whether the entry is still live",
-                    known.label
-                );
-            }
+        } else if !reached {
+            println!(
+                "  note: this run did not reach '{}' -- {budget} draws expect only {expected:.1} hits at {} per million, so a zero here is the draw and not the entry. Raise REMU64_FUZZ_SAMPLES past {:.0} to make it a ratchet",
+                known.label,
+                known.hits_per_million,
+                REACH_IS_A_RATCHET_ABOVE * 1e6 / known.hits_per_million
+            );
         }
     }
 }

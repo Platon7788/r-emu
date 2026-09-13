@@ -3100,3 +3100,97 @@ records that rather than patching the number, since a copied count ages exactly 
 says a copied list does. Verified by two injections, restored from a `cp -p` copy: a survivor stripped
 of its `reason:` goes red naming the line and the identity, and a `file:` header commented out goes
 red even though the filename still appears in the new prose table — so prose cannot fake coverage.
+
+### One of the sampler's three divergences was a bug, and the other two are now argued — 2026-09-13
+
+Task 108 acted on the three classes task 106 reported and deliberately did not fix. **They were not
+three bugs, and the main risk in the wave was treating them as three bugs.**
+
+**1. The address-size override — a bug, fixed in both bitnesses (`dual-architecture.md` 4B.2).**
+`engine::address_size_bits(inst, mode)` now derives the wrap width from the register class of
+`memory_base()`/`memory_index()`, falling back to `code_size()` only for a displacement-only
+operand — where iced has already applied the address size to the displacement itself, which is
+measured rather than assumed and is a named case. Wired into `Engine::effective_address` **and into
+the VSIB gather path**, which carried a private copy under a doc comment saying it "mirrors
+`effective_address`" — and it did, defect included. **4B.3 rode with it**: `XLAT` needed no special
+case, because iced describes `Xlat_m8` as memory with `base = (R|E)BX` and `index = AL` at scale 1,
+so the handler became one `calculate_memory_address` call and gained the base width, the wrap and
+the segment prefix at once.
+
+The proof is two-sided. `remu64/tests/address_size_override_test.rs` is ten named cases saying what
+the rule is; `differential/encoding_fuzz.rs` is the processor saying the engine now agrees. **The
+sixty-six refusals a default run produced for this class became sixty-six agreements** — the "host
+ran it, remu64 REFUSED" row went to zero, agreements rose by exactly 4 uniform and 62 shaped, and
+compared mnemonics went 326 → 334. At 2,000,000 draws: 0 unclassified findings, so closing the class
+exposed no second class hiding behind it. Five injections, each restored from a `cp -p` copy: the
+32-bit arm, the 16-bit arm, the fallback, the `XLAT` handler and the gather call site all go red on
+the cases meant to catch them, and re-breaking the 32-bit arm makes the sampler report **66
+unclassified findings** rather than an allowlisted class — which is what deleting the
+`KNOWN_FINDINGS` entry bought.
+
+**2. `LDMXCSR`'s reserved `MXCSR` — re-examined and reaffirmed, with the condition written down.**
+The behaviour is unchanged and no test inverted. What the re-examination settled is *why* masking is
+safe and exactly when it stops being: `MXCSR_MASK` is `0x0000_FFFF` **measured on this host**, so the
+bits masking drops are `MXCSR[31:16]`, reserved on every x86 part and controlling nothing — a
+guest can even see the drop by reading `STMXCSR` back. On a part reporting the SDM's P6-era
+`0x0000_FFBF` the dropped bit would be `DAZ`, and masking would silently stop flushing denormals,
+which is a wrong number rather than a dropped decoration. So the decision is conditional on a
+measurement that already has a test: if `what_the_engine_reports_is_what_this_host_reports` goes red,
+whoever narrows the constant must flip `LDMXCSR` and `FXRSTOR` to `#GP` in the same commit, and the
+two tests that pin the behaviour **invert rather than disappear**. That paragraph now lives on
+`xrstor_mxcsr` beside the asymmetry it qualifies, and the sampler's entry points at it.
+
+**3. The dot products — the SDM settles it, as *unspecified*.** Both the `DPPS` and `DPPD` entries
+say the NaN forwarding rules of Vol. 1 table 4-7 "do not cover horizontal prioritization of NaNs",
+that horizontal propagation and positioning "is implementation dependent", and that the only promise
+is that at least one NaN reaches the destination. The intermediate adds are that horizontal step, so
+two answers can both be right and there is nothing to fix. **The sub-finding was a real defect and it
+was in the comment**: `dot_product` claimed `DPPD` was the pinned member of the family and that this
+silicon agreed. Reproduced directly — `dppd xmm4,xmm1,7Ah` gives `0x7fff…ff` on the host and
+`0x7fff…fe` in remu64, `Temp2`'s payload against `Temp1`'s — both halves were wrong. The comment now
+separates the vertical multiplies (pinned, and the earlier `sse_binary` fix stands) from the
+horizontal adds (not pinned, for both mnemonics), and carries the citation and the reproduction. **No
+engine change**: adjusting the tree to match this host would be picking one permitted answer because
+this machine picked it.
+
+**One ratchet was redesigned rather than lost.** `KnownFinding::reached_by_a_default_run` was a bool
+that exactly one entry set — the address-size class. Deleting that entry would have left the
+assertion loop iterating over nothing: a ratchet that cannot fail. It is now
+`hits_per_million`, a measured rate, and the budget decides: above an expectation of 20 hits
+(`REACH_IS_A_RATCHET_ABOVE`, where a miss is `e^-20`) a zero is asserted, below it a zero is printed
+with the budget that would make it a ratchet. Each rate is the **lowest** of the runs that measured
+it. The `LDMXCSR` entry is therefore a live ratchet from ~1.05M draws upward, verified by a
+2,000,000-draw run that reached it 67 times.
+
+`isa_surface.expected` did not move (md5 `2316aac3de90734130e1e578f938adf9`). No dependency added, no
+floor lowered; `COMPARED_FLOOR` and `MNEMONIC_FLOOR` were left where they are and the +66 is reported
+instead, because those floors are set at roughly a seventh of the measurement to catch collapse, and
+moving them to a high-water mark would be a different policy rather than the same one with a new
+number.
+
+**Verified at merge by probing the one thing the wave left showing only that it passes.** The five
+injections above all break the *engine*, and the wave's check on the redesigned ratchet was a
+2,000,000-draw run that reached `LDMXCSR` 67 times — evidence it fires, not evidence it can fail. The
+controller's two injections went at the classifier instead.
+
+The first broke the predicate: `ldmxcsr_accepts_what_the_hardware_refuses` was made to expect fault
+code `0xC000_0006` instead of `0xC000_0005`, so the class could never be recognised. It went red in
+124 s — **but through the unclassified-findings assertion, `67 divergence(s) no KNOWN_FINDINGS entry
+claims`, which sits earlier in the function**. So a predicate that stops matching is caught by a
+strictly stronger check, and the reach ratchet was still untested.
+
+The second injection is the one that reaches it: a `Refusal` that refuses `LDMXCSR` outright, so the
+class stops **occurring** rather than stops being recognised. Nothing is then misclassified — the run
+printed `findings nobody has written down: 0` — and the reach ratchet was the only thing that could
+notice. It did, naming the entry and its arithmetic: *"no sample matched the known finding 'LDMXCSR
+masks a reserved MXCSR the hardware refuses', which this run's 2000000 draws expect to reach about 38
+times at its measured rate of 19 per million."* Both restored from a `cp -p` copy, md5-verified
+identical to the worktree's.
+
+**What that pins, and what it does not.** The ratchet works and the two checks divide the space
+cleanly: mis-recognition is caught by the strong check at any budget, non-occurrence only by the reach
+ratchet and only above its expectation threshold. At the gate's default 24,000 draws **neither entry
+is armed** — `LDMXCSR` expects 0.46 hits and the dot products 0.036 — so this is a deep-run ratchet
+rather than a gate step, and the file says so in the constant's own doc comment rather than leaving it
+to be discovered. Arming it in the gate would mean a budget forty-four times the current one for the
+cheaper of the two entries.

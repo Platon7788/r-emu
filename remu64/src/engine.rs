@@ -876,6 +876,96 @@ fn unsupported_register(iced_reg: IcedRegister) -> EmulatorError {
     EmulatorError::UnsupportedInstruction(format!("Unsupported register: {:?}", iced_reg))
 }
 
+/// The **address size** of `inst`'s memory operand, in bits — the width at
+/// which the architecture wraps `base + index*scale + disp` before the segment
+/// base is added.
+///
+/// # Why this is not `inst.code_size()`
+///
+/// `code_size()` is the *code segment's* default operand/address size, which
+/// iced stamps from the decoder's bitness and its own documentation calls
+/// informational. The address size is a per-instruction attribute: a `0x67`
+/// prefix moves it one step (64→32 in long mode, 32→16 and 16→32 outside it),
+/// and nothing in `code_size()` records that. Reading the mask off `code_size()`
+/// — which this engine did until `docs/plans/dual-architecture.md` task 4B.2
+/// landed — means a `67`-prefixed operand is never wrapped in Mode64 and is
+/// wrapped at the wrong width in Mode32.
+///
+/// # Why the register class is the authority
+///
+/// The `0x67` prefix and the register file the ModRM/SIB fields name are *the
+/// same decision*: an address-size override is exactly what makes `8B 40 10`
+/// mean `[rax+10h]` rather than `[eax+10h]`. iced reports the outcome of that
+/// decision through [`Instruction::memory_base`] and
+/// [`Instruction::memory_index`], so the class of those registers carries the
+/// address size with no prefix decoding of our own. Measured on iced 1.21, at
+/// bitness 64:
+///
+/// ```text
+///    8B 40 10  ->  mov eax,[rax+10h]   base=RAX   -> 64-bit addressing
+/// 67 8B 40 10  ->  mov eax,[eax+10h]   base=EAX   -> 32-bit addressing
+/// ```
+///
+/// and at bitness 32, `67 8B 47 10` reports `base=BX` — 16-bit addressing.
+///
+/// # The fallback, and why it is not a guess
+///
+/// A displacement-only operand has neither a base nor an index, so there is no
+/// register class to read and the function falls back to `code_size()` — which
+/// is what the whole function used to do, so those encodings are byte-for-byte
+/// unchanged. That is safe rather than merely convenient, because **iced has
+/// already applied the address size to the displacement itself**, also measured
+/// at bitness 64:
+///
+/// ```text
+///    8B 04 25 00 00 00 80  ->  mov eax,[0FFFFFFFF80000000h]  (disp32 sign-extended)
+/// 67 8B 04 25 00 00 00 80  ->  mov eax,[80000000h]           (disp32 zero-extended)
+/// ```
+///
+/// The 32-bit form is already wrapped, so masking it at 64 bits is the identity
+/// and masking it at 32 would be too. The 64-bit form must *not* be masked at
+/// 32, and the fallback does not.
+///
+/// `RIP` and `EIP` are named explicitly because neither is a GPR: iced resolves
+/// an IP-relative operand to an absolute address at decode time and, for the
+/// `67`-prefixed `EIP` form, has already truncated it to 32 bits — so both arms
+/// are the identity here and exist to say which width applies rather than to
+/// change an address. (`EIP` as a base is refused upstream today:
+/// `map_iced_register` has no `EIP`, so `convert_register` returns
+/// `UnsupportedInstruction` before this function's answer is used. A refusal is
+/// honest, and turning it into an execution is its own item — see this
+/// function's callers and the task 108 report.)
+///
+/// `mode` serves only the `CodeSize::Unknown` arm, which no decoded instruction
+/// reaches — iced stamps the field from the decoder's bitness — and which is
+/// kept so the function is total rather than because it fires.
+pub(crate) fn address_size_bits(inst: &Instruction, mode: EngineMode) -> u32 {
+    for reg in [inst.memory_base(), inst.memory_index()] {
+        match reg {
+            IcedRegister::RIP => return 64,
+            IcedRegister::EIP => return 32,
+            r if r.is_gpr64() => return 64,
+            r if r.is_gpr32() => return 32,
+            r if r.is_gpr16() => return 16,
+            // A vector index (VSIB) says nothing about the address size; the
+            // base register does, and it is the other half of this loop.
+            _ => {}
+        }
+    }
+
+    use iced_x86::CodeSize;
+    match inst.code_size() {
+        CodeSize::Code16 => 16,
+        CodeSize::Code32 => 32,
+        CodeSize::Code64 => 64,
+        CodeSize::Unknown => match mode {
+            EngineMode::Mode16 => 16,
+            EngineMode::Mode32 => 32,
+            EngineMode::Mode64 => 64,
+        },
+    }
+}
+
 struct ExecutionContext<'a, H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> {
     engine: &'a mut Engine<M, PS>,
     hooks: &'a mut H,
@@ -3166,22 +3256,24 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// in bits 32-63 and hits "Memory not mapped" for an address that
     /// hardware would have wrapped.
     ///
-    /// **What the mask actually reads, which is not the address size.**
-    /// It reads `inst.code_size()`, which iced stamps from the *decoder
-    /// bitness* — its own docs call the field informational. So the
-    /// width is the mode's default and **does not move with a `0x67`
-    /// prefix**: there is no path on which a 16-bit mask is applied, and
-    /// in Mode64 a `67`-prefixed 32-bit address is not wrapped at all.
-    /// Measured, not inferred: in Mode64, `mov rax, 0xFFFFFFF8` followed
-    /// by `67 8B 40 10` computes `0x1_0000_0008` and returns
-    /// `UnmappedMemory`, where hardware reads `[0x8]`.
+    /// **The width comes from [`address_size_bits`]**, which reads the
+    /// register class of `memory_base()`/`memory_index()` — the same
+    /// decision the `0x67` prefix makes — and falls back to
+    /// `inst.code_size()` only when the operand names neither. That
+    /// function's doc comment carries the measurement and the reason.
     ///
-    /// This comment used to claim the opposite ("16 bits under a 0x67
-    /// prefix"), describing behaviour the function has never had. The
-    /// fix is an address-size attribute derived from the register class
-    /// of `memory_base()`/`memory_index()` — `docs/plans/dual-architecture.md`
-    /// task 4B.2, which is open. Until it lands, this is the honest
-    /// description.
+    /// **Two revisions of this comment were wrong before that landed, in
+    /// opposite directions, and the history is the point.** The first
+    /// claimed "32 bits in Mode32 by default, 16 bits under a `0x67`
+    /// prefix", describing behaviour the function has never had. The
+    /// second replaced it with an honest description of the defect — the
+    /// mask read `code_size()`, so in Mode64 `mov rax, 0xFFFFFFF8`
+    /// followed by `67 8B 40 10` computed `0x1_0000_0008` and returned
+    /// `UnmappedMemory` where hardware reads `[0x8]` — and named
+    /// `docs/plans/dual-architecture.md` task 4B.2 as the item that would
+    /// make the first sentence true. 4B.2 has now landed, and that exact
+    /// sequence is a named case in `tests/address_size_override_test.rs`
+    /// rather than a sentence in a comment.
     ///
     /// Segment bases are NOT truncated: Windows FS on x86 points at
     /// TEB in the full 32-bit linear address space; GS on x64 uses
@@ -3213,17 +3305,7 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             }
         }
 
-        use iced_x86::CodeSize;
-        let addr_bits: u32 = match inst.code_size() {
-            CodeSize::Code16 => 16,
-            CodeSize::Code32 => 32,
-            CodeSize::Code64 => 64,
-            CodeSize::Unknown => match self.engine.mode {
-                EngineMode::Mode16 => 16,
-                EngineMode::Mode32 => 32,
-                EngineMode::Mode64 => 64,
-            },
-        };
+        let addr_bits = address_size_bits(inst, self.engine.mode);
         if addr_bits < 64 {
             addr &= (1u64 << addr_bits) - 1;
         }

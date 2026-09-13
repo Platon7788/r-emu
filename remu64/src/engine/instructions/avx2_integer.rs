@@ -62,7 +62,7 @@ use crate::cpu::Register;
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
-use iced_x86::{CodeSize, Instruction, OpKind, Register as IcedRegister};
+use iced_x86::{Instruction, OpKind, Register as IcedRegister};
 
 /// Wrapping add/sub at `lane_bits`-wide lanes (8, 16, 32 or 64). `u128` is wide
 /// enough that the widest lane (64 bits) never risks overflowing the
@@ -1926,19 +1926,6 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         }
     }
 
-    /// The instruction's address size in bits (16/32/64), used to wrap an
-    /// effective address the way real x86 does at the address-size boundary —
-    /// mirrors [`ExecutionContext::effective_address`]. Gather is only ever
-    /// encoded in 32- or 64-bit code, so an `Unknown` code size (never seen on
-    /// a decoded instruction) conservatively falls back to 64 (no wrap).
-    fn addr_bits(inst: &Instruction) -> u32 {
-        match inst.code_size() {
-            CodeSize::Code16 => 16,
-            CodeSize::Code32 => 32,
-            _ => 64,
-        }
-    }
-
     /// VMASKMOV{PS,PD} / VPMASKMOV{D,Q}: a masked move between a vector
     /// register and memory whose per-element MASK is a vector operand — each
     /// element's HIGH bit gates whether that element participates. Both the
@@ -2111,7 +2098,13 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
             base_disp = base_disp.wrapping_add(self.engine.cpu.try_read_reg(base_reg)?);
         }
         let scale = inst.memory_index_scale() as i64;
-        let addr_bits = Self::addr_bits(inst);
+        // The same address-size attribute the scalar path wraps at, from the
+        // same function: a VSIB operand's *base* is a GPR whose class carries
+        // the address size exactly as it does anywhere else, and the vector
+        // index carries none. This used to be a local copy that read
+        // `inst.code_size()`, with a doc comment saying it "mirrors
+        // `effective_address`" — which it did, including the defect 4B.2 closed.
+        let addr_bits = crate::engine::address_size_bits(inst, self.engine.mode);
         let seg_base = if inst.has_segment_prefix() {
             self.get_segment_base(inst.segment_prefix())?
         } else {

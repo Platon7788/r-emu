@@ -424,21 +424,36 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    pub(crate) fn execute_xlat(&mut self, _inst: &Instruction) -> Result<()> {
-        // XLAT: Table lookup translation
-        // AL = [DS:RBX + AL] (64-bit mode)
-        // AL = [DS:EBX + AL] (32-bit mode)
-        // AL = [DS:BX + AL] (16-bit mode)
-
-        // Get AL value as index
-        let al = self.engine.cpu.read_reg(Register::AL) as u8;
-
-        // In 64-bit mode, use RBX as base
-        // TODO: Handle 32-bit and 16-bit modes when needed
-        let base_addr = self.engine.cpu.read_reg(Register::RBX);
-
-        // Calculate effective address: base + zero-extended AL
-        let effective_addr = base_addr.wrapping_add(al as u64);
+    /// `XLAT`/`XLATB`: `AL ← [seg:(r)BX + zero-extended AL]`.
+    ///
+    /// **The address goes through the ordinary memory path, and that is the
+    /// whole of this handler's history.** It used to ignore the instruction
+    /// entirely — `read_reg(RBX)` plus `AL`, with its own `TODO: Handle 32-bit
+    /// and 16-bit modes when needed` — so the base was the full 64-bit `RBX`
+    /// in every mode, and `67 D7` in Mode64 or a plain `D7` in Mode32 read a
+    /// table the architecture never pointed at.
+    ///
+    /// It needs no special case now, because iced already describes `XLAT`'s
+    /// implicit operand as a memory operand and the address-size attribute
+    /// closed in `docs/plans/dual-architecture.md` task 4B.2 reads it. Measured
+    /// on iced 1.21 — `Code::Xlat_m8` in all four combinations:
+    ///
+    /// ```text
+    ///  bitness 64,    D7  ->  base=RBX index=AL      bitness 32,    D7  ->  base=EBX index=AL
+    ///  bitness 64, 67 D7  ->  base=EBX index=AL      bitness 32, 67 D7  ->  base=BX  index=AL
+    /// ```
+    ///
+    /// The index register **is** `AL`, at scale 1, which is exactly the
+    /// zero-extended byte the SDM adds — so `effective_address` computes
+    /// `base + AL`, wraps it at the address size, and adds a segment base if
+    /// the encoding carries a prefix. The old code could do none of the three.
+    ///
+    /// `calculate_memory_address` rather than `effective_address` directly, for
+    /// the `op_kind` check: a decode that did not produce a memory operand is
+    /// a refusal rather than an address computed from whatever was in the
+    /// fields.
+    pub(crate) fn execute_xlat(&mut self, inst: &Instruction) -> Result<()> {
+        let effective_addr = self.calculate_memory_address(inst, 0)?;
 
         // Read byte from memory at effective address
         let value = self.read_memory_sized(effective_addr, 1)? as u8;

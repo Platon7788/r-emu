@@ -94,9 +94,11 @@ fn put_element(dest: &mut [u128; 2], index: u32, bits: u32, value: u64) {
 
 /// `DPPS`/`DPPD` over one 128-bit lane, and their VEX forms over each lane.
 ///
-/// The SDM fixes both the set of products that enter the sum (`imm8[7:4]`) and
-/// the exact add tree, so the arithmetic is done in native precision in
-/// precisely that order rather than as a fold:
+/// The SDM fixes the set of products that enter the sum (`imm8[7:4]`) and
+/// writes the add tree out explicitly, so the arithmetic is done in native
+/// precision in precisely that order rather than as a fold. (What that
+/// pseudocode pins and what it merely writes down are not the same thing — see
+/// the NaN section below, where the difference is the whole point.)
 ///
 /// ```text
 ///   T[i]   = (imm8 bit 4+i) ? src1[i] * src2[i] : +0.0
@@ -104,25 +106,63 @@ fn put_element(dest: &mut [u128; 2], index: u32, bits: u32, value: u64) {
 ///   res[i] = (imm8 bit i) ? T4 : +0.0
 /// ```
 ///
-/// **On a NaN operand `DPPS` and `DPPD` are not the same case, and an earlier
-/// revision of this comment conflated them.**
+/// # NaN operands: the multiplies are pinned, the adds are not — for both
 ///
-/// `DPPD`'s tree is one multiply pair and one add, each an ordinary IEEE
-/// operation whose NaN rule x86 fixes — so it *is* architecturally pinned, and
-/// this silicon agrees with the SDM about it. Every arithmetic step below
-/// therefore goes through [`sse_binary`], which implements that rule
-/// (`src1`'s NaN wins, quieted; an invalid operation yields the indefinite
-/// rather than the host's choice). Before that it used raw `*` and `+`, so
-/// remu64 returned **source 2's** NaN where the hardware returns source 1's,
-/// and the oracle case that would have caught it was constrained away instead —
-/// found by the review of the commit that added the case.
+/// **The SDM says so in as many words**, in identical sentences in the `DPPS`
+/// and `DPPD` entries: both "follow the NaN forwarding rules stated in the
+/// Software Developer's Manual, vol. 1, table 4-7", those rules "do not cover
+/// horizontal prioritization of NaNs", horizontal propagation of NaNs to the
+/// destination and their positioning there "is implementation dependent", and
+/// the only guarantee is that at least one NaN reaches the destination.
 ///
-/// `DPPS` is the one that is genuinely not pinned: measured on this host,
-/// `VDPPS` writes `Temp2+Temp3` to destination element 0 and `Temp3+Temp2` to
+/// The two halves of the tree land on opposite sides of that sentence:
+///
+/// * **The multiplies are vertical**, lane against lane, so table 4-7 applies
+///   and the answer is fixed. Every arithmetic step below goes through
+///   [`sse_binary`], which implements it (`src1`'s NaN wins, quieted; an
+///   invalid operation yields the indefinite rather than the host's choice).
+///   Before that it used raw `*` and `+`, so remu64 returned **source 2's** NaN
+///   where the hardware returns source 1's, and the oracle case that would have
+///   caught it was constrained away instead — found by the review of the commit
+///   that added the case. That fix stands and is the pinned part.
+/// * **The intermediate adds are the horizontal step** the SDM declines to
+///   specify. Which of two different NaN payloads survives the sum of two
+///   products is therefore not an architectural fact, and remu64 and the
+///   silicon may both be right while disagreeing.
+///
+/// **An earlier revision of this comment claimed `DPPD` was the pinned one of
+/// the two and that this silicon agreed with the SDM about it. Both halves of
+/// that were wrong, and `tests/differential/encoding_fuzz.rs` is what found
+/// it** — the sampler has no per-family constraint, so it reached the operands
+/// the rosters shape away. Reproduced directly, `dppd xmm4,xmm1,7Ah` with
+/// `xmm4 = 0x7ff7ffffffffffff_267cd0f270749b14` and
+/// `xmm1 = 0xfff8000000000000_7ff7fffffffffffe`:
+///
+/// ```text
+///   Temp1 = src1[0]*src2[0]  quiets src2's SNaN  -> 0x7ffffffffffffffe
+///   Temp2 = src1[1]*src2[1]  quiets src1's SNaN  -> 0x7fffffffffffffff
+///   SDM:  the two products added in that order  =>  the first one's payload,
+///                                                   0x...fe   (remu64)
+///   host: 0x7fffffffffffffff0000000000000000  =>  the second one's payload
+/// ```
+///
+/// (The SDM has renamed those intermediates across revisions — `Temp1`/`Temp2`
+/// then `Temp3` in one, `Temp1[63:0]`/`Temp1[127:64]` then `Temp2` in another —
+/// so the text above names them by position instead.)
+///
+/// `DPPS` diverges the same way and was already measured: `VDPPS` on this
+/// silicon writes `Temp2+Temp3` to destination element 0 and `Temp3+Temp2` to
 /// elements 2 and 3, disagreeing with the SDM's single `Temp4` when the two
-/// half-sums are different NaNs. remu64 follows the SDM, and the `VDPPS`
-/// differential rows constrain their draws rather than comparing NaNs bit for
-/// bit. See `tests/differential/vex_vector_forms.rs` and `tests/dpps_test.rs`.
+/// half-sums are different NaNs. So the family is one case and not two, and the
+/// rule is the SDM sentence rather than a per-mnemonic measurement.
+///
+/// **remu64 follows the SDM's pseudocode and is not adjusted to match the
+/// host**, which would be picking one permitted answer because this machine
+/// picked it. The differential rows in `tests/differential/vex_vector_forms.rs`
+/// and `final_forms.rs` constrain their draws so they compare the arithmetic
+/// rather than the payload, `tests/dpps_test.rs` holds the exact cases, and the
+/// `KNOWN_FINDINGS` entry in `tests/differential/encoding_fuzz.rs` is where the
+/// sampler's ~13-in-5,000,000 sightings are accounted for.
 fn dot_product<T>(src1: u128, src2: u128, imm8: u8) -> u128
 where
     T: SseFloat + Default + std::ops::Add<Output = T> + std::ops::Mul<Output = T>,

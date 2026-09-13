@@ -892,6 +892,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // image). It is the same constant FXSAVE and XSAVEC64 write at offset
         // 28, so what this engine reports and what it accepts cannot drift
         // apart.
+        //
+        // The divergence that costs is measured, at about 19 sightings per
+        // million draws of `tests/differential/encoding_fuzz.rs`, and the
+        // decision to keep masking anyway -- together with the one measurement
+        // that would overturn it -- is argued in full on `xrstor_mxcsr` below,
+        // under "The reserved bits are a #GP, not a mask".
         if inst.op_count() != 1 || inst.op_kind(0) != OpKind::Memory {
             return Err(EmulatorError::UnsupportedInstruction(
                 "LDMXCSR requires a single memory operand".to_string(),
@@ -1375,6 +1381,40 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// what a guest wants told about. Whether the other two should follow is
     /// a decision for whoever revisits `mxcsr_test.rs`, not something this
     /// handler may make on their behalf.
+    ///
+    /// ## Re-examined 2026-09-13 (task 108) and reaffirmed, with the condition
+    ///
+    /// Half of that distinction is gone: **the `LDMXCSR` divergence is measured
+    /// now too.** `tests/differential/encoding_fuzz.rs`, which draws bytes
+    /// rather than working from a list, hits it about **19 times per million
+    /// draws** — the host raises `#GP` on a drawn word with a bit outside
+    /// `MXCSR_MASK`, remu64 masks the bit and runs on — and carries it as a
+    /// `KNOWN_FINDINGS` entry pointing back at this paragraph. So the reason to
+    /// look again is real. It is not by itself a reason to reverse, and the
+    /// behaviour is unchanged.
+    ///
+    /// What the re-examination did settle is **why the masking is safe, and
+    /// exactly when it stops being**. [`MXCSR_MASK`] is `0x0000_FFFF` here, and
+    /// that is not a chosen constant: `mxcsr_mask_test.rs` executes a real
+    /// `FXSAVE64` and `what_the_engine_reports_is_what_this_host_reports` fails
+    /// loudly if this host ever reports something else. At that value the bits
+    /// masking drops are exactly `MXCSR[31:16]`, which are reserved on every
+    /// x86 processor and control nothing — so dropping them cannot change an
+    /// arithmetic result, and a guest that cares can see the drop by reading
+    /// `STMXCSR` back. Masking is honest there in a way it would **not** be if
+    /// the constant were narrower. On a part that reports the SDM's P6-era
+    /// `0x0000_FFBF`, the dropped bit is `DAZ`: masking would silently stop
+    /// flushing denormals, which is a wrong number rather than a dropped
+    /// decoration, and this engine's fifth rule — refuse rather than guess —
+    /// would then require the `#GP`.
+    ///
+    /// **So the decision is conditional on a measurement, and the measurement
+    /// has a test.** If `what_the_engine_reports_is_what_this_host_reports`
+    /// ever goes red, whoever narrows `MXCSR_MASK` must flip `LDMXCSR` and
+    /// `FXRSTOR` to `#GP` in the same commit — at which point
+    /// `ldmxcsr_drops_the_reserved_upper_bits` and
+    /// `the_reported_mask_is_the_set_of_bits_a_guest_can_load` **invert rather
+    /// than disappear**, because the question they answer does not go away.
     fn xrstor_mxcsr(
         &mut self,
         addr: u64,
