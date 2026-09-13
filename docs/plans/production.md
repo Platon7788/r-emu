@@ -1106,7 +1106,7 @@ distinct cases, with a floor under each. What has *not* changed is the shape: th
   what `counters32.rs` separates is ECX from **CX**), and `Leavew`/`Enterw` decode identically in
   64-bit mode leaving only an unreachable stack-pointer wrap. Both rejections were re-proved by the
   reviewer's own mutations rather than accepted.
-- [~] **X9. Decide what the uncovered `CODE32` rows are owed** — a rule, not a case each. **The rule is built and is a machine check** (`differential/mode_probe.rs`); what is left is the residue. Live numbers, re-taken 2026-09-08 after task 76 (`2325f99`): **496 covered** (was 345), 1,640 uncovered of which **1,566 are twin-covered**, and a **74-row residue** (was 221) — 59 with no twin row, 6 `moffs`, 3 `IRET`/`UD2`, 6 whose twin is covered only as scaffolding. The 59 are argued in `mode32_forms.rs` as cases that *cannot* be written, so they stay in the gap list rather than becoming a widened exemption. 146 of the 147 rows closed were x87, run in the mode rather than promoted from a CODE64 twin, because the stub transfers no FPU state and no x87 CODE64 row can be a case's whole blob. **Do not hand-carry those five numbers**; `census.rs` prints them.
+- [~] **X9. Decide what the uncovered `CODE32` rows are owed** — a rule, not a case each. **The rule is built and is a machine check** (`differential/mode_probe.rs`); what is left is the residue. Live numbers, re-taken 2026-09-13 by task 114 on top of `8f8f232`: **514 covered** (was 496), 1,622 uncovered of which **1,564 are twin-covered**, and a **58-row residue** (was 74) — 49 with no twin row, 3 `IRET`/`UD2`, 6 whose twin is covered only as scaffolding, and **0 `moffs`**, that class now being empty. Task 114 closed 16 of the 74 with cases that run in the mode and found that two of the three arguments the 74 rested on were untested claims rather than measurements: the `moffs` six were writable all along, and the ten `PUSH Sreg` rows were held back by a sentence about the excursion's selectors that is wrong about five of the six. What is left is argued in `mode32_forms.rs`, and the 47-row 16-bit-branch block is argued there **and** pinned against the SDM in `remu64/tests/mode32_near_branch_test.rs`, since the oracle cannot reach it. 146 of the 147 rows closed were x87, run in the mode rather than promoted from a CODE64 twin, because the stub transfers no FPU state and no x87 CODE64 row can be a case's whole blob. **Do not hand-carry those five numbers**; `census.rs` prints them.
   (1,838 when this was written; P1.14's four 32-bit XSAVE rows are the difference.)
   With the CODE64 gap list down to P1.14's seven rows, the census's remaining number is the 32-bit one,
   and taking it literally would be a mistake: the great majority of those rows reach a handler that
@@ -3557,3 +3557,85 @@ write to `RSP`/`ESP`/`SP` across `remu64/src` returns **nothing** outside `write
 `Executes`**, the nine `L{ss,fs,gs}_r{16,32,64}` at CODE64 and the six `r{16,32}` forms at CODE32.
 Counted in the merged tree: `Executes` **4672 → 4687**, `NoArm` **1283 → 1268**. Its md5 moves to
 `4f7528e4bfb01052930705887aea520e`, and that is the constant future briefs must quote.
+
+
+## Task 114 — the CODE32 residue: 74 measured, 58 left, and two of the three "cannot" arguments were untested — 2026-09-13
+
+Branch `task-114-code32-residue` from `8f8f232`, worktree `D:\claude-tmp\task-114-code32-residue`.
+
+**The 74 was right, and it was right for the wrong reasons.** Re-measured before anything was read
+out of a document, and it came back 74 with the recorded class breakdown exactly — 59 no-twin, 6
+twin-scaffolding-only, 6 not-the-same-encoding, 3 not-straight-line. Task 113's six new `CODE32`
+`LFS`/`LGS`/`LSS` rows went into the *exemption* list rather than the residue, which is why the
+number did not move under it.
+
+**16 rows closed with cases that run in 32-bit mode**, and the whole of the finding is that two of
+the three "this cannot be written" arguments in `mode32_forms.rs`'s header had never been measured:
+
+* **The six `moffs` rows** — the entire `not-the-same-encoding` class, now empty. Nothing had ever
+  said they could not be written; they were simply behind the class label. `Harness::mode32_data_base`
+  already existed for `decode.rs`'s absolute-`disp32` cases and is the whole mechanism.
+* **The ten `PUSH Sreg` rows.** The header said the excursion "runs under selectors it installs
+  itself", so seeding remu64 with this thread's would hand the two engines different inputs. Measured
+  by pushing each of the six segment registers inside the excursion and reading the bytes back: the
+  far jump loads **CS and nothing else**, so five of the six are exactly what `oracle::host_selectors`
+  reads and the sixth is `COMPAT32_CS`.
+
+**The measurement that made the other six of those ten writable is the one worth keeping.** A 32-bit
+`PUSH Sreg` has an architecturally undetermined upper half — the SDM permits either a zero-extend or
+a 16-bit move — and **the two engines take different branches of that permission**: over a scratch
+page of `0xAA`, this host's `push cs` leaves `23 00 AA AA` and remu64's leaves `23 00 00 00`. Neither
+is wrong. `Case::zeroing` blanks the slot after the draw, so the undetermined bytes are made
+determined rather than excluded from the comparison, and what is left under test is the whole of what
+the architecture specifies. Injection M2 — drop the `zeroing` — is six red rows on those two bytes.
+
+**The 47-row 16-bit near-branch block is confirmed unreachable by the oracle, with a third obstacle
+nobody had written down.** `oracle.rs`'s "faults inside the 32-bit excursion" exemption names two:
+a handler that repairs CS as well as RIP, and `DISPATCH_HEADROOM`. There is a third, and it is first
+in the path: `veh.rs`'s handler decides whether a fault is its own by testing the faulting *address*
+against the armed code page, and a truncated 16-bit branch target is below `0x10000` — outside every
+window, so the handler declines it and the process dies. A compat-mode fault could be recognised by
+its `CONTEXT.SegCs` instead, which is a discriminator nothing else in this process can produce.
+
+**What the block got instead is `remu64/tests/mode32_near_branch_test.rs`**, four hand-written tests
+over thirteen encodings, and it is not a substitute for a hardware comparison and says so at the top.
+remu64 gets the rule right — measured, not assumed, and the negative result matters because this is
+the mode where task 113 found ten of eleven stack-pointer writers wrong. Three engine injections,
+one failing test each and a different one each.
+
+**No row was exempted.** `CODE32_EXEMPT_CEILING` is untouched at 131. `SGDT`/`SIDT m16&32` remain in
+the gap list with the argument for exempting them written down and deliberately not taken — it is the
+same measured argument their `CODE64` siblings already carry, and taking it would also owe the
+`the_population_nothing_checks` ratchet a hand-written pin.
+
+**Three floors came down and nothing was lost.** `CODE32_TWIN_FLOOR` 1566 → 1564,
+`CODE32_TWIN_FLOOR_ANY_HOST` 1086 → 1084, `CODE32_PROBED_FLOOR` 1575 → 1567. Every departing row is
+named in the constant's doc comment and arrived in `CODE32_COVERED_FLOOR`, which is the rule
+`CODE32_TWIN_FLOOR` already wrote for itself after task 76. Covered 496 → 514, solo 282 → 300, Mode32
+tests 43 → 45, Mode32 cases 546 → 564. Nothing under `remu64/src` changed, so `perf.recorded` did
+not move and neither did `isa_surface.expected`.
+
+**Verified at merge by re-running the census on the merged tree and checking the arithmetic of the
+floors that fell**, since lowering one is the single thing the brief forbade except under a written
+rule. Measured here: covered **496 → 514**, residue **74 → 58**, twin **1566 → 1564**, probed
+**1575 → 1567**, solo **282 → 300**, Mode32 **43/546 → 45/564**. `514 − 496 = 18 = 16` new cases `+ 2`
+promoted out of twin coverage; twin fell by exactly those two; probed fell by eight, being the same two
+plus the six `moffs` rows the probe had been running and rejecting. **Every departing row arrives in
+the covered set and the sums close**, which is what the `CODE32_TWIN_FLOOR` rule asks for. The class
+`not-the-same-encoding` is gone entirely.
+
+**And the raised floor was probed to see whether it is a ratchet or a number.** Dropping one entry —
+`Pushd_GS` — from the new roster turns **two** checks red at once, and the second names the failure
+mode that matters: *"Mode32 case coverage fell to 563 distinct cases, below the floor of 564, while 45
+tests still reach the path — **so a roster was hollowed out rather than unhooked**."* A check that only
+counted tests would have stayed green while the roster was gutted. Restored from a `cp -p` copy,
+md5-identical.
+
+**One controller suspicion raised and answered by the code rather than by the comment.** `zeroing` is
+applied as `(PUSH_SLOT, 4)` — the whole four-byte slot, not the two undetermined bytes — which reads
+like it stops comparing the selector itself. It does not: `Case::zeroed` fills the drawn **stack
+input** after the draw and before either engine runs, so both start from zeros and the comparison is
+untouched. The host's 16-bit move leaves an upper half that is already zero; remu64's zero-extend
+writes zero; the selector bytes are compared in full. An assertion refuses a window outside the
+compared stack, and it is applied in both modes deliberately, on the argument that a builder silently
+doing nothing in one mode is the defect `Case::cl_max` refuses loudly.

@@ -75,10 +75,10 @@ pub fn run(
     // Unconditional, because it is inert for every case but those seven: a
     // selector is not part of the compared state, and remu64 keeps a segment's
     // base separately from its selector and leaves every base at zero, so no
-    // address computation on either side moves. Only in 64-bit mode: the
-    // Mode32 excursion runs under selectors it installs itself, and seeding
-    // remu64 with this thread's would be handing the two engines different
-    // values rather than the same one.
+    // address computation on either side moves. `run_mode32` does the same
+    // thing with one selector changed; the paragraph that used to stand here
+    // said the excursion "runs under selectors it installs itself" and was
+    // wrong about five of the six. See [`run_mode32`].
     let sel = super::oracle::host_selectors();
     for (reg, value) in [
         (Register::CS, sel.cs),
@@ -164,6 +164,30 @@ pub fn run_mode32(
     // changes nothing; for those it is the whole point of the case. See
     // `Case::rounding`.
     engine.cpu.mxcsr = state.mxcsr;
+    // The six selectors the *excursion* runs under, so a Mode32 instruction
+    // that reads one is given the same input on both sides. Exactly one of
+    // them differs from the 64-bit path's, and the split is a measurement
+    // rather than a reading of the stub: `mode32_forms.rs`'s
+    // `the_segment_pushes` runs a `push` of each of the six inside the
+    // excursion and reads the bytes back, and what comes out is CS =
+    // `COMPAT32_CS` -- the selector the far jump installed -- with SS, DS, ES,
+    // FS and GS all still holding the values `oracle::host_selectors` reads off
+    // this thread, because the far jump loads CS and nothing else.
+    //
+    // Inert for every case but those twelve, for the reason the 64-bit block
+    // above gives: remu64 keeps a segment's base separately from its selector
+    // and leaves every base at zero, so no address computation moves.
+    let sel = super::oracle::host_selectors();
+    for (reg, value) in [
+        (Register::CS, super::mode32::COMPAT32_CS),
+        (Register::SS, sel.ss),
+        (Register::DS, sel.ds),
+        (Register::ES, sel.es),
+        (Register::FS, sel.fs),
+        (Register::GS, sel.gs),
+    ] {
+        engine.reg_write(reg, value as u64);
+    }
 
     let end = CODE_BASE + insn.len() as u64;
     engine.emu_start(CODE_BASE, end, 0, MAX_STEPS)?;

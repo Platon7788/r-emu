@@ -35,41 +35,71 @@
 //!   instruction `decode.rs` already covers. That file leaves it out because it
 //!   is not a second *decode divergence*, which is what that file is about;
 //!   this one is about encodings with no case behind them, and it is one.
+//! * **The six `moffs` forms** — added by task 114, and the one block here
+//!   that is *not* a no-twin row. They are the census's `not-the-same-encoding`
+//!   class: the `Code` exists at both bitnesses and names a different
+//!   instruction at each, because a `moffs` operand is as wide as the mode's
+//!   address size. The twin rule runs the `CODE64` case's **own bytes** in
+//!   both modes, and those bytes carry an eight-byte address, so there is
+//!   nothing to compose and the row can only be reached by running the
+//!   four-byte encoding in the mode. They are here rather than in a file of
+//!   their own because what they need is this file's machinery — `asm32`,
+//!   `verify_codes32` and a harness-supplied data base — and not because the
+//!   file's first paragraph covers them; it does not, and this bullet is the
+//!   correction.
 //!
 //! # What is deliberately **not** here, and why each cannot be written
 //!
 //! * **Every near branch at 16-bit operand size** — the `_rel16`, `_rel8_16`
 //!   and `_rm16` forms of `Jcc`, `JMP`, `CALL`, `RET`, `LOOP`, `JCXZ` and
-//!   `JECXZ`, 47 rows in all. The SDM is explicit: a near branch taken with a
-//!   16-bit operand size **clears the upper two bytes of EIP**. The excursion's
-//!   code page is placed by `VirtualAlloc`, which never hands out an address
-//!   below 64 KiB, so every one of those branches leaves the code page for an
-//!   address nothing is mapped at — and a fault inside the stub takes the test
-//!   process down rather than failing a case. They are not hard to write; they
-//!   are impossible to *survive*, and moving the code page is not something a
-//!   test can do.
-//! * **`PUSH CS`/`DS`/`ES`/`SS` at both widths**, 10 rows. These read a segment
-//!   register, and the Mode32 side of `remu::run_mode32` deliberately seeds
-//!   none: the excursion runs under selectors it installs itself, so handing
-//!   remu64 this *thread's* would be giving the two engines different inputs
-//!   rather than the same one. `final_forms.rs`'s `the_segment_reads` covers
-//!   the 64-bit direction by seeding what `oracle::host_selectors` reads; the
-//!   32-bit direction needs the excursion's own selectors threaded into the
-//!   Mode32 state transfer, which is a change to the harness rather than a
-//!   case.
+//!   `JECXZ`, 47 rows in all, and still the largest single block of the
+//!   residue. The SDM is explicit: a near branch taken with a 16-bit operand
+//!   size **clears the upper two bytes of EIP**. The excursion's code page is
+//!   placed by `VirtualAlloc`, and the lowest address Windows hands any
+//!   user-mode allocation is `0x10000` — so the truncated target, which is
+//!   below `0x10000` by construction, is an address **no** process on this
+//!   platform can map, not merely one this harness did not. The branch is
+//!   taken, the fetch faults, and the fault is inside the compatibility-mode
+//!   excursion, where `veh.rs`'s net is not armed — see `oracle.rs`'s
+//!   "faults inside the 32-bit excursion" exemption, which names two things
+//!   that would have to be written first: a handler that repairs CS as well as
+//!   RIP, and room below the faulting ESP for the dispatch
+//!   (`DISPATCH_HEADROOM`). Task 114 found a **third**, and it comes first in
+//!   the path: `veh.rs`'s handler decides a fault is its own by testing the
+//!   faulting *address* against the armed code page, and a truncated branch
+//!   target is outside every window this harness could arm — so the handler
+//!   declines it and the process dies before either of the other two is
+//!   reached. A compatibility-mode fault is recognisable by its
+//!   `CONTEXT.SegCs` instead, since no other code in this process runs with
+//!   CS = `COMPAT32_CS`.
+//!   Task 114 measured the other half rather than assuming it — that remu64
+//!   gets the truncation rule right in the place nothing compares it — in
+//!   `remu64/tests/mode32_near_branch_test.rs`.
+//! * (`PUSH CS`/`DS`/`ES`/`SS` at both widths, 10 rows, **were** here. They
+//!   are now [`the_segment_pushes`], and what moved is not the rows but a
+//!   fact: the bullet said the excursion "runs under selectors it installs
+//!   itself", so seeding remu64 with this thread's would be handing the two
+//!   engines different inputs. That was never measured, and it is wrong
+//!   about five of the six — the far jump loads CS and nothing else.)
 //! * **`SGDT`/`SIDT m16&32`**, 2 rows. Their 64-bit siblings are exempt in
 //!   `oracle.rs` because the host stores a live kernel descriptor-table base
 //!   that moves between boots and threads against remu64's zeroed `gdtr`. The
 //!   same fact holds here and the same argument applies; they are left in the
 //!   gap list rather than swept into that exemption, because widening an
-//!   exemption is a decision and this wave has not taken it.
+//!   exemption is a decision and this wave has not taken it. **Task 114 did not
+//!   take it either**, and adds the second half of the cost: `census.rs`'s
+//!   `the_population_nothing_checks` requires every exempt row to be executed
+//!   by some hand-written test in the crate — it went red on task 113 for
+//!   exactly that — so the exemption owes a `Mode32` pin for both rows, which
+//!   is a case each and not a line each.
 
 #![cfg(test)]
 
 use iced_x86::code_asm::*;
-use iced_x86::{Code, Decoder, DecoderOptions};
+use iced_x86::{Code, Decoder, DecoderOptions, OpKind, Register as IcedRegister};
 
 use crate::mode32::host_supports_mode32;
+use crate::oracle::{STACK_LO, STACK_OFF};
 use crate::stack32::verify_codes32;
 use crate::state::{RAX_INDEX, RBX_INDEX};
 use crate::{
@@ -546,5 +576,266 @@ fn the_prefixed_arpl() {
             .defined(ALL)
             .reaching(Mode32Reach::ArplReg { dest: 1, src: 2 }),
     ]);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// The `moffs` block: a different residue class, in the same mode.
+// ---------------------------------------------------------------------------
+
+/// Where the `moffs` cases point, as an offset into the shared data page.
+///
+/// The same two requirements `decode.rs`'s `ABS_OFF` carries — inside the
+/// window both engines compare, clear of the stack the harness installs — and
+/// deliberately a *different* number from it, so that an address computed
+/// wrongly in the same way by both families cannot land on one byte and have
+/// the two agree with each other.
+const MOFFS_OFF: usize = 0x520;
+
+const _: () = {
+    assert!(
+        MOFFS_OFF >= STACK_LO,
+        "the absolute address must be inside the window both engines compare"
+    );
+    assert!(
+        MOFFS_OFF + 4 + 0x100 <= STACK_OFF,
+        "the absolute address must stay clear of the stack the harness installs"
+    );
+};
+
+/// The six `CODE32` `moffs` rows: `MOV AL, moffs8` through `MOV moffs32, EAX`.
+///
+/// # Why these are residue, given that `final_forms.rs` covers the same names
+///
+/// They are the census's `not-the-same-encoding` class, and it is right about
+/// them. `Mov_AL_moffs8` exists at both bitnesses and is a *different
+/// instruction* at each: the `moffs` operand is the whole address, with no
+/// ModRM to modify it, so it is eight bytes wide at `CODE64` and four at
+/// `CODE32`. The twin rule composes a `CODE64` case's hardware comparison with
+/// a probe that runs **that case's own bytes** in both modes; here those bytes
+/// are `A0` followed by eight bytes of address, which at bitness 32 is `A0`
+/// followed by four bytes of address and then four bytes of something else
+/// entirely. There is nothing to compose, and the only way to reach these rows
+/// is to run the four-byte encoding in the mode. That is what this does.
+///
+/// # The address, and why it comes from the harness
+///
+/// `decode.rs`'s absolute-`disp32` reasoning, one encoding along: the address
+/// is part of the encoding, `Mode32Oracle`'s data page is placed at run time,
+/// and `remu::run_mode32` maps the same base — so `mode32_data_base()` is the
+/// one number that names the same byte to both engines. A constant would be
+/// unmapped in one of them and the case would report a fault instead of a
+/// comparison.
+///
+/// Four bytes of address and no ModRM is exactly what [`verify_moffs32`]
+/// checks, because the encoding that would otherwise be tested here is a real
+/// one: `8B 0D <disp32>` reads the same byte through a ModRM and would agree
+/// with the hardware while testing a row these cases are not named for. It is
+/// the same trap `decode.rs` guards from the opposite side.
+///
+/// Three loads and three stores, because the direction is the whole difference
+/// between `A0`/`A1` and `A2`/`A3` — an implementation that read a ModRM `reg`
+/// field to decide it has no ModRM field to read.
+#[test]
+fn the_absolute_accumulator_moves() {
+    if !host_supports_mode32() {
+        return;
+    }
+
+    let mut h = Harness::new();
+    let abs = h.mode32_data_base() + MOFFS_OFF as u64;
+
+    let mut cases = Vec::new();
+    for (name, prefix, opcode, code) in [
+        (
+            "mode32 mov al, [moffs8]",
+            &[][..],
+            0xA0u8,
+            Code::Mov_AL_moffs8,
+        ),
+        (
+            "mode32 mov ax, [moffs16]",
+            &[0x66][..],
+            0xA1,
+            Code::Mov_AX_moffs16,
+        ),
+        (
+            "mode32 mov eax, [moffs32]",
+            &[][..],
+            0xA1,
+            Code::Mov_EAX_moffs32,
+        ),
+        (
+            "mode32 mov [moffs8], al",
+            &[][..],
+            0xA2,
+            Code::Mov_moffs8_AL,
+        ),
+        (
+            "mode32 mov [moffs16], ax",
+            &[0x66][..],
+            0xA3,
+            Code::Mov_moffs16_AX,
+        ),
+        (
+            "mode32 mov [moffs32], eax",
+            &[][..],
+            0xA3,
+            Code::Mov_moffs32_EAX,
+        ),
+    ] {
+        let mut bytes = prefix.to_vec();
+        bytes.push(opcode);
+        bytes.extend_from_slice(&(abs as u32).to_le_bytes());
+        verify_codes32(&bytes, name, &[code]);
+        verify_moffs32(&bytes, name, abs);
+        cases.push(Case::mode32(name, bytes).reaching(Mode32Reach::Data { offset: MOFFS_OFF }));
+    }
+
+    h.run_all(cases);
+    h.finish();
+}
+
+/// Pin that a `CODE32` `moffs` blob really is the ModRM-less absolute form, and
+/// that its address is four bytes rather than eight.
+///
+/// The displacement *size* is the discriminator and the reason this row is not
+/// its `CODE64` namesake: a `moffs` address is as wide as the mode's address
+/// size, so an eight-byte one here would mean the bytes were built for the
+/// other bitness. `final_forms.rs`'s `verify_moffs` asserts the same field
+/// against 8 for exactly the same reason.
+fn verify_moffs32(bytes: &[u8], name: &str, abs: u64) {
+    let mut decoder = Decoder::with_ip(32, bytes, 0, DecoderOptions::NONE);
+    let insn = decoder.decode();
+    assert_eq!(
+        insn.memory_displ_size(),
+        4,
+        "{name}: a 32-bit moffs operand carries a four-byte address; eight \
+         would mean these bytes were built for the other bitness"
+    );
+    assert_eq!(
+        insn.memory_base(),
+        IcedRegister::None,
+        "{name}: a moffs operand has no base register"
+    );
+    assert_eq!(
+        insn.memory_index(),
+        IcedRegister::None,
+        "{name}: a moffs operand has no index register"
+    );
+    assert_eq!(
+        insn.memory_displacement64(),
+        abs,
+        "{name}: the displacement must name the address both engines map"
+    );
+    let mem_op = u32::from(insn.op0_kind() != OpKind::Memory);
+    assert_eq!(
+        insn.op_kind(mem_op),
+        OpKind::Memory,
+        "{name}: one of the two operands has to be the memory one"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Reading a segment register, one mode down.
+// ---------------------------------------------------------------------------
+
+/// Where the `PUSHD` cases blank the slot they are about to push into. See
+/// [`the_segment_pushes`] for the whole of the argument; it is the four bytes
+/// the push lands on, named as an offset from the entry ESP.
+const PUSH_SLOT: i32 = -4;
+
+/// `PUSH CS`/`SS`/`DS`/`ES`/`FS`/`GS` at both operand sizes, in 32-bit mode.
+///
+/// # Why these rows were unreachable until the inputs were measured
+///
+/// `final_forms.rs`'s `the_segment_reads` covers the 64-bit direction by
+/// seeding remu64 with what `oracle::host_selectors` reads off this thread, on
+/// the argument that a selector is an **input** and both engines must be handed
+/// the same one. The 32-bit direction was left out of it, and this file's
+/// header carried the reason: the excursion "runs under selectors it installs
+/// itself", so the thread's would be the wrong values.
+///
+/// That was an argument, not a measurement, and it is wrong about five of the
+/// six. A far `JMP` through an `m16:32` pointer loads **CS** and nothing else,
+/// so inside the excursion SS, DS, ES, FS and GS still hold exactly what
+/// `host_selectors` reads, and CS holds [`COMPAT32_CS`]. Measured by pushing
+/// each of the six in the excursion and reading the bytes back before any of
+/// this was written; `remu.rs`'s `run_mode32` seeds those six values, and the
+/// comment there says where they come from.
+///
+/// # Why every `PUSHD` case blanks its slot first, which is the delicate part
+///
+/// **The upper two bytes of a 32-bit `PUSH Sreg` are not architecturally
+/// determined, and the two engines genuinely differ on them.** SDM Vol. 2B,
+/// `PUSH`: with a segment-register source and a 32-bit operand size, "either a
+/// zero-extended value is pushed on the stack or the segment selector is
+/// written on the stack using a 16-bit move", and for the second case "all
+/// recent Intel Core and Intel Atom processors perform a 16-bit move, leaving
+/// the upper portion of the stack location unmodified".
+///
+/// Both halves of that were measured here rather than read: over a scratch page
+/// filled with `0xAA`, this host's `push cs` leaves `23 00 AA AA` in the slot
+/// and remu64's leaves `23 00 00 00`. Each is one of the two answers the manual
+/// permits, so **neither engine is wrong and a case comparing those two bytes
+/// would be red for no defect** — which is the `BSWAP r16` situation, and it
+/// would have been silenced by whoever hit it next.
+///
+/// [`Case::zeroing`] is the way out that does not need a change to `compare`:
+/// the four bytes of the slot are blanked *after the draw and before either
+/// engine sees them*, so the host's "unmodified" upper half and remu64's
+/// zero-extended one are both zero and agree. What is left under comparison is
+/// the whole of what the architecture does specify — which selector was
+/// written, that it went to the slot the pointer names, that ESP moved by four,
+/// and that nothing else on the page moved. The undetermined bytes are excluded
+/// by making them determined, not by excluding them from the comparison.
+///
+/// The `PUSHW` forms need none of that: two bytes are written and two bytes are
+/// specified, and remu64 and this host agree on them byte for byte.
+///
+/// # Why all six registers at both widths, and not only the ten residue rows
+///
+/// `Pushw_FS` and `Pushw_GS` are already twin-covered at `CODE32` — `PUSH FS`
+/// and `PUSH GS` exist in 64-bit mode, so those two have a twin and the other
+/// ten do not. They are in the roster anyway, for the reason task 113's
+/// nine-way `LFS` loop is nine-way: a roster that names four of six registers
+/// invites a later reader to tidy it down to the ones that were "needed", and
+/// the segment a `PUSH` names is the whole content of these encodings.
+#[test]
+fn the_segment_pushes() {
+    if !host_supports_mode32() {
+        return;
+    }
+
+    let mut cases = Vec::new();
+    for (label, wide, narrow) in [
+        ("cs", &[0x0Eu8][..], Code::Pushd_CS),
+        ("ss", &[0x16][..], Code::Pushd_SS),
+        ("ds", &[0x1E][..], Code::Pushd_DS),
+        ("es", &[0x06][..], Code::Pushd_ES),
+        ("fs", &[0x0F, 0xA0][..], Code::Pushd_FS),
+        ("gs", &[0x0F, 0xA8][..], Code::Pushd_GS),
+    ] {
+        let name = format!("mode32 push {label} (32-bit operand)");
+        let bytes = wide.to_vec();
+        verify_codes32(&bytes, &name, &[narrow]);
+        cases.push(Case::mode32(name, bytes).zeroing(PUSH_SLOT, 4));
+    }
+    for (label, wide, narrow) in [
+        ("cs", &[0x66u8, 0x0E][..], Code::Pushw_CS),
+        ("ss", &[0x66, 0x16][..], Code::Pushw_SS),
+        ("ds", &[0x66, 0x1E][..], Code::Pushw_DS),
+        ("es", &[0x66, 0x06][..], Code::Pushw_ES),
+        ("fs", &[0x66, 0x0F, 0xA0][..], Code::Pushw_FS),
+        ("gs", &[0x66, 0x0F, 0xA8][..], Code::Pushw_GS),
+    ] {
+        let name = format!("mode32 push {label} (16-bit operand)");
+        let bytes = wide.to_vec();
+        verify_codes32(&bytes, &name, &[narrow]);
+        cases.push(Case::mode32(name, bytes));
+    }
+
+    let mut h = Harness::new();
+    h.run_all(cases);
     h.finish();
 }

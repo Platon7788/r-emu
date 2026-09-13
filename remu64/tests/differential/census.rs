@@ -376,7 +376,9 @@ const BYTES_MARKER: &str = "code-census-bytes:";
 /// because the oracle transfers no FPU state and a case has to build the stack
 /// it operates on, so no x87 `CODE64` row is ever a case's own subject and
 /// every `CODE32` x87 row was `twin-scaffolding-only`.
-const MODE32_FLOOR: usize = 43;
+/// **45 after task 114**: `mode32_forms.rs` gained `the_absolute_accumulator_moves`
+/// and `the_segment_pushes`.
+const MODE32_FLOOR: usize = 45;
 
 /// The floor on distinct **cases**, which is the one that notices a roster
 /// being hollowed out rather than unhooked. See the header.
@@ -405,7 +407,9 @@ const MODE32_FLOOR: usize = 43;
 /// double shift at a count of 1 and at no other count, the roster excluded it
 /// from every row, and `ae06a7e` is the handler bug that exclusion hid. Two
 /// more cases against the same two encodings is exactly what closing it costs.
-const MODE32_CASE_FLOOR: usize = 546;
+/// **564 after task 114**: six `moffs` cases and twelve `PUSH Sreg` cases, both
+/// rosters in `mode32_forms.rs`.
+const MODE32_CASE_FLOOR: usize = 564;
 
 /// Note that the calling test executed a Mode32 case.
 ///
@@ -1282,7 +1286,14 @@ const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1783;
 /// (`Fnstsw_AX`, `Fnstcw_m2byte`, `And_AX_imm16` and `Mov_rm16_imm16`), which
 /// were twin-covered before and are covered now — see
 /// [`CODE32_TWIN_FLOOR`], which had to come *down* by exactly those four.
-const CODE32_COVERED_FLOOR: usize = 496;
+/// **514 after task 114**, which closed 16 of the 74 residue rows with cases
+/// that run in the mode. Six are the `moffs` block — the whole of the census's
+/// `not-the-same-encoding` class, which is now empty — and ten are `PUSH Sreg`:
+/// `Pushd_CS`/`SS`/`DS`/`ES`/`FS`/`GS` and `Pushw_CS`/`SS`/`DS`/`ES`. The other
+/// two rows of the 18 (`Pushw_FS`, `Pushw_GS`) were twin-covered already and
+/// moved up into this count; see [`CODE32_TWIN_FLOOR`], which is the floor they
+/// left.
+const CODE32_COVERED_FLOOR: usize = 514;
 
 /// The ceiling on exempted `CODE64` rows — the floor's dual.
 ///
@@ -1718,7 +1729,12 @@ const CODE64_SOLO_FLOOR: usize = 2064;
 /// measured 21 for two commits, and writing the rule on the constant is what
 /// that defect's fix did. A floor and not a pin, so a wave that raises the
 /// number is not a red build.
-const CODE32_SOLO_FLOOR: usize = 282;
+/// **300 after task 114**, and all eighteen of the rows it added here are a
+/// case's whole blob: a `moffs` load or store carries its address in the
+/// encoding and a `PUSH Sreg` reads an input the harness seeds, so neither
+/// family needs a preamble to be observable. That is the same fact
+/// `the_segment_reads` records one bitness up.
+const CODE32_SOLO_FLOOR: usize = 300;
 
 /// The floor on `CODE32` rows that are **twin-covered** — X9's rule.
 ///
@@ -1774,7 +1790,20 @@ const CODE32_SOLO_FLOOR: usize = 282;
 /// measured 21 for two commits, and writing the rule on the constant is what
 /// that defect's fix did. A floor and not a pin, so a wave that raises the
 /// number is not a red build.
-const CODE32_TWIN_FLOOR: usize = 1566;
+/// **1,564 after task 114, and this is the sanctioned direction again.** The
+/// rule three paragraphs above is: lower this floor only when every row that
+/// left is named and is shown to have arrived in the covered set. Two rows
+/// left, they are `Pushw_FS` and `Pushw_GS`, and they are in
+/// `mode32_forms.rs`'s `the_segment_pushes` — hardware-compared in this mode
+/// now rather than composed from the other one. [`CODE32_COVERED_FLOOR`] moved
+/// by 18 in the same run, and those two are two of the 18.
+///
+/// They were in that roster on purpose rather than by accident: `PUSH FS` and
+/// `PUSH GS` exist in 64-bit mode and so have twins, where the other ten
+/// `PUSH Sreg` rows do not, and a roster that stopped at the ten would have
+/// covered four of the six segment registers at 16-bit operand size and left
+/// the reader to work out why.
+const CODE32_TWIN_FLOOR: usize = 1564;
 
 /// The part of [`CODE32_TWIN_FLOOR`] that does not depend on AVX-512, and so
 /// holds on every host this suite runs on.
@@ -1806,7 +1835,10 @@ const CODE32_TWIN_FLOOR: usize = 1566;
 /// reason. A floor and not a pin, so a wave that raises the number is not a
 /// red build -- and a wave that moves this one owes the reader the machine
 /// the new number came off.
-const CODE32_TWIN_FLOOR_ANY_HOST: usize = 1086;
+/// **1,084 after task 114**, by the same two rows and for the same reason
+/// [`CODE32_TWIN_FLOOR`] gives: neither `Pushw_FS` nor `Pushw_GS` is an EVEX
+/// encoding, so both numbers move by the same amount.
+const CODE32_TWIN_FLOOR_ANY_HOST: usize = 1084;
 
 /// The floor on twin-covered rows whose probe reached [`Regime::Boundary`] —
 /// the ones for which the address-size mask was **exercised** rather than
@@ -1888,7 +1920,15 @@ const BOUNDARY_REACHED_FLOOR: usize = 221;
 /// for two commits, and writing the rule on the constant is what that defect's
 /// fix did. A floor and not a pin, so a wave that raises the number is not a
 /// red build.
-const CODE32_PROBED_FLOOR: usize = 1575;
+/// **1,567 after task 114, and this floor comes down whenever a probed row is
+/// closed with a case.** The probe is run over the rows that are *uncovered*,
+/// so a row that gains a case of its own stops being asked — which is the
+/// [`CODE32_TWIN_FLOOR`] rule one population out, and it applies here to eight
+/// rows rather than two. Six are the `moffs` block, which the probe was running
+/// and **rejecting** every run as `not-the-same-encoding`; the other two are
+/// `Pushw_FS` and `Pushw_GS`. All eight are in [`CODE32_COVERED_FLOOR`] now,
+/// which is what makes this a promotion rather than a loss.
+const CODE32_PROBED_FLOOR: usize = 1567;
 
 /// Partition the `Executes` set by whether an oracle case executes it, and
 /// hold the covered half to a floor.
