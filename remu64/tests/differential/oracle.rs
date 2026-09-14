@@ -1348,11 +1348,6 @@ pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[
         covers: delegated_to_an_interrupt_hook,
     },
     crate::census::Exemption {
-        label: "faults inside the 32-bit excursion",
-        reason: "INTO is a CODE32-only encoding -- the opcode is invalid in \n                 64-bit mode -- and remu64 refuses it as FaultsInUserMode when \n                 OF is set. The net is now armed around Mode32Oracle::run \n                 (veh.rs, measured: a UD2 in the excursion resumes at the \n                 64-bit trampoline, CS recorded as COMPAT32_CS) and the data \n                 page pays DISPATCH_HEADROOM, so the hardware half is no \n                 longer out of reach. What is still unwritten is the Mode32 \n                 faulting case for INTO with OF set -- user_mode_fault_test.rs \n                 covers remu64's half in both OF states. See this item's doc \n                 comment.",
-        covers: faults_inside_the_excursion,
-    },
-    crate::census::Exemption {
         label: "host state remu64 deliberately does not model",
         reason: "these are not merely hard to compare, they are wrong to \
                  compare: since cb5bfdd remu64's TSC is a deterministic \
@@ -1407,9 +1402,8 @@ pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[
 /// * [`DELEGATED_TO_AN_INTERRUPT_HOOK`] -- the hardware refuses (or, for
 ///   `SYSCALL`, does something considerably worse than refuse) and **remu64
 ///   does not**, deliberately. Nothing about the harness is in the way.
-/// * [`FAULTS_INSIDE_THE_EXCURSION`] -- both engines refuse, and the harness
-///   still cannot see the hardware's half, because the fault net is armed
-///   around the 64-bit stub and `INTO` exists only at CODE32.
+/// * [`FAULTS_INSIDE_THE_EXCURSION`] -- empty since `INTO` is covered by
+///   `mode32_trunc.rs`. Kept as a list so the census walk still compiles.
 ///
 /// Both are `const` slices rather than `matches!` bodies so that
 /// `census::tests::every_faulting_encoding_named_is_a_live_row` can walk the
@@ -1421,16 +1415,12 @@ pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[
 pub(crate) const DELEGATED_TO_AN_INTERRUPT_HOOK: &[Code] =
     &[Code::Int3, Code::Int_imm8, Code::Syscall];
 
-/// `INTO`, and only `INTO`: the last row whose reason is still the harness.
-/// See [`DELEGATED_TO_AN_INTERRUPT_HOOK`] for why the two are separate lists.
-pub(crate) const FAULTS_INSIDE_THE_EXCURSION: &[Code] = &[Code::Into];
+/// Empty: `INTO` is a Mode32 `.faulting()` case in `mode32_trunc.rs`.
+/// Kept as a list so `every_faulting_encoding_named_is_a_live_row` still walks it.
+pub(crate) const FAULTS_INSIDE_THE_EXCURSION: &[Code] = &[];
 
 fn delegated_to_an_interrupt_hook(code: Code) -> bool {
     DELEGATED_TO_AN_INTERRUPT_HOOK.contains(&code)
-}
-
-fn faults_inside_the_excursion(code: Code) -> bool {
-    FAULTS_INSIDE_THE_EXCURSION.contains(&code)
 }
 
 /// The encodings whose correct answer is that the two engines disagree, **on

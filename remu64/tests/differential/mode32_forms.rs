@@ -50,25 +50,10 @@
 //!
 //! # What is deliberately **not** here, and why each cannot be written
 //!
-//! * **Every near branch at 16-bit operand size** — the `_rel16`, `_rel8_16`
-//!   and `_rm16` forms of `Jcc`, `JMP`, `CALL`, `RET`, `LOOP`, `JCXZ` and
-//!   `JECXZ`, 47 rows in all, and still the largest single block of the
-//!   residue. The SDM is explicit: a near branch taken with a 16-bit operand
-//!   size **clears the upper two bytes of EIP**. The excursion's code page is
-//!   placed by `VirtualAlloc`, and the lowest address Windows hands any
-//!   user-mode allocation is `0x10000` — so the truncated target, which is
-//!   below `0x10000` by construction, is an address **no** process on this
-//!   platform can map, not merely one this harness did not. The branch is
-//!   taken, the fetch faults, and the fault is inside the compatibility-mode
-//!   excursion. The net is now armed around `Mode32Oracle::run` and claims
-//!   a truncated EIP (address below 0x10000) as well as `SegCs == COMPAT32_CS`
-//!   — measured in `veh.rs` with `UD2` and `jmp dword ptr [0]`. CONTINUE_EXECUTION
-//!   lands on the 64-bit trampoline; a 32-bit `retf` gadget at the same site
-//!   `#GP`s. What this block is still waiting on is the 47 cases themselves,
-//!   not the net.
-//!   Task 114 measured the other half rather than assuming it — that remu64
-//!   gets the truncation rule right in the place nothing compares it — in
-//!   `remu64/tests/mode32_near_branch_test.rs`.
+//! * (`Every near branch at 16-bit operand size` — 47 rows — **were** here.
+//!   They are now `mode32_trunc::the_sixteen_bit_near_branches_fault_on_the_taken_path`.
+//!   The taken path truncates EIP below 64 KiB; both engines refuse; the net
+//!   in `veh.rs` is what makes the hardware half a value.)
 //! * (`PUSH CS`/`DS`/`ES`/`SS` at both widths, 10 rows, **were** here. They
 //!   are now [`the_segment_pushes`], and what moved is not the rows but a
 //!   fact: the bullet said the excursion "runs under selectors it installs

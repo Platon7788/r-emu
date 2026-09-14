@@ -378,7 +378,7 @@ const BYTES_MARKER: &str = "code-census-bytes:";
 /// every `CODE32` x87 row was `twin-scaffolding-only`.
 /// **45 after task 114**: `mode32_forms.rs` gained `the_absolute_accumulator_moves`
 /// and `the_segment_pushes`.
-const MODE32_FLOOR: usize = 45;
+const MODE32_FLOOR: usize = 47;
 
 /// The floor on distinct **cases**, which is the one that notices a roster
 /// being hollowed out rather than unhooked. See the header.
@@ -409,7 +409,7 @@ const MODE32_FLOOR: usize = 45;
 /// more cases against the same two encodings is exactly what closing it costs.
 /// **564 after task 114**: six `moffs` cases and twelve `PUSH Sreg` cases, both
 /// rosters in `mode32_forms.rs`.
-const MODE32_CASE_FLOOR: usize = 564;
+const MODE32_CASE_FLOOR: usize = 612;
 
 /// Note that the calling test executed a Mode32 case.
 ///
@@ -1293,7 +1293,7 @@ const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1783;
 /// two rows of the 18 (`Pushw_FS`, `Pushw_GS`) were twin-covered already and
 /// moved up into this count; see [`CODE32_TWIN_FLOOR`], which is the floor they
 /// left.
-const CODE32_COVERED_FLOOR: usize = 514;
+const CODE32_COVERED_FLOOR: usize = 562;
 
 /// The ceiling on exempted `CODE64` rows — the floor's dual.
 ///
@@ -1480,7 +1480,7 @@ const CODE64_EXEMPT_CEILING: usize = 135;
 /// destination register at bitness 32, so `Lfs_r64_m1664` and its two siblings
 /// have no CODE32 row to exempt. Counting nine on both sides would have been the
 /// name-count-versus-row-count mistake this file has had to correct twice.
-const CODE32_EXEMPT_CEILING: usize = 131;
+const CODE32_EXEMPT_CEILING: usize = 130;
 
 /// What the gap list is, and the two things a planner must not read into it.
 ///
@@ -1734,7 +1734,7 @@ const CODE64_SOLO_FLOOR: usize = 2064;
 /// encoding and a `PUSH Sreg` reads an input the harness seeds, so neither
 /// family needs a preamble to be observable. That is the same fact
 /// `the_segment_reads` records one bitness up.
-const CODE32_SOLO_FLOOR: usize = 300;
+const CODE32_SOLO_FLOOR: usize = 348;
 
 /// The floor on `CODE32` rows that are **twin-covered** — X9's rule.
 ///

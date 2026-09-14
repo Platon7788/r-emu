@@ -604,6 +604,7 @@ mod fma;
 mod legacy_sse_wide;
 mod mode32;
 mod mode32_forms;
+mod mode32_trunc;
 mod mode_probe;
 mod mxcsr_sticky;
 mod oracle;
@@ -1662,6 +1663,13 @@ pub struct Case {
     /// classes of that operand its draws have to have reached. See
     /// [`SelectorReach`].
     pub selector: Option<SelectorReach>,
+    /// RFLAGS bits forced set after the draw. See [`Case::pin_rflags`].
+    pub flags_set: u64,
+    /// RFLAGS bits forced clear after the draw. See [`Case::pin_rflags`].
+    pub flags_clear: u64,
+    /// GPR slots forced after the draw, as `(index into X86State::gpr, value)`.
+    /// See [`Case::pin_gpr`].
+    pub gpr_pins: Vec<(usize, u64)>,
 }
 
 impl Case {
@@ -1701,6 +1709,9 @@ impl Case {
             zeroed: Vec::new(),
             integer: None,
             selector: None,
+            flags_set: 0,
+            flags_clear: 0,
+            gpr_pins: Vec::new(),
         }
     }
 
@@ -1769,6 +1780,27 @@ impl Case {
         self
     }
 
+    /// Force `set` bits of RFLAGS on and `clear` bits off after the draw.
+    ///
+    /// Same shape as [`Case::zeroing`]: the harness narrows once and hands
+    /// the narrowed state to both engines. `INTO` must see OF on every draw
+    /// or it is a NOP; a 16-bit `Jcc` must see its condition on every draw
+    /// or the taken-path truncation is not architectural.
+    pub fn pin_rflags(mut self, set: u64, clear: u64) -> Self {
+        self.flags_set |= set;
+        self.flags_clear |= clear;
+        self
+    }
+
+    /// Force `X86State::gpr[index]` after the draw. `LOOP` needs a non-zero
+    /// counter to take; `JCXZ` needs a zero one; `JMP r/m16` needs a 16-bit
+    /// target that is unmapped (zero).
+    pub fn pin_gpr(mut self, index: usize, value: u64) -> Self {
+        assert!(index < 16, "gpr index {index} is not a register");
+        self.gpr_pins.push((index, value));
+        self
+    }
+
     /// A case whose subject **must fault on both engines**, and whose
     /// comparison is that pair of refusals.
     ///
@@ -1792,19 +1824,10 @@ impl Case {
     /// an invalid selector, for exactly the reason `DivPlan` shapes a divisor
     /// rather than hoping it is non-zero.
     pub fn faulting(mut self) -> Self {
-        // The net is armed by `NativeOracle::run` and by nothing else, so a
-        // Mode32 faulting case would never see the hardware's half — it would
-        // report "remu64 refused and the host did not" on every draw, and the
-        // reason would be invisible in the message. Refusing here is the
-        // `Case::cl_max` rule: a builder that silently does nothing in one mode
-        // is worse than one that will not compile the case at all.
-        assert!(
-            !self.mode32,
-            "{}: a Mode32 case cannot be `.faulting()`. See oracle.rs's \
-             'faults inside the 32-bit excursion' exemption for what would have \
-             to change first.",
-            self.name
-        );
+        // The net is armed around both `NativeOracle::run` and
+        // `Mode32Oracle::run`. A Mode32 `.faulting()` case is how the 16-bit
+        // near-branch residue and `INTO` are compared: both engines refuse
+        // on every draw.
         self.faults = true;
         self
     }
@@ -2561,6 +2584,14 @@ struct FaultTally {
 /// faulted has no captured state, so there is nothing for it to be handed. The
 /// two functions answer different questions about different evidence and the
 /// one thing that would make either of them worse is merging them.
+fn apply_pins(case: &Case, input: &mut X86State) {
+    input.rflags |= case.flags_set;
+    input.rflags &= !case.flags_clear;
+    for &(i, v) in &case.gpr_pins {
+        input.gpr[i] = v;
+    }
+}
+
 fn fault_divergence(
     case: &Case,
     host: Option<veh::HostFault>,
@@ -3798,6 +3829,13 @@ impl Harness {
             denormal: false,
             all_finite: false,
         });
+        let mut faulting = case.faults.then(|| FaultTally {
+            name: case.name.clone(),
+            draws: 0,
+            host_faulted: 0,
+            remu_refused: 0,
+            host_faults: std::collections::BTreeSet::new(),
+        });
 
         // Allocated once and refilled per iteration rather than allocated per
         // iteration. The *contents* must be fresh every draw — that is what
@@ -3816,6 +3854,7 @@ impl Harness {
             let mut input = narrow_to_mode32(&gen_state(
                 &mut rng, rsp, case.lanes, case.kind, /* wide */ false,
             ));
+            apply_pins(case, &mut input);
             // The three post-draw constraints a vector case can ask for, applied
             // *after* the narrowing so that what each one writes is inside the
             // subset a 32-bit excursion can carry — and applied here as well as
@@ -3903,6 +3942,38 @@ impl Harness {
                 .as_mut()
                 .expect("the Mode32 oracle was built above")
                 .run(&input, &stack);
+            let host_fault = self
+                .mode32
+                .as_ref()
+                .expect("the Mode32 oracle was built above")
+                .last_fault();
+            if case.faults || host_fault.is_some() {
+                let refusal = remu::run_mode32(&case.insn, &input, data_base, &stack).err();
+                if let Some(t) = &mut faulting {
+                    t.draws += 1;
+                    t.remu_refused += usize::from(refusal.is_some());
+                    if let Some(f) = host_fault {
+                        t.host_faulted += 1;
+                        t.host_faults.insert((f.code, f.offset));
+                    }
+                }
+                match fault_divergence(case, host_fault, refusal.as_ref()) {
+                    Some(line) if !reported => {
+                        reported = true;
+                        self.failures.push(format!(
+                            "{} ({}) at iter {iter} [seed {:#x}]
+{}{line}",
+                            case.name,
+                            disasm(case),
+                            self.seed,
+                            describe_input(case, &input),
+                        ));
+                    }
+                    Some(_) => {}
+                    None => self.comparisons += 1,
+                }
+                continue;
+            }
             if let Some(t) = &mut strings {
                 let count = t.plan.count_of(&input);
                 let walked = count > 0;
@@ -3987,6 +4058,9 @@ impl Harness {
         }
         if let Some(t) = selectors {
             self.selector_reach.push(t);
+        }
+        if let Some(t) = faulting {
+            self.fault_reach.push(t);
         }
     }
 
@@ -4077,6 +4151,7 @@ impl Harness {
 
         for iter in 0..self.iters {
             let mut input = gen_state(&mut rng, rsp, case.lanes, case.kind, case.wide);
+            apply_pins(case, &mut input);
             input.mxcsr = case.mxcsr;
             // An implicitly-addressed destination has to land inside the shared
             // scratch window in both engines. See `Case::implicit_pointer`.
