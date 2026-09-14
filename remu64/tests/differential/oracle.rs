@@ -754,17 +754,20 @@ pub struct Mode32Oracle {
     data: *mut u8,
     code: *mut u8,
     compiled: bool,
+    /// What the host did instead of finishing the last [`Self::run`].
+    /// Same contract as [`NativeOracle::last_fault`].
+    fault: Option<HostFault>,
 }
 
 impl Mode32Oracle {
     pub fn new() -> Self {
         let data = alloc_low(
             DATA_SIZE,
-            0,
+            DISPATCH_HEADROOM,
             PAGE_READWRITE,
             "data page",
             "a 32-bit body can only name an address that fits in 32 bits — its \
-             inputs, its outputs and the stack it runs on alike",
+             inputs, its outputs and the stack it runs on alike — and a faulting instruction still has ESP on this page, so the dispatch needs the same headroom NativeOracle already pays",
         );
         let code = alloc_low(
             MODE32_CODE_SIZE,
@@ -779,11 +782,18 @@ impl Mode32Oracle {
             data,
             code,
             compiled: false,
+            fault: None,
         }
     }
 
     pub fn data_base(&self) -> u64 {
         self.data as u64
+    }
+
+    /// What the host did instead of finishing the last [`Self::run`].
+    /// Same contract as [`NativeOracle::last_fault`].
+    pub fn last_fault(&self) -> Option<HostFault> {
+        self.fault
     }
 
     pub fn stack_pointer(&self) -> u64 {
@@ -802,9 +812,8 @@ impl Mode32Oracle {
     /// **The caller must have established
     /// [`super::mode32::host_supports_mode32`] first.** A far jump through a
     /// selector that is absent, or that describes a 64-bit or a data segment,
-    /// faults inside the stub — and a fault here takes the process down rather
-    /// than failing a test, which is the same contract the 64-bit oracle has
-    /// about DIV-by-zero and #UD.
+    /// faults inside the stub. The net is armed around [`Self::run`], so that
+    /// fault is a [`super::veh::HostFault`] rather than a process death.
     pub fn compile(&mut self, insn: &[u8]) -> Result<(), IcedError> {
         let code = self.code as u64;
         let body32 = code + OFF_BODY32 as u64;
@@ -1068,8 +1077,24 @@ impl Mode32Oracle {
                 STACK_HI - STACK_LO,
             );
 
+            // Landing is the 64-bit trampoline. Whether that is legal depends
+            // on CONTEXT.SegCs at the fault, which [`HostFault::cs`] records:
+            // if the VEH sees long-mode CS, this pad is the same as
+            // NativeOracle's; if it still sees COMPAT32_CS, the pad is decoded
+            // as 32-bit and the process dies — and that death is the
+            // measurement that chooses the 32-bit retf landing instead.
+            // Landing is the 64-bit trampoline. Measured: CONTEXT.SegCs is
+            // COMPAT32_CS at the fault, but CONTINUE_EXECUTION with only Rip
+            // rewritten resumes long-mode code; a 32-bit retf gadget dies #GP.
+            // See veh.rs.
+            super::veh::arm(
+                self.code as u64,
+                self.code as u64 + MODE32_CODE_SIZE as u64,
+                self.code as u64 + OFF_TRAMPOLINE as u64,
+            );
             let stub: extern "C" fn() = std::mem::transmute(self.code.add(OFF_ENTRY));
             stub();
+            self.fault = super::veh::disarm();
 
             let out_base = self.data.offset(OFF_OUT as isize);
             let mut out = X86State::zeroed();
@@ -1324,21 +1349,7 @@ pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[
     },
     crate::census::Exemption {
         label: "faults inside the 32-bit excursion",
-        reason: "INTO is a CODE32-only encoding -- the opcode is invalid in \
-                 64-bit mode -- and remu64 refuses it as FaultsInUserMode when \
-                 OF is set, so the comparison has both halves and only the \
-                 hardware's is out of reach. veh.rs's fault net is armed around \
-                 NativeOracle::run and nothing else: a fault inside the \
-                 compatibility-mode excursion would have to be resumed by a \
-                 handler that repairs CS as well as RIP and re-enters the 64-bit \
-                 trampoline, which is unwritten rather than impossible, and the \
-                 excursion's stack has no room for the dispatch either (see \
-                 DISPATCH_HEADROOM). This is the one row of the old 'faults \
-                 inside the stub' exemption whose reason is still about the \
-                 harness, which is why it is its own entry rather than a \
-                 sentence inside somebody else's. Hand-written instead: \
-                 user_mode_fault_test.rs, INTO in both OF states. See this \
-                 item's doc comment.",
+        reason: "INTO is a CODE32-only encoding -- the opcode is invalid in \n                 64-bit mode -- and remu64 refuses it as FaultsInUserMode when \n                 OF is set. The net is now armed around Mode32Oracle::run \n                 (veh.rs, measured: a UD2 in the excursion resumes at the \n                 64-bit trampoline, CS recorded as COMPAT32_CS) and the data \n                 page pays DISPATCH_HEADROOM, so the hardware half is no \n                 longer out of reach. What is still unwritten is the Mode32 \n                 faulting case for INTO with OF set -- user_mode_fault_test.rs \n                 covers remu64's half in both OF states. See this item's doc \n                 comment.",
         covers: faults_inside_the_excursion,
     },
     crate::census::Exemption {

@@ -1397,9 +1397,9 @@ const CODE32_COVERED_FLOOR: usize = 514;
 /// measured, `0x80000003` and `0xC0000005`, with `SYSCALL` not faulting at all
 /// — and remain uncomparable because *remu64 delegates interrupts to a hook
 /// and continues*, which is a design decision rather than a missing case.
-/// `INTO` is the one row whose reason is still the harness, and it is now its
-/// own exemption saying exactly that: the net is armed around the 64-bit stub
-/// and `INTO` exists only at CODE32. One sentence covering three different
+/// `INTO` is the one CODE32-only row still on the exemption list: the net is
+/// now armed around the excursion, and what remains unwritten is the Mode32
+/// faulting case itself. One sentence covering three different
 /// facts is what this ceiling's `SLDT`/`SMSW` entry above already had to be
 /// split for, and this is the same repair.
 ///

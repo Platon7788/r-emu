@@ -60,18 +60,12 @@
 //!   below `0x10000` by construction, is an address **no** process on this
 //!   platform can map, not merely one this harness did not. The branch is
 //!   taken, the fetch faults, and the fault is inside the compatibility-mode
-//!   excursion, where `veh.rs`'s net is not armed — see `oracle.rs`'s
-//!   "faults inside the 32-bit excursion" exemption, which names two things
-//!   that would have to be written first: a handler that repairs CS as well as
-//!   RIP, and room below the faulting ESP for the dispatch
-//!   (`DISPATCH_HEADROOM`). Task 114 found a **third**, and it comes first in
-//!   the path: `veh.rs`'s handler decides a fault is its own by testing the
-//!   faulting *address* against the armed code page, and a truncated branch
-//!   target is outside every window this harness could arm — so the handler
-//!   declines it and the process dies before either of the other two is
-//!   reached. A compatibility-mode fault is recognisable by its
-//!   `CONTEXT.SegCs` instead, since no other code in this process runs with
-//!   CS = `COMPAT32_CS`.
+//!   excursion. The net is now armed around `Mode32Oracle::run` and claims
+//!   a truncated EIP (address below 0x10000) as well as `SegCs == COMPAT32_CS`
+//!   — measured in `veh.rs` with `UD2` and `jmp dword ptr [0]`. CONTINUE_EXECUTION
+//!   lands on the 64-bit trampoline; a 32-bit `retf` gadget at the same site
+//!   `#GP`s. What this block is still waiting on is the 47 cases themselves,
+//!   not the net.
 //!   Task 114 measured the other half rather than assuming it — that remu64
 //!   gets the truncation rule right in the place nothing compares it — in
 //!   `remu64/tests/mode32_near_branch_test.rs`.

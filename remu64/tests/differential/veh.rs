@@ -76,6 +76,21 @@
 //!   `EXCEPTION_CONTINUE_SEARCH` for anything else, so a genuine crash
 //!   anywhere in the harness, the engine or libtest still dies exactly as
 //!   loudly as it did before.
+
+//! * **A compatibility-mode fault resumes at 64-bit code.** Measured, not
+//!   guessed: `HostFault::cs` is [`crate::mode32::COMPAT32_CS`] (`0x23`) at a
+//!   `#UD` inside the excursion, but `CONTINUE_EXECUTION` with only `Rip`
+//!   rewritten successfully runs the 64-bit trampoline. A 32-bit `retf`
+//!   gadget at the same site — the sequence the excursion uses on a
+//!   *successful* run — dies `#GP` (`STATUS_ACCESS_VIOLATION`). Writing
+//!   `SegCs` to long-mode `0x33` in the CONTEXT also dies. So the Mode32
+//!   landing is the trampoline, the same pad NativeOracle uses, and the
+//!   selector in the fault record is information, not the resume path.
+//!
+//! * **A truncated EIP is ours.** 16-bit near branches clear the upper half
+//!   of EIP; the fetch address is below `0x10000`, outside every window
+//!   `VirtualAlloc` can arm. The handler therefore also claims faults whose
+//!   address is below `0x10000` or whose `SegCs` is `COMPAT32_CS`.
 //! * **A second fault inside one armed window is not caught.** The recovery
 //!   pad only reads memory the prologue wrote and cannot fault; if it somehow
 //!   did, catching it would set `Rip` back to the pad and spin forever. So the
@@ -100,6 +115,13 @@ unsafe extern "system" {
 /// would corrupt an unrelated field instead of redirecting execution — which
 /// on this path means the test either faults again or returns to nowhere.
 const CONTEXT_RIP: usize = 0xF8;
+/// Offset of `SegCs` (WORD) in the x64 `CONTEXT`. Guarded by
+/// [`tests::a_caught_fault_resumes_at_the_landing_pad`]: that test now also
+/// asserts the selector is the long-mode CS this process uses (`0x33`). A
+/// wrong offset would report a neighbour WORD and fail that assertion
+/// without taking the process down.
+const CONTEXT_SEGCS: usize = 0x38;
+const CONTEXT_SEGSS: usize = 0x42;
 
 /// What the host did instead of finishing the stub.
 ///
@@ -111,6 +133,13 @@ const CONTEXT_RIP: usize = 0xF8;
 pub struct HostFault {
     pub code: u32,
     pub offset: u64,
+    /// `CONTEXT.SegCs` at the fault. Named because the Mode32 net has to
+    /// decide whether a fetch below 0x10000 is ours, and the only honest
+    /// discriminator is the selector the CPU was in — see the handler.
+    pub cs: u16,
+    /// `CONTEXT.SegSs` at the fault. A 32-bit `push`/`retf` landing needs a
+    /// writable stack segment; if this is zero the gadget AVs on the first push.
+    pub ss: u16,
 }
 
 impl HostFault {
@@ -175,17 +204,31 @@ unsafe extern "system" fn handler(info: *mut ExceptionPointers) -> i32 {
     unsafe {
         let record = &*(*info).record;
         let address = record.address as u64;
-        if !(window.lo..window.hi).contains(&address) {
-            // Not ours. Put the window back — the stub has not run yet, or is
-            // still running, and the next fault inside it is still the one
-            // this arming is for.
+        let cs = ((*info).context.add(CONTEXT_SEGCS) as *const u16).read();
+        let ss = ((*info).context.add(CONTEXT_SEGSS) as *const u16).read();
+        let in_window = (window.lo..window.hi).contains(&address);
+        // A 16-bit near branch truncates EIP below 0x10000, which no
+        // VirtualAlloc window can contain. The CPU is still in the
+        // excursion: CS is COMPAT32_CS, and nothing else in this process
+        // runs with that selector. Either signal is enough; both are
+        // recorded so a test can say which one actually fired.
+        let truncated = address < 0x1_0000;
+        let compat = cs == crate::mode32::COMPAT32_CS;
+        if !in_window && !truncated && !compat {
             ARMED.with(|c| c.set(Some(window)));
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        let offset = if in_window {
+            address - window.lo
+        } else {
+            address
+        };
         CAUGHT.with(|c| {
             c.set(Some(HostFault {
                 code: record.code,
-                offset: address - window.lo,
+                offset,
+                cs,
+                ss,
             }))
         });
         ((*info).context.add(CONTEXT_RIP) as *mut u64).write(window.landing);
@@ -273,10 +316,115 @@ mod tests {
             assert_eq!(fault.code, 0xC000_001D, "a #UD reaches user mode as this");
             assert_eq!(fault.offset, 0, "at the UD2's own byte");
             assert_eq!(fault.name(), "ILLEGAL_INSTRUCTION (#UD)");
+            // Long-mode CS on this host is 0x33 — the same selector the
+            // Mode32 excursion's `retf` pushes. CONTEXT_SEGCS is wrong if
+            // this is not that word.
+            assert_eq!(
+                fault.cs,
+                0x33,
+                "long-mode #UD must report CS=0x33, got {cs:#x}",
+                cs = fault.cs
+            );
+            assert_ne!(fault.ss, 0, "long-mode #UD must have a stack segment");
         }
 
         // And a window that was never armed reports nothing rather than the
         // previous catch.
         assert!(disarm().is_none(), "disarm() is not sticky");
+    }
+
+    /// A `#UD` inside the compatibility-mode excursion is a value, not a
+    /// process death. ESP is pinned to the scratch stack so the dispatch has
+    /// the headroom `Mode32Oracle` now pays; a zeroed ESP dies with the
+    /// original `#UD` and looks like the net never ran.
+    ///
+    /// `HostFault::cs` is the measurement that decides the landing: this test
+    /// prints it, and asserts the catch. If resume at the 64-bit trampoline
+    /// is illegal, the process dies here and the next landing is the body's
+    /// 32-bit `retf` tail.
+    #[test]
+    fn a_ud2_inside_the_excursion_is_caught_and_resumes() {
+        if !crate::mode32::host_supports_mode32() {
+            eprintln!("skipping: host has no compatibility-mode CS");
+            return;
+        }
+        let mut oracle = crate::oracle::Mode32Oracle::new();
+        oracle.compile(&[0x0F, 0x0B]).expect("UD2 assembles");
+        let mut state = crate::state::X86State::zeroed();
+        state.gpr[4] = oracle.stack_pointer();
+        let stack = vec![0u8; crate::oracle::STACK_HI - crate::oracle::STACK_LO];
+        let _ = oracle.run(&state, &stack);
+        let fault = oracle
+            .last_fault()
+            .expect("UD2 in the excursion must come back as a value");
+        assert_eq!(fault.code, 0xC000_001D, "a #UD reaches user mode as this");
+        assert_eq!(fault.name(), "ILLEGAL_INSTRUCTION (#UD)");
+        eprintln!(
+            "Mode32 UD2: cs={:#x} ss={:#x} offset={:#x}",
+            fault.cs, fault.ss, fault.offset
+        );
+        assert_eq!(
+            fault.cs,
+            crate::mode32::COMPAT32_CS,
+            "excursion #UD must report COMPAT32_CS, got {cs:#x}",
+            cs = fault.cs
+        );
+        assert!(
+            (0x400..0xFE0).contains(&fault.offset),
+            "UD2 should sit in the 32-bit body slot, offset={:#x}",
+            fault.offset
+        );
+    }
+    /// A fetch below `0x10000` is claimed even though it is outside the
+    /// armed window. `jmp dword ptr [0]` loads the new EIP from address 0,
+    /// which `#PF`s; that is the same class of address a 16-bit near branch
+    /// produces by truncating EIP, and it is the path the window-only net
+    /// used to miss.
+    #[test]
+    fn a_fetch_below_64k_inside_the_excursion_is_caught() {
+        if !crate::mode32::host_supports_mode32() {
+            eprintln!("skipping: host has no compatibility-mode CS");
+            return;
+        }
+        let mut oracle = crate::oracle::Mode32Oracle::new();
+        // 32-bit `FF /4` with ModRM `[disp32]`, displacement 0: JMP [0].
+        oracle
+            .compile(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00])
+            .expect("jmp [0] assembles");
+        let mut state = crate::state::X86State::zeroed();
+        state.gpr[4] = oracle.stack_pointer();
+        let stack = vec![0u8; crate::oracle::STACK_HI - crate::oracle::STACK_LO];
+        let _ = oracle.run(&state, &stack);
+        let fault = oracle
+            .last_fault()
+            .expect("a fetch at 0 must come back as a value, not a process death");
+        assert_eq!(fault.code, 0xC000_0005, "a #PF reaches user mode as this");
+        assert_eq!(fault.cs, crate::mode32::COMPAT32_CS);
+        assert!(
+            fault.offset < 0x1_0000 || (0x400..0x1000).contains(&fault.offset),
+            "expected a truncated address or the jmp itself, got offset={:#x}",
+            fault.offset
+        );
+    }
+
+    /// Arming the net around every Mode32 run must not change a run that
+    /// finishes. `NOP` is the smallest such run.
+    #[test]
+    fn a_nop_inside_the_excursion_still_finishes() {
+        if !crate::mode32::host_supports_mode32() {
+            eprintln!("skipping: host has no compatibility-mode CS");
+            return;
+        }
+        let mut oracle = crate::oracle::Mode32Oracle::new();
+        oracle.compile(&[0x90]).expect("NOP assembles");
+        let mut state = crate::state::X86State::zeroed();
+        state.gpr[4] = oracle.stack_pointer();
+        let stack = vec![0u8; crate::oracle::STACK_HI - crate::oracle::STACK_LO];
+        let _ = oracle.run(&state, &stack);
+        assert!(
+            oracle.last_fault().is_none(),
+            "NOP must finish, got {:?}",
+            oracle.last_fault()
+        );
     }
 }

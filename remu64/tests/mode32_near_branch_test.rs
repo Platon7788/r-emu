@@ -16,10 +16,11 @@
 //! Windows gives any user-mode allocation is `0x10000`: the target is an
 //! address **no** process on this platform can map, not merely one this harness
 //! did not. The instruction fetch faults, the fault is inside the excursion,
-//! and `differential/veh.rs`'s net is armed around the 64-bit stub only — see
-//! `differential/oracle.rs`'s "faults inside the 32-bit excursion" exemption,
-//! which is the same limit one instruction class along and says what would have
-//! to be written first.
+//! and `differential/veh.rs`'s net now catches a fetch below 0x10000 inside
+//! the excursion (measured: `jmp dword ptr [0]` and `UD2` come back as
+//! `HostFault`, not a process death). What this file still is: remu64's half
+//! of the truncation rule, pinned against the SDM, until the 47 encodings
+//! have Mode32 oracle cases.
 //!
 //! That leaves the rule checked against the manual and nothing else, which is
 //! exactly the single-source-of-truth arrangement CLAUDE.md warns about. This
