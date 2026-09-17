@@ -33,7 +33,27 @@ use crate::DEFAULT_PAGE_SIZE;
 use crate::error::{AccessKind, EmulatorError, Result};
 use bit_vec::BitVec;
 use bitflags::bitflags;
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+};
+
+/// "No hint yet." Region starts are page-aligned, so `u64::MAX` is never a
+/// start; it is the initial value of the one-slot `find_region` hints on
+/// [`OwnedMemory`] and [`CowMemory`], and the only value they are ever set
+/// to that is not a real key.
+const NO_REGION: u64 = u64::MAX;
+
+/// The hints are `AtomicU64` and not `Cell<u64>` so that [`OwnedMemory`] and
+/// [`CowMemory`] stay `Send + Sync`: a `Cell` there would silently remove
+/// `Sync` from a public type the consumer project (VectRE) holds. This
+/// refuses to compile the day that happens.
+const fn assert_send_sync<T: Send + Sync>() {}
+const _: () = {
+    assert_send_sync::<OwnedMemory>();
+    assert_send_sync::<CowMemory<OwnedMemory>>();
+};
 
 fn assert_valid_region(addr: u64, size: usize, page_size: u64, operation: &str) {
     assert_eq!(
@@ -749,6 +769,26 @@ pub trait MemoryTrait<const PS: u64 = DEFAULT_PAGE_SIZE> {
 /// the one that was mapped there.
 pub struct OwnedMemory<const PS: u64 = DEFAULT_PAGE_SIZE> {
     regions: BTreeMap<u64, MemoryRegion>,
+    /// Start address of the region the last successful `find_region`/
+    /// `find_region_mut` hit, or [`NO_REGION`] before the first one. This is
+    /// only ever a *key* into `regions`, never a copy of what the key held:
+    /// on every use it is re-fetched from the live map with `get` and the
+    /// region that comes back is `contains`-checked before it is believed.
+    /// So a key that `unmap` removed answers `None` and the full scan runs;
+    /// a key that `protect` re-inserted, or that `unmap` then `map` put back
+    /// with other permissions, answers with the region the map holds *now*;
+    /// and a key whose region was split answers with whichever part now
+    /// starts at that key, which either contains the address (and is then
+    /// the right answer) or fails the check and yields to the scan. Nothing
+    /// resets this on mutation, and nothing needs to, because a region that
+    /// is present at its key and contains the address is the only region
+    /// that can contain it: regions in `regions` never overlap (`map` refuses
+    /// an overlap outright; `unmap_range` and `protect_range` only carve a
+    /// region into non-overlapping parts). A backing that let two regions
+    /// overlap could not use this cache. `AtomicU64`/`Relaxed` rather than
+    /// `Cell` keeps `OwnedMemory` `Sync`; Relaxed is enough because the value
+    /// is a hint, not a source of truth.
+    last_hit: AtomicU64,
 }
 
 impl<const PS: u64> Default for OwnedMemory<PS> {
@@ -762,6 +802,7 @@ impl<const PS: u64> OwnedMemory<PS> {
     pub fn new() -> Self {
         Self {
             regions: BTreeMap::new(),
+            last_hit: AtomicU64::new(NO_REGION),
         }
     }
     /// Every region, in ascending address order.
@@ -776,29 +817,49 @@ impl<const PS: u64> OwnedMemory<PS> {
 
 impl<const PS: u64> MemoryTrait<PS> for OwnedMemory<PS> {
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
-        self.regions
-            .range(..=addr)
-            .next_back()
-            .and_then(|(_, region)| {
-                if region.contains(addr) {
-                    Some(region.as_ref())
-                } else {
-                    None
-                }
-            })
+        let hint = self.last_hit.load(Relaxed);
+        if hint != NO_REGION
+            && let Some(region) = self.regions.get(&hint)
+            && region.contains(addr)
+        {
+            return Some(region.as_ref());
+        }
+
+        let (start, region) = self.regions.range(..=addr).next_back()?;
+        if !region.contains(addr) {
+            return None;
+        }
+        self.last_hit.store(*start, Relaxed);
+        Some(region.as_ref())
     }
 
     fn find_region_mut(&mut self, addr: u64) -> Option<MemoryRegionMut<'_>> {
-        self.regions
-            .range_mut(..=addr)
-            .next_back()
-            .and_then(|(_, region)| {
-                if region.contains(addr) {
-                    Some(region.as_mut())
-                } else {
-                    None
-                }
-            })
+        let hint = self.last_hit.load(Relaxed);
+        // Resolved as a plain `bool` through a *shared* borrow first: a
+        // `get_mut` for the check and another for the return would be two
+        // overlapping mutable borrows of `self.regions` with the same
+        // output lifetime as `&mut self`, which the borrow checker refuses
+        // even though the two never execute together (E0499).
+        let hint_hits = hint != NO_REGION
+            && self
+                .regions
+                .get(&hint)
+                .is_some_and(|region| region.contains(addr));
+        if hint_hits {
+            return self.regions.get_mut(&hint).map(|region| region.as_mut());
+        }
+
+        let (start, region) = self.regions.range_mut(..=addr).next_back()?;
+        if !region.contains(addr) {
+            return None;
+        }
+        // Copy the start out before it is believed: `region` still borrows
+        // `self.regions` at this point, so the store below reads a plain
+        // `u64` rather than holding the map borrow open any longer than
+        // `region.as_mut()` needs it.
+        let start = *start;
+        self.last_hit.store(start, Relaxed);
+        Some(region.as_mut())
     }
 
     /// A permission query concerns a single address, so a miss is reported as
@@ -875,13 +936,35 @@ impl<const PS: u64> MemoryTrait<PS> for OwnedMemory<PS> {
 /// A Bloom filter over page addresses keeps the common case — a read of a page
 /// with no overlay — from touching the overlay map at all. It is consulted only
 /// as a negative test, so a false positive costs a lookup and nothing else.
-#[derive(Clone)]
 pub struct CowMemory<T: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     base: T,
     overlay: BTreeMap<u64, MemoryRegion>,
     // Bloom filter using page addresses as keys
     page_filter: BitVec,
     filter_mask: u64, // Size mask for the filter
+    /// Start address of the region the last successful overlay
+    /// `find_region`/`find_region_mut` hit, or [`NO_REGION`] before the first
+    /// one. Keyed on the **overlay** map only — the base is never cached here,
+    /// because it may be a `MinidumpMemory` with its own cache, or a shared
+    /// backing behind `Rc<dyn MemoryTrait>`. As on [`OwnedMemory`], this is
+    /// only ever a *key*: on every use it is re-fetched from the live overlay
+    /// with `get` and the region that comes back is `contains`-checked before
+    /// it is believed, so a key that `unmap` or `reset_to_base` removed
+    /// answers `None`, and a key that `protect`, `copy_page` or a
+    /// re-`map` put back answers with the region the overlay holds *now*.
+    /// Nothing resets this on mutation, and nothing needs to, because
+    /// overlay regions never overlap: `map` refuses an overlap with the
+    /// overlay and with the base, `copy_page` refuses to insert a page any
+    /// overlay region already covers (its own `range(..=page)` +
+    /// `contains` guard, not one it trusts its callers to have run), and
+    /// `unmap_range` and `protect_range` only carve a region into
+    /// non-overlapping parts. A backing that let two regions overlap could
+    /// not use this cache. The hint is consulted only *after* the Bloom
+    /// filter: a filter negative already means no overlay region holds the
+    /// address, so the hint could not hit, and asking it first would cost a
+    /// base-only access the overlay-map lookup the filter exists to spare.
+    /// `AtomicU64`/`Relaxed`, not `Cell`, so `CowMemory` stays `Sync`.
+    last_hit: AtomicU64,
 }
 
 impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
@@ -894,6 +977,7 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
             overlay: BTreeMap::new(),
             page_filter: BitVec::from_elem(filter_size, false),
             filter_mask: (filter_size - 1) as u64,
+            last_hit: AtomicU64::new(NO_REGION),
         }
     }
 
@@ -972,7 +1056,19 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     fn copy_page(&mut self, addr: u64) -> Result<()> {
         let page_addr = addr & !(PS - 1);
 
-        if self.overlay.contains_key(&page_addr) {
+        // Already covered by *any* overlay region — not only one keyed at this
+        // page, but a larger `map`ped region running over it. This is the
+        // guard that keeps overlay regions non-overlapping, which the
+        // `last_hit` cache rests on; it lives here, not in the callers, so a
+        // new caller cannot skip it. (Every current caller runs the same
+        // check first to avoid the call; that is an optimisation, not the
+        // guarantee.)
+        let page_already_in_overlay = self
+            .overlay
+            .range(..=page_addr)
+            .next_back()
+            .is_some_and(|(_, region)| region.contains(page_addr));
+        if page_already_in_overlay {
             return Ok(());
         }
 
@@ -1098,6 +1194,23 @@ impl<T: MemoryTrait<PS>, const PS: u64> CowMemory<T, PS> {
     }
 }
 
+/// Written by hand because `AtomicU64` is not `Clone`: `#[derive(Clone)]`
+/// would refuse to compile once `last_hit` was added. The clone starts with
+/// no hint. Copying the source's key would be just as sound — the overlay it
+/// indexes is cloned alongside it — but there is nothing to gain, and a
+/// fresh slot costs one full scan.
+impl<T: MemoryTrait<PS> + Clone, const PS: u64> Clone for CowMemory<T, PS> {
+    fn clone(&self) -> Self {
+        Self {
+            base: self.base.clone(),
+            overlay: self.overlay.clone(),
+            page_filter: self.page_filter.clone(),
+            filter_mask: self.filter_mask,
+            last_hit: AtomicU64::new(NO_REGION),
+        }
+    }
+}
+
 impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     /// Find a region in the CoW overlay only (optimization method).
     ///
@@ -1107,22 +1220,29 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         let page_addr = addr & !(PS - 1);
 
-        // Quick bloom filter check - if false, definitely not in overlay
+        // Quick bloom filter check - if false, definitely not in overlay.
+        // Asked before the hint: a negative here already means no overlay
+        // region holds `addr`, so the hint could not hit, and a base-only
+        // access must not touch the overlay map at all (see the struct doc).
         if !self.bloom_might_contain(page_addr) {
             return None;
         }
 
+        let hint = self.last_hit.load(Relaxed);
+        if hint != NO_REGION
+            && let Some(region) = self.overlay.get(&hint)
+            && region.contains(addr)
+        {
+            return Some(region.as_ref());
+        }
+
         // Proceed with existing tree search
-        self.overlay
-            .range(..=addr)
-            .next_back()
-            .and_then(|(_, region)| {
-                if region.contains(addr) {
-                    Some(region.as_ref())
-                } else {
-                    None
-                }
-            })
+        let (start, region) = self.overlay.range(..=addr).next_back()?;
+        if !region.contains(addr) {
+            return None;
+        }
+        self.last_hit.store(*start, Relaxed);
+        Some(region.as_ref())
     }
 
     /// Find a mutable region in the CoW overlay only (optimization method).
@@ -1133,23 +1253,33 @@ impl<T: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for CowMemory<T, PS> {
     fn find_region_mut(&mut self, addr: u64) -> Option<MemoryRegionMut<'_>> {
         let page_addr = addr & !(PS - 1);
 
-        // Quick bloom filter check - if false, definitely not in overlay
+        // Quick bloom filter check - if false, definitely not in overlay.
+        // Before the hint, for the reason given in `find_region`.
         if !self.bloom_might_contain(page_addr) {
             return None;
         }
 
+        let hint = self.last_hit.load(Relaxed);
+        // See the comment on `OwnedMemory::find_region_mut`: the hit test
+        // has to resolve to a `bool` through a shared borrow before the one
+        // `get_mut` this function is allowed to hold is taken.
+        let hint_hits = hint != NO_REGION
+            && self
+                .overlay
+                .get(&hint)
+                .is_some_and(|region| region.contains(addr));
+        if hint_hits {
+            return self.overlay.get_mut(&hint).map(|region| region.as_mut());
+        }
+
         // Proceed with existing tree search
-        self.overlay
-            .range_mut(..=addr)
-            .next_back()
-            .and_then(|(_, region)| {
-                if region.contains(addr) {
-                    Some(region)
-                } else {
-                    None
-                }
-            })
-            .map(|overlay_region| overlay_region.as_mut())
+        let (start, region) = self.overlay.range_mut(..=addr).next_back()?;
+        if !region.contains(addr) {
+            return None;
+        }
+        let start = *start;
+        self.last_hit.store(start, Relaxed);
+        Some(region.as_mut())
     }
 
     fn permissions(&self, addr: u64) -> Result<Permission> {

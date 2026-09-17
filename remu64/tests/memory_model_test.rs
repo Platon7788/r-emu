@@ -1054,3 +1054,311 @@ fn a_range_that_runs_off_the_top_of_the_address_space_is_an_error_and_not_a_pani
         .expect("a range whose end fits in a u64 is an ordinary mapping");
     assert!(owned.is_mapped(last_page - PS));
 }
+
+/// `OwnedMemory` keeps a one-slot hint — the *key* of the region the last
+/// lookup hit — and nothing clears it on mutation. What makes that sound is
+/// that the key is re-fetched from the live map and `contains`-checked on
+/// every use, so a stale hint can only ever be *slow*, never *wrong*. Each
+/// arm below primes the hint, performs one mutation of the map, and asks for
+/// the same address again: after `unmap` the answer is `None`; after
+/// `protect` it is the new permissions; after a `protect` that splits the
+/// region both halves answer for themselves; after `unmap` then `map` at the
+/// same start it is the new region's permissions; and a miss is never cached,
+/// so a later `map` of that page is found. Those arms go through
+/// `find_region`; the write arms at the end go through `find_region_mut`,
+/// the hint path every guest write takes, with the same split and unmap.
+/// Removing the `contains` recheck on either hint path turns its split arm
+/// red.
+#[test]
+fn a_stale_region_hint_never_answers_wrong() {
+    // unmap: the hinted region is gone.
+    let mut m = OwnedMemory::<PS>::new();
+    m.map(0x1000, 0x2000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    assert!(m.find_region(0x1800).is_some());
+    m.unmap(0x1000, 0x2000).unwrap();
+    assert!(
+        m.find_region(0x1800).is_none(),
+        "a hint to an unmapped region must answer None"
+    );
+
+    // protect: the hinted region's permissions changed.
+    let mut m = OwnedMemory::<PS>::new();
+    m.map(0x1000, 0x2000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    assert!(m.find_region(0x1800).is_some());
+    m.protect(0x1000, 0x2000, Permission::READ).unwrap();
+    assert_eq!(
+        m.permissions(0x1800).unwrap().bits(),
+        Permission::READ.bits(),
+        "protect must be visible past the hint"
+    );
+
+    // split: a protect over half the region splits it; the hinted start no
+    // longer covers the address.
+    let mut m = OwnedMemory::<PS>::new();
+    m.map(0x1000, 0x2000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    assert!(m.find_region(0x2800).is_some());
+    m.protect(0x2000, 0x1000, Permission::READ).unwrap();
+    assert_eq!(
+        m.permissions(0x2800).unwrap().bits(),
+        Permission::READ.bits()
+    );
+    assert_eq!(
+        m.permissions(0x1800).unwrap().bits(),
+        (Permission::READ | Permission::WRITE).bits()
+    );
+
+    // map after unmap: a new region at the same start with different perms.
+    let mut m = OwnedMemory::<PS>::new();
+    m.map(0x1000, 0x1000, Permission::READ).unwrap();
+    assert!(m.find_region(0x1000).is_some());
+    m.unmap(0x1000, 0x1000).unwrap();
+    m.map(0x1000, 0x1000, Permission::READ | Permission::EXEC)
+        .unwrap();
+    assert_eq!(
+        m.permissions(0x1000).unwrap().bits(),
+        (Permission::READ | Permission::EXEC).bits()
+    );
+
+    // A miss must not be cached: mapping the page after a miss makes it hit.
+    let mut m = OwnedMemory::<PS>::new();
+    assert!(m.find_region(0x5000).is_none());
+    m.map(0x5000, 0x1000, Permission::READ).unwrap();
+    assert!(
+        m.find_region(0x5000).is_some(),
+        "a cached miss would hide a later map"
+    );
+
+    // Everything above goes through `find_region`. A guest *write* goes
+    // through `find_region_mut` — a separate hint path with its own recheck
+    // — via the trait's default `write` and `write_code`, so each of those
+    // gets its own split arm: prime the hint with a write at 0x2800 (key
+    // 0x1000), split the region at 0x2000, and the next write at 0x2800 must
+    // see the READ-only upper half, not the RW region the hint still names.
+    let mut m = OwnedMemory::<PS>::new();
+    m.map(0x1000, 0x2000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    m.write(0x2800, &[1]).unwrap();
+    m.protect(0x2000, 0x1000, Permission::READ).unwrap();
+    assert!(
+        matches!(
+            m.write(0x2800, &[1]),
+            Err(EmulatorError::PermissionDenied { .. })
+        ),
+        "a write through a stale hint must see the split's new permissions"
+    );
+    m.write(0x1800, &[1])
+        .expect("the RW lower half is still writable through the hint path");
+
+    // `write_code` skips the permission check, so its arm checks *where* the
+    // bytes land instead: a stale hint would offset into the wrong region.
+    let mut m = OwnedMemory::<PS>::new();
+    m.map(0x1000, 0x2000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    m.write_code(0x2800, &[1]).unwrap();
+    m.protect(0x2000, 0x1000, Permission::READ).unwrap();
+    m.write_code(0x2800, &[0x77])
+        .expect("write_code ignores permissions; it must still find the live region");
+    let mut byte = [0u8; 1];
+    m.read(0x2800, &mut byte).unwrap();
+    assert_eq!(
+        byte,
+        [0x77],
+        "write_code through a stale hint must land in the live region"
+    );
+
+    // unmap, through a write: a primed hint whose key is gone must fault.
+    let mut m = OwnedMemory::<PS>::new();
+    m.map(0x1000, 0x2000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    m.write(0x1800, &[1]).unwrap();
+    m.unmap(0x1000, 0x2000).unwrap();
+    assert!(
+        matches!(
+            m.write(0x1800, &[1]),
+            Err(EmulatorError::UnmappedMemory { .. })
+        ),
+        "a write through a hint to an unmapped region must fault"
+    );
+}
+
+/// The same arms over `CowMemory`'s overlay hint, plus those of its own.
+/// `find_region` on a `CowMemory` only ever answers from the overlay (see its
+/// doc comment), so the five `find_region` arms prime and check the hint
+/// through overlay-only addresses with the base deliberately empty, so `map`
+/// is never refused as overlapping it. The extra arms are the overlay
+/// mutations `OwnedMemory` has no counterpart for: `copy_page` bringing a
+/// base page in on `write` (a base-only `read` copies nothing; the write
+/// must then be found), and `reset_to_base` clearing the whole overlay
+/// under a hint. The write arms at the end cover `find_region_mut` through
+/// both of `CowMemory`'s write paths, `write` and `write_code`.
+#[test]
+fn a_stale_overlay_region_hint_never_answers_wrong() {
+    // unmap: the hinted overlay region is gone.
+    let mut m = Cow::new(OwnedMemory::<PS>::new());
+    m.map(0x1000, 0x2000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    assert!(m.find_region(0x1800).is_some());
+    m.unmap(0x1000, 0x2000).unwrap();
+    assert!(
+        m.find_region(0x1800).is_none(),
+        "a hint to an unmapped region must answer None"
+    );
+
+    // protect: the hinted region's permissions changed.
+    let mut m = Cow::new(OwnedMemory::<PS>::new());
+    m.map(0x1000, 0x2000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    assert!(m.find_region(0x1800).is_some());
+    m.protect(0x1000, 0x2000, Permission::READ).unwrap();
+    assert_eq!(
+        m.permissions(0x1800).unwrap().bits(),
+        Permission::READ.bits(),
+        "protect must be visible past the hint"
+    );
+
+    // split: a protect over half the region splits it; the hinted start no
+    // longer covers the address.
+    let mut m = Cow::new(OwnedMemory::<PS>::new());
+    m.map(0x1000, 0x2000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    assert!(m.find_region(0x2800).is_some());
+    m.protect(0x2000, 0x1000, Permission::READ).unwrap();
+    assert_eq!(
+        m.permissions(0x2800).unwrap().bits(),
+        Permission::READ.bits()
+    );
+    assert_eq!(
+        m.permissions(0x1800).unwrap().bits(),
+        (Permission::READ | Permission::WRITE).bits()
+    );
+
+    // map after unmap: a new region at the same start with different perms.
+    let mut m = Cow::new(OwnedMemory::<PS>::new());
+    m.map(0x1000, 0x1000, Permission::READ).unwrap();
+    assert!(m.find_region(0x1000).is_some());
+    m.unmap(0x1000, 0x1000).unwrap();
+    m.map(0x1000, 0x1000, Permission::READ | Permission::EXEC)
+        .unwrap();
+    assert_eq!(
+        m.permissions(0x1000).unwrap().bits(),
+        (Permission::READ | Permission::EXEC).bits()
+    );
+
+    // A miss must not be cached: mapping the page after a miss makes it hit.
+    let mut m = Cow::new(OwnedMemory::<PS>::new());
+    assert!(m.find_region(0x5000).is_none());
+    m.map(0x5000, 0x1000, Permission::READ).unwrap();
+    assert!(
+        m.find_region(0x5000).is_some(),
+        "a cached miss would hide a later map"
+    );
+
+    // write: copy_page creates a fresh overlay page over a base-backed
+    // address. Priming through a *read* first (as the brief
+    // describes) rather than `find_region` directly, since `read` is the
+    // ordinary way a guest access populates the overlay and then re-asks for
+    // the same byte.
+    let mut base = OwnedMemory::<PS>::new();
+    base.map(ORIGIN, PS as usize, Permission::READ | Permission::WRITE)
+        .unwrap();
+    let mut m = Cow::new(base);
+    let mut buf = [0u8; 1];
+    m.read(ORIGIN, &mut buf).unwrap(); // served by the base; nothing in the overlay yet
+    assert!(
+        m.find_region(ORIGIN).is_none(),
+        "a read served by the base must copy nothing into the overlay"
+    );
+    m.write(ORIGIN, &[0x11]).unwrap(); // copy_page brings the page into the overlay
+    assert!(
+        m.find_region(ORIGIN).is_some(),
+        "write must have brought the page into the overlay"
+    );
+
+    // reset_to_base: the whole overlay, and the hint pointing into it, is
+    // gone.
+    m.reset_to_base();
+    assert!(
+        m.find_region(ORIGIN).is_none(),
+        "a hint into a cleared overlay must answer None"
+    );
+
+    // The `find_region_mut` hint path, through `CowMemory`'s own `write`
+    // (the page is already in the overlay, so `copy_page` is skipped and
+    // `find_region_mut` is the next call). The region is a two-page overlay
+    // region from `map`, because that is the only overlay shape a split can
+    // *shrink*: a `copy_page` page is exactly one page and a page-aligned
+    // `protect` can only re-key it whole, so only this shape reaches the
+    // recheck. Prime at 0x2800 (key 0x1000), split at 0x2000, and the next
+    // write must see the READ-only upper half.
+    let mut m = Cow::new(OwnedMemory::<PS>::new());
+    m.map(0x1000, 0x2000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    m.write(0x2800, &[1]).unwrap();
+    m.protect(0x2000, 0x1000, Permission::READ).unwrap();
+    assert!(
+        matches!(
+            m.write(0x2800, &[1]),
+            Err(EmulatorError::PermissionDenied { .. })
+        ),
+        "a write through a stale overlay hint must see the split's new permissions"
+    );
+    m.write(0x1800, &[1])
+        .expect("the RW lower half is still writable through the hint path");
+
+    // The same through `CowMemory::write_code`, the other overlay write path
+    // that calls `find_region_mut`. It skips the permission check, so the
+    // arm checks where the bytes land.
+    let mut m = Cow::new(OwnedMemory::<PS>::new());
+    m.map(0x1000, 0x2000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    m.write_code(0x2800, &[1]).unwrap();
+    m.protect(0x2000, 0x1000, Permission::READ).unwrap();
+    m.write_code(0x2800, &[0x77])
+        .expect("write_code ignores permissions; it must still find the live region");
+    let mut byte = [0u8; 1];
+    m.read(0x2800, &mut byte).unwrap();
+    assert_eq!(
+        byte,
+        [0x77],
+        "write_code through a stale hint must land in the live region"
+    );
+
+    // unmap, through a write: overlay-only, since `unmap` refuses a
+    // base-backed page.
+    let mut m = Cow::new(OwnedMemory::<PS>::new());
+    m.map(0x1000, 0x2000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    m.write(0x1800, &[1]).unwrap();
+    m.unmap(0x1000, 0x2000).unwrap();
+    assert!(
+        matches!(
+            m.write(0x1800, &[1]),
+            Err(EmulatorError::UnmappedMemory { .. })
+        ),
+        "a write through a hint to an unmapped overlay region must fault"
+    );
+
+    // And a `copy_page`-fed page: the write brings page 0x2000 in from the
+    // base and primes key 0x2000; `protect` re-keys that page whole, at the
+    // same key, so this arm cannot reach the recheck — what it pins is the
+    // live re-fetch: the hint must answer with the page's permissions *now*,
+    // which a design that cached the region's permissions would get wrong.
+    let mut base = OwnedMemory::<PS>::new();
+    base.map(0x1000, 0x2000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    let mut m = Cow::new(base);
+    m.write(0x2800, &[1]).unwrap();
+    m.protect(0x2000, 0x1000, Permission::READ).unwrap();
+    assert!(
+        matches!(
+            m.write(0x2800, &[1]),
+            Err(EmulatorError::PermissionDenied { .. })
+        ),
+        "a write through a hint to a re-protected copied page must see the new permissions"
+    );
+    m.write(0x1800, &[1])
+        .expect("the base's other page, copied in fresh, is still writable");
+}
