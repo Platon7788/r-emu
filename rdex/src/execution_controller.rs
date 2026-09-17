@@ -121,16 +121,22 @@ where
         self.instruction_count += 1;
 
         if self.tracer.is_enabled() {
-            let mut instruction_bytes = vec![0; size];
-            engine.memory.read(address, &mut instruction_bytes).unwrap();
+            // The engine has already fetched and decoded these bytes, so the
+            // read cannot fault on a mapped instruction; a tracer that cannot
+            // write its line is a failure of the run, not of the guest. Both
+            // used to `unwrap` here, which turned either into a panic inside
+            // a hook — a dead process rather than an `Err` the caller sees.
+            let mut instruction_bytes = [0u8; 16];
+            let instruction_bytes = &mut instruction_bytes[..size.min(16)];
+            engine.memory.read(address, instruction_bytes)?;
             self.tracer
                 .trace_instruction(
                     address,
-                    &instruction_bytes,
+                    instruction_bytes,
                     engine,
                     self.symbolizer.as_deref_mut(),
                 )
-                .unwrap();
+                .map_err(|error| EmulatorError::HookError(format!("trace sink: {error:#}")))?;
         }
 
         Ok(HookAction::Continue)

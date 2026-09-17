@@ -683,7 +683,7 @@ Every claim below was checked against the code before it was written down.
 
 ## 7A — Make the anti-analysis surfaces answerable
 
-- [ ] **7A.1 `on_cpuid` and `on_rdtsc` hooks**, returning `Option<...>` where `None` means
+- [x] **7A.1 `on_cpuid` and `on_rdtsc` hooks** — done 2026-09-07, `c9c7e43` (see `production.md` P4.3)., returning `Option<...>` where `None` means
   "use the built-in behaviour", so every existing `HookManager` keeps working unchanged.
   **The default stays honest.** `"RemuEmulator"` is not a bug to fix — the emulator *is* an
   emulator, and this project does not advertise what it has not implemented. Presenting
@@ -722,7 +722,7 @@ Every claim below was checked against the code before it was written down.
 
 ## 7B — A state-delta record, in `remu64`, checked against the engine
 
-- [ ] **7B.1 Move the structured trace out of the TUI and give it memory accesses.** A recorder
+- [x] **7B.1 Move the structured trace out of the TUI and give it memory accesses.** — done 2026-09-07, `fda7e23`: `remu64/src/trace.rs::DeltaRecorder` (see `production.md` P4.3). A recorder
   built on the existing hooks: `on_code` for the instruction, `on_mem_post_read` for reads with
   their values, `on_mem_write` for writes. Per instruction it records RIP, the encoded bytes,
   the **register and flag writes as a diff** against the previous state, and every memory access
@@ -750,7 +750,7 @@ Every claim below was checked against the code before it was written down.
 
 ## 7D — The bridge that points the other way
 
-- [ ] **7D.1 `RemoteMemory`, a `MemoryTrait` over the protocol.** Then
+- [x] **7D.1 `RemoteMemory`, a `MemoryTrait` over the protocol.** — done 2026-09-07, `d55254e` (`remu64-protocol/src/client.rs`). Then
   `CowMemory<RemoteMemory>` means *emulate against the analysis tool's own view of memory, and
   never write back to it* — reads go out over TCP, every write lands in the overlay. This reuses
   the entire existing stack and adds one adapter.
@@ -763,7 +763,7 @@ Every claim below was checked against the code before it was written down.
 
 ## 7E — Self-modifying code
 
-- [ ] **7E.1** VMP rewrites its own bytecode, so when the Stage 3B decode cache lands its
+- [x] **7E.1** — done with the decode cache (P4.1, 2026-09-11): the SMC invalidation gate is `remu64/tests/decode_cache_test.rs`. VMP rewrites its own bytecode, so when the Stage 3B decode cache lands its
   invalidation is not a nicety — it is what makes this workload correct at all. The cache's gate
   must include a **VMP-shaped** case: execute a block, rewrite it through `write_code`, execute
   it again, and require the new semantics. This is recorded here so the cache's author inherits
