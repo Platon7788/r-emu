@@ -23,6 +23,7 @@ pub mod minidump_loader;
 pub mod minidump_memory;
 pub mod pe_image;
 pub mod pe_imports;
+pub mod pe_inspect;
 pub mod pe_process;
 pub mod pe_symbolizer;
 pub mod peb;
@@ -52,6 +53,7 @@ pub use pe_image::{
 pub use pe_imports::{
     BoundImport, ImportBinding, ImportName, PeImport, ThunkWidth, read_pe_imports,
 };
+pub use pe_inspect::PeInspect;
 pub use pe_process::PeProcess;
 pub use peb::{SYNTHETIC_PEB_SIZE, SyntheticPeb};
 pub use process_trait::{ModuleInfo, ProcessArchitecture, ProcessTrait};

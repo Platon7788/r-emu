@@ -155,6 +155,12 @@ pub struct PeImage {
     size_of_headers: u32,
     section_alignment: u32,
     file_characteristics: u16,
+    /// COFF `TimeDateStamp` (seconds since 1970-01-01 UTC). Zero means unset.
+    time_date_stamp: u32,
+    /// `IMAGE_SUBSYSTEM_*` from the optional header.
+    subsystem: u16,
+    /// `DllCharacteristics` from the optional header.
+    dll_characteristics: u16,
     /// Where `OptionalHeader.ImageBase` sits in the mapped image, and how wide
     /// it is. See [`PeImage::rewrite_mapped_image_base`].
     image_base_field: (usize, usize),
@@ -220,6 +226,9 @@ impl PeImage {
         let file_header = nt.file_header();
         let machine = file_header.machine.get(LE).0;
         let file_characteristics = file_header.characteristics.get(LE).0;
+        let time_date_stamp = file_header.time_date_stamp.get(LE);
+        let subsystem = optional.subsystem().0;
+        let dll_characteristics = optional.dll_characteristics().0;
 
         check_machine(machine, nt.is_type_64())?;
         check_not_managed(&directories)?;
@@ -369,6 +378,9 @@ impl PeImage {
             size_of_headers,
             section_alignment,
             file_characteristics,
+            time_date_stamp,
+            subsystem,
+            dll_characteristics,
             // The optional header follows the 4-byte PE signature and the
             // 20-byte COFF header; `ImageBase` is at +24 in a PE32+ optional
             // header and at +28, four bytes wide, in a PE32 one.
@@ -670,6 +682,21 @@ impl PeImage {
     /// Bytes of address space the image occupies — its `SizeOfImage`.
     pub fn size_of_image(&self) -> u64 {
         self.image.len() as u64
+    }
+
+    /// COFF `TimeDateStamp`. `0` means the field was unset in the header.
+    pub fn time_date_stamp(&self) -> u32 {
+        self.time_date_stamp
+    }
+
+    /// `IMAGE_SUBSYSTEM_*` value from the optional header.
+    pub fn subsystem(&self) -> u16 {
+        self.subsystem
+    }
+
+    /// `DllCharacteristics` from the optional header.
+    pub fn dll_characteristics(&self) -> u16 {
+        self.dll_characteristics
     }
 
     /// The mapped image, RVA-indexed.
