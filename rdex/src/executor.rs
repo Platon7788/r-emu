@@ -613,11 +613,6 @@ impl<'a> FunctionExecutor<'a> {
         self.tracer.set_full_trace(enabled);
     }
 
-    /// Whether tracing is on. Nothing in this workspace asks.
-    pub fn is_tracing_enabled(&self) -> bool {
-        self.tracer.is_enabled()
-    }
-
     /// Instructions the tracer counted, which is **instructions traced, not
     /// instructions executed**: the counter only advances while tracing is
     /// enabled, and [`reset_for_reuse`](Self::reset_for_reuse) does not clear

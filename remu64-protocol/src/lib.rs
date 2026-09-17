@@ -19,7 +19,6 @@
 pub mod client;
 pub use client::RemoteMemory;
 
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::io::{Cursor, Read, Result as IoResult, Write};
 
 /// Every message the protocol can carry: two requests and their two replies.
@@ -239,6 +238,33 @@ fn check_payload_fits(field: &str, declared: usize, cursor: &Cursor<&[u8]>) -> I
     Ok(())
 }
 
+// The three fixed-width reads the wire format needs, over `std` alone.
+//
+// These replaced the `byteorder` crate in hardening wave 2: the format has
+// exactly three integer widths and one byte order, so a dependency that
+// exists to abstract over both was carrying nothing here. Each is
+// `read_exact` into an array of the width plus `from_le_bytes`, and the
+// error a short read produces is the same `ErrorKind::UnexpectedEof` the
+// crate's `Read` extension raised, which `deserialize`'s docs promise.
+
+fn read_u8<R: Read>(reader: &mut R) -> IoResult<u8> {
+    let mut bytes = [0u8; 1];
+    reader.read_exact(&mut bytes)?;
+    Ok(bytes[0])
+}
+
+fn read_u32_le<R: Read>(reader: &mut R) -> IoResult<u32> {
+    let mut bytes = [0u8; 4];
+    reader.read_exact(&mut bytes)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_u64_le<R: Read>(reader: &mut R) -> IoResult<u64> {
+    let mut bytes = [0u8; 8];
+    reader.read_exact(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
 impl ProtocolMessage {
     /// The message body, little-endian, **without the length prefix**.
     ///
@@ -251,48 +277,49 @@ impl ProtocolMessage {
     /// Endianness is fixed little-endian rather than native, so a peer on a
     /// big-endian host still speaks the same protocol.
     ///
-    /// The `IoResult` is a consequence of writing into a `Vec` through
-    /// `byteorder`'s `Write` impl, which cannot fail; it is not a place a
-    /// caller has to handle a real error.
+    /// The `IoResult` is a consequence of writing into a `Vec` through its
+    /// `std::io::Write` impl, which cannot fail; it is not a place a caller
+    /// has to handle a real error. The signature predates the removal of
+    /// `byteorder` and is kept as it was.
     pub fn serialize(&self) -> IoResult<Vec<u8>> {
         let mut buf = Vec::new();
 
         match self {
             ProtocolMessage::ReadRequest { address, size } => {
-                buf.write_u8(READ_REQUEST)?;
-                buf.write_u64::<LittleEndian>(*address)?;
-                buf.write_u32::<LittleEndian>(*size)?;
+                buf.write_all(&[READ_REQUEST])?;
+                buf.write_all(&address.to_le_bytes())?;
+                buf.write_all(&size.to_le_bytes())?;
             }
             ProtocolMessage::ReadResponse { result } => {
-                buf.write_u8(READ_RESPONSE)?;
+                buf.write_all(&[READ_RESPONSE])?;
                 match result {
                     Ok(data) => {
-                        buf.write_u8(SUCCESS)?;
-                        buf.write_u32::<LittleEndian>(data.len() as u32)?;
+                        buf.write_all(&[SUCCESS])?;
+                        buf.write_all(&(data.len() as u32).to_le_bytes())?;
                         buf.write_all(data)?;
                     }
                     Err(err) => {
-                        buf.write_u8(ERROR)?;
+                        buf.write_all(&[ERROR])?;
                         let err_bytes = err.as_bytes();
-                        buf.write_u32::<LittleEndian>(err_bytes.len() as u32)?;
+                        buf.write_all(&(err_bytes.len() as u32).to_le_bytes())?;
                         buf.write_all(err_bytes)?;
                     }
                 }
             }
             ProtocolMessage::WriteRequest { address, data } => {
-                buf.write_u8(WRITE_REQUEST)?;
-                buf.write_u64::<LittleEndian>(*address)?;
-                buf.write_u32::<LittleEndian>(data.len() as u32)?;
+                buf.write_all(&[WRITE_REQUEST])?;
+                buf.write_all(&address.to_le_bytes())?;
+                buf.write_all(&(data.len() as u32).to_le_bytes())?;
                 buf.write_all(data)?;
             }
             ProtocolMessage::WriteResponse { result } => {
-                buf.write_u8(WRITE_RESPONSE)?;
+                buf.write_all(&[WRITE_RESPONSE])?;
                 match result {
-                    Ok(()) => buf.write_u8(SUCCESS)?,
+                    Ok(()) => buf.write_all(&[SUCCESS])?,
                     Err(err) => {
-                        buf.write_u8(ERROR)?;
+                        buf.write_all(&[ERROR])?;
                         let err_bytes = err.as_bytes();
-                        buf.write_u32::<LittleEndian>(err_bytes.len() as u32)?;
+                        buf.write_all(&(err_bytes.len() as u32).to_le_bytes())?;
                         buf.write_all(err_bytes)?;
                     }
                 }
@@ -326,17 +353,17 @@ impl ProtocolMessage {
     pub fn deserialize(data: &[u8]) -> IoResult<Self> {
         let mut cursor = Cursor::new(data);
 
-        let msg_type = cursor.read_u8()?;
+        let msg_type = read_u8(&mut cursor)?;
 
         match msg_type {
             READ_REQUEST => {
-                let address = cursor.read_u64::<LittleEndian>()?;
-                let size = cursor.read_u32::<LittleEndian>()?;
+                let address = read_u64_le(&mut cursor)?;
+                let size = read_u32_le(&mut cursor)?;
                 Ok(ProtocolMessage::ReadRequest { address, size })
             }
             READ_RESPONSE => {
-                let status = cursor.read_u8()?;
-                let data_len = cursor.read_u32::<LittleEndian>()? as usize;
+                let status = read_u8(&mut cursor)?;
+                let data_len = read_u32_le(&mut cursor)? as usize;
                 check_payload_fits("a ReadResponse payload", data_len, &cursor)?;
 
                 let mut data_buf = vec![0u8; data_len];
@@ -351,8 +378,8 @@ impl ProtocolMessage {
                 Ok(ProtocolMessage::ReadResponse { result })
             }
             WRITE_REQUEST => {
-                let address = cursor.read_u64::<LittleEndian>()?;
-                let data_len = cursor.read_u32::<LittleEndian>()? as usize;
+                let address = read_u64_le(&mut cursor)?;
+                let data_len = read_u32_le(&mut cursor)? as usize;
                 check_payload_fits("a WriteRequest payload", data_len, &cursor)?;
 
                 let mut data_buf = vec![0u8; data_len];
@@ -364,12 +391,12 @@ impl ProtocolMessage {
                 })
             }
             WRITE_RESPONSE => {
-                let status = cursor.read_u8()?;
+                let status = read_u8(&mut cursor)?;
 
                 let result = if status == SUCCESS {
                     Ok(())
                 } else {
-                    let err_len = cursor.read_u32::<LittleEndian>()? as usize;
+                    let err_len = read_u32_le(&mut cursor)? as usize;
                     check_payload_fits("a WriteResponse error string", err_len, &cursor)?;
                     let mut err_buf = vec![0u8; err_len];
                     cursor.read_exact(&mut err_buf)?;
@@ -408,7 +435,7 @@ impl ProtocolMessage {
 /// supported way in. [`RemoteMemory`] is the caller that has it, because its
 /// exchange is strictly request-then-reply with a timeout on the socket.
 pub fn read_message_from_stream<R: Read>(mut stream: R) -> IoResult<ProtocolMessage> {
-    let msg_len = stream.read_u32::<LittleEndian>()? as usize;
+    let msg_len = read_u32_le(&mut stream)? as usize;
     if msg_len > MAX_MESSAGE_BYTES {
         return Err(frame_too_long(msg_len));
     }
@@ -432,7 +459,7 @@ pub fn read_message_from_stream<R: Read>(mut stream: R) -> IoResult<ProtocolMess
 /// poisoning does.
 pub fn write_message_to_stream<W: Write>(mut stream: W, message: &ProtocolMessage) -> IoResult<()> {
     let serialized = message.serialize()?;
-    stream.write_u32::<LittleEndian>(serialized.len() as u32)?;
+    stream.write_all(&(serialized.len() as u32).to_le_bytes())?;
     stream.write_all(&serialized)?;
     stream.flush()
 }

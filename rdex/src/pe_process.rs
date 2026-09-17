@@ -507,18 +507,6 @@ impl PeProcess {
         &self.peb
     }
 
-    /// Report a different `ClientId` than
-    /// [`DEFAULT_SYNTHETIC_PROCESS_ID`]/[`DEFAULT_SYNTHETIC_THREAD_ID`].
-    ///
-    /// Both are invented either way; this exists so a caller reproducing a
-    /// specific run can make `GetCurrentThreadId` agree with a structure it
-    /// brought from somewhere else.
-    pub fn with_client_id(mut self, process_id: u64, thread_id: u64) -> Self {
-        self.process_id = process_id;
-        self.thread_id = thread_id;
-        self
-    }
-
     /// The mapped, relocated image.
     pub fn image(&self) -> &PeImage {
         &self.image

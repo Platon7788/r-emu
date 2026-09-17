@@ -2,15 +2,19 @@
 //! its way to a terminal.
 //!
 //! This is the *reading* trace, and it is deliberately not the recording one.
-//! [`remu64::trace`] produces a [`Trace`](remu64::Trace) — a replayable delta
-//! stream a program consumes — while everything here formats bytes for a
-//! person and throws them away. A caller who wants to analyse a run
-//! afterwards wants that one; a caller watching a run wants this one.
+//! [`remu64::trace`]'s `DeltaRecorder` produces a [`Trace`](remu64::Trace) — a
+//! replayable delta stream a program consumes — while everything here formats
+//! bytes for a person and throws them away. A caller who wants to analyse a
+//! run afterwards wants that one; a caller watching a run wants this one.
 //!
-//! Only [`InstructionTracer::trace_instruction`] is wired into a run, from
-//! [`ExecutionHooks::on_code`](crate::ExecutionHooks). The `trace_*` methods
-//! for memory, calls and returns exist and are called by nothing — see their
-//! docs.
+//! The listing is instructions only: [`InstructionTracer::trace_instruction`]
+//! is called once per executed instruction from
+//! [`ExecutionHooks::on_code`](crate::ExecutionHooks), and there is no line
+//! for a memory access, a call or a return. The methods that once printed
+//! those were removed in hardening wave 2 because nothing called them, and
+//! their signatures had already made choices — an `Option<u64>` for a value
+//! that can be 32 bytes wide, `RAX` named in a return line — that a real
+//! caller would have had to undo.
 
 use crate::symbolizer::Symbolizer;
 use anyhow::Result;
@@ -146,11 +150,6 @@ impl InstructionTracer {
     /// it: full trace with tracing off prints nothing.
     pub fn set_full_trace(&mut self, full_trace: bool) {
         self.full_trace = full_trace;
-    }
-
-    /// Whether the register dump is on. Nothing in this workspace asks.
-    pub fn is_full_trace_enabled(&self) -> bool {
-        self.full_trace
     }
 
     /// Print one instruction: index, address, raw bytes, disassembly, and the
@@ -377,95 +376,6 @@ impl InstructionTracer {
                 register_display
             )?;
         }
-
-        Ok(())
-    }
-
-    /// Print one data access.
-    ///
-    /// **Called by nothing.** `ExecutionHooks` implements
-    /// [`on_code`](crate::ExecutionHooks) and the fault hooks but not
-    /// `on_mem_read`/`on_mem_write` for tracing purposes, so no run reaches
-    /// this. Wiring it up would need a decision this signature has already
-    /// half-made and got wrong for the purpose: it takes `Option<u64>` rather
-    /// than the bytes, so an access wider than eight bytes — every SSE/AVX
-    /// load and store — has no honest way to report its value.
-    pub fn trace_memory_access(
-        &mut self,
-        address: u64,
-        is_write: bool,
-        value: Option<u64>,
-    ) -> Result<()> {
-        if !self.enabled {
-            return Ok(());
-        }
-
-        let access_type = if is_write {
-            "WRITE".red()
-        } else {
-            "READ".blue()
-        };
-
-        match value {
-            Some(val) => {
-                writeln!(
-                    self.output,
-                    "{} {} @ 0x{:016x}: {}",
-                    "[MEMORY]".bright_black(),
-                    access_type,
-                    address,
-                    format!("0x{:x}", val).bright_white()
-                )?;
-            }
-            None => {
-                writeln!(
-                    self.output,
-                    "{} {} @ 0x{:016x}",
-                    "[MEMORY]".bright_black(),
-                    access_type,
-                    address
-                )?;
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Print a `[CALL] from → to` line. **Called by nothing** — no hook in
-    /// this crate classifies a control transfer, so call depth never appears
-    /// in a trace.
-    pub fn trace_call(&mut self, from: u64, to: u64) -> Result<()> {
-        if !self.enabled {
-            return Ok(());
-        }
-
-        writeln!(
-            self.output,
-            "{} from {} to {}",
-            "[CALL]".bright_black(),
-            format!("0x{:016x}", from).yellow(),
-            format!("0x{:016x}", to).green().bold()
-        )?;
-
-        Ok(())
-    }
-
-    /// Print a `[RETURN]` line with RAX. **Called by nothing**, and it names
-    /// RAX in its output, so it would be wrong for a 32-bit callee returning
-    /// in EDX:EAX or on the x87 stack — see
-    /// [`Win32CallOutcome`](crate::executor::Win32CallOutcome).
-    pub fn trace_return(&mut self, address: u64, return_value: u64) -> Result<()> {
-        if !self.enabled {
-            return Ok(());
-        }
-
-        writeln!(
-            self.output,
-            "{} to {}, {}",
-            "[RETURN]".bright_black(),
-            format!("0x{:016x}", address).yellow(),
-            format!("RAX=0x{:016x}", return_value).bright_blue()
-        )?;
 
         Ok(())
     }

@@ -179,8 +179,10 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
                 // claim that is wholly true.
                 //
                 // The leaves at or below 0x0D that still answer zeros do so
-                // *in the encoding the SDM gives zero*: leaf 2 all-zero
-                // descriptors, leaf 4 with EAX[4:0]=0 ("no more cache
+                // *in the encoding the SDM gives zero*: leaf 2 null
+                // descriptors behind the architectural AL=01H (it was all
+                // zeros, AL included, until hardening wave 2 — see its arm),
+                // leaf 4 with EAX[4:0]=0 ("no more cache
                 // levels"), leaf 5 (no MONITOR/MWAIT — and CPUID.1:ECX bit 3
                 // is clear to match), leaf 6 (no thermal/power management),
                 // leaf 0x0B (no topology levels enumerated). Those are "there
@@ -305,8 +307,25 @@ impl<M: MemoryTrait<PS>, const PS: u64> Engine<M, PS> {
             }
             // Cache and TLB Information
             0x02 => {
-                // Return zeros for simplicity
-                (0, 0, 0, 0)
+                // AL = 01H: the SDM (Vol. 2A, CPUID leaf 02H) fixes the low
+                // byte of EAX at 01H — the number of times software must
+                // execute this leaf to read every descriptor — and every
+                // processor answers 01H. This arm answered all zeros until
+                // hardening wave 2, which told a guest to execute leaf 2
+                // *zero* times, a value no processor produces and one a
+                // guest's descriptor loop can turn into an underflow.
+                //
+                // The remaining bytes are 00H, the null descriptor, and bit
+                // 31 of each register is clear, so all four words are valid
+                // descriptor words that describe nothing: "one iteration,
+                // no cache or TLB information" — the shape a hypervisor with
+                // no cache topology reports. That is the arm to take because
+                // leaf 04H (deterministic cache parameters) is not answered
+                // here — it falls through to the zeros below, which read as
+                // EAX[4:0]=0 "no more cache levels". Descriptor FFH ("use
+                // leaf 04H") would point at a leaf that has nothing to say;
+                // it belongs in EAX[15:8] only when leaf 04H gets an arm.
+                (0x0000_0001, 0, 0, 0)
             }
             // Extended Features
             0x07 if sub_function == 0 => {

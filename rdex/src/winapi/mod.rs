@@ -211,7 +211,7 @@ use remu64::{EmulatorError, Register, Result};
 
 use crate::address_space::AddressSpaceLayout;
 use crate::process_trait::{ModuleInfo, ProcessArchitecture, ProcessTrait};
-use crate::syscall::{CallAbi, GuestEngine, SyscallDispatcher, float_argument, integer_argument};
+use crate::syscall::{CallAbi, GuestEngine, SyscallDispatcher, integer_argument};
 
 pub use clock::{EMULATED_EPOCH_FILETIME, TICKS_PER_SECOND};
 pub use environment::{
@@ -557,11 +557,6 @@ impl<'a> ApiCall<'a> {
             }
             CallAbi::Fastcall | CallAbi::Syscall => self.arg(index),
         }
-    }
-
-    /// Floating-point argument `index`, from XMM0-XMM3 by position.
-    pub fn float_arg(&mut self, index: usize) -> Result<f64> {
-        float_argument(self.engine, self.entry_rsp, index)
     }
 
     /// The engine this call is happening on.

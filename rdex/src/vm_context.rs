@@ -197,16 +197,6 @@ impl VMContext {
         Ok(())
     }
 
-    /// Reserve exactly `size` bytes on the stack without writing them.
-    ///
-    /// No rounding: the caller decides the alignment, because the pieces of a
-    /// Win64 frame have different granularities — a 32-byte shadow space,
-    /// 8-byte argument slots, 16-byte data blobs.
-    pub fn reserve_stack_space(&mut self, size: u64) {
-        let current_rsp = self.engine.reg_read(Register::RSP);
-        self.engine.reg_write(Register::RSP, current_rsp - size);
-    }
-
     /// Carve a `size`-byte call frame off the stack and leave RSP where the
     /// callee expects to find it on entry: `RSP % 16 == 8`.
     ///
