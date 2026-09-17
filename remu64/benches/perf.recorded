@@ -739,54 +739,67 @@
 # as a figure nothing re-takes.
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
-measured: 2026-09-13, the commit this file is part of (branched from f070a5a), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: 10f7db709a770d46 39
-note: Re-digested, not re-taken, on 2026-09-17 for the Mode32 XSAVE/FXSAVE fix
-note: (`system.rs`, `x87.rs`): outside 64-bit mode the XSAVE family and
-note: FXSAVE/FXRSTOR now transfer eight vector registers rather than sixteen.
-note: The only new code on any path is a `match self.engine.mode()` inside the
-note: XSAVE/FXSAVE handlers themselves, and no workload below executes any of
-note: those instructions -- `hot_loop`, `straight_line` and `cold_line` are
-note: ALU/branch/memory mixes, and `decode`/`fetch` never reach a handler.
-note: A change on a path no workload runs cannot move a ratio taken on those
-note: workloads except by code layout, which task 111 measured at up to 7.7%
-note: on `cold_vs_hot` and which this project does not claim to control; the
-note: next `cargo xtask bench` on an idle host will say whether it did.
+measured: 2026-09-18, the commit this file is part of (wave 2 merged on top of 2318f3c), rustc 1.98.1 (48a229cea 2026-09-01)
+engine-digest: 0b1a5a97d19de259 39
+note: Re-digested on 2026-09-17 with a note rather than a run (XSAVE/FXSAVE
+note: Mode32 fix, no workload path), then RE-TAKEN on 2026-09-18 -- see the
+note: block below. The 2026-09-17 note argued the ratios could not have
+note: moved; the first `cargo xtask bench` after the region hint landed
+note: said two of them had, reproducibly, and that is what the record is for.
 
 # The median, over the **nine** believed runs of the code this file is part of,
-# of each run's fastest pass -- 10 invocations, the harness refusing 1.
-# Dated, not compared; see the preamble.
+# of each run's fastest pass -- 11 invocations, the harness refusing 2 (the
+# first two, both on `straight_line`'s reproduction count). Dated, not
+# compared; see the preamble.
 #
-# Re-taken for task 113, which changed `engine.rs`, `system.rs`,
-# `data_transfer.rs` and `control_flow.rs`: EIP masking (4B.4), the `SYSCALL`
-# mode check (4B.5), `LFS`/`LGS`/`LSS` (4B.6) and the Mode16 stack pointer
-# (4B.7). Two of those are on a path every workload here runs. **The sequential
-# advance is now a masked `wrapping_add` behind a function call**, which
-# `hot_loop` and `straight_line` execute once per instruction, and three dispatch
-# arms were added to the `Mnemonic` match. That is exactly the shape of change
-# task 111 measured moving `cold_vs_hot` by 7.7% through code layout alone, so
-# the record was re-taken rather than re-digested.
+# Re-taken on 2026-09-18 for hardening wave 2, which is FOUR changes under
+# `remu64/src` in one merge: the one-slot region hint in `OwnedMemory` and
+# `CowMemory` (`memory.rs`), the Mode32 XSAVE/FXSAVE register count, CPUID
+# leaf 2, and the POPF/VZERO* mode fixes. Only the first is on a path any
+# workload here runs, and it is on the path every one of them runs: each
+# instruction fetch and each memory operand walks `find_region`, which was a
+# `BTreeMap::range(..=addr).next_back()` and is now one `get` + one
+# `contains` when the address is in the region the previous access found.
 #
-# **What it measured is that nothing moved.** Every one of the nine believed runs
-# printed `ok` against the bands below *before* they were re-centred, and the
-# centres have moved by -1.4%, +2.2%, -0.5% and -0.4%. The absolutes came down a
-# little across the board (`decode` -4.6%, `hot_loop` -2.6%) and `inst_bytes_buf`
-# went up 5.5%; the previous block says in as many words that its level was high
-# because two other sessions each held a core, and this afternoon's host was
-# measured at 0.43 of 16 cores before the first run. So the absolute movement is
-# read as the host being quieter, not as the engine being faster -- an
-# `absolute:` line is dated and not compared, and this is why.
+# **What it measured, and the sign was predictable this time.** `hot_loop`
+# is three addresses and its region is always the last one found, so it gains
+# only the range-walk it never had to repeat much: -4.9% (45.19 -> 42.40).
+# `straight_line` (1,025 addresses) and `cold_line` (no reuse) fetch from a
+# fresh address every instruction and every one of those fetches used to pay
+# the walk: -20.4% (49.60 -> 39.46) and -13.6% (74.58 -> 64.41). `exec_check`
+# is the permission query on the hint path itself: -26.7% (5.88 -> 4.31).
+# `decode` did not move (23.05 -> 23.05), which is the control: the decoder
+# touches no region map. So the two ratios the harness flagged as MOVED --
+# `straight_vs_hot` 1.0890 -> 0.9308 and `cold_vs_hot` 1.6372 -> 1.5191 --
+# moved because their numerators got cheaper faster than their denominator,
+# and both landed outside their bands in the confirmation run too.
+#
+# `straight_vs_hot` below 1.0 is worth a sentence, because the ratio's own
+# `means:` text says "at 0.99 the cost of an instruction does not depend on
+# whether its address repeats". It now costs LESS to run 1,025 distinct
+# addresses than 3: the decode cache is direct-mapped by address, and three
+# addresses in a loop collide with each other in it far more than 1,025
+# consecutive ones do, so `hot_loop` re-decodes where `straight_line` hits.
+# That was true before this change too; the region hint just removed the
+# memory-walk cost that had been hiding it under the noise.
+#
+# Bands are the file's rule -- twice each ratio's largest deviation from its
+# own median across the nine, floor 4%: decode_share 3.3% -> 7%,
+# straight_vs_hot 1.8% -> 4%, cold_vs_hot 5.2% -> 11%, modelled_share
+# 2.4% -> 5%. `cold_vs_hot`'s band widened from 4% because `cold_line` was
+# the noisiest workload of the nine today (62.67 to 67.73 fastest pass); a
+# band narrower than the measured spread would be a ratchet that cries wolf.
 #
 # All seven are re-taken as a set, as always.
-absolute: hot_loop 45.19
-absolute: straight_line 49.60
-absolute: cold_line 74.58
+absolute: hot_loop 42.40
+absolute: straight_line 39.46
+absolute: cold_line 64.41
 absolute: decode 23.05
-absolute: fetch 10.03
-absolute: inst_bytes_buf 2.69
-absolute: exec_check 5.88
+absolute: fetch 9.13
+absolute: inst_bytes_buf 2.43
+absolute: exec_check 4.31
 
-ratio: decode_share 0.5113 +/- 9%
+ratio: decode_share 0.5437 +/- 7%
 note: What a full decode costs, over what an instruction costs. It used to be
 note: the ceiling on what a decode cache could return; since P4.1 it is the
 note: *record* of what one did return, read from the other side.
@@ -840,7 +853,7 @@ note: asked for 4% and 9% is already wider; nothing was narrowed either, because
 note: this afternoon's quiet is a property of the afternoon.
 
 
-ratio: straight_vs_hot 1.0890 +/- 5%
+ratio: straight_vs_hot 0.9308 +/- 4%
 note: A 1025-address loop against a 3-address loop. It is 1.07, and **it is the
 note: only one of the four that P4.1 did not move** -- which is the right
 note: answer and not a disappointment. The record used to say "this is the ratio
@@ -887,7 +900,7 @@ note: 1.0657 -> 1.0890, +2.2%, which is the largest of the four and still under
 note: half a band.
 
 
-ratio: cold_vs_hot 1.6372 +/- 4%
+ratio: cold_vs_hot 1.5191 +/- 11%
 note: A workload with *no* address reuse at all -- three million instructions,
 note: each executed exactly once, nine megabytes of mapped code -- against one
 note: with total reuse. **This is the ratio the decode cache moved**, 1.0573 ->
@@ -951,7 +964,7 @@ note: deviation and the answer is the same no: a band that held nine of nine is
 note: not the band that needs widening.
 
 
-ratio: modelled_share 1.0460 +/- 4%
+ratio: modelled_share 1.0197 +/- 5%
 note: `(decode + fetch + inst_bytes_buf + 2 x exec_check) / hot_loop`: five
 note: components of the decode path, each measured standing alone, over the
 note: whole instruction. `exec_check` counts twice because `check_executable` is
