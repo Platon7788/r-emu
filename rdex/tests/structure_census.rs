@@ -1,0 +1,1423 @@
+//! A structure census for `rdex`: which PE data directories and which minidump
+//! streams the crate reads, compares against the host, refuses by name, or
+//! ignores.
+//!
+//! # Why this file exists
+//!
+//! `docs/CLAIMS.md` says *Complete* needs a finite inventory **and** named
+//! exemptions. The ISA side has one — `remu64/tests/differential/census.rs`
+//! partitions every claimed encoding into covered, exempt-with-argument and
+//! gap, with floors that ratchet. `rdex` had nothing of the kind for the
+//! structures it reads, and an export-forwarder bug plus three tests that could
+//! not fail landed in exactly that gap in the week this file was written.
+//!
+//! This file is the inventory. It does **not** close anything: a directory or
+//! stream it reports as `ignored` stays ignored, and the number of those is the
+//! finding, printed and capped so that it cannot grow in silence.
+//!
+//! # The two populations
+//!
+//! - **PE data directories.** All sixteen `IMAGE_DIRECTORY_ENTRY_*` slots, in
+//!   index order, each with the `rdex/src` function that reads it (or none),
+//!   the `rdex/tests/*_oracle.rs` test function that compares that reading
+//!   against the host (or none), and the `bail!` text where `rdex` refuses the
+//!   directory by name. Presence is counted over [`PE_SAMPLE`]: the union of
+//!   the module lists the three PE host oracles already compare, read from
+//!   `C:\Windows\System32` on this host.
+//! - **Minidump streams.** Every official `MINIDUMP_STREAM_TYPE` from
+//!   `ThreadListStream` (3) to `ThreadNamesStream` (24), same columns. Presence
+//!   is counted over dumps this test writes of its own process with
+//!   `MiniDumpWriteDump`, at the three dump types the crate's own oracles use or
+//!   an analyst would — see `census::DUMP_FIXTURES`. No `.dmp` is checked in
+//!   (`.gitignore` says `*.dmp`), so the fixtures are written, read and
+//!   removed here.
+//!
+//! # The four statuses, and the rule for each
+//!
+//! | status | means | evidence the table must carry |
+//! |---|---|---|
+//! | `compared` | a `*_oracle.rs` compares what `rdex` read against the host | at least one reader **and** at least one oracle function, both live (grep-checked) |
+//! | `read-not-compared` | a reader exists and no oracle compares it | at least one reader, no oracle |
+//! | `refused-by-design` | `rdex` `bail!`s naming the structure | the bail text, and it must grep out of the named file |
+//! | `ignored` | present in real input; no code path reads or refuses it | no reader, no oracle, no refusal |
+//!
+//! `refused-by-design` is deliberately narrow. `check_directories` *skips* the
+//! security directory by index because it is a file offset rather than an RVA —
+//! that is not a refusal, nothing reads the certificate table, and the row says
+//! `ignored`. A row is a refusal only where the message a caller would see names
+//! the thing.
+//!
+//! # Two ratchets per population, not one
+//!
+//! A floor on what is classified (read, compared or refused) and a **cap** on
+//! what is ignored. Copying `census.rs`'s house style: every constant carries
+//! the run that measured it, and the printout says `is N, measured M` when a
+//! floor sits below or a cap sits above its measurement, because a ratchet with
+//! slack tolerates losing exactly the distance in silence.
+//!
+//! # What the compared rows do and do not prove
+//!
+//! `compared` is a statement about the *reader named in the row*, over the
+//! images or dumps the named oracle happens to use. `EXPORT` is `compared`
+//! through the symbolizer's parse of guest memory
+//! (`pe_symbolizer.rs::parse_export_table`), while `pe_exports.rs::read_pe_exports`
+//! — a second reader of the same directory — has only fixture tests. The row
+//! lists both and the note says which one the oracle stands behind. Likewise a
+//! `*_oracle.rs` test that reads a directory only to *derive an exclusion*
+//! (`LOAD_CONFIG`, for the security cookie) or as an *independent reference*
+//! (`IAT`, against `read_pe_imports`) is not a reader in `rdex` and those rows
+//! say `ignored`, with the note saying what the oracle does with them.
+//!
+//! # Host
+//!
+//! Both halves need Windows on x86-64: the PE half reads `System32`, the
+//! minidump half calls `MiniDumpWriteDump`. `RDEX_REQUIRE_STRUCTURE_CENSUS=1`
+//! turns the skip into a failure and `cargo xtask gate` sets it. The
+//! classification tables and every consistency check on them run on every
+//! host; only the presence counts and the caps need the host.
+//!
+//! # `unsafe`
+//!
+//! `rdex/src` is `#![deny(unsafe_code)]` and this changes nothing about that.
+//! `tests/` is a separate crate and is deliberately exempt: calling
+//! `MiniDumpWriteDump` on this process is the point of the minidump half.
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+// ===========================================================================
+// The gate
+// ===========================================================================
+
+/// The strict-mode variable. `cargo xtask gate` sets it; `xtask` has a test
+/// that derives `ORACLE_STRICT_ENV` from the sources and fails if a name
+/// referenced under `rdex/tests/` is not carried there.
+const REQUIRE_STRUCTURE_CENSUS: &str = "RDEX_REQUIRE_STRUCTURE_CENSUS";
+
+/// How many tests here skipped for want of a Windows x86-64 host. Nothing reads
+/// it at run time; it exists so a skip is countable rather than only an
+/// `eprintln!` `cargo test` swallows.
+static CENSUS_SKIPPED: AtomicUsize = AtomicUsize::new(0);
+
+fn host_can_run_the_census() -> bool {
+    census_check(
+        cfg!(all(windows, target_arch = "x86_64")),
+        std::env::var(REQUIRE_STRUCTURE_CENSUS).as_deref() == Ok("1"),
+    )
+}
+
+/// The decision behind [`host_can_run_the_census`], taking both inputs as
+/// arguments so the strict-mode panic can be exercised on a host that genuinely
+/// is Windows. Same shape as `RDEX_REQUIRE_PE_LOAD_ORACLE`'s.
+fn census_check(host_is_windows_x86_64: bool, strict: bool) -> bool {
+    if host_is_windows_x86_64 {
+        return true;
+    }
+    CENSUS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    if strict {
+        panic!(
+            "{REQUIRE_STRUCTURE_CENSUS}=1 but this host is not Windows on x86-64: the structure census did not count anything, so it verified nothing"
+        );
+    }
+    eprintln!(
+        "skipping: this host is not Windows on x86-64, so it can neither read System32 nor call MiniDumpWriteDump, and the structure census has nothing to count"
+    );
+    false
+}
+
+#[test]
+fn strict_mode_panics_on_skip() {
+    let before = CENSUS_SKIPPED.load(Ordering::Relaxed);
+    let result = std::panic::catch_unwind(|| census_check(false, true));
+    assert!(result.is_err(), "strict mode must panic on a skip");
+    assert!(
+        CENSUS_SKIPPED.load(Ordering::Relaxed) > before,
+        "a strict-mode skip must still be counted before it panics"
+    );
+}
+
+#[test]
+fn lenient_mode_skips_quietly() {
+    assert!(!census_check(false, false));
+}
+
+#[test]
+fn a_windows_host_short_circuits_before_the_strict_check() {
+    assert!(census_check(true, true));
+}
+
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+#[test]
+fn the_structure_census_needs_a_windows_x86_64_host() {
+    assert!(
+        !host_can_run_the_census(),
+        "this build is not Windows on x86-64, so the gate must refuse"
+    );
+}
+
+/// libtest captures the print macros and swallows a passing test's output;
+/// this file's whole purpose is to *report a table*, so the report has to
+/// survive being emitted by a test that passes.
+fn report(text: &str) {
+    let _ = std::io::stderr().lock().write_all(text.as_bytes());
+}
+
+// ===========================================================================
+// The classification
+// ===========================================================================
+
+/// What the census says about one directory or stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
+    Compared,
+    ReadNotCompared,
+    RefusedByDesign,
+    Ignored,
+}
+
+impl Status {
+    fn label(self) -> &'static str {
+        match self {
+            Status::Compared => "compared",
+            Status::ReadNotCompared => "read-not-compared",
+            Status::RefusedByDesign => "refused-by-design",
+            Status::Ignored => "ignored",
+        }
+    }
+
+    /// Read, compared or refused: everything that is not `ignored`.
+    fn is_classified(self) -> bool {
+        self != Status::Ignored
+    }
+}
+
+/// A function under `rdex/src` that reads the structure.
+struct Reader {
+    file: &'static str,
+    function: &'static str,
+}
+
+/// A test function under `rdex/tests` that compares the reader's answer
+/// against the host.
+struct Oracle {
+    file: &'static str,
+    function: &'static str,
+}
+
+/// Where `rdex` refuses the structure by name. `bail_text` is the fragment of
+/// the message that sits on one source line, pasted verbatim so a reworded
+/// refusal turns the row false.
+struct Refusal {
+    file: &'static str,
+    function: &'static str,
+    bail_text: &'static str,
+}
+
+/// One row of either table.
+struct Row {
+    /// PE: the data-directory index. Minidump: the `MINIDUMP_STREAM_TYPE` value.
+    id: u32,
+    name: &'static str,
+    readers: &'static [Reader],
+    compared_by: &'static [Oracle],
+    refusal: Option<Refusal>,
+    status: Status,
+    /// Why the row says what it says, where the columns alone do not.
+    note: &'static str,
+}
+
+const fn reader(file: &'static str, function: &'static str) -> Reader {
+    Reader { file, function }
+}
+
+const fn oracle(file: &'static str, function: &'static str) -> Oracle {
+    Oracle { file, function }
+}
+
+const fn ignored(id: u32, name: &'static str, note: &'static str) -> Row {
+    Row {
+        id,
+        name,
+        readers: &[],
+        compared_by: &[],
+        refusal: None,
+        status: Status::Ignored,
+        note,
+    }
+}
+
+/// The sixteen `IMAGE_DIRECTORY_ENTRY_*` slots, read out of the code and not
+/// out of memory. Every reader, oracle and bail text named here is grep-checked
+/// against the file it names by [`every_name_in_the_tables_is_live`].
+const PE_TABLE: [Row; 16] = [
+    Row {
+        id: 0,
+        name: "EXPORT",
+        readers: &[
+            reader("src/pe_exports.rs", "read_pe_exports"),
+            reader("src/pe_symbolizer.rs", "parse_export_table"),
+        ],
+        compared_by: &[
+            oracle(
+                "tests/pe_symbolizer_host_oracle.rs",
+                "every_named_export_is_where_the_host_puts_it",
+            ),
+            oracle(
+                "tests/pe_symbolizer_host_oracle.rs",
+                "every_forwarder_target_is_where_the_host_resolves_it",
+            ),
+        ],
+        refusal: None,
+        status: Status::Compared,
+        note: "the oracle stands behind parse_export_table (guest memory, against GetProcAddress); read_pe_exports (the file-side walk) has fixture tests only",
+    },
+    Row {
+        id: 1,
+        name: "IMPORT",
+        readers: &[
+            reader("src/pe_imports.rs", "read_pe_imports"),
+            reader("src/pe_symbolizer.rs", "parse_import_table"),
+        ],
+        compared_by: &[oracle(
+            "tests/pe_process_host_oracle.rs",
+            "binding_the_imports_changes_exactly_the_import_address_table",
+        )],
+        refusal: None,
+        status: Status::Compared,
+        note: "presence counted by RVA (data_directory_rva): Windows ignores this directory's size; the oracle stands behind read_pe_imports, and pe_symbolizer_host_oracle.rs says why parse_import_table is not compared",
+    },
+    ignored(
+        2,
+        "RESOURCE",
+        "no reader: a guest calling FindResource/LoadString reaches an API shim, never the directory",
+    ),
+    ignored(
+        3,
+        "EXCEPTION",
+        "no reader: .pdata / RUNTIME_FUNCTION unwind data is never consulted, so a guest that unwinds (RtlLookupFunctionEntry, __C_specific_handler) has nothing to find",
+    ),
+    ignored(
+        4,
+        "SECURITY",
+        "a file offset, not an RVA: check_directories skips it by index and nothing reads the certificate table; a skip is not a refusal",
+    ),
+    Row {
+        id: 5,
+        name: "BASERELOC",
+        readers: &[reader("src/pe_image.rs", "relocate")],
+        compared_by: &[oracle(
+            "tests/pe_image_host_oracle.rs",
+            "every_mapped_byte_matches_the_windows_loader",
+        )],
+        refusal: None,
+        status: Status::Compared,
+        note: "",
+    },
+    Row {
+        id: 6,
+        name: "DEBUG",
+        readers: &[reader("src/pe_symbolizer.rs", "parse_debug_directory")],
+        compared_by: &[],
+        refusal: None,
+        status: Status::ReadNotCompared,
+        note: "CodeView GUID/age/filename is read for PDB lookup; no oracle compares it, and the symbolizer oracle says the host loader is no reference for a PDB",
+    },
+    ignored(7, "ARCHITECTURE", "reserved by the format, always zero"),
+    ignored(8, "GLOBALPTR", "IA64 only; always zero on x86"),
+    Row {
+        id: 9,
+        name: "TLS",
+        readers: &[reader("src/pe_image.rs", "tls_directory")],
+        compared_by: &[],
+        refusal: None,
+        status: Status::ReadNotCompared,
+        note: "read at the image's own pointer width and exposed; nothing in rdex/src calls it and no callback runs. pe_process_host_oracle.rs::a_thirty_two_bit_tls_directory_is_read_at_its_own_width checks it against the image's own bytes, not against a host answer",
+    },
+    ignored(
+        10,
+        "LOAD_CONFIG",
+        "no reader in rdex; pe_process_host_oracle.rs reads it only to exclude the SecurityCookie the host randomises. GuardCFFunctionTable, SEHandlerTable and the cookie itself are never consulted",
+    ),
+    ignored(
+        11,
+        "BOUND_IMPORT",
+        "pe_imports.rs documents that bound imports are ignored, as Windows does for a stale bind; nothing reads the directory",
+    ),
+    ignored(
+        12,
+        "IAT",
+        "no reader in rdex: the slots are found by walking the import descriptors. pe_process_host_oracle.rs::the_import_slots_we_read_agree_with_the_linkers_own_iat_directory uses this directory as an independent reference for that walk",
+    ),
+    Row {
+        id: 13,
+        name: "DELAY_IMPORT",
+        readers: &[reader("src/pe_imports.rs", "read_pe_delay_imports")],
+        compared_by: &[],
+        refusal: None,
+        status: Status::ReadNotCompared,
+        note: "presence counted by RVA (data_directory_rva), as for IMPORT; enumerated and optionally bound, fixture tests only. pe_process_host_oracle.rs reads the directory itself, to forgive the host's hardening of the delay IAT pages",
+    },
+    Row {
+        id: 14,
+        name: "COM_DESCRIPTOR",
+        readers: &[],
+        compared_by: &[],
+        refusal: Some(Refusal {
+            file: "src/pe_image.rs",
+            function: "check_not_managed",
+            bail_text: "this is a .NET/CLI image: its COM descriptor directory is at RVA",
+        }),
+        status: Status::RefusedByDesign,
+        note: "",
+    },
+    ignored(15, "RESERVED", "reserved by the format, always zero"),
+];
+
+/// Every official `MINIDUMP_STREAM_TYPE` from 3 to 24. Types 0-2
+/// (`UnusedStream`, `ReservedStream0/1`) are not structures — 0 is the padding
+/// `dbghelp` leaves in the directory — and are reported beside the table rather
+/// than in it. Extension streams (Breakpad, Crashpad, Windows CE) are outside
+/// the population; one that turns up in a fixture is printed and counted as
+/// ignored, because a stream the table does not name is ignored by definition.
+const STREAM_TABLE: [Row; 22] = [
+    Row {
+        id: 3,
+        name: "ThreadListStream",
+        readers: &[
+            reader("src/minidump_loader.rs", "from_handle"),
+            reader("src/minidump_loader.rs", "get_thread_context"),
+            reader("src/minidump_loader.rs", "get_teb_address"),
+        ],
+        compared_by: &[
+            oracle(
+                "tests/minidump_host_oracle.rs",
+                "every_general_purpose_register_is_the_one_the_host_reports",
+            ),
+            oracle(
+                "tests/minidump_host_oracle.rs",
+                "the_teb_is_the_one_the_host_reports_for_that_thread",
+            ),
+        ],
+        refusal: None,
+        status: Status::Compared,
+        note: "",
+    },
+    Row {
+        id: 4,
+        name: "ModuleListStream",
+        readers: &[reader("src/minidump_loader.rs", "from_handle")],
+        compared_by: &[oracle(
+            "tests/minidump_host_oracle.rs",
+            "every_module_loaded_across_the_dump_is_in_it_at_the_hosts_base_and_size",
+        )],
+        refusal: None,
+        status: Status::Compared,
+        note: "",
+    },
+    Row {
+        id: 5,
+        name: "MemoryListStream",
+        readers: &[reader("src/minidump_memory.rs", "new")],
+        compared_by: &[oracle(
+            "tests/minidump_host_oracle.rs",
+            "every_offered_readable_range_is_captured_byte_for_byte",
+        )],
+        refusal: None,
+        status: Status::Compared,
+        note: "",
+    },
+    ignored(
+        6,
+        "ExceptionStream",
+        "written only when the writer is handed an exception record (a crash dump from WER has one); the faulting thread's context and the exception code are never read, so a crash dump loads as if nothing crashed",
+    ),
+    Row {
+        id: 7,
+        name: "SystemInfoStream",
+        readers: &[reader("src/minidump_loader.rs", "architecture_of")],
+        compared_by: &[oracle(
+            "tests/wow64_host_oracle.rs",
+            "a_32_bit_written_dump_of_a_wow64_process_is_read_as_x86",
+        )],
+        refusal: None,
+        status: Status::Compared,
+        note: "processor_architecture only; the OS version, CPU vendor and feature bits in the same stream are not read",
+    },
+    ignored(8, "ThreadExListStream", "never written by dbghelp"),
+    Row {
+        id: 9,
+        name: "Memory64ListStream",
+        readers: &[reader("src/minidump_memory.rs", "new")],
+        compared_by: &[oracle(
+            "tests/win32_join_oracle.rs",
+            "a_function_runs_out_of_a_minidump_and_agrees_with_a_real_32_bit_thread",
+        )],
+        refusal: None,
+        status: Status::Compared,
+        note: "present only in a MiniDumpWithFullMemory dump; the join oracle runs code out of one against a live thread, which is the comparison",
+    },
+    ignored(10, "CommentStreamA", "never written by dbghelp"),
+    ignored(11, "CommentStreamW", "never written by dbghelp"),
+    ignored(
+        12,
+        "HandleDataStream",
+        "MiniDumpWithHandleData; the guest's real handle table is never read, so every handle the environment hands out is synthetic",
+    ),
+    ignored(
+        13,
+        "FunctionTable",
+        "written in every fixture, MiniDumpNormal included (dynamic function tables registered with RtlAddFunctionTable); not read, and neither is the static .pdata it complements (PE row 3)",
+    ),
+    ignored(
+        14,
+        "UnloadedModuleListStream",
+        "MiniDumpWithUnloadedModules; an address in an unloaded module resolves to no module rather than to its name",
+    ),
+    Row {
+        id: 15,
+        name: "MiscInfoStream",
+        readers: &[reader("src/minidump_loader.rs", "get_thread_context")],
+        compared_by: &[],
+        refusal: None,
+        status: Status::ReadNotCompared,
+        note: "fetched with .ok() and handed to the minidump crate's context parse; process id, times and CPU frequency are never compared",
+    },
+    Row {
+        id: 16,
+        name: "MemoryInfoListStream",
+        readers: &[
+            reader("src/minidump_loader.rs", "from_handle"),
+            reader("src/minidump_memory.rs", "new"),
+        ],
+        compared_by: &[oracle(
+            "tests/minidump_host_oracle.rs",
+            "a_captured_range_answers_to_the_protection_the_host_reports",
+        )],
+        refusal: None,
+        status: Status::Compared,
+        note: "",
+    },
+    ignored(
+        17,
+        "ThreadInfoListStream",
+        "MiniDumpWithThreadInfo; thread start addresses, affinity and times are not read",
+    ),
+    ignored(
+        18,
+        "HandleOperationListStream",
+        "never written without a handle trace",
+    ),
+    ignored(
+        19,
+        "TokenStream",
+        "MiniDumpWithTokenInformation; the process token is not read, so a guest asking about its own privileges gets the shim's answer",
+    ),
+    ignored(20, "JavaScriptDataStream", "never written by dbghelp"),
+    ignored(
+        21,
+        "SystemMemoryInfoStream",
+        "written unconditionally by a modern dbghelp; not read",
+    ),
+    ignored(
+        22,
+        "ProcessVmCountersStream",
+        "written unconditionally by a modern dbghelp; not read",
+    ),
+    ignored(23, "IptTraceStream", "never written without an IPT trace"),
+    ignored(
+        24,
+        "ThreadNamesStream",
+        "written when a thread has a description; not read, so a trace names threads by id only",
+    ),
+];
+
+/// The images the PE half counts presence over: the union of the module lists
+/// the three PE host oracles already compare, so the census's denominator is
+/// the same set of files those comparisons are made on. Each entry names the
+/// oracle it is taken from and [`the_pe_sample_is_the_union_of_the_oracles_own_lists`]
+/// greps it out of that file.
+const PE_SAMPLE: &[(&str, &str)] = &[
+    (
+        "C:\\Windows\\System32\\wintrust.dll",
+        "tests/pe_image_host_oracle.rs",
+    ),
+    (
+        "C:\\Windows\\System32\\netapi32.dll",
+        "tests/pe_image_host_oracle.rs",
+    ),
+    (
+        "C:\\Windows\\System32\\dbghelp.dll",
+        "tests/pe_image_host_oracle.rs",
+    ),
+    (
+        "C:\\Windows\\System32\\winhttp.dll",
+        "tests/pe_image_host_oracle.rs",
+    ),
+    (
+        "C:\\Windows\\System32\\esent.dll",
+        "tests/pe_process_host_oracle.rs",
+    ),
+    (
+        "C:\\Windows\\System32\\kernel32.dll",
+        "tests/pe_symbolizer_host_oracle.rs",
+    ),
+    (
+        "C:\\Windows\\System32\\ntdll.dll",
+        "tests/pe_symbolizer_host_oracle.rs",
+    ),
+    (
+        "C:\\Windows\\System32\\advapi32.dll",
+        "tests/pe_symbolizer_host_oracle.rs",
+    ),
+    (
+        "C:\\Windows\\System32\\shlwapi.dll",
+        "tests/pe_symbolizer_host_oracle.rs",
+    ),
+];
+
+// ===========================================================================
+// The ratchets
+// ===========================================================================
+
+/// Directories `rdex` reads or refuses by name: every `PE_TABLE` row whose
+/// status is not `ignored`.
+///
+/// **7, measured 2026-09-17** by this test's own printout on the tree that
+/// added it: `EXPORT`, `IMPORT`, `BASERELOC` (compared), `DEBUG`, `TLS`,
+/// `DELAY_IMPORT` (read, not compared), `COM_DESCRIPTOR` (refused). Raise it in
+/// the commit that adds a reader; a floor below the count tolerates deleting
+/// one in silence, and the printout says `is N, measured M` when that is so.
+const PE_CLASSIFIED_FLOOR: usize = 7;
+
+/// Directories present in at least one sample image and classified `ignored`.
+///
+/// The number this census exists to keep at zero: a directory a real DLL
+/// carries that no code path reads or refuses is a claim nobody made. It is
+/// not zero on the day this lands, and this is the true number rather than a
+/// green run: **5, measured 2026-09-17** over the nine `PE_SAMPLE` images —
+/// indices **2 `RESOURCE` (9/9), 3 `EXCEPTION` (9/9), 4 `SECURITY` (8/9 —
+/// `esent.dll` is unsigned), 10 `LOAD_CONFIG` (9/9), 12 `IAT` (8/9 —
+/// `ntdll.dll` imports nothing)**. `BOUND_IMPORT` (11), `ARCHITECTURE` (7),
+/// `GLOBALPTR` (8) and `RESERVED` (15) are ignored too but present in no
+/// sample image, so they do not count against the cap; they would the day a
+/// sample carries one.
+///
+/// Lower it in the commit that adds a reader or a refusal. A cap above the
+/// measurement tolerates a new ignored directory in silence, and the printout
+/// says `is N, measured M` when that is so.
+const PE_IGNORED_CAP: usize = 5;
+
+/// Streams `rdex` reads or refuses by name: every `STREAM_TABLE` row whose
+/// status is not `ignored`.
+///
+/// **7, measured 2026-09-17**: `ThreadList`, `ModuleList`, `MemoryList`,
+/// `SystemInfo`, `Memory64List`, `MemoryInfoList` (compared) and `MiscInfo`
+/// (read, not compared). Same rule as [`PE_CLASSIFIED_FLOOR`].
+const STREAM_CLASSIFIED_FLOOR: usize = 7;
+
+/// Streams present in at least one fixture dump and classified `ignored`.
+///
+/// **8, measured 2026-09-17** over the three fixtures `census::DUMP_FIXTURES`
+/// writes of this test process: **12 `HandleData`, 13 `FunctionTable`,
+/// 14 `UnloadedModuleList`, 17 `ThreadInfoList`, 19 `Token`,
+/// 21 `SystemMemoryInfo`, 22 `ProcessVmCounters`, 24 `ThreadNames`**. Four of
+/// those (13, 21, 22, 24) are in every dump this host's `dbghelp` writes,
+/// `MiniDumpNormal` included; the other four appear with the flags an
+/// analyst's full dump carries. `ExceptionStream` (6) is ignored too but no
+/// fixture here is a crash dump, so it does not count against the cap.
+///
+/// The number was written down as 7 before the first run, from the belief
+/// that `dbghelp` never writes `FunctionTable`; the run measured it in all
+/// three fixtures. That is what the constant is for. Same rule as
+/// [`PE_IGNORED_CAP`].
+const STREAM_IGNORED_CAP: usize = 8;
+
+// ===========================================================================
+// Consistency of the tables, checked on every host
+// ===========================================================================
+
+fn rdex_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// A file under `rdex/`, read at run time rather than `include_str!`-ed so the
+/// check is against the tree as it is and not as it was compiled.
+fn rdex_source(relative: &str) -> String {
+    let path = rdex_root().join(relative);
+    std::fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!(
+            "{} is named by the census and unreadable: {error}",
+            path.display()
+        )
+    })
+}
+
+fn tables() -> [(&'static str, &'static [Row]); 2] {
+    [
+        ("PE data directory", &PE_TABLE),
+        ("minidump stream", &STREAM_TABLE),
+    ]
+}
+
+/// Every reader, oracle function and bail text the tables name must exist in
+/// the file the row names. This is what turns a row false when an oracle is
+/// renamed or deleted — the idea `census.rs::no_exemption_is_dead` has for its
+/// exemptions.
+#[test]
+fn every_name_in_the_tables_is_live() {
+    let mut dead = Vec::new();
+    let mut checked = 0usize;
+    // Every file the tables name, read once.
+    let mut cache: BTreeMap<&str, String> = BTreeMap::new();
+    for (_, table) in tables() {
+        for row in table {
+            for file in row
+                .readers
+                .iter()
+                .map(|r| r.file)
+                .chain(row.compared_by.iter().map(|o| o.file))
+                .chain(row.refusal.iter().map(|r| r.file))
+            {
+                cache.entry(file).or_insert_with(|| rdex_source(file));
+            }
+        }
+    }
+    let text_of = |file: &str| -> &String { &cache[file] };
+    for (what, table) in tables() {
+        for row in table {
+            for r in row.readers {
+                checked += 1;
+                let needle = format!("fn {}(", r.function);
+                if !text_of(r.file).contains(&needle) {
+                    dead.push(format!(
+                        "{what} {} {}: reader {}::{} — no `{needle}` in that file",
+                        row.id, row.name, r.file, r.function
+                    ));
+                }
+            }
+            for o in row.compared_by {
+                checked += 1;
+                let needle = format!("fn {}(", o.function);
+                if !text_of(o.file).contains(&needle) {
+                    dead.push(format!(
+                        "{what} {} {}: oracle {}::{} — no `{needle}` in that file",
+                        row.id, row.name, o.file, o.function
+                    ));
+                }
+            }
+            if let Some(refusal) = &row.refusal {
+                checked += 1;
+                let text = text_of(refusal.file);
+                let function = format!("fn {}(", refusal.function);
+                if !text.contains(&function) {
+                    dead.push(format!(
+                        "{what} {} {}: refusal {}::{} — no `{function}` in that file",
+                        row.id, row.name, refusal.file, refusal.function
+                    ));
+                }
+                if !text.contains(refusal.bail_text) {
+                    dead.push(format!(
+                        "{what} {} {}: the bail text {:?} is not in {}",
+                        row.id, row.name, refusal.bail_text, refusal.file
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        checked >= 20,
+        "only {checked} names were checked; the tables have lost most of their evidence"
+    );
+    assert!(
+        dead.is_empty(),
+        "{} name(s) the census tables rely on no longer exist, so the rows that name them are claims about nothing. Either the function was renamed — update the row — or it was deleted, and the row's status is no longer true:\n{}",
+        dead.len(),
+        dead.join("\n")
+    );
+}
+
+/// A status is not an opinion; it is what the evidence beside it supports.
+#[test]
+fn every_status_is_the_one_its_evidence_supports() {
+    let mut wrong = Vec::new();
+    for (what, table) in tables() {
+        for row in table {
+            let has_reader = !row.readers.is_empty();
+            let has_oracle = !row.compared_by.is_empty();
+            let has_refusal = row.refusal.is_some();
+            let supported = match row.status {
+                Status::Compared => has_reader && has_oracle && !has_refusal,
+                Status::ReadNotCompared => has_reader && !has_oracle && !has_refusal,
+                Status::RefusedByDesign => has_refusal && !has_oracle,
+                Status::Ignored => !has_reader && !has_oracle && !has_refusal,
+            };
+            if !supported {
+                wrong.push(format!(
+                    "{what} {} {}: says {} with {} reader(s), {} oracle(s), refusal {}",
+                    row.id,
+                    row.name,
+                    row.status.label(),
+                    row.readers.len(),
+                    row.compared_by.len(),
+                    has_refusal
+                ));
+            }
+            if row.status == Status::Ignored && row.note.is_empty() {
+                wrong.push(format!(
+                    "{what} {} {}: an ignored row must say what is being ignored",
+                    row.id, row.name
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "rows whose status their own columns do not support:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn the_pe_table_is_the_sixteen_directories_in_index_order() {
+    for (index, row) in PE_TABLE.iter().enumerate() {
+        assert_eq!(
+            row.id as usize, index,
+            "PE_TABLE row {index} is {} {}",
+            row.id, row.name
+        );
+    }
+}
+
+#[test]
+fn the_stream_table_is_ascending_and_covers_three_through_twenty_four() {
+    let ids: Vec<u32> = STREAM_TABLE.iter().map(|row| row.id).collect();
+    assert_eq!(ids, (3..=24).collect::<Vec<u32>>(), "{ids:?}");
+}
+
+/// The sample is not this file's own list: every image is taken from the
+/// oracle it names, so the presence counts are over files a comparison is
+/// already made on.
+#[test]
+fn the_pe_sample_is_the_union_of_the_oracles_own_lists() {
+    let mut missing = Vec::new();
+    for (path, from) in PE_SAMPLE {
+        let basename = path.rsplit('\\').next().expect("a path");
+        let needle = format!("{basename}\"");
+        if !rdex_source(from).contains(&needle) {
+            missing.push(format!("{path}: `{needle}` is not in {from}"));
+        }
+    }
+    let mut names: Vec<&str> = PE_SAMPLE.iter().map(|(path, _)| *path).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(
+        names.len(),
+        PE_SAMPLE.len(),
+        "the sample lists an image twice"
+    );
+    assert!(
+        missing.is_empty(),
+        "sample images no oracle names:\n{}",
+        missing.join("\n")
+    );
+}
+
+/// The classified floors are a property of the tables and need no host.
+#[test]
+fn the_classified_floors_hold() {
+    let pe = PE_TABLE
+        .iter()
+        .filter(|row| row.status.is_classified())
+        .count();
+    let streams = STREAM_TABLE
+        .iter()
+        .filter(|row| row.status.is_classified())
+        .count();
+    assert!(
+        pe >= PE_CLASSIFIED_FLOOR,
+        "PE_TABLE classifies {pe} directories as read, compared or refused, below the floor of {PE_CLASSIFIED_FLOOR}: a reader or refusal was removed without the floor moving"
+    );
+    assert!(
+        streams >= STREAM_CLASSIFIED_FLOOR,
+        "STREAM_TABLE classifies {streams} streams as read, compared or refused, below the floor of {STREAM_CLASSIFIED_FLOOR}: a reader or refusal was removed without the floor moving"
+    );
+    let mut text = String::new();
+    for (name, floor, measured) in [
+        ("PE_CLASSIFIED_FLOOR", PE_CLASSIFIED_FLOOR, pe),
+        ("STREAM_CLASSIFIED_FLOOR", STREAM_CLASSIFIED_FLOOR, streams),
+    ] {
+        if measured > floor {
+            text.push_str(&format!("  note: {name} is {floor}, measured {measured}; a floor below its measurement tolerates losing the difference in silence. Raise it onto its number.\n"));
+        }
+    }
+    report(&text);
+}
+
+// ===========================================================================
+// The census itself: presence over real input, on a Windows x86-64 host
+// ===========================================================================
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod census {
+    /// Nothing reads this. It ties this module's `#[cfg]` to the gate that
+    /// claims the census is running: the `const _` at the end of the file
+    /// names this path under the gate's own condition, so a host the gate says
+    /// can run the census whose counting is nonetheless not compiled is a named
+    /// build error rather than a binary that reports `ok` having counted
+    /// nothing.
+    pub(super) const COMPILED: () = ();
+
+    use std::collections::BTreeMap;
+    use std::ffi::c_void;
+    use std::path::{Path, PathBuf};
+
+    use minidump::MmapMinidump;
+    use rdex::PeImage;
+
+    use super::{
+        PE_CLASSIFIED_FLOOR, PE_IGNORED_CAP, PE_SAMPLE, PE_TABLE, Row, STREAM_CLASSIFIED_FLOOR,
+        STREAM_IGNORED_CAP, STREAM_TABLE, Status, report,
+    };
+
+    // -----------------------------------------------------------------------
+    // PE presence
+    // -----------------------------------------------------------------------
+
+    /// `IMAGE_DIRECTORY_ENTRY_IMPORT` and `IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT`:
+    /// the two Windows walks by RVA alone, ignoring the size field, and the two
+    /// `pe_imports.rs` reads through `data_directory_rva`. Presence for these
+    /// is by RVA; for every other index `data_directory` — RVA and size both
+    /// non-zero — is the rule, and a directory the size rule hides is reported.
+    const PRESENT_BY_RVA_ALONE: [usize; 2] = [1, 13];
+
+    struct PePresence {
+        images: usize,
+        /// Per index: how many sample images declare the directory.
+        present: [usize; 16],
+        /// Per index: how many declare an RVA with a zero size — present to
+        /// `data_directory_rva` and hidden from `data_directory`.
+        rva_only: [usize; 16],
+    }
+
+    fn pe_presence() -> PePresence {
+        let mut presence = PePresence {
+            images: 0,
+            present: [0; 16],
+            rva_only: [0; 16],
+        };
+        for (path, _) in PE_SAMPLE {
+            let file = std::fs::read(path)
+                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let image = PeImage::load(&file).unwrap_or_else(|error| {
+                panic!("`{path}` is a shipped system DLL and this loader refused it: {error:#}")
+            });
+            presence.images += 1;
+            for index in 0..16 {
+                let by_rva = image.data_directory_rva(index).is_some();
+                let sized = image.data_directory(index).is_some();
+                if by_rva && !sized {
+                    presence.rva_only[index] += 1;
+                }
+                let present = if PRESENT_BY_RVA_ALONE.contains(&index) {
+                    by_rva
+                } else {
+                    sized
+                };
+                if present {
+                    presence.present[index] += 1;
+                }
+            }
+        }
+        presence
+    }
+
+    // -----------------------------------------------------------------------
+    // Minidump presence: dumps written of this process
+    // -----------------------------------------------------------------------
+
+    #[allow(non_snake_case)]
+    mod win32 {
+        use std::ffi::c_void;
+        pub type Handle = *mut c_void;
+        unsafe extern "system" {
+            pub fn LoadLibraryW(name: *const u16) -> Handle;
+            pub fn GetProcAddress(module: Handle, name: *const u8) -> *mut u8;
+            pub fn GetCurrentProcess() -> Handle;
+            pub fn GetCurrentProcessId() -> u32;
+            pub fn GetLastError() -> u32;
+            pub fn CloseHandle(handle: Handle) -> i32;
+            pub fn CreateFileW(
+                name: *const u16,
+                access: u32,
+                share: u32,
+                security: *mut c_void,
+                disposition: u32,
+                flags: u32,
+                template: Handle,
+            ) -> Handle;
+        }
+    }
+
+    type MiniDumpWriteDumpFn = extern "system" fn(
+        process: win32::Handle,
+        pid: u32,
+        file: win32::Handle,
+        dump_type: u32,
+        exception: *mut c_void,
+        user_stream: *mut c_void,
+        callback: *mut c_void,
+    ) -> i32;
+
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const CREATE_ALWAYS: u32 = 2;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    const MINIDUMP_NORMAL: u32 = 0;
+    const MINIDUMP_WITH_FULL_MEMORY: u32 = 0x2;
+    const MINIDUMP_WITH_HANDLE_DATA: u32 = 0x4;
+    const MINIDUMP_WITH_UNLOADED_MODULES: u32 = 0x20;
+    const MINIDUMP_WITH_FULL_MEMORY_INFO: u32 = 0x800;
+    const MINIDUMP_WITH_THREAD_INFO: u32 = 0x1000;
+    const MINIDUMP_WITH_TOKEN_INFORMATION: u32 = 0x4_0000;
+
+    /// The dumps the stream half counts presence over, as `(label, MINIDUMP_TYPE)`.
+    ///
+    /// The first two are the exact types `minidump_host_oracle.rs` writes
+    /// (`without-memory-info.dmp` and `with-memory-info.dmp`). The third is a
+    /// full-memory dump — what `win32_join_oracle.rs` runs code out of — with
+    /// the flags a full user-mode dump of a live process commonly carries, so
+    /// that the streams such a dump brings are in the population and not only
+    /// the ones the crate's own fixtures happen to have.
+    pub(super) const DUMP_FIXTURES: &[(&str, u32)] = &[
+        ("MiniDumpNormal", MINIDUMP_NORMAL),
+        (
+            "MiniDumpNormal | MiniDumpWithFullMemoryInfo",
+            MINIDUMP_NORMAL | MINIDUMP_WITH_FULL_MEMORY_INFO,
+        ),
+        (
+            "MiniDumpWithFullMemory | HandleData | UnloadedModules | FullMemoryInfo | ThreadInfo | TokenInformation",
+            MINIDUMP_WITH_FULL_MEMORY
+                | MINIDUMP_WITH_HANDLE_DATA
+                | MINIDUMP_WITH_UNLOADED_MODULES
+                | MINIDUMP_WITH_FULL_MEMORY_INFO
+                | MINIDUMP_WITH_THREAD_INFO
+                | MINIDUMP_WITH_TOKEN_INFORMATION,
+        ),
+    ];
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Write a minidump of this process to `path`. A null return is a panic
+    /// naming `GetLastError`, never a skip: a fixture the OS quietly declined
+    /// would count nothing while looking counted.
+    fn write_dump(path: &Path, dump_type: u32) {
+        // SAFETY: host calls. `dbghelp` is loaded by name and the export
+        // looked up rather than linked, as `minidump_host_oracle.rs` does and
+        // for the same reason (`dbghelp.lib` is not on every toolchain). The
+        // file handle is checked and closed on both paths.
+        unsafe {
+            let dbghelp = win32::LoadLibraryW(wide("dbghelp.dll").as_ptr());
+            assert!(!dbghelp.is_null(), "this host has no dbghelp.dll");
+            let export = win32::GetProcAddress(dbghelp, c"MiniDumpWriteDump".as_ptr() as *const u8);
+            assert!(
+                !export.is_null(),
+                "this host's dbghelp.dll does not export MiniDumpWriteDump"
+            );
+            let write: MiniDumpWriteDumpFn = std::mem::transmute(export);
+
+            let file = win32::CreateFileW(
+                wide(&path.to_string_lossy()).as_ptr(),
+                GENERIC_WRITE,
+                0,
+                std::ptr::null_mut(),
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            );
+            assert_ne!(
+                file as isize,
+                INVALID_HANDLE_VALUE,
+                "CreateFileW({path:?}) failed: {}",
+                win32::GetLastError()
+            );
+            let ok = write(
+                win32::GetCurrentProcess(),
+                win32::GetCurrentProcessId(),
+                file,
+                dump_type,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            let error = win32::GetLastError();
+            win32::CloseHandle(file);
+            assert_ne!(
+                ok, 0,
+                "MiniDumpWriteDump({path:?}, {dump_type:#x}) failed: {error:#x}"
+            );
+        }
+        let written = std::fs::metadata(path)
+            .unwrap_or_else(|error| panic!("{path:?} was not written at all: {error}"))
+            .len();
+        assert!(
+            written >= 0x4000,
+            "MiniDumpWriteDump reported success but {path:?} is only {written} bytes; the volume holding it is the first thing to check"
+        );
+    }
+
+    /// A directory for this run's dumps under `CARGO_TARGET_TMPDIR`, with the
+    /// ones earlier runs left behind swept away.
+    fn dump_directory() -> PathBuf {
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !name.starts_with("rdex-structure-census-") {
+                    continue;
+                }
+                let stale = entry
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .is_ok_and(|modified| modified < hour_ago);
+                if stale {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+        let dir = root.join(format!("rdex-structure-census-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temporary directory for this run's dumps");
+        dir
+    }
+
+    struct StreamPresence {
+        fixtures: usize,
+        /// Per stream type: how many fixtures carry it, with its byte size in
+        /// the last fixture that did.
+        present: BTreeMap<u32, (usize, u32)>,
+        /// `UnusedStream` (0) directory entries seen — padding, not counted.
+        unused_entries: usize,
+        /// Bytes of each fixture, for the printout.
+        sizes: Vec<u64>,
+    }
+
+    fn stream_presence() -> StreamPresence {
+        let dir = dump_directory();
+        let mut presence = StreamPresence {
+            fixtures: 0,
+            present: BTreeMap::new(),
+            unused_entries: 0,
+            sizes: Vec::new(),
+        };
+        for (index, (label, dump_type)) in DUMP_FIXTURES.iter().enumerate() {
+            let path = dir.join(format!("fixture-{index}.dmp"));
+            write_dump(&path, *dump_type);
+            presence
+                .sizes
+                .push(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0));
+            {
+                let dump = MmapMinidump::read_path(&path).unwrap_or_else(|error| {
+                    panic!("the dump just written at {path:?} ({label}) does not parse: {error}")
+                });
+                let mut streams = 0usize;
+                for directory in dump.all_streams() {
+                    if directory.stream_type == 0 {
+                        presence.unused_entries += 1;
+                        continue;
+                    }
+                    streams += 1;
+                    let entry = presence
+                        .present
+                        .entry(directory.stream_type)
+                        .or_insert((0, 0));
+                    entry.0 += 1;
+                    entry.1 = directory.location.data_size;
+                }
+                assert!(
+                    streams >= 4,
+                    "{label}: the dump carries {streams} stream(s); a MiniDumpNormal dump has at least a thread list, a module list, a memory list and system info, so the writer produced something this census cannot count"
+                );
+            }
+            presence.fixtures += 1;
+            let _ = std::fs::remove_file(&path);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        presence
+    }
+
+    // -----------------------------------------------------------------------
+    // The printout and the ratchets
+    // -----------------------------------------------------------------------
+
+    fn readers_of(row: &Row) -> String {
+        if row.readers.is_empty() {
+            return "(none)".to_string();
+        }
+        row.readers
+            .iter()
+            .map(|r| format!("{}::{}", r.file.trim_start_matches("src/"), r.function))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn compared_of(row: &Row) -> String {
+        if let Some(refusal) = &row.refusal {
+            return format!(
+                "bail!(\"{}…\") in {}::{}",
+                refusal.bail_text,
+                refusal.file.trim_start_matches("src/"),
+                refusal.function
+            );
+        }
+        if row.compared_by.is_empty() {
+            return "(none)".to_string();
+        }
+        row.compared_by
+            .iter()
+            .map(|o| format!("{}::{}", o.file.trim_start_matches("tests/"), o.function))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// One table, and the two numbers it yields: rows classified, and rows
+    /// present-and-ignored (with their ids, the finding).
+    fn print_table(
+        text: &mut String,
+        table: &[Row],
+        id_header: &str,
+        present_of: impl Fn(u32) -> Option<String>,
+    ) -> (usize, Vec<String>) {
+        text.push_str(&format!(
+            "  {:<6} {:<26} {:<10} {:<18} readers / refusal  →  compared-by\n",
+            id_header, "name", "present", "status"
+        ));
+        let mut classified = 0usize;
+        let mut ignored_present = Vec::new();
+        let mut ignored_absent = Vec::new();
+        for row in table {
+            let present = present_of(row.id);
+            let present_text = present.clone().unwrap_or_else(|| "0".to_string());
+            text.push_str(&format!(
+                "  {:<6} {:<26} {:<10} {:<18} {}  →  {}\n",
+                row.id,
+                row.name,
+                present_text,
+                row.status.label(),
+                readers_of(row),
+                compared_of(row)
+            ));
+            if !row.note.is_empty() {
+                text.push_str(&format!("         note: {}\n", row.note));
+            }
+            if row.status.is_classified() {
+                classified += 1;
+            } else if present.is_some() {
+                ignored_present.push(format!("{} {} ({})", row.id, row.name, present_text));
+            } else {
+                ignored_absent.push(format!("{} {}", row.id, row.name));
+            }
+        }
+        let by_status = |status: Status| table.iter().filter(|row| row.status == status).count();
+        text.push_str(&format!(
+            "  classified (read, compared or refused by name): {classified} of {} — compared {}, read-not-compared {}, refused-by-design {}\n",
+            table.len(),
+            by_status(Status::Compared),
+            by_status(Status::ReadNotCompared),
+            by_status(Status::RefusedByDesign)
+        ));
+        text.push_str(&format!(
+            "  ignored, present in at least one sample — THE FINDING: {}{}\n",
+            ignored_present.len(),
+            if ignored_present.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", ignored_present.join(", "))
+            }
+        ));
+        text.push_str(&format!(
+            "  ignored, present in none of the samples: {}{}\n",
+            ignored_absent.len(),
+            if ignored_absent.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", ignored_absent.join(", "))
+            }
+        ));
+        (classified, ignored_present)
+    }
+
+    fn slack_note(text: &mut String, name: &str, value: usize, measured: usize, is_cap: bool) {
+        let slack = if is_cap {
+            value > measured
+        } else {
+            measured > value
+        };
+        if slack {
+            text.push_str(&format!(
+                "  note: {name} is {value}, measured {measured}; a {} tolerates {} in silence. Set it to its measurement, in the commit that moved it.\n",
+                if is_cap { "cap above its measurement" } else { "floor below its measurement" },
+                if is_cap { "a new ignored structure" } else { "losing the difference" }
+            ));
+        }
+    }
+
+    /// **The census.** Presence over real input, every row printed, the four
+    /// ratchets checked, and the ignored rows named as the finding.
+    #[test]
+    fn every_structure_present_in_real_input_is_read_compared_refused_or_ignored_by_name() {
+        if !super::host_can_run_the_census() {
+            return;
+        }
+
+        let mut text = String::new();
+
+        // --- PE ---
+        let pe = pe_presence();
+        assert_eq!(pe.images, PE_SAMPLE.len(), "every sample image must load");
+        text.push_str(&format!(
+            "structure-census: PE data directories, over {} sample images (the union of the pe_image, pe_process and pe_symbolizer host oracles' module lists):\n",
+            pe.images
+        ));
+        let (pe_classified, pe_ignored) = print_table(&mut text, &PE_TABLE, "index", |id| {
+            let count = pe.present[id as usize];
+            (count > 0).then(|| format!("{count}/{}", pe.images))
+        });
+        let hidden: Vec<String> = (0..16)
+            .filter(|&index| pe.rva_only[index] > 0)
+            .map(|index| {
+                format!(
+                    "{index} {} ({} image(s))",
+                    PE_TABLE[index].name, pe.rva_only[index]
+                )
+            })
+            .collect();
+        text.push_str(&format!(
+            "  presence rule: indices {:?} by RVA alone (data_directory_rva, as pe_imports.rs reads them); every other index needs RVA and size (data_directory). Declared with an RVA and a zero size: {}\n",
+            PRESENT_BY_RVA_ALONE,
+            if hidden.is_empty() { "none".to_string() } else { hidden.join(", ") }
+        ));
+        text.push_str(&format!(
+            "  ratchets: PE_CLASSIFIED_FLOOR {PE_CLASSIFIED_FLOOR} (measured {pe_classified}), PE_IGNORED_CAP {PE_IGNORED_CAP} (measured {})\n",
+            pe_ignored.len()
+        ));
+        slack_note(
+            &mut text,
+            "PE_CLASSIFIED_FLOOR",
+            PE_CLASSIFIED_FLOOR,
+            pe_classified,
+            false,
+        );
+        slack_note(
+            &mut text,
+            "PE_IGNORED_CAP",
+            PE_IGNORED_CAP,
+            pe_ignored.len(),
+            true,
+        );
+
+        // --- minidump ---
+        let streams = stream_presence();
+        assert_eq!(
+            streams.fixtures,
+            DUMP_FIXTURES.len(),
+            "every fixture dump must be written and parsed"
+        );
+        text.push_str(&format!(
+            "structure-census: minidump streams, over {} fixture dumps of this process written by MiniDumpWriteDump:\n",
+            streams.fixtures
+        ));
+        for (index, ((label, dump_type), size)) in
+            DUMP_FIXTURES.iter().zip(&streams.sizes).enumerate()
+        {
+            text.push_str(&format!(
+                "  fixture {index}: {label} (MINIDUMP_TYPE {dump_type:#x}), {size} bytes\n"
+            ));
+        }
+        let (stream_classified, mut stream_ignored) =
+            print_table(&mut text, &STREAM_TABLE, "type", |id| {
+                streams
+                    .present
+                    .get(&id)
+                    .map(|(count, size)| format!("{count}/{} ({size} B)", streams.fixtures))
+            });
+        // A stream the table does not name is ignored by definition.
+        let unlisted: Vec<String> = streams
+            .present
+            .keys()
+            .filter(|id| !STREAM_TABLE.iter().any(|row| row.id == **id))
+            .map(|id| {
+                let (count, size) = streams.present[id];
+                format!("{id:#x} ({count}/{} fixtures, {size} B)", streams.fixtures)
+            })
+            .collect();
+        text.push_str(&format!(
+            "  stream types present that the table does not name (counted as ignored): {}\n",
+            if unlisted.is_empty() {
+                "none".to_string()
+            } else {
+                unlisted.join(", ")
+            }
+        ));
+        stream_ignored.extend(unlisted);
+        text.push_str(&format!(
+            "  UnusedStream (0) directory entries seen: {} — dbghelp's padding, not a structure, not counted\n",
+            streams.unused_entries
+        ));
+        text.push_str(&format!(
+            "  ratchets: STREAM_CLASSIFIED_FLOOR {STREAM_CLASSIFIED_FLOOR} (measured {stream_classified}), STREAM_IGNORED_CAP {STREAM_IGNORED_CAP} (measured {})\n",
+            stream_ignored.len()
+        ));
+        slack_note(
+            &mut text,
+            "STREAM_CLASSIFIED_FLOOR",
+            STREAM_CLASSIFIED_FLOOR,
+            stream_classified,
+            false,
+        );
+        slack_note(
+            &mut text,
+            "STREAM_IGNORED_CAP",
+            STREAM_IGNORED_CAP,
+            stream_ignored.len(),
+            true,
+        );
+
+        report(&text);
+
+        // The four ratchets. Floors first, caps second; the message names the
+        // rows so the reader does not have to find the table.
+        assert!(
+            pe_classified >= PE_CLASSIFIED_FLOOR,
+            "PE directories classified as read, compared or refused: {pe_classified}, below PE_CLASSIFIED_FLOOR {PE_CLASSIFIED_FLOOR}"
+        );
+        assert!(
+            pe_ignored.len() <= PE_IGNORED_CAP,
+            "PE directories present in a real image that no code path reads or refuses: {} (cap {PE_IGNORED_CAP}): {}. A directory that has just started appearing in the sample, or a reader that was removed. Either add the reader or the refusal, or — if the directory is genuinely out of scope — say so in its row's note and raise the cap in the same commit with the reason beside the number.",
+            pe_ignored.len(),
+            pe_ignored.join(", ")
+        );
+        assert!(
+            stream_classified >= STREAM_CLASSIFIED_FLOOR,
+            "minidump streams classified as read, compared or refused: {stream_classified}, below STREAM_CLASSIFIED_FLOOR {STREAM_CLASSIFIED_FLOOR}"
+        );
+        assert!(
+            stream_ignored.len() <= STREAM_IGNORED_CAP,
+            "minidump streams present in a fixture dump that no code path reads or refuses: {} (cap {STREAM_IGNORED_CAP}): {}. Either add the reader, or say in the row's note why the stream is out of scope and raise the cap in the same commit with the reason beside the number.",
+            stream_ignored.len(),
+            stream_ignored.join(", ")
+        );
+    }
+}
+
+// The counting this file's gate claims is running must actually be compiled.
+// The condition below is the gate's own, so the two cannot drift: if the
+// module's `#[cfg]` stops matching it, the path named here does not resolve
+// and the build says which one by name.
+#[cfg(all(windows, target_arch = "x86_64"))]
+const _: &[()] = &[census::COMPILED];

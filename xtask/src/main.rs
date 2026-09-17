@@ -180,6 +180,13 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // not a Windows x86-64 host" into a failure instead of a printed skip. The
     // step that sets it runs `cargo test --workspace`, so it has every sibling.
     ("RDEX_REQUIRE_API_CENSUS", "1"),
+    // `rdex/tests/structure_census.rs`'s gate — hardening wave 2, task 3. The
+    // inventory of which PE data directories and minidump streams rdex reads,
+    // compares, refuses or ignores, with a cap on `ignored`. Its presence
+    // counts read System32 and call MiniDumpWriteDump, so on any other host the
+    // caps are not checked; unset, that would be a printed skip under a green
+    // run, which is the one thing a census must not be allowed to do.
+    ("RDEX_REQUIRE_STRUCTURE_CENSUS", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),
