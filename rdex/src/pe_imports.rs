@@ -663,7 +663,7 @@ impl FunctionExecutor<'_> {
         let guest = self.vm_context.architecture();
         if image_architecture != guest {
             bail!(
-                "this image is machine {:#06x} ({image_architecture:?}) and this executor's guest                  is {guest:?}. Binding across the two would take the trampoline addresses from                  the {guest:?} address-space layout and store them in {}-byte import slots, which                  at best refuses at the first slot and at worst writes a plausible address the                  guest calls",
+                "this image is machine {:#06x} ({image_architecture:?}) and this executor's guest is {guest:?}. Binding across the two would take the trampoline addresses from the {guest:?} address-space layout and store them in {}-byte import slots, which at best refuses at the first slot and at worst writes a plausible address the guest calls",
                 image.machine(),
                 ThunkWidth::of(image).bytes(),
             );
