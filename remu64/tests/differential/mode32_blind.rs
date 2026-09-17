@@ -64,12 +64,16 @@
 //!
 //! Not a per-mode rule, but the brief that produced this file asked for it
 //! and the host is at CPL 3 in both modes: the SDM's `POPF` pseudocode for
-//! `CPL > 0` leaves `IF` alone when `CPL > IOPL` and leaves `IOPL`, `VIP`,
-//! `VIF`, `VM` and `RF` alone always. Every `POPF` image this suite had ever
-//! handed either engine carried `IF` set and `IOPL` zero — the values a user
-//! thread runs with — so the rule had never been asked. The cases here pop an
-//! image with `IF` clear and `IOPL` 3 and push the result back, and the stack
-//! comparison reads the answer byte for byte.
+//! `CPL > 0` leaves `IF` alone when `CPL > IOPL`, leaves `IOPL`, `VIP`,
+//! `VIF` and `VM` alone always, and clears `RF` on the 32- and 64-bit pops
+//! (the 16-bit pop's image stops below it). Every `POPF` image this suite had
+//! ever handed either engine carried `IF` set and `IOPL` zero — the values a
+//! user thread runs with — so the rule had never been asked. The cases here
+//! pop an image with `IF` clear and `IOPL` 3 and push the result back, and
+//! the stack comparison reads the answer byte for byte. The `RF` clear is the
+//! one part of the rule this comparison cannot see: `PUSHFD` stores `RF` as 0
+//! on both engines, so no image here carries bit 16, and
+//! `tests/popf_rf_clear_test.rs` pins that half by hand.
 //!
 //! # The families concluded not to differ, one sentence each
 //!
@@ -122,12 +126,12 @@ use iced_x86::{Code, Decoder, DecoderOptions, OpKind, Register};
 use crate::mode32::host_supports_mode32;
 use crate::mode32_residue::subject32;
 use crate::state::{RBP_INDEX, RBX_INDEX, RCX_INDEX, RDI_INDEX, RSI_INDEX};
+use crate::{Case, Harness, Mode32Reach, asm32};
 
 /// Offset of the pinned pointer inside the shared data page: inside the
 /// compared stack window, and below 64 KiB when the page's granularity-
 /// aligned base is dropped. See the module header.
 const INSIDE: u64 = 0x800;
-use crate::{Case, Harness, Mode32Reach, asm32};
 
 /// Decode one instruction at bitness 32 and hand it back, so a case can pin
 /// the *operand kinds* the bytes decode to and not just the `Code`. The
@@ -173,9 +177,10 @@ fn assert_addr16_implicit(bytes: &[u8], name: &str) {
     );
 }
 
-/// A ModRM or `moffs` memory operand whose address size is 16: the base and
-/// index are 16-bit registers (or absent) and the displacement is the width
-/// a 16-bit address allows.
+/// A ModRM memory operand whose address size is 16: the base and index are
+/// 16-bit registers (or absent) and the displacement is the width a 16-bit
+/// address allows. No `moffs` form runs here — the module header says why —
+/// so the base-and-index shape is the only one this has to accept.
 fn assert_addr16_modrm(bytes: &[u8], name: &str) {
     let insn = decode32(bytes, name);
     let (base, index) = (insn.memory_base(), insn.memory_index());

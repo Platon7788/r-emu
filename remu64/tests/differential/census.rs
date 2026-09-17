@@ -3244,7 +3244,12 @@ fn hand_written_census() -> &'static HandWritten {
 /// **121, measured on 2026-09-17** -- four binaries of slack the report had
 /// been naming since the 2026-09-13 waves added test files without owning this
 /// line, which is the shape the paragraph above says to expect.
-const HAND_WRITTEN_BINARY_FLOOR: usize = 121;
+/// **123, measured on 2026-09-18**: 122 after `tests/vzero_mode32_scope_test.rs`
+/// (hardening wave 2, task 4, which added the file and not this line -- one
+/// binary of the slack the paragraph above describes, for one commit), and
+/// 123 after `tests/popf_rf_clear_test.rs`, the hand-written pin for the
+/// `POPFD`/`POPFQ` `RF` clear the oracle cannot see, added with this line.
+const HAND_WRITTEN_BINARY_FLOOR: usize = 123;
 
 /// The floor on how many distinct `<TAG> <Code>` rows those binaries execute.
 ///
@@ -3264,7 +3269,17 @@ const HAND_WRITTEN_BINARY_FLOOR: usize = 121;
 /// it, which is a side effect of the file rather than its point.
 /// **1,124, measured on 2026-09-17**, with the binary floor above and for the
 /// same reason: 45 rows of slack over four commits.
-const HAND_WRITTEN_ROW_FLOOR: usize = 1124;
+/// **1,129, measured on 2026-09-18**, in two steps that were attributed by
+/// re-running every hand-written binary with the census sink and taking the
+/// rows only one of them executes. 1,127 is the three rows
+/// `tests/vzero_mode32_scope_test.rs` executes that no hand-written test ran
+/// before it: `VEX_Vzeroupper` and `VEX_Vzeroall` at `CODE32` -- the two the
+/// census's twin probe refused to twin-cover once the handlers followed the
+/// mode rule -- and `VEX_Vzeroall` at `CODE64`. 1,129 is the two from
+/// `tests/popf_rf_clear_test.rs`: `Popfw` at `CODE32` and `Push_imm16` at
+/// `CODE64` -- the 16-bit pop, and the word push that feeds it, each at the
+/// one bitness no hand-written test had executed it at before.
+const HAND_WRITTEN_ROW_FLOOR: usize = 1129;
 
 /// The ceiling on how many distinct encodings any **one** hand-written test
 /// binary may execute.

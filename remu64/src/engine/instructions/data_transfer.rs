@@ -1285,9 +1285,12 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // **The bits a user-mode POPF cannot install.** This engine models
         // execution at CPL 3 (`FaultsInUserMode` is the variant that says so),
         // and the SDM's POPF pseudocode for `CPL > 0` — protected,
-        // compatibility and 64-bit mode alike — is: IOPL, VIP, VIF, VM and RF
-        // are unchanged, and IF is unchanged when `CPL > IOPL`. Measured on
-        // the host at CPL 3 with IOPL 0 (`tests/differential/mode32_blind.rs`,
+        // compatibility and 64-bit mode alike — is: IOPL, VIP, VIF and VM
+        // are unchanged, IF is unchanged when `CPL > IOPL`, and the 32- and
+        // 64-bit pops *clear* RF ("RF is cleared" is in every `OperandSize =
+        // 4` and `= 8` arm of the pseudocode; only the 16-bit pop, whose image
+        // stops at bit 15, leaves it). Measured on the host at CPL 3 with
+        // IOPL 0 (`tests/differential/mode32_blind.rs`,
         // `popfd_at_cpl3_leaves_if_and_iopl_alone`): an image of `0x3002` —
         // IF clear, IOPL 3 — popped by POPFD and pushed back by PUSHFD came
         // out `0x202` on silicon, and `0x3002` here. Every earlier POPF case
@@ -1296,14 +1299,23 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // asked. `Flags::IOPL` is read from the *current* flags rather than
         // assumed zero, so a consumer that seeds a context with IOPL 3 gets
         // the SDM's other arm rather than a constant this engine invented.
+        //
+        // The RF clear is **not observable through the oracle**: nothing in
+        // this engine ever sets RF, and PUSHF on silicon stores it as 0, so an
+        // image with bit 16 set can only come from a hand-written store —
+        // `tests/popf_rf_clear_test.rs` is that store, and the one test that
+        // can tell "clear RF" from "keep RF".
         let cpl: u64 = 3;
         let iopl = (existing & Flags::IOPL.bits()) >> 12;
-        let mut kept = Flags::IOPL | Flags::VIP | Flags::VIF | Flags::VM | Flags::RF;
+        let mut kept = Flags::IOPL | Flags::VIP | Flags::VIF | Flags::VM;
         if cpl > iopl {
             kept |= Flags::IF;
         }
         let existing_high = existing & !super::width_mask(width);
-        let merged = (existing_high | rflags_value) & !kept.bits() | (existing & kept.bits());
+        let mut merged = ((existing_high | rflags_value) & !kept.bits()) | (existing & kept.bits());
+        if width > 2 {
+            merged &= !Flags::RF.bits();
+        }
         // Bit 1 is hardwired to 1; a popped image with it clear must not
         // clear it here either.
         self.engine.cpu.rflags = Flags::from_bits_truncate(merged) | Flags::RESERVED1;

@@ -1137,6 +1137,8 @@ fn a_stale_region_hint_never_answers_wrong() {
     // gets its own split arm: prime the hint with a write at 0x2800 (key
     // 0x1000), split the region at 0x2000, and the next write at 0x2800 must
     // see the READ-only upper half, not the RW region the hint still names.
+    // (The Cow unmap arm below is the one write arm that does *not* reach
+    // `find_region_mut`: `CowMemory::write` faults in `copy_page` first.)
     let mut m = OwnedMemory::<PS>::new();
     m.map(0x1000, 0x2000, Permission::READ | Permission::WRITE)
         .unwrap();
@@ -1327,7 +1329,13 @@ fn a_stale_overlay_region_hint_never_answers_wrong() {
     );
 
     // unmap, through a write: overlay-only, since `unmap` refuses a
-    // base-backed page.
+    // base-backed page. This arm does not reach `find_region_mut` at all:
+    // `CowMemory::write` finds no overlay region over the page and calls
+    // `copy_page`, whose `is_mapped` probe of the empty base raises the
+    // fault before `find_region_mut` would run. What it pins is the fault
+    // itself: a region `unmap` removed stays gone to a write, and the hint
+    // that still keys 0x1000 (nothing invalidates it) has no say, because
+    // the overlay walk that decides whether to copy does not consult it.
     let mut m = Cow::new(OwnedMemory::<PS>::new());
     m.map(0x1000, 0x2000, Permission::READ | Permission::WRITE)
         .unwrap();
@@ -1338,14 +1346,20 @@ fn a_stale_overlay_region_hint_never_answers_wrong() {
             m.write(0x1800, &[1]),
             Err(EmulatorError::UnmappedMemory { .. })
         ),
-        "a write through a hint to an unmapped overlay region must fault"
+        "a write to an unmapped overlay region must fault in copy_page, whatever the hint names"
     );
 
     // And a `copy_page`-fed page: the write brings page 0x2000 in from the
     // base and primes key 0x2000; `protect` re-keys that page whole, at the
-    // same key, so this arm cannot reach the recheck — what it pins is the
-    // live re-fetch: the hint must answer with the page's permissions *now*,
-    // which a design that cached the region's permissions would get wrong.
+    // same key, so the write at 0x2800 hits the hint and never reaches the
+    // recheck — what that write pins is the live re-fetch: the hint must
+    // answer with the page's permissions *now*, which a design that cached
+    // the region's permissions would get wrong. The closing write at 0x1800
+    // is the one that reaches the recheck: the hint still keys 0x2000, whose
+    // region fails `contains(0x1800)`, so the walk runs, copies page 0x1000
+    // in fresh and finds it RW. Without the recheck the READ page at 0x2000
+    // would answer for 0x1800, and that `.expect` is the red which surfaces
+    // at this test's own line.
     let mut base = OwnedMemory::<PS>::new();
     base.map(0x1000, 0x2000, Permission::READ | Permission::WRITE)
         .unwrap();
@@ -1360,5 +1374,5 @@ fn a_stale_overlay_region_hint_never_answers_wrong() {
         "a write through a hint to a re-protected copied page must see the new permissions"
     );
     m.write(0x1800, &[1])
-        .expect("the base's other page, copied in fresh, is still writable");
+        .expect("the hint keys 0x2000 and does not contain 0x1800; the recheck must find the fresh RW copy of page 0x1000");
 }

@@ -740,7 +740,14 @@
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
 measured: 2026-09-18, the commit this file is part of (wave 2 merged on top of 2318f3c), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: 0b1a5a97d19de259 39
+engine-digest: 401fd5eb43bc7a59 39
+note: Re-digested on 2026-09-18, after the numbers below were taken, for two
+note: changes under `remu64/src` that cannot move them: the POPFD/POPFQ RF
+note: clear in `data_transfer.rs` (the SDM's pseudocode clears RF on the 32-
+note: and 64-bit pops; the handler kept it) and a doc change in `cpu.rs`.
+note: POPF is on no workload path -- `hot_loop`/`straight_line`/`cold_line`
+note: are ALU/branch/memory mixes, and `decode`/`fetch` reach no handler --
+note: so the ratios taken on 2026-09-18 stand. Not re-taken.
 note: Re-digested on 2026-09-17 with a note rather than a run (XSAVE/FXSAVE
 note: Mode32 fix, no workload path), then RE-TAKEN on 2026-09-18 -- see the
 note: block below. The 2026-09-17 note argued the ratios could not have

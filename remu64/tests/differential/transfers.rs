@@ -613,8 +613,12 @@ const IMAGE_PRIVILEGED: i32 = 0x3002;
 /// followed by `PUSHF` so the stack comparison reads what was installed.
 ///
 /// The SDM's `POPF` pseudocode for `CPL > 0`, in 64-bit mode as in
-/// protected mode: `IOPL`, `VIP`, `VIF`, `VM` and `RF` are unchanged, and
-/// `IF` is unchanged when `CPL > IOPL`. Every image above carries `IF` set
+/// protected mode: `IOPL`, `VIP`, `VIF` and `VM` are unchanged, `IF` is
+/// unchanged when `CPL > IOPL`, and the 32- and 64-bit pops clear `RF` (the
+/// 16-bit pop's image stops below it). The `RF` clear is invisible here —
+/// `PUSHF` stores it as 0 on both engines, so no image in this suite carries
+/// bit 16; `tests/popf_rf_clear_test.rs` is the hand-written pin for that
+/// half of the rule. Every image above carries `IF` set
 /// and `IOPL` zero — the values a user thread runs with — so the two cases
 /// above could not ask the question, and `mode32_blind.rs` found the handler
 /// installing both bits when it first did. The 64-bit forms run the same

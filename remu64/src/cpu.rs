@@ -388,18 +388,33 @@ fn not_in_file(reg: Register, file: &str) -> EmulatorError {
 bitflags! {
     /// `RFLAGS`, named bit by bit.
     ///
-    /// **Ten of these the engine computes and acts on; the other nine it only
-    /// stores.** That split is the useful thing to know here, and it is not
-    /// visible from the SDM:
+    /// **Eight of these the engine computes and acts on; one it reads only to
+    /// gate a pop; the other nine it only stores.** That split is the useful
+    /// thing to know here, and it is not visible from the SDM:
     ///
     /// * *Live* — `CF`, `PF`, `AF`, `ZF`, `SF`, `OF` are written by arithmetic
     ///   and read by the conditional branches and `SETcc`; `DF` is read by every
     ///   string operation; `RESERVED1` is forced set.
-    /// * *Stored only* — `TF`, `IF`, `IOPL`, `NT`, `RF`, `VM`, `AC`, `VIF`,
-    ///   `VIP`, `ID`. They survive `PUSHF`/`POPF` and `LAHF`/`SAHF` so a guest
-    ///   that saves and restores its flags gets them back, and `CLI`/`STI` move
-    ///   `IF`. Nothing in the engine ever reads any of them, and the one most
-    ///   likely to be assumed otherwise is [`TF`](Self::TF).
+    /// * *Read by `POPF` alone* — `IOPL`. The engine models execution at CPL 3,
+    ///   and `POPF`/`POPFD`/`POPFQ` read `IOPL` from the *current* flags to
+    ///   decide whether the image's `IF` is installed: it is not when
+    ///   `CPL > IOPL`, which is the SDM's rule and, with `IOPL` zero, the
+    ///   common case. `IOPL` itself, `VIP`, `VIF` and `VM` are *kept* across
+    ///   every pop rather than loaded from the image, whatever the width; the
+    ///   32- and 64-bit pops clear `RF` and the 16-bit one leaves it. Nothing
+    ///   else reads `IOPL`: `IN`/`OUT` reach a hook rather than a permission
+    ///   check.
+    /// * *Stored only* — `TF`, `IF`, `NT`, `RF`, `VM`, `AC`, `VIF`, `VIP`,
+    ///   `ID`. They survive `PUSHF`/`POPF` (subject to the pop rule above) and
+    ///   `LAHF`/`SAHF` so a guest that saves and restores its flags gets them
+    ///   back, and `CLI`/`STI` move `IF`. Nothing in the engine reads any of
+    ///   them, and the one most likely to be assumed otherwise is
+    ///   [`TF`](Self::TF).
+    ///
+    /// One known inconsistency in the CPL 3 model: `CLI`/`STI` still move `IF`
+    /// unconditionally, where silicon at `CPL > IOPL` raises `#GP` and moves
+    /// nothing. `POPF` follows the privilege rule and `CLI`/`STI` do not; that
+    /// is a follow-up, recorded here rather than fixed here.
     ///
     /// `bits()` is the raw `u64`, which is what a trace records — a
     /// [`Flags`] value names only the bits above, and `POPF` can leave others
@@ -427,20 +442,26 @@ bitflags! {
         /// instruction at a time or install an `on_code` hook.
         const TF = 1 << 8;
         /// Interrupt enable. Moved by `CLI`/`STI` and read by nothing — this
-        /// engine models user-mode execution and delivers no interrupts.
+        /// engine models user-mode execution and delivers no interrupts. A
+        /// `POPF` at the modelled CPL 3 keeps it rather than installing the
+        /// image's bit whenever `CPL > IOPL`; see the type doc.
         const IF = 1 << 9;
         /// Direction flag: string operations count down when set. One of the
         /// live ones, and the only live flag no arithmetic instruction writes.
         const DF = 1 << 10;
         /// Signed overflow.
         const OF = 1 << 11;
-        /// I/O privilege level, two bits wide. Stored only; the engine has no
-        /// privilege model, and `IN`/`OUT` reach a hook rather than a
-        /// permission check.
+        /// I/O privilege level, two bits wide. Read by `POPF`/`POPFD`/`POPFQ`
+        /// to decide whether `IF` is installed from the image (it is not when
+        /// `CPL > IOPL`, at the modelled CPL 3), and kept rather than loaded
+        /// by every pop. That is the whole of the privilege model: `IN`/`OUT`
+        /// reach a hook rather than a permission check.
         const IOPL = 3 << 12;
         /// Nested task. Stored only; there are no task gates here.
         const NT = 1 << 14;
-        /// Resume flag. Stored only, as debug exceptions are not delivered.
+        /// Resume flag. Stored only, as debug exceptions are not delivered;
+        /// never set by the engine, and cleared by the 32- and 64-bit `POPF`
+        /// as the SDM's pseudocode says.
         const RF = 1 << 16;
         /// Virtual-8086 mode. Stored only — see
         /// [`EngineMode::Mode16`](crate::EngineMode::Mode16), which is 16-bit
