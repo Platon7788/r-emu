@@ -905,7 +905,18 @@ const TWIN_DEEP_DEPTH: usize = 4;
 /// the nine rows [`CODE32_PROBED_FLOOR`] stopped asking. A floor that counts
 /// how hard the uncovered rows were asked comes down when uncovered rows are
 /// covered, and the trade is the right way round.
-const TWIN_PROBE_EXECUTIONS_FLOOR: usize = 1863;
+///
+/// **1,879 after `vex_shift_count.rs`**, up by sixteen: the eight VEX
+/// scalar-count shifts at xmm and ymm, each a `Code` that `avx.rs` already
+/// covers with a register count and that now has a second blob with the count
+/// in memory — `vpsllw xmm0, xmm1, [rsp+X87_SRC_A]` against `vpsllw xmm0,
+/// xmm0, xmm1`. Same shape of move as task 97's: no row and no encoding joined
+/// the covered set, and the sixteen `CODE32` twins are asked with one more
+/// blob apiece, this one exercising the memory-operand path in both modes.
+/// Sixteen rather than fifteen, which is what a first reading of the run
+/// said: the "before" that read 1,864 had been taken with a probe module in
+/// the tree whose one blob was already the `Vpsllw_xmm` half of this delta.
+const TWIN_PROBE_EXECUTIONS_FLOOR: usize = 1879;
 
 /// The floor on rows the probe ran to [`TWIN_DEEP_DEPTH`] blobs or more.
 ///

@@ -619,6 +619,7 @@ mod strings;
 mod transfers;
 mod upper_half;
 mod veh;
+mod vex_shift_count;
 mod vex_vector_forms;
 mod x87;
 mod x87_mode32;

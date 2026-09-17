@@ -261,14 +261,16 @@ const MXCSR_IMAGE: i32 = 0x1FB5;
 // reported as missing something it has. Same shape as `bmi_forms.rs`'s two.
 // ---------------------------------------------------------------------------
 
-/// How many tests in this file skipped for lack of AVX2. A skip that leaves no
-/// trace is a run that verified nothing and said so nowhere.
+/// How many tests skipped for lack of AVX2 — in this file, and in
+/// `vex_shift_count.rs`, whose ymm half gates on the same [`host_has_avx2`].
+/// A skip that leaves no trace is a run that verified nothing and said so
+/// nowhere.
 static AVX2_SKIPPED: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether this host can execute the AVX2 half of this file — every gather,
 /// `VPMASKMOVD`/`VPMASKMOVQ`, and the 256-bit integer rows (`VPXOR ymm`,
 /// `VPMOVMSKB ymm`).
-fn host_has_avx2() -> bool {
+pub(crate) fn host_has_avx2() -> bool {
     avx2_check(
         std::arch::is_x86_feature_detected!("avx2"),
         std::env::var("REMU64_REQUIRE_AVX2").as_deref() == Ok("1"),

@@ -131,7 +131,7 @@
 //! the other's gain.
 
 use iced_x86::{
-    Code, Decoder, DecoderOptions, Encoder, Instruction, OpCodeOperandKind as K, OpKind,
+    Code, Decoder, DecoderOptions, Encoder, Instruction, Mnemonic, OpCodeOperandKind as K, OpKind,
     Register as IcedReg,
 };
 use remu64::memory::MemoryTrait as _;
@@ -792,6 +792,27 @@ fn draw(code: Code, iteration: usize) -> Draw {
         chunk.copy_from_slice(&n[..chunk.len()]);
     }
 
+    // The one post-draw constraint, and the one place this file shapes a draw
+    // by what the encoding *is*. See [`scalar_count_width`] for the measurement
+    // that put it here: without it, no draw of a scalar-count shift row ever
+    // carries a count inside the lane width, and a handler reading the wrong
+    // half of the count operand agrees with one reading the right half on
+    // every draw. Every other draw, so the saturating and zero counts the
+    // arms above produce stay in the stream at half their old frequency; the
+    // high quadword keeps its draw, so a wrong-half read still gets a
+    // saturating count against this in-range one. Placed after every field
+    // but `flags`, and it consumes one draw only on the rows it applies to:
+    // every other row's stream is byte-identical to what it was before this
+    // existed, and on those forty rows the flags draw shifts by one on odd
+    // iterations — harmless, because both shapes are handed the same flags,
+    // and the printed counts below did not move.
+    if let Some(width) = scalar_count_width(code)
+        && iteration % 2 == 1
+    {
+        let count = 1 + rng.next() % u64::from(width - 1);
+        ymm[1][0] = (ymm[1][0] & !u128::from(u64::MAX)) | u128::from(count);
+    }
+
     Draw {
         gpr,
         ymm,
@@ -801,6 +822,65 @@ fn draw(code: Code, iteration: usize) -> Draw {
         flags: rng.next() & 0x8D5,
         scratch,
     }
+}
+
+/// The lane width of a **scalar-count** packed shift whose count is
+/// `xmm/m128`, or `None` for anything else.
+///
+/// The rows this names — the eight legacy `P{SLL,SRL,SRA}{W,D,Q} xmm, xmm/m128`,
+/// their sixteen VEX forms at xmm and ymm, and the EVEX forms including
+/// `VPSRAQ` — read their count from the **low 64 bits** of the dual-slot
+/// operand and zero (or sign-fill) the destination when it is at or past the
+/// lane width. That makes them the one family whose memory arm this file could
+/// not check, and the measurement is the reason this function exists: with
+/// `read_vex_shift_count`'s memory arm changed to return the *high* quadword
+/// of the `m128`, every test in this file stayed green and all sixteen VEX
+/// rows reported `failures=0` — because the arms of [`draw`]'s vector draw
+/// give a low quadword of `0`, `u64::MAX` or a uniform `u64`, none of which is
+/// a count between 1 and 63, and the two halves are then equal or both
+/// saturating. The register shape and the memory shape agreed under the
+/// injection because both had read a count that zeroed the register.
+///
+/// So [`draw`] gives these rows an in-range count on every odd draw, and
+/// [`compare`] tallies whether one was actually seen ([`Verdict::count_reach`]),
+/// which [`assert_agrees`] then requires of every compared row and
+/// [`assert_population`] floors by count — so the predicate here cannot
+/// quietly shrink to nothing and leave the requirement vacuously met.
+///
+/// The imm8 forms are excluded by their immediate: there the dual slot is the
+/// *source*, and the count is in the encoding. The MMX `mm/m64` forms are
+/// excluded by their kind, which this file cannot express anyway. The EVEX
+/// **zmm** forms are *not* excluded here — their count is `xmm/m128` too, so
+/// this returns a width for them — and they still count for nothing, because
+/// [`compare`] skips them as `UnsupportedKind` before the tally is reached.
+/// That is an over-approximation that leans on a skip: if this file ever
+/// learns to express `zmm`, those rows join the forty and the floors move.
+fn scalar_count_width(code: Code) -> Option<u32> {
+    let width = match code.mnemonic() {
+        Mnemonic::Psllw
+        | Mnemonic::Psrlw
+        | Mnemonic::Psraw
+        | Mnemonic::Vpsllw
+        | Mnemonic::Vpsrlw
+        | Mnemonic::Vpsraw => 16,
+        Mnemonic::Pslld
+        | Mnemonic::Psrld
+        | Mnemonic::Psrad
+        | Mnemonic::Vpslld
+        | Mnemonic::Vpsrld
+        | Mnemonic::Vpsrad => 32,
+        Mnemonic::Psllq
+        | Mnemonic::Psrlq
+        | Mnemonic::Vpsllq
+        | Mnemonic::Vpsrlq
+        | Mnemonic::Vpsraq => 64,
+        _ => return None,
+    };
+    let kinds = code.op_code().op_kinds();
+    if kinds.contains(&K::imm8) {
+        return None;
+    }
+    kinds.contains(&K::xmm_or_mem).then_some(width)
 }
 
 /// The 32 bytes the source register holds, little-endian, for whichever register
@@ -988,6 +1068,12 @@ struct Verdict {
     /// So half this sweep's budget could be deleted in silence, which is the
     /// same hole the source sweep had, one file-section further down.
     draws_run: usize,
+    /// For a scalar-count shift row ([`scalar_count_width`]): whether some
+    /// compared draw carried a count strictly inside the lane width. `None`
+    /// for every other row. A compared row still at `Some(false)` when the
+    /// sweep ends is a row whose memory arm was compared only at counts that
+    /// zero the register, and [`assert_agrees`] refuses it.
+    count_reach: Option<bool>,
 }
 
 fn by_design() -> BTreeSet<&'static str> {
@@ -1003,6 +1089,7 @@ fn compare(code: Code, sweep: Sweep) -> Verdict {
         ran: false,
         crossing_needs_alignment: 0,
         draws_run: 0,
+        count_reach: scalar_count_width(code).map(|_| false),
     };
     if by_design().contains(format!("{code:?}").as_str()) {
         v.skipped = Some(Skip::DiffersByDesign);
@@ -1058,6 +1145,15 @@ fn compare(code: Code, sweep: Sweep) -> Verdict {
             return v;
         }
         v.ran = true;
+        // Read off the planted bytes rather than off the draw, so the tally
+        // says what the *memory shape* was handed and not what `draw` meant
+        // to hand it.
+        if let Some(lane_width) = scalar_count_width(code) {
+            let count = u64::from_le_bytes(src[..8].try_into().unwrap());
+            if count >= 1 && count < u64::from(lane_width) {
+                v.count_reach = Some(true);
+            }
+        }
         // Counted here, where the register shape has run and the memory shapes
         // are about to: past every early return, so this is draws spent and not
         // draws intended. See [`Verdict::draws_run`].
@@ -1248,6 +1344,32 @@ const DRAWS_COMPARED_FLOOR: usize = 21840;
 /// **20,384 as this lands**: 1,274 rows times 16 draws.
 const DRAWS_COMPARED_FLOOR_32: usize = 20384;
 
+/// The floor on scalar-count shift rows ([`scalar_count_width`]) that were
+/// compared in every shape **and** saw an in-range count on some draw.
+///
+/// Not a coverage number in the sense the two above are — every one of these
+/// rows was already in `compared` — but the thing that makes their comparison
+/// worth counting. Before [`draw`] planted a count, all of them were compared
+/// at counts that zero the register, where the memory arm reading either half
+/// of the operand agrees with the register shape, measured by injecting
+/// exactly that and watching every test stay green. A per-row requirement
+/// (`assert_agrees`) says each compared row saw one; this says how many rows
+/// that requirement was asked of, so the predicate cannot shrink to nothing.
+///
+/// **40 as this lands**, listed by running the predicate over the claimed set
+/// rather than by arithmetic: the eight legacy `P{SLL,SRL,SRA}{W,D,Q}
+/// xmm, xmm/m128`, their sixteen VEX forms at xmm and ymm, and the sixteen
+/// EVEX `k1z` forms at xmm and ymm. Not the EVEX zmm forms, whose kind this
+/// file cannot express, and not `VPSRAQ`, which is not a claimed `Executes`
+/// row. The same 40 in both modes: none of these names a register that only
+/// 64-bit mode has.
+const COUNT_ROWS_FLOOR: usize = 40;
+
+/// The same for `CODE32`, separate for [`COMPARED_FLOOR_32`]'s reason.
+///
+/// **40 as this lands**, the same forty rows.
+const COUNT_ROWS_FLOOR_32: usize = 40;
+
 // ---------------------------------------------------------------------------
 // The tests
 // ---------------------------------------------------------------------------
@@ -1284,6 +1406,20 @@ fn assert_agrees(verdicts: &[Verdict], sweep: Sweep, role: Role) {
         sweep.tag(),
         bad.join("\n")
     );
+    // Agreement on a scalar-count shift row is evidence only if some draw
+    // carried a count the shift could act on. See [`scalar_count_width`].
+    let starved: Vec<String> = verdicts
+        .iter()
+        .filter(|v| v.skipped.is_none() && v.count_reach == Some(false))
+        .map(|v| format!("  {:?}", v.code))
+        .collect();
+    assert!(
+        starved.is_empty(),
+        "\n{} {} scalar-count shift row(s) were compared in every shape without a single draw carrying a count inside the lane width:\n{}\n\nEvery count those rows saw zeroed the register, so a memory arm reading the wrong half of the count operand would have agreed with the register shape on every draw. `draw` is supposed to plant one on every odd iteration.\n",
+        starved.len(),
+        sweep.tag(),
+        starved.join("\n")
+    );
 }
 
 /// The register and the memory shapes of every dual-shaped `CODE64` encoding
@@ -1300,16 +1436,26 @@ fn both_operand_shapes_agree_in_mode32() {
 }
 
 /// Count the verdicts of one sweep, print them, and hold them to their floor.
-fn assert_population(sweep_kind: Sweep, floor: usize, ceiling: usize, draws_floor: usize) {
+fn assert_population(
+    sweep_kind: Sweep,
+    floor: usize,
+    ceiling: usize,
+    draws_floor: usize,
+    count_floor: usize,
+) {
     let verdicts = sweep(sweep_kind);
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut compared = 0usize;
     let mut draws_run = 0usize;
+    let mut count_rows = 0usize;
     for v in &verdicts {
         draws_run += v.draws_run;
         match v.skipped {
             None => compared += 1,
             Some(s) => *counts.entry(format!("{s:?}")).or_default() += 1,
+        }
+        if v.skipped.is_none() && v.count_reach == Some(true) {
+            count_rows += 1;
         }
     }
     let claimed = verdicts.len();
@@ -1320,7 +1466,9 @@ fn assert_population(sweep_kind: Sweep, floor: usize, ceiling: usize, draws_floo
         "\nshape equivalence over {claimed} claimed {tag} `Executes` rows:\n  \
          compared in every shape: {compared} (floor {floor})\n  \
          drawn states actually compared: {draws_run} (floor {draws_floor}), out \
-         of a {DRAWS}-draw budget per row\n"
+         of a {DRAWS}-draw budget per row\n  \
+         scalar-count shift rows compared with an in-range count drawn: \
+         {count_rows} (floor {count_floor})\n"
     );
     for (why, n) in &counts {
         report.push_str(&format!("  skipped, {why}: {n}\n"));
@@ -1359,11 +1507,23 @@ fn assert_population(sweep_kind: Sweep, floor: usize, ceiling: usize, draws_floo
          from `compared` to `skipped` is coverage lost, and a floor alone cannot \
          tell that apart from the claimed set shrinking."
     );
-    if compared > floor || unsupported < ceiling {
+    // The reach requirement in `assert_agrees` is per row, and a per-row
+    // requirement over an empty set is met. This is what keeps
+    // `scalar_count_width` from being narrowed until it names nothing: the
+    // rows it names, compared, each with a count seen, is a number with a floor.
+    assert!(
+        count_rows >= count_floor,
+        "{report}\nonly {count_rows} {tag} scalar-count shift rows were compared \
+         with an in-range count drawn, below the floor of {count_floor}. Either \
+         `scalar_count_width` names fewer rows than it did, or `draw` stopped \
+         planting the count, or rows left the compared set — and the first of \
+         those is the one nothing else in this file would notice."
+    );
+    if compared > floor || unsupported < ceiling || count_rows > count_floor {
         eprintln!(
-            "  note: the {tag} floor is {floor} and the ceiling {ceiling}; the \
-             measurement is {compared} / {unsupported}. Move them in the commit \
-             that earned it."
+            "  note: the {tag} floor is {floor}, the ceiling {ceiling} and the \
+             count-row floor {count_floor}; the measurement is {compared} / \
+             {unsupported} / {count_rows}. Move them in the commit that earned it."
         );
     }
 }
@@ -1380,6 +1540,7 @@ fn the_compared_population_does_not_shrink() {
         COMPARED_FLOOR,
         SKIPPED_KIND_CEILING,
         DRAWS_COMPARED_FLOOR,
+        COUNT_ROWS_FLOOR,
     );
 }
 
@@ -1390,6 +1551,7 @@ fn the_compared_mode32_population_does_not_shrink() {
         COMPARED_FLOOR_32,
         SKIPPED_KIND_CEILING_32,
         DRAWS_COMPARED_FLOOR_32,
+        COUNT_ROWS_FLOOR_32,
     );
 }
 
@@ -1751,6 +1913,8 @@ fn compare_destination(code: Code, sweep: Sweep) -> Verdict {
         ran: false,
         crossing_needs_alignment: 0,
         draws_run: 0,
+        // The count of a scalar-count shift is never its destination.
+        count_reach: None,
     };
     let name = format!("{code:?}");
     if DEST_SHAPE_DIFFERS_BY_DESIGN.iter().any(|(n, _)| *n == name) {
