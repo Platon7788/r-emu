@@ -82,9 +82,11 @@
 //!   is exactly what Windows does when the bind is stale — and every bind is
 //!   stale here, because the addresses in it name a `kernel32` this process does
 //!   not have. The IAT is rewritten from the name table regardless.
-//! - **Delay-load** imports are not bound. Their thunks are filled by a helper
-//!   in the image itself on first call, and that helper calls
-//!   `LoadLibrary`/`GetProcAddress`, which this environment already answers.
+//! - **Delay-load** imports are enumerated by [`read_pe_delay_imports`] but are
+//!   not bound here. Their thunks are filled by a helper in the image itself on
+//!   first call, and that helper calls `LoadLibrary`/`GetProcAddress`, which
+//!   this environment already answers. Enumeration still matters for analysis:
+//!   without it, delay-loaded APIs are invisible to the import list.
 //!
 //! # The width, and X6
 //!
@@ -94,7 +96,7 @@
 use anyhow::{Context, Result, bail};
 use object::LittleEndian as LE;
 use object::pe;
-use object::read::pe::{ImageThunkData, ImportTable};
+use object::read::pe::{DelayLoadImportTable, ImageThunkData, ImportTable};
 use remu64::memory::MemoryTrait as _;
 
 use crate::executor::FunctionExecutor;
@@ -474,6 +476,128 @@ pub fn read_pe_imports(image: &PeImage) -> Result<Vec<PeImport>> {
     Ok(imports)
 }
 
+/// Read the delay-load import directory into the same [`PeImport`] shape as
+/// [`read_pe_imports`].
+///
+/// Only RVA-based delay-load tables (`IMAGE_DELAYLOAD_RVA_BASED`) are accepted.
+/// The older VA-based layout from early Visual C++ is refused by name rather
+/// than half-parsed. An image with no delay-load directory returns an empty
+/// list.
+pub fn read_pe_delay_imports(image: &PeImage) -> Result<Vec<PeImport>> {
+    let Some(directory_rva) = image.data_directory_rva(pe::IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)
+    else {
+        return Ok(Vec::new());
+    };
+    let width = ThunkWidth::of(image);
+    let table = DelayLoadImportTable::new(image.image(), 0, directory_rva);
+
+    let mut descriptors = table.descriptors().map_err(|error| {
+        anyhow::anyhow!(
+            "this image's delay-load import directory at RVA {directory_rva:#x} could not be \
+             read: {error}"
+        )
+    })?;
+
+    let mut imports = Vec::new();
+    while let Some(descriptor) = descriptors.next().map_err(|error| {
+        anyhow::anyhow!(
+            "this image's delay-load descriptor chain is malformed: {error}. The descriptors \
+             are a null-terminated array, so nothing after the bad one can be trusted either"
+        )
+    })? {
+        let attributes = descriptor.attributes.get(LE);
+        if attributes & pe::IMAGE_DELAYLOAD_RVA_BASED == 0 {
+            bail!(
+                "this image's delay-load descriptor is not RVA-based (attributes {attributes:#x}). \
+                 The VA-based layout from early Visual C++ is not supported; only \
+                 IMAGE_DELAYLOAD_RVA_BASED tables are read"
+            );
+        }
+
+        let library_rva = descriptor.dll_name_rva.get(LE);
+        let library = table
+            .name(library_rva)
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "a delay-load descriptor names its library at RVA {library_rva:#x}, which \
+                     does not resolve to a string in this image: {error}"
+                )
+            })?;
+
+        let iat_rva = descriptor.import_address_table_rva.get(LE);
+        let name_thunks_rva = descriptor.import_name_table_rva.get(LE);
+        if iat_rva == 0 || name_thunks_rva == 0 {
+            bail!(
+                "the delay-load descriptor for `{library}` is missing its IAT ({iat_rva:#x}) or \
+                 name table ({name_thunks_rva:#x})"
+            );
+        }
+
+        let mut thunks = table.thunks(name_thunks_rva).map_err(|error| {
+            anyhow::anyhow!(
+                "the delay-load name table for `{library}` at RVA {name_thunks_rva:#x} is outside \
+                 this image: {error}"
+            )
+        })?;
+
+        let mut index = 0u32;
+        loop {
+            let raw = match width {
+                ThunkWidth::Bits64 => thunks.next::<pe::ImageNtHeaders64>().map(|thunk| {
+                    thunk.map(|thunk| (thunk.is_ordinal(), thunk.ordinal(), thunk.address()))
+                }),
+                ThunkWidth::Bits32 => thunks.next::<pe::ImageNtHeaders32>().map(|thunk| {
+                    thunk.map(|thunk| (thunk.is_ordinal(), thunk.ordinal(), thunk.address()))
+                }),
+            }
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "the delay-load name table for `{library}` is not null-terminated inside \
+                     this image: {error}"
+                )
+            })?;
+
+            let Some((is_ordinal, ordinal, address)) = raw else {
+                break;
+            };
+
+            let name = if is_ordinal {
+                ImportName::Ordinal(ordinal)
+            } else {
+                let (_hint, bytes) = table.hint_name(address).map_err(|error| {
+                    anyhow::anyhow!(
+                        "a delay-load import of `{library}` names its hint/name entry at RVA \
+                         {address:#x}, which does not resolve inside this image: {error}"
+                    )
+                })?;
+                ImportName::Named(String::from_utf8_lossy(bytes).into_owned())
+            };
+
+            let slot = iat_rva
+                .checked_add(index * width.bytes() as u32)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("delay-load IAT slot {index} for `{library}` overflows an RVA")
+                })?;
+            if u64::from(slot) + width.bytes() as u64 > image.size_of_image() {
+                bail!(
+                    "delay-load import {index} of `{library}` would be written at RVA {slot:#x}, \
+                     outside this image's SizeOfImage {:#x}",
+                    image.size_of_image()
+                );
+            }
+            imports.push(PeImport {
+                library: library.clone(),
+                name,
+                iat_rva: slot,
+            });
+            index += 1;
+        }
+    }
+
+    Ok(imports)
+}
+
 impl FunctionExecutor<'_> {
     /// Give every import of `image` a trampoline and write it into the image's
     /// import address table.
@@ -599,6 +723,27 @@ mod tests {
         assert_eq!(ThunkWidth::Bits64.bytes(), 8);
         assert_eq!(ThunkWidth::Bits32.ordinal_flag(), 1 << 31);
         assert_eq!(ThunkWidth::Bits64.ordinal_flag(), 1 << 63);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn delay_imports_on_a_system_dll_parse_or_are_absent() {
+        // `winhttp.dll` is a common delay-load carrier on current Windows; either
+        // a non-empty list or an empty one is fine — what must not happen is a
+        // parse error on a shipped system image.
+        let path = r"C:\Windows\System32\winhttp.dll";
+        let file = std::fs::read(path).expect("winhttp.dll readable");
+        let image = PeImage::load(&file).expect("winhttp.dll loads");
+        let delay = read_pe_delay_imports(&image).expect("delay-load directory parses");
+        let regular = read_pe_imports(&image).expect("import directory parses");
+        assert!(
+            !regular.is_empty() || !delay.is_empty(),
+            "winhttp.dll should expose at least one import flavour"
+        );
+        for imp in &delay {
+            assert!(!imp.library.is_empty(), "delay library name");
+            assert!(imp.iat_rva != 0, "delay IAT slot");
+        }
     }
 
     /// X6's bullet, as a unit test: an address that does not fit in a PE32 slot

@@ -51,7 +51,8 @@ pub use pe_image::{
     characteristics_to_permission,
 };
 pub use pe_imports::{
-    BoundImport, ImportBinding, ImportName, PeImport, ThunkWidth, read_pe_imports,
+    BoundImport, ImportBinding, ImportName, PeImport, ThunkWidth, read_pe_delay_imports,
+    read_pe_imports,
 };
 pub use pe_inspect::PeInspect;
 pub use pe_process::PeProcess;
