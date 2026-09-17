@@ -89,10 +89,16 @@ pub fn read_pe_exports(image: &PeImage) -> Result<Vec<PeExport>> {
         );
     }
 
-    // `ExportTable::parse` expects the data directory's bytes and that range's
-    // RVA: name/address pointers are stored as image RVAs and resolved with
-    // `wrapping_sub(virtual_address)` against this slice.
-    let table = ExportTable::parse(&bytes[start..], directory_rva).map_err(|error| {
+    // `ExportTable::parse` expects exactly the data directory's bytes and that
+    // range's RVA — `[rva, rva + size)`, the slice `object` cuts for itself —
+    // because the slice is also how it tells a forwarder from a local export:
+    // an address-table entry that lands *inside* the directory is a forwarder
+    // string, one outside it is a function. Hand it the rest of the image and
+    // every export above the directory (a data symbol in `.data`, code in a
+    // section the linker placed after `.rdata`) reads as a forwarder whose
+    // "string" is the bytes at that RVA. Pinned by
+    // `tests/pe_exports_test.rs::an_export_above_the_directory_is_an_address_not_a_forwarder`.
+    let table = ExportTable::parse(&bytes[start..end], directory_rva).map_err(|error| {
         anyhow::anyhow!(
             "this image's export directory at RVA {directory_rva:#x} could not be parsed: \
              {error}"
@@ -166,6 +172,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)]
     fn exports_on_kernel32_include_named_locals() {
         let path = r"C:\Windows\System32\kernel32.dll";
         let file = std::fs::read(path).expect("kernel32.dll readable");
@@ -190,17 +197,5 @@ mod tests {
             matches!(gpa.target, PeExportTarget::Address { rva } if rva != 0),
             "GetProcAddress should be a non-zero local RVA"
         );
-    }
-
-    #[test]
-    fn missing_export_directory_is_empty() {
-        // A typical EXE may still export nothing useful; prefer an image we
-        // know is import-heavy. Empty export dir → Ok([]), not Err.
-        let path = r"C:\Windows\System32\notepad.exe";
-        let file = std::fs::read(path).expect("notepad.exe readable");
-        let image = PeImage::load(&file).expect("notepad.exe loads");
-        let exports = read_pe_exports(&image).expect("parse");
-        // notepad may or may not export; just ensure no panic / hard error.
-        let _ = exports.len();
     }
 }

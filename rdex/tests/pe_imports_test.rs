@@ -458,3 +458,197 @@ fn binding_an_image_of_the_other_width_is_refused_naming_both() {
         "the refusal must name both sides, but said: {error}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The other two directories Windows walks by RVA: a zero-size import
+// directory, and the delay-load table
+// ---------------------------------------------------------------------------
+
+/// Windows never reads the import directory's *size*: it walks descriptors
+/// from the RVA to the null terminator. An image that declares a zero size
+/// with a live RVA imports everything it lists, and until
+/// `PeImage::data_directory_rva` it read here as importing nothing — a
+/// narrowing the module header used to document rather than fix.
+#[test]
+fn an_import_directory_with_zero_size_is_still_walked_by_rva() {
+    let blob = build_import_blob(RDATA_RVA, 8, &three_kinds());
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let file = Fixture::x64()
+        .section(Section::text(code.finish()))
+        .imports_with_zero_size(&blob)
+        .build();
+    let image = PeImage::load(&file).expect("a zero-size directory is a legal header");
+    let imports = read_pe_imports(&image).unwrap();
+    assert_eq!(
+        imports
+            .iter()
+            .map(|import| (import.library.as_str(), import.name.clone()))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "KERNEL32.dll",
+                ImportName::Named("GetCurrentThreadId".into())
+            ),
+            (
+                "KERNEL32.dll",
+                ImportName::Named("SomeApiNobodyHasWritten".into())
+            ),
+            ("WS2_32.dll", ImportName::Ordinal(115)),
+        ]
+    );
+}
+
+/// A delay-load image that also has an ordinary import directory, so the two
+/// readers can be shown to keep to their own tables.
+fn image_with_delay_imports(width: u32) -> (Vec<u8>, ImportBlob, ImportBlob) {
+    let regular = build_import_blob(
+        RDATA_RVA,
+        width,
+        &[Library::new(
+            "KERNEL32.dll",
+            &[Wanted::Name("GetCurrentThreadId")],
+        )],
+    );
+    let delay = build_delay_import_blob(DATA_RVA, width, &three_kinds());
+    let fixture = if width == 8 {
+        Fixture::x64()
+    } else {
+        Fixture::x86()
+    };
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let file = fixture
+        .section(Section::text(code.finish()))
+        .imports(&regular)
+        .delay_imports(&delay)
+        .build();
+    (file, regular, delay)
+}
+
+#[test]
+fn every_delay_import_is_read_with_its_library_its_name_and_its_slot() {
+    let (file, _, delay) = image_with_delay_imports(8);
+    let image = PeImage::load(&file).unwrap();
+    let imports = rdex::read_pe_delay_imports(&image).unwrap();
+
+    assert_eq!(
+        imports.len(),
+        3,
+        "two named delay imports and one by ordinal"
+    );
+    assert_eq!(imports[0].library, "KERNEL32.dll");
+    assert_eq!(
+        imports[0].name,
+        ImportName::Named("GetCurrentThreadId".to_string())
+    );
+    assert_eq!(imports[0].iat_rva, delay.slot_of("GetCurrentThreadId"));
+    assert_eq!(imports[1].iat_rva, delay.slot_of("SomeApiNobodyHasWritten"));
+    assert_eq!(imports[2].library, "WS2_32.dll");
+    assert_eq!(imports[2].name, ImportName::Ordinal(115));
+    assert_eq!(imports[2].iat_rva, delay.ordinal_slot_of("WS2_32.dll", 115));
+
+    // Each reader keeps to its own directory: the ordinary one does not see
+    // the delay table and the delay one does not see the ordinary table.
+    let regular = read_pe_imports(&image).unwrap();
+    assert_eq!(regular.len(), 1);
+    assert!(
+        regular[0].iat_rva < DATA_RVA && imports.iter().all(|import| import.iat_rva >= DATA_RVA),
+        "the two tables are in different sections and each reader must report only its own"
+    );
+}
+
+/// The delay-load thunk width follows the image, exactly as the ordinary one
+/// does: the same three names out of 4-byte thunks with a 4-byte ordinal flag.
+#[test]
+fn a_pe32_image_reads_the_same_delay_imports_through_four_byte_thunks() {
+    let (file, _, delay) = image_with_delay_imports(4);
+    let image = PeImage::load(&file).unwrap();
+    assert_eq!(ThunkWidth::of(&image), ThunkWidth::Bits32);
+    let imports = rdex::read_pe_delay_imports(&image).unwrap();
+    assert_eq!(
+        imports
+            .iter()
+            .map(|import| (import.name.clone(), import.iat_rva))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                ImportName::Named("GetCurrentThreadId".into()),
+                delay.slot_of("GetCurrentThreadId")
+            ),
+            (
+                ImportName::Named("SomeApiNobodyHasWritten".into()),
+                delay.slot_of("SomeApiNobodyHasWritten")
+            ),
+            (
+                ImportName::Ordinal(115),
+                delay.ordinal_slot_of("WS2_32.dll", 115)
+            ),
+        ]
+    );
+    assert_eq!(
+        imports[1].iat_rva - imports[0].iat_rva,
+        4,
+        "PE32 delay-load IAT slots are four bytes apart"
+    );
+}
+
+#[test]
+fn an_image_with_no_delay_load_directory_reads_as_no_delay_imports() {
+    let (file, _) = image_importing_three_kinds(8);
+    let image = PeImage::load(&file).unwrap();
+    assert!(rdex::read_pe_delay_imports(&image).unwrap().is_empty());
+}
+
+/// Eager delay-load binding writes the delay IAT and nothing else: the
+/// ordinary IAT is left for `bind_pe_imports`, and the delay name table keeps
+/// the hint/name RVAs the file wrote so the image's own delay helper could
+/// still resolve by name if it ran.
+#[test]
+fn binding_delay_imports_writes_the_delay_iat_and_leaves_the_ordinary_one_alone() {
+    let (file, regular, delay) = image_with_delay_imports(8);
+    let process = PeProcess::from_bytes("fixture.dll", &file).unwrap();
+    let base = process.base();
+    let mut executor = FunctionExecutor::new(&process).unwrap();
+    executor.install_windows_environment().unwrap();
+
+    let binding = executor.bind_pe_delay_imports(process.image()).unwrap();
+    assert_eq!(binding.len(), 3);
+    assert_eq!(
+        binding.unimplemented_names(),
+        vec!["SomeApiNobodyHasWritten", "WS2_32.dll#115"]
+    );
+    for entry in binding.entries() {
+        assert_ne!(
+            entry.trampoline, 0,
+            "`{}` got a null delay slot",
+            entry.name
+        );
+        assert_eq!(entry.iat_address, base + u64::from(entry.import.iat_rva));
+        assert_eq!(
+            slot_value(&executor, entry.iat_address),
+            entry.trampoline,
+            "`{}`'s delay IAT slot must hold its trampoline",
+            entry.name
+        );
+    }
+
+    // The ordinary IAT still holds the hint/name RVA the file wrote: a number
+    // inside the image, not a trampoline.
+    let ordinary = slot_value(
+        &executor,
+        base + u64::from(regular.slot_of("GetCurrentThreadId")),
+    );
+    assert!(
+        ordinary < u64::from(SIZE_OF_IMAGE),
+        "the ordinary IAT must be untouched by a delay bind, but its slot holds {ordinary:#x}"
+    );
+
+    // And the delay name table — the descriptors' ImportNameTableRVA, which the
+    // fixture places right after the descriptor array — is unchanged too.
+    let name_table = slot_value(&executor, base + u64::from(delay.rva + 32 * 3));
+    assert!(
+        name_table < u64::from(SIZE_OF_IMAGE),
+        "the delay name table must still hold a hint/name RVA, but holds {name_table:#x}"
+    );
+}

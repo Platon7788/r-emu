@@ -756,8 +756,8 @@ impl PeImage {
     }
 
     /// Data directory `index` as `(rva, size)`, or `None` when the image
-    /// declares fewer directories or leaves the slot empty.
-    /// Data directory `(rva, size)` when both are non-zero.
+    /// declares fewer directories, leaves the slot empty, or declares a zero
+    /// size for it.
     ///
     /// Prefer [`Self::data_directory_rva`] for directories Windows walks by RVA
     /// alone (notably imports): a zero *size* with a non-zero RVA is still a
@@ -1355,9 +1355,6 @@ mod tests {
         assert!(check_no_overlap(&sections, 0x400).is_ok());
     }
 
-    /// Every type this loader applies has a name, and so do the ones it
-    /// refuses — an error saying only "type 4" is an error a reader has to go
-    /// and look up.
     #[test]
     fn check_directories_accepts_empty_and_rva_only() {
         check_directories(&[(0, 0), (0x1000, 0)], 0x2000).unwrap();
@@ -1377,22 +1374,25 @@ mod tests {
         assert!(msg.contains("past SizeOfImage"), "{msg}");
     }
 
+    /// The security directory is a file offset, and Authenticode certificates
+    /// sit past `SizeOfImage` in every signed system DLL. Refusing it as an
+    /// RVA would refuse `kernel32.dll`; the same numbers one slot over are
+    /// refused, so the exemption is the index and not the check going soft.
     #[test]
-    fn data_directory_rva_keeps_zero_size_imports() {
-        let mut dirs = [(0u32, 0u32); 16];
-        dirs[pe::IMAGE_DIRECTORY_ENTRY_IMPORT] = (0x2000, 0);
-        let rva = match dirs.get(pe::IMAGE_DIRECTORY_ENTRY_IMPORT) {
-            Some(&(rva, _)) if rva != 0 => Some(rva),
-            _ => None,
-        };
-        assert_eq!(rva, Some(0x2000));
-        let both = match dirs.get(pe::IMAGE_DIRECTORY_ENTRY_IMPORT) {
-            Some(&(rva, size)) if rva != 0 && size != 0 => Some((rva, size)),
-            _ => None,
-        };
-        assert_eq!(both, None, "size-zero must not satisfy data_directory");
+    fn check_directories_skips_the_security_directory_and_only_that_one() {
+        let mut directories = [(0u32, 0u32); 16];
+        directories[pe::IMAGE_DIRECTORY_ENTRY_SECURITY] = (0x9_0000, 0x2000);
+        check_directories(&directories, 0x2000).expect("a certificate table past the image");
+
+        let mut directories = [(0u32, 0u32); 16];
+        directories[pe::IMAGE_DIRECTORY_ENTRY_BASERELOC] = (0x9_0000, 0x2000);
+        let err = check_directories(&directories, 0x2000).expect_err("an RVA past the image");
+        assert!(err.to_string().contains("outside this image"), "{err}");
     }
 
+    /// Every type this loader applies has a name, and so do the ones it
+    /// refuses — an error saying only "type 4" is an error a reader has to go
+    /// and look up.
     #[test]
     fn the_relocation_types_are_named() {
         assert_eq!(relocation_type_name(3), "IMAGE_REL_BASED_HIGHLOW");

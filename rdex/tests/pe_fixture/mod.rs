@@ -50,8 +50,13 @@ pub const IMAGE_REL_BASED_ABSOLUTE: u16 = 0;
 pub const IMAGE_REL_BASED_HIGHLOW: u16 = 3;
 pub const IMAGE_REL_BASED_DIR64: u16 = 10;
 
+pub const DIRECTORY_EXPORT: usize = 0;
 pub const DIRECTORY_IMPORT: usize = 1;
 pub const DIRECTORY_BASERELOC: usize = 5;
+pub const DIRECTORY_DELAY_IMPORT: usize = 13;
+
+/// `IMAGE_DELAYLOAD_DESCRIPTOR.Attributes` bit 0: every field is an RVA.
+pub const IMAGE_DELAYLOAD_RVA_BASED: u32 = 1;
 
 pub const MACHINE_AMD64: u16 = 0x8664;
 pub const MACHINE_I386: u16 = 0x14c;
@@ -272,6 +277,233 @@ pub fn build_import_blob(rva: u32, thunk_bytes: u32, libraries: &[Library]) -> I
     }
 }
 
+/// Lay out a delay-load import directory at `rva`, with `thunk_bytes`-wide
+/// thunks, in the same [`ImportBlob`] shape as [`build_import_blob`].
+///
+/// A delay-load descriptor is 32 bytes and RVA-based (`Attributes` bit 0), and
+/// unlike an ordinary descriptor it names its *own* IAT and name table by
+/// field rather than by position. The order here is descriptors, then one
+/// name table and one IAT per library, then the hint/name entries, then the
+/// library strings — the same order as the ordinary blob, so a binder that
+/// wrote to the wrong table would leave the same fingerprint.
+///
+/// `ModuleHandleRVA`, `BoundImportAddressTableRVA`,
+/// `UnloadInformationTableRVA` and `TimeDateStamp` are left zero: the first is
+/// a writable slot the delay helper fills, and the other three are optional.
+pub fn build_delay_import_blob(rva: u32, thunk_bytes: u32, libraries: &[Library]) -> ImportBlob {
+    let descriptor_size = 32u32;
+    let descriptors_len = descriptor_size * (libraries.len() as u32 + 1);
+
+    let mut cursor = rva + descriptors_len;
+    let mut int_rvas = Vec::new();
+    let mut iat_rvas = Vec::new();
+    for library in libraries {
+        let entries = library.wants.len() as u32 + 1;
+        int_rvas.push(cursor);
+        cursor += entries * thunk_bytes;
+    }
+    for library in libraries {
+        let entries = library.wants.len() as u32 + 1;
+        iat_rvas.push(cursor);
+        cursor += entries * thunk_bytes;
+    }
+
+    let mut hint_name_rvas: Vec<Vec<u32>> = Vec::new();
+    let mut hint_name_bytes = Vec::new();
+    let hint_name_base = cursor;
+    for library in libraries {
+        let mut per_library = Vec::new();
+        for wanted in &library.wants {
+            match wanted {
+                Wanted::Ordinal(_) => per_library.push(0),
+                Wanted::Name(name) => {
+                    per_library.push(hint_name_base + hint_name_bytes.len() as u32);
+                    hint_name_bytes.extend_from_slice(&0u16.to_le_bytes());
+                    hint_name_bytes.extend_from_slice(name.as_bytes());
+                    hint_name_bytes.push(0);
+                    if !hint_name_bytes.len().is_multiple_of(2) {
+                        hint_name_bytes.push(0);
+                    }
+                }
+            }
+        }
+        hint_name_rvas.push(per_library);
+    }
+    cursor += hint_name_bytes.len() as u32;
+
+    let mut library_name_rvas = Vec::new();
+    let mut library_name_bytes = Vec::new();
+    let library_name_base = cursor;
+    for library in libraries {
+        library_name_rvas.push(library_name_base + library_name_bytes.len() as u32);
+        library_name_bytes.extend_from_slice(library.name.as_bytes());
+        library_name_bytes.push(0);
+    }
+    cursor += library_name_bytes.len() as u32;
+
+    let total = (cursor - rva) as usize;
+    let mut bytes = vec![0u8; total];
+    let put = |bytes: &mut Vec<u8>, at: u32, value: &[u8]| {
+        let at = (at - rva) as usize;
+        bytes[at..at + value.len()].copy_from_slice(value);
+    };
+
+    for index in 0..libraries.len() {
+        let descriptor = rva + descriptor_size * index as u32;
+        put(
+            &mut bytes,
+            descriptor,
+            &IMAGE_DELAYLOAD_RVA_BASED.to_le_bytes(),
+        );
+        put(
+            &mut bytes,
+            descriptor + 4,
+            &library_name_rvas[index].to_le_bytes(),
+        );
+        put(&mut bytes, descriptor + 12, &iat_rvas[index].to_le_bytes());
+        put(&mut bytes, descriptor + 16, &int_rvas[index].to_le_bytes());
+    }
+
+    let ordinal_flag: u64 = if thunk_bytes == 8 { 1 << 63 } else { 1 << 31 };
+    let mut slots = Vec::new();
+    for (index, library) in libraries.iter().enumerate() {
+        for (entry, wanted) in library.wants.iter().enumerate() {
+            let value: u64 = match wanted {
+                Wanted::Ordinal(ordinal) => ordinal_flag | u64::from(*ordinal),
+                Wanted::Name(_) => u64::from(hint_name_rvas[index][entry]),
+            };
+            let encoded = value.to_le_bytes();
+            let offset = entry as u32 * thunk_bytes;
+            let slice = &encoded[..thunk_bytes as usize];
+            put(&mut bytes, int_rvas[index] + offset, slice);
+            put(&mut bytes, iat_rvas[index] + offset, slice);
+            slots.push((library.name, wanted.clone(), iat_rvas[index] + offset));
+        }
+    }
+
+    put(&mut bytes, hint_name_base, &hint_name_bytes);
+    put(&mut bytes, library_name_base, &library_name_bytes);
+
+    ImportBlob {
+        rva,
+        directory_rva: rva,
+        directory_size: descriptors_len,
+        libraries: libraries.len(),
+        bytes,
+        slots,
+    }
+}
+
+/// Where one fixture export points.
+#[derive(Clone, Debug)]
+pub enum Exported {
+    /// A local RVA.
+    Rva(u32),
+    /// A forwarder string, `DLL.Name` or `DLL.#ordinal`, as the loader spells it.
+    Forward(&'static str),
+}
+
+/// An export directory laid out at `rva`.
+pub struct ExportBlob {
+    pub rva: u32,
+    pub directory_rva: u32,
+    /// The declared size, which covers the tables and the strings: that is
+    /// how a loader tells a forwarder (a string *inside* the directory) from
+    /// a local address (anything outside it).
+    pub directory_size: u32,
+    pub bytes: Vec<u8>,
+}
+
+/// Lay out an export directory for `entries` — `(name, target)` in address-table
+/// order, ordinal `ordinal_base + index`. A `None` name is an ordinal-only
+/// export.
+///
+/// Order: the 40-byte directory, the address table, the name pointer table,
+/// the ordinal table, then the strings (module name, export names, forwarder
+/// strings). The declared size is the whole of it, which is what MSVC emits and
+/// what makes forwarders detectable.
+pub fn build_export_blob(
+    rva: u32,
+    module_name: &'static str,
+    ordinal_base: u32,
+    entries: &[(Option<&'static str>, Exported)],
+) -> ExportBlob {
+    let named: Vec<(usize, &'static str)> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (name, _))| name.map(|name| (index, name)))
+        .collect();
+    let functions = entries.len() as u32;
+    let names = named.len() as u32;
+
+    let address_table = rva + 40;
+    let name_table = address_table + 4 * functions;
+    let ordinal_table = name_table + 4 * names;
+    let strings_base = ordinal_table + 2 * names;
+
+    let mut strings = Vec::new();
+    let string_at = |strings: &mut Vec<u8>, text: &str| -> u32 {
+        let at = strings_base + strings.len() as u32;
+        strings.extend_from_slice(text.as_bytes());
+        strings.push(0);
+        at
+    };
+    let module_name_rva = string_at(&mut strings, module_name);
+    let mut address_values = Vec::new();
+    for (_, target) in entries {
+        address_values.push(match target {
+            Exported::Rva(rva) => *rva,
+            Exported::Forward(text) => string_at(&mut strings, text),
+        });
+    }
+    let mut name_rvas = Vec::new();
+    for (_, name) in &named {
+        name_rvas.push(string_at(&mut strings, name));
+    }
+    let end = strings_base + strings.len() as u32;
+
+    let total = (end - rva) as usize;
+    let mut bytes = vec![0u8; total];
+    let put = |bytes: &mut Vec<u8>, at: u32, value: &[u8]| {
+        let at = (at - rva) as usize;
+        bytes[at..at + value.len()].copy_from_slice(value);
+    };
+    put(&mut bytes, rva + 12, &module_name_rva.to_le_bytes());
+    put(&mut bytes, rva + 16, &ordinal_base.to_le_bytes());
+    put(&mut bytes, rva + 20, &functions.to_le_bytes());
+    put(&mut bytes, rva + 24, &names.to_le_bytes());
+    put(&mut bytes, rva + 28, &address_table.to_le_bytes());
+    put(&mut bytes, rva + 32, &name_table.to_le_bytes());
+    put(&mut bytes, rva + 36, &ordinal_table.to_le_bytes());
+    for (index, value) in address_values.iter().enumerate() {
+        put(
+            &mut bytes,
+            address_table + 4 * index as u32,
+            &value.to_le_bytes(),
+        );
+    }
+    for (slot, ((index, _), name_rva)) in named.iter().zip(&name_rvas).enumerate() {
+        put(
+            &mut bytes,
+            name_table + 4 * slot as u32,
+            &name_rva.to_le_bytes(),
+        );
+        put(
+            &mut bytes,
+            ordinal_table + 2 * slot as u32,
+            &(*index as u16).to_le_bytes(),
+        );
+    }
+    put(&mut bytes, strings_base, &strings);
+
+    ExportBlob {
+        rva,
+        directory_rva: rva,
+        directory_size: end - rva,
+        bytes,
+    }
+}
+
 /// One section as the builder will place it.
 pub struct Section {
     pub name: &'static str,
@@ -366,6 +598,47 @@ impl Fixture {
         self.sections.push(Section::rdata(blob.bytes.clone()));
         self.directories
             .push((DIRECTORY_IMPORT, blob.directory_rva, blob.directory_size));
+        self
+    }
+
+    /// Add an import directory whose declared *size* is zero, which Windows
+    /// still walks: it follows the descriptor chain by RVA to the null
+    /// terminator and never reads the size.
+    pub fn imports_with_zero_size(mut self, blob: &ImportBlob) -> Self {
+        self.sections.push(Section::rdata(blob.bytes.clone()));
+        self.directories
+            .push((DIRECTORY_IMPORT, blob.directory_rva, 0));
+        self
+    }
+
+    /// Add a delay-load import directory from [`build_delay_import_blob`], in
+    /// a `.didat` section at the blob's own RVA.
+    pub fn delay_imports(mut self, blob: &ImportBlob) -> Self {
+        self.sections.push(Section::new(
+            ".didat",
+            blob.rva,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+            blob.bytes.clone(),
+        ));
+        self.directories.push((
+            DIRECTORY_DELAY_IMPORT,
+            blob.directory_rva,
+            blob.directory_size,
+        ));
+        self
+    }
+
+    /// Add an export directory from [`build_export_blob`], in an `.edata`
+    /// section at the blob's own RVA.
+    pub fn exports(mut self, blob: &ExportBlob) -> Self {
+        self.sections.push(Section::new(
+            ".edata",
+            blob.rva,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            blob.bytes.clone(),
+        ));
+        self.directories
+            .push((DIRECTORY_EXPORT, blob.directory_rva, blob.directory_size));
         self
     }
 

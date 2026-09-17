@@ -743,27 +743,6 @@ mod tests {
         assert_eq!(ThunkWidth::Bits64.ordinal_flag(), 1 << 63);
     }
 
-    #[test]
-    #[cfg(windows)]
-    fn delay_imports_on_a_system_dll_parse_or_are_absent() {
-        // `winhttp.dll` is a common delay-load carrier on current Windows; either
-        // a non-empty list or an empty one is fine — what must not happen is a
-        // parse error on a shipped system image.
-        let path = r"C:\Windows\System32\winhttp.dll";
-        let file = std::fs::read(path).expect("winhttp.dll readable");
-        let image = PeImage::load(&file).expect("winhttp.dll loads");
-        let delay = read_pe_delay_imports(&image).expect("delay-load directory parses");
-        let regular = read_pe_imports(&image).expect("import directory parses");
-        assert!(
-            !regular.is_empty() || !delay.is_empty(),
-            "winhttp.dll should expose at least one import flavour"
-        );
-        for imp in &delay {
-            assert!(!imp.library.is_empty(), "delay library name");
-            assert!(imp.iat_rva != 0, "delay IAT slot");
-        }
-    }
-
     /// X6's bullet, as a unit test: an address that does not fit in a PE32 slot
     /// is refused naming itself, never truncated.
     #[test]
