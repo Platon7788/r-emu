@@ -47,6 +47,7 @@ pub use executor::{FunctionExecutor, Win32CallOutcome};
 pub use fastcall::{ArgumentType, CallingConvention, FName, FString, MarshalledCall, ReturnKind};
 pub use minidump_loader::{MinidumpLoader, Wow64View};
 pub use minidump_memory::{MinidumpMemory, protection_to_permission};
+pub use pe_exports::{PeExport, PeExportTarget, read_pe_exports};
 pub use pe_image::{
     MappedSection, PeImage, RelocationKind, RelocationSite, TlsDirectory,
     characteristics_to_permission,
@@ -55,7 +56,6 @@ pub use pe_imports::{
     BoundImport, ImportBinding, ImportName, PeImport, ThunkWidth, read_pe_delay_imports,
     read_pe_imports,
 };
-pub use pe_exports::{PeExport, PeExportTarget, read_pe_exports};
 pub use pe_inspect::PeInspect;
 pub use pe_process::PeProcess;
 pub use peb::{SYNTHETIC_PEB_SIZE, SyntheticPeb};
