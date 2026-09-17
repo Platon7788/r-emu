@@ -226,6 +226,13 @@ Hooks: `.githooks/`; `git config core.hooksPath .githooks` если ещё не.
 
 (ниже агент добавляет записи)
 
+### 2026-09-17
+- commit(s): `9f1b6d1` (H1+H2: CLAIMS.md/hardening.md переписаны — в исходниках были съедены все бэктики PowerShell-строкой, ``→перенос строки, `	`→TAB; test-summary в gate, один launch-site), `21d33dd` (rdex: баг `read_pe_exports` — любой экспорт с RVA выше директории читался как forwarder; три «теста, которые не могут упасть» из PE-коммитов другого агента заменены fixture-кейсами: delay-load blob обеих ширин, export blob, zero-size import directory), `ebee23c` (H3: шапки 10 оракулов rdex), далее H4 (см. ниже).
+- census CODE32 before → after: 562 covered / 1575 uncovered (1564 twin, **11 residue**) / 130 exempt → **577 / 1558 (все twin) / 0 residue / 132 exempt**. CODE64 без изменений: 2283 / 0 / 135.
+- H4: `remu64/tests/differential/mode32_residue.rs` — 9 строк остатка прогнаны в режиме (UD2/IRETD/IRETW faulting; LDMXCSR; XSAVE/XSAVEC/XRSTOR; EVEX Vpcmpeqb k1 ×2), `Sgdt_m1632_16`/`Sidt_m1632_16` — в exemption хост-состояния. **Два бага движка**: вне 64-bit режима XSAVE-семейство и FXSAVE/FXRSTOR писали/восстанавливали XMM8–15 (железо не трогает эти байты) — twin-правило этого структурно не видит (сравнивает remu64 с remu64). Исправлено в `system.rs`/`x87.rs`, закреплено оракулом. Все floors census подняты/опущены на замер, `perf.recorded` re-digested с `note:`.
+- gate: `cargo test -p remu64` 1751 passed / 0 failed (127 бинарей, strict env), `cargo test -p rdex` зелёный, clippy `-D warnings` чист, `cargo test -p xtask` 105. Полный `cargo xtask gate` — на push через hook.
+- next family: H4 по «дырам» закрыт. Дальше — качество twin-covered: семьи, где SDM оговаривает «in 64-bit mode» (кандидаты: `MOVSXD`, `PUSH/POP` ширины, `CMPXCHG16B` vs `8B`, `ENTER` в режиме, `FXSAVE64`-семейство уже покрыто) — прогонять в режиме, как `mode32_residue.rs`. Также: `remu64-coverage` для 32-bit по anchored descent (X3).
+
 ---
 
 ## Быстрый старт (чеклист)

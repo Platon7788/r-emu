@@ -413,8 +413,8 @@ because conflating them has caused a wrong claim here before:
 | the census | every encoding `isa_surface.expected` says the engine *claims and executes* | is there an oracle case behind this encoding? |
 | `cargo xtask coverage` | every distinct encoding that actually appears in 101 shipped binaries | does the engine run the code people ship? |
 
-On **2026-09-08** the census answered **CODE64: 2283 covered / 0 uncovered / 126 named exemptions
-of 2409**, and **CODE32: 496 / 1640 / 125 of 2261**. That snapshot is carried here only to say
+On **2026-09-17** the census answered **CODE64: 2283 covered / 0 uncovered / 135 named exemptions
+of 2418**, and **CODE32: 577 covered / 1558 twin-covered / 132 exempt / 0 residue of 2267**. That snapshot is carried here only to say
 what shape the answer has; it moves with every wave, and the command above is the authority.
 
 An "exemption" always means *no case can be written and here is the argument* — MMX operands the
@@ -481,7 +481,7 @@ All of these are planned in full, in the order the measurements suggest: see
 ## Readiness, measured
 
 **Every figure below is printed by a command, and the command is named beside it.** They are a
-snapshot taken on **2026-09-08**; nothing here is maintained by hand, and if this table and the
+snapshot taken on **2026-09-17**; nothing here is maintained by hand, and if this table and the
 tool disagree, the tool is right. That rule is not decoration — a stale number copied into a
 document is the specific defect this project has been bitten by more than once.
 
@@ -497,8 +497,8 @@ flowchart LR
 
 | What | Measured | Ready | Printed by |
 |---|---|---|---|
-| **64-bit ISA vs silicon** | 2283 covered · 0 uncovered · 126 argued exemptions of 2409 | `██████████` 100% accounted (94.8% covered, 5.2% argued) | `cargo test -p remu64 --test differential census -- --nocapture` |
-| **32-bit ISA vs silicon** | 496 covered · 1566 twin-covered · 125 exempt · 74 residue of 2261 | `█████████░` 91.2% covered-or-twin, 3.3% residue | same command |
+| **64-bit ISA vs silicon** | 2283 covered · 0 uncovered · 135 argued exemptions of 2418 | `██████████` 100% accounted (94.4% covered, 5.6% argued) | `cargo test -p remu64 --test differential census -- --nocapture` |
+| **32-bit ISA vs silicon** | 577 covered · 1558 twin-covered · 132 exempt · **0 residue** of 2267 | `██████████` 100% accounted (94.2% covered-or-twin, 5.8% argued) | same command |
 | **The 2×2 deliverable** | 4 of 4 cells load *and* run a function | `██████████` 100% of cells | `cargo test --workspace` (the `*_oracle` binaries) |
 | **rdex Windows API shims** | 165 registered · 0 called-only-by-a-binary-that-never-names-them · 18 called by nothing | `█████████░` 89.1% | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` |
 | **Public API documented** | 0 undocumented public items in all four crates, and in `rdex` built without its optional dependency | `██████████` 100% | `cargo rustc -p <crate> --lib -- -W missing_docs` |

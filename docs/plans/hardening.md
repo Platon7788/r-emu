@@ -29,15 +29,15 @@
 
 Не превращать любой `ignored` в fail: законный `#[ignore]` существует. Хост-skip закрывают `REQUIRE_*`.
 
-### H3 — ISA vs machine в одном абзаце у каждого оракула rdex
+### H3 — ISA vs machine в одном абзаце у каждого оракула rdex  [сделано 2026-09-17]
 
 В шапках `rdex/tests/*oracle*` уже есть «эталон — хост». Добавить одну строку: «провал здесь не баг `remu64::Engine`, пока сравнение не на инструкции». Чтобы агент не чинил CF в CPU из-за IAT.
 
-### H4 — 32-bit ISA census (из README, не из production checklist)
+### H4 — 32-bit ISA census (из README, не из production checklist)  [остаток закрыт 2026-09-17]
 
-CODE32 всё ещё имеет дыры «не покрыто / не заявлено» относительно CODE64. Источник истины — вывод `cargo test -p remu64 --test differential census -- --nocapture`, не цитата в README.
+На `2026-09-17` census печатает `CODE32: 577 covered / 1558 twin-covered / 132 exempt / 0 residue`. Закрывающий файл — `remu64/tests/differential/mode32_residue.rs`; попутно найдены и исправлены два бага движка (FXSAVE/XSAVE-семейство вне 64-bit режима писало XMM8–15). Дальше H4 — не «дыры», а **качество twin-covered**: twin-правило слепо к тому, что SDM определяет по-разному в двух режимах (см. заголовок `mode32_residue.rs`); кандидаты на прогон «в режиме» — семьи с явной оговоркой «in 64-bit mode» в SDM.
 
-Порядок: смотреть пустой CODE64 gap, затем именованный CODE32 gap, закрывать **по оракулу**, не «добавить arm без кейса».
+Источник истины — вывод `cargo test -p remu64 --test differential census -- --nocapture`, не цитата в README. Если в gap list снова появится строка (новая кодировка начала диспатчиться без кейса) — закрывать **по оракулу**, не «добавить arm без кейса».
 
 ### H5 — TUI P5.4
 
