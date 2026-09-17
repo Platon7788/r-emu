@@ -1,6 +1,18 @@
 //! The join: a 32-bit function run **out of a PE file** and **out of a
 //! minidump**, against a real 32-bit Windows thread.
 //!
+//! # The layer this compares — a failure here is not an `Engine` bug
+//!
+//! The reference on the other side of this comparison is the host machine
+//! layer — Windows' loader, its dumps, its ABI, its API — and what is being
+//! compared is `rdex`'s reading of it. A red case in this file is a
+//! **loader / ABI / shim** defect until a *single instruction or short
+//! sequence* has been shown to diverge on a bare `remu64::Engine` with no PE
+//! and no dump behind it; the instruction oracle for that is
+//! `remu64/tests/differential/`, and `docs/CLAIMS.md` draws the line. Fix the
+//! machine layer first, and go into `remu64/src/engine` only with that bare
+//! reproduction in hand.
+//!
 //! # The gap this closes
 //!
 //! Two halves of this claim were already hardware-checked and the seam between
