@@ -112,8 +112,21 @@ const DEFAULTS: &[(u32, u32, CpuidResult)] = &[
             edx: 0xBF6B_F3DF,
         },
     ),
-    // Leaf 2: all-zero cache descriptors, which is the SDM's "nothing here".
-    (0x02, 0, ZERO),
+    // Leaf 2 answered all zeros until 4581383; AL is architecturally 01H —
+    // the number of times the leaf must be executed (SDM Vol. 2A, CPUID
+    // leaf 02H) — and a zero would tell a guest to run it zero times.
+    // "One iteration, no descriptors" is what the engine says now; see
+    // `cpuid_test::leaf_two_reports_one_iteration`.
+    (
+        0x02,
+        0,
+        CpuidResult {
+            eax: 0x0000_0001,
+            ebx: 0,
+            ecx: 0,
+            edx: 0,
+        },
+    ),
     // Leaf 7 subleaf 0: the extended feature words.
     (
         0x07,
