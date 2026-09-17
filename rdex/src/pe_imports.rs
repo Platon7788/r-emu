@@ -82,11 +82,12 @@
 //!   is exactly what Windows does when the bind is stale — and every bind is
 //!   stale here, because the addresses in it name a `kernel32` this process does
 //!   not have. The IAT is rewritten from the name table regardless.
-//! - **Delay-load** imports are enumerated by [`read_pe_delay_imports`] but are
-//!   not bound here. Their thunks are filled by a helper in the image itself on
-//!   first call, and that helper calls `LoadLibrary`/`GetProcAddress`, which
-//!   this environment already answers. Enumeration still matters for analysis:
-//!   without it, delay-loaded APIs are invisible to the import list.
+//! - **Delay-load** imports are enumerated by [`read_pe_delay_imports`]. Binding
+//!   them into the IAT is optional via [`FunctionExecutor::bind_pe_delay_imports`]:
+//!   real Windows fills those slots lazily through a helper that calls
+//!   `LoadLibrary`/`GetProcAddress`, and that path still works here. Eager bind
+//!   is for analysis hosts and images that expect every delay slot to be live
+//!   before the first call.
 //!
 //! # The width, and X6
 //!
@@ -620,18 +621,40 @@ impl FunctionExecutor<'_> {
     /// wherever that image's IAT would be, which is a caller error the type
     /// system here has no way to refuse.
     pub fn bind_pe_imports(&mut self, image: &PeImage) -> Result<ImportBinding> {
+        let imports = read_pe_imports(image)?;
+        self.bind_import_list(image, imports)
+    }
+
+    /// Like [`Self::bind_pe_imports`], but for the delay-load IAT.
+    ///
+    /// Optional: Windows normally fills these slots on first use. Call this when
+    /// the host wants delay-loaded APIs bound up front (analysis, or images that
+    /// skip the delay helper). An image with no delay-load directory binds
+    /// nothing and returns an empty [`ImportBinding`].
+    pub fn bind_pe_delay_imports(&mut self, image: &PeImage) -> Result<ImportBinding> {
+        let imports = read_pe_delay_imports(image)?;
+        self.bind_import_list(image, imports)
+    }
+
+    /// Shared binder for ordinary and delay-load import lists.
+    fn bind_import_list(
+        &mut self,
+        image: &PeImage,
+        imports: Vec<PeImport>,
+    ) -> Result<ImportBinding> {
         // The check that replaced "is this AMD64" when X6 lifted the PE32
         // refusal, and it is a **stronger** one: the image's width has to agree
         // with the *guest's*, not with a constant.
         //
         // `image` is the caller's, and this function has no way to prove it is
-        // the image the executor's process mapped — the doc comment above says
-        // so. But it can prove the two are the same width, and that is the
-        // failure that matters: a PE32 image bound in an x64 executor takes its
-        // trampolines from the x64 band above 4 GiB, and a PE32+ image bound in
-        // a 32-bit one gets a `Mode32` guest calling through 8-byte slots. The
-        // first is caught again at the store by `ThunkWidth::encode`, loudly;
-        // the second is not caught anywhere else at all.
+        // the image the executor's process mapped — the doc comment on
+        // [`Self::bind_pe_imports`] says so. But it can prove the two are the
+        // same width, and that is the failure that matters: a PE32 image bound
+        // in an x64 executor takes its trampolines from the x64 band above
+        // 4 GiB, and a PE32+ image bound in a 32-bit one gets a `Mode32` guest
+        // calling through 8-byte slots. The first is caught again at the store
+        // by `ThunkWidth::encode`, loudly; the second is not caught anywhere
+        // else at all.
         let image_architecture = if image.is_64_bit() {
             ProcessArchitecture::X64
         } else {
@@ -640,17 +663,12 @@ impl FunctionExecutor<'_> {
         let guest = self.vm_context.architecture();
         if image_architecture != guest {
             bail!(
-                "this image is machine {:#06x} ({image_architecture:?}) and this executor's guest \
-                 is {guest:?}. Binding across the two would take the trampoline addresses from \
-                 the {guest:?} address-space layout and store them in {}-byte import slots, which \
-                 at best refuses at the first slot and at worst writes a plausible address the \
-                 guest calls",
+                "this image is machine {:#06x} ({image_architecture:?}) and this executor's guest                  is {guest:?}. Binding across the two would take the trampoline addresses from                  the {guest:?} address-space layout and store them in {}-byte import slots, which                  at best refuses at the first slot and at worst writes a plausible address the                  guest calls",
                 image.machine(),
                 ThunkWidth::of(image).bytes(),
             );
         }
 
-        let imports = read_pe_imports(image)?;
         let width = ThunkWidth::of(image);
         let base = image.base();
 

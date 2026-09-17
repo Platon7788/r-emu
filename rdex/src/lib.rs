@@ -21,6 +21,7 @@ pub mod executor;
 pub mod fastcall;
 pub mod minidump_loader;
 pub mod minidump_memory;
+pub mod pe_exports;
 pub mod pe_image;
 pub mod pe_imports;
 pub mod pe_inspect;
