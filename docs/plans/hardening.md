@@ -39,6 +39,18 @@
 
 Источник истины — вывод `cargo test -p remu64 --test differential census -- --nocapture`, не цитата в README. Если в gap list снова появится строка (новая кодировка начала диспатчиться без кейса) — закрывать **по оракулу**, не «добавить arm без кейса».
 
+### H7 — Качество twin-covered (CODE32)  [волна 2, 2026-09-18 — первые семьи]
+
+Twin-правило (CODE64-оракул + remu64-vs-remu64 probe) слепо ко всему, что SDM определяет по-разному «in 64-bit mode». Найдено и исправлено по оракулу: XSAVE/FXSAVE (8 vs 16 регистров вне Mode64), POPF при CPL 3 (IF/IOPL сохраняются), VZEROUPPER/VZEROALL (только YMM0–7 вне Mode64). Промерены и совпали: a16-адресация под `67` (строки, XLATB, ModRM, MASKMOVDQU, LEA), `VEX.vvvv[3]`/`is4[7]`. Файлы: `remu64/tests/differential/mode32_residue.rs`, `mode32_blind.rs`. Остаток: CLI/STI при CPL 3 (железо — #GP, движок двигает IF; нет строки isa_surface), Mode16-арм VZERO не запинен.
+
+### H8 — Структурный census rdex  [инвентарь готов 2026-09-17]
+
+`rdex/tests/structure_census.rs` (`RDEX_REQUIRE_STRUCTURE_CENSUS`): 16 PE-директорий и 22 minidump-потока, каждый — read / compared / refused-by-name / ignored, с floors и cap на `ignored`. **Находка (это очередь):** PE ignored = 5 (RESOURCE, EXCEPTION/.pdata, SECURITY, LOAD_CONFIG, IAT), minidump ignored = 8 (HandleData, FunctionTable, UnloadedModuleList, ThreadInfoList, Token, SystemMemoryInfo, ProcessVmCounters, ThreadNames). Закрывать по одному со своим оракулом или явным refusal; cap опускать в том же коммите.
+
+### H9 — Производительность памяти  [сделано 2026-09-18]
+
+One-slot region hint в `OwnedMemory`/`CowMemory` (ключ + живая перевыборка + `contains`, без инвалидации; Bloom перед hint; `Send + Sync` закреплены const-assert). `cargo xtask bench`: straight_line −20.4%, cold_line −13.6%, exec_check −26.7%, hot_loop −4.9%; `perf.recorded` перемерен девятью прогонами. Следующий кандидат — `find_region_mut` hit-path (get+get_mut) и инвалидация decode cache по записи в страницу вместо побайтового сравнения.
+
 ### H5 — TUI P5.4
 
 Breakpoints, editable state, memory panel, без busy-poll — как в production.md. Не смешивать с H2–H4. **Вне scope автономной дореализации** (см. `DOREALIZATSIYA.md`).
