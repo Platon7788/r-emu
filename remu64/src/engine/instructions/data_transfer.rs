@@ -1281,11 +1281,32 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         // bits; upper bits stay whatever the CPU had before (matches
         // real x86 semantics for POPFD on x86-64).
         use crate::cpu::Flags;
-        let existing_high = self.engine.cpu.rflags.bits() & !super::width_mask(width);
+        let existing = self.engine.cpu.rflags.bits();
+        // **The bits a user-mode POPF cannot install.** This engine models
+        // execution at CPL 3 (`FaultsInUserMode` is the variant that says so),
+        // and the SDM's POPF pseudocode for `CPL > 0` — protected,
+        // compatibility and 64-bit mode alike — is: IOPL, VIP, VIF, VM and RF
+        // are unchanged, and IF is unchanged when `CPL > IOPL`. Measured on
+        // the host at CPL 3 with IOPL 0 (`tests/differential/mode32_blind.rs`,
+        // `popfd_at_cpl3_leaves_if_and_iopl_alone`): an image of `0x3002` —
+        // IF clear, IOPL 3 — popped by POPFD and pushed back by PUSHFD came
+        // out `0x202` on silicon, and `0x3002` here. Every earlier POPF case
+        // in the suite handed both engines an image with IF set and IOPL zero,
+        // the values a user thread runs with, so the rule had never been
+        // asked. `Flags::IOPL` is read from the *current* flags rather than
+        // assumed zero, so a consumer that seeds a context with IOPL 3 gets
+        // the SDM's other arm rather than a constant this engine invented.
+        let cpl: u64 = 3;
+        let iopl = (existing & Flags::IOPL.bits()) >> 12;
+        let mut kept = Flags::IOPL | Flags::VIP | Flags::VIF | Flags::VM | Flags::RF;
+        if cpl > iopl {
+            kept |= Flags::IF;
+        }
+        let existing_high = existing & !super::width_mask(width);
+        let merged = (existing_high | rflags_value) & !kept.bits() | (existing & kept.bits());
         // Bit 1 is hardwired to 1; a popped image with it clear must not
         // clear it here either.
-        self.engine.cpu.rflags =
-            Flags::from_bits_truncate(existing_high | rflags_value) | Flags::RESERVED1;
+        self.engine.cpu.rflags = Flags::from_bits_truncate(merged) | Flags::RESERVED1;
 
         Ok(())
     }

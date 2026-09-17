@@ -1,7 +1,7 @@
 use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::memory::MemoryTrait;
-use crate::{Flags, HookManager, Register};
+use crate::{EngineMode, Flags, HookManager, Register};
 use iced_x86::{Instruction, OpKind};
 
 /// The status flags LAHF/SAHF transfer through AH: SF, ZF, AF, PF, CF.
@@ -308,13 +308,36 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
+    /// How many `YMM` registers `VZEROUPPER` and `VZEROALL` reach in the
+    /// engine's current mode: sixteen in 64-bit mode, **eight outside it**.
+    ///
+    /// SDM Vol. 2C, `VZEROUPPER`: "In 64-bit mode, the instruction zeroes the
+    /// upper 128 bits of YMM0-YMM15. In 32-bit mode, the instruction zeroes
+    /// the upper 128 bits of YMM0-YMM7; YMM8-YMM15 are not modified."
+    /// `VZEROALL` says the same over all 256 bits. The same per-mode rule
+    /// `xsave_vector_registers` and `fxsave_xmm_registers` follow, and it was
+    /// missed here for the same reason those two were: the encoding is one
+    /// `Code` at both bitnesses, its `CODE64` twin is hardware-verified, and
+    /// the census's twin probe compares remu64 with remu64 and so cannot see
+    /// a rule the SDM states per mode. `tests/vzero_mode32_scope_test.rs` is
+    /// the pin — hand-written, because the Mode32 oracle excursion carries
+    /// no `YMM8`-`YMM15` and a hardware comparison cannot observe them.
+    fn vzero_register_count(&self) -> usize {
+        match self.engine.mode() {
+            EngineMode::Mode64 => 16,
+            EngineMode::Mode32 | EngineMode::Mode16 => 8,
+        }
+    }
+
     pub(crate) fn execute_vzeroupper(&mut self, _inst: &Instruction) -> Result<()> {
         // VZEROUPPER - Zero upper bits of all YMM registers
         // This sets the upper 128 bits (bits 255:128) of all YMM registers to zero
         // The lower 128 bits (XMM portions) are preserved
 
-        // Zero the upper 128 bits of all YMM registers (YMM0-YMM15)
-        for reg in &mut self.engine.cpu.ymm_regs[0..16] {
+        // Zero the upper 128 bits of the YMM registers this mode has; see
+        // `vzero_register_count`.
+        let count = self.vzero_register_count();
+        for reg in &mut self.engine.cpu.ymm_regs[..count] {
             // Keep the lower 128 bits (XMM part) and zero the upper 128 bits
             reg[1] = 0;
         }
@@ -332,11 +355,16 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// and wrong about the lower half of every register, and a test whose
     /// registers happened to hold zero below bit 128 cannot tell them apart.
     ///
-    /// In 64-bit mode all sixteen registers are zeroed. (Outside it only the
-    /// low eight exist, and the SDM leaves the rest untouched; remu64 decodes
-    /// the encoding only in 64-bit mode, where the distinction cannot arise.)
+    /// In 64-bit mode all sixteen registers are zeroed; outside it only the
+    /// low eight, and the SDM leaves `YMM8`-`YMM15` untouched — see
+    /// [`Self::vzero_register_count`]. (This comment used to say remu64
+    /// decodes the encoding only in 64-bit mode, "where the distinction
+    /// cannot arise". It does not: `tests/isa_surface.expected` records
+    /// `CODE32 VEX_Vzeroall Executes`, and the handler zeroed all sixteen
+    /// there until the test named above asked.)
     pub(crate) fn execute_vzeroall(&mut self, _inst: &Instruction) -> Result<()> {
-        for reg in &mut self.engine.cpu.ymm_regs[0..16] {
+        let count = self.vzero_register_count();
+        for reg in &mut self.engine.cpu.ymm_regs[..count] {
             *reg = [0, 0];
         }
         Ok(())

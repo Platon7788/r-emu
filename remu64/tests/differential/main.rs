@@ -603,6 +603,7 @@ mod floats;
 mod fma;
 mod legacy_sse_wide;
 mod mode32;
+mod mode32_blind;
 mod mode32_forms;
 mod mode32_residue;
 mod mode32_trunc;
@@ -871,6 +872,17 @@ pub enum Mode32Reach {
     /// re-deriving `CMP`'s flags at this one place cannot make a wrong answer
     /// look right. See `mode32_forms.rs`.
     Condition { cc: u8, left: usize, right: usize },
+    /// A 16-bit effective address — `67`-prefixed `LEA` at bitness 32, whose
+    /// base and index are the 16-bit `BX`/`BP`/`SI`/`DI` and whose result the
+    /// architecture wraps at 64 KiB. Some draw must have carried
+    /// `base + index + disp` **outside** `0..=0xFFFF`, and some draw must
+    /// have kept it inside: an implementation that computed the address at
+    /// 32 bits agrees with the 16-bit one on every draw that does not wrap,
+    /// and one that always subtracted 64 KiB agrees on every draw that does.
+    /// `regs` names the two registers by `X86State::gpr` index (`None` for a
+    /// form without that slot) and `disp` is the sign-extended displacement.
+    /// See `mode32_blind.rs`.
+    Address16 { regs: [Option<usize>; 2], disp: i32 },
 }
 
 /// Whether the `tttn` condition `cc` holds after `cmp left, right` on two
@@ -3477,6 +3489,15 @@ impl Mode32Tally {
             Mode32Reach::Condition { cc, left, right } => {
                 cmp32_condition(cc, input.gpr[left] as u32, input.gpr[right] as u32)
             }
+            Mode32Reach::Address16 { regs, disp } => {
+                let sum = regs
+                    .iter()
+                    .flatten()
+                    .map(|&r| i64::from(input.gpr[r] as u16))
+                    .sum::<i64>()
+                    + i64::from(disp);
+                !(0..=0xFFFF).contains(&sum)
+            }
         };
         self.held |= condition;
         self.failed |= !condition;
@@ -3534,6 +3555,17 @@ impl Mode32Tally {
                     "every draw made condition {cc:#x} true, so the not-taken arm \
                      never ran and an unconditional jump would have passed"
                 )),
+                _ => None,
+            },
+            Mode32Reach::Address16 { .. } => match (self.held, self.failed) {
+                (false, _) => Some(
+                    "no draw carried the 16-bit effective address outside 64 KiB, so nothing separated a 16-bit address computation from a 32-bit one"
+                        .to_string(),
+                ),
+                (_, false) => Some(
+                    "every draw carried the 16-bit effective address outside 64 KiB, so an implementation that always subtracted 64 KiB would have passed"
+                        .to_string(),
+                ),
                 _ => None,
             },
             Mode32Reach::Data { .. } => (self.values.len() < 2).then(|| {

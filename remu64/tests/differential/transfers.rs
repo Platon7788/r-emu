@@ -602,6 +602,48 @@ fn pop_flags_installs_the_image_it_popped() {
     h.finish();
 }
 
+/// `IF` clear and `IOPL` 3 in the image, bit 1 set, nothing else — the bits
+/// a user-mode `POPF` must **not** install. See [`IMAGE_BASE`] for why `TF`
+/// is never in an image; `AC` and `NT` are left out for the same kind of
+/// reason (alignment checking under a `CR0.AM` this OS sets, and a
+/// task-switch request).
+const IMAGE_PRIVILEGED: i32 = 0x3002;
+
+/// `POPF` at CPL 3 against an image that asks for `IF` clear and `IOPL` 3,
+/// followed by `PUSHF` so the stack comparison reads what was installed.
+///
+/// The SDM's `POPF` pseudocode for `CPL > 0`, in 64-bit mode as in
+/// protected mode: `IOPL`, `VIP`, `VIF`, `VM` and `RF` are unchanged, and
+/// `IF` is unchanged when `CPL > IOPL`. Every image above carries `IF` set
+/// and `IOPL` zero — the values a user thread runs with — so the two cases
+/// above could not ask the question, and `mode32_blind.rs` found the handler
+/// installing both bits when it first did. The 64-bit forms run the same
+/// image here because the handler is one function in every mode.
+#[test]
+fn pop_flags_at_cpl3_leaves_if_and_iopl_alone() {
+    let build = |wide: bool| {
+        sequence(move |a, _| {
+            if wide {
+                a.mov(qword_ptr(r12 + RET_SLOT), IMAGE_PRIVILEGED)?;
+                a.lea(rsp, qword_ptr(r12 + RET_SLOT))?;
+                a.popfq()?;
+            } else {
+                a.mov(word_ptr(r12 - 2), IMAGE_PRIVILEGED)?;
+                a.lea(rsp, qword_ptr(r12 - 2))?;
+                a.db(&POPFW)?;
+            }
+            a.pushfq()
+        })
+    };
+    let cases = vec![
+        Case::new("popfq (IF clear, IOPL 3); pushfq", build(true)),
+        Case::new("popfw (IF clear, IOPL 3); pushfq", build(false)),
+    ];
+    let mut h = Harness::new();
+    h.run_all(cases);
+    h.finish();
+}
+
 /// Append the table-slot cleanup to an already-assembled sequence.
 ///
 /// The table entries are engine-specific addresses sitting in the compared

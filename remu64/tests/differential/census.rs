@@ -380,7 +380,11 @@ const BYTES_MARKER: &str = "code-census-bytes:";
 /// and `the_segment_pushes`.
 /// **52 after `mode32_residue.rs`'s five**: the faulting rows, `LDMXCSR`, the
 /// two mask-destination compares, the XSAVE trips and the FXSAVE round trip.
-const MODE32_FLOOR: usize = 52;
+/// **58 after `mode32_blind.rs`'s six**: the `67`-prefixed string operations,
+/// the other 16-bit addresses, `LEA` under `67`, the two register-number bits
+/// that have three bits at bitness 32, `VZEROUPPER`/`VZEROALL` in the mode,
+/// and `POPFD` at CPL 3.
+const MODE32_FLOOR: usize = 58;
 
 /// The floor on distinct **cases**, which is the one that notices a roster
 /// being hollowed out rather than unhooked. See the header.
@@ -413,7 +417,14 @@ const MODE32_FLOOR: usize = 52;
 /// rosters in `mode32_forms.rs`.
 /// **621 after `mode32_residue.rs`'s nine**: three faulting, one `LDMXCSR`,
 /// two `EVEX` compares, two XSAVE trips and one FXSAVE round trip.
-const MODE32_CASE_FLOOR: usize = 621;
+/// **663 after `mode32_blind.rs`'s 42**: eighteen a16 string operations (eight
+/// bare, eight `rep`/`repe`, two `repne`), five more a16 faulting cases
+/// (`XLATB`, three ModRM forms, `MASKMOVDQU`), twelve `LEA` forms, two
+/// register-number-bit cases, two `VZERO*` and three `POPF` sequences. More
+/// cases than rows by a wide margin, and on purpose: every string row was
+/// already covered at address size 32 by `strings.rs`, so what these 42 add
+/// is the address size the twin rule could not see, not the `Code`.
+const MODE32_CASE_FLOOR: usize = 663;
 
 /// Note that the calling test executed a Mode32 case.
 ///
@@ -916,7 +927,14 @@ const TWIN_DEEP_DEPTH: usize = 4;
 /// Sixteen rather than fifteen, which is what a first reading of the run
 /// said: the "before" that read 1,864 had been taken with a probe module in
 /// the tree whose one blob was already the `Vpsllw_xmm` half of this delta.
-const TWIN_PROBE_EXECUTIONS_FLOOR: usize = 1879;
+///
+/// **1,872 after `mode32_blind.rs` landed beside it**, down by seven from the
+/// 1,879 above for the rule the 1,863 step states: one execution each for the
+/// seven rows that file covers with Mode32 cases and the probe therefore
+/// stops asking. The two waves moved this number in opposite directions in
+/// the same day — sixteen up for blobs added, seven down for rows closed —
+/// and the merged tree is where the census measured 1,872.
+const TWIN_PROBE_EXECUTIONS_FLOOR: usize = 1872;
 
 /// The floor on rows the probe ran to [`TWIN_DEEP_DEPTH`] blobs or more.
 ///
@@ -1322,7 +1340,20 @@ const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1783;
 /// wrong, and both are fixed). The other six of the fifteen are the
 /// scaffolding those sequences execute, which were twin-covered before and
 /// covered now; see [`CODE32_TWIN_FLOOR`]. The residue is **empty**.
-const CODE32_COVERED_FLOOR: usize = 577;
+/// **584 after `mode32_blind.rs`**, by seven rows that were all twin-covered
+/// and are covered now, and the seven are the file's argument in miniature.
+/// `VEX_Vzeroupper` and `VEX_Vzeroall` were twin-covered and wrong -- the SDM
+/// confines both to `YMM0`-`YMM7` outside 64-bit mode and the handlers zeroed
+/// sixteen -- and the moment the handlers were fixed the probe **rejected**
+/// both rows (`CPU state differs`), which is the rule declining to close a
+/// row it can now see differs; the Mode32 cases are what closed it again.
+/// `Lea_r16_m` and `VEX_Vpblendvb_xmm_xmm_xmmm128_xmm` are the two whose
+/// 32-bit reading differs from their 64-bit one in a register number the
+/// probe never varies. `Maskmovdqu_rDI_xmm_xmm`, `Pcmpeqb_xmm_xmmm128` and
+/// `Push_imm16` are the scaffolding those blobs execute. The residue is still
+/// empty; what the seven measure is that the twin rule's blind spot has
+/// members beyond the two `mode32_residue.rs` found.
+const CODE32_COVERED_FLOOR: usize = 584;
 
 /// The ceiling on exempted `CODE64` rows — the floor's dual.
 ///
@@ -1776,7 +1807,13 @@ const CODE64_SOLO_FLOOR: usize = 2064;
 /// `.faulting()` case whose blob is the instruction alone -- the `IRET` frames
 /// plant their null CS by `Case::zeroing`, as `faults.rs` does one bitness up.
 /// The file's other six rows are sequences by construction and are not here.
-const CODE32_SOLO_FLOOR: usize = 351;
+/// **357 after `mode32_blind.rs`**, by six: `Lea_r32_m` and `Push_rm32`, which
+/// were sequence-only and are a case's whole blob under `67`; `Lea_r16_m`,
+/// `VEX_Vpblendvb_xmm_xmm_xmmm128_xmm`, `VEX_Vzeroupper` and `VEX_Vzeroall`,
+/// which were twin-covered and are their own subject now. The string rows are
+/// not here: they were subjects already, at address size 32, and a second
+/// case at address size 16 is a second case and not a second row.
+const CODE32_SOLO_FLOOR: usize = 357;
 
 /// The floor on `CODE32` rows that are **twin-covered** — X9's rule.
 ///
@@ -1853,7 +1890,14 @@ const CODE32_SOLO_FLOOR: usize = 351;
 /// `VEX_Vmovups_ymm_ymmm256`, and the `mov`/`fld` forms those blobs use. All
 /// six are in [`CODE32_COVERED_FLOOR`], which moved by fifteen in the same run:
 /// nine residue rows plus these six.
-const CODE32_TWIN_FLOOR: usize = 1558;
+/// **1,551 after `mode32_blind.rs`**, down by seven, all seven in
+/// [`CODE32_COVERED_FLOOR`], which names them. Two of the seven left this set
+/// *before* a case existed for them: the fixed `VZEROUPPER`/`VZEROALL`
+/// handlers made the probe reject its own twin, and for one census run the
+/// residue was two rather than zero. That is the shape a future engine fix
+/// to a per-mode rule will take, and the answer is the one this file gave:
+/// a case in the mode, not a wider exemption.
+const CODE32_TWIN_FLOOR: usize = 1551;
 
 /// The part of [`CODE32_TWIN_FLOOR`] that does not depend on AVX-512, and so
 /// holds on every host this suite runs on.
@@ -1892,7 +1936,13 @@ const CODE32_TWIN_FLOOR: usize = 1558;
 /// [`CODE32_TWIN_FLOOR`] are non-EVEX; the other two are the `VEX` `vmovups`
 /// forms, which this any-host count excludes with the rest of the VEX/EVEX
 /// rows.
-const CODE32_TWIN_FLOOR_ANY_HOST: usize = 1080;
+/// **1,073 after `mode32_blind.rs`**, by the same seven rows as
+/// [`CODE32_TWIN_FLOOR`] -- and three of the seven are `VEX_` rows, which
+/// says something the sentence above does not: the filter behind this number
+/// is `!name.starts_with("EVEX_")`, so a VEX row counts here and only an
+/// EVEX one is left out. The measurement (1,080 to 1,073 for seven rows) is
+/// what settles it, not either paragraph.
+const CODE32_TWIN_FLOOR_ANY_HOST: usize = 1073;
 
 /// The floor on twin-covered rows whose probe reached [`Regime::Boundary`] —
 /// the ones for which the address-size mask was **exercised** rather than
@@ -1988,7 +2038,11 @@ const BOUNDARY_REACHED_FLOOR: usize = 221;
 /// are in [`CODE32_COVERED_FLOOR`] and are not asked any more. The number now
 /// equals [`CODE32_TWIN_FLOOR`], which is what an empty residue looks like
 /// from this side: every uncovered row was probed and every probed row passed.
-const CODE32_PROBED_FLOOR: usize = 1558;
+/// **1,551 after `mode32_blind.rs`**, by the same seven, and still equal to
+/// [`CODE32_TWIN_FLOOR`]: the two `VZERO*` rows the probe rejected mid-way
+/// through that file are covered by cases in the mode, so no probed row is
+/// left standing rejected.
+const CODE32_PROBED_FLOOR: usize = 1551;
 
 /// Partition the `Executes` set by whether an oracle case executes it, and
 /// hold the covered half to a floor.

@@ -92,6 +92,7 @@ pub const RAX_INDEX: usize = 0;
 pub const RCX_INDEX: usize = 1;
 pub const RBX_INDEX: usize = 3;
 pub const RSP_INDEX: usize = 4;
+pub const RBP_INDEX: usize = 5;
 pub const RSI_INDEX: usize = 6;
 pub const RDI_INDEX: usize = 7;
 

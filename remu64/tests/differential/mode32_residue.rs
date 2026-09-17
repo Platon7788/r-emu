@@ -67,7 +67,7 @@ use crate::{Case, Harness, X87_DST, X87_SRC_A, X87_SRC_B, asm32};
 /// the blob — the `x87_mode32.rs::subject32` check, for the same reason: a
 /// blob built by the 64-bit assembler would hand both engines bytes that mean
 /// something else, and they would agree about it.
-fn subject32(bytes: &[u8], name: &str, subjects: &[Code]) {
+pub(crate) fn subject32(bytes: &[u8], name: &str, subjects: &[Code]) {
     let mut decoder = Decoder::with_ip(32, bytes, 0, DecoderOptions::NONE);
     let mut seen = Vec::new();
     while decoder.can_decode() {
