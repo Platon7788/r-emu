@@ -1,0 +1,61 @@
+# Что считается доказанным
+
+Этот файл — словарь утверждений. Зелёный `cargo test` сам по себе **ничего** не доказывает: часть сравнений умеет тихо пропустить кейс, если нет AVX, нет 32-битного сегмента, нет Windows, нет `cl`. Ворота `cargo xtask gate` существуют, чтобы skip оракула стал красным, а не `ok`.
+
+Не говорить «всё верно» / «полный ISA» / «железо доказало эмулятор». Говорить имя ступени, команду, проекцию состояния и хост.
+
+## Словарь
+
+| Слово | Значит | Не значит |
+| --- | --- | --- |
+| **Implemented** | в исходнике есть достижимый decode/execute | гость это исполнял; есть оракул |
+| **Exposed** | публичный API / CLI это выбирает | покрыто тестом |
+| **Tested** | именованный тест гоняет утверждение | согласие с кремнием |
+| **Differentially compared** | харнесс сравнил проекцию P(state) с названным эталоном (хост-CPU, загрузчик, kernel32, …) на **исполненных** кейсах | формальная верификация; корректность эталона; ненаблюдаемое состояние |
+| **Gated** | `cargo xtask gate` ставит `REQUIRE_*`, и skip становится fail | то же на машине без preflight |
+| **Complete** | только если есть конечный инвентарь (`isa_surface.expected` и т.п.) **и** названы исключения | «почти всё» |
+
+## Граница CPU / машина
+
+Два продукта, две корзины багов.
+
+| Слой | Крейт | Сюда класть | Сюда не класть |
+| --- | --- | --- | --- |
+| **ISA** | `remu64` | семантика инструкции, флаги, AVX, #DE, CPUID honesty | PE, IAT, TEB/PEB, GetProcAddress, delay-load |
+| **Machine** | `rdex` | minidump, PE map, relocs, Win64/Win32 ABI, WoW64, API shims, символы | «исправить CF у SHLD» |
+
+Потребитель (VectRE `vect-image`) только подкладывает память rdex/remu64 под VIR. Он не чинит CPU.
+
+Практическое правило для оракулов `rdex/tests/*oracle*.rs`: **провал там — не баг `remu64::Engine`**, пока кейс не сравнивает семантику одной инструкции (или короткой последовательности) на голом `Engine` без PE/dump. Сначала чинить loader / ABI / shim; в `remu64/src/engine` идти только с воспроизведением на голом `Engine`.
+
+## Какая команда что доказывает
+
+Цифры покрытия **не копировать из документов** — брать с вывода команды. Дата в README устаревает.
+
+| Утверждение | Команда | Проекция / оговорка |
+| --- | --- | --- |
+| Кодировка заявлена и как отвечает движок | `remu64/tests/isa_surface.expected` + `cargo test -p remu64 --test isa_surface`; bless только `REMU64_ISA_SURFACE_BLESS=1` | инвентарь, не семантика |
+| Семантика ≡ хост-CPU | `cargo test -p remu64 --test differential census -- --nocapture` и весь `remu64/tests/differential/` | GPR/флаги/XMM по кейсу; skip без AVX → не доказательство |
+| Тот же оракул **обязан** пробежать | `cargo xtask gate` (`ORACLE_STRICT_ENV` + preflight) | хост: Windows x86-64 + AVX + Mode32 |
+| Реальные бинарники | `cargo xtask coverage` | **другой знаменатель**, не путать с census |
+| Скорость интерпретатора | `cargo xtask bench` vs `remu64/benches/perf.recorded` | не шаг gate; нужен idle host |
+| PE / dump / ABI / WoW64 | `cargo test -p rdex --test *_oracle` и `RDEX_REQUIRE_*` | эталон — хост Windows, не CPU-семантика |
+| API-шим перепись | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` | |
+
+Шаблон отчёта о прогоне (для людей и агентов):
+
+```
+commit:
+host OS / CPU / features:
+command:
+REQUIRE_* set:
+tests run / ignored / failed:
+which oracles actually compared:
+first divergence (if any): bytes, initial state, which register/flag/memory:
+```
+
+`ignored > 0` при зелёном gate не равен «оракул скипнулся»: `REQUIRE_*` превращает хост-skip в panic. Остаток `ignored` — это `#[ignore]` или `cfg`. Смотреть строку `test-summary:` после шага `test` в выводе gate.
+
+## Чего этот репозиторий сознательно не моделирует
+
+См. `remu64/src/lib.rs` («What this emulator does not model»): MMX и привилегированные инструкции отказывают; Mode16 — плоский 16-bit без сегментации; AVX-512 отвергается по фиче, а не исполняется как VEX.

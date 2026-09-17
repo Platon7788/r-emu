@@ -6,7 +6,7 @@
 **Goal:** both crates fully working and honestly documented, for both architectures, from both
 input formats.
 
-**This file is the ordering and the completion criteria, not a third copy of the work.** The
+**This file is the ordering and the completion criteria, not a third copy of the work.** What each green command is allowed to claim is in [`docs/CLAIMS.md`](../CLAIMS.md); honesty/docs leftovers are in [`hardening.md`](hardening.md). The
 detail lives in `docs/ROADMAP.md` (ISA and performance) and `docs/plans/dual-architecture.md`
 (32-bit, PE, the devirtualization workbench). Where an item exists there, this file points at
 it rather than restating it. Where an item existed in neither, it is written out here.

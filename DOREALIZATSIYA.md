@@ -1,0 +1,239 @@
+# Дореализация remu64 / rdex — задание автономному агенту
+
+> **Rollback:** git-тег `pre-hardening-2026-09-17` (commit `223b2e5` на `main`).
+> Откат: `git reset --hard pre-hardening-2026-09-17` (только если работа безнадёжно сломана; иначе — чинить вперёд).
+>
+> Работать **локально** в `D:\GitHub\Rust_Projects\remu64`. Облачных агентов нет.
+> Не клонировать чужие эмуляторы «для образца». Не копировать чужие деревья IR/VMM.
+> **TUI (`remu64-tui`) вне scope** — не трогать, даже если `docs/plans/production.md` ещё упоминает P5.4.
+
+Смежные docs уже в дереве (часть могла быть незакоммичена на момент старта handoff — проверить `git status`):
+
+| Файл | Зачем |
+| --- | --- |
+| [`docs/CLAIMS.md`](docs/CLAIMS.md) | словарь утверждений; ISA vs machine; какая команда что доказывает |
+| [`docs/plans/hardening.md`](docs/plans/hardening.md) | короткая очередь H1–H6 (H5 = TUI — **игнорировать**) |
+| [`docs/plans/production.md`](docs/plans/production.md) | историческая очередь production; не раздувать scope |
+| [`CLAUDE.md`](CLAUDE.md) | как собирать/тестировать; правила оракула и gate |
+
+Этот файл — **единственный операционный вход** для автономной доработки надёжности. При конфликте с устаревшей прозой в README — правы `CLAIMS.md` + этот файл + вывод команд.
+
+---
+
+## Контекст экосистемы (обязательно понять)
+
+- **remu64** — чистый Rust x86-64/32 эмулятор + **rdex** (minidump/PE/вызов функций). Remote: `Platon7788/r-emu`.
+- Параллельно пилится **VectRE** (`D:\GitHub\Rust_Projects\VectRE`) — декомпилятор / RE-стек. Он уже зависит path-deps:
+
+  ```toml
+  remu64 = { path = "../remu64/remu64" }
+  rdex   = { path = "../remu64/rdex", default-features = false }
+  ```
+
+- Позже remu **целиком войдёт** в VectRE. Сейчас репозитории разделены, чтобы ускорить разработку.
+- VectRE делает **другой агент**. Сюда не тащить задачи VIR/декомпа/UI VectRE. Но **ломать API и семантику remu/rdex, на которых сидит VectRE, нельзя**.
+
+### Контракт совместимости с будущим вливанием
+
+1. Не переименовывать публичные типы/функции `remu64` / `rdex` без необходимости; breaking change — только с явной записью в коммите и сохранением поведения оракулов.
+2. Не менять смысл `Engine`, `MemoryTrait`, `HookManager`, `emu_start*` «ради удобства» без differential.
+3. Не добавлять git-зависимости в publishable shape `rdex` без default-features (см. gate step `clippy-no-pdb`).
+4. Баги **флагов / инструкций / CPUID** → только `remu64`. Баги **PE / IAT / TEB / dump / ABI** → только `rdex`. VectRE-агент не должен чинить CPU; ты не должен чинить декомп.
+5. Любой новый оракул обязан получить имя в `ORACLE_STRICT_ENV` (`xtask/src/main.rs`) и не уметь тихо skip’аться под зелёный gate.
+
+---
+
+## Цель этой дореализации
+
+Усилить **надёжность и качество доказательств** эмулятора и machine-слоя:
+
+- честный gate и словарь утверждений;
+- жёсткая граница ISA / machine;
+- закрытие **CODE32** дыр differential census **по оракулу**, семействами.
+
+**Не цель:** TUI, JIT/native lowering, другие архитектуры CPU, «портировать чужой эмулятор», рефакторинг ради рефакторинга, работа в дереве VectRE.
+
+---
+
+## Уже сделано (проверить и довести)
+
+На момент написания handoff (локально, возможно uncommitted):
+
+| ID | Состояние | Где |
+| --- | --- | --- |
+| H1 | docs: `CLAIMS.md`, ссылки из README / README.ru / production | `docs/CLAIMS.md`, READMEs |
+| H2 | gate печатает `test-summary: …` после шага `test` (tee + парсер) | `xtask/src/main.rs` + unit-тесты |
+| Tag | `pre-hardening-2026-09-17` | git |
+
+**Первый шаг агента:** `git status`. Если эти файлы ещё unstaged — **закоммитить отдельным коммитом** с понятным сообщением (docs + xtask summary), **не** смешивая с H4.
+
+Затем прогнать:
+
+```bash
+cargo test -p xtask cargo_test_summary
+cargo test -p xtask the_gate_test_step
+cargo xtask gate
+```
+
+Gate долгий (часто десятки минут из‑за пересборки test-бинарей). Красный gate → чинить до зелёного, прежде чем H4.
+
+---
+
+## Очередь работ
+
+### H1 — Словарь утверждений (docs)
+
+**Сделано**, если `docs/CLAIMS.md` на месте и READMEs на него ссылаются.
+
+**Добить только если чего-то нет:** короткая ссылка, без копирования цифр покрытия в прозу. Цифры — только с вывода команд.
+
+**Готово когда.** Новый читатель понимает: Implemented ≠ Differentially compared ≠ Complete; зелёный тест без `REQUIRE_*` не равен «оракул бежал».
+
+---
+
+### H2 — Сводка test-шага в gate
+
+**Сделано**, если после шага `test` печатается `test-summary: N binaries, …` и есть unit-тесты парсера.
+
+**Не делать:** превращать любой `ignored` в fail. Хост-skip закрывают `REMU64_REQUIRE_*` / `RDEX_REQUIRE_*`. `ignored` после strict env — это `#[ignore]` / cfg.
+
+**Готово когда.** `cargo test -p xtask` зелёный на новых тестах; один полный `cargo xtask gate` зелёный на этой машине.
+
+---
+
+### H3 — Граница ISA vs machine в оракулах rdex
+
+**Проблема.** Провал PE/ABI/WoW64 оракула легко принять за баг `Engine`.
+
+**Сделать.** В модульной шапке каждого `rdex/tests/*oracle*.rs` (и близких host-oracle файлов) — **один явный абзац**:
+
+- эталон сравнения = хост Windows / загрузчик / dump / ABI (как уже принято в файле);
+- **провал здесь не баг `remu64::Engine`**, пока кейс не сравнивает семантику одной инструкции / короткой последовательности на уровне CPU;
+- чинить сначала loader/ABI/shim; лезть в `remu64/src/engine` только если расхождение воспроизводится на голом `Engine` без PE.
+
+Не устраивать массовый reformat. Только шапки + при необходимости одна строка в `docs/CLAIMS.md` (там таблица уже есть).
+
+**Готово когда.** Все активные `*oracle*` в `rdex/tests/` содержат этот контракт; `cargo test -p rdex --tests` (или затронутые) зелёные; clippy чистый.
+
+---
+
+### H4 — CODE32 differential (главная долгая работа)
+
+**Источник истины — не этот файл.** Актуальный gap:
+
+```bash
+cargo test -p remu64 --test differential census -- --nocapture
+```
+
+Смотри секции **CODE64** и **CODE32**. CODE64 gap list должен быть пуст (или только документированные исключения). CODE32 — именованные дыры («не заявлено» / «заявлено, но нет оракула» и т.п. — как печатает census).
+
+Также:
+
+```bash
+# поверхность ISA (инвентарь, не семантика)
+# авторитет: remu64/tests/isa_surface.expected
+# bless только: REMU64_ISA_SURFACE_BLESS=1
+```
+
+Правила проекта (см. `CLAUDE.md`):
+
+- инструкция «готова», когда есть **differential** кейс, а не только hand-written regression;
+- не заявлять CPUID-бит без dispatch;
+- `Mode32` обязан быть hardware-gated (`REMU64_REQUIRE_MODE32`);
+- один логический коммит ≈ **одно семейство** (например VEX float forms, string ops, …) — не «закрыл 40 мнемоник вперемешку».
+
+**Алгоритм одного семейства**
+
+1. Взять из census **одну** именованную дыру / кластер.
+2. Найти или добавить кейсы в `remu64/tests/differential/` (рядом с существующими `*_forms.rs` / mode32 путями).
+3. Реализовать / починить семантику в `remu64/src/engine/instructions/…`.
+4. Прогнать узко: `cargo test -p remu64 --test differential …` с нужным фильтром + при изменении поверхности — isa_surface тест.
+5. Если менялся claimed surface — обновить `isa_surface.expected` **только** через bless env, осознанным diff.
+6. Коммит. Затем периодически (не обязательно каждый микрошаг) — `cargo xtask gate`.
+
+**Запреты H4**
+
+- Не закрывать дыру «заглушкой», которая расходится с хостом.
+- Не править rdex, чтобы спрятать баг CPU.
+- Не объявлять Complete по CODE32, пока census не показывает честный статус.
+- Не цитировать старые проценты из README — только свежий вывод.
+
+**Готово для «сессии».** Не обязательно весь CODE32 за один прогон. Критерий хорошей сессии:
+
+- N семейств закрыты оракулом;
+- census показывает прогресс (меньше дыр / больше covered);
+- gate зелёный хотя бы в конце сессии;
+- в `docs/plans/hardening.md` или коротком log в конце `DOREALIZATSIYA.md` (секция «Журнал сессий» ниже) записано, что сделано.
+
+**Готово для «H4 закрыт».** Census: CODE32 без недокументированного gap (все остатки — явные исключения со смыслом «так и задумано», как в политике CODE64 exclusions). Это может занять дни — нормально.
+
+---
+
+## Команды, которые агент обязан уметь
+
+```bash
+cargo build --workspace
+cargo test  --workspace          # долго; для узкой работы — -p remu64 / -p rdex / -p xtask
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all
+cargo xtask gate                 # fmt + clippy + clippy-no-pdb + test с ORACLE_STRICT_ENV
+cargo test -p remu64 --test differential census -- --nocapture
+cargo xtask coverage             # другой знаменатель; не путать с census; не обязан каждый коммит
+cargo xtask bench                # не шаг gate; idle host; при изменении remu64/src — см. perf.recorded / engine-digest
+```
+
+Хост: **Windows x86-64 + AVX**; для Mode32 — compatibility segment (preflight gate это проверяет). На другой машине не имитировать зелёный gate.
+
+Hooks: `.githooks/`; `git config core.hooksPath .githooks` если ещё не. `git push --no-verify` — только осознанно.
+
+---
+
+## Definition of done (вся дореализация без TUI)
+
+1. H1–H2 закоммичены; `cargo xtask gate` зелёный.
+2. H3 контракт в шапках rdex-оракулов.
+3. H4: либо закрыт по census, либо оставлен **явный** остаток в журнале + актуальный вывод census (не «потом как-нибудь»).
+4. Публичный API remu/rdex не сломан для path-deps VectRE (минимум: `cargo test -p remu64 --lib` и типичные rdex oracle зелёные).
+5. Нет упоминаний чужих проектов-семплов в новых docs; нет TUI-работы в diff.
+6. `docs/CLAIMS.md` и этот файл согласованы с реальностью.
+
+---
+
+## Чего не делать (краткий стоп-лист)
+
+- TUI / breakpoints UI / `remu64-tui` фичи.
+- JIT / SMIR-подобные lowerers / KVM / другие ISA.
+- Клонировать внешние эмуляторы и «переносить идеи» текстом в код без оракула.
+- Править VectRE из этой задачи.
+- Тихий skip нового оракула.
+- `REMU64_ISA_SURFACE_BLESS=1` без понимания diff.
+- Массовый rustfmt unrelated файлов.
+- Force-push / rewrite истории без запроса человека.
+
+---
+
+## Журнал сессий (агент дописывает)
+
+Шаблон:
+
+```
+### YYYY-MM-DD
+- commit(s):
+- census CODE32 before → after (кратко):
+- gate: green / red (если red — почему):
+- next family:
+```
+
+(ниже агент добавляет записи)
+
+---
+
+## Быстрый старт (чеклист)
+
+1. Прочитать `docs/CLAIMS.md`, `CLAUDE.md`, этот файл.
+2. `git status` + убедиться, что тег rollback существует: `git tag -l pre-hardening-2026-09-17`.
+3. Закоммитить незакоммиченные H1/H2, если ещё висят.
+4. `cargo xtask gate`.
+5. H3 — шапки rdex oracle.
+6. Census → выбрать семейство → H4 цикл.
+7. В конце сессии — запись в журнал + зелёный gate по возможности.

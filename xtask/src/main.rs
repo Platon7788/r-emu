@@ -33,8 +33,10 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
+use std::thread;
 use std::time::Instant;
 
 /// One command in the gate, in the order it runs.
@@ -3125,6 +3127,95 @@ fn run_coverage(forwarded: &[String]) -> ExitCode {
     ExitCode::from(exit_code_byte(status.code().unwrap_or(1)))
 }
 
+/// One cargo test binary's printed totals, summed across a `--workspace` run.
+///
+/// Cargo prints `test result: ok. N passed; F failed; I ignored; ...` once per
+/// test target. The gate used to inherit stdio and throw that line away, so a
+/// green step could not say how many comparisons actually ran. Adding it up is
+/// a summary, not a new oracle: leftover `ignored` after `REQUIRE_*` is
+/// `#[ignore]` / cfg, not a host-capability skip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct CargoTestSummary {
+    binaries: usize,
+    passed: usize,
+    failed: usize,
+    ignored: usize,
+}
+
+impl CargoTestSummary {
+    fn render(self) -> String {
+        format!(
+            "test-summary: {} binaries, {} passed, {} failed, {} ignored",
+            self.binaries, self.passed, self.failed, self.ignored
+        )
+    }
+}
+
+fn count_before_word(fragment: &str, word: &str) -> Option<usize> {
+    let tokens: Vec<&str> = fragment.split_whitespace().collect();
+    for i in 0..tokens.len() {
+        let token = tokens[i].trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if token == word && i > 0 {
+            let n = tokens[i - 1].trim_matches(|c: char| !c.is_ascii_digit());
+            if let Ok(v) = n.parse::<usize>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn parse_cargo_test_summary(text: &str) -> CargoTestSummary {
+    let mut summary = CargoTestSummary::default();
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("test result:") else {
+            continue;
+        };
+        summary.binaries += 1;
+        summary.passed += count_before_word(rest, "passed").unwrap_or(0);
+        summary.failed += count_before_word(rest, "failed").unwrap_or(0);
+        summary.ignored += count_before_word(rest, "ignored").unwrap_or(0);
+    }
+    summary
+}
+
+/// Run `command` with stdout/stderr teed to this process's stderr, collecting
+/// a UTF-8-lossy copy for parsers. Stderr is the gate's log; cargo's own
+/// stdout (test harness) is copied there so a human still sees live output.
+fn run_command_tee(command: &mut Command) -> std::io::Result<(std::process::ExitStatus, String)> {
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let out_h = thread::spawn(move || tee_stream(&mut stdout));
+    let err_h = thread::spawn(move || tee_stream(&mut stderr));
+    let status = child.wait()?;
+    let out = out_h.join().unwrap_or_default();
+    let err = err_h.join().unwrap_or_default();
+    let mut captured = out;
+    captured.push_str(&err);
+    Ok((status, captured))
+}
+
+fn tee_stream(reader: &mut dyn Read) -> String {
+    let mut collected = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let chunk = &buf[..n];
+                let _ = std::io::stderr().write_all(chunk);
+                collected.extend_from_slice(chunk);
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&collected).into_owned()
+}
+
 fn run_gate() -> ExitCode {
     let started = Instant::now();
     let total = GATE.len() + 1;
@@ -3175,7 +3266,24 @@ fn run_gate() -> ExitCode {
             command.env(key, value);
         }
 
-        let status = match command.status() {
+        // The test step is teed so its `test result:` lines can be summed
+        // into one `test-summary:` line; every other step inherits stdio.
+        // One launch site, so the one failure that names no tree stays one.
+        let launched = if step.name == "test" {
+            run_command_tee(&mut command).map(|(status, captured)| {
+                let summary = parse_cargo_test_summary(&captured);
+                eprintln!("{}", summary.render());
+                if summary.binaries == 0 {
+                    eprintln!(
+                        "note: no `test result:` lines parsed; cargo output format may have changed, so this summary is not a measurement"
+                    );
+                }
+                status
+            })
+        } else {
+            command.status()
+        };
+        let status = match launched {
             Ok(status) => status,
             Err(err) => {
                 return fail(step.name, &format!("could not launch `{cargo}`: {err}"), 1);
@@ -3305,6 +3413,42 @@ mod tests {
     #[test]
     fn a_capable_host_passes_preflight() {
         assert!(preflight(CAPABLE).is_ok());
+    }
+
+    #[test]
+    fn cargo_test_summary_adds_up_across_binaries() {
+        let log = concat!(
+            "test result: ok. 12 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out\n",
+            "test result: ok. 40 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+        );
+        let s = parse_cargo_test_summary(log);
+        assert_eq!(s.binaries, 2, "{s:?}");
+        assert_eq!(s.passed, 52, "{s:?}");
+        assert_eq!(s.failed, 0, "{s:?}");
+        assert_eq!(s.ignored, 3, "{s:?}");
+        assert_eq!(
+            s.render(),
+            "test-summary: 2 binaries, 52 passed, 0 failed, 3 ignored"
+        );
+    }
+
+    #[test]
+    fn cargo_test_summary_is_empty_when_cargo_printed_no_result_lines() {
+        let s = parse_cargo_test_summary("clippy check finished\n");
+        assert_eq!(s, CargoTestSummary::default());
+    }
+
+    #[test]
+    fn the_gate_test_step_is_the_one_that_gets_a_summary() {
+        assert!(
+            GATE.iter().any(|step| step.name == "test"),
+            "the tee/summary path keys off step.name == \"test\""
+        );
+        assert_eq!(
+            GATE.iter().filter(|step| step.name == "test").count(),
+            1,
+            "exactly one test step, or the summary would double-count"
+        );
     }
 
     /// The case the whole pre-flight exists for: an x86-64 Windows box that

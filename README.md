@@ -15,6 +15,9 @@
 
 ---
 
+<!-- claims-pointer -->
+**Claims vocabulary.** What a green command actually proves — and what it does not — is spelled in [`docs/CLAIMS.md`](docs/CLAIMS.md). Remaining honesty/docs work is queued in [`docs/plans/hardening.md`](docs/plans/hardening.md).
+
 remu64 decodes and executes 64-bit x86 machine code entirely in Rust — no QEMU, no C
 toolchain, no linking headaches. It implements the modern **AVX / AVX2** instructions that
 Unicorn's older QEMU core is missing (the ones you hit the moment a real Windows binary
