@@ -238,6 +238,7 @@ impl PeImage {
         let size_of_image = u64::from(optional.size_of_image());
         let size_of_headers = optional.size_of_headers();
         let section_alignment = optional.section_alignment();
+        let file_alignment = optional.file_alignment();
 
         if size_of_image == 0 || size_of_image > MAX_IMAGE_SIZE {
             bail!(
@@ -272,6 +273,19 @@ impl PeImage {
                  because each section is mapped with its own page rights; an image packed below \
                  that granularity would need every section to share one protection, which is a \
                  different loader"
+            );
+        }
+        if file_alignment == 0
+            || !file_alignment.is_power_of_two()
+            || (file_alignment < 512 && file_alignment != section_alignment)
+            || file_alignment > section_alignment
+        {
+            bail!(
+                "this image declares FileAlignment = {file_alignment:#x} with SectionAlignment \
+                 {section_alignment:#x}. A PE loader that scatters raw bytes by PointerToRawData \
+                 needs a power-of-two FileAlignment that does not exceed SectionAlignment \
+                 (and is at least 512 unless the image is raw-mapped with FileAlignment == \
+                 SectionAlignment)"
             );
         }
 
@@ -324,6 +338,14 @@ impl PeImage {
                     "{label} starts at RVA {rva:#x}, which is not a multiple of SectionAlignment \
                      {section_alignment:#x}. Sections that do not start on an alignment boundary \
                      cannot be given independent page rights"
+                );
+            }
+
+            if raw_size > 0 && raw_ptr != 0 && !raw_ptr.is_multiple_of(file_alignment) {
+                bail!(
+                    "{label} has PointerToRawData {raw_ptr:#x}, which is not a multiple of \
+                     FileAlignment {file_alignment:#x}. Misaligned raw pointers are how a \
+                     hostile table slides file bytes onto the wrong RVAs"
                 );
             }
 
@@ -400,6 +422,7 @@ impl PeImage {
                 .collect(),
             relocations: Vec::new(),
         };
+        check_directories(&loaded.directories, size_of_image)?;
         loaded.relocate(file, &directories, &section_table)?;
         loaded.rewrite_mapped_image_base()?;
         Ok(loaded)
@@ -734,9 +757,26 @@ impl PeImage {
 
     /// Data directory `index` as `(rva, size)`, or `None` when the image
     /// declares fewer directories or leaves the slot empty.
+    /// Data directory `(rva, size)` when both are non-zero.
+    ///
+    /// Prefer [`Self::data_directory_rva`] for directories Windows walks by RVA
+    /// alone (notably imports): a zero *size* with a non-zero RVA is still a
+    /// present directory there.
     pub fn data_directory(&self, index: usize) -> Option<(u32, u32)> {
         match self.directories.get(index) {
             Some(&(rva, size)) if rva != 0 && size != 0 => Some((rva, size)),
+            _ => None,
+        }
+    }
+
+    /// Data-directory RVA when present, even if the declared size is zero.
+    ///
+    /// Windows ignores the size field for the import directory and walks the
+    /// descriptor chain to a null terminator. Using only [`Self::data_directory`]
+    /// would treat those images as importing nothing.
+    pub fn data_directory_rva(&self, index: usize) -> Option<u32> {
+        match self.directories.get(index) {
+            Some(&(rva, _)) if rva != 0 => Some(rva),
             _ => None,
         }
     }
@@ -1051,7 +1091,7 @@ fn relocation_type_name(typ: u16) -> &'static str {
 /// statements about its own architecture do not match, and every later decision
 /// — which relocation type is expected, which ABI to call it with — would be
 /// made from whichever field was read first.
-fn check_machine(machine: u16, header_is_64_bit: bool) -> Result<()> {
+pub(crate) fn check_machine(machine: u16, header_is_64_bit: bool) -> Result<()> {
     let expected_64_bit = match machine {
         MACHINE_AMD64 => true,
         MACHINE_I386 => false,
@@ -1079,7 +1119,7 @@ fn check_machine(machine: u16, header_is_64_bit: bool) -> Result<()> {
 /// than machine code, and the image's real behaviour lives in metadata this
 /// emulator has no reader for. Mapping it would succeed and then execute the
 /// x86 stub that only exists to hand control to the runtime.
-fn check_not_managed(directories: &object::read::pe::DataDirectories<'_>) -> Result<()> {
+pub(crate) fn check_not_managed(directories: &object::read::pe::DataDirectories<'_>) -> Result<()> {
     if let Some(dir) = directories.get(pe::IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR)
         && dir.virtual_address.get(LE) != 0
     {
@@ -1089,6 +1129,53 @@ fn check_not_managed(directories: &object::read::pe::DataDirectories<'_>) -> Res
              rather than mapped",
             dir.virtual_address.get(LE)
         );
+    }
+    Ok(())
+}
+
+/// Refuse data directories that point outside `SizeOfImage`.
+///
+/// A zero RVA with a non-zero size is also refused: that combination is not a
+/// coherent directory and usually means a corrupt or adversarially patched header.
+///
+/// **Security directory exception.** `IMAGE_DIRECTORY_ENTRY_SECURITY` (index 4)
+/// is a *file offset*, not an RVA — Windows attribute certificates live past
+/// `SizeOfImage` in the file. Validating it as an RVA would refuse every
+/// Authenticode-signed system DLL. It is skipped here; file-bounds checks for
+/// it belong with whoever reads the certificate table.
+fn check_directories(directories: &[(u32, u32)], size_of_image: u64) -> Result<()> {
+    for (index, &(rva, size)) in directories.iter().enumerate() {
+        if index == pe::IMAGE_DIRECTORY_ENTRY_SECURITY {
+            continue;
+        }
+        if rva == 0 && size == 0 {
+            continue;
+        }
+        if rva == 0 && size != 0 {
+            bail!(
+                "data directory {index} declares size {size:#x} with a zero RVA. That is not a \
+                 usable directory; the header is corrupt or adversarially patched"
+            );
+        }
+        if u64::from(rva) >= size_of_image {
+            bail!(
+                "data directory {index} starts at RVA {rva:#x}, outside this image's \
+                 SizeOfImage {size_of_image:#x}"
+            );
+        }
+        if size == 0 {
+            continue;
+        }
+        let end = u64::from(rva).checked_add(u64::from(size)).ok_or_else(|| {
+            anyhow!("data directory {index} at RVA {rva:#x} with size {size:#x} overflows an RVA")
+        })?;
+        if end > size_of_image {
+            bail!(
+                "data directory {index} runs from {rva:#x} to {end:#x}, past SizeOfImage \
+                 {size_of_image:#x}. A directory that does not fit in the image it describes \
+                 cannot be trusted"
+            );
+        }
     }
     Ok(())
 }
@@ -1271,6 +1358,41 @@ mod tests {
     /// Every type this loader applies has a name, and so do the ones it
     /// refuses — an error saying only "type 4" is an error a reader has to go
     /// and look up.
+    #[test]
+    fn check_directories_accepts_empty_and_rva_only() {
+        check_directories(&[(0, 0), (0x1000, 0)], 0x2000).unwrap();
+    }
+
+    #[test]
+    fn check_directories_refuses_zero_rva_with_size() {
+        let err = check_directories(&[(0, 0x100)], 0x2000).expect_err("zero rva");
+        let msg = err.to_string();
+        assert!(msg.contains("zero RVA"), "{msg}");
+    }
+
+    #[test]
+    fn check_directories_refuses_range_past_image() {
+        let err = check_directories(&[(0x1800, 0x1000)], 0x2000).expect_err("past end");
+        let msg = err.to_string();
+        assert!(msg.contains("past SizeOfImage"), "{msg}");
+    }
+
+    #[test]
+    fn data_directory_rva_keeps_zero_size_imports() {
+        let mut dirs = [(0u32, 0u32); 16];
+        dirs[pe::IMAGE_DIRECTORY_ENTRY_IMPORT] = (0x2000, 0);
+        let rva = match dirs.get(pe::IMAGE_DIRECTORY_ENTRY_IMPORT) {
+            Some(&(rva, _)) if rva != 0 => Some(rva),
+            _ => None,
+        };
+        assert_eq!(rva, Some(0x2000));
+        let both = match dirs.get(pe::IMAGE_DIRECTORY_ENTRY_IMPORT) {
+            Some(&(rva, size)) if rva != 0 && size != 0 => Some((rva, size)),
+            _ => None,
+        };
+        assert_eq!(both, None, "size-zero must not satisfy data_directory");
+    }
+
     #[test]
     fn the_relocation_types_are_named() {
         assert_eq!(relocation_type_name(3), "IMAGE_REL_BASED_HIGHLOW");

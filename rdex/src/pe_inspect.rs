@@ -53,7 +53,7 @@ impl PeInspect {
         let dos = pe::ImageDosHeader::parse(file)
             .map_err(|error| anyhow!("this file has no usable DOS header: {error}"))?;
         let mut offset = u64::from(dos.nt_headers_offset());
-        let (nt, _directories) = Nt::parse(file, &mut offset)
+        let (nt, directories) = Nt::parse(file, &mut offset)
             .map_err(|error| anyhow!("this file has no usable PE headers: {error}"))?;
         let section_table = nt
             .sections(file, offset)
@@ -63,6 +63,8 @@ impl PeInspect {
         let file_header = nt.file_header();
         let machine = file_header.machine.get(LE).0;
         let is_64_bit = nt.is_type_64();
+        crate::pe_image::check_machine(machine, is_64_bit)?;
+        crate::pe_image::check_not_managed(&directories)?;
         let mut section_names = Vec::with_capacity(section_table.len());
         for header in section_table.iter() {
             let name = String::from_utf8_lossy(&header.name)

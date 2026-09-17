@@ -341,13 +341,10 @@ impl ImportBinding {
 /// error: a `.dll` that imports nothing is unusual but legal, and the caller
 /// that wanted imports will notice it got none.
 ///
-/// **A known narrowing.** [`PeImage::data_directory`] treats a directory with a
-/// zero *size* as absent, so an image that declares an import RVA and a zero
-/// size reads as importing nothing here, where Windows would walk the
-/// descriptor chain to its null terminator and ignore the size entirely. No
-/// linker emits that, and the failing direction is "no imports bound", which
-/// surfaces at the first call as an unmapped jump rather than as a wrong API —
-/// but it is a divergence and it is written down rather than discovered.
+/// **Import directory size.** Windows walks the import descriptor chain by RVA
+/// and ignores the directory *size* field. This module uses
+/// [`PeImage::data_directory_rva`] so a zero-size import directory is still
+/// bound, matching that behaviour.
 ///
 /// # Which thunk list the names come from
 ///
@@ -362,7 +359,7 @@ impl ImportBinding {
 /// came from. Reading the names from one table and writing to the other is the
 /// whole mechanism.
 pub fn read_pe_imports(image: &PeImage) -> Result<Vec<PeImport>> {
-    let Some((directory_rva, _)) = image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_IMPORT) else {
+    let Some(directory_rva) = image.data_directory_rva(pe::IMAGE_DIRECTORY_ENTRY_IMPORT) else {
         return Ok(Vec::new());
     };
     let width = ThunkWidth::of(image);
