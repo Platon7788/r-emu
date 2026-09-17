@@ -233,7 +233,7 @@ static AVX512_SKIPPED: AtomicUsize = AtomicUsize::new(0);
 /// `ORACLE_STRICT_ENV` fails the gate runner's own test — which is the system
 /// working.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-struct HostFeature {
+pub(crate) struct HostFeature {
     /// The name `is_x86_feature_detected!` knows it by, and the name the skip
     /// message prints.
     name: &'static str,
@@ -245,11 +245,11 @@ const AVX512F: HostFeature = HostFeature {
     name: "avx512f",
     strict: "REMU64_REQUIRE_AVX512F",
 };
-const AVX512VL: HostFeature = HostFeature {
+pub(crate) const AVX512VL: HostFeature = HostFeature {
     name: "avx512vl",
     strict: "REMU64_REQUIRE_AVX512VL",
 };
-const AVX512BW: HostFeature = HostFeature {
+pub(crate) const AVX512BW: HostFeature = HostFeature {
     name: "avx512bw",
     strict: "REMU64_REQUIRE_AVX512BW",
 };
@@ -312,7 +312,7 @@ fn feature_check(name: &str, present: bool, strict: bool, strict_var: &str) -> b
 
 /// Whether this machine can execute a row that needs `f`, honouring `f`'s own
 /// strict-mode variable.
-fn host_has(f: HostFeature) -> bool {
+pub(crate) fn host_has(f: HostFeature) -> bool {
     feature_check(
         f.name,
         present(f),

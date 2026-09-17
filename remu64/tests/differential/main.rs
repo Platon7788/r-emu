@@ -604,6 +604,7 @@ mod fma;
 mod legacy_sse_wide;
 mod mode32;
 mod mode32_forms;
+mod mode32_residue;
 mod mode32_trunc;
 mod mode_probe;
 mod mxcsr_sticky;

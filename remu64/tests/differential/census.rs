@@ -378,7 +378,9 @@ const BYTES_MARKER: &str = "code-census-bytes:";
 /// every `CODE32` x87 row was `twin-scaffolding-only`.
 /// **45 after task 114**: `mode32_forms.rs` gained `the_absolute_accumulator_moves`
 /// and `the_segment_pushes`.
-const MODE32_FLOOR: usize = 47;
+/// **52 after `mode32_residue.rs`'s five**: the faulting rows, `LDMXCSR`, the
+/// two mask-destination compares, the XSAVE trips and the FXSAVE round trip.
+const MODE32_FLOOR: usize = 52;
 
 /// The floor on distinct **cases**, which is the one that notices a roster
 /// being hollowed out rather than unhooked. See the header.
@@ -409,7 +411,9 @@ const MODE32_FLOOR: usize = 47;
 /// more cases against the same two encodings is exactly what closing it costs.
 /// **564 after task 114**: six `moffs` cases and twelve `PUSH Sreg` cases, both
 /// rosters in `mode32_forms.rs`.
-const MODE32_CASE_FLOOR: usize = 612;
+/// **621 after `mode32_residue.rs`'s nine**: three faulting, one `LDMXCSR`,
+/// two `EVEX` compares, two XSAVE trips and one FXSAVE round trip.
+const MODE32_CASE_FLOOR: usize = 621;
 
 /// Note that the calling test executed a Mode32 case.
 ///
@@ -896,7 +900,12 @@ const TWIN_DEEP_DEPTH: usize = 4;
 /// twin and were previously carried to fewer blobs than the cap. No row and no
 /// encoding was added to the covered set, which is exactly the distinction this
 /// floor exists to make visible: the same rows, asked harder.
-const TWIN_PROBE_EXECUTIONS_FLOOR: usize = 1872;
+///
+/// **1,863 after `mode32_residue.rs`**, down by nine: one execution each for
+/// the nine rows [`CODE32_PROBED_FLOOR`] stopped asking. A floor that counts
+/// how hard the uncovered rows were asked comes down when uncovered rows are
+/// covered, and the trade is the right way round.
+const TWIN_PROBE_EXECUTIONS_FLOOR: usize = 1863;
 
 /// The floor on rows the probe ran to [`TWIN_DEEP_DEPTH`] blobs or more.
 ///
@@ -1293,7 +1302,16 @@ const CODE64_COVERED_FLOOR_ANY_HOST: usize = 1783;
 /// two rows of the 18 (`Pushw_FS`, `Pushw_GS`) were twin-covered already and
 /// moved up into this count; see [`CODE32_TWIN_FLOOR`], which is the floor they
 /// left.
-const CODE32_COVERED_FLOOR: usize = 562;
+/// **577 after `mode32_residue.rs`**, which ran the last nine reachable residue
+/// rows in the mode -- `Ud2`, `Iretd`, `Iretw`, `Ldmxcsr_m32`, `Xsave_mem`,
+/// `Xsavec_mem`, `Xrstor_mem` and the two `EVEX_Vpcmpeqb_kr_k1_*` rows -- and
+/// added `Fxsave_m512byte`/`Fxrstor_m512byte` in the mode on purpose although
+/// they were twin-covered, because the twin rule provably cannot see what the
+/// SDM says those do differently outside 64-bit mode (it did not: both were
+/// wrong, and both are fixed). The other six of the fifteen are the
+/// scaffolding those sequences execute, which were twin-covered before and
+/// covered now; see [`CODE32_TWIN_FLOOR`]. The residue is **empty**.
+const CODE32_COVERED_FLOOR: usize = 577;
 
 /// The ceiling on exempted `CODE64` rows — the floor's dual.
 ///
@@ -1480,7 +1498,16 @@ const CODE64_EXEMPT_CEILING: usize = 135;
 /// destination register at bitness 32, so `Lfs_r64_m1664` and its two siblings
 /// have no CODE32 row to exempt. Counting nine on both sides would have been the
 /// name-count-versus-row-count mistake this file has had to correct twice.
-const CODE32_EXEMPT_CEILING: usize = 130;
+///
+/// **132 after `mode32_residue.rs`**, and the two are `Sgdt_m1632_16` and
+/// `Sidt_m1632_16`: the `66`-prefixed descriptor-table stores, which exist at
+/// CODE32 only and were the census's last two `no-twin-row` residue rows.
+/// They joined `oracle.rs`'s `reads_host_state_remu64_does_not_model`, whose
+/// argument -- a live kernel GDT/IDT base on the host against remu64's zeroed
+/// one, on every draw -- is the same with a `66` in front of it and a 24-bit
+/// base instead of a 32- or 64-bit one. The CODE64 ceiling did not move
+/// because the two have no CODE64 row, which is why they were residue.
+const CODE32_EXEMPT_CEILING: usize = 132;
 
 /// What the gap list is, and the two things a planner must not read into it.
 ///
@@ -1734,7 +1761,11 @@ const CODE64_SOLO_FLOOR: usize = 2064;
 /// encoding and a `PUSH Sreg` reads an input the harness seeds, so neither
 /// family needs a preamble to be observable. That is the same fact
 /// `the_segment_reads` records one bitness up.
-const CODE32_SOLO_FLOOR: usize = 348;
+/// **351 after `mode32_residue.rs`**: `Ud2`, `Iretd` and `Iretw`, each a
+/// `.faulting()` case whose blob is the instruction alone -- the `IRET` frames
+/// plant their null CS by `Case::zeroing`, as `faults.rs` does one bitness up.
+/// The file's other six rows are sequences by construction and are not here.
+const CODE32_SOLO_FLOOR: usize = 351;
 
 /// The floor on `CODE32` rows that are **twin-covered** — X9's rule.
 ///
@@ -1803,7 +1834,15 @@ const CODE32_SOLO_FLOOR: usize = 348;
 /// `PUSH Sreg` rows do not, and a roster that stopped at the ten would have
 /// covered four of the six segment registers at 16-bit operand size and left
 /// the reader to work out why.
-const CODE32_TWIN_FLOOR: usize = 1564;
+///
+/// **1,558 after `mode32_residue.rs`**, down by six for the rule above: six
+/// rows that were twin-covered are covered now, as scaffolding inside that
+/// file's sequences -- `Fxsave_m512byte` and `Fxrstor_m512byte` (run in the
+/// mode on purpose; see [`CODE32_COVERED_FLOOR`]), `Stmxcsr_m32`,
+/// `VEX_Vmovups_ymm_ymmm256`, and the `mov`/`fld` forms those blobs use. All
+/// six are in [`CODE32_COVERED_FLOOR`], which moved by fifteen in the same run:
+/// nine residue rows plus these six.
+const CODE32_TWIN_FLOOR: usize = 1558;
 
 /// The part of [`CODE32_TWIN_FLOOR`] that does not depend on AVX-512, and so
 /// holds on every host this suite runs on.
@@ -1838,7 +1877,11 @@ const CODE32_TWIN_FLOOR: usize = 1564;
 /// **1,084 after task 114**, by the same two rows and for the same reason
 /// [`CODE32_TWIN_FLOOR`] gives: neither `Pushw_FS` nor `Pushw_GS` is an EVEX
 /// encoding, so both numbers move by the same amount.
-const CODE32_TWIN_FLOOR_ANY_HOST: usize = 1084;
+/// **1,080 after `mode32_residue.rs`**: four of the six rows that left
+/// [`CODE32_TWIN_FLOOR`] are non-EVEX; the other two are the `VEX` `vmovups`
+/// forms, which this any-host count excludes with the rest of the VEX/EVEX
+/// rows.
+const CODE32_TWIN_FLOOR_ANY_HOST: usize = 1080;
 
 /// The floor on twin-covered rows whose probe reached [`Regime::Boundary`] —
 /// the ones for which the address-size mask was **exercised** rather than
@@ -1928,7 +1971,13 @@ const BOUNDARY_REACHED_FLOOR: usize = 221;
 /// and **rejecting** every run as `not-the-same-encoding`; the other two are
 /// `Pushw_FS` and `Pushw_GS`. All eight are in [`CODE32_COVERED_FLOOR`] now,
 /// which is what makes this a promotion rather than a loss.
-const CODE32_PROBED_FLOOR: usize = 1567;
+/// **1,558 after `mode32_residue.rs`**, by nine, for the same rule: the nine
+/// probed rows it closed with cases -- six `twin-scaffolding-only` rows the
+/// probe was running and *declining* every run, and the three faulting rows --
+/// are in [`CODE32_COVERED_FLOOR`] and are not asked any more. The number now
+/// equals [`CODE32_TWIN_FLOOR`], which is what an empty residue looks like
+/// from this side: every uncovered row was probed and every probed row passed.
+const CODE32_PROBED_FLOOR: usize = 1558;
 
 /// Partition the `Executes` set by whether an oracle case executes it, and
 /// hold the covered half to a floor.
@@ -3127,7 +3176,10 @@ fn hand_written_census() -> &'static HandWritten {
 /// this floor outright whenever the run measures more, so the number to move it
 /// to is in front of whoever moved it. The step from 115 is
 /// `tests/decode_cache_test.rs`, added with the decode cache in P4.1.
-const HAND_WRITTEN_BINARY_FLOOR: usize = 117;
+/// **121, measured on 2026-09-17** -- four binaries of slack the report had
+/// been naming since the 2026-09-13 waves added test files without owning this
+/// line, which is the shape the paragraph above says to expect.
+const HAND_WRITTEN_BINARY_FLOOR: usize = 121;
 
 /// The floor on how many distinct `<TAG> <Code>` rows those binaries execute.
 ///
@@ -3145,7 +3197,9 @@ const HAND_WRITTEN_BINARY_FLOOR: usize = 117;
 /// whenever the run measures more. The step from 1,068 is the two encodings
 /// `tests/decode_cache_test.rs` executes that nothing hand-written did before
 /// it, which is a side effect of the file rather than its point.
-const HAND_WRITTEN_ROW_FLOOR: usize = 1079;
+/// **1,124, measured on 2026-09-17**, with the binary floor above and for the
+/// same reason: 45 rows of slack over four commits.
+const HAND_WRITTEN_ROW_FLOOR: usize = 1124;
 
 /// The ceiling on how many distinct encodings any **one** hand-written test
 /// binary may execute.

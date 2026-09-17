@@ -740,7 +740,18 @@
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
 measured: 2026-09-13, the commit this file is part of (branched from f070a5a), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: fab322b40ec48d33 39
+engine-digest: 10f7db709a770d46 39
+note: Re-digested, not re-taken, on 2026-09-17 for the Mode32 XSAVE/FXSAVE fix
+note: (`system.rs`, `x87.rs`): outside 64-bit mode the XSAVE family and
+note: FXSAVE/FXRSTOR now transfer eight vector registers rather than sixteen.
+note: The only new code on any path is a `match self.engine.mode()` inside the
+note: XSAVE/FXSAVE handlers themselves, and no workload below executes any of
+note: those instructions -- `hot_loop`, `straight_line` and `cold_line` are
+note: ALU/branch/memory mixes, and `decode`/`fetch` never reach a handler.
+note: A change on a path no workload runs cannot move a ratio taken on those
+note: workloads except by code layout, which task 111 measured at up to 7.7%
+note: on `cold_vs_hot` and which this project does not claim to control; the
+note: next `cargo xtask bench` on an idle host will say whether it did.
 
 # The median, over the **nine** believed runs of the code this file is part of,
 # of each run's fastest pass -- 10 invocations, the harness refusing 1.

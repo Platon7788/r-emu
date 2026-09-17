@@ -1215,7 +1215,28 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.write_memory_sized(addr + 28, MXCSR_MASK as u64, 4)
     }
 
-    /// Component 1 (SSE): XMM0-XMM15 from 160. MXCSR is
+    /// How many XMM/YMM registers the XSAVE family saves and restores in the
+    /// engine's current mode: sixteen in 64-bit mode, **eight outside it**.
+    ///
+    /// The SDM says it for every member of the family — component 1 is
+    /// "XMM0–XMM7 (and XMM8–XMM15 in 64-bit mode)", component 2 the same for
+    /// the upper halves — and the bytes the other eight would occupy are
+    /// **left as they were**, not zeroed. Measured on this host by
+    /// `differential/mode32_residue.rs`: a compatibility-mode `XSAVE` over a
+    /// drawn page left bytes 288–415 of the legacy region and the second half
+    /// of component 2 untouched in both save areas, 512 bytes in all, where
+    /// this handler had written sixteen registers' worth of zeros. The
+    /// mode-equivalence probe could not see it because it compares remu64
+    /// with remu64.
+    fn xsave_vector_registers(&self) -> usize {
+        match self.engine.mode() {
+            EngineMode::Mode64 => 16,
+            EngineMode::Mode32 | EngineMode::Mode16 => 8,
+        }
+    }
+
+    /// Component 1 (SSE): XMM0-XMM15 from 160, or XMM0-XMM7 outside 64-bit
+    /// mode — see [`Self::xsave_vector_registers`]. MXCSR is
     /// [`Self::xsave_store_mxcsr`]'s, for the reason given there.
     ///
     /// This writes the **low 128 bits only**. Bits 255:128 of the same
@@ -1224,7 +1245,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// component 2 must get exactly the low halves — which is also why
     /// `XRSTOR`'s component 1 uses the legacy XMM write.
     fn xsave_store_component_1(&mut self, addr: u64) -> Result<()> {
-        for (i, xmm_reg) in XMM_REGISTERS.into_iter().enumerate() {
+        let count = self.xsave_vector_registers();
+        for (i, xmm_reg) in XMM_REGISTERS.into_iter().take(count).enumerate() {
             let xmm_value = self.engine.cpu.try_read_xmm(xmm_reg)?;
             self.write_memory_128(addr + 160 + (i as u64 * 16), xmm_value)?;
         }
@@ -1232,17 +1254,19 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     }
 
     /// Component 2 (`YMM_Hi128`): bits 255:128 of YMM0-YMM15, sixteen bytes
-    /// each, at [`YMM_HI128_OFFSET`].
+    /// each, at [`YMM_HI128_OFFSET`] — of YMM0-YMM7 outside 64-bit mode, the
+    /// second 128 bytes of the component left as they were.
     ///
-    /// One contiguous 256-byte write, so a memory hook sees the component the
-    /// way the instruction writes it rather than as sixteen unrelated stores.
+    /// One contiguous write, so a memory hook sees the component the way the
+    /// instruction writes it rather than as sixteen unrelated stores.
     fn xsave_store_component_2(&mut self, addr: u64) -> Result<()> {
+        let count = self.xsave_vector_registers();
         let mut image = [0u8; YMM_HI128_SIZE];
-        for (i, ymm_reg) in YMM_REGISTERS.into_iter().enumerate() {
+        for (i, ymm_reg) in YMM_REGISTERS.into_iter().take(count).enumerate() {
             let high = self.engine.cpu.try_read_ymm(ymm_reg)?[1];
             image[i * 16..i * 16 + 16].copy_from_slice(&high.to_le_bytes());
         }
-        self.mem_write_with_hooks(addr + YMM_HI128_OFFSET, &image)
+        self.mem_write_with_hooks(addr + YMM_HI128_OFFSET, &image[..count * 16])
     }
 
     /// Every component `rfbm` asks for, at the offsets both formats agree on.
@@ -1523,7 +1547,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// upper ones, and restoring one must not disturb the other. When both are
     /// requested, component 2's restore below supplies the upper halves.
     fn xrstor_load_component_1(&mut self, addr: u64) -> Result<()> {
-        for (i, xmm_reg) in XMM_REGISTERS.into_iter().enumerate() {
+        let count = self.xsave_vector_registers();
+        for (i, xmm_reg) in XMM_REGISTERS.into_iter().take(count).enumerate() {
             let xmm_value = self.read_memory_128(addr + 160 + (i as u64 * 16))?;
             self.engine.cpu.try_write_xmm_legacy(xmm_reg, xmm_value)?;
         }
@@ -1542,17 +1567,20 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// installed `0x1F80` from here, and the hardware answered with the
     /// image's word.
     fn xrstor_init_component_1(&mut self) -> Result<()> {
-        for xmm_reg in XMM_REGISTERS {
+        let count = self.xsave_vector_registers();
+        for xmm_reg in XMM_REGISTERS.into_iter().take(count) {
             self.engine.cpu.try_write_xmm_legacy(xmm_reg, 0)?;
         }
         Ok(())
     }
 
-    /// Component 2 (`YMM_Hi128`) back into bits 255:128 of YMM0-YMM15.
+    /// Component 2 (`YMM_Hi128`) back into bits 255:128 of YMM0-YMM15 — of
+    /// YMM0-YMM7 outside 64-bit mode, see [`Self::xsave_vector_registers`].
     fn xrstor_load_component_2(&mut self, addr: u64) -> Result<()> {
+        let count = self.xsave_vector_registers();
         let mut image = [0u8; YMM_HI128_SIZE];
-        self.mem_read_with_hooks(addr + YMM_HI128_OFFSET, &mut image)?;
-        for (i, ymm_reg) in YMM_REGISTERS.into_iter().enumerate() {
+        self.mem_read_with_hooks(addr + YMM_HI128_OFFSET, &mut image[..count * 16])?;
+        for (i, ymm_reg) in YMM_REGISTERS.into_iter().take(count).enumerate() {
             let high = u128::from_le_bytes(
                 image[i * 16..i * 16 + 16]
                     .try_into()
@@ -1575,7 +1603,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
     /// and a restore that skipped it would leave whatever the *interrupting*
     /// code had put in the upper halves.
     fn xrstor_init_component_2(&mut self) -> Result<()> {
-        for ymm_reg in YMM_REGISTERS {
+        let count = self.xsave_vector_registers();
+        for ymm_reg in YMM_REGISTERS.into_iter().take(count) {
             let mut value = self.engine.cpu.try_read_ymm(ymm_reg)?;
             value[1] = 0;
             self.engine.cpu.try_write_ymm(ymm_reg, value)?;

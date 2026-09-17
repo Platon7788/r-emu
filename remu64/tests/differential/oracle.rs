@@ -1467,6 +1467,13 @@ fn reads_host_state_remu64_does_not_model(code: Code) -> bool {
             | Code::Sgdt_m1664
             | Code::Sidt_m1632
             | Code::Sidt_m1664
+            // The `66`-prefixed forms, which exist only at CODE32 and store a
+            // 24-bit base: the same live kernel address against the same
+            // zeroed `gdtr`/`idtr`, three bytes narrower. They were the census's
+            // two `no-twin-row` residue rows until `mode32_residue.rs` named
+            // them here; see its header.
+            | Code::Sgdt_m1632_16
+            | Code::Sidt_m1632_16
     )
 }
 

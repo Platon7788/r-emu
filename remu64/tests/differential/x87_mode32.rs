@@ -208,7 +208,11 @@ fn load_pair(a: &mut CodeAssembler) -> Result<(), IcedError> {
 /// `COMPAT32_CS` against remu64's zero, so the image cannot be compared at all
 /// without this. What survives is offsets 0, 4 and 8 — the control, status and
 /// tag words — which is the state the case is about.
-fn erase_env_and_fip(a: &mut CodeAssembler, at: i32, wide: bool) -> Result<(), IcedError> {
+pub(crate) fn erase_env_and_fip(
+    a: &mut CodeAssembler,
+    at: i32,
+    wide: bool,
+) -> Result<(), IcedError> {
     if wide {
         for offset in [2, 6, 10] {
             a.mov(word_ptr(esp + at + offset), 0i32)?;

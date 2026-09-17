@@ -2,7 +2,7 @@ use crate::engine::ExecutionContext;
 use crate::error::{EmulatorError, Result};
 use crate::f80::{self, Class, F80};
 use crate::memory::MemoryTrait;
-use crate::{HookManager, Register};
+use crate::{EngineMode, HookManager, Register};
 use iced_x86::{Code, Instruction};
 
 /// Invalid-operation and denormal-operand flags in the x87 status word (Intel
@@ -2413,13 +2413,39 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         image[24..28].copy_from_slice(&self.engine.cpu.mxcsr.to_le_bytes());
         image[28..32].copy_from_slice(&MXCSR_MASK.to_le_bytes());
 
-        for (i, reg) in XMM_REGISTERS.into_iter().enumerate() {
+        let count = self.fxsave_xmm_registers();
+        for (i, reg) in XMM_REGISTERS.into_iter().take(count).enumerate() {
             let value = self.engine.cpu.try_read_xmm(reg)?;
             let off = 160 + i * 16;
             image[off..off + 16].copy_from_slice(&value.to_le_bytes());
         }
 
-        self.mem_write_with_hooks(addr, &image)
+        // Outside 64-bit mode the image stops at XMM7: bytes 288-511 are
+        // reserved and the processor leaves them as they were. See
+        // [`Self::fxsave_xmm_registers`]. In 64-bit mode the whole block is
+        // written, the reserved tail as zeros, as it always was.
+        let written = if count == 16 { 512 } else { 160 + count * 16 };
+        self.mem_write_with_hooks(addr, &image[..written])
+    }
+
+    /// How many XMM registers `FXSAVE`/`FXRSTOR` transfer in the engine's
+    /// current mode: sixteen in 64-bit mode, **eight outside it**.
+    ///
+    /// The SDM's rule, and the XSAVE family's (`system.rs`'s
+    /// `xsave_vector_registers` is the same function for the same reason):
+    /// XMM8-XMM15 are neither saved nor restored in non-64-bit mode, and the
+    /// bytes 288-415 that would hold them are left untouched by the save.
+    /// Measured on this host by `differential/mode32_residue.rs`'s
+    /// `the_legacy_save_area_in_the_mode`: a compatibility-mode `FXSAVE` over
+    /// a drawn page left all 128 of those bytes as it found them, in both
+    /// save areas, where this handler had written zeros. The row was
+    /// twin-covered — the mode-equivalence probe compares remu64 with remu64
+    /// and could not see it.
+    fn fxsave_xmm_registers(&self) -> usize {
+        match self.engine.mode() {
+            EngineMode::Mode64 => 16,
+            EngineMode::Mode32 | EngineMode::Mode16 => 8,
+        }
     }
 
     /// FXRSTOR / FXRSTOR64: reload x87 FPU, XMM and MXCSR state from the
@@ -2472,7 +2498,8 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         self.engine.cpu.mxcsr =
             u32::from_le_bytes(image[24..28].try_into().expect("four bytes")) & MXCSR_MASK;
 
-        for (i, reg) in XMM_REGISTERS.into_iter().enumerate() {
+        let count = self.fxsave_xmm_registers();
+        for (i, reg) in XMM_REGISTERS.into_iter().take(count).enumerate() {
             let off = 160 + i * 16;
             let value =
                 u128::from_le_bytes(image[off..off + 16].try_into().expect("sixteen bytes"));
