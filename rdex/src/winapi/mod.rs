@@ -213,7 +213,9 @@ use remu64::{EmulatorError, Register, Result};
 
 use crate::address_space::AddressSpaceLayout;
 use crate::pe_resources::{EMULATED_RESOURCE_LANGUAGES, ResourceLanguages};
-use crate::process_trait::{DynamicFunctionTable, ModuleInfo, ProcessArchitecture, ProcessTrait};
+use crate::process_trait::{
+    DynamicFunctionTable, HandleEntry, ModuleInfo, ProcessArchitecture, ProcessTrait,
+};
 use crate::syscall::{CallAbi, GuestEngine, SyscallDispatcher, integer_argument};
 
 pub use clock::{EMULATED_EPOCH_FILETIME, TICKS_PER_SECOND};
@@ -227,7 +229,7 @@ pub use heap::{
     HeapAllocator,
 };
 pub use object::{
-    CREATE_EVENT_INITIAL_SET, CREATE_EVENT_MANUAL_RESET, CREATE_MUTEX_INITIAL_OWNER,
+    AdoptError, CREATE_EVENT_INITIAL_SET, CREATE_EVENT_MANUAL_RESET, CREATE_MUTEX_INITIAL_OWNER,
     DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, FIRST_OBJECT_HANDLE, HANDLE_FLAG_INHERIT,
     HANDLE_FLAG_PROTECT_FROM_CLOSE, HandleStatus, HandleTable, INFINITE, INVALID_HANDLE_VALUE,
     MAXIMUM_WAIT_OBJECTS, OBJECT_HANDLE_STRIDE, ObjectKind, WAIT_FAILED, WAIT_OBJECT_0,
@@ -913,6 +915,34 @@ impl WindowsEnvironment {
     /// the heap after a run.
     pub fn state_mut(&mut self) -> &mut WinEnvState {
         &mut self.state
+    }
+
+    /// Seed the object table from a process's own handle table, so that a
+    /// `HANDLE` the dumped process held resolves here to an object of the
+    /// kind and name the dump recorded — see [`HandleTable::adopt`] for what
+    /// each type seeds as, which state is chosen where the dump has none, and
+    /// what is refused.
+    ///
+    /// [`FunctionExecutor::install_windows_environment`](crate::FunctionExecutor::install_windows_environment)
+    /// calls this once with
+    /// [`ProcessTrait::handles`](crate::ProcessTrait::handles), which is empty
+    /// for every source but a dump written with `MiniDumpWithHandleData`, so
+    /// a caller building the environment by hand seeds nothing unless it
+    /// asks. Returns how many entries were bound. A value the table cannot
+    /// bind — a sentinel, one above [`FIRST_OBJECT_HANDLE`], or one already
+    /// live — is an error naming it and, for a collision, what holds it;
+    /// nothing before it is undone, because every entry before it was bound
+    /// exactly as it would have been alone.
+    pub fn seed_handles_from(&mut self, entries: &[HandleEntry]) -> anyhow::Result<usize> {
+        for entry in entries {
+            self.state.objects.adopt(entry).with_context(|| {
+                format!(
+                    "seeding the object table from the process's handle table, at its entry for handle {:#x} (type {:?}, name {:?})",
+                    entry.handle, entry.type_name, entry.object_name
+                )
+            })?;
+        }
+        Ok(entries.len())
     }
 
     /// Give `name` a trampoline address and an implementation.

@@ -87,7 +87,8 @@
 //!   [`etw::event_unregister`](super::etw::event_unregister) makes and for the
 //!   same reason — where the host has an answer, give it.
 //! * **Unknown** — the handle came from somewhere this layer does not model:
-//!   another API, or the dumped process's own handle table. There is no honest
+//!   another API, or the dumped process's own handle table when the dump did
+//!   not carry one (see "Handles seeded from the dump" below). There is no honest
 //!   answer, because the object it names has a state this environment cannot
 //!   know, so the run **stops naming the handle**. This is
 //!   [`heap_api::check_handle`](super) one layer up: a heap handle from nowhere
@@ -99,6 +100,37 @@
 //! that a real process's handles cannot collide with this table's, "closed"
 //! and "unknown" would not be separable and both would have to take the loud
 //! path.
+//!
+//! # Handles seeded from the dump
+//!
+//! The third arm used to be where every handle the dumped process itself held
+//! landed: a `HANDLE` sitting in the dump's memory, passed to `CloseHandle` or
+//! `WaitForSingleObject`, stopped the run as a handle from nowhere. Since
+//! hardening wave 4 the dump's own handle table — the `HandleDataStream`
+//! `MiniDumpWithHandleData` writes, read by `MinidumpLoader::handles` — is
+//! **seeded** into this table when the environment is installed, through
+//! [`HandleTable::adopt`]: the guest's handle *values* are bound here, at the
+//! values the process held them, to an object of the kind the dump's type
+//! name says and under the name the dump recorded. An `Event` seeds as an
+//! event, a `Mutant` as a mutex, a `Semaphore` as a semaphore, and every
+//! other type — `File`, `Key`, `Section`, `Thread`, … — as
+//! [`ObjectKind::Foreign`], which carries the type name so the refusal can
+//! say what it was.
+//!
+//! Two things are decided rather than read, and `adopt`'s doc says why each
+//! choice is the one it is: the seeded *state* (the loader cannot reach the
+//! event's signalled flag or the mutex's owner, so a seeded event is
+//! unsignalled and manual-reset and a seeded mutex unowned), and the seeded
+//! *name* (the NT path's session-local prefix is dropped so `OpenEventW` on
+//! the Win32 name finds it). Everything else follows from the existing rules:
+//! a wait on a seeded event polls or expires like any other; a wait on a
+//! foreign handle stops the run **naming the type**, because a `File`'s
+//! signalled state is knowable to nobody here; `CloseHandle` on a foreign
+//! handle succeeds, because closing is the one operation with an exact
+//! answer; and a seeded handle closed twice answers `ERROR_INVALID_HANDLE`
+//! like one this table issued, which the [`adopted`](HandleTable) set is
+//! there to make true below [`FIRST_OBJECT_HANDLE`], where the arithmetic
+//! cannot.
 //!
 //! # Waiting, on a machine with one thread
 //!
@@ -223,7 +255,7 @@
 //! then checks each against the `_Name@N` the Windows SDK's own x86 import
 //! library carries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use remu64::Result;
 use remu64::memory::MemoryTrait as _;
@@ -338,9 +370,11 @@ pub const ERROR_TOO_MANY_POSTS: u32 = 298;
 
 /// Which kind of object a handle names.
 ///
-/// Three, and each one is here because the sample reaches it *and* because its
-/// whole state is knowable on a machine with one thread and no kernel. See the
-/// module docs for the table and for what that rules out.
+/// Three with state, and each one is here because the sample reaches it *and*
+/// because its whole state is knowable on a machine with one thread and no
+/// kernel. See the module docs for the table and for what that rules out. The
+/// fourth is the kind a handle **seeded from a dump** takes when its type is
+/// none of those three — see [`HandleTable::adopt`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ObjectKind {
     /// A manual- or auto-reset event.
@@ -349,6 +383,13 @@ pub enum ObjectKind {
     Mutex,
     /// A counted semaphore.
     Semaphore,
+    /// An object of a type this table does not model — a `File`, a `Key`, a
+    /// `Section`, a `Thread` — that the dumped process held a handle to. It
+    /// carries its kernel type name (see [`HandleTable::foreign_type`]) so
+    /// that every refusal can say *which* type had no answer, and it exists
+    /// so that the one operation that *does* have an exact answer for it,
+    /// closing, succeeds instead of stopping the run.
+    Foreign,
 }
 
 impl ObjectKind {
@@ -358,12 +399,13 @@ impl ObjectKind {
             ObjectKind::Event => "event",
             ObjectKind::Mutex => "mutex",
             ObjectKind::Semaphore => "semaphore",
+            ObjectKind::Foreign => "foreign object",
         }
     }
 }
 
 /// What one object is, and everything a guest can observe about it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ObjectState {
     Event {
         manual_reset: bool,
@@ -378,6 +420,12 @@ enum ObjectState {
         count: i64,
         maximum: i64,
     },
+    /// An object seeded from a dump whose type this table does not model.
+    /// No state, because none is knowable; the type name is what the
+    /// refusals name.
+    Foreign {
+        type_name: String,
+    },
 }
 
 impl ObjectState {
@@ -386,6 +434,7 @@ impl ObjectState {
             ObjectState::Event { .. } => ObjectKind::Event,
             ObjectState::Mutex { .. } => ObjectKind::Mutex,
             ObjectState::Semaphore { .. } => ObjectKind::Semaphore,
+            ObjectState::Foreign { .. } => ObjectKind::Foreign,
         }
     }
 
@@ -395,11 +444,17 @@ impl ObjectState {
     /// than a shortcut: an unowned mutex is signalled to everyone, and an owned
     /// one is owned by *this* thread — there is no other — so waiting on it is
     /// the recursive acquisition Windows also grants immediately.
+    ///
+    /// A foreign object answers `false` here and is never asked: both wait
+    /// paths refuse it by type before they get this far, because "not
+    /// signalled" would be an invented state. The arm exists so the match is
+    /// exhaustive, not so it is reached.
     fn signalled(&self) -> bool {
         match self {
             ObjectState::Event { signalled, .. } => *signalled,
             ObjectState::Mutex { .. } => true,
             ObjectState::Semaphore { count, .. } => *count > 0,
+            ObjectState::Foreign { .. } => false,
         }
     }
 
@@ -417,6 +472,7 @@ impl ObjectState {
             }
             ObjectState::Mutex { recursion } => *recursion += 1,
             ObjectState::Semaphore { count, .. } => *count -= 1,
+            ObjectState::Foreign { .. } => {}
         }
     }
 }
@@ -435,9 +491,11 @@ struct KernelObject {
     handles: usize,
 }
 
-/// One handle: which object it names, and its per-handle flags.
+/// One handle: which object it names, and its per-handle flags. (The
+/// public `process_trait::HandleEntry` is a *dump's* record of a handle;
+/// this is the table's own slot, and the names differ on purpose.)
 #[derive(Debug, Clone, Copy)]
-struct HandleEntry {
+struct HandleSlot {
     object: u32,
     flags: u32,
 }
@@ -493,11 +551,19 @@ pub enum CloseOutcome {
 #[derive(Debug, Default)]
 pub struct HandleTable {
     objects: BTreeMap<u32, KernelObject>,
-    handles: BTreeMap<u64, HandleEntry>,
+    handles: BTreeMap<u64, HandleSlot>,
     /// The object namespace, keyed by kind *and* name because two kinds may not
     /// share a name — that clash is [`CreateOutcome::KindMismatch`], and
     /// keying by name alone would lose the kind that makes it detectable.
     names: BTreeMap<(ObjectKind, String), u32>,
+    /// Every handle value [`adopt`](Self::adopt) has taken from a dump, kept
+    /// for the life of the table. A seeded handle sits below
+    /// [`FIRST_OBJECT_HANDLE`], where the arithmetic that tells a closed
+    /// handle from an unknown one cannot reach; this set is what lets a
+    /// closed seeded handle still answer [`HandleStatus::Closed`] — the
+    /// `ERROR_INVALID_HANDLE` a double `CloseHandle` deserves — rather than
+    /// stopping the run as a handle from nowhere.
+    adopted: BTreeSet<u64>,
     next_handle: u64,
     next_object: u32,
 }
@@ -509,6 +575,7 @@ impl HandleTable {
             objects: BTreeMap::new(),
             handles: BTreeMap::new(),
             names: BTreeMap::new(),
+            adopted: BTreeSet::new(),
             next_handle: FIRST_OBJECT_HANDLE,
             next_object: 1,
         }
@@ -517,8 +584,10 @@ impl HandleTable {
     /// What `handle` is to this table.
     ///
     /// The `Closed` arm reads "at or above the first handle, below the next one
-    /// to be handed out, and not live", which is exact because handles are
-    /// monotonic and never reused.
+    /// to be handed out, and not live" — exact because handles are monotonic
+    /// and never reused — **or** "adopted from a dump and not live", which is
+    /// exact for the same reason: an adopted value is never given out again
+    /// either.
     pub fn status(&self, handle: u64) -> HandleStatus {
         if let Some(entry) = self.handles.get(&handle) {
             let kind = self.objects[&entry.object].state.kind();
@@ -529,7 +598,158 @@ impl HandleTable {
         {
             return HandleStatus::Closed;
         }
+        if self.adopted.contains(&handle) {
+            return HandleStatus::Closed;
+        }
         HandleStatus::Unknown
+    }
+
+    /// Bind the `HANDLE` value a dumped process held to an object of the kind
+    /// its type name says, so that the value resolves here the way it did
+    /// there. This is what seeds the table from a `HandleDataStream`;
+    /// [`WindowsEnvironment::seed_handles_from`](super::WindowsEnvironment::seed_handles_from)
+    /// is the loop over it.
+    ///
+    /// # Which kind, from which type name
+    ///
+    /// The type name is the kernel's (`NtQueryObject(ObjectTypeInformation)`
+    /// spelling), and three of them are objects this table models:
+    ///
+    /// | dump type | kind | seeded state, and why |
+    /// |---|---|---|
+    /// | `Event` | [`ObjectKind::Event`] | **manual-reset, unsignalled.** Neither is in what the loader can read (see `MinidumpLoader::handles`), so both are choices. Unsignalled because a wait that returns `WAIT_OBJECT_0` on a state nobody recorded is the invented answer this module refuses everywhere else, while `WAIT_TIMEOUT` on a zero wait is what a guest sees for an event that has not fired. Manual-reset because it is the one whose later behaviour depends least on the unknown: every `SetEvent` leaves it signalled until a `ResetEvent`, and two reads see one answer. |
+    /// | `Mutant` | [`ObjectKind::Mutex`] | **unowned.** The owner is not readable either; unowned is signalled to the one thread here, which is also what a mutex the dumped thread held *would* answer that same thread. |
+    /// | `Semaphore` | [`ObjectKind::Semaphore`] | **count 0, maximum `LONG_MAX`.** Unsignalled, for the event's reason; the ceiling is the largest a `CreateSemaphoreW` could have asked for, so no `ReleaseSemaphore` the guest makes is refused on a maximum nobody knows. |
+    /// | anything else | [`ObjectKind::Foreign`] | none: the type name is kept, `CloseHandle`/`NtClose` succeed, and every other operation refuses naming the type. |
+    ///
+    /// The kinds are pinned by `tests/winapi_test.rs`; the loader side by
+    /// `tests/minidump_streams_host_oracle.rs`.
+    ///
+    /// # Which name
+    ///
+    /// The dump records the NT path; a guest names the same object the Win32
+    /// way, through `OpenEventW`. So the session-local prefix
+    /// `\Sessions\<n>\BaseNamedObjects\` is dropped and the bare name is what
+    /// enters the namespace — `OpenEventW(L"x")` then finds the event the
+    /// dumped process created as `x` — and `\BaseNamedObjects\x` becomes
+    /// `Global\x`, which is the Win32 spelling of the global namespace. One
+    /// edge is not handled: for a process in **session 0** (a service) a
+    /// bare `OpenEventW(L"x")` names `\BaseNamedObjects\x` directly, so a
+    /// guest lifted from a session-0 dump would have to say `Global\x` to
+    /// find its own event here; the dump does not record which session the
+    /// process ran in, and no test process runs there. Any other path (a
+    /// `Key` under `\REGISTRY\…`, a `File` under `\Device\…`) is kept whole,
+    /// and an empty name is an unnamed object. Two dump handles to one named
+    /// event become two handles to one object here, as they were there; a
+    /// foreign object never enters the namespace, because two `File` handles
+    /// with one path are two file objects and nothing here can open a foreign
+    /// object by name anyway.
+    ///
+    /// # What is refused, by name
+    ///
+    /// A value this table cannot bind without contradicting itself is an
+    /// [`AdoptError`] rather than a skip: `NULL`, `INVALID_HANDLE_VALUE` and
+    /// the two pseudo-handles, which are sentinels; anything at or above
+    /// [`FIRST_OBJECT_HANDLE`], which a real Windows handle table cannot
+    /// produce (see the module docs) and which would break the closed/unknown
+    /// split; and a value that is **live** here — a dump that lists one
+    /// handle twice, or a table seeded a second time before anything was
+    /// closed — which is named together with what already holds it. A value
+    /// adopted, closed and adopted again is accepted: the dump's table never
+    /// produces that sequence (the environment seeds once, at install), and
+    /// the guest's own close is what freed the value.
+    pub fn adopt(
+        &mut self,
+        entry: &crate::process_trait::HandleEntry,
+    ) -> std::result::Result<ObjectKind, AdoptError> {
+        let handle = entry.handle;
+        if handle == 0 || handle == INVALID_HANDLE_VALUE || Self::is_pseudo_handle(handle) {
+            return Err(AdoptError::Sentinel { handle });
+        }
+        if handle >= FIRST_OBJECT_HANDLE {
+            return Err(AdoptError::AboveRealHandles { handle });
+        }
+        if let Some(live) = self.handles.get(&handle) {
+            let object = &self.objects[&live.object];
+            return Err(AdoptError::Taken {
+                handle,
+                kind: object.state.kind(),
+                name: object.name.clone(),
+            });
+        }
+
+        let state = match entry.type_name.as_str() {
+            "Event" => ObjectState::Event {
+                manual_reset: true,
+                signalled: false,
+            },
+            "Mutant" => ObjectState::Mutex { recursion: 0 },
+            "Semaphore" => ObjectState::Semaphore {
+                count: 0,
+                maximum: i64::from(i32::MAX),
+            },
+            other => ObjectState::Foreign {
+                type_name: other.to_string(),
+            },
+        };
+        let kind = state.kind();
+        let name = win32_name_of_nt_path(&entry.object_name);
+
+        // A modelled kind with a name joins the object that already holds it,
+        // exactly as `create` would; a foreign one never enters the namespace.
+        let id = match (kind, name.as_deref()) {
+            (ObjectKind::Foreign, _) | (_, None) => None,
+            (kind, Some(name)) => self.names.get(&(kind, name.to_string())).copied(),
+        };
+        let id = match id {
+            Some(id) => id,
+            None => {
+                let id = self.next_object;
+                self.next_object += 1;
+                self.objects.insert(
+                    id,
+                    KernelObject {
+                        state,
+                        name: name.clone(),
+                        handles: 0,
+                    },
+                );
+                if kind != ObjectKind::Foreign
+                    && let Some(name) = name
+                {
+                    self.names.insert((kind, name), id);
+                }
+                id
+            }
+        };
+
+        self.handles.insert(
+            handle,
+            HandleSlot {
+                object: id,
+                flags: 0,
+            },
+        );
+        self.adopted.insert(handle);
+        if let Some(object) = self.objects.get_mut(&id) {
+            object.handles += 1;
+        }
+        Ok(kind)
+    }
+
+    /// The kernel type name behind a [`ObjectKind::Foreign`] handle — `File`,
+    /// `Key`, … — for the refusal that names it. `None` for a handle that is
+    /// not live or names a modelled kind.
+    pub fn foreign_type(&self, handle: u64) -> Option<&str> {
+        match &self.object(handle)?.state {
+            ObjectState::Foreign { type_name } => Some(type_name),
+            _ => None,
+        }
+    }
+
+    /// How many handles this table adopted from a dump, live or since closed.
+    pub fn adopted_handles(&self) -> usize {
+        self.adopted.len()
     }
 
     /// Whether `handle` is one of the two pseudo-handles, which are sentinels
@@ -574,8 +794,7 @@ impl HandleTable {
         }
         let handle = self.next_handle;
         self.next_handle += OBJECT_HANDLE_STRIDE;
-        self.handles
-            .insert(handle, HandleEntry { object, flags: 0 });
+        self.handles.insert(handle, HandleSlot { object, flags: 0 });
         if let Some(entry) = self.objects.get_mut(&object) {
             entry.handles += 1;
         }
@@ -703,8 +922,8 @@ impl HandleTable {
     /// Whether `handle`'s event is signalled. For tests and failure messages;
     /// no shim reads it.
     pub fn event_is_signalled(&self, handle: u64) -> Option<bool> {
-        match self.object(handle)?.state {
-            ObjectState::Event { signalled, .. } => Some(signalled),
+        match &self.object(handle)?.state {
+            ObjectState::Event { signalled, .. } => Some(*signalled),
             _ => None,
         }
     }
@@ -748,16 +967,16 @@ impl HandleTable {
 
     /// The count and maximum behind `handle`, for tests.
     pub fn semaphore_counts(&self, handle: u64) -> Option<(i64, i64)> {
-        match self.object(handle)?.state {
-            ObjectState::Semaphore { count, maximum } => Some((count, maximum)),
+        match &self.object(handle)?.state {
+            ObjectState::Semaphore { count, maximum } => Some((*count, *maximum)),
             _ => None,
         }
     }
 
     /// How many times the one thread holds the mutex behind `handle`.
     pub fn mutex_recursion(&self, handle: u64) -> Option<u32> {
-        match self.object(handle)?.state {
-            ObjectState::Mutex { recursion } => Some(recursion),
+        match &self.object(handle)?.state {
+            ObjectState::Mutex { recursion } => Some(*recursion),
             _ => None,
         }
     }
@@ -829,6 +1048,91 @@ impl HandleTable {
     }
 }
 
+/// Why [`HandleTable::adopt`] refused a dump's handle value. Each arm names
+/// the value, and the last names what already holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdoptError {
+    /// `NULL`, `INVALID_HANDLE_VALUE` or a pseudo-handle: sentinels, not
+    /// table entries, on Windows as here.
+    Sentinel {
+        /// The value refused.
+        handle: u64,
+    },
+    /// At or above [`FIRST_OBJECT_HANDLE`], which a real Windows handle table
+    /// cannot produce and this table reserves for its own numbering.
+    AboveRealHandles {
+        /// The value refused.
+        handle: u64,
+    },
+    /// Already live in this table.
+    Taken {
+        /// The value refused.
+        handle: u64,
+        /// What the live handle names.
+        kind: ObjectKind,
+        /// Its name, when it has one.
+        name: Option<String>,
+    },
+}
+
+impl std::fmt::Display for AdoptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AdoptError::Sentinel { handle } => write!(
+                f,
+                "handle {handle:#x} from the dump's handle table is a sentinel value (NULL, INVALID_HANDLE_VALUE or a pseudo-handle), not a handle-table entry, and cannot name an object here"
+            ),
+            AdoptError::AboveRealHandles { handle } => write!(
+                f,
+                "handle {handle:#x} from the dump's handle table is at or above {FIRST_OBJECT_HANDLE:#x}, where this environment's own handles live; a real Windows handle table cannot produce that value, so the dump's table is not one this environment can seed from"
+            ),
+            AdoptError::Taken { handle, kind, name } => {
+                write!(
+                    f,
+                    "handle {handle:#x} from the dump's handle table is already live in this environment as "
+                )?;
+                match name {
+                    Some(name) => write!(f, "the {} `{name}`", kind.label()),
+                    None => write!(f, "an unnamed {}", kind.label()),
+                }?;
+                write!(
+                    f,
+                    "; a dump that lists one handle value twice, or a table seeded twice, cannot be bound without one of the two objects losing its handle"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for AdoptError {}
+
+/// The name a guest would use for an object the dump records under an NT
+/// path — see [`HandleTable::adopt`], "Which name". `None` for an empty
+/// path, which is an unnamed object.
+fn win32_name_of_nt_path(path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    // `\Sessions\<digits>\BaseNamedObjects\<name>`: the session-local
+    // namespace, which is where a bare Win32 name lands.
+    if let Some(rest) = path.strip_prefix("\\Sessions\\")
+        && let Some((session, rest)) = rest.split_once('\\')
+        && !session.is_empty()
+        && session.bytes().all(|b| b.is_ascii_digit())
+        && let Some(name) = rest.strip_prefix("BaseNamedObjects\\")
+        && !name.is_empty()
+    {
+        return Some(name.to_string());
+    }
+    // `\BaseNamedObjects\<name>`: the global namespace, `Global\` in Win32.
+    if let Some(name) = path.strip_prefix("\\BaseNamedObjects\\")
+        && !name.is_empty()
+    {
+        return Some(format!("Global\\{name}"));
+    }
+    Some(path.to_string())
+}
+
 // ===========================================================================
 // The handlers
 // ===========================================================================
@@ -890,6 +1194,27 @@ fn unknown_handle(call: &ApiCall<'_>, handle: u64) -> remu64::EmulatorError {
          dump was taken of. Its state is not knowable here, so answering would invent one. \
          Handles this table hands out start at {:#x}.",
         handle, FIRST_OBJECT_HANDLE
+    ))
+}
+
+/// The failure for a wait on a handle seeded from the dump whose type this
+/// table does not model.
+///
+/// Distinct from [`unknown_handle`] in what it can say: the handle *is*
+/// known — the dump's handle table named it — and what is missing is the
+/// object's state, which for a `File` or a `Section` is not in the dump and
+/// not something one thread on no kernel could know. So the refusal names
+/// the type, which is the fact that decides whether the guest's wait could
+/// ever have an answer here.
+fn foreign_wait(call: &ApiCall<'_>, handle: u64) -> remu64::EmulatorError {
+    let type_name = call
+        .state()
+        .objects
+        .foreign_type(handle)
+        .unwrap_or("foreign")
+        .to_string();
+    call.fail(format!(
+        "handle {handle:#x} is a {type_name} handle from the dump's handle table, and a {type_name} cannot be waited on here: this environment models events, mutexes and semaphores, whose whole state is knowable on one thread, and a {type_name}'s signalled state is neither in the dump nor knowable. CloseHandle on it succeeds; a wait has no answer, so the run stops rather than inventing one."
     ))
 }
 
@@ -1205,6 +1530,7 @@ fn try_acquire(call: &mut ApiCall<'_>, handle: u64) -> Result<bool> {
         return Ok(false);
     }
     match call.state().objects.status(handle) {
+        HandleStatus::Live(ObjectKind::Foreign) => return Err(foreign_wait(call, handle)),
         HandleStatus::Live(_) => {}
         HandleStatus::Closed => return Ok(false),
         HandleStatus::Unknown => return Err(unknown_handle(call, handle)),
@@ -1239,7 +1565,13 @@ fn unsatisfied_wait(call: &mut ApiCall<'_>, timeout: u32, what: &str) -> Result<
     Ok(u64::from(WAIT_TIMEOUT))
 }
 
-/// How to describe the object behind `handle` in a refusal.
+/// How to describe the object behind `handle` in an unsatisfied wait's
+/// refusal.
+///
+/// Never reached for a foreign handle: both wait paths refuse one through
+/// [`foreign_wait`], which names the type itself, before any wait is
+/// unsatisfied. So there is no arm for it here, and `label()`'s generic
+/// wording is what such a handle would get if that ever changed.
 fn describe(call: &ApiCall<'_>, handle: u64) -> String {
     if handle == CURRENT_PROCESS_HANDLE {
         return "the current process (which has not exited)".to_string();
@@ -1356,6 +1688,9 @@ fn wait_many(
     for &handle in &handles {
         if !HandleTable::is_pseudo_handle(handle) {
             match call.state().objects.status(handle) {
+                HandleStatus::Live(ObjectKind::Foreign) => {
+                    return Err(foreign_wait(call, handle));
+                }
                 HandleStatus::Live(_) => {}
                 HandleStatus::Closed => {
                     call.set_last_error(ERROR_INVALID_HANDLE)?;
@@ -1845,5 +2180,244 @@ mod tests {
             table.kinds_in_use(),
             vec![ObjectKind::Event, ObjectKind::Mutex, ObjectKind::Semaphore]
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Seeding from a dump's handle table
+    // -----------------------------------------------------------------------
+
+    use crate::process_trait::HandleEntry as DumpHandle;
+
+    /// One entry as `MinidumpLoader::handles` would hand it over: the
+    /// kernel's type name and the NT path.
+    fn dumped(handle: u64, type_name: &str, object_name: &str) -> DumpHandle {
+        DumpHandle {
+            handle,
+            type_name: type_name.to_string(),
+            object_name: object_name.to_string(),
+            attributes: 0,
+            granted_access: 0x1f_0003,
+        }
+    }
+
+    /// The type-name table in `adopt`'s doc, and the state each kind seeds
+    /// with: an event unsignalled and manual-reset, a mutex unowned, a
+    /// semaphore at zero with the widest ceiling, and everything else
+    /// foreign under its own type name.
+    #[test]
+    fn a_dumped_handle_seeds_as_the_kind_its_type_name_says_at_the_value_the_process_held() {
+        let mut table = HandleTable::new();
+        assert_eq!(
+            table.adopt(&dumped(
+                0x118,
+                "Event",
+                "\\Sessions\\1\\BaseNamedObjects\\seeded-event"
+            )),
+            Ok(ObjectKind::Event)
+        );
+        assert_eq!(
+            table.adopt(&dumped(0x11c, "Mutant", "")),
+            Ok(ObjectKind::Mutex)
+        );
+        assert_eq!(
+            table.adopt(&dumped(0x120, "Semaphore", "")),
+            Ok(ObjectKind::Semaphore)
+        );
+        assert_eq!(
+            table.adopt(&dumped(0x4, "File", "\\Device\\HarddiskVolume3\\x")),
+            Ok(ObjectKind::Foreign)
+        );
+
+        // The values are the process's own, not the table's numbering.
+        assert_eq!(table.status(0x118), HandleStatus::Live(ObjectKind::Event));
+        assert_eq!(table.status(0x11c), HandleStatus::Live(ObjectKind::Mutex));
+        assert_eq!(
+            table.status(0x120),
+            HandleStatus::Live(ObjectKind::Semaphore)
+        );
+        assert_eq!(table.status(0x4), HandleStatus::Live(ObjectKind::Foreign));
+        assert_eq!(table.adopted_handles(), 4);
+
+        // The chosen state, pinned: the doc table says what and why.
+        assert_eq!(table.event_is_signalled(0x118), Some(false));
+        assert_eq!(table.is_signalled(0x118), Some(false));
+        table.set_event(0x118, true);
+        table.acquire(0x118);
+        assert_eq!(
+            table.event_is_signalled(0x118),
+            Some(true),
+            "a seeded event is manual-reset: a wait that takes it does not clear it"
+        );
+        assert_eq!(table.mutex_recursion(0x11c), Some(0), "unowned");
+        assert_eq!(
+            table.semaphore_counts(0x120),
+            Some((0, i64::from(i32::MAX)))
+        );
+        assert_eq!(table.foreign_type(0x4), Some("File"));
+        assert_eq!(
+            table.foreign_type(0x118),
+            None,
+            "a modelled kind has no foreign type name"
+        );
+    }
+
+    /// The NT path becomes the name a guest opens the object by, and only
+    /// the two namespace prefixes are rewritten.
+    #[test]
+    fn a_seeded_name_is_the_win32_spelling_of_the_nt_path() {
+        assert_eq!(
+            win32_name_of_nt_path("\\Sessions\\1\\BaseNamedObjects\\x"),
+            Some("x".to_string())
+        );
+        assert_eq!(
+            win32_name_of_nt_path("\\Sessions\\12\\BaseNamedObjects\\a\\b"),
+            Some("a\\b".to_string()),
+            "only the prefix goes; a name with its own separators is kept whole"
+        );
+        assert_eq!(
+            win32_name_of_nt_path("\\BaseNamedObjects\\x"),
+            Some("Global\\x".to_string())
+        );
+        assert_eq!(
+            win32_name_of_nt_path("\\REGISTRY\\MACHINE\\SOFTWARE"),
+            Some("\\REGISTRY\\MACHINE\\SOFTWARE".to_string())
+        );
+        assert_eq!(
+            win32_name_of_nt_path("\\Sessions\\x\\BaseNamedObjects\\y"),
+            Some("\\Sessions\\x\\BaseNamedObjects\\y".to_string()),
+            "a session that is not a number is not the session-local namespace"
+        );
+        assert_eq!(
+            win32_name_of_nt_path("\\Sessions\\1\\BaseNamedObjects\\"),
+            Some("\\Sessions\\1\\BaseNamedObjects\\".to_string()),
+            "the directory itself is not an object in it"
+        );
+        assert_eq!(win32_name_of_nt_path(""), None);
+
+        // And the mapped name is what enters the namespace: `OpenEventW` on
+        // the Win32 name finds the seeded event, and a second dump handle to
+        // the same named object joins it rather than making a second one.
+        let mut table = HandleTable::new();
+        table
+            .adopt(&dumped(
+                0x118,
+                "Event",
+                "\\Sessions\\1\\BaseNamedObjects\\x",
+            ))
+            .unwrap();
+        table
+            .adopt(&dumped(
+                0x11c,
+                "Event",
+                "\\Sessions\\1\\BaseNamedObjects\\x",
+            ))
+            .unwrap();
+        assert_eq!(table.live_objects(), 1, "two handles, one event");
+        assert_eq!(table.name_of(0x118), Some("x"));
+        let opened = table
+            .open_named(ObjectKind::Event, "x")
+            .expect("found by name");
+        table.set_event(opened, true);
+        assert_eq!(table.event_is_signalled(0x11c), Some(true));
+        assert_eq!(
+            table.create_event(true, false, Some("x")),
+            CreateOutcome::Existing(opened + OBJECT_HANDLE_STRIDE),
+            "a guest CreateEventW of the seeded name opens it, as Windows would"
+        );
+
+        // A foreign object never enters the namespace: two File handles with
+        // one path are two file objects, and nothing can open one by name.
+        table
+            .adopt(&dumped(0x4, "File", "\\Device\\HarddiskVolume3\\x"))
+            .unwrap();
+        table
+            .adopt(&dumped(0x8, "File", "\\Device\\HarddiskVolume3\\x"))
+            .unwrap();
+        assert_eq!(table.live_objects(), 3);
+        assert_eq!(
+            table.name_of(0x4),
+            Some("\\Device\\HarddiskVolume3\\x"),
+            "the name is kept for the message"
+        );
+    }
+
+    /// A closed seeded handle is `Closed`, not `Unknown`: the double-close
+    /// answer stays `ERROR_INVALID_HANDLE` below `FIRST_OBJECT_HANDLE`, where
+    /// the arithmetic that decides it for the table's own handles cannot
+    /// reach.
+    #[test]
+    fn a_seeded_handle_closed_once_stays_recognisably_closed() {
+        let mut table = HandleTable::new();
+        table.adopt(&dumped(0x118, "Event", "")).unwrap();
+        table.adopt(&dumped(0x4, "File", "")).unwrap();
+        assert_eq!(table.close(0x118), CloseOutcome::Closed);
+        assert_eq!(table.close(0x4), CloseOutcome::Closed, "closing is exact");
+        assert_eq!(table.status(0x118), HandleStatus::Closed);
+        assert_eq!(table.status(0x4), HandleStatus::Closed);
+        assert_eq!(table.close(0x4), CloseOutcome::NotOpen);
+        assert_eq!(
+            table.status(0x11c),
+            HandleStatus::Unknown,
+            "a value the dump never listed is still from nowhere"
+        );
+        assert_eq!(table.live_objects(), 0);
+        assert_eq!(
+            table.adopted_handles(),
+            2,
+            "adopted values are remembered after their close, like issued ones"
+        );
+    }
+
+    /// What `adopt` refuses, each by name.
+    #[test]
+    fn adopt_refuses_sentinels_the_tables_own_range_and_a_value_already_live() {
+        let mut table = HandleTable::new();
+        for sentinel in [
+            0,
+            INVALID_HANDLE_VALUE,
+            CURRENT_PROCESS_HANDLE,
+            CURRENT_THREAD_HANDLE,
+        ] {
+            assert_eq!(
+                table.adopt(&dumped(sentinel, "Event", "")),
+                Err(AdoptError::Sentinel { handle: sentinel })
+            );
+        }
+        assert_eq!(
+            table.adopt(&dumped(FIRST_OBJECT_HANDLE, "Event", "")),
+            Err(AdoptError::AboveRealHandles {
+                handle: FIRST_OBJECT_HANDLE
+            })
+        );
+        assert_eq!(
+            table.adopt(&dumped(0x0400_0000, "Event", "")),
+            Ok(ObjectKind::Event),
+            "the largest value a real handle table can produce is fine"
+        );
+
+        table
+            .adopt(&dumped(
+                0x118,
+                "Mutant",
+                "\\Sessions\\1\\BaseNamedObjects\\m",
+            ))
+            .unwrap();
+        let collision = table
+            .adopt(&dumped(0x118, "Event", ""))
+            .expect_err("a value already live is refused");
+        assert_eq!(
+            collision,
+            AdoptError::Taken {
+                handle: 0x118,
+                kind: ObjectKind::Mutex,
+                name: Some("m".to_string()),
+            }
+        );
+        let text = collision.to_string();
+        assert!(
+            text.contains("0x118") && text.contains("mutex `m`"),
+            "the collision must name the value and what holds it: {text}"
+        );
+        assert_eq!(table.live_handles(), 2, "nothing was disturbed");
     }
 }

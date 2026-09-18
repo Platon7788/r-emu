@@ -25,9 +25,9 @@ use rdex::winapi::memory::{PAGE_READONLY, PAGE_READWRITE};
 use rdex::winapi::object::{
     CREATE_EVENT_INITIAL_SET, CREATE_EVENT_MANUAL_RESET, DUPLICATE_SAME_ACCESS,
     ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-    ERROR_NOT_OWNER, ERROR_TOO_MANY_POSTS, HANDLE_FLAG_PROTECT_FROM_CLOSE, HandleTable, INFINITE,
-    INVALID_HANDLE_VALUE, MAXIMUM_WAIT_OBJECTS, ObjectKind, STATUS_INVALID_HANDLE, WAIT_FAILED,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_NOT_OWNER, ERROR_TOO_MANY_POSTS, HANDLE_FLAG_PROTECT_FROM_CLOSE, HandleStatus,
+    HandleTable, INFINITE, INVALID_HANDLE_VALUE, MAXIMUM_WAIT_OBJECTS, ObjectKind,
+    STATUS_INVALID_HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use rdex::winapi::{
     CURRENT_PROCESS_HANDLE, CURRENT_THREAD_HANDLE, DEFAULT_TRAMPOLINE_SLOTS, ShimAbi, TebLayout,
@@ -42,8 +42,8 @@ fn teb_layout() -> TebLayout {
     TebLayout::for_architecture(ProcessArchitecture::X64).unwrap()
 }
 use rdex::{
-    ApiCall, ArgumentType, FunctionExecutor, ModuleInfo, ProcessArchitecture, ProcessTrait,
-    WindowsEnvironment,
+    ApiCall, ArgumentType, FunctionExecutor, HandleEntry, ModuleInfo, ProcessArchitecture,
+    ProcessTrait, WindowsEnvironment,
 };
 use remu64::Permission;
 use remu64::memory::{MemoryTrait as _, OwnedMemory};
@@ -3444,5 +3444,358 @@ fn the_handle_table_exercised_by_this_file_holds_all_three_kinds_of_object() {
         vec![ObjectKind::Event, ObjectKind::Mutex, ObjectKind::Semaphore],
         "all three object kinds must be reachable from a guest, not only the one the wait rules \
          were written against"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Handles seeded from the dump's own handle table
+// ---------------------------------------------------------------------------
+
+/// The handle table a dump of the process would carry, as
+/// `MinidumpLoader::handles` hands it over: values a real process holds
+/// (small multiples of four), the kernel's type names, NT paths.
+const DUMPED_EVENT: u64 = 0x118;
+const DUMPED_MUTEX: u64 = 0x11c;
+const DUMPED_SEMAPHORE: u64 = 0x120;
+const DUMPED_FILE: u64 = 0x4;
+/// A value the table never lists, at the same scale as the ones it does.
+const NOT_IN_THE_DUMP: u64 = 0x124;
+
+/// [`BareProcess`] with a handle table: what a dump written with
+/// `MiniDumpWithHandleData` answers through `ProcessTrait::handles`.
+struct DumpedProcess;
+
+impl ProcessTrait for DumpedProcess {
+    fn get_module_by_name(&self, name: &str) -> Option<ModuleInfo> {
+        PROCESS.get_module_by_name(name)
+    }
+    fn get_module_base_address(&self, name: &str) -> Option<u64> {
+        PROCESS.get_module_base_address(name)
+    }
+    fn list_modules(&self) -> Vec<ModuleInfo> {
+        PROCESS.list_modules()
+    }
+    fn find_module_for_address(&self, address: u64) -> Option<(String, u64, u64)> {
+        PROCESS.find_module_for_address(address)
+    }
+    fn create_memory(&self) -> Result<VmMemory> {
+        PROCESS.create_memory()
+    }
+    fn get_teb_address(&self) -> Result<u64> {
+        PROCESS.get_teb_address()
+    }
+    fn get_architecture(&self) -> ProcessArchitecture {
+        PROCESS.get_architecture()
+    }
+    fn handles(&self) -> Vec<HandleEntry> {
+        let entry = |handle, type_name: &str, object_name: &str| HandleEntry {
+            handle,
+            type_name: type_name.to_string(),
+            object_name: object_name.to_string(),
+            attributes: 0,
+            granted_access: 0x1f_0003,
+        };
+        vec![
+            entry(DUMPED_FILE, "File", ""),
+            entry(
+                DUMPED_EVENT,
+                "Event",
+                "\\Sessions\\1\\BaseNamedObjects\\dumped-event",
+            ),
+            entry(DUMPED_MUTEX, "Mutant", ""),
+            entry(DUMPED_SEMAPHORE, "Semaphore", ""),
+        ]
+    }
+}
+
+static DUMPED: DumpedProcess = DumpedProcess;
+
+/// [`executor`], over the process that has a handle table.
+fn executor_over_a_dump_with_handles() -> FunctionExecutor<'static> {
+    let mut executor = FunctionExecutor::new(&DUMPED).unwrap();
+    executor.install_windows_environment().unwrap();
+    let memory = &mut executor.vm_context.engine.memory;
+    memory.map(CODE, 0x1000, Permission::ALL).unwrap();
+    memory
+        .map(DATA, 0x1000, Permission::READ | Permission::WRITE)
+        .unwrap();
+    memory
+        .map(TEB, TEB_SIZE, Permission::READ | Permission::WRITE)
+        .unwrap();
+    executor
+}
+
+/// A `HANDLE` the dumped process held to an event answers the guest exactly
+/// as one the guest created would — at the dump's own value, which is the
+/// point: the value came out of the dump's memory, not out of this table.
+///
+/// Before the seed existed every one of these calls stopped the run as a
+/// handle from nowhere; rule-3 probe: with the seed call removed from
+/// `install_windows_environment`, the first assertion here is the red one.
+#[test]
+fn a_seeded_event_handle_answers_the_guest_like_one_it_created() {
+    let mut executor = executor_over_a_dump_with_handles();
+    assert_eq!(
+        objects(&mut executor).status(DUMPED_EVENT),
+        HandleStatus::Live(ObjectKind::Event),
+        "the dump's event handle must be live at the dump's value after install"
+    );
+    assert_eq!(
+        objects(&mut executor).name_of(DUMPED_EVENT),
+        Some("dumped-event")
+    );
+
+    // The seeded state: unsignalled, so the poll says no...
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(DUMPED_EVENT), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_TIMEOUT),
+        "a seeded event is unsignalled: nothing recorded that it fired"
+    );
+    // ...and manual-reset, so once the guest sets it, it stays set.
+    assert_eq!(
+        call_api(&mut executor, "SetEvent", vec![int(DUMPED_EVENT)]).unwrap(),
+        1
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            call_api(
+                &mut executor,
+                "WaitForSingleObject",
+                vec![int(DUMPED_EVENT), int(0)]
+            )
+            .unwrap(),
+            u64::from(WAIT_OBJECT_0),
+            "a seeded event is manual-reset: the wait that takes it does not clear it"
+        );
+    }
+
+    // The Win32 name finds the seeded object, and a second handle to it is
+    // one of this table's own.
+    write_wide_string(&mut executor, DATA, "dumped-event");
+    let opened = call_api(
+        &mut executor,
+        "OpenEventW",
+        vec![int(0x1f_0003), int(0), int(DATA)],
+    )
+    .unwrap();
+    assert_looks_like_a_handle(opened);
+    assert_eq!(
+        call_api(&mut executor, "ResetEvent", vec![int(opened)]).unwrap(),
+        1
+    );
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(DUMPED_EVENT), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_TIMEOUT),
+        "the handle OpenEventW returned and the dump's handle must name one event"
+    );
+
+    // Closing: once succeeds, twice is the error a closed handle deserves —
+    // not the loud stop a handle from nowhere gets.
+    assert_eq!(
+        call_api(&mut executor, "CloseHandle", vec![int(DUMPED_EVENT)]).unwrap(),
+        1
+    );
+    assert_eq!(
+        call_api(&mut executor, "CloseHandle", vec![int(DUMPED_EVENT)]).unwrap(),
+        0
+    );
+    assert_eq!(
+        call_api(&mut executor, "GetLastError", vec![]).unwrap(),
+        u64::from(ERROR_INVALID_HANDLE),
+        "a seeded handle closed twice is a closed handle, not an unknown one"
+    );
+    assert_eq!(
+        objects(&mut executor).status(DUMPED_EVENT),
+        HandleStatus::Closed
+    );
+    assert_eq!(
+        objects(&mut executor).event_is_signalled(opened),
+        Some(false),
+        "the event outlives the dump's handle while the guest's own is open"
+    );
+}
+
+/// The other two modelled kinds seed with the state `adopt`'s doc chooses:
+/// a mutex nobody owns, which the one thread takes at once; a semaphore at
+/// zero, which a wait polls as unsignalled and a release raises.
+#[test]
+fn a_seeded_mutex_is_unowned_and_a_seeded_semaphore_starts_at_zero() {
+    let mut executor = executor_over_a_dump_with_handles();
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(DUMPED_MUTEX), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_OBJECT_0),
+        "an unowned mutex is signalled to the one thread"
+    );
+    assert_eq!(
+        objects(&mut executor).mutex_recursion(DUMPED_MUTEX),
+        Some(1)
+    );
+    assert_eq!(
+        call_api(&mut executor, "ReleaseMutex", vec![int(DUMPED_MUTEX)]).unwrap(),
+        1
+    );
+    assert_eq!(
+        call_api(&mut executor, "ReleaseMutex", vec![int(DUMPED_MUTEX)]).unwrap(),
+        0,
+        "released once more than taken is ERROR_NOT_OWNER, as for any mutex"
+    );
+
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(DUMPED_SEMAPHORE), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_TIMEOUT),
+        "a seeded semaphore starts at zero"
+    );
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "ReleaseSemaphore",
+            vec![int(DUMPED_SEMAPHORE), int(2), int(DATA)]
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        read_u32(&mut executor, DATA),
+        0,
+        "the previous count was zero"
+    );
+    assert_eq!(
+        call_api(
+            &mut executor,
+            "WaitForSingleObject",
+            vec![int(DUMPED_SEMAPHORE), int(0)]
+        )
+        .unwrap(),
+        u64::from(WAIT_OBJECT_0)
+    );
+}
+
+/// A handle to a type this table does not model — a `File` here — closes
+/// exactly, and refuses everything else **naming the type**, which is the
+/// difference between "the dump held a File handle and a File cannot be
+/// waited on here" and "a handle from nowhere".
+#[test]
+fn a_seeded_foreign_handle_closes_and_refuses_a_wait_by_its_type_name() {
+    let mut executor = executor_over_a_dump_with_handles();
+    assert_eq!(
+        objects(&mut executor).status(DUMPED_FILE),
+        HandleStatus::Live(ObjectKind::Foreign)
+    );
+    assert_eq!(
+        objects(&mut executor).foreign_type(DUMPED_FILE),
+        Some("File")
+    );
+
+    for api in ["WaitForSingleObject", "WaitForSingleObjectEx"] {
+        let error = call_api(&mut executor, api, vec![int(DUMPED_FILE), int(0), int(0)])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("File handle from the dump") && error.contains("0x4"),
+            "{api} on a File handle must refuse naming the type and the handle, but said: {error}"
+        );
+        assert!(
+            !error.contains("not produced by this environment"),
+            "a seeded handle is not a handle from nowhere: {error}"
+        );
+    }
+    // The array wait checks every handle before touching any: the File is
+    // refused by name even beside a signalled mutex.
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write_u64(DATA, DUMPED_MUTEX)
+        .unwrap();
+    executor
+        .vm_context
+        .engine
+        .memory
+        .write_u64(DATA + 8, DUMPED_FILE)
+        .unwrap();
+    let error = call_api(
+        &mut executor,
+        "WaitForMultipleObjects",
+        vec![int(2), int(DATA), int(0), int(0)],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("File handle from the dump"),
+        "WaitForMultipleObjects must refuse the File by type: {error}"
+    );
+    assert_eq!(
+        objects(&mut executor).mutex_recursion(DUMPED_MUTEX),
+        Some(0),
+        "and must not have taken the mutex beside it"
+    );
+
+    // A type error on a foreign handle is the answer Windows gives a type
+    // error: ERROR_INVALID_HANDLE, not a stop.
+    assert_eq!(
+        call_api(&mut executor, "SetEvent", vec![int(DUMPED_FILE)]).unwrap(),
+        0
+    );
+    assert_eq!(
+        call_api(&mut executor, "GetLastError", vec![]).unwrap(),
+        u64::from(ERROR_INVALID_HANDLE)
+    );
+
+    // Closing is the one operation with an exact answer.
+    assert_eq!(
+        call_api(&mut executor, "CloseHandle", vec![int(DUMPED_FILE)]).unwrap(),
+        1
+    );
+    assert_eq!(
+        objects(&mut executor).status(DUMPED_FILE),
+        HandleStatus::Closed
+    );
+}
+
+/// The seed changes nothing about a value the dump does not list: it is
+/// still a handle from nowhere, and the run still stops naming it.
+#[test]
+fn a_value_the_dump_does_not_list_is_still_a_handle_from_nowhere() {
+    let mut executor = executor_over_a_dump_with_handles();
+    assert_eq!(
+        objects(&mut executor).status(NOT_IN_THE_DUMP),
+        HandleStatus::Unknown
+    );
+    for api in ["WaitForSingleObject", "CloseHandle", "SetEvent"] {
+        let error = call_api(&mut executor, api, vec![int(NOT_IN_THE_DUMP), int(0)])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("not produced by this environment") && error.contains("0x124"),
+            "{api} on an unlisted value must stop naming it: {error}"
+        );
+    }
+    // And a process with no handle table seeds nothing: the plain executor's
+    // table is empty, as it was before the seed existed.
+    let mut plain = self::executor();
+    assert_eq!(objects(&mut plain).adopted_handles(), 0);
+    assert_eq!(
+        objects(&mut plain).status(DUMPED_EVENT),
+        HandleStatus::Unknown
     );
 }

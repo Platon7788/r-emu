@@ -540,11 +540,24 @@ const STREAM_TABLE: [Row; 22] = [
         "CommentStreamW",
         "not written by MiniDumpWriteDump on its own: a caller supplies one as a MINIDUMP_USER_STREAM through UserStreamParam; no fixture here passes one; not read",
     ),
-    ignored(
-        12,
-        "HandleDataStream",
-        "MiniDumpWithHandleData; the guest's real handle table is never read, so every handle the environment hands out is synthetic",
-    ),
+    Row {
+        id: 12,
+        name: "HandleDataStream",
+        readers: &[reader("src/minidump_loader.rs", "handles")],
+        compared_by: &[
+            oracle(
+                "tests/minidump_streams_host_oracle.rs",
+                "the_event_mutex_and_semaphore_this_test_created_are_in_the_dumps_handle_table_as_the_host_names_them",
+            ),
+            oracle(
+                "tests/minidump_streams_host_oracle.rs",
+                "the_dumps_handles_seed_the_environments_object_table_at_the_values_the_process_held",
+            ),
+        ],
+        refusal: None,
+        status: Status::Compared,
+        note: "MiniDumpWithHandleData; every descriptor's handle, type name, object name, attributes and granted access, against NtQueryObject on an event, a mutex and a semaphore the oracle itself created (the 40-byte descriptor this host writes; the 32-byte one is a fixture in minidump_handles_token_test.rs). The table seeds the emulated object table through ProcessTrait::handles at install, so a HANDLE the dump's memory holds resolves to its kind and name; an event's signalled state and a mutex's owner are not read (the object-info payload lies outside the stream) and are seeded unsignalled and unowned by documented choice",
+    },
     Row {
         id: 13,
         name: "FunctionTable",
@@ -619,11 +632,18 @@ const STREAM_TABLE: [Row; 22] = [
         "HandleOperationListStream",
         "never written without a handle trace",
     ),
-    ignored(
-        19,
-        "TokenStream",
-        "MiniDumpWithTokenInformation; the process token is not read, so a guest asking about its own privileges gets the shim's answer",
-    ),
+    Row {
+        id: 19,
+        name: "TokenStream",
+        readers: &[reader("src/minidump_loader.rs", "token")],
+        compared_by: &[oracle(
+            "tests/minidump_streams_host_oracle.rs",
+            "the_dumps_token_is_the_one_the_host_reports_for_this_process",
+        )],
+        refusal: None,
+        status: Status::Compared,
+        note: "MiniDumpWithTokenInformation; the minidump crate does not parse it, so the raw bytes are read: TokenUser (SID and attributes) and TokenGroups (every SID with its attributes, in order) out of the writer's undocumented blob table, against GetTokenInformation on the oracle's own process token rendered by ConvertSidToStringSidW, and the header's TokenId against the process id. The other five blobs (type or session word, primary group, privileges, statistics, and eight zero bytes) are not read; no shim yet answers a guest's token query from it",
+    },
     ignored(
         20,
         "JavaScriptDataStream",
@@ -804,39 +824,49 @@ const PE_IGNORED_CAP: usize = 0;
 /// Streams `rdex` reads or refuses by name: every `STREAM_TABLE` row whose
 /// status is not `ignored`.
 ///
-/// **14, measured 2026-09-18** by this test's own printout on the tree that
-/// merged hardening wave 4 task 7: `ThreadList`, `ModuleList`, `MemoryList`,
-/// `Exception`, `SystemInfo`, `Memory64List`, `FunctionTable`,
-/// `UnloadedModuleList`, `MemoryInfoList`, `ThreadInfoList`,
-/// `SystemMemoryInfo`, `ProcessVmCounters`, `ThreadNames` (compared) and
-/// `MiscInfo` (read, not compared). Was 7, measured 2026-09-17; hardening
-/// wave 3 task 5 added `UnloadedModuleList` and `ThreadNames`, each against
-/// a state the oracle's own process chose, task 6 added `Exception`, against
-/// an exception the oracle's own thread raised and wrote the dump from
-/// inside of, and wave 4 task 7 added `FunctionTable`, `ThreadInfoList`,
-/// `SystemMemoryInfo` and `ProcessVmCounters` (10 → 14), each against the
-/// process that wrote the dump — a table it registered, its own thread's
-/// times, the machine's `GetSystemInfo`, and its own `GetProcessMemoryInfo`
-/// read before and after. Same rule as [`PE_CLASSIFIED_FLOOR`].
-const STREAM_CLASSIFIED_FLOOR: usize = 14;
+/// **16, measured 2026-09-18** by this test's own printout on the tree that
+/// merged hardening wave 4 tasks 7 and 8: `ThreadList`, `ModuleList`,
+/// `MemoryList`, `Exception`, `SystemInfo`, `Memory64List`, `HandleData`,
+/// `FunctionTable`, `UnloadedModuleList`, `MemoryInfoList`,
+/// `ThreadInfoList`, `Token`, `SystemMemoryInfo`, `ProcessVmCounters`,
+/// `ThreadNames` (compared) and `MiscInfo` (read, not compared). Was 7,
+/// measured 2026-09-17; hardening wave 3 task 5 added `UnloadedModuleList`
+/// and `ThreadNames`, each against a state the oracle's own process chose,
+/// task 6 added `Exception`, against an exception the oracle's own thread
+/// raised and wrote the dump from inside of; wave 4 task 7 added
+/// `FunctionTable`, `ThreadInfoList`, `SystemMemoryInfo` and
+/// `ProcessVmCounters` (10 → 14), each against the process that wrote the
+/// dump — two tables it registered, its own thread's times, the machine's
+/// `GetSystemInfo` and `GlobalMemoryStatusEx`, and its own
+/// `GetProcessMemoryInfo` read before and after — and task 8 added `HandleData` (`handles`, which also seeds the
+/// emulated object table) and `Token` (`token`) (14 → 16), against handles
+/// the oracle's own process created and the token it runs under. Same rule
+/// as [`PE_CLASSIFIED_FLOOR`].
+const STREAM_CLASSIFIED_FLOOR: usize = 16;
 
 /// Streams present in at least one fixture dump and classified `ignored`.
 ///
-/// **2, measured 2026-09-18** over the three fixtures `census::DUMP_FIXTURES`
-/// writes of this test process: **12 `HandleData` and 19 `Token`**, the two
-/// that appear only with the flags an analyst's full dump carries
-/// (`MiniDumpWithHandleData`, `MiniDumpWithTokenInformation`). It was 6
-/// earlier the same day, with 13 `FunctionTable` (3/3), 17 `ThreadInfoList`
-/// (1/3, the `MiniDumpWithThreadInfo` fixture), 21 `SystemMemoryInfo` (3/3)
-/// and 22 `ProcessVmCounters` (3/3) in the list; hardening wave 4 task 7
-/// gave each a reader and an oracle (`minidump_streams_host_oracle.rs`,
-/// against the process that wrote the dump), and the cap came down in the
-/// same commit. `ExceptionStream` (6) is read and compared since hardening
-/// wave 3 task 6, and it never counted here either way: no census fixture is
-/// a crash dump, so the row was never present, and the cap did not move when
-/// it stopped being ignored.
+/// **0, measured 2026-09-18** over the three fixtures `census::DUMP_FIXTURES`
+/// writes of this test process, on the tree that merged hardening wave 4
+/// tasks 7 and 8 — the minidump half of H8 is closed. It was 6 earlier the
+/// same day: 13 `FunctionTable` (3/3), 17 `ThreadInfoList` (1/3, the
+/// `MiniDumpWithThreadInfo` fixture), 21 `SystemMemoryInfo` (3/3) and 22
+/// `ProcessVmCounters` (3/3) left the list when task 7 gave each a reader and
+/// an oracle (`minidump_streams_host_oracle.rs`, against the process that
+/// wrote the dump), and 12 `HandleData` and 19 `Token` — the two that appear
+/// only with the flags an analyst's full dump carries
+/// (`MiniDumpWithHandleData`, `MiniDumpWithTokenInformation`) — left it when
+/// task 8 gave each a reader and an oracle in the same file. `ExceptionStream`
+/// (6) is read and compared since hardening wave 3 task 6, and it never
+/// counted here either way: no census fixture is a crash dump, so the row
+/// was never present, and the cap did not move when it stopped being
+/// ignored.
 ///
-/// Was 8, measured 2026-09-17, with 14 `UnloadedModuleList` and
+/// Was 6, measured 2026-09-18 that morning, with 12 `HandleData` (1/3,
+/// 4936 B) and 19 `Token` (1/3, 976 B) in the list; task 8 gave both a
+/// reader (`MinidumpLoader::handles`, `MinidumpLoader::token`) and an
+/// oracle (`minidump_streams_host_oracle.rs`), and the cap came down in the
+/// same commit. Was 8, measured 2026-09-17, with 14 `UnloadedModuleList` and
 /// 24 `ThreadNames` in the list; hardening wave 3 task 5 gave both a reader
 /// and an oracle, and the cap came down in the same commit.
 ///
@@ -844,7 +874,7 @@ const STREAM_CLASSIFIED_FLOOR: usize = 14;
 /// that `dbghelp` never writes `FunctionTable`; the run measured it in all
 /// three fixtures. That is what the constant is for. Same rule as
 /// [`PE_IGNORED_CAP`].
-const STREAM_IGNORED_CAP: usize = 2;
+const STREAM_IGNORED_CAP: usize = 0;
 
 // ===========================================================================
 // Consistency of the tables, checked on every host

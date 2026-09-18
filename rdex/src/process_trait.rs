@@ -179,6 +179,24 @@ pub trait ProcessTrait {
         Vec::new()
     }
 
+    /// The process's own handle table, as the source recorded it: every
+    /// `HANDLE` the process held when it was captured, with the kernel type
+    /// and the object name behind each.
+    ///
+    /// Defaults to empty — "I have no handle table to offer" — which is the
+    /// honest answer for a PE loaded from disk, where no process ever ran.
+    /// A minidump written with `MiniDumpWithHandleData` overrides it from
+    /// its `HandleDataStream`, and
+    /// [`FunctionExecutor::install_windows_environment`](crate::FunctionExecutor::install_windows_environment)
+    /// seeds the emulated object table from the answer, so a `HANDLE` the
+    /// dump's memory holds resolves to an object of the right kind and name
+    /// rather than to "a handle this environment never issued". Empty means
+    /// nothing is seeded, which is exactly the behaviour every source had
+    /// before this method existed.
+    fn handles(&self) -> Vec<HandleEntry> {
+        Vec::new()
+    }
+
     /// Architecture information
     fn get_architecture(&self) -> ProcessArchitecture;
 }
@@ -217,6 +235,36 @@ pub struct DynamicFunctionTable {
     /// `base_address`. Empty for a callback table, whose entries the writer
     /// could not enumerate.
     pub entries: Vec<crate::pe_exception::PeRuntimeFunction>,
+}
+
+/// One entry of a process's handle table, as the process source recorded it
+/// — for a minidump, one `MINIDUMP_HANDLE_DESCRIPTOR` (or `_2`) of the
+/// `HandleDataStream`.
+///
+/// The strings are the kernel's own: `type_name` is the object type's name as
+/// `NtQueryObject(ObjectTypeInformation)` spells it (`Event`, `Mutant`,
+/// `Semaphore`, `File`, `Key`, `Section`, …), and `object_name` is the full
+/// NT path the object is reachable under (`\Sessions\1\BaseNamedObjects\x`
+/// for an event created as `x` in session 1), or empty for an object that has
+/// no name. Nothing here shortens or interprets either; the object table's
+/// seed does, and says how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandleEntry {
+    /// The `HANDLE` value the process held.
+    pub handle: u64,
+    /// The kernel object type's name; empty when the source recorded none.
+    pub type_name: String,
+    /// The object's NT path; empty for an unnamed object.
+    pub object_name: String,
+    /// `MINIDUMP_HANDLE_DESCRIPTOR::Attributes`. Measured **zero** on every
+    /// entry a modern `dbghelp` writes, an inheritable handle included
+    /// (`tests/minidump_streams_host_oracle.rs` pins that), so nothing seeds
+    /// per-handle flags from it.
+    pub attributes: u32,
+    /// `MINIDUMP_HANDLE_DESCRIPTOR::GrantedAccess`: the access mask the
+    /// handle was opened with — `EVENT_ALL_ACCESS` for a `CreateEventW`
+    /// handle, say.
+    pub granted_access: u32,
 }
 
 /// Information about a loaded module

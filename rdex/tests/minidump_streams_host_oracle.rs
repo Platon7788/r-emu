@@ -1,8 +1,9 @@
-//! A differential oracle for six minidump streams `rdex` used to ignore —
+//! A differential oracle for eight minidump streams `rdex` used to ignore —
 //! `ThreadNamesStream` (24) and `UnloadedModuleListStream` (14) since
-//! hardening wave 3, and `FunctionTableStream` (13), `ThreadInfoListStream`
+//! hardening wave 3, `FunctionTableStream` (13), `ThreadInfoListStream`
 //! (17), `SystemMemoryInfoStream` (21) and `ProcessVmCountersStream` (22)
-//! since wave 4 task 7 — against the process that wrote them.
+//! since wave 4 task 7, and `HandleDataStream` (12) and `TokenStream` (19)
+//! since wave 4 task 8 — against the process that wrote them.
 //!
 //! # The layer this compares — a failure here is not an `Engine` bug
 //!
@@ -1771,3 +1772,778 @@ mod oracle {
 // compiled. The condition below is the gate's own, so the two cannot drift.
 #[cfg(all(windows, target_arch = "x86_64"))]
 const _: &[()] = &[oracle::COMPILED];
+
+// ===========================================================================
+// HandleDataStream (12) and TokenStream (19) — hardening wave 4, task 8
+// ===========================================================================
+//
+// The last two streams `rdex` ignored by name, compared with the process that
+// wrote them the same way the two above are: the reference is what this test
+// itself created and what the host's own query functions say about it.
+//
+// - **Handles.** This test creates a named event, a named mutex and a named
+//   semaphore, and asks `NtQueryObject` for each handle's type name, object
+//   name and granted access — the kernel's own answers, not the strings the
+//   test passed in (the object name comes back as the NT path
+//   `\Sessions\<n>\BaseNamedObjects\<name>`, and that is what the dump must
+//   say). The dump, written with `MiniDumpWithHandleData`, must list each
+//   handle exactly once with those values. A fourth, inheritable event pins a
+//   measurement the object-table seed relies on: the descriptor's
+//   `Attributes` word is zero even for a handle `GetHandleInformation` reports
+//   as `HANDLE_FLAG_INHERIT`, so nothing seeds per-handle flags from it.
+// - **The token.** `GetTokenInformation(TokenUser)` and `(TokenGroups)` on
+//   this process's own token, the SIDs rendered by `ConvertSidToStringSidW`,
+//   are what the dump written with `MiniDumpWithTokenInformation` must carry
+//   — the user SID, its attributes, and every group in order with its
+//   attributes — and the element header's `TokenId` must be this process's
+//   id, which is the measurement the reader's doc records.
+// - **Which flag brings which stream** is measured rather than assumed: three
+//   dumps, one per flag and one `MiniDumpNormal`, and each stream is present
+//   in exactly the dump whose flag names it.
+// - **The seed.** An executor over the handle dump, with the Windows
+//   environment installed, must hold the event at the dump's own handle value
+//   as a live event under its Win32 name, the mutex and semaphore likewise,
+//   and a `File` handle out of the same table as a foreign object that names
+//   its type. Rule-3 probe: with the seed call removed from
+//   `install_windows_environment`, the first assertion of that test is the
+//   red one.
+//
+// Same host requirements and the same strict variable as the module above;
+// the two fixtures are independent so that neither module's process state
+// (a thread description, a freed DLL) is a precondition of the other's.
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod handles_and_token {
+    /// Ties this module's `#[cfg]` to the gate, as `oracle::COMPILED` does.
+    pub(super) const COMPILED: () = ();
+
+    use rdex::FunctionExecutor;
+    use rdex::minidump_loader::MinidumpLoader;
+    use rdex::process_trait::HandleEntry;
+    use rdex::winapi::object::{HandleStatus, ObjectKind};
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    use super::dump_fixture::{
+        self, Handle, MINIDUMP_NORMAL, MINIDUMP_WITH_HANDLE_DATA,
+        MINIDUMP_WITH_PROCESS_THREAD_DATA, MINIDUMP_WITH_TOKEN_INFORMATION, wide, write_dump,
+    };
+
+    /// What every one of this module's three dumps carries besides the one
+    /// flag under test.
+    ///
+    /// `MiniDumpWithProcessThreadData` (0x100) adds the PEB and every
+    /// thread's TEB to the memory list and **no stream** — pinned below by
+    /// comparing each dump's directory with the plain one's. It is here for
+    /// the fixture's own sanity floor: `write_dump` refuses a dump under
+    /// 16 KiB as a short write, and a `MiniDumpNormal` (or token-only) dump
+    /// of this test process is about 13.4 KiB when few test threads are
+    /// alive at the moment the `OnceLock` builds the fixture and larger when
+    /// more are, so without this the result depended on which test thread
+    /// got there first (measured: 2 of 3 default runs red, `--test-threads=1`
+    /// green). One TEB is several KiB, so the floor is cleared with one
+    /// thread alive.
+    const BASE: u32 = MINIDUMP_NORMAL | MINIDUMP_WITH_PROCESS_THREAD_DATA;
+
+    /// The genuine Windows API this module's reference is built from.
+    #[allow(non_snake_case)]
+    mod win32 {
+        use super::Handle;
+        use std::ffi::c_void;
+
+        unsafe extern "system" {
+            pub fn GetCurrentProcess() -> Handle;
+            pub fn GetCurrentProcessId() -> u32;
+            pub fn GetLastError() -> u32;
+            pub fn CreateEventW(
+                attributes: *const SecurityAttributes,
+                manual_reset: i32,
+                initial_state: i32,
+                name: *const u16,
+            ) -> Handle;
+            pub fn CreateMutexW(
+                attributes: *const SecurityAttributes,
+                initial_owner: i32,
+                name: *const u16,
+            ) -> Handle;
+            pub fn CreateSemaphoreW(
+                attributes: *const SecurityAttributes,
+                initial: i32,
+                maximum: i32,
+                name: *const u16,
+            ) -> Handle;
+            pub fn GetHandleInformation(handle: Handle, flags: *mut u32) -> i32;
+            pub fn LocalFree(memory: *mut c_void) -> *mut c_void;
+        }
+
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            pub fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+            pub fn GetTokenInformation(
+                token: Handle,
+                class: u32,
+                information: *mut c_void,
+                length: u32,
+                returned: *mut u32,
+            ) -> i32;
+            pub fn ConvertSidToStringSidW(sid: *const c_void, text: *mut *mut u16) -> i32;
+        }
+
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            pub fn NtQueryObject(
+                handle: Handle,
+                class: u32,
+                information: *mut c_void,
+                length: u32,
+                returned: *mut u32,
+            ) -> i32;
+        }
+
+        /// `SECURITY_ATTRIBUTES`: `nLength`, `lpSecurityDescriptor`,
+        /// `bInheritHandle`.
+        #[repr(C)]
+        pub struct SecurityAttributes {
+            pub length: u32,
+            pub security_descriptor: *mut c_void,
+            pub inherit_handle: i32,
+        }
+    }
+
+    /// `OBJECT_INFORMATION_CLASS`.
+    const OBJECT_BASIC_INFORMATION: u32 = 0;
+    const OBJECT_NAME_INFORMATION: u32 = 1;
+    const OBJECT_TYPE_INFORMATION: u32 = 2;
+    /// `sizeof(OBJECT_BASIC_INFORMATION)`, which the class insists on exactly.
+    const OBJECT_BASIC_INFORMATION_SIZE: u32 = 56;
+    /// `TOKEN_INFORMATION_CLASS`.
+    const TOKEN_USER: u32 = 1;
+    const TOKEN_GROUPS: u32 = 2;
+    /// `TOKEN_QUERY`.
+    const TOKEN_QUERY: u32 = 0x0008;
+    /// `HANDLE_FLAG_INHERIT`.
+    const HANDLE_FLAG_INHERIT: u32 = 0x1;
+
+    const EVENT_NAME: &str = "rdex-streams-oracle-event";
+    const MUTEX_NAME: &str = "rdex-streams-oracle-mutex";
+    const SEMAPHORE_NAME: &str = "rdex-streams-oracle-semaphore";
+
+    /// One handle this test created and what the host says about it.
+    struct HostHandle {
+        handle: u64,
+        /// `NtQueryObject(ObjectTypeInformation)`.
+        type_name: String,
+        /// `NtQueryObject(ObjectNameInformation)`: the NT path.
+        object_name: String,
+        /// `NtQueryObject(ObjectBasicInformation).GrantedAccess`.
+        granted_access: u32,
+    }
+
+    struct Fixture {
+        handles_dump: PathBuf,
+        token_dump: PathBuf,
+        normal_dump: PathBuf,
+        event: HostHandle,
+        mutex: HostHandle,
+        semaphore: HostHandle,
+        /// The unnamed inheritable event, and what `GetHandleInformation`
+        /// says about it.
+        inheritable: u64,
+        inheritable_flags: u32,
+        process_id: u32,
+        user_sid: String,
+        user_attributes: u32,
+        groups: Vec<(String, u32)>,
+    }
+
+    /// The `UNICODE_STRING` at the head of an `OBJECT_*_INFORMATION` buffer:
+    /// `Length` (bytes) at 0, `Buffer` at 8.
+    fn unicode_string_at_head(buffer: &[u8]) -> String {
+        let length = u16::from_le_bytes([buffer[0], buffer[1]]) as usize;
+        let pointer = u64::from_le_bytes(buffer[8..16].try_into().unwrap());
+        let offset = (pointer - buffer.as_ptr() as u64) as usize;
+        let units: Vec<u16> = buffer[offset..offset + length]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        String::from_utf16(&units).expect("the kernel's own strings are valid UTF-16")
+    }
+
+    /// What the host says about `handle`, through `NtQueryObject`.
+    fn describe(handle: Handle) -> HostHandle {
+        let mut buffer = vec![0u8; 1024];
+        let mut returned = 0u32;
+        // SAFETY: host calls with a buffer of the stated length; every
+        // status is checked before the buffer is read, and the strings the
+        // kernel writes point into that same buffer.
+        unsafe {
+            let status = win32::NtQueryObject(
+                handle,
+                OBJECT_TYPE_INFORMATION,
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+                &mut returned,
+            );
+            assert_eq!(
+                status, 0,
+                "NtQueryObject(ObjectTypeInformation): {status:#x}"
+            );
+            let type_name = unicode_string_at_head(&buffer);
+
+            let status = win32::NtQueryObject(
+                handle,
+                OBJECT_NAME_INFORMATION,
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+                &mut returned,
+            );
+            assert_eq!(
+                status, 0,
+                "NtQueryObject(ObjectNameInformation): {status:#x}"
+            );
+            let object_name = unicode_string_at_head(&buffer);
+
+            let status = win32::NtQueryObject(
+                handle,
+                OBJECT_BASIC_INFORMATION,
+                buffer.as_mut_ptr().cast(),
+                OBJECT_BASIC_INFORMATION_SIZE,
+                &mut returned,
+            );
+            assert_eq!(
+                status, 0,
+                "NtQueryObject(ObjectBasicInformation): {status:#x}"
+            );
+            // OBJECT_BASIC_INFORMATION { Attributes @0, GrantedAccess @4, … }.
+            let granted_access = u32::from_le_bytes(buffer[4..8].try_into().unwrap());
+
+            HostHandle {
+                handle: handle as u64,
+                type_name,
+                object_name,
+                granted_access,
+            }
+        }
+    }
+
+    /// `ConvertSidToStringSidW` of the SID at `sid`.
+    fn sid_string(sid: *const c_void) -> String {
+        // SAFETY: `sid` is a SID the host just wrote; the string the host
+        // allocates is read to its terminator and handed back to LocalFree.
+        unsafe {
+            let mut text: *mut u16 = std::ptr::null_mut();
+            assert_ne!(
+                win32::ConvertSidToStringSidW(sid, &mut text),
+                0,
+                "ConvertSidToStringSidW failed: {}",
+                win32::GetLastError()
+            );
+            let mut length = 0;
+            while *text.add(length) != 0 {
+                length += 1;
+            }
+            let rendered =
+                String::from_utf16(std::slice::from_raw_parts(text, length)).expect("ASCII");
+            win32::LocalFree(text.cast());
+            rendered
+        }
+    }
+
+    /// This process's token user and groups, as the host renders them.
+    fn host_token() -> (String, u32, Vec<(String, u32)>) {
+        // SAFETY: host calls; every buffer is sized by the call that fills
+        // it, and every pointer read out of a buffer points into that
+        // buffer, as `GetTokenInformation` documents.
+        unsafe {
+            let mut token: Handle = std::ptr::null_mut();
+            assert_ne!(
+                win32::OpenProcessToken(win32::GetCurrentProcess(), TOKEN_QUERY, &mut token),
+                0,
+                "OpenProcessToken failed: {}",
+                win32::GetLastError()
+            );
+            let query = |class: u32| -> Vec<u8> {
+                let mut needed = 0u32;
+                win32::GetTokenInformation(token, class, std::ptr::null_mut(), 0, &mut needed);
+                let mut buffer = vec![0u8; needed as usize];
+                assert_ne!(
+                    win32::GetTokenInformation(
+                        token,
+                        class,
+                        buffer.as_mut_ptr().cast(),
+                        needed,
+                        &mut needed
+                    ),
+                    0,
+                    "GetTokenInformation({class}) failed: {}",
+                    win32::GetLastError()
+                );
+                buffer
+            };
+            // TOKEN_USER { SID_AND_ATTRIBUTES User } with the 64-bit
+            // SID_AND_ATTRIBUTES { PSID Sid @0, DWORD Attributes @8 }.
+            let user = query(TOKEN_USER);
+            let sid = u64::from_le_bytes(user[..8].try_into().unwrap()) as *const c_void;
+            let user_sid = sid_string(sid);
+            let user_attributes = u32::from_le_bytes(user[8..12].try_into().unwrap());
+            // TOKEN_GROUPS { DWORD GroupCount @0, SID_AND_ATTRIBUTES Groups[]
+            // @8 }, sixteen bytes each.
+            let groups_buffer = query(TOKEN_GROUPS);
+            let count = u32::from_le_bytes(groups_buffer[..4].try_into().unwrap()) as usize;
+            let groups = (0..count)
+                .map(|index| {
+                    let at = 8 + index * 16;
+                    let sid = u64::from_le_bytes(groups_buffer[at..at + 8].try_into().unwrap())
+                        as *const c_void;
+                    let attributes =
+                        u32::from_le_bytes(groups_buffer[at + 8..at + 12].try_into().unwrap());
+                    (sid_string(sid), attributes)
+                })
+                .collect();
+            (user_sid, user_attributes, groups)
+        }
+    }
+
+    impl Fixture {
+        fn build() -> Fixture {
+            let event_name = wide(EVENT_NAME);
+            let mutex_name = wide(MUTEX_NAME);
+            let semaphore_name = wide(SEMAPHORE_NAME);
+            let inheritable_attributes = win32::SecurityAttributes {
+                length: std::mem::size_of::<win32::SecurityAttributes>() as u32,
+                security_descriptor: std::ptr::null_mut(),
+                inherit_handle: 1,
+            };
+            // SAFETY: host calls with NUL-terminated names and a fully
+            // initialised SECURITY_ATTRIBUTES; every handle is checked. The
+            // handles are deliberately never closed: they must be in the
+            // process's table when the dump is written, and `OnceLock` keeps
+            // the fixture for the life of the binary.
+            let (event, mutex, semaphore, inheritable, inheritable_flags) = unsafe {
+                let event = win32::CreateEventW(std::ptr::null(), 1, 0, event_name.as_ptr());
+                assert!(!event.is_null(), "CreateEventW: {}", win32::GetLastError());
+                let mutex = win32::CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
+                assert!(!mutex.is_null(), "CreateMutexW: {}", win32::GetLastError());
+                let semaphore =
+                    win32::CreateSemaphoreW(std::ptr::null(), 1, 3, semaphore_name.as_ptr());
+                assert!(
+                    !semaphore.is_null(),
+                    "CreateSemaphoreW: {}",
+                    win32::GetLastError()
+                );
+                let inheritable =
+                    win32::CreateEventW(&inheritable_attributes, 0, 1, std::ptr::null());
+                assert!(
+                    !inheritable.is_null(),
+                    "CreateEventW (inheritable): {}",
+                    win32::GetLastError()
+                );
+                let mut flags = 0u32;
+                assert_ne!(win32::GetHandleInformation(inheritable, &mut flags), 0);
+                assert_eq!(
+                    flags, HANDLE_FLAG_INHERIT,
+                    "the host must report the inheritable event as HANDLE_FLAG_INHERIT, or the attributes measurement below compares nothing"
+                );
+                (event, mutex, semaphore, inheritable as u64, flags)
+            };
+            let event = describe(event);
+            let mutex = describe(mutex);
+            let semaphore = describe(semaphore);
+            // SAFETY: a host call with no arguments.
+            let process_id = unsafe { win32::GetCurrentProcessId() };
+            let (user_sid, user_attributes, groups) = host_token();
+
+            let directory = dump_fixture::dump_directory("rdex-minidump-streams-oracle-t8-");
+            let handles_dump = directory.join("handles.dmp");
+            let token_dump = directory.join("token.dmp");
+            let normal_dump = directory.join("normal.dmp");
+            write_dump(&handles_dump, BASE | MINIDUMP_WITH_HANDLE_DATA, Vec::new());
+            write_dump(
+                &token_dump,
+                BASE | MINIDUMP_WITH_TOKEN_INFORMATION,
+                Vec::new(),
+            );
+            write_dump(&normal_dump, BASE, Vec::new());
+
+            Fixture {
+                handles_dump,
+                token_dump,
+                normal_dump,
+                event,
+                mutex,
+                semaphore,
+                inheritable,
+                inheritable_flags,
+                process_id,
+                user_sid,
+                user_attributes,
+                groups,
+            }
+        }
+    }
+
+    static FIXTURE: OnceLock<Fixture> = OnceLock::new();
+
+    fn fixture() -> &'static Fixture {
+        FIXTURE.get_or_init(Fixture::build)
+    }
+
+    fn load(path: &PathBuf) -> MinidumpLoader<'static> {
+        MinidumpLoader::load(path).expect("the dump this test wrote must load")
+    }
+
+    /// The stream types a dump's directory names.
+    fn stream_types(loader: &MinidumpLoader<'_>) -> Vec<u32> {
+        let mut types: Vec<u32> = loader
+            .get_dump()
+            .all_streams()
+            .map(|directory| directory.stream_type)
+            .collect();
+        types.sort_unstable();
+        types
+    }
+
+    /// `MiniDumpWithHandleData` brings stream 12 and not 19;
+    /// `MiniDumpWithTokenInformation` brings 19 and not 12; the base flags
+    /// alone bring neither, and both accessors answer their absent value on
+    /// that dump. Stated as set differences against the plain dump, so the
+    /// [`BASE`] flag is also measured to add no stream of its own: each
+    /// flag's dump is the plain dump's directory plus exactly its one stream.
+    #[test]
+    fn each_stream_comes_from_its_own_dump_type_flag_and_neither_from_normal() {
+        let fixture = fixture();
+        let handles = load(&fixture.handles_dump);
+        let token = load(&fixture.token_dump);
+        let normal = load(&fixture.normal_dump);
+
+        let plain = stream_types(&normal);
+        assert!(
+            !plain.contains(&12) && !plain.contains(&19),
+            "the base flags must bring neither stream; the directory holds {plain:?}"
+        );
+        let plus = |stream: u32| {
+            let mut types = plain.clone();
+            types.push(stream);
+            types.sort_unstable();
+            types
+        };
+        let with_handles = stream_types(&handles);
+        assert_eq!(
+            with_handles,
+            plus(12),
+            "MiniDumpWithHandleData must bring HandleDataStream (12) and nothing else on top of the base dump's {plain:?}"
+        );
+        let with_token = stream_types(&token);
+        assert_eq!(
+            with_token,
+            plus(19),
+            "MiniDumpWithTokenInformation must bring TokenStream (19) and nothing else on top of the base dump's {plain:?}"
+        );
+
+        assert!(!handles.handles().is_empty());
+        assert_eq!(handles.token(), None);
+        assert!(token.token().is_some());
+        assert_eq!(token.handles(), Vec::<HandleEntry>::new());
+        assert_eq!(normal.handles(), Vec::<HandleEntry>::new());
+        assert_eq!(normal.token(), None);
+    }
+
+    /// The three objects this test created are in the dump's handle table,
+    /// each exactly once at its own handle value, with the type name, NT
+    /// path and access mask the kernel reports for that handle. Rule-3
+    /// probes: the two name RVAs swapped in `handles()` reads the type as the
+    /// path and is red on the first entry.
+    #[test]
+    fn the_event_mutex_and_semaphore_this_test_created_are_in_the_dumps_handle_table_as_the_host_names_them()
+     {
+        let fixture = fixture();
+        let entries = load(&fixture.handles_dump).handles();
+
+        for (label, expected) in [
+            ("event", &fixture.event),
+            ("mutex", &fixture.mutex),
+            ("semaphore", &fixture.semaphore),
+        ] {
+            let found: Vec<&HandleEntry> = entries
+                .iter()
+                .filter(|entry| entry.handle == expected.handle)
+                .collect();
+            assert_eq!(
+                found.len(),
+                1,
+                "the {label} handle {:#x} must appear in the dump's handle table exactly once; the table has {} entries and these name it: {found:?}",
+                expected.handle,
+                entries.len()
+            );
+            let entry = found[0];
+            assert_eq!(
+                entry.type_name, expected.type_name,
+                "{label} {:#x}: the dump's type name must be the one NtQueryObject reports",
+                expected.handle
+            );
+            assert_eq!(
+                entry.object_name, expected.object_name,
+                "{label} {:#x}: the dump's object name must be the NT path NtQueryObject reports",
+                expected.handle
+            );
+            assert_eq!(
+                entry.granted_access, expected.granted_access,
+                "{label} {:#x}: the dump's GrantedAccess must be the one NtQueryObject reports",
+                expected.handle
+            );
+            assert_eq!(
+                entry.attributes, 0,
+                "{label} {:#x}: dbghelp writes Attributes as zero (measured); a non-zero word is worth knowing about",
+                expected.handle
+            );
+        }
+        // The names the kernel reports are the NT paths, and they end in the
+        // Win32 names this test chose — which is what the object-table seed's
+        // prefix rule is built on.
+        assert!(
+            fixture
+                .event
+                .object_name
+                .ends_with(&format!("\\BaseNamedObjects\\{EVENT_NAME}")),
+            "the host names the event {:?}",
+            fixture.event.object_name
+        );
+        assert_eq!(fixture.event.type_name, "Event");
+        assert_eq!(fixture.mutex.type_name, "Mutant");
+        assert_eq!(fixture.semaphore.type_name, "Semaphore");
+
+        // The measurement the seed relies on: an inheritable handle's
+        // descriptor still says Attributes 0, so the word is not the handle's
+        // flags and nothing seeds HANDLE_FLAG_INHERIT from it.
+        let inheritable: Vec<&HandleEntry> = entries
+            .iter()
+            .filter(|entry| entry.handle == fixture.inheritable)
+            .collect();
+        assert_eq!(
+            inheritable.len(),
+            1,
+            "the inheritable event is in the table"
+        );
+        assert_eq!(fixture.inheritable_flags, HANDLE_FLAG_INHERIT);
+        assert_eq!(
+            inheritable[0].attributes, 0,
+            "dbghelp's Attributes word for a HANDLE_FLAG_INHERIT handle is zero on this host; if it is not, the seed can carry the flag and this assertion is what says so"
+        );
+        assert_eq!(inheritable[0].type_name, "Event");
+        assert_eq!(
+            inheritable[0].object_name, "",
+            "an unnamed object has no NT path"
+        );
+    }
+
+    /// The dump's token is this process's: the user SID and its attributes,
+    /// every group in order with its attributes, and the header's `TokenId`
+    /// is the process id. Rule-3 probe: a SID parser one sub-authority short
+    /// renders the user as `S-1-5-21-…-<rid dropped>` and is red on the first
+    /// assertion.
+    #[test]
+    fn the_dumps_token_is_the_one_the_host_reports_for_this_process() {
+        let fixture = fixture();
+        let token = load(&fixture.token_dump)
+            .token()
+            .expect("a dump written with MiniDumpWithTokenInformation carries a readable token");
+        assert_eq!(
+            token.user_sid, fixture.user_sid,
+            "the dump's TokenUser SID must be the one ConvertSidToStringSidW renders for this process"
+        );
+        assert_eq!(token.user_attributes, fixture.user_attributes);
+        assert_eq!(
+            token.groups, fixture.groups,
+            "the dump's TokenGroups must be this process's, in order, with their attributes"
+        );
+        assert!(
+            token.groups.len() >= 2,
+            "a process token carries at least Everyone and its logon session; {} groups compared",
+            token.groups.len()
+        );
+        assert_eq!(
+            token.token_id, fixture.process_id,
+            "MINIDUMP_TOKEN_INFO_HEADER::TokenId is the process id on this host (measured); a different value is worth knowing about"
+        );
+        assert_ne!(
+            token.token_handle, 0,
+            "the writer records the handle it opened"
+        );
+    }
+
+    /// An executor over the handle dump, with the environment installed,
+    /// holds the dump's handles at the dump's values: the event, mutex and
+    /// semaphore as live objects of their kinds under their Win32 names, a
+    /// `File` out of the same table as a foreign object naming its type,
+    /// and a value the table does not list as unknown.
+    #[test]
+    fn the_dumps_handles_seed_the_environments_object_table_at_the_values_the_process_held() {
+        let fixture = fixture();
+        let loader = load(&fixture.handles_dump);
+        let entries = loader.handles();
+        let mut executor = FunctionExecutor::new(&loader).expect("an engine over the dump");
+        executor
+            .install_windows_environment()
+            .expect("the environment installs and seeds from the dump's handle table");
+        let objects = &executor.windows_environment().unwrap().state().objects;
+
+        assert_eq!(
+            objects.status(fixture.event.handle),
+            HandleStatus::Live(ObjectKind::Event),
+            "the dump's event handle {:#x} must be live as an event after install",
+            fixture.event.handle
+        );
+        assert_eq!(
+            objects.name_of(fixture.event.handle),
+            Some(EVENT_NAME),
+            "the seeded name is the Win32 name, with the session-local prefix dropped"
+        );
+        assert_eq!(
+            objects.status(fixture.mutex.handle),
+            HandleStatus::Live(ObjectKind::Mutex)
+        );
+        assert_eq!(objects.name_of(fixture.mutex.handle), Some(MUTEX_NAME));
+        assert_eq!(
+            objects.status(fixture.semaphore.handle),
+            HandleStatus::Live(ObjectKind::Semaphore)
+        );
+        assert_eq!(
+            objects.name_of(fixture.semaphore.handle),
+            Some(SEMAPHORE_NAME)
+        );
+        assert_eq!(
+            objects.event_is_signalled(fixture.event.handle),
+            Some(false),
+            "a seeded event is unsignalled, by the documented choice"
+        );
+
+        let file = entries
+            .iter()
+            .find(|entry| entry.type_name == "File")
+            .expect("every process holds a File handle (its standard handles, at least)");
+        assert_eq!(
+            objects.status(file.handle),
+            HandleStatus::Live(ObjectKind::Foreign),
+            "a File handle from the dump seeds as a foreign object"
+        );
+        assert_eq!(objects.foreign_type(file.handle), Some("File"));
+
+        assert_eq!(
+            objects.adopted_handles(),
+            entries.len(),
+            "every entry of the dump's table was bound"
+        );
+        let unlisted = (4..)
+            .step_by(4)
+            .find(|value| !entries.iter().any(|entry| entry.handle == *value));
+        assert_eq!(
+            objects.status(unlisted.unwrap()),
+            HandleStatus::Unknown,
+            "a value the dump does not list is still a handle from nowhere"
+        );
+    }
+
+    /// A stream 12 or 19 that cannot be parsed loads, and reads as its
+    /// absent value — the wave-3 ruling, pinned for these two streams the
+    /// way `oracle::damaged` pins it for 24 and 14. The damage is the same:
+    /// the stream's own count overwritten with an impossible value, found by
+    /// walking the dump's directory.
+    mod damaged {
+        use super::{HandleEntry, MinidumpLoader, fixture, load};
+        use std::path::{Path, PathBuf};
+
+        struct Damaged {
+            path: PathBuf,
+        }
+
+        impl Damaged {
+            fn with_impossible_word(
+                source: &Path,
+                tag: &str,
+                stream_type: u32,
+                offset: usize,
+            ) -> Self {
+                let mut bytes = std::fs::read(source).unwrap();
+                let stream_count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+                let directory_rva = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+                let mut patched = false;
+                for index in 0..stream_count {
+                    let entry = directory_rva + index * 12;
+                    let ty = u32::from_le_bytes(bytes[entry..entry + 4].try_into().unwrap());
+                    if ty != stream_type {
+                        continue;
+                    }
+                    let rva = u32::from_le_bytes(bytes[entry + 8..entry + 12].try_into().unwrap())
+                        as usize;
+                    bytes[rva + offset..rva + offset + 4]
+                        .copy_from_slice(&0x00ff_ffffu32.to_le_bytes());
+                    patched = true;
+                    break;
+                }
+                assert!(
+                    patched,
+                    "the fixture dump carries stream type {stream_type}"
+                );
+                let path = source.parent().unwrap().join(format!("damaged-{tag}.dmp"));
+                std::fs::write(&path, &bytes).unwrap();
+                Damaged { path }
+            }
+        }
+
+        impl Drop for Damaged {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+
+        /// `HandleDataStream` (12): `MINIDUMP_HANDLE_DATA_STREAM` has
+        /// `NumberOfDescriptors` at 8.
+        #[test]
+        fn a_handle_data_stream_that_cannot_be_parsed_loads_and_reads_as_no_handles() {
+            let fixture = fixture();
+            let damaged =
+                Damaged::with_impossible_word(&fixture.handles_dump, "handle-data", 12, 8);
+            let loader = match MinidumpLoader::load(&damaged.path) {
+                Ok(loader) => loader,
+                Err(error) => panic!(
+                    "a dump whose handle-data stream cannot be parsed was refused, which makes an analyst's dump unusable over a handle record: {error:#}"
+                ),
+            };
+            assert_eq!(loader.handles(), Vec::<HandleEntry>::new());
+            assert!(
+                !loader.thread_ids().is_empty(),
+                "the thread list is untouched and must still be read"
+            );
+            assert!(
+                !load(&fixture.handles_dump).handles().is_empty(),
+                "and the undamaged dump still reads its table"
+            );
+        }
+
+        /// `TokenStream` (19): `MINIDUMP_TOKEN_INFO_LIST` has
+        /// `TokenListEntries` at 4 and `ElementHeaderSize` at 12; damaging
+        /// either is a header the reader cannot follow.
+        #[test]
+        fn a_token_stream_that_cannot_be_parsed_loads_and_reads_as_no_token() {
+            let fixture = fixture();
+            for (tag, offset) in [("token-entries", 4), ("token-element-header", 12)] {
+                let damaged = Damaged::with_impossible_word(&fixture.token_dump, tag, 19, offset);
+                let loader = match MinidumpLoader::load(&damaged.path) {
+                    Ok(loader) => loader,
+                    Err(error) => panic!(
+                        "a dump whose token stream cannot be parsed was refused, which makes an analyst's dump unusable over a token record: {error:#}"
+                    ),
+                };
+                assert_eq!(loader.token(), None, "{tag}");
+                assert!(!loader.thread_ids().is_empty());
+            }
+            assert!(load(&fixture.token_dump).token().is_some());
+        }
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+const _: &[()] = &[handles_and_token::COMPILED];

@@ -187,9 +187,35 @@ impl<'a> FunctionExecutor<'a> {
     /// Nothing about this happens implicitly. Without it a `SYSCALL` stays the
     /// engine's no-op and there are no emulated imports, which is the behaviour
     /// every existing caller already has.
+    ///
+    /// # The process's handle table is seeded here, and one bad entry fails the install
+    ///
+    /// On the first install the emulated object table is seeded from
+    /// [`ProcessTrait::handles`] — a dump's `HandleDataStream`, empty for
+    /// every other source — through
+    /// [`WindowsEnvironment::seed_handles_from`], and an entry that table
+    /// cannot bind (a sentinel value, one at or above
+    /// [`FIRST_OBJECT_HANDLE`](crate::winapi::FIRST_OBJECT_HANDLE), a value
+    /// listed twice) is an **error from this call**, naming the entry, rather
+    /// than a handle quietly left out. Fail-loud is the deliberate choice: a
+    /// skipped entry would make the guest's next use of that value the
+    /// "handle from nowhere" stop, far from the cause and with the dump's
+    /// own record of it discarded, whereas every such entry is one no
+    /// `dbghelp` table produces — so the error is a finding about the dump,
+    /// and the loader has still loaded it (the wave-3 ruling is about the
+    /// loader; this is the environment, which the caller asked for).
     pub fn install_windows_environment(&mut self) -> Result<&mut WindowsEnvironment> {
         if self.environment.is_none() {
-            self.environment = Some(WindowsEnvironment::from_process(self.process)?);
+            let mut environment = WindowsEnvironment::from_process(self.process)?;
+            // The dumped process's own handles, bound at the values it held
+            // them, so a HANDLE the dump's memory carries resolves to an
+            // object of its kind and name rather than to "a handle this
+            // environment never issued". Empty for every source that is not a
+            // dump with a handle table, which seeds nothing and changes
+            // nothing. Once, here, on the first install: the environment is
+            // built once, and a second seed would find every value taken.
+            environment.seed_handles_from(&self.process.handles())?;
+            self.environment = Some(environment);
         }
 
         let environment = self

@@ -677,7 +677,7 @@ const POPULATION_FLOOR: usize = 174;
 
 /// The floor on how many sibling test binaries this file re-runs.
 ///
-/// **19** at the commit that added it, **21** two commits later, **35** now —
+/// **19** at the commit that added it, **21** two commits later, **36** now —
 /// every `.rs` under `rdex/tests/` less this file — and, like [`POPULATION_FLOOR`], it sits on
 /// the measurement. A floor and not a pin, so adding a test file is not a red
 /// build; on the measurement rather than below it, so *losing* one is, because
@@ -699,11 +699,11 @@ const POPULATION_FLOOR: usize = 174;
 /// (2026-09-18), which added `unwind_host_oracle.rs`; 32 since tasks 4 and 5
 /// merged the same day (`pe_certificates_test`, `pe_certificates_host_oracle`,
 /// `pe_load_config_test`); 34 since task 6 (`pe_resources_test`,
-/// `pe_resources_host_oracle`); **35** since task 7
-/// (`minidump_streams_test`); the number is the printout's "measured by
+/// `pe_resources_host_oracle`); 35 since task 7 (`minidump_streams_test`);
+/// **36** since task 8 (`minidump_handles_token_test`); the number is the printout's "measured by
 /// re-running N sibling test binaries" in the same change, and the two
 /// numbers are meant to be read together.
-const BINARY_FLOOR: usize = 35;
+const BINARY_FLOOR: usize = 36;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///

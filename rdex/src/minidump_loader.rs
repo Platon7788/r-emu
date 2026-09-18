@@ -21,7 +21,7 @@ use crate::minidump_streams::{
     parse_system_memory_info,
 };
 use crate::process_trait::{
-    DynamicFunctionTable, ModuleInfo, ProcessArchitecture, ProcessTrait, VmMemory,
+    DynamicFunctionTable, HandleEntry, ModuleInfo, ProcessArchitecture, ProcessTrait, VmMemory,
 };
 use crate::thread_context::ThreadContext;
 use anyhow::{Context, Result, anyhow, bail};
@@ -1126,6 +1126,284 @@ impl<'a> MinidumpLoader<'a> {
 
         MinidumpLoader::get_thread_context(self, first.raw.thread_id)
     }
+
+    /// The process's handle table as the writer captured it — the
+    /// `HandleDataStream` (12) that `MiniDumpWithHandleData` brings, one
+    /// [`HandleEntry`] per `MINIDUMP_HANDLE_DESCRIPTOR`, in the stream's
+    /// order.
+    ///
+    /// **Which descriptor shape the stream holds is read, not assumed.** The
+    /// stream header's `SizeOfDescriptor` says whether each entry is a
+    /// 32-byte `MINIDUMP_HANDLE_DESCRIPTOR` or a 40-byte `_2` (which adds
+    /// `ObjectInfoRva` and a reserved word); the `minidump` crate branches on
+    /// it and both arms land here as the same five fields. This host's
+    /// `dbghelp` (10.0.26100, Windows 11 25H2, measured 2026-09-18) writes
+    /// the 40-byte form with `SizeOfHeader` 16; the 32-byte form is pinned
+    /// by a fixture in `tests/minidump_handles_token_test.rs`, because no
+    /// writer here produces it.
+    ///
+    /// The type and object names are `MINIDUMP_STRING`s (a `u32` byte length,
+    /// then UTF-16) at RVAs the descriptor carries, and those RVAs point
+    /// **outside the stream's own bytes**: on this host every one of the 109
+    /// names in a dump of the test process sat before the stream, not inside
+    /// it. They are resolved against the whole file by the `minidump` crate —
+    /// the same `MINIDUMP_STRING` reader the module list's paths and the
+    /// thread names already come through — which is why this reads the
+    /// stream through the crate rather than over `get_raw_stream` the way
+    /// [`token`](Self::token) must. A zero RVA is an empty string.
+    ///
+    /// What the descriptor does *not* deliver: a `_2` entry's
+    /// `ObjectInfoRva` chains `MINIDUMP_HANDLE_OBJECT_INFORMATION` records,
+    /// and this host's writer does attach a `MiniEventInformation1` to every
+    /// event and a `MiniMutantInformation1` to every mutant. Their payload —
+    /// which would be the event's signalled state — also lies outside the
+    /// stream, and the crate exposes only the record header, so the state is
+    /// not read here and the object-table seed says so where it chooses one.
+    ///
+    /// Empty means absent *or unreadable*: a dump written without the flag,
+    /// or a stream that failed to parse. Same rule as
+    /// [`thread_names`](Self::thread_names): the core streams are the ones
+    /// [`from_handle`](Self::from_handle) refuses at load, and this one is
+    /// auxiliary — an analyst's dump must not become unusable over one
+    /// damaged handle record.
+    ///
+    /// Compared with the process that wrote the dump by
+    /// `tests/minidump_streams_host_oracle.rs`, entry by entry against
+    /// `NtQueryObject` on the handles the oracle itself created.
+    pub fn handles(&self) -> Vec<HandleEntry> {
+        let Ok(stream) = self.dump.get().get_stream::<MinidumpHandleDataStream>() else {
+            // Absent or unreadable both read as empty; see the doc.
+            return Vec::new();
+        };
+        stream
+            .iter()
+            .map(|descriptor| HandleEntry {
+                // Every accessor answers `Some` for both descriptor shapes;
+                // `None` is unreachable for the fields present in both, and
+                // is rendered as zero rather than panicking on a shape the
+                // crate learns tomorrow.
+                handle: descriptor.raw.handle().copied().unwrap_or(0),
+                type_name: descriptor.type_name.clone().unwrap_or_default(),
+                object_name: descriptor.object_name.clone().unwrap_or_default(),
+                attributes: descriptor.raw.attributes().copied().unwrap_or(0),
+                granted_access: descriptor.raw.granted_access().copied().unwrap_or(0),
+            })
+            .collect()
+    }
+
+    /// The process's primary token as the writer captured it — the
+    /// `TokenStream` (19) that `MiniDumpWithTokenInformation` brings.
+    ///
+    /// The `minidump` crate lists this stream as unimplemented, so it is read
+    /// here over the raw bytes. The documented part is small:
+    /// `MINIDUMP_TOKEN_INFO_LIST { TokenListSize, TokenListEntries,
+    /// ListHeaderSize, ElementHeaderSize }`, then per entry a
+    /// `MINIDUMP_TOKEN_INFO_HEADER { TokenSize, TokenId, TokenHandle }` and
+    /// `TokenSize - ElementHeaderSize` bytes of "token data" whose layout
+    /// `minidumpapiset.h` does not give. **The rest is measured** (this
+    /// host's `dbghelp` 10.0.26100, Windows 11 25H2, 2026-09-18), and every
+    /// number is pinned by a fixture in `tests/minidump_handles_token_test.rs`
+    /// written from these offsets rather than from this code:
+    ///
+    /// - `ListHeaderSize` is 16 and `ElementHeaderSize` is **72**, not the 16
+    ///   the documented header occupies: the 56 bytes after it are seven
+    ///   `(offset, size)` pairs of `u32`, each naming one
+    ///   `GetTokenInformation` blob at `offset` bytes from the element's own
+    ///   start. The table is read from `ElementHeaderSize`, so a header that
+    ///   grows a pair still reads.
+    /// - Pair 1 is `TokenUser` and pair 2 is `TokenGroups`, identified by
+    ///   comparing each with the host's own answer to the same class; pair 0
+    ///   is four bytes that equal `TokenType`, `TokenSessionId` *and*
+    ///   `TokenElevationType` on this host and so cannot be named from one
+    ///   measurement, and pairs 3–6 are by size and content the primary
+    ///   group, the privileges, `TOKEN_STATISTICS` and eight zero bytes. Only
+    ///   the two that are identified are read.
+    /// - Inside a blob the writer has replaced every `PSID` with a **`u32`
+    ///   offset from the blob's start**, and packed each
+    ///   `SID_AND_ATTRIBUTES` to `{ u32 SidOffset, u32 Attributes }` — the
+    ///   32-bit layout, not the 64-bit one `GetTokenInformation` returns in
+    ///   the live process, where the same pair is a pointer and sixteen
+    ///   bytes. So `TokenUser` is `{ 8, attributes, SID }`, 36 bytes for a
+    ///   five-sub-authority SID, and `TokenGroups` is `{ u32 GroupCount,
+    ///   (SidOffset, Attributes)[GroupCount], SIDs }`. The primary-group blob
+    ///   is the reason the offsets are *honoured* rather than assumed: its
+    ///   offset word says 8 while its SID sits at 4, so a reader that trusted
+    ///   the word there would read four bytes into a SID; the user and group
+    ///   blobs' words agree with their SIDs, and are bounds-checked before use.
+    /// - `TokenId` in the element header is the **process id**, not the
+    ///   token's LUID (which is inside the statistics blob).
+    ///
+    /// A SID is rendered the way `ConvertSidToStringSidW` renders it —
+    /// `S-1-5-21-…-1001` — which is what the oracle compares it with.
+    ///
+    /// `None` means absent *or unreadable*: no stream, or one whose header,
+    /// pair table, blob bounds or SID shape do not hold. Same rule as
+    /// [`handles`](Self::handles): auxiliary, never a refusal of the dump.
+    ///
+    /// Compared with the process that wrote the dump by
+    /// `tests/minidump_streams_host_oracle.rs`.
+    pub fn token(&self) -> Option<TokenInfo> {
+        // Absent or unreadable both read as `None`; see the doc.
+        let bytes = self
+            .dump
+            .get()
+            .get_raw_stream(minidump::format::MINIDUMP_STREAM_TYPE::TokenStream as u32)
+            .ok()?;
+        parse_token_stream(bytes)
+    }
+}
+
+/// The process's primary token, out of the `TokenStream` — see
+/// [`MinidumpLoader::token`] for what is documented, what is measured, and
+/// how the SIDs are spelled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenInfo {
+    /// `MINIDUMP_TOKEN_INFO_HEADER::TokenId`, which is the id of the process
+    /// the token belongs to (measured; see [`MinidumpLoader::token`]).
+    pub token_id: u32,
+    /// `MINIDUMP_TOKEN_INFO_HEADER::TokenHandle`: the handle the writer
+    /// opened the token through, in the dumped process.
+    pub token_handle: u64,
+    /// The user SID of `TokenUser`, as `ConvertSidToStringSidW` spells it.
+    pub user_sid: String,
+    /// `TokenUser`'s `Attributes`, which Windows documents as reserved and
+    /// writes as zero.
+    pub user_attributes: u32,
+    /// `TokenGroups`, in the token's order: each group's SID and its
+    /// `SE_GROUP_*` attributes.
+    pub groups: Vec<(String, u32)>,
+}
+
+/// `TokenInfo` out of the raw bytes of a `TokenStream`, or `None` where the
+/// layout [`MinidumpLoader::token`] documents does not hold.
+fn parse_token_stream(bytes: &[u8]) -> Option<TokenInfo> {
+    fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
+        bytes
+            .get(offset..offset.checked_add(4)?)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64_at(bytes: &[u8], offset: usize) -> Option<u64> {
+        let b = bytes.get(offset..offset.checked_add(8)?)?;
+        Some(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    // MINIDUMP_TOKEN_INFO_LIST.
+    const LIST_HEADER: usize = 16;
+    const ELEMENT_HEADER: usize = 16;
+    /// `(offset, size)` of the blobs the writer identifies; measured, see
+    /// the accessor's doc.
+    const TOKEN_USER_PAIR: usize = 1;
+    const TOKEN_GROUPS_PAIR: usize = 2;
+
+    let list_size = u32_at(bytes, 0)? as usize;
+    let entries = u32_at(bytes, 4)? as usize;
+    let list_header_size = u32_at(bytes, 8)? as usize;
+    let element_header_size = u32_at(bytes, 12)? as usize;
+    if entries == 0 || list_header_size < LIST_HEADER || element_header_size < ELEMENT_HEADER {
+        return None;
+    }
+    // The list describes itself: its size fits the stream, and every entry
+    // it counts has at least a header's worth of bytes to be in.
+    let counted = entries
+        .checked_mul(element_header_size)?
+        .checked_add(list_header_size)?;
+    if list_size > bytes.len() || counted > list_size {
+        return None;
+    }
+
+    // The first entry is the process token; a writer that lists more is
+    // listing something this crate has no name for, and the first is still
+    // the one the header documents.
+    let element = list_header_size;
+    let token_size = u32_at(bytes, element)? as usize;
+    let token_id = u32_at(bytes, element + 4)?;
+    let token_handle = u64_at(bytes, element + 8)?;
+    let element_end = element.checked_add(token_size)?;
+    if token_size < element_header_size || element_end > bytes.len() {
+        return None;
+    }
+
+    // The pair table, and the two blobs it names that this reads.
+    let pairs = (element_header_size - ELEMENT_HEADER) / 8;
+    let blob = |index: usize| -> Option<&[u8]> {
+        if index >= pairs {
+            return None;
+        }
+        let at = element + ELEMENT_HEADER + index * 8;
+        let offset = u32_at(bytes, at)? as usize;
+        let size = u32_at(bytes, at + 4)? as usize;
+        let start = element.checked_add(offset)?;
+        let end = start.checked_add(size)?;
+        if end > element_end {
+            return None;
+        }
+        bytes.get(start..end)
+    };
+
+    // TokenUser: { u32 SidOffset, u32 Attributes, SID }.
+    let user = blob(TOKEN_USER_PAIR)?;
+    let user_sid = sid_string(user, u32_at(user, 0)? as usize)?;
+    let user_attributes = u32_at(user, 4)?;
+
+    // TokenGroups: { u32 GroupCount, (u32 SidOffset, u32 Attributes)[], SIDs }.
+    let groups_blob = blob(TOKEN_GROUPS_PAIR)?;
+    let count = u32_at(groups_blob, 0)? as usize;
+    let mut groups = Vec::with_capacity(count.min(64));
+    for index in 0..count {
+        let at = 4 + index * 8;
+        let sid = sid_string(groups_blob, u32_at(groups_blob, at)? as usize)?;
+        let attributes = u32_at(groups_blob, at + 4)?;
+        groups.push((sid, attributes));
+    }
+
+    Some(TokenInfo {
+        token_id,
+        token_handle,
+        user_sid,
+        user_attributes,
+        groups,
+    })
+}
+
+/// A `SID` at `offset` in `blob`, rendered as `ConvertSidToStringSidW`
+/// renders it: `S-<revision>-<authority>-<sub-authority>…`, with the 48-bit
+/// identifier authority in decimal when it fits in 32 bits and as `0x` plus
+/// twelve hex digits otherwise, which is the documented rule.
+///
+/// `None` for a shape that is not a SID: a revision other than 1, more than
+/// `SID_MAX_SUB_AUTHORITIES` (15) sub-authorities, or a body that runs past
+/// the blob.
+fn sid_string(blob: &[u8], offset: usize) -> Option<String> {
+    const SID_REVISION: u8 = 1;
+    const SID_MAX_SUB_AUTHORITIES: u8 = 15;
+
+    let head = blob.get(offset..offset.checked_add(8)?)?;
+    let revision = head[0];
+    let sub_authority_count = head[1];
+    if revision != SID_REVISION || sub_authority_count > SID_MAX_SUB_AUTHORITIES {
+        return None;
+    }
+    let authority = head[2..8]
+        .iter()
+        .fold(0u64, |acc, &byte| (acc << 8) | u64::from(byte));
+    let body_end = offset
+        .checked_add(8)?
+        .checked_add(usize::from(sub_authority_count) * 4)?;
+    let body = blob.get(offset + 8..body_end)?;
+
+    let mut text = if authority <= u64::from(u32::MAX) {
+        format!("S-{revision}-{authority}")
+    } else {
+        format!("S-{revision}-0x{authority:012X}")
+    };
+    for sub_authority in body.as_chunks::<4>().0 {
+        let value = u32::from_le_bytes(*sub_authority);
+        text.push('-');
+        text.push_str(&value.to_string());
+    }
+    Some(text)
 }
 
 impl<'a> ProcessTrait for MinidumpLoader<'a>
@@ -1192,6 +1470,11 @@ where
     fn get_architecture(&self) -> ProcessArchitecture {
         self.architecture
     }
+    /// The `HandleDataStream`, when the dump carries one. See
+    /// [`MinidumpLoader::handles`].
+    fn handles(&self) -> Vec<HandleEntry> {
+        MinidumpLoader::handles(self)
+    }
 }
 
 // Also implement for &MinidumpLoader to support borrowing
@@ -1244,6 +1527,12 @@ where
     }
     fn get_architecture(&self) -> ProcessArchitecture {
         <MinidumpLoader<'a> as ProcessTrait>::get_architecture(*self)
+    }
+    // Forwarded for the reason `teb_is_synthetic` is: the trait default is
+    // empty, and a delegating impl that answered empty on its own behalf
+    // would seed nothing from a dump that has a handle table.
+    fn handles(&self) -> Vec<HandleEntry> {
+        <MinidumpLoader<'a> as ProcessTrait>::handles(*self)
     }
 }
 

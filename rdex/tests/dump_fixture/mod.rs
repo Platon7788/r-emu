@@ -30,7 +30,9 @@
 //!
 //! - [`write_dump`] / [`write_dump_with_exception`]: the writer, with the
 //!   caller's own ranges offered through the memory callback and, for the
-//!   second, a `MINIDUMP_EXCEPTION_INFORMATION` passed through.
+//!   second, a `MINIDUMP_EXCEPTION_INFORMATION` passed through. One write at
+//!   a time per process, under a lock — see `ONE_WRITER_AT_A_TIME` for the
+//!   measurement that put it there.
 //! - [`dump_directory`]: where to write them — a per-run directory under
 //!   `CARGO_TARGET_TMPDIR`, named by the caller's prefix, with the directories
 //!   earlier runs of the same caller left behind swept away.
@@ -365,6 +367,29 @@ mod dumps {
         }
     }
 
+    /// One `MiniDumpWriteDump` of this process at a time, across every test
+    /// thread of the binary.
+    ///
+    /// **Measured, 2026-09-18 (hardening wave 4, task 8).** Once
+    /// `minidump_streams_host_oracle.rs` held two fixtures — two `OnceLock`s,
+    /// built by whichever test threads reached them first — the two writers
+    /// overlapped, and the dumps they produced were wrong in a way no
+    /// assertion about *this* fixture could see: in three of five default
+    /// runs one dump's `ThreadNamesStream` named only `main` (the thread that
+    /// had just called `SetThreadDescription` on itself was missing), and in
+    /// one the stream was absent from the directory altogether. Under
+    /// `--test-threads=1`, and under this lock, zero of eight. The mechanism
+    /// is not claimed here beyond what the API documents: each writer
+    /// suspends every other thread of the process for the duration of its
+    /// call, and two writers therefore suspend each other. A dump is a
+    /// statement about the whole process, so the whole process writes one at
+    /// a time.
+    ///
+    /// Held across the file open, the write and the close, and never across
+    /// anything that waits on another test thread, so it cannot deadlock: a
+    /// writer never waits for the threads it suspends.
+    static ONE_WRITER_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A NUL-terminated UTF-16 string, as every `*W` API wants one.
     pub fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -463,6 +488,11 @@ mod dumps {
             unsafe { std::mem::transmute(system_export("dbghelp.dll", c"MiniDumpWriteDump")) };
 
         let wide_path = wide(&path.to_string_lossy());
+        // A writer that panicked (a failed assertion below) poisons the lock;
+        // the next writer proceeds, since nothing shared was left half-done.
+        let _one_at_a_time = ONE_WRITER_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // SAFETY: host calls. The file handle is checked and closed on both
         // paths; `state` lives on this frame across the whole call, which is the
         // only window in which the callback can reach it; `exception` is the

@@ -50,7 +50,7 @@ pub use address_space::{
 pub use execution_controller::{ExecutionController, ExecutionHooks};
 pub use executor::{FunctionExecutor, Win32CallOutcome};
 pub use fastcall::{ArgumentType, CallingConvention, FName, FString, MarshalledCall, ReturnKind};
-pub use minidump_loader::{ExceptionRecord, MinidumpLoader, ThreadInfo, Wow64View};
+pub use minidump_loader::{ExceptionRecord, MinidumpLoader, ThreadInfo, TokenInfo, Wow64View};
 pub use minidump_memory::{MinidumpMemory, protection_to_permission};
 pub use minidump_streams::{
     JobCommitUsage, ProcessVmCounters, SystemBasicInfo, SystemBasicPerformanceInfo,
@@ -82,7 +82,9 @@ pub use pe_resources::{
     read_pe_resources,
 };
 pub use peb::{SYNTHETIC_PEB_SIZE, SyntheticPeb};
-pub use process_trait::{DynamicFunctionTable, ModuleInfo, ProcessArchitecture, ProcessTrait};
+pub use process_trait::{
+    DynamicFunctionTable, HandleEntry, ModuleInfo, ProcessArchitecture, ProcessTrait,
+};
 pub use syscall::{CallAbi, GuestEngine, NtStatus, SyscallDispatcher};
 pub use thread_context::{ThreadContext, apply_thread_context};
 pub use vm_context::{VMContext, call_site_rsp};
