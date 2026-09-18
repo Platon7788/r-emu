@@ -124,9 +124,39 @@ A leaf function (no entry) is the caller's rule, not this function's: the dispat
 
 ---
 
+### Task 7: VectRE's block A — the readers it still carries copies of, exposed from rdex (`../VectRE/docs/rdex-requests-2026-09-18.md` items 1, 2, 5, 6, 11)
+
+**Files:**
+- Create: `rdex/src/pe_debug.rs`, `rdex/tests/pe_debug_test.rs`, `docs/VECTRE-REQUESTS-STATUS.md`
+- Modify: `rdex/src/pe_exports.rs` (`read_pe_exports_from_memory`), `rdex/src/pe_image.rs` (`mapped_headers`, `mapped_data_directory` — the shared helper wave 4 deferred; `pe_exception::mapped_exception_directory` and `winapi/resources.rs::MappedImage::at` become callers of it: one PE-header walk instead of three), `rdex/src/pe_symbolizer.rs` (its private RSDS reader moves to `pe_debug.rs` and it calls that), `rdex/src/pe_exception.rs` (`chain_parent`), `rdex/src/process_trait.rs` (`find_module_for_address` returns `ModuleHit`), `rdex/src/lib.rs`, `rdex/tests/pe_exports_test.rs` (extend), `rdex/tests/pe_symbolizer_host_oracle.rs` (extend: the debug directory against `ImageDirectoryEntryToDataEx(IMAGE_DIRECTORY_ENTRY_DEBUG)` entry for entry), `rdex/tests/pe_exception_host_oracle.rs` (extend: `chain_parent` on every chained entry), `rdex/tests/structure_census.rs` (row 6 `DEBUG`: read → **Compared**, `PE_CLASSIFIED_FLOOR` unchanged — the row was already classified; the note names the oracle), `docs/VECTRE-HANDOFF.md` (§1.1/§1.4 list the five with their consumers)
+- Read first: `D:\GitHub\Rust_Projects\VectRE\docs\rdex-requests-2026-09-18.md` block A + items 6 and 11 (each new function's doc names its VectRE consumer); `D:\GitHub\Rust_Projects\VectRE\crates\vect-image\src\exports.rs` and `...\minidump.rs` (`mapped_headers`) — read-only, what they parse today is what the new readers must return; do NOT edit VectRE; `rdex/src/pe_symbolizer.rs:620-680` (the RSDS reader to lift); `rdex/src/pe_exception.rs` (`mapped_exception_directory`, the from-memory bounds discipline: `MAX_IMAGE_SIZE`, every count checked before it sizes anything)
+
+**Interfaces:**
+```rust
+pub fn read_pe_exports_from_memory(memory: &dyn MemoryTrait, base: u64) -> Result<Vec<PeExport>>;   // same PeExport as read_pe_exports; ceilings named: NumberOfFunctions/NumberOfNames <= 1_000_000, a name <= 4096 bytes
+pub struct MappedHeaders { pub is_64_bit: bool, pub entry_rva: u32, pub size_of_image: u32, pub number_of_directories: u32, pub optional_header_rva: u32, pub section_count: u16 }
+pub fn mapped_headers(memory: &dyn MemoryTrait, base: u64) -> Result<MappedHeaders>;                 // refuses by name: no MZ, no PE, magic not 0x10b/0x20b, SizeOfImage > MAX_IMAGE_SIZE
+pub fn mapped_data_directory(memory: &dyn MemoryTrait, base: u64, index: usize) -> Result<Option<(u32, u32)>>; // None when index >= NumberOfRvaAndSizes or the entry is (0, 0)
+pub struct DebugEntry { pub kind: u32 /* IMAGE_DEBUG_TYPE_* */, pub rva: u32, pub file_offset: u32, pub size: u32, pub time_date_stamp: u32, pub payload: DebugPayload }
+pub enum DebugPayload { CodeView(PdbInfo /* the existing type: guid, age, path */), Pogo(Vec<(u32, u32, String)>), Repro(Vec<u8>), VcFeature([u32; 5]), ExDllCharacteristics(u32), Other(Vec<u8>) /* payload capped at 65536 bytes, named */ }
+pub fn read_pe_debug_directory(image: &PeImage) -> Result<Vec<DebugEntry>>;                          // entries capped at 64, named
+pub fn read_pe_debug_directory_from_memory(memory: &dyn MemoryTrait, base: u64) -> Result<Vec<DebugEntry>>;
+pub fn chain_parent(table: &[PeRuntimeFunction], memory: &dyn MemoryTrait, base: u64, index: usize) -> Result<Option<usize>>; // the index of the primary a UNW_FLAG_CHAININFO fragment belongs to (follows the chain to its end, depth 32 as read_unwind_info); None for a primary
+pub struct ModuleHit { pub name: String, pub base: u64, pub offset: u64 }                            // find_module_for_address returns this; the (name, base, offset) tuple is gone
+```
+`find_module_for_address` is in VectRE's import list (`process_trait::*`); the re-type is what item 5 asks for by name, so the commit carries `breaking: find_module_for_address returns ModuleHit; VectRE asked for it (rdex-requests-2026-09-18 §A5)`.
+
+**Why:** VectRE removed its own parsers for everything rdex exposes and is blocked on these five — block A of its list is "what it hit immediately". Items 6 and 11 ride along because they are the same shape: lift a private reader, expose a value the reader already computes.
+
+- [ ] **Step 1: Oracles red first.** (a) `read_pe_exports_from_memory` on the four System32 DLLs mapped as `PeProcess` equals `read_pe_exports` on the file entry for entry, and `GetProcAddress` for every named export (the symbolizer oracle's discipline); (b) `mapped_headers`/`mapped_data_directory` equal the file-side `PeImage` accessors on the same DLLs and the host's `ImageNtHeader`/`ImageDirectoryEntryToDataEx` for every index 0..16; (c) the debug directory equals `ImageDirectoryEntryToDataEx(IMAGE_DIRECTORY_ENTRY_DEBUG)` entry for entry, and the CodeView payload equals what `PeSymbolizer::get_pdb_info` reports — one reader now, so they cannot differ; (d) `chain_parent` on every chained entry of the four DLLs: the parent is a primary (its own info is not chained) and the host's `RtlLookupFunctionEntry` on the fragment's `begin` answers the fragment, not the parent (the chain is data, not lookup). Red on the old tree: the functions do not exist (quote the compile error).
+- [ ] **Step 2: The readers.** One PE-header walk (`mapped_headers`) that the three existing walkers call. Rule 3: (a) exports-from-memory reading `AddressOfNameOrdinals` as u32 → red; (b) `mapped_data_directory` ignoring `NumberOfRvaAndSizes` → red on a fixture declaring 8 directories; (c) RSDS `age` read from the wrong offset → red against the host; (d) `chain_parent` stopping one hop early on a two-deep chain fixture → red; (e) `ModuleHit.offset` returned as the size → red (the handoff's trap, now a field name and a test).
+- [ ] **Step 3: Census, docs, commit.** `structure_census.rs` row 6 note names the oracle (dated); `docs/VECTRE-HANDOFF.md` §1.1/§1.4 list the five with their consumers; `docs/VECTRE-REQUESTS-STATUS.md` is a table `item → rdex function → commit → status` for all 29 items of the requests file (1, 2, 5, 6, 11 done here; the rest "wave 6" with the task number from `2026-09-18-vectre-requests-wave-6.md`). Commit: `rdex: exports, headers and data directories out of guest memory, the debug directory public, chain parents, and find_module_for_address returns a named struct — VectRE's block A (breaking: find_module_for_address returns ModuleHit; VectRE asked for it, rdex-requests-2026-09-18 §A5)`.
+
+---
+
 ## Dispatch order
 
-Wave A (parallel): Task 1 (unwinder), Task 5 (record + consolidations) — disjoint files. Wave B: Task 2 (shims over Task 1) and Task 3 (dispatcher; needs Task 1, extends Task 2's `RtlUnwindEx`) — Task 2 first, Task 3 right after (sequential, same files). Wave C: Task 6 (32-bit). **Task 4 runs at night**, whenever no wave is active, one file per invocation — it holds the build lock. Then: bench + digest if `remu64/src` moved (Task 4 may add tests only; the dispatcher lives in rdex), docs, final whole-branch review, one fix wave, push.
+Wave A (parallel): Task 1 (unwinder), Task 5 (record + consolidations) — disjoint files. Wave B: Task 2 (shims over Task 1) and Task 3 (dispatcher; needs Task 1, extends Task 2's `RtlUnwindEx`) — Task 2 first, Task 3 right after (sequential, same files). Wave C (parallel): Task 6 (32-bit) and Task 7 (VectRE block A — added 2026-09-18 on the owner's instruction after `D:\GitHub\Rust_Projects\VectRE\docs\rdex-requests-2026-09-18.md` arrived; disjoint from Task 6: PE readers vs the 32-bit dispatcher; the rest of that file is `docs/superpowers/plans/2026-09-18-vectre-requests-wave-6.md`). **Task 4 runs at night**, whenever no wave is active, one file per invocation — it holds the build lock. Then: bench + digest if `remu64/src` moved (Task 4 may add tests only; the dispatcher lives in rdex), docs, final whole-branch review, one fix wave, push.
 
 ## Out of scope, and why
 

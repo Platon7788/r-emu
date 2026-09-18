@@ -18,7 +18,7 @@
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | детали по ISA и производительности; **не** порядок работ |
 | [`docs/plans/dual-architecture.md`](docs/plans/dual-architecture.md) | 32 бита, загрузка PE, стенд девиртуализации; исполнялся через очередь production.md (Stage 4–6, X-пункты) — не порядок работ |
 | `docs/research/…` | датированные исследования; цифры — дерево на дату файла, живые числа печатают команды |
-| `docs/superpowers/plans/2026-09-17-hardening-wave-2.md`, `2026-09-18-hardening-wave-3.md`, `2026-09-18-hardening-wave-4.md`, `2026-09-18-hardening-wave-5.md` | планы волн 2–5 (2, 3, 4 — COMPLETE; 5 — следующая: исключения доходят до гостя) |
+| `docs/superpowers/plans/2026-09-17-hardening-wave-2.md`, `2026-09-18-hardening-wave-3.md`, `2026-09-18-hardening-wave-4.md`, `2026-09-18-hardening-wave-5.md`, `2026-09-18-vectre-requests-wave-6.md` | планы волн 2–6 (2, 3, 4 — COMPLETE; 5 — в работе: исключения доходят до гостя + блок A запросов VectRE (T7); 6 — запросы VectRE `D:\GitHub\Rust_Projects\VectRE\docsdex-requests-2026-09-18.md`, пункты 3–29, в порядке приоритета потребителя) |
 | `docs/plans/stage2-*.md`, `stage3a-debt.md` | история, баннер COMPLETE |
 | [`CLAUDE.md`](CLAUDE.md) | как собирать/тестировать; правила оракула и gate (gitignored — есть только в рабочем чекауте) |
 
