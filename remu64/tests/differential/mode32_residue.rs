@@ -57,35 +57,18 @@
 #![cfg(test)]
 
 use iced_x86::code_asm::*;
-use iced_x86::{Code, Decoder, DecoderOptions, Encoder, Instruction, OpKind, Register};
+use iced_x86::{Code, Encoder, Instruction, OpKind, Register};
 
 use crate::mode32::host_supports_mode32;
+// Re-exported rather than merely imported: `subject32` was defined here until
+// the 2026-09-18 hygiene pass moved it to `mode32.rs`, and a sibling file
+// written against this path in the same wave still spells
+// `crate::mode32_residue::subject32`. The re-export keeps that compiling
+// across the merge; the next hygiene pass can drop it and point the last
+// importer at `crate::mode32` directly.
+pub(crate) use crate::mode32::subject32;
 use crate::x87_mode32::erase_env_and_fip;
 use crate::{Case, Harness, X87_DST, X87_SRC_A, X87_SRC_B, asm32};
-
-/// Assemble at bitness 32 and check that every `Code` the case is about is in
-/// the blob — the `x87_mode32.rs::subject32` check, for the same reason: a
-/// blob built by the 64-bit assembler would hand both engines bytes that mean
-/// something else, and they would agree about it.
-pub(crate) fn subject32(bytes: &[u8], name: &str, subjects: &[Code]) {
-    let mut decoder = Decoder::with_ip(32, bytes, 0, DecoderOptions::NONE);
-    let mut seen = Vec::new();
-    while decoder.can_decode() {
-        let insn = decoder.decode();
-        assert!(
-            !insn.is_invalid(),
-            "{name}: byte {} of the blob does not decode as 32-bit code",
-            insn.ip()
-        );
-        seen.push(insn.code());
-    }
-    for subject in subjects {
-        assert!(
-            seen.contains(subject),
-            "{name}: {subject:?} is not in the blob, which decodes as {seen:?}"
-        );
-    }
-}
 
 // ---------------------------------------------------------------------------
 // The faulting rows

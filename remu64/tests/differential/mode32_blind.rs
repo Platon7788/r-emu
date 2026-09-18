@@ -124,7 +124,7 @@ use iced_x86::code_asm::*;
 use iced_x86::{Code, Decoder, DecoderOptions, OpKind, Register};
 
 use crate::mode32::host_supports_mode32;
-use crate::mode32_residue::subject32;
+use crate::mode32::subject32;
 use crate::state::{RBP_INDEX, RBX_INDEX, RCX_INDEX, RDI_INDEX, RSI_INDEX};
 use crate::{Case, Harness, Mode32Reach, asm32};
 

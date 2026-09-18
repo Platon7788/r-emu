@@ -601,6 +601,7 @@ mod faults;
 mod final_forms;
 mod floats;
 mod fma;
+mod legacy_shift_count;
 mod legacy_sse_wide;
 mod mode32;
 mod mode32_blind;

@@ -1,4 +1,6 @@
-//! `VZEROUPPER` and `VZEROALL` outside 64-bit mode reach `YMM0`–`YMM7` only.
+//! `VZEROUPPER` and `VZEROALL` outside 64-bit mode reach `YMM0`–`YMM7` only —
+//! at `Mode32` and at `Mode16`, since the SDM's condition is the mode the
+//! instruction is *not* in.
 //!
 //! SDM Vol. 2C, `VZEROUPPER`: "In 64-bit mode, the instruction zeroes the
 //! upper 128 bits of YMM0–YMM15. In 32-bit mode, the instruction zeroes the
@@ -112,6 +114,49 @@ fn vzeroall_in_mode32_leaves_ymm8_to_ymm15_alone() {
                 got,
                 payload(i),
                 "vzeroall (Mode32) modified {reg:?}; the SDM says YMM8-YMM15 are not modified outside 64-bit mode"
+            );
+        }
+    }
+}
+
+/// The 16-bit arm: the SDM's sentence is "outside 64-bit mode", not "in
+/// 32-bit mode", and the engine's `vzero_register_count` folds `Mode16` into
+/// the `Mode32` arm of one `match`. That fold is what this pins — a
+/// three-arm rewrite that gave `Mode16` sixteen would be twin-invisible for
+/// the same reason the Mode32 defect was, and no Mode16 oracle exists to
+/// catch it. Same seed, same assertions as the two Mode32 tests; the engine
+/// needs nothing extra to run a VEX encoding at `Mode16`.
+#[test]
+fn vzeroupper_and_vzeroall_in_mode16_leave_ymm8_to_ymm15_alone() {
+    let mut e = seeded(EngineMode::Mode16);
+    run(&mut e, &VZEROUPPER);
+    for (i, reg) in YMMS.iter().enumerate() {
+        let [lo, hi] = e.ymm_read(*reg);
+        let [seed_lo, seed_hi] = payload(i);
+        assert_eq!(
+            lo, seed_lo,
+            "vzeroupper (Mode16) changed the low half of {reg:?}"
+        );
+        if i < 8 {
+            assert_eq!(hi, 0, "vzeroupper (Mode16) left the upper half of {reg:?}");
+        } else {
+            assert_eq!(
+                hi, seed_hi,
+                "vzeroupper (Mode16) zeroed the upper half of {reg:?}; the SDM says YMM8-YMM15 are not modified outside 64-bit mode"
+            );
+        }
+    }
+    let mut e = seeded(EngineMode::Mode16);
+    run(&mut e, &VZEROALL);
+    for (i, reg) in YMMS.iter().enumerate() {
+        let got = e.ymm_read(*reg);
+        if i < 8 {
+            assert_eq!(got, [0, 0], "vzeroall (Mode16) left {reg:?} non-zero");
+        } else {
+            assert_eq!(
+                got,
+                payload(i),
+                "vzeroall (Mode16) modified {reg:?}; the SDM says YMM8-YMM15 are not modified outside 64-bit mode"
             );
         }
     }

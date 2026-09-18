@@ -127,7 +127,7 @@ fn row(name: &str, lanes: u32, code: Code, bytes: Vec<u8>) -> Form {
 /// Derived from the handler rather than from the plan — this is the output of
 /// `grep -n "execute_vex_shift(inst" remu64/src/engine/instructions/avx2_integer.rs`
 /// on 2026-09-17, eight lines, each with an xmm and a ymm VEX form whose
-/// count operand is `xmm/m128`. [`the_roster_is_the_sixteen_rows_the_handler_dispatches`]
+/// count operand is `xmm/m128`. [`the_roster_is_two_rows_per_mnemonic_the_handler_dispatches`]
 /// holds the file to that count, so a ninth mnemonic routed through
 /// `execute_vex_shift` without a row here goes red by number.
 fn roster() -> Vec<Form> {
@@ -239,7 +239,7 @@ fn roster() -> Vec<Form> {
 /// The whole directory rather than `avx2_integer.rs` alone, where the eight
 /// live today: a call site that moved to a sibling file would otherwise leave
 /// a fixed-file count reading zero, and a count of zero is what a renamed
-/// helper reads too — which is why [`the_roster_is_the_sixteen_rows_the_handler_dispatches`]
+/// helper reads too — which is why [`the_roster_is_two_rows_per_mnemonic_the_handler_dispatches`]
 /// also pins the count itself to eight and names the file. Same pattern as
 /// `legacy_sse_wide.rs`'s `every_legacy_write_family_has_a_representative`.
 ///
@@ -313,7 +313,7 @@ fn the_ymm_forms_read_their_count_from_memory() {
 /// removed, or the helper renamed so that the scan matches nothing, is red
 /// with the file named rather than a roster that quietly shrank to match.
 #[test]
-fn the_roster_is_the_sixteen_rows_the_handler_dispatches() {
+fn the_roster_is_two_rows_per_mnemonic_the_handler_dispatches() {
     let dispatched = dispatched_mnemonics();
     assert_eq!(
         dispatched, DISPATCHED,

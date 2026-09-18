@@ -934,7 +934,18 @@ const TWIN_DEEP_DEPTH: usize = 4;
 /// stops asking. The two waves moved this number in opposite directions in
 /// the same day — sixteen up for blobs added, seven down for rows closed —
 /// and the merged tree is where the census measured 1,872.
-const TWIN_PROBE_EXECUTIONS_FLOOR: usize = 1872;
+///
+/// **1,880 after `legacy_shift_count.rs`**, up by eight: the eight legacy
+/// `P{SLL,SRL,SRA}{W,D,Q} xmm, xmm/m128` rows, each a `Code` that
+/// `packed.rs::packed_shift` already covers with a register count and that
+/// now has a second blob with the count in memory — `psllw xmm0,
+/// [rsp+X87_SRC_A]` against `psllw xmm0, xmm1`. The `vex_shift_count.rs`
+/// step again, for the other reader — the eight legacy forms go through
+/// `packed_misc.rs::packed_shift_count`, not `read_vex_shift_count`, and had
+/// no memory-count blob of their own: no row and no encoding joined the
+/// covered set, and the eight `CODE32` twins are asked with one more blob
+/// apiece, this one exercising the memory-operand path in both modes.
+const TWIN_PROBE_EXECUTIONS_FLOOR: usize = 1880;
 
 /// The floor on rows the probe ran to [`TWIN_DEEP_DEPTH`] blobs or more.
 ///
@@ -3279,7 +3290,13 @@ const HAND_WRITTEN_BINARY_FLOOR: usize = 123;
 /// `tests/popf_rf_clear_test.rs`: `Popfw` at `CODE32` and `Push_imm16` at
 /// `CODE64` -- the 16-bit pop, and the word push that feeds it, each at the
 /// one bitness no hand-written test had executed it at before.
-const HAND_WRITTEN_ROW_FLOOR: usize = 1129;
+/// **1,131, measured on 2026-09-18** (hardening wave 3, task 2): the `Mode16`
+/// arm of `tests/vzero_mode32_scope_test.rs` executes `VEX_Vzeroupper` and
+/// `VEX_Vzeroall` at `CODE16`, a tag the sink writes for a `Mode16` engine and
+/// that no hand-written test had put those two encodings under before. The
+/// oracle has no Mode16 excursion, so these two rows are hand-written coverage
+/// only, which is what this floor counts.
+const HAND_WRITTEN_ROW_FLOOR: usize = 1131;
 
 /// The ceiling on how many distinct encodings any **one** hand-written test
 /// binary may execute.

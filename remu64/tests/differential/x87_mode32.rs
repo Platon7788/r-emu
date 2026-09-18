@@ -89,11 +89,9 @@
 #![cfg(test)]
 
 use iced_x86::code_asm::*;
-use iced_x86::{
-    Code, Decoder, DecoderOptions, Instruction, MemoryOperand, Register as IcedRegister,
-};
+use iced_x86::{Code, Instruction, MemoryOperand, Register as IcedRegister};
 
-use crate::mode32::host_supports_mode32;
+use crate::mode32::{host_supports_mode32, subject32};
 use crate::state::{RAX_INDEX, RBX_INDEX};
 use crate::{
     BRANCH_NOT_TAKEN, BRANCH_TAKEN, CF, Case, Harness, Mode32Reach, OF, PF, SF, X87_DST, X87_ENV,
@@ -117,50 +115,6 @@ const X87_ENV2: i32 = X87_SAVE2 + 0x70;
 const X87_BCD: i32 = X87_ENV2 + 0x20;
 /// Where the same case builds the 64-bit integer it starts from.
 const X87_BCD_SRC: i32 = X87_BCD + 0x10;
-
-/// Assemble at bitness 32, check the blob is whole 32-bit code and that the
-/// encodings the case is *about* are in it, and build the case.
-///
-/// Weaker than `stack32::verify_codes32`, which pins the whole decode, and
-/// deliberately: these are ten- and twenty-instruction sequences whose
-/// scaffolding — the control-word stores, the erasures, the witness tails — is
-/// not what the case claims, and a hand-written list of thirty `Code`s per case
-/// is a second thing to keep in step rather than a second check. What the two
-/// forms guard against is the same and is guarded here: that the bytes are
-/// **32-bit code** and that the encoding under test is one of them. A blob
-/// built with the 64-bit assembler fails both halves — its ModRM for
-/// `[rsp+disp]` is a different SIB and its `Code`s come back as the 64-bit
-/// variants — and that is the one way a Mode32 roster fails silently, because
-/// both engines would run the wrong bytes and agree about them.
-fn subject32(bytes: &[u8], name: &str, subjects: &[Code]) {
-    let mut decoder = Decoder::with_ip(32, bytes, 0, DecoderOptions::NONE);
-    let mut seen = Vec::new();
-    let mut covered = 0usize;
-    while decoder.can_decode() {
-        let insn = decoder.decode();
-        assert_ne!(
-            insn.code(),
-            Code::INVALID,
-            "{name}: byte {} does not start a 32-bit instruction",
-            insn.ip()
-        );
-        covered += insn.len();
-        seen.push(insn.code());
-    }
-    assert_eq!(
-        covered,
-        bytes.len(),
-        "{name}: {covered} of {} bytes decode as whole 32-bit instructions",
-        bytes.len()
-    );
-    for want in subjects {
-        assert!(
-            seen.contains(want),
-            "{name}: {want:?} is not in this blob when it is read as 32-bit \
-             code — it decoded as {seen:?}"
-        );
-    }
-}
 
 /// Build one Mode32 x87 case: assemble at bitness 32, pin the subjects, wrap.
 fn seq(

@@ -39,6 +39,8 @@
 use std::arch::asm;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use iced_x86::{Code, Decoder, DecoderOptions};
+
 /// The selector a compatibility-mode excursion far-jumps through: Windows'
 /// user-mode 32-bit code segment, `KGDT64_R3_CMCODE`.
 ///
@@ -149,6 +151,50 @@ pub(crate) fn host_supports_mode32() -> bool {
         is_mode32_code_segment(lar(COMPAT32_CS)),
         std::env::var("REMU64_REQUIRE_MODE32").as_deref() == Ok("1"),
     )
+}
+
+/// Assemble at bitness 32 and check that every `Code` the case is about is in
+/// the blob. The one definition for every Mode32 roster — `x87_mode32.rs`,
+/// `mode32_residue.rs` and `mode32_blind.rs` all import it from here — for
+/// the same reason in each: a blob built by the 64-bit assembler would hand
+/// both engines bytes that mean something else, and they would agree about
+/// it. Its ModRM for `[rsp+disp]` is a different SIB and its `Code`s come
+/// back as the 64-bit variants, and that is the one way a Mode32 roster fails
+/// silently.
+///
+/// Weaker than `stack32::verify_codes32`, which pins the whole decode, and
+/// deliberately: the x87 rosters are ten- and twenty-instruction sequences
+/// whose scaffolding — the control-word stores, the erasures, the witness
+/// tails — is not what the case claims, and a hand-written list of thirty
+/// `Code`s per case is a second thing to keep in step rather than a second
+/// check. What the two forms guard against is the same and is guarded here:
+/// that the bytes are **32-bit code** and that the encoding under test is one
+/// of them.
+///
+/// One definition since the 2026-09-18 hygiene pass; `x87_mode32.rs` and
+/// `mode32_residue.rs` each carried their own. The x87 copy also summed the
+/// decoded lengths against `bytes.len()`, which cannot differ once every
+/// decode is non-`INVALID` — the loop runs to the end of the blob and a valid
+/// instruction's `len()` is what it consumed — so nothing was lost in keeping
+/// the shorter body.
+pub(crate) fn subject32(bytes: &[u8], name: &str, subjects: &[Code]) {
+    let mut decoder = Decoder::with_ip(32, bytes, 0, DecoderOptions::NONE);
+    let mut seen = Vec::new();
+    while decoder.can_decode() {
+        let insn = decoder.decode();
+        assert!(
+            !insn.is_invalid(),
+            "{name}: byte {} of the blob does not decode as 32-bit code",
+            insn.ip()
+        );
+        seen.push(insn.code());
+    }
+    for subject in subjects {
+        assert!(
+            seen.contains(subject),
+            "{name}: {subject:?} is not in the blob, which decodes as {seen:?}"
+        );
+    }
 }
 
 /// The decision behind `host_supports_mode32`, taking both inputs as arguments
