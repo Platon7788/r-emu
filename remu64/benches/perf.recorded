@@ -740,7 +740,15 @@
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
 measured: 2026-09-18, the commit this file is part of (wave 2 merged on top of 2318f3c), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: 10ed2eed356f93ad 39
+engine-digest: a265b712a99794b9 39
+note: Re-digested on 2026-09-18 (hardening wave 5, after task 2's oracle found
+note: it): `execute_call` in `control_flow.rs` now evaluates its operand
+note: before pushing the return address (SDM order) -- `call [rsp+disp]` read
+note: one slot low and a faulting operand left RSP moved. Two statements
+note: swapped, no new work on the path; CALL is in none of hot_loop /
+note: straight_line / cold_line (ALU, branch and memory mixes -- the benches
+note: source has no call), and decode / fetch reach no handler. Not re-taken;
+note: the full bench is owed at the end of wave 5 on an idle host.
 note: Re-digested on 2026-09-18 (hardening wave 4, task 1): `execute_pushfq`
 note: masks RF and VM out of the 32- and 64-bit stored image (SDM PUSHF
 note: Operation), one AND on a path no workload runs -- PUSHF is in none of

@@ -319,15 +319,21 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         let slot = near_call_ret_width(inst);
         let sp_width = self.engine.stack_width();
 
+        // The target is fetched before the return address is pushed (SDM,
+        // CALL: the operand is evaluated with the stack pointer as it was on
+        // entry). A `call qword ptr [rsp+disp]` addresses its slot through
+        // the register the push is about to move, so the order is observable:
+        // pushing first read one slot lower, and a memory operand that
+        // faulted left RSP already moved. Pinned by the differential case
+        // `call qword [rsp+disp]` in `transfers.rs` (2026-09-18).
+        let target = self.read_operand(inst, 0)?;
+
         // Push return address onto stack
         let return_addr = inst.next_ip();
         let sp = mask_to_width(self.engine.cpu.read_reg(Register::RSP), sp_width);
         let new_sp = mask_to_width(sp.wrapping_sub(slot as u64), sp_width);
         self.write_stack_reg(Register::RSP, new_sp, sp_width);
         self.write_memory_sized(new_sp, return_addr, slot)?;
-
-        // Get target address (handles NearBranch16/32/64, Memory, and Register operands)
-        let target = self.read_operand(inst, 0)?;
 
         // Update RIP to target
         self.engine.cpu.write_reg(Register::RIP, target);

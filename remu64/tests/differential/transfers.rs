@@ -350,6 +350,49 @@ fn indirect_call_through_memory() {
     h.finish();
 }
 
+/// `call qword ptr [rsp + disp]`: the target slot is addressed through the
+/// stack pointer the CALL itself is about to move. The SDM evaluates the
+/// operand before the push (the return address is pushed *after* the target
+/// is fetched), so the slot is read at the entry RSP; an engine that pushes
+/// first reads one slot lower. The case plants a decoy target there — a
+/// landing that marks `BRANCH_NOT_TAKEN` — so the two orders diverge in the
+/// witness rather than in a fault. Found by wave 5 task 2's oracle stubs,
+/// which had to use RIP-relative slots to get past it (2026-09-18).
+#[test]
+fn indirect_call_through_memory_addressed_by_rsp() {
+    let insn = sequence(|a, end| {
+        let mut callee = a.create_label();
+        let mut decoy = a.create_label();
+        a.lea(r10, qword_ptr(callee))?;
+        a.lea(r11, qword_ptr(decoy))?;
+        a.mov(qword_ptr(r12 + TABLE), r10)?;
+        a.mov(qword_ptr(r12 + TABLE - 8), r11)?;
+        a.call(qword_ptr(rsp + TABLE))?;
+        a.mov(qword_ptr(r12 + RET_SLOT), r14)?;
+        a.mov(qword_ptr(r12 + TABLE), 0i32)?;
+        a.mov(qword_ptr(r12 + TABLE - 8), 0i32)?;
+        a.jmp(end)?;
+
+        a.set_label(&mut callee)?;
+        callee_records(a, BRANCH_TAKEN)?;
+        a.ret()?;
+
+        // Reached only through the slot below the intended one: the return
+        // address it was called with is discarded, the witness says so.
+        a.set_label(&mut decoy)?;
+        a.mov(r15, BRANCH_NOT_TAKEN)?;
+        a.mov(r14, 0i64)?;
+        a.add(rsp, 8)?;
+        a.mov(qword_ptr(r12 + RET_SLOT), 0i32)?;
+        a.mov(qword_ptr(r12 + TABLE), 0i32)?;
+        a.mov(qword_ptr(r12 + TABLE - 8), 0i32)?;
+        a.jmp(end)
+    });
+    let mut h = Harness::new();
+    h.run_all(vec![fixed("call qword [rsp+disp]", insn)]);
+    h.finish();
+}
+
 #[test]
 fn indirect_jump_through_a_register() {
     let insn = sequence(|a, end| {
