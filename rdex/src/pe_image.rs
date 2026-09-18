@@ -727,6 +727,43 @@ impl PeImage {
         &self.image
     }
 
+    /// Overwrite `bytes.len()` bytes of the mapped image at `rva`.
+    ///
+    /// Crate-private, and used by exactly one caller: [`crate::PeProcess`]
+    /// initialising the `/GS` security cookie, which is the one thing the
+    /// Windows loader writes into an image at load that is neither a base
+    /// relocation nor the `ImageBase` rewrite above. It goes into the flat
+    /// buffer rather than into a memory the process hands out for the same
+    /// reason relocations do — see the header of [`crate::pe_process`]: the
+    /// buffer is the *base* of the copy-on-write memory an executor runs
+    /// against, so a value written here survives `reset_for_reuse`, and a
+    /// value written into the overlay would not.
+    ///
+    /// Refuses a range that leaves the image rather than truncating it.
+    pub(crate) fn write_at_rva(&mut self, rva: u64, bytes: &[u8]) -> Result<()> {
+        let start = usize::try_from(rva)
+            .ok()
+            .filter(|&start| start <= self.image.len())
+            .ok_or_else(|| {
+                anyhow!(
+                    "RVA {rva:#x} is outside the mapped image ({:#x} bytes)",
+                    self.image.len()
+                )
+            })?;
+        let end = start
+            .checked_add(bytes.len())
+            .filter(|&end| end <= self.image.len());
+        let Some(end) = end else {
+            bail!(
+                "{} bytes at RVA {rva:#x} run past the mapped image ({:#x} bytes)",
+                bytes.len(),
+                self.image.len()
+            );
+        };
+        self.image[start..end].copy_from_slice(bytes);
+        Ok(())
+    }
+
     /// Where `OptionalHeader.ImageBase` sits in the mapped image, as
     /// `(rva, width)`.
     ///

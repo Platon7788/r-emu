@@ -37,6 +37,12 @@ pub const RELOC_RVA: u32 = 0x4000;
 /// refused by `PeImage`'s overlapping-section check, by name, rather than
 /// have one table silently land on the other.
 pub const PDATA_RVA: u32 = RELOC_RVA;
+/// Where the load configuration directory goes: `.rdata`'s page, which is
+/// where a linker puts `_load_config_used`. A fixture that carries a load
+/// config carries no import directory — both would be a `.rdata` at the same
+/// RVA, and `PeImage`'s overlapping-section check refuses that by name rather
+/// than letting one table land on the other.
+pub const LOAD_CONFIG_RVA: u32 = RDATA_RVA;
 /// One past the last section.
 pub const SIZE_OF_IMAGE: u32 = 0x5000;
 
@@ -60,6 +66,7 @@ pub const DIRECTORY_EXPORT: usize = 0;
 pub const DIRECTORY_IMPORT: usize = 1;
 pub const DIRECTORY_EXCEPTION: usize = 3;
 pub const DIRECTORY_BASERELOC: usize = 5;
+pub const DIRECTORY_LOAD_CONFIG: usize = 10;
 pub const DIRECTORY_DELAY_IMPORT: usize = 13;
 
 /// `IMAGE_DELAYLOAD_DESCRIPTOR.Attributes` bit 0: every field is an RVA.
@@ -529,6 +536,74 @@ pub fn build_exception_blob(entries: &[(u32, u32, u32)]) -> Vec<u8> {
     bytes
 }
 
+/// The fields of an `IMAGE_LOAD_CONFIG_DIRECTORY` a fixture chooses, at
+/// whichever width [`build_load_config_blob`] is asked for.
+///
+/// Every value is written as given — no VA is checked against the image, so
+/// a test can name a cookie outside it and require the refusal.
+#[derive(Clone, Copy, Debug)]
+pub struct LoadConfig {
+    /// The structure's own `Size` field, which is also how long the blob is.
+    pub size: u32,
+    /// `SecurityCookie`, a VA.
+    pub security_cookie: u64,
+    /// `(SEHandlerTable, SEHandlerCount)`.
+    pub se_handler_table: (u64, u64),
+    /// `GuardCFCheckFunctionPointer`, a VA.
+    pub guard_cf_check_function_pointer: u64,
+    /// `(GuardCFFunctionTable, GuardCFFunctionCount)`.
+    pub guard_cf_function_table: (u64, u64),
+    /// `GuardFlags`.
+    pub guard_flags: u32,
+}
+
+/// `sizeof(IMAGE_LOAD_CONFIG_DIRECTORY32)` up to and including `GuardFlags`.
+pub const LOAD_CONFIG_32_THROUGH_GUARD_FLAGS: u32 = 0x5C;
+/// `sizeof(IMAGE_LOAD_CONFIG_DIRECTORY64)` up to and including `GuardFlags`.
+pub const LOAD_CONFIG_64_THROUGH_GUARD_FLAGS: u32 = 0x94;
+
+/// Lay out an `IMAGE_LOAD_CONFIG_DIRECTORY32` (`is_64_bit == false`) or
+/// `IMAGE_LOAD_CONFIG_DIRECTORY64` of exactly `config.size` bytes, each field
+/// at its `winnt.h` offset, written only when `size` covers the whole of it.
+///
+/// The offsets are stated here a second time, independently of the reader
+/// under test, on purpose: a reader and a fixture that shared one table of
+/// offsets would agree with each other whatever the table said. These are
+/// the ones quoted in `pe_load_config.rs`'s module doc, from
+/// `winnt.h` 10.0.28000.0.
+///
+/// The blob is `size` bytes long, so `Fixture::load_config` declares a
+/// directory of exactly that size. A test that wants a structure claiming more
+/// than its directory truncates the blob after building it; the bytes the
+/// structure then claims past the blob are the section's zero fill.
+pub fn build_load_config_blob(is_64_bit: bool, config: &LoadConfig) -> Vec<u8> {
+    let mut bytes = vec![0u8; config.size as usize];
+    write32(&mut bytes, 0, config.size);
+    let mut put = |at: usize, width: usize, value: u64| {
+        if at + width <= bytes.len() {
+            bytes[at..at + width].copy_from_slice(&value.to_le_bytes()[..width]);
+        }
+    };
+    if is_64_bit {
+        put(0x58, 8, config.security_cookie);
+        put(0x60, 8, config.se_handler_table.0);
+        put(0x68, 8, config.se_handler_table.1);
+        put(0x70, 8, config.guard_cf_check_function_pointer);
+        put(0x80, 8, config.guard_cf_function_table.0);
+        put(0x88, 8, config.guard_cf_function_table.1);
+        put(0x90, 4, u64::from(config.guard_flags));
+    } else {
+        put(0x3C, 4, config.security_cookie);
+        put(0x40, 4, config.se_handler_table.0);
+        put(0x44, 4, config.se_handler_table.1);
+        put(0x48, 4, config.guard_cf_check_function_pointer);
+        put(0x50, 4, config.guard_cf_function_table.0);
+        put(0x54, 4, config.guard_cf_function_table.1);
+        put(0x58, 4, u64::from(config.guard_flags));
+    }
+    bytes
+}
+
 /// One section as the builder will place it.
 pub struct Section {
     pub name: &'static str,
@@ -680,6 +755,24 @@ impl Fixture {
         ));
         self.directories
             .push((DIRECTORY_EXCEPTION, rva, blob.len() as u32));
+        self
+    }
+
+    /// Add a load configuration directory from [`build_load_config_blob`], in
+    /// a read-only `.rdata` section at [`LOAD_CONFIG_RVA`], with the
+    /// directory's declared size exactly the blob's length — so a blob
+    /// truncated below the `Size` its first four bytes claim is the
+    /// `jscript9.dll` shape, a directory smaller than its structure, which the
+    /// reader has to read to the structure's `Size` as the loader does.
+    pub fn load_config(mut self, blob: &[u8]) -> Self {
+        self.sections.push(Section::new(
+            ".rdata",
+            LOAD_CONFIG_RVA,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            blob.to_vec(),
+        ));
+        self.directories
+            .push((DIRECTORY_LOAD_CONFIG, LOAD_CONFIG_RVA, blob.len() as u32));
         self
     }
 

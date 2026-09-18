@@ -26,7 +26,11 @@
 //! across a `reset_for_reuse` and requiring the same answer.
 //!
 //! The IAT is deliberately on the *other* side of that line — see
-//! [`crate::pe_imports`] for why, and why the asymmetry is safe.
+//! [`crate::pe_imports`] for why, and why the asymmetry is safe. The `/GS`
+//! security cookie is on *this* side of it, for the same reason relocations
+//! are: [`PeProcess::security_cookie`] is written into the image buffer at
+//! construction, so a guest's `__security_check_cookie` compares against the
+//! same canary before and after a reset.
 //!
 //! # No second `unsafe` block
 //!
@@ -99,6 +103,9 @@ use remu64::memory::{MemoryTrait, OwnedMemory};
 
 use crate::address_space::AddressSpaceLayout;
 use crate::pe_image::{MACHINE_AMD64, MACHINE_I386, PeImage};
+use crate::pe_load_config::{
+    DEFAULT_SECURITY_COOKIE_32, DEFAULT_SECURITY_COOKIE_64, read_pe_load_config,
+};
 use crate::peb::{EXCEPTION_CHAIN_END, SyntheticPeb};
 use crate::process_trait::{ModuleInfo, ProcessArchitecture, ProcessTrait, VmMemory};
 use crate::winapi::TebLayout;
@@ -242,7 +249,7 @@ impl BandRescue {
 /// | every trampoline address must fit in 32 bits | **done** — the *placement* now comes from [`AddressSpaceLayout`] for **this image's** architecture, whose 32-bit trampoline band is `0x7040_0000` with its extent derived from the slot count; the *check* at the store stays, because a loud backstop for an invariant is not redundant with the invariant |
 /// | the relocation type is `HIGHLOW`, not `DIR64` | **done by 5.3, confirmed not re-implemented** — `PeImage::relocate` applies both and refuses every other type by name, and `rewrite_mapped_image_base` refuses a PE32 image asked for a base above 4 GiB rather than truncating the field a guest reads to find itself |
 /// | `LoadLibraryExW` cannot be the oracle for a 32-bit image | **settled, and split.** `LOAD_LIBRARY_AS_IMAGE_RESOURCE` *does* map a 32-bit SysWOW64 image from this 64-bit process, relocated; `DONT_RESOLVE_DLL_REFERENCES` refuses one with `ERROR_BAD_EXE_FORMAT`. So bytes and relocations are hardware-checked here and **page rights are not**. Both halves are assertions in `rdex/tests/pe_process_host_oracle.rs` |
-/// | the TLS directory and load-config are 32-bit structures | **done for TLS** — [`PeImage::tls_directory`] parses it at the image's own width and exposes the callback list without running it, which is what Stage 5's non-goal actually promised. **The load config is parsed nowhere at any width**, and nothing in the crate claims otherwise; the one reader of it is the `pe_process_host_oracle` `/GS`-cookie exclusion, which asserts `is_64_bit()` before using PE32+ offsets |
+/// | the TLS directory and load-config are 32-bit structures | **done for both** — [`PeImage::tls_directory`] parses the TLS directory at the image's own width and exposes the callback list without running it, which is what Stage 5's non-goal actually promised; [`read_pe_load_config`](crate::pe_load_config::read_pe_load_config) reads the load config at its own width as far as its own `Size` goes, and this type initialises the `/GS` cookie it names four bytes wide at PE32 and eight at PE32+ — see [`PeProcess::security_cookie`] |
 ///
 /// ## What a 32-bit `PeProcess` still cannot do, and whose it is
 ///
@@ -256,6 +263,7 @@ pub struct PeProcess {
     image: PeImage,
     name: String,
     path: Option<String>,
+    security_cookie: Option<(u64, u64)>,
     teb: u64,
     teb_size: u64,
     peb: SyntheticPeb,
@@ -366,10 +374,11 @@ impl PeProcess {
         base: Option<u64>,
         layout: Option<AddressSpaceLayout>,
     ) -> Result<Self> {
-        let image = match base {
+        let mut image = match base {
             Some(base) => PeImage::load_at(file, base)?,
             None => PeImage::load(file)?,
         };
+        let security_cookie = Self::init_security_cookie(&mut image, name)?;
 
         // Which guest this image is, decided **once**, here, from the image's
         // own `Machine`. Every other statement of it in this file reads this
@@ -442,6 +451,7 @@ impl PeProcess {
             image,
             name: name.to_string(),
             path: None,
+            security_cookie,
             teb: teb_band.base,
             teb_size: teb_band.size,
             peb,
@@ -450,6 +460,116 @@ impl PeProcess {
         };
         process.check_synthetic_bands_clear_the_image(BandRescue::AtConstruction)?;
         Ok(process)
+    }
+
+    /// Initialise the `/GS` security cookie the way ntdll's
+    /// `LdrpInitSecurityCookie` does, and say what was written.
+    ///
+    /// The loader reads `SecurityCookie` out of the load config directory and,
+    /// **only if the value there is still the CRT's placeholder**, replaces it
+    /// with a fresh one. An image whose cookie is already something else — a
+    /// packer that initialised it, a static the build pre-seeded — is left
+    /// alone, because a cookie the image already trusts is not the loader's to
+    /// change. An image with no load config, one whose structure stops before
+    /// `SecurityCookie`, or one that declares a zero VA (`/GS-`) has nothing to
+    /// initialise, and this returns `None` for all three without distinguishing
+    /// them; [`read_pe_load_config`] does, for a caller that wants to know.
+    ///
+    /// The width is the image's: four bytes at PE32, eight at PE32+, matching
+    /// `__security_cookie`'s own type on each. The placeholder compared against
+    /// is the one for that width, so a PE32 image is never mistaken for one
+    /// whose cookie has been initialised because its four bytes happen not to
+    /// equal the low half of the 64-bit placeholder.
+    ///
+    /// A `SecurityCookie` VA outside the image is refused: ntdll would write
+    /// through it and fault, so the image does not load there either.
+    fn init_security_cookie(image: &mut PeImage, name: &str) -> Result<Option<(u64, u64)>> {
+        let Some(config) = read_pe_load_config(image)
+            .with_context(|| format!("reading `{name}`'s load config directory"))?
+        else {
+            return Ok(None);
+        };
+        let Some(va) = config.security_cookie_va.filter(|&va| va != 0) else {
+            return Ok(None);
+        };
+        let width = if image.is_64_bit() { 8 } else { 4 };
+        let rva = va.checked_sub(image.base()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "`{name}`'s load config names a SecurityCookie at VA {va:#x}, below the image's base {:#x}; the Windows loader would write through that address and fault, so it is refused here",
+                image.base()
+            )
+        })?;
+        let held = usize::try_from(rva)
+            .ok()
+            .and_then(|rva| image.image().get(rva..rva.checked_add(width)?))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "`{name}`'s load config names a SecurityCookie at VA {va:#x} (RVA {rva:#x}), outside its {:#x}-byte image; the Windows loader would write through that address and fault, so it is refused here",
+                    image.size_of_image()
+                )
+            })?;
+
+        let cookie = Self::security_cookie_value(image.base(), image.is_64_bit());
+        let (is_placeholder, bytes): (bool, Vec<u8>) = if image.is_64_bit() {
+            let held = u64::from_le_bytes(held.try_into().expect("eight bytes"));
+            (
+                held == DEFAULT_SECURITY_COOKIE_64,
+                cookie.to_le_bytes().to_vec(),
+            )
+        } else {
+            let held = u32::from_le_bytes(held.try_into().expect("four bytes"));
+            (
+                held == DEFAULT_SECURITY_COOKIE_32,
+                (cookie as u32).to_le_bytes().to_vec(),
+            )
+        };
+        if !is_placeholder {
+            return Ok(None);
+        }
+        image
+            .write_at_rva(rva, &bytes)
+            .with_context(|| format!("initialising `{name}`'s security cookie at {va:#x}"))?;
+        Ok(Some((va, cookie)))
+    }
+
+    /// The cookie written for an image mapped at `base`, at `is_64_bit`'s width.
+    ///
+    /// Not random, so a run is reproducible; distinct from the placeholder,
+    /// which is what `__security_check_cookie` needs — a function whose
+    /// canary is the linker's placeholder is one an attacker can forge the
+    /// canary for, and a CRT that finds the placeholder still there at
+    /// `__security_init_cookie` time will replace it with something of its
+    /// own, which would then differ from what [`PeProcess::security_cookie`]
+    /// reported. The low bit is forced on: both placeholders have it clear, so
+    /// the result can never equal either for any base, and it can never be
+    /// zero, which the CRT also treats as uninitialised.
+    ///
+    /// Folding in `base >> 12` (the page number of the base) means two mappings
+    /// of the same image at different bases carry different cookies, as they
+    /// would under the real loader, without any of the randomness that would
+    /// make a trace differ between two runs of the same input.
+    fn security_cookie_value(base: u64, is_64_bit: bool) -> u64 {
+        if is_64_bit {
+            (DEFAULT_SECURITY_COOKIE_64 ^ (base >> 12)) | 1
+        } else {
+            u64::from((DEFAULT_SECURITY_COOKIE_32 ^ (base >> 12) as u32) | 1)
+        }
+    }
+
+    /// What was done about the `/GS` security cookie: `Some((va, value))` when
+    /// the load config named a cookie holding the CRT's placeholder and this
+    /// process replaced it with `value` at `va`; `None` when there was nothing
+    /// to do — no load config, no `SecurityCookie` field, a zero VA, or a
+    /// cookie that was already something other than the placeholder and was
+    /// left as found.
+    ///
+    /// The value is deterministic — `placeholder ^ (base >> 12) | 1` at the
+    /// image's own width — rather than random as ntdll's is, so a run is
+    /// reproducible; it is distinct from the placeholder for every base, which
+    /// is what `__security_check_cookie` needs. A PE32 image's value is its
+    /// four bytes zero-extended.
+    pub fn security_cookie(&self) -> Option<(u64, u64)> {
+        self.security_cookie
     }
 
     /// Put the synthetic TEB somewhere other than

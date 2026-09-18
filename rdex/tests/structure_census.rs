@@ -330,11 +330,24 @@ const PE_TABLE: [Row; 16] = [
         status: Status::ReadNotCompared,
         note: "tls_directory reads the fixed part at the image's own pointer width and read_tls_callbacks the null-terminated array AddressOfCallBacks points at; both are exposed, nothing in rdex/src calls them and no callback runs. pe_process_host_oracle.rs::a_thirty_two_bit_tls_directory_is_read_at_its_own_width checks it against the image's own bytes, not against a host answer",
     },
-    ignored(
-        10,
-        "LOAD_CONFIG",
-        "no reader in rdex; pe_process_host_oracle.rs reads it only to exclude the SecurityCookie the host randomises. GuardCFFunctionTable, SEHandlerTable and the cookie itself are never consulted",
-    ),
+    Row {
+        id: 10,
+        name: "LOAD_CONFIG",
+        readers: &[reader("src/pe_load_config.rs", "read_pe_load_config")],
+        compared_by: &[
+            oracle(
+                "tests/pe_process_host_oracle.rs",
+                "the_security_cookie_is_initialised_at_the_va_the_load_config_names_and_never_to_the_placeholder",
+            ),
+            oracle(
+                "tests/pe_process_host_oracle.rs",
+                "a_thirty_two_bit_load_config_names_a_cookie_that_peprocess_initialises_four_bytes_wide",
+            ),
+        ],
+        refusal: None,
+        status: Status::Compared,
+        note: "read at the image's own width to the structure's own Size (not the directory's: SysWOW64 jscript9.dll declares 0x40 around a 0xC4-byte structure and Windows loads it); SecurityCookie is acted on — PeProcess::security_cookie initialises it as LdrpInitSecurityCookie does, deterministically, and the oracle requires host and rdex cookies both off the placeholder at the same VA at both widths; GuardFlags and the CFG table are read and compared with the host's mapping, not enforced; SEHandlerTable is read, not consulted. The oracle's own byte comparison still excludes the cookie bytes, by an offset stated independently of the reader",
+    },
     ignored(
         11,
         "BOUND_IMPORT",
@@ -652,34 +665,37 @@ const PE_SAMPLE: &[(&str, &str)] = &[
 /// Directories `rdex` reads or refuses by name: every `PE_TABLE` row whose
 /// status is not `ignored`.
 ///
-/// **8, measured 2026-09-18** by this test's own printout on the tree that
-/// added `pe_exception.rs`: `EXPORT`, `IMPORT`, `EXCEPTION`, `BASERELOC`
-/// (compared), `DEBUG`, `TLS`, `DELAY_IMPORT` (read, not compared),
-/// `COM_DESCRIPTOR` (refused). It was 7 from 2026-09-17, when the file was
-/// added, until `EXCEPTION` got its reader. Raise it in the commit that adds a
-/// reader; a floor below the count tolerates deleting one in silence, and the
-/// printout says `is N, measured M` when that is so.
-const PE_CLASSIFIED_FLOOR: usize = 8;
+/// **9, measured 2026-09-18** by this test's own printout on the tree that
+/// added `pe_load_config.rs`: `EXPORT`, `IMPORT`, `EXCEPTION`, `BASERELOC`,
+/// `LOAD_CONFIG` (compared), `DEBUG`, `TLS`, `DELAY_IMPORT` (read, not
+/// compared), `COM_DESCRIPTOR` (refused). It was 7 from 2026-09-17, when the
+/// file was added, 8 when `EXCEPTION` got its reader, and 9 when
+/// `LOAD_CONFIG` got one in hardening wave 4. Raise it in the commit that
+/// adds a reader; a floor below the count tolerates deleting one in silence,
+/// and the printout says `is N, measured M` when that is so.
+const PE_CLASSIFIED_FLOOR: usize = 9;
 
 /// Directories present in at least one sample image and classified `ignored`.
 ///
 /// The number this census exists to keep at zero: a directory a real DLL
 /// carries that no code path reads or refuses is a claim nobody made. It is
-/// not zero, and this is the true number rather than a green run: **4,
+/// not zero, and this is the true number rather than a green run: **3,
 /// measured 2026-09-18** over the nine `PE_SAMPLE` images — indices **2
-/// `RESOURCE` (9/9), 4 `SECURITY` (8/9 — `esent.dll` is unsigned), 10
-/// `LOAD_CONFIG` (9/9), 12 `IAT` (8/9 — `ntdll.dll` imports nothing)**. It
-/// was 5 when the file landed on 2026-09-17; 3 `EXCEPTION` (9/9) left the
-/// list when `pe_exception.rs` gave it a reader and
-/// `pe_exception_host_oracle.rs` compared that reader with the host's
-/// unwinder. `BOUND_IMPORT` (11), `ARCHITECTURE` (7), `GLOBALPTR` (8) and
+/// `RESOURCE` (9/9), 4 `SECURITY` (8/9 — `esent.dll` is unsigned), 12 `IAT`
+/// (8/9 — `ntdll.dll` imports nothing)**. It was 5 when the file landed on
+/// 2026-09-17; 3 `EXCEPTION` (9/9) left the list when `pe_exception.rs` gave
+/// it a reader and `pe_exception_host_oracle.rs` compared that reader with
+/// the host's unwinder, and 10 `LOAD_CONFIG` (9/9) left it in hardening wave
+/// 4 when `pe_load_config.rs` gave it a reader and
+/// `pe_process_host_oracle.rs` compared the cookie it initialises with the
+/// host's. `BOUND_IMPORT` (11), `ARCHITECTURE` (7), `GLOBALPTR` (8) and
 /// `RESERVED` (15) are ignored too but present in no sample image, so they do
 /// not count against the cap; they would the day a sample carries one.
 ///
 /// Lower it in the commit that adds a reader or a refusal. A cap above the
 /// measurement tolerates a new ignored directory in silence, and the printout
 /// says `is N, measured M` when that is so.
-const PE_IGNORED_CAP: usize = 4;
+const PE_IGNORED_CAP: usize = 3;
 
 /// Streams `rdex` reads or refuses by name: every `STREAM_TABLE` row whose
 /// status is not `ignored`.

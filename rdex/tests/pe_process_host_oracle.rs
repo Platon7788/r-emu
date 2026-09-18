@@ -235,6 +235,9 @@ mod oracle {
 
     use rdex::pe_image::RelocationKind;
     use rdex::pe_imports::read_pe_imports;
+    use rdex::pe_load_config::{
+        DEFAULT_SECURITY_COOKIE_32, DEFAULT_SECURITY_COOKIE_64, read_pe_load_config,
+    };
     use rdex::{
         AddressSpaceLayout, FunctionExecutor, PeImage, PeProcess, ProcessArchitecture,
         ProcessTrait, protection_to_permission,
@@ -554,6 +557,11 @@ mod oracle {
         unsafe { core::ptr::read_unaligned(address as *const u32) }
     }
 
+    fn host_u64(address: u64) -> u64 {
+        // SAFETY: as `host_u16`.
+        unsafe { core::ptr::read_unaligned(address as *const u64) }
+    }
+
     /// One page of the host's mapping, copied out.
     fn host_page(address: u64) -> [u8; PAGE as usize] {
         let mut page = [0u8; PAGE as usize];
@@ -653,14 +661,24 @@ mod oracle {
         /// placeholder `0x0000_2B99_2DDF_A232` in the file, and every executable
         /// load writes a fresh 48-bit random value over it — the byte at
         /// `wintrust.dll`'s RVA `0x76380` read `0xc9`, `0x14` and `0x3b` on
-        /// three consecutive runs. A static loader cannot and should not invent
-        /// one; `PeImage` carries the file's placeholder through, which is
-        /// self-consistent for a guest that stores and then checks it.
+        /// three consecutive runs. Since hardening wave 4 `PeProcess` writes a
+        /// cookie of its own over the placeholder — deterministic, so a run is
+        /// reproducible, which is the one thing a random value could not be —
+        /// so the eight bytes still differ from the host's and the exclusion
+        /// stays. What it excludes is a value the host chose at random against
+        /// a value we chose on purpose, and neither may be the placeholder:
+        /// that positive half is
+        /// [`the_security_cookie_is_initialised_at_the_va_the_load_config_names_and_never_to_the_placeholder`],
+        /// beside this exclusion rather than inside it.
         ///
         /// The range comes from `IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG` rather than
         /// from where the difference was seen, so it is the image's own
         /// statement of where its cookie is, and an image that moved it would
-        /// move the exclusion with it.
+        /// move the exclusion with it. The offset is stated here a second
+        /// time, independently of `rdex::pe_load_config`'s table, on purpose:
+        /// an exclusion derived through the reader under test would move with
+        /// a wrong offset in the reader and hide exactly the bytes the
+        /// comparison would otherwise catch.
         cookie: core::ops::Range<u64>,
         /// Spans the host maps **stricter** than the section characteristics
         /// ask, because they hold a delay-load import address table.
@@ -788,6 +806,50 @@ mod oracle {
                 delay_load_protected,
             }
         }
+    }
+
+    /// The four bytes of a PE32 image's `__security_cookie`, at the RVA its own
+    /// load config names — the 32-bit counterpart of [`Exclusions::cookie`],
+    /// for the image-resource reference the 32-bit case compares against.
+    ///
+    /// That reference runs **no loader**, so the host's four bytes are the
+    /// file's placeholder, and the difference is entirely ours: since
+    /// hardening wave 4 `PeProcess` initialises the cookie, as ntdll would on
+    /// an executable load. The window is derived from the directory at the
+    /// `winnt.h` PE32 offset rather than from where a difference appeared, and
+    /// independently of `rdex::pe_load_config` for the reason on
+    /// [`Exclusions::cookie`]. `None` when there is no directory, when its
+    /// structure stops before `SecurityCookie`, or when the VA is zero — and
+    /// in each of those cases, and whenever the file's cookie is not the
+    /// placeholder, the caller requires that the window forgave nothing.
+    fn pe32_cookie_window(image: &PeImage, path: &str) -> Option<core::ops::Range<u64>> {
+        let (config_rva, _) = image.data_directory(Exclusions::LOAD_CONFIG)?;
+        let at = config_rva as usize;
+        // The structure's own `Size`, not the directory's: `jscript9.dll`
+        // declares a 0x40-byte directory around a 0xC4-byte structure, and
+        // Windows reads the cookie out of it.
+        let size = u32::from_le_bytes(image.image()[at..at + 4].try_into().unwrap());
+        if u64::from(size) < LOAD_CONFIG32_SECURITY_COOKIE + 4 {
+            return None;
+        }
+        let at = at + LOAD_CONFIG32_SECURITY_COOKIE as usize;
+        let va = u64::from(u32::from_le_bytes(
+            image.image()[at..at + 4].try_into().unwrap(),
+        ));
+        if va == 0 {
+            return None;
+        }
+        let rva = va.checked_sub(image.base()).unwrap_or_else(|| {
+            panic!(
+                "`{path}`: PE32 SecurityCookie {va:#x} is below the image base {:#x}",
+                image.base()
+            )
+        });
+        assert!(
+            rva + 4 <= image.size_of_image(),
+            "`{path}`: PE32 SecurityCookie at RVA {rva:#x} is outside the image"
+        );
+        Some(rva..rva + 4)
     }
 
     /// A counted difference: how many, where the first one was, and what the two
@@ -1263,6 +1325,286 @@ mod oracle {
              byte(s) differ from a real Windows load afterwards and every one of them lies inside a \
              slot ImportBinding names",
             REFERENCE_MODULES.len()
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 1b. The security cookie: the positive half of the exclusion above
+    // -----------------------------------------------------------------------
+
+    /// `SecurityCookie`'s offset in a PE32+ `IMAGE_LOAD_CONFIG_DIRECTORY64`,
+    /// and the Guard fields after it — the host mapping is read at these
+    /// directly, so the comparison is against `winnt.h` and not against the
+    /// reader's own idea of the layout.
+    const LOAD_CONFIG64_SECURITY_COOKIE: u64 = 0x58;
+    const LOAD_CONFIG64_GUARD_CF_FUNCTION_TABLE: u64 = 0x80;
+    const LOAD_CONFIG64_GUARD_CF_FUNCTION_COUNT: u64 = 0x88;
+    const LOAD_CONFIG64_GUARD_FLAGS: u64 = 0x90;
+    /// The same three in a PE32 `IMAGE_LOAD_CONFIG_DIRECTORY32`.
+    const LOAD_CONFIG32_SECURITY_COOKIE: u64 = 0x3C;
+    const LOAD_CONFIG32_GUARD_CF_FUNCTION_COUNT: u64 = 0x54;
+    const LOAD_CONFIG32_GUARD_FLAGS: u64 = 0x58;
+
+    /// **The assertion the cookie exclusion was missing.** [`Exclusions`]
+    /// forgives the eight bytes at `SecurityCookie` because the host
+    /// randomises them; this is what those bytes must hold on each side.
+    ///
+    /// For each reference module: the host's executable mapping has a cookie
+    /// at the VA its (relocated) load config names that is **neither the
+    /// placeholder nor zero** — `LdrpInitSecurityCookie` ran, under
+    /// `DONT_RESOLVE_DLL_REFERENCES` as under a full load — and `PeProcess`,
+    /// opened at the preferred base and again at the host's base, reports a
+    /// cookie at the same RVA that is neither the placeholder nor zero, and
+    /// the memory it hands out holds that value. The Guard fields, which the
+    /// loader does *not* rewrite, are read out of the file by
+    /// `read_pe_load_config` and out of the host's mapping by offset, and must
+    /// agree — that is the comparison that stands behind the reader rather
+    /// than behind the cookie.
+    ///
+    /// What is deliberately **not** asserted: that our cookie differs from the
+    /// host's. It does, with probability `1 - 2^-48`, and the byte comparison
+    /// above already requires `cookie_bytes_forgiven > 0`; an assertion that
+    /// two independent values are unequal would be a flake with a very long
+    /// period, not a check.
+    #[test]
+    fn the_security_cookie_is_initialised_at_the_va_the_load_config_names_and_never_to_the_placeholder()
+     {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let _guard = host_loader_lock();
+
+        let mut compared = 0usize;
+        for (path, module) in REFERENCE_MODULES {
+            let file = std::fs::read(path)
+                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let image = PeImage::load(&file)
+                .unwrap_or_else(|error| panic!("`{path}` was refused: {error:#}"));
+            let config = read_pe_load_config(&image)
+                .unwrap_or_else(|error| panic!("`{path}`: read_pe_load_config: {error:#}"))
+                .unwrap_or_else(|| panic!("`{path}` declares no load config directory"));
+            let cookie_va = config
+                .security_cookie_va
+                .filter(|&va| va != 0)
+                .unwrap_or_else(|| panic!("`{path}` names no SecurityCookie"));
+            let cookie_rva = cookie_va - image.base();
+            let (config_rva, _) = image
+                .data_directory(Exclusions::LOAD_CONFIG)
+                .expect("read_pe_load_config found it");
+            let file_placeholder = u64::from_le_bytes(
+                image.image()[cookie_rva as usize..cookie_rva as usize + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert_eq!(
+                file_placeholder, DEFAULT_SECURITY_COOKIE_64,
+                "`{path}`: the file's eight bytes at RVA {cookie_rva:#x} are {file_placeholder:#x}, not the CRT placeholder, so this image is not one whose cookie a loader initialises"
+            );
+
+            // The host: the relocated structure names the same RVA, and the
+            // loader wrote something over the placeholder.
+            let host = map_executable(path, module);
+            let base = host.view;
+            let structure = base + u64::from(config_rva);
+            let host_cookie_va = host_u64(structure + LOAD_CONFIG64_SECURITY_COOKIE);
+            assert_eq!(
+                host_cookie_va - base,
+                cookie_rva,
+                "`{path}`: the host's relocated SecurityCookie names RVA {:#x}; the file's names {cookie_rva:#x}",
+                host_cookie_va - base
+            );
+            let host_cookie = host_u64(host_cookie_va);
+            assert_ne!(
+                host_cookie, DEFAULT_SECURITY_COOKIE_64,
+                "`{path}`: the host left the placeholder at {host_cookie_va:#x}, so this mapping did not run LdrpInitSecurityCookie and the exclusion above is excusing nothing"
+            );
+            assert_ne!(host_cookie, 0, "`{path}`: the host's cookie is zero");
+
+            // The Guard fields are not randomised: file and host agree.
+            let host_flags = host_u32(structure + LOAD_CONFIG64_GUARD_FLAGS);
+            assert_eq!(
+                config.guard_flags,
+                Some(host_flags),
+                "`{path}`: GuardFlags read from the file disagrees with the host's mapping"
+            );
+            let host_table = host_u64(structure + LOAD_CONFIG64_GUARD_CF_FUNCTION_TABLE);
+            let host_count = host_u64(structure + LOAD_CONFIG64_GUARD_CF_FUNCTION_COUNT);
+            let (table, count) = config.guard_cf_function_table.unwrap_or_else(|| {
+                panic!("`{path}`'s structure stops before GuardCFFunctionTable")
+            });
+            assert_eq!(
+                (table - image.base(), count),
+                (host_table - base, host_count),
+                "`{path}`: the CFG function table (RVA, count) read from the file disagrees with the host's mapping"
+            );
+            assert!(
+                count > 0,
+                "`{path}` declares an empty CFG table, so the count compares nothing"
+            );
+
+            // Ours, at the preferred base.
+            let process = PeProcess::open(path)
+                .unwrap_or_else(|error| panic!("`{path}`: PeProcess::open: {error:#}"));
+            let (va, value) = process.security_cookie().unwrap_or_else(|| {
+                panic!(
+                    "`{path}`: PeProcess wrote no cookie, and the file holds the placeholder at {cookie_va:#x}"
+                )
+            });
+            assert_eq!(
+                va, cookie_va,
+                "`{path}`: the cookie was written somewhere else"
+            );
+            assert_ne!(
+                value, DEFAULT_SECURITY_COOKIE_64,
+                "`{path}`: PeProcess left the placeholder"
+            );
+            assert_ne!(value, 0, "`{path}`: PeProcess wrote a zero cookie");
+            let memory = process
+                .create_memory()
+                .unwrap_or_else(|error| panic!("`{path}`: create_memory: {error:#}"));
+            assert_eq!(
+                memory.read_u64(va).unwrap(),
+                value,
+                "`{path}`: the memory a guest sees does not hold the cookie security_cookie() reports"
+            );
+
+            // Ours, at the host's base: the same VA the host wrote.
+            let moved = PeProcess::from_bytes_at(module, &file, base)
+                .unwrap_or_else(|error| panic!("`{path}` at {base:#x}: {error:#}"));
+            let (moved_va, moved_value) = moved
+                .security_cookie()
+                .unwrap_or_else(|| panic!("`{path}` at {base:#x}: no cookie written"));
+            assert_eq!(
+                moved_va, host_cookie_va,
+                "`{path}`: at the host's base our cookie VA is not the host's"
+            );
+            assert_ne!(moved_value, DEFAULT_SECURITY_COOKIE_64);
+            assert_ne!(moved_value, 0);
+            assert_ne!(
+                moved_value, value,
+                "`{path}`: two bases, one cookie; the value is meant to fold in the base as two real loads would"
+            );
+            compared += 1;
+        }
+        assert_eq!(compared, REFERENCE_MODULES.len());
+        eprintln!(
+            "load config: {compared} PE32+ images, cookie initialised by the host and by PeProcess at the VA the directory names, neither to the placeholder; GuardFlags and the CFG table agree between file and host"
+        );
+    }
+
+    /// The PE32 half, from the only host mapping this process can take of a
+    /// 32-bit image. `LOAD_LIBRARY_AS_IMAGE_RESOURCE` relocates but does not
+    /// run the loader, so the host's four bytes at the (relocated) PE32
+    /// `SecurityCookie` still hold the **PE32 placeholder** — which is exactly
+    /// the assertion that the 32-bit offsets name the cookie in real linker
+    /// output, in both the file and the host's relocated structure. Then
+    /// `PeProcess` opens the same file and must write a four-byte cookie there
+    /// that is neither the placeholder nor zero, leaving the four bytes after
+    /// it as the file had them.
+    ///
+    /// SafeSEH is asserted present (table and count) because every SysWOW64
+    /// image carries it and a PE32 reader that dropped `SEHandlerTable` would
+    /// otherwise be invisible here.
+    #[test]
+    fn a_thirty_two_bit_load_config_names_a_cookie_that_peprocess_initialises_four_bytes_wide() {
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let _guard = host_loader_lock();
+
+        let mut compared = 0usize;
+        for (path, module) in WOW64_MODULES {
+            let file = std::fs::read(path)
+                .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+            let image = PeImage::load(&file)
+                .unwrap_or_else(|error| panic!("`{path}` was refused: {error:#}"));
+            assert!(!image.is_64_bit(), "`{path}` is meant to be PE32");
+            let config = read_pe_load_config(&image)
+                .unwrap_or_else(|error| panic!("`{path}`: read_pe_load_config: {error:#}"))
+                .unwrap_or_else(|| panic!("`{path}` declares no load config directory"));
+            let cookie_va = config
+                .security_cookie_va
+                .filter(|&va| va != 0)
+                .unwrap_or_else(|| panic!("`{path}` names no SecurityCookie"));
+            let cookie_rva = cookie_va - image.base();
+            let at = cookie_rva as usize;
+            let file_cookie = u32::from_le_bytes(image.image()[at..at + 4].try_into().unwrap());
+            assert_eq!(
+                file_cookie, DEFAULT_SECURITY_COOKIE_32,
+                "`{path}`: the four bytes at the PE32 SecurityCookie RVA {cookie_rva:#x} are {file_cookie:#x}, not the PE32 placeholder — the 32-bit offset does not name the cookie"
+            );
+            let after = image.image()[at + 4..at + 8].to_vec();
+            let (seh_table, seh_count) = config
+                .se_handler_table
+                .unwrap_or_else(|| panic!("`{path}`'s structure stops before SEHandlerTable"));
+            assert!(
+                seh_table != 0 && seh_count > 0,
+                "`{path}`: a SysWOW64 image without SafeSEH ({seh_table:#x}, {seh_count})"
+            );
+            let (config_rva, _) = image
+                .data_directory(Exclusions::LOAD_CONFIG)
+                .expect("read_pe_load_config found it");
+
+            // The host's relocated structure names the same RVA and, since no
+            // loader ran, still holds the placeholder there.
+            let host = map_image_resource(path);
+            let view = host.view;
+            let nt = view + u64::from(host_u32(view + 0x3c));
+            let mapped_base = u64::from(host_u32(nt + 0x18 + 28));
+            let structure = view + u64::from(config_rva);
+            let host_cookie_va = u64::from(host_u32(structure + LOAD_CONFIG32_SECURITY_COOKIE));
+            assert_eq!(
+                host_cookie_va - mapped_base,
+                cookie_rva,
+                "`{path}`: the host's relocated PE32 SecurityCookie names RVA {:#x}",
+                host_cookie_va - mapped_base
+            );
+            assert_eq!(
+                host_u32(view + cookie_rva),
+                DEFAULT_SECURITY_COOKIE_32,
+                "`{path}`: an image-resource mapping runs no loader, so the placeholder must still be there"
+            );
+            assert_eq!(
+                config.guard_flags,
+                Some(host_u32(structure + LOAD_CONFIG32_GUARD_FLAGS)),
+                "`{path}`: PE32 GuardFlags read from the file disagrees with the host's mapping"
+            );
+            assert_eq!(
+                config.guard_cf_function_table.map(|(_, count)| count),
+                Some(u64::from(host_u32(
+                    structure + LOAD_CONFIG32_GUARD_CF_FUNCTION_COUNT
+                ))),
+                "`{path}`: PE32 GuardCFFunctionCount read from the file disagrees with the host's mapping"
+            );
+
+            let process = PeProcess::from_bytes(module, &file)
+                .unwrap_or_else(|error| panic!("`{path}`: PeProcess::from_bytes: {error:#}"));
+            let (va, value) = process
+                .security_cookie()
+                .unwrap_or_else(|| panic!("`{path}`: PeProcess wrote no PE32 cookie"));
+            assert_eq!(va, cookie_va);
+            assert!(
+                value <= u64::from(u32::MAX),
+                "`{path}`: a PE32 cookie of {value:#x} does not fit four bytes"
+            );
+            assert_ne!(value as u32, DEFAULT_SECURITY_COOKIE_32);
+            assert_ne!(value, 0);
+            let memory = process
+                .create_memory()
+                .unwrap_or_else(|error| panic!("`{path}`: create_memory: {error:#}"));
+            assert_eq!(u64::from(memory.read_u32(va).unwrap()), value);
+            let mut after_ours = [0u8; 4];
+            memory.read(va + 4, &mut after_ours).unwrap();
+            assert_eq!(
+                after_ours.to_vec(),
+                after,
+                "`{path}`: the four bytes after a PE32 cookie were written — the store was eight bytes wide"
+            );
+            compared += 1;
+        }
+        assert_eq!(compared, WOW64_MODULES.len());
+        eprintln!(
+            "load config: {compared} PE32 images, SecurityCookie at the 32-bit offset holds the PE32 placeholder in the file and in the host's relocated mapping, and PeProcess initialises it four bytes wide"
         );
     }
 
@@ -2046,6 +2388,11 @@ mod oracle {
         let mut relocated_modules = 0usize;
         let mut gap_pages = 0u64;
         let mut zero_fill_pages = 0u64;
+        // The PE32 cookie: how many modules PeProcess initialised one in, and
+        // how many bytes that forgave in total — at most four per module, and
+        // asserted per module to be exactly the cookie and nothing else.
+        let mut cookie_modules = 0usize;
+        let mut total_cookie_bytes = 0u64;
         // Modules the *reference* placed on top of a synthetic band, refused by
         // name and then loaded again through the route that refusal names.
         // These are **compared**, so this is a record of which modules
@@ -2263,6 +2610,8 @@ mod oracle {
             let memory = process
                 .create_memory()
                 .unwrap_or_else(|error| panic!("`{path}`: create_memory failed: {error:#}"));
+            let cookie_window = pe32_cookie_window(process.image(), path);
+            let mut cookie_bytes_forgiven = 0u64;
 
             let mut differences: BTreeMap<String, Difference> = BTreeMap::new();
             let mut module_bytes = 0u64;
@@ -2345,6 +2694,13 @@ mod oracle {
                             continue;
                         }
                         let at = rva + offset as u64;
+                        if cookie_window
+                            .as_ref()
+                            .is_some_and(|window| window.contains(&at))
+                        {
+                            cookie_bytes_forgiven += 1;
+                            continue;
+                        }
                         let entry = differences
                             .entry(section_name_at(process.image(), at))
                             .or_insert(Difference {
@@ -2371,6 +2727,47 @@ mod oracle {
                  the Windows loader's mapping: {unexpected:?}",
                 mapped_base.wrapping_sub(preferred.preferred_base())
             );
+
+            // The cookie window forgave exactly what PeProcess says it wrote
+            // and nothing else. When it wrote, the host's four bytes are the
+            // placeholder (no loader ran on an image-resource mapping) and
+            // ours are the value it reports; when it did not — no directory,
+            // no field, a zero VA, or a cookie the file had already
+            // initialised — the window forgave nothing, so an exclusion that
+            // exists cannot excuse a byte nothing was written to.
+            match (process.security_cookie(), &cookie_window) {
+                (Some((va, value)), Some(window)) => {
+                    let rva = va - process.base();
+                    assert_eq!(
+                        rva, window.start,
+                        "`{path}`: PeProcess wrote its cookie at RVA {rva:#x}; the load config names {:#x}",
+                        window.start
+                    );
+                    assert!(
+                        (1..=4).contains(&cookie_bytes_forgiven),
+                        "`{path}`: the four-byte PE32 cookie window forgave {cookie_bytes_forgiven} byte(s)"
+                    );
+                    assert_eq!(
+                        host_u32(view + rva),
+                        DEFAULT_SECURITY_COOKIE_32,
+                        "`{path}`: the host's image-resource mapping runs no loader, so its cookie must still be the placeholder"
+                    );
+                    assert_eq!(
+                        u64::from(memory.read_u32(va).unwrap()),
+                        value,
+                        "`{path}`: the memory PeProcess hands out does not hold the cookie it reports"
+                    );
+                    cookie_modules += 1;
+                    total_cookie_bytes += cookie_bytes_forgiven;
+                }
+                (None, _) => assert_eq!(
+                    cookie_bytes_forgiven, 0,
+                    "`{path}`: PeProcess wrote no cookie and the window still forgave {cookie_bytes_forgiven} byte(s): the file's cookie is not the placeholder and ours differs from the host's anyway"
+                ),
+                (Some((va, _)), None) => panic!(
+                    "`{path}`: PeProcess wrote a cookie at {va:#x} and this file's own read of the load config found no SecurityCookie to write"
+                ),
+            }
             assert!(
                 module_bytes > 0,
                 "`{path}` contributed no compared bytes at all"
@@ -2466,6 +2863,18 @@ mod oracle {
             rescued_from_band_overlap.len() < sample.len(),
             "every module needed the rescue, which means the *default* placement is never \
              exercised against a real mapping: {rescued_from_band_overlap:?}"
+        );
+        // The window must have fired somewhere, or a PE32 cookie that stopped
+        // being written would leave this comparison green and quieter.
+        // Measured 2026-09-18: 43 of 43 SysWOW64 modules ship the placeholder
+        // and get a cookie. A floor of one is what the assertion needs; the
+        // count is printed so a drop is visible.
+        assert!(
+            cookie_modules >= 1,
+            "PeProcess initialised a PE32 cookie in none of the {compared_modules} modules compared, so the four-byte window above excused nothing and proves nothing"
+        );
+        eprintln!(
+            "X6: {total_cookie_bytes} byte(s) in {cookie_modules} module(s) forgiven as the four-byte /GS cookie PeProcess initialises and the image-resource reference does not."
         );
         eprintln!(
             "X6: {compared_bytes} bytes of {compared_modules} 32-bit images ({relocated_modules} \
