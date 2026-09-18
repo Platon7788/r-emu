@@ -115,15 +115,38 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
   carrying the record and the frames walked. A frame handler continuing an
   `EXCEPTION_NONCONTINUABLE` exception gets `STATUS_NONCONTINUABLE_EXCEPTION` (a
   vectored handler's continue is obeyed — both measured). The oracle is Windows
-  dispatching the same hand-assembled bytes (`rdex/tests/seh_host_oracle.rs`). A
-  32-bit guest's fault is refused by name until task 6 (the `FS:[0]` chain). A
+  dispatching the same hand-assembled bytes (`rdex/tests/seh_host_oracle.rs`). **A
+  32-bit guest (`Mode32`, a PE32 or a 32-bit dump) dispatches too** (wave 5 task 6):
+  the same entry walks the `FS:[0]` chain — `EXCEPTION_REGISTRATION_RECORD`s,
+  each handler called `__cdecl` with the x86 `EXCEPTION_RECORD`/`CONTEXT`
+  (`rdex::winapi::context`'s 716-byte layout), `_except_handler3/4` being the
+  guest's own CRT code — and `RtlUnwind` is a shim doing the unwind pass the way
+  the x86 host does (`TargetIp` ignored; the caller continues with `eax =
+  ReturnValue` and `FS:[0]` at the target, and transfers to its `__except` block
+  itself). Measured against a real WoW64 child running the same handlers
+  (`rdex/tests/seh32_host_oracle.rs`): `RaiseException`'s flags are `0` on x86 (no
+  `EXCEPTION_SOFTWARE_ORIGINATE`), the context flags are `0x1007f` for hardware and
+  raised exceptions alike, `int3` is on-the-instruction as on x64, and the second
+  record a frame handler's continue of a noncontinuable exception gets carries flags
+  `0x1`. A record may lie on the layout's stack band (where every run pushes) or in
+  the TEB's `StackLimit..StackBase` (a dumped thread's, where its chain head points)
+  — the dump cell of `win32_join_oracle.rs` runs a `__try`-shaped callee out of a
+  32-bit dump. Refused by name: a record outside both ranges or misaligned (on the
+  host, inferred from ntdll: `EXCEPTION_STACK_INVALID` and a second-chance fault on
+  the dispatch pass, `STATUS_BAD_STACK` from `RtlUnwind`; measured only that the
+  handler is never called and the process dies with the fault's code), a
+  chain that cycles or exceeds 4096 records, nested/collided dispositions, an exit
+  unwind, and a 64-bit guest's `RtlUnwind` (use `RtlUnwindEx`). The x86
+  `RtlCaptureContext`/`RtlRestoreContext` shims still refuse a 32-bit caller. A
   stray `int3` in guest code is `STATUS_BREAKPOINT` to the guest now;
   `WindowsEnvironment::keep_int3_as_no_op(true)` restores the old step-over for a
   dump littered with a debugger's breakpoints.
 - `rdex::winapi::exceptions::record_for_fault` is the engine-error → record
   mapping if you translate faults yourself; `WindowsEnvironment::dispatch_exception`
   is the dispatcher; `WindowsEnvironment::call_guest` calls a guest function from
-  host code with the four register arguments and returns `Rax`.
+  host code with a slice of integer arguments (the four registers on x64, pushed
+  right to left on x86 — the slice replaced a `[u64; 4]` in task 6; VectRE does
+  not call it, grep 2026-09-18) and returns `Rax`/`Eax`.
 - What a shim does not implement is a **loud** `HookError`/`UnsupportedInstruction`,
   never a silent zero. Treat every `Err` as a finding to display, not a bug to hide.
 
@@ -280,13 +303,17 @@ exception dispatcher are in §1 now** (T1–T3: `RtlVirtualUnwind` compared with
 host on a synthetic stack; `RtlUnwindEx`/`RtlCaptureContext`/`RtlRestoreContext`;
 VEH, `__C_specific_handler` scope tables, `RaiseException`, the unhandled-exception
 filter, with the host dispatching the same hand-assembled bytes via
-`RtlAddFunctionTable`). What the queue still carries: the 32-bit `FS:[0]` SEH
-chain (a 32-bit guest's fault is refused by name until then), a night mutation
-sweep of the engine's cheap half, and `census.recorded` as the README's number
-authority. Not there and not queued: C++ exceptions (`_CxxThrowException`,
-`__CxxFrameHandler*`) and collided/nested unwinds across a handler's own frames —
-both refused by name. If VectRE needs one of these first, say which — the order is
-by what a guest asks for.
+`RtlAddFunctionTable`), **and so is the 32-bit `FS:[0]` SEH chain** (T6: the
+x86 dispatcher walks the chain with bounds, cycle and depth refusals, `RtlUnwind`
+is a shim, and an i686 child process runs the same bytes under real Windows for
+every compared case — §1.3 says what the host answered). `census.recorded` is the
+README's number authority (T5). What the queue still carries: a night mutation
+sweep of the engine's cheap half. Not there and not queued: C++ exceptions
+(`_CxxThrowException`, `__CxxFrameHandler*`), collided/nested unwinds across a
+handler's own frames, x86 `RtlCaptureContext`/`RtlRestoreContext` for a 32-bit
+caller (the capture is measured by the child's probe; lifting the refusal is a
+small follow-up) — each refused by name. If VectRE needs one of these first, say
+which — the order is by what a guest asks for.
 
 ## 5. Running remu64's own gate from VectRE's side
 

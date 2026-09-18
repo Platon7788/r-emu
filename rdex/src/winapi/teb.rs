@@ -72,6 +72,8 @@ pub struct TebLayout {
     peb: u64,
     last_error: u64,
     tls_slots: u64,
+    stack_base: u64,
+    stack_limit: u64,
     pointer_bytes: u64,
 }
 
@@ -84,6 +86,8 @@ const X64: TebLayout = TebLayout {
     peb: 0x60,
     last_error: 0x68,
     tls_slots: 0x1480,
+    stack_base: 0x08,
+    stack_limit: 0x10,
     pointer_bytes: 8,
 };
 
@@ -97,6 +101,8 @@ const X86: TebLayout = TebLayout {
     peb: 0x30,
     last_error: 0x34,
     tls_slots: 0xE10,
+    stack_base: 0x04,
+    stack_limit: 0x08,
     pointer_bytes: 4,
 };
 
@@ -171,6 +177,23 @@ impl TebLayout {
         teb + self.tls_slots
     }
 
+    /// `TEB.NtTib.StackBase`: the **top** of the thread's stack (the higher
+    /// address). The second pointer of the TIB, right after
+    /// `ExceptionList` — which is offset zero at both widths and so is not
+    /// a field this layout chooses (`crate::peb::teb_link` states it).
+    /// Not measured by the TEB probes, which move a field through an API
+    /// and look for it; these two are `winnt.h`'s `NT_TIB` and are
+    /// exercised by the 32-bit dispatcher's chain-bounds check in
+    /// `tests/seh32_host_oracle.rs`.
+    pub const fn stack_base(&self, teb: u64) -> u64 {
+        teb + self.stack_base
+    }
+
+    /// `TEB.NtTib.StackLimit`: the lowest committed address of the stack.
+    pub const fn stack_limit(&self, teb: u64) -> u64 {
+        teb + self.stack_limit
+    }
+
     /// The address of TLS slot `index`, which is the base plus `index` strides.
     ///
     /// The caller is responsible for rejecting an index at or above
@@ -241,8 +264,10 @@ mod tests {
         let x86 = TebLayout::for_architecture(ProcessArchitecture::X86).unwrap();
 
         type Field = fn(&TebLayout, u64) -> u64;
-        let fields: [(&str, Field); 6] = [
+        let fields: [(&str, Field); 8] = [
             ("NtTib.Self", TebLayout::self_pointer),
+            ("NtTib.StackBase", TebLayout::stack_base),
+            ("NtTib.StackLimit", TebLayout::stack_limit),
             ("ClientId.UniqueProcess", TebLayout::client_id_process),
             ("ClientId.UniqueThread", TebLayout::client_id_thread),
             ("ProcessEnvironmentBlock", TebLayout::peb),

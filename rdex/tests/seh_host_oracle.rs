@@ -134,15 +134,20 @@ fn the_seh_oracle_needs_a_windows_x86_64_host() {
 }
 
 // ===========================================================================
-// Host-free: the 32-bit refusal
+// Host-free: a 32-bit guest is dispatched, not refused
 // ===========================================================================
 
-/// A 32-bit guest's fault is refused by name — its handlers are chained
-/// through `FS:[0]`, which task 6 of the wave models — with the fault
-/// reported inside the refusal, rather than walked as if it had x64 tables.
+/// A 32-bit guest's fault is dispatched over its `FS:[0]` chain (hardening
+/// wave 5 task 6; `seh32_host_oracle.rs` compares that walk with a real
+/// 32-bit process): with the chain empty — the terminator `PeProcess`
+/// writes — the fault is the run's typed `Unhandled` error carrying the
+/// x86 record, with no frame walked and the chain named. Until task 6 this
+/// test pinned the refusal by name that stood here; the fault is now
+/// reported *typed* rather than inside a refusal.
 #[test]
-fn seh_dispatch_for_a_32_bit_guest_is_refused_by_name() {
+fn seh_dispatch_for_a_32_bit_guest_walks_its_fs0_chain() {
     use rdex::process_trait::VmMemory;
+    use rdex::winapi::UnhandledException;
     use rdex::{Abi, FunctionExecutor, ModuleInfo, ProcessArchitecture, ProcessTrait, ReturnKind};
     use remu64::Permission;
     use remu64::memory::{MemoryTrait, OwnedMemory};
@@ -178,24 +183,48 @@ fn seh_dispatch_for_a_32_bit_guest_is_refused_by_name() {
     executor.install_windows_environment().unwrap();
     let memory = &mut executor.vm_context.engine.memory;
     memory.map(0x7020_0000, 0x2000, Permission::ALL).unwrap();
+    // `NtTib.ExceptionList`: the empty chain.
+    memory.write_u32(0x7020_0000, 0xFFFF_FFFF).unwrap();
     memory.map(CODE, 0x1000, Permission::ALL).unwrap();
     // `xor eax, eax; mov [eax], eax; ret`: a write to address zero.
     memory.write(CODE, &[0x31, 0xc0, 0x89, 0x00, 0xc3]).unwrap();
 
     let error = executor
         .execute_win32_function(CODE, Abi::Cdecl32, vec![], ReturnKind::InRegister)
-        .expect_err("a fault in a 32-bit guest must fail the run")
-        .to_string();
+        .expect_err("a fault in a 32-bit guest nothing handles must fail the run");
+    let unhandled = error
+        .downcast_ref::<UnhandledException>()
+        .unwrap_or_else(|| panic!("the run's error is not an UnhandledException: {error:#}"));
+    assert_eq!(
+        unhandled.record.code, 0xC000_0005,
+        "STATUS_ACCESS_VIOLATION"
+    );
+    assert_eq!(unhandled.record.address, CODE + 2, "the faulting store");
+    assert_eq!(
+        unhandled.record.information,
+        [1, 0],
+        "a write, to address zero"
+    );
+    assert!(
+        unhandled.frames.is_empty(),
+        "the chain is empty, so no frame is walked: {:?}",
+        unhandled.frames
+    );
+    let text = error.to_string();
     for needle in [
-        "SEH dispatch for a 32-bit guest is not implemented; the fault was",
-        "STATUS_ACCESS_VIOLATION",
-        "FS:[0]",
+        "unhandled exception STATUS_ACCESS_VIOLATION (0xc0000005)",
+        "0 frame(s) walked",
+        "the walk reached the end of the FS:[0] chain after 0 record(s)",
     ] {
         assert!(
-            error.contains(needle),
-            "the 32-bit refusal must say `{needle}`; it says: {error}"
+            text.contains(needle),
+            "the typed error must say `{needle}`; it says: {text}"
         );
     }
+    assert!(
+        !text.contains("not implemented"),
+        "the 32-bit refusal of wave 5 task 3 must be gone: {text}"
+    );
 }
 
 // ===========================================================================

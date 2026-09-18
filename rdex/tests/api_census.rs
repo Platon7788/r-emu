@@ -738,7 +738,13 @@ fn record_figures(figures: &[(&str, String)]) {
 /// the host's `RtlDispatchException` reaches through the same thunk, so
 /// [`NEVER_CALLED_CEILING`] did not move; measured by this file's printout
 /// in the same change.
-const POPULATION_FLOOR: usize = 184;
+///
+/// **185** since hardening wave 5 task 6 (2026-09-18): `RtlUnwind`, the
+/// x86 unwind pass over the `FS:[0]` chain (`_RtlUnwind@16` in the SDK's
+/// x86 `kernel32.lib`), called by name from the i686 child's own handler
+/// under the emulator in `seh32_host_oracle.rs` and compared with the host
+/// running the same handler; [`NEVER_CALLED_CEILING`] did not move.
+const POPULATION_FLOOR: usize = 185;
 
 /// The floor on how many sibling test binaries this file re-runs.
 ///
@@ -764,11 +770,12 @@ const POPULATION_FLOOR: usize = 184;
 /// `pe_resources_host_oracle`); 35 since task 7 (`minidump_streams_test`);
 /// 36 since task 8 (`minidump_handles_token_test`); 38 since wave 5
 /// task 1 (`unwind_test`, `virtual_unwind_host_oracle`); 39 since wave 5
-/// task 3 (`seh_host_oracle`); **40** since wave 5 task 7
-/// (`pe_debug_test`); the number is the printout's "measured by
+/// task 3 (`seh_host_oracle`); **41** since wave 5 tasks 6 and 7, merged
+/// the same day (`seh32_host_oracle`, `pe_debug_test` — each task measured 40
+/// alone, the union is what main runs); the number is the printout's "measured by
 /// re-running N sibling test binaries" in the same change, and the two
 /// numbers are meant to be read together.
-const BINARY_FLOOR: usize = 40;
+const BINARY_FLOOR: usize = 41;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///
@@ -1040,7 +1047,12 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // `seh_host_oracle.rs`), the gate of the exception dispatcher's
     // comparison with Windows dispatching the same hand-assembled bytes —
     // vectored handlers, `__C_specific_handler` scope tables,
-    // `RaiseException`, the unhandled filter.
+    // `RaiseException`, the unhandled filter. **Nineteen since hardening
+    // wave 5 task 6 (2026-09-18):** `RDEX_REQUIRE_SEH32_ORACLE` (a literal
+    // read in `seh32_host_oracle.rs`), the gate of the 32-bit dispatcher's
+    // comparison with a real WoW64 child running the same `FS:[0]`
+    // handlers — it needs the `i686-pc-windows-msvc` target for the pinned
+    // toolchain and a Windows host that can start the child.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1057,8 +1069,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        18,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 18. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        19,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 19. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

@@ -524,7 +524,7 @@ mod counts {
         // whole test green.
         assert!(
             confirmed_stdcall >= 128,
-            "only {confirmed_stdcall} __stdcall counts were confirmed against the host; the crate registers 144 (measured 2026-09-18; RtlCaptureContext among them since wave 5 task 2, the five exception-dispatch rows since task 3)"
+            "only {confirmed_stdcall} __stdcall counts were confirmed against the host; the crate registers 145 (measured 2026-09-18; RtlCaptureContext among them since wave 5 task 2, the five exception-dispatch rows since task 3, RtlUnwind since task 6)"
         );
         assert!(
             confirmed_cdecl >= 33,

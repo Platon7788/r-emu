@@ -349,6 +349,17 @@ const FATAL_INTERRUPTS: [(u64, &str, Register, &str); 2] = [
     ),
 ];
 
+/// Where a guest's call trapped, as `invoke` hands it to a handler: the
+/// stack pointer on entry, the trampoline slot (zero for a `SYSCALL`, which
+/// has none), and the bytes the callee's `ret imm16` would pop (zero on x64
+/// and for a `__cdecl` row).
+#[derive(Debug, Clone, Copy)]
+struct Trap {
+    entry_rsp: u64,
+    site: u64,
+    callee_pop: u64,
+}
+
 /// The longest string an API will read out of guest memory before deciding the
 /// pointer is not a string at all. Generous next to `MAX_PATH`, small enough
 /// that a bad pointer fails fast instead of walking the address space.
@@ -1207,17 +1218,15 @@ impl WindowsEnvironment {
             if self.state.exceptions.int3_is_no_op {
                 return Ok(());
             }
+            // The same on x86 (`tests/seh32_host_oracle.rs`, the same day):
+            // address and `Eip` on the `int3`, one parameter, the context's
+            // flags the architecture's hardware-exception set.
             let mut record = ExceptionRecord::new(exceptions::STATUS_BREAKPOINT, 0, site);
             record.information = vec![0];
-            let mut context = context::capture(engine)?;
+            let mut context = self.capture(engine)?;
             context.rip = site;
-            return self.dispatch_from_hook(
-                engine,
-                rest,
-                record,
-                context,
-                exceptions::HARDWARE_EXCEPTION_CONTEXT_FLAGS,
-            );
+            let flags = self.hardware_exception_context_flags();
+            return self.dispatch_from_hook(engine, rest, record, context, flags);
         }
 
         if let Some(&(_, what, arg_register, arg_name)) = FATAL_INTERRUPTS
@@ -1319,7 +1328,23 @@ impl WindowsEnvironment {
             _ => engine.memory.read_u64(entry_sp)?,
         };
 
-        let value = match self.invoke(engine, &name, call_abi, entry_sp, site, rest)? {
+        // The callee's pop, which only a callee-pop convention has. Win64 has
+        // none, so this is zero for a 64-bit guest however many arguments the
+        // API takes. A slot with no `ShimAbi` is a *declared* import, and
+        // `invoke` below fails naming it. Handed to the reentrant shims too:
+        // one that continues the caller (`RaiseException`, `RtlUnwind`)
+        // continues it with the stack the `ret imm16` would have left.
+        let callee_pop = match shim_abi {
+            Some(abi) if callee_pops => abi.callee_pop_bytes(),
+            _ => 0,
+        };
+
+        let trap = Trap {
+            entry_rsp: entry_sp,
+            site,
+            callee_pop,
+        };
+        let value = match self.invoke(engine, &name, call_abi, trap, rest)? {
             Invoked::Returned(value) => value,
             // The handler loaded a context and the run continues there —
             // or stopped the engine with a landing for the loop of the run
@@ -1327,15 +1352,6 @@ impl WindowsEnvironment {
             // `ret` below would pop a slot of the *restored* stack into
             // RIP.
             Invoked::Resumed => return Ok(()),
-        };
-
-        // The callee's pop, which only a callee-pop convention has. Win64 has
-        // none, so this is zero for a 64-bit guest however many arguments the
-        // API takes. A slot with no `ShimAbi` is a *declared* import, and
-        // `invoke` above has already failed naming it.
-        let callee_pop = match shim_abi {
-            Some(abi) if callee_pops => abi.callee_pop_bytes(),
-            _ => 0,
         };
 
         engine.try_reg_write(return_register, value)?;
@@ -1352,10 +1368,14 @@ impl WindowsEnvironment {
         engine: &mut GuestEngine,
         name: &str,
         abi: CallAbi,
-        entry_rsp: u64,
-        site: u64,
+        trap: Trap,
         rest: &mut GuestHooks<'_>,
     ) -> Result<Invoked> {
+        let Trap {
+            entry_rsp,
+            site,
+            callee_pop,
+        } = trap;
         // The one choke point every guest call to an emulated import passes
         // through, and therefore the only place `rdex` can answer "which of the
         // APIs this crate claims to implement does nothing call?" from
@@ -1382,10 +1402,12 @@ impl WindowsEnvironment {
                 abi,
                 entry_rsp,
                 site,
+                callee_pop,
             };
             return match key.as_str() {
                 "__C_SPECIFIC_HANDLER" => self.c_specific_handler(engine, rest, &call),
                 "RTLUNWINDEX" => self.rtl_unwind_ex(engine, rest, &call),
+                "RTLUNWIND" => self.rtl_unwind(engine, rest, &call),
                 "RAISEEXCEPTION" => self.raise_exception(engine, rest, &call),
                 "UNHANDLEDEXCEPTIONFILTER" => self.unhandled_exception_filter(engine, rest, &call),
                 other => Err(EmulatorError::HookError(format!(
@@ -1670,9 +1692,10 @@ impl WindowsEnvironment {
         // call guest code (or stop the run for its owner to) and are
         // reentrant shims routed by name in `invoke`; the other three are
         // bookkeeping. The 32-bit rows exist on x86 and are registered with
-        // the x86 callee's count; what a 32-bit guest's `RaiseException`
-        // reaches is the dispatcher's refusal by name (task 6 is the 32-bit
-        // path). `__C_specific_handler` is registered under both module
+        // the x86 callee's count; a 32-bit guest's `RaiseException` reaches
+        // the dispatcher's `FS:[0]` chain walk (task 6; the x86 record's
+        // flags are `0`, measured, where the x64 host's carry `0x80`).
+        // `__C_specific_handler` is registered under both module
         // names a guest imports it by — `ntdll` and `vcruntime140` export
         // it — and the name is what the trampoline keys on, so the second
         // spelling shares the first's slot.
@@ -1704,6 +1727,20 @@ impl WindowsEnvironment {
         self.register(
             "__C_specific_handler",
             ShimAbi::X64Only,
+            exceptions::reentrant_placeholder,
+        )?;
+        // `VOID RtlUnwind(PVOID TargetFrame, PVOID TargetIp, PEXCEPTION_RECORD, PVOID ReturnValue)`
+        // — `_RtlUnwind@16` in the x86 `kernel32.lib` and `ntdll.lib`
+        // (2026-09-18, `tests/win32_abi_oracle.rs`): the 32-bit unwind pass
+        // over the `FS:[0]` chain, what `_except_handler3/4`'s global unwind
+        // calls (hardening wave 5, task 6). Reentrant — it calls the unwind
+        // handlers of the records it passes — and routed by name in
+        // `invoke`. The x64 export of the same name is a wrapper over
+        // `RtlUnwindEx`; a 64-bit guest's call is refused by name until
+        // measured.
+        self.register(
+            "RtlUnwind",
+            ShimAbi::stdcall(4),
             exceptions::reentrant_placeholder,
         )?;
 
@@ -2231,7 +2268,12 @@ impl SyscallDispatcher for WindowsEnvironment {
         })?;
 
         let entry_rsp = engine.try_reg_read(Register::RSP)?;
-        match self.invoke(engine, &name, CallAbi::Syscall, entry_rsp, 0, &mut NoRest)? {
+        let trap = Trap {
+            entry_rsp,
+            site: 0,
+            callee_pop: 0,
+        };
+        match self.invoke(engine, &name, CallAbi::Syscall, trap, &mut NoRest)? {
             Invoked::Returned(status) => Ok(status),
             // A system service returns a status in RAX and `SYSRET`s; none
             // of the four context-loading shims is a service, and binding

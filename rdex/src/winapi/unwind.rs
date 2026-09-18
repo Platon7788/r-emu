@@ -323,12 +323,16 @@ fn refuse_32_bit_for_missing_export(call: &ApiCall<'_>) -> Result<()> {
 }
 
 /// The refusal the two names that *do* exist on x86 make: the 32-bit callee
-/// takes a `CONTEXT` of a different shape (716 bytes, `Eip` at `0xb8`), and
-/// modelling it is not this layer's yet.
+/// takes a `CONTEXT` of a different shape (716 bytes, `Eip` at `0xb8` —
+/// [`super::context`]'s x86 half, which the exception dispatcher writes
+/// and loads since hardening wave 5 task 6), and what exactly the x86
+/// `RtlCaptureContext` and `RtlRestoreContext` write and load of it is
+/// measured only as far as the dispatcher needed; these two shims stay
+/// refused until a capture and a restore are compared with the host's.
 fn refuse_32_bit_for_unmodelled_record(call: &ApiCall<'_>) -> Result<()> {
     if call.abi == CallAbi::Stdcall32 {
         return Err(call.fail(
-            "called from a 32-bit guest: the x86 export exists (the SDK's x86 import libraries carry it, and the registration's convention is the x86 callee's), but its record is the 32-bit CONTEXT, which this layer does not model; a 32-bit guest's frames are unwound through the FS:[0] handler chain and no shim here follows it",
+            "called from a 32-bit guest: the x86 export exists (the SDK's x86 import libraries carry it, and the registration's convention is the x86 callee's), but what it writes or loads of the 32-bit CONTEXT has not been compared with the host's; the exception dispatcher follows a 32-bit guest's FS:[0] chain, this shim does not yet capture or restore for one",
         ));
     }
     Ok(())

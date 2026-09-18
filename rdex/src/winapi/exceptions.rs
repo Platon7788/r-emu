@@ -141,26 +141,95 @@
 //! instruction, a failing shim, a `#GP` class the host was not measured on
 //! — is not a guest exception and stays the run's error.
 //!
-//! # 32-bit guests
+//! # 32-bit guests: the `FS:[0]` chain
 //!
-//! Refused by name: a 32-bit guest's frames are unwound through the
-//! `FS:[0]` handler chain, not through `RUNTIME_FUNCTION`s, and walking x64
-//! tables for one would deliver nothing to the right handler. Task 6 of
-//! the wave is the 32-bit path; until then the fault is reported as it was,
-//! inside the refusal.
+//! A 32-bit guest's frames are not described by tables: each `__try`
+//! prologue pushes an `EXCEPTION_REGISTRATION_RECORD { Next, Handler }` on
+//! the stack and links it at `FS:[0]` (`NtTib.ExceptionList`), and
+//! `RtlDispatchException` walks that chain. Since hardening wave 5 task 6
+//! [`WindowsEnvironment::dispatch_exception`] does the same for a `Mode32`
+//! guest, **compared with a real 32-bit process running the same handlers**
+//! (`tests/seh32_host_oracle.rs`, an i686 child built from
+//! `tests/win32_fixture/seh32.rs`):
+//!
+//! 1. The x86 `CONTEXT` (716 bytes, [`super::context`]'s x86 half), the
+//!    x86 `EXCEPTION_RECORD` (80 bytes, four-byte parameters), an
+//!    `EXCEPTION_POINTERS` and one `DISPATCHER_CONTEXT` word are written
+//!    below the faulting `esp`.
+//! 2. The vectored handlers are called with the `EXCEPTION_POINTERS`, as
+//!    on x64.
+//! 3. The chain is walked from `FS:[0]` to `0xffffffff`. Every record must
+//!    lie inside the thread's stack — `NtTib.StackLimit..StackBase` from
+//!    the TEB (a dumped thread's real range, where the chain head already
+//!    points) **or** the layout's stack band (where every run of this
+//!    executor pushes its records) — four-byte aligned, and be new to the
+//!    walk; a record that is not is refused by name, and so is a chain
+//!    longer than [`MAX_CHAIN_RECORDS`]. What the host does with such a
+//!    record is inferred from `ntdll`'s source (`EXCEPTION_STACK_INVALID`
+//!    on the record and the fault going second-chance on the dispatch
+//!    pass; `STATUS_BAD_STACK` from `RtlUnwind`); what was measured (case
+//!    (i) of the oracle) is that the host never calls the off-stack
+//!    record's handler and the process ends with the fault's own code.
+//!    `Next` and `Handler` are read **before** the handler is called and
+//!    the walk advances with that `Next`; `ntdll` re-reads `Next` after the
+//!    call, so a handler that relinks its own record (no CRT handler does)
+//!    is walked differently here — a documented divergence.
+//!    Each record's handler is
+//!    called as a `__cdecl` guest function with `(ExceptionRecord,
+//!    EstablisherFrame, ContextRecord, DispatcherContext)`, the establisher
+//!    being the record's own address. `ExceptionContinueExecution` (0)
+//!    reloads the context; `ExceptionContinueSearch` (1) follows `Next`;
+//!    `ExceptionNestedException`, `ExceptionCollidedUnwind` and any other
+//!    value are refused by name, as on x64. The `_except_handler3` and
+//!    `_except_handler4` that MSVC names as handlers are **the guest's own
+//!    CRT code** and run as guest code; what they reach is [`WindowsEnvironment::rtl_unwind`].
+//! 4. The unhandled-exception filter, then [`Dispatch::Unhandled`] with the
+//!    records walked, as on x64.
+//!
+//! [`WindowsEnvironment::rtl_unwind`] is the x86 `RtlUnwind(TargetFrame,
+//! TargetIp, ExceptionRecord, ReturnValue)`: the unwind pass. **Measured
+//! 2026-09-18** — `TargetIp` is ignored on x86: the host captures its
+//! caller's context (`ContextFlags 0x10007`, `Eax = ReturnValue`), calls the
+//! handler of each record below `TargetFrame` with `EXCEPTION_UNWINDING` set
+//! in the record (a `STATUS_UNWIND` one is built when the caller passes
+//! none) and that context, unlinks the record from `FS:[0]`, and when the
+//! target is reached continues **in the caller** with `eax = ReturnValue`
+//! and `FS:[0] = TargetFrame`; the caller — `_except_handler4`'s
+//! `_EH4_GlobalUnwind2`, or the fixture's own handler — then restores the
+//! frame's `esp` and `ebp` and jumps to the `__except` block itself. The
+//! target frame's handler is not called. Here the continuation is handed
+//! up as a landing (the caller runs on in the run that called the
+//! handler, so its jump to the landing pad lands in that run's frames);
+//! a `NULL` target (an exit unwind), a walk that passes the target or
+//! reaches the chain's end without it, and a handler answering anything
+//! but `ExceptionContinueSearch` are refused by name.
+//!
+//! What the x86 host wrote that x64's did not: `RaiseException`'s flags
+//! are **`0`** (no `EXCEPTION_SOFTWARE_ORIGINATE`), the context of a
+//! hardware exception and of a raised one both carry `ContextFlags`
+//! `0x1007f`, and `FS:[0]` inside a handler is a protector frame the
+//! host's `RtlpExecuteHandlerForException` pushed — this dispatcher pushes
+//! none, so a nested fault inside a handler is walked over the chain as it
+//! is, without the `EXCEPTION_NESTED_CALL` flag the host's protector would
+//! add; the fault is still a nested exception one depth deeper, reported
+//! with the depth when nothing handles it.
 
 use std::fmt;
 
 use remu64::memory::{CowMemory, MemoryTrait};
 use remu64::{AccessKind, EmulatorError, HookManager, Register, Result};
 
-use crate::address_space::RETURN_SENTINEL_64;
+use crate::address_space::{RETURN_SENTINEL_32, RETURN_SENTINEL_64};
 use crate::process_trait::{ProcessArchitecture, VmMemory};
 use crate::syscall::{CallAbi, GuestEngine, integer_argument};
 use crate::thread_context::ThreadContext;
 use crate::unwind::{HandlerType, virtual_unwind};
 
-use super::context::{self, CAPTURED_CONTEXT_FLAGS, CONTEXT_SIZE, GuestContext};
+use super::context::{
+    self, CAPTURED_CONTEXT_FLAGS, CAPTURED_CONTEXT32_FLAGS, CONTEXT_SIZE, CONTEXT32_SIZE,
+    EXCEPTION_CONTEXT32_FLAGS, GuestContext,
+};
+use super::teb;
 use super::unwind::{
     Found, MAX_UNWIND_FRAMES, MISSING_ON_32_BIT, actionable_record_refusal, caller_rip_and_rsp_at,
     find_function_entry,
@@ -195,8 +264,14 @@ pub const STATUS_NONCONTINUABLE_EXCEPTION: u32 = 0xC000_0025;
 pub const STATUS_INVALID_DISPOSITION: u32 = 0xC000_0026;
 /// `STATUS_UNWIND`: the record `RtlUnwindEx` builds when handed none.
 pub const STATUS_UNWIND: u32 = 0xC000_0027;
+/// `STATUS_INVALID_UNWIND_TARGET`: `RtlUnwind`'s walk passed `TargetFrame`
+/// without meeting it.
+pub const STATUS_INVALID_UNWIND_TARGET: u32 = 0xC000_0029;
 /// `STATUS_INTEGER_DIVIDE_BY_ZERO`: `#DE`.
 pub const STATUS_INTEGER_DIVIDE_BY_ZERO: u32 = 0xC000_0094;
+/// `STATUS_BAD_STACK`: an `EXCEPTION_REGISTRATION_RECORD` outside the
+/// thread's stack, or misaligned, met by the x86 dispatcher's chain walk.
+pub const STATUS_BAD_STACK: u32 = 0xC000_028F;
 /// `STATUS_INTEGER_OVERFLOW`: `into` with `OF` set (32-bit mode only).
 pub const STATUS_INTEGER_OVERFLOW: u32 = 0xC000_0095;
 /// `STATUS_PRIVILEGED_INSTRUCTION`: `cli`, `sti`, `in`, `out`, `iret`, …
@@ -297,6 +372,38 @@ const DC_HANDLER_DATA: u64 = 0x38;
 const DC_HISTORY_TABLE: u64 = 0x40;
 const DC_SCOPE_INDEX: u64 = 0x48;
 
+/// `sizeof(EXCEPTION_RECORD)` on x86: 80 bytes, four-byte pointers and
+/// parameters.
+pub const EXCEPTION_RECORD32_SIZE: u64 = 0x50;
+const RECORD32_CODE: u64 = 0x00;
+const RECORD32_FLAGS: u64 = 0x04;
+const RECORD32_RECORD: u64 = 0x08;
+const RECORD32_ADDRESS: u64 = 0x0c;
+const RECORD32_NUMBER_PARAMETERS: u64 = 0x10;
+const RECORD32_INFORMATION: u64 = 0x14;
+
+/// `sizeof(EXCEPTION_POINTERS)` on x86: two pointers.
+pub const EXCEPTION_POINTERS32_SIZE: u64 = 0x08;
+
+/// `sizeof(DISPATCHER_CONTEXT)` on x86: one pointer, the registration
+/// record a nested or collided handler would name. Written with the frame
+/// being dispatched; nothing this dispatcher models reads it back.
+pub const DISPATCHER_CONTEXT32_SIZE: u64 = 0x04;
+
+/// `sizeof(EXCEPTION_REGISTRATION_RECORD)`: `Next`, `Handler`.
+pub const EXCEPTION_REGISTRATION_RECORD_SIZE: u64 = 0x08;
+const REGISTRATION_NEXT: u64 = 0x00;
+const REGISTRATION_HANDLER: u64 = 0x04;
+
+/// `EXCEPTION_CHAIN_END`: the `Next` that ends the `FS:[0]` chain.
+pub const EXCEPTION_CHAIN_END: u64 = 0xFFFF_FFFF;
+
+/// The most `EXCEPTION_REGISTRATION_RECORD`s a chain is walked through
+/// before it is called a loop that the cycle check did not catch (a chain
+/// of distinct records the guest never links to the end): a frame per
+/// `__try` at a realistic depth is a few dozen.
+pub const MAX_CHAIN_RECORDS: usize = 4096;
+
 /// `sizeof(SCOPE_TABLE_AMD64::ScopeRecord[0])`: four RVAs.
 const SCOPE_RECORD_SIZE: u64 = 16;
 /// The most scopes a table is read with; a count above it is a table nobody
@@ -331,11 +438,24 @@ pub const fn nested_sentinel(depth: usize) -> u64 {
     0xFFFF_8000_0001_0000 + depth as u64 * 0x10
 }
 
-/// Whether `address` is a sentinel any run ends at — the executor's or a
-/// nested call's — which is where the frame walk ends.
+/// Whether `address` is a sentinel any 64-bit run ends at — the executor's
+/// or a nested call's — which is where the frame walk ends.
 pub fn is_sentinel(address: u64) -> bool {
     address == RETURN_SENTINEL_64
         || (1..=MAX_GUEST_CALL_DEPTH).any(|depth| nested_sentinel(depth) == address)
+}
+
+/// The 32-bit twin of [`nested_sentinel`]: a 4-byte return address in the
+/// last page of the 32-bit address space, which no band maps, beside the
+/// executor's own [`RETURN_SENTINEL_32`] and distinct per depth.
+pub const fn nested_sentinel_32(depth: usize) -> u64 {
+    RETURN_SENTINEL_32 + depth as u64 * 0x10
+}
+
+/// The 32-bit twin of [`is_sentinel`].
+pub fn is_sentinel_32(address: u64) -> bool {
+    address == RETURN_SENTINEL_32
+        || (1..=MAX_GUEST_CALL_DEPTH).any(|depth| nested_sentinel_32(depth) == address)
 }
 
 // ---------------------------------------------------------------------------
@@ -430,6 +550,65 @@ impl ExceptionRecord {
         }
         Ok(())
     }
+
+    /// Read the x86 record at `address`: the same fields at four bytes a
+    /// pointer, zero-extended.
+    pub fn read_x86(memory: &dyn MemoryTrait, address: u64) -> Result<Self> {
+        let at = record_field(address);
+        let code = memory.read_u32(at(RECORD32_CODE)?)?;
+        let flags = memory.read_u32(at(RECORD32_FLAGS)?)?;
+        let chained = u64::from(memory.read_u32(at(RECORD32_RECORD)?)?);
+        let exception_address = u64::from(memory.read_u32(at(RECORD32_ADDRESS)?)?);
+        let count = memory.read_u32(at(RECORD32_NUMBER_PARAMETERS)?)?;
+        let count = (count as usize).min(EXCEPTION_MAXIMUM_PARAMETERS);
+        let mut information = Vec::with_capacity(count);
+        for index in 0..count {
+            information.push(u64::from(
+                memory.read_u32(at(RECORD32_INFORMATION + index as u64 * 4)?)?,
+            ));
+        }
+        Ok(ExceptionRecord {
+            code,
+            flags,
+            address: exception_address,
+            information,
+            chained,
+        })
+    }
+
+    /// Write the x86 record at `address`: every field at four bytes, the
+    /// unused parameter slots zeroed. A value that does not fit in four
+    /// bytes is a record built for the wrong width, refused by name.
+    pub fn write_x86(&self, memory: &mut dyn MemoryTrait, address: u64) -> Result<()> {
+        let at = record_field(address);
+        let narrow = |what: &str, value: u64| -> Result<u32> {
+            u32::try_from(value).map_err(|_| {
+                EmulatorError::HookError(format!(
+                    "writing the x86 EXCEPTION_RECORD at {address:#x}: {what} {value:#x} does not fit in four bytes; the record was built for a 64-bit guest"
+                ))
+            })
+        };
+        memory.write_u32(at(RECORD32_CODE)?, self.code)?;
+        memory.write_u32(at(RECORD32_FLAGS)?, self.flags)?;
+        memory.write_u32(
+            at(RECORD32_RECORD)?,
+            narrow("ExceptionRecord", self.chained)?,
+        )?;
+        memory.write_u32(
+            at(RECORD32_ADDRESS)?,
+            narrow("ExceptionAddress", self.address)?,
+        )?;
+        let count = self.information.len().min(EXCEPTION_MAXIMUM_PARAMETERS);
+        memory.write_u32(at(RECORD32_NUMBER_PARAMETERS)?, count as u32)?;
+        for index in 0..EXCEPTION_MAXIMUM_PARAMETERS {
+            let value = self.information.get(index).copied().unwrap_or(0);
+            memory.write_u32(
+                at(RECORD32_INFORMATION + index as u64 * 4)?,
+                narrow("ExceptionInformation", value)?,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Display for ExceptionRecord {
@@ -490,10 +669,34 @@ pub struct Frame {
     pub handler: Option<u64>,
     /// What that handler answered.
     pub disposition: Option<u32>,
+    /// For a 32-bit guest: the guest address of the
+    /// `EXCEPTION_REGISTRATION_RECORD` the frame is — which is also its
+    /// establisher frame — and `None` on x64, where frames come from
+    /// tables. `pc` is the faulting `Eip` (the chain does not carry return
+    /// addresses) and `rsp` the record's `Next`.
+    pub registration: Option<u64>,
 }
 
 impl fmt::Display for Frame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(registration) = self.registration {
+            write!(
+                f,
+                "EXCEPTION_REGISTRATION_RECORD at {registration:#x}, Next {:#x}",
+                self.rsp
+            )?;
+            if let Some(handler) = self.handler {
+                write!(f, ", handler {handler:#x}")?;
+                match self.disposition {
+                    Some(DISPOSITION_CONTINUE_SEARCH) => {
+                        write!(f, " answered ExceptionContinueSearch")?
+                    }
+                    Some(other) => write!(f, " answered {other:#x}")?,
+                    None => {}
+                }
+            }
+            return Ok(());
+        }
         write!(f, "pc {:#x}, rsp {:#x}", self.pc, self.rsp)?;
         match self.function_entry {
             Some(entry) => write!(
@@ -989,16 +1192,274 @@ impl GuestStack {
     }
 }
 
-impl WindowsEnvironment {
-    /// The refusal for a 32-bit guest: its frames are unwound through
-    /// `FS:[0]`, which task 6 of the wave models.
-    fn refuse_32_bit_dispatch(&self, record: &ExceptionRecord) -> Result<()> {
-        if self.layout.architecture() != ProcessArchitecture::X64 {
+/// Where a chain record may lie — see [`WindowsEnvironment::stack_bounds`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackBounds {
+    /// `[NtTib.StackLimit, NtTib.StackBase)` as the TEB carries them, or
+    /// `None` when either is zero or they are not ordered (a synthetic TEB).
+    pub teb: Option<(u64, u64)>,
+    /// The layout's stack band, `[base, top)`.
+    pub band: (u64, u64),
+}
+
+impl StackBounds {
+    /// Whether an `EXCEPTION_REGISTRATION_RECORD` at `frame` lies, with its
+    /// two words, inside either range.
+    pub fn holds(&self, frame: u64) -> bool {
+        let Some(end) = frame.checked_add(EXCEPTION_REGISTRATION_RECORD_SIZE) else {
+            return false;
+        };
+        let inside = |(low, high): (u64, u64)| frame >= low && end <= high;
+        inside(self.band) || self.teb.is_some_and(inside)
+    }
+}
+
+impl fmt::Display for StackBounds {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the layout's stack band {:#x}..{:#x}",
+            self.band.0, self.band.1
+        )?;
+        match self.teb {
+            Some((limit, base)) => write!(
+                f,
+                " and the TEB's NtTib.StackLimit..StackBase {limit:#x}..{base:#x}"
+            ),
+            None => write!(
+                f,
+                " (the TEB's NtTib.StackBase/StackLimit are unset, as a synthetic TEB leaves them)"
+            ),
+        }
+    }
+}
+
+/// Where a dispatch put the guest's structures — see
+/// [`WindowsEnvironment::push_structures`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Structures {
+    context_at: u64,
+    record_at: u64,
+    pointers_at: u64,
+    dispatcher_at: u64,
+}
+
+/// One `EXCEPTION_REGISTRATION_RECORD` a [`ChainWalk`] handed out: its
+/// address, its `Next`, its `Handler`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChainRecord {
+    frame: u64,
+    next: u64,
+    handler: u64,
+}
+
+/// The walk over the `FS:[0]` chain both the 32-bit dispatch and
+/// `RtlUnwind` make: from the chain head to [`EXCEPTION_CHAIN_END`], every
+/// record checked against the thread's stack bounds and alignment, against
+/// the records already visited (a cycle), and against
+/// [`MAX_CHAIN_RECORDS`]. Owns that bookkeeping so the two walks cannot
+/// drift apart in what they refuse; the callers own what they do with each
+/// record. Every refusal is a `HookError` prefixed `dispatching {record}`
+/// — `RtlUnwind` wraps it in its own name.
+struct ChainWalk {
+    bounds: StackBounds,
+    visited: std::collections::BTreeSet<u64>,
+    /// The record [`next_record`](Self::next_record) hands out next, or the
+    /// chain's end.
+    frame: u64,
+    /// How many records have been handed out.
+    walked: usize,
+}
+
+impl ChainWalk {
+    /// Start at `FS:[0]`.
+    fn start(
+        environment: &WindowsEnvironment,
+        engine: &GuestEngine,
+        record: &ExceptionRecord,
+    ) -> Result<Self> {
+        Ok(ChainWalk {
+            bounds: environment.stack_bounds(engine, record)?,
+            visited: std::collections::BTreeSet::new(),
+            frame: read_chain_head(engine, environment.state.teb, record)?,
+            walked: 0,
+        })
+    }
+
+    /// The record the next call hands out — [`EXCEPTION_CHAIN_END`] at the
+    /// end — for a caller that stops at a frame of its own choosing.
+    fn frame(&self) -> u64 {
+        self.frame
+    }
+
+    /// How many records have been handed out so far.
+    fn walked(&self) -> usize {
+        self.walked
+    }
+
+    /// The next record — checked, read — or `None` at the chain's end.
+    fn next_record(
+        &mut self,
+        engine: &GuestEngine,
+        record: &ExceptionRecord,
+    ) -> Result<Option<ChainRecord>> {
+        let frame = self.frame;
+        if frame == EXCEPTION_CHAIN_END {
+            return Ok(None);
+        }
+        self.refuse_bad_record(record, frame)?;
+        if !self.visited.insert(frame) {
             return Err(EmulatorError::HookError(format!(
-                "SEH dispatch for a 32-bit guest is not implemented; the fault was {record}. A 32-bit guest's handlers are chained through FS:[0], not described by RUNTIME_FUNCTIONs, and walking x64 tables for one would deliver nothing to the right handler (hardening wave 5, task 6)"
+                "dispatching {record}: the FS:[0] chain cycles — the EXCEPTION_REGISTRATION_RECORD at {frame:#x} is reached again after {} record(s); the host's dispatcher would walk it forever",
+                self.walked
+            )));
+        }
+        if self.walked >= MAX_CHAIN_RECORDS {
+            return Err(EmulatorError::HookError(format!(
+                "dispatching {record}: the FS:[0] chain runs to {MAX_CHAIN_RECORDS} records without reaching its end; the EXCEPTION_REGISTRATION_RECORD at {frame:#x} is the next, and no thread registers that many handlers"
+            )));
+        }
+        let (next, handler) = read_registration(engine, frame, self.walked, record)?;
+        self.walked += 1;
+        self.frame = next;
+        Ok(Some(ChainRecord {
+            frame,
+            next,
+            handler,
+        }))
+    }
+
+    /// The checks the host's x86 dispatcher makes on each record before
+    /// calling its handler: inside the thread's stack with room for its two
+    /// words, four-byte aligned. Anything else is a refusal by name here.
+    /// What the host does with such a record is inferred from `ntdll`'s
+    /// source, not measured: `RtlDispatchException` marks the record
+    /// `EXCEPTION_STACK_INVALID` and stops the walk, the fault going
+    /// second-chance under its own code; `RtlUnwind` raises
+    /// `STATUS_BAD_STACK`. What **was** measured (2026-09-18,
+    /// `tests/seh32_host_oracle.rs` case (i), a record in `.data`): the
+    /// host calls the vectored handler first with the record's flags still
+    /// `0`, never calls the off-stack record's handler nor any handler
+    /// behind it, and the process ends with the fault's own code.
+    fn refuse_bad_record(&self, record: &ExceptionRecord, frame: u64) -> Result<()> {
+        let walked = self.walked;
+        let bounds = &self.bounds;
+        if !bounds.holds(frame) {
+            return Err(EmulatorError::HookError(format!(
+                "dispatching {record}: the EXCEPTION_REGISTRATION_RECORD at {frame:#x} (record {walked} of the FS:[0] chain) lies outside the thread's stack — {bounds}; the host's dispatcher marks such a record EXCEPTION_STACK_INVALID and lets the fault go second-chance, and its RtlUnwind raises STATUS_BAD_STACK (inferred from ntdll; measured only that the handler is never called and the process dies)"
+            )));
+        }
+        if frame & 0x3 != 0 {
+            return Err(EmulatorError::HookError(format!(
+                "dispatching {record}: the EXCEPTION_REGISTRATION_RECORD at {frame:#x} (record {walked} of the FS:[0] chain) is not four-byte aligned; the host's dispatcher marks such a record EXCEPTION_STACK_INVALID and lets the fault go second-chance, and its RtlUnwind raises STATUS_BAD_STACK (inferred from ntdll, not measured)"
             )));
         }
         Ok(())
+    }
+}
+
+impl WindowsEnvironment {
+    /// Whether this guest is 32-bit: the `FS:[0]` chain, four-byte records
+    /// and the x86 `CONTEXT` throughout the dispatcher.
+    fn is_x86(&self) -> bool {
+        self.layout.architecture() == ProcessArchitecture::X86
+    }
+
+    /// The engine's registers as the context at a fault, at the guest's
+    /// width.
+    pub(super) fn capture(&self, engine: &GuestEngine) -> Result<ThreadContext> {
+        if self.is_x86() {
+            context::capture_x86(engine)
+        } else {
+            context::capture(engine)
+        }
+    }
+
+    /// The `ContextFlags` a hardware exception's handler sees on this
+    /// guest: measured per architecture (`0x10005f` on x64, `0x1007f` on
+    /// x86).
+    pub(super) fn hardware_exception_context_flags(&self) -> u32 {
+        if self.is_x86() {
+            EXCEPTION_CONTEXT32_FLAGS
+        } else {
+            HARDWARE_EXCEPTION_CONTEXT_FLAGS
+        }
+    }
+
+    /// `CONTEXT_FULL` at the guest's width: the flags a landing context
+    /// built from the engine's own registers carries, so [`apply_context`](Self::apply_context)
+    /// loads every set it holds.
+    fn full_context_flags(&self) -> u32 {
+        if self.is_x86() {
+            CAPTURED_CONTEXT32_FLAGS | context::CONTEXT32_EXTENDED
+        } else {
+            context::CONTEXT_FULL
+        }
+    }
+
+    /// Read the `CONTEXT` at `at`, at the guest's width.
+    fn read_context(&self, engine: &GuestEngine, at: u64) -> Result<GuestContext> {
+        if self.is_x86() {
+            context::read_x86(&engine.memory, at)
+        } else {
+            context::read(&engine.memory, at)
+        }
+    }
+
+    /// Load `context` into the engine, at the guest's width.
+    fn apply_context(&self, engine: &mut GuestEngine, context: &GuestContext) -> Result<()> {
+        if self.is_x86() {
+            context::apply_x86(engine, context)
+        } else {
+            context::apply(engine, context)
+        }
+    }
+
+    /// Whether `address` is a sentinel a run of this guest ends at.
+    fn is_run_sentinel(&self, address: u64) -> bool {
+        if self.is_x86() {
+            is_sentinel_32(address)
+        } else {
+            is_sentinel(address)
+        }
+    }
+
+    /// Where an `EXCEPTION_REGISTRATION_RECORD` may lie: the thread's stack
+    /// as its TEB describes it — `[NtTib.StackLimit, NtTib.StackBase)`, which
+    /// a dumped thread's TEB carries and a synthetic one leaves zero
+    /// (`PeProcess::teb_is_synthetic`) — **and** the layout's stack band,
+    /// which is the stack every run of this executor puts `esp` on
+    /// (`FunctionExecutor::new`), whatever the TEB says. Both, not either:
+    /// a 32-bit process out of a dump has a real TEB naming the dumped
+    /// stack, where the chain head `FS:[0]` already points, while every
+    /// record the run pushes lands on the band — the first draft accepted
+    /// the TEB's range alone when it was set, and refused every record a
+    /// dumped process pushed (review H1; `win32_join_oracle.rs` cell 2 is
+    /// the case).
+    fn stack_bounds(&self, engine: &GuestEngine, record: &ExceptionRecord) -> Result<StackBounds> {
+        let layout = self.state.teb_layout;
+        let teb = self.state.teb;
+        let read = |what: &str, at: u64| {
+            teb::read_pointer(engine, &layout, at).map_err(|error| {
+                EmulatorError::HookError(format!(
+                    "dispatching {record}: NtTib.{what} at {at:#x} in the TEB at {teb:#x} cannot be read, so the FS:[0] chain cannot be bounded: {error}"
+                ))
+            })
+        };
+        let base = read("StackBase", layout.stack_base(teb))?;
+        let limit = read("StackLimit", layout.stack_limit(teb))?;
+        let teb_range = (base != 0 && limit != 0 && limit < base).then_some((limit, base));
+        let band = self.layout.stack();
+        let top = band.base.checked_add(band.size).ok_or_else(|| {
+            EmulatorError::HookError(format!(
+                "the layout's stack band at {:#x} of {:#x} bytes runs past the end of the address space",
+                band.base, band.size
+            ))
+        })?;
+        Ok(StackBounds {
+            teb: teb_range,
+            band: (band.base, top),
+        })
     }
 
     /// Deliver `record` to the guest's handlers, with `context` as the
@@ -1038,73 +1499,19 @@ impl WindowsEnvironment {
         context: ThreadContext,
         context_flags: u32,
     ) -> Result<Dispatch> {
-        self.refuse_32_bit_dispatch(&record)?;
+        if self.is_x86() {
+            return self.dispatch_x86(engine, rest, record, context, context_flags);
+        }
 
-        // 1. The guest's structures, below the fault — or below the engine's
-        // own stack pointer when that is lower: a dispatch raised from inside
-        // a dispatch (`STATUS_NONCONTINUABLE_EXCEPTION`) must not overwrite
-        // the structures its record chains to.
-        let below_fault = context.rsp().checked_sub(DISPATCH_GAP).ok_or_else(|| {
-            EmulatorError::HookError(format!(
-                "the context's Rsp {:#x} leaves no room below it for the exception frame",
-                context.rsp()
-            ))
-        })?;
-        let mut stack = GuestStack {
-            rsp: below_fault.min(engine.try_reg_read(Register::RSP)?),
-        };
-        let context_at = stack.push(CONTEXT_SIZE, "CONTEXT")?;
-        let record_at = stack.push(EXCEPTION_RECORD_SIZE, "EXCEPTION_RECORD")?;
-        let pointers_at = stack.push(EXCEPTION_POINTERS_SIZE, "EXCEPTION_POINTERS")?;
-        let dispatcher_at = stack.push(DISPATCHER_CONTEXT_SIZE, "DISPATCHER_CONTEXT")?;
-        let stack_overflow = |error: EmulatorError| {
-            EmulatorError::HookError(format!(
-                "dispatching {record}: the stack below rsp {:#x} cannot hold the exception frame ({error}); on Windows this is STATUS_STACK_OVERFLOW, which no handler of this guest is given",
-                context.rsp()
-            ))
-        };
-        context::write_full(engine, context_at, &context, context_flags).map_err(stack_overflow)?;
-        record
-            .write(&mut engine.memory, record_at)
-            .map_err(stack_overflow)?;
-        engine
-            .memory
-            .write_u64(pointers_at, record_at)
-            .map_err(stack_overflow)?;
-        engine
-            .memory
-            .write_u64(pointers_field(pointers_at, 8)?, context_at)
-            .map_err(stack_overflow)?;
-        stack.apply(engine)?;
-
-        // 2. The vectored handlers.
-        let vectored = self.state.exceptions.vectored.clone();
-        for (_, handler) in vectored {
-            let outcome = self.call_guest(
-                engine,
-                rest,
-                handler,
-                [pointers_at, 0, 0, 0],
-                &format!("the vectored exception handler at {handler:#x}"),
-                Some(&record),
-            )?;
-            match outcome {
-                CallOutcome::Returned(value) => {
-                    if value as u32 as i32 == EXCEPTION_CONTINUE_EXECUTION {
-                        // Obeyed even for an `EXCEPTION_NONCONTINUABLE`
-                        // record: the host's `STATUS_NONCONTINUABLE_EXCEPTION`
-                        // is the frame-handler path's (see
-                        // `continue_or_refuse`), and a vectored handler's
-                        // continue is simply taken — measured 2026-09-18,
-                        // where the first draft refused it here too.
-                        return self.continue_at(engine, context_at);
-                    }
-                    // Anything else — `EXCEPTION_CONTINUE_SEARCH`, or a
-                    // value that is neither — is the next handler's turn,
-                    // as `RtlCallVectoredHandlers` treats it.
-                }
-                CallOutcome::Landed(landing) => return self.land(engine, &landing),
-            }
+        // 1. The guest's structures, 2. the vectored handlers.
+        let Structures {
+            context_at,
+            record_at,
+            pointers_at,
+            dispatcher_at,
+        } = self.push_structures(engine, &record, &context, context_flags)?;
+        if let Some(outcome) = self.run_vectored(engine, rest, &record, pointers_at, context_at)? {
+            return Ok(outcome);
         }
 
         // 3. The frame walk.
@@ -1172,6 +1579,7 @@ impl WindowsEnvironment {
                         function_entry: Some(address),
                         handler: unwound.handler,
                         disposition: None,
+                        registration: None,
                     };
                     if let Some(handler) = unwound.handler {
                         let language_data = unwound.language_data.unwrap_or(0);
@@ -1194,7 +1602,7 @@ impl WindowsEnvironment {
                             engine,
                             rest,
                             handler,
-                            [
+                            &[
                                 record_at,
                                 unwound.establisher_frame,
                                 context_at,
@@ -1211,8 +1619,9 @@ impl WindowsEnvironment {
                                 frame.disposition = Some(disposition);
                                 match disposition {
                                     DISPOSITION_CONTINUE_EXECUTION => {
-                                        return self
-                                            .continue_or_refuse(engine, rest, &record, context_at);
+                                        return self.continue_or_refuse(
+                                            engine, rest, &record, record_at, context_at,
+                                        );
                                     }
                                     DISPOSITION_CONTINUE_SEARCH => {}
                                     DISPOSITION_NESTED_EXCEPTION | DISPOSITION_COLLIDED_UNWIND => {
@@ -1257,6 +1666,7 @@ impl WindowsEnvironment {
                         function_entry: None,
                         handler: None,
                         disposition: None,
+                        registration: None,
                     });
                     current.rip = return_address;
                     current.gpr[4] = rsp.checked_add(8).ok_or_else(|| {
@@ -1269,38 +1679,323 @@ impl WindowsEnvironment {
         }
 
         // 4. The unhandled-exception filter.
-        let filter = self.state.exceptions.unhandled_filter;
         let mut ending = ending;
-        if filter != 0 {
-            let outcome = self.call_guest(
-                engine,
-                rest,
-                filter,
-                [pointers_at, 0, 0, 0],
-                &format!("the unhandled-exception filter at {filter:#x}"),
-                Some(&record),
-            )?;
-            match outcome {
-                CallOutcome::Returned(value) => {
-                    let answer = value as u32 as i32;
-                    if answer == EXCEPTION_CONTINUE_EXECUTION {
-                        return self.continue_or_refuse(engine, rest, &record, context_at);
-                    }
-                    ending = format!(
-                        "{ending}; the unhandled-exception filter at {filter:#x} answered {answer} ({}), on which Windows terminates the process",
-                        match answer {
-                            EXCEPTION_EXECUTE_HANDLER => "EXCEPTION_EXECUTE_HANDLER",
-                            EXCEPTION_CONTINUE_SEARCH => "EXCEPTION_CONTINUE_SEARCH",
-                            _ => "neither EXCEPTION_EXECUTE_HANDLER nor EXCEPTION_CONTINUE_SEARCH",
-                        }
-                    );
-                }
-                CallOutcome::Landed(landing) => return self.land(engine, &landing),
-            }
+        if let Some(outcome) = self.run_unhandled_filter(
+            engine,
+            rest,
+            &record,
+            &Structures {
+                context_at,
+                record_at,
+                pointers_at,
+                dispatcher_at,
+            },
+            &mut ending,
+        )? {
+            return Ok(outcome);
         }
 
         self.state.exceptions.last_ending = ending;
         Ok(Dispatch::Unhandled(record, frames))
+    }
+
+    /// The 32-bit dispatch: the module docs' four steps over the `FS:[0]`
+    /// chain. Same shape as the x64 [`dispatch`](Self::dispatch), with the
+    /// frame walk replaced by the chain walk.
+    fn dispatch_x86(
+        &mut self,
+        engine: &mut GuestEngine,
+        rest: &mut GuestHooks<'_>,
+        record: ExceptionRecord,
+        context: ThreadContext,
+        context_flags: u32,
+    ) -> Result<Dispatch> {
+        // 1. The guest's structures, 2. the vectored handlers.
+        let Structures {
+            context_at,
+            record_at,
+            pointers_at,
+            dispatcher_at,
+        } = self.push_structures(engine, &record, &context, context_flags)?;
+        if let Some(outcome) = self.run_vectored(engine, rest, &record, pointers_at, context_at)? {
+            return Ok(outcome);
+        }
+
+        // 3. The chain walk.
+        let mut frames = Vec::new();
+        let mut walk = ChainWalk::start(self, engine, &record)?;
+        let ending;
+        loop {
+            let Some(ChainRecord {
+                frame,
+                next,
+                handler,
+            }) = walk.next_record(engine, &record)?
+            else {
+                ending = format!(
+                    "the walk reached the end of the FS:[0] chain after {} record(s)",
+                    frames.len()
+                );
+                break;
+            };
+            let mut walked = Frame {
+                pc: context.rip,
+                rsp: next,
+                establisher_frame: frame,
+                function_entry: None,
+                handler: Some(handler),
+                disposition: None,
+                registration: Some(frame),
+            };
+            engine.memory.write_u32(dispatcher_at, frame as u32)?;
+            let outcome = self.call_guest(
+                engine,
+                rest,
+                handler,
+                &[record_at, frame, context_at, dispatcher_at],
+                &format!(
+                    "the handler at {handler:#x} of the EXCEPTION_REGISTRATION_RECORD at {frame:#x}"
+                ),
+                Some(&record),
+            )?;
+            match outcome {
+                CallOutcome::Returned(value) => {
+                    let disposition = value as u32;
+                    walked.disposition = Some(disposition);
+                    match disposition {
+                        DISPOSITION_CONTINUE_EXECUTION => {
+                            return self
+                                .continue_or_refuse(engine, rest, &record, record_at, context_at);
+                        }
+                        DISPOSITION_CONTINUE_SEARCH => {}
+                        DISPOSITION_NESTED_EXCEPTION | DISPOSITION_COLLIDED_UNWIND => {
+                            return Err(EmulatorError::HookError(format!(
+                                "dispatching {record}: the handler at {handler:#x} of the EXCEPTION_REGISTRATION_RECORD at {frame:#x} answered {} ({disposition}), which this dispatcher does not model (the host resumes from the DISPATCHER_CONTEXT's registration pointer)",
+                                if disposition == DISPOSITION_NESTED_EXCEPTION {
+                                    "ExceptionNestedException"
+                                } else {
+                                    "ExceptionCollidedUnwind"
+                                }
+                            )));
+                        }
+                        other => {
+                            return Err(EmulatorError::HookError(format!(
+                                "dispatching {record}: the handler at {handler:#x} of the EXCEPTION_REGISTRATION_RECORD at {frame:#x} answered {other:#x}, which is no EXCEPTION_DISPOSITION; the host raises STATUS_INVALID_DISPOSITION"
+                            )));
+                        }
+                    }
+                }
+                CallOutcome::Landed(landing) => return self.land(engine, &landing),
+            }
+            frames.push(walked);
+        }
+
+        // 4. The unhandled-exception filter.
+        let mut ending = ending;
+        if let Some(outcome) = self.run_unhandled_filter(
+            engine,
+            rest,
+            &record,
+            &Structures {
+                context_at,
+                record_at,
+                pointers_at,
+                dispatcher_at,
+            },
+            &mut ending,
+        )? {
+            return Ok(outcome);
+        }
+
+        self.state.exceptions.last_ending = ending;
+        Ok(Dispatch::Unhandled(record, frames))
+    }
+
+    /// Step 1 of a dispatch: the guest's structures, below the fault — or
+    /// below the engine's own stack pointer when that is lower: a dispatch
+    /// raised from inside a dispatch (`STATUS_NONCONTINUABLE_EXCEPTION`)
+    /// must not overwrite the structures its record chains to. The `CONTEXT`,
+    /// the `EXCEPTION_RECORD`, an `EXCEPTION_POINTERS` naming both, and one
+    /// `DISPATCHER_CONTEXT` slot, at the guest's widths. A stack that cannot
+    /// hold them is a stack overflow, refused by name.
+    fn push_structures(
+        &self,
+        engine: &mut GuestEngine,
+        record: &ExceptionRecord,
+        context: &ThreadContext,
+        context_flags: u32,
+    ) -> Result<Structures> {
+        let x86 = self.is_x86();
+        let sp = if x86 { "esp" } else { "rsp" };
+        let below_fault = context.rsp().checked_sub(DISPATCH_GAP).ok_or_else(|| {
+            EmulatorError::HookError(format!(
+                "the context's {} {:#x} leaves no room below it for the exception frame",
+                if x86 { "Esp" } else { "Rsp" },
+                context.rsp()
+            ))
+        })?;
+        let mut stack = GuestStack {
+            rsp: below_fault.min(engine.try_reg_read(Register::RSP)?),
+        };
+        let (context_size, record_size, pointers_size, dispatcher_size) = if x86 {
+            (
+                CONTEXT32_SIZE,
+                EXCEPTION_RECORD32_SIZE,
+                EXCEPTION_POINTERS32_SIZE,
+                DISPATCHER_CONTEXT32_SIZE,
+            )
+        } else {
+            (
+                CONTEXT_SIZE,
+                EXCEPTION_RECORD_SIZE,
+                EXCEPTION_POINTERS_SIZE,
+                DISPATCHER_CONTEXT_SIZE,
+            )
+        };
+        let structures = Structures {
+            context_at: stack.push(context_size, "CONTEXT")?,
+            record_at: stack.push(record_size, "EXCEPTION_RECORD")?,
+            pointers_at: stack.push(pointers_size, "EXCEPTION_POINTERS")?,
+            dispatcher_at: stack.push(dispatcher_size, "DISPATCHER_CONTEXT")?,
+        };
+        let stack_overflow = |error: EmulatorError| {
+            EmulatorError::HookError(format!(
+                "dispatching {record}: the stack below {sp} {:#x} cannot hold the exception frame ({error}); on Windows this is STATUS_STACK_OVERFLOW, which no handler of this guest is given",
+                context.rsp()
+            ))
+        };
+        let Structures {
+            context_at,
+            record_at,
+            pointers_at,
+            ..
+        } = structures;
+        if x86 {
+            context::write_full_x86(engine, context_at, context, context_flags)
+                .map_err(stack_overflow)?;
+            record
+                .write_x86(&mut engine.memory, record_at)
+                .map_err(stack_overflow)?;
+            engine
+                .memory
+                .write_u32(pointers_at, record_at as u32)
+                .map_err(stack_overflow)?;
+            engine
+                .memory
+                .write_u32(pointers_field(pointers_at, 4)?, context_at as u32)
+                .map_err(stack_overflow)?;
+        } else {
+            context::write_full(engine, context_at, context, context_flags)
+                .map_err(stack_overflow)?;
+            record
+                .write(&mut engine.memory, record_at)
+                .map_err(stack_overflow)?;
+            engine
+                .memory
+                .write_u64(pointers_at, record_at)
+                .map_err(stack_overflow)?;
+            engine
+                .memory
+                .write_u64(pointers_field(pointers_at, 8)?, context_at)
+                .map_err(stack_overflow)?;
+        }
+        stack.apply(engine)?;
+        Ok(structures)
+    }
+
+    /// Step 2 of a dispatch: the vectored handlers, in registration order
+    /// with a `First = 1` registration at the head, each called with the
+    /// `EXCEPTION_POINTERS`. `EXCEPTION_CONTINUE_EXECUTION` (`-1`) reloads
+    /// the context as the handler left it — obeyed even for an
+    /// `EXCEPTION_NONCONTINUABLE` record: the host's
+    /// `STATUS_NONCONTINUABLE_EXCEPTION` is the frame-handler path's (see
+    /// `continue_or_refuse`), and a vectored handler's continue is simply
+    /// taken, measured 2026-09-18, where the first draft refused it here
+    /// too. Anything else — `EXCEPTION_CONTINUE_SEARCH`, or a value that is
+    /// neither — is the next handler's turn, as `RtlCallVectoredHandlers`
+    /// treats it. `None` when every handler declined.
+    fn run_vectored(
+        &mut self,
+        engine: &mut GuestEngine,
+        rest: &mut GuestHooks<'_>,
+        record: &ExceptionRecord,
+        pointers_at: u64,
+        context_at: u64,
+    ) -> Result<Option<Dispatch>> {
+        let vectored = self.state.exceptions.vectored.clone();
+        for (_, handler) in vectored {
+            let outcome = self.call_guest(
+                engine,
+                rest,
+                handler,
+                &[pointers_at],
+                &format!("the vectored exception handler at {handler:#x}"),
+                Some(record),
+            )?;
+            match outcome {
+                CallOutcome::Returned(value) => {
+                    if value as u32 as i32 == EXCEPTION_CONTINUE_EXECUTION {
+                        return self.continue_at(engine, context_at).map(Some);
+                    }
+                }
+                CallOutcome::Landed(landing) => return self.land(engine, &landing).map(Some),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Step 4 of a dispatch: the unhandled-exception filter
+    /// `SetUnhandledExceptionFilter` installed, if any, with the
+    /// `EXCEPTION_POINTERS`; `-1` continues (through `continue_or_refuse`,
+    /// as the kernel32 frame handler's continue would), any other value is
+    /// what that frame would have done with it — terminate the process —
+    /// and is written into `ending`. `None` when nothing continued.
+    fn run_unhandled_filter(
+        &mut self,
+        engine: &mut GuestEngine,
+        rest: &mut GuestHooks<'_>,
+        record: &ExceptionRecord,
+        structures: &Structures,
+        ending: &mut String,
+    ) -> Result<Option<Dispatch>> {
+        let filter = self.state.exceptions.unhandled_filter;
+        if filter == 0 {
+            return Ok(None);
+        }
+        let outcome = self.call_guest(
+            engine,
+            rest,
+            filter,
+            &[structures.pointers_at],
+            &format!("the unhandled-exception filter at {filter:#x}"),
+            Some(record),
+        )?;
+        match outcome {
+            CallOutcome::Returned(value) => {
+                let answer = value as u32 as i32;
+                if answer == EXCEPTION_CONTINUE_EXECUTION {
+                    return self
+                        .continue_or_refuse(
+                            engine,
+                            rest,
+                            record,
+                            structures.record_at,
+                            structures.context_at,
+                        )
+                        .map(Some);
+                }
+                *ending = format!(
+                    "{ending}; the unhandled-exception filter at {filter:#x} answered {answer} ({}), on which Windows terminates the process",
+                    match answer {
+                        EXCEPTION_EXECUTE_HANDLER => "EXCEPTION_EXECUTE_HANDLER",
+                        EXCEPTION_CONTINUE_SEARCH => "EXCEPTION_CONTINUE_SEARCH",
+                        _ => "neither EXCEPTION_EXECUTE_HANDLER nor EXCEPTION_CONTINUE_SEARCH",
+                    }
+                );
+                Ok(None)
+            }
+            CallOutcome::Landed(landing) => self.land(engine, &landing).map(Some),
+        }
     }
 
     /// A **frame handler** (or the unhandled filter, which the kernel32
@@ -1324,56 +2019,66 @@ impl WindowsEnvironment {
     /// unhandled-filter path is inferred from the frame path (its
     /// continue is the same disposition from the kernel32 frame), not
     /// measured.
+    ///
+    /// **On x86 the same record differs in three measured ways**
+    /// (`tests/seh32_host_oracle.rs` case (g), 2026-09-18): flags `0x1` —
+    /// no `EXCEPTION_SOFTWARE_ORIGINATE`, which the x86 host sets on
+    /// nothing; **`ExceptionRecord` chains to the first record** (the x64
+    /// host's is `NULL`); and `ContextFlags` `0x1007f`, the same value as
+    /// every other x86 exception context, not the capture's `0x10007` the
+    /// first draft inferred from x64.
     fn continue_or_refuse(
         &mut self,
         engine: &mut GuestEngine,
         rest: &mut GuestHooks<'_>,
         record: &ExceptionRecord,
+        record_at: u64,
         context_at: u64,
     ) -> Result<Dispatch> {
         if record.flags & EXCEPTION_NONCONTINUABLE != 0 {
-            // Flags `0x81`: noncontinuable, and software-originated because
-            // the host raises it through `RtlRaiseException`. `ExceptionRecord`
-            // is `NULL`: the record the handler sees chains to nothing
-            // (measured; the review expected a chain to the record the
-            // handler tried to continue, and the host does not deliver
-            // one — the kernel copies the raised record to the user stack
-            // without it).
-            let nested = ExceptionRecord::new(
+            let x86 = self.is_x86();
+            let mut nested = ExceptionRecord::new(
                 STATUS_NONCONTINUABLE_EXCEPTION,
-                EXCEPTION_NONCONTINUABLE | EXCEPTION_SOFTWARE_ORIGINATE,
+                EXCEPTION_NONCONTINUABLE | if x86 { 0 } else { EXCEPTION_SOFTWARE_ORIGINATE },
                 record.address,
             );
-            let context = context::read(&engine.memory, context_at)?.registers;
-            // The context's flags are the capture's (`0x10000f`): the host
-            // raises this one through `RtlRaiseException` from user mode,
-            // whose `RtlCaptureContext` writes them — measured, unlike
-            // `RaiseException`'s `0x10004f`.
-            return self.dispatch(engine, rest, nested, context, CAPTURED_CONTEXT_FLAGS);
+            if x86 {
+                nested.chained = record_at;
+            }
+            let context = self.read_context(engine, context_at)?.registers;
+            let flags = if x86 {
+                EXCEPTION_CONTEXT32_FLAGS
+            } else {
+                CAPTURED_CONTEXT_FLAGS
+            };
+            return self.dispatch(engine, rest, nested, context, flags);
         }
         self.continue_at(engine, context_at)
     }
 
     /// Load the context a handler left at `context_at` and continue there.
     fn continue_at(&mut self, engine: &mut GuestEngine, context_at: u64) -> Result<Dispatch> {
-        let context = context::read(&engine.memory, context_at)?;
-        context::apply(engine, &context)?;
+        let context = self.read_context(engine, context_at)?;
+        self.apply_context(engine, &context)?;
         Ok(Dispatch::Continued)
     }
 
     /// Continue in a context an unwind landed in.
     fn land(&mut self, engine: &mut GuestEngine, landing: &GuestContext) -> Result<Dispatch> {
-        context::apply(engine, landing)?;
+        self.apply_context(engine, landing)?;
         Ok(Dispatch::Unwound {
             target_rip: landing.registers.rip,
             target_rsp: landing.registers.rsp(),
         })
     }
 
-    /// Call `function` as a guest function with the four register
-    /// arguments, one depth deeper than the current run, and hand back what
-    /// it returned in `Rax` — or the context an unwind inside it landed in
-    /// above it. See the module docs.
+    /// Call `function` as a guest function with `args` — the first four
+    /// in the register arguments of a 64-bit guest, all of them pushed
+    /// right to left for a 32-bit one, as a `__cdecl` or `__stdcall`
+    /// callee reads them (the stack pointer is put back afterwards
+    /// whichever popped) — one depth deeper than the current run, and hand
+    /// back what it returned in `Rax` (`Eax`) — or the context an unwind
+    /// inside it landed in above it. See the module docs.
     ///
     /// `purpose` names the callee for messages and `while_dispatching` the
     /// record being dispatched when the call is a handler's, so a fault
@@ -1383,7 +2088,7 @@ impl WindowsEnvironment {
         engine: &mut GuestEngine,
         rest: &mut GuestHooks<'_>,
         function: u64,
-        args: [u64; 4],
+        args: &[u64],
         purpose: &str,
         while_dispatching: Option<&ExceptionRecord>,
     ) -> Result<CallOutcome> {
@@ -1399,28 +2104,71 @@ impl WindowsEnvironment {
             )));
         }
         let rsp_before = engine.try_reg_read(Register::RSP)?;
-        let call_rsp = rsp_before
-            .checked_sub(SHADOW_SPACE)
-            .map(|address| address & !0xf)
-            .and_then(|address| address.checked_sub(8))
-            .ok_or_else(|| {
+        let sentinel = if self.is_x86() {
+            // The 32-bit frame: the arguments right to left, four bytes
+            // each, then the four-byte return address.
+            let sentinel = nested_sentinel_32(depth + 1);
+            let mut esp = rsp_before & !0xf;
+            for (index, value) in args.iter().enumerate().rev() {
+                let value = u32::try_from(*value).map_err(|_| {
+                    EmulatorError::HookError(format!(
+                        "calling {purpose}: argument {index} ({value:#x}) does not fit in a 32-bit slot"
+                    ))
+                })?;
+                esp = esp.checked_sub(4).ok_or_else(|| {
+                    EmulatorError::HookError(format!(
+                        "no room below esp {rsp_before:#x} for the call frame of {purpose}"
+                    ))
+                })?;
+                engine.memory.write_u32(esp, value).map_err(|error| {
+                    EmulatorError::HookError(format!(
+                        "calling {purpose}: the argument slot at {esp:#x} cannot be written ({error}); the guest stack is exhausted"
+                    ))
+                })?;
+            }
+            esp = esp.checked_sub(4).ok_or_else(|| {
                 EmulatorError::HookError(format!(
-                    "no room below rsp {rsp_before:#x} for the call frame of {purpose}"
+                    "no room below esp {rsp_before:#x} for the return address of {purpose}"
                 ))
             })?;
-        let sentinel = nested_sentinel(depth + 1);
-        engine.memory.write_u64(call_rsp, sentinel).map_err(|error| {
-            EmulatorError::HookError(format!(
-                "calling {purpose}: the return-address slot at {call_rsp:#x} cannot be written ({error}); the guest stack is exhausted"
-            ))
-        })?;
-        engine.try_reg_write(Register::RSP, call_rsp)?;
-        for (register, value) in [Register::RCX, Register::RDX, Register::R8, Register::R9]
-            .into_iter()
-            .zip(args)
-        {
-            engine.try_reg_write(register, value)?;
-        }
+            engine
+                .memory
+                .write_u32(esp, sentinel as u32)
+                .map_err(|error| {
+                    EmulatorError::HookError(format!(
+                        "calling {purpose}: the return-address slot at {esp:#x} cannot be written ({error}); the guest stack is exhausted"
+                    ))
+                })?;
+            engine.try_reg_write(Register::RSP, esp)?;
+            sentinel
+        } else {
+            let call_rsp = rsp_before
+                .checked_sub(SHADOW_SPACE)
+                .map(|address| address & !0xf)
+                .and_then(|address| address.checked_sub(8))
+                .ok_or_else(|| {
+                    EmulatorError::HookError(format!(
+                        "no room below rsp {rsp_before:#x} for the call frame of {purpose}"
+                    ))
+                })?;
+            let sentinel = nested_sentinel(depth + 1);
+            engine.memory.write_u64(call_rsp, sentinel).map_err(|error| {
+                EmulatorError::HookError(format!(
+                    "calling {purpose}: the return-address slot at {call_rsp:#x} cannot be written ({error}); the guest stack is exhausted"
+                ))
+            })?;
+            engine.try_reg_write(Register::RSP, call_rsp)?;
+            // Every one of the four is written, the unused ones with zero —
+            // what the `[u64; 4]` this took before wave 5 task 6 did, and
+            // what a handler reading an argument it was not given sees.
+            for (register, value) in [Register::RCX, Register::RDX, Register::R8, Register::R9]
+                .into_iter()
+                .zip(args.iter().copied().chain(std::iter::repeat(0)))
+            {
+                engine.try_reg_write(register, value)?;
+            }
+            sentinel
+        };
 
         self.state.exceptions.depth = depth + 1;
         let end = self.run_guest(engine, rest, function, sentinel, purpose);
@@ -1428,7 +2176,11 @@ impl WindowsEnvironment {
 
         match end {
             Ok(RunEnd::Reached) => {
-                let value = engine.try_reg_read(Register::RAX)?;
+                let value = if self.is_x86() {
+                    engine.try_reg_read(Register::EAX)?
+                } else {
+                    engine.try_reg_read(Register::RAX)?
+                };
                 engine.try_reg_write(Register::RSP, rsp_before)?;
                 Ok(CallOutcome::Returned(value))
             }
@@ -1526,7 +2278,7 @@ impl WindowsEnvironment {
                     if let Some(landing) = self.state.exceptions.landing.take() {
                         if landing.depth == self.state.exceptions.depth {
                             // This run's own frames: continue here.
-                            context::apply(engine, &landing.context)?;
+                            self.apply_context(engine, &landing.context)?;
                             start = landing.context.registers.rip;
                             continue;
                         }
@@ -1543,7 +2295,7 @@ impl WindowsEnvironment {
                     if let Some(unhandled) = self.state.exceptions.last_unhandled.take() {
                         return Err(RunError::Unhandled(Box::new(unhandled)));
                     }
-                    if is_sentinel(rip) && !matches!(error, EmulatorError::HookError(_)) {
+                    if self.is_run_sentinel(rip) && !matches!(error, EmulatorError::HookError(_)) {
                         return Err(RunError::Engine(EmulatorError::HookError(format!(
                             "{purpose}: execution reached {rip:#x}, a return sentinel that is not this run's ({until:#x}) — the guest returned through a frame that belongs to another run, which is what an unwind past a handler's own frames looks like: {error}"
                         ))));
@@ -1558,7 +2310,7 @@ impl WindowsEnvironment {
                     // The context at the fault: every register as the engine
                     // holds it — the fault left them — with `Rip` on the
                     // faulting instruction.
-                    let mut context = context::capture(engine)?;
+                    let mut context = self.capture(engine)?;
                     context.rip = record.address;
                     if let EmulatorError::UnmappedMemory {
                         kind: AccessKind::Fetch,
@@ -1574,7 +2326,7 @@ impl WindowsEnvironment {
                     (
                         record,
                         context,
-                        HARDWARE_EXCEPTION_CONTEXT_FLAGS,
+                        self.hardware_exception_context_flags(),
                         Some(error.to_string()),
                     )
                 }
@@ -1648,8 +2400,8 @@ impl WindowsEnvironment {
                 let landing = Landing {
                     depth: self.state.exceptions.depth,
                     context: GuestContext {
-                        flags: context::CONTEXT_FULL,
-                        registers: context::capture(engine)?,
+                        flags: self.full_context_flags(),
+                        registers: self.capture(engine)?,
                     },
                 };
                 self.state.exceptions.landing = Some(landing);
@@ -1759,7 +2511,7 @@ impl WindowsEnvironment {
                         engine,
                         rest,
                         filter,
-                        [pointers_at, establisher_frame, 0, 0],
+                        &[pointers_at, establisher_frame],
                         &format!("the __except filter at {filter:#x} (scope {index})"),
                         Some(&record),
                     )? {
@@ -1838,7 +2590,7 @@ impl WindowsEnvironment {
                     engine,
                     rest,
                     handler,
-                    [1, establisher_frame, 0, 0],
+                    &[1, establisher_frame],
                     &format!("the __finally handler at {handler:#x} (scope {index})"),
                     Some(&record),
                 )? {
@@ -1856,7 +2608,7 @@ impl WindowsEnvironment {
         let depth = self.state.exceptions.depth;
         if depth == 0 {
             // No run to abandon: continue here.
-            context::apply(engine, &landing)?;
+            self.apply_context(engine, &landing)?;
             return Ok(Invoked::Resumed);
         }
         // The shim runs inside a handler's run; the landing is in the frames
@@ -2055,7 +2807,7 @@ impl WindowsEnvironment {
                             engine,
                             rest,
                             handler,
-                            [
+                            &[
                                 record_at,
                                 unwound.establisher_frame,
                                 frame_context_at,
@@ -2174,33 +2926,185 @@ impl WindowsEnvironment {
         let count = call.arg(engine, 2)? as u32;
         let arguments = call.arg(engine, 3)?;
         let (rip, rsp) = call.caller_rip_and_rsp(engine)?;
+        let x86 = self.is_x86();
+        // `EXCEPTION_SOFTWARE_ORIGINATE` is what the x64 host sets; the x86
+        // host sets **nothing** beside the caller's `EXCEPTION_NONCONTINUABLE`
+        // — measured 2026-09-18 in `tests/seh32_host_oracle.rs` (flags `0`
+        // for `RaiseException(code, 0, 2, args)`), where x64 measured `0x80`.
+        let originate = if x86 { 0 } else { EXCEPTION_SOFTWARE_ORIGINATE };
         let mut record = ExceptionRecord::new(
             code,
-            (flags & EXCEPTION_NONCONTINUABLE) | EXCEPTION_SOFTWARE_ORIGINATE,
+            (flags & EXCEPTION_NONCONTINUABLE) | originate,
             call.site,
         );
         if arguments != 0 {
             let count = (count as usize).min(EXCEPTION_MAXIMUM_PARAMETERS);
+            // `ULONG_PTR` arguments: four bytes each in a 32-bit guest.
+            let width = if x86 { 4 } else { 8 };
             for index in 0..count {
-                let at = arguments.checked_add(index as u64 * 8).ok_or_else(|| {
+                let at = arguments.checked_add(index as u64 * width).ok_or_else(|| {
                     call.fail(format!(
                         "lpArguments {arguments:#x} runs past the end of the address space at argument {index}"
                     ))
                 })?;
-                record.information.push(engine.memory.read_u64(at)?);
+                record.information.push(if x86 {
+                    u64::from(engine.memory.read_u32(at)?)
+                } else {
+                    engine.memory.read_u64(at)?
+                });
             }
         }
-        let mut context = context::capture(engine)?;
+        let mut context = self.capture(engine)?;
         context.rip = rip;
         context.gpr[4] = rsp;
-        self.dispatch_from_hook(
-            engine,
-            rest,
-            record,
-            context,
-            SOFTWARE_EXCEPTION_CONTEXT_FLAGS,
-        )?;
+        // The x86 host hands a raised exception the same `ContextFlags` as
+        // a hardware one (`0x1007f`, measured); x64 differs (`0x10004f`).
+        let context_flags = if x86 {
+            EXCEPTION_CONTEXT32_FLAGS
+        } else {
+            SOFTWARE_EXCEPTION_CONTEXT_FLAGS
+        };
+        self.dispatch_from_hook(engine, rest, record, context, context_flags)?;
         Ok(Invoked::Resumed)
+    }
+
+    /// `VOID RtlUnwind(PVOID TargetFrame, PVOID TargetIp, PEXCEPTION_RECORD ExceptionRecord, PVOID ReturnValue)`
+    /// — the x86 unwind pass over the `FS:[0]` chain; see the module docs
+    /// for what was measured. A 64-bit guest's `RtlUnwind` is refused by
+    /// name: on x64 it is a wrapper over `RtlUnwindEx` with a context of its
+    /// own, which this layer has not measured.
+    pub(super) fn rtl_unwind(
+        &mut self,
+        engine: &mut GuestEngine,
+        rest: &mut GuestHooks<'_>,
+        call: &Reentrant,
+    ) -> Result<Invoked> {
+        if !self.is_x86() {
+            return Err(call.fail(
+                "called from a 64-bit guest: the x64 RtlUnwind captures a context of its own and calls RtlUnwindEx with it, which this layer has not measured; only the 32-bit chain walk is modelled (hardening wave 5, task 6), and a 64-bit guest's unwinds reach RtlUnwindEx",
+            ));
+        }
+        let target_frame = call.arg(engine, 0)?;
+        let target_ip = call.arg(engine, 1)?;
+        let exception_record = call.arg(engine, 2)?;
+        let return_value = call.arg(engine, 3)?;
+        if target_frame == 0 {
+            return Err(call.fail(
+                "TargetFrame is NULL, which asks for an exit unwind — every record on the FS:[0] chain unwound with EXCEPTION_EXIT_UNWIND and the thread ended; a walk to the chain's end has no frame to continue in",
+            ));
+        }
+        // Not `refuse_actionable_record`: `STATUS_LONGJUMP` and
+        // `STATUS_UNWIND_CONSOLIDATE` are what the x64 `RtlUnwindEx` and
+        // `RtlRestoreContext` act on; the x86 `RtlUnwind` has no such rule
+        // and walks whatever record it is handed (the x86 CRT's `longjmp`
+        // passes `NULL`), so a 32-bit caller's record is taken as it is.
+        // The caller's `esp` once this `__stdcall` call has returned: above
+        // the return address and the four arguments.
+        let (rip, caller_rsp) = call.caller_rip_and_rsp(engine)?;
+
+        // The record: the caller's, or a `STATUS_UNWIND` one at the caller's
+        // return address, as the host builds when handed none.
+        let record_at = if exception_record == 0 {
+            let mut stack = GuestStack::below(engine)?;
+            let record_at = stack.push(EXCEPTION_RECORD32_SIZE, "EXCEPTION_RECORD")?;
+            ExceptionRecord::new(STATUS_UNWIND, 0, rip).write_x86(&mut engine.memory, record_at)?;
+            stack.apply(engine)?;
+            record_at
+        } else {
+            exception_record
+        };
+        let mut record = ExceptionRecord::read_x86(&engine.memory, record_at)?;
+        // ORed, as ReactOS's `RtlUnwind` does: measured here from `0` (cases
+        // (e) and (h)) and from `0x1` on a noncontinuable record it would be
+        // `0x3`, not measured. The callee-saved registers survive this call
+        // under the emulator; on the host they do not (measured, case (e) —
+        // the fixture saves them as the CRT does), a divergence in the
+        // caller's favour.
+        record.flags |= EXCEPTION_UNWINDING;
+        record.write_x86(&mut engine.memory, record_at)?;
+
+        // The context the handlers see: the caller's capture with
+        // `Eax = ReturnValue`, `ContextFlags` the capture's (measured), and
+        // one DISPATCHER_CONTEXT word, below the current stack pointer.
+        let mut captured = context::capture_x86(engine)?;
+        captured.rip = rip;
+        captured.gpr[4] = caller_rsp;
+        captured.gpr[0] = return_value & 0xFFFF_FFFF;
+        let mut stack = GuestStack::below(engine)?;
+        let context_at = stack.push(CONTEXT32_SIZE, "CONTEXT")?;
+        let dispatcher_at = stack.push(DISPATCHER_CONTEXT32_SIZE, "DISPATCHER_CONTEXT")?;
+        stack.apply(engine)?;
+        context::write_full_x86(engine, context_at, &captured, CAPTURED_CONTEXT32_FLAGS)?;
+
+        let teb = self.state.teb;
+        let mut walk = ChainWalk::start(self, engine, &record).map_err(|error| call.fail(error))?;
+        loop {
+            let frame = walk.frame();
+            let walked = walk.walked();
+            if frame == EXCEPTION_CHAIN_END {
+                return Err(call.fail(format!(
+                    "the walk reached the end of the FS:[0] chain after {walked} record(s) without meeting TargetFrame {target_frame:#x}; the host re-raises the record there (ZwRaiseException), which this dispatcher does not model"
+                )));
+            }
+            if frame == target_frame {
+                break;
+            }
+            if target_frame < frame {
+                return Err(call.fail(format!(
+                    "the EXCEPTION_REGISTRATION_RECORD at {frame:#x} (record {walked} of the FS:[0] chain) lies above TargetFrame {target_frame:#x}: the walk passed the target without meeting it; the host raises STATUS_INVALID_UNWIND_TARGET ({STATUS_INVALID_UNWIND_TARGET:#x}) here"
+                )));
+            }
+            let Some(ChainRecord { next, handler, .. }) = walk
+                .next_record(engine, &record)
+                .map_err(|error| call.fail(error))?
+            else {
+                return Err(call.fail(format!("the FS:[0] chain walk reported its end at {frame:#x} after the end test above passed: a dispatcher invariant broke, not the guest")));
+            };
+            engine.memory.write_u32(dispatcher_at, frame as u32)?;
+            let outcome = self.call_guest(
+                engine,
+                rest,
+                handler,
+                &[record_at, frame, context_at, dispatcher_at],
+                &format!(
+                    "the unwind handler at {handler:#x} of the EXCEPTION_REGISTRATION_RECORD at {frame:#x}"
+                ),
+                Some(&record),
+            )?;
+            match outcome {
+                CallOutcome::Returned(value) => match value as u32 {
+                    DISPOSITION_CONTINUE_SEARCH => {}
+                    DISPOSITION_COLLIDED_UNWIND => {
+                        return Err(call.fail(format!(
+                            "the unwind handler at {handler:#x} of the EXCEPTION_REGISTRATION_RECORD at {frame:#x} answered ExceptionCollidedUnwind, which this dispatcher does not model (the host continues the unwind from the DISPATCHER_CONTEXT's registration pointer)"
+                        )));
+                    }
+                    other => {
+                        return Err(call.fail(format!(
+                            "the unwind handler at {handler:#x} of the EXCEPTION_REGISTRATION_RECORD at {frame:#x} answered {other:#x}, where the host accepts only ExceptionContinueSearch (1) and raises STATUS_INVALID_DISPOSITION for anything else"
+                        )));
+                    }
+                },
+                CallOutcome::Landed(_) => {
+                    return Err(call.fail(format!(
+                        "the unwind handler at {handler:#x} of the EXCEPTION_REGISTRATION_RECORD at {frame:#x} unwound past its own call while an unwind was in progress — a collided unwind, which this dispatcher does not model"
+                    )));
+                }
+            }
+            // `RtlpUnlinkHandler`: the record is off the chain once its
+            // handler has run.
+            engine.memory.write_u32(teb, next as u32)?;
+        }
+
+        // The target reached: `FS:[0]` is it, and the caller continues with
+        // `eax = ReturnValue` as if `RtlUnwind` had returned — `TargetIp`
+        // is not consulted (measured). The context read back is the one
+        // written above, so a handler that edited it on the way (as the
+        // host's working record permits) is honoured.
+        let _ = target_ip;
+        engine.memory.write_u32(teb, target_frame as u32)?;
+        let landing = context::read_x86(&engine.memory, context_at)?;
+        self.hand_up(engine, landing)
     }
 
     /// `LONG UnhandledExceptionFilter(PEXCEPTION_POINTERS ExceptionInfo)`:
@@ -2229,7 +3133,7 @@ impl WindowsEnvironment {
             engine,
             rest,
             filter,
-            [pointers, 0, 0, 0],
+            &[pointers],
             &format!("the unhandled-exception filter at {filter:#x}"),
             None,
         )? {
@@ -2264,6 +3168,10 @@ pub(super) struct Reentrant {
     /// The trampoline slot the call trapped at: the shim's own address, as
     /// the guest resolved it.
     pub site: u64,
+    /// Bytes the callee pops on the way out — the `__stdcall` argument area
+    /// in a 32-bit guest, zero on x64 — so a shim that continues its
+    /// caller continues it with the stack a real `ret imm16` leaves.
+    pub callee_pop: u64,
 }
 
 impl Reentrant {
@@ -2275,9 +3183,32 @@ impl Reentrant {
         EmulatorError::HookError(format!("{}: {}", self.name, detail))
     }
 
-    /// The caller's return address and its stack pointer after the call.
+    /// The caller's return address and its stack pointer once the call has
+    /// returned, at the guest's width: a four-byte return address in a
+    /// 32-bit guest, where the eight-byte read would take the first
+    /// argument with it, and the callee's pop above it. **Measured**: the
+    /// first draft continued `RaiseException`'s 32-bit caller four slots
+    /// too low, and its `pop fs:[0]` took the exception code for a chain.
     fn caller_rip_and_rsp(&self, engine: &GuestEngine) -> Result<(u64, u64)> {
-        caller_rip_and_rsp_at(engine, self.entry_rsp).map_err(|error| self.fail(error))
+        let (rip, above_return) = if self.abi == CallAbi::Stdcall32 {
+            let rip = u64::from(engine.memory.read_u32(self.entry_rsp)?);
+            let rsp = self.entry_rsp.checked_add(4).ok_or_else(|| {
+                self.fail(format!(
+                    "the caller's stack pointer above {:#x} is not an address",
+                    self.entry_rsp
+                ))
+            })?;
+            (rip, rsp)
+        } else {
+            caller_rip_and_rsp_at(engine, self.entry_rsp).map_err(|error| self.fail(error))?
+        };
+        let rsp = above_return.checked_add(self.callee_pop).ok_or_else(|| {
+            self.fail(format!(
+                "the caller's stack pointer above {:#x} plus the callee's pop of {:#x} is not an address",
+                above_return, self.callee_pop
+            ))
+        })?;
+        Ok((rip, rsp))
     }
 
     /// The 64-bit-only rows' refusal of a 32-bit caller.
@@ -2347,12 +3278,57 @@ pub fn reentrant_placeholder(call: &mut ApiCall<'_>) -> Result<u64> {
 
 /// The names `invoke` routes to the environment rather than to the table,
 /// upper-cased as the table keys are.
-pub(super) const REENTRANT_NAMES: [&str; 4] = [
+pub(super) const REENTRANT_NAMES: [&str; 5] = [
     "__C_SPECIFIC_HANDLER",
     "RTLUNWINDEX",
+    "RTLUNWIND",
     "RAISEEXCEPTION",
     "UNHANDLEDEXCEPTIONFILTER",
 ];
+
+/// `FS:[0]`, the chain head, read out of the TEB and named when the page
+/// cannot be read.
+fn read_chain_head(engine: &GuestEngine, teb: u64, record: &ExceptionRecord) -> Result<u64> {
+    engine.memory.read_u32(teb).map(u64::from).map_err(|error| {
+        EmulatorError::HookError(format!(
+            "dispatching {record}: NtTib.ExceptionList (FS:[0]) at {teb:#x} cannot be read: {error}"
+        ))
+    })
+}
+
+/// `Next` and `Handler` of the `EXCEPTION_REGISTRATION_RECORD` at `frame`,
+/// record `walked` of the chain, named when the page cannot be read — a
+/// record inside the stack's bounds on a page the dump did not capture, or
+/// a guard page, is a refusal naming the record rather than the engine's
+/// raw error.
+fn read_registration(
+    engine: &GuestEngine,
+    frame: u64,
+    walked: usize,
+    record: &ExceptionRecord,
+) -> Result<(u64, u64)> {
+    let read = |what: &str, offset: u64| -> Result<u64> {
+        let at = registration_field(frame, offset)?;
+        engine.memory.read_u32(at).map(u64::from).map_err(|error| {
+            EmulatorError::HookError(format!(
+                "dispatching {record}: the EXCEPTION_REGISTRATION_RECORD at {frame:#x} (record {walked} of the FS:[0] chain) lies inside the thread's stack but its {what} at {at:#x} cannot be read: {error}"
+            ))
+        })
+    };
+    Ok((
+        read("Next", REGISTRATION_NEXT)?,
+        read("Handler", REGISTRATION_HANDLER)?,
+    ))
+}
+
+/// A field of the `EXCEPTION_REGISTRATION_RECORD` at `frame`, checked.
+fn registration_field(frame: u64, offset: u64) -> Result<u64> {
+    frame.checked_add(offset).ok_or_else(|| {
+        EmulatorError::HookError(format!(
+            "the EXCEPTION_REGISTRATION_RECORD at {frame:#x} runs past the end of the address space"
+        ))
+    })
+}
 
 // ---------------------------------------------------------------------------
 // DISPATCHER_CONTEXT and SCOPE_TABLE, in guest memory
@@ -2581,6 +3557,63 @@ mod tests {
             "an engine gap is not a guest exception"
         );
         assert!(record_for_fault(&EmulatorError::HookError("x".into()), site, site).is_none());
+    }
+
+    /// The x86 layouts are `winnt.h`'s: the record is 80 bytes with the
+    /// parameters at 20, the registration record two pointers; and the
+    /// 32-bit sentinels fit a 32-bit return address, are distinct per depth
+    /// and from the executor's, and are not the 64-bit ones.
+    #[test]
+    fn the_x86_guest_layouts_and_sentinels_are_the_headers() {
+        assert_eq!(RECORD32_INFORMATION + 15 * 4, EXCEPTION_RECORD32_SIZE);
+        assert_eq!(REGISTRATION_HANDLER + 4, EXCEPTION_REGISTRATION_RECORD_SIZE);
+        let mut seen = std::collections::BTreeSet::new();
+        seen.insert(RETURN_SENTINEL_32);
+        for depth in 1..=MAX_GUEST_CALL_DEPTH {
+            let sentinel = nested_sentinel_32(depth);
+            assert!(
+                sentinel <= 0xFFFF_FFFF,
+                "depth {depth} is no 32-bit address"
+            );
+            assert!(seen.insert(sentinel), "depth {depth} repeats a sentinel");
+            assert!(is_sentinel_32(sentinel));
+            assert!(!is_sentinel(sentinel));
+        }
+        assert!(is_sentinel_32(RETURN_SENTINEL_32));
+        assert!(!is_sentinel_32(RETURN_SENTINEL_64));
+        assert!(!is_sentinel_32(EXCEPTION_CHAIN_END));
+    }
+
+    /// An x86 record round-trips at four bytes a field, and one built for
+    /// a 64-bit guest — a parameter that does not fit — is refused by name
+    /// rather than truncated.
+    #[test]
+    fn an_x86_record_round_trips_and_a_wide_one_is_refused() {
+        let mut memory = remu64::OwnedMemory::new();
+        memory.map(0x1000, 0x1000, remu64::Permission::ALL).unwrap();
+        let mut record = ExceptionRecord::new(STATUS_ACCESS_VIOLATION, 0, 0x4001);
+        record.information = vec![1, 0x10];
+        record.write_x86(&mut memory, 0x1000).unwrap();
+        assert_eq!(
+            memory
+                .read_u32(0x1000 + RECORD32_NUMBER_PARAMETERS)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            memory.read_u32(0x1000 + RECORD32_INFORMATION + 4).unwrap(),
+            0x10
+        );
+        assert_eq!(ExceptionRecord::read_x86(&memory, 0x1000).unwrap(), record);
+        record.information = vec![1, 0x1_0000_0000];
+        let error = record
+            .write_x86(&mut memory, 0x1000)
+            .expect_err("a parameter wider than four bytes is not an x86 record")
+            .to_string();
+        assert!(
+            error.contains("does not fit in four bytes"),
+            "the refusal must name the width: {error}"
+        );
     }
 
     /// A record round-trips through guest memory, parameters included, and

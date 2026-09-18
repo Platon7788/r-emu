@@ -263,6 +263,18 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // nothing while the gate stayed green. (Its unhandled-filter case also
     // needs no debugger attached, and says so by name under this variable.)
     ("RDEX_REQUIRE_SEH_ORACLE", "1"),
+    // `rdex/tests/seh32_host_oracle.rs`'s gate — hardening wave 5, task 6.
+    // Its reference is a real 32-bit Windows process: an i686 child built
+    // with `rustc --target i686-pc-windows-msvc` from
+    // `rdex/tests/win32_fixture/seh32.rs`, whose own `FS:[0]` handlers the
+    // host's x86 `RtlDispatchException` and `RtlUnwind` deliver a fault to,
+    // and whose same bytes the emulator then runs over the same chain. It
+    // needs the `i686-pc-windows-msvc` target installed for the pinned
+    // toolchain and a Windows host that can start a WoW64 child; missing
+    // either, every record, every handler order and every unwind pass
+    // would skip and the 32-bit dispatcher would be measured against
+    // nothing while the gate stayed green.
+    ("RDEX_REQUIRE_SEH32_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

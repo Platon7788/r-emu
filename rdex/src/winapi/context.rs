@@ -58,6 +58,38 @@
 //! user mode — the host ignores it there — and the debug set is not
 //! modelled. Measured in `tests/unwind_host_oracle.rs` with a full record
 //! and with a control-only one.
+//!
+//! # The x86 layout
+//!
+//! Since hardening wave 5 task 6 the 32-bit dispatcher writes and reads
+//! `winnt.h`'s 716-byte x86 `CONTEXT`, stated once here and pinned in
+//! `tests/seh32_host_oracle.rs` against the slots a real 32-bit process's
+//! own `RtlCaptureContext` wrote its sentinels to (2026-09-18):
+//!
+//! ```text
+//! 0x000  ContextFlags             DWORD
+//! 0x004  Dr0 Dr1 Dr2 Dr3 Dr6 Dr7  untouched here
+//! 0x01c  FloatSave                FLOATING_SAVE_AREA, 112 bytes: FNSAVE image; untouched here
+//! 0x08c  SegGs SegFs SegEs SegDs  four DWORDs
+//! 0x09c  Edi Esi Ebx Edx Ecx Eax  the integer set, in this order
+//! 0x0b4  Ebp
+//! 0x0b8  Eip
+//! 0x0bc  SegCs
+//! 0x0c0  EFlags
+//! 0x0c4  Esp
+//! 0x0c8  SegSs
+//! 0x0cc  ExtendedRegisters[512]   the FXSAVE image: MxCsr at +0x18, Xmm0 at +0xa0
+//! 0x2cc  end
+//! ```
+//!
+//! The x86 capture writes `ContextFlags = 0x10007` (`CONTEXT_FULL`:
+//! control, integer, segments — no floating-point) and stops at
+//! `ExtendedRegisters`; a hardware exception's or `RaiseException`'s
+//! context carries `0x1007f` (`CONTEXT_ALL | CONTEXT_XSTATE`). Both
+//! measured on the same host the same day. [`write_full_x86`] writes the
+//! control, integer and segment sets plus the FXSAVE image's `MxCsr` and
+//! the eight XMMs; [`apply_x86`] loads the sets the flags select, as
+//! [`apply`] does for x64.
 
 use remu64::memory::MemoryTrait;
 use remu64::{Flags, Register, Result};
@@ -337,9 +369,253 @@ pub fn apply(engine: &mut GuestEngine, context: &GuestContext) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// The x86 CONTEXT
+// ---------------------------------------------------------------------------
+
+/// `sizeof(CONTEXT)` on x86: 716 bytes.
+pub const CONTEXT32_SIZE: u64 = 0x2cc;
+/// `CONTEXT.ContextFlags`.
+pub const CONTEXT32_FLAGS: u64 = 0x00;
+/// `CONTEXT.SegGs`; `SegFs`, `SegEs`, `SegDs` follow, four bytes each.
+pub const CONTEXT32_SEG_GS: u64 = 0x8c;
+/// `CONTEXT.Edi`; the integer set runs `Edi, Esi, Ebx, Edx, Ecx, Eax`.
+pub const CONTEXT32_EDI: u64 = 0x9c;
+/// `CONTEXT.Esi`.
+pub const CONTEXT32_ESI: u64 = 0xa0;
+/// `CONTEXT.Ebx`.
+pub const CONTEXT32_EBX: u64 = 0xa4;
+/// `CONTEXT.Edx`.
+pub const CONTEXT32_EDX: u64 = 0xa8;
+/// `CONTEXT.Ecx`.
+pub const CONTEXT32_ECX: u64 = 0xac;
+/// `CONTEXT.Eax`.
+pub const CONTEXT32_EAX: u64 = 0xb0;
+/// `CONTEXT.Ebp`, the first of the control set.
+pub const CONTEXT32_EBP: u64 = 0xb4;
+/// `CONTEXT.Eip`.
+pub const CONTEXT32_EIP: u64 = 0xb8;
+/// `CONTEXT.SegCs`.
+pub const CONTEXT32_SEG_CS: u64 = 0xbc;
+/// `CONTEXT.EFlags`.
+pub const CONTEXT32_EFLAGS: u64 = 0xc0;
+/// `CONTEXT.Esp`.
+pub const CONTEXT32_ESP: u64 = 0xc4;
+/// `CONTEXT.SegSs`.
+pub const CONTEXT32_SEG_SS: u64 = 0xc8;
+/// `CONTEXT.ExtendedRegisters`: the 512-byte FXSAVE image.
+pub const CONTEXT32_EXTENDED_REGISTERS: u64 = 0xcc;
+/// `ExtendedRegisters`' `MxCsr`.
+pub const CONTEXT32_MXCSR: u64 = CONTEXT32_EXTENDED_REGISTERS + 0x18;
+/// `ExtendedRegisters`' `Xmm0`; eight 16-byte slots.
+pub const CONTEXT32_XMM0: u64 = CONTEXT32_EXTENDED_REGISTERS + 0xa0;
+
+/// `CONTEXT_i386`, the architecture bit every x86 flag set carries.
+pub const CONTEXT_I386: u32 = 0x0001_0000;
+/// `CONTEXT_CONTROL` on x86: `Ebp`, `Eip`, `SegCs`, `EFlags`, `Esp`, `SegSs`.
+pub const CONTEXT32_CONTROL: u32 = CONTEXT_I386 | 0x1;
+/// `CONTEXT_INTEGER` on x86: `Edi` … `Eax`.
+pub const CONTEXT32_INTEGER: u32 = CONTEXT_I386 | 0x2;
+/// `CONTEXT_SEGMENTS` on x86: `SegGs`, `SegFs`, `SegEs`, `SegDs`.
+pub const CONTEXT32_SEGMENTS: u32 = CONTEXT_I386 | 0x4;
+/// `CONTEXT_FLOATING_POINT` on x86: `FloatSave`.
+pub const CONTEXT32_FLOATING_POINT: u32 = CONTEXT_I386 | 0x8;
+/// `CONTEXT_EXTENDED_REGISTERS` on x86: `ExtendedRegisters`.
+pub const CONTEXT32_EXTENDED: u32 = CONTEXT_I386 | 0x20;
+/// `CONTEXT_FULL` on x86: control, integer, segments (`0x10007`) — what
+/// the host's x86 `RtlCaptureContext` writes into `ContextFlags`, measured
+/// 2026-09-18 in `tests/seh32_host_oracle.rs`.
+pub const CAPTURED_CONTEXT32_FLAGS: u32 =
+    CONTEXT32_CONTROL | CONTEXT32_INTEGER | CONTEXT32_SEGMENTS;
+/// `ContextFlags` of the context the x86 dispatcher hands a handler for a
+/// hardware exception **and** for `RaiseException`: `CONTEXT_ALL |
+/// CONTEXT_XSTATE` (`0x1007f`). Measured the same day on the same host, on
+/// every case of `tests/seh32_host_oracle.rs`; one value where x64 has two.
+/// The `CONTEXT_XSTATE` bit is written as the host writes it, though no
+/// `CONTEXT_EX` follows the record here.
+pub const EXCEPTION_CONTEXT32_FLAGS: u32 = 0x0001_007f;
+
+/// How many GPRs and XMMs an x86 context has.
+const X86_REGISTERS: usize = 8;
+
+/// The x86 integer set's slots, in the record's order, as indexes into
+/// [`ThreadContext::gpr`] (encoding order: `EAX 0, ECX 1, EDX 2, EBX 3,
+/// ESP 4, EBP 5, ESI 6, EDI 7`).
+const CONTEXT32_INTEGER_SLOTS: [(u64, usize); 6] = [
+    (CONTEXT32_EDI, 7),
+    (CONTEXT32_ESI, 6),
+    (CONTEXT32_EBX, 3),
+    (CONTEXT32_EDX, 2),
+    (CONTEXT32_ECX, 1),
+    (CONTEXT32_EAX, 0),
+];
+
+/// Index of EBP in [`ThreadContext::gpr`].
+const GPR_EBP: usize = 5;
+
+/// The x86 segment slots and their registers, in the record's order.
+const CONTEXT32_SEGMENT_SLOTS: [(u64, Register); 6] = [
+    (CONTEXT32_SEG_GS, Register::GS),
+    (CONTEXT32_SEG_GS + 4, Register::FS),
+    (CONTEXT32_SEG_GS + 8, Register::ES),
+    (CONTEXT32_SEG_GS + 12, Register::DS),
+    (CONTEXT32_SEG_CS, Register::CS),
+    (CONTEXT32_SEG_SS, Register::SS),
+];
+
+fn context32_field(address: u64) -> impl Fn(u64) -> Result<u64> {
+    move |offset: u64| {
+        address.checked_add(offset).ok_or_else(|| {
+            remu64::EmulatorError::HookError(format!(
+                "the x86 CONTEXT at {address:#x} runs past the end of the address space at offset {offset:#x}"
+            ))
+        })
+    }
+}
+
+/// The engine's registers as a [`ThreadContext`] for a 32-bit guest: the
+/// eight GPRs, `Eip`, the flags, `MxCsr` and the eight XMMs.
+pub fn capture_x86(engine: &GuestEngine) -> Result<ThreadContext> {
+    let mut context = ThreadContext::new_x86(0, 0);
+    for (slot, reg) in context
+        .gpr
+        .iter_mut()
+        .zip(GPR_ENCODING_ORDER)
+        .take(X86_REGISTERS)
+    {
+        *slot = engine.try_reg_read(reg)? & 0xFFFF_FFFF;
+    }
+    context.rip = engine.try_reg_read(Register::RIP)? & 0xFFFF_FFFF;
+    context.rflags = engine.cpu.rflags.bits() & 0xFFFF_FFFF;
+    context.mxcsr = engine.cpu.mxcsr;
+    for (slot, reg) in context
+        .xmm
+        .iter_mut()
+        .zip(XMM_REGISTERS)
+        .take(X86_REGISTERS)
+    {
+        *slot = engine.try_xmm_read(reg)?;
+    }
+    Ok(context)
+}
+
+/// Read the x86 record at `address`: the eight GPRs, `Eip`, `EFlags`,
+/// `MxCsr` and the eight XMMs, whatever the flags say; [`apply_x86`] is
+/// what honours them.
+pub fn read_x86(memory: &dyn MemoryTrait, address: u64) -> Result<GuestContext> {
+    let at = context32_field(address);
+    let flags = memory.read_u32(at(CONTEXT32_FLAGS)?)?;
+    let mut registers = ThreadContext::new_x86(0, 0);
+    for (offset, index) in CONTEXT32_INTEGER_SLOTS {
+        registers.gpr[index] = u64::from(memory.read_u32(at(offset)?)?);
+    }
+    registers.gpr[GPR_EBP] = u64::from(memory.read_u32(at(CONTEXT32_EBP)?)?);
+    registers.gpr[GPR_RSP] = u64::from(memory.read_u32(at(CONTEXT32_ESP)?)?);
+    registers.rip = u64::from(memory.read_u32(at(CONTEXT32_EIP)?)?);
+    registers.rflags = u64::from(memory.read_u32(at(CONTEXT32_EFLAGS)?)?);
+    registers.mxcsr = memory.read_u32(at(CONTEXT32_MXCSR)?)?;
+    for (index, slot) in registers.xmm.iter_mut().enumerate().take(X86_REGISTERS) {
+        let mut bytes = [0u8; 16];
+        memory.read(at(CONTEXT32_XMM0 + index as u64 * 16)?, &mut bytes)?;
+        *slot = u128::from_le_bytes(bytes);
+    }
+    Ok(GuestContext { flags, registers })
+}
+
+/// Write the x86 record at `address` with `ContextFlags = flags`: the
+/// control, integer and segment sets from `registers` and the engine's
+/// selectors, and the FXSAVE image's `MxCsr` and eight XMMs. `Dr0..Dr7`,
+/// `FloatSave` and the rest of `ExtendedRegisters` are left as they are.
+pub fn write_full_x86(
+    engine: &mut GuestEngine,
+    address: u64,
+    registers: &ThreadContext,
+    flags: u32,
+) -> Result<()> {
+    let at = context32_field(address);
+    let mut selectors = [0u16; 6];
+    for (slot, (_, reg)) in selectors.iter_mut().zip(CONTEXT32_SEGMENT_SLOTS) {
+        *slot = engine.try_reg_read(reg)? as u16;
+    }
+    let memory = &mut engine.memory;
+    memory.write_u32(at(CONTEXT32_FLAGS)?, flags)?;
+    for (selector, (offset, _)) in selectors.iter().zip(CONTEXT32_SEGMENT_SLOTS) {
+        memory.write_u32(at(offset)?, u32::from(*selector))?;
+    }
+    for (offset, index) in CONTEXT32_INTEGER_SLOTS {
+        memory.write_u32(at(offset)?, registers.gpr[index] as u32)?;
+    }
+    memory.write_u32(at(CONTEXT32_EBP)?, registers.gpr[GPR_EBP] as u32)?;
+    memory.write_u32(at(CONTEXT32_EIP)?, registers.rip as u32)?;
+    memory.write_u32(at(CONTEXT32_EFLAGS)?, registers.rflags as u32)?;
+    memory.write_u32(at(CONTEXT32_ESP)?, registers.gpr[GPR_RSP] as u32)?;
+    memory.write_u32(at(CONTEXT32_MXCSR)?, registers.mxcsr)?;
+    for (index, value) in registers.xmm.iter().enumerate().take(X86_REGISTERS) {
+        memory.write(
+            at(CONTEXT32_XMM0 + index as u64 * 16)?,
+            &value.to_le_bytes(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Load an x86 `context` into the engine, honouring its flags: the control
+/// set (`Ebp`, `Eip`, `EFlags`, `Esp`), the integer set (the other six
+/// GPRs) and the extended set (`MxCsr`, the eight XMMs) each load only when
+/// their flag is set. The segment set is not loadable in user mode and the
+/// debug and x87 sets are not modelled, as for x64.
+pub fn apply_x86(engine: &mut GuestEngine, context: &GuestContext) -> Result<()> {
+    let registers = &context.registers;
+    let flags = context.flags;
+    let wants = |set: u32| flags & set == set;
+    if wants(CONTEXT32_INTEGER) {
+        for (_, index) in CONTEXT32_INTEGER_SLOTS {
+            engine.try_reg_write(
+                GPR_ENCODING_ORDER[index],
+                registers.gpr[index] & 0xFFFF_FFFF,
+            )?;
+        }
+    }
+    if wants(CONTEXT32_CONTROL) {
+        engine.try_reg_write(Register::RBP, registers.gpr[GPR_EBP] & 0xFFFF_FFFF)?;
+        engine.try_reg_write(Register::RSP, registers.rsp() & 0xFFFF_FFFF)?;
+        engine.try_reg_write(Register::RIP, registers.rip & 0xFFFF_FFFF)?;
+        engine.cpu.rflags =
+            Flags::from_bits_truncate(registers.rflags & 0xFFFF_FFFF) | Flags::RESERVED1;
+    }
+    if wants(CONTEXT32_EXTENDED) {
+        engine.cpu.mxcsr = registers.mxcsr;
+        for (index, reg) in XMM_REGISTERS.iter().enumerate().take(X86_REGISTERS) {
+            engine.try_xmm_write(*reg, registers.xmm[index])?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The x86 offsets are `winnt.h`'s: the six integer slots are
+    /// contiguous from `Edi`, `Ebp` follows `Eax`, `Eip` follows `Ebp`, the
+    /// control set ends at `ExtendedRegisters`, and the record is 716 bytes.
+    /// The host oracle pins the same facts against a real capture.
+    #[test]
+    fn the_x86_offsets_are_consistent_with_each_other() {
+        assert_eq!(CONTEXT32_SEG_GS, 0x1c + 112);
+        assert_eq!(CONTEXT32_SEG_GS + 16, CONTEXT32_EDI);
+        assert_eq!(CONTEXT32_EDI + 20, CONTEXT32_EAX);
+        assert_eq!(CONTEXT32_EAX + 4, CONTEXT32_EBP);
+        assert_eq!(CONTEXT32_EBP + 4, CONTEXT32_EIP);
+        assert_eq!(CONTEXT32_ESP + 8, CONTEXT32_EXTENDED_REGISTERS);
+        assert_eq!(CONTEXT32_EXTENDED_REGISTERS + 512, CONTEXT32_SIZE);
+        assert_eq!(CONTEXT32_SIZE, 716);
+        assert_eq!(CAPTURED_CONTEXT32_FLAGS, 0x0001_0007);
+        assert_eq!(
+            EXCEPTION_CONTEXT32_FLAGS,
+            CAPTURED_CONTEXT32_FLAGS | CONTEXT32_FLOATING_POINT | 0x10 | CONTEXT32_EXTENDED | 0x40
+        );
+    }
 
     /// The offsets are `winnt.h`'s: the sixteen GPRs sit at `0x78` in
     /// encoding order so `Rsp` is the fifth, `Rip` follows `R15`, and the

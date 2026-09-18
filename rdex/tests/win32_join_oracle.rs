@@ -227,6 +227,13 @@ mod join {
         /// An indirect call through the dumped image's own already-bound import
         /// address table into the dumped `kernel32`'s real code.
         DumpBoundImport,
+        /// A fault under a handler the callee linked at `FS:[0]` reached that
+        /// handler through the dispatcher's chain walk, the record accepted
+        /// against the thread's stack bounds — the layout's band, where the
+        /// record was pushed, **or** the TEB's `StackLimit..StackBase`, which
+        /// out of a dump is the dumped thread's own stack (hardening wave 5
+        /// task 6, review H1) — and the handler's `RtlUnwind` landed.
+        ExceptionChain,
     }
 
     /// One comparison: what a real 32-bit thread answered, and what the
@@ -406,6 +413,11 @@ mod join {
             // MSVC linker emitting it. Measured by the WoW64 wave, not assumed.
             .args(["-C", "debuginfo=0"])
             .args(["-C", "link-arg=/DEBUG:NONE"])
+            // The `seh_unwind` row registers its handler by hand; a SafeSEH
+            // image's dispatcher refuses a handler not in the handler
+            // table (measured in `seh32_host_oracle.rs`: the first build
+            // died at the first fault).
+            .args(["-C", "link-arg=/SAFESEH:NO"])
             .arg(&source)
             .arg("-o")
             .arg(&exe)
@@ -605,6 +617,15 @@ mod join {
                 "calls_import",
                 &[Seam::ImageMappedByTheLoader, Seam::ImportTrampolines][..],
             ),
+            (
+                "seh_unwind",
+                &[
+                    Seam::ImageMappedByTheLoader,
+                    Seam::SyntheticTeb,
+                    Seam::ImportTrampolines,
+                    Seam::ExceptionChain,
+                ][..],
+            ),
         ]
         .into_iter()
         .map(|(callee, seams)| Comparison {
@@ -687,7 +708,50 @@ mod join {
             emulated: call_out_of_a_dump(&loader, fixture, callee, |_| {}),
             seams,
         })
+        .chain(std::iter::once(Comparison {
+            source: "dump",
+            callee: "seh_unwind",
+            native: fixture.native("seh_unwind"),
+            emulated: call_out_of_a_dump(&loader, fixture, "seh_unwind", |executor| {
+                seh_world_over_the_dump(executor, fixture)
+            }),
+            seams: &[
+                Seam::ImageMappedByTheLoader,
+                Seam::DumpTeb,
+                Seam::ExceptionChain,
+            ],
+        }))
         .collect()
+    }
+
+    /// What the `seh_unwind` row needs over a dump that the other dump rows
+    /// do not: the emulated environment (the dispatcher is the
+    /// environment's), and the image's `RtlUnwind` slot pointed at the
+    /// environment's shim. The dump's IAT holds the dumped `kernel32`'s
+    /// real `RtlUnwind`, which ends in an `NtContinue` the environment
+    /// cannot service; every other import the row reaches is none. The
+    /// slot is found in the file's import table (the same RVA the dumped
+    /// image has) and written into the copy-on-write overlay.
+    fn seh_world_over_the_dump(executor: &mut FunctionExecutor<'_>, fixture: &Fixture) {
+        let environment = executor
+            .install_windows_environment()
+            .expect("the environment installs over the dump");
+        let trampoline = environment
+            .trampoline("RtlUnwind")
+            .expect("RtlUnwind is registered");
+        let image = rdex::PeImage::load(&fixture.file).expect("the fixture is a PE");
+        let slot = rdex::read_pe_imports(&image)
+            .expect("the fixture's import table reads")
+            .into_iter()
+            .find(|import| import.trampoline_name() == "RtlUnwind")
+            .map(|import| u64::from(import.iat_rva))
+            .expect("the fixture imports RtlUnwind");
+        executor
+            .vm_context
+            .engine
+            .memory
+            .write_u32(fixture.number("image_base") + slot, trampoline as u32)
+            .expect("the dumped image's IAT page is in the overlay");
     }
 
     // =======================================================================
@@ -745,8 +809,8 @@ mod join {
             .filter(|row| row.source.starts_with("PE"))
             .collect();
         assert!(
-            cell.len() >= 4,
-            "the PE cell must contain at least four comparisons; it has {}",
+            cell.len() >= 5,
+            "the PE cell must contain at least five comparisons; it has {}",
             cell.len()
         );
         let disagreed: Vec<&&Comparison> = cell.iter().filter(|row| !row.agrees()).collect();
@@ -769,8 +833,8 @@ mod join {
         };
         let cell: Vec<&Comparison> = rows.iter().filter(|row| row.source == "dump").collect();
         assert!(
-            cell.len() >= 3,
-            "the dump cell must contain at least three comparisons; it has {}",
+            cell.len() >= 4,
+            "the dump cell must contain at least four comparisons; it has {}",
             cell.len()
         );
         let disagreed: Vec<&&Comparison> = cell.iter().filter(|row| !row.agrees()).collect();
@@ -844,7 +908,9 @@ mod join {
     /// the whole point of each cell. The cap is what stops a harness whose
     /// entire population fell into a skip class from staying green because the
     /// floor was zero.
-    const COMPARISON_FLOOR: usize = 7;
+    /// **Nine** since hardening wave 5 task 6 (2026-09-18): the `seh_unwind`
+    /// row in both cells.
+    const COMPARISON_FLOOR: usize = 9;
     const COULD_NOT_RUN_CAP: usize = 0;
 
     #[test]
@@ -889,6 +955,7 @@ mod join {
         Seam::DumpTeb,
         Seam::DumpPeb,
         Seam::DumpBoundImport,
+        Seam::ExceptionChain,
     ];
 
     #[test]

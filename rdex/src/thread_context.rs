@@ -155,6 +155,24 @@ impl ThreadContext {
         }
     }
 
+    /// An x86 context with every register zero: the 32-bit twin of
+    /// [`new_x64`](Self::new_x64), for the exception dispatcher's 32-bit
+    /// path, which captures a `Mode32` guest's state into one and reads a
+    /// guest's x86 `CONTEXT` back into one. Only the first eight entries of
+    /// `gpr` and `xmm` are real, as [`gprs`](Self::gprs) says.
+    pub fn new_x86(thread_id: u32, teb: u64) -> Self {
+        ThreadContext {
+            thread_id,
+            architecture: ProcessArchitecture::X86,
+            rip: 0,
+            gpr: [0; 16],
+            rflags: 0x202,
+            xmm: [0; 16],
+            mxcsr: 0x1f80,
+            teb,
+        }
+    }
+
     /// The stack pointer. See [`ThreadContext::gpr`] for why this is an
     /// accessor and not a field.
     pub fn rsp(&self) -> u64 {
