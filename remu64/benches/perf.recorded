@@ -749,6 +749,14 @@ note: swapped, no new work on the path; CALL is in none of hot_loop /
 note: straight_line / cold_line (ALU, branch and memory mixes -- the benches
 note: source has no call), and decode / fetch reach no handler. Not re-taken;
 note: the full bench is owed at the end of wave 5 on an idle host.
+note: That bench was run on 2026-09-18 at the close of wave 5 on the idle host
+note: (no agent, no build), the tree digesting a265b712a99794b9 39 exactly as
+note: written above -- the CALL swap is the only `remu64/src` change since:
+note: decode_share 0.5257, straight_vs_hot 0.9257, cold_vs_hot 1.5479,
+note: modelled_share 0.9971 -- all four inside their bands, `ok -- 4 ratios
+note: inside their recorded bands, in 25.0s`; absolute drift -0.5%..+4.9%
+note: (cold_line the widest), which is host noise on a 2.5 GHz base clock.
+note: The `absolute:`/`ratio:` lines below stand: nothing moved outside a band.
 note: Re-digested on 2026-09-18 (hardening wave 4, task 1): `execute_pushfq`
 note: masks RF and VM out of the 32- and 64-bit stored image (SDM PUSHF
 note: Operation), one AND on a path no workload runs -- PUSHF is in none of
