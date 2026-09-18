@@ -747,8 +747,11 @@ note: `execute_sti` in `misc.rs` now return `FaultsInUserMode` (#GP at CPL 3,
 note: as silicon does) instead of flipping IF. No workload runs CLI or STI
 note: -- a faulting instruction ends a run -- and the dispatch match that
 note: reaches every handler did not change shape. A full `cargo xtask bench`
-note: is owed at the end of wave 3 on an idle host and will either confirm
-note: this or replace the block below; this line is the interim answer.
+note: was run at the end of wave 3 on the idle host (no other change under
+note: `remu64/src` since): decode_share 0.5211, straight_vs_hot 0.9392,
+note: cold_vs_hot 1.4621, modelled_share 0.9957 -- all four inside their
+note: recorded bands, `ok -- 4 ratios inside their recorded bands`. The
+note: record below stands; the digest above is the tree it describes.
 note: Re-digested on 2026-09-18, after the numbers below were taken, for two
 note: changes under `remu64/src` that cannot move them: the POPFD/POPFQ RF
 note: clear in `data_transfer.rs` (the SDM's pseudocode clears RF on the 32-
