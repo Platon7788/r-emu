@@ -115,7 +115,31 @@ impl VMContext {
         let teb_address = process.get_teb_address()?;
         match architecture {
             ProcessArchitecture::X86 => engine.set_fs_base(teb_address),
-            ProcessArchitecture::X64 => engine.set_gs_base(teb_address),
+            ProcessArchitecture::X64 => {
+                engine.set_gs_base(teb_address);
+                // The segment selectors of a 64-bit user-mode Windows
+                // thread, as the host's own `RtlCaptureContext` reports
+                // them (measured 2026-09-18 in
+                // `rdex/tests/unwind_host_oracle.rs`): `CS 0x33`,
+                // `DS/ES/GS/SS 0x2b`, `FS 0x53`. The engine derives nothing
+                // from a selector (its addressing is flat and a far branch
+                // records the selector without loading a descriptor), so
+                // these are what a guest reads with `mov ax, cs` and what
+                // the `RtlCaptureContext` shim writes into `SegCs` — and
+                // without them the shim's record would disagree with the
+                // host's. The 32-bit (WOW64) selectors were not measured
+                // here and stay the engine's defaults.
+                for (register, selector) in [
+                    (Register::CS, 0x33u64),
+                    (Register::DS, 0x2b),
+                    (Register::ES, 0x2b),
+                    (Register::FS, 0x53),
+                    (Register::GS, 0x2b),
+                    (Register::SS, 0x2b),
+                ] {
+                    engine.reg_write(register, selector);
+                }
+            }
             ProcessArchitecture::Arm64 => unreachable!("refused above"),
         }
 

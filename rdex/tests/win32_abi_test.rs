@@ -214,7 +214,7 @@ fn the_pop_matches_the_registered_count_for_every_arity() {
     // — every assertion below would vacuously pass.
     assert!(
         arities.len() >= 128,
-        "the environment registers 130 __stdcall shims; only {} came back with a count",
+        "the environment registers 139 __stdcall shims (measured 2026-09-18); only {} came back with a count",
         arities.len()
     );
     let mut seen: Vec<u8> = arities.iter().map(|(_, argc)| *argc).collect();
@@ -354,6 +354,45 @@ fn a_64_bit_only_export_refuses_a_32_bit_caller_by_name() {
             error.contains(needle),
             "the refusal must name the API, the guest width, the missing table and what Windows would have answered; it says: {error}"
         );
+    }
+}
+
+/// The two context shims that *do* exist on x86 — `RtlCaptureContext`
+/// (`_RtlCaptureContext@4`) and `RtlRestoreContext` (`__cdecl`) — carry the
+/// x86 callee's convention, and refuse a 32-bit caller for a different
+/// reason than the 64-bit-only rows: the record is the 32-bit `CONTEXT`,
+/// which this layer does not model. The refusal names that, and the fact
+/// that a 32-bit guest's frames live in the `FS:[0]` chain.
+#[test]
+fn the_two_context_shims_x86_has_refuse_a_32_bit_caller_naming_the_record() {
+    for (name, abi, args) in [
+        ("RtlCaptureContext", ShimAbi::stdcall(1), &[0u32][..]),
+        ("RtlRestoreContext", ShimAbi::Cdecl, &[0u32, 0][..]),
+    ] {
+        let mut executor = executor();
+        let registered = executor
+            .windows_environment()
+            .unwrap()
+            .registered_abis()
+            .into_iter()
+            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+            .unwrap_or_else(|| panic!("{name} is registered"))
+            .1;
+        assert_eq!(
+            registered, abi,
+            "{name}: the convention under test is the one `register_defaults` chose"
+        );
+        let target = trampoline(&mut executor, name);
+        let body = body_measuring_stack_drift(target, args);
+        let error = run(&mut executor, &body)
+            .expect_err("a 32-bit call of a context shim must fail the run")
+            .to_string();
+        for needle in [name, "32-bit guest", "32-bit CONTEXT", "FS:[0]"] {
+            assert!(
+                error.contains(needle),
+                "{name}'s refusal must name the API, the guest width, the record and the handler chain; it says: {error}"
+            );
+        }
     }
 }
 

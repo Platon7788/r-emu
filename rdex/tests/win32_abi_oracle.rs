@@ -525,24 +525,30 @@ mod counts {
         assert!(
             confirmed_stdcall >= 128,
             "only {confirmed_stdcall} __stdcall counts were confirmed against the host; the \
-             crate registers 130"
+             crate registers 139 (measured 2026-09-18; RtlCaptureContext among them since wave 5 task 2)"
         );
         assert!(
             confirmed_cdecl >= 33,
             "only {confirmed_cdecl} __cdecl classifications were confirmed against the host; the \
-             crate registers 35"
+             crate registers 36 (RtlRestoreContext among them since wave 5 task 2)"
         );
         // Pinned rather than floored: a 64-bit-only row is a claim that no
         // 32-bit callee exists, and a second one is a second such claim that
         // needs its own measurement written beside it. One since hardening
-        // wave 4 task 3 — `RtlLookupFunctionEntry`.
+        // wave 4 task 3 — `RtlLookupFunctionEntry`; **three** since wave 5
+        // task 2 (2026-09-18), which added `RtlVirtualUnwind` and
+        // `RtlUnwindEx` — and measured that the other two names it shipped,
+        // `RtlCaptureContext` and `RtlRestoreContext`, are *not* 64-bit
+        // only: the x86 `ntdll.lib` carries `_RtlCaptureContext@4` and an
+        // undecorated `_RtlRestoreContext`, so those rows are `stdcall(1)`
+        // and `Cdecl` and are counted with their kinds above.
         assert_eq!(
-            confirmed_x64_only, 1,
-            "{confirmed_x64_only} 64-bit-only registrations were confirmed absent from the x86 import libraries; the crate registers exactly one (RtlLookupFunctionEntry)"
+            confirmed_x64_only, 3,
+            "{confirmed_x64_only} 64-bit-only registrations were confirmed absent from the x86 import libraries; the crate registers exactly three (RtlLookupFunctionEntry, RtlVirtualUnwind, RtlUnwindEx)"
         );
 
         eprintln!(
-            "win32 argument counts: {confirmed_stdcall} __stdcall and {confirmed_cdecl} __cdecl registrations confirmed against {} import libraries, {confirmed_x64_only} 64-bit-only registration confirmed absent from them; {} unresolved",
+            "win32 argument counts: {confirmed_stdcall} __stdcall and {confirmed_cdecl} __cdecl registrations confirmed against {} import libraries, {confirmed_x64_only} 64-bit-only registrations confirmed absent from them; {} unresolved",
             decorations.libraries,
             unresolved.len()
         );

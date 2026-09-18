@@ -71,7 +71,7 @@ pub const GPR_ENCODING_ORDER: [Register; 16] = [
 const GPR_RSP: usize = 4;
 
 /// The XMM registers, `XMM0` first, in the order `CONTEXT_AMD64` stores them.
-const XMM_REGISTERS: [Register; 16] = [
+pub const XMM_REGISTERS: [Register; 16] = [
     Register::XMM0,
     Register::XMM1,
     Register::XMM2,

@@ -204,6 +204,43 @@ pub struct Unwound {
     /// The language-specific data's address (the bytes after the handler
     /// RVA), present exactly when `handler` is.
     pub language_data: Option<u64>,
+    /// Where each restored nonvolatile came from — what `RtlVirtualUnwind`
+    /// writes into a caller's `KNONVOLATILE_CONTEXT_POINTERS`.
+    pub restored_from: ContextPointers,
+}
+
+/// `KNONVOLATILE_CONTEXT_POINTERS`: for each register the unwind restored,
+/// the guest address of the slot it was restored from; `None` for a register
+/// the unwind left alone.
+///
+/// **Measured against the host on 2026-09-18** (the canonical fixture and a
+/// `SAVE_XMM128` fixture at every offset, `tests/unwind_host_oracle.rs`):
+/// a `PUSH_NONVOL` replay writes the integer slot with the stack address the
+/// register was popped from, a `SAVE_NONVOL` with the frame-relative slot,
+/// a `SAVE_XMM128` the xmm slot likewise — and **the epilogue path fills
+/// them too**: each `pop` the host emulates forward writes the register's
+/// slot, which the brief's reading of the documentation did not say. The
+/// return address's pop writes nothing, and neither does a machine frame.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ContextPointers {
+    /// `IntegerContext[16]`, in encoding order (RAX = 0 … R15 = 15).
+    pub integer: [Option<u64>; 16],
+    /// `FloatingContext[16]`, XMM0 … XMM15.
+    pub xmm: [Option<u64>; 16],
+}
+
+impl ContextPointers {
+    fn set_integer(&mut self, reg: u8, address: u64) {
+        if let Some(slot) = self.integer.get_mut(usize::from(reg)) {
+            *slot = Some(address);
+        }
+    }
+
+    fn set_xmm(&mut self, reg: u8, address: u64) {
+        if let Some(slot) = self.xmm.get_mut(usize::from(reg)) {
+            *slot = Some(address);
+        }
+    }
 }
 
 /// How many chained infos [`virtual_unwind`] follows before calling the
@@ -273,14 +310,17 @@ pub fn virtual_unwind(
     let mut unwound = context.clone();
 
     let establisher_frame = establisher_frame(&info, prolog_offset, &unwound)?;
+    let mut restored_from = ContextPointers::default();
 
     if let Some(epilogue) = epilogue_at(memory, image_base, control_pc, function, &info)? {
-        let establisher_frame = emulate_epilogue(memory, &epilogue, &info, &mut unwound)?;
+        let establisher_frame =
+            emulate_epilogue(memory, &epilogue, &info, &mut unwound, &mut restored_from)?;
         return Ok(Unwound {
             context: unwound,
             establisher_frame,
             handler: None,
             language_data: None,
+            restored_from,
         });
     }
 
@@ -296,6 +336,7 @@ pub fn virtual_unwind(
             establisher_frame,
             &mut unwound,
             &mut machine_frame,
+            &mut restored_from,
         )?;
         let Some(parent) = current.chained else {
             break;
@@ -358,6 +399,7 @@ pub fn virtual_unwind(
         establisher_frame,
         handler,
         language_data,
+        restored_from,
     })
 }
 
@@ -423,6 +465,7 @@ fn replay_prologue(
     frame_base_address: u64,
     context: &mut ThreadContext,
     machine_frame: &mut bool,
+    restored_from: &mut ContextPointers,
 ) -> Result<()> {
     let at = |address: u64, what: &str| -> Result<u64> {
         memory
@@ -440,6 +483,7 @@ fn replay_prologue(
                 *context.gpr.get_mut(usize::from(reg)).ok_or_else(|| {
                     anyhow::anyhow!("PUSH_NONVOL names register {reg}, not one of the sixteen")
                 })? = value;
+                restored_from.set_integer(reg, rsp);
                 context.gpr[GPR_RSP] = rsp.checked_add(8).ok_or_else(|| {
                     anyhow::anyhow!("popping register {reg} from {rsp:#x} wraps the stack pointer")
                 })?;
@@ -467,6 +511,7 @@ fn replay_prologue(
                 *context.gpr.get_mut(usize::from(reg)).ok_or_else(|| {
                     anyhow::anyhow!("SAVE_NONVOL names register {reg}, not one of the sixteen")
                 })? = value;
+                restored_from.set_integer(reg, address);
             }
             UnwindCode::SaveXmm128 { reg, disp, .. } => {
                 let address = frame_base_address.checked_add(u64::from(disp)).ok_or_else(|| {
@@ -479,6 +524,7 @@ fn replay_prologue(
                 *context.xmm.get_mut(usize::from(reg)).ok_or_else(|| {
                     anyhow::anyhow!("SAVE_XMM128 names xmm{reg}, not one of the sixteen")
                 })? = u128::from_le_bytes(bytes);
+                restored_from.set_xmm(reg, address);
             }
             UnwindCode::PushMachframe { error_code, .. } => {
                 *machine_frame = true;
@@ -1034,14 +1080,18 @@ fn primary_of(
 /// not distinguishable on those fixtures — the two differ only for a
 /// prologue whose bytes look like an epilogue before `SET_FPREG`, which no
 /// compiler emits — and the presence is what is written here.
+///
+/// Each emulated `pop` records the register's slot in `restored_from`, as the
+/// host does on this path (measured; see [`ContextPointers`]).
 fn emulate_epilogue(
     memory: &dyn MemoryTrait,
     epilogue: &Epilogue,
     info: &UnwindInfo,
     context: &mut ThreadContext,
+    restored_from: &mut ContextPointers,
 ) -> Result<u64> {
     let incoming_rsp = context.gpr[GPR_RSP];
-    let pop = |context: &mut ThreadContext, register: u8| -> Result<()> {
+    let mut pop = |context: &mut ThreadContext, register: u8| -> Result<()> {
         let rsp = context.gpr[GPR_RSP];
         let value = memory.read_u64(rsp).with_context(|| {
             format!("reading the epilogue's popped register {register} at {rsp:#x}")
@@ -1049,6 +1099,7 @@ fn emulate_epilogue(
         *context.gpr.get_mut(usize::from(register)).ok_or_else(|| {
             anyhow::anyhow!("the epilogue pops register {register}, not one of {GPR_COUNT}")
         })? = value;
+        restored_from.set_integer(register, rsp);
         context.gpr[GPR_RSP] = rsp.checked_add(8).ok_or_else(|| {
             anyhow::anyhow!("popping register {register} from {rsp:#x} wraps the stack pointer")
         })?;

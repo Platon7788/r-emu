@@ -90,8 +90,8 @@ pub use process_trait::{
 pub use syscall::{CallAbi, GuestEngine, NtStatus, SyscallDispatcher};
 pub use thread_context::{ThreadContext, apply_thread_context};
 pub use unwind::{
-    Epilogue, HandlerType, MAX_CHAIN_DEPTH, StackAdjust, Terminator, Unwound, epilogue_at,
-    virtual_unwind,
+    ContextPointers, Epilogue, HandlerType, MAX_CHAIN_DEPTH, StackAdjust, Terminator, Unwound,
+    epilogue_at, virtual_unwind,
 };
 pub use vm_context::{VMContext, call_site_rsp};
 pub use win32_call::{

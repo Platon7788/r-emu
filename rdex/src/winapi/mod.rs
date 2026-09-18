@@ -182,8 +182,28 @@
 //! //! The refusals the tree already carries stand: the x64 unwinder trio and
 //! `_CxxThrowException` (see the plan), the SList interlocked operations (see
 //! [`sync`]), and `LocalAlloc`'s `LMEM_MOVEABLE` (see [`local_heap`]).
+//!
+//! # The wave that took the unwinder
+//!
+//! The "unwinder trio" refusal above was a refusal to *stub*: a
+//! `RtlCaptureContext` that wrote zeroes or an `RtlUnwindEx` that returned
+//! would hand a guest a frame that was never unwound. Hardening wave 5
+//! built the unwinder itself first — `rdex::unwind::virtual_unwind`, compared
+//! with the host's `RtlVirtualUnwind` frame for frame on 6,417 shipped
+//! functions — and then, in task 2, made it guest-visible: [`unwind`] now
+//! carries `RtlVirtualUnwind`, `RtlCaptureContext`, `RtlRestoreContext` and
+//! `RtlUnwindEx` for frames without an unwind handler, each compared with the
+//! host's own in `tests/unwind_host_oracle.rs`. A frame *with* a handler still
+//! fails the run by name until task 3 dispatches it, and `_CxxThrowException`
+//! is still refused: nothing here calls a guest handler yet. Two of those four
+//! are the first shims that do **not return to their caller** — a restore or
+//! an unwind continues the run at the context it loaded — and
+//! [`ApiCall::resume_at`] is the one door for that; `Invoked` is how
+//! `WindowsEnvironment::service_trampoline` learns not to perform the `ret`
+//! the guest never executed.
 
 pub mod clock;
+pub mod context;
 pub mod crt;
 pub mod environment;
 pub mod etw;
@@ -519,9 +539,41 @@ pub struct ApiCall<'a> {
     pub entry_rsp: u64,
     engine: &'a mut GuestEngine,
     state: &'a mut WinEnvState,
+    /// Set by [`resume_at`](Self::resume_at): the handler loaded a whole
+    /// context and the run continues there, so the trampoline must not
+    /// perform the return the guest never executed.
+    resumed: bool,
+}
+
+/// How a handler ended, as `WindowsEnvironment::invoke` reports it to the
+/// trampoline: with a value for the return register and a `ret` still to be
+/// performed, or resumed at a context the handler loaded — `RtlRestoreContext`
+/// and `RtlUnwindEx` — where writing RAX, RSP and RIP afterwards would undo
+/// exactly the thing the call was for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Invoked {
+    /// The handler's return value; the trampoline returns to the caller.
+    Returned(u64),
+    /// The handler called [`ApiCall::resume_at`]; the engine already holds
+    /// the state to continue from.
+    Resumed,
 }
 
 impl<'a> ApiCall<'a> {
+    /// Continue the run at `context` instead of returning to the caller.
+    ///
+    /// Loads the record into the engine (what its `ContextFlags` select; see
+    /// [`context::apply`]) and marks the call resumed, so
+    /// `WindowsEnvironment::service_trampoline` leaves RAX, RSP and RIP as
+    /// the record set them. The value the handler then returns is ignored. A
+    /// 64-bit door only: the record is the AMD64 `CONTEXT`, and the two
+    /// shims that use it refuse a 32-bit caller before reaching here.
+    pub fn resume_at(&mut self, context: &context::GuestContext) -> Result<()> {
+        context::apply(self.engine, context)?;
+        self.resumed = true;
+        Ok(())
+    }
+
     /// Integer or pointer argument `index`, counting from zero.
     ///
     /// Follows the same rule `CallingConvention::setup_fastcall` builds to: the
@@ -1183,7 +1235,13 @@ impl WindowsEnvironment {
             _ => engine.memory.read_u64(entry_sp)?,
         };
 
-        let value = self.invoke(engine, &name, call_abi, entry_sp)?;
+        let value = match self.invoke(engine, &name, call_abi, entry_sp)? {
+            Invoked::Returned(value) => value,
+            // The handler loaded a context and the run continues there:
+            // RAX, RSP and RIP are the record's, and the `ret` below would
+            // pop a slot of the *restored* stack into RIP.
+            Invoked::Resumed => return Ok(()),
+        };
 
         // The callee's pop, which only a callee-pop convention has. Win64 has
         // none, so this is zero for a 64-bit guest however many arguments the
@@ -1209,7 +1267,7 @@ impl WindowsEnvironment {
         name: &str,
         abi: CallAbi,
         entry_rsp: u64,
-    ) -> Result<u64> {
+    ) -> Result<Invoked> {
         // The one choke point every guest call to an emulated import passes
         // through, and therefore the only place `rdex` can answer "which of the
         // APIs this crate claims to implement does nothing call?" from
@@ -1235,8 +1293,14 @@ impl WindowsEnvironment {
             entry_rsp,
             engine,
             state,
+            resumed: false,
         };
-        handler(&mut call)
+        let value = handler(&mut call)?;
+        Ok(if call.resumed {
+            Invoked::Resumed
+        } else {
+            Invoked::Returned(value)
+        })
     }
 
     /// Register everything [`install`](Self::install) provides out of the box.
@@ -1428,6 +1492,39 @@ impl WindowsEnvironment {
             "RtlLookupFunctionEntry",
             ShimAbi::X64Only,
             unwind::rtl_lookup_function_entry,
+        )?;
+        // The unwinder, guest-visible (hardening wave 5, task 2). The rows'
+        // conventions are what the SDK's x86 import libraries say, measured
+        // 2026-09-18 (`10.0.28000.0\um\x86\ntdll.lib` and `kernel32.lib`),
+        // and two of the four disagree with the brief's "all four 64-bit
+        // only":
+        //
+        // | declaration | x86 decoration | row |
+        // |---|---|---|
+        // | `PEXCEPTION_ROUTINE RtlVirtualUnwind(DWORD, DWORD64, DWORD64, PRUNTIME_FUNCTION, PCONTEXT, PVOID*, PDWORD64, PKNONVOLATILE_CONTEXT_POINTERS)` | absent | `X64Only` |
+        // | `VOID RtlUnwindEx(PVOID, PVOID, PEXCEPTION_RECORD, PVOID, PCONTEXT, PUNWIND_HISTORY_TABLE)` | absent | `X64Only` |
+        // | `VOID RtlCaptureContext(PCONTEXT)` | `_RtlCaptureContext@4` | `stdcall(1)` |
+        // | `VOID __cdecl RtlRestoreContext(PCONTEXT, PEXCEPTION_RECORD)` | `_RtlRestoreContext`, undecorated | `Cdecl` |
+        //
+        // x86 has both of the last two — a 32-bit `CONTEXT` is a different
+        // record — and the count and the convention are the x86 callee's,
+        // checked by `tests/win32_abi_oracle.rs`; the handlers refuse a
+        // 32-bit call by name because the x86 record is not modelled here.
+        self.register(
+            "RtlVirtualUnwind",
+            ShimAbi::X64Only,
+            unwind::rtl_virtual_unwind,
+        )?;
+        self.register("RtlUnwindEx", ShimAbi::X64Only, unwind::rtl_unwind_ex)?;
+        self.register(
+            "RtlCaptureContext",
+            ShimAbi::stdcall(1),
+            unwind::rtl_capture_context,
+        )?;
+        self.register(
+            "RtlRestoreContext",
+            ShimAbi::Cdecl,
+            unwind::rtl_restore_context,
         )?;
 
         self.register(
@@ -1954,7 +2051,16 @@ impl SyscallDispatcher for WindowsEnvironment {
         })?;
 
         let entry_rsp = engine.try_reg_read(Register::RSP)?;
-        self.invoke(engine, &name, CallAbi::Syscall, entry_rsp)
+        match self.invoke(engine, &name, CallAbi::Syscall, entry_rsp)? {
+            Invoked::Returned(status) => Ok(status),
+            // A system service returns a status in RAX and `SYSRET`s; none
+            // of the four context-loading shims is a service, and binding
+            // one to a number would be a mistake this names rather than
+            // continues past.
+            Invoked::Resumed => Err(EmulatorError::HookError(format!(
+                "syscall {number:#x} is bound to `{name}`, which loaded a context instead of returning a status; a context-loading API cannot be a system service"
+            ))),
+        }
     }
 }
 

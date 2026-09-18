@@ -719,7 +719,14 @@ fn record_figures(figures: &[(&str, String)]) {
 /// measured by this file's own printout in the same change, and
 /// [`NEVER_CALLED_CEILING`] did not move because each shim's host oracle
 /// calls it by name.
-const POPULATION_FLOOR: usize = 174;
+///
+/// **178** since hardening wave 5 task 2 (2026-09-18): the unwinder made
+/// guest-visible as `RtlVirtualUnwind`, `RtlUnwindEx`, `RtlCaptureContext`
+/// and `RtlRestoreContext`, each called by name through its trampoline in
+/// `unwind_host_oracle.rs` against the host's own, so
+/// [`NEVER_CALLED_CEILING`] did not move; measured by this file's printout
+/// in the same change.
+const POPULATION_FLOOR: usize = 178;
 
 /// The floor on how many sibling test binaries this file re-runs.
 ///
