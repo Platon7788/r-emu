@@ -650,9 +650,10 @@ fn report(text: &str) {
 /// The floor on the population itself.
 ///
 /// **126** when this was written, **141** after X10's Tier 3, **165** after
-/// the kernel object table and **173** after hardening wave 4 task 6's eight
-/// resource shims (`FindResource[Ex][A/W]`, `LoadResource`, `SizeofResource`,
-/// `LockResource`, `FreeResource`; measured 2026-09-18), and the floor sits
+/// the kernel object table, and **174** after hardening wave 4 (2026-09-18:
+/// `RtlLookupFunctionEntry` from task 3, then task 6's eight resource shims
+/// `FindResource[Ex][A/W]`, `LoadResource`, `SizeofResource`, `LockResource`,
+/// `FreeResource` — measured, see below), and the floor sits
 /// *exactly* on the measurement rather than below it. That is deliberate,
 /// and it is the one place this file departs from `winapi_test.rs`'s weaker
 /// version of the same idea (`names.len() >= 60`).
@@ -687,10 +688,7 @@ const POPULATION_FLOOR: usize = 174;
 /// It sat at 19 against a measured 21 for two commits, which is the failure the
 /// rule above exists to prevent: a floor that has drifted below the measurement
 /// still passes while silently tolerating the loss of two binaries. The two are
-/// `mode32_disassembly_test` and `handler_trace_loop`. It then sat at 21
-/// against a measured 28 through hardening waves 2 and 3, tolerating seven —
-/// the same failure, longer; task 6 found it when its own two binaries made
-/// the measurement 30 and put the floor back on it. Raise this in the same
+/// `mode32_disassembly_test` and `handler_trace_loop`. Raise this in the same
 /// commit that adds a test file under `rdex/tests/`.
 ///
 /// And it sat at 21 against a measured 28 at the base of hardening wave 4

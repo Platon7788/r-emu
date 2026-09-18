@@ -22,7 +22,7 @@
 //!   the `rdex/tests/*_oracle.rs` test function that compares that reading
 //!   against the host (or none), and the `bail!` text where `rdex` refuses the
 //!   directory by name. Presence is counted over [`PE_SAMPLE`]: the union of
-//!   the module lists the five PE host oracles already compare, read from
+//!   the module lists the seven PE host oracles already compare, read from
 //!   `C:\Windows\System32` on this host.
 //! - **Minidump streams.** Every official `MINIDUMP_STREAM_TYPE` from
 //!   `ThreadListStream` (3) to `ThreadNamesStream` (24), same columns. Presence
@@ -64,13 +64,15 @@
 //! (`pe_symbolizer.rs::parse_export_table`), while `pe_exports.rs::read_pe_exports`
 //! — a second reader of the same directory — has only fixture tests. The row
 //! lists both and the note says which one the oracle stands behind. Likewise a
-//! `*_oracle.rs` test that reads a directory only to *derive an exclusion*
-//! (`LOAD_CONFIG`, for the security cookie) is not a reader in `rdex` and that
-//! row says `ignored`, with the note saying what the oracle does with it. `IAT`
-//! was the other example of that shape — the oracle read it as an *independent
-//! reference* against `read_pe_imports` — until hardening wave 4 made the
-//! reader itself hold every slot to the directory, at which point the reader
-//! reads it and the same oracle compares it.
+//! `*_oracle.rs` test that reads a directory only to *derive an exclusion* is
+//! not a reader in `rdex`, and such a row says `ignored` with the note saying
+//! what the oracle does with it. `LOAD_CONFIG` was that shape until hardening
+//! wave 4 gave it `read_pe_load_config` (the process oracle had read it only to
+//! exclude the security cookie from its comparison; now the reader reads it and
+//! the same oracle compares the cookie); `IAT` was the other — the oracle read
+//! it as an *independent reference* against `read_pe_imports` — until the same
+//! wave made the reader itself hold every slot to the directory, at which point
+//! the reader reads it and the same oracle compares it.
 //!
 //! # Host
 //!
@@ -1145,7 +1147,7 @@ fn list_constant<'t>(text: &'t str, file: &str, name: &str) -> &'t str {
     &text[start..start + end]
 }
 
-/// Every `<name>.dll"` token in `text`: the way each of the five PE oracles
+/// Every `<name>.dll"` token in `text`: the way each of the seven PE oracles
 /// spells the images it compares, whether as a full `System32` path, a
 /// `(path, basename)` pair or a bare basename.
 fn dll_names_in(text: &str) -> BTreeSet<String> {

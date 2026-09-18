@@ -403,7 +403,7 @@ mod counts {
         let shims = registered();
         assert!(
             shims.len() >= 159,
-            "the environment registers 166 shims but only {} came back with an ABI — a check \
+            "the environment registers 174 shims but only {} came back with an ABI — a check \
              over an empty list agrees with everything",
             shims.len()
         );
