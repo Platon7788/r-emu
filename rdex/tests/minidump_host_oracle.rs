@@ -1715,7 +1715,7 @@ mod oracle {
                     host.base + host.size / 2,
                     host.base + host.size - 1,
                 ] {
-                    let (name, base, offset) = loader
+                    let rdex::ModuleHit { name, base, offset } = loader
                         .find_module_for_address(probe)
                         .unwrap_or_else(|| panic!("{probe:#x} is inside {}", host.path));
                     assert!(

@@ -23,6 +23,7 @@ pub mod minidump_loader;
 pub mod minidump_memory;
 pub mod minidump_streams;
 pub mod pe_certificates;
+pub mod pe_debug;
 pub mod pe_exception;
 pub mod pe_exports;
 pub mod pe_image;
@@ -59,16 +60,23 @@ pub use minidump_streams::{
     parse_process_vm_counters, parse_system_memory_info,
 };
 pub use pe_certificates::{PeCertificate, read_pe_certificates};
+pub use pe_debug::{
+    DebugEntry, DebugPayload, MAX_DEBUG_ENTRIES, MAX_DEBUG_PAYLOAD_SIZE, PdbInfo,
+    read_pe_debug_directory, read_pe_debug_directory_from_memory,
+};
 pub use pe_exception::{
     MAX_EXCEPTION_DIRECTORY_SIZE, PeRuntimeFunction, UNW_FLAG_CHAININFO, UNW_FLAG_EHANDLER,
-    UNW_FLAG_UHANDLER, UnwindCode, UnwindInfo, lookup_runtime_function,
+    UNW_FLAG_UHANDLER, UnwindCode, UnwindInfo, chain_parent, lookup_runtime_function,
     lookup_runtime_function_index, mapped_exception_directory, read_pe_exception_directory,
     read_pe_exception_directory_from_memory, read_unwind_info,
 };
-pub use pe_exports::{PeExport, PeExportTarget, read_pe_exports};
+pub use pe_exports::{
+    MAX_EXPORT_ENTRIES, MAX_EXPORT_NAME_LENGTH, PeExport, PeExportTarget, read_pe_exports,
+    read_pe_exports_from_memory,
+};
 pub use pe_image::{
-    MappedSection, PeImage, RelocationKind, RelocationSite, TlsDirectory,
-    characteristics_to_permission,
+    MappedHeaders, MappedSection, PeImage, RelocationKind, RelocationSite, TlsDirectory,
+    characteristics_to_permission, mapped_data_directory, mapped_headers,
 };
 pub use pe_imports::{
     BoundImport, ImportBinding, ImportName, PeImport, ThunkWidth, read_pe_delay_imports,
@@ -85,7 +93,7 @@ pub use pe_resources::{
 };
 pub use peb::{SYNTHETIC_PEB_SIZE, SyntheticPeb};
 pub use process_trait::{
-    DynamicFunctionTable, HandleEntry, ModuleInfo, ProcessArchitecture, ProcessTrait,
+    DynamicFunctionTable, HandleEntry, ModuleHit, ModuleInfo, ProcessArchitecture, ProcessTrait,
 };
 pub use syscall::{CallAbi, GuestEngine, NtStatus, SyscallDispatcher};
 pub use thread_context::{ThreadContext, apply_thread_context};

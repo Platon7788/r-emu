@@ -499,6 +499,114 @@ mod oracle {
             "pe_exception oracle (lookup): {inside_probes} inside probes and {none_probes} end-of-function probes across {modules} modules agreed with RtlLookupFunctionEntry; {indirect} of the inside probes hit a RUNTIME_FUNCTION_INDIRECT entry and were compared through the host's redirection; {empty_entries_skipped} sampled entries were empty ranges and were skipped"
         );
     }
+
+    /// Hardening wave 5, task 7 (VectRE item 11): `chain_parent` on **every**
+    /// entry of the four modules, the image mapped into an `OwnedMemory` the
+    /// way a dump would hold it.
+    ///
+    /// Two things are checked per chained entry. The parent it names is a
+    /// primary — its own `UNWIND_INFO` is not chained — so the walk went to
+    /// the end of the chain and not one hop; and the host's
+    /// `RtlLookupFunctionEntry` on the fragment's `begin` answers the
+    /// **fragment**, not the parent: the chain is data the unwinder follows,
+    /// never something the lookup resolves, and a consumer that wants "which
+    /// function is this chunk of" must ask `chain_parent`, because the host
+    /// will not tell it. Every unchained entry must answer `None` with its
+    /// own info not chained, so a `None` is a measured answer rather than a
+    /// silence.
+    #[test]
+    fn chain_parent_names_a_primary_for_every_chained_entry_and_the_host_answers_the_fragment() {
+        use rdex::{chain_parent, read_unwind_info};
+        use remu64::memory::OwnedMemory;
+        if !super::host_can_run_the_oracle() {
+            return;
+        }
+        let lookup_entry = rtl_lookup_function_entry();
+        let mut chained = 0usize;
+        let mut primaries = 0usize;
+        let mut indirect = 0usize;
+        let mut modules = 0usize;
+
+        for (path, module) in REFERENCE_MODULES {
+            let (image, table) = file_table(path);
+            let base = host_module(module);
+            let mut memory = OwnedMemory::new();
+            image
+                .map_into(&mut memory)
+                .unwrap_or_else(|error| panic!("`{module}` maps into an OwnedMemory: {error:#}"));
+            let image_base = image.base();
+
+            for index in 0..table.len() {
+                let entry = table[index];
+                let parent = chain_parent(&table, &memory, image_base, index).unwrap_or_else(|error| {
+                    panic!("`{module}` RUNTIME_FUNCTION {index} {entry:?}: chain_parent refused a shipped entry: {error:#}")
+                });
+                if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
+                    indirect += 1;
+                    continue;
+                }
+                let own = read_unwind_info(&memory, image_base, entry.unwind_info).unwrap_or_else(|error| {
+                    panic!("`{module}` RUNTIME_FUNCTION {index} {entry:?}: its UNWIND_INFO does not read: {error:#}")
+                });
+                match parent {
+                    None => {
+                        assert_eq!(
+                            own.chained, None,
+                            "`{module}` RUNTIME_FUNCTION {index} {entry:?}: chain_parent says primary and the entry's UNWIND_INFO chains to {:?}",
+                            own.chained
+                        );
+                        primaries += 1;
+                    }
+                    Some(parent_index) => {
+                        let parent_entry = table.get(parent_index).unwrap_or_else(|| {
+                            panic!("`{module}` RUNTIME_FUNCTION {index}: chain_parent named index {parent_index}, outside a table of {}", table.len())
+                        });
+                        assert!(
+                            own.chained.is_some(),
+                            "`{module}` RUNTIME_FUNCTION {index} {entry:?}: chain_parent names {parent_index} {parent_entry:?} and the entry's own UNWIND_INFO is not chained"
+                        );
+                        assert_ne!(
+                            parent_index, index,
+                            "`{module}` RUNTIME_FUNCTION {index}: a fragment is not its own primary"
+                        );
+                        let parents_info = read_unwind_info(&memory, image_base, parent_entry.unwind_info).unwrap_or_else(|error| {
+                            panic!("`{module}` RUNTIME_FUNCTION {parent_index} {parent_entry:?}, the primary of {index}: its UNWIND_INFO does not read: {error:#}")
+                        });
+                        assert_eq!(
+                            parents_info.chained, None,
+                            "`{module}` RUNTIME_FUNCTION {index} {entry:?}: chain_parent stopped at {parent_index} {parent_entry:?}, which chains on to {:?} — one hop, not the end of the chain",
+                            parents_info.chained
+                        );
+                        if entry.begin < entry.end {
+                            let (host, host_image) = host_lookup(lookup_entry, base, entry.begin).unwrap_or_else(|| {
+                                panic!("`{module}` RUNTIME_FUNCTION {index} {entry:?} is a fragment and RtlLookupFunctionEntry finds nothing at its begin")
+                            });
+                            assert_eq!(host_image, base);
+                            assert_eq!(
+                                host, entry,
+                                "`{module}` RUNTIME_FUNCTION {index}: RtlLookupFunctionEntry at the fragment's begin answers {host:?}, not the fragment — the chain would be lookup, not data"
+                            );
+                            assert_ne!(
+                                host, *parent_entry,
+                                "`{module}` RUNTIME_FUNCTION {index}: the host resolved the fragment to its primary"
+                            );
+                        }
+                        chained += 1;
+                    }
+                }
+            }
+            modules += 1;
+        }
+
+        assert_eq!(modules, REFERENCE_MODULES.len());
+        assert!(
+            chained >= 16 && primaries >= 4 * 64,
+            "{chained} chained entries and {primaries} primaries across {modules} modules is too few to have compared anything; wintrust.dll alone ships dozens of fragments"
+        );
+        eprintln!(
+            "pe_exception oracle (chain_parent): {chained} chained entries across {modules} modules name a primary whose own UNWIND_INFO is not chained, and the host's RtlLookupFunctionEntry answers each fragment rather than its primary; {primaries} primaries answer None; {indirect} RUNTIME_FUNCTION_INDIRECT entries were not read for their own info"
+        );
+    }
 }
 
 // The comparisons this file's gate claims are running must actually be

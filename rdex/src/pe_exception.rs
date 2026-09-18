@@ -14,10 +14,12 @@
 //! `RtlLookupFunctionTable` and `RtlLookupFunctionEntry` in
 //! `tests/pe_exception_host_oracle.rs`, is that the table we read is the
 //! table the host unwinds with and that our search of it agrees with the
-//! host's. The consumer that does follow it is [`read_unwind_info`], at the
-//! end of this file: the `UNWIND_INFO` decoder that [`crate::unwind`] —
-//! the x64 unwinder, hardening wave 5 — replays, compared with the host's
-//! `RtlVirtualUnwind` in `tests/virtual_unwind_host_oracle.rs`.
+//! host's. The consumer that does follow it is [`read_unwind_info`], below:
+//! the `UNWIND_INFO` decoder that [`crate::unwind`] — the x64 unwinder,
+//! hardening wave 5 — replays, compared with the host's `RtlVirtualUnwind`
+//! in `tests/virtual_unwind_host_oracle.rs`. [`chain_parent`], after it,
+//! answers the one question about a chained entry the table alone cannot:
+//! which entry is the primary it is a fragment of.
 //!
 //! [`read_pe_exception_directory_from_memory`] is the same walk over a module
 //! that is **mapped in guest memory** rather than held as a file: it reads
@@ -37,32 +39,10 @@ use anyhow::{Context, Result, bail};
 use object::pe;
 use remu64::memory::MemoryTrait;
 
-use crate::pe_image::PeImage;
+use crate::pe_image::{PeImage, directory_slot, mapped_headers};
 
 /// `sizeof(RUNTIME_FUNCTION)` on x64: three `u32` RVAs.
 const RUNTIME_FUNCTION_SIZE: usize = 12;
-
-/// `IMAGE_DOS_HEADER.e_magic`, `"MZ"`.
-const DOS_MAGIC: u16 = 0x5A4D;
-/// `IMAGE_DOS_HEADER.e_lfanew`.
-const E_LFANEW_OFFSET: u64 = 0x3c;
-/// `IMAGE_NT_HEADERS.Signature`, `"PE\0\0"`.
-const PE_SIGNATURE: u32 = 0x0000_4550;
-/// The optional header follows the 4-byte signature and the 20-byte
-/// `IMAGE_FILE_HEADER`.
-const OPTIONAL_HEADER_OFFSET: u64 = 0x18;
-/// `IMAGE_NT_OPTIONAL_HDR32_MAGIC`.
-const PE32_MAGIC: u16 = 0x10b;
-/// `IMAGE_NT_OPTIONAL_HDR64_MAGIC`.
-const PE32PLUS_MAGIC: u16 = 0x20b;
-/// `IMAGE_OPTIONAL_HEADER64.SizeOfImage`.
-const SIZE_OF_IMAGE_OFFSET_64: u64 = 0x38;
-/// `IMAGE_OPTIONAL_HEADER64.NumberOfRvaAndSizes`.
-const NUMBER_OF_RVA_AND_SIZES_OFFSET_64: u64 = 0x6c;
-/// `IMAGE_OPTIONAL_HEADER64.DataDirectory[0]`.
-const DATA_DIRECTORY_OFFSET_64: u64 = 0x70;
-/// `sizeof(IMAGE_DATA_DIRECTORY)`.
-const DATA_DIRECTORY_ENTRY_SIZE: u64 = 8;
 
 /// One `RUNTIME_FUNCTION` of the x64 `.pdata` table: RVAs, as the file stores them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,75 +122,34 @@ pub fn read_pe_exception_directory(image: &PeImage) -> Result<Vec<PeRuntimeFunct
 /// here" is not, and the `RtlLookupFunctionEntry` shim returns `NULL` for the
 /// first and fails naming the module for the second.
 ///
-/// The walk is the one `pe_symbolizer::analyze_module` makes to reach the
-/// import, export and debug directories — DOS header, `e_lfanew`, signature,
-/// optional-header magic, the directory array at `+0x70` of a PE32+ optional
-/// header — restated here rather than shared because that one is private to
-/// its module, reads three other slots and refuses PE32 outright, where this
-/// one answers `None` for it. It additionally honours `NumberOfRvaAndSizes`:
-/// an optional header declaring fewer than four directories has no slot 3 to
-/// read, and reading past the declared array would hand back whatever
-/// section header happens to follow it.
+/// The walk is [`mapped_headers`]'s — the one PE header walk over guest
+/// memory this crate makes (hardening wave 5, task 7; until then this
+/// function, the `FindResource` shims and `pe_symbolizer::analyze_module`
+/// each restated it). It honours `NumberOfRvaAndSizes` through
+/// [`mapped_data_directory`]: an optional header declaring fewer than four
+/// directories has no slot 3 to read, and reading past the declared array
+/// would hand back whatever section header happens to follow it.
 ///
 /// A slot that is present is **bounded before it is returned**: `SizeOfImage`
-/// must be one `PeImage::load` would map (`MAX_IMAGE_SIZE`), `rva + size`
-/// must not overflow, and the directory must end inside `SizeOfImage`. Each
-/// violation is an error naming the numbers. These are the file side's
-/// `check_directories` rules applied to headers that came out of guest
-/// memory — where nothing has checked them yet, and where the next thing
-/// done with `size` is to allocate it.
+/// must be one `PeImage::load` would map (`MAX_IMAGE_SIZE`, refused by
+/// `mapped_headers`), `rva + size` must not overflow, and the directory must
+/// end inside `SizeOfImage`. Each violation is an error naming the numbers.
+/// These are the file side's `check_directories` rules applied to headers
+/// that came out of guest memory — where nothing has checked them yet, and
+/// where the next thing done with `size` is to allocate it.
 pub fn mapped_exception_directory(
     memory: &dyn MemoryTrait,
     base: u64,
 ) -> Result<Option<(u32, u32)>> {
-    let context = |what: &str| format!("reading the {what} of the module mapped at {base:#x}");
-
-    let dos_magic = memory
-        .read_u16(base)
-        .with_context(|| context("DOS header"))?;
-    if dos_magic != DOS_MAGIC {
-        bail!("the module mapped at {base:#x} does not begin with `MZ` ({dos_magic:#06x})");
-    }
-    let e_lfanew = memory
-        .read_u32(base + E_LFANEW_OFFSET)
-        .with_context(|| context("DOS header's e_lfanew"))?;
-    let nt_headers = base + u64::from(e_lfanew);
-    let signature = memory
-        .read_u32(nt_headers)
-        .with_context(|| context("PE signature"))?;
-    if signature != PE_SIGNATURE {
-        bail!(
-            "the module mapped at {base:#x} has no `PE\\0\\0` at e_lfanew {e_lfanew:#x} ({signature:#010x})"
-        );
-    }
-
-    let optional_header = nt_headers + OPTIONAL_HEADER_OFFSET;
-    let magic = memory
-        .read_u16(optional_header)
-        .with_context(|| context("optional header magic"))?;
-    match magic {
-        PE32PLUS_MAGIC => {}
-        PE32_MAGIC => return Ok(None),
-        other => bail!(
-            "the module mapped at {base:#x} has an optional-header magic of {other:#06x}, which is neither PE32 ({PE32_MAGIC:#x}) nor PE32+ ({PE32PLUS_MAGIC:#x})"
-        ),
-    }
-
-    let directories = memory
-        .read_u32(optional_header + NUMBER_OF_RVA_AND_SIZES_OFFSET_64)
-        .with_context(|| context("NumberOfRvaAndSizes"))?;
-    if u64::from(directories) <= pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION as u64 {
+    let headers = mapped_headers(memory, base)?;
+    if !headers.is_64_bit {
         return Ok(None);
     }
-    let slot = optional_header
-        + DATA_DIRECTORY_OFFSET_64
-        + pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION as u64 * DATA_DIRECTORY_ENTRY_SIZE;
-    let rva = memory
-        .read_u32(slot)
-        .with_context(|| context("exception directory RVA"))?;
-    let size = memory
-        .read_u32(slot + 4)
-        .with_context(|| context("exception directory size"))?;
+    let Some((rva, size)) =
+        directory_slot(memory, base, &headers, pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION)?
+    else {
+        return Ok(None);
+    };
     if rva == 0 || size == 0 {
         return Ok(None);
     }
@@ -220,16 +159,9 @@ pub fn mapped_exception_directory(
     // happens, the way `PeImage::load` bounds `SizeOfImage` before its own
     // `vec!`: a hostile or corrupt image declaring a 4 GiB directory must be
     // an `Err` naming the number, not a 4 GiB zeroed allocation and whatever
-    // the allocator does when it cannot honour one.
-    let size_of_image = memory
-        .read_u32(optional_header + SIZE_OF_IMAGE_OFFSET_64)
-        .with_context(|| context("SizeOfImage"))?;
-    if u64::from(size_of_image) > crate::pe_image::MAX_IMAGE_SIZE {
-        bail!(
-            "the module mapped at {base:#x} declares SizeOfImage = {size_of_image:#x}, above the {:#x} this loader will map (pe_image::MAX_IMAGE_SIZE); its exception directory is not trusted either",
-            crate::pe_image::MAX_IMAGE_SIZE
-        );
-    }
+    // the allocator does when it cannot honour one. `SizeOfImage` itself was
+    // bounded to `MAX_IMAGE_SIZE` by `mapped_headers`.
+    let size_of_image = headers.size_of_image;
     let end = rva.checked_add(size).ok_or_else(|| {
         anyhow::anyhow!(
             "the exception directory of the module mapped at {base:#x} declares RVA {rva:#x} and size {size:#x}, which overflow a 32-bit RVA"
@@ -299,7 +231,11 @@ pub(crate) fn read_mapped_table(
         );
     }
 
-    let start = base + u64::from(directory_rva);
+    let start = base.checked_add(u64::from(directory_rva)).ok_or_else(|| {
+        anyhow::anyhow!(
+            "the exception directory of the module mapped at {base:#x} is at RVA {directory_rva:#x}, which does not fit above the base"
+        )
+    })?;
     let mut bytes = vec![0u8; directory_size as usize];
     memory.read(start, &mut bytes).with_context(|| {
         format!(
@@ -755,9 +691,143 @@ pub fn read_unwind_info(
     Ok(info)
 }
 
+/// How deep a chain of `UNW_FLAG_CHAININFO` fragments is followed before it
+/// is called a loop: the unwinder's own bound, [`crate::unwind::MAX_CHAIN_DEPTH`],
+/// so the two walks over the same chain cannot disagree about when it is a
+/// loop. Every real chain is one or two long.
+use crate::unwind::MAX_CHAIN_DEPTH as CHAIN_DEPTH_LIMIT;
+
+/// The index in `table` of the **primary** the entry at `index` is a fragment
+/// of, following `UNW_FLAG_CHAININFO` through [`read_unwind_info`] to the
+/// end of the chain; `None` when the entry is a primary itself — its own
+/// `UNWIND_INFO` is not chained.
+///
+/// A fragment is a chunk of its primary's function (a hot/cold split, a
+/// separated epilogue), not a function: IDA counts it as part of the parent
+/// and so should a decompiler, which is what VectRE (item 11 of
+/// `rdex-requests-2026-09-18`) asks this for — its `discover_functions`
+/// counts every `RUNTIME_FUNCTION` as a function until it can tell.
+///
+/// The chain is **data, not lookup**: the host's `RtlLookupFunctionEntry` on
+/// a fragment's `begin` answers the fragment, and only the unwinder follows
+/// the chain to the primary's codes (`tests/pe_exception_host_oracle.rs`
+/// pins both on every chained entry of the four sample DLLs). So this is the
+/// only way to ask "whose chunk is this".
+///
+/// The chained `RUNTIME_FUNCTION` a fragment's info carries is a *copy* of
+/// the primary's entry, and the answer is the index of the table entry that
+/// copy names: the entry containing `begin` is found by
+/// [`lookup_runtime_function_index`], and it must equal the copy field for
+/// field — a copy that names no table entry, or a different one, is refused
+/// naming both, because "the primary is at index *i*" would then be a guess.
+/// An entry whose `UnwindInfoAddress` carries `RUNTIME_FUNCTION_INDIRECT` —
+/// the fragment itself, or a primary a chain names — is resolved the way
+/// `RtlLookupFunctionEntry` resolves it to find the info to read, while the
+/// entry compared with the table stays as the table spells it, bit included;
+/// the four sample DLLs carry none, so both paths are pinned by fixture
+/// only. A chain deeper than [`crate::unwind::MAX_CHAIN_DEPTH`] is refused
+/// as a loop naming the depth; an `index` outside `table` is an error naming
+/// both.
+pub fn chain_parent(
+    table: &[PeRuntimeFunction],
+    memory: &dyn MemoryTrait,
+    base: u64,
+    index: usize,
+) -> Result<Option<usize>> {
+    let Some(entry) = table.get(index) else {
+        bail!(
+            "chain_parent: index {index} is outside a table of {} RUNTIME_FUNCTIONs",
+            table.len()
+        );
+    };
+    // `current` is always the entry **as the table (or a chained copy of a
+    // table entry) spells it**, indirect bit included: that is what the
+    // equality with a table entry below is made on. The indirect bit is
+    // resolved only to find the info to read, never kept — a primary whose
+    // own `.pdata` entry is `RUNTIME_FUNCTION_INDIRECT` is still the entry
+    // the chained copy names (task-7 review, L2).
+    let mut current = *entry;
+    let mut depth = 0usize;
+    loop {
+        let read_from = resolve_indirect(memory, base, current)?;
+        let info = read_unwind_info(memory, base, read_from.unwind_info).with_context(|| {
+            format!(
+                "chain_parent: following the chain of RUNTIME_FUNCTION {index} {entry:?} of the module at {base:#x} at depth {depth}"
+            )
+        })?;
+        let Some(parent) = info.chained else {
+            break;
+        };
+        if depth == CHAIN_DEPTH_LIMIT {
+            bail!(
+                "RUNTIME_FUNCTION {index} {entry:?} of the module at {base:#x}: its UNWIND_INFO chain is more than {CHAIN_DEPTH_LIMIT} deep (the entry at depth {CHAIN_DEPTH_LIMIT} chains to {parent:?}), which is a loop, not a function"
+            );
+        }
+        current = parent;
+        depth += 1;
+    }
+    if depth == 0 {
+        return Ok(None);
+    }
+    let primary = lookup_runtime_function_index(table, current.begin)
+        .filter(|&found| table[found] == current)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "RUNTIME_FUNCTION {index} {} of the module at {base:#x} chains ({depth} deep) to {}, which is not an entry of the table: the copy in its UNWIND_INFO names no primary the table holds{}",
+                describe(entry),
+                describe(&current),
+                match lookup_runtime_function_index(table, current.begin) {
+                    Some(found) => format!(
+                        " (the entry containing its begin is {found} {})",
+                        describe(&table[found])
+                    ),
+                    None => String::new(),
+                }
+            )
+        })?;
+    Ok(Some(primary))
+}
+
+/// A `RUNTIME_FUNCTION`'s three RVAs in hex, for a message a reader
+/// compares with a disassembly.
+fn describe(entry: &PeRuntimeFunction) -> String {
+    format!(
+        "(begin {:#x}, end {:#x}, unwind_info {:#x})",
+        entry.begin, entry.end, entry.unwind_info
+    )
+}
+
+/// The `RUNTIME_FUNCTION` an entry with `RUNTIME_FUNCTION_INDIRECT` points
+/// at, read from guest memory, or the entry itself when the bit is clear —
+/// `RtlLookupFunctionEntry`'s one translation, applied before an entry's
+/// info is read.
+fn resolve_indirect(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    entry: PeRuntimeFunction,
+) -> Result<PeRuntimeFunction> {
+    if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT == 0 {
+        return Ok(entry);
+    }
+    let target_rva = entry.unwind_info & !RUNTIME_FUNCTION_INDIRECT;
+    let address = base.checked_add(u64::from(target_rva)).ok_or_else(|| {
+        anyhow::anyhow!(
+            "RUNTIME_FUNCTION {entry:?} of the module at {base:#x} indirects to RVA {target_rva:#x}, which does not fit above the base"
+        )
+    })?;
+    let mut bytes = [0u8; RUNTIME_FUNCTION_SIZE];
+    memory.read(address, &mut bytes).with_context(|| {
+        format!(
+            "reading the RUNTIME_FUNCTION that {entry:?} of the module at {base:#x} indirects to at {address:#x}"
+        )
+    })?;
+    Ok(PeRuntimeFunction::from_bytes(&bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pe_image::{DOS_MAGIC, PE_SIGNATURE, PE32_MAGIC, PE32PLUS_MAGIC};
 
     fn entry(begin: u32, end: u32) -> PeRuntimeFunction {
         PeRuntimeFunction {
@@ -856,6 +926,7 @@ mod tests {
         let optional = nt + 0x18;
         bytes[optional..optional + 2].copy_from_slice(&magic.to_le_bytes());
         bytes[optional + 0x38..optional + 0x3c].copy_from_slice(&size_of_image.to_le_bytes());
+        bytes[optional + 0x3c..optional + 0x40].copy_from_slice(&0x400u32.to_le_bytes());
         bytes[optional + 0x6c..optional + 0x70].copy_from_slice(&directories.to_le_bytes());
         let at = optional + 0x70 + 3 * 8;
         bytes[at..at + 4].copy_from_slice(&slot.0.to_le_bytes());
@@ -1071,6 +1142,186 @@ mod tests {
         assert!(
             error.contains("0x10000008") && error.contains("MAX_EXCEPTION_DIRECTORY_SIZE"),
             "{error}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // chain_parent
+    // -----------------------------------------------------------------------
+
+    /// An `UNWIND_INFO` with no codes: version 1, `flags`, and either
+    /// nothing or a chained `RUNTIME_FUNCTION` after the header.
+    fn info_bytes(flags: u8, chain: Option<(u32, u32, u32)>) -> Vec<u8> {
+        let mut bytes = vec![1 | (flags << 3), 0, 0, 0];
+        if let Some((begin, end, unwind)) = chain {
+            bytes.extend_from_slice(&begin.to_le_bytes());
+            bytes.extend_from_slice(&end.to_le_bytes());
+            bytes.extend_from_slice(&unwind.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// A mapped image whose `.pdata` at RVA `0x200` holds `entries` and whose
+    /// `UNWIND_INFO`s sit at the RVAs `infos` names, all on the header page.
+    fn chain_fixture(
+        entries: &[(u32, u32, u32)],
+        infos: &[(u32, Vec<u8>)],
+    ) -> (remu64::memory::OwnedMemory, Vec<PeRuntimeFunction>) {
+        let base = 0x1_0000_0000;
+        let size = (entries.len() * RUNTIME_FUNCTION_SIZE) as u32;
+        let mut bytes = headers(PE32PLUS_MAGIC, SMALL_IMAGE, 16, (0x200, size));
+        for (index, &(begin, end, unwind)) in entries.iter().enumerate() {
+            let at = 0x200 + index * RUNTIME_FUNCTION_SIZE;
+            bytes[at..at + 4].copy_from_slice(&begin.to_le_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&end.to_le_bytes());
+            bytes[at + 8..at + 12].copy_from_slice(&unwind.to_le_bytes());
+        }
+        for (rva, info) in infos {
+            let at = *rva as usize;
+            bytes[at..at + info.len()].copy_from_slice(info);
+        }
+        let memory = mapped(base, &bytes);
+        let table = read_pe_exception_directory_from_memory(&memory, base).unwrap();
+        (memory, table)
+    }
+
+    const PRIMARY: (u32, u32, u32) = (0x1000, 0x1100, 0x300);
+    const FRAGMENT_ONE: (u32, u32, u32) = (0x1100, 0x1120, 0x310);
+    const FRAGMENT_TWO: (u32, u32, u32) = (0x1200, 0x1210, 0x320);
+
+    /// A two-deep chain: fragment two chains to fragment one, which chains
+    /// to the primary. Both fragments name the **primary**; stopping one hop
+    /// early would name fragment one for fragment two.
+    #[test]
+    fn a_two_deep_chain_names_the_primary_at_its_end_not_the_next_hop() {
+        let (memory, table) = chain_fixture(
+            &[PRIMARY, FRAGMENT_ONE, FRAGMENT_TWO],
+            &[
+                (0x300, info_bytes(0, None)),
+                (0x310, info_bytes(UNW_FLAG_CHAININFO, Some(PRIMARY))),
+                (0x320, info_bytes(UNW_FLAG_CHAININFO, Some(FRAGMENT_ONE))),
+            ],
+        );
+        let base = 0x1_0000_0000;
+        assert_eq!(chain_parent(&table, &memory, base, 0).unwrap(), None);
+        assert_eq!(chain_parent(&table, &memory, base, 1).unwrap(), Some(0));
+        assert_eq!(
+            chain_parent(&table, &memory, base, 2).unwrap(),
+            Some(0),
+            "fragment two's chain ends at the primary, one hop past fragment one"
+        );
+        let error = chain_parent(&table, &memory, base, 3)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("index 3") && error.contains("table of 3"),
+            "{error}"
+        );
+    }
+
+    /// An entry whose info chains to itself is a loop, refused naming the
+    /// depth rather than followed forever.
+    #[test]
+    fn a_chain_that_loops_is_refused_at_the_depth_limit_by_name() {
+        let looping = (0x1300, 0x1310, 0x330);
+        let (memory, table) = chain_fixture(
+            &[PRIMARY, looping],
+            &[
+                (0x300, info_bytes(0, None)),
+                (0x330, info_bytes(UNW_FLAG_CHAININFO, Some(looping))),
+            ],
+        );
+        let error = chain_parent(&table, &memory, 0x1_0000_0000, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("more than {CHAIN_DEPTH_LIMIT} deep"))
+                && error.contains("loop"),
+            "{error}"
+        );
+    }
+
+    /// A chained copy that names no entry of the table — a primary the table
+    /// does not hold, or one whose fields differ — is refused naming both,
+    /// never answered with the nearest index.
+    #[test]
+    fn a_chain_to_an_entry_the_table_does_not_hold_is_refused() {
+        let stray = (0x1400, 0x1410, 0x340);
+        let (memory, table) = chain_fixture(
+            &[PRIMARY, stray],
+            &[
+                (0x300, info_bytes(0, None)),
+                (
+                    0x340,
+                    info_bytes(UNW_FLAG_CHAININFO, Some((0x1000, 0x1180, 0x300))),
+                ),
+            ],
+        );
+        let error = chain_parent(&table, &memory, 0x1_0000_0000, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("not an entry of the table")
+                && error.contains("0x1180")
+                && error.contains("entry containing its begin is 0"),
+            "{error}"
+        );
+    }
+
+    /// `RUNTIME_FUNCTION_INDIRECT` is resolved as `RtlLookupFunctionEntry`
+    /// resolves it: the entry the bit points at is the one whose info is
+    /// read, and its chain is followed from there.
+    #[test]
+    fn an_indirect_entry_is_resolved_before_its_chain_is_followed() {
+        let indirect = (0x1500, 0x1510, 0x350 | RUNTIME_FUNCTION_INDIRECT);
+        let mut copy_of_fragment_one = Vec::new();
+        copy_of_fragment_one.extend_from_slice(&FRAGMENT_ONE.0.to_le_bytes());
+        copy_of_fragment_one.extend_from_slice(&FRAGMENT_ONE.1.to_le_bytes());
+        copy_of_fragment_one.extend_from_slice(&FRAGMENT_ONE.2.to_le_bytes());
+        let (memory, table) = chain_fixture(
+            &[PRIMARY, FRAGMENT_ONE, indirect],
+            &[
+                (0x300, info_bytes(0, None)),
+                (0x310, info_bytes(UNW_FLAG_CHAININFO, Some(PRIMARY))),
+                (0x350, copy_of_fragment_one),
+            ],
+        );
+        assert_eq!(
+            chain_parent(&table, &memory, 0x1_0000_0000, 2).unwrap(),
+            Some(0)
+        );
+    }
+
+    /// The other indirect shape: a fragment whose chained copy names a
+    /// primary whose own table entry carries `RUNTIME_FUNCTION_INDIRECT`.
+    /// The copy is the table entry, bit included; the bit is followed only
+    /// to read the primary's info. Comparing the *resolved* target with the
+    /// table refused this chain as "not an entry of the table".
+    #[test]
+    fn a_chain_to_a_primary_whose_entry_is_indirect_names_that_entry() {
+        let primary_indirect = (0x1000u32, 0x1100u32, 0x360 | RUNTIME_FUNCTION_INDIRECT);
+        let fragment = (0x1100, 0x1120, 0x310);
+        let mut real_primary_entry = Vec::new();
+        real_primary_entry.extend_from_slice(&0x1000u32.to_le_bytes());
+        real_primary_entry.extend_from_slice(&0x1100u32.to_le_bytes());
+        real_primary_entry.extend_from_slice(&0x300u32.to_le_bytes());
+        let (memory, table) = chain_fixture(
+            &[primary_indirect, fragment],
+            &[
+                (0x300, info_bytes(0, None)),
+                (
+                    0x310,
+                    info_bytes(UNW_FLAG_CHAININFO, Some(primary_indirect)),
+                ),
+                (0x360, real_primary_entry),
+            ],
+        );
+        let base = 0x1_0000_0000;
+        assert_eq!(chain_parent(&table, &memory, base, 0).unwrap(), None);
+        assert_eq!(
+            chain_parent(&table, &memory, base, 1).unwrap(),
+            Some(0),
+            "the chained copy names table entry 0 as the table spells it, indirect bit included"
         );
     }
 

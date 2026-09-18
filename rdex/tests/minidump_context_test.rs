@@ -1521,7 +1521,7 @@ impl ProcessTrait for BareProcess {
     fn list_modules(&self) -> Vec<rdex::ModuleInfo> {
         Vec::new()
     }
-    fn find_module_for_address(&self, _address: u64) -> Option<(String, u64, u64)> {
+    fn find_module_for_address(&self, _address: u64) -> Option<rdex::ModuleHit> {
         None
     }
     fn create_memory(&self) -> anyhow::Result<rdex::process_trait::VmMemory> {

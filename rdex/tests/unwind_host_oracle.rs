@@ -1050,7 +1050,7 @@ mod shim_oracle {
         fn list_modules(&self) -> Vec<ModuleInfo> {
             Vec::new()
         }
-        fn find_module_for_address(&self, _address: u64) -> Option<(String, u64, u64)> {
+        fn find_module_for_address(&self, _address: u64) -> Option<rdex::ModuleHit> {
             None
         }
         fn create_memory(&self) -> anyhow::Result<rdex::process_trait::VmMemory> {
@@ -2068,6 +2068,9 @@ mod shim_oracle {
         header[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes());
         header[optional + 0x38..optional + 0x3c]
             .copy_from_slice(&(SYNTH_SIZE as u32).to_le_bytes());
+        // SizeOfHeaders: the header page, which mapped_headers holds the
+        // optional header and its directory slots inside (task-7 fix round, L3).
+        header[optional + 0x3c..optional + 0x40].copy_from_slice(&0x200u32.to_le_bytes());
         header[optional + 0x6c..optional + 0x70].copy_from_slice(&16u32.to_le_bytes());
         let slot = optional + 0x70 + 3 * 8;
         header[slot..slot + 4].copy_from_slice(&SYNTH_ENTRIES.to_le_bytes());

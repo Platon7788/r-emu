@@ -301,7 +301,7 @@ fn a_dump_backed_process_still_reports_its_teb_as_real() {
         fn list_modules(&self) -> Vec<rdex::ModuleInfo> {
             Vec::new()
         }
-        fn find_module_for_address(&self, _: u64) -> Option<(String, u64, u64)> {
+        fn find_module_for_address(&self, _: u64) -> Option<rdex::ModuleHit> {
             None
         }
         fn create_memory(&self) -> anyhow::Result<rdex::process_trait::VmMemory> {
@@ -411,9 +411,17 @@ fn the_module_list_holds_exactly_this_image_under_the_name_it_was_given() {
     assert!(process.get_module_by_name("fixture.").is_none());
     assert!(process.get_module_by_name("kernel32.dll").is_none());
 
+    // `offset` is the distance into the image, never its size: the handoff
+    // had to warn about the unlabelled tuple, and the field name plus this
+    // line are what replaced the warning (a `size` returned there is
+    // `0x5000`, not `0x1234`).
     assert_eq!(
         process.find_module_for_address(MOVED_BASE + 0x1234),
-        Some(("fixture.dll".to_string(), MOVED_BASE, 0x1234))
+        Some(rdex::ModuleHit {
+            name: "fixture.dll".to_string(),
+            base: MOVED_BASE,
+            offset: 0x1234,
+        })
     );
     assert_eq!(process.find_module_for_address(0x1000), None);
 }

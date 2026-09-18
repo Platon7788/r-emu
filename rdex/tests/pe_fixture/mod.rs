@@ -74,6 +74,7 @@ pub const DIRECTORY_RESOURCE: usize = 2;
 pub const DIRECTORY_EXCEPTION: usize = 3;
 pub const DIRECTORY_SECURITY: usize = 4;
 pub const DIRECTORY_BASERELOC: usize = 5;
+pub const DIRECTORY_DEBUG: usize = 6;
 pub const DIRECTORY_LOAD_CONFIG: usize = 10;
 pub const DIRECTORY_IAT: usize = 12;
 pub const DIRECTORY_DELAY_IMPORT: usize = 13;
@@ -612,6 +613,66 @@ pub fn build_export_blob(
         directory_size: end - rva,
         bytes,
     }
+}
+
+/// One fixture debug directory entry: `(Type, TimeDateStamp, PointerToRawData,
+/// payload)`. A `None` payload writes `SizeOfData = 0` and
+/// `AddressOfRawData = 0` — an entry whose data the image does not carry.
+pub type DebugSpec<'a> = (u32, u32, u32, Option<&'a [u8]>);
+
+/// A debug directory laid out at `rva`.
+pub struct DebugBlob {
+    pub rva: u32,
+    /// `count * 28`: the entries only, which is what a linker declares.
+    pub directory_size: u32,
+    /// The entries, then each payload at a four-byte boundary.
+    pub bytes: Vec<u8>,
+    /// `AddressOfRawData` of each entry, zero for a `None` payload.
+    pub payload_rvas: Vec<u32>,
+}
+
+/// Lay out an `IMAGE_DEBUG_DIRECTORY` array for `entries` at `rva`, each
+/// payload after the array, 4-aligned, with `AddressOfRawData` pointing at
+/// it. `Characteristics`, `MajorVersion` and `MinorVersion` are zero, as
+/// every linker writes them.
+pub fn build_debug_blob(rva: u32, entries: &[DebugSpec<'_>]) -> DebugBlob {
+    let directory_size = 28 * entries.len() as u32;
+    let mut bytes = vec![0u8; directory_size as usize];
+    let mut payload_rvas = Vec::with_capacity(entries.len());
+    for (index, &(kind, time_date_stamp, file_offset, payload)) in entries.iter().enumerate() {
+        let (payload_rva, size) = match payload {
+            Some(payload) => {
+                let at = bytes.len().next_multiple_of(4);
+                bytes.resize(at, 0);
+                bytes.extend_from_slice(payload);
+                (rva + at as u32, payload.len() as u32)
+            }
+            None => (0, 0),
+        };
+        payload_rvas.push(payload_rva);
+        let entry = index * 28;
+        write32(&mut bytes, entry + 4, time_date_stamp);
+        write32(&mut bytes, entry + 12, kind);
+        write32(&mut bytes, entry + 16, size);
+        write32(&mut bytes, entry + 20, payload_rva);
+        write32(&mut bytes, entry + 24, file_offset);
+    }
+    DebugBlob {
+        rva,
+        directory_size,
+        bytes,
+        payload_rvas,
+    }
+}
+
+/// An `RSDS` CodeView record: signature, GUID, age, NUL-terminated path.
+pub fn rsds_record(guid: [u8; 16], age: u32, path: &str) -> Vec<u8> {
+    let mut bytes = b"RSDS".to_vec();
+    bytes.extend_from_slice(&guid);
+    bytes.extend_from_slice(&age.to_le_bytes());
+    bytes.extend_from_slice(path.as_bytes());
+    bytes.push(0);
+    bytes
 }
 
 /// Lay out an exception directory: one 12-byte `RUNTIME_FUNCTION` per entry,
@@ -1178,6 +1239,22 @@ impl Fixture {
         ));
         self.directories
             .push((DIRECTORY_EXCEPTION, rva, blob.len() as u32));
+        self
+    }
+
+    /// Add a debug directory from [`build_debug_blob`], in a read-only
+    /// `.rdata` section at the blob's own RVA, with the directory's declared
+    /// size the entries alone — the payloads sit after the array, inside the
+    /// section but outside the directory, as a linker lays them out.
+    pub fn debug_directory(mut self, blob: &DebugBlob) -> Self {
+        self.sections.push(Section::new(
+            ".rdata",
+            blob.rva,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            blob.bytes.clone(),
+        ));
+        self.directories
+            .push((DIRECTORY_DEBUG, blob.rva, blob.directory_size));
         self
     }
 

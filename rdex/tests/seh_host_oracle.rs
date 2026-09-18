@@ -158,7 +158,7 @@ fn seh_dispatch_for_a_32_bit_guest_is_refused_by_name() {
         fn list_modules(&self) -> Vec<ModuleInfo> {
             Vec::new()
         }
-        fn find_module_for_address(&self, _address: u64) -> Option<(String, u64, u64)> {
+        fn find_module_for_address(&self, _address: u64) -> Option<rdex::ModuleHit> {
             None
         }
         fn create_memory(&self) -> anyhow::Result<VmMemory> {

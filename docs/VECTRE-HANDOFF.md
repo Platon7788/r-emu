@@ -14,7 +14,10 @@ truth: `cargo test -p remu64 --test differential census -- --nocapture` and
 `MinidumpMemory::new` + `.regions()`, `process_trait::{ProcessArchitecture, ProcessTrait}`,
 `remu64::{Engine, Register, Permission, EngineMode, Flags}`, `remu64::memory::*`.
 Every removal in remu64/rdex carries a `breaking:` line naming a grep of VectRE;
-none of the above has moved.
+none of the above has moved, with one re-type made at VectRE's own request:
+`ProcessTrait::find_module_for_address` returns `ModuleHit { name, base, offset }`
+instead of the `(name, base, u64)` tuple (wave 5 T7, your item 5; `breaking:` in
+the commit) — see §1.1.
 
 **One re-type, decided by the owner today:**
 `rdex::process_trait::VmMemory` is now `Arc<dyn MemoryTrait + Send + Sync + 'static>`
@@ -29,7 +32,7 @@ let loader = MinidumpLoader::load(path)?;                 // 'static; owns the m
 let loader = MinidumpLoader::load_native_view_of_wow64(path)?; // the 64-bit half of a WOW64 dump
 loader.get_architecture()            // X86 | X64 | Arm64
 loader.list_modules()                // Vec<(name, base, size)>
-loader.find_module_for_address(va)   // Option<(name, base, offset)> — offset = va - base, NOT size (list_modules' tuple is (name, base, size); process_trait.rs:52 warns the two are easy to swap)
+loader.find_module_for_address(va)   // Option<ModuleHit { name, base, offset }> — offset = va - base, in a field that says so (wave 5 T7, your item 5; it was an unlabelled (name, base, u64) tuple and the u64 was easy to read as list_modules' size)
 loader.captured_ranges()             // Vec<(start, end)> — what the dump really holds
 loader.protections_are_synthetic()   // true = no MemoryInfoListStream; every protection is a guess
 loader.guessed_protection_regions()  // exactly which ranges were guessed
@@ -160,6 +163,48 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
   verification**, by design); `read_pe_resources(&image) -> Vec<PeResource>`
   + `lookup_resource(..)` (the three-level tree; the shims answer from it with
   the host's language-fallback order — thread **UI** language first).
+- **Block A of your request list (wave 5 T7, 2026-09-18 — delete your copies;
+  `docs/VECTRE-REQUESTS-STATUS.md` is the ledger for all 29 items):**
+  - item 1: `read_pe_exports_from_memory(&dyn MemoryTrait, base) -> Vec<PeExport>` —
+    the same `PeExport`s as `read_pe_exports`, entry for entry (pinned on the four
+    symbolizer DLLs, every named local against `GetProcAddress`); replaces
+    `vect-image/src/exports.rs`. Ceilings named: `NumberOfFunctions`/`NumberOfNames`
+    ≤ 1,000,000 (`MAX_EXPORT_ENTRIES`; a table whose last ordinal leaves `u16` is
+    refused first), a name ≤ 4096 bytes (`MAX_EXPORT_NAME_LENGTH`). An empty
+    directory is `Ok(vec![])`; anything malformed is an `Err` naming the number.
+  - item 2: `mapped_headers(memory, base) -> MappedHeaders { is_64_bit, entry_rva,
+    size_of_image, number_of_directories, optional_header_rva, section_count,
+    characteristics }` and `mapped_data_directory(memory, base, index) ->
+    Option<(rva, size)>` (`None` past `NumberOfRvaAndSizes` or for a `(0, 0)`
+    slot; a half-zero slot is returned as it is — filter as you need); replaces
+    `vect-image/src/minidump.rs::mapped_headers`. This is now the **one** PE header
+    walk over guest memory in rdex — `mapped_exception_directory`, the
+    `FindResource` shims and `PeSymbolizer` all go through it. Refuses by name: no
+    `MZ`, no `PE\0\0`, a magic that is neither `0x10b`/`0x20b`, `SizeOfImage` above
+    1 GiB, headers past the module's own `SizeOfHeaders`, and a `SizeOfHeaders`
+    past `SizeOfImage`; `number_of_directories` is capped at 16 (the loader's
+    answer, whatever the header declares). A synthetic module you build yourself
+    must therefore set `SizeOfHeaders` — a zero is refused. Compared with
+    `ImageNtHeader` / `ImageDirectoryEntryToDataEx` for every index 0..16.
+  - item 6: `read_pe_debug_directory(&image)` / `read_pe_debug_directory_from_memory(memory, base)
+    -> Vec<DebugEntry { kind, rva, file_offset, size, time_date_stamp, payload }>` —
+    **every** entry, payload decoded by type: `DebugPayload::CodeView(PdbInfo {
+    guid, age, filename })` (RSDS — match your sidecar PDB by GUID **and** age),
+    `Pogo(Vec<(rva, size, name)>)`, `Repro(hash)`, `VcFeature([u32; 5])`,
+    `ExDllCharacteristics(u32)`, `Other(bytes)`. `DebugPayload` is `#[non_exhaustive]`
+    (match with a wildcard arm — wave 6 adds `NotRead { size, reason }`). Ceilings:
+    64 entries, 64 KiB per payload, both named. `PeSymbolizer::get_pdb_info` answers from this reader
+    (its private RSDS copy is gone); compared entry for entry with
+    `ImageDirectoryEntryToDataEx(IMAGE_DIRECTORY_ENTRY_DEBUG)` and the RSDS key with
+    dbghelp's `SymGetModuleInfoW64`.
+  - item 11: `chain_parent(&table, memory, base, index) -> Option<usize>` — the
+    index in `table` of the **primary** a `UNW_FLAG_CHAININFO` fragment belongs to,
+    following the chain to its end (32 deep is a loop, refused by name); `None` for
+    a primary. On the four `.pdata` sample DLLs: 3,020 fragments, and `wintrust.dll`
+    has two-deep chains, so one hop is the wrong answer. Count a fragment as a
+    chunk of its parent, not a function. The host's `RtlLookupFunctionEntry` on a
+    fragment's `begin` answers the fragment — the chain is data, not lookup.
+  - item 5: `ModuleHit` (§1.1).
 - `.NET/CLI images are refused by design` (`check_not_managed`). The structure
   census now says **PE ignored 0 / minidump ignored 0**: every directory and
   stream a sample carries is read, compared or refused by name. Guard CF

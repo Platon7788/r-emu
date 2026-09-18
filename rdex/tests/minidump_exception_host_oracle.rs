@@ -452,7 +452,11 @@ mod oracle {
         let fixture = fixture();
         let loader = fixture.loader();
         let record = fixture.record(&loader);
-        let (module, base, size) = loader
+        let rdex::ModuleHit {
+            name: module,
+            base,
+            offset,
+        } = loader
             .find_module_for_address(record.address)
             .unwrap_or_else(|| {
                 panic!(
@@ -465,7 +469,7 @@ mod oracle {
             RAISE_EXCEPTION_HOMES
                 .iter()
                 .any(|home| lower.ends_with(home)),
-            "ExceptionAddress {:#x} resolves to {module} ({base:#x}+{size:#x}), which is not where RaiseException lives ({RAISE_EXCEPTION_HOMES:?})",
+            "ExceptionAddress {:#x} resolves to {module} ({base:#x}+{offset:#x}), which is not where RaiseException lives ({RAISE_EXCEPTION_HOMES:?})",
             record.address
         );
     }
@@ -545,9 +549,10 @@ mod oracle {
             listed_rip, record.address,
             "the thread list's context for the faulting thread has RIP at the exception address; if the writer now captures the at-fault state there too, the preference in get_thread_context is no longer observable and this oracle needs another way to tell the copies apart"
         );
-        let (module, _, _) = loader
+        let module = loader
             .find_module_for_address(listed_rip)
-            .unwrap_or_else(|| panic!("the thread list's RIP {listed_rip:#x} is inside no module"));
+            .unwrap_or_else(|| panic!("the thread list's RIP {listed_rip:#x} is inside no module"))
+            .name;
         assert!(
             module.to_ascii_lowercase().ends_with("dbghelp.dll")
                 || module.to_ascii_lowercase().ends_with("ntdll.dll"),

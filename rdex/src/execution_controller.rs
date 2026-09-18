@@ -459,9 +459,7 @@ impl ExecutionController {
         };
 
         let address_str = match process.find_module_for_address(rip) {
-            Some((module_name, _base, offset)) => {
-                format!("0x{:016x} ({}+0x{:x})", rip, module_name, offset)
-            }
+            Some(hit) => format!("0x{:016x} ({}+0x{:x})", rip, hit.name, hit.offset),
             None => format!("0x{:016x}", rip),
         };
 
@@ -499,7 +497,10 @@ mod tests {
         fn list_modules(&self) -> Vec<crate::process_trait::ModuleInfo> {
             Vec::new()
         }
-        fn find_module_for_address(&self, _address: u64) -> Option<(String, u64, u64)> {
+        fn find_module_for_address(
+            &self,
+            _address: u64,
+        ) -> Option<crate::process_trait::ModuleHit> {
             None
         }
         fn create_memory(&self) -> Result<VmMemory> {

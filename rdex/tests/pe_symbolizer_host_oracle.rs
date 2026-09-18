@@ -406,7 +406,7 @@ mod oracle {
             }]
         }
 
-        fn find_module_for_address(&self, _address: u64) -> Option<(String, u64, u64)> {
+        fn find_module_for_address(&self, _address: u64) -> Option<rdex::ModuleHit> {
             None
         }
 
@@ -1187,6 +1187,634 @@ mod oracle {
                 );
             }
         }
+    }
+
+    // =======================================================================
+    // Block A: the readers VectRE carried copies of (hardening wave 5, task
+    // 7) — exports out of guest memory, the mapped headers and directory
+    // slots, and the debug directory, each against the host's own reader of
+    // the same mapped module.
+    // =======================================================================
+
+    /// `PeImage::load` of the module's file on disk — the file side of the
+    /// comparisons below. The four reference modules are System32 DLLs, so
+    /// their files sit beside the images the loader mapped.
+    fn file_image(name: &str) -> rdex::PeImage {
+        let path = format!("C:\\Windows\\System32\\{name}");
+        let file = std::fs::read(&path)
+            .unwrap_or_else(|error| panic!("this host cannot read `{path}`: {error}"));
+        rdex::PeImage::load(&file).unwrap_or_else(|error| {
+            panic!("`{path}` is a shipped system DLL and this loader refused it: {error:#}")
+        })
+    }
+
+    /// `dbghelp.dll`'s two image helpers, resolved by name: the SDK declares
+    /// them but this test links nothing, and a missing export is a named
+    /// failure rather than a link error.
+    #[allow(non_snake_case)]
+    mod dbghelp {
+        /// `PIMAGE_NT_HEADERS ImageNtHeader(PVOID Base)`.
+        pub type ImageNtHeader = unsafe extern "system" fn(*const core::ffi::c_void) -> *const u8;
+        /// `PVOID ImageDirectoryEntryToDataEx(PVOID Base, BOOLEAN MappedAsImage, USHORT DirectoryEntry, PULONG Size, PIMAGE_SECTION_HEADER *FoundHeader)`.
+        pub type ImageDirectoryEntryToDataEx = unsafe extern "system" fn(
+            *const core::ffi::c_void,
+            u8,
+            u16,
+            *mut u32,
+            *mut *const u8,
+        ) -> *const u8;
+        /// `BOOL SymInitializeW(HANDLE hProcess, PCWSTR UserSearchPath, BOOL fInvadeProcess)`.
+        pub type SymInitializeW =
+            unsafe extern "system" fn(*const core::ffi::c_void, *const u16, i32) -> i32;
+        /// `BOOL SymCleanup(HANDLE hProcess)`.
+        pub type SymCleanup = unsafe extern "system" fn(*const core::ffi::c_void) -> i32;
+        /// `DWORD SymSetOptions(DWORD SymOptions)`.
+        pub type SymSetOptions = unsafe extern "system" fn(u32) -> u32;
+        /// `DWORD64 SymLoadModuleExW(HANDLE hProcess, HANDLE hFile, PCWSTR ImageName, PCWSTR ModuleName, DWORD64 BaseOfDll, DWORD DllSize, PMODLOAD_DATA Data, DWORD Flags)`.
+        pub type SymLoadModuleExW = unsafe extern "system" fn(
+            *const core::ffi::c_void,
+            *const core::ffi::c_void,
+            *const u16,
+            *const u16,
+            u64,
+            u32,
+            *const core::ffi::c_void,
+            u32,
+        ) -> u64;
+        /// `BOOL SymGetModuleInfoW64(HANDLE hProcess, DWORD64 qwAddr, PIMAGEHLP_MODULEW64 ModuleInfo)`.
+        pub type SymGetModuleInfoW64 =
+            unsafe extern "system" fn(*const core::ffi::c_void, u64, *mut ImagehlpModuleW64) -> i32;
+
+        /// `IMAGEHLP_MODULEW64`, the current (3264-byte) version. dbghelp
+        /// checks `SizeOfStruct` against the versions it knows and refuses
+        /// any other, so a wrong layout here is a named failure, not a
+        /// misread field.
+        #[repr(C)]
+        pub struct ImagehlpModuleW64 {
+            pub size_of_struct: u32,
+            pub base_of_image: u64,
+            pub image_size: u32,
+            pub time_date_stamp: u32,
+            pub check_sum: u32,
+            pub num_syms: u32,
+            pub sym_type: u32,
+            pub module_name: [u16; 32],
+            pub image_name: [u16; 256],
+            pub loaded_image_name: [u16; 256],
+            pub loaded_pdb_name: [u16; 256],
+            pub cv_sig: u32,
+            pub cv_data: [u16; 260 * 3],
+            pub pdb_sig: u32,
+            pub pdb_sig70: [u8; 16],
+            pub pdb_age: u32,
+            pub pdb_unmatched: i32,
+            pub dbg_unmatched: i32,
+            pub line_numbers: i32,
+            pub global_symbols: i32,
+            pub type_info: i32,
+            pub source_indexed: i32,
+            pub publics: i32,
+            pub machine_type: u32,
+            pub reserved: u32,
+        }
+
+        /// `SYMOPT_EXACT_SYMBOLS | SYMOPT_IGNORE_NT_SYMPATH | SYMOPT_NO_PROMPTS`:
+        /// read the image's own debug directory and consult no symbol server.
+        pub const SYM_OPTIONS: u32 = 0x400 | 0x1000 | 0x80000;
+    }
+
+    /// dbghelp's own reading of a module's CodeView record: the
+    /// `(PdbSig70, PdbAge, CVData)` `SymGetModuleInfoW64` reports after
+    /// `SymLoadModuleExW` on the file, with every symbol path switched off so
+    /// the answer comes from the image and nowhere else.
+    fn host_pdb_key(path: &str, base: u64, size: u32) -> ([u8; 16], u32, String) {
+        let sym_initialize = unsafe {
+            std::mem::transmute::<u64, dbghelp::SymInitializeW>(dbghelp_export("SymInitializeW"))
+        };
+        let sym_cleanup = unsafe {
+            std::mem::transmute::<u64, dbghelp::SymCleanup>(dbghelp_export("SymCleanup"))
+        };
+        let sym_set_options = unsafe {
+            std::mem::transmute::<u64, dbghelp::SymSetOptions>(dbghelp_export("SymSetOptions"))
+        };
+        let sym_load = unsafe {
+            std::mem::transmute::<u64, dbghelp::SymLoadModuleExW>(dbghelp_export(
+                "SymLoadModuleExW",
+            ))
+        };
+        let sym_module_info = unsafe {
+            std::mem::transmute::<u64, dbghelp::SymGetModuleInfoW64>(dbghelp_export(
+                "SymGetModuleInfoW64",
+            ))
+        };
+        // A handle value dbghelp uses only as a key: it never dereferences
+        // it when `fInvadeProcess` is FALSE and no symbols are loaded
+        // from a live process.
+        let handle = 0x5A5A_0001usize as *const core::ffi::c_void;
+        // SAFETY: the exports have the documented signatures; `handle` is a
+        // key dbghelp does not dereference; the strings are NUL-terminated;
+        // `info` is a live local of the size it declares.
+        unsafe {
+            sym_set_options(dbghelp::SYM_OPTIONS);
+            assert_ne!(
+                sym_initialize(handle, wide(".").as_ptr(), 0),
+                0,
+                "SymInitializeW refused a fresh handle"
+            );
+            let loaded = sym_load(
+                handle,
+                core::ptr::null(),
+                wide(path).as_ptr(),
+                core::ptr::null(),
+                base,
+                size,
+                core::ptr::null(),
+                0,
+            );
+            assert_eq!(
+                loaded, base,
+                "SymLoadModuleExW did not load `{path}` at {base:#x}"
+            );
+            let mut info: dbghelp::ImagehlpModuleW64 = std::mem::zeroed();
+            info.size_of_struct =
+                u32::try_from(std::mem::size_of::<dbghelp::ImagehlpModuleW64>()).unwrap();
+            assert_eq!(
+                info.size_of_struct, 3264,
+                "IMAGEHLP_MODULEW64 is 3264 bytes in the dbghelp this was written against"
+            );
+            let ok = sym_module_info(handle, base, &mut info);
+            assert_ne!(ok, 0, "SymGetModuleInfoW64 refused `{path}` at {base:#x}");
+            let cv_data = info.cv_data;
+            let end = cv_data
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(cv_data.len());
+            let key = (
+                info.pdb_sig70,
+                info.pdb_age,
+                String::from_utf16_lossy(&cv_data[..end]),
+            );
+            sym_cleanup(handle);
+            key
+        }
+    }
+
+    fn dbghelp_export(name: &str) -> u64 {
+        let module = host_module("dbghelp.dll");
+        let address = host_export(module, name);
+        assert_ne!(
+            address, 0,
+            "this host's dbghelp.dll does not export {name}, which every dbghelp since Windows 2000 does"
+        );
+        address
+    }
+
+    fn image_nt_header() -> dbghelp::ImageNtHeader {
+        // SAFETY: the export has the documented signature the type spells.
+        unsafe {
+            std::mem::transmute::<u64, dbghelp::ImageNtHeader>(dbghelp_export("ImageNtHeader"))
+        }
+    }
+
+    fn image_directory_entry_to_data_ex() -> dbghelp::ImageDirectoryEntryToDataEx {
+        // SAFETY: as above.
+        unsafe {
+            std::mem::transmute::<u64, dbghelp::ImageDirectoryEntryToDataEx>(dbghelp_export(
+                "ImageDirectoryEntryToDataEx",
+            ))
+        }
+    }
+
+    /// `ImageDirectoryEntryToDataEx(base, TRUE, index, &size, NULL)` as
+    /// `(rva, size)`, or `None` when the host returns `NULL`.
+    fn host_directory(
+        to_data: dbghelp::ImageDirectoryEntryToDataEx,
+        host_base: u64,
+        index: u16,
+    ) -> Option<(u32, u32)> {
+        let mut size = 0u32;
+        // SAFETY: `host_base` is a module the loader mapped for the life of
+        // this process; `size` is a live local; a null FoundHeader is the
+        // documented "not wanted".
+        let data = unsafe {
+            to_data(
+                host_base as *const core::ffi::c_void,
+                1,
+                index,
+                &mut size,
+                core::ptr::null_mut(),
+            )
+        };
+        if data.is_null() {
+            return None;
+        }
+        let rva = u32::try_from((data as u64).wrapping_sub(host_base))
+            .expect("a directory the host hands back is inside its module");
+        Some((rva, size))
+    }
+
+    /// Item 1: `read_pe_exports_from_memory` on the copied image, entry for
+    /// entry the file reader's answer on the same DLL's file, and — the
+    /// symbolizer oracle's own discipline — every named local export at the
+    /// RVA the host's `GetProcAddress` places it.
+    #[test]
+    fn exports_from_memory_equal_the_file_reader_and_the_hosts_get_proc_address() {
+        use rdex::{PeExportTarget, read_pe_exports, read_pe_exports_from_memory};
+        let mut entries_compared = 0usize;
+        let mut against_host = 0usize;
+        let mut forwarders = 0usize;
+
+        for &module in MODULES {
+            let fixture = Fixture::new(module);
+            let host_base = fixture.host_base;
+            let from_memory = read_pe_exports_from_memory(&fixture.memory, GUEST_BASE)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{module}: the memory reader refused a shipped DLL's export directory: {error:#}"
+                    )
+                });
+            let from_file = read_pe_exports(&file_image(module)).unwrap_or_else(|error| {
+                panic!(
+                    "{module}: the file reader refused a shipped DLL's export directory: {error:#}"
+                )
+            });
+            assert_eq!(
+                from_memory.len(),
+                from_file.len(),
+                "{module}: the memory reader found {} exports and the file reader {}",
+                from_memory.len(),
+                from_file.len()
+            );
+            for (index, (memory, file)) in from_memory.iter().zip(&from_file).enumerate() {
+                assert_eq!(
+                    memory, file,
+                    "{module} export {index}: the memory reader says {memory:?}, the file reader {file:?}"
+                );
+            }
+            entries_compared += from_memory.len();
+
+            for export in &from_memory {
+                let Some(name) = export.name.as_deref() else {
+                    continue;
+                };
+                let host = host_export(host_base, name);
+                match export.target {
+                    PeExportTarget::Address { rva } => {
+                        if host == 0 {
+                            // The loader refused a name its own table carries
+                            // (an API set that resolves nowhere on this SKU).
+                            continue;
+                        }
+                        assert_eq!(
+                            host.wrapping_sub(host_base),
+                            u64::from(rva),
+                            "{module}: `{name}` is at RVA {rva:#x} to the memory reader and the host puts it at RVA {:#x}",
+                            host.wrapping_sub(host_base)
+                        );
+                        against_host += 1;
+                    }
+                    PeExportTarget::ForwardByName { .. }
+                    | PeExportTarget::ForwardByOrdinal { .. } => {
+                        assert!(
+                            host == 0 || !fixture.inside_image(host),
+                            "{module}: `{name}` is a forwarder to the memory reader and the host resolves it inside the module, at RVA {:#x}",
+                            host.wrapping_sub(host_base)
+                        );
+                        forwarders += 1;
+                    }
+                }
+            }
+        }
+
+        assert!(
+            against_host > 1000 && forwarders > 50,
+            "only {against_host} named exports and {forwarders} forwarders were compared with the host across {entries_compared} entries; the reference modules are supposed to supply thousands"
+        );
+        eprintln!(
+            "pe_exports_from_memory oracle: {entries_compared} entries equal the file reader's across {} modules; {against_host} named locals at the host's GetProcAddress RVA, {forwarders} forwarders the host resolves outside the module",
+            MODULES.len()
+        );
+    }
+
+    /// Item 2: `mapped_headers` and `mapped_data_directory` on the copied
+    /// image equal the file-side `PeImage` accessors on the same DLL and the
+    /// host's `ImageNtHeader` / `ImageDirectoryEntryToDataEx` on the really
+    /// mapped module, for every index 0..16 and one past.
+    #[test]
+    fn mapped_headers_and_directories_equal_the_file_side_and_the_hosts_image_helpers() {
+        use rdex::{mapped_data_directory, mapped_headers};
+        let nt_header = image_nt_header();
+        let to_data = image_directory_entry_to_data_ex();
+        let mut slots_compared = 0usize;
+        let mut slots_present = 0usize;
+
+        for &module in MODULES {
+            let fixture = Fixture::new(module);
+            let host_base = fixture.host_base;
+            let image = file_image(module);
+            let headers = mapped_headers(&fixture.memory, GUEST_BASE).unwrap_or_else(|error| {
+                panic!("{module}: mapped_headers refused a shipped DLL's headers: {error:#}")
+            });
+
+            // The host's view of the same headers.
+            // SAFETY: `host_base` is a module the loader mapped.
+            let nt = unsafe { nt_header(host_base as *const core::ffi::c_void) } as u64;
+            assert_ne!(
+                nt, 0,
+                "{module}: ImageNtHeader found no PE header at {host_base:#x}"
+            );
+            let optional = nt + 0x18;
+            assert_eq!(
+                headers.optional_header_rva,
+                u32::try_from(optional - host_base).unwrap(),
+                "{module}: optional header RVA"
+            );
+            assert_eq!(
+                headers.section_count,
+                host_u16(nt + 6),
+                "{module}: NumberOfSections"
+            );
+            assert_eq!(
+                headers.characteristics,
+                host_u16(nt + 22),
+                "{module}: Characteristics"
+            );
+            assert_eq!(host_u16(optional), 0x20b, "{module}: PE32+ magic");
+            assert!(headers.is_64_bit, "{module}: is_64_bit");
+            assert_eq!(
+                headers.entry_rva,
+                host_u32(optional + 16),
+                "{module}: AddressOfEntryPoint"
+            );
+            assert_eq!(
+                headers.size_of_image,
+                host_u32(optional + 56),
+                "{module}: SizeOfImage"
+            );
+            assert_eq!(
+                headers.number_of_directories,
+                host_u32(optional + 108),
+                "{module}: NumberOfRvaAndSizes"
+            );
+
+            // The file side of the same numbers.
+            assert_eq!(headers.is_64_bit, image.is_64_bit());
+            assert_eq!(
+                image.entry_point().map(|va| va - image.base()),
+                (headers.entry_rva != 0).then_some(u64::from(headers.entry_rva)),
+                "{module}: the entry point"
+            );
+            assert_eq!(u64::from(headers.size_of_image), image.size_of_image());
+            assert_eq!(usize::from(headers.section_count), image.sections().len());
+
+            for index in 0..=16u16 {
+                let mapped = mapped_data_directory(&fixture.memory, GUEST_BASE, usize::from(index))
+                    .unwrap_or_else(|error| {
+                        panic!("{module}: mapped_data_directory({index}) refused: {error:#}")
+                    });
+                let host = host_directory(to_data, host_base, index);
+                let file = image.data_directory(usize::from(index));
+                let file_rva = image.data_directory_rva(usize::from(index));
+                slots_compared += 1;
+                match mapped {
+                    None => {
+                        assert_eq!(
+                            host, None,
+                            "{module} directory {index}: we say none, the host says {host:?}"
+                        );
+                        assert_eq!(
+                            file_rva, None,
+                            "{module} directory {index}: we say none, the file has an RVA"
+                        );
+                    }
+                    Some((rva, size)) => {
+                        slots_present += 1;
+                        assert_eq!(
+                            file_rva,
+                            (rva != 0).then_some(rva),
+                            "{module} directory {index}: the file side's RVA"
+                        );
+                        assert_eq!(
+                            file,
+                            (rva != 0 && size != 0).then_some((rva, size)),
+                            "{module} directory {index}: the file side's (rva, size)"
+                        );
+                        if rva != 0 {
+                            assert_eq!(
+                                host,
+                                Some((rva, size)),
+                                "{module} directory {index}: we read ({rva:#x}, {size:#x}), ImageDirectoryEntryToDataEx says {host:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(
+            slots_present >= 4 * 6,
+            "only {slots_present} directory slots were present across {slots_compared} compared; four system DLLs carry at least six each"
+        );
+        eprintln!(
+            "mapped_headers oracle: the headers of {} modules equal ImageNtHeader's and the file's; {slots_present} of {slots_compared} directory slots present and equal to ImageDirectoryEntryToDataEx and to PeImage::data_directory",
+            MODULES.len()
+        );
+    }
+
+    /// Item 6: the debug directory out of the copied image equals the host's
+    /// `ImageDirectoryEntryToDataEx(IMAGE_DIRECTORY_ENTRY_DEBUG)` entry for
+    /// entry, equals the file reader's (payloads included), and its CodeView
+    /// payload is what `PeSymbolizer::get_pdb_info` reports — one reader now,
+    /// so the two cannot differ, and this is the check that they do not.
+    #[test]
+    fn the_debug_directory_equals_the_hosts_entry_for_entry_and_its_codeview_is_the_symbolizers() {
+        use rdex::{DebugPayload, read_pe_debug_directory, read_pe_debug_directory_from_memory};
+        let to_data = image_directory_entry_to_data_ex();
+        let mut entries_compared = 0usize;
+        let mut codeview = 0usize;
+        let mut pogo_ranges = 0usize;
+        let mut kinds = BTreeMap::new();
+
+        for &module in MODULES {
+            let mut fixture = Fixture::new(module);
+            let host_base = fixture.host_base;
+            let from_memory = read_pe_debug_directory_from_memory(&fixture.memory, GUEST_BASE)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{module}: the memory reader refused a shipped DLL's debug directory: {error:#}"
+                    )
+                });
+            let image = file_image(module);
+            let from_file = read_pe_debug_directory(&image).unwrap_or_else(|error| {
+                panic!(
+                    "{module}: the file reader refused a shipped DLL's debug directory: {error:#}"
+                )
+            });
+            assert_eq!(
+                from_memory, from_file,
+                "{module}: the memory and file readers disagree about the debug directory"
+            );
+
+            let (host_rva, host_size) = host_directory(to_data, host_base, 6)
+                .unwrap_or_else(|| panic!("{module}: the host finds no debug directory"));
+            assert_eq!(
+                host_size % 28,
+                0,
+                "{module}: the host's debug directory is whole entries"
+            );
+            let host_count = usize::try_from(host_size / 28).unwrap();
+            assert_eq!(
+                from_memory.len(),
+                host_count,
+                "{module}: we read {} debug entries, the host holds {host_count}",
+                from_memory.len()
+            );
+            for (index, entry) in from_memory.iter().enumerate() {
+                let at = host_base + u64::from(host_rva) + 28 * index as u64;
+                assert_eq!(
+                    entry.time_date_stamp,
+                    host_u32(at + 4),
+                    "{module} debug entry {index}: TimeDateStamp"
+                );
+                assert_eq!(
+                    entry.kind,
+                    host_u32(at + 12),
+                    "{module} debug entry {index}: Type"
+                );
+                assert_eq!(
+                    entry.size,
+                    host_u32(at + 16),
+                    "{module} debug entry {index}: SizeOfData"
+                );
+                assert_eq!(
+                    entry.rva,
+                    host_u32(at + 20),
+                    "{module} debug entry {index}: AddressOfRawData"
+                );
+                assert_eq!(
+                    entry.file_offset,
+                    host_u32(at + 24),
+                    "{module} debug entry {index}: PointerToRawData"
+                );
+                let decoded = match &entry.payload {
+                    DebugPayload::CodeView(_) => "CodeView",
+                    DebugPayload::Pogo(ranges) => {
+                        assert!(
+                            !ranges.is_empty(),
+                            "{module} debug entry {index}: a POGO table with no ranges"
+                        );
+                        // No host reader decodes POGO, but every range the
+                        // linker recorded is a piece of some section: a
+                        // decode that read the fields at the wrong offset
+                        // would name ranges no section holds.
+                        for (rva, size, name) in ranges {
+                            let end = u64::from(*rva) + u64::from(*size);
+                            assert!(
+                                image.sections().iter().any(|section| {
+                                    *rva >= section.rva
+                                        && end
+                                            <= u64::from(section.rva)
+                                                + u64::from(section.mapped_size)
+                                }),
+                                "{module} debug entry {index}: POGO range `{name}` ({rva:#x}, {size:#x}) lies in no section of the image"
+                            );
+                            pogo_ranges += 1;
+                        }
+                        "Pogo"
+                    }
+                    DebugPayload::Repro(hash) => {
+                        assert_eq!(
+                            hash.len(),
+                            32,
+                            "{module} debug entry {index}: a REPRO hash is 32 bytes"
+                        );
+                        "Repro"
+                    }
+                    DebugPayload::VcFeature(_) => "VcFeature",
+                    DebugPayload::ExDllCharacteristics(_) => "ExDllCharacteristics",
+                    // An entry with no mapped payload (`ILTCG`, `MPX` on
+                    // other Windows builds) is `Other(empty)` by contract
+                    // and is not a decoder gap; only a payload that was
+                    // read and stayed raw is.
+                    DebugPayload::Other(_) if entry.rva == 0 || entry.size == 0 => "Empty",
+                    DebugPayload::Other(_) => "Other",
+                    // `DebugPayload` is `#[non_exhaustive]`: wave 6 adds
+                    // `NotRead`, and a shipped DLL must never produce it.
+                    other => panic!(
+                        "{module} debug entry {index}: a payload variant this oracle does not know, {other:?}"
+                    ),
+                };
+                *kinds.entry((entry.kind, decoded)).or_insert(0usize) += 1;
+                entries_compared += 1;
+            }
+
+            fixture.analyse();
+            let symbolizer_pdb = fixture
+                .symbolizer
+                .get_pdb_info(GUEST_BASE)
+                .unwrap_or_else(|| panic!("{module}: the symbolizer found no RSDS record"));
+            let ours = from_memory
+                .iter()
+                .find_map(|entry| match &entry.payload {
+                    DebugPayload::CodeView(info) => Some(info),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    panic!("{module}: the debug directory reader found no RSDS record")
+                });
+            assert_eq!(
+                ours, symbolizer_pdb,
+                "{module}: the CodeView record and the symbolizer's PdbInfo differ"
+            );
+            assert!(
+                ours.filename.ends_with(".pdb"),
+                "{module}: the RSDS path `{}` does not name a PDB",
+                ours.filename
+            );
+            // The host's own reading of the same record: dbghelp's
+            // `SymGetModuleInfoW64` on the file, no symbol server consulted.
+            let (host_guid, host_age, host_path) = host_pdb_key(
+                &format!("C:\\Windows\\System32\\{module}"),
+                host_base,
+                u32::try_from(fixture.image_size()).unwrap(),
+            );
+            assert_eq!(
+                ours.guid, host_guid,
+                "{module}: the RSDS GUID we read and dbghelp's PdbSig70 differ"
+            );
+            assert_eq!(
+                ours.age, host_age,
+                "{module}: the RSDS age we read ({}) and dbghelp's PdbAge ({host_age}) differ — the age is the u32 at offset 20 of the record, after the 16-byte GUID",
+                ours.age
+            );
+            assert_eq!(
+                ours.filename, host_path,
+                "{module}: the RSDS path we read and dbghelp's CVData differ"
+            );
+            codeview += 1;
+        }
+
+        assert_eq!(
+            codeview,
+            MODULES.len(),
+            "every reference module carries an RSDS record"
+        );
+        assert!(
+            entries_compared >= 2 * MODULES.len(),
+            "only {entries_compared} debug entries were compared; a system DLL carries several"
+        );
+        assert!(
+            kinds.keys().all(|&(_, decoded)| decoded != "Other"),
+            "a shipped DLL's debug entry was read and stayed raw: {kinds:?} — its type or shape is one the decoder does not know, and the table in pe_debug.rs is out of date"
+        );
+        assert!(
+            pogo_ranges >= 4 * 8,
+            "only {pogo_ranges} POGO ranges were checked against the section table; every one of these DLLs is PGO-built with dozens"
+        );
+        eprintln!(
+            "pe_debug oracle: {entries_compared} debug entries across {} modules equal ImageDirectoryEntryToDataEx's, by (type, decoded as) {kinds:?}; {codeview} RSDS records equal the symbolizer's PdbInfo and dbghelp's SymGetModuleInfoW64 (PdbSig70, PdbAge, CVData); {pogo_ranges} POGO ranges each inside a section",
+            MODULES.len()
+        );
     }
 }
 

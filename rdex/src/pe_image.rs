@@ -1056,6 +1056,312 @@ impl TlsDirectory {
     }
 }
 
+// ===========================================================================
+// The headers of a module mapped in guest memory
+// ===========================================================================
+
+/// `IMAGE_DOS_HEADER.e_magic`, `"MZ"`.
+pub(crate) const DOS_MAGIC: u16 = 0x5A4D;
+/// `IMAGE_DOS_HEADER.e_lfanew`.
+const E_LFANEW_OFFSET: u64 = 0x3c;
+/// `IMAGE_NT_HEADERS.Signature`, `"PE\0\0"`.
+pub(crate) const PE_SIGNATURE: u32 = 0x0000_4550;
+/// `IMAGE_FILE_HEADER.NumberOfSections`, from the signature.
+const NUMBER_OF_SECTIONS_OFFSET: u64 = 6;
+/// `IMAGE_FILE_HEADER.Characteristics`, from the signature.
+const FILE_CHARACTERISTICS_OFFSET: u64 = 22;
+/// The optional header follows the 4-byte signature and the 20-byte
+/// `IMAGE_FILE_HEADER`.
+const OPTIONAL_HEADER_OFFSET: u64 = 0x18;
+/// `IMAGE_NT_OPTIONAL_HDR32_MAGIC`.
+pub(crate) const PE32_MAGIC: u16 = 0x10b;
+/// `IMAGE_NT_OPTIONAL_HDR64_MAGIC`.
+pub(crate) const PE32PLUS_MAGIC: u16 = 0x20b;
+/// `AddressOfEntryPoint`, at the same offset in both optional headers.
+const ENTRY_POINT_OFFSET: u64 = 0x10;
+/// `SizeOfImage`, at the same offset in both optional headers.
+const SIZE_OF_IMAGE_OFFSET: u64 = 0x38;
+/// `IMAGE_OPTIONAL_HEADER32.NumberOfRvaAndSizes`.
+const NUMBER_OF_RVA_AND_SIZES_OFFSET_32: u64 = 0x5c;
+/// `IMAGE_OPTIONAL_HEADER64.NumberOfRvaAndSizes`.
+const NUMBER_OF_RVA_AND_SIZES_OFFSET_64: u64 = 0x6c;
+/// `IMAGE_OPTIONAL_HEADER32.DataDirectory[0]`.
+const DATA_DIRECTORY_OFFSET_32: u64 = 0x60;
+/// `IMAGE_OPTIONAL_HEADER64.DataDirectory[0]`.
+const DATA_DIRECTORY_OFFSET_64: u64 = 0x70;
+/// `sizeof(IMAGE_DATA_DIRECTORY)`.
+const DATA_DIRECTORY_ENTRY_SIZE: u64 = 8;
+/// `IMAGE_NUMBEROF_DIRECTORY_ENTRIES`: the most directory slots an optional
+/// header has, whatever `NumberOfRvaAndSizes` declares.
+pub const IMAGE_NUMBEROF_DIRECTORY_ENTRIES: u32 = 16;
+/// `SizeOfHeaders`, at the same offset in both optional headers.
+const SIZE_OF_HEADERS_OFFSET: u64 = 0x3c;
+
+/// What the headers of a module **mapped in guest memory** say, read at its
+/// base by [`mapped_headers`] — the fields a consumer that has a dump and a
+/// module base needs before it can ask for any directory.
+///
+/// Every field is a number the guest's memory held; nothing here has been
+/// checked against anything but the refusals `mapped_headers` names (six, listed
+/// there) and the 16-slot cap on `number_of_directories`.
+/// Consumer: `vect-image/src/minidump.rs` (VectRE's `mapped_headers`, which
+/// this replaces) and the entry point of a dump's module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MappedHeaders {
+    /// Whether the optional header is PE32+ (`0x20b`) rather than PE32.
+    pub is_64_bit: bool,
+    /// `AddressOfEntryPoint`; zero means the image declares none.
+    pub entry_rva: u32,
+    /// `SizeOfImage`, at most [`MAX_IMAGE_SIZE`].
+    pub size_of_image: u32,
+    /// `NumberOfRvaAndSizes`: how many directory slots the optional header
+    /// declares. A slot at or past this does not exist, whatever bytes sit
+    /// where it would be.
+    pub number_of_directories: u32,
+    /// The RVA of the optional header — `e_lfanew + 0x18` — so a consumer
+    /// can reach a field this struct does not carry.
+    pub optional_header_rva: u32,
+    /// `IMAGE_FILE_HEADER.NumberOfSections`.
+    pub section_count: u16,
+    /// `IMAGE_FILE_HEADER.Characteristics` (`IMAGE_FILE_DLL`,
+    /// `IMAGE_FILE_EXECUTABLE_IMAGE`, …).
+    pub characteristics: u16,
+}
+
+impl MappedHeaders {
+    /// The RVA of data directory slot `index`, or `None` when the optional
+    /// header declares fewer slots than that — the one place the directory
+    /// array's arithmetic is done, so [`mapped_data_directory`] and every
+    /// walker that goes through it agree on where a slot is.
+    ///
+    /// The declared count is capped at [`IMAGE_NUMBEROF_DIRECTORY_ENTRIES`]
+    /// (16): the loader ignores a larger `NumberOfRvaAndSizes`, and without
+    /// the cap slot 16 of an image declaring 0x20 would be the first section
+    /// header's bytes handed back as `(rva, size)`.
+    pub fn directory_slot_rva(&self, index: usize) -> Option<u32> {
+        let index = u64::try_from(index).ok()?;
+        if index
+            >= u64::from(
+                self.number_of_directories
+                    .min(IMAGE_NUMBEROF_DIRECTORY_ENTRIES),
+            )
+        {
+            return None;
+        }
+        let array = if self.is_64_bit {
+            DATA_DIRECTORY_OFFSET_64
+        } else {
+            DATA_DIRECTORY_OFFSET_32
+        };
+        let slot = u64::from(self.optional_header_rva)
+            .checked_add(array)?
+            .checked_add(index.checked_mul(DATA_DIRECTORY_ENTRY_SIZE)?)?;
+        u32::try_from(slot).ok()
+    }
+}
+
+/// The headers of the module mapped at `base` in guest memory — the one PE
+/// header walk this crate makes over guest memory.
+/// [`crate::pe_exception::mapped_exception_directory`], the `FindResource`
+/// shims and `PeSymbolizer` all go through it (hardening wave 5, task 7: until
+/// then each restated the walk), so what a PE header *is* to a memory reader
+/// is decided here once.
+///
+/// Refuses by name: no `MZ` at `base`, no `PE\0\0` at `e_lfanew`, an
+/// optional-header magic that is neither PE32 nor PE32+, a `SizeOfImage`
+/// above [`MAX_IMAGE_SIZE`] — the bound every directory reader applies before
+/// it allocates, so it is applied to the header once rather than by each
+/// caller — and headers that do not lie inside the module's own
+/// `SizeOfHeaders` (itself inside `SizeOfImage`), so an `e_lfanew` pointing
+/// into whatever is mapped after the module is refused rather than
+/// followed. A read that fails — for a minidump, headers the dump did not
+/// capture — is an error naming what was being read. "This module has no
+/// such directory" is never an error here; that is [`mapped_data_directory`]'s
+/// `None`.
+///
+/// Every address is `base + something` where `base` and `e_lfanew` are the
+/// guest's numbers: each sum is `checked_add`ed and an overflow is refused
+/// naming the field, never wrapped.
+pub fn mapped_headers(memory: &dyn MemoryTrait, base: u64) -> Result<MappedHeaders> {
+    let context = |what: &str| format!("reading the {what} of the module mapped at {base:#x}");
+    let field = |at: u64, offset: u64, what: &str| {
+        at.checked_add(offset).ok_or_else(|| {
+            anyhow!(
+                "the module mapped at {base:#x} is too close to the end of the address space to hold its {what} at offset {offset:#x} from {at:#x}"
+            )
+        })
+    };
+
+    let dos_magic = memory
+        .read_u16(base)
+        .with_context(|| context("DOS header"))?;
+    if dos_magic != DOS_MAGIC {
+        bail!("the module mapped at {base:#x} does not begin with `MZ` ({dos_magic:#06x})");
+    }
+    let e_lfanew = memory
+        .read_u32(field(base, E_LFANEW_OFFSET, "e_lfanew")?)
+        .with_context(|| context("DOS header's e_lfanew"))?;
+    let nt_headers = field(base, u64::from(e_lfanew), "PE signature")?;
+    let signature = memory
+        .read_u32(nt_headers)
+        .with_context(|| context("PE signature"))?;
+    if signature != PE_SIGNATURE {
+        bail!(
+            "the module mapped at {base:#x} has no `PE\\0\\0` at e_lfanew {e_lfanew:#x} ({signature:#010x})"
+        );
+    }
+    let section_count = memory
+        .read_u16(field(
+            nt_headers,
+            NUMBER_OF_SECTIONS_OFFSET,
+            "NumberOfSections",
+        )?)
+        .with_context(|| context("NumberOfSections"))?;
+    let characteristics = memory
+        .read_u16(field(
+            nt_headers,
+            FILE_CHARACTERISTICS_OFFSET,
+            "Characteristics",
+        )?)
+        .with_context(|| context("file header Characteristics"))?;
+
+    let optional_header = field(nt_headers, OPTIONAL_HEADER_OFFSET, "optional header")?;
+    let optional_header_rva = u32::try_from(optional_header - base).map_err(|_| {
+        anyhow!(
+            "the module mapped at {base:#x} declares e_lfanew {e_lfanew:#x}, which puts its optional header more than 4 GiB above the base"
+        )
+    })?;
+    let magic = memory
+        .read_u16(optional_header)
+        .with_context(|| context("optional header magic"))?;
+    let (is_64_bit, directories_offset) = match magic {
+        PE32PLUS_MAGIC => (true, NUMBER_OF_RVA_AND_SIZES_OFFSET_64),
+        PE32_MAGIC => (false, NUMBER_OF_RVA_AND_SIZES_OFFSET_32),
+        other => bail!(
+            "the module mapped at {base:#x} has an optional-header magic of {other:#06x}, which is neither PE32 ({PE32_MAGIC:#x}) nor PE32+ ({PE32PLUS_MAGIC:#x})"
+        ),
+    };
+    let entry_rva = memory
+        .read_u32(field(
+            optional_header,
+            ENTRY_POINT_OFFSET,
+            "AddressOfEntryPoint",
+        )?)
+        .with_context(|| context("AddressOfEntryPoint"))?;
+    let size_of_image = memory
+        .read_u32(field(optional_header, SIZE_OF_IMAGE_OFFSET, "SizeOfImage")?)
+        .with_context(|| context("SizeOfImage"))?;
+    if u64::from(size_of_image) > MAX_IMAGE_SIZE {
+        bail!(
+            "the module mapped at {base:#x} declares SizeOfImage = {size_of_image:#x}, above the {MAX_IMAGE_SIZE:#x} this loader will map (pe_image::MAX_IMAGE_SIZE); nothing its directories declare is trusted either"
+        );
+    }
+    let number_of_directories = memory
+        .read_u32(field(
+            optional_header,
+            directories_offset,
+            "NumberOfRvaAndSizes",
+        )?)
+        .with_context(|| context("NumberOfRvaAndSizes"))?;
+
+    // The headers must lie where the loader maps headers: inside
+    // `SizeOfHeaders`, which is inside `SizeOfImage`. Without this, an
+    // `e_lfanew` patched to point past the module's own pages — into the
+    // next module mapped behind it, say — reads that module's optional
+    // header and directories as this one's, and every number above came
+    // from the wrong image with nothing refused (task-7 review, L3; the
+    // three walkers this replaced all had the gap). Windows refuses such an
+    // `e_lfanew` at load, so a legitimate dump never carries one; a tampered
+    // dump is exactly the input this must not follow. The extent is the
+    // optional header through its last declared directory slot — the bytes
+    // this walk and `directory_slot` read.
+    let size_of_headers = memory
+        .read_u32(field(
+            optional_header,
+            SIZE_OF_HEADERS_OFFSET,
+            "SizeOfHeaders",
+        )?)
+        .with_context(|| context("SizeOfHeaders"))?;
+    if size_of_headers > size_of_image {
+        bail!(
+            "the module mapped at {base:#x} declares SizeOfHeaders = {size_of_headers:#x} inside a SizeOfImage of {size_of_image:#x}: the headers do not fit in the image they describe"
+        );
+    }
+    let directory_array = directories_offset + 4;
+    let headers_end = u64::from(optional_header_rva)
+        + directory_array
+        + u64::from(number_of_directories.min(IMAGE_NUMBEROF_DIRECTORY_ENTRIES))
+            * DATA_DIRECTORY_ENTRY_SIZE;
+    if headers_end > u64::from(size_of_headers) {
+        bail!(
+            "the module mapped at {base:#x} declares e_lfanew {e_lfanew:#x}, which puts its optional header and {number_of_directories} directory slots at RVA {optional_header_rva:#x}..{headers_end:#x}, past its own SizeOfHeaders {size_of_headers:#x}; the bytes there are not this module's headers"
+        );
+    }
+
+    Ok(MappedHeaders {
+        is_64_bit,
+        entry_rva,
+        size_of_image,
+        number_of_directories,
+        optional_header_rva,
+        section_count,
+        characteristics,
+    })
+}
+
+/// Data directory `index` of the module mapped at `base`, as `(rva, size)`
+/// exactly as the slot holds them, or `None` when the optional header
+/// declares fewer than `index + 1` slots or the slot is `(0, 0)`.
+///
+/// A slot with one zero half is returned as it is: the import directory is
+/// walked by RVA with a zero size on some linkers' output, and a caller that
+/// wants "present and sized" filters as [`PeImage::data_directory`] does.
+/// Nothing here bounds the slot to the image — the slot is a number, and
+/// what bounds it is whoever is about to read `size` bytes at `rva`
+/// (`mapped_exception_directory` does, before it allocates).
+///
+/// Errors are [`mapped_headers`]'s: headers that are not a PE's, or that the
+/// memory does not hold. Consumer: `vect-image/src/minidump.rs`
+/// (`mapped_data_directory`, which this replaces).
+pub fn mapped_data_directory(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    index: usize,
+) -> Result<Option<(u32, u32)>> {
+    let headers = mapped_headers(memory, base)?;
+    directory_slot(memory, base, &headers, index)
+}
+
+/// [`mapped_data_directory`] for a caller that already holds the headers, so
+/// a reader that needs `SizeOfImage` beside the slot walks the headers once.
+pub(crate) fn directory_slot(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    headers: &MappedHeaders,
+    index: usize,
+) -> Result<Option<(u32, u32)>> {
+    let Some(slot_rva) = headers.directory_slot_rva(index) else {
+        return Ok(None);
+    };
+    let slot = base.checked_add(u64::from(slot_rva)).ok_or_else(|| {
+        anyhow!(
+            "the module mapped at {base:#x} is too close to the end of the address space to hold data directory slot {index} at RVA {slot_rva:#x}"
+        )
+    })?;
+    let context = |what: &str| {
+        format!("reading the {what} of data directory {index} of the module mapped at {base:#x}")
+    };
+    let rva = memory.read_u32(slot).with_context(|| context("RVA"))?;
+    let size = memory
+        .read_u32(slot.checked_add(4).ok_or_else(|| {
+            anyhow!(
+                "data directory slot {index} of the module mapped at {base:#x} straddles the end of the address space"
+            )
+        })?)
+        .with_context(|| context("size"))?;
+    Ok((rva != 0 || size != 0).then_some((rva, size)))
+}
+
 /// The page rights a section's `Characteristics` describe.
 ///
 /// # `IMAGE_SCN_MEM_EXECUTE` without `IMAGE_SCN_MEM_READ` is `READ | EXEC`
@@ -1436,5 +1742,266 @@ mod tests {
         assert_eq!(relocation_type_name(10), "IMAGE_REL_BASED_DIR64");
         assert!(relocation_type_name(4).contains("HIGHADJ"));
         assert_eq!(relocation_type_name(0xfff), "an unnamed type");
+    }
+
+    // -----------------------------------------------------------------------
+    // mapped_headers / mapped_data_directory
+    // -----------------------------------------------------------------------
+
+    /// The smallest header a memory walk can run over, at either width: `MZ`,
+    /// `e_lfanew`, `PE\0\0`, the file header's two counted fields, the
+    /// optional-header magic, the entry point, `SizeOfImage`,
+    /// `NumberOfRvaAndSizes` and the directory slots given, each at the
+    /// offset **its** width puts it at.
+    fn headers(
+        magic: u16,
+        size_of_image: u32,
+        directories: u32,
+        slots: &[(usize, u32, u32)],
+    ) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x400];
+        bytes[0..2].copy_from_slice(&DOS_MAGIC.to_le_bytes());
+        let e_lfanew = 0x80u32;
+        bytes[0x3c..0x40].copy_from_slice(&e_lfanew.to_le_bytes());
+        let nt = e_lfanew as usize;
+        bytes[nt..nt + 4].copy_from_slice(&PE_SIGNATURE.to_le_bytes());
+        bytes[nt + 6..nt + 8].copy_from_slice(&3u16.to_le_bytes());
+        bytes[nt + 22..nt + 24].copy_from_slice(&0x2022u16.to_le_bytes());
+        let optional = nt + 0x18;
+        bytes[optional..optional + 2].copy_from_slice(&magic.to_le_bytes());
+        bytes[optional + 0x10..optional + 0x14].copy_from_slice(&0x1234u32.to_le_bytes());
+        bytes[optional + 0x38..optional + 0x3c].copy_from_slice(&size_of_image.to_le_bytes());
+        bytes[optional + 0x3c..optional + 0x40].copy_from_slice(&0x400u32.to_le_bytes());
+        let (count_at, array_at) = if magic == PE32PLUS_MAGIC {
+            (0x6c, 0x70)
+        } else {
+            (0x5c, 0x60)
+        };
+        bytes[optional + count_at..optional + count_at + 4]
+            .copy_from_slice(&directories.to_le_bytes());
+        for &(index, rva, size) in slots {
+            let at = optional + array_at + index * 8;
+            bytes[at..at + 4].copy_from_slice(&rva.to_le_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&size.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn mapped(base: u64, bytes: &[u8]) -> remu64::memory::OwnedMemory {
+        let mut memory = remu64::memory::OwnedMemory::new();
+        memory
+            .map(base, 0x1000, Permission::READ | Permission::WRITE)
+            .expect("map");
+        memory.write(base, bytes).expect("write");
+        memory
+    }
+
+    #[test]
+    fn mapped_headers_reads_every_field_at_both_widths() {
+        let base = 0x1_0000_0000u64;
+        for (magic, is_64_bit) in [(PE32PLUS_MAGIC, true), (PE32_MAGIC, false)] {
+            let memory = mapped(base, &headers(magic, 0x6000, 16, &[(3, 0x1000, 24)]));
+            assert_eq!(
+                mapped_headers(&memory, base).unwrap(),
+                MappedHeaders {
+                    is_64_bit,
+                    entry_rva: 0x1234,
+                    size_of_image: 0x6000,
+                    number_of_directories: 16,
+                    optional_header_rva: 0x98,
+                    section_count: 3,
+                    characteristics: 0x2022,
+                },
+                "magic {magic:#x}"
+            );
+            assert_eq!(
+                mapped_data_directory(&memory, base, 3).unwrap(),
+                Some((0x1000, 24)),
+                "magic {magic:#x}: slot 3 sits at a different offset at each width"
+            );
+            assert_eq!(mapped_data_directory(&memory, base, 2).unwrap(), None);
+            assert_eq!(mapped_data_directory(&memory, base, 16).unwrap(), None);
+        }
+    }
+
+    /// `NumberOfRvaAndSizes` is honoured: a slot the header does not declare
+    /// is `None` even when the bytes where it would sit are non-zero.
+    #[test]
+    fn a_slot_past_number_of_rva_and_sizes_does_not_exist() {
+        let base = 0x40_0000u64;
+        let memory = mapped(
+            base,
+            &headers(PE32PLUS_MAGIC, 0x6000, 8, &[(7, 0x2000, 8), (9, 0x3000, 8)]),
+        );
+        assert_eq!(
+            mapped_data_directory(&memory, base, 7).unwrap(),
+            Some((0x2000, 8))
+        );
+        assert_eq!(
+            mapped_data_directory(&memory, base, 9).unwrap(),
+            None,
+            "slot 9 of an 8-slot array is whatever follows the array, not a directory"
+        );
+        let headers = mapped_headers(&memory, base).unwrap();
+        assert_eq!(headers.directory_slot_rva(7), Some(0x98 + 0x70 + 7 * 8));
+        assert_eq!(headers.directory_slot_rva(8), None);
+    }
+
+    /// A slot with one zero half is returned as the slot holds it; only
+    /// `(0, 0)` is absent.
+    #[test]
+    fn a_half_zero_slot_is_returned_as_it_is() {
+        let base = 0x40_0000u64;
+        let memory = mapped(
+            base,
+            &headers(PE32PLUS_MAGIC, 0x6000, 16, &[(1, 0x2000, 0), (12, 0, 0x40)]),
+        );
+        assert_eq!(
+            mapped_data_directory(&memory, base, 1).unwrap(),
+            Some((0x2000, 0))
+        );
+        assert_eq!(
+            mapped_data_directory(&memory, base, 12).unwrap(),
+            Some((0, 0x40))
+        );
+        assert_eq!(mapped_data_directory(&memory, base, 0).unwrap(), None);
+    }
+
+    #[test]
+    fn the_four_refusals_are_named() {
+        let base = 0x1_0000_0000u64;
+        let error = mapped_headers(&mapped(base, &[0u8; 0x100]), base)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("MZ"), "{error}");
+
+        let mut bytes = headers(PE32PLUS_MAGIC, 0x6000, 16, &[]);
+        bytes[0x80..0x84].copy_from_slice(b"XX\0\0");
+        let error = mapped_headers(&mapped(base, &bytes), base)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("PE") && error.contains("0x80"), "{error}");
+
+        let error = mapped_headers(&mapped(base, &headers(0x107, 0x6000, 16, &[])), base)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("0x0107") && error.contains("neither PE32"),
+            "{error}"
+        );
+
+        let error = mapped_headers(
+            &mapped(base, &headers(PE32PLUS_MAGIC, u32::MAX, 16, &[])),
+            base,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("SizeOfImage = 0xffffffff") && error.contains("MAX_IMAGE_SIZE"),
+            "{error}"
+        );
+    }
+
+    /// `NumberOfRvaAndSizes` above 16 is the loader's 16: slot 16 of an image
+    /// declaring 0x20 is the first section header, not a directory.
+    #[test]
+    fn number_of_rva_and_sizes_is_capped_at_sixteen() {
+        let base = 0x40_0000u64;
+        let mut bytes = headers(PE32PLUS_MAGIC, 0x6000, 0x20, &[(15, 0x2000, 8)]);
+        // Where slot 16 would sit: the first section header's bytes.
+        let slot_16 = 0x98 + 0x70 + 16 * 8;
+        bytes[slot_16..slot_16 + 8].copy_from_slice(b".text\0\0\0");
+        let memory = mapped(base, &bytes);
+        let headers = mapped_headers(&memory, base).unwrap();
+        assert_eq!(headers.number_of_directories, 0x20, "reported as declared");
+        assert_eq!(
+            mapped_data_directory(&memory, base, 15).unwrap(),
+            Some((0x2000, 8))
+        );
+        assert_eq!(
+            mapped_data_directory(&memory, base, 16).unwrap(),
+            None,
+            "slot 16 does not exist whatever NumberOfRvaAndSizes declares"
+        );
+        assert_eq!(headers.directory_slot_rva(16), None);
+    }
+
+    /// Two modules mapped back to back; A's `e_lfanew` patched to point into
+    /// B's `PE\0\0`. Every field B's headers hold would be reported as A's
+    /// with nothing refused, unless the headers are held inside A's own
+    /// `SizeOfHeaders`.
+    #[test]
+    fn an_e_lfanew_pointing_into_the_next_module_is_refused_by_name() {
+        let base = 0x1_0000_0000u64;
+        let mut memory = remu64::memory::OwnedMemory::new();
+        memory
+            .map(base, 0x2000, Permission::READ | Permission::WRITE)
+            .expect("map");
+        let a = headers(PE32PLUS_MAGIC, 0x1000, 16, &[(3, 0x200, 24)]);
+        let b = headers(PE32PLUS_MAGIC, 0x1000, 16, &[(3, 0x800, 48)]);
+        memory.write(base, &a).expect("write A");
+        memory.write(base + 0x1000, &b).expect("write B");
+        assert_eq!(
+            mapped_data_directory(&memory, base, 3).unwrap(),
+            Some((0x200, 24)),
+            "A reads as A before the patch"
+        );
+
+        // Point A's e_lfanew at B's PE signature, 0x1000 further.
+        memory
+            .write(base + 0x3c, &0x1080u32.to_le_bytes())
+            .expect("patch");
+        let error = mapped_headers(&memory, base).unwrap_err().to_string();
+        assert!(
+            error.contains("e_lfanew 0x1080")
+                && error.contains("SizeOfHeaders 0x400")
+                && error.contains("not this module's headers"),
+            "{error}"
+        );
+        assert!(
+            mapped_data_directory(&memory, base, 3).is_err(),
+            "B's slot 3 must not be handed back as A's"
+        );
+
+        // `SizeOfHeaders` cannot lift the bound past the image either.
+        let mut c = headers(PE32PLUS_MAGIC, 0x1000, 16, &[]);
+        c[0x98 + 0x3c..0x98 + 0x40].copy_from_slice(&0x2000u32.to_le_bytes());
+        let error = mapped_headers(&mapped(base, &c), base)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("SizeOfHeaders = 0x2000") && error.contains("SizeOfImage of 0x1000"),
+            "{error}"
+        );
+    }
+
+    /// Headers the memory does not hold are an error naming the read, not a
+    /// module with no directories.
+    #[test]
+    fn unreadable_headers_are_an_error_naming_the_read() {
+        let memory = remu64::memory::OwnedMemory::new();
+        let error = mapped_headers(&memory, 0x40_0000).unwrap_err().to_string();
+        assert!(
+            error.contains("DOS header") && error.contains("0x400000"),
+            "{error}"
+        );
+    }
+
+    /// The slot arithmetic is checked: a slot index whose byte offset does
+    /// not fit is `None`, never a wrapped RVA.
+    #[test]
+    fn a_slot_index_that_overflows_the_rva_is_none() {
+        let headers = MappedHeaders {
+            is_64_bit: true,
+            entry_rva: 0,
+            size_of_image: 0x1000,
+            number_of_directories: u32::MAX,
+            optional_header_rva: 0xffff_ff00,
+            section_count: 0,
+            characteristics: 0,
+        };
+        assert_eq!(headers.directory_slot_rva(0), Some(0xffff_ff70));
+        assert_eq!(headers.directory_slot_rva(0x20), None);
+        assert_eq!(headers.directory_slot_rva(usize::MAX), None);
     }
 }

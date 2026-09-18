@@ -113,7 +113,7 @@ impl ProcessTrait for BareProcess {
             .collect()
     }
 
-    fn find_module_for_address(&self, _address: u64) -> Option<(String, u64, u64)> {
+    fn find_module_for_address(&self, _address: u64) -> Option<rdex::ModuleHit> {
         None
     }
 
@@ -3771,7 +3771,7 @@ impl ProcessTrait for DumpedProcess {
     fn list_modules(&self) -> Vec<ModuleInfo> {
         PROCESS.list_modules()
     }
-    fn find_module_for_address(&self, address: u64) -> Option<(String, u64, u64)> {
+    fn find_module_for_address(&self, address: u64) -> Option<rdex::ModuleHit> {
         PROCESS.find_module_for_address(address)
     }
     fn create_memory(&self) -> Result<VmMemory> {

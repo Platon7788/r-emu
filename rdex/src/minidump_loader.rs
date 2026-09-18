@@ -21,7 +21,8 @@ use crate::minidump_streams::{
     parse_system_memory_info,
 };
 use crate::process_trait::{
-    DynamicFunctionTable, HandleEntry, ModuleInfo, ProcessArchitecture, ProcessTrait, VmMemory,
+    DynamicFunctionTable, HandleEntry, ModuleHit, ModuleInfo, ProcessArchitecture, ProcessTrait,
+    VmMemory,
 };
 use crate::thread_context::ThreadContext;
 use anyhow::{Context, Result, anyhow, bail};
@@ -635,10 +636,11 @@ impl<'a> MinidumpLoader<'a> {
     /// Every module as `(name, base, size)`, with `name` the **full recorded
     /// path**.
     ///
-    /// Note the third element: it is a size here, and an *offset* in
-    /// [`find_module_for_address`](Self::find_module_for_address), which
-    /// returns the same-shaped tuple. Note the first as well — this one keeps
-    /// the directory, and that one trims it.
+    /// Note the third element: it is a size here, and
+    /// [`find_module_for_address`](Self::find_module_for_address) answers a
+    /// [`ModuleHit`] whose `offset` is named as such (it used to be the same
+    /// tuple shape). Note the first as well — this one keeps the directory,
+    /// and that one trims it.
     pub fn list_modules(&self) -> Vec<(String, u64, u64)> {
         self.modules
             .iter()
@@ -651,10 +653,10 @@ impl<'a> MinidumpLoader<'a> {
             .collect()
     }
 
-    /// The module containing `address`, as `(file name, base, offset)` — the
-    /// inherent form of [`ProcessTrait::find_module_for_address`], which is
-    /// where the tuple's shape is documented.
-    pub fn find_module_for_address(&self, address: u64) -> Option<(String, u64, u64)> {
+    /// The module containing `address`, as a [`ModuleHit`] — the inherent
+    /// form of [`ProcessTrait::find_module_for_address`], which is where the
+    /// answer's shape is documented.
+    pub fn find_module_for_address(&self, address: u64) -> Option<ModuleHit> {
         self.modules.iter().find_map(|module| {
             let base = module.base_address();
             let size = module.size();
@@ -662,7 +664,11 @@ impl<'a> MinidumpLoader<'a> {
                 let name = module.code_file();
                 // Just the file name: the dump records a full path, and a caller
                 // labelling a trace wants the image, not the directory.
-                Some((file_name_of(&name).to_string(), base, address - base))
+                Some(ModuleHit {
+                    name: file_name_of(&name).to_string(),
+                    base,
+                    offset: address - base,
+                })
             } else {
                 None
             }
@@ -1432,7 +1438,7 @@ where
             })
             .collect()
     }
-    fn find_module_for_address(&self, address: u64) -> Option<(String, u64, u64)> {
+    fn find_module_for_address(&self, address: u64) -> Option<crate::process_trait::ModuleHit> {
         MinidumpLoader::find_module_for_address(self, address)
     }
     fn create_memory(&self) -> Result<VmMemory> {
@@ -1491,7 +1497,7 @@ where
     fn list_modules(&self) -> Vec<ModuleInfo> {
         <MinidumpLoader<'a> as ProcessTrait>::list_modules(*self)
     }
-    fn find_module_for_address(&self, address: u64) -> Option<(String, u64, u64)> {
+    fn find_module_for_address(&self, address: u64) -> Option<crate::process_trait::ModuleHit> {
         <MinidumpLoader<'a> as ProcessTrait>::find_module_for_address(*self, address)
     }
     fn create_memory(&self) -> Result<VmMemory> {

@@ -19,6 +19,8 @@ use std::collections::HashMap;
 #[cfg(feature = "pdb-symbols")]
 use std::path::Path;
 
+use crate::pe_debug::read_codeview_from_memory;
+use crate::pe_image::{MappedHeaders, directory_slot, mapped_headers};
 use crate::process_trait::ProcessTrait;
 use crate::symbolizer::{ResolvedSymbol, SymbolInfo, Symbolizer};
 use anyhow::{Result, anyhow};
@@ -36,24 +38,10 @@ struct ModuleRange {
     symbol: SymbolInfo,
 }
 
-/// The `RSDS` debug-directory record identifying the PDB that matches an
-/// image.
-///
-/// The three fields together are the symbol-server lookup key: a PDB is
-/// accepted for an image only if the GUID *and* the age both match, which is
-/// what stops a rebuild's symbols being applied to an older binary.
-#[derive(Debug, Clone)]
-pub struct PdbInfo {
-    /// The build's signature GUID, in the byte order the debug directory
-    /// stores it — not the mixed-endian text form a symbol-server path uses.
-    pub guid: [u8; 16],
-    /// The rebuild counter. Bumped on every incremental link, so it
-    /// distinguishes two PDBs that share a GUID.
-    pub age: u32,
-    /// The PDB path as the linker recorded it, which is a path on the *build*
-    /// machine and usually does not exist locally.
-    pub filename: String,
-}
+/// The `RSDS` record's type lives in [`crate::pe_debug`] since hardening
+/// wave 5 task 7, where the debug directory reader is; it is re-exported
+/// here because this is where callers found it before.
+pub use crate::pe_debug::PdbInfo;
 
 #[derive(Debug, Clone)]
 struct SymbolRange {
@@ -327,31 +315,17 @@ fn analyze_module(
     base_address: u64,
     memory: &dyn MemoryTrait,
 ) -> Result<()> {
-    // Parse DOS header
-    let signature = memory.read_u16(base_address)?;
-    if signature != 0x5A4D {
-        return Err(anyhow!("Invalid DOS signature"));
-    }
-    let e_lfanew = memory.read_u32(base_address + 0x3c)?;
-
-    let pe_offset = base_address + e_lfanew as u64;
-
-    // verify COFF_Header
-    let pe_signature = memory.read_u32(pe_offset)?;
-    if pe_signature != 0x00004550 {
-        return Err(anyhow!("Invalid PE signature"));
-    }
-
-    let opt_header_offset = pe_offset + 0x18;
-    let opt_header_signature = memory.read_u16(opt_header_offset)?;
-    if opt_header_signature != 0x20b {
+    // The headers: the crate's one PE header walk over guest memory
+    // (`pe_image::mapped_headers`, hardening wave 5 task 7 — this used to be
+    // a third copy of it). This symbolizer reads 64-bit images only: its
+    // import walk reads 8-byte thunks.
+    let headers = mapped_headers(memory, base_address)?;
+    if !headers.is_64_bit {
         return Err(anyhow!("Not PE_64BIT"));
     }
 
-    let data_dir_offset = opt_header_offset + 0x70;
-
     // Parse import table
-    if let Some((import_dir, _)) = get_data_directory(memory, data_dir_offset, 1)? {
+    if let Some((import_dir, _)) = get_data_directory(memory, base_address, &headers, 1)? {
         parse_import_table(
             cache,
             memory,
@@ -361,7 +335,8 @@ fn analyze_module(
     }
 
     // Parse export table
-    if let Some((export_dir, export_size)) = get_data_directory(memory, data_dir_offset, 0)? {
+    if let Some((export_dir, export_size)) = get_data_directory(memory, base_address, &headers, 0)?
+    {
         parse_export_table(
             cache,
             forwarders,
@@ -373,12 +348,12 @@ fn analyze_module(
         )?;
     }
 
-    // Parse debug directory (data directory entry 6)
-    let pdb_info = if let Some((debug_dir, _)) = get_data_directory(memory, data_dir_offset, 6)? {
-        parse_debug_directory(memory, base_address + debug_dir as u64, base_address)?
-    } else {
-        None
-    };
+    // The debug directory (data directory entry 6), through the one reader
+    // the crate has for it, asked for CodeView only: the first `RSDS` record
+    // is the PDB key, and an unrelated entry the public reader would refuse
+    // the directory over (a payload over the cap, a page the dump did not
+    // capture) is never read here.
+    let pdb_info = read_codeview_from_memory(memory, base_address)?;
 
     // Attempt to load symbols from PDB file if available.
     //
@@ -404,7 +379,8 @@ fn analyze_module(
 }
 
 /// Data directory `index` as `(virtual_address, size)`, or `None` when the
-/// image has no such directory.
+/// image has no such directory — a slot the header does not declare, or one
+/// with a zero half.
 ///
 /// The size is returned as well as the address because the export directory's
 /// *extent* is load-bearing: an `AddressOfFunctions` entry pointing inside
@@ -415,18 +391,12 @@ fn analyze_module(
 /// `rdex/tests/pe_symbolizer_host_oracle.rs`.
 fn get_data_directory(
     memory: &dyn MemoryTrait,
-    data_dir_base: u64,
-    index: u32,
+    base_address: u64,
+    headers: &MappedHeaders,
+    index: usize,
 ) -> Result<Option<(u32, u32)>> {
-    let offset = data_dir_base + (index * 8) as u64;
-    let virtual_address = memory.read_u32(offset)?;
-    let size = memory.read_u32(offset + 4)?;
-
-    if virtual_address == 0 || size == 0 {
-        return Ok(None);
-    }
-
-    Ok(Some((virtual_address, size)))
+    Ok(directory_slot(memory, base_address, headers, index)?
+        .filter(|&(virtual_address, size)| virtual_address != 0 && size != 0))
 }
 
 fn parse_import_table(
@@ -617,73 +587,6 @@ fn parse_export_table(
     }
 
     Ok(())
-}
-
-fn parse_debug_directory(
-    memory: &dyn MemoryTrait,
-    debug_dir_address: u64,
-    base_address: u64,
-) -> Result<Option<PdbInfo>> {
-    // Debug directory entry structure:
-    // DWORD Characteristics;    // 0x00 - unused
-    // DWORD TimeDateStamp;      // 0x04
-    // WORD  MajorVersion;       // 0x08
-    // WORD  MinorVersion;       // 0x0A
-    // DWORD Type;               // 0x0C - IMAGE_DEBUG_TYPE_CODEVIEW = 2
-    // DWORD SizeOfData;         // 0x10
-    // DWORD AddressOfRawData;   // 0x14 - RVA to debug info
-    // DWORD PointerToRawData;   // 0x18 - file offset (we use RVA)
-
-    let mut offset = 0;
-    loop {
-        let entry_address = debug_dir_address + offset;
-
-        // Read debug directory entry
-        let characteristics = memory.read_u32(entry_address)?;
-        // let timestamp = memory.read_u32(entry_address + 4)?;
-        // let major_version = memory.read_u16(entry_address + 8)?;
-        // let minor_version = memory.read_u16(entry_address + 10)?;
-        let debug_type = memory.read_u32(entry_address + 12)?;
-        let size_of_data = memory.read_u32(entry_address + 16)?;
-        let address_of_raw_data = memory.read_u32(entry_address + 20)?;
-
-        // Check if this is the end of debug directory entries
-        if characteristics == 0 && debug_type == 0 && size_of_data == 0 && address_of_raw_data == 0
-        {
-            break;
-        }
-
-        // IMAGE_DEBUG_TYPE_CODEVIEW = 2
-        if debug_type == 2 && address_of_raw_data != 0 && size_of_data >= 24 {
-            let debug_data_address = base_address + address_of_raw_data as u64;
-
-            // Read CodeView signature (should be "RSDS" for PDB 7.0)
-            let mut signature = [0; 4];
-            memory.read(debug_data_address, &mut signature)?;
-            if &signature == b"RSDS" {
-                // Read PDB GUID (16 bytes)
-                let mut guid = [0u8; 16];
-                memory.read(debug_data_address + 4, &mut guid)?;
-
-                // Read age (4 bytes)
-                let age = memory.read_u32(debug_data_address + 20)?;
-
-                // Read filename (null-terminated string after age)
-                let filename_address = debug_data_address + 24;
-                let filename = read_cstring(memory, filename_address)?;
-
-                return Ok(Some(PdbInfo {
-                    guid,
-                    age,
-                    filename,
-                }));
-            }
-        }
-
-        offset += 28; // Size of IMAGE_DEBUG_DIRECTORY entry
-    }
-
-    Ok(None)
 }
 
 #[cfg(feature = "pdb-symbols")]

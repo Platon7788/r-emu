@@ -70,6 +70,7 @@ use remu64::memory::MemoryTrait;
 
 use super::ApiCall;
 use super::loader::ERROR_INVALID_PARAMETER;
+use crate::pe_image::{directory_slot, mapped_headers};
 use crate::pe_resources::{
     PeResource, ResourceId, ResourceMiss, lookup_resource, walk_resource_directory,
 };
@@ -85,7 +86,7 @@ pub const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
 pub const ERROR_RESOURCE_LANG_NOT_FOUND: u32 = 1815;
 
 /// `IMAGE_DIRECTORY_ENTRY_RESOURCE`.
-const RESOURCE_DIRECTORY_INDEX: u64 = 2;
+const RESOURCE_DIRECTORY_INDEX: usize = 2;
 
 impl ResourceMiss {
     /// The `GetLastError` value the host reports for a miss at this level.
@@ -270,56 +271,29 @@ struct MappedImage {
 impl MappedImage {
     /// Read the headers at `base`, refusing anything that is not a PE image
     /// by name — Windows would read whatever is there.
+    ///
+    /// The walk is [`mapped_headers`]'s, the crate's one PE header walk over
+    /// guest memory (hardening wave 5, task 7; this shim used to restate it,
+    /// with its own offsets for both widths). A guest-memory fault keeps its
+    /// own error type through the walk — `anyhow` downcasts through the
+    /// context it added — so the run reports the fault rather than a parse
+    /// failure; anything else the walk refuses is this call's failure naming
+    /// the handle and the walk's reason.
     fn at(call: &ApiCall<'_>, base: u64) -> Result<Self> {
         let memory = &call.engine_ref().memory;
-        // Every header field is at `base + something`, and `base` is the
-        // guest's number: a handle near the top of the address space must be
-        // refused by name, not wrapped.
-        let field = |offset: u64| {
-            base.checked_add(offset).ok_or_else(|| {
-                call.fail(format!(
-                    "hModule {base:#x} is too close to the end of the address space to hold a PE header at offset {offset:#x}"
-                ))
-            })
+        let refuse = |error: anyhow::Error| match error.downcast::<remu64::EmulatorError>() {
+            Ok(fault) => fault,
+            Err(error) => call.fail(format!(
+                "hModule {base:#x} does not point at a mapped PE image: {error:#}"
+            )),
         };
-        if memory.read_u16(base)? != 0x5a4d {
-            return Err(call.fail(format!(
-                "hModule {base:#x} does not point at a mapped PE image: the bytes there do not begin with MZ"
-            )));
-        }
-        let e_lfanew = u64::from(memory.read_u32(field(0x3c)?)?);
-        let nt = field(e_lfanew)?;
-        if memory.read_u32(nt)? != 0x0000_4550 {
-            return Err(call.fail(format!(
-                "hModule {base:#x} does not point at a mapped PE image: e_lfanew leads to {nt:#x}, which is not a PE signature"
-            )));
-        }
-        let optional = e_lfanew + 0x18;
-        let magic = memory.read_u16(field(optional)?)?;
-        // `SizeOfImage` sits at the same offset in both optional headers;
-        // `NumberOfRvaAndSizes` and the directories do not.
-        let (count_at, directories_at) = match magic {
-            0x20b => (optional + 108, optional + 112),
-            0x10b => (optional + 92, optional + 96),
-            other => {
-                return Err(call.fail(format!(
-                    "hModule {base:#x} has an optional header magic of {other:#x}, which is neither PE32 nor PE32+"
-                )));
-            }
-        };
-        let size_of_image = u64::from(memory.read_u32(field(optional + 56)?)?);
-        let count = u64::from(memory.read_u32(field(count_at)?)?);
-        let resource_directory = if count > RESOURCE_DIRECTORY_INDEX {
-            let slot = directories_at + RESOURCE_DIRECTORY_INDEX * 8;
-            let rva = memory.read_u32(field(slot)?)?;
-            let size = memory.read_u32(field(slot + 4)?)?;
-            (rva != 0 && size != 0).then_some((rva, size))
-        } else {
-            None
-        };
+        let headers = mapped_headers(memory, base).map_err(refuse)?;
+        let resource_directory = directory_slot(memory, base, &headers, RESOURCE_DIRECTORY_INDEX)
+            .map_err(refuse)?
+            .filter(|&(rva, size)| rva != 0 && size != 0);
         Ok(MappedImage {
             resource_directory,
-            size_of_image,
+            size_of_image: u64::from(headers.size_of_image),
         })
     }
 }

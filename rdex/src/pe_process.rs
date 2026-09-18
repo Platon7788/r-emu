@@ -946,10 +946,15 @@ impl ProcessTrait for PeProcess {
         vec![self.module_info()]
     }
 
-    fn find_module_for_address(&self, address: u64) -> Option<(String, u64, u64)> {
+    fn find_module_for_address(&self, address: u64) -> Option<crate::process_trait::ModuleHit> {
         let base = self.base();
-        (address >= base && address < base + self.image.size_of_image())
-            .then(|| (self.name.clone(), base, address - base))
+        (address >= base && address < base + self.image.size_of_image()).then(|| {
+            crate::process_trait::ModuleHit {
+                name: self.name.clone(),
+                base,
+                offset: address - base,
+            }
+        })
     }
 
     fn create_memory(&self) -> Result<VmMemory> {

@@ -234,6 +234,7 @@ const PE_TABLE: [Row; 16] = [
         name: "EXPORT",
         readers: &[
             reader("src/pe_exports.rs", "read_pe_exports"),
+            reader("src/pe_exports.rs", "read_pe_exports_from_memory"),
             reader("src/pe_symbolizer.rs", "parse_export_table"),
         ],
         compared_by: &[
@@ -245,10 +246,14 @@ const PE_TABLE: [Row; 16] = [
                 "tests/pe_symbolizer_host_oracle.rs",
                 "every_forwarder_target_is_where_the_host_resolves_it",
             ),
+            oracle(
+                "tests/pe_symbolizer_host_oracle.rs",
+                "exports_from_memory_equal_the_file_reader_and_the_hosts_get_proc_address",
+            ),
         ],
         refusal: None,
         status: Status::Compared,
-        note: "the oracle stands behind parse_export_table (guest memory, against GetProcAddress); read_pe_exports (the file-side walk) has fixture tests only",
+        note: "the first two oracles stand behind parse_export_table (guest memory, against GetProcAddress); the third (hardening wave 5, task 7) holds read_pe_exports_from_memory to read_pe_exports entry for entry on the same four DLLs and every named local to GetProcAddress, so the file-side walk is compared through it",
     },
     Row {
         id: 1,
@@ -362,11 +367,17 @@ const PE_TABLE: [Row; 16] = [
     Row {
         id: 6,
         name: "DEBUG",
-        readers: &[reader("src/pe_symbolizer.rs", "parse_debug_directory")],
-        compared_by: &[],
+        readers: &[
+            reader("src/pe_debug.rs", "read_pe_debug_directory"),
+            reader("src/pe_debug.rs", "read_pe_debug_directory_from_memory"),
+        ],
+        compared_by: &[oracle(
+            "tests/pe_symbolizer_host_oracle.rs",
+            "the_debug_directory_equals_the_hosts_entry_for_entry_and_its_codeview_is_the_symbolizers",
+        )],
         refusal: None,
-        status: Status::ReadNotCompared,
-        note: "CodeView GUID/age/filename is read for PDB lookup; no oracle compares it, and the symbolizer oracle says the host loader is no reference for a PDB",
+        status: Status::Compared,
+        note: "read → compared 2026-09-18 (hardening wave 5, task 7): every IMAGE_DEBUG_DIRECTORY entry with its payload decoded by type (CodeView/RSDS, POGO, REPRO, VC_FEATURE, EX_DLLCHARACTERISTICS), entries capped at 64 and a payload at 64 KiB by name; the oracle compares every entry's fields with dbghelp's ImageDirectoryEntryToDataEx(IMAGE_DIRECTORY_ENTRY_DEBUG) on the four symbolizer modules and the RSDS key (GUID, age, path) with SymGetModuleInfoW64's PdbSig70/PdbAge/CVData — the host loader is no reference for a PDB's contents, but it is one for which PDB the image names. PeSymbolizer's private RSDS reader is gone; get_pdb_info answers from this reader",
     },
     ignored(7, "ARCHITECTURE", "reserved by the format, always zero"),
     ignored(8, "GLOBALPTR", "IA64 only; always zero on x86"),
@@ -806,9 +817,12 @@ const PE_SAMPLE: &[(&str, &str)] = &[
 /// (`pe_certificates.rs`) and an oracle and made `read_pe_imports` read `IAT`
 /// as a check on its own walk, and 12 when task 6 gave `RESOURCE` a reader
 /// (`pe_resources.rs`) and `pe_resources_host_oracle.rs` compared it and the
-/// `FindResource` shims with the host's own loader. Raise it in the commit
-/// that adds a reader; a floor below the count tolerates deleting one in
-/// silence, and the printout says `is N, measured M` when that is so.
+/// `FindResource` shims with the host's own loader. Still 12 after hardening
+/// wave 5 task 7 (2026-09-18), which moved `DEBUG` from read to compared —
+/// a row's status changing is not a row joining the count. Raise it in the
+/// commit that adds a reader; a floor below the count tolerates deleting
+/// one in silence, and the printout says `is N, measured M` when that is
+/// so.
 const PE_CLASSIFIED_FLOOR: usize = 12;
 
 /// Directories present in at least one sample image and classified `ignored`.

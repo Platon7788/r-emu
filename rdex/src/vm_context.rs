@@ -325,7 +325,10 @@ mod tests {
             Vec::new()
         }
 
-        fn find_module_for_address(&self, _address: u64) -> Option<(String, u64, u64)> {
+        fn find_module_for_address(
+            &self,
+            _address: u64,
+        ) -> Option<crate::process_trait::ModuleHit> {
             None
         }
 

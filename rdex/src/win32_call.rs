@@ -441,7 +441,10 @@ mod tests {
         fn list_modules(&self) -> Vec<crate::ModuleInfo> {
             Vec::new()
         }
-        fn find_module_for_address(&self, _address: u64) -> Option<(String, u64, u64)> {
+        fn find_module_for_address(
+            &self,
+            _address: u64,
+        ) -> Option<crate::process_trait::ModuleHit> {
             None
         }
         fn create_memory(&self) -> Result<VmMemory> {

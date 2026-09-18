@@ -70,18 +70,20 @@ pub trait ProcessTrait {
     /// wants [`find_module_for_address`](Self::find_module_for_address)
     /// instead of a binary search over this.
     fn list_modules(&self) -> Vec<ModuleInfo>;
-    /// The module containing `address`, as `(name, base, offset)` — where
-    /// `offset` is `address - base`, already computed.
+    /// The module containing `address`, as a [`ModuleHit`]: its bare file
+    /// name, its base, and `address - base` — the **offset**, already
+    /// computed, in a field that says so.
     ///
-    /// **The third element is an offset here and a size in
-    /// [`MinidumpLoader::list_modules`](crate::MinidumpLoader::list_modules),
-    /// which returns the same-shaped tuple.** The two are easy to swap and the
-    /// compiler cannot tell them apart; this one is the one that answers
-    /// "where in the image am I", which is what a trace line wants.
+    /// This used to return `(String, u64, u64)`, the same shape as
+    /// [`MinidumpLoader::list_modules`](crate::MinidumpLoader::list_modules)'s
+    /// `(name, base, size)`, and the two were easy to swap: the compiler
+    /// could not tell an offset from a size, and the handoff to VectRE had
+    /// to warn about it in prose. VectRE asked for the field to be named
+    /// (`rdex-requests-2026-09-18` §A5), and it is — hardening wave 5, task 7.
     ///
     /// `name` is the bare file name rather than the recorded path, because
     /// that is what a symbolized address is labelled with.
-    fn find_module_for_address(&self, address: u64) -> Option<(String, u64, u64)>;
+    fn find_module_for_address(&self, address: u64) -> Option<ModuleHit>;
 
     /// Create memory object for this process (returns an `Arc` trait object)
     fn create_memory(&self) -> Result<VmMemory>;
@@ -327,6 +329,23 @@ pub struct HandleEntry {
     /// handle was opened with — `EVENT_ALL_ACCESS` for a `CreateEventW`
     /// handle, say.
     pub granted_access: u32,
+}
+
+/// What [`ProcessTrait::find_module_for_address`] answers: the module an
+/// address falls in, and where in it.
+///
+/// `offset` is `address - base` and **not** the module's size, which is
+/// [`ModuleInfo::size`]'s; the two were one unlabelled `u64` each until this
+/// type existed, and `rdex/tests/pe_process_test.rs` pins that the field is
+/// the offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleHit {
+    /// The image's bare file name, directory trimmed.
+    pub name: String,
+    /// Where the image is mapped in the guest.
+    pub base: u64,
+    /// `address - base`: how far into the image the address is.
+    pub offset: u64,
 }
 
 /// Information about a loaded module

@@ -165,7 +165,7 @@ impl ProcessTrait for BareProcess {
         Vec::new()
     }
 
-    fn find_module_for_address(&self, _address: u64) -> Option<(String, u64, u64)> {
+    fn find_module_for_address(&self, _address: u64) -> Option<rdex::ModuleHit> {
         None
     }
 
@@ -763,11 +763,12 @@ const POPULATION_FLOOR: usize = 184;
 /// `pe_load_config_test`); 34 since task 6 (`pe_resources_test`,
 /// `pe_resources_host_oracle`); 35 since task 7 (`minidump_streams_test`);
 /// 36 since task 8 (`minidump_handles_token_test`); 38 since wave 5
-/// task 1 (`unwind_test`, `virtual_unwind_host_oracle`); **39** since wave 5
-/// task 3 (`seh_host_oracle`); the number is the printout's "measured by
+/// task 1 (`unwind_test`, `virtual_unwind_host_oracle`); 39 since wave 5
+/// task 3 (`seh_host_oracle`); **40** since wave 5 task 7
+/// (`pe_debug_test`); the number is the printout's "measured by
 /// re-running N sibling test binaries" in the same change, and the two
 /// numbers are meant to be read together.
-const BINARY_FLOOR: usize = 39;
+const BINARY_FLOOR: usize = 40;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///
