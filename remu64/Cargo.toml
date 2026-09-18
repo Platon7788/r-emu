@@ -31,7 +31,7 @@ proptest = { version = "1.11", default-features = false, features = [
 # pure build cost on every `cargo clippy --workspace --all-targets`, which is a
 # gate step. `cargo_bench_support` is what makes `cargo bench` work at all and
 # is not in the default set once the others are dropped.
-criterion = { version = "0.7", default-features = false, features = [
+criterion = { version = "0.8", default-features = false, features = [
     "cargo_bench_support",
 ] }
 
