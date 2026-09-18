@@ -31,6 +31,12 @@ pub const RDATA_RVA: u32 = 0x2000;
 pub const DATA_RVA: u32 = 0x3000;
 /// Where the relocation block goes.
 pub const RELOC_RVA: u32 = 0x4000;
+/// Where the exception directory (`.pdata`) goes: the relocation block's
+/// page, because no fixture carries both and [`SIZE_OF_IMAGE`] is a number
+/// other tests' messages quote. A fixture that did ask for both would be
+/// refused by `PeImage`'s overlapping-section check, by name, rather than
+/// have one table silently land on the other.
+pub const PDATA_RVA: u32 = RELOC_RVA;
 /// One past the last section.
 pub const SIZE_OF_IMAGE: u32 = 0x5000;
 
@@ -52,6 +58,7 @@ pub const IMAGE_REL_BASED_DIR64: u16 = 10;
 
 pub const DIRECTORY_EXPORT: usize = 0;
 pub const DIRECTORY_IMPORT: usize = 1;
+pub const DIRECTORY_EXCEPTION: usize = 3;
 pub const DIRECTORY_BASERELOC: usize = 5;
 pub const DIRECTORY_DELAY_IMPORT: usize = 13;
 
@@ -504,6 +511,24 @@ pub fn build_export_blob(
     }
 }
 
+/// Lay out an exception directory: one 12-byte `RUNTIME_FUNCTION` per entry,
+/// `(begin, end, unwind_info)` as three little-endian RVAs, in the order given.
+///
+/// Deliberately nothing more than that — no sorting, no bounds, no
+/// `UNWIND_INFO` behind the third RVA — so a test can build the malformed
+/// shapes (an unsorted table, a size that is not a multiple of 12 by pushing
+/// a byte onto the result) that a linker never emits and a reader must still
+/// refuse.
+pub fn build_exception_blob(entries: &[(u32, u32, u32)]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(entries.len() * 12);
+    for &(begin, end, unwind_info) in entries {
+        bytes.extend_from_slice(&begin.to_le_bytes());
+        bytes.extend_from_slice(&end.to_le_bytes());
+        bytes.extend_from_slice(&unwind_info.to_le_bytes());
+    }
+    bytes
+}
+
 /// One section as the builder will place it.
 pub struct Section {
     pub name: &'static str,
@@ -639,6 +664,22 @@ impl Fixture {
         ));
         self.directories
             .push((DIRECTORY_EXPORT, blob.directory_rva, blob.directory_size));
+        self
+    }
+
+    /// Add an exception directory from [`build_exception_blob`], in a `.pdata`
+    /// section at `rva`, with the directory's declared size exactly the blob's
+    /// length — so a blob one byte longer than a whole number of entries
+    /// declares a size the reader has to refuse.
+    pub fn exception_directory(mut self, rva: u32, blob: &[u8]) -> Self {
+        self.sections.push(Section::new(
+            ".pdata",
+            rva,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            blob.to_vec(),
+        ));
+        self.directories
+            .push((DIRECTORY_EXCEPTION, rva, blob.len() as u32));
         self
     }
 

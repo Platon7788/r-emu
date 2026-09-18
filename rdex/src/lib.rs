@@ -21,6 +21,7 @@ pub mod executor;
 pub mod fastcall;
 pub mod minidump_loader;
 pub mod minidump_memory;
+pub mod pe_exception;
 pub mod pe_exports;
 pub mod pe_image;
 pub mod pe_imports;
@@ -47,6 +48,7 @@ pub use executor::{FunctionExecutor, Win32CallOutcome};
 pub use fastcall::{ArgumentType, CallingConvention, FName, FString, MarshalledCall, ReturnKind};
 pub use minidump_loader::{MinidumpLoader, Wow64View};
 pub use minidump_memory::{MinidumpMemory, protection_to_permission};
+pub use pe_exception::{PeRuntimeFunction, lookup_runtime_function, read_pe_exception_directory};
 pub use pe_exports::{PeExport, PeExportTarget, read_pe_exports};
 pub use pe_image::{
     MappedSection, PeImage, RelocationKind, RelocationSite, TlsDirectory,

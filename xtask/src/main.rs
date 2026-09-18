@@ -188,6 +188,13 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // caps are not checked; unset, that would be a printed skip under a green
     // run, which is the one thing a census must not be allowed to do.
     ("RDEX_REQUIRE_STRUCTURE_CENSUS", "1"),
+    // `rdex/tests/pe_exception_host_oracle.rs`'s gate — hardening wave 3,
+    // task 4. Windows-only for the same reason as the PE oracles above it: its
+    // reference is this host's own unwinder, `RtlLookupFunctionTable` and
+    // `RtlLookupFunctionEntry` on a really mapped module, which nothing but
+    // Windows can be asked for. Unset on a Linux runner, every `.pdata`
+    // comparison would skip and the gate would still be green.
+    ("RDEX_REQUIRE_PE_EXCEPTION_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

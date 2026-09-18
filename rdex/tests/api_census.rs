@@ -864,7 +864,7 @@ fn every_strict_gate_reads_its_own_variable_name() {
             .expect("a .rs file has a stem")
             .to_string();
         // This file is excluded for the reason it excludes itself from the
-        // count: the meter is not part of what it measures. It reads a tenth
+        // count: the meter is not part of what it measures. It reads one more
         // variable, `RDEX_REQUIRE_API_CENSUS`, through a named constant rather
         // than a literal, and every message it prints interpolates that same
         // constant, so there is no second copy to drift.
@@ -905,9 +905,10 @@ fn every_strict_gate_reads_its_own_variable_name() {
         found.entry(name).or_default().insert(stem);
     }
 
-    // Nine, and the count is pinned rather than floored because these are gates
-    // on comparisons that already exist: a tenth is a new claim and an eighth
-    // is a comparison that stopped being gated.
+    // Ten, and the count is pinned rather than floored because these are gates
+    // on comparisons that already exist: an eleventh is a new claim and a ninth
+    // is a comparison that stopped being gated. Nine until hardening wave 3,
+    // task 4 added `RDEX_REQUIRE_PE_EXCEPTION_ORACLE` (pe_exception_host_oracle).
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -924,8 +925,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        9,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 9. Add the new \
+        10,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 10. Add the new \
          one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate \
          stopped being gated:\n{}",
         found.len(),

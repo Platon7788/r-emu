@@ -22,7 +22,7 @@
 //!   the `rdex/tests/*_oracle.rs` test function that compares that reading
 //!   against the host (or none), and the `bail!` text where `rdex` refuses the
 //!   directory by name. Presence is counted over [`PE_SAMPLE`]: the union of
-//!   the module lists the three PE host oracles already compare, read from
+//!   the module lists the four PE host oracles already compare, read from
 //!   `C:\Windows\System32` on this host.
 //! - **Minidump streams.** Every official `MINIDUMP_STREAM_TYPE` from
 //!   `ThreadListStream` (3) to `ThreadNamesStream` (24), same columns. Presence
@@ -257,11 +257,24 @@ const PE_TABLE: [Row; 16] = [
         "RESOURCE",
         "no reader: a guest calling FindResource/LoadString reaches an API shim, never the directory",
     ),
-    ignored(
-        3,
-        "EXCEPTION",
-        "no reader: .pdata / RUNTIME_FUNCTION unwind data is never consulted, so a guest that unwinds (RtlLookupFunctionEntry, __C_specific_handler) has nothing to find",
-    ),
+    Row {
+        id: 3,
+        name: "EXCEPTION",
+        readers: &[reader("src/pe_exception.rs", "read_pe_exception_directory")],
+        compared_by: &[
+            oracle(
+                "tests/pe_exception_host_oracle.rs",
+                "every_runtime_function_we_read_is_the_one_the_host_unwinds_with",
+            ),
+            oracle(
+                "tests/pe_exception_host_oracle.rs",
+                "our_lookup_and_the_hosts_agree_at_the_edges_of_every_sixty_fourth_function",
+            ),
+        ],
+        refusal: None,
+        status: Status::Compared,
+        note: "the table is read as the file stores it and compared entry for entry with RtlLookupFunctionTable; lookup_runtime_function is compared with RtlLookupFunctionEntry. Nothing in rdex/src consumes either yet — there is no RtlLookupFunctionEntry shim and UNWIND_INFO is never followed — so a guest that unwinds still has nothing to find; the reader is the first half",
+    },
     ignored(
         4,
         "SECURITY",
@@ -447,7 +460,7 @@ const STREAM_TABLE: [Row; 22] = [
     ignored(
         13,
         "FunctionTable",
-        "written in every fixture, MiniDumpNormal included (dynamic function tables registered with RtlAddFunctionTable); not read, and neither is the static .pdata it complements (PE row 3)",
+        "written in every fixture, MiniDumpNormal included (dynamic function tables registered with RtlAddFunctionTable); not read. The static .pdata it complements is read (PE row 3, pe_exception.rs, compared with the host unwinder); the dynamic tables in this stream are not",
     ),
     Row {
         id: 14,
@@ -530,7 +543,7 @@ const STREAM_TABLE: [Row; 22] = [
     },
 ];
 
-/// The three PE host oracles whose module lists the sample is the union of,
+/// The four PE host oracles whose module lists the sample is the union of,
 /// each with the `const` that *is* its list. Its own constant, not derived
 /// from [`PE_SAMPLE`]: the first draft of the reverse check read the oracle
 /// list off the sample, and dropping the one image
@@ -542,18 +555,22 @@ const STREAM_TABLE: [Row; 22] = [
 /// elsewhere in the file is not a compared image and must not be demanded of
 /// the sample. `pe_process_host_oracle.rs`'s `WOW64_MODULES` is deliberately
 /// not listed: those are the `SysWOW64` images of the PE32 experiment, and
-/// the census samples `System32`.
-const PE_ORACLES: [(&str, &str); 3] = [
+/// the census samples `System32`. `pe_exception_host_oracle.rs`'s list
+/// mirrors `pe_process_host_oracle.rs`'s entry for entry, so adding it added
+/// no image to the sample — it is listed so the union check reads that rather
+/// than trusts it.
+const PE_ORACLES: [(&str, &str); 4] = [
     ("tests/pe_image_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_process_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_symbolizer_host_oracle.rs", "MODULES"),
+    ("tests/pe_exception_host_oracle.rs", "REFERENCE_MODULES"),
 ];
 
 /// The images the PE half counts presence over: the union of the module lists
-/// the three PE host oracles already compare, so the census's denominator is
+/// the four PE host oracles already compare, so the census's denominator is
 /// the same set of files those comparisons are made on. Each entry names the
 /// oracle it is taken from and [`the_pe_sample_is_the_union_of_the_oracles_own_lists`]
-/// greps it out of that file, and greps every image the three oracles name
+/// greps it out of that file, and greps every image the four oracles name
 /// back out of the sample.
 const PE_SAMPLE: &[(&str, &str)] = &[
     (
@@ -601,30 +618,34 @@ const PE_SAMPLE: &[(&str, &str)] = &[
 /// Directories `rdex` reads or refuses by name: every `PE_TABLE` row whose
 /// status is not `ignored`.
 ///
-/// **7, measured 2026-09-17** by this test's own printout on the tree that
-/// added it: `EXPORT`, `IMPORT`, `BASERELOC` (compared), `DEBUG`, `TLS`,
-/// `DELAY_IMPORT` (read, not compared), `COM_DESCRIPTOR` (refused). Raise it in
-/// the commit that adds a reader; a floor below the count tolerates deleting
-/// one in silence, and the printout says `is N, measured M` when that is so.
-const PE_CLASSIFIED_FLOOR: usize = 7;
+/// **8, measured 2026-09-18** by this test's own printout on the tree that
+/// added `pe_exception.rs`: `EXPORT`, `IMPORT`, `EXCEPTION`, `BASERELOC`
+/// (compared), `DEBUG`, `TLS`, `DELAY_IMPORT` (read, not compared),
+/// `COM_DESCRIPTOR` (refused). It was 7 from 2026-09-17, when the file was
+/// added, until `EXCEPTION` got its reader. Raise it in the commit that adds a
+/// reader; a floor below the count tolerates deleting one in silence, and the
+/// printout says `is N, measured M` when that is so.
+const PE_CLASSIFIED_FLOOR: usize = 8;
 
 /// Directories present in at least one sample image and classified `ignored`.
 ///
 /// The number this census exists to keep at zero: a directory a real DLL
 /// carries that no code path reads or refuses is a claim nobody made. It is
-/// not zero on the day this lands, and this is the true number rather than a
-/// green run: **5, measured 2026-09-17** over the nine `PE_SAMPLE` images —
-/// indices **2 `RESOURCE` (9/9), 3 `EXCEPTION` (9/9), 4 `SECURITY` (8/9 —
-/// `esent.dll` is unsigned), 10 `LOAD_CONFIG` (9/9), 12 `IAT` (8/9 —
-/// `ntdll.dll` imports nothing)**. `BOUND_IMPORT` (11), `ARCHITECTURE` (7),
-/// `GLOBALPTR` (8) and `RESERVED` (15) are ignored too but present in no
-/// sample image, so they do not count against the cap; they would the day a
-/// sample carries one.
+/// not zero, and this is the true number rather than a green run: **4,
+/// measured 2026-09-18** over the nine `PE_SAMPLE` images — indices **2
+/// `RESOURCE` (9/9), 4 `SECURITY` (8/9 — `esent.dll` is unsigned), 10
+/// `LOAD_CONFIG` (9/9), 12 `IAT` (8/9 — `ntdll.dll` imports nothing)**. It
+/// was 5 when the file landed on 2026-09-17; 3 `EXCEPTION` (9/9) left the
+/// list when `pe_exception.rs` gave it a reader and
+/// `pe_exception_host_oracle.rs` compared that reader with the host's
+/// unwinder. `BOUND_IMPORT` (11), `ARCHITECTURE` (7), `GLOBALPTR` (8) and
+/// `RESERVED` (15) are ignored too but present in no sample image, so they do
+/// not count against the cap; they would the day a sample carries one.
 ///
 /// Lower it in the commit that adds a reader or a refusal. A cap above the
 /// measurement tolerates a new ignored directory in silence, and the printout
 /// says `is N, measured M` when that is so.
-const PE_IGNORED_CAP: usize = 5;
+const PE_IGNORED_CAP: usize = 4;
 
 /// Streams `rdex` reads or refuses by name: every `STREAM_TABLE` row whose
 /// status is not `ignored`.
@@ -976,14 +997,14 @@ fn the_pe_sample_is_the_union_of_the_oracles_own_lists() {
         missing.join("\n")
     );
 
-    // The other direction: the union of what the three oracles name is the
+    // The other direction: the union of what the oracles name is the
     // sample. The oracle list is PE_ORACLES, fixed, and every entry's `from`
     // must be one of them — a sample that stopped naming an oracle would
     // otherwise stop scanning it.
     for (path, from) in PE_SAMPLE {
         assert!(
             PE_ORACLES.iter().any(|(file, _)| file == from),
-            "{path} is attributed to {from}, which is not one of the three PE oracles"
+            "{path} is attributed to {from}, which is not one of the PE oracles in PE_ORACLES"
         );
     }
     let sampled: BTreeSet<String> = PE_SAMPLE
@@ -1349,7 +1370,7 @@ mod census {
         let pe = pe_presence();
         assert_eq!(pe.images, PE_SAMPLE.len(), "every sample image must load");
         text.push_str(&format!(
-            "structure-census: PE data directories, over {} sample images (the union of the pe_image, pe_process and pe_symbolizer host oracles' module lists):\n",
+            "structure-census: PE data directories, over {} sample images (the union of the pe_image, pe_process, pe_symbolizer and pe_exception host oracles' module lists):\n",
             pe.images
         ));
         let (pe_classified, pe_ignored) = print_table(&mut text, &PE_TABLE, "index", |id| {
