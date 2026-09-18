@@ -252,13 +252,15 @@ fn get_module_handle_ex(call: &mut ApiCall<'_>, wide: bool) -> Result<u64> {
 }
 
 /// The module whose mapped range contains `address` — the reverse lookup
-/// `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` asks for.
+/// `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` asks for, and the one
+/// `RtlLookupFunctionEntry` ([`super::unwind`]) starts from: which image's
+/// `.pdata` a `ControlPc` is to be looked up in is this question.
 ///
 /// A module the dump recorded with a zero `size` can only match at its exact
 /// base, which is a narrower answer than Windows would give and the safe
 /// direction: it fails to find a module rather than claiming an address
 /// belongs to one whose extent nobody wrote down.
-fn module_containing(call: &ApiCall<'_>, address: u64) -> Option<u64> {
+pub(super) fn module_containing(call: &ApiCall<'_>, address: u64) -> Option<u64> {
     call.state()
         .modules
         .iter()

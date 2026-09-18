@@ -201,6 +201,7 @@ pub mod task_memory;
 pub mod teb;
 pub mod tls;
 pub mod trampoline;
+pub mod unwind;
 pub mod virtual_memory;
 
 use std::collections::HashMap;
@@ -238,6 +239,7 @@ pub use trampoline::{
     DEFAULT_TRAMPOLINE_BASE, DEFAULT_TRAMPOLINE_REGION_SIZE, DEFAULT_TRAMPOLINE_SLOTS,
     TRAMPOLINE_STRIDE, Trampolines,
 };
+pub use unwind::{UnwindTable, UnwindTables};
 pub use virtual_memory::{
     ALLOCATION_GRANULARITY, DEFAULT_VIRTUAL_BASE, MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_PRIVATE,
     MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION_SIZE, VirtualRegions,
@@ -344,6 +346,14 @@ pub struct WinEnvState {
     /// knows what is *mapped*; only this knows what is *reserved*, which is the
     /// difference between a page that faults and a page that does not exist.
     pub virtual_memory: VirtualRegions,
+    /// Each module's `.pdata`, read out of guest memory the first time
+    /// `RtlLookupFunctionEntry` is asked about an address in it and kept for
+    /// the life of the environment, keyed by module base.
+    ///
+    /// Nothing invalidates it: a module in a dump does not move, and the
+    /// table is a function of the bytes at a base in [`modules`](Self::modules),
+    /// which is itself a snapshot. See [`unwind`] for the argument.
+    pub unwind_tables: UnwindTables,
 }
 
 impl WinEnvState {
@@ -727,6 +737,7 @@ impl WindowsEnvironment {
                     .expect("x64 is an architecture rdex has a TEB layout for"),
                 modules: Vec::new(),
                 virtual_memory: VirtualRegions::new(),
+                unwind_tables: UnwindTables::new(),
             },
             layout: AddressSpaceLayout::for_architecture(ProcessArchitecture::X64)
                 .expect("the x64 layout is validated by rdex's own tests"),
@@ -1311,6 +1322,16 @@ impl WindowsEnvironment {
             "RtlNtStatusToDosError",
             ShimAbi::stdcall(1),
             ntstatus::rtl_nt_status_to_dos_error,
+        )?;
+        // `PRUNTIME_FUNCTION RtlLookupFunctionEntry(DWORD64 ControlPc, PDWORD64 ImageBase, PUNWIND_HISTORY_TABLE HistoryTable)`
+        // — an ntdll export that kernel32 forwards, and the first row with no
+        // 32-bit callee: x86 has no `.pdata`, and no 32-bit system DLL or x86
+        // import library carries the name (measured; see [`shim_abi`]). The
+        // handler refuses a 32-bit call by name, so the row carries no count.
+        self.register(
+            "RtlLookupFunctionEntry",
+            ShimAbi::X64Only,
+            unwind::rtl_lookup_function_entry,
         )?;
 
         self.register(

@@ -51,6 +51,15 @@
 //! pops, so the pop is zero whatever the arity is: there is no count that can
 //! be wrong, and writing one down would be an unchecked number sitting beside
 //! checked ones.
+//!
+//! The [`X64Only`](ShimAbi::X64Only) rows carry no count for a third reason:
+//! there is no 32-bit callee at all. `RtlLookupFunctionEntry` is the first —
+//! x86 has no `.pdata`, and the name occurs in no x86 import library of the
+//! SDK and in neither `SysWOW64\ntdll.dll` nor `SysWOW64\kernel32.dll`
+//! (measured 2026-09-18, this host) — so the link check has nothing to look
+//! up, and instead checks the *absence*: a name registered as 64-bit-only
+//! that the x86 libraries do decorate is a wrong registration, the same as a
+//! count that disagrees.
 
 /// The size of one 32-bit argument slot.
 const SLOT: u64 = 4;
@@ -58,7 +67,7 @@ const SLOT: u64 = 4;
 /// Which convention an emulated import's *callee* was declared with, and
 /// therefore who pops its arguments.
 ///
-/// Only the two conventions this crate's shim set contains. There is no
+/// Only the conventions this crate's shim set contains. There is no
 /// `Fastcall`/`Thiscall` variant because no emulated import is one: a Win32 API
 /// is `__stdcall` and the CRT is `__cdecl`. Adding one later is a variant here
 /// and a compile error at every `match`, which is the point of it being an
@@ -84,6 +93,19 @@ pub enum ShimAbi {
     /// `__cdecl`: the **caller** pops, so the trampoline pops nothing and the
     /// arity does not enter into it.
     Cdecl,
+    /// An export that exists only in the 64-bit system DLLs, so there is no
+    /// 32-bit callee whose stack discipline this could describe.
+    ///
+    /// In a 64-bit guest nothing pops anything, as for every other row. In a
+    /// 32-bit guest the handler refuses the call by name before any stack
+    /// arithmetic: the guest cannot have imported the name from any 32-bit
+    /// DLL — it is in none — so the only way it reaches the trampoline is
+    /// through this layer's `GetProcAddress`, which resolves by name alone,
+    /// and Windows would have answered that lookup with `NULL`. Returning a
+    /// value there would model a function the 32-bit host does not have, and
+    /// popping any number of bytes for it would be a number checked against
+    /// nothing.
+    X64Only,
 }
 
 impl ShimAbi {
@@ -97,10 +119,11 @@ impl ShimAbi {
     /// Zero for `__cdecl`, where the caller pops, and `4 * argc` for
     /// `__stdcall`. In a 64-bit guest nothing pops anything — Win64 has no
     /// callee-pop convention — which is why this is asked only on the 32-bit
-    /// path.
+    /// path. Zero for a 64-bit-only export too, and never reached for one: its
+    /// handler has refused the 32-bit call before the pop is computed.
     pub fn callee_pop_bytes(self) -> u64 {
         match self {
-            ShimAbi::Cdecl => 0,
+            ShimAbi::Cdecl | ShimAbi::X64Only => 0,
             ShimAbi::Stdcall { argc } => SLOT * u64::from(argc),
         }
     }
@@ -108,11 +131,11 @@ impl ShimAbi {
     /// The declared argument count, for the convention that has one that
     /// matters.
     ///
-    /// `None` for `__cdecl`; see the module docs for why that is not an
-    /// omission.
+    /// `None` for `__cdecl` and for a 64-bit-only export; see the module docs
+    /// for why neither is an omission.
     pub fn argc(self) -> Option<u8> {
         match self {
-            ShimAbi::Cdecl => None,
+            ShimAbi::Cdecl | ShimAbi::X64Only => None,
             ShimAbi::Stdcall { argc } => Some(argc),
         }
     }
@@ -130,6 +153,17 @@ mod tests {
         assert_eq!(ShimAbi::stdcall(0).callee_pop_bytes(), 0);
         assert_eq!(ShimAbi::stdcall(3).callee_pop_bytes(), 12);
         assert_eq!(ShimAbi::stdcall(5).argc(), Some(5));
+        assert_eq!(ShimAbi::X64Only.callee_pop_bytes(), 0);
+        assert_eq!(ShimAbi::X64Only.argc(), None);
+    }
+
+    /// Three rows that pop nothing in a 32-bit guest are three different
+    /// answers: a checked count of zero, a caller-pop convention, and no
+    /// 32-bit callee at all. The link check treats each differently.
+    #[test]
+    fn a_64_bit_only_export_is_neither_a_cdecl_nor_a_zero_argument_stdcall() {
+        assert_ne!(ShimAbi::X64Only, ShimAbi::Cdecl);
+        assert_ne!(ShimAbi::X64Only, ShimAbi::stdcall(0));
     }
 
     /// A zero-argument `__stdcall` and a `__cdecl` pop the same number of

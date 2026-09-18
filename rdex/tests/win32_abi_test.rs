@@ -318,6 +318,45 @@ fn a_cdecl_shim_pops_nothing_and_the_guest_cleans_up() {
     );
 }
 
+/// A 64-bit-only export, called from a 32-bit guest, fails the run naming the
+/// fact — before any stack arithmetic, so there is no pop to measure and no
+/// value to misread.
+///
+/// `RtlLookupFunctionEntry` is registered [`ShimAbi::X64Only`] because no
+/// 32-bit system DLL exports it (x86 has no `.pdata`); a 32-bit guest can only
+/// have reached its trampoline through this layer's name-only `GetProcAddress`,
+/// where Windows would have answered `NULL`. The refusal is the honest answer
+/// and the message says why.
+#[test]
+fn a_64_bit_only_export_refuses_a_32_bit_caller_by_name() {
+    let mut executor = executor();
+    let abi = executor
+        .windows_environment()
+        .unwrap()
+        .registered_abis()
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("RtlLookupFunctionEntry"))
+        .expect("RtlLookupFunctionEntry is registered")
+        .1;
+    assert_eq!(
+        abi,
+        ShimAbi::X64Only,
+        "the convention under test is the one `register_defaults` chose"
+    );
+    let target = trampoline(&mut executor, "RtlLookupFunctionEntry");
+    let body = body_measuring_stack_drift(target, &[0, 0, 0, 0]);
+
+    let error = run(&mut executor, &body)
+        .expect_err("a 32-bit call of a 64-bit-only export must fail the run")
+        .to_string();
+    for needle in ["RtlLookupFunctionEntry", "32-bit guest", ".pdata", "NULL"] {
+        assert!(
+            error.contains(needle),
+            "the refusal must name the API, the guest width, the missing table and what Windows would have answered; it says: {error}"
+        );
+    }
+}
+
 /// The arguments themselves: a 32-bit shim reads them from 4-byte stack slots
 /// starting at `[ESP+4]`, not from ECX/RDX/R8/R9, which a 32-bit caller never
 /// wrote.

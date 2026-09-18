@@ -37,7 +37,13 @@
 //! them: every `ShimAbi::Stdcall { argc }` must appear as `_Name@{4*argc}`, and
 //! every `ShimAbi::Cdecl` must appear **undecorated and with no decorated form
 //! anywhere** — which is what `__cdecl` looks like, and is a two-sided check
-//! rather than an absence that could just mean "not present".
+//! rather than an absence that could just mean "not present". A
+//! `ShimAbi::X64Only` row must appear in **neither** form — it claims no
+//! 32-bit callee exists, and an x86 library that carries the name in either
+//! shape is that callee — **and** must be an export of this host's 64-bit
+//! `ntdll.dll`, because absence alone is also what a misspelling looks like.
+//! The count of such rows is pinned, not floored, because each is a separate
+//! claim.
 //!
 //! The list checked is not transcribed here. It is
 //! [`WindowsEnvironment::registered_abis`], asked of a live environment, so
@@ -312,6 +318,36 @@ mod counts {
         }
     }
 
+    /// The presence half of the `X64Only` check: `GetProcAddress` on this
+    /// process's own 64-bit `ntdll.dll`, which is where every such export
+    /// lives (`kernel32`'s copy of `RtlLookupFunctionEntry` is a forwarder to
+    /// it). Declared here rather than pulled in as a dependency, as the
+    /// placement half does with its own three calls.
+    fn host_ntdll_exports(name: &str) -> bool {
+        #[allow(non_snake_case)]
+        mod ntdll {
+            unsafe extern "system" {
+                pub fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
+                pub fn GetProcAddress(
+                    module: *mut core::ffi::c_void,
+                    name: *const u8,
+                ) -> *const core::ffi::c_void;
+            }
+        }
+        let wide: Vec<u16> = "ntdll.dll"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let narrow = std::ffi::CString::new(name).expect("an export name has no NUL");
+        // SAFETY: both strings are NUL-terminated by construction; ntdll is
+        // mapped in every Windows process and the handle is checked.
+        unsafe {
+            let module = ntdll::GetModuleHandleW(wide.as_ptr());
+            assert!(!module.is_null(), "every Windows process has ntdll mapped");
+            !ntdll::GetProcAddress(module, narrow.as_ptr() as *const u8).is_null()
+        }
+    }
+
     /// Every implemented shim and the ABI it was registered with, asked of a
     /// real environment rather than transcribed.
     fn registered() -> Vec<(String, ShimAbi)> {
@@ -367,13 +403,14 @@ mod counts {
         let shims = registered();
         assert!(
             shims.len() >= 159,
-            "the environment registers 165 shims but only {} came back with an ABI — a check \
+            "the environment registers 166 shims but only {} came back with an ABI — a check \
              over an empty list agrees with everything",
             shims.len()
         );
 
         let mut confirmed_stdcall = 0usize;
         let mut confirmed_cdecl = 0usize;
+        let mut confirmed_x64_only = 0usize;
         let mut unresolved: Vec<String> = Vec::new();
         let mut wrong: Vec<String> = Vec::new();
 
@@ -429,6 +466,31 @@ mod counts {
                         ));
                     }
                 }
+                ShimAbi::X64Only => {
+                    // Two-sided, like the `__cdecl` arm. The *absence* half: a
+                    // 64-bit-only export has no `_Name@N` and no `_Name` in
+                    // any x86 import library, because no 32-bit DLL exports
+                    // it; one that does is a registration hiding a real count
+                    // behind "no callee". The *presence* half: the name is a
+                    // real export of this host's 64-bit `ntdll.dll` — absence
+                    // alone would also confirm a misspelling, which is in no
+                    // library of any width.
+                    if let Some(seen) = decorations.decorated.get(name.as_str()) {
+                        wrong.push(format!(
+                            "{name}: registered as a 64-bit-only export, but the host's x86 import libraries decorate it {seen:?} — it has a 32-bit callee and a count, and the registration must carry that count"
+                        ));
+                    } else if decorations.undecorated.contains(name.as_str()) {
+                        wrong.push(format!(
+                            "{name}: registered as a 64-bit-only export, but the host's x86 import libraries carry `_{name}` undecorated — it has a 32-bit __cdecl callee"
+                        ));
+                    } else if !host_ntdll_exports(name) {
+                        wrong.push(format!(
+                            "{name}: registered as a 64-bit-only export, and it is absent from the x86 import libraries — but this host's 64-bit ntdll.dll does not export it either, so the name is not a Windows export of any width"
+                        ));
+                    } else {
+                        confirmed_x64_only += 1;
+                    }
+                }
             }
         }
 
@@ -470,10 +532,17 @@ mod counts {
             "only {confirmed_cdecl} __cdecl classifications were confirmed against the host; the \
              crate registers 35"
         );
+        // Pinned rather than floored: a 64-bit-only row is a claim that no
+        // 32-bit callee exists, and a second one is a second such claim that
+        // needs its own measurement written beside it. One since hardening
+        // wave 4 task 3 — `RtlLookupFunctionEntry`.
+        assert_eq!(
+            confirmed_x64_only, 1,
+            "{confirmed_x64_only} 64-bit-only registrations were confirmed absent from the x86 import libraries; the crate registers exactly one (RtlLookupFunctionEntry)"
+        );
 
         eprintln!(
-            "win32 argument counts: {confirmed_stdcall} __stdcall and {confirmed_cdecl} __cdecl \
-             registrations confirmed against {} import libraries; {} unresolved",
+            "win32 argument counts: {confirmed_stdcall} __stdcall and {confirmed_cdecl} __cdecl registrations confirmed against {} import libraries, {confirmed_x64_only} 64-bit-only registration confirmed absent from them; {} unresolved",
             decorations.libraries,
             unresolved.len()
         );

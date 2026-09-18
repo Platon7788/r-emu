@@ -215,6 +215,13 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // written from inside a vectored exception handler that `RaiseException`
     // reached, so the exception stream compared is one this process raised.
     ("RDEX_REQUIRE_MINIDUMP_EXCEPTION_ORACLE", "1"),
+    // `rdex/tests/unwind_host_oracle.rs`'s gate — hardening wave 4, task 3.
+    // Windows-only for the reason the `.pdata` oracle above is: its reference
+    // is this host's own `RtlLookupFunctionEntry`, called on four really
+    // mapped `System32` modules at the same addresses the shim is asked about
+    // under the emulator. Unset on a Linux runner, every probe would skip and
+    // the shim would be measured against nothing while the gate stayed green.
+    ("RDEX_REQUIRE_UNWIND_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

@@ -663,7 +663,12 @@ fn report(text: &str) {
 /// Removing a shim is removing a claim: it is a row out of the list
 /// `remu64-coverage --imports --have` is driven from. So it is red, and a
 /// deliberate removal moves this number with the reason beside it.
-const POPULATION_FLOOR: usize = 165;
+///
+/// **166** since hardening wave 4 task 3 (2026-09-18), which registered
+/// `RtlLookupFunctionEntry`; measured by this file's own printout in the same
+/// change, and [`NEVER_CALLED_CEILING`] did not move because the shim's host
+/// oracle (`unwind_host_oracle.rs`) calls it by name.
+const POPULATION_FLOOR: usize = 166;
 
 /// The floor on how many sibling test binaries this file re-runs.
 ///
@@ -679,7 +684,14 @@ const POPULATION_FLOOR: usize = 165;
 /// still passes while silently tolerating the loss of two binaries. The two are
 /// `mode32_disassembly_test` and `handler_trace_loop`. Raise this in the same
 /// commit that adds a test file under `rdex/tests/`.
-const BINARY_FLOOR: usize = 21;
+///
+/// And it sat at 21 against a measured 28 at the base of hardening wave 4
+/// (`d85cd43`): seven test files had been added since without this line
+/// moving — the same drift, seven binaries wide. **29** since wave 4 task 3
+/// (2026-09-18), which added `unwind_host_oracle.rs`; the number is the
+/// printout's "measured by re-running N sibling test binaries" in the same
+/// change.
+const BINARY_FLOOR: usize = 29;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///
@@ -935,7 +947,9 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // widened the `const` shape to `pub const` / `static` / `pub static`
     // and moved `peb_cross_format_oracle.rs` from a literal read of
     // `RDEX_REQUIRE_MINIDUMP_ORACLE` to a const of the same name: thirteen
-    // before and after, measured.
+    // before and after, measured. Fourteen since wave 4 task 3:
+    // `RDEX_REQUIRE_UNWIND_ORACLE` (a literal read), the gate of the
+    // `RtlLookupFunctionEntry` shim's host comparison.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -952,8 +966,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        13,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 13. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        14,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 14. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")
