@@ -117,16 +117,25 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // and the gate would still be green.
     //
     // **It gates two files, not one**: `rdex/tests/peb_cross_format_oracle.rs`
-    // reads the same variable for the dump half of the X8 comparison, where a
+    // names the same variable for the dump half of the X8 comparison, where a
     // skip loses the whole point of the file — one input format checked out of
     // two. Naming only the first file here is how the second one's skip becomes
     // invisible to whoever is reading this list to decide what the gate proves.
+    // Recounted in hardening wave 4, when the second file's private gate joined
+    // the first's in `dump_fixture::skip_unless_windows_x64`: still two files,
+    // and now one reader — each hands the fixture this name as a `const`, and
+    // the fixture is the only `env::var` call. `rdex/tests/api_census.rs`
+    // counts both spellings and attributes this variable to both files.
     //
-    // On *this* host both readers are `#[cfg_attr(.., allow(dead_code))]` and so
-    // inert, which is deliberate and is now sound: the module-level `#[cfg]` has
-    // already decided, and each comparison module's `const COMPILED` tie makes
-    // its compilation a build-time proof, which is stronger than a runtime
-    // variable. The variable is what covers the *other* hosts.
+    // On *this* host both files' gate functions are
+    // `#[cfg_attr(.., allow(dead_code))]` and so inert, which is deliberate and
+    // is sound: the module-level `#[cfg]` has already decided, and each
+    // comparison module's `const COMPILED` tie makes its compilation a
+    // build-time proof, which is stronger than a runtime variable. (Until wave
+    // 4 that sentence was true of only one of the two: the PEB oracle's cases
+    // still called its gate at run time, an always-true condition under the
+    // `#[cfg]` that had already admitted them.) The variable is what covers the
+    // *other* hosts.
     ("RDEX_REQUIRE_MINIDUMP_ORACLE", "1"),
     // `rdex/tests/pe_process_host_oracle.rs`'s gate — Stage 5.6. The **fifth**
     // Windows-only entry (the minidump one above landed in the same batch and

@@ -13,10 +13,15 @@
 //! to write dumps, one of them with an exception record. Four copies of an FFI
 //! block whose one real hazard is a **packing** mistake (see
 //! [`CALLBACK_TYPE_OFFSET`] and [`MINIDUMP_EXCEPTION_INFORMATION`]) is four
-//! places to make it; this is one. (One older copy is still outside it:
-//! `peb_cross_format_oracle.rs` writes its own dumps with a null callback —
-//! the next hygiene pass moves it here and routes its gate through
-//! [`skip_unless_windows_x64`].)
+//! places to make it; this is one. The last private copy —
+//! `peb_cross_format_oracle.rs`, which wrote its dump with a null callback —
+//! joined in hardening wave 4, once a dump written through [`write_dump`] with
+//! no ranges was measured to carry the same stream set as one written with no
+//! callback at all. Every dump of *this* process an `rdex` test reads is
+//! written here, with one exception it has to name: `wow64_host_oracle.rs`
+//! keeps a private writer because it dumps a *child* process, and it uses
+//! that same writer once on itself. The i686 child programs (`win32_fixture/`,
+//! `wow64_probe/`) are separate binaries this crate's fixture cannot serve.
 //!
 //! Like `pe_fixture/`, it is a `mod dump_fixture;` in each test that uses it —
 //! a separate copy compiled into each binary, not a shared crate.
@@ -187,17 +192,24 @@ mod dumps {
     pub const MINIDUMP_WITH_FULL_MEMORY: u32 = 0x2;
     pub const MINIDUMP_WITH_HANDLE_DATA: u32 = 0x4;
     pub const MINIDUMP_WITH_UNLOADED_MODULES: u32 = 0x20;
+    /// What puts the PEB and every thread's TEB into the file — the flag the
+    /// cross-format PEB comparison exists on.
+    pub const MINIDUMP_WITH_PROCESS_THREAD_DATA: u32 = 0x100;
     pub const MINIDUMP_WITH_FULL_MEMORY_INFO: u32 = 0x800;
     pub const MINIDUMP_WITH_THREAD_INFO: u32 = 0x1000;
     pub const MINIDUMP_WITH_TOKEN_INFORMATION: u32 = 0x4_0000;
 
     /// Every flag above, by name, for the check below.
-    const DUMP_TYPE_FLAGS: [(&str, u32); 6] = [
+    const DUMP_TYPE_FLAGS: [(&str, u32); 7] = [
         ("MiniDumpWithFullMemory", MINIDUMP_WITH_FULL_MEMORY),
         ("MiniDumpWithHandleData", MINIDUMP_WITH_HANDLE_DATA),
         (
             "MiniDumpWithUnloadedModules",
             MINIDUMP_WITH_UNLOADED_MODULES,
+        ),
+        (
+            "MiniDumpWithProcessThreadData",
+            MINIDUMP_WITH_PROCESS_THREAD_DATA,
         ),
         ("MiniDumpWithFullMemoryInfo", MINIDUMP_WITH_FULL_MEMORY_INFO),
         ("MiniDumpWithThreadInfo", MINIDUMP_WITH_THREAD_INFO),

@@ -59,7 +59,10 @@
 //!
 //! The dump is built once in a `OnceLock` on whichever test thread gets there
 //! first, and lives in a per-run directory under `CARGO_TARGET_TMPDIR`; see
-//! `dump_fixture::dump_directory`.
+//! `dump_fixture::dump_directory`. A build that fails is kept as a failure,
+//! not retried: every later test fails naming the first failure rather than
+//! raising a second exception into a handler that has already counted one
+//! (see `fixture()`).
 //!
 //! # `unsafe`
 //!
@@ -107,7 +110,7 @@ mod oracle {
     use rdex::minidump_loader::{ExceptionRecord, MinidumpLoader};
     use std::ffi::c_void;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     use super::dump_fixture::{
@@ -207,38 +210,17 @@ mod oracle {
     /// (caught — the handler must not unwind through `RaiseException`).
     static HANDLER_FAILED: AtomicBool = AtomicBool::new(false);
     /// The `ExceptionAddress` the handler saw, as the reference for what the
-    /// dump must carry.
-    static SEEN_ADDRESS: AtomicU32Pair = AtomicU32Pair::new();
+    /// dump must carry. An atomic rather than a lock because the handler runs
+    /// inside `RaiseException` and must not take a lock it cannot be sure is
+    /// free; `AtomicU64` is native on every x86-64 host, which is the only
+    /// kind this module compiles on.
+    static SEEN_ADDRESS: AtomicU64 = AtomicU64::new(0);
     /// The `ExceptionFlags` the handler saw — the host's, not
     /// [`RAISED_FLAGS`]; see there.
     static SEEN_FLAGS: AtomicU32 = AtomicU32::new(0);
     /// How many times the handler saw the code — once, or the vectored chain
     /// is doing something this test does not understand.
     static HANDLER_HITS: AtomicU32 = AtomicU32::new(0);
-
-    /// A `u64` in two atomics, because the handler must not take a lock it
-    /// cannot be sure is free and there is no `AtomicU64` need beyond this.
-    struct AtomicU32Pair {
-        low: AtomicU32,
-        high: AtomicU32,
-    }
-
-    impl AtomicU32Pair {
-        const fn new() -> Self {
-            AtomicU32Pair {
-                low: AtomicU32::new(0),
-                high: AtomicU32::new(0),
-            }
-        }
-        fn store(&self, value: u64) {
-            self.low.store(value as u32, Ordering::Relaxed);
-            self.high.store((value >> 32) as u32, Ordering::Relaxed);
-        }
-        fn load(&self) -> u64 {
-            u64::from(self.low.load(Ordering::Relaxed))
-                | (u64::from(self.high.load(Ordering::Relaxed)) << 32)
-        }
-    }
 
     /// The vectored handler. Answers [`RAISED_CODE`] only — writes the dump
     /// with the pointers it was handed and resumes — and passes everything
@@ -256,7 +238,7 @@ mod oracle {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         HANDLER_HITS.fetch_add(1, Ordering::Relaxed);
-        SEEN_ADDRESS.store(record.ExceptionAddress as u64);
+        SEEN_ADDRESS.store(record.ExceptionAddress as u64, Ordering::Relaxed);
         SEEN_FLAGS.store(record.ExceptionFlags, Ordering::Relaxed);
 
         let path = match DUMP_PATH.try_lock() {
@@ -346,7 +328,7 @@ mod oracle {
                 DUMP_WRITTEN.load(Ordering::Relaxed),
                 "RaiseException returned but the handler never wrote the dump"
             );
-            let exception_address = SEEN_ADDRESS.load();
+            let exception_address = SEEN_ADDRESS.load(Ordering::Relaxed);
             assert_ne!(
                 exception_address, 0,
                 "the host reported a null ExceptionAddress for a software exception"
@@ -381,10 +363,34 @@ mod oracle {
         }
     }
 
-    static FIXTURE: OnceLock<Fixture> = OnceLock::new();
+    /// Built once — and, if the build fails, *failed* once.
+    ///
+    /// `OnceLock::get_or_init` leaves the cell empty when its initialiser
+    /// panics, so the next test to ask would run [`Fixture::build`] again:
+    /// a second `RaiseException` into a handler whose `HANDLER_HITS` already
+    /// says one, failing on "must see the raised exception exactly once" — a
+    /// diagnosis of the vectored chain, when the only thing wrong is
+    /// whatever failed the first time. Then a third, and so on for every
+    /// test in the binary, each with its own wrong story. So the first
+    /// outcome is what is cached, failure included, and every later test
+    /// fails naming it.
+    static FIXTURE: OnceLock<Result<Fixture, String>> = OnceLock::new();
 
     fn fixture() -> &'static Fixture {
-        FIXTURE.get_or_init(Fixture::build)
+        match FIXTURE.get_or_init(|| {
+            std::panic::catch_unwind(Fixture::build).map_err(|payload| {
+                payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "a panic that carried no message".to_string())
+            })
+        }) {
+            Ok(fixture) => fixture,
+            Err(first) => panic!(
+                "the fixture this test reads did not build, and it is not rebuilt (a second RaiseException into the same handler would only produce a second, misleading failure); the first failure was: {first}"
+            ),
+        }
     }
 
     /// Where `RaiseException` lives. `kernel32.dll` exports it and forwards

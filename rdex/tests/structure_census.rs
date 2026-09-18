@@ -586,8 +586,9 @@ const PE_ORACLES: [(&str, &str); 4] = [
 /// the four PE host oracles already compare, so the census's denominator is
 /// the same set of files those comparisons are made on. Each entry names the
 /// oracle it is taken from and [`the_pe_sample_is_the_union_of_the_oracles_own_lists`]
-/// greps it out of that file, and greps every image the four oracles name
-/// back out of the sample.
+/// greps it out of that oracle's list constant (the one [`PE_ORACLES`] names,
+/// not the whole file), and greps every image the four lists name back out of
+/// the sample.
 const PE_SAMPLE: &[(&str, &str)] = &[
     (
         "C:\\Windows\\System32\\wintrust.dll",
@@ -995,12 +996,25 @@ fn dll_names_in(text: &str) -> BTreeSet<String> {
 /// quietly fall behind an oracle that grew a module.
 #[test]
 fn the_pe_sample_is_the_union_of_the_oracles_own_lists() {
+    // Forward: every sample image is in the *list* of the oracle it names —
+    // the same `list_constant` slice the reverse half reads, not the whole
+    // file. Until hardening wave 4 this half scanned the file, so a
+    // `"kernel32.dll"` handed to a helper (`pe_symbolizer_host_oracle.rs`
+    // builds its fixtures with one) would have vouched for a sample entry the
+    // oracle never compares; the reverse half was already list-only and the
+    // two halves disagreed about what "names" meant.
     let mut missing = Vec::new();
     for (path, from) in PE_SAMPLE {
         let basename = path.rsplit('\\').next().expect("a path");
-        let needle = format!("{basename}\"");
-        if !rdex_source(from).contains(&needle) {
-            missing.push(format!("{path}: `{needle}` is not in {from}"));
+        let Some((_, list)) = PE_ORACLES.iter().find(|(file, _)| file == from) else {
+            // Reported by the attribution check below, with the better message.
+            continue;
+        };
+        let text = rdex_source(from);
+        if !dll_names_in(list_constant(&text, from, list)).contains(basename) {
+            missing.push(format!(
+                "{path}: `{basename}` is not in {from}'s `{list}` (a mention elsewhere in the file is not a compared image)"
+            ));
         }
     }
     let mut names: Vec<&str> = PE_SAMPLE.iter().map(|(path, _)| *path).collect();

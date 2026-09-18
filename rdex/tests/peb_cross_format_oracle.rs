@@ -66,12 +66,18 @@
 //!
 //! `rdex/src` is `#![deny(unsafe_code)]` with exactly one `#[allow]`ed block and
 //! nothing here changes that. `tests/` is a separate crate and is deliberately
-//! exempt: calling `MiniDumpWriteDump` on this process is the point of the dump
-//! half.
+//! exempt: the dump half asks the host for its own image base, and the writer
+//! it reads the dump from is `dump_fixture/` — the copy of the
+//! `MiniDumpWriteDump` call every self-dumping `rdex` test shares (the WOW64
+//! oracle keeps its own for the child process it dumps). Until hardening wave 4
+//! this file kept the last private copy, with a null callback where the fixture
+//! offers one; the two produce the same stream set (measured, see
+//! `dump_half::shared_dump`), so the fixture's `write_dump` with no extra
+//! ranges carries the same streams; the bytes differ where a live process
+//! differs between two writes, which nothing this oracle asserts depends on.
 
+mod dump_fixture;
 mod pe_fixture;
-
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pe_fixture::{Fixture, IMAGE_REL_BASED_ABSOLUTE, PREFERRED_BASE_64, Section, TEXT_RVA};
 use rdex::process_trait::ProcessTrait;
@@ -335,46 +341,29 @@ fn the_teb_names_the_peb_at_the_offset_this_architecture_reads() {
 // skip and a pass print the identical `ok`.
 // ---------------------------------------------------------------------------
 
-static ORACLE_SKIPPED: AtomicUsize = AtomicUsize::new(0);
+/// The strict-mode variable — **shared with `minidump_host_oracle.rs`**, not
+/// this file's own: both files' references are `MiniDumpWriteDump` on this
+/// live process, and `xtask`'s `ORACLE_STRICT_ENV` paragraph for
+/// `RDEX_REQUIRE_MINIDUMP_ORACLE` says it gates two files for that reason. A
+/// skip here loses the whole point of the file — one input format checked out
+/// of two — so under `RDEX_REQUIRE_MINIDUMP_ORACLE=1` it is a failure.
+const REQUIRE_MINIDUMP_ORACLE: &str = "RDEX_REQUIRE_MINIDUMP_ORACLE";
 
+/// Whether this machine can run the dump half at all: the shared gate in
+/// `dump_fixture`, under the variable above. The skip is counted there and
+/// the strict-mode panic is exercised there, by
+/// `dump_fixture::strict_mode_panics_on_skip` and its siblings in this binary.
+///
+/// Carries an `allow` for the host builds where nothing calls it: on a Windows
+/// x86-64 host the module-level `#[cfg]` has already decided, and a runtime
+/// call there would be an always-false condition.
 #[cfg_attr(all(windows, target_arch = "x86_64"), allow(dead_code))]
 fn host_can_run_the_oracle() -> bool {
-    oracle_check(
-        cfg!(all(windows, target_arch = "x86_64")),
-        std::env::var("RDEX_REQUIRE_MINIDUMP_ORACLE").as_deref() == Ok("1"),
-    )
+    !dump_fixture::skip_unless_windows_x64(REQUIRE_MINIDUMP_ORACLE)
 }
 
-fn oracle_check(host_is_windows_x86_64: bool, strict: bool) -> bool {
-    if host_is_windows_x86_64 {
-        return true;
-    }
-    ORACLE_SKIPPED.fetch_add(1, Ordering::Relaxed);
-    if strict {
-        panic!(
-            "RDEX_REQUIRE_MINIDUMP_ORACLE=1 but this host is not Windows on x86-64: the dump \
-             half of the X8 comparison did not run, so only one of the two input formats was \
-             checked and the whole point of the file was lost"
-        );
-    }
-    eprintln!(
-        "skipping: this host is not Windows on x86-64, so MiniDumpWriteDump cannot supply the \
-         real PEB the PE half is being compared against"
-    );
-    false
-}
-
-#[test]
-fn strict_mode_panics_on_skip() {
-    let before = ORACLE_SKIPPED.load(Ordering::Relaxed);
-    let result = std::panic::catch_unwind(|| oracle_check(false, true));
-    assert!(result.is_err(), "strict mode must panic on a skip");
-    assert!(
-        ORACLE_SKIPPED.load(Ordering::Relaxed) > before,
-        "a strict-mode skip must still be counted before it panics"
-    );
-}
-
+/// On a host that cannot run the dump half, the only thing left to check is
+/// that the gate says so, rather than the cases silently not existing.
 #[cfg(not(all(windows, target_arch = "x86_64")))]
 #[test]
 fn the_dump_half_needs_a_windows_x86_64_host() {
@@ -395,12 +384,15 @@ mod dump_half {
     ///
     /// Measured, not feared: adding one false term to this module's
     /// `#[cfg]` took this file from its full comparison count down to the
-    /// three `oracle_check` unit tests, and it still reported `ok` with all
-    /// twenty-seven strict-mode variables set.
+    /// gate's own unit tests (then three of this file's own, now the
+    /// fixture's), and it still reported `ok` with all twenty-seven
+    /// strict-mode variables set.
     pub(super) const COMPILED: () = ();
+    use super::dump_fixture::{
+        self, Handle, MINIDUMP_NORMAL, MINIDUMP_WITH_PROCESS_THREAD_DATA, write_dump,
+    };
     use super::{LOAD_IMAGE_BASE, thunk};
 
-    use std::ffi::c_void;
     use std::path::{Path, PathBuf};
 
     use rdex::process_trait::ProcessTrait;
@@ -408,53 +400,19 @@ mod dump_half {
     use remu64::Permission;
     use remu64::memory::MemoryTrait as _;
 
-    type Handle = *mut c_void;
-
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    const CREATE_ALWAYS: u32 = 2;
-    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
-    const INVALID_HANDLE_VALUE: isize = -1;
-
     /// `MiniDumpNormal` plus `MiniDumpWithProcessThreadData`.
     ///
     /// The second flag is the whole reason the dump half works: it is what puts
     /// the **process environment block and every thread's environment block**
     /// into the file. Without it the dump has thread stacks and nothing this
     /// comparison needs, and the failure would look like a loader bug.
-    const DUMP_TYPE: u32 = 0x0000_0100;
+    const DUMP_TYPE: u32 = MINIDUMP_NORMAL | MINIDUMP_WITH_PROCESS_THREAD_DATA;
 
+    // The one host call the fixture does not make for this file: the
+    // reference for what the dump's PEB must say.
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetCurrentProcess() -> Handle;
-        fn GetCurrentProcessId() -> u32;
-        fn GetLastError() -> u32;
-        fn CloseHandle(handle: Handle) -> i32;
         fn GetModuleHandleW(name: *const u16) -> Handle;
-        fn LoadLibraryW(name: *const u16) -> Handle;
-        fn GetProcAddress(module: Handle, name: *const u8) -> *mut u8;
-        fn CreateFileW(
-            name: *const u16,
-            access: u32,
-            share: u32,
-            security: *mut c_void,
-            disposition: u32,
-            flags: u32,
-            template: Handle,
-        ) -> Handle;
-    }
-
-    type MiniDumpWriteDumpFn = extern "system" fn(
-        process: Handle,
-        pid: u32,
-        file: Handle,
-        dump_type: u32,
-        exception: *mut c_void,
-        user_stream: *mut c_void,
-        callback: *mut c_void,
-    ) -> i32;
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
     /// The image base the **host** reports for this process. `GetModuleHandleW(NULL)`
@@ -486,13 +444,6 @@ mod dump_half {
             .expect("the page was just mapped");
     }
 
-    fn dump_directory() -> PathBuf {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("rdex-peb-cross-format-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a temporary directory for this run's dump");
-        dir
-    }
-
     /// The one dump this binary writes, written once.
     ///
     /// `libtest` runs these tests in parallel and `MiniDumpWriteDump` suspends
@@ -502,66 +453,23 @@ mod dump_half {
     /// and the run failed reading `GS:[0x60]` at address `0x60`, which looks
     /// exactly like the loader bug this file exists to disprove. One dump,
     /// behind a `OnceLock`, and both tests read it.
+    ///
+    /// Written by the fixture with no extra ranges. Before hardening wave 4
+    /// this file's own writer passed a **null** `CallbackParam` where the
+    /// fixture passes one that offers nothing; measured on this host
+    /// (2026-09-18), the two dumps carry the same stream set at this
+    /// `DUMP_TYPE` — the memory callback only ever *adds* ranges, and every
+    /// other callback type is answered with `dbghelp`'s own defaults — so no
+    /// null-callback variant of `write_dump` was needed.
     fn shared_dump() -> &'static Path {
         static DUMP: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         DUMP.get_or_init(|| {
-            let path = dump_directory().join("cross-format.dmp");
-            write_dump(&path);
+            let path =
+                dump_fixture::dump_directory("rdex-peb-cross-format-").join("cross-format.dmp");
+            write_dump(&path, DUMP_TYPE, Vec::new());
             path
         })
         .as_path()
-    }
-
-    /// Write a dump of this live process, with the PEB and the TEBs in it.
-    fn write_dump(path: &Path) {
-        // SAFETY: host calls. `dbghelp` is loaded by name and the export is
-        // looked up rather than linked, which is what `minidump_host_oracle.rs`
-        // does and for the same reason: `dbghelp.lib` is not on every toolchain.
-        unsafe {
-            let dbghelp = LoadLibraryW(wide("dbghelp.dll").as_ptr());
-            assert!(!dbghelp.is_null(), "dbghelp.dll must load");
-            let export = GetProcAddress(dbghelp, c"MiniDumpWriteDump".as_ptr() as *const u8);
-            assert!(!export.is_null(), "dbghelp!MiniDumpWriteDump must exist");
-            let write: MiniDumpWriteDumpFn = std::mem::transmute(export);
-
-            let file = CreateFileW(
-                wide(&path.to_string_lossy()).as_ptr(),
-                GENERIC_WRITE,
-                0,
-                std::ptr::null_mut(),
-                CREATE_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
-                std::ptr::null_mut(),
-            );
-            assert_ne!(
-                file as isize,
-                INVALID_HANDLE_VALUE,
-                "CreateFileW({path:?}) failed: {}",
-                GetLastError()
-            );
-
-            let ok = write(
-                GetCurrentProcess(),
-                GetCurrentProcessId(),
-                file,
-                DUMP_TYPE,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            );
-            let error = GetLastError();
-            CloseHandle(file);
-            assert_ne!(ok, 0, "MiniDumpWriteDump({path:?}) failed: {error:#x}");
-        }
-
-        let written = std::fs::metadata(path)
-            .unwrap_or_else(|error| panic!("{path:?} was not written at all: {error}"))
-            .len();
-        assert!(
-            written >= 0x4000,
-            "MiniDumpWriteDump reported success but {path:?} is only {written} bytes; the volume \
-             holding it is the first thing to check"
-        );
     }
 
     /// The dump half of the deliverable: the **same fourteen bytes**, over a
@@ -569,9 +477,6 @@ mod dump_half {
     /// base the host itself reports.
     #[test]
     fn a_dump_backed_process_reads_the_real_image_base_through_the_real_peb() {
-        if !super::host_can_run_the_oracle() {
-            return;
-        }
         let expected = host_image_base();
 
         let loader = MinidumpLoader::load(shared_dump()).expect("a dump this process just wrote");
@@ -627,9 +532,6 @@ mod dump_half {
     /// one of them cannot pass by being reported as an unrelated failure.
     #[test]
     fn the_two_input_formats_agree_about_the_same_function() {
-        if !super::host_can_run_the_oracle() {
-            return;
-        }
         let from_pe =
             super::run_pe(thunk(&LOAD_IMAGE_BASE), None).expect("the PE half of the comparison");
         assert_eq!(from_pe, super::PREFERRED_BASE_64);

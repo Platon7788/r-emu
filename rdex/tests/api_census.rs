@@ -931,7 +931,11 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // detector was extended (`STRUCTURE_CENSUS` since wave 2, `STREAMS` from
     // wave 3 task 5) and invisible to the old one; wave 3 also added
     // `RDEX_REQUIRE_PE_EXCEPTION_ORACLE` (a literal read) and
-    // `RDEX_REQUIRE_MINIDUMP_EXCEPTION_ORACLE` (a const).
+    // `RDEX_REQUIRE_MINIDUMP_EXCEPTION_ORACLE` (a const). Hardening wave 4
+    // widened the `const` shape to `pub const` / `static` / `pub static`
+    // and moved `peb_cross_format_oracle.rs` from a literal read of
+    // `RDEX_REQUIRE_MINIDUMP_ORACLE` to a const of the same name: thirteen
+    // before and after, measured.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -968,21 +972,28 @@ fn every_strict_gate_reads_its_own_variable_name() {
 /// declaration alone — a file that declares the constant and never passes it
 /// anywhere would still count, but such a constant is dead code, and the
 /// compiler's `dead_code` warning is what refuses that under `-D warnings`.
+///
+/// The declaration is read by what it *is*, not by how it is spelled: `pub
+/// const`, `pub(crate) const`, `static` and `pub static` are the same item to
+/// the fixture that receives it, and `&'static str` is the same type as
+/// `&str`. Until hardening wave 4 only the bare `const NAME: &str` spelling
+/// counted, and a gate written as `pub const` — the spelling a test file
+/// would reach for the day two of its modules share the constant — would have
+/// dropped out of the count exactly the way the `const` shape itself once
+/// did (see [`every_strict_gate_reads_its_own_variable_name`]). No file
+/// uses those spellings today (`grep` on 2026-09-18: every gate is a bare
+/// `const`), so the pinned count did not move; the point is that it *would*
+/// have moved silently.
 fn strict_names_read(text: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for line in text.lines() {
-        let line = line.trim_start();
-        let Some(rest) = line.strip_prefix("const ") else {
+        let Some(rest) = strict_declaration_value(line) else {
             continue;
         };
-        let Some(at) = rest.find(": &str = \"") else {
+        let Some(close) = rest.find('"') else {
             continue;
         };
-        let value = &rest[at + ": &str = \"".len()..];
-        let Some(close) = value.find('"') else {
-            continue;
-        };
-        let name = &value[..close];
+        let name = &rest[..close];
         if name.starts_with("RDEX_REQUIRE_") {
             out.insert(name.to_string());
         }
@@ -1007,6 +1018,40 @@ fn strict_names_read(text: &str) -> BTreeSet<String> {
         }
     }
     out
+}
+
+/// If `line` declares a string constant or static — `const`, `static`, with
+/// or without a `pub` / `pub(…)` in front, typed `&str` or `&'static str` —
+/// the text just after its opening quote; otherwise `None`. The name is not
+/// inspected: what makes a declaration a gate is its *value*, which the caller
+/// checks.
+fn strict_declaration_value(line: &str) -> Option<&str> {
+    let mut rest = line.trim_start();
+    if let Some(after_pub) = rest.strip_prefix("pub") {
+        // `pub(crate)`, `pub(super)`, `pub(in path)` — skip the restriction.
+        let after_pub = match after_pub.strip_prefix('(') {
+            Some(inside) => &inside[inside.find(')')? + 1..],
+            None => after_pub,
+        };
+        // `pub` must be a whole word: `pubconst` or `public_x` is not it.
+        if !after_pub.starts_with(char::is_whitespace) {
+            return None;
+        }
+        rest = after_pub.trim_start();
+    }
+    let after_keyword = rest
+        .strip_prefix("const ")
+        .or_else(|| rest.strip_prefix("static "))?;
+    let colon = after_keyword.find(':')?;
+    let after_type = after_keyword[colon + 1..].trim_start();
+    let after_type = after_type
+        .strip_prefix("&'static str")
+        .or_else(|| after_type.strip_prefix("&str"))?;
+    after_type
+        .trim_start()
+        .strip_prefix('=')?
+        .trim_start()
+        .strip_prefix('"')
 }
 
 /// The number: of the APIs this crate registers, how many does nothing call?
@@ -1405,5 +1450,70 @@ const REQUIRE_CENSUS: &str = \"RDEX_REQUIRE_STRUCTURE_CENSUS\";
 const REQUIRE_STREAMS: &str = \"RDEX_REQUIRE_MINIDUMP_STREAMS_ORACLE\";
 ";
         assert_eq!(strict_names_read(two).len(), 2);
+    }
+
+    /// The declaration counts by what it is, not how it is spelled: a gate
+    /// written `pub const` counts like one written `const`.
+    ///
+    /// These fixtures spell *real* variables (as the two tests above do)
+    /// because `xtask`'s `the_mutant_test_command_carries_every_oracle_strict_mode_variable`
+    /// collects every `RDEX_REQUIRE_*` identifier under `rdex/tests/`, prose
+    /// included, and requires each to be carried in `ORACLE_STRICT_ENV`: an
+    /// invented name here would be a gate that test demands of the gate runner.
+    #[test]
+    fn a_pub_const_gate_counts_like_a_const_one() {
+        let text = "pub const REQUIRE_X: &str = \"RDEX_REQUIRE_WIN64_ORACLE\";\n";
+        assert_eq!(
+            strict_names_read(text).into_iter().collect::<Vec<_>>(),
+            vec!["RDEX_REQUIRE_WIN64_ORACLE".to_string()]
+        );
+    }
+
+    /// … and one written `static`, with or without the lifetime the type
+    /// would carry in older code.
+    #[test]
+    fn a_static_gate_counts_like_a_const_one() {
+        let bare = "static REQUIRE_X: &str = \"RDEX_REQUIRE_WIN32_ABI_ORACLE\";\n";
+        assert_eq!(
+            strict_names_read(bare).into_iter().collect::<Vec<_>>(),
+            vec!["RDEX_REQUIRE_WIN32_ABI_ORACLE".to_string()]
+        );
+        let lifetime = "static REQUIRE_X: &'static str = \"RDEX_REQUIRE_WOW64_ORACLE\";\n";
+        assert_eq!(
+            strict_names_read(lifetime).into_iter().collect::<Vec<_>>(),
+            vec!["RDEX_REQUIRE_WOW64_ORACLE".to_string()]
+        );
+    }
+
+    /// … and `pub static`, and a restricted `pub(crate) const`.
+    #[test]
+    fn a_pub_static_and_a_restricted_pub_const_gate_count_too() {
+        let text = "\
+pub static REQUIRE_A: &str = \"RDEX_REQUIRE_WIN32_JOIN_ORACLE\";
+pub(crate) const REQUIRE_B: &str = \"RDEX_REQUIRE_PE_PROCESS_ORACLE\";
+";
+        let names = strict_names_read(text);
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names.contains("RDEX_REQUIRE_WIN32_JOIN_ORACLE"));
+        assert!(names.contains("RDEX_REQUIRE_PE_PROCESS_ORACLE"));
+    }
+
+    /// What is still not a gate: a constant of another type, a `pub` that is
+    /// part of a longer word, a string whose value is not a strict variable,
+    /// and a `const fn`. Widening the spellings must not widen what a gate is.
+    #[test]
+    fn the_wider_spellings_do_not_admit_a_non_gate() {
+        let text = "\
+pub const REQUIRE_COUNT: usize = 3;
+pubconst X: &str = \"RDEX_REQUIRE_WINAPI_ORACLE\";
+pub static PREFIX: &str = \"rdex-structure-census-\";
+const fn gate() -> &'static str { \"RDEX_REQUIRE_WINAPI_ORACLE\" }
+static NAMES: &[&str] = &[\"RDEX_REQUIRE_WINAPI_ORACLE\"];
+";
+        assert!(
+            strict_names_read(text).is_empty(),
+            "{:?}",
+            strict_names_read(text)
+        );
     }
 }
