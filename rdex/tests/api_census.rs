@@ -723,7 +723,7 @@ const POPULATION_FLOOR: usize = 174;
 
 /// The floor on how many sibling test binaries this file re-runs.
 ///
-/// **19** at the commit that added it, **21** two commits later, **36** now —
+/// **19** at the commit that added it, **21** two commits later, **38** now —
 /// every `.rs` under `rdex/tests/` less this file — and, like [`POPULATION_FLOOR`], it sits on
 /// the measurement. A floor and not a pin, so adding a test file is not a red
 /// build; on the measurement rather than below it, so *losing* one is, because
@@ -743,10 +743,11 @@ const POPULATION_FLOOR: usize = 174;
 /// merged the same day (`pe_certificates_test`, `pe_certificates_host_oracle`,
 /// `pe_load_config_test`); 34 since task 6 (`pe_resources_test`,
 /// `pe_resources_host_oracle`); 35 since task 7 (`minidump_streams_test`);
-/// **36** since task 8 (`minidump_handles_token_test`); the number is the printout's "measured by
+/// 36 since task 8 (`minidump_handles_token_test`); **38** since wave 5
+/// task 1 (`unwind_test`, `virtual_unwind_host_oracle`); the number is the printout's "measured by
 /// re-running N sibling test binaries" in the same change, and the two
 /// numbers are meant to be read together.
-const BINARY_FLOOR: usize = 36;
+const BINARY_FLOOR: usize = 38;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///
@@ -1010,7 +1011,10 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // before and after, measured. Fourteen since wave 4 task 3:
     // `RDEX_REQUIRE_UNWIND_ORACLE` (a literal read), the gate of the
     // `RtlLookupFunctionEntry` shim's host comparison; sixteen since tasks 4
-    // and 6 (above).
+    // and 6 (above). Seventeen since hardening wave 5 task 1:
+    // `RDEX_REQUIRE_VIRTUAL_UNWIND_ORACLE` (a literal read), the gate of the
+    // x64 unwinder's frame-by-frame comparison with the host's
+    // `RtlVirtualUnwind`.
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -1027,8 +1031,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        16,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 16. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        17,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 17. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

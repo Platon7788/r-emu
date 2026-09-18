@@ -38,6 +38,7 @@ pub mod symbolizer;
 pub mod syscall;
 pub mod thread_context;
 pub mod tracer;
+pub mod unwind;
 pub mod vm_context;
 pub mod win32_call;
 pub mod winapi;
@@ -59,9 +60,10 @@ pub use minidump_streams::{
 };
 pub use pe_certificates::{PeCertificate, read_pe_certificates};
 pub use pe_exception::{
-    MAX_EXCEPTION_DIRECTORY_SIZE, PeRuntimeFunction, lookup_runtime_function,
+    MAX_EXCEPTION_DIRECTORY_SIZE, PeRuntimeFunction, UNW_FLAG_CHAININFO, UNW_FLAG_EHANDLER,
+    UNW_FLAG_UHANDLER, UnwindCode, UnwindInfo, lookup_runtime_function,
     lookup_runtime_function_index, mapped_exception_directory, read_pe_exception_directory,
-    read_pe_exception_directory_from_memory,
+    read_pe_exception_directory_from_memory, read_unwind_info,
 };
 pub use pe_exports::{PeExport, PeExportTarget, read_pe_exports};
 pub use pe_image::{
@@ -87,6 +89,10 @@ pub use process_trait::{
 };
 pub use syscall::{CallAbi, GuestEngine, NtStatus, SyscallDispatcher};
 pub use thread_context::{ThreadContext, apply_thread_context};
+pub use unwind::{
+    Epilogue, HandlerType, MAX_CHAIN_DEPTH, StackAdjust, Terminator, Unwound, epilogue_at,
+    virtual_unwind,
+};
 pub use vm_context::{VMContext, call_site_rsp};
 pub use win32_call::{
     Abi, MarshalledWin32Call, Win32Argument, return_kind_for_aggregate, setup_win32_call,

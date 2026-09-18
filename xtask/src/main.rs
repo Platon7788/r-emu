@@ -240,6 +240,15 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // nothing but Windows can be asked to do. Unset on a Linux runner, every
     // resource comparison would skip and the gate would still be green.
     ("RDEX_REQUIRE_PE_RESOURCES_ORACLE", "1"),
+    // `rdex/tests/virtual_unwind_host_oracle.rs`'s gate — hardening wave 5,
+    // task 1. Windows-only for the reason the two `.pdata` oracles above
+    // are: its reference is this host's own `RtlVirtualUnwind`, handed the
+    // same synthetic frame as `rdex::unwind::virtual_unwind` on four really
+    // mapped `System32` modules and on hand-built `UNWIND_INFO` fixtures,
+    // and nothing but Windows can be asked to unwind a frame. Unset on a
+    // Linux runner, every register comparison would skip and the unwinder
+    // would be measured against nothing while the gate stayed green.
+    ("RDEX_REQUIRE_VIRTUAL_UNWIND_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),

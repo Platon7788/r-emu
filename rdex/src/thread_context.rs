@@ -134,6 +134,27 @@ pub struct ThreadContext {
 }
 
 impl ThreadContext {
+    /// An x86-64 context with every register zero, for a caller that builds
+    /// the state itself rather than recovering it from a dump — the unwinder's
+    /// oracle, which hands the same synthetic frame to the host and to
+    /// [`crate::unwind::virtual_unwind`]. The architecture is the one field a
+    /// caller cannot set directly, which is why this exists; everything else
+    /// is `pub`. MXCSR is the architectural reset value, `0x1f80`, and RFLAGS
+    /// is `0x202` (the reserved bit and IF), the state a fresh thread starts
+    /// in.
+    pub fn new_x64(thread_id: u32, teb: u64) -> Self {
+        ThreadContext {
+            thread_id,
+            architecture: ProcessArchitecture::X64,
+            rip: 0,
+            gpr: [0; 16],
+            rflags: 0x202,
+            xmm: [0; 16],
+            mxcsr: 0x1f80,
+            teb,
+        }
+    }
+
     /// The stack pointer. See [`ThreadContext::gpr`] for why this is an
     /// accessor and not a field.
     pub fn rsp(&self) -> u64 {

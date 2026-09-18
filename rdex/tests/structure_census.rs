@@ -300,11 +300,17 @@ const PE_TABLE: [Row; 16] = [
                 "read_pe_exception_directory_from_memory",
             ),
             reader("src/winapi/unwind.rs", "rtl_lookup_function_entry"),
+            reader("src/pe_exception.rs", "read_unwind_info"),
+            reader("src/unwind.rs", "virtual_unwind"),
         ],
         compared_by: &[
             oracle(
                 "tests/pe_exception_host_oracle.rs",
                 "every_runtime_function_we_read_is_the_one_the_host_unwinds_with",
+            ),
+            oracle(
+                "tests/virtual_unwind_host_oracle.rs",
+                "every_probed_frame_unwinds_as_the_host_unwinds_it",
             ),
             oracle(
                 "tests/pe_exception_host_oracle.rs",
@@ -321,7 +327,7 @@ const PE_TABLE: [Row; 16] = [
         ],
         refusal: None,
         status: Status::Compared,
-        note: "the table is read as the file stores it and compared entry for entry with RtlLookupFunctionTable; lookup_runtime_function is compared with RtlLookupFunctionEntry. The guest can call it: the RtlLookupFunctionEntry shim (winapi/unwind.rs) reads the same table out of guest memory, caches it per module base, and is compared with the host's own function probe for probe — the entry's address inside the mapped .pdata, the twelve bytes there, and *ImageBase. UNWIND_INFO is still never followed; RUNTIME_FUNCTION_INDIRECT is the one bit interpreted, because the host interprets it",
+        note: "the table is read as the file stores it and compared entry for entry with RtlLookupFunctionTable; lookup_runtime_function is compared with RtlLookupFunctionEntry. The guest can call it: the RtlLookupFunctionEntry shim (winapi/unwind.rs) reads the same table out of guest memory, caches it per module base, and is compared with the host's own function probe for probe — the entry's address inside the mapped .pdata, the twelve bytes there, and *ImageBase. Since hardening wave 5 task 1 the UNWIND_INFO behind an entry is read too (read_unwind_info, pe_exception.rs) and followed by the unwinder (unwind.rs::virtual_unwind), compared frame by frame with the host's RtlVirtualUnwind on a synthetic stack (virtual_unwind_host_oracle.rs); RUNTIME_FUNCTION_INDIRECT is interpreted because the host interprets it",
     },
     Row {
         id: 4,
@@ -703,7 +709,7 @@ const STREAM_TABLE: [Row; 22] = [
     },
 ];
 
-/// The seven PE host oracles whose module lists the sample is the union of,
+/// The eight PE host oracles whose module lists the sample is the union of,
 /// each with the `const` that *is* its list. Its own constant, not derived
 /// from [`PE_SAMPLE`]: the first draft of the reverse check read the oracle
 /// list off the sample, and dropping the one image
@@ -724,8 +730,9 @@ const STREAM_TABLE: [Row; 22] = [
 /// `pe_process_host_oracle.rs`, chosen from the sample so that it, too, added
 /// nothing; it is listed for the same reason. `pe_resources_host_oracle.rs`
 /// (task 6) mirrors `pe_process_host_oracle.rs` entry for entry, like the
-/// exception and unwind oracles, and is listed for the same reason.
-const PE_ORACLES: [(&str, &str); 7] = [
+/// exception and unwind oracles, and is listed for the same reason; so does
+/// `virtual_unwind_host_oracle.rs` (wave 5 task 1).
+const PE_ORACLES: [(&str, &str); 8] = [
     ("tests/pe_image_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_process_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_symbolizer_host_oracle.rs", "MODULES"),
@@ -733,10 +740,11 @@ const PE_ORACLES: [(&str, &str); 7] = [
     ("tests/unwind_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_certificates_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_resources_host_oracle.rs", "REFERENCE_MODULES"),
+    ("tests/virtual_unwind_host_oracle.rs", "REFERENCE_MODULES"),
 ];
 
 /// The images the PE half counts presence over: the union of the module lists
-/// the seven PE host oracles already compare, so the census's denominator is
+/// the eight PE host oracles already compare, so the census's denominator is
 /// the same set of files those comparisons are made on. Each entry names the
 /// oracle it is taken from and [`the_pe_sample_is_the_union_of_the_oracles_own_lists`]
 /// greps it out of that oracle's list constant (the one [`PE_ORACLES`] names,
@@ -1154,7 +1162,7 @@ fn list_constant<'t>(text: &'t str, file: &str, name: &str) -> &'t str {
     &text[start..start + end]
 }
 
-/// Every `<name>.dll"` token in `text`: the way each of the seven PE oracles
+/// Every `<name>.dll"` token in `text`: the way each of the eight PE oracles
 /// spells the images it compares, whether as a full `System32` path, a
 /// `(path, basename)` pair or a bare basename.
 fn dll_names_in(text: &str) -> BTreeSet<String> {
@@ -1589,7 +1597,7 @@ mod census {
         let pe = pe_presence();
         assert_eq!(pe.images, PE_SAMPLE.len(), "every sample image must load");
         text.push_str(&format!(
-            "structure-census: PE data directories, over {} sample images (the union of the pe_image, pe_process, pe_symbolizer, pe_exception, unwind, pe_certificates and pe_resources host oracles' module lists):
+            "structure-census: PE data directories, over {} sample images (the union of the pe_image, pe_process, pe_symbolizer, pe_exception, unwind, pe_certificates, pe_resources and virtual_unwind host oracles' module lists):
 ",
             pe.images
         ));

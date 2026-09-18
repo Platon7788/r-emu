@@ -7,14 +7,17 @@
 //! asks of it: which entry, if any, contains this address.
 //!
 //! The entries are returned **as the file stores them**: three RVAs, nothing
-//! interpreted. In particular `unwind_info` is not followed — a chained
-//! `UNWIND_INFO`, the `RUNTIME_FUNCTION_INDIRECT` low bit, the prologue
-//! codes and the handler are all the business of whoever consumes the
-//! table. What this module proves, against the host's own
+//! interpreted. In particular `unwind_info` is not followed by the table
+//! readers — a chained `UNWIND_INFO`, the `RUNTIME_FUNCTION_INDIRECT` low
+//! bit, the prologue codes and the handler are all the business of whoever
+//! consumes the table. What this module proves, against the host's own
 //! `RtlLookupFunctionTable` and `RtlLookupFunctionEntry` in
 //! `tests/pe_exception_host_oracle.rs`, is that the table we read is the
 //! table the host unwinds with and that our search of it agrees with the
-//! host's.
+//! host's. The consumer that does follow it is [`read_unwind_info`], at the
+//! end of this file: the `UNWIND_INFO` decoder that [`crate::unwind`] —
+//! the x64 unwinder, hardening wave 5 — replays, compared with the host's
+//! `RtlVirtualUnwind` in `tests/virtual_unwind_host_oracle.rs`.
 //!
 //! [`read_pe_exception_directory_from_memory`] is the same walk over a module
 //! that is **mapped in guest memory** rather than held as a file: it reads
@@ -22,9 +25,9 @@
 //! both map them — down to data directory 3 and the table it names. That is
 //! what the `RtlLookupFunctionEntry` shim (`crate::winapi::unwind`) runs on,
 //! and `tests/unwind_host_oracle.rs` compares the shim's answers with the
-//! host's. The one consumer of `unwind_info` in `rdex/src` is that shim, and
-//! it interprets exactly one bit of it — `RUNTIME_FUNCTION_INDIRECT` — because
-//! the host's `RtlLookupFunctionEntry` does.
+//! host's. That shim interprets exactly one bit of `unwind_info` —
+//! `RUNTIME_FUNCTION_INDIRECT` — because the host's `RtlLookupFunctionEntry`
+//! does; the rest of it is [`read_unwind_info`]'s.
 //!
 //! This is the file-side counterpart of [`crate::pe_exports`]: same directory
 //! bounds rules, same error shape, an absent directory is an empty `Vec` and a
@@ -371,6 +374,385 @@ pub fn lookup_runtime_function_index(table: &[PeRuntimeFunction], rva: u32) -> O
     let after = table.partition_point(|entry| entry.begin <= rva);
     let index = after.checked_sub(1)?;
     (rva < table.get(index)?.end).then_some(index)
+}
+
+// ===========================================================================
+// UNWIND_INFO — what an entry's third RVA points at
+// ===========================================================================
+
+/// `UNW_FLAG_EHANDLER`: the function has an exception handler.
+pub const UNW_FLAG_EHANDLER: u8 = 1;
+/// `UNW_FLAG_UHANDLER`: the function has a termination (unwind) handler.
+pub const UNW_FLAG_UHANDLER: u8 = 2;
+/// `UNW_FLAG_CHAININFO`: this `UNWIND_INFO` is a fragment's, and the
+/// `RUNTIME_FUNCTION` after its codes names the primary.
+pub const UNW_FLAG_CHAININFO: u8 = 4;
+
+/// `RUNTIME_FUNCTION_INDIRECT`, bit 0 of `UnwindInfoAddress`.
+const RUNTIME_FUNCTION_INDIRECT: u32 = 1;
+
+/// `sizeof(UNWIND_INFO)`'s fixed part: version/flags, `SizeOfProlog`,
+/// `CountOfCodes`, frame register/offset.
+const UNWIND_INFO_HEADER_SIZE: u64 = 4;
+/// `sizeof(UNWIND_CODE)`.
+const UNWIND_CODE_SIZE: u64 = 2;
+
+/// The unwind op codes, as `winnt.h` numbers them. Ops 6 and 7 are not in
+/// the public documentation: 6 is `UWOP_EPILOG`, the version-2 epilogue
+/// descriptor, and 7 is `UWOP_SPARE_CODE`, which no compiler emits.
+const UWOP_PUSH_NONVOL: u8 = 0;
+const UWOP_ALLOC_LARGE: u8 = 1;
+const UWOP_ALLOC_SMALL: u8 = 2;
+const UWOP_SET_FPREG: u8 = 3;
+const UWOP_SAVE_NONVOL: u8 = 4;
+const UWOP_SAVE_NONVOL_FAR: u8 = 5;
+const UWOP_EPILOG: u8 = 6;
+const UWOP_SPARE_CODE: u8 = 7;
+const UWOP_SAVE_XMM128: u8 = 8;
+const UWOP_SAVE_XMM128_FAR: u8 = 9;
+const UWOP_PUSH_MACHFRAME: u8 = 10;
+
+/// One decoded unwind code — one prologue instruction's effect, with the
+/// `CodeOffset` at which that instruction is complete.
+///
+/// The `_FAR` forms fold into their near siblings: `SaveNonvol` and
+/// `SaveXmm128` carry the displacement **in bytes** whichever encoding the
+/// file used (the near forms scale theirs by 8 and 16 on the way in), so a
+/// consumer replays one variant and cannot forget the scale. Which form the
+/// file used is not recorded; the op census in
+/// `tests/virtual_unwind_host_oracle.rs` counts it from the bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnwindCode {
+    /// `UWOP_PUSH_NONVOL`: `push reg`; undone by popping `reg`.
+    PushNonvol {
+        /// `CodeOffset`.
+        offset: u8,
+        /// The register, in encoding order (RAX = 0 … R15 = 15).
+        reg: u8,
+    },
+    /// `UWOP_ALLOC_LARGE`: `sub rsp, size` for a size the small form cannot
+    /// carry; `size` is in bytes for both of its encodings.
+    AllocLarge {
+        /// `CodeOffset`.
+        offset: u8,
+        /// Bytes.
+        size: u32,
+    },
+    /// `UWOP_ALLOC_SMALL`: `sub rsp, size` for 8 ≤ size ≤ 128, in bytes.
+    AllocSmall {
+        /// `CodeOffset`.
+        offset: u8,
+        /// Bytes.
+        size: u32,
+    },
+    /// `UWOP_SET_FPREG`: the frame register was set to
+    /// `rsp + 16 * FrameOffset`; undone by setting `rsp` from it.
+    SetFpreg {
+        /// `CodeOffset`.
+        offset: u8,
+    },
+    /// `UWOP_SAVE_NONVOL` / `_FAR`: `mov [frame + disp], reg`.
+    SaveNonvol {
+        /// `CodeOffset`.
+        offset: u8,
+        /// The register, in encoding order.
+        reg: u8,
+        /// Bytes above the frame base.
+        disp: u32,
+    },
+    /// `UWOP_SAVE_XMM128` / `_FAR`: `movaps [frame + disp], xmmN`.
+    SaveXmm128 {
+        /// `CodeOffset`.
+        offset: u8,
+        /// The XMM register number.
+        reg: u8,
+        /// Bytes above the frame base.
+        disp: u32,
+    },
+    /// `UWOP_PUSH_MACHFRAME`: the CPU pushed a machine frame (SS, RSP,
+    /// EFLAGS, CS, RIP, and an error code first when `error_code`) — an
+    /// interrupt or exception handler's entry.
+    PushMachframe {
+        /// `CodeOffset`.
+        offset: u8,
+        /// Whether an error code sits below the return address.
+        error_code: bool,
+    },
+    /// `UWOP_EPILOG`, version 2 only: not a prologue effect but an epilogue
+    /// descriptor, **two slots** (the host's slot table says so, measured:
+    /// read as one slot, the host's replay swallowed the next code's header
+    /// and executed its operand as a `PUSH_NONVOL`), kept raw. Read off
+    /// seven shipped functions of `wintrust.dll` (2026-09-18): `offset` is
+    /// the epilogue's size in bytes — its pops and its `ret`, not the stack
+    /// adjustment before them — bit 0 of `info` says one such epilogue ends
+    /// the function, and `operand`, the second slot, names another one as
+    /// `(OpInfo << 8 | CodeOffset)` = its distance from the function's end,
+    /// with the op nibble 6 again and zero meaning none. The unwinder
+    /// replays nothing for it; see `rdex::unwind` for what the host does
+    /// with it.
+    Epilog {
+        /// `CodeOffset`, raw: the epilogue size.
+        offset: u8,
+        /// `OpInfo`, raw: bit 0 is the at-end flag.
+        info: u8,
+        /// The second slot, raw: another epilogue's distance from the end.
+        operand: u16,
+    },
+}
+
+impl UnwindCode {
+    /// The `CodeOffset` this code applies from — the offset into the
+    /// function at which its instruction is complete.
+    pub fn offset(&self) -> u8 {
+        match *self {
+            UnwindCode::PushNonvol { offset, .. }
+            | UnwindCode::AllocLarge { offset, .. }
+            | UnwindCode::AllocSmall { offset, .. }
+            | UnwindCode::SetFpreg { offset }
+            | UnwindCode::SaveNonvol { offset, .. }
+            | UnwindCode::SaveXmm128 { offset, .. }
+            | UnwindCode::PushMachframe { offset, .. }
+            | UnwindCode::Epilog { offset, .. } => offset,
+        }
+    }
+}
+
+/// One `UNWIND_INFO`, decoded: the header, the codes in file order (the last
+/// prologue instruction's first), and whichever of a handler or a chain
+/// follows the codes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnwindInfo {
+    /// `Version`: 1, or 2 when [`UnwindCode::Epilog`] codes may be present.
+    pub version: u8,
+    /// `Flags`: some of [`UNW_FLAG_EHANDLER`], [`UNW_FLAG_UHANDLER`],
+    /// [`UNW_FLAG_CHAININFO`].
+    pub flags: u8,
+    /// `SizeOfProlog`: bytes of prologue; a pc at or past `begin + this` has
+    /// every code's effect in force.
+    pub size_of_prolog: u8,
+    /// `(FrameRegister, FrameOffset)` when the function uses a frame
+    /// pointer: the register (encoding order) and the **unscaled** offset,
+    /// so the frame base is `reg - 16 * offset`. `None` when
+    /// `FrameRegister` is zero.
+    pub frame_register: Option<(u8, u8)>,
+    /// The codes, in file order.
+    pub codes: Vec<UnwindCode>,
+    /// `ExceptionHandler`, when either handler flag is set. Whether it is
+    /// *the* handler for a given request depends on which flag the
+    /// caller asks about; see `rdex::unwind::HandlerType`.
+    pub handler_rva: Option<u32>,
+    /// The primary's `RUNTIME_FUNCTION`, when [`UNW_FLAG_CHAININFO`] is set.
+    pub chained: Option<PeRuntimeFunction>,
+    /// Where the language-specific data starts — the four bytes after
+    /// `ExceptionHandler` — when a handler is present.
+    pub language_data_rva: Option<u32>,
+}
+
+/// The `UNWIND_INFO` at `base + unwind_info_rva` in guest memory.
+///
+/// Every number that comes out of the guest — the RVA, `CountOfCodes`, the
+/// operands — is bounded or checked before it is used: the RVA must not
+/// carry `RUNTIME_FUNCTION_INDIRECT` (that bit names a `RUNTIME_FUNCTION`
+/// to use instead, and the caller — `RtlLookupFunctionEntry` — is the one
+/// that resolves it; unwinding through an unresolved one would read the
+/// entry's bytes as a header), every address is `checked_add`ed and named
+/// on overflow, `Version` must be 1 or 2, the op nibble must be one the
+/// table has (7, `UWOP_SPARE_CODE`, is refused too: no compiler emits it
+/// and nothing has measured what the host does with one), and a code whose
+/// operand slots run past `CountOfCodes` is an error naming the slot
+/// rather than a short read. `CountOfCodes` is a byte, so the one
+/// allocation here is at most 510 bytes and needs no cap.
+pub fn read_unwind_info(
+    memory: &dyn MemoryTrait,
+    base: u64,
+    unwind_info_rva: u32,
+) -> Result<UnwindInfo> {
+    if unwind_info_rva & RUNTIME_FUNCTION_INDIRECT != 0 {
+        bail!(
+            "UNWIND_INFO RVA {unwind_info_rva:#x} of the module at {base:#x} carries RUNTIME_FUNCTION_INDIRECT: it names a RUNTIME_FUNCTION at RVA {:#x} to unwind with instead, which is the lookup's job to follow, not the reader's",
+            unwind_info_rva & !RUNTIME_FUNCTION_INDIRECT
+        );
+    }
+    let context = |what: &str| {
+        format!(
+            "reading the {what} of UNWIND_INFO at RVA {unwind_info_rva:#x} of the module at {base:#x}"
+        )
+    };
+    let overflow = |what: &str| {
+        anyhow::anyhow!(
+            "UNWIND_INFO at RVA {unwind_info_rva:#x} of the module at {base:#x}: the address of its {what} does not fit in 64 bits"
+        )
+    };
+    let start = base
+        .checked_add(u64::from(unwind_info_rva))
+        .ok_or_else(|| overflow("header"))?;
+
+    let mut header = [0u8; UNWIND_INFO_HEADER_SIZE as usize];
+    memory
+        .read(start, &mut header)
+        .with_context(|| context("header"))?;
+    let version = header[0] & 7;
+    let flags = header[0] >> 3;
+    let size_of_prolog = header[1];
+    let count = header[2];
+    let frame_register = header[3] & 0xf;
+    let frame_offset = header[3] >> 4;
+    if version != 1 && version != 2 {
+        bail!(
+            "UNWIND_INFO at RVA {unwind_info_rva:#x} of the module at {base:#x} declares version {version}; the x64 unwinder knows versions 1 and 2"
+        );
+    }
+
+    let codes_start = start
+        .checked_add(UNWIND_INFO_HEADER_SIZE)
+        .ok_or_else(|| overflow("codes"))?;
+    let mut slots = vec![0u8; usize::from(count) * UNWIND_CODE_SIZE as usize];
+    memory
+        .read(codes_start, &mut slots)
+        .with_context(|| context(&format!("{count} unwind codes")))?;
+    let slot =
+        |index: usize| -> u16 { u16::from_le_bytes([slots[index * 2], slots[index * 2 + 1]]) };
+
+    let mut codes = Vec::new();
+    let mut index = 0usize;
+    while index < usize::from(count) {
+        let offset = slots[index * 2];
+        let op = slots[index * 2 + 1] & 0xf;
+        let info = slots[index * 2 + 1] >> 4;
+        let operand = |slots_used: usize| -> Result<u32> {
+            let last = index + slots_used - 1;
+            if last >= usize::from(count) {
+                bail!(
+                    "UNWIND_INFO at RVA {unwind_info_rva:#x} of the module at {base:#x}: the code at slot {index} (op {op}) needs {slots_used} slots and CountOfCodes is {count}"
+                );
+            }
+            Ok(match slots_used {
+                1 => 0,
+                2 => u32::from(slot(index + 1)),
+                _ => u32::from(slot(index + 1)) | (u32::from(slot(index + 2)) << 16),
+            })
+        };
+        let (code, width) = match op {
+            UWOP_PUSH_NONVOL => (UnwindCode::PushNonvol { offset, reg: info }, 1),
+            UWOP_ALLOC_LARGE if info == 0 => (
+                UnwindCode::AllocLarge {
+                    offset,
+                    // The operand is the size in 8-byte units; 0xffff * 8
+                    // fits a u32 comfortably.
+                    size: operand(2)? * 8,
+                },
+                2,
+            ),
+            UWOP_ALLOC_LARGE => (
+                UnwindCode::AllocLarge {
+                    offset,
+                    size: operand(3)?,
+                },
+                3,
+            ),
+            UWOP_ALLOC_SMALL => (
+                UnwindCode::AllocSmall {
+                    offset,
+                    size: u32::from(info) * 8 + 8,
+                },
+                1,
+            ),
+            UWOP_SET_FPREG => (UnwindCode::SetFpreg { offset }, 1),
+            UWOP_SAVE_NONVOL => (
+                UnwindCode::SaveNonvol {
+                    offset,
+                    reg: info,
+                    disp: operand(2)? * 8,
+                },
+                2,
+            ),
+            UWOP_SAVE_NONVOL_FAR => (
+                UnwindCode::SaveNonvol {
+                    offset,
+                    reg: info,
+                    disp: operand(3)?,
+                },
+                3,
+            ),
+            UWOP_EPILOG => (
+                UnwindCode::Epilog {
+                    offset,
+                    info,
+                    operand: u16::try_from(operand(2)?).expect("two slots read one u16"),
+                },
+                2,
+            ),
+            UWOP_SAVE_XMM128 => (
+                UnwindCode::SaveXmm128 {
+                    offset,
+                    reg: info,
+                    disp: operand(2)? * 16,
+                },
+                2,
+            ),
+            UWOP_SAVE_XMM128_FAR => (
+                UnwindCode::SaveXmm128 {
+                    offset,
+                    reg: info,
+                    disp: operand(3)?,
+                },
+                3,
+            ),
+            UWOP_PUSH_MACHFRAME => (
+                UnwindCode::PushMachframe {
+                    offset,
+                    error_code: info != 0,
+                },
+                1,
+            ),
+            UWOP_SPARE_CODE => bail!(
+                "UNWIND_INFO at RVA {unwind_info_rva:#x} of the module at {base:#x}: the code at slot {index} is UWOP_SPARE_CODE (7), which no compiler emits and whose effect on the host has not been measured"
+            ),
+            other => bail!(
+                "UNWIND_INFO at RVA {unwind_info_rva:#x} of the module at {base:#x}: the code at slot {index} has op {other}, above UWOP_PUSH_MACHFRAME (10), the last op the x64 unwinder knows"
+            ),
+        };
+        codes.push(code);
+        index += width;
+    }
+
+    // The trailer sits after the codes at an even slot index.
+    let trailer = codes_start
+        .checked_add(u64::from(count).next_multiple_of(2) * UNWIND_CODE_SIZE)
+        .ok_or_else(|| overflow("trailer"))?;
+    let trailer_rva = u32::try_from(trailer - base).map_err(|_| {
+        anyhow::anyhow!(
+            "UNWIND_INFO at RVA {unwind_info_rva:#x} of the module at {base:#x}: its trailer at {trailer:#x} is more than 4 GiB above the base"
+        )
+    })?;
+    let mut info = UnwindInfo {
+        version,
+        flags,
+        size_of_prolog,
+        frame_register: (frame_register != 0).then_some((frame_register, frame_offset)),
+        codes,
+        handler_rva: None,
+        chained: None,
+        language_data_rva: None,
+    };
+    if flags & UNW_FLAG_CHAININFO != 0 {
+        let mut bytes = [0u8; RUNTIME_FUNCTION_SIZE];
+        memory
+            .read(trailer, &mut bytes)
+            .with_context(|| context("chained RUNTIME_FUNCTION"))?;
+        info.chained = Some(PeRuntimeFunction::from_bytes(&bytes));
+    } else if flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) != 0 {
+        let handler = memory
+            .read_u32(trailer)
+            .with_context(|| context("ExceptionHandler"))?;
+        info.handler_rva = Some(handler);
+        info.language_data_rva = Some(trailer_rva.checked_add(4).ok_or_else(|| {
+            anyhow::anyhow!(
+                "UNWIND_INFO at RVA {unwind_info_rva:#x} of the module at {base:#x}: its language-specific data would start past RVA 0xffffffff"
+            )
+        })?);
+    }
+    Ok(info)
 }
 
 #[cfg(test)]
