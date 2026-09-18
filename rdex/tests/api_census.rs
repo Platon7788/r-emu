@@ -672,8 +672,8 @@ const POPULATION_FLOOR: usize = 166;
 
 /// The floor on how many sibling test binaries this file re-runs.
 ///
-/// **19** at the commit that added it, **21** now — every `.rs` under
-/// `rdex/tests/` less this file — and, like [`POPULATION_FLOOR`], it sits on
+/// **19** at the commit that added it, **21** two commits later, **30** now —
+/// every `.rs` under `rdex/tests/` less this file — and, like [`POPULATION_FLOOR`], it sits on
 /// the measurement. A floor and not a pin, so adding a test file is not a red
 /// build; on the measurement rather than below it, so *losing* one is, because
 /// the whole number is "what did these binaries call" and a version of it that
@@ -687,11 +687,13 @@ const POPULATION_FLOOR: usize = 166;
 ///
 /// And it sat at 21 against a measured 28 at the base of hardening wave 4
 /// (`d85cd43`): seven test files had been added since without this line
-/// moving — the same drift, seven binaries wide. **29** since wave 4 task 3
-/// (2026-09-18), which added `unwind_host_oracle.rs`; the number is the
+/// moving — the same drift, seven binaries wide. 29 since wave 4 task 3
+/// (2026-09-18), which added `unwind_host_oracle.rs`; **32** since tasks 4
+/// and 5 merged the same day (`pe_certificates_test`,
+/// `pe_certificates_host_oracle`, `pe_load_config_test`); the number is the
 /// printout's "measured by re-running N sibling test binaries" in the same
-/// change.
-const BINARY_FLOOR: usize = 29;
+/// change, and the two numbers are meant to be read together.
+const BINARY_FLOOR: usize = 32;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///
@@ -933,11 +935,14 @@ fn every_strict_gate_reads_its_own_variable_name() {
         found.entry(name).or_default().insert(stem);
     }
 
-    // Thirteen, measured 2026-09-18 on the merged tree of hardening wave 3,
-    // and the count is pinned rather than floored because these are gates on
-    // comparisons that already exist: a fourteenth is a new claim and a
-    // twelfth is a comparison that stopped being gated. Was nine — the nine
-    // literal `env::var` reads — until the `const` shape started counting
+    // Fourteen, measured 2026-09-18 on hardening wave 4 task 4's tree, which
+    // added `RDEX_REQUIRE_PE_CERTIFICATES_ORACLE` (a literal read) for the
+    // certificate-table comparison against imagehlp; thirteen on the merged
+    // tree of hardening wave 3. The count is pinned rather than floored
+    // because these are gates on comparisons that already exist: a fifteenth
+    // is a new claim and a thirteenth is a comparison that stopped being
+    // gated. Was nine — the nine literal `env::var` reads — until the `const`
+    // shape started counting
     // (see the doc above), which brought in `RDEX_REQUIRE_STRUCTURE_CENSUS`
     // and `RDEX_REQUIRE_MINIDUMP_STREAMS_ORACLE` — already there when the
     // detector was extended (`STRUCTURE_CENSUS` since wave 2, `STREAMS` from
@@ -966,8 +971,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        14,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 14. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        15,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 15. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

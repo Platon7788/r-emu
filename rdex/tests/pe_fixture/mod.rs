@@ -65,8 +65,10 @@ pub const IMAGE_REL_BASED_DIR64: u16 = 10;
 pub const DIRECTORY_EXPORT: usize = 0;
 pub const DIRECTORY_IMPORT: usize = 1;
 pub const DIRECTORY_EXCEPTION: usize = 3;
+pub const DIRECTORY_SECURITY: usize = 4;
 pub const DIRECTORY_BASERELOC: usize = 5;
 pub const DIRECTORY_LOAD_CONFIG: usize = 10;
+pub const DIRECTORY_IAT: usize = 12;
 pub const DIRECTORY_DELAY_IMPORT: usize = 13;
 
 /// `IMAGE_DELAYLOAD_DESCRIPTOR.Attributes` bit 0: every field is an RVA.
@@ -121,6 +123,12 @@ pub struct ImportBlob {
     /// `(library, what was wanted, IAT slot RVA)` in the order they were asked
     /// for.
     pub slots: Vec<(&'static str, Wanted, u32)>,
+    /// RVA of the first import address table, which the builder lays out
+    /// directly after the last lookup table.
+    pub iat_rva: u32,
+    /// Bytes from `iat_rva` to the end of the last IAT's null terminator: what
+    /// a linker declares as `IMAGE_DIRECTORY_ENTRY_IAT`.
+    pub iat_size: u32,
 }
 
 impl ImportBlob {
@@ -151,6 +159,8 @@ impl ImportBlob {
             libraries: self.libraries,
             bytes,
             slots: self.slots.clone(),
+            iat_rva: self.iat_rva,
+            iat_size: self.iat_size,
         }
     }
 
@@ -199,11 +209,13 @@ pub fn build_import_blob(rva: u32, thunk_bytes: u32, libraries: &[Library]) -> I
         ilt_rvas.push(cursor);
         cursor += entries * thunk_bytes;
     }
+    let iat_start = cursor;
     for library in libraries {
         let entries = library.wants.len() as u32 + 1;
         iat_rvas.push(cursor);
         cursor += entries * thunk_bytes;
     }
+    let iat_size = cursor - iat_start;
 
     // The hint/name entries: a u16 hint, the name, a NUL, padded to even.
     let mut hint_name_rvas: Vec<Vec<u32>> = Vec::new();
@@ -288,6 +300,8 @@ pub fn build_import_blob(rva: u32, thunk_bytes: u32, libraries: &[Library]) -> I
         libraries: libraries.len(),
         bytes,
         slots,
+        iat_rva: iat_start,
+        iat_size,
     }
 }
 
@@ -316,11 +330,13 @@ pub fn build_delay_import_blob(rva: u32, thunk_bytes: u32, libraries: &[Library]
         int_rvas.push(cursor);
         cursor += entries * thunk_bytes;
     }
+    let iat_start = cursor;
     for library in libraries {
         let entries = library.wants.len() as u32 + 1;
         iat_rvas.push(cursor);
         cursor += entries * thunk_bytes;
     }
+    let iat_size = cursor - iat_start;
 
     let mut hint_name_rvas: Vec<Vec<u32>> = Vec::new();
     let mut hint_name_bytes = Vec::new();
@@ -405,7 +421,80 @@ pub fn build_delay_import_blob(rva: u32, thunk_bytes: u32, libraries: &[Library]
         libraries: libraries.len(),
         bytes,
         slots,
+        iat_rva: iat_start,
+        iat_size,
     }
+}
+
+/// Lay out an attribute certificate table: one `WIN_CERTIFICATE` per entry,
+/// `(revision, type, body)`, each header `dwLength = 8 + body.len()`, and
+/// each entry after the first starting on the next 8-byte boundary — the
+/// padding is written as zero and is **not** counted in the previous entry's
+/// `dwLength`, which is the rule a reader has to know and the one thing a
+/// two-entry table pins that a one-entry table cannot.
+///
+/// The result is what `IMAGE_DIRECTORY_ENTRY_SECURITY` points at, and its
+/// length is what the directory's size declares. A test that wants a
+/// malformed table edits the bytes afterwards: `write32(&mut blob, 0, 3)` for
+/// a `dwLength` below its own header, or a longer `dwLength` for an entry
+/// that runs past the table.
+pub fn build_certificate_blob(entries: &[(u16, u16, &[u8])]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for (index, &(revision, kind, body)) in entries.iter().enumerate() {
+        if index > 0 {
+            let padded = bytes.len().next_multiple_of(8);
+            bytes.resize(padded, 0);
+        }
+        let length = 8 + body.len() as u32;
+        bytes.extend_from_slice(&length.to_le_bytes());
+        bytes.extend_from_slice(&revision.to_le_bytes());
+        bytes.extend_from_slice(&kind.to_le_bytes());
+        bytes.extend_from_slice(body);
+    }
+    bytes
+}
+
+/// `WIN_CERT_REVISION_2_0`, what every Authenticode signature carries.
+pub const CERT_REVISION_2_0: u16 = 0x200;
+/// `WIN_CERT_REVISION_1_0`, the legacy value, here so two entries can differ.
+pub const CERT_REVISION_1_0: u16 = 0x100;
+/// `WIN_CERT_TYPE_PKCS_SIGNED_DATA`.
+pub const CERT_TYPE_PKCS_SIGNED_DATA: u16 = 2;
+/// `WIN_CERT_TYPE_X509`.
+pub const CERT_TYPE_X509: u16 = 1;
+
+/// Nine bytes: with the 8-byte header the first entry is 17 bytes long, so
+/// the second entry starts at 24 — and only at 24 under the format's 8-byte
+/// rule. A walk that aligned to 4 would put it at 20, to 2 at 18, and one
+/// that did not align at all at 17; 17 is the smallest odd length above the
+/// header, so every one of those answers differs from the right one. That
+/// gap of seven is the whole point of [`two_entry_certificate_blob`].
+pub const FIRST_CERT_BODY: &[u8] = b"first-c-9";
+/// Five bytes: the second entry is 13 bytes long.
+pub const SECOND_CERT_BODY: &[u8] = b"2nd-c";
+
+/// The two-entry certificate table `pe_certificates_test.rs` reads and
+/// `pe_certificates_host_oracle.rs` writes to disk for `imagehlp`: a 17-byte
+/// PKCS entry at revision 2.0, seven bytes of padding, and a 13-byte X.509
+/// entry at revision 1.0 starting at 24. No shipped System32 image in the
+/// census sample carries two entries (measured 2026-09-18: one each, and
+/// every one a multiple of 8 long), so this table is the only place the
+/// alignment rule is observable, on either side of the comparison.
+pub fn two_entry_certificate_blob() -> Vec<u8> {
+    let blob = build_certificate_blob(&[
+        (
+            CERT_REVISION_2_0,
+            CERT_TYPE_PKCS_SIGNED_DATA,
+            FIRST_CERT_BODY,
+        ),
+        (CERT_REVISION_1_0, CERT_TYPE_X509, SECOND_CERT_BODY),
+    ]);
+    assert_eq!(
+        blob.len(),
+        24 + 8 + SECOND_CERT_BODY.len(),
+        "17 bytes of first entry, 7 of padding, 13 of second"
+    );
+    blob
 }
 
 /// Where one fixture export points.
@@ -664,6 +753,13 @@ pub struct Fixture {
     pub sections: Vec<Section>,
     /// `(index, rva, size)` data directories.
     pub directories: Vec<(usize, u32, u32)>,
+    /// An attribute certificate table, appended to the **file** after the last
+    /// section's raw data and never mapped; `build` writes directory 4 as its
+    /// file offset and length. See [`Fixture::certificate_table`].
+    pub certificate_table: Option<Vec<u8>>,
+    /// Zero bytes written before the certificate table so that it starts at
+    /// a file offset the format forbids. See [`Fixture::certificate_table_skew`].
+    pub certificate_table_skew: usize,
 }
 
 impl Fixture {
@@ -674,6 +770,8 @@ impl Fixture {
             entry_point: 0,
             sections: Vec::new(),
             directories: Vec::new(),
+            certificate_table: None,
+            certificate_table_skew: 0,
         }
     }
 
@@ -776,6 +874,41 @@ impl Fixture {
         self
     }
 
+    /// Declare data directory `index` as `(rva, size)` without placing any
+    /// bytes for it — for the directories that describe a range some other
+    /// builder already laid out, such as `IMAGE_DIRECTORY_ENTRY_IAT` over an
+    /// [`ImportBlob`]'s `iat_rva..iat_rva + iat_size`.
+    pub fn directory(mut self, index: usize, rva: u32, size: u32) -> Self {
+        self.directories.push((index, rva, size));
+        self
+    }
+
+    /// Append an attribute certificate table from [`build_certificate_blob`]
+    /// to the file and declare `IMAGE_DIRECTORY_ENTRY_SECURITY` over it.
+    ///
+    /// The table goes **after the last section's raw data and into no
+    /// section**, which is where `signtool` puts it and why the directory
+    /// entry is a file offset rather than an RVA: the loader never maps these
+    /// bytes, and `PeImage::image()` will not contain them. `build` places it
+    /// at the file-alignment boundary after the sections, which is 8-byte
+    /// aligned as the format requires, and writes the entry as
+    /// `(that offset, blob.len())`.
+    pub fn certificate_table(mut self, blob: Vec<u8>) -> Self {
+        self.certificate_table = Some(blob);
+        self
+    }
+
+    /// Start the certificate table `skew` bytes after the aligned place
+    /// [`Fixture::certificate_table`] would put it — `4` gives a table at a
+    /// file offset that is 4 modulo 8, which the format forbids and which
+    /// is the one shape on which absolute and table-relative rounding
+    /// between entries give different answers. The directory entry names the
+    /// skewed offset; the padding is zero.
+    pub fn certificate_table_skew(mut self, skew: usize) -> Self {
+        self.certificate_table_skew = skew;
+        self
+    }
+
     /// Add a `.reloc` section holding one block for `page_rva` with the given
     /// `(type, offset)` entries.
     pub fn reloc_block(mut self, page_rva: u32, entries: &[(u16, u16)]) -> Self {
@@ -798,6 +931,19 @@ impl Fixture {
         self
     }
 
+    /// File offset of data directory `index`'s `(rva, size)` entry in the
+    /// built file — the same arithmetic [`Fixture::build`] writes it with —
+    /// for a test that wants to corrupt one field of it after the build.
+    pub fn directory_entry_offset(&self, index: usize) -> usize {
+        let optional = 0x40 + 4 + 20;
+        let directory_offset = if self.is_64_bit() {
+            optional + 112
+        } else {
+            optional + 96
+        };
+        directory_offset + index * 8
+    }
+
     pub fn build(&self) -> Vec<u8> {
         let dos_size = 0x40usize;
         let pe_offset = dos_size;
@@ -809,6 +955,10 @@ impl Fixture {
         } else {
             96 + 8 * number_of_rva_and_sizes
         };
+        debug_assert_eq!(
+            self.directory_entry_offset(0),
+            optional + if self.is_64_bit() { 112 } else { 96 }
+        );
         let section_table = optional + optional_size;
         assert!(
             section_table + self.sections.len() * 40 <= SIZE_OF_HEADERS as usize,
@@ -879,6 +1029,24 @@ impl Fixture {
             let entry = directory_offset + index * 8;
             write32(&mut file, entry, rva);
             write32(&mut file, entry + 4, size);
+        }
+
+        if let Some(table) = &self.certificate_table {
+            // `raw_ptr` is the end of the last section's raw data, a multiple
+            // of FILE_ALIGNMENT and so of 8; the table is the file's tail,
+            // after any deliberate skew.
+            assert_eq!(file.len(), raw_ptr as usize);
+            file.resize(file.len() + self.certificate_table_skew, 0);
+            let at = file.len();
+            assert_eq!(
+                at % 8,
+                self.certificate_table_skew % 8,
+                "the certificate table starts 8-byte aligned unless a skew was asked for"
+            );
+            file.extend_from_slice(table);
+            let entry = directory_offset + DIRECTORY_SECURITY * 8;
+            write32(&mut file, entry, at as u32);
+            write32(&mut file, entry + 4, table.len() as u32);
         }
 
         file

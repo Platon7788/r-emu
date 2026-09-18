@@ -361,11 +361,41 @@ impl ImportBinding {
 /// The IAT slot is always `FirstThunk + index * width`, whichever list the name
 /// came from. Reading the names from one table and writing to the other is the
 /// whole mechanism.
+///
+/// # The slots are checked against `IMAGE_DIRECTORY_ENTRY_IAT`
+///
+/// Directory 12 is the linker's own statement of where the import address
+/// table is — `(RVA, size)` of the range the loader will write — and it is
+/// emitted independently of the descriptor chain this walk follows. When the
+/// image declares one (RVA and size both non-zero), every slot this function
+/// hands back must lie inside it, or the image is refused naming the slot,
+/// the import and the directory's range. A slot outside the declared IAT is
+/// a descriptor whose `FirstThunk` points somewhere the linker never meant
+/// the loader to write, which is a corrupt or patched import table, and
+/// binding it would store a trampoline address into whatever is there.
+///
+/// An image with **no** IAT directory is walked without the check. A linker
+/// is not obliged to emit the directory — `pe_process_host_oracle.rs`'s
+/// 32-bit sample prints which of its images declare none (measured
+/// 2026-09-18: none of the 42 that import anything, and every one of the
+/// 15,154 slots read from them lay inside its directory, as did the 896 of
+/// the four x64 reference DLLs) — and the descriptor chain is the authority
+/// Windows itself uses; the directory is the cross-check, not the source.
+/// Only the import directory's slots are held to it: the delay-load table
+/// ([`read_pe_delay_imports`]) names its own IAT per descriptor, and linkers
+/// place that one outside directory 12.
+///
+/// The check was owed since `pe_process_host_oracle.rs::the_import_slots_we_read_agree_with_the_linkers_own_iat_directory`
+/// first made the same comparison from the outside over four System32 DLLs:
+/// a reader that can be *shown* right against the directory can also be
+/// *held* to it, and holding it there turns a wrong thunk width on a real
+/// image into a refusal at load instead of a plausible slot the guest calls.
 pub fn read_pe_imports(image: &PeImage) -> Result<Vec<PeImport>> {
     let Some(directory_rva) = image.data_directory_rva(pe::IMAGE_DIRECTORY_ENTRY_IMPORT) else {
         return Ok(Vec::new());
     };
     let width = ThunkWidth::of(image);
+    let iat_directory = image.data_directory(pe::IMAGE_DIRECTORY_ENTRY_IAT);
 
     // The mapped image is RVA-indexed by construction, so it *is* the section
     // data with section address zero. That is why this works without a section
@@ -463,6 +493,22 @@ pub fn read_pe_imports(image: &PeImage) -> Result<Vec<PeImport>> {
                      disagree about how big the image is",
                     image.size_of_image()
                 );
+            }
+            if let Some((iat_directory_rva, iat_directory_size)) = iat_directory {
+                let slot_end = u64::from(iat_rva) + width.bytes() as u64;
+                let directory_end = u64::from(iat_directory_rva) + u64::from(iat_directory_size);
+                if iat_rva < iat_directory_rva || slot_end > directory_end {
+                    let import = PeImport {
+                        library: library.clone(),
+                        name,
+                        iat_rva,
+                    };
+                    bail!(
+                        "import {index} of `{library}` (`{}`) owns the import address table slot at RVA {iat_rva:#x}, {} bytes wide, which lies outside the IMAGE_DIRECTORY_ENTRY_IAT range {iat_directory_rva:#x}..{directory_end:#x} the image declares. The descriptor's FirstThunk points somewhere the linker never meant the loader to write, so the import table is corrupt or patched and binding it would store a trampoline address there",
+                        import.trampoline_name(),
+                        width.bytes()
+                    );
+                }
             }
 
             imports.push(PeImport {

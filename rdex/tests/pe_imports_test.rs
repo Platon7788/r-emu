@@ -499,6 +499,160 @@ fn an_import_directory_with_zero_size_is_still_walked_by_rva() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// The slots against IMAGE_DIRECTORY_ENTRY_IAT
+// ---------------------------------------------------------------------------
+
+/// An image that declares directory 12 over exactly the range its import
+/// address tables occupy — what a linker emits — reads every import, and the
+/// slots are the ones inside that range.
+///
+/// Every other fixture in this file declares no IAT directory at all, and
+/// those tests are the pin on the other half of the rule: an image without
+/// the directory is walked without the check.
+#[test]
+fn every_slot_inside_a_declared_iat_directory_is_read() {
+    let blob = build_import_blob(RDATA_RVA, 8, &three_kinds());
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let file = Fixture::x64()
+        .section(Section::text(code.finish()))
+        .imports(&blob)
+        .directory(DIRECTORY_IAT, blob.iat_rva, blob.iat_size)
+        .build();
+    let image = PeImage::load(&file).expect("this image is well formed");
+    assert_eq!(
+        image.data_directory(DIRECTORY_IAT),
+        Some((blob.iat_rva, blob.iat_size)),
+        "the fixture declares the IAT directory over its address tables"
+    );
+    let imports = read_pe_imports(&image).expect("every slot lies inside the declared IAT");
+    assert_eq!(imports.len(), 3);
+    for import in &imports {
+        assert!(
+            import.iat_rva >= blob.iat_rva && import.iat_rva + 8 <= blob.iat_rva + blob.iat_size,
+            "{import:?} is outside {:#x}..{:#x}",
+            blob.iat_rva,
+            blob.iat_rva + blob.iat_size
+        );
+    }
+}
+
+/// The same image with directory 12 declared over the first library's table
+/// only: the second library's slot falls outside it, and the reader refuses
+/// the image naming the import, the slot and the directory's range rather
+/// than handing back a slot the linker never declared.
+///
+/// Red on the reader without the check (injected 2026-09-18): it read all
+/// three imports, WS2_32's at RVA `0x207c`, and the `expect_err` below was
+/// the failure.
+#[test]
+fn a_slot_outside_the_declared_iat_directory_is_refused_naming_it() {
+    let blob = build_import_blob(RDATA_RVA, 8, &three_kinds());
+    // KERNEL32's table: two slots and a terminator, 24 bytes. WS2_32's table
+    // follows it and is what the narrowed directory leaves out.
+    let narrowed = 3 * 8;
+    assert!(
+        narrowed < blob.iat_size,
+        "the fixture has a second table to leave out"
+    );
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let file = Fixture::x64()
+        .section(Section::text(code.finish()))
+        .imports(&blob)
+        .directory(DIRECTORY_IAT, blob.iat_rva, narrowed)
+        .build();
+    let image = PeImage::load(&file).expect("this image is well formed");
+    let error = read_pe_imports(&image)
+        .expect_err("WS2_32's slot lies outside the declared IAT directory")
+        .to_string();
+    let slot = blob.ordinal_slot_of("WS2_32.dll", 115);
+    for needle in [
+        format!("{slot:#x}"),
+        format!("{:#x}..{:#x}", blob.iat_rva, blob.iat_rva + narrowed),
+        "WS2_32.dll#115".to_string(),
+        "IMAGE_DIRECTORY_ENTRY_IAT".to_string(),
+    ] {
+        assert!(
+            error.contains(&needle),
+            "the refusal must name `{needle}`, but said: {error}"
+        );
+    }
+}
+
+/// An IAT directory with an RVA and a **zero size** is absent, not present
+/// and empty: the slots are not checked and every import is still read.
+/// That is Windows' reading — the loader uses this directory only to decide
+/// which pages to unprotect while snapping, and a zero size names no pages
+/// — and it rests on `PeImage::data_directory`'s rule that both fields must
+/// be non-zero, which `data_directory_rva` (what the import walk itself uses
+/// for directory 1) does not have. Red with the reader taking the RVA alone
+/// and a zero size as an empty range (injected 2026-09-18): every slot fell
+/// outside `0x2064..0x2064` and the first import was refused.
+#[test]
+fn an_iat_directory_with_zero_size_is_absent_and_the_slots_are_not_checked() {
+    let blob = build_import_blob(RDATA_RVA, 8, &three_kinds());
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let file = Fixture::x64()
+        .section(Section::text(code.finish()))
+        .imports(&blob)
+        .directory(DIRECTORY_IAT, blob.iat_rva, 0)
+        .build();
+    let image = PeImage::load(&file).expect("an RVA with a zero size is a legal header");
+    assert_eq!(
+        image.data_directory_rva(DIRECTORY_IAT),
+        Some(blob.iat_rva),
+        "the RVA is there to be misread"
+    );
+    assert_eq!(
+        image.data_directory(DIRECTORY_IAT),
+        None,
+        "and the size rule hides it, which is the rule the check rests on"
+    );
+    let imports = read_pe_imports(&image).expect("a zero-size IAT directory is absent: no check");
+    assert_eq!(imports.len(), 3);
+}
+
+/// The delay-load walk is **not** held to directory 12. A linker declares the
+/// IAT directory over the ordinary import address table only and puts the
+/// delay-load IAT in its own section (`.didat`), so an image whose delay
+/// slots lie outside the directory — every real one — must still read its
+/// delay imports, and the ordinary reader must still read the ordinary ones.
+#[test]
+fn delay_load_slots_outside_the_iat_directory_are_not_refused() {
+    let regular = build_import_blob(
+        RDATA_RVA,
+        8,
+        &[Library::new(
+            "KERNEL32.dll",
+            &[Wanted::Name("GetCurrentThreadId")],
+        )],
+    );
+    let delay = build_delay_import_blob(DATA_RVA, 8, &three_kinds());
+    let mut code = Asm::at(TEXT_RVA);
+    code.zero_eax().ret();
+    let file = Fixture::x64()
+        .section(Section::text(code.finish()))
+        .imports(&regular)
+        .delay_imports(&delay)
+        .directory(DIRECTORY_IAT, regular.iat_rva, regular.iat_size)
+        .build();
+    let image = PeImage::load(&file).unwrap();
+    let ordinary = read_pe_imports(&image).expect("the ordinary slots are inside the directory");
+    assert_eq!(ordinary.len(), 1);
+    let delayed =
+        rdex::read_pe_delay_imports(&image).expect("delay-load slots are not held to directory 12");
+    assert_eq!(delayed.len(), 3);
+    for import in &delayed {
+        assert!(
+            import.iat_rva >= regular.iat_rva + regular.iat_size,
+            "{import:?} should lie outside the ordinary IAT directory for this test to mean anything"
+        );
+    }
+}
+
 /// A delay-load image that also has an ordinary import directory, so the two
 /// readers can be shown to keep to their own tables.
 fn image_with_delay_imports(width: u32) -> (Vec<u8>, ImportBlob, ImportBlob) {

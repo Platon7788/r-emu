@@ -43,9 +43,10 @@
 //!
 //! `refused-by-design` is deliberately narrow. `check_directories` *skips* the
 //! security directory by index because it is a file offset rather than an RVA —
-//! that is not a refusal, nothing reads the certificate table, and the row says
-//! `ignored`. A row is a refusal only where the message a caller would see names
-//! the thing.
+//! that is not a refusal, and until hardening wave 4 nothing read the
+//! certificate table either, so the row said `ignored`; `pe_certificates.rs`
+//! now reads it from the file bytes and the row says `compared`. A row is a
+//! refusal only where the message a caller would see names the thing.
 //!
 //! # Two ratchets per population, not one
 //!
@@ -64,9 +65,12 @@
 //! — a second reader of the same directory — has only fixture tests. The row
 //! lists both and the note says which one the oracle stands behind. Likewise a
 //! `*_oracle.rs` test that reads a directory only to *derive an exclusion*
-//! (`LOAD_CONFIG`, for the security cookie) or as an *independent reference*
-//! (`IAT`, against `read_pe_imports`) is not a reader in `rdex` and those rows
-//! say `ignored`, with the note saying what the oracle does with them.
+//! (`LOAD_CONFIG`, for the security cookie) is not a reader in `rdex` and that
+//! row says `ignored`, with the note saying what the oracle does with it. `IAT`
+//! was the other example of that shape — the oracle read it as an *independent
+//! reference* against `read_pe_imports` — until hardening wave 4 made the
+//! reader itself hold every slot to the directory, at which point the reader
+//! reads it and the same oracle compares it.
 //!
 //! # Host
 //!
@@ -290,11 +294,24 @@ const PE_TABLE: [Row; 16] = [
         status: Status::Compared,
         note: "the table is read as the file stores it and compared entry for entry with RtlLookupFunctionTable; lookup_runtime_function is compared with RtlLookupFunctionEntry. The guest can call it: the RtlLookupFunctionEntry shim (winapi/unwind.rs) reads the same table out of guest memory, caches it per module base, and is compared with the host's own function probe for probe — the entry's address inside the mapped .pdata, the twelve bytes there, and *ImageBase. UNWIND_INFO is still never followed; RUNTIME_FUNCTION_INDIRECT is the one bit interpreted, because the host interprets it",
     },
-    ignored(
-        4,
-        "SECURITY",
-        "a file offset, not an RVA: check_directories skips it by index and nothing reads the certificate table; a skip is not a refusal",
-    ),
+    Row {
+        id: 4,
+        name: "SECURITY",
+        readers: &[reader("src/pe_certificates.rs", "read_pe_certificates")],
+        compared_by: &[
+            oracle(
+                "tests/pe_certificates_host_oracle.rs",
+                "every_certificate_we_read_is_the_one_imagehlp_enumerates",
+            ),
+            oracle(
+                "tests/pe_certificates_host_oracle.rs",
+                "the_two_entry_fixture_is_walked_the_way_imagehlp_walks_it",
+            ),
+        ],
+        refusal: None,
+        status: Status::Compared,
+        note: "a file offset, not an RVA: check_directories still skips it by index and PeImage never maps it; read_pe_certificates takes the file bytes and reads every WIN_CERTIFICATE header (dwLength, wRevision, wCertificateType) and where it sits, compared entry for entry with imagehlp's ImageEnumerateCertificates/ImageGetCertificateHeader/ImageGetCertificateData over the sample's signed images and a two-entry fixture. The certificate bytes are not interpreted and no signature is verified",
+    },
     Row {
         id: 5,
         name: "BASERELOC",
@@ -353,11 +370,18 @@ const PE_TABLE: [Row; 16] = [
         "BOUND_IMPORT",
         "pe_imports.rs documents that bound imports are ignored, as Windows does for a stale bind; nothing reads the directory",
     ),
-    ignored(
-        12,
-        "IAT",
-        "no reader in rdex: the slots are found by walking the import descriptors. pe_process_host_oracle.rs::the_import_slots_we_read_agree_with_the_linkers_own_iat_directory uses this directory as an independent reference for that walk",
-    ),
+    Row {
+        id: 12,
+        name: "IAT",
+        readers: &[reader("src/pe_imports.rs", "read_pe_imports")],
+        compared_by: &[oracle(
+            "tests/pe_process_host_oracle.rs",
+            "the_import_slots_we_read_agree_with_the_linkers_own_iat_directory",
+        )],
+        refusal: None,
+        status: Status::Compared,
+        note: "the slots are still found by walking the import descriptors; since hardening wave 4 read_pe_imports reads this directory too and refuses an image whose slot lies outside it, naming the slot and the range (absent directory: no check, some linkers omit it). The oracle makes the same comparison from outside over four System32 DLLs, and its 32-bit sibling over the deep32 sample; the delay-load walk is not held to it",
+    },
     Row {
         id: 13,
         name: "DELAY_IMPORT",
@@ -587,7 +611,7 @@ const STREAM_TABLE: [Row; 22] = [
     },
 ];
 
-/// The five PE host oracles whose module lists the sample is the union of,
+/// The six PE host oracles whose module lists the sample is the union of,
 /// each with the `const` that *is* its list. Its own constant, not derived
 /// from [`PE_SAMPLE`]: the first draft of the reverse check read the oracle
 /// list off the sample, and dropping the one image
@@ -603,17 +627,21 @@ const STREAM_TABLE: [Row; 22] = [
 /// mirrors `pe_process_host_oracle.rs`'s entry for entry, so adding it added
 /// no image to the sample — it is listed so the union check reads that rather
 /// than trusts it. `unwind_host_oracle.rs` (wave 4) mirrors the same four
-/// again, for the same reason and with the same effect.
-const PE_ORACLES: [(&str, &str); 5] = [
+/// again, for the same reason and with the same effect. `pe_certificates_host_oracle.rs`'s
+/// list is the four of `pe_image_host_oracle.rs` plus `esent.dll` from
+/// `pe_process_host_oracle.rs`, chosen from the sample so that it, too, added
+/// nothing; it is listed for the same reason.
+const PE_ORACLES: [(&str, &str); 6] = [
     ("tests/pe_image_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_process_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_symbolizer_host_oracle.rs", "MODULES"),
     ("tests/pe_exception_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/unwind_host_oracle.rs", "REFERENCE_MODULES"),
+    ("tests/pe_certificates_host_oracle.rs", "REFERENCE_MODULES"),
 ];
 
 /// The images the PE half counts presence over: the union of the module lists
-/// the five PE host oracles already compare, so the census's denominator is
+/// the six PE host oracles already compare, so the census's denominator is
 /// the same set of files those comparisons are made on. Each entry names the
 /// oracle it is taken from and [`the_pe_sample_is_the_union_of_the_oracles_own_lists`]
 /// greps it out of that oracle's list constant (the one [`PE_ORACLES`] names,
@@ -665,37 +693,43 @@ const PE_SAMPLE: &[(&str, &str)] = &[
 /// Directories `rdex` reads or refuses by name: every `PE_TABLE` row whose
 /// status is not `ignored`.
 ///
-/// **9, measured 2026-09-18** by this test's own printout on the tree that
-/// added `pe_load_config.rs`: `EXPORT`, `IMPORT`, `EXCEPTION`, `BASERELOC`,
-/// `LOAD_CONFIG` (compared), `DEBUG`, `TLS`, `DELAY_IMPORT` (read, not
-/// compared), `COM_DESCRIPTOR` (refused). It was 7 from 2026-09-17, when the
-/// file was added, 8 when `EXCEPTION` got its reader, and 9 when
-/// `LOAD_CONFIG` got one in hardening wave 4. Raise it in the commit that
-/// adds a reader; a floor below the count tolerates deleting one in silence,
-/// and the printout says `is N, measured M` when that is so.
-const PE_CLASSIFIED_FLOOR: usize = 9;
+/// **11, measured 2026-09-18** by this test's own printout on the tree that
+/// merged hardening wave 4 tasks 4 and 5: `EXPORT`, `IMPORT`, `EXCEPTION`,
+/// `SECURITY`, `BASERELOC`, `LOAD_CONFIG`, `IAT` (compared), `DEBUG`, `TLS`,
+/// `DELAY_IMPORT` (read, not compared), `COM_DESCRIPTOR` (refused). It was 7
+/// from 2026-09-17, when the file was added, 8 when `EXCEPTION` got its
+/// reader, 9 when `LOAD_CONFIG` got one (`pe_load_config.rs`, task 5), and 11
+/// when task 4 gave `SECURITY` a reader (`pe_certificates.rs`) and an oracle
+/// and made `read_pe_imports` read `IAT` as a check on its own walk. Raise it
+/// in the commit that adds a reader; a floor below the count tolerates
+/// deleting one in silence, and the printout says `is N, measured M` when
+/// that is so.
+const PE_CLASSIFIED_FLOOR: usize = 11;
 
 /// Directories present in at least one sample image and classified `ignored`.
 ///
 /// The number this census exists to keep at zero: a directory a real DLL
 /// carries that no code path reads or refuses is a claim nobody made. It is
-/// not zero, and this is the true number rather than a green run: **3,
-/// measured 2026-09-18** over the nine `PE_SAMPLE` images — indices **2
-/// `RESOURCE` (9/9), 4 `SECURITY` (8/9 — `esent.dll` is unsigned), 12 `IAT`
-/// (8/9 — `ntdll.dll` imports nothing)**. It was 5 when the file landed on
-/// 2026-09-17; 3 `EXCEPTION` (9/9) left the list when `pe_exception.rs` gave
-/// it a reader and `pe_exception_host_oracle.rs` compared that reader with
-/// the host's unwinder, and 10 `LOAD_CONFIG` (9/9) left it in hardening wave
-/// 4 when `pe_load_config.rs` gave it a reader and
-/// `pe_process_host_oracle.rs` compared the cookie it initialises with the
-/// host's. `BOUND_IMPORT` (11), `ARCHITECTURE` (7), `GLOBALPTR` (8) and
+/// not zero, and this is the true number rather than a green run: **1,
+/// measured 2026-09-18** over the nine `PE_SAMPLE` images — index **2
+/// `RESOURCE` (9/9)**. It was 5 when the file landed on 2026-09-17; 3
+/// `EXCEPTION` (9/9) left the list when `pe_exception.rs` gave it a reader
+/// and `pe_exception_host_oracle.rs` compared that reader with the host's
+/// unwinder; in hardening wave 4, 10 `LOAD_CONFIG` (9/9) left it when
+/// `pe_load_config.rs` gave it a reader and `pe_process_host_oracle.rs`
+/// compared the cookie it initialises with the host's (task 5), and 4
+/// `SECURITY` (8/9 — `esent.dll` is unsigned) and 12 `IAT` (8/9 —
+/// `ntdll.dll` imports nothing) left it when task 4 gave `SECURITY` a reader
+/// (`pe_certificates.rs`) compared with `imagehlp` and made `read_pe_imports`
+/// hold its slots to `IAT`, which the process oracle already compared from
+/// outside. `BOUND_IMPORT` (11), `ARCHITECTURE` (7), `GLOBALPTR` (8) and
 /// `RESERVED` (15) are ignored too but present in no sample image, so they do
 /// not count against the cap; they would the day a sample carries one.
 ///
 /// Lower it in the commit that adds a reader or a refusal. A cap above the
 /// measurement tolerates a new ignored directory in silence, and the printout
 /// says `is N, measured M` when that is so.
-const PE_IGNORED_CAP: usize = 3;
+const PE_IGNORED_CAP: usize = 1;
 
 /// Streams `rdex` reads or refuses by name: every `STREAM_TABLE` row whose
 /// status is not `ignored`.
@@ -1437,7 +1471,8 @@ mod census {
         let pe = pe_presence();
         assert_eq!(pe.images, PE_SAMPLE.len(), "every sample image must load");
         text.push_str(&format!(
-            "structure-census: PE data directories, over {} sample images (the union of the pe_image, pe_process, pe_symbolizer, pe_exception and unwind host oracles' module lists):\n",
+            "structure-census: PE data directories, over {} sample images (the union of the pe_image, pe_process, pe_symbolizer, pe_exception, unwind and pe_certificates host oracles' module lists):
+",
             pe.images
         ));
         let (pe_classified, pe_ignored) = print_table(&mut text, &PE_TABLE, "index", |id| {

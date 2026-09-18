@@ -21,6 +21,7 @@ pub mod executor;
 pub mod fastcall;
 pub mod minidump_loader;
 pub mod minidump_memory;
+pub mod pe_certificates;
 pub mod pe_exception;
 pub mod pe_exports;
 pub mod pe_image;
@@ -49,6 +50,7 @@ pub use executor::{FunctionExecutor, Win32CallOutcome};
 pub use fastcall::{ArgumentType, CallingConvention, FName, FString, MarshalledCall, ReturnKind};
 pub use minidump_loader::{ExceptionRecord, MinidumpLoader, Wow64View};
 pub use minidump_memory::{MinidumpMemory, protection_to_permission};
+pub use pe_certificates::{PeCertificate, read_pe_certificates};
 pub use pe_exception::{
     MAX_EXCEPTION_DIRECTORY_SIZE, PeRuntimeFunction, lookup_runtime_function,
     lookup_runtime_function_index, mapped_exception_directory, read_pe_exception_directory,

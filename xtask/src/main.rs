@@ -215,6 +215,15 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // written from inside a vectored exception handler that `RaiseException`
     // reached, so the exception stream compared is one this process raised.
     ("RDEX_REQUIRE_MINIDUMP_EXCEPTION_ORACLE", "1"),
+    // `rdex/tests/pe_certificates_host_oracle.rs`'s gate — hardening wave 4,
+    // task 4. Windows-only for the same reason as the PE oracles above it:
+    // its reference is this host's own `imagehlp` — `ImageEnumerateCertificates`
+    // and its two per-entry siblings — walking the attribute certificate
+    // table of shipped System32 images and of a two-entry fixture written to
+    // disk, which nothing but Windows can be asked for. Unset on a Linux
+    // runner, every certificate-table comparison would skip and the gate
+    // would still be green.
+    ("RDEX_REQUIRE_PE_CERTIFICATES_ORACLE", "1"),
     // `rdex/tests/unwind_host_oracle.rs`'s gate — hardening wave 4, task 3.
     // Windows-only for the reason the `.pdata` oracle above is: its reference
     // is this host's own `RtlLookupFunctionEntry`, called on four really
