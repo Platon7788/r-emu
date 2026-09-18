@@ -62,7 +62,8 @@
 //! Covered here, and removed from `oracle.rs`'s `FAULTS_INSIDE_THE_STUB`:
 //! `UD2` and the three `IRET` widths (`IRETW`, `IRETD`, `IRETQ`). Each refuses
 //! on both sides — `#UD` and `#GP` on silicon, `InvalidOpcode` and
-//! `FaultsInUserMode` in remu64.
+//! `FaultsInUserMode` in remu64. Since hardening wave 3, `CLI`/`STI` at CPL 3
+//! as well — see `the_interrupt_flag_instructions`.
 //!
 //! **`INT3`, `INT imm8` and `SYSCALL` stay exempt, and their reason changes
 //! completely.** The net catches all three — measured: `int3` arrives as

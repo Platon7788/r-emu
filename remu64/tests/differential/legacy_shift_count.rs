@@ -39,10 +39,9 @@
 //! change, and the name-keyed stream hands `psrld` one such draw first and
 //! `psllq` two. Not a weakness of the shape — under this injection a row
 //! agrees only on draws where the count byte is `0` or the destination is
-//! (or, for the two arithmetic rows, all-ones — a fixed point of a sign-filling
-//! shift, one draw in eight from `gen_xmm`), and it cannot stay green for 320
-//! of them — but the reason a per-row
-//! "iteration 0" is not the claim here.
+//! all-zero (or, for the two arithmetic rows, all-ones — a fixed point of a
+//! sign-filling shift, one draw in eight from `gen_xmm`), and it cannot stay
+//! green for 320 of them; a per-row "iteration 0" is not the claim here.
 //!
 //! # What this adds to the census
 //!

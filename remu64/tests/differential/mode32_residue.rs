@@ -60,13 +60,7 @@ use iced_x86::code_asm::*;
 use iced_x86::{Code, Encoder, Instruction, OpKind, Register};
 
 use crate::mode32::host_supports_mode32;
-// Re-exported rather than merely imported: `subject32` was defined here until
-// the 2026-09-18 hygiene pass moved it to `mode32.rs`, and a sibling file
-// written against this path in the same wave still spells
-// `crate::mode32_residue::subject32`. The re-export keeps that compiling
-// across the merge; the next hygiene pass can drop it and point the last
-// importer at `crate::mode32` directly.
-pub(crate) use crate::mode32::subject32;
+use crate::mode32::subject32;
 use crate::x87_mode32::erase_env_and_fip;
 use crate::{Case, Harness, X87_DST, X87_SRC_A, X87_SRC_B, asm32};
 

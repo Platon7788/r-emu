@@ -13,7 +13,10 @@
 //! to write dumps, one of them with an exception record. Four copies of an FFI
 //! block whose one real hazard is a **packing** mistake (see
 //! [`CALLBACK_TYPE_OFFSET`] and [`MINIDUMP_EXCEPTION_INFORMATION`]) is four
-//! places to make it; this is one.
+//! places to make it; this is one. (One older copy is still outside it:
+//! `peb_cross_format_oracle.rs` writes its own dumps with a null callback —
+//! the next hygiene pass moves it here and routes its gate through
+//! [`skip_unless_windows_x64`].)
 //!
 //! Like `pe_fixture/`, it is a `mod dump_fixture;` in each test that uses it —
 //! a separate copy compiled into each binary, not a shared crate.

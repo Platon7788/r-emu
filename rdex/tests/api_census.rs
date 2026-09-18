@@ -927,8 +927,9 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // twelfth is a comparison that stopped being gated. Was nine — the nine
     // literal `env::var` reads — until the `const` shape started counting
     // (see the doc above), which brought in `RDEX_REQUIRE_STRUCTURE_CENSUS`
-    // and `RDEX_REQUIRE_MINIDUMP_STREAMS_ORACLE` that were already there and
-    // invisible to the old detector; wave 3 itself added
+    // and `RDEX_REQUIRE_MINIDUMP_STREAMS_ORACLE` — already there when the
+    // detector was extended (`STRUCTURE_CENSUS` since wave 2, `STREAMS` from
+    // wave 3 task 5) and invisible to the old one; wave 3 also added
     // `RDEX_REQUIRE_PE_EXCEPTION_ORACLE` (a literal read) and
     // `RDEX_REQUIRE_MINIDUMP_EXCEPTION_ORACLE` (a const).
     let mut summary: Vec<String> = found

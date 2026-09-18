@@ -969,7 +969,7 @@ fn list_constant<'t>(text: &'t str, file: &str, name: &str) -> &'t str {
     &text[start..start + end]
 }
 
-/// Every `<name>.dll"` token in `text`: the way each of the three PE oracles
+/// Every `<name>.dll"` token in `text`: the way each of the four PE oracles
 /// spells the images it compares, whether as a full `System32` path, a
 /// `(path, basename)` pair or a bare basename.
 fn dll_names_in(text: &str) -> BTreeSet<String> {

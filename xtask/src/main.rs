@@ -128,8 +128,6 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // its compilation a build-time proof, which is stronger than a runtime
     // variable. The variable is what covers the *other* hosts.
     ("RDEX_REQUIRE_MINIDUMP_ORACLE", "1"),
-    ("RDEX_REQUIRE_MINIDUMP_STREAMS_ORACLE", "1"),
-    ("RDEX_REQUIRE_MINIDUMP_EXCEPTION_ORACLE", "1"),
     // `rdex/tests/pe_process_host_oracle.rs`'s gate — Stage 5.6. The **fifth**
     // Windows-only entry (the minidump one above landed in the same batch and
     // also calls itself the fourth; this one is later), and it needs its own name rather than sharing the one
@@ -196,6 +194,18 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // Windows can be asked for. Unset on a Linux runner, every `.pdata`
     // comparison would skip and the gate would still be green.
     ("RDEX_REQUIRE_PE_EXCEPTION_ORACLE", "1"),
+    // `rdex/tests/minidump_streams_host_oracle.rs`'s gate — hardening wave 3,
+    // task 5. Windows-only like the minidump oracle above: it names this
+    // thread with `SetThreadDescription`, loads and frees a DLL, and asks
+    // `MiniDumpWriteDump` for the dump whose thread-name and unloaded-module
+    // streams it then reads back. Unset on a Linux runner, both comparisons
+    // would skip under a green gate.
+    ("RDEX_REQUIRE_MINIDUMP_STREAMS_ORACLE", "1"),
+    // `rdex/tests/minidump_exception_host_oracle.rs`'s gate — hardening wave 3,
+    // task 6. Windows-only for the same reason, one step further: the dump is
+    // written from inside a vectored exception handler that `RaiseException`
+    // reached, so the exception stream compared is one this process raised.
+    ("RDEX_REQUIRE_MINIDUMP_EXCEPTION_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),
