@@ -745,8 +745,13 @@ note: Re-digested on 2026-09-18 (hardening wave 4, task 1): `execute_pushfq`
 note: masks RF and VM out of the 32- and 64-bit stored image (SDM PUSHF
 note: Operation), one AND on a path no workload runs -- PUSHF is in none of
 note: hot_loop / straight_line / cold_line, and decode / fetch reach no
-note: handler -- plus a doc line in `cpu.rs`. Not re-taken; the full bench is
-note: owed at the end of wave 4 on an idle host, as at the end of wave 3.
+note: handler -- plus a doc line in `cpu.rs`. The full bench owed at the end
+note: of wave 4 was run on 2026-09-18 on the idle host, the only change under
+note: `remu64/src` since the record below being that one AND: decode_share
+note: 0.5287, straight_vs_hot 0.9256, cold_vs_hot 1.4796, modelled_share
+note: 0.9885 -- all four inside their bands, `ok -- 4 ratios inside their
+note: recorded bands`. The record below stands; the digest above is the tree
+note: it describes.
 note: Re-digested on 2026-09-18 (hardening wave 3, task 7 -- VmMemory is Arc):
 note: `memory.rs` gained `Arc<M>` / `Arc<dyn MemoryTrait + Send + Sync>` impls
 note: beside the `Rc` pair, and `engine.rs` a `const` Send + Sync assertion.

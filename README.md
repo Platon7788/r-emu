@@ -121,7 +121,7 @@ flowchart TB
             LOAD["MinidumpLoader<br/>+ thread_context · Wow64View"]
             PE["PE loader<br/>pe_image · pe_imports · pe_process"]
             SPACE["AddressSpaceLayout<br/>synthetic TEB + PEB, by architecture"]
-            WIN["WindowsEnvironment<br/>165 API shims · INT3 trampolines"]
+            WIN["WindowsEnvironment<br/>174 API shims · INT3 trampolines"]
             CALL["executor<br/>Win64 ABI · Win32 ABI ×4"]
             SYM["PE symbolizer + PDB<br/>(PE32+ only)"]
         end
@@ -290,7 +290,7 @@ accident* is what it exists to prevent.
 | `REMU64_REQUIRE_AVX=1` | Turn an AVX host-capability *skip* into a hard failure (use in CI on capable hardware). |
 | `REMU64_REQUIRE_AVX512F=1` | Same, for the AVX-512F comparisons. |
 | `REMU64_REQUIRE_MODE32=1` | Turn the 32-bit oracle's *skip* into a hard failure. It skips only where the host offers no 32-bit user code segment. |
-| `RDEX_REQUIRE_API_CENSUS/MINIDUMP_EXCEPTION_ORACLE/MINIDUMP_ORACLE/MINIDUMP_STREAMS_ORACLE/PE_EXCEPTION_ORACLE/PE_LOAD_ORACLE/PE_PROCESS_ORACLE/PE_SYMBOLIZER_ORACLE/STRUCTURE_CENSUS/WIN32_ABI_ORACLE/WIN32_JOIN_ORACLE/WIN64_ORACLE/WINAPI_ORACLE/WOW64_ORACLE=1` | One per `rdex` oracle or census. Each turns "this host cannot run these comparisons" from a printed skip into a failure naming the missing capability. `cargo xtask gate` sets every one; the count lives in `ORACLE_STRICT_ENV`, not here. |
+| `RDEX_REQUIRE_API_CENSUS/MINIDUMP_EXCEPTION_ORACLE/MINIDUMP_ORACLE/MINIDUMP_STREAMS_ORACLE/PE_CERTIFICATES_ORACLE/PE_EXCEPTION_ORACLE/PE_LOAD_ORACLE/PE_PROCESS_ORACLE/PE_RESOURCES_ORACLE/PE_SYMBOLIZER_ORACLE/STRUCTURE_CENSUS/UNWIND_ORACLE/WIN32_ABI_ORACLE/WIN32_JOIN_ORACLE/WIN64_ORACLE/WINAPI_ORACLE/WOW64_ORACLE=1` | One per `rdex` oracle or census. Each turns "this host cannot run these comparisons" from a printed skip into a failure naming the missing capability. `cargo xtask gate` sets every one; the count lives in `ORACLE_STRICT_ENV`, not here. |
 | `REMU64_REQUIRE_AVX2/FMA/SSE42/AVX512VL/AVX512BW/AVX512DQ/PCLMULQDQ/VPCLMULQDQ/ADX/BMI1/BMI2/SHA/AES/VAES/CMPXCHG16B/HANDWRITTEN_CENSUS=1` | The same, per host feature (and, for `HANDWRITTEN_CENSUS`, per the sibling test binaries the census re-runs). `cargo xtask gate` sets all of them; a CPU-capability skip is never silent under it. |
 | `REMU64_ISA_SURFACE_BLESS=1` | Regenerate `remu64/tests/isa_surface.expected` after a deliberate change to what dispatches. |
 
@@ -507,12 +507,12 @@ flowchart LR
 | **64-bit ISA vs silicon** | 2283 covered · 0 uncovered · 135 argued exemptions of 2418 | `██████████` 100% accounted (94.4% covered, 5.6% argued) | `cargo test -p remu64 --test differential census -- --nocapture` |
 | **32-bit ISA vs silicon** | 584 covered · 1551 twin-covered · 132 exempt · **0 residue** of 2267 | `██████████` 100% accounted (94.2% covered-or-twin, 5.8% argued) | same command |
 | **The 2×2 deliverable** | 4 of 4 cells load *and* run a function | `██████████` 100% of cells | `cargo test --workspace` (the `*_oracle` binaries) |
-| **rdex Windows API shims** | 165 registered · 0 called-only-by-a-binary-that-never-names-them · 18 called by nothing | `█████████░` 89.1% | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` |
+| **rdex Windows API shims** | 174 registered · 0 called-only-by-a-binary-that-never-names-them · 18 called by nothing | `█████████░` 89.7% | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` |
 | **Public API documented** | 0 undocumented public items in all four crates, and in `rdex` built without its optional dependency | `██████████` 100% | `cargo rustc -p <crate> --lib -- -W missing_docs` |
 | **Real shipped binaries** | 85.8% of distinct x64 encodings execute, 85.5% of x86; 99.84% of all instructions counted | `████████░░` see note | `cargo xtask coverage` — **a different denominator** |
 | **Instruments audited** | 95 of 129 probed by injection | `███████░░░` 73.6% | `.superpowers/sdd/production/task-64-report.md` §7 |
 | **Mutation coverage** | 8 of 8 files in scope measured · 2615 mutants · 426 survivors, every one named and argued; 31 of the engine's 39 files are outside the scope and priced | `██████████` 100% of scope (8 of 39 files) | `cargo xtask mutants --recheck` |
-| **Hand-written checks** | 1896 of 2264 oracle-uncovered rows are run by no hand-written test (123 binaries, 1131 encodings) | `██░░░░░░░░` 16.3% | the census command above |
+| **Hand-written checks** | 1895 of 2264 oracle-uncovered rows are run by no hand-written test (123 binaries, 1132 encodings) | `██░░░░░░░░` 16.3% | the census command above |
 
 **Read the last three rows as the honest ones.** The first four say what has been proven; these
 say what has not been *asked*. In particular:

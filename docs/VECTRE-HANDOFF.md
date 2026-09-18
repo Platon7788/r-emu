@@ -1,4 +1,4 @@
-# remu64 / rdex — handoff for the VectRE agent (2026-09-18, `main` = `080a8d2`)
+# remu64 / rdex — handoff for the VectRE agent (2026-09-18, `main` = `88c7bad` — updated at the close of hardening wave 4)
 
 This is what remu64 and rdex can do for VectRE **today**, how to use it without
 tripping on the parts that are deliberately strict, and what is *not* there so
@@ -44,6 +44,11 @@ loader.thread_ids() / loader.main_thread_context() / loader.get_thread_context(t
 | `loader.unloaded_modules()` | `Vec<(name, base, size)>` — modules the process had freed | a DLL loaded and freed before the dump |
 | `loader.exception()` | `Option<ExceptionRecord { thread_id, code, flags, address, parameters }>` | a dump written under a VEH for a `RaiseException` |
 | `loader.get_thread_context(tid)` for the **faulting** tid | the context **at the fault** (from the exception stream), not the one inside `MiniDumpWriteDump`'s frames | `RIP == exception().address`, exactly |
+| `loader.thread_info()` (wave 4) | `Vec<ThreadInfo { thread_id, start_address, affinity, create_time, exit_time, kernel_time, user_time, dump_flags }>` — stream 17, needs `MiniDumpWithThreadInfo` | this thread's `ThreadQuerySetWin32StartAddress` and `GetThreadTimes` |
+| `loader.dynamic_function_tables()` (wave 4) | `Vec<DynamicFunctionTable { min_address, max_address, base_address, function_table, entries }>` — stream 13, the tables the process registered with `RtlAddFunctionTable` (JIT'd code's unwind data) | two tables the oracle registered; the `RtlLookupFunctionEntry` shim consults them for a pc in no module |
+| `loader.system_memory_info()` / `loader.process_vm_counters()` (wave 4) | `Option<SystemMemoryInfo>` / `Option<ProcessVmCounters>` — streams 21/22; fields a flag bit gates are `Option`s | `GetSystemInfo`, `GlobalMemoryStatusEx`, `GetProcessMemoryInfo` read before and after |
+| `loader.handles()` (wave 4) | `Vec<HandleEntry { handle, type_name, object_name, attributes, granted_access }>` — stream 12, needs `MiniDumpWithHandleData`; **`install_windows_environment` seeds the object table from it**, so a `HANDLE` the dump's memory holds resolves to its kind and name (Event/Mutant/Semaphore modelled — seeded unsignalled/unowned/0, the dump carries no state; every other type is a foreign object: `CloseHandle` succeeds, a wait fails naming the type) | an event, a mutex and a semaphore the oracle created, against `NtQueryObject` |
+| `loader.token()` (wave 4) | `Option<TokenInfo { token_id, token_handle, user_sid, user_attributes, groups, … }>` — stream 19, needs `MiniDumpWithTokenInformation` | `ConvertSidToStringSidW(GetTokenInformation(TokenUser))` |
 
 Rules the loader now enforces (they will surface as errors in VectRE):
 
@@ -69,7 +74,7 @@ that writes (the dump stays as recorded, writes land in the overlay).
 ```rust
 let process: &dyn ProcessTrait = &loader;          // or &PeProcess::open(path)?
 let mut exec = FunctionExecutor::new(process)?;
-exec.install_windows_environment()?;               // 165 shims (the api census prints the live count): heap, TLS/FLS, CS/SRW, events, LoadLibrary/GetProcAddress, VirtualAlloc/Protect/Query, CRT malloc/memcpy…
+exec.install_windows_environment()?;               // 174 shims (the api census prints the live count): heap, TLS/FLS, CS/SRW, events, LoadLibrary/GetProcAddress, VirtualAlloc/Protect/Query, CRT malloc/memcpy, RtlLookupFunctionEntry, FindResource*/LoadResource/SizeofResource/LockResource/FreeResource…; seeds the object table from loader.handles()
 exec.enable_zero_fill_from_process();              // pages the dump did not capture read as zero instead of faulting — see declined_pages()/synthesized_pages()
 exec.execute_function(va, vec![ArgumentType::Integer(..), ArgumentType::String(..)])?;
 exec.get_return_value(); exec.read_return_struct()?; exec.read_fstring_outputs()?;
@@ -95,12 +100,31 @@ exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcal
   and `lookup_runtime_function(&table, rva)` — the x64 `.pdata` table, compared
   byte-for-byte with the host's `RtlLookupFunctionTable` on 15,543 entries.
   Use it for "is this RVA inside a function / where does the function start"
-  on x64 images. **Not there yet:** an unwinder (`RtlVirtualUnwind` semantics)
-  and a guest-visible `RtlLookupFunctionEntry` shim — next queue.
-- `.NET/CLI images are refused by design` (`check_not_managed`); `SECURITY`,
-  `RESOURCE`, `LOAD_CONFIG`, `IAT` directories are **ignored** (read nothing) —
-  the structure census says so and caps them at 4; do not assume a resource
-  or a Guard CF table is consulted.
+  on x64 images. The guest-visible `RtlLookupFunctionEntry` shim exists since
+  wave 4 (`.pdata` first, then the dump's dynamic tables; 32-bit callers get an
+  `X64Only` refusal). **Still not there — do not write your own, it is wave 5
+  (`docs/superpowers/plans/2026-09-18-hardening-wave-5.md`, T1/T2):** an
+  unwinder (`RtlVirtualUnwind` over `UNWIND_INFO`, then a frame-by-frame walk)
+  and the exception dispatcher (VEH, `__C_specific_handler`, `RaiseException`
+  reaching guest handlers). If VectRE needs a stack walk before then, use
+  `lookup_runtime_function` + the `unwind_info` RVA as a stop-gap and expect
+  to delete it.
+- **New in wave 4 (every one compared with the host's own reader):**
+  `read_pe_load_config(&image) -> Option<PeLoadConfig>` (at the image's width,
+  as far as its own `Size` goes and never past the image; `PeProcess`
+  initialises the `/GS` `SecurityCookie` the way `LdrpInitSecurityCookie` does
+  and reports it in `security_cookie()`); `read_pe_certificates(file_bytes)
+  -> Vec<PeCertificate { offset, length, revision, kind }>` (the attribute
+  certificate table's headers — a file offset, mapped by nobody; an
+  unaligned table or a `dwLength` below 8 is refused by name because
+  `imagehlp` answers those "unsigned and signed at once"; **no Authenticode
+  verification**, by design); `read_pe_resources(&image) -> Vec<PeResource>`
+  + `lookup_resource(..)` (the three-level tree; the shims answer from it with
+  the host's language-fallback order — thread **UI** language first).
+- `.NET/CLI images are refused by design` (`check_not_managed`). The structure
+  census now says **PE ignored 0 / minidump ignored 0**: every directory and
+  stream a sample carries is read, compared or refused by name. Guard CF
+  tables are *read* (`PeLoadConfig`), not enforced.
 
 ### 1.5 The engine directly (`remu64::Engine`)
 
@@ -164,13 +188,17 @@ the engine.
 
 ## 4. Where the next capabilities will appear (do not wait on them, but do not duplicate them)
 
-The wave-4 plan (`docs/superpowers/plans/2026-09-18-hardening-wave-4.md`) carries this queue;
-`DOREALIZATSIYA.md`, entry "2026-09-18 — волна 3", `next:` — H8 remainder
-(PE `RESOURCE`/`SECURITY`/`LOAD_CONFIG`/`IAT`; streams `HandleData`,
-`FunctionTable`, `ThreadInfoList`, `Token`, `SystemMemoryInfo`,
-`ProcessVmCounters`), an `RtlLookupFunctionEntry` shim over `pe_exception`,
-`PUSHFD/PUSHFQ` RF/VM in the stored image. If VectRE needs one of these first,
-say which — the order is by what a guest asks for.
+Wave 4 (`docs/superpowers/plans/2026-09-18-hardening-wave-4.md`) is closed — everything
+it listed is in §1 above. The wave-5 plan
+(`docs/superpowers/plans/2026-09-18-hardening-wave-5.md`; `DOREALIZATSIYA.md`, entry
+"2026-09-18 — волна 4", `next:`) carries the queue now: **`RtlVirtualUnwind`
+compared with the host on a synthetic stack, then the unwind shims, then the
+exception dispatcher** (VEH, `__C_specific_handler` scope tables, `RaiseException`,
+the unhandled-exception filter, with the host dispatching the same hand-assembled
+bytes via `RtlAddFunctionTable`), the 32-bit `FS:[0]` SEH chain, a night mutation
+sweep of the engine's cheap half, and `census.recorded` as the README's number
+authority. If VectRE needs one of these first, say which — the order is by what a
+guest asks for.
 
 ## 5. Running remu64's own gate from VectRE's side
 

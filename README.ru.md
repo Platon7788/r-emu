@@ -127,7 +127,7 @@ flowchart TB
             LOAD["MinidumpLoader<br/>+ thread_context · Wow64View"]
             PE["загрузчик PE<br/>pe_image · pe_imports · pe_process"]
             SPACE["AddressSpaceLayout<br/>синтетические TEB и PEB, по архитектуре"]
-            WIN["WindowsEnvironment<br/>165 шимов API · трамплины INT3"]
+            WIN["WindowsEnvironment<br/>174 шимов API · трамплины INT3"]
             CALL["executor<br/>Win64 ABI · Win32 ABI ×4"]
             SYM["символайзер PE + PDB<br/>(только PE32+)"]
         end
@@ -296,7 +296,7 @@ git config core.hooksPath .githooks
 | `REMU64_REQUIRE_AVX=1` | Превратить *пропуск* по возможностям AVX-хоста в жёсткое падение (для CI на подходящем железе). |
 | `REMU64_REQUIRE_AVX512F=1` | То же для сравнений AVX-512F. |
 | `REMU64_REQUIRE_MODE32=1` | Превратить *пропуск* 32-битного оракула в жёсткое падение. Он пропускает кейсы только там, где у хоста нет 32-битного пользовательского сегмента кода. |
-| `RDEX_REQUIRE_API_CENSUS/MINIDUMP_EXCEPTION_ORACLE/MINIDUMP_ORACLE/MINIDUMP_STREAMS_ORACLE/PE_EXCEPTION_ORACLE/PE_LOAD_ORACLE/PE_PROCESS_ORACLE/PE_SYMBOLIZER_ORACLE/STRUCTURE_CENSUS/WIN32_ABI_ORACLE/WIN32_JOIN_ORACLE/WIN64_ORACLE/WINAPI_ORACLE/WOW64_ORACLE=1` | По одной на каждый оракул или перепись `rdex`. Каждая превращает «этот хост не может выполнить эти сравнения» из печатаемого пропуска в падение, называющее недостающую возможность. `cargo xtask gate` выставляет каждую; их число живёт в `ORACLE_STRICT_ENV`, а не здесь. |
+| `RDEX_REQUIRE_API_CENSUS/MINIDUMP_EXCEPTION_ORACLE/MINIDUMP_ORACLE/MINIDUMP_STREAMS_ORACLE/PE_CERTIFICATES_ORACLE/PE_EXCEPTION_ORACLE/PE_LOAD_ORACLE/PE_PROCESS_ORACLE/PE_RESOURCES_ORACLE/PE_SYMBOLIZER_ORACLE/STRUCTURE_CENSUS/UNWIND_ORACLE/WIN32_ABI_ORACLE/WIN32_JOIN_ORACLE/WIN64_ORACLE/WINAPI_ORACLE/WOW64_ORACLE=1` | По одной на каждый оракул или перепись `rdex`. Каждая превращает «этот хост не может выполнить эти сравнения» из печатаемого пропуска в падение, называющее недостающую возможность. `cargo xtask gate` выставляет каждую; их число живёт в `ORACLE_STRICT_ENV`, а не здесь. |
 | `REMU64_REQUIRE_AVX2/FMA/SSE42/AVX512VL/AVX512BW/AVX512DQ/PCLMULQDQ/VPCLMULQDQ/ADX/BMI1/BMI2/SHA/AES/VAES/CMPXCHG16B/HANDWRITTEN_CENSUS=1` | То же, по каждой возможности хоста (а для `HANDWRITTEN_CENSUS` — по соседним тестовым бинарям, которые перепись перезапускает). `cargo xtask gate` выставляет их все; пропуск по возможностям CPU под ним никогда не бывает молчаливым. |
 | `REMU64_ISA_SURFACE_BLESS=1` | Перегенерировать `remu64/tests/isa_surface.expected` после осознанного изменения того, что диспетчеризуется. |
 
@@ -517,12 +517,12 @@ flowchart LR
 | **64-битный ISA против кремния** | 2283 покрыто · 0 не покрыто · 135 аргументированных исключений из 2418 | `██████████` 100% учтено (94,4% покрыто, 5,6% аргументировано) | `cargo test -p remu64 --test differential census -- --nocapture` |
 | **32-битный ISA против кремния** | 584 покрыто · 1551 покрыто близнецом · 132 исключения · **0 остаток** из 2267 | `██████████` 100% учтено (94,2% покрыто-или-близнецом, 5,8% аргументировано) | та же команда |
 | **Результат 2×2** | 4 клетки из 4 загружают **и** запускают функцию | `██████████` 100% клеток | `cargo test --workspace` (бинари `*_oracle`) |
-| **Шимы Windows API в rdex** | 165 зарегистрировано · 0 вызывается только бинарём, который их не называет · 18 не вызывается ничем | `█████████░` 89,1% | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` |
+| **Шимы Windows API в rdex** | 174 зарегистрировано · 0 вызывается только бинарём, который их не называет · 18 не вызывается ничем | `█████████░` 89,1% | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` |
 | **Публичный API документирован** | 0 недокументированных публичных элементов во всех четырёх крейтах и в `rdex`, собранном без опциональной зависимости | `██████████` 100% | `cargo rustc -p <crate> --lib -- -W missing_docs` |
 | **Реальные поставляемые бинари** | 85,8% различных x64-кодировок исполняются, 85,5% x86; 99,84% всех учтённых инструкций | `████████░░` см. примечание | `cargo xtask coverage` — **другой знаменатель** |
 | **Инструменты проверены** | 95 из 129 проверены инъекцией | `███████░░░` 73,6% | `.superpowers/sdd/production/task-64-report.md` §7 |
 | **Мутационное покрытие** | 8 из 8 файлов в области измерены · 2615 мутантов · 426 выживших, каждый назван и аргументирован; 31 из 39 файлов движка вне области, с ценой каждого | `██████████` 100% области (8 из 39 файлов) | `cargo xtask mutants --recheck` |
-| **Рукописные проверки** | 1896 из 2264 строк, не покрытых оракулом, не исполняет ни один рукописный тест (123 бинаря, 1131 кодировка) | `██░░░░░░░░` 16,3% | команда ценза выше |
+| **Рукописные проверки** | 1895 из 2264 строк, не покрытых оракулом, не исполняет ни один рукописный тест (123 бинаря, 1132 кодировки) | `██░░░░░░░░` 16,3% | команда ценза выше |
 
 **Честные строки — три последних.** Первые четыре говорят, что доказано; эти — чего **не
 спрашивали**. В частности:
