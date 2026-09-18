@@ -649,9 +649,11 @@ fn report(text: &str) {
 
 /// The floor on the population itself.
 ///
-/// **126** when this was written, **141** after X10's Tier 3 and **165** after
-/// the kernel object table, and the floor sits *exactly* on the measurement
-/// rather than below it. That is deliberate,
+/// **126** when this was written, **141** after X10's Tier 3, **165** after
+/// the kernel object table and **173** after hardening wave 4 task 6's eight
+/// resource shims (`FindResource[Ex][A/W]`, `LoadResource`, `SizeofResource`,
+/// `LockResource`, `FreeResource`; measured 2026-09-18), and the floor sits
+/// *exactly* on the measurement rather than below it. That is deliberate,
 /// and it is the one place this file departs from `winapi_test.rs`'s weaker
 /// version of the same idea (`names.len() >= 60`).
 ///
@@ -665,14 +667,17 @@ fn report(text: &str) {
 /// deliberate removal moves this number with the reason beside it.
 ///
 /// **166** since hardening wave 4 task 3 (2026-09-18), which registered
-/// `RtlLookupFunctionEntry`; measured by this file's own printout in the same
-/// change, and [`NEVER_CALLED_CEILING`] did not move because the shim's host
-/// oracle (`unwind_host_oracle.rs`) calls it by name.
-const POPULATION_FLOOR: usize = 166;
+/// `RtlLookupFunctionEntry`; **174** since task 6 merged on top of it the
+/// same day, with its eight resource shims (`FindResource[Ex][A/W]`,
+/// `LoadResource`, `SizeofResource`, `LockResource`, `FreeResource`);
+/// measured by this file's own printout in the same change, and
+/// [`NEVER_CALLED_CEILING`] did not move because each shim's host oracle
+/// calls it by name.
+const POPULATION_FLOOR: usize = 174;
 
 /// The floor on how many sibling test binaries this file re-runs.
 ///
-/// **19** at the commit that added it, **21** two commits later, **30** now —
+/// **19** at the commit that added it, **21** two commits later, **34** now —
 /// every `.rs` under `rdex/tests/` less this file — and, like [`POPULATION_FLOOR`], it sits on
 /// the measurement. A floor and not a pin, so adding a test file is not a red
 /// build; on the measurement rather than below it, so *losing* one is, because
@@ -682,18 +687,22 @@ const POPULATION_FLOOR: usize = 166;
 /// It sat at 19 against a measured 21 for two commits, which is the failure the
 /// rule above exists to prevent: a floor that has drifted below the measurement
 /// still passes while silently tolerating the loss of two binaries. The two are
-/// `mode32_disassembly_test` and `handler_trace_loop`. Raise this in the same
+/// `mode32_disassembly_test` and `handler_trace_loop`. It then sat at 21
+/// against a measured 28 through hardening waves 2 and 3, tolerating seven —
+/// the same failure, longer; task 6 found it when its own two binaries made
+/// the measurement 30 and put the floor back on it. Raise this in the same
 /// commit that adds a test file under `rdex/tests/`.
 ///
 /// And it sat at 21 against a measured 28 at the base of hardening wave 4
 /// (`d85cd43`): seven test files had been added since without this line
 /// moving — the same drift, seven binaries wide. 29 since wave 4 task 3
-/// (2026-09-18), which added `unwind_host_oracle.rs`; **32** since tasks 4
-/// and 5 merged the same day (`pe_certificates_test`,
-/// `pe_certificates_host_oracle`, `pe_load_config_test`); the number is the
-/// printout's "measured by re-running N sibling test binaries" in the same
-/// change, and the two numbers are meant to be read together.
-const BINARY_FLOOR: usize = 32;
+/// (2026-09-18), which added `unwind_host_oracle.rs`; 32 since tasks 4 and 5
+/// merged the same day (`pe_certificates_test`, `pe_certificates_host_oracle`,
+/// `pe_load_config_test`); **34** since task 6 (`pe_resources_test`,
+/// `pe_resources_host_oracle`); the number is the printout's "measured by
+/// re-running N sibling test binaries" in the same change, and the two
+/// numbers are meant to be read together.
+const BINARY_FLOOR: usize = 34;
 
 /// The ceiling on registered APIs that **no** counted test binary calls.
 ///
@@ -935,14 +944,16 @@ fn every_strict_gate_reads_its_own_variable_name() {
         found.entry(name).or_default().insert(stem);
     }
 
-    // Fourteen, measured 2026-09-18 on hardening wave 4 task 4's tree, which
-    // added `RDEX_REQUIRE_PE_CERTIFICATES_ORACLE` (a literal read) for the
-    // certificate-table comparison against imagehlp; thirteen on the merged
-    // tree of hardening wave 3. The count is pinned rather than floored
-    // because these are gates on comparisons that already exist: a fifteenth
-    // is a new claim and a thirteenth is a comparison that stopped being
-    // gated. Was nine — the nine literal `env::var` reads — until the `const`
-    // shape started counting
+    // Sixteen, measured 2026-09-18 on the tree that merged hardening wave 4
+    // tasks 4 and 6, which added `RDEX_REQUIRE_PE_CERTIFICATES_ORACLE` (the
+    // certificate-table comparison against imagehlp) and
+    // `RDEX_REQUIRE_PE_RESOURCES_ORACLE` (the resource directory's oracle),
+    // both literal reads; fourteen after task 3, thirteen on the merged tree
+    // of hardening wave 3. The count is pinned rather than floored because
+    // these are gates on comparisons that already exist: a seventeenth is a
+    // new claim and a fifteenth is a comparison that stopped being gated. Was
+    // nine — the nine literal `env::var` reads — until the `const` shape
+    // started counting
     // (see the doc above), which brought in `RDEX_REQUIRE_STRUCTURE_CENSUS`
     // and `RDEX_REQUIRE_MINIDUMP_STREAMS_ORACLE` — already there when the
     // detector was extended (`STRUCTURE_CENSUS` since wave 2, `STREAMS` from
@@ -954,7 +965,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     // `RDEX_REQUIRE_MINIDUMP_ORACLE` to a const of the same name: thirteen
     // before and after, measured. Fourteen since wave 4 task 3:
     // `RDEX_REQUIRE_UNWIND_ORACLE` (a literal read), the gate of the
-    // `RtlLookupFunctionEntry` shim's host comparison.
+    // `RtlLookupFunctionEntry` shim's host comparison; sixteen since tasks 4
+    // and 6 (above).
     let mut summary: Vec<String> = found
         .iter()
         .map(|(name, files)| {
@@ -971,8 +983,8 @@ fn every_strict_gate_reads_its_own_variable_name() {
     ));
     assert_eq!(
         found.len(),
-        15,
-        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 15. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
+        16,
+        "this crate reads {} distinct RDEX_REQUIRE_* variables, not 16. Add the new one to xtask's ORACLE_STRICT_ENV in the same change, or say why a gate stopped being gated:
 {}",
         found.len(),
         summary.join("\n")

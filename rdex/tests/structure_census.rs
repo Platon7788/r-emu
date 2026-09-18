@@ -256,11 +256,31 @@ const PE_TABLE: [Row; 16] = [
         status: Status::Compared,
         note: "presence counted by RVA (data_directory_rva): Windows ignores this directory's size; the oracle stands behind read_pe_imports, and pe_symbolizer_host_oracle.rs says why parse_import_table is not compared",
     },
-    ignored(
-        2,
-        "RESOURCE",
-        "no reader: a guest calling FindResource/LoadString reaches an API shim, never the directory",
-    ),
+    Row {
+        id: 2,
+        name: "RESOURCE",
+        readers: &[
+            reader("src/pe_resources.rs", "read_pe_resources"),
+            reader("src/pe_resources.rs", "walk_resource_directory"),
+        ],
+        compared_by: &[
+            oracle(
+                "tests/pe_resources_host_oracle.rs",
+                "every_version_block_we_read_is_the_one_the_host_hands_out_and_every_miss_agrees",
+            ),
+            oracle(
+                "tests/pe_resources_host_oracle.rs",
+                "the_shims_under_the_emulator_answer_what_the_host_answers_on_the_same_dlls",
+            ),
+            oracle(
+                "tests/pe_resources_host_oracle.rs",
+                "the_language_the_host_falls_back_to_is_the_one_we_fall_back_to_on_every_telling_set",
+            ),
+        ],
+        refusal: None,
+        status: Status::Compared,
+        note: "the tree is walked by walk_resource_directory through either byte source — read_pe_resources on the file, winapi/resources.rs's FindResource shims in guest memory — and both are compared with the host's own FindResourceW/LoadResource/SizeofResource/LockResource on the same DLLs: the HRSRC is the entry's address and the sixteen bytes there, the size and the data bytes agree, every miss carries the host's error code, and the language fallback is measured on fixtures under three thread UI languages. A type the host serves from a .mui companion (winhttp.dll's RT_STRING on this host) lands outside the module and is counted, not compared. On the shipped sample every entry found on both sides is RT_VERSION/1 (the four System32 DLLs, and three SysWOW64 ones through the 32-bit call path); string names, several languages and the failure codes are compared on fixtures the oracle builds and the host maps",
+    },
     Row {
         id: 3,
         name: "EXCEPTION",
@@ -611,7 +631,7 @@ const STREAM_TABLE: [Row; 22] = [
     },
 ];
 
-/// The six PE host oracles whose module lists the sample is the union of,
+/// The seven PE host oracles whose module lists the sample is the union of,
 /// each with the `const` that *is* its list. Its own constant, not derived
 /// from [`PE_SAMPLE`]: the first draft of the reverse check read the oracle
 /// list off the sample, and dropping the one image
@@ -630,18 +650,21 @@ const STREAM_TABLE: [Row; 22] = [
 /// again, for the same reason and with the same effect. `pe_certificates_host_oracle.rs`'s
 /// list is the four of `pe_image_host_oracle.rs` plus `esent.dll` from
 /// `pe_process_host_oracle.rs`, chosen from the sample so that it, too, added
-/// nothing; it is listed for the same reason.
-const PE_ORACLES: [(&str, &str); 6] = [
+/// nothing; it is listed for the same reason. `pe_resources_host_oracle.rs`
+/// (task 6) mirrors `pe_process_host_oracle.rs` entry for entry, like the
+/// exception and unwind oracles, and is listed for the same reason.
+const PE_ORACLES: [(&str, &str); 7] = [
     ("tests/pe_image_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_process_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_symbolizer_host_oracle.rs", "MODULES"),
     ("tests/pe_exception_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/unwind_host_oracle.rs", "REFERENCE_MODULES"),
     ("tests/pe_certificates_host_oracle.rs", "REFERENCE_MODULES"),
+    ("tests/pe_resources_host_oracle.rs", "REFERENCE_MODULES"),
 ];
 
 /// The images the PE half counts presence over: the union of the module lists
-/// the six PE host oracles already compare, so the census's denominator is
+/// the seven PE host oracles already compare, so the census's denominator is
 /// the same set of files those comparisons are made on. Each entry names the
 /// oracle it is taken from and [`the_pe_sample_is_the_union_of_the_oracles_own_lists`]
 /// greps it out of that oracle's list constant (the one [`PE_ORACLES`] names,
@@ -693,43 +716,47 @@ const PE_SAMPLE: &[(&str, &str)] = &[
 /// Directories `rdex` reads or refuses by name: every `PE_TABLE` row whose
 /// status is not `ignored`.
 ///
-/// **11, measured 2026-09-18** by this test's own printout on the tree that
-/// merged hardening wave 4 tasks 4 and 5: `EXPORT`, `IMPORT`, `EXCEPTION`,
-/// `SECURITY`, `BASERELOC`, `LOAD_CONFIG`, `IAT` (compared), `DEBUG`, `TLS`,
-/// `DELAY_IMPORT` (read, not compared), `COM_DESCRIPTOR` (refused). It was 7
-/// from 2026-09-17, when the file was added, 8 when `EXCEPTION` got its
-/// reader, 9 when `LOAD_CONFIG` got one (`pe_load_config.rs`, task 5), and 11
-/// when task 4 gave `SECURITY` a reader (`pe_certificates.rs`) and an oracle
-/// and made `read_pe_imports` read `IAT` as a check on its own walk. Raise it
-/// in the commit that adds a reader; a floor below the count tolerates
-/// deleting one in silence, and the printout says `is N, measured M` when
-/// that is so.
-const PE_CLASSIFIED_FLOOR: usize = 11;
+/// **12, measured 2026-09-18** by this test's own printout on the tree that
+/// merged hardening wave 4 tasks 4, 5 and 6: `EXPORT`, `IMPORT`, `RESOURCE`,
+/// `EXCEPTION`, `SECURITY`, `BASERELOC`, `LOAD_CONFIG`, `IAT` (compared),
+/// `DEBUG`, `TLS`, `DELAY_IMPORT` (read, not compared), `COM_DESCRIPTOR`
+/// (refused). It was 7 from 2026-09-17, when the file was added, 8 when
+/// `EXCEPTION` got its reader, 9 when `LOAD_CONFIG` got one
+/// (`pe_load_config.rs`, task 5), 11 when task 4 gave `SECURITY` a reader
+/// (`pe_certificates.rs`) and an oracle and made `read_pe_imports` read `IAT`
+/// as a check on its own walk, and 12 when task 6 gave `RESOURCE` a reader
+/// (`pe_resources.rs`) and `pe_resources_host_oracle.rs` compared it and the
+/// `FindResource` shims with the host's own loader. Raise it in the commit
+/// that adds a reader; a floor below the count tolerates deleting one in
+/// silence, and the printout says `is N, measured M` when that is so.
+const PE_CLASSIFIED_FLOOR: usize = 12;
 
 /// Directories present in at least one sample image and classified `ignored`.
 ///
 /// The number this census exists to keep at zero: a directory a real DLL
 /// carries that no code path reads or refuses is a claim nobody made. It is
-/// not zero, and this is the true number rather than a green run: **1,
-/// measured 2026-09-18** over the nine `PE_SAMPLE` images — index **2
-/// `RESOURCE` (9/9)**. It was 5 when the file landed on 2026-09-17; 3
-/// `EXCEPTION` (9/9) left the list when `pe_exception.rs` gave it a reader
-/// and `pe_exception_host_oracle.rs` compared that reader with the host's
-/// unwinder; in hardening wave 4, 10 `LOAD_CONFIG` (9/9) left it when
-/// `pe_load_config.rs` gave it a reader and `pe_process_host_oracle.rs`
-/// compared the cookie it initialises with the host's (task 5), and 4
-/// `SECURITY` (8/9 — `esent.dll` is unsigned) and 12 `IAT` (8/9 —
-/// `ntdll.dll` imports nothing) left it when task 4 gave `SECURITY` a reader
-/// (`pe_certificates.rs`) compared with `imagehlp` and made `read_pe_imports`
-/// hold its slots to `IAT`, which the process oracle already compared from
-/// outside. `BOUND_IMPORT` (11), `ARCHITECTURE` (7), `GLOBALPTR` (8) and
+/// zero at last, and this is the true number rather than a green run: **0,
+/// measured 2026-09-18** over the nine `PE_SAMPLE` images. It was 5 when the
+/// file landed on 2026-09-17; 3 `EXCEPTION` (9/9) left the list when
+/// `pe_exception.rs` gave it a reader and `pe_exception_host_oracle.rs`
+/// compared that reader with the host's unwinder; in hardening wave 4, 10
+/// `LOAD_CONFIG` (9/9) left it when `pe_load_config.rs` gave it a reader and
+/// `pe_process_host_oracle.rs` compared the cookie it initialises with the
+/// host's (task 5), 4 `SECURITY` (8/9 — `esent.dll` is unsigned) and 12 `IAT`
+/// (8/9 — `ntdll.dll` imports nothing) left it when task 4 gave `SECURITY` a
+/// reader (`pe_certificates.rs`) compared with `imagehlp` and made
+/// `read_pe_imports` hold its slots to `IAT`, which the process oracle already
+/// compared from outside, and 2 `RESOURCE` (9/9) — the last one — left it
+/// when task 6 gave it `pe_resources.rs` and `pe_resources_host_oracle.rs`
+/// compared the reader and the `FindResource` shims with the host's own
+/// loader. `BOUND_IMPORT` (11), `ARCHITECTURE` (7), `GLOBALPTR` (8) and
 /// `RESERVED` (15) are ignored too but present in no sample image, so they do
 /// not count against the cap; they would the day a sample carries one.
 ///
 /// Lower it in the commit that adds a reader or a refusal. A cap above the
 /// measurement tolerates a new ignored directory in silence, and the printout
 /// says `is N, measured M` when that is so.
-const PE_IGNORED_CAP: usize = 1;
+const PE_IGNORED_CAP: usize = 0;
 
 /// Streams `rdex` reads or refuses by name: every `STREAM_TABLE` row whose
 /// status is not `ignored`.
@@ -1471,7 +1498,7 @@ mod census {
         let pe = pe_presence();
         assert_eq!(pe.images, PE_SAMPLE.len(), "every sample image must load");
         text.push_str(&format!(
-            "structure-census: PE data directories, over {} sample images (the union of the pe_image, pe_process, pe_symbolizer, pe_exception, unwind and pe_certificates host oracles' module lists):
+            "structure-census: PE data directories, over {} sample images (the union of the pe_image, pe_process, pe_symbolizer, pe_exception, unwind, pe_certificates and pe_resources host oracles' module lists):
 ",
             pe.images
         ));
@@ -1587,8 +1614,13 @@ mod census {
             pe_classified >= PE_CLASSIFIED_FLOOR,
             "PE directories classified as read, compared or refused: {pe_classified}, below PE_CLASSIFIED_FLOOR {PE_CLASSIFIED_FLOOR}"
         );
+        // A cap is a ratchet that is meant to reach zero and stay a named
+        // constant, so that raising it again is a one-number edit beside a
+        // reason. `len() <= 0` is a comparison clippy calls absurd once the
+        // cap is 0 (it is, since wave 4 task 6), so the excess over the cap is
+        // what is asserted on — the same predicate, written as a count.
         assert!(
-            pe_ignored.len() <= PE_IGNORED_CAP,
+            pe_ignored.len().saturating_sub(PE_IGNORED_CAP) == 0,
             "PE directories present in a real image that no code path reads or refuses: {} (cap {PE_IGNORED_CAP}): {}. A directory that has just started appearing in the sample, or a reader that was removed. Either add the reader or the refusal, or — if the directory is genuinely out of scope — say so in its row's note and raise the cap in the same commit with the reason beside the number.",
             pe_ignored.len(),
             pe_ignored.join(", ")
@@ -1598,7 +1630,7 @@ mod census {
             "minidump streams classified as read, compared or refused: {stream_classified}, below STREAM_CLASSIFIED_FLOOR {STREAM_CLASSIFIED_FLOOR}"
         );
         assert!(
-            stream_ignored.len() <= STREAM_IGNORED_CAP,
+            stream_ignored.len().saturating_sub(STREAM_IGNORED_CAP) == 0,
             "minidump streams present in a fixture dump that no code path reads or refuses: {} (cap {STREAM_IGNORED_CAP}): {}. Either add the reader, or say in the row's note why the stream is out of scope and raise the cap in the same commit with the reason beside the number.",
             stream_ignored.len(),
             stream_ignored.join(", ")

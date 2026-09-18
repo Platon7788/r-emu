@@ -29,6 +29,7 @@ pub mod pe_imports;
 pub mod pe_inspect;
 pub mod pe_load_config;
 pub mod pe_process;
+pub mod pe_resources;
 pub mod pe_symbolizer;
 pub mod peb;
 pub mod process_trait;
@@ -70,6 +71,10 @@ pub use pe_load_config::{
     DEFAULT_SECURITY_COOKIE_32, DEFAULT_SECURITY_COOKIE_64, PeLoadConfig, read_pe_load_config,
 };
 pub use pe_process::PeProcess;
+pub use pe_resources::{
+    PeResource, ResourceId, ResourceLanguages, ResourceMiss, find_resource, lookup_resource,
+    read_pe_resources,
+};
 pub use peb::{SYNTHETIC_PEB_SIZE, SyntheticPeb};
 pub use process_trait::{ModuleInfo, ProcessArchitecture, ProcessTrait};
 pub use syscall::{CallAbi, GuestEngine, NtStatus, SyscallDispatcher};

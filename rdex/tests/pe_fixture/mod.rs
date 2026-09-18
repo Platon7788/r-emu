@@ -43,6 +43,12 @@ pub const PDATA_RVA: u32 = RELOC_RVA;
 /// RVA, and `PeImage`'s overlapping-section check refuses that by name rather
 /// than letting one table land on the other.
 pub const LOAD_CONFIG_RVA: u32 = RDATA_RVA;
+/// Where the resource directory (`.rsrc`) goes: the writable global's page,
+/// for the reason [`PDATA_RVA`] shares the relocation block's — no fixture
+/// carries both, [`SIZE_OF_IMAGE`] is quoted elsewhere, and a fixture that
+/// did ask for both would be refused by `PeImage`'s overlapping-section check
+/// by name.
+pub const RSRC_RVA: u32 = DATA_RVA;
 /// One past the last section.
 pub const SIZE_OF_IMAGE: u32 = 0x5000;
 
@@ -64,6 +70,7 @@ pub const IMAGE_REL_BASED_DIR64: u16 = 10;
 
 pub const DIRECTORY_EXPORT: usize = 0;
 pub const DIRECTORY_IMPORT: usize = 1;
+pub const DIRECTORY_RESOURCE: usize = 2;
 pub const DIRECTORY_EXCEPTION: usize = 3;
 pub const DIRECTORY_SECURITY: usize = 4;
 pub const DIRECTORY_BASERELOC: usize = 5;
@@ -693,6 +700,309 @@ pub fn build_load_config_blob(is_64_bit: bool, config: &LoadConfig) -> Vec<u8> {
     bytes
 }
 
+/// A resource identifier as a fixture spells it: the integer id
+/// `MAKEINTRESOURCE` names, or a string name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResName {
+    Id(u16),
+    Name(&'static str),
+}
+
+/// One resource of a fixture: its type, its name, its language, and the bytes
+/// `LoadResource` hands out.
+#[derive(Clone, Debug)]
+pub struct Resource {
+    pub kind: ResName,
+    pub name: ResName,
+    pub language: u16,
+    pub code_page: u32,
+    pub data: Vec<u8>,
+}
+
+impl Resource {
+    pub fn new(kind: ResName, name: ResName, language: u16, data: &[u8]) -> Self {
+        Resource {
+            kind,
+            name,
+            language,
+            code_page: 0,
+            data: data.to_vec(),
+        }
+    }
+}
+
+/// A laid-out resource directory: the bytes, and where each input resource's
+/// `IMAGE_RESOURCE_DATA_ENTRY` and data landed.
+///
+/// The entry RVAs are what a test compares an `HRSRC` against — Windows'
+/// `FindResource` returns the address of the data entry, so a reader that
+/// records the wrong one is off by the width of a data entry, which is
+/// invisible until something dereferences it.
+pub struct ResourceBlob {
+    /// RVA the blob is placed at, which is also the directory root — the
+    /// resource directory has no header of its own before the root, so there
+    /// is one number here where the import and export blobs carry two.
+    pub rva: u32,
+    /// The declared size: the whole blob, data included, as a linker declares.
+    pub directory_size: u32,
+    pub bytes: Vec<u8>,
+    /// `(data-entry RVA, data RVA)` for each resource, **in the order they
+    /// were given** — not the tree's order, which sorts.
+    pub placed: Vec<(u32, u32)>,
+}
+
+impl ResourceBlob {
+    fn with_u32_at(&self, at: usize, value: u32) -> ResourceBlob {
+        let mut bytes = self.bytes.clone();
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        ResourceBlob {
+            rva: self.rva,
+            directory_size: self.directory_size,
+            bytes,
+            placed: self.placed.clone(),
+        }
+    }
+
+    fn with_root_first_entry_offset(&self, offset_to_data: u32) -> ResourceBlob {
+        // Offset 16 is the root's first entry; its `OffsetToData` is the
+        // second `u32` of that entry.
+        self.with_u32_at(20, offset_to_data)
+    }
+
+    /// The same blob with resource `index`'s `IMAGE_RESOURCE_DATA_ENTRY`
+    /// pointing its data at `data_rva` — past the image, for the test that
+    /// wants a well-formed tree whose bytes are not there.
+    pub fn with_data_of(&self, index: usize, data_rva: u32) -> ResourceBlob {
+        let entry_offset = (self.placed[index].0 - self.rva) as usize;
+        self.with_u32_at(entry_offset, data_rva)
+    }
+
+    /// The same blob with the root directory's first entry pointing back at
+    /// the root: a type whose subdirectory is its own ancestor, which is the
+    /// loop a reader has to refuse rather than follow. The high bit says
+    /// "subdirectory at this offset from the root", and zero is the root.
+    pub fn with_first_type_looping_to_the_root(&self) -> ResourceBlob {
+        self.with_root_first_entry_offset(RESOURCE_HIGH_BIT)
+    }
+
+    /// The same blob with the root directory's first entry naming a
+    /// subdirectory sixteen bytes past the declared directory size.
+    pub fn with_first_type_pointing_past_the_directory(&self) -> ResourceBlob {
+        self.with_root_first_entry_offset(RESOURCE_HIGH_BIT | (self.directory_size + 0x10))
+    }
+}
+
+/// `IMAGE_RESOURCE_DIRECTORY_ENTRY.Name` / `.OffsetToData` high bit: a string
+/// name at that offset, or a subdirectory at that offset.
+pub const RESOURCE_HIGH_BIT: u32 = 0x8000_0000;
+
+/// Lay out a three-level resource tree — type, name, language — at `rva`, in
+/// the order a linker emits it: the root directory, every type directory,
+/// every name directory, then the `IMAGE_RESOURCE_DATA_ENTRY`s, the
+/// `IMAGE_RESOURCE_DIR_STRING_U` strings, and finally the data.
+///
+/// Every directory lists its **named entries first, sorted by name, then its
+/// id entries ascending**, which is the order `winnt.h` requires and the one
+/// the loader binary-searches on; a fixture that ignored it would build a
+/// tree Windows cannot search, which would then look like a reader bug. Names
+/// are stored **as spelled** and two spellings are two names: the loader
+/// upper-cases what it is asked for and compares with the stored name as
+/// stored (measured in `pe_resources_host_oracle.rs`), so a fixture that
+/// wants a name found stores it in upper case, as every resource compiler
+/// does, and one that wants to show the unreachable case stores it otherwise.
+///
+/// Directory offsets are from the root; a data entry's `OffsetToData` is an
+/// **RVA**, which is the one field of the format that is not root-relative.
+pub fn build_resource_blob(rva: u32, resources: &[Resource]) -> ResourceBlob {
+    /// The sort key: named before ids, names by their upper case, ids
+    /// ascending.
+    fn key(name: &ResName) -> (u8, String, u16) {
+        match name {
+            ResName::Name(text) => (0, text.to_uppercase(), 0),
+            ResName::Id(id) => (1, String::new(), *id),
+        }
+    }
+
+    // The tree as type → name → (language, input index), each level sorted
+    // the way the format requires.
+    type Names = Vec<(ResName, Vec<(u16, usize)>)>;
+    let mut types: Vec<(ResName, Names)> = Vec::new();
+    for (index, resource) in resources.iter().enumerate() {
+        let position = match types.iter().position(|(kind, _)| *kind == resource.kind) {
+            Some(position) => position,
+            None => {
+                types.push((resource.kind.clone(), Vec::new()));
+                types.len() - 1
+            }
+        };
+        let names = &mut types[position].1;
+        let position = match names.iter().position(|(name, _)| *name == resource.name) {
+            Some(position) => position,
+            None => {
+                names.push((resource.name.clone(), Vec::new()));
+                names.len() - 1
+            }
+        };
+        let languages = &mut names[position].1;
+        assert!(
+            !languages
+                .iter()
+                .any(|(language, _)| *language == resource.language),
+            "fixture resource {index} repeats a (type, name, language) triple"
+        );
+        languages.push((resource.language, index));
+    }
+    types.sort_by_key(|(kind, _)| key(kind));
+    for (_, names) in &mut types {
+        names.sort_by_key(|(name, _)| key(name));
+        for (_, languages) in names.iter_mut() {
+            languages.sort_by_key(|(language, _)| *language);
+        }
+    }
+
+    let directory_len = |entries: usize| 16 + 8 * entries as u32;
+
+    // Offsets from the root of every directory, level by level.
+    let mut cursor = directory_len(types.len());
+    let mut type_directory_offsets = Vec::new();
+    for (_, names) in &types {
+        type_directory_offsets.push(cursor);
+        cursor += directory_len(names.len());
+    }
+    let mut name_directory_offsets: Vec<Vec<u32>> = Vec::new();
+    for (_, names) in &types {
+        let mut per_type = Vec::new();
+        for (_, languages) in names {
+            per_type.push(cursor);
+            cursor += directory_len(languages.len());
+        }
+        name_directory_offsets.push(per_type);
+    }
+    let data_entries_offset = cursor;
+    cursor += 16 * resources.len() as u32;
+
+    // Strings: `IMAGE_RESOURCE_DIR_STRING_U`, a u16 length in characters and
+    // the UTF-16 characters, no terminator, one per distinct spelling.
+    let strings_offset = cursor;
+    let mut strings = Vec::new();
+    let mut string_offsets: Vec<(&str, u32)> = Vec::new();
+    let mut id_or_string = |name: &ResName| -> u32 {
+        let text: &str = match name {
+            ResName::Id(id) => return u32::from(*id),
+            ResName::Name(text) => text,
+        };
+        if let Some((_, at)) = string_offsets.iter().find(|(known, _)| *known == text) {
+            return RESOURCE_HIGH_BIT | *at;
+        }
+        let at = strings_offset + strings.len() as u32;
+        let units: Vec<u16> = text.encode_utf16().collect();
+        strings.extend_from_slice(&(units.len() as u16).to_le_bytes());
+        for unit in units {
+            strings.extend_from_slice(&unit.to_le_bytes());
+        }
+        string_offsets.push((text, at));
+        RESOURCE_HIGH_BIT | at
+    };
+    let mut type_ids = Vec::new();
+    let mut name_ids: Vec<Vec<u32>> = Vec::new();
+    for (kind, names) in &types {
+        type_ids.push(id_or_string(kind));
+        name_ids.push(names.iter().map(|(name, _)| id_or_string(name)).collect());
+    }
+    cursor += strings.len() as u32;
+    cursor = cursor.next_multiple_of(8);
+
+    // The data itself, each 8-aligned, in tree order.
+    let mut data_rvas = vec![0u32; resources.len()];
+    for (_, names) in &types {
+        for (_, languages) in names {
+            for (_, index) in languages {
+                data_rvas[*index] = rva + cursor;
+                cursor += (resources[*index].data.len() as u32).next_multiple_of(8);
+            }
+        }
+    }
+
+    let total = cursor as usize;
+    let mut bytes = vec![0u8; total];
+    let put = |bytes: &mut Vec<u8>, at: u32, value: &[u8]| {
+        let at = at as usize;
+        bytes[at..at + value.len()].copy_from_slice(value);
+    };
+    let directory = |bytes: &mut Vec<u8>, at: u32, ids: &[u32]| {
+        let named = ids
+            .iter()
+            .filter(|id| **id & RESOURCE_HIGH_BIT != 0)
+            .count() as u16;
+        put(bytes, at + 12, &named.to_le_bytes());
+        put(bytes, at + 14, &(ids.len() as u16 - named).to_le_bytes());
+    };
+    let entry = |bytes: &mut Vec<u8>, at: u32, name: u32, offset: u32| {
+        put(bytes, at, &name.to_le_bytes());
+        put(bytes, at + 4, &offset.to_le_bytes());
+    };
+
+    directory(&mut bytes, 0, &type_ids);
+    let mut placed = vec![(0u32, 0u32); resources.len()];
+    let mut next_data_entry = data_entries_offset;
+    for (type_index, (_, names)) in types.iter().enumerate() {
+        let type_directory = type_directory_offsets[type_index];
+        entry(
+            &mut bytes,
+            16 + 8 * type_index as u32,
+            type_ids[type_index],
+            RESOURCE_HIGH_BIT | type_directory,
+        );
+        directory(&mut bytes, type_directory, &name_ids[type_index]);
+        for (name_index, (_, languages)) in names.iter().enumerate() {
+            let name_directory = name_directory_offsets[type_index][name_index];
+            entry(
+                &mut bytes,
+                type_directory + 16 + 8 * name_index as u32,
+                name_ids[type_index][name_index],
+                RESOURCE_HIGH_BIT | name_directory,
+            );
+            let language_ids: Vec<u32> = languages
+                .iter()
+                .map(|(language, _)| u32::from(*language))
+                .collect();
+            directory(&mut bytes, name_directory, &language_ids);
+            for (language_index, (language, index)) in languages.iter().enumerate() {
+                let data_entry = next_data_entry;
+                next_data_entry += 16;
+                entry(
+                    &mut bytes,
+                    name_directory + 16 + 8 * language_index as u32,
+                    u32::from(*language),
+                    data_entry,
+                );
+                let resource = &resources[*index];
+                put(&mut bytes, data_entry, &data_rvas[*index].to_le_bytes());
+                put(
+                    &mut bytes,
+                    data_entry + 4,
+                    &(resource.data.len() as u32).to_le_bytes(),
+                );
+                put(
+                    &mut bytes,
+                    data_entry + 8,
+                    &resource.code_page.to_le_bytes(),
+                );
+                put(&mut bytes, data_rvas[*index] - rva, &resource.data);
+                placed[*index] = (rva + data_entry, data_rvas[*index]);
+            }
+        }
+    }
+    put(&mut bytes, strings_offset, &strings);
+
+    ResourceBlob {
+        rva,
+        directory_size: total as u32,
+        bytes,
+        placed,
+    }
+}
+
 /// One section as the builder will place it.
 pub struct Section {
     pub name: &'static str,
@@ -837,6 +1147,21 @@ impl Fixture {
         ));
         self.directories
             .push((DIRECTORY_EXPORT, blob.directory_rva, blob.directory_size));
+        self
+    }
+
+    /// Add a resource directory from [`build_resource_blob`], in an `.rsrc`
+    /// section at the blob's own RVA, with the directory's declared size the
+    /// blob's whole length — data included, which is what a linker declares.
+    pub fn resources(mut self, blob: &ResourceBlob) -> Self {
+        self.sections.push(Section::new(
+            ".rsrc",
+            blob.rva,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            blob.bytes.clone(),
+        ));
+        self.directories
+            .push((DIRECTORY_RESOURCE, blob.rva, blob.directory_size));
         self
     }
 

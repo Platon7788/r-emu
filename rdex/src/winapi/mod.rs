@@ -195,6 +195,7 @@ pub mod local_heap;
 pub mod memory;
 pub mod ntstatus;
 pub mod object;
+pub mod resources;
 pub mod shim_abi;
 pub mod sync;
 pub mod task_memory;
@@ -211,6 +212,7 @@ use remu64::memory::MemoryTrait;
 use remu64::{EmulatorError, Register, Result};
 
 use crate::address_space::AddressSpaceLayout;
+use crate::pe_resources::{EMULATED_RESOURCE_LANGUAGES, ResourceLanguages};
 use crate::process_trait::{ModuleInfo, ProcessArchitecture, ProcessTrait};
 use crate::syscall::{CallAbi, GuestEngine, SyscallDispatcher, integer_argument};
 
@@ -354,6 +356,11 @@ pub struct WinEnvState {
     /// table is a function of the bytes at a base in [`modules`](Self::modules),
     /// which is itself a snapshot. See [`unwind`] for the argument.
     pub unwind_tables: UnwindTables,
+    /// The thread's and the user's UI languages, which a `FindResource` that
+    /// names no language asks for. [`EMULATED_RESOURCE_LANGUAGES`] unless a
+    /// caller sets another pair — the host's own, in the oracle that compares
+    /// the fallback order with the host's loader. See [`resources`].
+    pub resource_languages: ResourceLanguages,
 }
 
 impl WinEnvState {
@@ -738,6 +745,7 @@ impl WindowsEnvironment {
                 modules: Vec::new(),
                 virtual_memory: VirtualRegions::new(),
                 unwind_tables: UnwindTables::new(),
+                resource_languages: EMULATED_RESOURCE_LANGUAGES,
             },
             layout: AddressSpaceLayout::for_architecture(ProcessArchitecture::X64)
                 .expect("the x64 layout is validated by rdex's own tests"),
@@ -1264,6 +1272,54 @@ impl WindowsEnvironment {
             "GetProcAddress",
             ShimAbi::stdcall(2),
             loader::get_proc_address,
+        )?;
+
+        // `HRSRC FindResourceA(HMODULE, LPCSTR lpName, LPCSTR lpType)` and
+        // the `W` form; `FindResourceEx` takes `lpType` **before** `lpName`
+        // and a `WORD wLanguage` after both — four slots, the `WORD` widened
+        // to one.
+        self.register(
+            "FindResourceA",
+            ShimAbi::stdcall(3),
+            resources::find_resource_a,
+        )?;
+        self.register(
+            "FindResourceW",
+            ShimAbi::stdcall(3),
+            resources::find_resource_w,
+        )?;
+        self.register(
+            "FindResourceExA",
+            ShimAbi::stdcall(4),
+            resources::find_resource_ex_a,
+        )?;
+        self.register(
+            "FindResourceExW",
+            ShimAbi::stdcall(4),
+            resources::find_resource_ex_w,
+        )?;
+        // `HGLOBAL LoadResource(HMODULE, HRSRC)`,
+        // `DWORD SizeofResource(HMODULE, HRSRC)`, `LPVOID LockResource(HGLOBAL)`,
+        // `BOOL FreeResource(HGLOBAL)`.
+        self.register(
+            "LoadResource",
+            ShimAbi::stdcall(2),
+            resources::load_resource,
+        )?;
+        self.register(
+            "SizeofResource",
+            ShimAbi::stdcall(2),
+            resources::sizeof_resource,
+        )?;
+        self.register(
+            "LockResource",
+            ShimAbi::stdcall(1),
+            resources::lock_resource,
+        )?;
+        self.register(
+            "FreeResource",
+            ShimAbi::stdcall(1),
+            resources::free_resource,
         )?;
 
         self.register(

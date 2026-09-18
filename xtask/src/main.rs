@@ -231,6 +231,15 @@ const ORACLE_STRICT_ENV: &[(&str, &str)] = &[
     // under the emulator. Unset on a Linux runner, every probe would skip and
     // the shim would be measured against nothing while the gate stayed green.
     ("RDEX_REQUIRE_UNWIND_ORACLE", "1"),
+    // `rdex/tests/pe_resources_host_oracle.rs`'s gate — hardening wave 4,
+    // task 6. Windows-only for the same reason as the PE oracles above it:
+    // its reference is this host's own resource loader — `FindResourceW`,
+    // `LoadResource`, `SizeofResource`, `LockResource` on really mapped
+    // modules and on fixtures it writes and maps — and the language fallback
+    // it compares is measured by setting this thread's UI language, which
+    // nothing but Windows can be asked to do. Unset on a Linux runner, every
+    // resource comparison would skip and the gate would still be green.
+    ("RDEX_REQUIRE_PE_RESOURCES_ORACLE", "1"),
     ("REMU64_REQUIRE_MODE32", "1"),
     ("REMU64_REQUIRE_SSE42", "1"),
     ("REMU64_REQUIRE_AVX512F", "1"),
