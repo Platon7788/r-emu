@@ -80,12 +80,14 @@
 //!
 //! `rdex/src` is `#![deny(unsafe_code)]` and this changes nothing about that.
 //! `tests/` is a separate crate and is deliberately exempt: calling
-//! `MiniDumpWriteDump` on this process is the point of the minidump half.
+//! `MiniDumpWriteDump` on this process is the point of the minidump half. The
+//! call itself is `dump_fixture/`, shared with `minidump_host_oracle.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+
+mod dump_fixture;
 
 // ===========================================================================
 // The gate
@@ -96,56 +98,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// referenced under `rdex/tests/` is not carried there.
 const REQUIRE_STRUCTURE_CENSUS: &str = "RDEX_REQUIRE_STRUCTURE_CENSUS";
 
-/// How many tests here skipped for want of a Windows x86-64 host. Nothing reads
-/// it at run time; it exists so a skip is countable rather than only an
-/// `eprintln!` `cargo test` swallows.
-static CENSUS_SKIPPED: AtomicUsize = AtomicUsize::new(0);
-
+/// The shared gate in `dump_fixture`, under this file's own strict variable.
+/// The skip is counted there and the strict-mode panic is exercised there, by
+/// `dump_fixture::strict_mode_panics_on_skip` and its siblings in this binary.
 fn host_can_run_the_census() -> bool {
-    census_check(
-        cfg!(all(windows, target_arch = "x86_64")),
-        std::env::var(REQUIRE_STRUCTURE_CENSUS).as_deref() == Ok("1"),
-    )
-}
-
-/// The decision behind [`host_can_run_the_census`], taking both inputs as
-/// arguments so the strict-mode panic can be exercised on a host that genuinely
-/// is Windows. Same shape as `RDEX_REQUIRE_PE_LOAD_ORACLE`'s.
-fn census_check(host_is_windows_x86_64: bool, strict: bool) -> bool {
-    if host_is_windows_x86_64 {
-        return true;
-    }
-    CENSUS_SKIPPED.fetch_add(1, Ordering::Relaxed);
-    if strict {
-        panic!(
-            "{REQUIRE_STRUCTURE_CENSUS}=1 but this host is not Windows on x86-64: the structure census did not count anything, so it verified nothing"
-        );
-    }
-    eprintln!(
-        "skipping: this host is not Windows on x86-64, so it can neither read System32 nor call MiniDumpWriteDump, and the structure census has nothing to count"
-    );
-    false
-}
-
-#[test]
-fn strict_mode_panics_on_skip() {
-    let before = CENSUS_SKIPPED.load(Ordering::Relaxed);
-    let result = std::panic::catch_unwind(|| census_check(false, true));
-    assert!(result.is_err(), "strict mode must panic on a skip");
-    assert!(
-        CENSUS_SKIPPED.load(Ordering::Relaxed) > before,
-        "a strict-mode skip must still be counted before it panics"
-    );
-}
-
-#[test]
-fn lenient_mode_skips_quietly() {
-    assert!(!census_check(false, false));
-}
-
-#[test]
-fn a_windows_host_short_circuits_before_the_strict_check() {
-    assert!(census_check(true, true));
+    !dump_fixture::skip_unless_windows_x64(REQUIRE_STRUCTURE_CENSUS)
 }
 
 #[cfg(not(all(windows, target_arch = "x86_64")))]
@@ -194,6 +151,13 @@ impl Status {
 }
 
 /// A function under `rdex/src` that reads the structure.
+///
+/// `function` is either a bare name — the needle is `fn name(` anywhere in the
+/// file — or `Type::name`, and then the `fn name(` has to sit inside an `impl`
+/// block whose header names `Type`. The second form is for names the file
+/// shares between types: `MinidumpMemory::new` rather than `new`, because a
+/// bare `fn new(` would go on matching the first helper struct to grow a
+/// constructor after `MinidumpMemory`'s was renamed.
 struct Reader {
     file: &'static str,
     function: &'static str,
@@ -313,7 +277,7 @@ const PE_TABLE: [Row; 16] = [
         )],
         refusal: None,
         status: Status::Compared,
-        note: "",
+        note: "relocate is the only reader of the table; is_relocatable reads the directory slot (RVA and size non-zero) and never the blocks, so it is not listed as one",
     },
     Row {
         id: 6,
@@ -329,11 +293,14 @@ const PE_TABLE: [Row; 16] = [
     Row {
         id: 9,
         name: "TLS",
-        readers: &[reader("src/pe_image.rs", "tls_directory")],
+        readers: &[
+            reader("src/pe_image.rs", "tls_directory"),
+            reader("src/pe_image.rs", "read_tls_callbacks"),
+        ],
         compared_by: &[],
         refusal: None,
         status: Status::ReadNotCompared,
-        note: "read at the image's own pointer width and exposed; nothing in rdex/src calls it and no callback runs. pe_process_host_oracle.rs::a_thirty_two_bit_tls_directory_is_read_at_its_own_width checks it against the image's own bytes, not against a host answer",
+        note: "tls_directory reads the fixed part at the image's own pointer width and read_tls_callbacks the null-terminated array AddressOfCallBacks points at; both are exposed, nothing in rdex/src calls them and no callback runs. pe_process_host_oracle.rs::a_thirty_two_bit_tls_directory_is_read_at_its_own_width checks it against the image's own bytes, not against a host answer",
     },
     ignored(
         10,
@@ -419,7 +386,7 @@ const STREAM_TABLE: [Row; 22] = [
     Row {
         id: 5,
         name: "MemoryListStream",
-        readers: &[reader("src/minidump_memory.rs", "new")],
+        readers: &[reader("src/minidump_memory.rs", "MinidumpMemory::new")],
         compared_by: &[oracle(
             "tests/minidump_host_oracle.rs",
             "every_offered_readable_range_is_captured_byte_for_byte",
@@ -445,11 +412,15 @@ const STREAM_TABLE: [Row; 22] = [
         status: Status::Compared,
         note: "processor_architecture only; the OS version, CPU vendor and feature bits in the same stream are not read",
     },
-    ignored(8, "ThreadExListStream", "never written by dbghelp"),
+    ignored(
+        8,
+        "ThreadExListStream",
+        "MINIDUMP_THREAD_EX is MINIDUMP_THREAD plus one MINIDUMP_MEMORY_DESCRIPTOR BackingStore (minidumpapiset.h), which x86-64 has no register backing store to fill; MiniDumpWriteDump writes ThreadListStream here and no fixture carries this one. A UserStreamParam can carry any stream type, this included; not read",
+    ),
     Row {
         id: 9,
         name: "Memory64ListStream",
-        readers: &[reader("src/minidump_memory.rs", "new")],
+        readers: &[reader("src/minidump_memory.rs", "MinidumpMemory::new")],
         compared_by: &[oracle(
             "tests/win32_join_oracle.rs",
             "a_function_runs_out_of_a_minidump_and_agrees_with_a_real_32_bit_thread",
@@ -458,8 +429,16 @@ const STREAM_TABLE: [Row; 22] = [
         status: Status::Compared,
         note: "present only in a MiniDumpWithFullMemory dump; the join oracle runs code out of one against a live thread, which is the comparison",
     },
-    ignored(10, "CommentStreamA", "never written by dbghelp"),
-    ignored(11, "CommentStreamW", "never written by dbghelp"),
+    ignored(
+        10,
+        "CommentStreamA",
+        "not written by MiniDumpWriteDump on its own: a caller supplies one as a MINIDUMP_USER_STREAM through UserStreamParam (any Type, a buffer and its size); no fixture here passes one; not read",
+    ),
+    ignored(
+        11,
+        "CommentStreamW",
+        "not written by MiniDumpWriteDump on its own: a caller supplies one as a MINIDUMP_USER_STREAM through UserStreamParam; no fixture here passes one; not read",
+    ),
     ignored(
         12,
         "HandleDataStream",
@@ -489,7 +468,7 @@ const STREAM_TABLE: [Row; 22] = [
         name: "MemoryInfoListStream",
         readers: &[
             reader("src/minidump_loader.rs", "from_handle"),
-            reader("src/minidump_memory.rs", "new"),
+            reader("src/minidump_memory.rs", "MinidumpMemory::new"),
         ],
         compared_by: &[oracle(
             "tests/minidump_host_oracle.rs",
@@ -514,7 +493,11 @@ const STREAM_TABLE: [Row; 22] = [
         "TokenStream",
         "MiniDumpWithTokenInformation; the process token is not read, so a guest asking about its own privileges gets the shim's answer",
     ),
-    ignored(20, "JavaScriptDataStream", "never written by dbghelp"),
+    ignored(
+        20,
+        "JavaScriptDataStream",
+        "not written into any fixture here; minidumpapiset.h documents no MINIDUMP_TYPE flag or writer for it, and a MINIDUMP_USER_STREAM through UserStreamParam can carry any Type; not read",
+    ),
     ignored(
         21,
         "SystemMemoryInfoStream",
@@ -533,11 +516,31 @@ const STREAM_TABLE: [Row; 22] = [
     ),
 ];
 
+/// The three PE host oracles whose module lists the sample is the union of,
+/// each with the `const` that *is* its list. Its own constant, not derived
+/// from [`PE_SAMPLE`]: the first draft of the reverse check read the oracle
+/// list off the sample, and dropping the one image
+/// `pe_process_host_oracle.rs` contributes also dropped that file from the
+/// scan, so the check stayed green with the image gone.
+///
+/// The list constant is named so that only the images an oracle *compares*
+/// are read back — a `"dbghelp.dll"` handed to `LoadLibraryW` by a helper
+/// elsewhere in the file is not a compared image and must not be demanded of
+/// the sample. `pe_process_host_oracle.rs`'s `WOW64_MODULES` is deliberately
+/// not listed: those are the `SysWOW64` images of the PE32 experiment, and
+/// the census samples `System32`.
+const PE_ORACLES: [(&str, &str); 3] = [
+    ("tests/pe_image_host_oracle.rs", "REFERENCE_MODULES"),
+    ("tests/pe_process_host_oracle.rs", "REFERENCE_MODULES"),
+    ("tests/pe_symbolizer_host_oracle.rs", "MODULES"),
+];
+
 /// The images the PE half counts presence over: the union of the module lists
 /// the three PE host oracles already compare, so the census's denominator is
 /// the same set of files those comparisons are made on. Each entry names the
 /// oracle it is taken from and [`the_pe_sample_is_the_union_of_the_oracles_own_lists`]
-/// greps it out of that file.
+/// greps it out of that file, and greps every image the three oracles name
+/// back out of the sample.
 const PE_SAMPLE: &[(&str, &str)] = &[
     (
         "C:\\Windows\\System32\\wintrust.dll",
@@ -661,6 +664,98 @@ fn tables() -> [(&'static str, &'static [Row]); 2] {
     ]
 }
 
+/// Whether `line` mentions `ty` as a whole word — `impl<'a> MinidumpMemory<'a> {`
+/// mentions `MinidumpMemory`, and `impl MinidumpMemoryRegion {` does not.
+fn mentions_type(line: &str, ty: &str) -> bool {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut from = 0;
+    while let Some(at) = line[from..].find(ty) {
+        let start = from + at;
+        let end = start + ty.len();
+        let before_ok = !line[..start].chars().next_back().is_some_and(is_ident);
+        let after_ok = !line[end..].chars().next().is_some_and(is_ident);
+        if before_ok && after_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// Whether `text` defines `function` as [`Reader::function`] spells it: a bare
+/// `name` is `fn name(` anywhere; `Type::name` is `fn name(` between an
+/// `impl … Type …` header at column 0 (its `{` may sit after a `where` clause
+/// on a later line) and the `}` at column 0 that closes the block.
+fn defines_function(text: &str, function: &str) -> bool {
+    let Some((ty, name)) = function.split_once("::") else {
+        return text.contains(&format!("fn {function}("));
+    };
+    let needle = format!("fn {name}(");
+    let mut inside = false;
+    for line in text.lines() {
+        if line.starts_with("impl") && mentions_type(line, ty) {
+            inside = true;
+            continue;
+        }
+        if line == "}" {
+            inside = false;
+            continue;
+        }
+        if inside && line.contains(&needle) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The list slice must be the list, not the file: a `.dll"` in a comment, a
+/// helper call or a second constant is not a compared image.
+#[test]
+fn only_the_named_list_constant_contributes_images() {
+    let text = "// loads \"stray.dll\" for a probe\nconst REFERENCE_MODULES: &[&str] = &[\n    \"C:\\\\Windows\\\\System32\\\\wintrust.dll\",\n    \"C:\\\\Windows\\\\System32\\\\netapi32.dll\",\n];\nconst OTHER: &[&str] = &[\"other.dll\"];\nfn helper() { system_export(\"dbghelp.dll\", c\"X\"); }\n";
+    let names = dll_names_in(list_constant(text, "scratch", "REFERENCE_MODULES"));
+    assert_eq!(
+        names,
+        ["wintrust.dll", "netapi32.dll"]
+            .map(String::from)
+            .into_iter()
+            .collect(),
+        "only the two images in the named list"
+    );
+    assert!(
+        dll_names_in(text).contains("stray.dll"),
+        "the whole file would have counted the comment"
+    );
+    let missing = std::panic::catch_unwind(|| list_constant(text, "scratch", "MODULES"));
+    assert!(
+        missing.is_err(),
+        "a list that is not there must panic, not read nothing"
+    );
+}
+
+/// The qualified form must see the impl block, not the file: the same needle
+/// against text where the constructor belongs to another type is a miss.
+#[test]
+fn a_qualified_reader_name_is_found_only_inside_its_own_impl_block() {
+    let text = "impl<'a> MinidumpMemory<'a> {\n    pub fn new(dump: &'a MmapMinidump) -> Self {\n    }\n}\n\nstruct Cursor;\n\nimpl Cursor {\n    fn new() -> Self {\n        Cursor\n    }\n}\n";
+    assert!(defines_function(text, "MinidumpMemory::new"));
+    assert!(defines_function(text, "Cursor::new"));
+    assert!(
+        defines_function(text, "new"),
+        "the bare form is the old any-fn rule"
+    );
+    assert!(!defines_function(text, "MinidumpMemoryRegion::new"));
+    let renamed = text.replacen("pub fn new(", "pub fn open(", 1);
+    assert!(
+        !defines_function(&renamed, "MinidumpMemory::new"),
+        "after the rename only Cursor has a `new`, and the qualified needle must not take it"
+    );
+    assert!(
+        defines_function(&renamed, "new"),
+        "the bare needle still matches Cursor::new — which is why the row is qualified"
+    );
+}
+
 /// Every reader, oracle function and bail text the tables name must exist in
 /// the file the row names. This is what turns a row false when an oracle is
 /// renamed or deleted — the idea `census.rs::no_exemption_is_dead` has for its
@@ -689,10 +784,9 @@ fn every_name_in_the_tables_is_live() {
         for row in table {
             for r in row.readers {
                 checked += 1;
-                let needle = format!("fn {}(", r.function);
-                if !text_of(r.file).contains(&needle) {
+                if !defines_function(text_of(r.file), r.function) {
                     dead.push(format!(
-                        "{what} {} {}: reader {}::{} — no `{needle}` in that file",
+                        "{what} {} {}: reader {}::{} — no such `fn` in that file (a `Type::name` must sit inside an `impl` block naming `Type`)",
                         row.id, row.name, r.file, r.function
                     ));
                 }
@@ -796,9 +890,46 @@ fn the_stream_table_is_ascending_and_covers_three_through_twenty_four() {
     assert_eq!(ids, (3..=24).collect::<Vec<u32>>(), "{ids:?}");
 }
 
+/// The initialiser of `const <name>` in `text` — from its declaration to the
+/// `];` that closes the slice — so a `.dll"` token is counted only when it is
+/// in the oracle's list, not in a comment or a helper elsewhere in the file.
+/// A missing constant is a panic naming it: a renamed list is a row that
+/// checks nothing.
+fn list_constant<'t>(text: &'t str, file: &str, name: &str) -> &'t str {
+    let head = format!("const {name}:");
+    let start = text.find(&head).unwrap_or_else(|| {
+        panic!("{file} has no `{head}`; PE_ORACLES names a list that is not there")
+    });
+    let end = text[start..]
+        .find("];")
+        .unwrap_or_else(|| panic!("{file}: `{head}` is not closed by `];`"));
+    &text[start..start + end]
+}
+
+/// Every `<name>.dll"` token in `text`: the way each of the three PE oracles
+/// spells the images it compares, whether as a full `System32` path, a
+/// `(path, basename)` pair or a bare basename.
+fn dll_names_in(text: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(".dll\"") {
+        let head = &rest[..at];
+        let start = head
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(0, |i| i + 1);
+        if start < at {
+            names.insert(format!("{}.dll", &head[start..]));
+        }
+        rest = &rest[at + 5..];
+    }
+    names
+}
+
 /// The sample is not this file's own list: every image is taken from the
 /// oracle it names, so the presence counts are over files a comparison is
-/// already made on.
+/// already made on — and, the other way round, every image one of those
+/// oracles compares is in the sample, so the census's denominator cannot
+/// quietly fall behind an oracle that grew a module.
 #[test]
 fn the_pe_sample_is_the_union_of_the_oracles_own_lists() {
     let mut missing = Vec::new();
@@ -821,6 +952,45 @@ fn the_pe_sample_is_the_union_of_the_oracles_own_lists() {
         missing.is_empty(),
         "sample images no oracle names:\n{}",
         missing.join("\n")
+    );
+
+    // The other direction: the union of what the three oracles name is the
+    // sample. The oracle list is PE_ORACLES, fixed, and every entry's `from`
+    // must be one of them — a sample that stopped naming an oracle would
+    // otherwise stop scanning it.
+    for (path, from) in PE_SAMPLE {
+        assert!(
+            PE_ORACLES.iter().any(|(file, _)| file == from),
+            "{path} is attributed to {from}, which is not one of the three PE oracles"
+        );
+    }
+    let sampled: BTreeSet<String> = PE_SAMPLE
+        .iter()
+        .map(|(path, _)| path.rsplit('\\').next().expect("a path").to_string())
+        .collect();
+    let mut named = BTreeSet::new();
+    for (from, list) in PE_ORACLES {
+        let text = rdex_source(from);
+        for name in dll_names_in(list_constant(&text, from, list)) {
+            named.insert(format!("{name} ({from})"));
+        }
+    }
+    let unsampled: Vec<&String> = named
+        .iter()
+        .filter(|entry| {
+            let name = entry.split(' ').next().expect("a name");
+            !sampled.contains(name)
+        })
+        .collect();
+    assert!(
+        unsampled.is_empty(),
+        "images an oracle compares that the sample does not count: {unsampled:?}. Add them to PE_SAMPLE, or the presence counts are over a smaller set than the comparisons"
+    );
+    assert!(
+        named.len() >= PE_SAMPLE.len(),
+        "the oracles name {} images and the sample has {}: the oracle files have lost the lists this test reads",
+        named.len(),
+        PE_SAMPLE.len()
     );
 }
 
@@ -870,12 +1040,16 @@ mod census {
     pub(super) const COMPILED: () = ();
 
     use std::collections::BTreeMap;
-    use std::ffi::c_void;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     use minidump::MmapMinidump;
     use rdex::PeImage;
 
+    use super::dump_fixture::{
+        self, MINIDUMP_NORMAL, MINIDUMP_WITH_FULL_MEMORY, MINIDUMP_WITH_FULL_MEMORY_INFO,
+        MINIDUMP_WITH_HANDLE_DATA, MINIDUMP_WITH_THREAD_INFO, MINIDUMP_WITH_TOKEN_INFORMATION,
+        MINIDUMP_WITH_UNLOADED_MODULES, write_dump,
+    };
     use super::{
         PE_CLASSIFIED_FLOOR, PE_IGNORED_CAP, PE_SAMPLE, PE_TABLE, Row, STREAM_CLASSIFIED_FLOOR,
         STREAM_IGNORED_CAP, STREAM_TABLE, Status, report,
@@ -937,52 +1111,6 @@ mod census {
     // Minidump presence: dumps written of this process
     // -----------------------------------------------------------------------
 
-    #[allow(non_snake_case)]
-    mod win32 {
-        use std::ffi::c_void;
-        pub type Handle = *mut c_void;
-        unsafe extern "system" {
-            pub fn LoadLibraryW(name: *const u16) -> Handle;
-            pub fn GetProcAddress(module: Handle, name: *const u8) -> *mut u8;
-            pub fn GetCurrentProcess() -> Handle;
-            pub fn GetCurrentProcessId() -> u32;
-            pub fn GetLastError() -> u32;
-            pub fn CloseHandle(handle: Handle) -> i32;
-            pub fn CreateFileW(
-                name: *const u16,
-                access: u32,
-                share: u32,
-                security: *mut c_void,
-                disposition: u32,
-                flags: u32,
-                template: Handle,
-            ) -> Handle;
-        }
-    }
-
-    type MiniDumpWriteDumpFn = extern "system" fn(
-        process: win32::Handle,
-        pid: u32,
-        file: win32::Handle,
-        dump_type: u32,
-        exception: *mut c_void,
-        user_stream: *mut c_void,
-        callback: *mut c_void,
-    ) -> i32;
-
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    const CREATE_ALWAYS: u32 = 2;
-    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
-    const INVALID_HANDLE_VALUE: isize = -1;
-
-    const MINIDUMP_NORMAL: u32 = 0;
-    const MINIDUMP_WITH_FULL_MEMORY: u32 = 0x2;
-    const MINIDUMP_WITH_HANDLE_DATA: u32 = 0x4;
-    const MINIDUMP_WITH_UNLOADED_MODULES: u32 = 0x20;
-    const MINIDUMP_WITH_FULL_MEMORY_INFO: u32 = 0x800;
-    const MINIDUMP_WITH_THREAD_INFO: u32 = 0x1000;
-    const MINIDUMP_WITH_TOKEN_INFORMATION: u32 = 0x4_0000;
-
     /// The dumps the stream half counts presence over, as `(label, MINIDUMP_TYPE)`.
     ///
     /// The first two are the exact types `minidump_host_oracle.rs` writes
@@ -1008,92 +1136,10 @@ mod census {
         ),
     ];
 
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    /// Write a minidump of this process to `path`. A null return is a panic
-    /// naming `GetLastError`, never a skip: a fixture the OS quietly declined
-    /// would count nothing while looking counted.
-    fn write_dump(path: &Path, dump_type: u32) {
-        // SAFETY: host calls. `dbghelp` is loaded by name and the export
-        // looked up rather than linked, as `minidump_host_oracle.rs` does and
-        // for the same reason (`dbghelp.lib` is not on every toolchain). The
-        // file handle is checked and closed on both paths.
-        unsafe {
-            let dbghelp = win32::LoadLibraryW(wide("dbghelp.dll").as_ptr());
-            assert!(!dbghelp.is_null(), "this host has no dbghelp.dll");
-            let export = win32::GetProcAddress(dbghelp, c"MiniDumpWriteDump".as_ptr() as *const u8);
-            assert!(
-                !export.is_null(),
-                "this host's dbghelp.dll does not export MiniDumpWriteDump"
-            );
-            let write: MiniDumpWriteDumpFn = std::mem::transmute(export);
-
-            let file = win32::CreateFileW(
-                wide(&path.to_string_lossy()).as_ptr(),
-                GENERIC_WRITE,
-                0,
-                std::ptr::null_mut(),
-                CREATE_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
-                std::ptr::null_mut(),
-            );
-            assert_ne!(
-                file as isize,
-                INVALID_HANDLE_VALUE,
-                "CreateFileW({path:?}) failed: {}",
-                win32::GetLastError()
-            );
-            let ok = write(
-                win32::GetCurrentProcess(),
-                win32::GetCurrentProcessId(),
-                file,
-                dump_type,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            );
-            let error = win32::GetLastError();
-            win32::CloseHandle(file);
-            assert_ne!(
-                ok, 0,
-                "MiniDumpWriteDump({path:?}, {dump_type:#x}) failed: {error:#x}"
-            );
-        }
-        let written = std::fs::metadata(path)
-            .unwrap_or_else(|error| panic!("{path:?} was not written at all: {error}"))
-            .len();
-        assert!(
-            written >= 0x4000,
-            "MiniDumpWriteDump reported success but {path:?} is only {written} bytes; the volume holding it is the first thing to check"
-        );
-    }
-
-    /// A directory for this run's dumps under `CARGO_TARGET_TMPDIR`, with the
-    /// ones earlier runs left behind swept away.
+    /// This binary's dumps: `rdex-structure-census-<pid>` under
+    /// `CARGO_TARGET_TMPDIR`; `dump_fixture::dump_directory` says why there.
     fn dump_directory() -> PathBuf {
-        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue };
-                if !name.starts_with("rdex-structure-census-") {
-                    continue;
-                }
-                let stale = entry
-                    .metadata()
-                    .and_then(|meta| meta.modified())
-                    .is_ok_and(|modified| modified < hour_ago);
-                if stale {
-                    let _ = std::fs::remove_dir_all(entry.path());
-                }
-            }
-        }
-        let dir = root.join(format!("rdex-structure-census-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a temporary directory for this run's dumps");
-        dir
+        dump_fixture::dump_directory("rdex-structure-census-")
     }
 
     struct StreamPresence {
@@ -1117,7 +1163,7 @@ mod census {
         };
         for (index, (label, dump_type)) in DUMP_FIXTURES.iter().enumerate() {
             let path = dir.join(format!("fixture-{index}.dmp"));
-            write_dump(&path, *dump_type);
+            write_dump(&path, *dump_type, Vec::new());
             presence
                 .sizes
                 .push(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0));

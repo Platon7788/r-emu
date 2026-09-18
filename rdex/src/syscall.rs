@@ -165,21 +165,6 @@ pub fn integer_argument(
     }
 }
 
-/// Read floating-point argument `index`, which travels in XMM0-XMM3 by
-/// position under both conventions (a system service never takes one, but the
-/// accessor is here so an emulated import can).
-pub fn float_argument(engine: &mut GuestEngine, entry_rsp: u64, index: usize) -> Result<f64> {
-    match CallingConvention::SSE_REGISTERS.get(index) {
-        Some(&register) => Ok(f64::from_bits(engine.try_xmm_read(register)? as u64)),
-        None => Ok(f64::from_bits(integer_argument(
-            engine,
-            CallAbi::Fastcall,
-            entry_rsp,
-            index,
-        )?)),
-    }
-}
-
 /// Services a `SYSCALL` executed by the guest.
 ///
 /// The implementor is handed the syscall number that was in RAX and the engine

@@ -136,7 +136,7 @@
 //!
 //! The only thing left in the process's shared state is two dump files of about
 //! 100 KB each, in a per-run directory under `CARGO_TARGET_TMPDIR` — the build's
-//! own `target/`, deliberately not `%TEMP%`; see [`oracle::dump_directory`].
+//! own `target/`, deliberately not `%TEMP%`; see `dump_fixture::dump_directory`.
 //! They cannot be deleted while a test still has one mapped and `libtest` has no
 //! teardown, so the initialiser sweeps directories left by earlier runs instead.
 //!
@@ -145,83 +145,30 @@
 //! `rdex/src` is `#![deny(unsafe_code)]` with exactly one `#[allow]`ed block and
 //! nothing here changes that. The `tests/` directory is a separate crate and is
 //! deliberately exempt: calling `MiniDumpWriteDump` on this process, and
-//! choosing the process state it captures, is the point of this file.
+//! choosing the process state it captures, is the point of this file. The call
+//! itself — the `dbghelp` lookup, the memory callback and the file handling —
+//! is `dump_fixture/`, shared with `structure_census.rs`; what this file keeps
+//! is the process state and every comparison made against it.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod dump_fixture;
 
-/// How many tests in this binary have skipped for want of a Windows x86-64
-/// host. Nothing reads it at runtime; it exists so a skip is *countable*
-/// rather than only an `eprintln!` that `cargo test` swallows.
-static ORACLE_SKIPPED: AtomicUsize = AtomicUsize::new(0);
+/// The strict-mode variable. `cargo xtask gate` sets it; `xtask` has a test
+/// that derives `ORACLE_STRICT_ENV` from the sources and fails if a name
+/// referenced under `rdex/tests/` is not carried there.
+const REQUIRE_MINIDUMP_ORACLE: &str = "RDEX_REQUIRE_MINIDUMP_ORACLE";
 
-/// Whether this machine can run the comparisons below at all.
+/// Whether this machine can run the comparisons below at all: the shared
+/// gate in `dump_fixture`, under this file's own strict variable. The skip is
+/// counted there, the strict-mode panic is exercised there, and both are what
+/// `dump_fixture::strict_mode_panics_on_skip` and its siblings in this binary
+/// prove.
 ///
 /// Carries an `allow` for the host builds where nothing calls it: on a Windows
 /// x86-64 host the module-level `#[cfg]` has already decided, and a runtime
 /// call there would be an always-false condition.
 #[cfg_attr(all(windows, target_arch = "x86_64"), allow(dead_code))]
 fn host_can_run_the_oracle() -> bool {
-    oracle_check(
-        cfg!(all(windows, target_arch = "x86_64")),
-        std::env::var("RDEX_REQUIRE_MINIDUMP_ORACLE").as_deref() == Ok("1"),
-    )
-}
-
-/// The decision behind [`host_can_run_the_oracle`], taking both inputs as
-/// arguments so the strict-mode panic can be exercised by a unit test on a host
-/// that genuinely *is* Windows — there is otherwise no way to prove that path
-/// works without a machine that is not.
-///
-/// The default is a quiet skip: a contributor on Linux should see clean `ok`s.
-/// But a skip and a real pass produce the identical `ok`, which stops being
-/// harmless the moment something depends on these comparisons having actually
-/// run. `RDEX_REQUIRE_MINIDUMP_ORACLE=1` is the opt-in for whoever needs that
-/// proof. Same shape, and the same reasoning, as `REMU64_REQUIRE_AVX`.
-fn oracle_check(host_is_windows_x86_64: bool, strict: bool) -> bool {
-    if host_is_windows_x86_64 {
-        return true;
-    }
-    ORACLE_SKIPPED.fetch_add(1, Ordering::Relaxed);
-    if strict {
-        panic!(
-            "RDEX_REQUIRE_MINIDUMP_ORACLE=1 but this host is not Windows on x86-64: the \
-             minidump comparisons in this test did not run, so it verified nothing"
-        );
-    }
-    eprintln!(
-        "skipping: this host is not Windows on x86-64, so MiniDumpWriteDump cannot be called \
-         as the reference for what rdex reads back out of a dump"
-    );
-    false
-}
-
-/// The path a non-Windows host would take with the opt-in set — the one thing
-/// this file cannot otherwise prove on a Windows machine.
-///
-/// `ORACLE_SKIPPED` is process-global and `cargo test` runs this binary's tests
-/// in parallel, so an exact `before + 1` would race whichever sibling lands
-/// between the two reads. `>` is the invariant this call actually owns.
-#[test]
-fn strict_mode_panics_on_skip() {
-    let before = ORACLE_SKIPPED.load(Ordering::Relaxed);
-    let result = std::panic::catch_unwind(|| oracle_check(false, true));
-    assert!(result.is_err(), "strict mode must panic on a skip");
-    assert!(
-        ORACLE_SKIPPED.load(Ordering::Relaxed) > before,
-        "a strict-mode skip must still be counted before it panics"
-    );
-}
-
-/// The unchanged default: not Windows, no opt-in, a quiet `false`.
-#[test]
-fn lenient_mode_skips_quietly() {
-    assert!(!oracle_check(false, false));
-}
-
-/// The opt-in must never fire on a host that can run the cases.
-#[test]
-fn a_windows_host_short_circuits_before_the_strict_check() {
-    assert!(oracle_check(true, true));
+    !dump_fixture::skip_unless_windows_x64(REQUIRE_MINIDUMP_ORACLE)
 }
 
 /// On a host that cannot run the oracle, the only thing left to check is that
@@ -246,8 +193,9 @@ mod oracle {
     ///
     /// Measured, not feared: adding one false term to this module's
     /// `#[cfg]` took this file from its full comparison count down to the
-    /// three `oracle_check` unit tests, and it still reported `ok` with all
-    /// twenty-seven strict-mode variables set.
+    /// three gate unit tests (then `oracle_check`'s, now `dump_fixture`'s),
+    /// and it still reported `ok` with all twenty-seven strict-mode variables
+    /// set.
     pub(super) const COMPILED: () = ();
     use rdex::minidump_loader::MinidumpLoader;
     use rdex::minidump_memory::{MinidumpMemory, protection_is_recognised};
@@ -260,20 +208,27 @@ mod oracle {
         Permission, Register,
     };
     use std::ffi::c_void;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::OnceLock;
+
+    use super::dump_fixture::{
+        self, Handle, MINIDUMP_NORMAL, MINIDUMP_WITH_FULL_MEMORY_INFO, system_export, wide,
+        write_dump,
+    };
 
     // =======================================================================
     // The reference: this host's kernel32, ntdll and dbghelp.
     // =======================================================================
 
-    pub type Handle = *mut c_void;
-
     /// The genuine Windows API, declared here rather than pulled in as a
     /// dependency for the same reason `winapi_host_oracle.rs` declares its own:
-    /// the whole list is under twenty functions and four structures.
+    /// the whole list is under twenty functions and four structures. The
+    /// dump-writing subset lives in `dump_fixture` and is re-exported so the
+    /// call sites below read as one API.
     #[allow(non_snake_case)]
     pub mod win32 {
+        pub use crate::dump_fixture::win32::{CloseHandle, GetCurrentProcess, GetLastError};
+
         use super::Handle;
         use std::ffi::c_void;
 
@@ -399,19 +354,6 @@ mod oracle {
                 info: *mut MemoryBasicInformation,
                 len: usize,
             ) -> usize;
-            pub fn GetCurrentProcess() -> Handle;
-            pub fn GetCurrentProcessId() -> u32;
-            pub fn GetLastError() -> u32;
-            pub fn CloseHandle(handle: Handle) -> i32;
-            pub fn CreateFileW(
-                name: *const u16,
-                access: u32,
-                share: u32,
-                security: *mut c_void,
-                disposition: u32,
-                flags: u32,
-                template: Handle,
-            ) -> Handle;
             pub fn CreateThread(
                 security: *mut c_void,
                 stack: usize,
@@ -422,8 +364,6 @@ mod oracle {
             ) -> Handle;
             pub fn GetThreadContext(thread: Handle, context: *mut Context) -> i32;
             pub fn SetThreadContext(thread: Handle, context: *const Context) -> i32;
-            pub fn LoadLibraryW(name: *const u16) -> Handle;
-            pub fn GetProcAddress(module: Handle, name: *const u8) -> *mut u8;
             pub fn GetModuleHandleW(name: *const u16) -> Handle;
             pub fn K32EnumProcessModules(
                 process: Handle,
@@ -460,33 +400,10 @@ mod oracle {
     const PAGE_EXECUTE_READWRITE: u32 = 0x40;
     const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
 
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    const CREATE_ALWAYS: u32 = 2;
-    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
-    const INVALID_HANDLE_VALUE: isize = -1;
-
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
     /// `CONTEXT_AMD64_ALL`: the AMD64 CPU bit plus control, integer, segments,
     /// floating point and debug registers.
     const CONTEXT_ALL: u32 = 0x0010_001F;
-
-    const MINIDUMP_NORMAL: u32 = 0;
-    const MINIDUMP_WITH_FULL_MEMORY_INFO: u32 = 0x800;
-
-    /// `MiniDumpCallback`'s `MemoryCallback`, the one type this file answers.
-    const MEMORY_CALLBACK: u32 = 5;
-
-    /// Byte offset of `CallbackType` inside `MINIDUMP_CALLBACK_INPUT`.
-    ///
-    /// **Twelve, not sixteen.** `dbghelp.h` wraps every minidump structure in
-    /// `#pragma pack(push, 4)`, so the `HANDLE ProcessHandle` that precedes it
-    /// sits at offset 4 rather than 8. Reading the field at its
-    /// natural-alignment offset produces garbage type codes, the memory
-    /// callback is never recognised, and the dump comes back containing none of
-    /// the ranges this file offered — silently, because every other callback
-    /// type is answered "carry on". That is exactly how the first draft of this
-    /// file behaved, and every absence test in it passed.
-    const CALLBACK_TYPE_OFFSET: usize = 12;
 
     /// XMM0's offset inside an FXSAVE image.
     const XMM_OFFSET: usize = 160;
@@ -495,120 +412,14 @@ mod oracle {
 
     const PAGE: usize = 0x1000;
 
-    type MiniDumpWriteDumpFn = extern "system" fn(
-        Handle,
-        u32,
-        Handle,
-        u32,
-        *mut c_void,
-        *mut c_void,
-        *mut CallbackInformation,
-    ) -> i32;
-
     type NtQueryInformationThreadFn =
         extern "system" fn(Handle, u32, *mut c_void, u32, *mut u32) -> i32;
-
-    type CallbackRoutine =
-        extern "system" fn(*mut c_void, *const CallbackInput, *mut CallbackOutput) -> i32;
-
-    /// `MINIDUMP_CALLBACK_INFORMATION`.
-    #[repr(C, packed(4))]
-    struct CallbackInformation {
-        routine: CallbackRoutine,
-        param: *mut c_void,
-    }
-
-    /// The head of `MINIDUMP_CALLBACK_INPUT`. The tail is a union containing a
-    /// whole `CONTEXT` and is never read here, so it is not declared; only the
-    /// `CallbackType` at [`CALLBACK_TYPE_OFFSET`] is ever touched.
-    #[repr(C, packed(4))]
-    struct CallbackInput {
-        _process_id: u32,
-        _process_handle: Handle,
-        _callback_type: u32,
-    }
-
-    /// `MINIDUMP_CALLBACK_OUTPUT`, a union whose largest member is a
-    /// `MINIDUMP_MEMORY_INFO` (48 bytes) plus a `BOOL`. 64 bytes is a margin
-    /// over that; `dbghelp` writes at most its own idea of the size.
-    ///
-    /// Only the `MemoryCallback` arm is ever written — `MemoryBase` at 0 and
-    /// `MemorySize` at 8. Every other callback type is answered by returning
-    /// `TRUE` and leaving the structure exactly as `dbghelp` initialised it,
-    /// which is what the documented defaults (`ModuleWriteFlags`, `Cancel`, …)
-    /// require: zeroing it would tell the writer to omit every module.
-    #[repr(C, align(8))]
-    struct CallbackOutput {
-        bytes: [u8; 64],
-    }
-
-    /// The ranges [`memory_callback`] hands the writer, and how far through them
-    /// it has got.
-    struct OfferedRanges {
-        ranges: Vec<(u64, u32)>,
-        next: usize,
-    }
-
-    /// Offers `dbghelp` exactly the ranges this file chose, and nothing else.
-    extern "system" fn memory_callback(
-        param: *mut c_void,
-        input: *const CallbackInput,
-        output: *mut CallbackOutput,
-    ) -> i32 {
-        // SAFETY: `dbghelp` calls this synchronously, on the thread that called
-        // `MiniDumpWriteDump`, with a valid `MINIDUMP_CALLBACK_INPUT` and
-        // `MINIDUMP_CALLBACK_OUTPUT`, and with `param` as passed in
-        // `MINIDUMP_CALLBACK_INFORMATION::CallbackParam` — which is the
-        // `OfferedRanges` `write_dump` holds on its stack across the call, so it
-        // outlives every call that can reach it. Only `CallbackType` is read
-        // from the input, and only the first twelve bytes of the 64-byte output
-        // are written.
-        unsafe {
-            let callback_type = (input as *const u8)
-                .add(CALLBACK_TYPE_OFFSET)
-                .cast::<u32>()
-                .read_unaligned();
-            if callback_type != MEMORY_CALLBACK {
-                return 1;
-            }
-            let state = &mut *(param as *mut OfferedRanges);
-            let out = (*output).bytes.as_mut_ptr();
-            // A zero size ends the enumeration; there is no other way to say
-            // "that is all of them" that does not also cancel the dump.
-            let (base, size) = state.ranges.get(state.next).copied().unwrap_or((0, 0));
-            state.next += 1;
-            out.cast::<u64>().write_unaligned(base);
-            out.add(8).cast::<u32>().write_unaligned(size);
-            1
-        }
-    }
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
 
     /// The body of the parked thread. It is created suspended and never
     /// resumed, so this never runs; it exists because `CreateThread` needs an
     /// entry point.
     extern "system" fn never_runs(_: *mut c_void) -> u32 {
         0
-    }
-
-    /// A function out of a system DLL, by name, resolved the way a guest would.
-    fn system_export(dll: &str, name: &std::ffi::CStr) -> *mut u8 {
-        let wide_name = wide(dll);
-        // SAFETY: the DLL name and the export name are NUL-terminated by
-        // construction, and both handles are checked before use.
-        unsafe {
-            let module = win32::LoadLibraryW(wide_name.as_ptr());
-            assert!(!module.is_null(), "this host has no {dll}");
-            let address = win32::GetProcAddress(module, name.as_ptr() as *const u8);
-            assert!(
-                !address.is_null(),
-                "this host's {dll} does not export {name:?}, so it cannot be the reference"
-            );
-            address
-        }
     }
 
     // =======================================================================
@@ -841,110 +652,11 @@ mod oracle {
         }
     }
 
-    /// Write a minidump of this process to `path`, offering the writer exactly
-    /// `ranges` on top of whatever `dump_type` makes it capture on its own.
-    fn write_dump(path: &Path, dump_type: u32, ranges: Vec<(u64, u32)>) {
-        // SAFETY: `MiniDumpWriteDump`'s signature is the one `MiniDumpWriteDumpFn`
-        // declares, taken from `dbghelp.h`.
-        let write: MiniDumpWriteDumpFn =
-            unsafe { std::mem::transmute(system_export("dbghelp.dll", c"MiniDumpWriteDump")) };
-
-        let wide_path = wide(&path.to_string_lossy());
-        // SAFETY: host calls. The file handle is checked and closed on both
-        // paths; `state` lives on this frame across the whole call, which is the
-        // only window in which the callback can reach it.
-        unsafe {
-            let file = win32::CreateFileW(
-                wide_path.as_ptr(),
-                GENERIC_WRITE,
-                0,
-                std::ptr::null_mut(),
-                CREATE_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
-                std::ptr::null_mut(),
-            );
-            assert_ne!(
-                file as isize,
-                INVALID_HANDLE_VALUE,
-                "CreateFileW({path:?}) failed: {}",
-                win32::GetLastError()
-            );
-
-            let mut state = OfferedRanges { ranges, next: 0 };
-            let mut callbacks = CallbackInformation {
-                routine: memory_callback,
-                param: &mut state as *mut OfferedRanges as *mut c_void,
-            };
-            let ok = write(
-                win32::GetCurrentProcess(),
-                win32::GetCurrentProcessId(),
-                file,
-                dump_type,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut callbacks,
-            );
-            let error = win32::GetLastError();
-            win32::CloseHandle(file);
-            assert_ne!(ok, 0, "MiniDumpWriteDump({path:?}) failed: {error:#x}");
-
-            // A dump that was written short — because the volume filled up, say
-            // — would be a finding about the disk that reads exactly like a
-            // finding about the loader, since the whole `malformed` section
-            // below is about short files. Check the writer's own output before
-            // any of it is trusted.
-            let written = std::fs::metadata(path)
-                .unwrap_or_else(|error| panic!("{path:?} was not written at all: {error}"))
-                .len();
-            assert!(
-                written >= 0x4000,
-                "MiniDumpWriteDump reported success but {path:?} is only {written} bytes; \
-                 the volume holding it is the first thing to check"
-            );
-        }
-    }
-
-    /// A directory for this run's dumps, with the directories earlier runs left
-    /// behind swept away.
-    ///
-    /// **`CARGO_TARGET_TMPDIR`, not `std::env::temp_dir()`.** Cargo hands
-    /// integration tests a scratch directory inside the build's `target/`, which
-    /// is where a build's other large intermediates already are and which
-    /// `cargo clean` reclaims. `%TEMP%` on Windows is on the system volume, and
-    /// a minidump is not small; a host whose system volume is nearly full is a
-    /// host where the interesting failure mode is a *short dump the loader
-    /// accepts*, which is precisely what this file's damaged-dump section is
-    /// about. Writing where the build already writes keeps the two apart.
-    ///
-    /// The dumps cannot be deleted while a test still has one mapped — on
-    /// Windows a live mapping keeps the file open — and `libtest` offers no
-    /// teardown to do it after the last one drops. So cleanup happens on the way
-    /// *in*, to anything an hour old, which bounds how long two 100 KB files
-    /// outlive the run that made them.
+    /// This binary's dumps: `rdex-minidump-oracle-<pid>` under
+    /// `CARGO_TARGET_TMPDIR`; `dump_fixture::dump_directory` says why there and
+    /// why the sweep happens on the way in.
     fn dump_directory() -> PathBuf {
-        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue };
-                if !name.starts_with("rdex-minidump-oracle-") {
-                    continue;
-                }
-                let stale = entry
-                    .metadata()
-                    .and_then(|meta| meta.modified())
-                    .is_ok_and(|modified| modified < hour_ago);
-                if stale {
-                    // A directory another run still has mapped simply refuses to
-                    // go; that is fine, and is why the result is discarded.
-                    let _ = std::fs::remove_dir_all(entry.path());
-                }
-            }
-        }
-        let dir = root.join(format!("rdex-minidump-oracle-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a temporary directory for this run's dumps");
-        dir
+        dump_fixture::dump_directory("rdex-minidump-oracle-")
     }
 
     fn build_fixture() -> Fixture {
