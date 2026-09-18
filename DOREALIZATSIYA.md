@@ -13,6 +13,7 @@
 | --- | --- |
 | [`docs/CLAIMS.md`](docs/CLAIMS.md) | словарь утверждений; ISA vs machine; какая команда что доказывает |
 | [`docs/plans/hardening.md`](docs/plans/hardening.md) | короткая очередь H1–H6 (H5 = TUI — **игнорировать**) |
+| [`docs/VECTRE-HANDOFF.md`](docs/VECTRE-HANDOFF.md) | что remu64/rdex дают VectRE и как этим пользоваться (для агента на стороне VectRE; 2026-09-18) |
 | [`docs/plans/production.md`](docs/plans/production.md) | историческая очередь production; не раздувать scope |
 | [`CLAUDE.md`](CLAUDE.md) | как собирать/тестировать; правила оракула и gate |
 

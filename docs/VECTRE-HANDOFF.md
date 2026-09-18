@@ -1,0 +1,178 @@
+# remu64 / rdex — handoff for the VectRE agent (2026-09-18, `main` = `080a8d2`)
+
+This is what remu64 and rdex can do for VectRE **today**, how to use it without
+tripping on the parts that are deliberately strict, and what is *not* there so
+you do not build on a claim. Everything below is taken from the tree at the
+commit above, not from memory. When in doubt, the census printouts are the
+truth: `cargo test -p remu64 --test differential census -- --nocapture` and
+`RDEX_REQUIRE_STRUCTURE_CENSUS=1 cargo test -p rdex --test structure_census -- --nocapture`.
+
+## 0. The contract VectRE already relies on (unchanged)
+
+`PeImage::load` / `PeImage::load_at`, `PeInspect`, `read_pe_imports`, `ImportName`,
+`MinidumpLoader::{load, get_architecture, list_modules, get_dump}`,
+`MinidumpMemory::new` + `.regions()`, `process_trait::{ProcessArchitecture, ProcessTrait}`,
+`remu64::{Engine, Register, Permission, EngineMode, Flags}`, `remu64::memory::*`.
+Every removal in remu64/rdex carries a `breaking:` line naming a grep of VectRE;
+none of the above has moved.
+
+**One re-type, decided by the owner today:**
+`rdex::process_trait::VmMemory` is now `Arc<dyn MemoryTrait + Send + Sync + 'static>`
+(was `Rc`). VectRE does not call `create_memory`, so nothing to change — but see §3.
+
+## 1. What to use, by job
+
+### 1.1 Opening a minidump (`rdex::MinidumpLoader`)
+
+```rust
+let loader = MinidumpLoader::load(path)?;                 // 'static; owns the mmap
+let loader = MinidumpLoader::load_native_view_of_wow64(path)?; // the 64-bit half of a WOW64 dump
+loader.get_architecture()            // X86 | X64 | Arm64
+loader.list_modules()                // Vec<(name, base, size)>
+loader.find_module_for_address(va)   // Option<(name, base, size)>
+loader.captured_ranges()             // Vec<(start, end)> — what the dump really holds
+loader.protections_are_synthetic()   // true = no MemoryInfoListStream; every protection is a guess
+loader.guessed_protection_regions()  // exactly which ranges were guessed
+loader.thread_ids() / loader.main_thread_context() / loader.get_thread_context(tid)
+```
+
+**New since 2026-09-18 — read these before inventing them yourself:**
+
+| Accessor | Returns | Oracle it is compared against |
+|---|---|---|
+| `loader.thread_names()` | `Vec<(tid, String)>` — `SetThreadDescription` names | a dump of a thread this test named |
+| `loader.unloaded_modules()` | `Vec<(name, base, size)>` — modules the process had freed | a DLL loaded and freed before the dump |
+| `loader.exception()` | `Option<ExceptionRecord { thread_id, code, flags, address, parameters }>` | a dump written under a VEH for a `RaiseException` |
+| `loader.get_thread_context(tid)` for the **faulting** tid | the context **at the fault** (from the exception stream), not the one inside `MiniDumpWriteDump`'s frames | `RIP == exception().address`, exactly |
+
+Rules the loader now enforces (they will surface as errors in VectRE):
+
+- **A dump whose captured ranges overlap is refused at `load`**, naming both ranges.
+  VectRE's own `vect-image` applies the same rule — you can drop your copy of
+  that check if you route through the loader.
+- **Auxiliary streams never refuse a dump.** `thread_names()`, `unloaded_modules()`,
+  `exception()` return empty / `None` for a stream that is absent **or unreadable**;
+  only the core streams (thread list, module list, memory) refuse at `load`.
+- `ExceptionRecord::flags` reads back `0x80` (`EXCEPTION_SOFTWARE_ORIGINATE`) for a
+  `RaiseException` — "continuable" is bit 0 clear, not `flags == 0`.
+
+### 1.2 Memory of a dump without copying it (`rdex::MinidumpMemory`)
+
+`MinidumpMemory::new(loader.get_dump())` is a `MemoryTrait` over the **mmap** — no
+bytes are copied; every region is a slice into the file. `vect-image` currently
+does `region.data.to_vec()` for every range; with §3 you no longer need to.
+`MinidumpMemory` is read-only; wrap it in `remu64::memory::CowMemory` for a guest
+that writes (the dump stays as recorded, writes land in the overlay).
+
+### 1.3 Running a function out of a dump or a PE (`rdex::FunctionExecutor`)
+
+```rust
+let process: &dyn ProcessTrait = &loader;          // or &PeProcess::open(path)?
+let mut exec = FunctionExecutor::new(process)?;
+exec.install_windows_environment()?;               // ~140 shims: heap, TLS/FLS, CS/SRW, events, LoadLibrary/GetProcAddress, VirtualAlloc/Protect/Query, CRT malloc/memcpy…
+exec.enable_zero_fill_from_process();              // pages the dump did not capture read as zero instead of faulting — see declined_pages()/synthesized_pages()
+exec.execute_function(va, vec![ArgumentType::Integer(..), ArgumentType::String(..)])?;
+exec.get_return_value(); exec.read_return_struct()?; exec.read_fstring_outputs()?;
+exec.execute_win32_function(..)                    // Win32 ABI (stdcall/fastcall/x64), `Win32CallOutcome`
+```
+
+- Architecture follows the dump: a 32-bit dump runs in `EngineMode::Mode32`
+  (WOW64 dumps: `load_native_view_of_wow64` / `wow64_view()` if you need the 64-bit side).
+- `ExecutionController::execute_with_hooks(..)` is the entry when you need your
+  own `HookManager` (trace, breakpoints, API interception).
+- What a shim does not implement is a **loud** `HookError`/`UnsupportedInstruction`,
+  never a silent zero. Treat every `Err` as a finding to display, not a bug to hide.
+
+### 1.4 PE files without a process (`rdex::pe_*`)
+
+- `PeImage::load(bytes)` / `load_at(bytes, base)`; `.sections()`, `.relocations()`,
+  `.tls_directory()`, `.data_directory(i)`, `.map_into(&mut memory)`.
+- `read_pe_imports(&image)`, `read_pe_delay_imports(&image)` (both thunk widths;
+  bound imports ignored like Windows does), `read_pe_exports(&image)` (forwarders
+  are `PeExportTarget::Forward`; an export above the directory is an address —
+  a bug here was fixed on 2026-09-17).
+- **New:** `read_pe_exception_directory(&image) -> Vec<PeRuntimeFunction { begin, end, unwind_info }>`
+  and `lookup_runtime_function(&table, rva)` — the x64 `.pdata` table, compared
+  byte-for-byte with the host's `RtlLookupFunctionTable` on 15,543 entries.
+  Use it for "is this RVA inside a function / where does the function start"
+  on x64 images. **Not there yet:** an unwinder (`RtlVirtualUnwind` semantics)
+  and a guest-visible `RtlLookupFunctionEntry` shim — next queue.
+- `.NET/CLI images are refused by design` (`check_not_managed`); `SECURITY`,
+  `RESOURCE`, `LOAD_CONFIG`, `IAT` directories are **ignored** (read nothing) —
+  the structure census says so and caps them at 4; do not assume a resource
+  or a Guard CF table is consulted.
+
+### 1.5 The engine directly (`remu64::Engine`)
+
+`Engine::<OwnedMemory>::new(EngineMode::Mode64)`, `Engine::new_memory(mode, mem)`,
+`emu_start(begin, until, timeout, count)`, `emu_start_with_hooks(.., &mut hooks)`,
+`reg_read`/`xmm_read`/`ymm_read` (panicking, for registers named in source) and
+`try_*` (fallible, for registers that come from data). Hooks are a trait
+(`HookManager`): `on_code`, `on_mem_*`, `on_mem_fault`, `on_prot_fault`,
+`on_interrupt`, `on_port_in/out` (VMware backdoor probes land here),
+`on_cpuid`, `on_rdtsc`, `on_xgetbv`, `on_descriptor_table_read`,
+`on_system_register_read`, `on_invalid`.
+
+What the engine *is*: an interpreter verified against the host CPU — CODE64
+2283 encodings covered / 0 uncovered / 135 argued exemptions; CODE32 584
+covered / 1551 twin-covered / 132 exempt / **0 residue**. AVX/AVX2/FMA/BMI/
+SHA/AES/PCLMUL/x87/SSE4.2 implemented; **AVX-512 is refused by feature**
+(an EVEX encoding returns `UnsupportedInstruction`, never runs on the VEX
+handler). Privileged instructions fault as on silicon at CPL 3: `CLI`/`STI`
+(since today), `IN`/`OUT` (unless a hook answers), `HLT`/`LGDT`/… are
+`UnsupportedInstruction`. `POPF` at CPL 3 keeps IF/IOPL and clears RF, as the SDM says.
+
+Errors worth matching on: `EmulatorError::{UnmappedMemory{address,size,kind},
+FaultsInUserMode(String), UnsupportedInstruction(String), InvalidInstruction(rip),
+DivisionByZero, EmulationStopped, HookError(String)}`. `FaultsInUserMode` is
+"real hardware would raise here" — surface it as such; `UnsupportedInstruction`
+is "remu64 has no handler" — a gap, report it upstream with the bytes.
+
+## 2. What NOT to do
+
+- Do not re-implement PE/minidump parsing that rdex already exposes (exports,
+  delay imports, `.pdata`, thread names, unloaded modules, exception record).
+  Each of those has a host oracle behind it; a copy in VectRE has none.
+- Do not rely on protections when `protections_are_synthetic()` is true —
+  render the guess as a guess.
+- Do not treat `Err` from a shim as "unknown API, skip": it is the emulator
+  telling you the guest asked for something it cannot answer honestly.
+- Do not use `Rc` memories in new code (the `Rc` impls remain only for two
+  remu64 tests); `VmMemory` / `Arc` is the lane.
+- Do not quote coverage numbers from any document, including this one — take
+  them from the census commands at the top.
+
+## 3. What §0's `Arc` change lets VectRE do (the reason it was made)
+
+`Engine<CowMemory<VmMemory>>` is `Send + Sync` (compile-time pinned in
+`rdex/tests/vm_memory_send_test.rs` and `remu64/src/engine.rs`). So:
+
+- a `MinidumpMemory` over the mmap can be a salsa input (`Arc<..>`), shared by
+  queries, without copying the dump's ranges into `Vec<u8>`;
+- an `Engine` over it can run on a worker thread / inside `vect-mcp`'s tokio
+  runtime; the UI thread never blocks on emulation;
+- the region hint in every backing is an atomic one-slot key (no `RefCell`), so
+  read-sharing across threads is safe by construction.
+
+Migration in `vect-image/src/minidump.rs`: keep `DumpImage` for the parts that
+need owned bytes; for emulation, hand the `Arc<MmapMinidump>`-backed
+`MinidumpMemory` (via `loader.create_memory()` — `ProcessTrait`; it returns a
+`'static` `VmMemory` that keeps the mmap alive) to `CowMemory::new(..)` and to
+the engine.
+
+## 4. Where the next capabilities will appear (do not wait on them, but do not duplicate them)
+
+`DOREALIZATSIYA.md`, entry "2026-09-18 — волна 3", `next:` — H8 remainder
+(PE `RESOURCE`/`SECURITY`/`LOAD_CONFIG`/`IAT`; streams `HandleData`,
+`FunctionTable`, `ThreadInfoList`, `Token`, `SystemMemoryInfo`,
+`ProcessVmCounters`), an `RtlLookupFunctionEntry` shim over `pe_exception`,
+`PUSHFD/PUSHFQ` RF/VM in the stored image. If VectRE needs one of these first,
+say which — the order is by what a guest asks for.
+
+## 5. Running remu64's own gate from VectRE's side
+
+remu64/rdex are path-deps; after bumping the path, run
+`cargo test -p remu64 --lib` and one rdex oracle, e.g.
+`RDEX_REQUIRE_MINIDUMP_ORACLE=1 cargo test -p rdex --test minidump_host_oracle`
+(x86-64 Windows with AVX only — the oracle JITs on the host). The full gate is
+`cargo xtask gate` in the remu64 checkout (~11–22 min; it is the pre-push hook).
