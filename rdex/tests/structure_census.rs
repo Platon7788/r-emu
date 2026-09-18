@@ -545,11 +545,27 @@ const STREAM_TABLE: [Row; 22] = [
         "HandleDataStream",
         "MiniDumpWithHandleData; the guest's real handle table is never read, so every handle the environment hands out is synthetic",
     ),
-    ignored(
-        13,
-        "FunctionTable",
-        "written in every fixture, MiniDumpNormal included (dynamic function tables registered with RtlAddFunctionTable); not read. The static .pdata it complements is read (PE row 3, pe_exception.rs, compared with the host unwinder); the dynamic tables in this stream are not",
-    ),
+    Row {
+        id: 13,
+        name: "FunctionTable",
+        readers: &[
+            reader("src/minidump_loader.rs", "dynamic_function_tables"),
+            reader("src/minidump_streams.rs", "parse_function_table_stream"),
+        ],
+        compared_by: &[
+            oracle(
+                "tests/minidump_streams_host_oracle.rs",
+                "the_function_tables_this_test_registered_are_in_the_dump_with_their_ranges_and_entries",
+            ),
+            oracle(
+                "tests/minidump_streams_host_oracle.rs",
+                "the_shim_answers_a_control_pc_in_the_registered_table_as_the_host_did",
+            ),
+        ],
+        refusal: None,
+        status: Status::Compared,
+        note: "written in every fixture, MiniDumpNormal included; the strides come from the stream's own header and an entry stride other than x64's twelve is refused by number. The oracle registers two overlapping tables with RtlAddFunctionTable, checks the dump lists them in registration order with the ranges the host computed and the arrays' own addresses, and runs the RtlLookupFunctionEntry shim out of the dump against the host's answers. The static .pdata it complements is PE row 3",
+    },
     Row {
         id: 14,
         name: "UnloadedModuleListStream",
@@ -586,11 +602,18 @@ const STREAM_TABLE: [Row; 22] = [
         status: Status::Compared,
         note: "",
     },
-    ignored(
-        17,
-        "ThreadInfoListStream",
-        "MiniDumpWithThreadInfo; thread start addresses, affinity and times are not read",
-    ),
+    Row {
+        id: 17,
+        name: "ThreadInfoListStream",
+        readers: &[reader("src/minidump_loader.rs", "thread_info")],
+        compared_by: &[oracle(
+            "tests/minidump_streams_host_oracle.rs",
+            "this_threads_info_in_the_dump_is_what_the_host_reports",
+        )],
+        refusal: None,
+        status: Status::Compared,
+        note: "MiniDumpWithThreadInfo (measured: MiniDumpNormal alone does not write it); the minidump crate parses it. The oracle's own thread: start address against NtQueryInformationThread, creation time exactly, kernel and user times between GetThreadTimes before and after, affinity, and the writer's WRITING_THREAD flag",
+    },
     ignored(
         18,
         "HandleOperationListStream",
@@ -606,16 +629,36 @@ const STREAM_TABLE: [Row; 22] = [
         "JavaScriptDataStream",
         "not written into any fixture here; minidumpapiset.h documents no MINIDUMP_TYPE flag or writer for it, and a MINIDUMP_USER_STREAM through UserStreamParam can carry any Type; not read",
     ),
-    ignored(
-        21,
-        "SystemMemoryInfoStream",
-        "written unconditionally by a modern dbghelp; not read",
-    ),
-    ignored(
-        22,
-        "ProcessVmCountersStream",
-        "written unconditionally by a modern dbghelp; not read",
-    ),
+    Row {
+        id: 21,
+        name: "SystemMemoryInfoStream",
+        readers: &[
+            reader("src/minidump_loader.rs", "system_memory_info"),
+            reader("src/minidump_streams.rs", "parse_system_memory_info"),
+        ],
+        compared_by: &[oracle(
+            "tests/minidump_streams_host_oracle.rs",
+            "the_system_memory_info_is_what_the_host_reports",
+        )],
+        refusal: None,
+        status: Status::Compared,
+        note: "written unconditionally by a modern dbghelp, at Revision 2 with a PerfInfo tail its flags announce; the basic block is compared with GetSystemInfo and GlobalMemoryStatusEx field for field and the commit limit is bracketed, while the cache and performance counters are read and not compared",
+    },
+    Row {
+        id: 22,
+        name: "ProcessVmCountersStream",
+        readers: &[
+            reader("src/minidump_loader.rs", "process_vm_counters"),
+            reader("src/minidump_streams.rs", "parse_process_vm_counters"),
+        ],
+        compared_by: &[oracle(
+            "tests/minidump_streams_host_oracle.rs",
+            "the_process_vm_counters_are_bracketed_by_the_hosts_reads",
+        )],
+        refusal: None,
+        status: Status::Compared,
+        note: "written unconditionally by a modern dbghelp; revision 1 and 2 layouts, the revision-2 tails by their flags. The monotone counters (page faults, every peak) sit between GetProcessMemoryInfo's reads before and after the dump; the working set is held to its peak rather than bracketed, because the OS may trim it",
+    },
     ignored(23, "IptTraceStream", "never written without an IPT trace"),
     Row {
         id: 24,
@@ -761,39 +804,47 @@ const PE_IGNORED_CAP: usize = 0;
 /// Streams `rdex` reads or refuses by name: every `STREAM_TABLE` row whose
 /// status is not `ignored`.
 ///
-/// **10, measured 2026-09-18**: `ThreadList`, `ModuleList`, `MemoryList`,
-/// `Exception`, `SystemInfo`, `Memory64List`, `MemoryInfoList`,
-/// `UnloadedModuleList`, `ThreadNames` (compared) and `MiscInfo` (read, not
-/// compared). Was 7, measured 2026-09-17; hardening wave 3 task 5 added
-/// `UnloadedModuleList` and `ThreadNames`, each against a state the oracle's
-/// own process chose, and task 6 added `Exception`, against an exception the
-/// oracle's own thread raised and wrote the dump from inside of. Same rule as
-/// [`PE_CLASSIFIED_FLOOR`].
-const STREAM_CLASSIFIED_FLOOR: usize = 10;
+/// **14, measured 2026-09-18** by this test's own printout on the tree that
+/// merged hardening wave 4 task 7: `ThreadList`, `ModuleList`, `MemoryList`,
+/// `Exception`, `SystemInfo`, `Memory64List`, `FunctionTable`,
+/// `UnloadedModuleList`, `MemoryInfoList`, `ThreadInfoList`,
+/// `SystemMemoryInfo`, `ProcessVmCounters`, `ThreadNames` (compared) and
+/// `MiscInfo` (read, not compared). Was 7, measured 2026-09-17; hardening
+/// wave 3 task 5 added `UnloadedModuleList` and `ThreadNames`, each against
+/// a state the oracle's own process chose, task 6 added `Exception`, against
+/// an exception the oracle's own thread raised and wrote the dump from
+/// inside of, and wave 4 task 7 added `FunctionTable`, `ThreadInfoList`,
+/// `SystemMemoryInfo` and `ProcessVmCounters` (10 → 14), each against the
+/// process that wrote the dump — a table it registered, its own thread's
+/// times, the machine's `GetSystemInfo`, and its own `GetProcessMemoryInfo`
+/// read before and after. Same rule as [`PE_CLASSIFIED_FLOOR`].
+const STREAM_CLASSIFIED_FLOOR: usize = 14;
 
 /// Streams present in at least one fixture dump and classified `ignored`.
 ///
-/// **6, measured 2026-09-18** over the three fixtures `census::DUMP_FIXTURES`
-/// writes of this test process: **12 `HandleData`, 13 `FunctionTable`,
-/// 17 `ThreadInfoList`, 19 `Token`, 21 `SystemMemoryInfo`,
-/// 22 `ProcessVmCounters`**. Three of those (13, 21, 22) are in every dump
-/// this host's `dbghelp` writes, `MiniDumpNormal` included; the other three
-/// appear with the flags an analyst's full dump carries. `ExceptionStream`
-/// (6) is read and compared since hardening wave 3 task 6, and it never
-/// counted here either way: no census fixture is a crash dump, so the row
-/// was never present, and the cap did not move when it stopped being
-/// ignored.
+/// **2, measured 2026-09-18** over the three fixtures `census::DUMP_FIXTURES`
+/// writes of this test process: **12 `HandleData` and 19 `Token`**, the two
+/// that appear only with the flags an analyst's full dump carries
+/// (`MiniDumpWithHandleData`, `MiniDumpWithTokenInformation`). It was 6
+/// earlier the same day, with 13 `FunctionTable` (3/3), 17 `ThreadInfoList`
+/// (1/3, the `MiniDumpWithThreadInfo` fixture), 21 `SystemMemoryInfo` (3/3)
+/// and 22 `ProcessVmCounters` (3/3) in the list; hardening wave 4 task 7
+/// gave each a reader and an oracle (`minidump_streams_host_oracle.rs`,
+/// against the process that wrote the dump), and the cap came down in the
+/// same commit. `ExceptionStream` (6) is read and compared since hardening
+/// wave 3 task 6, and it never counted here either way: no census fixture is
+/// a crash dump, so the row was never present, and the cap did not move when
+/// it stopped being ignored.
 ///
 /// Was 8, measured 2026-09-17, with 14 `UnloadedModuleList` and
 /// 24 `ThreadNames` in the list; hardening wave 3 task 5 gave both a reader
-/// and an oracle (`minidump_streams_host_oracle.rs`), and the cap came down
-/// in the same commit.
+/// and an oracle, and the cap came down in the same commit.
 ///
 /// The number was written down as 7 before the first run, from the belief
 /// that `dbghelp` never writes `FunctionTable`; the run measured it in all
 /// three fixtures. That is what the constant is for. Same rule as
 /// [`PE_IGNORED_CAP`].
-const STREAM_IGNORED_CAP: usize = 6;
+const STREAM_IGNORED_CAP: usize = 2;
 
 // ===========================================================================
 // Consistency of the tables, checked on every host

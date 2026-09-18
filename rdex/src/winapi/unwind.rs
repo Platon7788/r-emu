@@ -49,18 +49,50 @@
 //!   `[RSP]`". A guest that unwinds through leaf frames depends on this being
 //!   `NULL` rather than an error.
 //!
-//! **Static tables only.** The host's `RtlLookupFunctionEntry` also consults
-//! the *dynamic* function tables a process registers with
-//! `RtlAddFunctionTable` / `RtlInstallFunctionTableCallback` (JIT'd code), and
-//! a minidump carries them in stream 13 (`FunctionTableStream`). This shim
-//! answers from module `.pdata` alone: an address inside a dynamically
-//! registered range gets `NULL` here where the host would find an entry. Wave
-//! 4 task 7 adds the stream; until then no `RtlAddFunctionTable` shim exists
-//! either, so a guest that registers a table fails at that import first,
-//! which is the right loudness. One more inference rather than measurement: a
-//! PE32+ module with **no** exception directory at all gets `*ImageBase`
-//! written and `NULL`, the same order as an in-module miss — none of the four
-//! sample DLLs is such a module, so the oracle has not seen the host do it.
+//! **Dynamic tables, after the modules.** The host's `RtlLookupFunctionEntry`
+//! also consults the *dynamic* function tables a process registers with
+//! `RtlAddFunctionTable` / `RtlAddGrowableFunctionTable` /
+//! `RtlInstallFunctionTableCallback` (JIT'd code) — but only after its
+//! inverted function table has said the address is in no module. A minidump
+//! carries those tables in stream 13 (`FunctionTableStream`), and the
+//! environment snapshots them at construction into
+//! [`WinEnvState::dynamic_function_tables`](super::WinEnvState) through
+//! [`ProcessTrait::dynamic_function_tables`](crate::ProcessTrait). For a
+//! `ControlPc` in no module, the first table (in the dump's order) whose
+//! `min_address..max_address` covers it answers: the entry whose
+//! `begin..end` holds `pc - base_address` is returned as its address
+//! **inside the process's own registered array** (`function_table` plus
+//! twelve times the index, the pointer the host answers with) and
+//! `*ImageBase` is written with the table's `base_address`; when no entry
+//! holds it the answer is `NULL` and `*ImageBase` is **left alone** — the
+//! opposite of the module path's in-module miss, and measured rather than
+//! inferred: the first draft wrote the base before searching, as the module
+//! path does, and `tests/minidump_streams_host_oracle.rs` was red on the
+//! address between two registered entries (2026-09-18). **"The first
+//! covering table answers, and a miss inside it is a miss"** is measured
+//! too, the same day and in the same oracle: with a second table registered
+//! whose range lies inside the first's, the host answers `NULL` for an
+//! address in the first table's gap that the second table's entry covers,
+//! and answers the *first* table's entry for an address both tables' entries
+//! cover — the walk stops at the first table whose range holds the address,
+//! and the dump lists the two in that order. The entries are scanned
+//! linearly: a table `RtlAddFunctionTable` registered is not required to be
+//! sorted (`RF_UNSORTED`), and the host scans those too. The
+//! `RUNTIME_FUNCTION_INDIRECT` redirection on this path is inherited from
+//! the module path, not measured — no table the oracle registers has an
+//! indirect entry. A callback table
+//! (`RtlInstallFunctionTableCallback`) has no entries in the dump and no
+//! array to point into, so it answers `NULL` where the host would have called
+//! the callback; a guest that depends on that is a guest that JITs, and it
+//! fails at the missing `RtlInstallFunctionTableCallback` import first.
+//! A PE process has no dynamic tables, and for it this paragraph changes
+//! nothing: the no-module answer stays `NULL` with `*ImageBase` untouched,
+//! which `tests/unwind_host_oracle.rs` pins.
+//!
+//! One inference rather than measurement remains: a PE32+ module with
+//! **no** exception directory at all gets `*ImageBase` written and `NULL`,
+//! the same order as an in-module miss — none of the four sample DLLs is such
+//! a module, so the oracle has not seen the host do it.
 //!
 //! # 32-bit guests
 //!
@@ -149,7 +181,7 @@ pub fn rtl_lookup_function_entry(call: &mut ApiCall<'_>) -> Result<u64> {
     // Argument 2, `HistoryTable`, is deliberately not read; see the module docs.
 
     let Some(base) = loader::module_containing(call, control_pc) else {
-        return Ok(0);
+        return lookup_dynamic_function_entry(call, control_pc, image_base_out);
     };
 
     // `ControlPc` is inside the module by `module_containing`'s rule, and a
@@ -198,6 +230,80 @@ pub fn rtl_lookup_function_entry(call: &mut ApiCall<'_>) -> Result<u64> {
         base + u64::from(table.directory_rva) + index as u64 * RUNTIME_FUNCTION_SIZE
     };
     Ok(address)
+}
+
+/// The dynamic-table half of the lookup, for a `ControlPc` the module list
+/// does not contain: the first registered table whose range covers it, or
+/// `NULL` with `*ImageBase` untouched when none does. See the module docs.
+fn lookup_dynamic_function_entry(
+    call: &mut ApiCall<'_>,
+    control_pc: u64,
+    image_base_out: u64,
+) -> Result<u64> {
+    let Some(table) = call
+        .state()
+        .dynamic_function_tables
+        .iter()
+        .find(|table| table.min_address <= control_pc && control_pc < table.max_address)
+    else {
+        return Ok(0);
+    };
+    let base = table.base_address;
+    let function_table = table.function_table;
+    // A table whose range covers the address but whose base is above it (or
+    // more than 4 GiB below it) has no entry a 32-bit RVA can name — the
+    // `NULL` answer rather than a wrapped one. `RtlAddFunctionTable` computes
+    // the range from the entries, so this is not a shape it produces.
+    let Some(rva) = control_pc
+        .checked_sub(base)
+        .and_then(|offset| u32::try_from(offset).ok())
+    else {
+        return Ok(0);
+    };
+    // Unlike the module path, `*ImageBase` is written only on a hit:
+    // measured, the host leaves it alone for an address inside a dynamic
+    // table's range but inside no entry (the first draft wrote it before the
+    // search, as the module path does, and the oracle was red on the gap
+    // probe).
+    let Some((index, entry)) = table
+        .entries
+        .iter()
+        .position(|entry| entry.begin <= rva && rva < entry.end)
+        .map(|index| (index, table.entries[index]))
+    else {
+        return Ok(0);
+    };
+    if image_base_out == 0 {
+        return Err(call.fail(format!(
+            "{control_pc:#x} is in the dynamic function table at {base:#x} but ImageBase is NULL; the real function would fault writing it"
+        )));
+    }
+    call.engine().memory.write_u64(image_base_out, base)?;
+
+    // Inherited from the module path, not measured: no table the oracle
+    // registers has an indirect entry.
+    if entry.unwind_info & RUNTIME_FUNCTION_INDIRECT != 0 {
+        let target = u64::from(entry.unwind_info & !RUNTIME_FUNCTION_INDIRECT);
+        return base.checked_add(target).ok_or_else(|| {
+            call.fail(format!(
+                "{control_pc:#x} is entry {index} of the dynamic function table at {base:#x}, whose RUNTIME_FUNCTION_INDIRECT target RVA {target:#x} does not fit above that base"
+            ))
+        });
+    }
+    if function_table == 0 {
+        return Err(call.fail(format!(
+            "{control_pc:#x} is entry {index} of the dynamic function table at {base:#x}, but the dump recorded no address for the table's RUNTIME_FUNCTION array (DYNAMIC_FUNCTION_TABLE::FunctionTable is NULL), so there is no entry address to answer with"
+        )));
+    }
+    // Dump-sourced arithmetic: a crafted `FunctionTable` near the top of the
+    // address space is a named failure, not a wrapped pointer.
+    function_table
+        .checked_add(index as u64 * RUNTIME_FUNCTION_SIZE)
+        .ok_or_else(|| {
+            call.fail(format!(
+                "{control_pc:#x} is entry {index} of the dynamic function table at {base:#x}, but the dump says its RUNTIME_FUNCTION array is at {function_table:#x}, and entry {index} of that array is not an address"
+            ))
+        })
 }
 
 /// One module's table out of guest memory: the directory slot for where

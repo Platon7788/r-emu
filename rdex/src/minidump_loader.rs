@@ -16,9 +16,16 @@
 //! which is opt-in precisely because inventing those bytes is a decision.
 
 use crate::minidump_memory::MinidumpMemory;
-use crate::process_trait::{ModuleInfo, ProcessArchitecture, ProcessTrait, VmMemory};
+use crate::minidump_streams::{
+    ProcessVmCounters, SystemMemoryInfo, parse_function_table_stream, parse_process_vm_counters,
+    parse_system_memory_info,
+};
+use crate::process_trait::{
+    DynamicFunctionTable, ModuleInfo, ProcessArchitecture, ProcessTrait, VmMemory,
+};
 use crate::thread_context::ThreadContext;
 use anyhow::{Context, Result, anyhow, bail};
+use minidump::format::MINIDUMP_STREAM_TYPE;
 use minidump::*;
 use std::collections::HashMap;
 use std::path::Path;
@@ -158,6 +165,39 @@ pub struct ExceptionRecord {
     /// words of an access violation, the arguments handed to `RaiseException`,
     /// or nothing. Never more than the fifteen the record can hold.
     pub parameters: Vec<u64>,
+}
+
+/// One thread's `MINIDUMP_THREAD_INFO`, out of the `ThreadInfoListStream`
+/// (17) that `MiniDumpWithThreadInfo` brings. Every time is a `FILETIME`
+/// count of 100 ns units: the two absolute ones (`create_time`, `exit_time`)
+/// since 1601, the two durations (`kernel_time`, `user_time`) since the
+/// thread started — exactly what `GetThreadTimes` hands back for the same
+/// thread, which is what `tests/minidump_streams_host_oracle.rs` compares
+/// them with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadInfo {
+    /// `ThreadId`, the same id [`MinidumpLoader::thread_ids`] lists.
+    pub thread_id: u32,
+    /// `StartAddress`: the Win32 start address —
+    /// `CreateThread`'s `lpStartAddress`, which for a thread the C runtime or
+    /// Rust's `std` made is its own trampoline rather than the closure.
+    pub start_address: u64,
+    /// `Affinity`: the thread's affinity mask, the process's unless
+    /// `SetThreadAffinityMask` narrowed it.
+    pub affinity: u64,
+    /// `CreateTime`, `FILETIME` units since 1601.
+    pub create_time: u64,
+    /// `ExitTime`: zero for a thread that was alive when the dump was taken.
+    pub exit_time: u64,
+    /// `KernelTime`, 100 ns units.
+    pub kernel_time: u64,
+    /// `UserTime`, 100 ns units.
+    pub user_time: u64,
+    /// `DumpFlags`: the writer's `MINIDUMP_THREAD_INFO_*` bits —
+    /// `WRITING_THREAD` (`0x2`) on the thread that called `MiniDumpWriteDump`
+    /// (measured), `EXITED_THREAD` (`0x4`), `INVALID_INFO` (`0x8`),
+    /// `INVALID_CONTEXT` (`0x10`), `INVALID_TEB` (`0x20`).
+    pub dump_flags: u32,
 }
 
 /// The DLLs no process that is not WoW64 has mapped.
@@ -707,6 +747,127 @@ impl<'a> MinidumpLoader<'a> {
         })
     }
 
+    /// The function tables the process registered at run time
+    /// (`RtlAddFunctionTable`, `RtlAddGrowableFunctionTable`,
+    /// `RtlInstallFunctionTableCallback`) — the `FunctionTableStream` (13),
+    /// which every dump a modern `dbghelp` writes carries, `MiniDumpNormal`
+    /// included (measured 2026-09-18: 3/3 census fixtures), in the order the
+    /// writer walked `ntdll`'s dynamic table list. On this host that list is
+    /// not empty even for a process that registered nothing itself: sixteen
+    /// or so one-page, one-entry tables (the count varies run to run) were
+    /// there before the oracle added its own.
+    ///
+    /// Read by [`parse_function_table_stream`] — the strides come from the
+    /// stream's own header, and an entry stride that is not x64's twelve is
+    /// refused there by number. Consulted by the `RtlLookupFunctionEntry`
+    /// shim (`winapi::unwind`) for a `ControlPc` in no module, through
+    /// [`ProcessTrait::dynamic_function_tables`].
+    ///
+    /// Empty means absent *or unreadable*: no stream, a process with no
+    /// dynamic tables, or a stream this crate refused (the reason is what
+    /// `parse_function_table_stream` returns, for a caller that wants it).
+    /// The core streams — thread list, module list, the memory lists — are
+    /// the ones [`from_handle`](Self::from_handle) refuses at load; this one
+    /// is auxiliary, and a JIT's unwind data must not make an analyst's dump
+    /// unusable.
+    ///
+    /// Compared with the process that wrote the dump by
+    /// `tests/minidump_streams_host_oracle.rs`.
+    pub fn dynamic_function_tables(&self) -> Vec<DynamicFunctionTable> {
+        // Absent or unreadable both read as empty; see the doc.
+        self.dump
+            .get()
+            .get_raw_stream(MINIDUMP_STREAM_TYPE::FunctionTable as u32)
+            .ok()
+            .and_then(|bytes| parse_function_table_stream(bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Per-thread facts the writer read with `MiniDumpWithThreadInfo` —
+    /// `ThreadInfoListStream` (17), one `MINIDUMP_THREAD_INFO` per thread,
+    /// in the thread list's order: the Win32 start address
+    /// (`NtQueryInformationThread(ThreadQuerySetWin32StartAddress)`), the
+    /// affinity mask, the `GetThreadTimes` quartet and the writer's own flags
+    /// for the thread. Parsed by the `minidump` crate
+    /// (`MinidumpThreadInfoList`), which also refuses an entry stride other
+    /// than 64.
+    ///
+    /// Empty means absent *or unreadable*: a dump written without the flag
+    /// (measured 2026-09-18: the stream appears with `MiniDumpWithThreadInfo`
+    /// and with no other flag the census fixtures use), or a stream that
+    /// failed to parse. Auxiliary, like the rest of this group — a trace that
+    /// cannot say where a thread started costs a label, not the dump.
+    ///
+    /// Compared with the process that wrote the dump by
+    /// `tests/minidump_streams_host_oracle.rs`.
+    pub fn thread_info(&self) -> Vec<ThreadInfo> {
+        match self.dump.get().get_stream::<MinidumpThreadInfoList>() {
+            Ok(list) => list
+                .thread_infos
+                .iter()
+                .map(|info| ThreadInfo {
+                    thread_id: info.raw.thread_id,
+                    start_address: info.raw.start_address,
+                    affinity: info.raw.affinity,
+                    create_time: info.raw.create_time,
+                    exit_time: info.raw.exit_time,
+                    kernel_time: info.raw.kernel_time,
+                    user_time: info.raw.user_time,
+                    dump_flags: info.raw.dump_flags,
+                })
+                .collect(),
+            // Absent or unreadable both read as empty; see the doc.
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// What the writer recorded about the *machine* — `SystemMemoryInfoStream`
+    /// (21), `MINIDUMP_SYSTEM_MEMORY_INFO_1`: page size, physical pages,
+    /// user-mode address range, processor count and mask, the system cache
+    /// and commit figures, the performance counters. Written by every modern
+    /// `dbghelp` (measured 2026-09-18: 3/3 census fixtures, `MiniDumpNormal`
+    /// included). Read by [`parse_system_memory_info`], which is where the
+    /// offsets are.
+    ///
+    /// `None` means absent *or unreadable*; auxiliary, as above.
+    ///
+    /// Compared with the process that wrote the dump by
+    /// `tests/minidump_streams_host_oracle.rs` — the basic block against
+    /// `GetSystemInfo` and `GlobalMemoryStatusEx`.
+    pub fn system_memory_info(&self) -> Option<SystemMemoryInfo> {
+        // Absent or unreadable both read as `None`; see the doc.
+        let bytes = self
+            .dump
+            .get()
+            .get_raw_stream(MINIDUMP_STREAM_TYPE::SystemMemoryInfoStream as u32)
+            .ok()?;
+        parse_system_memory_info(bytes).ok()
+    }
+
+    /// The process's `VM_COUNTERS` as the writer read them —
+    /// `ProcessVmCountersStream` (22), `MINIDUMP_PROCESS_VM_COUNTERS_1`/`_2`
+    /// by its revision: page faults, working set and its peak, pool quotas,
+    /// commit charge and its peak, and (revision 2, by its flags) virtual
+    /// size, private working set, shared commit and the job's commit. Written
+    /// by every modern `dbghelp` (measured 2026-09-18: 3/3 census fixtures).
+    /// Read by [`parse_process_vm_counters`], which is where the offsets and
+    /// the revision rule are.
+    ///
+    /// `None` means absent *or unreadable*; auxiliary, as above.
+    ///
+    /// Compared with the process that wrote the dump by
+    /// `tests/minidump_streams_host_oracle.rs`: the monotone counters sit
+    /// between `GetProcessMemoryInfo`'s reads before and after the dump.
+    pub fn process_vm_counters(&self) -> Option<ProcessVmCounters> {
+        // Absent or unreadable both read as `None`; see the doc.
+        let bytes = self
+            .dump
+            .get()
+            .get_raw_stream(MINIDUMP_STREAM_TYPE::ProcessVmCountersStream as u32)
+            .ok()?;
+        parse_process_vm_counters(bytes).ok()
+    }
+
     /// The mapping this loader reads from, borrowed for as long as the loader
     /// is borrowed.
     ///
@@ -1021,6 +1182,11 @@ where
     fn guessed_protection_regions(&self) -> Vec<(u64, usize)> {
         MinidumpLoader::guessed_protection_regions(self)
     }
+    /// The `FunctionTableStream` (13), through
+    /// [`MinidumpLoader::dynamic_function_tables`].
+    fn dynamic_function_tables(&self) -> Vec<DynamicFunctionTable> {
+        MinidumpLoader::dynamic_function_tables(self)
+    }
     /// What the dump's `SystemInfoStream` said, read at load. See
     /// [`architecture_of`].
     fn get_architecture(&self) -> ProcessArchitecture {
@@ -1069,6 +1235,12 @@ where
     }
     fn guessed_protection_regions(&self) -> Vec<(u64, usize)> {
         <MinidumpLoader<'a> as ProcessTrait>::guessed_protection_regions(*self)
+    }
+    // Forwarded for the reason `teb_is_synthetic` is: the trait default is
+    // "none", and a delegating impl left to it would answer "no dynamic
+    // tables" for a dump that has them.
+    fn dynamic_function_tables(&self) -> Vec<DynamicFunctionTable> {
+        <MinidumpLoader<'a> as ProcessTrait>::dynamic_function_tables(*self)
     }
     fn get_architecture(&self) -> ProcessArchitecture {
         <MinidumpLoader<'a> as ProcessTrait>::get_architecture(*self)

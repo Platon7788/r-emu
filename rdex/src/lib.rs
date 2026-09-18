@@ -21,6 +21,7 @@ pub mod executor;
 pub mod fastcall;
 pub mod minidump_loader;
 pub mod minidump_memory;
+pub mod minidump_streams;
 pub mod pe_certificates;
 pub mod pe_exception;
 pub mod pe_exports;
@@ -49,8 +50,13 @@ pub use address_space::{
 pub use execution_controller::{ExecutionController, ExecutionHooks};
 pub use executor::{FunctionExecutor, Win32CallOutcome};
 pub use fastcall::{ArgumentType, CallingConvention, FName, FString, MarshalledCall, ReturnKind};
-pub use minidump_loader::{ExceptionRecord, MinidumpLoader, Wow64View};
+pub use minidump_loader::{ExceptionRecord, MinidumpLoader, ThreadInfo, Wow64View};
 pub use minidump_memory::{MinidumpMemory, protection_to_permission};
+pub use minidump_streams::{
+    JobCommitUsage, ProcessVmCounters, SystemBasicInfo, SystemBasicPerformanceInfo,
+    SystemFileCacheInfo, SystemMemoryInfo, SystemPerformanceInfo, parse_function_table_stream,
+    parse_process_vm_counters, parse_system_memory_info,
+};
 pub use pe_certificates::{PeCertificate, read_pe_certificates};
 pub use pe_exception::{
     MAX_EXCEPTION_DIRECTORY_SIZE, PeRuntimeFunction, lookup_runtime_function,
@@ -76,7 +82,7 @@ pub use pe_resources::{
     read_pe_resources,
 };
 pub use peb::{SYNTHETIC_PEB_SIZE, SyntheticPeb};
-pub use process_trait::{ModuleInfo, ProcessArchitecture, ProcessTrait};
+pub use process_trait::{DynamicFunctionTable, ModuleInfo, ProcessArchitecture, ProcessTrait};
 pub use syscall::{CallAbi, GuestEngine, NtStatus, SyscallDispatcher};
 pub use thread_context::{ThreadContext, apply_thread_context};
 pub use vm_context::{VMContext, call_site_rsp};

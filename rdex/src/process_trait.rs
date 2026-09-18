@@ -163,8 +163,60 @@ pub trait ProcessTrait {
         Vec::new()
     }
 
+    /// The function tables the process registered at run time with
+    /// `RtlAddFunctionTable` / `RtlAddGrowableFunctionTable` /
+    /// `RtlInstallFunctionTableCallback` — JIT'd code's unwind data, which
+    /// lives in no module's `.pdata`.
+    ///
+    /// The `RtlLookupFunctionEntry` shim consults these for a `ControlPc` in
+    /// no module, the way Windows' own consults the process's dynamic table
+    /// list after its inverted function table misses. Defaults to empty —
+    /// "this source recorded no dynamic tables" — which is the honest answer
+    /// for a PE file, whose only table is its `.pdata`; a minidump carries
+    /// them in `FunctionTableStream` (13) and
+    /// [`MinidumpLoader`](crate::MinidumpLoader) overrides this to read it.
+    fn dynamic_function_tables(&self) -> Vec<DynamicFunctionTable> {
+        Vec::new()
+    }
+
     /// Architecture information
     fn get_architecture(&self) -> ProcessArchitecture;
+}
+
+/// One dynamic function table a process registered, as a dump's
+/// `FunctionTableStream` (13) recorded it — one `MINIDUMP_FUNCTION_TABLE_DESCRIPTOR`
+/// with the `RUNTIME_FUNCTION` entries that followed it.
+///
+/// The three addresses are the ones `ntdll`'s `DYNAMIC_FUNCTION_TABLE`
+/// carries: `RtlAddFunctionTable(table, count, base)` records `base` and
+/// computes the range from the entries (`base + min(BeginAddress)` to
+/// `base + max(EndAddress)`, measured 2026-09-18 on this project's host by
+/// `tests/minidump_streams_host_oracle.rs`), while
+/// `RtlAddGrowableFunctionTable` takes the range explicitly and it may be
+/// wider than the entries cover. A `ControlPc` is in this table when
+/// `min_address <= pc < max_address`, and the entry that holds it is the one
+/// whose `begin..end` (RVAs from `base_address`) contains `pc - base_address`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicFunctionTable {
+    /// `MinimumAddress`: the first address the table answers for.
+    pub min_address: u64,
+    /// `MaximumAddress`: one past the last address the table answers for.
+    pub max_address: u64,
+    /// `BaseAddress`: what the entries' RVAs are relative to — the
+    /// `*ImageBase` `RtlLookupFunctionEntry` writes for a hit here.
+    pub base_address: u64,
+    /// Where the registered `RUNTIME_FUNCTION` array lived in the process
+    /// (`DYNAMIC_FUNCTION_TABLE::FunctionTable`, out of the native descriptor
+    /// the stream carries beside each of its own). It is the pointer
+    /// `RtlLookupFunctionEntry` answers with, plus twelve times the index —
+    /// the entry *in the process's own table*, not a copy — so the shim can
+    /// answer the same address. Zero for a callback table
+    /// (`RtlInstallFunctionTableCallback`), which has no array to point at.
+    pub function_table: u64,
+    /// The entries, in the order the process registered them: RVAs from
+    /// `base_address`. Empty for a callback table, whose entries the writer
+    /// could not enumerate.
+    pub entries: Vec<crate::pe_exception::PeRuntimeFunction>,
 }
 
 /// Information about a loaded module

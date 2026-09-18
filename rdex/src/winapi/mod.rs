@@ -213,7 +213,7 @@ use remu64::{EmulatorError, Register, Result};
 
 use crate::address_space::AddressSpaceLayout;
 use crate::pe_resources::{EMULATED_RESOURCE_LANGUAGES, ResourceLanguages};
-use crate::process_trait::{ModuleInfo, ProcessArchitecture, ProcessTrait};
+use crate::process_trait::{DynamicFunctionTable, ModuleInfo, ProcessArchitecture, ProcessTrait};
 use crate::syscall::{CallAbi, GuestEngine, SyscallDispatcher, integer_argument};
 
 pub use clock::{EMULATED_EPOCH_FILETIME, TICKS_PER_SECOND};
@@ -361,6 +361,14 @@ pub struct WinEnvState {
     /// caller sets another pair — the host's own, in the oracle that compares
     /// the fallback order with the host's loader. See [`resources`].
     pub resource_languages: ResourceLanguages,
+    /// The function tables the process registered at run time
+    /// (`RtlAddFunctionTable` and kin), snapshotted at construction from
+    /// [`ProcessTrait::dynamic_function_tables`] the way
+    /// [`modules`](Self::modules) is. `RtlLookupFunctionEntry` consults them
+    /// for a `ControlPc` in no module, after the module list misses — the
+    /// host's order. Empty for a PE process, which has no such tables; a
+    /// dump's come out of its `FunctionTableStream` (13).
+    pub dynamic_function_tables: Vec<DynamicFunctionTable>,
 }
 
 impl WinEnvState {
@@ -746,6 +754,7 @@ impl WindowsEnvironment {
                 virtual_memory: VirtualRegions::new(),
                 unwind_tables: UnwindTables::new(),
                 resource_languages: EMULATED_RESOURCE_LANGUAGES,
+                dynamic_function_tables: Vec::new(),
             },
             layout: AddressSpaceLayout::for_architecture(ProcessArchitecture::X64)
                 .expect("the x64 layout is validated by rdex's own tests"),
@@ -792,6 +801,7 @@ impl WindowsEnvironment {
         let layout = AddressSpaceLayout::for_architecture(process.get_architecture())?;
         let mut environment = Self::for_layout(teb, &layout);
         environment.state.modules = process.list_modules();
+        environment.state.dynamic_function_tables = process.dynamic_function_tables();
         Ok(environment)
     }
 
