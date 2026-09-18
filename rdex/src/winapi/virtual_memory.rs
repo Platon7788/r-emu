@@ -725,7 +725,7 @@ mod tests {
     fn empty_engine() -> GuestEngine {
         use remu64::memory::{CowMemory, OwnedMemory};
         use remu64::{Engine, EngineMode};
-        let backing: crate::process_trait::VmMemory = std::rc::Rc::new(OwnedMemory::new());
+        let backing: crate::process_trait::VmMemory = std::sync::Arc::new(OwnedMemory::new());
         Engine::new_memory(EngineMode::Mode64, CowMemory::new(backing))
     }
 

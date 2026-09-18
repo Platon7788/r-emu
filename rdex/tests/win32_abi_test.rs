@@ -61,7 +61,7 @@ impl ProcessTrait for Bare32 {
         None
     }
     fn create_memory(&self) -> Result<VmMemory> {
-        Ok(std::rc::Rc::new(OwnedMemory::new()))
+        Ok(std::sync::Arc::new(OwnedMemory::new()))
     }
     fn get_teb_address(&self) -> Result<u64> {
         Ok(TEB)
@@ -594,7 +594,7 @@ fn the_32_bit_call_path_refuses_a_64_bit_guest() {
             None
         }
         fn create_memory(&self) -> Result<VmMemory> {
-            Ok(std::rc::Rc::new(OwnedMemory::new()))
+            Ok(std::sync::Arc::new(OwnedMemory::new()))
         }
         fn get_teb_address(&self) -> Result<u64> {
             Ok(0x7fff_0000_0000)

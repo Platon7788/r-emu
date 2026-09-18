@@ -510,13 +510,36 @@ impl<'a> MinidumpLoader<'a> {
             );
         }
 
+        // The memory list is a core stream, so it may refuse. Two captured
+        // ranges holding one address is a dump that describes one byte two
+        // ways, and every reader here — `MinidumpMemory`'s region hint and its
+        // tree search, `memory_regions` below keyed by base — assumes it does
+        // not happen. `MinidumpMemory::new` stays infallible by leaving such a
+        // range out and recording it; this is the one place that can say no
+        // instead, before any view is built. Same rule VectRE's `vect-image`
+        // applies to the ranges it copies.
         let mut memory_regions = HashMap::new();
         if let Some(memory_list) = dump.get_memory() {
-            for region in memory_list.iter() {
-                let (base_address, size) = match region {
+            let mut captured: Vec<(u64, usize)> = memory_list
+                .iter()
+                .map(|region| match region {
                     UnifiedMemory::Memory(mem) => (mem.base_address, mem.bytes.len()),
                     UnifiedMemory::Memory64(mem) => (mem.base_address, mem.bytes.len()),
-                };
+                })
+                .filter(|&(_, size)| size != 0)
+                .collect();
+            captured.sort_by_key(|&(base_address, _)| base_address);
+            let mut previous: Option<(u64, u64)> = None;
+            for &(base_address, size) in &captured {
+                let end = base_address.saturating_add(size as u64);
+                if let Some((kept_start, kept_end)) = previous
+                    && base_address < kept_end
+                {
+                    bail!(
+                        "minidump's memory list is malformed: captured range {base_address:#x}..{end:#x} overlaps {kept_start:#x}..{kept_end:#x}; a dump that describes one byte two ways cannot be presented as one address space"
+                    );
+                }
+                previous = Some((base_address, end));
                 memory_regions.insert(base_address, (base_address, size));
             }
         }
@@ -974,15 +997,13 @@ where
         MinidumpLoader::find_module_for_address(self, address)
     }
     fn create_memory(&self) -> Result<VmMemory> {
-        // The returned `Rc<dyn MemoryTrait + 'static>` may outlive this loader,
+        // The returned `Arc<dyn MemoryTrait + 'static>` may outlive this loader,
         // so the owning case hands the view its own share of the mapping rather
         // than a borrow. The borrowing case is already `'static` by the `'a:
         // 'static` bound on this impl — the caller is holding the mapping.
         match &self.dump {
-            DumpHandle::Owned(dump) => {
-                Ok(std::rc::Rc::new(MinidumpMemory::from_arc(Arc::clone(dump))))
-            }
-            DumpHandle::Borrowed(dump) => Ok(std::rc::Rc::new(MinidumpMemory::new(dump))),
+            DumpHandle::Owned(dump) => Ok(Arc::new(MinidumpMemory::from_arc(Arc::clone(dump)))),
+            DumpHandle::Borrowed(dump) => Ok(Arc::new(MinidumpMemory::new(dump))),
         }
     }
     fn get_teb_address(&self) -> Result<u64> {

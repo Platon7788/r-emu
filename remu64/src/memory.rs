@@ -49,7 +49,7 @@ const NO_REGION: u64 = u64::MAX;
 /// [`CowMemory`] stay `Send + Sync`: a `Cell` there would silently remove
 /// `Sync` from a public type the consumer project (VectRE) holds. This
 /// refuses to compile the day that happens.
-const fn assert_send_sync<T: Send + Sync>() {}
+pub(crate) const fn assert_send_sync<T: Send + Sync>() {}
 const _: () = {
     assert_send_sync::<OwnedMemory>();
     assert_send_sync::<CowMemory<OwnedMemory>>();
@@ -946,7 +946,7 @@ pub struct CowMemory<T: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     /// `find_region`/`find_region_mut` hit, or [`NO_REGION`] before the first
     /// one. Keyed on the **overlay** map only — the base is never cached here,
     /// because it may be a `MinidumpMemory` with its own cache, or a shared
-    /// backing behind `Rc<dyn MemoryTrait>`. As on [`OwnedMemory`], this is
+    /// backing behind `Arc<dyn MemoryTrait>`. As on [`OwnedMemory`], this is
     /// only ever a *key*: on every use it is re-fetched from the live overlay
     /// with `get` and the region that comes back is `contains`-checked before
     /// it is believed, so a key that `unmap` or `reset_to_base` removed
@@ -1654,6 +1654,12 @@ impl<const PS: u64> MemoryTrait<PS> for Box<dyn MemoryTrait<PS> + 'static> {
 }
 
 // Implementation for generic Rc<M> where M: MemoryTrait
+//
+// `Rc<M>` and `Rc<dyn MemoryTrait>` are kept beside the `Arc` impls below
+// rather than replaced by them: `remu64`'s own tests still build an engine over
+// an `Rc`, and a single-threaded consumer loses nothing by it. `rdex`'s
+// `VmMemory` moved to `Arc` (2026-09-18) because VectRE's salsa core needs its
+// inputs `Send + Sync`; nothing in that crate builds an `Rc` memory any more.
 impl<M: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for std::rc::Rc<M> {
     fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
         (**self).find_region(addr)
@@ -1778,6 +1784,161 @@ impl<const PS: u64> MemoryTrait<PS> for std::rc::Rc<dyn MemoryTrait<PS> + 'stati
             panic!("Cannot protect Rc<dyn MemoryTrait> with multiple references");
         }
         std::rc::Rc::get_mut(self)
+            .unwrap()
+            .protect(addr, size, perms)
+    }
+}
+
+// Implementation for generic Arc<M> where M: MemoryTrait — the `Send + Sync`
+// twin of the `Rc<M>` impl above, with the same rule: the backing may be
+// shared for reading, and a mutator on a shared `Arc` panics rather than
+// racing. `CowMemory` never calls its base's mutators, so an engine over
+// `CowMemory<Arc<_>>` never reaches these panics; a caller that maps or
+// writes through the `Arc` directly must hold the only clone. The guard
+// mirrors the `Rc` rule exactly, gap included: `get_mut` also answers `None`
+// under a live `Weak`, which `strong_count` does not see, and the `unwrap`
+// then panics with its own message rather than the named one. Nothing in
+// tree makes a `Weak` to a memory; closing it for all four impls at once is
+// a follow-up, not a difference between the pairs.
+//
+// Two impls, the same shape as the `Rc` pair, rather than one
+// `impl<M: MemoryTrait + ?Sized> for Arc<M>`: the second names the exact
+// trait object `VmMemory` is, so a reader looking for "what does the engine
+// call through when its base is a process memory" finds it by name.
+impl<M: MemoryTrait<PS>, const PS: u64> MemoryTrait<PS> for std::sync::Arc<M> {
+    fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+        (**self).find_region(addr)
+    }
+
+    fn find_region_mut(&mut self, addr: u64) -> Option<MemoryRegionMut<'_>> {
+        // Note: Arc doesn't allow mutable access when there are multiple references
+        if std::sync::Arc::strong_count(self) > 1 {
+            panic!("Cannot get mutable reference to Arc with multiple references");
+        }
+        std::sync::Arc::get_mut(self).unwrap().find_region_mut(addr)
+    }
+
+    fn permissions(&self, addr: u64) -> Result<Permission> {
+        (**self).permissions(addr)
+    }
+
+    fn is_mapped(&self, addr: u64) -> bool {
+        (**self).is_mapped(addr)
+    }
+
+    fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
+        (**self).read(addr, buf)
+    }
+
+    fn write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
+        if std::sync::Arc::strong_count(self) > 1 {
+            panic!("Cannot write to Arc with multiple references");
+        }
+        std::sync::Arc::get_mut(self).unwrap().write(addr, data)
+    }
+
+    fn write_code(&mut self, addr: u64, data: &[u8]) -> Result<()> {
+        if std::sync::Arc::strong_count(self) > 1 {
+            panic!("Cannot write to Arc with multiple references");
+        }
+        std::sync::Arc::get_mut(self)
+            .unwrap()
+            .write_code(addr, data)
+    }
+
+    fn map(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
+        if std::sync::Arc::strong_count(self) > 1 {
+            panic!("Cannot map to Arc with multiple references");
+        }
+        std::sync::Arc::get_mut(self)
+            .unwrap()
+            .map(addr, size, perms)
+    }
+
+    fn unmap(&mut self, addr: u64, size: usize) -> Result<()> {
+        if std::sync::Arc::strong_count(self) > 1 {
+            panic!("Cannot unmap from Arc with multiple references");
+        }
+        std::sync::Arc::get_mut(self).unwrap().unmap(addr, size)
+    }
+
+    fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
+        if std::sync::Arc::strong_count(self) > 1 {
+            panic!("Cannot protect Arc with multiple references");
+        }
+        std::sync::Arc::get_mut(self)
+            .unwrap()
+            .protect(addr, size, perms)
+    }
+}
+
+// Implementation for Arc<dyn MemoryTrait> to enable trait object usage with cloning
+impl<const PS: u64> MemoryTrait<PS>
+    for std::sync::Arc<dyn MemoryTrait<PS> + Send + Sync + 'static>
+{
+    fn find_region(&self, addr: u64) -> Option<MemoryRegionRef<'_>> {
+        (**self).find_region(addr)
+    }
+
+    fn find_region_mut(&mut self, addr: u64) -> Option<MemoryRegionMut<'_>> {
+        // Note: Arc doesn't allow mutable access to the inner value when there are multiple references
+        // This is a fundamental limitation of Arc - we can't get mutable references
+        // For now, we'll panic if this is called with multiple references
+        if std::sync::Arc::strong_count(self) > 1 {
+            panic!("Cannot get mutable reference to Arc<dyn MemoryTrait> with multiple references");
+        }
+        std::sync::Arc::get_mut(self).unwrap().find_region_mut(addr)
+    }
+
+    fn permissions(&self, addr: u64) -> Result<Permission> {
+        (**self).permissions(addr)
+    }
+
+    fn is_mapped(&self, addr: u64) -> bool {
+        (**self).is_mapped(addr)
+    }
+
+    fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
+        (**self).read(addr, buf)
+    }
+
+    fn write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
+        if std::sync::Arc::strong_count(self) > 1 {
+            panic!("Cannot write to Arc<dyn MemoryTrait> with multiple references");
+        }
+        std::sync::Arc::get_mut(self).unwrap().write(addr, data)
+    }
+
+    fn write_code(&mut self, addr: u64, data: &[u8]) -> Result<()> {
+        if std::sync::Arc::strong_count(self) > 1 {
+            panic!("Cannot write to Arc<dyn MemoryTrait> with multiple references");
+        }
+        std::sync::Arc::get_mut(self)
+            .unwrap()
+            .write_code(addr, data)
+    }
+
+    fn map(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
+        if std::sync::Arc::strong_count(self) > 1 {
+            panic!("Cannot map to Arc<dyn MemoryTrait> with multiple references");
+        }
+        std::sync::Arc::get_mut(self)
+            .unwrap()
+            .map(addr, size, perms)
+    }
+
+    fn unmap(&mut self, addr: u64, size: usize) -> Result<()> {
+        if std::sync::Arc::strong_count(self) > 1 {
+            panic!("Cannot unmap from Arc<dyn MemoryTrait> with multiple references");
+        }
+        std::sync::Arc::get_mut(self).unwrap().unmap(addr, size)
+    }
+
+    fn protect(&mut self, addr: u64, size: usize, perms: Permission) -> Result<()> {
+        if std::sync::Arc::strong_count(self) > 1 {
+            panic!("Cannot protect Arc<dyn MemoryTrait> with multiple references");
+        }
+        std::sync::Arc::get_mut(self)
             .unwrap()
             .protect(addr, size, perms)
     }

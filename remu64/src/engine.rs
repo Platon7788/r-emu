@@ -170,6 +170,18 @@ pub struct Engine<M: MemoryTrait<PS>, const PS: u64 = DEFAULT_PAGE_SIZE> {
     decode_cache: DecodeCache,
 }
 
+/// `Engine` is `Send + Sync` whenever its memory is, and that is a contract:
+/// `rdex::process_trait::VmMemory` is `Arc<dyn MemoryTrait + Send + Sync>` so
+/// that an engine over a process memory can live in a salsa input and run on a
+/// worker thread (VectRE, 2026-09-18). Every field is plain data or a memory;
+/// the only interior mutability anywhere under an engine is the region hints
+/// in `memory.rs`, which are atomic for this reason. A `Cell`, `Rc` or
+/// `RefCell` added to `Engine` refuses to compile here, in the crate that
+/// broke the contract, rather than one crate away in rdex's pin test.
+const _: () = {
+    crate::memory::assert_send_sync::<Engine<OwnedMemory>>();
+};
+
 impl Engine<OwnedMemory, DEFAULT_PAGE_SIZE> {
     /// An engine over a fresh [`OwnedMemory`] with nothing mapped and every
     /// register zero except the ones a real thread does not start at zero — see

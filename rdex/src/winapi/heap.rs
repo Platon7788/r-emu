@@ -410,14 +410,14 @@ mod tests {
     use super::*;
     use remu64::memory::{CowMemory, OwnedMemory};
     use remu64::{Engine, EngineMode};
-    use std::rc::Rc;
+    use std::sync::Arc;
 
     use crate::process_trait::VmMemory;
 
     /// An engine over an empty backing, which is all the allocator needs: the
     /// only time it touches guest memory is the `HEAP_ZERO_MEMORY` fill.
     fn engine() -> GuestEngine {
-        let backing: VmMemory = Rc::new(OwnedMemory::new());
+        let backing: VmMemory = Arc::new(OwnedMemory::new());
         Engine::new_memory(EngineMode::Mode64, CowMemory::new(backing))
     }
 

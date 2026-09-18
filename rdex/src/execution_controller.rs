@@ -409,7 +409,7 @@ mod tests {
     use crate::tracer::InstructionTracer;
     use crate::zero_fill::ZeroPageFiller;
     use remu64::{EngineMode, FaultOutcome, OwnedMemory, Permission};
-    use std::rc::Rc;
+    use std::sync::Arc;
 
     /// The least a [`ProcessTrait`] can be. `ExecutionHooks` needs one to exist,
     /// but the fault delegation under test never consults it.
@@ -429,7 +429,7 @@ mod tests {
             None
         }
         fn create_memory(&self) -> Result<VmMemory> {
-            Ok(Rc::new(OwnedMemory::new()))
+            Ok(Arc::new(OwnedMemory::new()))
         }
         fn get_teb_address(&self) -> Result<u64> {
             Ok(0)
@@ -440,7 +440,7 @@ mod tests {
     }
 
     fn engine() -> Engine<CowMemory<VmMemory>> {
-        let base: VmMemory = Rc::new(OwnedMemory::new());
+        let base: VmMemory = Arc::new(OwnedMemory::new());
         Engine::new_memory(EngineMode::Mode64, CowMemory::new(base))
     }
 

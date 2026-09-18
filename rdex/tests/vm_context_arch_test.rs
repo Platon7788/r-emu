@@ -65,7 +65,7 @@ impl ProcessTrait for FakeProcess {
         None
     }
     fn create_memory(&self) -> Result<VmMemory> {
-        Ok(std::rc::Rc::new(OwnedMemory::new()))
+        Ok(std::sync::Arc::new(OwnedMemory::new()))
     }
     fn get_teb_address(&self) -> Result<u64> {
         Ok(self.teb)

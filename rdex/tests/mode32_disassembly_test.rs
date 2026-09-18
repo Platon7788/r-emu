@@ -318,7 +318,7 @@ impl ProcessTrait for Guest {
         None
     }
     fn create_memory(&self) -> anyhow::Result<VmMemory> {
-        Ok(Rc::new(OwnedMemory::new()))
+        Ok(std::sync::Arc::new(OwnedMemory::new()))
     }
     fn get_teb_address(&self) -> anyhow::Result<u64> {
         Ok(0)

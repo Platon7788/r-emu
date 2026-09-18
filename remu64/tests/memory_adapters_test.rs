@@ -1,17 +1,21 @@
-//! The three adapter impls of [`MemoryTrait`]: `Box<dyn MemoryTrait>`,
-//! `Rc<M>`, and `Rc<dyn MemoryTrait>`.
+//! The five adapter impls of [`MemoryTrait`]: `Box<dyn MemoryTrait>`,
+//! `Rc<M>`, `Rc<dyn MemoryTrait>`, `Arc<M>`, and
+//! `Arc<dyn MemoryTrait + Send + Sync>`.
 //!
 //! # Why this file exists
 //!
 //! `Engine` is generic over `MemoryTrait` so a backing can be swapped, and
-//! these three impls are what make swapping possible — a boxed trait object for
-//! "any memory, chosen at run time", and the two `Rc` forms for a memory shared
-//! with something outside the engine. Each forwards eleven methods to its inner
-//! memory, and forwarding is exactly the kind of code nobody writes a test for.
+//! these five impls are what make swapping possible — a boxed trait object for
+//! "any memory, chosen at run time", the two `Rc` forms for a memory shared
+//! with something outside the engine, and the two `Arc` forms for one shared
+//! across threads (`rdex::process_trait::VmMemory` is the `dyn` one). Each
+//! forwards eleven methods to its inner memory, and forwarding is exactly the
+//! kind of code nobody writes a test for.
 //!
 //! A mutation run over `src/memory.rs` said so plainly: 66 of the file's 95
-//! surviving mutants lived in these three impls, and *every* method of *every*
-//! one of them could be replaced by `Ok(())`, `None`, `true` or `false` without
+//! surviving mutants lived in the original three impls (the `Arc` pair came
+//! later, by the same rule), and *every* method of *every* one of them could
+//! be replaced by `Ok(())`, `None`, `true` or `false` without
 //! a single test in the workspace failing. Three of those survivors were worse
 //! than a wrong answer: the `Rc::strong_count(self) > 1` guard — which exists to
 //! turn an aliasing bug into a named panic instead of a silent one — could be
@@ -22,11 +26,13 @@
 //! Each adapter is driven through the whole trait and compared against what the
 //! same operations do on a bare `OwnedMemory`: forwarding means "the adapter is
 //! not observable", so the assertion is that the answers are identical, not
-//! merely plausible. The `Rc` guard is pinned from *both* sides, which is what
-//! a boundary needs: with one handle every mutating method must work, and with
-//! a second handle alive every one of them must panic with its own message.
+//! merely plausible. The `Rc` and `Arc` guards are pinned from *both* sides,
+//! which is what a boundary needs: with one handle every mutating method must
+//! work, and with a second handle alive every one of them must panic with its
+//! own message.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use remu64::memory::{MemoryTrait, OwnedMemory};
 use remu64::{EmulatorError, Permission};
@@ -54,8 +60,8 @@ fn seed<M: MemoryTrait>(memory: &mut M) {
 /// hand-written expectation.
 ///
 /// Taking `&mut` and returning owned data keeps this usable for `Box<dyn ..>`,
-/// `Rc<M>` and `Rc<dyn ..>` alike, none of which can hand out a borrow of the
-/// inner memory.
+/// `Rc<M>`, `Rc<dyn ..>` and their `Arc` twins alike, none of which can hand
+/// out a borrow of the inner memory.
 #[derive(Debug, PartialEq, Eq)]
 struct Answers {
     is_mapped: (bool, bool),
@@ -162,20 +168,35 @@ fn an_rc_of_a_trait_object_forwards_every_method_to_the_memory_inside_it() {
     assert_eq!(exercise(&mut shared), reference());
 }
 
+#[test]
+fn an_arc_of_a_concrete_memory_forwards_every_method_to_the_memory_inside_it() {
+    let mut shared = Arc::new(OwnedMemory::new());
+    seed(&mut shared);
+    assert_eq!(exercise(&mut shared), reference());
+}
+
+#[test]
+fn an_arc_of_a_trait_object_forwards_every_method_to_the_memory_inside_it() {
+    let mut shared: Arc<dyn MemoryTrait + Send + Sync> = Arc::new(OwnedMemory::new());
+    seed(&mut shared);
+    assert_eq!(exercise(&mut shared), reference());
+}
+
 // ---------------------------------------------------------------------------
-// The `Rc` aliasing guard, from both sides.
+// The `Rc` and `Arc` aliasing guards, from both sides.
 //
-// Each mutating method on both `Rc` impls checks `Rc::strong_count(self) > 1`
-// and panics with its own message. The three tests above hold the guard's
-// *false* side: with one handle, all six methods must work, so a guard widened
-// to `>= 1` (or narrowed to `== 1`) fails them. The tests below hold the *true*
-// side, one per method per impl, and they assert the message rather than merely
-// that something panicked - which is what catches a guard weakened to `< 1`,
-// where the check falls through and `Rc::get_mut(..).unwrap()` panics with an
-// unrelated message a few lines later.
+// Each mutating method on all four shared-pointer impls checks
+// `strong_count(self) > 1` and panics with its own message. The forwarding
+// tests above hold the guard's *false* side: with one handle, all six methods
+// must work, so a guard widened to `>= 1` (or narrowed to `== 1`) fails them.
+// The tests below hold the *true* side, one per method per impl, and they
+// assert the message rather than merely that something panicked - which is
+// what catches a guard weakened to `< 1`, where the check falls through and
+// `get_mut(..).unwrap()` panics with an unrelated message a few lines later.
 // ---------------------------------------------------------------------------
 
-/// A second handle makes `$body` panic with `$msg`.
+/// A second handle makes `$body` panic with `$msg`. `Clone::clone` rather than
+/// `Rc::clone` so the one macro serves the `Arc` impls too.
 macro_rules! aliased {
     ($name:ident, $ctor:expr, $msg:literal, |$m:ident| $body:expr) => {
         #[test]
@@ -183,7 +204,7 @@ macro_rules! aliased {
         fn $name() {
             let mut $m = $ctor;
             seed(&mut $m);
-            let _second_handle = Rc::clone(&$m);
+            let _second_handle = Clone::clone(&$m);
             let _ = $body;
         }
     };
@@ -195,6 +216,14 @@ fn rc_owned() -> Rc<OwnedMemory> {
 
 fn rc_dyn() -> Rc<dyn MemoryTrait> {
     Rc::new(OwnedMemory::new())
+}
+
+fn arc_owned() -> Arc<OwnedMemory> {
+    Arc::new(OwnedMemory::new())
+}
+
+fn arc_dyn() -> Arc<dyn MemoryTrait + Send + Sync> {
+    Arc::new(OwnedMemory::new())
 }
 
 aliased!(
@@ -268,5 +297,79 @@ aliased!(
     an_aliased_dyn_rc_refuses_protect,
     rc_dyn(),
     "Cannot protect Rc<dyn MemoryTrait> with multiple references",
+    |m| m.protect(A, PAGE as usize, Permission::READ)
+);
+
+aliased!(
+    an_aliased_arc_refuses_find_region_mut,
+    arc_owned(),
+    "Cannot get mutable reference to Arc with multiple references",
+    |m| m.find_region_mut(A)
+);
+aliased!(
+    an_aliased_arc_refuses_write,
+    arc_owned(),
+    "Cannot write to Arc with multiple references",
+    |m| m.write(A, &PATTERN)
+);
+aliased!(
+    an_aliased_arc_refuses_write_code,
+    arc_owned(),
+    "Cannot write to Arc with multiple references",
+    |m| m.write_code(A, &PATTERN)
+);
+aliased!(
+    an_aliased_arc_refuses_map,
+    arc_owned(),
+    "Cannot map to Arc with multiple references",
+    |m| m.map(UNMAPPED, PAGE as usize, Permission::ALL)
+);
+aliased!(
+    an_aliased_arc_refuses_unmap,
+    arc_owned(),
+    "Cannot unmap from Arc with multiple references",
+    |m| m.unmap(A, PAGE as usize)
+);
+aliased!(
+    an_aliased_arc_refuses_protect,
+    arc_owned(),
+    "Cannot protect Arc with multiple references",
+    |m| m.protect(A, PAGE as usize, Permission::READ)
+);
+
+aliased!(
+    an_aliased_dyn_arc_refuses_find_region_mut,
+    arc_dyn(),
+    "Cannot get mutable reference to Arc<dyn MemoryTrait> with multiple references",
+    |m| m.find_region_mut(A)
+);
+aliased!(
+    an_aliased_dyn_arc_refuses_write,
+    arc_dyn(),
+    "Cannot write to Arc<dyn MemoryTrait> with multiple references",
+    |m| m.write(A, &PATTERN)
+);
+aliased!(
+    an_aliased_dyn_arc_refuses_write_code,
+    arc_dyn(),
+    "Cannot write to Arc<dyn MemoryTrait> with multiple references",
+    |m| m.write_code(A, &PATTERN)
+);
+aliased!(
+    an_aliased_dyn_arc_refuses_map,
+    arc_dyn(),
+    "Cannot map to Arc<dyn MemoryTrait> with multiple references",
+    |m| m.map(UNMAPPED, PAGE as usize, Permission::ALL)
+);
+aliased!(
+    an_aliased_dyn_arc_refuses_unmap,
+    arc_dyn(),
+    "Cannot unmap from Arc<dyn MemoryTrait> with multiple references",
+    |m| m.unmap(A, PAGE as usize)
+);
+aliased!(
+    an_aliased_dyn_arc_refuses_protect,
+    arc_dyn(),
+    "Cannot protect Arc<dyn MemoryTrait> with multiple references",
     |m| m.protect(A, PAGE as usize, Permission::READ)
 );

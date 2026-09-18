@@ -249,7 +249,7 @@ mod tests {
         // could drift: a guest cannot tell a clock read from an RDTSC.
         let mut engine = GuestEngine::new_memory(
             remu64::EngineMode::Mode64,
-            remu64::memory::CowMemory::new(std::rc::Rc::new(remu64::memory::OwnedMemory::new())),
+            remu64::memory::CowMemory::new(std::sync::Arc::new(remu64::memory::OwnedMemory::new())),
         );
         let first = read_and_advance(&mut engine);
         let second = read_and_advance(&mut engine);
@@ -260,7 +260,7 @@ mod tests {
     fn a_sleep_moves_the_clock_the_guest_reads_by_what_the_guest_asked_for() {
         let mut engine = GuestEngine::new_memory(
             remu64::EngineMode::Mode64,
-            remu64::memory::CowMemory::new(std::rc::Rc::new(remu64::memory::OwnedMemory::new())),
+            remu64::memory::CowMemory::new(std::sync::Arc::new(remu64::memory::OwnedMemory::new())),
         );
         // A guest that reads the tick count, sleeps 500 ms and reads again must
         // see 500 ms — the whole point of taking the wait on this clock.

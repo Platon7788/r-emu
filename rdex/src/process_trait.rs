@@ -14,10 +14,25 @@
 use crate::thread_context::ThreadContext;
 use anyhow::Result;
 use remu64::memory::MemoryTrait;
-use std::rc::Rc;
+use std::sync::Arc;
 
-/// Type alias for VM memory - using Rc to allow cloning for snapshots
-pub type VmMemory = Rc<dyn MemoryTrait + 'static>;
+/// The memory a process source hands out: a shared, read-through backing the
+/// executor wraps in a [`CowMemory`](remu64::CowMemory) so that the guest's
+/// writes land in an overlay and the source's bytes stay as they were.
+///
+/// `Arc` so a process memory can cross threads and live in a salsa input;
+/// cloning is a refcount bump, once per process, never on the access path.
+/// `Send + Sync` are part of the type on purpose: the consumer this was
+/// changed for (VectRE, 2026-09-18) keeps its inputs in a database that
+/// requires both, and an `Engine<CowMemory<VmMemory>>` is `Send` because this
+/// is — `rdex/tests/vm_memory_send_test.rs` pins that at compile time. The
+/// alias used to be `Rc<dyn MemoryTrait>`, which forced that consumer to copy
+/// every captured range of a dump into its own `Vec<u8>` to get it across.
+///
+/// A mutator (`map`, `write`, `protect`, …) called *through* the `Arc` while
+/// another clone is alive panics rather than racing; nothing in `rdex` does
+/// that — the `CowMemory` around it only ever reads its base.
+pub type VmMemory = Arc<dyn MemoryTrait + Send + Sync + 'static>;
 
 /// Process trait that provides process metadata and creates memory objects
 pub trait ProcessTrait {
@@ -44,7 +59,7 @@ pub trait ProcessTrait {
     /// that is what a symbolized address is labelled with.
     fn find_module_for_address(&self, address: u64) -> Option<(String, u64, u64)>;
 
-    /// Create memory object for this process (returns Rc trait object)
+    /// Create memory object for this process (returns an `Arc` trait object)
     fn create_memory(&self) -> Result<VmMemory>;
 
     /// Thread context (for TEB and other thread-specific data)
@@ -69,7 +84,7 @@ pub trait ProcessTrait {
     ///
     /// The zero-page filler needs these to know which faults it must *not*
     /// answer, and until this existed there was no way to ask: by the time the
-    /// engine holds the memory it is a `CowMemory<Rc<dyn MemoryTrait>>`, which
+    /// engine holds the memory it is a `CowMemory<Arc<dyn MemoryTrait>>`, which
     /// has erased whichever concrete backing knows the answer. The process is
     /// the one thing a [`FunctionExecutor`](crate::FunctionExecutor) still
     /// holds concretely, so the question belongs here.

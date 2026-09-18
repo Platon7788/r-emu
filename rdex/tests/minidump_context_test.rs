@@ -1525,7 +1525,7 @@ impl ProcessTrait for BareProcess {
         None
     }
     fn create_memory(&self) -> anyhow::Result<rdex::process_trait::VmMemory> {
-        Ok(std::rc::Rc::new(remu64::OwnedMemory::new()))
+        Ok(std::sync::Arc::new(remu64::OwnedMemory::new()))
     }
     fn get_teb_address(&self) -> anyhow::Result<u64> {
         Ok(0)
@@ -1538,7 +1538,7 @@ impl ProcessTrait for BareProcess {
 #[test]
 fn the_process_reports_the_ranges_the_dump_captured() {
     // The zero-page filler needs these and could not fetch them: by the time
-    // the engine holds the memory it is a `CowMemory<Rc<dyn MemoryTrait>>` with
+    // the engine holds the memory it is a `CowMemory<Arc<dyn MemoryTrait>>` with
     // the `MinidumpMemory` erased. The process is the way through, so what the
     // process answers must be exactly what the memory would have said.
     let file = DumpFile::new("ranges", &build_minidump(&triage_spec()));
@@ -1643,7 +1643,7 @@ fn a_guessed_protection_reaches_a_caller_holding_only_the_process() {
     // nothing, so exactly one region is a guess. `a_blank_protection_field_is_
     // recorded_as_a_guess` pins the same value at the `MinidumpMemory` level;
     // the point here is that it survives the trip out through `ProcessTrait`
-    // and the executor, which is where the `CowMemory<Rc<dyn MemoryTrait>>`
+    // and the executor, which is where the `CowMemory<Arc<dyn MemoryTrait>>`
     // erasure used to lose it.
     let mut spec = standard_spec(ARCH_AMD64, true);
     spec.regions[1].protection = 0;
@@ -1754,7 +1754,7 @@ fn the_mapping_lives_exactly_as_long_as_the_things_that_use_it() {
 
 #[test]
 fn a_memory_view_outlives_the_loader_that_made_it() {
-    // `create_memory` returns an `Rc<dyn MemoryTrait + 'static>` a caller may
+    // `create_memory` returns an `Arc<dyn MemoryTrait + 'static>` a caller may
     // keep past the loader. The view therefore has to keep the mapping alive on
     // its own account rather than borrowing the loader's — and every region
     // slice inside it points straight into that mapping, so if it did not, this
@@ -1867,6 +1867,211 @@ fn protect_changes_one_regions_permissions_and_leaves_the_others_alone() {
     // region, and sweeps up everything above it as well.
     assert_perms(&memory, CODE_BASE, Permission::READ | Permission::EXEC);
     assert_perms(&memory, STACK_BASE, Permission::READ | Permission::WRITE);
+}
+
+/// `MinidumpMemory::find_region` keeps a one-slot hint — the start address of
+/// the region it last answered with, re-fetched live from the tree and
+/// `contains`-checked before it is believed — the same design as
+/// `OwnedMemory::last_hit` in `remu64`. This is the `MinidumpMemory` copy of
+/// `remu64/tests/memory_model_test.rs::a_stale_region_hint_never_answers_wrong`,
+/// narrowed to the mutations a dump view can undergo: its region *set* never
+/// changes (no `map`/`unmap`, no splitting), so the only ways the hint can be
+/// stale are "the address is in another region", "the address is in no
+/// region", and "the hinted region's permissions changed under it".
+///
+/// Removing the `contains` recheck on the hint turns the first two arms red;
+/// memoising the region by value rather than by key turns the third red.
+#[test]
+fn a_stale_region_hint_never_answers_wrong() {
+    let (_file, dump) = standard_dump();
+    let mut memory = MinidumpMemory::new(&dump);
+
+    // Another region: the hint points at CODE; RODATA is a different key and
+    // must come back as itself, not as CODE's slice under RODATA's address.
+    let code = MemoryTrait::find_region(&memory, CODE_BASE + 0x10).expect("captured");
+    assert_eq!((code.address, code.data[0]), (CODE_BASE, 0xcc));
+    let rodata = MemoryTrait::find_region(&memory, RODATA_BASE + 0x10).expect("captured");
+    assert_eq!(
+        (rodata.address, rodata.data[0]),
+        (RODATA_BASE, 0xaa),
+        "a hint at one region must not answer for an address in another"
+    );
+
+    // No region: the hint points at RODATA; the page above it was never
+    // captured and must miss rather than read as RODATA's bytes.
+    assert!(
+        MemoryTrait::find_region(&memory, RODATA_BASE + 0x1000).is_none(),
+        "a hint at a region must not answer for the uncaptured page after it"
+    );
+    assert!(
+        MemoryTrait::find_region(&memory, NEVER_CAPTURED).is_none(),
+        "a hint must not answer for an address in no region at all"
+    );
+
+    // A miss must not be cached against the next hit on the hinted region.
+    assert_perms(&memory, RODATA_BASE, Permission::READ);
+
+    // Permissions changed under the hint: `protect` edits the tree in place,
+    // and the next lookup through the hint has to see the tree, not a copy.
+    MemoryTrait::protect(
+        &mut memory,
+        RODATA_BASE,
+        0x1000,
+        Permission::READ | Permission::WRITE,
+    )
+    .expect("the region is in the dump");
+    assert_perms(&memory, RODATA_BASE, Permission::READ | Permission::WRITE);
+
+    // And every region still answers as itself after all of that.
+    assert_perms(&memory, CODE_BASE, Permission::READ | Permission::EXEC);
+    assert_perms(&memory, STACK_BASE, Permission::READ | Permission::WRITE);
+    assert_perms(&memory, RODATA_BASE, Permission::READ | Permission::WRITE);
+}
+
+/// The standard fixture with CODE grown to `0x11000` bytes, so it runs from
+/// `CODE_BASE` to `RODATA_BASE + 0x1000` and the RODATA range lies entirely
+/// inside it: a `MemoryListStream` with two descriptors claiming the page at
+/// `RODATA_BASE`. A real dump file, written by the builder above and parsed by
+/// the `minidump` crate; nothing is patched after the fact. The two ranges
+/// are written to the list in *descending* address order, so the check has
+/// to sort by address to see the overlap at all: a check against the
+/// previous entry in file order would compare RODATA with nothing and CODE
+/// with a range that ends before it starts.
+fn overlapping_spec() -> DumpSpec {
+    let mut spec = standard_spec(ARCH_AMD64, true);
+    spec.regions[0].data = vec![0xcc; 0x11000];
+    spec.regions.swap(0, 1);
+    spec
+}
+
+/// A dump that describes one byte two ways is refused at load, naming both
+/// ranges. This is the loud half of the overlap invariant `MinidumpMemory`'s
+/// region hint rests on (its doc on `last_hit` says why regions must not
+/// overlap); the quiet half is the next test.
+#[test]
+fn a_dump_whose_captured_ranges_overlap_is_refused_at_load() {
+    let file = DumpFile::new("overlap-load", &build_minidump(&overlapping_spec()));
+    let err = MinidumpLoader::load(file.path())
+        .err()
+        .expect("two descriptors claiming one page must not load as one address space");
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("captured range 0x20000..0x21000 overlaps 0x10000..0x21000"),
+        "the refusal must name both ranges: {message}"
+    );
+}
+
+/// `MinidumpMemory::new` stays infallible, so on the same dump it must instead
+/// make the region set overlap-free by construction: the later-starting range
+/// is left out whole and recorded. The observable claim is that an address in
+/// the overlap answers the *same* region whether the hint is cold (a fresh
+/// view) or warm (the first region was just looked up) — without the
+/// construction-time rule, the cold path's tree search names RODATA and the
+/// warm path's hint names CODE, and the answer depends on what was asked last.
+#[test]
+fn an_overlapping_range_is_left_out_so_the_hint_and_the_tree_agree() {
+    let file = DumpFile::new("overlap-view", &build_minidump(&overlapping_spec()));
+    let dump = minidump::Minidump::read_path(file.path()).unwrap();
+    let in_the_overlap = RODATA_BASE + 0x800;
+
+    // Cold: nothing hinted, the tree search answers.
+    let cold = MinidumpMemory::new(&dump);
+    let cold_answer = MemoryTrait::find_region(&cold, in_the_overlap).expect("captured");
+
+    // Warm: the first region was just looked up, so the hint points at it.
+    let warm = MinidumpMemory::new(&dump);
+    assert_eq!(
+        MemoryTrait::find_region(&warm, CODE_BASE + 0x800)
+            .expect("captured")
+            .address,
+        CODE_BASE
+    );
+    let warm_answer = MemoryTrait::find_region(&warm, in_the_overlap).expect("captured");
+
+    assert_eq!(
+        (cold_answer.address, cold_answer.data[0]),
+        (warm_answer.address, warm_answer.data[0]),
+        "an address in an overlap must not answer differently by hint state"
+    );
+    // And which one it is: the range with the lower base is kept, the one
+    // that started inside it is out, and the record says so.
+    assert_eq!(
+        (cold_answer.address, cold_answer.data[0]),
+        (CODE_BASE, 0xcc)
+    );
+    assert_eq!(cold.overlapping_regions(), &[(RODATA_BASE, 0x1000)]);
+    assert_eq!(cold.region_count(), 2, "CODE and STACK; RODATA is out");
+    assert_eq!(
+        cold.memory_ranges(),
+        vec![
+            (CODE_BASE, CODE_BASE + 0x11000),
+            (STACK_BASE, STACK_BASE + 0x1000)
+        ]
+    );
+    // A well-formed dump records nothing.
+    let (_file, dump) = standard_dump();
+    assert!(MinidumpMemory::new(&dump).overlapping_regions().is_empty());
+}
+
+/// The standard fixture with RODATA moved to `CODE_BASE + 0x1000` — the byte
+/// where CODE ends. Two ranges that touch and share no byte: the boundary
+/// case that tells the overlap rule's `<` apart from `<=`. A writer that
+/// captures a process page by page produces exactly this shape, so a rule
+/// that refused it would refuse ordinary dumps.
+fn adjacent_spec() -> DumpSpec {
+    let mut spec = standard_spec(ARCH_AMD64, true);
+    spec.regions[1].address = CODE_BASE + 0x1000;
+    spec
+}
+
+/// Adjacent is not overlapping: the loader loads it, reports both ranges, and
+/// the view answers the *second* region for the first byte of the second
+/// range — through the tree on a cold view, and past a hint warmed on the
+/// first region, which contains every byte up to that one and not it.
+#[test]
+fn two_adjacent_captured_ranges_are_two_regions_and_not_an_overlap() {
+    let rodata = CODE_BASE + 0x1000;
+    let file = DumpFile::new("adjacent", &build_minidump(&adjacent_spec()));
+
+    // Layer (b): the loader's rule is `<`, so touching ranges load.
+    let loader = MinidumpLoader::load(file.path())
+        .expect("two ranges that touch and share no byte are a well-formed dump");
+    let mut ranges = loader.captured_ranges();
+    ranges.sort_unstable();
+    assert_eq!(
+        ranges,
+        vec![
+            (CODE_BASE, rodata),
+            (rodata, rodata + 0x1000),
+            (STACK_BASE, STACK_BASE + 0x1000)
+        ],
+        "both touching ranges must be reported, neither swallowed by the other"
+    );
+
+    // Layer (a): the view keeps both, and the boundary byte belongs to the
+    // second — hint cold and hint warm alike.
+    let dump = minidump::Minidump::read_path(file.path()).unwrap();
+    let cold = MinidumpMemory::new(&dump);
+    assert!(cold.overlapping_regions().is_empty());
+    assert_eq!(cold.region_count(), 3);
+    let cold_answer = MemoryTrait::find_region(&cold, rodata).expect("captured");
+    assert_eq!(
+        (cold_answer.address, cold_answer.data[0]),
+        (rodata, 0xaa),
+        "the first byte of the second range is the second range's, not the first's last"
+    );
+
+    let warm = MinidumpMemory::new(&dump);
+    let first = MemoryTrait::find_region(&warm, rodata - 1).expect("captured");
+    assert_eq!((first.address, first.data[0]), (CODE_BASE, 0xcc));
+    let warm_answer = MemoryTrait::find_region(&warm, rodata).expect("captured");
+    assert_eq!(
+        (warm_answer.address, warm_answer.data[0]),
+        (rodata, 0xaa),
+        "a hint on the first region must not answer for the byte where it ends"
+    );
+    assert_perms(&warm, rodata, Permission::READ);
+    assert_perms(&warm, rodata - 1, Permission::READ | Permission::EXEC);
 }
 
 #[test]

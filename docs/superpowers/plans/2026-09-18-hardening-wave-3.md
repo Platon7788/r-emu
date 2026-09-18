@@ -310,3 +310,64 @@ Wave A (parallel, three worktrees, base = the commit after wave 2's fix wave): T
 - An `RtlLookupFunctionEntry` / `RtlVirtualUnwind` shim over Task 4's reader — its own oracle, next wave.
 - `HandleDataStream` (12), `TokenStream` (19), `SystemMemoryInfo` (21), `ProcessVmCounters` (22), `ThreadInfoList` (17), `FunctionTable` (13): still `ignored` after this wave, cap 6, each with its note; the next wave picks by what a guest asks for.
 - PE `RESOURCE` (2), `SECURITY` (4), `LOAD_CONFIG` (10), `IAT` (12): cap 4 after Task 4.
+
+---
+
+## Addendum — Task 7, decided by the owner on 2026-09-18: `VmMemory` is `Arc`
+
+### Task 7: `process_trait::VmMemory` becomes `Arc<dyn MemoryTrait + Send + Sync>`, and the engine over a process memory is `Send`
+
+**Files:**
+- Modify: `rdex/src/process_trait.rs:17-20,47,72` (the alias and its docs), `remu64/src/memory.rs:1656-1760` (the two `Rc` impls of `MemoryTrait` become `Arc` impls), `rdex/src/minidump_memory.rs:136,243,411-432,501-508` (`last_region: RefCell<..>` → a `Sync` hint), every `std::rc::Rc` / `Rc::new` that builds a `VmMemory`: `rdex/src/{execution_controller,minidump_loader,pe_process,vm_context,win32_call}.rs`, `rdex/src/winapi/{clock,heap,teb,virtual_memory}.rs`, `rdex/examples/handler_trace/handler_loop.rs`, and the rdex tests that spell it (`grep -rn "std::rc::Rc\|Rc::new\|Rc<" rdex remu64-tui` — the TUI's `Rc<RefCell<usize>>` in `remu64-tui/src/tracer.rs` is a test-hook counter, not a memory; leave it).
+- Create: `rdex/tests/vm_memory_send_test.rs` (compile-time pins)
+- Modify: `DOREALIZATSIYA.md` (VectRE compatibility contract: `VmMemory` line), `docs/plans/hardening.md` (H9 or a new H10 line)
+
+**Interfaces:**
+- Produces: `pub type VmMemory = Arc<dyn MemoryTrait + Send + Sync + 'static>;` and `impl<M: MemoryTrait<PS> + ?Sized, const PS: u64> MemoryTrait<PS> for Arc<M>` (one generic impl covers both `Arc<Concrete>` and `Arc<dyn MemoryTrait + Send + Sync>` if written with `?Sized`; if the two-impl shape the `Rc` code has is needed for coherence, keep two). `find_region_mut`/`write`/`map`/… on a shared `Arc` keep the existing rule: panic with the existing message when `Arc::strong_count > 1` (the `Rc` impls do the same; `CowMemory` never calls the backing's mutators).
+- `MinidumpMemory<'_>: Send + Sync`, pinned by a `const` assertion beside the type; `Engine<CowMemory<VmMemory>>: Send`, pinned by `fn assert_send<T: Send>()` in the new test (and `Sync` too if it holds — say which).
+
+**Why (the owner's decision):** VectRE's core is salsa — every input and result must be `Send + Sync` — and `vect-mcp` is on tokio. Today `vect-image` copies every captured range of a dump into its own `Vec<u8>` because an `Rc<dyn MemoryTrait>` cannot cross into the database; with `Arc` the dump's memory, and an `Engine` over it, can be shared between queries and run off the UI thread without a copy. VectRE imports `ProcessTrait` but calls no `create_memory` (grep 2026-09-18), so the re-type compiles for it unchanged.
+
+- [ ] **Step 1: The pins, red first**
+
+`rdex/tests/vm_memory_send_test.rs`:
+```rust
+//! `VmMemory` is `Arc<dyn MemoryTrait + Send + Sync>` so an engine over a process
+//! memory can live in a salsa input or run on a worker thread. These are
+//! compile-time pins: the test binary does not build if a backing stops being
+//! `Send + Sync` or the engine stops being `Send`.
+use rdex::process_trait::VmMemory;
+use remu64::memory::CowMemory;
+use remu64::Engine;
+
+fn assert_send<T: Send>() {}
+fn assert_sync<T: Sync>() {}
+
+#[test]
+fn a_vm_memory_and_an_engine_over_it_cross_threads() {
+    assert_send::<VmMemory>();
+    assert_sync::<VmMemory>();
+    assert_send::<Engine<CowMemory<VmMemory>>>();
+    // And the runtime version of the same claim, so the pin is not only a type.
+    let backing: VmMemory = std::sync::Arc::new(remu64::memory::OwnedMemory::new());
+    let engine = Engine::<CowMemory<VmMemory>>::new_memory(remu64::EngineMode::Mode64, CowMemory::new(backing));
+    std::thread::spawn(move || drop(engine)).join().unwrap();
+}
+```
+(Adjust the constructor to whatever `Engine` exposes — `new_memory` exists in `engine.rs`; read it.) Run: `cargo test -p rdex --test vm_memory_send_test` — **red at compile time** on the old alias (`Rc` is not `Send`). Quote the error.
+
+- [ ] **Step 2: `MinidumpMemory`'s hint becomes `Sync`**
+
+`last_region: RefCell<Option<MemoryRegionRef<'a>>>` is `!Sync`. Replace it with the one-slot key hint `remu64/src/memory.rs` shipped in wave 2 (read `OwnedMemory::last_hit` and its doc: an `AtomicU64` holding the region's start address, re-fetched live from the `BTreeMap` and `contains`-checked; no invalidation, because keys are live and regions never overlap). Move the doc that explains the memo (`minidump_memory.rs:501-508`) to the new field. Rule 3: drop the `contains` recheck → the existing `memory_model`-style test for `MinidumpMemory` (find it: `grep -n "last_region\|hint" rdex/tests/*.rs`) must go red; if none exists, add one in the style of `remu64/tests/memory_model_test.rs::a_stale_region_hint_never_answers_wrong` over a two-region dump fixture (the `minidump_host_oracle` fixture or a hand-built `MinidumpMemory` — check how `minidump_context_test.rs` builds one) and quote it red.
+
+- [ ] **Step 3: The alias, the impls, the callers**
+
+`process_trait.rs`: the alias + docs ("`Arc` so a process memory can cross threads and live in a salsa input; cloning is a refcount bump, once per process, never on the access path"). `memory.rs`: the `Rc` impls become `Arc` impls (the `Rc` ones are used only by rdex's alias — `grep -rn "Rc<" remu64/src remu64/tests` — say what you found; if anything else uses them, keep both and say so). Then every `Rc::new(...)` that builds a `VmMemory` → `Arc::new(...)`, `std::rc::Rc` → `std::sync::Arc`. `cargo build --workspace --all-targets` must be clean; `remu64-tui` compiles unchanged.
+
+- [ ] **Step 4: Green, the whole workspace, rule 3 on the pin, docs**
+
+`cargo test -p rdex --test vm_memory_send_test` green. Rule 3 for the pin: temporarily add a `std::cell::Cell<u8>` field to `MinidumpMemory` → the test binary fails to build (`Cell<u8>` is not `Sync`); quote; restore. Then the whole `cargo test --workspace` under every strict variable (the controller's `strict_env.sh` exports the list; build every test binary first). `perf.recorded`: `memory.rs` changed (the `Rc`→`Arc` impls) — that is under `remu64/src`, so the digest test goes red by design; the **controller** re-digests/benches; do not edit the record. Docs: DOREALIZATSIYA.md's VectRE contract line for `VmMemory`; `docs/plans/hardening.md` one line under H9 ("`VmMemory` is `Arc`, engine over a process memory is `Send` — owner's decision 2026-09-18").
+
+- [ ] **Step 5: Commit**
+
+Title: `rdex: VmMemory is Arc — an engine over a process memory is Send, and MinidumpMemory's region hint is the atomic one-slot key`. Body must contain the line: `breaking: process_trait::VmMemory is Arc<dyn MemoryTrait + Send + Sync> (was Rc) and remu64's Rc impls of MemoryTrait are Arc impls — VectRE imports ProcessTrait but does not call create_memory, and uses no Rc-backed memory (grep on 2026-09-18)`.

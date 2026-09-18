@@ -305,7 +305,7 @@ fn a_dump_backed_process_still_reports_its_teb_as_real() {
             None
         }
         fn create_memory(&self) -> anyhow::Result<rdex::process_trait::VmMemory> {
-            Ok(std::rc::Rc::new(remu64::memory::OwnedMemory::new()))
+            Ok(std::sync::Arc::new(remu64::memory::OwnedMemory::new()))
         }
         fn get_teb_address(&self) -> anyhow::Result<u64> {
             Ok(0x1000)

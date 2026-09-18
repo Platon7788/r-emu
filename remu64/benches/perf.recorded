@@ -740,7 +740,15 @@
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
 measured: 2026-09-18, the commit this file is part of (wave 2 merged on top of 2318f3c), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: ab9fde7f0103d2d2 39
+engine-digest: e2dd87ce221081c7 39
+note: Re-digested on 2026-09-18 (hardening wave 3, task 7 -- VmMemory is Arc):
+note: `memory.rs` gained `Arc<M>` / `Arc<dyn MemoryTrait + Send + Sync>` impls
+note: beside the `Rc` pair, and `engine.rs` a `const` Send + Sync assertion.
+note: Additive impls and a compile-time assertion touch no workload path
+note: (`OwnedMemory`/`CowMemory` are unchanged); `cargo xtask bench` on the
+note: idle host says the same: decode_share 0.5336, straight_vs_hot 0.9368,
+note: cold_vs_hot 1.5140, modelled_share 1.0171 -- all four inside their
+note: bands. The record below stands.
 note: Re-digested on 2026-09-18 (hardening wave 3, task 1) for one change
 note: under `remu64/src` that cannot move a number: `execute_cli` and
 note: `execute_sti` in `misc.rs` now return `FaultsInUserMode` (#GP at CPL 3,

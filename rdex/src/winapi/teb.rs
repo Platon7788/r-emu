@@ -286,7 +286,7 @@ mod tests {
     /// An engine over an empty owned memory, for the width tests below.
     fn new_engine() -> GuestEngine {
         use remu64::memory::{CowMemory, OwnedMemory};
-        let backing: crate::process_trait::VmMemory = std::rc::Rc::new(OwnedMemory::new());
+        let backing: crate::process_trait::VmMemory = std::sync::Arc::new(OwnedMemory::new());
         let mut engine =
             remu64::Engine::new_memory(remu64::EngineMode::Mode32, CowMemory::new(backing));
         engine

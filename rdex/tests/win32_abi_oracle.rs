@@ -333,7 +333,7 @@ mod counts {
     fn scratch_engine() -> rdex::GuestEngine {
         use remu64::EngineMode;
         use remu64::memory::{CowMemory, OwnedMemory};
-        let backing: rdex::process_trait::VmMemory = std::rc::Rc::new(OwnedMemory::new());
+        let backing: rdex::process_trait::VmMemory = std::sync::Arc::new(OwnedMemory::new());
         remu64::Engine::new_memory(EngineMode::Mode32, CowMemory::new(backing))
     }
 
@@ -1217,7 +1217,7 @@ mod placement {
             None
         }
         fn create_memory(&self) -> anyhow::Result<rdex::process_trait::VmMemory> {
-            Ok(std::rc::Rc::new(remu64::memory::OwnedMemory::new()))
+            Ok(std::sync::Arc::new(remu64::memory::OwnedMemory::new()))
         }
         fn get_teb_address(&self) -> anyhow::Result<u64> {
             Ok(0x7020_0000)

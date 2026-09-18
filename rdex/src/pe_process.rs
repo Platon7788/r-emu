@@ -34,7 +34,7 @@
 //! mmap keepalive in [`crate::minidump_memory`]. That block exists because a
 //! dump's bytes are borrowed from a mapping the loader does not own outright.
 //! A PE image's bytes are *ours*: `PeImage` owns a `Vec<u8>`, `OwnedMemory` owns
-//! its regions, and the `Rc<dyn MemoryTrait>` this hands out owns everything it
+//! its regions, and the `Arc<dyn MemoryTrait>` this hands out owns everything it
 //! can be asked about. Nothing here needs a lifetime it cannot prove, so nothing
 //! here needs an escape hatch.
 //!
@@ -91,7 +91,7 @@
 //! about the same code, which is what the finish-line 2×2 exists to prevent.
 
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use remu64::Permission;
@@ -833,7 +833,7 @@ impl ProcessTrait for PeProcess {
     }
 
     fn create_memory(&self) -> Result<VmMemory> {
-        Ok(Rc::new(self.build_memory()?))
+        Ok(Arc::new(self.build_memory()?))
     }
 
     fn get_teb_address(&self) -> Result<u64> {
