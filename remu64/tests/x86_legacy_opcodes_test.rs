@@ -1,10 +1,13 @@
 //! Regression tests for opcodes that 32-bit VMProtect code reaches but that
 //! the dispatch table did not implement: PUSHAD/POPAD, LAHF/SAHF,
-//! JCXZ/JECXZ/JRCXZ and CLI/STI.
+//! JCXZ/JECXZ/JRCXZ and CLI/STI — the last of which is implemented as the
+//! `#GP(0)` it is at CPL 3, not as a flag flip.
 //!
 //! Reference semantics are Intel SDM Vol. 2 under each mnemonic.
 
-use remu64::{Engine, EngineMode, Flags, Permission, Register, memory::MemoryTrait as _};
+use remu64::{
+    EmulatorError, Engine, EngineMode, Flags, Permission, Register, memory::MemoryTrait as _,
+};
 
 const CODE: u64 = 0x1000;
 const STACK_TOP: u64 = 0x7800;
@@ -289,38 +292,90 @@ fn jrcxz_tests_the_full_rcx_in_64bit_mode() {
 }
 
 // ---------------------------------------------------------------- CLI/STI
+//
+// These three tests are the **inverse** of the ones they replaced. Until
+// hardening wave 3 they asserted that `cli` and `sti` moved `IF`, which is
+// what the handlers did — and what nothing else in the engine did: `IN`/`OUT`
+// fault at CPL 3, and `POPF` keeps `IF` there. On silicon at CPL 3 with IOPL 0
+// both raise `#GP(0)` (Windows: `STATUS_PRIVILEGED_INSTRUCTION`), and the
+// differential oracle measured that at both bitnesses
+// (`differential/faults.rs::the_interrupt_flag_instructions`,
+// `differential/mode32_blind.rs::cli_and_sti_fault_at_cpl3_in_the_mode`).
+// What these pin by hand is the half the oracle does not compare: the `Err`
+// variant is `FaultsInUserMode` naming the mnemonic, and `IF` is exactly
+// where the fault found it.
 
-/// **IF has to be cleared first or this test cannot fail.** A fresh engine
-/// starts at EFLAGS `0x202` — `auxiliary_flag_test.rs` pins that — and `0x200`
-/// *is* IF, so the original version of this test asserted a bit that was
-/// already set before `STI` ran. A `STI` handler that did nothing at all passed
-/// it. The `CLI` first is what makes the assertion mean something.
+/// The `Err` a refused `cli`/`sti` returns, and the assertion that `IF` is
+/// untouched by it — from the `Flags::RESERVED1 | Flags::IF` a fresh
+/// `CpuState` starts with (`cpu.rs`), so an "untouched" `IF` is a *set* one.
+/// A handler that faulted **after** flipping the bit would pass the first
+/// half and fail the second.
+#[track_caller]
+fn assert_refused_leaving_if_set(result: remu64::Result<()>, flags: Flags, mnemonic: &str) {
+    match result {
+        Err(EmulatorError::FaultsInUserMode(what)) => assert!(
+            what.starts_with(mnemonic),
+            "{mnemonic}: the refusal must name the instruction, got {what:?}"
+        ),
+        other => panic!("{mnemonic}: expected FaultsInUserMode, got {other:?}"),
+    }
+    assert!(
+        flags.contains(Flags::IF),
+        "{mnemonic}: IF must be exactly where the fault found it (set), flags are {flags:?}"
+    );
+}
+
+/// `sti` at CPL 3 is `#GP(0)`, and `IF` stays set — not because `sti` set
+/// it, but because nothing was allowed to touch it. The `cli` in front is the
+/// same test's other subject: it faults too, so the `sti` is started on its
+/// own byte rather than reached through it.
 #[test]
-fn sti_sets_the_interrupt_flag() {
+fn sti_at_cpl3_is_a_general_protection_fault_and_leaves_if_set() {
     let mut e = engine(EngineMode::Mode32);
     e.memory.write(CODE, &[0xFA, 0xFB]).unwrap(); // cli ; sti
-    e.emu_start(CODE, 0, 0, 1).unwrap();
-    assert!(
-        !e.flags_read().contains(Flags::IF),
-        "sanity: the cli must have cleared IF, or the sti below proves nothing"
-    );
-    e.emu_start(CODE + 1, 0, 0, 1).unwrap();
-    assert!(e.flags_read().contains(Flags::IF));
+    let cli = e.emu_start(CODE, 0, 0, 1);
+    assert_refused_leaving_if_set(cli, e.flags_read(), "Cli");
+    let sti = e.emu_start(CODE + 1, 0, 0, 1);
+    assert_refused_leaving_if_set(sti, e.flags_read(), "Sti");
 }
 
+/// `sti ; cli`: the run stops on the `sti`, so the `cli` behind it never
+/// executes and `IF` is still the fresh engine's set bit. The `cli` is then
+/// run on its own byte so this test refuses it as well.
 #[test]
-fn cli_clears_the_interrupt_flag() {
+fn cli_at_cpl3_is_a_general_protection_fault_and_leaves_if_set() {
     let mut e = engine(EngineMode::Mode32);
     e.memory.write(CODE, &[0xFB, 0xFA]).unwrap(); // sti ; cli
-    e.emu_start(CODE, 0, 0, 2).unwrap();
-    assert!(!e.flags_read().contains(Flags::IF));
+    let sti = e.emu_start(CODE, 0, 0, 2);
+    assert_refused_leaving_if_set(sti, e.flags_read(), "Sti");
+    assert_eq!(
+        e.reg_read(Register::RIP),
+        CODE + 1,
+        "the run must have stopped past the sti and before the cli: remu64 leaves RIP past a refused instruction (engine.rs advances it before the handler runs; the on_invalid arm says why), so this is an engine convention, not the fault RIP silicon reports"
+    );
+    let cli = e.emu_start(CODE + 1, 0, 0, 1);
+    assert_refused_leaving_if_set(cli, e.flags_read(), "Cli");
 }
 
+/// `stc ; cli ; sti`: the fault lands on the `cli`, so `CF` is set by the
+/// `stc` that ran before it and `IF` is still set because nothing after the
+/// `stc` was allowed to run. The arithmetic flag the old test asserted is
+/// still asserted; what changed is that it now arrives with a refusal.
 #[test]
-fn cli_and_sti_leave_the_arithmetic_flags_alone() {
+fn the_fault_lands_on_cli_after_stc_so_cf_is_set_and_if_still_set() {
     let mut engine = engine(EngineMode::Mode32);
     // stc ; cli ; sti
     engine.memory.write(CODE, &[0xF9, 0xFA, 0xFB]).unwrap();
-    engine.emu_start(CODE, 0, 0, 3).unwrap();
-    assert!(engine.flags_read().contains(Flags::CF));
+    let result = engine.emu_start(CODE, 0, 0, 3);
+    let flags = engine.flags_read();
+    assert_refused_leaving_if_set(result, flags, "Cli");
+    assert!(
+        flags.contains(Flags::CF),
+        "the stc before the cli ran: {flags:?}"
+    );
+    assert_eq!(
+        engine.reg_read(Register::RIP),
+        CODE + 2,
+        "the run must have stopped past the cli and before the sti: remu64 leaves RIP past a refused instruction (engine.rs advances it before the handler runs; the on_invalid arm says why), so this is an engine convention, not the fault RIP silicon reports"
+    );
 }

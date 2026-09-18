@@ -663,18 +663,38 @@ impl<H: HookManager<M, PS>, M: MemoryTrait<PS>, const PS: u64> ExecutionContext<
         Ok(())
     }
 
-    pub(crate) fn execute_cli(&mut self, _inst: &Instruction) -> Result<()> {
-        // CLI: Clear Interrupt Flag. There is no interrupt delivery to gate, so
-        // this only has to model the architectural flag bit — code that reads
-        // it back via PUSHF must see the value it wrote.
-        self.engine.cpu.rflags.remove(Flags::IF);
-        Ok(())
+    /// CLI / STI: IOPL-gated, and this engine runs at CPL 3 with IOPL 0 —
+    /// see `execute_port_io` and `execute_popfq` for the same model. On silicon
+    /// both raise #GP(0) from user mode; a guest whose `cli` succeeded would
+    /// then read back an `IF` no `POPF` at this privilege can change, which is
+    /// a machine that exists nowhere.
+    ///
+    /// Until hardening wave 3 these were the only two privileged handlers that
+    /// ran as if the guest were ring 0 — they flipped the flag bit, on the
+    /// argument that with no interrupt delivery to gate the bit was all there
+    /// was to model. The differential oracle disagreed at both bitnesses
+    /// (`tests/differential/faults.rs::the_interrupt_flag_instructions`,
+    /// `mode32_blind.rs::cli_and_sti_fault_at_cpl3_in_the_mode`): the host
+    /// refuses with `STATUS_PRIVILEGED_INSTRUCTION`, and an analysed program's
+    /// own expectation is that exception — anti-debug tricks depend on it
+    /// being delivered. The message keeps `execute_port_io`'s text shape so a
+    /// caller matching on it sees one family.
+    pub(crate) fn execute_cli(&mut self, inst: &Instruction) -> Result<()> {
+        Self::iopl_gated_flag_fault(inst)
     }
 
-    pub(crate) fn execute_sti(&mut self, _inst: &Instruction) -> Result<()> {
-        // STI: Set Interrupt Flag. See `execute_cli`.
-        self.engine.cpu.rflags.insert(Flags::IF);
-        Ok(())
+    /// STI: see [`execute_cli`](Self::execute_cli).
+    pub(crate) fn execute_sti(&mut self, inst: &Instruction) -> Result<()> {
+        Self::iopl_gated_flag_fault(inst)
+    }
+
+    /// The one refusal both interrupt-flag handlers return, so the two cannot
+    /// drift apart in wording or in variant.
+    fn iopl_gated_flag_fault(inst: &Instruction) -> Result<()> {
+        Err(EmulatorError::FaultsInUserMode(format!(
+            "{:?} (#GP: I/O privilege level)",
+            inst.mnemonic()
+        )))
     }
 
     pub(crate) fn execute_lahf(&mut self, _inst: &Instruction) -> Result<()> {

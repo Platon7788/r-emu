@@ -182,6 +182,29 @@ fn the_interrupt_returns() {
     ]);
 }
 
+/// `CLI` and `STI`: IOPL-gated, and the whole of user mode is above IOPL.
+///
+/// At CPL 3 with IOPL 0 -- every user-mode process -- both raise `#GP(0)`,
+/// which Windows reports as `STATUS_PRIVILEGED_INSTRUCTION` and the host's
+/// fault net catches. remu64 has to refuse too, and before these rows it
+/// flipped `IF` instead: `execute_cli` and `execute_sti` were the only two
+/// privileged handlers that ran as if the guest were ring 0, while `IN`/`OUT`
+/// faulted and `POPF` kept `IF` at the same privilege. A guest whose `cli`
+/// succeeded would then read back an `IF` no `POPF` could change, which is a
+/// machine that exists nowhere. `x86_legacy_opcodes_test.rs` pins the `Err`
+/// variant and the untouched flag by hand; this is the half that says silicon
+/// refuses too.
+#[test]
+fn the_interrupt_flag_instructions() {
+    run(vec![
+        // CLI/STI are IOPL-gated: at CPL 3 with IOPL 0 -- every user-mode process --
+        // both raise #GP(0). The host's fault net catches STATUS_PRIVILEGED_INSTRUCTION;
+        // remu64 has to refuse too, and before this row it flipped IF instead.
+        Case::new("cli at CPL 3", asm(|a| a.cli())).faulting(),
+        Case::new("sti at CPL 3", asm(|a| a.sti())).faulting(),
+    ]);
+}
+
 /// `XRSTOR64` over an image whose MXCSR word sets a reserved bit: the open
 /// defect this task was given, closed against the hardware that raises it.
 ///

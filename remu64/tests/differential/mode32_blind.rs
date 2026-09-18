@@ -75,6 +75,13 @@
 //! on both engines, so no image here carries bit 16, and
 //! `tests/popf_rf_clear_test.rs` pins that half by hand.
 //!
+//! # `CLI` / `STI` at CPL 3
+//!
+//! The same privilege, the other way round: `POPF` keeps `IF` at CPL 3, and
+//! `CLI`/`STI` -- `FA`/`FB`, the same bytes at every bitness -- raise `#GP(0)`
+//! there rather than touching it, on both engines now and on only one of them
+//! before these rows (`faults.rs` has the `CODE64` pair and the story).
+//!
 //! # The families concluded not to differ, one sentence each
 //!
 //! * **`PUSH`/`POP Sreg`, `IRET`, `JMP`/`CALL r/m16`, `RET imm16`** — run in
@@ -628,5 +635,35 @@ fn popfd_at_cpl3_leaves_if_and_iopl_alone() {
     }
     let mut h = Harness::new();
     h.run_all(cases);
+    h.finish();
+}
+
+// ---------------------------------------------------------------------------
+// CLI / STI at CPL 3
+// ---------------------------------------------------------------------------
+
+/// `CLI` and `STI` in the mode, each refused by both engines on every draw.
+///
+/// `faults.rs`'s `the_interrupt_flag_instructions` one mode down, for the
+/// reason the header gives: the bytes are the same at either bitness, so the
+/// twin rule would have closed the `CODE32` rows from the `CODE64` pair --
+/// and the twin probe compares remu64 with remu64, so an engine that flipped
+/// `IF` in both modes would have agreed with itself. `subject32` is what says
+/// each blob is the instruction and nothing else.
+#[test]
+fn cli_and_sti_fault_at_cpl3_in_the_mode() {
+    if !host_supports_mode32() {
+        return;
+    }
+    let cli = vec![0xFA];
+    subject32(&cli, "mode32 cli at CPL 3", &[Code::Cli]);
+    let sti = vec![0xFB];
+    subject32(&sti, "mode32 sti at CPL 3", &[Code::Sti]);
+
+    let mut h = Harness::new();
+    h.run_all(vec![
+        Case::mode32("mode32 cli at CPL 3", cli).faulting(),
+        Case::mode32("mode32 sti at CPL 3", sti).faulting(),
+    ]);
     h.finish();
 }

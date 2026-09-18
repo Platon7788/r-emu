@@ -740,7 +740,15 @@
 
 host: Intel Core i7-11700, 8 cores / 16 threads, 2.50 GHz base, Windows 11 Pro 26200, quiet but not bare (see the preamble)
 measured: 2026-09-18, the commit this file is part of (wave 2 merged on top of 2318f3c), rustc 1.98.1 (48a229cea 2026-09-01)
-engine-digest: 401fd5eb43bc7a59 39
+engine-digest: ab9fde7f0103d2d2 39
+note: Re-digested on 2026-09-18 (hardening wave 3, task 1) for one change
+note: under `remu64/src` that cannot move a number: `execute_cli` and
+note: `execute_sti` in `misc.rs` now return `FaultsInUserMode` (#GP at CPL 3,
+note: as silicon does) instead of flipping IF. No workload runs CLI or STI
+note: -- a faulting instruction ends a run -- and the dispatch match that
+note: reaches every handler did not change shape. A full `cargo xtask bench`
+note: is owed at the end of wave 3 on an idle host and will either confirm
+note: this or replace the block below; this line is the interim answer.
 note: Re-digested on 2026-09-18, after the numbers below were taken, for two
 note: changes under `remu64/src` that cannot move them: the POPFD/POPFQ RF
 note: clear in `data_transfer.rs` (the SDM's pseudocode clears RF on the 32-

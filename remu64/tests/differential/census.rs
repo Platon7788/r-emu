@@ -384,7 +384,10 @@ const BYTES_MARKER: &str = "code-census-bytes:";
 /// the other 16-bit addresses, `LEA` under `67`, the two register-number bits
 /// that have three bits at bitness 32, `VZEROUPPER`/`VZEROALL` in the mode,
 /// and `POPFD` at CPL 3.
-const MODE32_FLOOR: usize = 58;
+/// **59 after `mode32_blind.rs`'s `cli_and_sti_fault_at_cpl3_in_the_mode`**
+/// (hardening wave 3, task 1): the two IOPL-gated instructions refused in the
+/// mode, the first privileged rows the oracle has compared at all.
+const MODE32_FLOOR: usize = 59;
 
 /// The floor on distinct **cases**, which is the one that notices a roster
 /// being hollowed out rather than unhooked. See the header.
@@ -424,7 +427,13 @@ const MODE32_FLOOR: usize = 58;
 /// cases than rows by a wide margin, and on purpose: every string row was
 /// already covered at address size 32 by `strings.rs`, so what these 42 add
 /// is the address size the twin rule could not see, not the `Code`.
-const MODE32_CASE_FLOOR: usize = 663;
+/// **665 after hardening wave 3's `mode32 cli at CPL 3` and `mode32 sti at
+/// CPL 3`**, two faulting cases in `mode32_blind.rs` whose rows are outside
+/// the claimed set altogether -- rule 3 drops privileged encodings from the
+/// surface -- so the `Code` census counts them under
+/// [`PRIVILEGED_REFUSAL_FLOOR`] rather than as `CODE32` coverage, and this
+/// number is the one that says the cases ran in the mode.
+const MODE32_CASE_FLOOR: usize = 665;
 
 /// Note that the calling test executed a Mode32 case.
 ///
@@ -2055,6 +2064,73 @@ const BOUNDARY_REACHED_FLOOR: usize = 221;
 /// left standing rejected.
 const CODE32_PROBED_FLOOR: usize = 1551;
 
+/// The floor on rows the oracle executed that are **outside the claimed set
+/// because they are privileged**, each the whole blob of a `.faulting()` case
+/// that both engines refused.
+///
+/// `tests/isa_surface.rs`'s rule 3 drops every `Code::is_privileged()`
+/// encoding from the claimed set -- the CPL-0 instructions and the IOPL-gated
+/// ones, `IN`/`OUT`/`CLI`/`STI` -- on the argument that all of them are
+/// illegal at CPL 3, which is the privilege this engine models. That is the
+/// right rule for the *surface*: a file of what dispatches has no row for an
+/// encoding whose whole answer is `#GP`. It is the wrong rule for the
+/// *oracle*, whose `faults.rs` exists to compare exactly that answer against
+/// the silicon's, and whose fault net catches `STATUS_PRIVILEGED_INSTRUCTION`
+/// like any other exception. So a privileged row the oracle executed is not
+/// one of the two measurements being wrong -- the `stray` partition's
+/// sentence -- it is the one class of row the two are *defined* to disagree
+/// about, and this is where it is counted instead.
+///
+/// The count is a floor rather than a listing because of what it took to get
+/// the first four: `execute_cli` and `execute_sti` flipped `IF` from the day
+/// they were added until hardening wave 3, the only privileged handlers that
+/// ran as if the guest were ring 0, and nothing in this file could see it
+/// because rule 3 had put the rows out of the census's sight along with out
+/// of the surface's. A privileged row that reaches this count was executed on
+/// the host too, and the host refuses every one of them from user mode, so
+/// the only way the case was green is that it declared `.faulting()` and
+/// remu64 refused as well -- the pairing `faults.rs`'s header describes.
+///
+/// **What "refused" does and does not mean here, and the rule it puts on the
+/// next row.** The harness's fault comparison accepts *any* remu64 `Err`
+/// against a host fault -- `fault_divergence`'s `(true, Some(_), Some(_))`
+/// arm -- and this partition sees only that a case ran the row. Neither can
+/// tell `FaultsInUserMode` from `UnsupportedInstruction`: a `.faulting()` case
+/// for `hlt` would be green today with remu64 answering "no handler", and
+/// this line would count it beside `cli`. So **every privileged row added
+/// here owes a hand-written test that pins the `FaultsInUserMode` variant**,
+/// the way `tests/x86_legacy_opcodes_test.rs` does for these four; the
+/// differential binary cannot see the variant and this number does not claim
+/// to.
+///
+/// A row is counted only when the privileged encoding is the case's **whole
+/// blob** (the `solo` marker): a privileged mnemonic decoded *after* the
+/// instruction that actually faulted would have been run by the census's
+/// decoder and compared by nobody, and a blob that faults on its first byte
+/// never reaches its second. All four rows are one byte long, and the
+/// requirement is asserted rather than assumed -- a privileged row that is
+/// not solo is reported as such and fails the test.
+///
+/// **4 as this lands**: `Cli` and `Sti`, at both bitnesses
+/// (`faults.rs::the_interrupt_flag_instructions`,
+/// `mode32_blind.rs::cli_and_sti_fault_at_cpl3_in_the_mode`). `IN`/`OUT` are
+/// not here yet: their register forms consult a hook before faulting, so the
+/// row would compare a refusal the harness's `NoHooks` happens to produce, and
+/// that argument has to be made in `faults.rs` before the number moves.
+const PRIVILEGED_REFUSAL_FLOOR: usize = 4;
+
+/// The `CODE64` half of [`PRIVILEGED_REFUSAL_FLOOR`], which no host capability
+/// gates: a 64-bit host that can run the oracle at all can fault on `cli`.
+/// **2 as this lands** -- `Cli` and `Sti` at `CODE64` -- and the reason it is a
+/// separate number is [`CODE64_COVERED_FLOOR_ANY_HOST`]'s: a single floor over
+/// both bitnesses could only be checked where Mode32 runs, and a floor that
+/// steps aside on a host is one that has gone quiet there. Unlike that
+/// precedent it **is** in the drift list: `CODE64_COVERED_FLOOR_ANY_HOST`'s
+/// number must be taken on the weakest host because the EVEX rosters move it,
+/// while no privileged encoding needs a CPUID feature, so the count this host
+/// measures is the count every host measures.
+const PRIVILEGED_REFUSAL_FLOOR_ANY_HOST: usize = 2;
+
 /// Partition the `Executes` set by whether an oracle case executes it, and
 /// hold the covered half to a floor.
 ///
@@ -2085,6 +2161,13 @@ fn the_oracle_covers_what_it_claims_to() {
     let mut uncovered_rows: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut non_evex: BTreeMap<&str, usize> = BTreeMap::new();
     let mut stray: Vec<String> = Vec::new();
+    // Rows outside the claimed set that are outside it *because they are
+    // privileged*, and so are the oracle's to compare as a refusal. See
+    // `PRIVILEGED_REFUSAL_FLOOR`.
+    let mut privileged: Vec<String> = Vec::new();
+    // Privileged rows that were run but never as a case's whole blob, which is
+    // the shape a comparison cannot have reached. See the floor's doc.
+    let mut privileged_in_sequence: Vec<String> = Vec::new();
     let mut contradicted: Vec<String> = Vec::new();
     let mut sequence_rows: BTreeMap<&str, Vec<String>> = BTreeMap::new();
 
@@ -2157,11 +2240,34 @@ fn the_oracle_covers_what_it_claims_to() {
         // Partition 3: something this oracle executed that the file does not
         // call `Executes`. It should be empty, and if it is not, one of the two
         // measurements is wrong about the same encoding.
+        //
+        // Partition 4, split off it: a row the file has no line for because
+        // `is_privileged()` put it outside the claimed set. That is the one
+        // absence the two measurements are *defined* to disagree about, and it
+        // is counted under `PRIVILEGED_REFUSAL_FLOOR` rather than as a stray.
+        // Only the privileged test moves a row from 3 to 4: an unclaimed row
+        // that is unclaimed for any other reason is still one of the two
+        // being wrong. And a privileged row counts only as a case's whole
+        // blob: the decoder that writes these rows reads every instruction in
+        // a blob, while a faulting blob is compared up to the byte that faulted
+        // and no further, so a privileged mnemonic behind that byte was run by
+        // the census and compared by nobody.
         for key in &mine {
             match surface.get(*key) {
                 Some(class) if class == "Executes" => {}
                 Some(class) => stray.push(format!("{key} -- expected says {class}")),
-                None => stray.push(format!("{key} -- absent from the claimed set")),
+                None => {
+                    let name = key.split_once(' ').map(|(_, n)| n).unwrap_or("");
+                    if by_name.get(name).is_some_and(|code| code.is_privileged()) {
+                        if solo.contains(*key) {
+                            privileged.push(key.to_string());
+                        } else {
+                            privileged_in_sequence.push(key.to_string());
+                        }
+                    } else {
+                        stray.push(format!("{key} -- absent from the claimed set"));
+                    }
+                }
             }
         }
     }
@@ -2352,6 +2458,16 @@ fn the_oracle_covers_what_it_claims_to() {
         sequence_rows["CODE64"].len(),
         sequence_rows["CODE32"].len()
     ));
+    let privileged64 = privileged
+        .iter()
+        .filter(|k| k.starts_with("CODE64"))
+        .count();
+    let privileged32 = privileged.len() - privileged64;
+    text.push_str(&format!(
+        "  and {} rows outside the claimed set are privileged encodings, each the whole blob of a .faulting() case that both engines refused (floor {PRIVILEGED_REFUSAL_FLOOR}; {privileged64} CODE64, floor {PRIVILEGED_REFUSAL_FLOOR_ANY_HOST}): {}. Rule 3 keeps them out of the surface because they are illegal at CPL 3; which Err remu64 refused with is pinned by hand, not here.\n",
+        privileged.len(),
+        privileged.join(", ")
+    ));
     // **Every floor this function computes, against its own measurement.**
     //
     // Two of them printed this note and the other seven did not, which is the
@@ -2379,7 +2495,10 @@ fn the_oracle_covers_what_it_claims_to() {
     // legitimate number for them is measured on. Listing them here would be
     // advice to pin a floor to a machine, and this file has already made that
     // mistake once, in the sentence that said every non-EVEX row runs
-    // everywhere.
+    // everywhere. The one `ANY_HOST` floor that *is* listed —
+    // `PRIVILEGED_REFUSAL_FLOOR_ANY_HOST` — is the exception that proves the
+    // rule: a privileged encoding's refusal depends on no host feature, so
+    // the CODE64 half measures the same on every host and can be drifted.
     if first_missing_feature().is_none() && host_supports_mode32() {
         let drifted: Vec<String> = [
             ("CODE64_COVERED_FLOOR", CODE64_COVERED_FLOOR, c64),
@@ -2388,6 +2507,16 @@ fn the_oracle_covers_what_it_claims_to() {
             ("CODE32_SOLO_FLOOR", CODE32_SOLO_FLOOR, solo32),
             ("CODE32_TWIN_FLOOR", CODE32_TWIN_FLOOR, t32),
             ("CODE32_PROBED_FLOOR", CODE32_PROBED_FLOOR, probed32),
+            (
+                "PRIVILEGED_REFUSAL_FLOOR",
+                PRIVILEGED_REFUSAL_FLOOR,
+                privileged.len(),
+            ),
+            (
+                "PRIVILEGED_REFUSAL_FLOOR_ANY_HOST",
+                PRIVILEGED_REFUSAL_FLOOR_ANY_HOST,
+                privileged64,
+            ),
         ]
         .into_iter()
         .filter(|(_, floor, measured)| measured > floor)
@@ -2523,6 +2652,34 @@ fn the_oracle_covers_what_it_claims_to() {
         stray.len(),
         stray.join("\n")
     );
+
+    // Checked beside the stray assertion rather than under the host guard,
+    // because the rows it counts are hardware refusals the fault net catches on
+    // any x86-64 host. The `CODE32` half needs a 32-bit code segment, so the
+    // full floor applies where the Mode32 floors do and the `_ANY_HOST` one
+    // holds everywhere -- the same split as `CODE64_COVERED_FLOOR_ANY_HOST`,
+    // and for the same reason: a floor that steps aside on a host is a floor
+    // that has gone quiet, and this file has already been caught by that once.
+    assert!(
+        privileged_in_sequence.is_empty(),
+        "{} privileged encoding(s) were run by an oracle case but never as the case's whole blob, so the census decoded them and no comparison reached them -- a faulting blob is compared up to the byte that faulted and no further. Give each its own one-instruction .faulting() case:\n{}",
+        privileged_in_sequence.len(),
+        privileged_in_sequence.join("\n")
+    );
+    assert!(
+        privileged64 >= PRIVILEGED_REFUSAL_FLOOR_ANY_HOST,
+        "{privileged64} privileged CODE64 encoding(s) were each the whole blob of a .faulting() case, below the floor of {PRIVILEGED_REFUSAL_FLOOR_ANY_HOST}. A privileged row leaves this count only when its faulting case stops running; the handlers it pins are the ones that flipped IF as if the guest were ring 0 before hardening wave 3, so this is the number that says they still refuse:\n{}",
+        privileged.join("\n")
+    );
+    if host_supports_mode32() {
+        let short32 = PRIVILEGED_REFUSAL_FLOOR.saturating_sub(PRIVILEGED_REFUSAL_FLOOR_ANY_HOST);
+        assert!(
+            privileged.len() >= PRIVILEGED_REFUSAL_FLOOR,
+            "{} privileged encoding(s) were each the whole blob of a .faulting() case, below the floor of {PRIVILEGED_REFUSAL_FLOOR}, on a host that can run the Mode32 half: {privileged64} CODE64 (floor {PRIVILEGED_REFUSAL_FLOOR_ANY_HOST}) and {privileged32} CODE32 (floor {short32}). Whichever half is under its number is the one whose faulting case stopped running:\n{}",
+            privileged.len(),
+            privileged.join("\n")
+        );
+    }
 
     // Both ceilings run **before** the host guard below, and that placement is
     // the point rather than an accident.
