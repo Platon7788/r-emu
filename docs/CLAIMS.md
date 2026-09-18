@@ -41,6 +41,7 @@
 | Скорость интерпретатора | `cargo xtask bench` vs `remu64/benches/perf.recorded` | не шаг gate; нужен idle host |
 | PE / dump / ABI / WoW64 | `cargo test -p rdex --test *_oracle` и `RDEX_REQUIRE_*` | эталон — хост Windows, не CPU-семантика |
 | API-шим перепись | `RDEX_REQUIRE_API_CENSUS=1 cargo test -p rdex --test api_census` | |
+| Структуры PE / minidump | `RDEX_REQUIRE_STRUCTURE_CENSUS=1 cargo test -p rdex --test structure_census -- --nocapture` | инвентарь 16 директорий + 22 потоков; ignored — с cap |
 
 Шаблон отчёта о прогоне (для людей и агентов):
 
@@ -58,4 +59,4 @@ first divergence (if any): bytes, initial state, which register/flag/memory:
 
 ## Чего этот репозиторий сознательно не моделирует
 
-См. `remu64/src/lib.rs` («What this emulator does not model»): MMX и привилегированные инструкции отказывают; Mode16 — плоский 16-bit без сегментации; AVX-512 отвергается по фиче, а не исполняется как VEX.
+См. `remu64/src/lib.rs` («What this emulator does not model»): MMX и дескрипторные запросы (LAR/LSL/VERR/VERW/STR) отказывают `UnsupportedInstruction`; привилегированные (CLI/STI, IN/OUT без хука) — `FaultsInUserMode` (#GP) как на кремнии; расширенное состояние вне x87/SSE/AVX — XRSTOR отказывает, XCR0 = 0x7 намеренно; Mode16 — плоский 16-bit без сегментации; AVX-512 отвергается по фиче, а не исполняется как VEX.

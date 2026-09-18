@@ -29,7 +29,7 @@ let loader = MinidumpLoader::load(path)?;                 // 'static; owns the m
 let loader = MinidumpLoader::load_native_view_of_wow64(path)?; // the 64-bit half of a WOW64 dump
 loader.get_architecture()            // X86 | X64 | Arm64
 loader.list_modules()                // Vec<(name, base, size)>
-loader.find_module_for_address(va)   // Option<(name, base, size)>
+loader.find_module_for_address(va)   // Option<(name, base, offset)> — offset = va - base, NOT size (list_modules' tuple is (name, base, size); process_trait.rs:52 warns the two are easy to swap)
 loader.captured_ranges()             // Vec<(start, end)> — what the dump really holds
 loader.protections_are_synthetic()   // true = no MemoryInfoListStream; every protection is a guess
 loader.guessed_protection_regions()  // exactly which ranges were guessed
@@ -69,7 +69,7 @@ that writes (the dump stays as recorded, writes land in the overlay).
 ```rust
 let process: &dyn ProcessTrait = &loader;          // or &PeProcess::open(path)?
 let mut exec = FunctionExecutor::new(process)?;
-exec.install_windows_environment()?;               // ~140 shims: heap, TLS/FLS, CS/SRW, events, LoadLibrary/GetProcAddress, VirtualAlloc/Protect/Query, CRT malloc/memcpy…
+exec.install_windows_environment()?;               // 165 shims (the api census prints the live count): heap, TLS/FLS, CS/SRW, events, LoadLibrary/GetProcAddress, VirtualAlloc/Protect/Query, CRT malloc/memcpy…
 exec.enable_zero_fill_from_process();              // pages the dump did not capture read as zero instead of faulting — see declined_pages()/synthesized_pages()
 exec.execute_function(va, vec![ArgumentType::Integer(..), ArgumentType::String(..)])?;
 exec.get_return_value(); exec.read_return_struct()?; exec.read_fstring_outputs()?;
@@ -123,7 +123,8 @@ handler). Privileged instructions fault as on silicon at CPL 3: `CLI`/`STI`
 `UnsupportedInstruction`. `POPF` at CPL 3 keeps IF/IOPL and clears RF, as the SDM says.
 
 Errors worth matching on: `EmulatorError::{UnmappedMemory{address,size,kind},
-FaultsInUserMode(String), UnsupportedInstruction(String), InvalidInstruction(rip),
+PermissionDenied{address,size,kind}, FaultsInUserMode(String), UnsupportedInstruction(String),
+InvalidInstruction(rip), InvalidRegister(String), UnalignedMemoryAccess(u64),
 DivisionByZero, EmulationStopped, HookError(String)}`. `FaultsInUserMode` is
 "real hardware would raise here" — surface it as such; `UnsupportedInstruction`
 is "remu64 has no handler" — a gap, report it upstream with the bytes.
@@ -144,8 +145,9 @@ is "remu64 has no handler" — a gap, report it upstream with the bytes.
 
 ## 3. What §0's `Arc` change lets VectRE do (the reason it was made)
 
-`Engine<CowMemory<VmMemory>>` is `Send + Sync` (compile-time pinned in
-`rdex/tests/vm_memory_send_test.rs` and `remu64/src/engine.rs`). So:
+`Engine<CowMemory<VmMemory>>` is `Send + Sync` (compile-time pinned: `remu64/src/engine.rs`
+pins `Engine<OwnedMemory>`; the `CowMemory<VmMemory>` instantiation is pinned in
+`rdex/tests/vm_memory_send_test.rs`). So:
 
 - a `MinidumpMemory` over the mmap can be a salsa input (`Arc<..>`), shared by
   queries, without copying the dump's ranges into `Vec<u8>`;
@@ -162,6 +164,7 @@ the engine.
 
 ## 4. Where the next capabilities will appear (do not wait on them, but do not duplicate them)
 
+The wave-4 plan (`docs/superpowers/plans/2026-09-18-hardening-wave-4.md`) carries this queue;
 `DOREALIZATSIYA.md`, entry "2026-09-18 — волна 3", `next:` — H8 remainder
 (PE `RESOURCE`/`SECURITY`/`LOAD_CONFIG`/`IAT`; streams `HandleData`,
 `FunctionTable`, `ThreadInfoList`, `Token`, `SystemMemoryInfo`,

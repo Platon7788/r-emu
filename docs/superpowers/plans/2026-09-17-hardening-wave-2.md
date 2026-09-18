@@ -10,7 +10,7 @@
 
 **Tech Stack:** Rust 1.98 (`rust-toolchain.toml`), edition 2024, `iced-x86` 1.21 (`code_asm`), the differential oracle in `remu64/tests/differential/`, `object` 0.40 in rdex.
 
-**Spec:** the audit report in this session and `docs/CLAIMS.md` (vocabulary: Implemented ≠ Tested ≠ Differentially compared ≠ Complete). `CLAUDE.md` is binding.
+**Spec:** the audit report in this session and `docs/CLAIMS.md` (vocabulary: Implemented ≠ Tested ≠ Differentially compared ≠ Complete). `CLAUDE.md` is binding for build, gate and conventions; the method's six numbered rules are in `docs/plans/production.md` ("The method that has found every real bug…"), not in `CLAUDE.md`.
 
 ## Global Constraints
 
@@ -21,7 +21,7 @@
 - **Public API of `remu64` / `rdex` is consumed by VectRE** (`D:\GitHub\Rust_Projects\VectRE`, path-deps). VectRE uses: `PeImage::load`, `PeInspect`, `read_pe_imports`, `MinidumpLoader`, `MinidumpMemory`, `Engine`, `Register`, `Permission`, `remu64::memory::*`, `rdex::process_trait::*`. Do not rename or change the signature of any of those. Removing something *not* in that list is allowed only where a task says so, and the commit message must say "breaking: … VectRE does not use it (grep on 2026-09-17)".
 - A change under `remu64/src` owes `perf.recorded` an `engine-digest:` update — **the controller does that**, not you. Do not edit `remu64/benches/perf.recorded`.
 - Every new oracle case must be reachable under the strict variables (`REMU64_REQUIRE_MODE32=1`, `REMU64_REQUIRE_AVX=1`, …) and must move a census floor in `remu64/tests/differential/census.rs` in the same change, with the argument beside the number (read the neighbouring paragraphs for the house style). A floor that sits below its measurement is slack; the census prints `is N, measured M` when that happens — set it to M.
-- Rule 3 of `CLAUDE.md`'s method: a green test is not evidence. For every test you add, inject the defect it claims to catch, watch it go red, restore, and **quote both runs in your report**.
+- Rule 3 of the six rules in `docs/plans/production.md` ("The method that has found every real bug…"): a green test is not evidence. For every test you add, inject the defect it claims to catch, watch it go red, restore, and **quote both runs in your report**.
 - Never leave an injection in the tree: after every rule-3 probe, `git diff --stat` must show only your intended changes.
 - Do not run two `cargo` invocations concurrently in your worktree. Never pipe a long cargo run through `head`/`grep -m` (SIGPIPE kills it mid-restore); redirect to a file, test `$?`, then read the file.
 - Worktree first line: `git rev-parse HEAD` must print `1cbb79b` or a descendant; if it prints something older, STOP and report.

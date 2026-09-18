@@ -36,9 +36,11 @@ calls `memcpy`), and it does so behind a small, hackable, trait-based API.
   SSE3, SSSE3, SSE4.1, SSE4.2, AVX, AVX2, FMA, BMI1, BMI2, ADX, AES-NI, VAES, SHA-NI,
   PCLMULQDQ, VPCLMULQDQ, POPCNT, LZCNT, CMOV, CMPXCHG16B, FXSR and the full x87.
   `grep '^FEATURE .* claimed' remu64/tests/isa_surface.expected` is the current answer;
-  MMX, XSAVE, F16C, MOVBE, RDRAND, RDSEED, SEP and every AVX-512 bit are deliberately clear.
+  MMX, F16C, MOVBE, RDRAND, RDSEED, SEP and every AVX-512 bit are deliberately clear (XSAVE/XSAVEC
+  are claimed since P1.14 and oracle-covered by `differential/xsave.rs`).
 - **Measured against real shipped code, not against an argument about compilers.**
-  `cargo xtask coverage` disassembles 58 x64 binaries (System32, the Rust toolchain) and 43
+  `cargo xtask coverage` disassembles 58 x64 binaries (System32 and, where the listed toolchain
+  is installed, the Rust toolchain; the list header says 59 with 6 optional) and 43
   32-bit `SysWOW64` binaries and *executes* every distinct encoding in the engine:
 
   | | x64 | x86 |
@@ -119,7 +121,7 @@ flowchart TB
             LOAD["MinidumpLoader<br/>+ thread_context · Wow64View"]
             PE["PE loader<br/>pe_image · pe_imports · pe_process"]
             SPACE["AddressSpaceLayout<br/>synthetic TEB + PEB, by architecture"]
-            WIN["WindowsEnvironment<br/>126 API shims · INT3 trampolines"]
+            WIN["WindowsEnvironment<br/>165 API shims · INT3 trampolines"]
             CALL["executor<br/>Win64 ABI · Win32 ABI ×4"]
             SYM["PE symbolizer + PDB<br/>(PE32+ only)"]
         end
@@ -161,7 +163,7 @@ their environment variable is set and exist to answer "what does nothing check?"
 | [`remu64-tui`](remu64-tui) | Terminal UI for stepping traces and inspecting CPU/memory at any point in time. |
 | [`remu64-protocol`](remu64-protocol) | Small binary protocol for remote memory access. |
 | [`remu64-coverage`](remu64-coverage) | Disassembles real shipped binaries and executes every distinct encoding in the engine. Not published; run it through `cargo xtask coverage`. |
-| [`xtask`](xtask) | The gate runner (`cargo xtask gate` / `coverage` / `mutants`). Dependency-free, not published. |
+| [`xtask`](xtask) | The gate runner (`cargo xtask gate` / `coverage` / `mutants` / `bench`). Dependency-free, not published. |
 
 ## Quick start
 
@@ -253,7 +255,7 @@ See more in [`remu64/examples`](remu64/examples) and [`rdex/examples`](rdex/exam
 cargo build --workspace
 cargo test  --workspace          # unit + integration + the differential oracle
 cargo clippy --workspace --all-targets
-cargo xtask gate                 # fmt --check, clippy -D warnings, then the suite
+cargo xtask gate                 # preflight, fmt --check, clippy -D warnings, clippy-no-pdb, then the suite
 ```
 
 **Enable the pre-push hook once per clone:**
@@ -262,12 +264,13 @@ cargo xtask gate                 # fmt --check, clippy -D warnings, then the sui
 git config core.hooksPath .githooks
 ```
 
-The hook runs `cargo xtask gate` — `fmt --check`, then `clippy -D warnings`, then the suite with
+The hook runs `cargo xtask gate` — `preflight`, then `fmt --check`, then `clippy -D warnings`,
+then `clippy-no-pdb`, then the suite with
 **every** strict-mode variable set (`REMU64_REQUIRE_*` for host capabilities and
 `RDEX_REQUIRE_*` for the `rdex` oracles and censuses; the list is `ORACLE_STRICT_ENV` in
 `xtask/src/main.rs`, a test derives it from the sources rather than from this sentence, and it is
-the authority — do not hand-count it here, which this sentence itself used to do: it said
-**28: 18 + 10** while the list held 29 = 19 + 10) — stopping at the first
+the authority — do not hand-count it here, which this sentence itself used to do: it used to
+print a total and a split here, and both were a wave out of date) — stopping at the first
 failure and naming it. Every oracle gets a strict-mode variable and a `preflight` term, so a
 green run cannot mean a skipped oracle; the gate refuses to start on a host that cannot execute
 the differential oracle at all. `git push --no-verify` bypasses it on purpose; skipping it *by
@@ -287,8 +290,8 @@ accident* is what it exists to prevent.
 | `REMU64_REQUIRE_AVX=1` | Turn an AVX host-capability *skip* into a hard failure (use in CI on capable hardware). |
 | `REMU64_REQUIRE_AVX512F=1` | Same, for the AVX-512F comparisons. |
 | `REMU64_REQUIRE_MODE32=1` | Turn the 32-bit oracle's *skip* into a hard failure. It skips only where the host offers no 32-bit user code segment. |
-| `RDEX_REQUIRE_WIN64_ORACLE/WIN32_ABI_ORACLE/WIN32_JOIN_ORACLE/MINIDUMP_ORACLE/WINAPI_ORACLE/PE_LOAD_ORACLE/PE_PROCESS_ORACLE/PE_SYMBOLIZER_ORACLE/WOW64_ORACLE/API_CENSUS=1` | Ten of them, one per `rdex` oracle or census. Each turns "this host cannot run these comparisons" from a printed skip into a failure naming the missing capability. `cargo xtask gate` sets all ten. |
-| `REMU64_REQUIRE_AVX2/SSE42/AVX512VL/AVX512BW/AVX512DQ/PCLMULQDQ/VPCLMULQDQ/ADX/BMI1/BMI2/SHA/AES/VAES/CMPXCHG16B=1` | The same, per host feature. `cargo xtask gate` sets all of them; a CPU-capability skip is never silent under it. |
+| `RDEX_REQUIRE_API_CENSUS/MINIDUMP_EXCEPTION_ORACLE/MINIDUMP_ORACLE/MINIDUMP_STREAMS_ORACLE/PE_EXCEPTION_ORACLE/PE_LOAD_ORACLE/PE_PROCESS_ORACLE/PE_SYMBOLIZER_ORACLE/STRUCTURE_CENSUS/WIN32_ABI_ORACLE/WIN32_JOIN_ORACLE/WIN64_ORACLE/WINAPI_ORACLE/WOW64_ORACLE=1` | One per `rdex` oracle or census. Each turns "this host cannot run these comparisons" from a printed skip into a failure naming the missing capability. `cargo xtask gate` sets every one; the count lives in `ORACLE_STRICT_ENV`, not here. |
+| `REMU64_REQUIRE_AVX2/FMA/SSE42/AVX512VL/AVX512BW/AVX512DQ/PCLMULQDQ/VPCLMULQDQ/ADX/BMI1/BMI2/SHA/AES/VAES/CMPXCHG16B/HANDWRITTEN_CENSUS=1` | The same, per host feature (and, for `HANDWRITTEN_CENSUS`, per the sibling test binaries the census re-runs). `cargo xtask gate` sets all of them; a CPU-capability skip is never silent under it. |
 | `REMU64_ISA_SURFACE_BLESS=1` | Regenerate `remu64/tests/isa_surface.expected` after a deliberate change to what dispatches. |
 
 ```bash
@@ -378,14 +381,16 @@ the BCD adjusts, `INC`/`DEC` where 64-bit mode reads a REX prefix, `ARPL` where 
 caught by nothing else in the suite, because the instructions carrying them cannot run in 64-bit
 mode.
 
-What it does **not** yet reach is most of the 32-bit surface. 22 of the suite's 398 tests run a
-case in `Mode32`, between them 339 distinct cases, and 290 of the 2,257 encodings the engine
-claims and executes at that bitness have a case behind them. Everything else is the *same*
-handler, proven in 64-bit mode — real evidence for the arithmetic, no evidence for what the
-modes do differently. Closing that honestly is one open item
-([X9](docs/plans/production.md)) — a written, checkable rule plus real cases only where the
-modes genuinely differ. The plan measures that residue at 120–275 rows depending on how a
-scaffolding-only twin is judged; either way it is one wave, not 1,838 cases.
+Only a minority of the suite runs a case in `Mode32` — the census prints how many tests, how
+many cases, and how many `CODE32` rows have a case of their own (59 / 665 / 584 of 2267 on
+2026-09-18); the rest is twin-covered, which the census defines and floors separately. Everything
+twin-covered is the *same* handler, proven in 64-bit mode and then probed in both modes from
+identical state — real evidence for the arithmetic, and evidence for what the modes do
+differently only where the probe can reach it. That was closed on 2026-09-17
+([X9](docs/plans/production.md)): every uncovered `CODE32` row is twin-covered or names its
+exemption; the residue is **0**. What remains is H7 in
+[docs/plans/hardening.md](docs/plans/hardening.md): the twin rule is blind to what the SDM defines
+differently "in 64-bit mode", and those families are run in the mode one by one.
 
 `EngineMode::Mode16` is **not** covered and cannot be by this route — an exhaustive scan of every
 user-reachable descriptor on this host found no 16-bit code segment. That is why it is documented
@@ -411,7 +416,7 @@ because conflating them has caused a wrong claim here before:
 | | denominator | what it means |
 | --- | --- | --- |
 | the census | every encoding `isa_surface.expected` says the engine *claims and executes* | is there an oracle case behind this encoding? |
-| `cargo xtask coverage` | every distinct encoding that actually appears in 101 shipped binaries | does the engine run the code people ship? |
+| `cargo xtask coverage` | every distinct encoding that actually appears in 101 shipped binaries (the 58 x64 + 43 x86 of the recorded sweep) | does the engine run the code people ship? |
 
 On **2026-09-18** the census answered **CODE64: 2283 covered / 0 uncovered / 135 named exemptions
 of 2418**, and **CODE32: 584 covered / 1551 twin-covered / 132 exempt / 0 residue of 2267**. That snapshot is carried here only to say
@@ -452,11 +457,13 @@ What a user should know before reaching for `rdex`:
   compatibility-mode excursion, and requires the two to agree — and it checks every emulated
   import's `__stdcall` argument count against the `_Name@N` decoration in the Windows SDK's own
   x86 import libraries. **One convention is not covered**: `Abi::Thiscall32` is implemented and
-  its rules were measured by hand against `cl.exe`, but `extern "thiscall"` is unstable on the
-  pinned toolchain, so no test executes it.
+  its rules were measured by hand against `cl.exe`; `extern "thiscall"` compiles on the stable
+  toolchain for `i686-pc-windows-msvc`, so the fixture can grow a `__thiscall` callee — until it
+  does, the convention is measured by hand only.
 - **`pe_symbolizer` is PE32+ only**, and separate from the loader: it reads symbols out of memory
   something else already mapped, and refuses anything whose optional header is not `0x20b`
-  (`"Not PE_64BIT"`). Loading a PE32 image is item **X6**; symbolizing one is not covered by it.
+  (`"Not PE_64BIT"`). Loading a PE32 image was item **X6** and is done; symbolizing one is not
+  covered by it.
 - **The end-to-end 32-bit run is now measured, not inferred.** `rdex/tests/win32_join_oracle.rs`
   cross-compiles a 32-bit fixture, runs it as a **real WoW64 process** so its answers come from
   this CPU, and then runs the *same* functions two more ways: out of the **PE file** through
@@ -490,7 +497,7 @@ flowchart LR
     P1["Phase 1<br/>64-bit ISA<br/>■■■■■■■■■■ done"]
     P2["Phase 2<br/>PE images<br/>■■■■■■■■■■ done"]
     P3["Phase 3<br/>32-bit process layer<br/>■■■■■■■■■■ done"]
-    P4["Phase 4<br/>performance<br/>□□□□□□□□□□ not started"]
+    P4["Phase 4<br/>performance<br/>■■■■■■■□□□ P4.0–P4.2 + H9 done; 3B long-term items open"]
     P5["Phase 5<br/>product<br/>■■■■□□□□□□ partial"]
     P1 --> P2 --> P3 --> P4 --> P5
 ```
@@ -504,8 +511,8 @@ flowchart LR
 | **Public API documented** | 0 undocumented public items in all four crates, and in `rdex` built without its optional dependency | `██████████` 100% | `cargo rustc -p <crate> --lib -- -W missing_docs` |
 | **Real shipped binaries** | 85.8% of distinct x64 encodings execute, 85.5% of x86; 99.84% of all instructions counted | `████████░░` see note | `cargo xtask coverage` — **a different denominator** |
 | **Instruments audited** | 95 of 129 probed by injection | `███████░░░` 73.6% | `.superpowers/sdd/production/task-64-report.md` §7 |
-| **Mutation coverage** | 5 of 5 files in scope measured · 1730 mutants · 310 survivors, every one named and argued | `██████████` 100% of scope | `cargo xtask mutants --recheck` |
-| **Hand-written checks** | 1961 of 2324 oracle-uncovered rows are run by no hand-written test | `██░░░░░░░░` 15.6% | the census command above |
+| **Mutation coverage** | 8 of 8 files in scope measured · 2615 mutants · 426 survivors, every one named and argued; 31 of the engine's 39 files are outside the scope and priced | `██████████` 100% of scope (8 of 39 files) | `cargo xtask mutants --recheck` |
+| **Hand-written checks** | 1896 of 2264 oracle-uncovered rows are run by no hand-written test (123 binaries, 1131 encodings) | `██░░░░░░░░` 16.3% | the census command above |
 
 **Read the last three rows as the honest ones.** The first four say what has been proven; these
 say what has not been *asked*. In particular:
@@ -515,9 +522,9 @@ say what has not been *asked*. In particular:
   entire `rdex` oracle surface, which reported `ok` with all strict variables set. 34 remain
   unprobed.
 - **Mutation coverage is the strongest available test of "can these tests fail at all"**, and every
-  file in scope has now been run — the last of them, `packed_misc.rs`, took 11 h 11 m for its 587
-  mutants. What the row does *not* say is that the scope is the whole engine: it is five files, and
-  `remu64/tests/mutants.recorded` names them and prices the sixth at 85 s per mutant.
+  file in scope has now been run — `packed_misc.rs` alone took 11 h 11 m for its 587
+  mutants. What the row does *not* say is that the scope is the whole engine: it is eight of 39
+  files, and `remu64/tests/mutants.recorded` names all 39 with the price of each unmeasured one.
 - **The shipped-binary row has a different denominator from every other row** and is not
   comparable to them: it counts encodings that appear in 101 real binaries, not encodings the
   engine claims. Conflating the two has produced a wrong claim here before.
@@ -533,6 +540,9 @@ Correctness-first, staged, with a **test gate on every task**.
   "done" means per crate. It also carries the six rules that actually find the bugs here, each
   earned by a specific finding: a list is never the authority, ask by execution; the reference
   must sit outside the implementation; a green test is not evidence until it has been broken.
+- [DOREALIZATSIYA.md](DOREALIZATSIYA.md) — the operational entry for the hardening work (VectRE
+  contract, stop-list, session journal); [docs/plans/hardening.md](docs/plans/hardening.md) is its
+  queue (H7–H9); [docs/VECTRE-HANDOFF.md](docs/VECTRE-HANDOFF.md) — what the consumer was told.
 - [docs/ROADMAP.md](docs/ROADMAP.md) — ISA and performance detail.
 - [docs/plans/dual-architecture.md](docs/plans/dual-architecture.md) — 32-bit, PE loading, and
   the devirtualization workbench.

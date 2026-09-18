@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 2024, `object` 0.40 (PE), `minidump` 0.27, host FFI in `rdex/tests/**` only (`dump_fixture`, `system_export`, per-test `extern "system"` blocks); `rdex/src` stays `#![deny(unsafe_code)]` with its one allowed block.
 
-**Spec:** `DOREALIZATSIYA.md` (contract with VectRE, stop-list), `docs/plans/hardening.md` §H8 (what "closing a row" means), `docs/VECTRE-HANDOFF.md` §4 (what VectRE was told is coming), `CLAUDE.md` rules 1–6.
+**Spec:** `DOREALIZATSIYA.md` (contract with VectRE, stop-list), `docs/plans/hardening.md` §H8 (what "closing a row" means), `docs/VECTRE-HANDOFF.md` §4 (what VectRE was told is coming), the six rules in `docs/plans/production.md` ("The method that has found every real bug…").
 
 ## Global Constraints
 

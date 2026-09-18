@@ -71,3 +71,4 @@ Breakpoints, editable state, memory panel, без busy-poll — как в produc
 3. H3 одна строка в оракулах rdex — по мере касания файла, не массовый шум.
 4. H4 только по census, отдельными коммитами на семейство.
 5. H5 отдельно, когда понадобится продукт TUI.
+6. H7/H8/H9 — по census; остаток H7/H8 — план `docs/superpowers/plans/2026-09-18-hardening-wave-4.md`.

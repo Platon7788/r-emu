@@ -1191,11 +1191,11 @@ mod placement {
 
     /// A 32-bit guest with nothing in it but the fixture image.
     ///
-    /// **Not [`PeProcess`].** That layer refuses a PE32 image on purpose —
-    /// running a 32-bit image through a process layer that would put its TEB at
-    /// the x64 offsets and its trampolines above 4 GiB is production item X6,
-    /// which is scheduled separately and is not this task's to land. What is
-    /// needed here is narrower and is exactly what the plan asks for: **the
+    /// **Not [`PeProcess`].** When this oracle was written that layer refused a
+    /// PE32 image on purpose — a 32-bit TEB and sub-4 GiB trampolines were
+    /// production item X6, since landed, so `PeProcess` loads PE32 today and
+    /// `win32_join_oracle.rs` runs functions through it. This file stays on
+    /// the narrower footing on purpose: what the ABI comparison needs is **the
     /// bytes**, mapped by `PeImage` — Stage 5's own loader, whose output
     /// matches Windows byte for byte per `pe_image_host_oracle.rs` — placed in
     /// a `Mode32` guest at the same address this process mapped them at. The

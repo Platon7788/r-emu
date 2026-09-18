@@ -1123,11 +1123,7 @@ fn the_sha_roster_covers_the_encodings_it_claims() {
 /// can be run.
 pub(crate) const ORACLE_EXEMPTIONS: &[crate::census::Exemption] = &[crate::census::Exemption {
     label: "MMX: remu64 has no MM registers",
-    reason: "the handler an MM-operand encoding dispatches to refuses the \
-                 operand and CPUID clears the MMX bit to match, so there is no \
-                 register file to put an input in and nothing to compare. P1.13 \
-                 is the open decision about whether to implement or to \
-                 document. See main.rs, 'MMX'.",
+    reason: "the handler an MM-operand encoding dispatches to refuses the operand and CPUID clears the MMX bit to match, so there is no register file to put an input in and nothing to compare. P1.13 decided: MMX is refused and the bit is clear (production.md row 3). See main.rs, 'MMX'.",
     covers: names_an_mm_register,
 }];
 

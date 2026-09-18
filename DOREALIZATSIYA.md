@@ -7,15 +7,20 @@
 > Не клонировать чужие эмуляторы «для образца». Не копировать чужие деревья IR/VMM.
 > **TUI (`remu64-tui`) вне scope** — не трогать, даже если `docs/plans/production.md` ещё упоминает P5.4.
 
-Смежные docs уже в дереве (часть могла быть незакоммичена на момент старта handoff — проверить `git status`):
+Смежные docs в дереве:
 
 | Файл | Зачем |
 | --- | --- |
 | [`docs/CLAIMS.md`](docs/CLAIMS.md) | словарь утверждений; ISA vs machine; какая команда что доказывает |
-| [`docs/plans/hardening.md`](docs/plans/hardening.md) | короткая очередь H1–H6 (H5 = TUI — **игнорировать**) |
+| [`docs/plans/hardening.md`](docs/plans/hardening.md) | очередь H1–H9 (H1–H4, H9 закрыты; H5 = TUI — **игнорировать**; H7/H8 — открытый остаток, план волны 4: `docs/superpowers/plans/2026-09-18-hardening-wave-4.md`) |
 | [`docs/VECTRE-HANDOFF.md`](docs/VECTRE-HANDOFF.md) | что remu64/rdex дают VectRE и как этим пользоваться (для агента на стороне VectRE; 2026-09-18) |
 | [`docs/plans/production.md`](docs/plans/production.md) | историческая очередь production; не раздувать scope |
-| [`CLAUDE.md`](CLAUDE.md) | как собирать/тестировать; правила оракула и gate |
+| [`docs/ROADMAP.md`](docs/ROADMAP.md) | детали по ISA и производительности; **не** порядок работ |
+| [`docs/plans/dual-architecture.md`](docs/plans/dual-architecture.md) | 32 бита, загрузка PE, стенд девиртуализации; исполнялся через очередь production.md (Stage 4–6, X-пункты) — не порядок работ |
+| `docs/research/…` | датированные исследования; цифры — дерево на дату файла, живые числа печатают команды |
+| `docs/superpowers/plans/2026-09-17-hardening-wave-2.md`, `2026-09-18-hardening-wave-3.md`, `2026-09-18-hardening-wave-4.md` | планы волн 2–4 (2 и 3 — COMPLETE, 4 — открыта) |
+| `docs/plans/stage2-*.md`, `stage3a-debt.md` | история, баннер COMPLETE |
+| [`CLAUDE.md`](CLAUDE.md) | как собирать/тестировать; правила оракула и gate (gitignored — есть только в рабочем чекауте) |
 
 Этот файл — **единственный операционный вход** для автономной доработки надёжности. При конфликте с устаревшей прозой в README — правы `CLAIMS.md` + этот файл + вывод команд.
 
@@ -59,17 +64,16 @@
 
 ## Уже сделано (проверить и довести)
 
-На момент написания handoff (локально, возможно uncommitted):
+Закоммичено на `main`:
 
 | ID | Состояние | Где |
 | --- | --- | --- |
-| H1 | docs: `CLAIMS.md`, ссылки из README / README.ru / production | `docs/CLAIMS.md`, READMEs |
-| H2 | gate печатает `test-summary: …` после шага `test` (tee + парсер) | `xtask/src/main.rs` + unit-тесты |
+| H1 | docs: `CLAIMS.md`, ссылки из README / README.ru / production — `9f1b6d1` | `docs/CLAIMS.md`, READMEs |
+| H2 | gate печатает `test-summary: …` после шага `test` (tee + парсер) — `9f1b6d1` | `xtask/src/main.rs` + unit-тесты |
+| H3 | шапка каждого rdex-оракула называет слой сравнения — `ebee23c` | `rdex/tests/*oracle*.rs` |
 | Tag | `pre-hardening-2026-09-17` | git |
 
-**Первый шаг агента:** `git status`. Если эти файлы ещё unstaged — **закоммитить отдельным коммитом** с понятным сообщением (docs + xtask summary), **не** смешивая с H4.
-
-Затем прогнать:
+**Первый шаг агента:** `git status` — дерево должно быть чистым; затем прогнать:
 
 ```bash
 cargo test -p xtask cargo_test_summary
@@ -120,6 +124,8 @@ Gate долгий (часто десятки минут из‑за пересб
 ---
 
 ### H4 — CODE32 differential (главная долгая работа)
+
+**Статус: остаток закрыт 2026-09-17 (residue 0); секция ниже — метод, а не очередь.**
 
 **Источник истины — не этот файл.** Актуальный gap:
 
@@ -255,7 +261,7 @@ Hooks: `.githooks/`; `git config core.hooksPath .githooks` если ещё не.
 - находки об инструментах: (1) `api_census` считал гейты только по литеральному `env::var("RDEX_REQUIRE_…")` — маршрут через fixture-`const` был невидим, счётчик стоял на 9 при 10 гейтах после T3 и 11 после T5; детектор расширен, пин 13; (2) `MINIDUMP_EXCEPTION_INFORMATION` — `pshpack4`, натуральное выравнивание отдало бы dbghelp полуказатель (const-assert); (3) `RaiseException` возвращает `ExceptionFlags = 0x80` (EXCEPTION_SOFTWARE_ORIGINATE), не 0; (4) первый черновик T5 отказывал в загрузке дампа при битом вспомогательном потоке — правило «пусто = отсутствует или нечитаем» запинено tolerance-тестами.
 - правила (rulings): четвёртая партиция census вместо строк в surface (surface rule 3 не трогаем); вспомогательный поток никогда не отказывает в загрузке; `Rc→Arc` для `VmMemory` — не трогать без голоса владельца (VectRE импортирует `ProcessTrait`). **Голос владельца получен 2026-09-18 (T7):** `VmMemory` = `Arc<dyn MemoryTrait + Send + Sync>`, `Engine<CowMemory<VmMemory>>: Send` запинен; `Rc`-impl'ы `MemoryTrait` в `remu64` оставлены рядом с `Arc` (их используют `remu64/tests/{decode_cache_test,memory_adapters_test}.rs`); hint `MinidumpMemory` — `AtomicU64`-ключ по образцу `OwnedMemory::last_hit`; контракт совместимости п. 6.
 - perf: `remu64/src` тронут только T1 (misc.rs); digest переписан с note; `cargo xtask bench` — см. коммит bench в конце волны.
-- next: H8 остаток (PE: RESOURCE, SECURITY, LOAD_CONFIG, IAT; streams: HandleData, FunctionTable, ThreadInfoList, Token, SystemMemoryInfo, ProcessVmCounters), unwind-shim `RtlLookupFunctionEntry` над `pe_exception`, PUSHFD/PUSHFQ RF/VM, `veh.rs` имя для 0xC0000096, `privileged_in_sequence` wording, `mode32_residue.rs` re-export `subject32` убрать, forward-половина union-теста structure census (`pe_symbolizer:1110`), ~~`Rc→Arc` (владелец)~~ — сделано T7. Дальше — качество twin-covered: семьи, где SDM оговаривает «in 64-bit mode» (кандидаты: `MOVSXD`, `PUSH/POP` ширины, `CMPXCHG16B` vs `8B`, `ENTER` в режиме, `FXSAVE64`-семейство уже покрыто) — прогонять в режиме, как `mode32_residue.rs`. Также: `remu64-coverage` для 32-bit по anchored descent (X3).
+- next: H8 остаток (PE: RESOURCE, SECURITY, LOAD_CONFIG, IAT; streams: HandleData, FunctionTable, ThreadInfoList, Token, SystemMemoryInfo, ProcessVmCounters), unwind-shim `RtlLookupFunctionEntry` над `pe_exception`, PUSHFD/PUSHFQ RF/VM, `veh.rs` имя для 0xC0000096, `privileged_in_sequence` wording, ~~`mode32_residue.rs` re-export `subject32` убрать~~ (сделано `d4c5915`), forward-половина union-теста structure census (`pe_symbolizer:1110`), ~~`Rc→Arc` (владелец)~~ — сделано T7. Дальше — качество twin-covered: семьи, где SDM оговаривает «in 64-bit mode» (кандидаты: `MOVSXD`, `PUSH/POP` ширины, `CMPXCHG16B` vs `8B`, `ENTER` в режиме, `FXSAVE64`-семейство уже покрыто) — прогонять в режиме, как `mode32_residue.rs`. Также: `remu64-coverage` для 32-bit по anchored descent (X3).
 
 ---
 
@@ -263,8 +269,7 @@ Hooks: `.githooks/`; `git config core.hooksPath .githooks` если ещё не.
 
 1. Прочитать `docs/CLAIMS.md`, `CLAUDE.md`, этот файл.
 2. `git status` + убедиться, что тег rollback существует: `git tag -l pre-hardening-2026-09-17`.
-3. Закоммитить незакоммиченные H1/H2, если ещё висят.
-4. `cargo xtask gate`.
-5. H3 — шапки rdex oracle.
-6. Census → выбрать семейство → H4 цикл.
-7. В конце сессии — запись в журнал + зелёный gate по возможности.
+3. `cargo xtask gate`.
+4. H3 — сделано (`ebee23c`).
+5. H4 закрыт по census 2026-09-17; текущая работа — H7/H8 по плану волны 4 (`docs/superpowers/plans/2026-09-18-hardening-wave-4.md`).
+6. В конце сессии — запись в журнал + зелёный gate по возможности.
